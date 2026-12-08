@@ -49,7 +49,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["security", "sec"], usage: Usage::None, help: Msg::HelpSecurity, run: cmd_security },
     Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi },
     Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest },
-    Command { names: &["crash"], usage: Usage::Lit("[ud|wx|nx|null|stack]"), help: Msg::HelpCrash, run: cmd_crash },
+    Command { names: &["crash"], usage: Usage::Lit("[ud|wx|hhdm|nx|null|stack]"), help: Msg::HelpCrash, run: cmd_crash },
 ];
 
 // ---- Radredigerare ----
@@ -594,9 +594,20 @@ fn cmd_security(_: &str) {
         Protection::On => (true, t(Msg::SecOn)),
         Protection::Unsupported => (false, t(Msg::SecUnsupported)),
     };
-    let (wx, pages) = arch::paging::audit();
-    let mut detail = alloc::format!("{} ({} {}, {} {})", t(Msg::SecOn), pages, t(Msg::SecPagesChecked), wx, t(Msg::SecViolations));
-    status_line(t(Msg::SecWx), wx == 0, &detail);
+    let a = arch::paging::audit();
+    let mut detail = alloc::format!("{} ({} {}, {} {})", t(Msg::SecOn), a.mappings, t(Msg::SecMappings), a.virtual_wx, t(Msg::SecViolations));
+    status_line(t(Msg::SecWx), a.virtual_wx == 0, &detail);
+    detail = alloc::format!(
+        "{} ({} {}, {} {}, {} {})",
+        if a.physical_wx == 0 { t(Msg::SecOn) } else { t(Msg::Violated) },
+        a.exec_pages,
+        t(Msg::SecExecPages),
+        a.physical_wx,
+        t(Msg::SecViolations),
+        a.jit_aliases,
+        t(Msg::SecJitAliases)
+    );
+    status_line(t(Msg::SecWxPhys), a.physical_wx == 0, &detail);
     for (label_msg, p) in [
         (Msg::SecNx, sec.nx),
         (Msg::SecWp, sec.kernel_wp),
@@ -707,7 +718,27 @@ fn test_jit() -> bool {
     let rights_ok = arch::paging::page_rights(block.rw as u64) == Some((true, false))
         && arch::paging::page_rights(block.rx as u64) == Some((false, true));
     let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx) };
-    rights_ok && f() == 42
+    let ran = f() == 42;
+    crate::mm::jit::free(block);
+    rights_ok && ran
+}
+
+/// Kärnkodens fysiska sidor får inte vara skrivbara via HHDM (fysisk W^X).
+fn test_hhdm_readonly() -> bool {
+    let code = test_hhdm_readonly as *const () as u64;
+    let Some((phys, _)) = arch::paging::translate(code) else { return false };
+    let alias = crate::mm::phys_to_virt(phys) as u64;
+    matches!(arch::paging::page_rights(alias), Some((false, false)) | None)
+}
+
+/// Granskningen ska upptäcka en avsiktlig dubbelmappning, och den ska vara
+/// borta när JIT-blocket frigjorts.
+fn test_alias_detection() -> bool {
+    let Some(block) = crate::mm::jit::alloc(1) else { return false };
+    let during = arch::paging::audit();
+    crate::mm::jit::free(block);
+    let after = arch::paging::audit();
+    during.jit_aliases > 0 && during.physical_wx == 0 && after.jit_aliases == 0 && after.ok()
 }
 
 fn test_refuse() -> bool {
@@ -752,7 +783,9 @@ fn cmd_selftest(_: &str) {
     check(Msg::TestJit, test_jit(), &mut passed, &mut total);
     check(Msg::TestRefuse, test_refuse(), &mut passed, &mut total);
     check(Msg::TestSections, test_sections(), &mut passed, &mut total);
-    check(Msg::TestWx, arch::paging::audit().0 == 0, &mut passed, &mut total);
+    check(Msg::TestWx, arch::paging::audit().ok(), &mut passed, &mut total);
+    check(Msg::TestHhdm, test_hhdm_readonly(), &mut passed, &mut total);
+    check(Msg::TestAlias, test_alias_detection(), &mut passed, &mut total);
     check(Msg::TestGuard, test_guard(), &mut passed, &mut total);
     check(Msg::TestTimer, test_timer(), &mut passed, &mut total);
     let color = if passed == total { Color::Green } else { Color::Red };
@@ -770,6 +803,15 @@ fn cmd_crash(args: &str) {
     match args {
         // Skriv till kärnans egen kod: stoppas av W^X (koden är skrivskyddad).
         "wx" => unsafe { core::ptr::write_volatile(cmd_crash as *const () as *mut u8, 0xC3) },
+        // Skriv till kärnkoden via HHDM-aliaset (samma fysiska minne, annan
+        // adress): stoppas av fysisk W^X, aliaset är skrivskyddat.
+        "hhdm" => {
+            let code = cmd_crash as *const () as u64;
+            if let Some((phys, _)) = arch::paging::translate(code) {
+                cprint!(Color::Dim, "{}\n", t(Msg::FaultAlias));
+                unsafe { core::ptr::write_volatile(crate::mm::phys_to_virt(phys), 0xC3) };
+            }
+        }
         // Kör data: stoppas av NX.
         "nx" => {
             let code = alloc::vec![0xC3u8; 16];

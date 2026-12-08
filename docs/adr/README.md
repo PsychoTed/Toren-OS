@@ -35,7 +35,7 @@ behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
 | [0004](0004-capabilities.md) | Capability-baserad säkerhet | Säkerhetspolicy | Beslutad |
 | [0005](0005-limine.md) | Limine som bootladdare (tills vidare) | Implementation | Beslutad |
 | [0006](0006-i18n-och-handelser.md) | Meddelande-ID:n, strukturerade händelser och översättning i användarläge | Arkitektur | Beslutad |
-| [0007](0007-wx-policy.md) | W^X utan undantag i kärnan, dubbelmappning för JIT | Säkerhetspolicy | Beslutad |
+| [0007](0007-wx-policy.md) | W^X utan undantag i kärnan, dubbelmappning för JIT | Säkerhetspolicy | Ersatt av [0015](0015-fysisk-wx.md) |
 | [0008](0008-licens.md) | Licens: MIT OR Apache-2.0 | Grundprincip | Beslutad |
 | [0009](0009-kvantsaker-kryptografi.md) | Kvantsäker kryptografi och krypto-agilitet | Algoritmval | Beslutad |
 | [0010](0010-dfs-separat-bibliotek.md) | Eget filsystem, utvecklat som separat bibliotek | Arkitektur | Beslutad |
@@ -43,3 +43,4 @@ behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
 | [0012](0012-nyckelhierarki.md) | En gemensam nyckelhierarki | Säkerhetspolicy | Beslutad |
 | [0013](0013-filnamn-per-volym.md) | Filnamnspolicy per volym | Arkitektur | Beslutad |
 | [0014](0014-agarskap.md) | User, Administrator och System Owner | Grundprincip | Beslutad |
+| [0015](0015-fysisk-wx.md) | Fysisk W^X i kärnan, kontrollerade JIT-undantag bara i användarläge | Säkerhetspolicy | Beslutad |

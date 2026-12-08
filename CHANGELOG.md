@@ -5,10 +5,20 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Säkerhet (rättelse av 0.2)
+- **Fysisk W^X.** I 0.2 var kärnkoden skrivbar via sitt HHDM-alias: alla 14 kodsidor kunde skrivas via
+  den direkta mappningen av fysiskt minne, trots att kodens egen mappning var skrivskyddad. Hittat efter
+  extern granskning. Kärnans avbild speglas nu bara läsbart. Se ADR-0015 (ersätter ADR-0007).
+- `audit()` granskar nu även per fysisk sida (alla alias), och JIT-dubbelmappning räknas separat som
+  kontrollerat undantag. `security` visar båda nivåerna.
+- Nya tester i `selftest`: kärnkoden är skrivskyddad via HHDM, och granskningen upptäcker ett JIT-alias
+  som försvinner när blocket frigörs (10 tester totalt). Nytt läge `crash hhdm`.
+- JIT-testet frigör sitt minne (`mm::jit::free`).
+
 ### Dokumentation (2026-12-08, efter andra externa granskningen)
 - ADR:er är historiska dokument: ändringar görs med nya ADR:er (fältet Ersätter / status Ersatt av).
   ADR-0001–0014 är utgångsläget. Nytt fält **Typ** (grundprincip, arkitektur, säkerhetspolicy,
-  teknikval, implementation, algoritmval) i alla ADR:er och i mallen.
+  teknikval, implementation, algoritmval) i alla ADR:er (även ADR-0015) och i mallen.
 - BOOT.md: installerad version, bekräftad version och lägsta säkerhetsversion är skilda begrepp, med
   exakta regler för när var och en flyttas fram, så att automatisk återgång och anti-rollback inte krockar.
 - CAPABILITIES.md: capability-budget per process, gräns för trädets djup och avbrytbar återkallelse är

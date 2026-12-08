@@ -8,7 +8,7 @@ Regel: en milstolpe i [ROADMAP.md](ROADMAP.md) är klar när dess tester finns o
 
 ## Läget i v0.2
 
-- `selftest` i skalet testar minne, heap, JIT, W^X och timer.
+- `selftest` i skalet testar minne, heap, JIT, W^X (virtuell och fysisk) och timer.
 - `crash wx|nx|null|stack|ud` visar att skydden stoppar fel.
 - `make check-arm` kontrollerar att aarch64 kompilerar.
 - **Saknas:** allt detta körs för hand. Inget körs automatiskt.

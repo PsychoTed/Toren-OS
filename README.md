@@ -11,12 +11,13 @@ kommandon finns med både DOS- och Linux-namn.
 
 **Nytt i 0.2** (detaljer i [docs/MEMORY.md](docs/MEMORY.md)):
 - Buddy-allokator för fysiskt minne, egna sidtabeller, heap i kärnan (`Box`, `Vec`, `String`)
-- **W^X** i hela kärnan, kontrollerat av en granskning av alla sidtabeller (`security`, `selftest`)
+- **W^X** i hela kärnan, både per mappning och per fysisk sida (inga skrivbara alias till kärnkoden),
+  kontrollerat av en granskning av alla sidtabeller (`security`, `selftest`). Se ADR-0015
 - **KASLR**: kärnan hamnar på en ny slumpad adress vid varje start
 - Skyddssidor under stackar och före heapen, nollställning av minne, SMEP/SMAP/UMIP där CPU:n har dem
 - JIT-minne via dubbelmappning, så att emulatorer och JIT-motorer fungerar trots W^X
 - Avbrott: APIC-timer (100 Hz), tangentbord och seriell port. Processorn sover när inget händer
-- Nya kommandon: `security`, `selftest`, `pools`, `acpi`, `uptime`, `sleep`, `crash wx|nx|null|stack`
+- Nya kommandon: `security`, `selftest`, `pools`, `acpi`, `uptime`, `sleep`, `crash wx|hhdm|nx|null|stack`
 
 **Från tidigare:**
 - Bootar via **Limine 11** (BIOS + UEFI) på x86_64
@@ -54,7 +55,7 @@ kommandon finns med både DOS- och Linux-namn.
 | | `selftest` | testar minne, heap, JIT, W^X och timer |
 | | `pools` | minnespooler |
 | | `acpi` | maskinens ACPI-tabeller |
-| | `crash [ud\|wx\|nx\|null\|stack]` | orsakar ett fel med flit, för att se att skydden stoppar det |
+| | `crash [ud\|wx\|hhdm\|nx\|null\|stack]` | orsakar ett fel med flit, för att se att skydden stoppar det |
 
 Kommandonamn är skiftlägesokänsliga, som i DOS.
 

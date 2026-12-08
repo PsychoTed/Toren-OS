@@ -21,7 +21,8 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
 
 | Skydd | Läge | Kontrolleras av |
 |---|---|---|
-| W^X: ingen sida både skrivbar och körbar | `map()` vägrar, och `audit()` går igenom alla tabeller | `selftest`, `security`, `crash wx` |
+| Virtuell W^X: ingen mappning både skrivbar och körbar | `map()` vägrar, och `audit()` går igenom alla tabeller | `selftest`, `security`, `crash wx` |
+| Fysisk W^X: ingen körbar fysisk sida skrivbar via något alias | kärnans avbild speglas bara läsbart i HHDM, och `audit()` jämför alla skrivbara mappningar mot alla körbara fysiska sidor | `selftest`, `security`, `crash hhdm` |
 | NX på all data, heap och stack | på | `crash nx` |
 | WP: skrivskydd gäller även kärnan | på | `crash wx` |
 | SMEP, SMAP, UMIP | på om CPU:n har dem (`-cpu max` i QEMU) | `security` |
@@ -30,12 +31,28 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
 | Första 4 KiB (och hela nedre halvan) omappad | på | `crash null` |
 | Nollställning: sidor när de lämnas ut, heap när den frigörs | på | `selftest` |
 
+## Tre nivåer av W^X (ADR-0015)
+
+| Nivå | Definition | Gäller |
+|---|---|---|
+| Virtuell W^X | Ingen enskild mappning är både skrivbar och körbar. | Överallt. |
+| Fysisk W^X | Ingen fysisk sida är körbar via en adress och skrivbar via en annan. | Kärnan, utan undantag. |
+| Kontrollerat JIT-undantag | Samma fysiska sida har en skrivbar och en körbar vy. | Bara program med JIT-capability i användarläge. |
+
+**Rättelse:** v0.2 hade bara virtuell W^X. Kärnkoden mappades läs + kör, men allt RAM, även kärnans
+egen avbild, speglades läs + skriv via HHDM. Alla 14 kodsidor var alltså skrivbara via sitt
+HHDM-alias, och `crash hhdm` kunde skriva i kärnkoden utan att något stoppade det. Felet hittades
+efter en extern granskning. Nu speglas kärnans avbild bara läsbart, och `security` visar både den
+virtuella och den fysiska granskningen. Kärnans JIT-test frigör sitt minne direkt, så vid normal
+körning är antalet JIT-alias 0.
+
 ## W^X och kompatibilitet (JIT, emulatorer, Wine)
 
 John lät mig välja policy, med villkoret att den inte ger djupa kompatibilitetsproblem senare.
 Så här ser den ut:
 
-1. **I kärnan: W^X utan undantag.** Ingen kärnkod behöver skrivbar och körbar på samma adress.
+1. **I kärnan: fysisk W^X utan undantag.** Ingen kärnkod behöver vara skrivbar, varken på sin egen adress
+   eller via något alias.
 2. **JIT (emulatorer, JavaScript, WebAssembly, .NET, Javas HotSpot): dubbelmappning.** Samma fysiska
    minne mappas två gånger: en skrivbar vy och en körbar vy, på olika adresser. Det finns redan
    (`mm::jit`) och testas av `selftest`, som skriver maskinkod via den ena vyn och kör den via den

@@ -47,6 +47,19 @@ pub fn alloc(pages: u64) -> Option<JitBlock> {
     Some(JitBlock { rw: rw as *mut u8, rx: rx as *const u8, len: (pages * PAGE_SIZE) as usize })
 }
 
+/// Ta bort båda vyerna och lämna tillbaka minnet (som nollställs vid nästa
+/// allokering). Efter det finns inget alias kvar för granskningen att se.
+pub fn free(block: JitBlock) {
+    let pages = block.len as u64 / PAGE_SIZE;
+    for i in 0..pages {
+        let rx = arch::paging::unmap(block.rx as u64 + i * PAGE_SIZE);
+        let rw = arch::paging::unmap(block.rw as u64 + i * PAGE_SIZE);
+        if let Some(p) = rw.or(rx) {
+            frame::free(p);
+        }
+    }
+}
+
 impl JitBlock {
     /// Kopiera in maskinkod via den skrivbara vyn och gör den körbar.
     pub fn write(&self, offset: usize, code: &[u8]) {
