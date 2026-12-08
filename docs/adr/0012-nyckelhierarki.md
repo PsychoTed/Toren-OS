@@ -1,6 +1,7 @@
 # ADR-0012: En gemensam nyckelhierarki
 
 - **Status:** Beslutad
+- **Typ:** Säkerhetspolicy
 - **Datum:** 2026-12-08
 
 ## Sammanhang

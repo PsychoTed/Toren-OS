@@ -4,6 +4,10 @@ Den enda färdplanen. DESIGN.md och ARCHITECTURE.md hänvisar hit. Ordningen är
 externa granskningen i december 2026: säkerhetsfundament och tester före funktioner, och filsystemet
 utvecklas separat.
 
+**Dokumentationen räcker för nu (2026-12-08).** Två externa granskningar har inte hittat några
+fundamentala arkitekturproblem. Fokus går tillbaka till koden. Öppna frågor i dokumenten tas när
+respektive milstolpe börjar, inte i förväg.
+
 Regel: en milstolpe är klar när dess tester finns och går igenom i QEMU (se [TESTING.md](TESTING.md)),
 inte när koden "fungerar på min maskin".
 
@@ -16,14 +20,14 @@ inte när koden "fungerar på min maskin".
 | 0.2 | Buddy-allokator, egna sidtabeller, W^X, KASLR, skyddssidor, heap, JIT-minne, APIC-avbrott och timer. Se [MEMORY.md](MEMORY.md) | ✅ |
 | 0.3 | **Automatiska QEMU-tester** (BIOS + UEFI, `selftest` med utfall via `isa-debug-exit`), kärntrådar och enkel schemaläggare, flera kärnor (SMP), återta bootladdarens minne, slab-cachar, strukturerade händelsekoder och `--json` i skalet | nästa |
 | 0.4 | Användarläge (ring 3), egna adressrymder per process, minimala systemanrop, ABI v0 ([ABI.md](ABI.md)) | |
-| 0.5 | Capability-system, IPC och processisolering ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Skalet och översättningarna flyttar ut ur kärnan. `cap list` | |
+| 0.5 | Capability-system, IPC och processisolering ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Skalet och översättningarna flyttar ut ur kärnan. `cap list`. **Krav: capability-budget per process** (CAPABILITIES.md) | |
 | 0.6 | Drivrutiner i användarläge, delat minne som capability, IOMMU (QEMU `intel-iommu`). Rhai i användarläge med resursgränser | |
 | 0.7 | virtio-blk i användarläge, grundläggande persistent lagring (läsa DFS-avbilder skapade på Linux) | |
 | 0.8 | Integration av det separat utvecklade och testade DFS: läs/skriv, ögonblicksbilder, kryptering, nyckelhierarki, återställningsnyckel vid installation | |
-| 0.9 | Verifierad boot, signerade uppdateringar, A/B, anti-rollback, återställningsläge ([BOOT.md](BOOT.md)) | |
+| 0.9 | Verifierad boot, signerade uppdateringar, A/B med installerad/bekräftad/lägsta version, anti-rollback, signerad kryptopolicy, återställningsläge ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md)) | |
 | 0.10 | Grundläggande nätverk (virtio-net, TCP/IP i användarläge, TLS med hybrid PQ) | |
 | 0.11 | aarch64 i QEMU `virt`, sedan Raspberry Pi 5 | |
-| 0.12 | Grundläggande grafiskt gränssnitt (virtio-gpu, sedan V3D på Pi 5) | |
+| 0.12 | Grundläggande grafiskt gränssnitt (virtio-gpu, sedan V3D på Pi 5). Designriktning: [GUI.md](GUI.md) | |
 | senare | Linux-kompatibilitet (börja med ett statiskt länkat program), USB, ljud, avancerad grafik, emulatorer, Wine | |
 
 ## Parallella spår (utanför kärnan, kan göras när som helst)

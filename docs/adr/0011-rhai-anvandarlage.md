@@ -1,6 +1,7 @@
 # ADR-0011: Rhai som skriptspråk, aldrig i ring 0
 
 - **Status:** Beslutad
+- **Typ:** Teknikval
 - **Datum:** 2026-12-08
 
 ## Sammanhang

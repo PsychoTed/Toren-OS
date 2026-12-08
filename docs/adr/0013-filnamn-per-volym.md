@@ -1,6 +1,7 @@
 # ADR-0013: Filnamnspolicy per volym
 
 - **Status:** Beslutad
+- **Typ:** Arkitektur
 - **Datum:** 2026-12-08
 
 ## Sammanhang

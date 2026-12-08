@@ -1,6 +1,7 @@
 # ADR-0006: Meddelande-ID:n, strukturerade händelser och översättning i användarläge
 
 - **Status:** Beslutad
+- **Typ:** Arkitektur
 - **Datum:** 2026-12-08 (v0.1.1, justerad)
 
 ## Sammanhang

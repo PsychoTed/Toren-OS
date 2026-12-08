@@ -1,6 +1,7 @@
 # ADR-0003: Mikrokärna och inga laddbara moduler i ring 0
 
 - **Status:** Beslutad
+- **Typ:** Arkitektur
 - **Datum:** 2026-12-08
 
 ## Sammanhang

@@ -109,6 +109,9 @@ docs/                        all dokumentation, se nedan
 
 ## Dokumentation
 
+Dokumentationen räcker för nu: fokus är tillbaka på koden. Öppna frågor i dokumenten tas när
+respektive milstolpe börjar.
+
 Börja med [docs/DESIGN.md](docs/DESIGN.md) (varför) och [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 (hur, med karta över alla dokument). Färdplanen finns bara i [docs/ROADMAP.md](docs/ROADMAP.md).
 
@@ -122,6 +125,7 @@ Börja med [docs/DESIGN.md](docs/DESIGN.md) (varför) och [docs/ARCHITECTURE.md]
 | [MEMORY](docs/MEMORY.md) | Minne och avbrott: byggt i 0.2 och målbild |
 | [DFS](docs/DFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md) | Filsystem, kryptografi, bootkedja |
 | [IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md) | Ägarskap, Linux/Wine/emulatorer |
+| [GUI](docs/GUI.md) | Skrivbordsmiljö (koncept) |
 | [TESTING](docs/TESTING.md) | Verifiering |
 | [adr/](docs/adr/) | Beslut med alternativ och nackdelar |
 | [CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) | |
