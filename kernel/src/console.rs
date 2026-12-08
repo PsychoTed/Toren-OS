@@ -17,6 +17,8 @@ const MARGIN: usize = 8;
 const MAX_COLS: usize = 240;
 const MAX_ROWS: usize = 100;
 
+/// Konsolens färgroller. Paletten är fastställd i ADR-0016 (docs/adr/0016-konsolpalett.md):
+/// ändra inte värdena i `rgb`, `ansi` eller `BACKGROUND` utan en ny ADR.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Color {
     Normal,

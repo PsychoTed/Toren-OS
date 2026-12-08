@@ -17,6 +17,11 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   som försvinner när blocket frigörs (10 tester totalt). Nytt läge `crash hhdm`.
 - JIT-testet frigör sitt minne (`mm::jit::free`).
 
+### Dokumentation (konsol och resurser)
+- ADR-0016: konsolens färgschema är fastställt som standard och ändras bara genom en ny ADR.
+  Kommentar i `console.rs` pekar dit.
+- ROADMAP 0.3: testerna mäter kärnans storlek och RAM i vila och jämför med förra versionen.
+
 ### Dokumentation (GUI)
 - Nytt dokument `docs/GUI.md`: designriktning för skrivbordsmiljön (koncept, inte beslut). Länkat från
   ARCHITECTURE.md, README och ROADMAP (0.12). Avsnitt 8 kompletterat med säkerhetskrav för inmatning,
