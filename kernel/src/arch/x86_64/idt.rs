@@ -71,7 +71,9 @@ global_asm!(
     "call {handler}",
     "2: hlt",
     "jmp 2b",
-    ".section .rodata",
+    // Tabellen innehåller absoluta adresser som Limine relokerar vid KASLR,
+    // därför ligger den i en skrivbar sektion (.data.rel.ro), inte i .rodata.
+    ".section .data.rel.ro,\"aw\"",
     ".balign 8",
     "isr_table:",
     ".quad isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7",
@@ -86,23 +88,32 @@ unsafe extern "C" {
     static isr_table: [u64; 32];
 }
 
-pub fn init() {
-    let cs: u16;
-    unsafe { core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack)) };
+/// Sätt en post i tabellen. `ist` = 0 betyder vanlig stack, 1–7 en IST-stack.
+pub fn set_gate(vector: u8, addr: u64, ist: u8) {
     unsafe {
-        let idt = &mut *core::ptr::addr_of_mut!(IDT);
-        for (i, entry) in idt.iter_mut().take(32).enumerate() {
-            let addr = isr_table[i];
-            *entry = Entry {
-                offset_low: addr as u16,
-                selector: cs,
-                ist: 0,
-                attributes: 0x8E, // närvarande, ring 0, interrupt gate
-                offset_mid: (addr >> 16) as u16,
-                offset_high: (addr >> 32) as u32,
-                reserved: 0,
-            };
-        }
+        (*core::ptr::addr_of_mut!(IDT))[vector as usize] = Entry {
+            offset_low: addr as u16,
+            selector: super::gdt::KERNEL_CS,
+            ist,
+            attributes: 0x8E, // närvarande, ring 0, interrupt gate (stänger av avbrott)
+            offset_mid: (addr >> 16) as u16,
+            offset_high: (addr >> 32) as u32,
+            reserved: 0,
+        };
+    }
+}
+
+/// Låt dubbelfel (8) köras på IST-stack 1.
+pub fn use_ist_for_double_fault() {
+    set_gate(8, unsafe { isr_table[8] }, 1);
+}
+
+pub fn init() {
+    for i in 0..32 {
+        set_gate(i as u8, unsafe { isr_table[i] }, 0);
+    }
+    unsafe {
+        let idt = &*core::ptr::addr_of!(IDT);
         let ptr = Pointer { limit: (core::mem::size_of::<[Entry; 256]>() - 1) as u16, base: idt.as_ptr() as u64 };
         core::arch::asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
     }

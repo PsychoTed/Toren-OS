@@ -1,6 +1,11 @@
 //! 16550 UART på COM1 (0x3F8). Används för logg och som andra terminal.
 
 use super::port::{inb, outb};
+use super::ring::Ring;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static QUEUE: Ring = Ring::new();
+static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
 const COM1: u16 = 0x3F8;
 
@@ -26,7 +31,26 @@ pub fn write(byte: u8) {
     }
 }
 
+/// Avbrott när data tagits emot (IRQ4).
+pub fn enable_irq() {
+    unsafe {
+        outb(COM1 + 1, 0x01); // avbrott: data mottagen
+        outb(COM1 + 4, 0x0B); // DTR, RTS, OUT2 (OUT2 kopplar ut avbrottslinjen)
+    }
+    IRQ_MODE.store(true, Ordering::Relaxed);
+}
+
+pub fn irq() {
+    while let Some(b) = read_hw() {
+        QUEUE.push(b);
+    }
+}
+
 pub fn read() -> Option<u8> {
+    if IRQ_MODE.load(Ordering::Relaxed) { QUEUE.pop() } else { read_hw() }
+}
+
+fn read_hw() -> Option<u8> {
     unsafe {
         if inb(COM1 + 5) & 1 != 0 {
             Some(inb(COM1))

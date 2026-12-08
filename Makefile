@@ -13,7 +13,7 @@ ISO        := build/disruption-$(ARCH).iso
 LIMINE_DIR ?= vendor/limine
 LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
-QEMU_FLAGS := -M q35 -m 512M -cdrom $(ISO) -no-reboot
+QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all kernel iso run run-uefi run-serial check-arm clean
 

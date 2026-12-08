@@ -90,8 +90,9 @@ Bestämt i 0.1.1 så att det inte blir en överraskning senare:
 
 1. ✅ 0.1: boot, konsol, tangentbord, skal, felskärm
 1. ✅ 0.1.1: flerspråkigt gränssnitt (en, sv), språk och tangentbord som separata inställningar
-2. Fysisk minneshanterare + heap (`alloc`)
-3. Avbrott: APIC + timer, tangentbord via avbrott, `uptime`
+2. ✅ 0.2: buddy-allokator, egna sidtabeller med W^X, KASLR, skyddssidor, heap, JIT-minne,
+   avbrott (APIC, timer, tangentbord). Se `docs/MEMORY.md`
+3. Flera kärnor, slab-cachar, återta bootladdarens minne (se ARCHITECTURE.md avsnitt 5)
 4. Egna sidtabeller, W^X, användarläge (ring 3), första systemanropen (capability-baserade)
 5. Processer och schemaläggare
 6. Lagring: virtio-blk, sedan copy-on-write-filsystem med snapshots och kryptering

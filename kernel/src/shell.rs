@@ -43,7 +43,13 @@ static COMMANDS: &[Command] = &[
     Command { names: &["locale"], usage: Usage::None, help: Msg::HelpLocale, run: cmd_locale },
     Command { names: &["reboot"], usage: Usage::None, help: Msg::HelpReboot, run: cmd_reboot },
     Command { names: &["shutdown", "poweroff", "halt"], usage: Usage::None, help: Msg::HelpShutdown, run: cmd_shutdown },
-    Command { names: &["crash"], usage: Usage::None, help: Msg::HelpCrash, run: cmd_crash },
+    Command { names: &["uptime"], usage: Usage::None, help: Msg::HelpUptime, run: cmd_uptime },
+    Command { names: &["sleep"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpSleep, run: cmd_sleep },
+    Command { names: &["pools"], usage: Usage::None, help: Msg::HelpPools, run: cmd_pools },
+    Command { names: &["security", "sec"], usage: Usage::None, help: Msg::HelpSecurity, run: cmd_security },
+    Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi },
+    Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest },
+    Command { names: &["crash"], usage: Usage::Lit("[ud|wx|nx|null|stack]"), help: Msg::HelpCrash, run: cmd_crash },
 ];
 
 // ---- Radredigerare ----
@@ -136,7 +142,7 @@ fn read_line() -> Line {
     let mut hist_pos = HIST.lock().count;
     loop {
         let Some(key) = arch::poll_input() else {
-            arch::cpu_relax();
+            arch::wait_for_interrupt(); // sov tills en tangent eller timern väcker oss
             continue;
         };
         match key {
@@ -375,33 +381,49 @@ fn label(text: &str, width: usize) {
 }
 
 fn cmd_mem(args: &str) {
+    let st = crate::mm::stats();
+    let mib = |b: u64| b / (1024 * 1024);
+    let kib = |b: u64| b / 1024;
+    label(t(Msg::MemPhysTotal), 26);
+    println!("{:>7} MiB", mib(st.phys_total));
+    label(t(Msg::MemFree), 26);
+    println!("{:>7} MiB", mib(st.phys_free));
+    label(t(Msg::MemUsed), 26);
+    println!("{:>7} MiB", mib(st.phys_total - st.phys_free));
+    label(t(Msg::MemHeap), 26);
+    println!("{:>7} KiB  ({} KiB {})", kib(st.heap_size), kib(st.heap_used), t(Msg::MemOfWhichUsed));
+    label(t(Msg::MemPageTables), 26);
+    println!("{:>7}      ({} {})", st.page_tables, st.huge_pages, t(Msg::MemHugePages));
+    if args != "-v" {
+        cprint!(Color::Dim, "(mem -v)\n");
+        return;
+    }
+    println!();
+    println!("{}", t(Msg::MemBuddy));
+    for (k, n) in crate::mm::frame::free_blocks().iter().enumerate() {
+        let size = 4u64 << k;
+        if size >= 1024 {
+            print!("  {:>3} MiB: {:<5}", size / 1024, n);
+        } else {
+            print!("  {:>3} KiB: {:<5}", size, n);
+        }
+        if k % 4 == 3 {
+            println!();
+        }
+    }
+    println!();
     let Some(map) = limine::MEMMAP.response() else {
         println!("{}", t(Msg::NoMemmap));
         return;
     };
-    let (mut usable, mut reclaim, mut kernel, mut regions) = (0u64, 0u64, 0u64, 0);
+    let mut regions = 0;
     for e in map.entries() {
         regions += 1;
-        match e.kind {
-            limine::MEMMAP_USABLE => usable += e.length,
-            limine::MEMMAP_BOOTLOADER_RECLAIMABLE => reclaim += e.length,
-            limine::MEMMAP_EXECUTABLE_AND_MODULES => kernel += e.length,
-            _ => {}
-        }
-        if args == "-v" {
-            println!(
-                "{:#014x} - {:#014x}  {:>9} KiB  {}",
-                e.base, e.base + e.length, e.length / 1024, t(mem_kind(e.kind))
-            );
-        }
+        println!(
+            "{:#014x} - {:#014x}  {:>9} KiB  {}",
+            e.base, e.base + e.length, e.length / 1024, t(mem_kind(e.kind))
+        );
     }
-    let mib = |b: u64| b / (1024 * 1024);
-    label(t(Msg::MemFree), 20);
-    println!("{:>6} MiB", mib(usable));
-    label(t(Msg::MemReclaim), 20);
-    println!("{:>6} MiB  {}", mib(reclaim), t(Msg::MemReclaimNote));
-    label(t(Msg::MemKernel), 20);
-    println!("{:>6} KiB", kernel / 1024);
     cprint!(Color::Dim, "{} {}\n", regions, t(Msg::MemRegions));
     if let Some(h) = limine::HHDM.response() {
         cprint!(Color::Dim, "{} {:#x}\n", t(Msg::MemHhdm), h.offset);
@@ -502,7 +524,266 @@ fn cmd_shutdown(_: &str) {
     arch::poweroff();
 }
 
-fn cmd_crash(_: &str) {
+fn cmd_uptime(_: &str) {
+    let s = crate::time::uptime_ms() / 1000;
+    println!("{} {} h {} min {} s", t(Msg::Uptime), s / 3600, (s / 60) % 60, s % 60);
+}
+
+fn cmd_sleep(args: &str) {
+    match args.parse::<u64>() {
+        Ok(n) => crate::time::sleep_ms(n * 1000),
+        Err(_) => println!("{} sleep {}", t(Msg::Usage), t(Msg::ArgSeconds)),
+    }
+}
+
+fn pool_flag_names(flags: u32) -> alloc::string::String {
+    use crate::mm::pool::*;
+    let names = [
+        (CPU_VISIBLE, "cpu-visible"),
+        (DEVICE_LOCAL, "device-local"),
+        (CONTIGUOUS, "contiguous"),
+        (COHERENT, "coherent"),
+        (CACHEABLE, "cacheable"),
+        (WRITE_COMBINING, "write-combining"),
+    ];
+    let mut out = alloc::string::String::new();
+    for (bit, name) in names {
+        if flags & bit != 0 {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+        }
+    }
+    out
+}
+
+fn cmd_pools(_: &str) {
+    use crate::mm::pool::{self, PoolKind};
+    let (pools, n) = pool::list();
+    for (i, p) in pools[..n].iter().flatten().enumerate() {
+        let name = match p.kind {
+            PoolKind::System => t(Msg::PoolSystem),
+            PoolKind::Framebuffer => t(Msg::PoolFramebuffer),
+        };
+        cprint!(Color::Cyan, "{} ", i);
+        label(name, 14);
+        print!("{:>7} MiB  ", p.size / (1024 * 1024));
+        if p.base != 0 {
+            print!("@ {:#x}  ", p.base);
+        }
+        cprint!(Color::Dim, "{}\n", pool_flag_names(p.flags));
+    }
+    cprint!(Color::Dim, "{}\n", t(Msg::PoolNote));
+}
+
+fn status_line(text: &str, ok: bool, detail: &str) {
+    label(text, 56);
+    if ok {
+        cprint!(Color::Green, "{}", detail);
+    } else {
+        cprint!(Color::Yellow, "{}", detail);
+    }
+    println!();
+}
+
+fn cmd_security(_: &str) {
+    use crate::arch::Protection;
+    let sec = arch::security();
+    let prot = |p: Protection| match p {
+        Protection::On => (true, t(Msg::SecOn)),
+        Protection::Unsupported => (false, t(Msg::SecUnsupported)),
+    };
+    let (wx, pages) = arch::paging::audit();
+    let mut detail = alloc::format!("{} ({} {}, {} {})", t(Msg::SecOn), pages, t(Msg::SecPagesChecked), wx, t(Msg::SecViolations));
+    status_line(t(Msg::SecWx), wx == 0, &detail);
+    for (label_msg, p) in [
+        (Msg::SecNx, sec.nx),
+        (Msg::SecWp, sec.kernel_wp),
+        (Msg::SecSmep, sec.smep),
+        (Msg::SecSmap, sec.smap),
+        (Msg::SecUmip, sec.umip),
+    ] {
+        let (ok, text) = prot(p);
+        status_line(t(label_msg), ok, text);
+    }
+    if let Some(exe) = limine::EXECUTABLE_ADDRESS.response() {
+        let kaslr = exe.virtual_base != 0xffff_ffff_8000_0000;
+        detail = alloc::format!(
+            "{} ({} {:#x})",
+            if kaslr { t(Msg::SecOn) } else { t(Msg::SecOff) },
+            t(Msg::SecKernelAt),
+            exe.virtual_base
+        );
+        status_line(t(Msg::SecKaslr), kaslr, &detail);
+    }
+    status_line(t(Msg::SecGuard), true, t(Msg::SecOn));
+    status_line(t(Msg::SecZero), true, t(Msg::SecOn));
+    status_line(t(Msg::SecRandom), sec.hw_random, if sec.hw_random { t(Msg::SecOn) } else { t(Msg::SecRandomWeak) });
+    let acpi = crate::acpi::info();
+    let iommu = acpi.has_table(b"DMAR") || acpi.has_table(b"IVRS");
+    status_line(t(Msg::SecIommu), iommu, if iommu { t(Msg::SecIommuFound) } else { t(Msg::SecIommuNone) });
+    match sec.mem_encryption {
+        Some(name) => {
+            detail = alloc::format!("{}: {}", name, t(Msg::SecMemEncSupported));
+            status_line(t(Msg::SecMemEnc), false, &detail);
+        }
+        None => status_line(t(Msg::SecMemEnc), false, t(Msg::SecMemEncNone)),
+    }
+}
+
+fn cmd_acpi(_: &str) {
+    let info = crate::acpi::info();
+    if info.table_count == 0 {
+        println!("{}", t(Msg::AcpiNone));
+        return;
+    }
+    print!("{} ", t(Msg::AcpiTables));
+    for name in info.table_names() {
+        cprint!(Color::Cyan, "{} ", name);
+    }
+    println!();
+    println!("{} {}", t(Msg::AcpiCpus), info.cpus);
+    if info.ioapic_addr != 0 {
+        println!("{} {:#x}", t(Msg::AcpiIoapic), info.ioapic_addr);
+    }
+}
+
+fn check(name: Msg, ok: bool, passed: &mut u32, total: &mut u32) {
+    *total += 1;
+    label(t(name), 56);
+    if ok {
+        *passed += 1;
+        cprint!(Color::Green, "{}\n", t(Msg::Pass));
+    } else {
+        cprint!(Color::Red, "{}\n", t(Msg::Fail));
+    }
+}
+
+fn test_frames() -> bool {
+    use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
+    let (_, free_before) = frame::stats();
+    let Some(p) = frame::alloc_order(3) else { return false };
+    let bytes = |p: u64| unsafe { core::slice::from_raw_parts_mut(phys_to_virt(p), (PAGE_SIZE * 8) as usize) };
+    let zeroed = bytes(p).iter().all(|&b| b == 0);
+    bytes(p).fill(0xAB);
+    frame::free_order(p, 3);
+    let Some(q) = frame::alloc_order(3) else { return false };
+    let zeroed_again = bytes(q).iter().all(|&b| b == 0);
+    frame::free_order(q, 3);
+    let (_, free_after) = frame::stats();
+    zeroed && zeroed_again && free_before == free_after
+}
+
+fn test_heap() -> bool {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    let (size_before, _) = crate::mm::heap::stats();
+    let v: Vec<u64> = (0..300_000u64).collect(); // ~2.4 MB: tvingar heapen att växa
+    let sum_ok = v.iter().sum::<u64>() == 300_000 * 299_999 / 2;
+    let (size_after, _) = crate::mm::heap::stats();
+    drop(v);
+    let s = alloc::format!("{}-{}", "hej", 42);
+    let mut text = String::from("Disruption");
+    text.push_str(" OS");
+    // Nollställning vid free: läs (med flit) minnet efter att det frigjorts.
+    // De första 16 byten används av allokatorn själv för sin fria lista.
+    let b = Box::new([0xAAu8; 64]);
+    let raw = Box::into_raw(b) as *const u8;
+    unsafe { drop(Box::from_raw(raw as *mut [u8; 64])) };
+    let wiped = (16..64).all(|i| unsafe { core::ptr::read_volatile(raw.add(i)) } == 0);
+    sum_ok && size_after > size_before && s == "hej-42" && text == "Disruption OS" && wiped
+}
+
+fn test_jit() -> bool {
+    let Some(block) = crate::mm::jit::alloc(1) else { return false };
+    // x86_64: mov eax, 42 ; ret
+    #[cfg(target_arch = "x86_64")]
+    let code: &[u8] = &[0xB8, 42, 0, 0, 0, 0xC3];
+    #[cfg(not(target_arch = "x86_64"))]
+    let code: &[u8] = &[];
+    block.write(0, code);
+    let rights_ok = arch::paging::page_rights(block.rw as u64) == Some((true, false))
+        && arch::paging::page_rights(block.rx as u64) == Some((false, true));
+    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx) };
+    rights_ok && f() == 42
+}
+
+fn test_refuse() -> bool {
+    use crate::mm::{MapError, MapFlags, frame, slot_base};
+    let Some(p) = frame::alloc() else { return false };
+    let wx = MapFlags { write: true, exec: true, ..MapFlags::READ };
+    let r = arch::paging::map(slot_base(crate::mm::SLOT_JIT_RW) - 0x1000, p, 4096, wx);
+    frame::free(p);
+    matches!(r, Err(MapError::WriteAndExecute))
+}
+
+static TEST_DATA: crate::sync::Mutex<u32> = crate::sync::Mutex::new(7);
+static TEST_CONST: [u8; 4] = *b"W^X!";
+
+fn test_sections() -> bool {
+    let code = test_sections as *const () as u64;
+    let rodata = TEST_CONST.as_ptr() as u64;
+    let data = &TEST_DATA as *const _ as u64;
+    arch::paging::page_rights(code) == Some((false, true))
+        && arch::paging::page_rights(rodata) == Some((false, false))
+        && arch::paging::page_rights(data) == Some((true, false))
+}
+
+fn test_guard() -> bool {
+    let heap_guard = crate::mm::heap::base() - crate::mm::PAGE_SIZE;
+    let stack_guard = crate::mm::stack::first_guard();
+    arch::paging::translate(heap_guard).is_none()
+        && crate::mm::heap::is_guard(heap_guard)
+        && stack_guard.map(|g| arch::paging::translate(g).is_none()).unwrap_or(false)
+}
+
+fn test_timer() -> bool {
+    let t0 = crate::time::ticks();
+    crate::time::sleep_ms(50);
+    crate::time::ticks() > t0
+}
+
+fn cmd_selftest(_: &str) {
+    let (mut passed, mut total) = (0, 0);
+    check(Msg::TestFrames, test_frames(), &mut passed, &mut total);
+    check(Msg::TestHeap, test_heap(), &mut passed, &mut total);
+    check(Msg::TestJit, test_jit(), &mut passed, &mut total);
+    check(Msg::TestRefuse, test_refuse(), &mut passed, &mut total);
+    check(Msg::TestSections, test_sections(), &mut passed, &mut total);
+    check(Msg::TestWx, arch::paging::audit().0 == 0, &mut passed, &mut total);
+    check(Msg::TestGuard, test_guard(), &mut passed, &mut total);
+    check(Msg::TestTimer, test_timer(), &mut passed, &mut total);
+    let color = if passed == total { Color::Green } else { Color::Red };
+    cprint!(color, "{}/{} {}\n", passed, total, t(Msg::TestSummary));
+}
+
+#[allow(unconditional_recursion)]
+fn recurse(depth: u64) -> u64 {
+    let buf = core::hint::black_box([depth; 64]);
+    recurse(depth + 1) + buf[0]
+}
+
+fn cmd_crash(args: &str) {
     cprint!(Color::Yellow, "{}\n", t(Msg::CrashWarn));
-    arch::trigger_exception();
+    match args {
+        // Skriv till kärnans egen kod: stoppas av W^X (koden är skrivskyddad).
+        "wx" => unsafe { core::ptr::write_volatile(cmd_crash as *const () as *mut u8, 0xC3) },
+        // Kör data: stoppas av NX.
+        "nx" => {
+            let code = alloc::vec![0xC3u8; 16];
+            let f: extern "C" fn() = unsafe { core::mem::transmute(code.as_ptr()) };
+            f();
+        }
+        // Läs från adress nära noll: första sidan är aldrig mappad.
+        "null" => unsafe {
+            core::ptr::read_volatile(core::hint::black_box(0x10usize) as *const u64);
+        },
+        // Oändlig rekursion: stoppas av stackens skyddssida.
+        "stack" => {
+            core::hint::black_box(recurse(0));
+        }
+        _ => arch::trigger_exception(),
+    }
 }

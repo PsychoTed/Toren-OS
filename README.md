@@ -1,13 +1,24 @@
-# Disruption OS 0.1.1
+# Disruption OS 0.2
 
 En egen operativsystemkärna i Rust, skriven från grunden. Ingen Linux under, ingen DOS.
-Version 0.1 bootar i QEMU (BIOS och UEFI) till en textterminal med ett skal vars
+Version 0.2 har egen minneshantering (W^X, KASLR, skyddssidor, heap) och avbrott.
+Den bootar i QEMU (BIOS och UEFI) till en textterminal med ett skal vars
 kommandon finns med både DOS- och Linux-namn.
 
 ![Skärmdump](docs/screenshot.png)
 
 ## Vad som finns
 
+**Nytt i 0.2** (detaljer i [docs/MEMORY.md](docs/MEMORY.md)):
+- Buddy-allokator för fysiskt minne, egna sidtabeller, heap i kärnan (`Box`, `Vec`, `String`)
+- **W^X** i hela kärnan, kontrollerat av en granskning av alla sidtabeller (`security`, `selftest`)
+- **KASLR**: kärnan hamnar på en ny slumpad adress vid varje start
+- Skyddssidor under stackar och före heapen, nollställning av minne, SMEP/SMAP/UMIP där CPU:n har dem
+- JIT-minne via dubbelmappning, så att emulatorer och JIT-motorer fungerar trots W^X
+- Avbrott: APIC-timer (100 Hz), tangentbord och seriell port. Processorn sover när inget händer
+- Nya kommandon: `security`, `selftest`, `pools`, `acpi`, `uptime`, `sleep`, `crash wx|nx|null|stack`
+
+**Från tidigare:**
 - Bootar via **Limine 11** (BIOS + UEFI) på x86_64
 - Grafisk textkonsol (1280x800 i QEMU) med typsnittet Noto Sans Mono, åäö fungerar
 - **Flerspråkigt**: engelska och svenska (`lang en` / `lang sv`). Språk och tangentbordslayout
@@ -38,7 +49,12 @@ kommandon finns med både DOS- och Linux-namn.
 | | `locale` | visar språk, tangentbord, tidszon |
 | `reboot` | `reboot` | startar om |
 | `shutdown` | `poweroff`, `halt` | stänger av |
-| | `crash` | utlöser ett CPU-undantag med flit |
+| | `uptime`, `sleep <s>` | tid sedan start, vänta |
+| | `security`, `sec` | vilka skydd som är aktiva (W^X, KASLR, SMEP ...) |
+| | `selftest` | testar minne, heap, JIT, W^X och timer |
+| | `pools` | minnespooler |
+| | `acpi` | maskinens ACPI-tabeller |
+| | `crash [ud\|wx\|nx\|null\|stack]` | orsakar ett fel med flit, för att se att skydden stoppar det |
 
 Kommandonamn är skiftlägesokänsliga, som i DOS.
 
@@ -81,19 +97,24 @@ kernel/
   src/fs.rs                  inbyggda filer (platshållare)
   src/panic.rs               kärnpanik och CPU-undantag
   src/sync.rs                spinnlås
+  src/mm/                    minne: frame (buddy), heap, stack, jit, pool
+  src/acpi.rs                ACPI-tabeller (MADT, IOMMU-detektering)
+  src/time.rs                uptime och sleep
   src/arch/mod.rs            arkitekturgränssnittet
-  src/arch/x86_64/           seriell port, PS/2, IDT, RTC, omstart/avstängning
+  src/arch/x86_64/           sidtabeller, GDT/TSS, IDT, APIC, avbrott, PS/2, seriell port, RTC
   src/arch/aarch64/          stomme
 docs/DESIGN.md               designprinciper och färdplan
+docs/ARCHITECTURE.md         säkerhet, kryptering, minne, lagring (målbild)
+docs/MEMORY.md               minneshantering och avbrott som de är byggda i 0.2
 ```
 
-## Ärliga begränsningar i 0.1
+## Ärliga begränsningar i 0.2
 
-- Ingen minneshantering än: ingen heap, inga egna sidtabeller. Allt är statiska buffertar.
-- Inga hårdvaruavbrott: tangentbord och seriell port läses med polling (CPU:n spinner).
+- En processorkärna. Bootladdarens minne (några MiB) återtas inte än.
 - Ingen lagring: "filerna" är inbakade i kärnan.
-- Allt kör i ring 0, det finns inga processer eller användarläge. Säkerhetsmodellen i
-  `docs/DESIGN.md` är alltså en plan, inte något som skyddar dig idag.
+- Allt kör i ring 0, det finns inga processer eller användarläge. Skydden i 0.2 gör kärnan
+  robustare mot sina egna buggar och angrepp svårare, men det finns ingen gräns mellan program än.
+  Capability-modellen i `docs/DESIGN.md` är fortfarande en plan.
 - aarch64 kompilerar men bootar inte.
 
 ## Licens

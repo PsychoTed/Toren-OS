@@ -1,14 +1,17 @@
 //! aarch64 (ARM64) – stomme.
 //!
-//! Kompilerar redan idag så att arkitekturlagret hålls ärligt, men gör ännu
-//! inget riktigt. Nästa steg: PL011-UART (QEMU `virt` / Raspberry Pi 5),
-//! undantagsvektorer (VBAR_EL1) och PSCI för omstart/avstängning.
+//! Kompilerar så att arkitekturlagret hålls ärligt, men gör ännu inget
+//! riktigt. Nästa steg: PL011-UART (QEMU `virt` / Raspberry Pi 5),
+//! undantagsvektorer (VBAR_EL1), egna sidtabeller (TTBR1_EL1, W^X via
+//! UXN/PXN, PAN), GIC för avbrott, generisk timer och PSCI för omstart.
 
-use super::{DateTime, Key, Keymap};
+use super::{DateTime, Key, Keymap, Protection, Security};
 
 pub const NAME: &str = "aarch64";
 
 pub fn init() {}
+
+pub fn init_late(_acpi: &crate::acpi::Info) {}
 
 pub fn serial_write(_byte: u8) {}
 
@@ -16,8 +19,8 @@ pub fn poll_input() -> Option<Key> {
     None
 }
 
-pub fn cpu_relax() {
-    core::hint::spin_loop();
+pub fn wait_for_interrupt() {
+    unsafe { core::arch::asm!("wfi") };
 }
 
 pub fn halt() -> ! {
@@ -52,4 +55,60 @@ pub fn keymap() -> Keymap {
 
 pub fn trigger_exception() {
     unsafe { core::arch::asm!("udf #0") };
+}
+
+pub fn switch_stack(top: u64, f: extern "C" fn() -> !) -> ! {
+    unsafe { core::arch::asm!("mov sp, {0}", "br {1}", in(reg) top, in(reg) f, options(noreturn)) }
+}
+
+pub fn random_u64() -> u64 {
+    // TODO: RNDR (ARMv8.5) finns inte på Pi 5:s Cortex-A76; använd generiska timern + hårdvaru-RNG.
+    0
+}
+
+/// ARM kräver att instruktionscachen synkas efter att kod skrivits (för JIT).
+pub fn sync_icache(_addr: u64, _len: usize) {
+    // TODO: dc cvau + dsb ish + ic ivau + dsb ish + isb per cachelinje
+}
+
+pub fn read_fault_address() -> u64 {
+    0
+}
+
+pub fn security() -> Security {
+    Security {
+        nx: Protection::Unsupported,
+        kernel_wp: Protection::Unsupported,
+        smep: Protection::Unsupported,
+        smap: Protection::Unsupported,
+        umip: Protection::Unsupported,
+        hw_random: false,
+        mem_encryption: None,
+    }
+}
+
+pub mod paging {
+    use crate::mm::{MapError, MapFlags};
+
+    pub fn init() {
+        unimplemented!("aarch64-sidtabeller")
+    }
+    pub fn map(_virt: u64, _phys: u64, _size: u64, _flags: MapFlags) -> Result<(), MapError> {
+        unimplemented!()
+    }
+    pub fn unmap(_virt: u64) -> Option<u64> {
+        None
+    }
+    pub fn translate(_virt: u64) -> Option<(u64, u64)> {
+        None
+    }
+    pub fn page_rights(_virt: u64) -> Option<(bool, bool)> {
+        None
+    }
+    pub fn audit() -> (u64, u64) {
+        (0, 0)
+    }
+    pub fn stats() -> (u64, u64) {
+        (0, 0)
+    }
 }

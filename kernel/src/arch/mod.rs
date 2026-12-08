@@ -8,13 +8,17 @@
 //! - `init()`                   tidig init (seriell port, avbrottstabell, ...)
 //! - `serial_write(u8)`         skriv en byte till seriekonsolen
 //! - `poll_input() -> Option<Key>`  läs tangentbord/seriell port utan att blockera
-//! - `cpu_relax()`              vänta lite (spin-hint)
 //! - `halt() -> !`              stoppa CPU:n för gott
 //! - `reboot() -> !`, `poweroff() -> !`
 //! - `rtc() -> Option<DateTime>`  realtidsklockan
 //! - `cpu_model(&mut [u8; 48]) -> &str`
 //! - `set_keymap(Keymap)`, `keymap() -> Keymap`
 //! - `trigger_exception()`      för kommandot `crash`
+//! - `init_late(&acpi::Info)`   avbrott och timer, efter minneshanteringen
+//! - `wait_for_interrupt()`     sov tills något händer
+//! - `switch_stack(top, f)`     byt till kärnans egen stack
+//! - `random_u64()`, `sync_icache()`, `read_fault_address()`, `security()`
+//! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;
@@ -70,6 +74,27 @@ impl Keymap {
             Keymap::Us => crate::i18n::Msg::KeymapUs,
         }
     }
+}
+
+/// Status för ett hårdvaruskydd.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Protection {
+    On,
+    /// Processorn har inte funktionen.
+    Unsupported,
+}
+
+/// Vilka skydd processorn har och som är påslagna (för `security`).
+#[derive(Clone, Copy, Debug)]
+pub struct Security {
+    pub nx: Protection,
+    pub kernel_wp: Protection,
+    pub smep: Protection,
+    pub smap: Protection,
+    pub umip: Protection,
+    pub hw_random: bool,
+    /// Minneskryptering som CPU:n stöder (inte påslagen av oss än).
+    pub mem_encryption: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -97,6 +97,7 @@ pub struct FramebufferResponse {
 }
 
 impl FramebufferResponse {
+
     pub fn first(&self) -> Option<&'static Framebuffer> {
         if self.count == 0 {
             return None;
@@ -113,8 +114,9 @@ pub struct MemmapEntry {
 }
 
 pub const MEMMAP_USABLE: u64 = 0;
-pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
-pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
+pub const MEMMAP_RESERVED: u64 = 1;
+pub const MEMMAP_BAD_MEMORY: u64 = 4;
+pub const MEMMAP_FRAMEBUFFER: u64 = 7;
 
 #[repr(C)]
 pub struct MemmapResponse {
@@ -143,6 +145,21 @@ impl CmdlineResponse {
         }
         unsafe { CStr::from_ptr(self.cmdline).to_str().unwrap_or("") }
     }
+}
+
+#[repr(C)]
+pub struct ExecutableAddressResponse {
+    pub revision: u64,
+    pub physical_base: u64,
+    pub virtual_base: u64,
+}
+
+/// ACPI:s startpekare. OBS: i basrevision 3 är adressen fysisk, i andra
+/// revisioner virtuell. `acpi.rs` hanterar båda.
+#[repr(C)]
+pub struct RsdpResponse {
+    pub revision: u64,
+    pub address: u64,
 }
 
 #[repr(C)]
@@ -185,6 +202,17 @@ pub static MEMMAP: Request<MemmapResponse> =
 #[unsafe(link_section = ".limine_requests")]
 pub static HHDM: Request<HhdmResponse> =
     Request::new([0x48dcf1cb8ad2b852, 0x63984e959a98244b], 0);
+
+/// Var kärnan faktiskt hamnade (fysiskt och virtuellt). Behövs för egna
+/// sidtabeller, och visar att KASLR fungerar.
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static EXECUTABLE_ADDRESS: Request<ExecutableAddressResponse> =
+    Request::new([0x71ba76863cc55f63, 0xb2644a48c516a487], 0);
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static RSDP: Request<RsdpResponse> = Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c], 0);
 
 /// Kärnans kommandorad (`cmdline:` i limine.conf).
 #[used]

@@ -117,7 +117,7 @@ messages! {
     HelpLocale { en: "Show language, keyboard and time zone", sv: "Visar språk, tangentbord och tidszon" }
     HelpReboot { en: "Restart the computer", sv: "Startar om datorn" }
     HelpShutdown { en: "Turn the computer off", sv: "Stänger av datorn" }
-    HelpCrash { en: "Trigger a CPU exception (tests the error screen)", sv: "Utlöser ett CPU-undantag (test av felskärmen)" }
+    HelpCrash { en: "Cause a fault on purpose (tests protection)", sv: "Orsakar ett fel med flit (testar skydden)" }
 
     // ---- Filer ----
     NoSuchFile { en: "No such file:", sv: "Filen finns inte:" }
@@ -172,6 +172,80 @@ messages! {
     Rebooting { en: "Restarting...", sv: "Startar om..." }
     ShuttingDown { en: "Shutting down. Bye!", sv: "Stänger av. Hej då!" }
     CrashWarn { en: "You asked for it...", sv: "Du bad om det..." }
+
+
+    // ---- v0.2: minne, avbrott, säkerhet ----
+    Ok { en: "ok", sv: "ok" }
+    Violated { en: "VIOLATED", sv: "BRUTET" }
+    HelpUptime { en: "Show time since start", sv: "Visar tid sedan start" }
+    HelpSleep { en: "Wait a number of seconds", sv: "Väntar ett antal sekunder" }
+    HelpPools { en: "Show memory pools", sv: "Visar minnespooler" }
+    HelpSecurity { en: "Show which protections are active", sv: "Visar vilka skydd som är aktiva" }
+    HelpAcpi { en: "List ACPI tables (hardware description)", sv: "Listar ACPI-tabeller (maskinens beskrivning)" }
+    HelpSelftest { en: "Test memory, heap, JIT, W^X and timer", sv: "Testar minne, heap, JIT, W^X och timer" }
+    ArgSeconds { en: "<seconds>", sv: "<sekunder>" }
+    Uptime { en: "Up:", sv: "Igång:" }
+
+    MemPhysTotal { en: "Physical RAM (managed):", sv: "Fysiskt RAM (hanterat):" }
+    MemUsed { en: "Used:", sv: "Använt:" }
+    MemHeap { en: "Kernel heap:", sv: "Kärnans heap:" }
+    MemOfWhichUsed { en: "used", sv: "använt" }
+    MemPageTables { en: "Page tables:", sv: "Sidtabeller:" }
+    MemHugePages { en: "large pages (2 MiB)", sv: "stora sidor (2 MiB)" }
+    MemBuddy { en: "Free blocks per size:", sv: "Lediga block per storlek:" }
+
+    PoolSystem { en: "System RAM", sv: "Systemminne" }
+    PoolFramebuffer { en: "Framebuffer", sv: "Bildbuffert" }
+    PoolNote { en: "Only the system pool has an allocator so far. Graphics drivers add VRAM pools later.", sv: "Bara systempoolen har en allokator än. Grafikdrivrutiner lägger till VRAM-pooler senare." }
+
+    SecOn { en: "on", sv: "på" }
+    SecOff { en: "off", sv: "av" }
+    SecUnsupported { en: "not supported by this CPU", sv: "stöds inte av den här processorn" }
+    SecWx { en: "W^X (no page both writable and executable)", sv: "W^X (ingen sida både skrivbar och körbar)" }
+    SecNx { en: "NX (data cannot be executed)", sv: "NX (data går inte att köra)" }
+    SecWp { en: "WP (read-only applies to the kernel too)", sv: "WP (skrivskydd gäller även kärnan)" }
+    SecSmep { en: "SMEP (kernel never runs user code)", sv: "SMEP (kärnan kör aldrig användarkod)" }
+    SecSmap { en: "SMAP (kernel never reads user memory by accident)", sv: "SMAP (kärnan läser aldrig användarminne av misstag)" }
+    SecUmip { en: "UMIP (hides kernel addresses from programs)", sv: "UMIP (döljer kärnadresser för program)" }
+    SecKaslr { en: "KASLR (kernel at a random address)", sv: "KASLR (kärnan på slumpad adress)" }
+    SecGuard { en: "Guard pages (stacks, heap)", sv: "Skyddssidor (stackar, heap)" }
+    SecZero { en: "Zeroing (pages on alloc, heap on free)", sv: "Nollställning (sidor vid allokering, heap vid free)" }
+    SecRandom { en: "Hardware random numbers (RDRAND)", sv: "Slumptal från hårdvaran (RDRAND)" }
+    SecRandomWeak { en: "missing, using timer (weak)", sv: "saknas, använder timer (svagt)" }
+    SecIommu { en: "IOMMU (protection against DMA)", sv: "IOMMU (skydd mot DMA)" }
+    SecIommuFound { en: "found, not used yet", sv: "finns, används inte än" }
+    SecIommuNone { en: "not found", sv: "saknas" }
+    SecMemEnc { en: "Memory encryption", sv: "Minneskryptering" }
+    SecMemEncSupported { en: "supported by CPU, not enabled yet", sv: "stöds av CPU:n, inte påslagen än" }
+    SecMemEncNone { en: "not supported by this CPU", sv: "stöds inte av den här processorn" }
+    SecKernelAt { en: "kernel loaded at", sv: "kärnan laddad på" }
+    SecPagesChecked { en: "pages checked", sv: "sidor kontrollerade" }
+    SecViolations { en: "violations", sv: "brott" }
+
+    AcpiTables { en: "ACPI tables:", sv: "ACPI-tabeller:" }
+    AcpiCpus { en: "Processors:", sv: "Processorer:" }
+    AcpiNone { en: "No ACPI found.", sv: "Ingen ACPI hittad." }
+    AcpiIoapic { en: "I/O APIC at", sv: "I/O APIC på" }
+
+    TestFrames { en: "Physical pages: allocate, zeroed, free, merge", sv: "Fysiska sidor: allokera, nollställt, frigör, slå ihop" }
+    TestHeap { en: "Heap: Vec, String, Box, growth, zeroing", sv: "Heap: Vec, String, Box, tillväxt, nollställning" }
+    TestJit { en: "JIT: write via RW view, run via RX view", sv: "JIT: skriv via RW-vy, kör via RX-vy" }
+    TestRefuse { en: "W^X: map() refuses writable+executable", sv: "W^X: map() vägrar skrivbar+körbar" }
+    TestSections { en: "Kernel sections: code RX, constants R, data RW+NX", sv: "Kärnans sektioner: kod RX, konstanter R, data RW+NX" }
+    TestWx { en: "W^X audit of all page tables", sv: "W^X-granskning av alla sidtabeller" }
+    TestGuard { en: "Guard pages are unmapped", sv: "Skyddssidorna är omappade" }
+    TestTimer { en: "Timer: interrupts arrive", sv: "Timer: avbrott kommer" }
+    Pass { en: "OK", sv: "OK" }
+    Fail { en: "FAILED", sv: "MISSLYCKADES" }
+    TestSummary { en: "tests passed", sv: "tester godkända" }
+
+    FaultGuardStack { en: "Cause: stack guard page hit (stack overflow)", sv: "Orsak: stackens skyddssida (stackspill)" }
+    FaultGuardHeap { en: "Cause: heap guard page hit", sv: "Orsak: heapens skyddssida" }
+    FaultNull { en: "Cause: null pointer", sv: "Orsak: nollpekare" }
+    FaultNotMapped { en: "Cause: address is not mapped", sv: "Orsak: adressen är inte mappad" }
+    FaultWrite { en: "Cause: write to read-only page (W^X / write protection)", sv: "Orsak: skrivning till skrivskyddad sida (W^X / skrivskydd)" }
+    FaultExec { en: "Cause: tried to run memory that may not be run (NX / W^X)", sv: "Orsak: försök att köra minne som inte får köras (NX / W^X)" }
+    FaultOther { en: "Cause: protection violation", sv: "Orsak: skyddsbrott" }
 
     // ---- Fel ----
     KernelPanic { en: "*** KERNEL PANIC ***", sv: "*** KÄRNPANIK ***" }

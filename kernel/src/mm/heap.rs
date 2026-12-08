@@ -1,0 +1,99 @@
+//! Kärnans heap: gör att `Box`, `Vec` och `String` fungerar i kärnan.
+//!
+//! - Ligger i en egen del av adressrymden med slumpad start (en form av ASLR).
+//! - Sidan före heapen är aldrig mappad (skyddssida), och sidan efter slutet är
+//!   omappad tills heapen växer.
+//! - Växer automatiskt i steg om minst 256 KiB, upp till `MAX_SIZE`.
+//! - Allt som frigörs skrivs över med nollor, så gammal data (lösenord,
+//!   nycklar) inte ligger kvar och kan läcka via en bugg.
+//!
+//! Själva allokeringsalgoritmen är `linked_list_allocator` (enkel, beprövad).
+//! Byts mot slab-cachar per CPU när vi har flera kärnor (ARCHITECTURE.md 2.3).
+
+use super::{MapFlags, PAGE_SIZE, SLOT_HEAP, align_up, frame, slot_base};
+use crate::arch;
+use crate::sync::Mutex;
+use core::alloc::{GlobalAlloc, Layout};
+use core::ptr::NonNull;
+use linked_list_allocator::Heap;
+
+const INITIAL_SIZE: u64 = 1024 * 1024;
+const GROW_STEP: u64 = 256 * 1024;
+const MAX_SIZE: u64 = 1 << 30;
+
+struct State {
+    heap: Heap,
+    base: u64,
+    end: u64,
+}
+
+pub struct KernelHeap(Mutex<Option<State>>);
+
+#[global_allocator]
+static HEAP: KernelHeap = KernelHeap(Mutex::new(None));
+
+fn map_range(start: u64, end: u64) -> bool {
+    let mut v = start;
+    while v < end {
+        let Some(phys) = frame::alloc() else { return false };
+        if arch::paging::map(v, phys, PAGE_SIZE, MapFlags::RW).is_err() {
+            frame::free(phys);
+            return false;
+        }
+        v += PAGE_SIZE;
+    }
+    true
+}
+
+pub fn init() {
+    // Hoppa över första sidan i platsen (skyddssida) och slumpa startpunkten.
+    let base = slot_base(SLOT_HEAP) + PAGE_SIZE + super::random_pages(1 << 24) * PAGE_SIZE;
+    let end = base + INITIAL_SIZE;
+    assert!(map_range(base, end), "kunde inte skapa heap");
+    let mut heap = Heap::empty();
+    unsafe { heap.init(base as *mut u8, INITIAL_SIZE as usize) };
+    *HEAP.0.lock() = Some(State { heap, base, end });
+}
+
+unsafe impl GlobalAlloc for KernelHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let mut guard = self.0.lock();
+        let Some(st) = guard.as_mut() else { return core::ptr::null_mut() };
+        if let Ok(p) = st.heap.allocate_first_fit(layout) {
+            return p.as_ptr();
+        }
+        // Växa: mappa fler sidor direkt efter nuvarande slut.
+        let need = align_up((layout.size() + layout.align()) as u64, PAGE_SIZE).max(GROW_STEP);
+        if st.end - st.base + need > MAX_SIZE || !map_range(st.end, st.end + need) {
+            return core::ptr::null_mut();
+        }
+        unsafe { st.heap.extend(need as usize) };
+        st.end += need;
+        st.heap.allocate_first_fit(layout).map(|p| p.as_ptr()).unwrap_or(core::ptr::null_mut())
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { core::ptr::write_bytes(ptr, 0, layout.size()) };
+        if let Some(st) = self.0.lock().as_mut() {
+            unsafe { st.heap.deallocate(NonNull::new_unchecked(ptr), layout) };
+        }
+    }
+}
+
+/// (storlek, använt) i byte
+pub fn stats() -> (u64, u64) {
+    match HEAP.0.lock().as_ref() {
+        Some(st) => (st.heap.size() as u64, st.heap.used() as u64),
+        None => (0, 0),
+    }
+}
+
+pub fn base() -> u64 {
+    HEAP.0.lock().as_ref().map(|s| s.base).unwrap_or(0)
+}
+
+/// Sidan precis före heapen (alltid omappad).
+pub fn is_guard(addr: u64) -> bool {
+    let b = HEAP.0.peek().as_ref().map(|s| s.base).unwrap_or(0);
+    b != 0 && addr >= b - PAGE_SIZE && addr < b
+}

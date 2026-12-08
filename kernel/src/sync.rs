@@ -27,6 +27,12 @@ impl<T> Mutex<T> {
         Guard { mutex: self }
     }
 
+    /// Läs utan att ta låset. Bara för felhanteraren, som kan köras medan
+    /// låset redan hålls (vi stoppar ändå systemet efteråt).
+    pub fn peek(&self) -> &T {
+        unsafe { &*self.value.get() }
+    }
+
     /// Bara för felhanteraren: släpp låset om vi kraschade medan det hölls.
     pub unsafe fn force_unlock(&self) {
         self.locked.store(false, Ordering::Release);

@@ -1,7 +1,8 @@
 //! PS/2-tangentbord via i8042-styrkretsen, avläst med polling (inga avbrott än).
 //! Scancode set 1, med svensk och amerikansk layout.
 
-use super::port::inb;
+use super::port::{inb, outb};
+use super::ring::Ring;
 use crate::arch::{Key, Keymap};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -20,6 +21,54 @@ pub fn keymap() -> Keymap {
     if MAP.load(Ordering::Relaxed) == 0 { Keymap::Se } else { Keymap::Us }
 }
 
+static QUEUE: Ring = Ring::new();
+static IRQ_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Anropas från tangentbordsavbrottet: lägg scancoden i kön, inget mer.
+pub fn irq() {
+    if let Some(code) = read_scancode() {
+        QUEUE.push(code);
+    }
+}
+
+fn wait_write() {
+    for _ in 0..100_000 {
+        if unsafe { inb(0x64) } & 2 == 0 {
+            return;
+        }
+    }
+}
+
+fn wait_read() -> bool {
+    for _ in 0..100_000 {
+        if unsafe { inb(0x64) } & 1 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Se till att tangentbordskretsen skickar avbrott (IRQ1). Vissa
+/// UEFI-firmware stänger av det.
+pub fn enable_irq() {
+    unsafe {
+        while inb(0x64) & 1 != 0 {
+            inb(0x60);
+        }
+        wait_write();
+        outb(0x64, 0x20); // läs konfigurationsbyte
+        if !wait_read() {
+            return;
+        }
+        let cfg = inb(0x60) | 0x01;
+        wait_write();
+        outb(0x64, 0x60); // skriv konfigurationsbyte
+        wait_write();
+        outb(0x60, cfg);
+    }
+    IRQ_MODE.store(true, Ordering::Relaxed);
+}
+
 /// Läser en scancode om en finns (och den kommer från tangentbordet, inte musen).
 fn read_scancode() -> Option<u8> {
     unsafe {
@@ -36,7 +85,15 @@ fn read_scancode() -> Option<u8> {
 }
 
 pub fn poll() -> Option<Key> {
-    let code = read_scancode()?;
+    loop {
+        let code = if IRQ_MODE.load(Ordering::Relaxed) { QUEUE.pop()? } else { read_scancode()? };
+        if let Some(k) = decode(code) {
+            return Some(k);
+        }
+    }
+}
+
+fn decode(code: u8) -> Option<Key> {
     if code == 0xE0 {
         EXTENDED.store(true, Ordering::Relaxed);
         return None;

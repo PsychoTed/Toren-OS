@@ -27,9 +27,11 @@ pub static FILES: &[File] = &[
                [x] Text console, keyboard (se/us), serial port\n\
                [x] Error screen for CPU exceptions\n\
                [x] Multilingual UI (en, sv)\n\
-               [ ] Physical memory manager + heap (alloc)\n\
-               [ ] Interrupts: APIC, timer, interrupt-driven keyboard\n\
-               [ ] Own page tables, user mode (ring 3)\n\
+               [x] Physical memory manager (buddy) + heap (alloc)\n\
+               [x] Own page tables with W^X, KASLR, guard pages\n\
+               [x] Interrupts: APIC, timer, interrupt-driven keyboard\n\
+               [ ] SMP, slab caches, reclaim bootloader memory\n\
+               [ ] User mode (ring 3), capability-based system calls\n\
                [ ] Processes and scheduler\n\
                [ ] Storage (virtio-blk / NVMe) and a real file system\n\
                [ ] Snapshots + encryption with the user's own key\n\

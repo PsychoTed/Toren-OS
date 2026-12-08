@@ -31,6 +31,32 @@ const EXCEPTIONS: [&str; 32] = [
     "#SX Security", "Reserved",
 ];
 
+/// Förklara ett sidfel i klartext. Felkodens bitar: 0 = sidan fanns,
+/// 1 = skrivning, 4 = instruktionshämtning.
+#[cfg(target_arch = "x86_64")]
+fn fault_reason(vector: u64, err: u64, addr: u64) -> Msg {
+    if crate::mm::stack::is_guard(addr) {
+        return Msg::FaultGuardStack;
+    }
+    if crate::mm::heap::is_guard(addr) {
+        return Msg::FaultGuardHeap;
+    }
+    if vector == 8 {
+        return Msg::FaultOther;
+    }
+    let present = err & 1 != 0;
+    if !present {
+        return if addr < 0x1000 { Msg::FaultNull } else { Msg::FaultNotMapped };
+    }
+    if err & 0x10 != 0 {
+        Msg::FaultExec
+    } else if err & 0x02 != 0 {
+        Msg::FaultWrite
+    } else {
+        Msg::FaultOther
+    }
+}
+
 /// Anropas från assembler-stubben i `arch::x86_64::idt`.
 #[cfg(target_arch = "x86_64")]
 pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
@@ -42,8 +68,10 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     println!("RSP={:#018x}  RBP={:#018x}", f.rsp, f.rbp);
     println!("RAX={:#018x}  RBX={:#018x}  RCX={:#018x}", f.rax, f.rbx, f.rcx);
     println!("RDX={:#018x}  RSI={:#018x}  RDI={:#018x}", f.rdx, f.rsi, f.rdi);
-    if f.vector == 14 {
-        println!("{} {:#018x}", t(Msg::PageFaultAddr), arch::idt::read_cr2());
+    if f.vector == 14 || f.vector == 8 {
+        let addr = arch::read_fault_address();
+        println!("{} {:#018x}", t(Msg::PageFaultAddr), addr);
+        cprint!(Color::Yellow, "{}\n", t(fault_reason(f.vector, f.error, addr)));
     }
     println!("{}", t(Msg::Halted));
     arch::halt()

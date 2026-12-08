@@ -1,20 +1,85 @@
 //! x86_64 (PC, QEMU q35/i440fx).
 
+mod apic;
 mod cmos;
+mod cpu;
+mod gdt;
 pub mod idt;
+mod irq;
 mod keyboard;
+pub mod paging;
 mod port;
+mod ring;
 mod serial;
 
-use super::{DateTime, Key, Keymap};
+use super::{DateTime, Key, Keymap, Protection, Security};
 use core::sync::atomic::{AtomicU8, Ordering};
 
 pub const NAME: &str = "x86_64";
 
+/// Tidig init: inga avbrott, seriell port, egen GDT/TSS och undantagstabell.
 pub fn init() {
-    unsafe { core::arch::asm!("cli") }; // inga hårdvaruavbrott än – vi pollar
+    unsafe { core::arch::asm!("cli") };
     serial::init();
+    gdt::init();
     idt::init();
+}
+
+/// Sen init, när minneshanteringen finns: egen stack för dubbelfel,
+/// APIC, timer och avbrott från tangentbord och seriell port.
+pub fn init_late(acpi: &crate::acpi::Info) {
+    let ist = crate::mm::stack::alloc(4);
+    gdt::set_ist1(ist);
+    idt::use_ist_for_double_fault();
+    irq::install();
+    apic::init(acpi);
+    keyboard::enable_irq();
+    serial::enable_irq();
+    unsafe { core::arch::asm!("sti") };
+}
+
+/// Sov tills nästa avbrott (tangent, timer). `sti; hlt` i följd är atomiskt:
+/// ett avbrott kan inte smita in mellan kontrollen och sömnen.
+pub fn wait_for_interrupt() {
+    unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
+}
+
+/// Byt till en ny stack och fortsätt i `f`. Kommer aldrig tillbaka.
+pub fn switch_stack(top: u64, f: extern "C" fn() -> !) -> ! {
+    unsafe {
+        core::arch::asm!("mov rsp, {0}", "xor ebp, ebp", "call {1}", "ud2", in(reg) top, in(reg) f, options(noreturn))
+    }
+}
+
+pub fn random_u64() -> u64 {
+    cpu::random_u64()
+}
+
+/// x86 håller instruktionscachen synkad själv.
+pub fn sync_icache(_addr: u64, _len: usize) {}
+
+pub fn read_fault_address() -> u64 {
+    idt::read_cr2()
+}
+
+pub fn security() -> Security {
+    let p = cpu::enabled_protections();
+    let on = |bit: u32| if p & bit != 0 { Protection::On } else { Protection::Unsupported };
+    Security {
+        nx: on(cpu::PROT_NX),
+        kernel_wp: on(cpu::PROT_WP),
+        smep: on(cpu::PROT_SMEP),
+        smap: on(cpu::PROT_SMAP),
+        umip: on(cpu::PROT_UMIP),
+        hw_random: cpu::has_rdrand(),
+        mem_encryption: if cpu::has_sme() {
+            Some("AMD SME")
+        } else if cpu::has_tme() {
+            Some("Intel TME")
+        } else {
+            None
+        },
+    }
 }
 
 pub fn serial_write(byte: u8) {
@@ -74,10 +139,6 @@ pub fn poll_input() -> Option<Key> {
     keyboard::poll().or_else(poll_serial)
 }
 
-pub fn cpu_relax() {
-    core::hint::spin_loop();
-}
-
 pub fn halt() -> ! {
     loop {
         unsafe { core::arch::asm!("cli; hlt") };
@@ -114,8 +175,7 @@ pub fn rtc() -> Option<DateTime> {
 }
 
 fn cpuid(leaf: u32) -> [u32; 4] {
-    let r = core::arch::x86_64::__cpuid(leaf);
-    [r.eax, r.ebx, r.ecx, r.edx]
+    cpu::cpuid(leaf, 0)
 }
 
 pub fn cpu_model(buf: &mut [u8; 48]) -> &str {

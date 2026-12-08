@@ -2,26 +2,40 @@
 //!
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 //!
-//! Limine laddar oss i 64-bitarsläge med sidtabeller på plats och anropar
-//! `kmain`. Därifrån: arkitektur-init, inställningar, konsol, banner, skal.
+//! Limine laddar oss (på en slumpad adress, KASLR) i 64-bitarsläge och anropar
+//! `kmain`. Ordning:
+//! 1. arkitektur-init (seriell port, GDT, undantag), inställningar, konsol
+//! 2. minneshantering: fysiska sidor, egna sidtabeller med W^X, heap
+//! 3. byt till egen stack med skyddssida → `kmain2`
+//! 4. ACPI, avbrott, timer → välkomstbanner → skal
 
 #![no_std]
 #![no_main]
+// aarch64 är bara en stomme än: mycket generell kod används inte där ännu.
+#![cfg_attr(target_arch = "aarch64", allow(dead_code))]
 
+extern crate alloc;
+
+mod acpi;
 mod arch;
 mod console;
 mod fs;
 mod i18n;
 mod limine;
+mod mm;
 mod panic;
 mod shell;
 mod sync;
+mod time;
 
 use console::Color;
 use i18n::{Msg, t};
 
 pub const OS_NAME: &str = "Disruption OS";
 pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Kärnstackens storlek (sidor à 4 KiB).
+const KERNEL_STACK_PAGES: u64 = 32;
 
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
@@ -35,6 +49,14 @@ extern "C" fn kmain() -> ! {
         panic!("{}", t(Msg::BaseRevUnsupported));
     }
 
+    mm::init();
+    let top = mm::stack::alloc(KERNEL_STACK_PAGES);
+    arch::switch_stack(top, kmain2)
+}
+
+extern "C" fn kmain2() -> ! {
+    let acpi = acpi::init();
+    arch::init_late(&acpi);
     banner();
     shell::run()
 }
@@ -70,6 +92,15 @@ fn banner() {
     cprint!(Color::Bright, "  OS {}\n\n", OS_VERSION);
     let mut buf = [0u8; 48];
     cprint!(Color::Dim, "{} · {} · {}\n", t(Msg::Tagline), arch::NAME, arch::cpu_model(&mut buf));
+    let s = mm::stats();
+    let (wx, _) = arch::paging::audit();
+    cprint!(
+        Color::Dim,
+        "{} {} MiB · W^X: {}\n",
+        t(Msg::MemFree),
+        s.phys_free / (1024 * 1024),
+        if wx == 0 { t(Msg::Ok) } else { t(Msg::Violated) }
+    );
     cprint!(Color::Yellow, "{}\n", t(Msg::Motd));
     println!("{}\n", t(Msg::TypeHelp));
 }

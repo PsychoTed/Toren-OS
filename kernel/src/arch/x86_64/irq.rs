@@ -1,0 +1,68 @@
+//! Hårdvaruavbrott. Stubbarna sparar alla register, anropar `dispatch` och
+//! återvänder med `iretq`. Avbrottshanterare får aldrig skriva till konsolen
+//! eller allokera minne: de lägger bara data i ringbuffertar och räknar tid.
+
+use super::{apic, idt, keyboard, serial};
+use core::arch::global_asm;
+
+pub const VEC_TIMER: u8 = 32;
+pub const VEC_KEYBOARD: u8 = 33;
+pub const VEC_COM1: u8 = 36;
+pub const VEC_SPURIOUS: u8 = 0xFF;
+
+macro_rules! stub {
+    ($n:literal) => {
+        concat!("irq", stringify!($n), ":\n push ", stringify!($n), "\n jmp irq_common\n")
+    };
+}
+
+global_asm!(
+    ".section .text",
+    stub!(32), stub!(33), stub!(34), stub!(35), stub!(36), stub!(37), stub!(38), stub!(39),
+    stub!(40), stub!(41), stub!(42), stub!(43), stub!(44), stub!(45), stub!(46), stub!(47),
+    stub!(255),
+    "irq_common:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, [rsp + 15*8]",
+    "mov rbp, rsp",
+    "and rsp, -16",
+    "call {dispatch}",
+    "mov rsp, rbp",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "add rsp, 8",
+    "iretq",
+    ".section .data.rel.ro,\"aw\"",
+    ".balign 8",
+    "irq_table:",
+    ".quad irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39",
+    ".quad irq40, irq41, irq42, irq43, irq44, irq45, irq46, irq47",
+    ".quad irq255",
+    ".section .text",
+    dispatch = sym dispatch,
+);
+
+unsafe extern "C" {
+    static irq_table: [u64; 17];
+}
+
+pub fn install() {
+    for i in 0..16 {
+        idt::set_gate(32 + i as u8, unsafe { irq_table[i] }, 0);
+    }
+    idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[16] }, 0);
+}
+
+extern "C" fn dispatch(vector: u64) {
+    match vector as u8 {
+        VEC_TIMER => crate::time::tick(),
+        VEC_KEYBOARD => keyboard::irq(),
+        VEC_COM1 => serial::irq(),
+        // Falska avbrott (från APIC eller den avstängda gamla PIC:en): ingen EOI.
+        VEC_SPURIOUS | 39 | 47 => return,
+        _ => {}
+    }
+    apic::eoi();
+}

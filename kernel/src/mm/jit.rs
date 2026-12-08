@@ -1,0 +1,57 @@
+//! Minne för kod som skapas medan systemet kör (JIT): emulatorer, Wine,
+//! JavaScript- och WebAssembly-motorer, skriptspråk med kompilator.
+//!
+//! Policy: W^X gäller utan undantag. Ingen sida är någonsin både skrivbar och
+//! körbar på samma adress. I stället *dubbelmappas* samma fysiska minne:
+//!
+//! - en skrivbar vy (aldrig körbar) där JIT-kompilatorn skriver koden
+//! - en körbar vy (aldrig skrivbar) som koden körs från
+//!
+//! Samma teknik används av bl.a. Firefox, V8 och .NET på system med strikt W^X.
+//! (macOS gör det med MAP_JIT + per-tråd-växling, OpenBSD kräver det.)
+//! Senare blir "skapa JIT-minne" en capability som ett program måste ha fått,
+//! precis som MAP_JIT kräver ett tillstånd på macOS. Vanliga program får den inte.
+//!
+//! På ARM måste instruktionscachen dessutom synkas efter skrivning
+//! (`arch::sync_icache`), på x86 sköter hårdvaran det.
+
+use super::{MapFlags, PAGE_SIZE, SLOT_JIT_RW, SLOT_JIT_RX, frame, slot_base};
+use crate::arch;
+use crate::sync::Mutex;
+
+pub struct JitBlock {
+    pub rw: *mut u8,
+    pub rx: *const u8,
+    pub len: usize,
+}
+
+static NEXT: Mutex<u64> = Mutex::new(0);
+
+pub fn alloc(pages: u64) -> Option<JitBlock> {
+    let offset = {
+        let mut n = NEXT.lock();
+        if *n == 0 {
+            *n = PAGE_SIZE + super::random_pages(1 << 24) * PAGE_SIZE;
+        }
+        let o = *n;
+        *n += (pages + 1) * PAGE_SIZE; // +1: skyddssida mellan block
+        o
+    };
+    let rw = slot_base(SLOT_JIT_RW) + offset;
+    let rx = slot_base(SLOT_JIT_RX) + offset;
+    for i in 0..pages {
+        let phys = frame::alloc()?;
+        arch::paging::map(rw + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RW).ok()?;
+        arch::paging::map(rx + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RX).ok()?;
+    }
+    Some(JitBlock { rw: rw as *mut u8, rx: rx as *const u8, len: (pages * PAGE_SIZE) as usize })
+}
+
+impl JitBlock {
+    /// Kopiera in maskinkod via den skrivbara vyn och gör den körbar.
+    pub fn write(&self, offset: usize, code: &[u8]) {
+        assert!(offset + code.len() <= self.len);
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), self.rw.add(offset), code.len()) };
+        arch::sync_icache(self.rx as u64 + offset as u64, code.len());
+    }
+}
