@@ -1,6 +1,7 @@
 # ADR-0004: Capability-baserad säkerhet
 
 - **Status:** Beslutad
+- **Typ:** Säkerhetspolicy
 - **Datum:** 2026-12-08
 
 ## Sammanhang

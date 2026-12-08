@@ -1,6 +1,7 @@
 # ADR-0001: Rust (stabil, no_std) som språk för kärnan
 
 - **Status:** Beslutad
+- **Typ:** Teknikval
 - **Datum:** 2026-12-08 (v0.1)
 
 ## Sammanhang

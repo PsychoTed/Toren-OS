@@ -1,6 +1,7 @@
 # ADR-0010: Eget filsystem, utvecklat som separat bibliotek
 
 - **Status:** Beslutad
+- **Typ:** Arkitektur
 - **Datum:** 2026-12-08
 
 ## Sammanhang

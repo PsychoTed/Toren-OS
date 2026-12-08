@@ -1,6 +1,7 @@
 # ADR-0005: Limine som bootladdare (tills vidare)
 
 - **Status:** Beslutad
+- **Typ:** Implementation
 - **Datum:** 2026-12-08 (v0.1)
 
 ## Sammanhang

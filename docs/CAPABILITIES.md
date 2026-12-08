@@ -93,9 +93,26 @@ en mapp mellan körningar sparas av powerbox-tjänsten, kopplat till programmets
 verifierade utgivare** (se [IDENTITY.md](IDENTITY.md)), så att ett annat program med samma namn inte
 kan ärva dem.
 
+## Krav före v0.5: skydd mot resursmissbruk
+
+Härledningsträdet kostar kärnminne för varje capability, och en process som skapar enorma mängder
+härledda capabilities skulle kunna äta kärnans minne eller göra återkallelse mycket dyr. Därför är
+följande **krav innan capability-systemet implementeras**, inte öppna frågor:
+
+1. **Budget per process:** varje capability-post och varje nod i härledningsträdet dras från en
+   budget som processen fått (en del av dess minnesbudget, se MEMORY.md). Tom budget ger `NO_MEMORY`,
+   aldrig att kärnans gemensamma minne tar slut.
+2. **Den som skapar betalar:** en härledd capability som ges till någon annan belastar den som
+   härledde den, så att en process inte kan fylla en annan process budget.
+3. **Gräns för trädets djup** (förslag: 64 nivåer), så att en kedja inte kan göras godtyckligt lång.
+4. **Avbrytbar återkallelse:** återkallelse av ett stort träd görs i steg som kan avbrytas och
+   återupptas (som i seL4), så att den inte låser kärnan. I5 gäller fortfarande: anropet returnerar
+   först när alla ättlingar är ogiltiga.
+5. **Test:** en process som försöker skapa så många capabilities som möjligt ska stoppas av sin budget
+   utan att andra processer påverkas (TESTING.md).
+
 ## Öppna frågor
 
-- Härledningsträdet kostar minne per capability. Behövs en gräns per process (en budget)?
 - Ska `once` ingå i v0.5 eller vänta?
 - Hur visas capabilities som en tjänst håller *för* ett program (t.ex. filsystemets öppna filer)? Kräver
   ett gemensamt introspektionsprotokoll för tjänster.

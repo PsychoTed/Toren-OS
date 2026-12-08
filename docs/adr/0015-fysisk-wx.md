@@ -1,6 +1,7 @@
 # ADR-0015: Fysisk W^X i kärnan, kontrollerade JIT-undantag bara i användarläge
 
 - **Status:** Beslutad
+- **Typ:** Säkerhetspolicy
 - **Datum:** 2026-12-08 (v0.2, rättelse)
 - **Ersätter:** [ADR-0007](0007-wx-policy.md)
 

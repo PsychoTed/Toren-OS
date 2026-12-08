@@ -1,6 +1,7 @@
 # ADR-0002: Egen kärna, inte Linux
 
 - **Status:** Beslutad
+- **Typ:** Arkitektur
 - **Datum:** 2026-12-08 (v0.1)
 
 ## Sammanhang
