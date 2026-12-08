@@ -44,3 +44,4 @@ behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
 | [0013](0013-filnamn-per-volym.md) | Filnamnspolicy per volym | Arkitektur | Beslutad |
 | [0014](0014-agarskap.md) | User, Administrator och System Owner | Grundprincip | Beslutad |
 | [0015](0015-fysisk-wx.md) | Fysisk W^X i kärnan, kontrollerade JIT-undantag bara i användarläge | Säkerhetspolicy | Beslutad |
+| [0016](0016-konsolpalett.md) | Konsolens färgschema är fastställt | Implementation | Beslutad |
