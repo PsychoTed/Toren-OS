@@ -1,0 +1,23 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2024"
+description = "Disruption OS kernel"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "kernel"
+test = false
+bench = false
+
+[dependencies]
+noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_20", "unicode-basic-latin", "unicode-latin-1-supplement", "unicode-specials"] }
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+debug = 1

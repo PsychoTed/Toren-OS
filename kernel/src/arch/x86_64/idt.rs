@@ -1,0 +1,115 @@
+//! Avbrottstabell (IDT) för CPU-undantag 0–31.
+//!
+//! Utan den här skulle ett enda fel (t.ex. division med noll eller en felaktig
+//! pekare) få processorn att trippelfela och starta om tyst. Nu får vi i
+//! stället en tydlig felskärm med register och adress.
+
+use core::arch::global_asm;
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Entry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    attributes: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl Entry {
+    const EMPTY: Entry = Entry { offset_low: 0, selector: 0, ist: 0, attributes: 0, offset_mid: 0, offset_high: 0, reserved: 0 };
+}
+
+#[repr(C, packed)]
+struct Pointer {
+    limit: u16,
+    base: u64,
+}
+
+static mut IDT: [Entry; 256] = [Entry::EMPTY; 256];
+
+/// Registren som stubben i assembler sparar på stacken, i minnesordning.
+#[repr(C)]
+pub struct Frame {
+    pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64,
+    pub r11: u64, pub r10: u64, pub r9: u64, pub r8: u64,
+    pub rbp: u64, pub rdi: u64, pub rsi: u64, pub rdx: u64,
+    pub rcx: u64, pub rbx: u64, pub rax: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64, pub cs: u64, pub rflags: u64, pub rsp: u64, pub ss: u64,
+}
+
+// Undantag som CPU:n själv lägger en felkod på stacken för.
+macro_rules! isr {
+    (noerr $n:literal) => {
+        concat!("isr", stringify!($n), ":\n push 0\n push ", stringify!($n), "\n jmp isr_common\n")
+    };
+    (err $n:literal) => {
+        concat!("isr", stringify!($n), ":\n push ", stringify!($n), "\n jmp isr_common\n")
+    };
+}
+
+global_asm!(
+    ".section .text",
+    isr!(noerr 0), isr!(noerr 1), isr!(noerr 2), isr!(noerr 3),
+    isr!(noerr 4), isr!(noerr 5), isr!(noerr 6), isr!(noerr 7),
+    isr!(err 8), isr!(noerr 9), isr!(err 10), isr!(err 11),
+    isr!(err 12), isr!(err 13), isr!(err 14), isr!(noerr 15),
+    isr!(noerr 16), isr!(err 17), isr!(noerr 18), isr!(noerr 19),
+    isr!(noerr 20), isr!(err 21), isr!(noerr 22), isr!(noerr 23),
+    isr!(noerr 24), isr!(noerr 25), isr!(noerr 26), isr!(noerr 27),
+    isr!(noerr 28), isr!(err 29), isr!(err 30), isr!(noerr 31),
+    "isr_common:",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    "mov rdi, rsp",
+    "and rsp, -16",
+    "call {handler}",
+    "2: hlt",
+    "jmp 2b",
+    ".section .rodata",
+    ".balign 8",
+    "isr_table:",
+    ".quad isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7",
+    ".quad isr8, isr9, isr10, isr11, isr12, isr13, isr14, isr15",
+    ".quad isr16, isr17, isr18, isr19, isr20, isr21, isr22, isr23",
+    ".quad isr24, isr25, isr26, isr27, isr28, isr29, isr30, isr31",
+    ".section .text",
+    handler = sym crate::panic::exception,
+);
+
+unsafe extern "C" {
+    static isr_table: [u64; 32];
+}
+
+pub fn init() {
+    let cs: u16;
+    unsafe { core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack)) };
+    unsafe {
+        let idt = &mut *core::ptr::addr_of_mut!(IDT);
+        for (i, entry) in idt.iter_mut().take(32).enumerate() {
+            let addr = isr_table[i];
+            *entry = Entry {
+                offset_low: addr as u16,
+                selector: cs,
+                ist: 0,
+                attributes: 0x8E, // närvarande, ring 0, interrupt gate
+                offset_mid: (addr >> 16) as u16,
+                offset_high: (addr >> 32) as u32,
+                reserved: 0,
+            };
+        }
+        let ptr = Pointer { limit: (core::mem::size_of::<[Entry; 256]>() - 1) as u16, base: idt.as_ptr() as u64 };
+        core::arch::asm!("lidt [{}]", in(reg) &ptr, options(readonly, nostack, preserves_flags));
+    }
+}
+
+pub fn read_cr2() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}

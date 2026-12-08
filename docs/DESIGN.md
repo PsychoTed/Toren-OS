@@ -1,0 +1,71 @@
+# Design och färdplan
+
+Version 0.1 är bara en bootbar terminal. Men några beslut är billiga att ta nu och dyra
+att ändra senare, så de står här från början.
+
+## Principer
+
+1. **Din data är din.** Användaren håller nyckeln, inte tillverkaren och inte systemet.
+2. **Alltid återställbart.** Systemet ska kunna rullas tillbaka till ett känt läge.
+3. **Minsta möjliga privilegium.** Ingen kod får mer åtkomst än den uttryckligen fått.
+4. **Liten kärna.** Det som inte måste ligga i ring 0 ska inte göra det.
+
+## Säkerhetsmodell: capabilities från start
+
+- Processer får **ingenting** som standard. All åtkomst (filer, nätverk, enheter, andra
+  processer) ges som explicita capabilities (oförfalskbara referenser/handtag), inte via
+  globala sökvägar och en root-användare. Tänk GrapheneOS/Android-sandlådor, men inbyggt i
+  kärnans API i stället för påbyggt.
+- Konsekvens för kärnans design: systemanrop tar handtag, inte sökvägar. Det finns inget
+  "allsmäktigt" konto; `whoami` = `root` i 0.1 är bara en platshållare.
+- Drivrutiner ska på sikt köras i användarläge (mikrokärne-riktning, som Redox/seL4),
+  så att en buggig drivrutin inte äger hela maskinen. Det här är skillnaden mot Windows,
+  där mycket tredjepartskod (drivrutiner, anti-fusk) kör i ring 0.
+- W^X (minne är aldrig både skrivbart och körbart), ASLR och stack-skydd när vi har egna
+  sidtabeller.
+
+## Skript i terminalen
+
+- Skalet ska få ett inbäddat skriptspråk för automatisering och felsökning.
+- Förslag: **Rhai** (skrivet i Rust, sandlådat som standard: skript kan bara göra det
+  värdprogrammet uttryckligen exponerar, vilket passar capability-modellen). Reserv: **Lua**
+  (litet, beprövat, lätt att bädda in).
+- Inte Python: stort, svårt att sandlåda, kräver mycket av ett OS (filsystem, dynamisk
+  laddning, libc) innan det ens startar.
+
+## Lagring: snapshots och kryptering
+
+- Filsystemet ska vara **copy-on-write** (som ZFS/btrfs/bcachefs), så att ögonblicksbilder
+  är nästan gratis och systemet alltid kan rullas tillbaka.
+- Allt användardata krypteras med en nyckel som härleds från användarens lösenord och en
+  **återställningsnyckel på 24 ord** (samma idé som BIP-39 i hårdvaruplånböcker).
+- Vid installation tvingas användaren skriva ned/spara återställningsnyckeln (papper eller
+  USB) och bekräfta den, innan något krypteras. Ingen tyst automatisk kryptering à la
+  BitLocker där nyckeln ligger någon annanstans. En förlorad nyckel är förlorad data, och
+  det ska sägas rakt ut.
+- Disken ska kunna flyttas till en annan dator och låsas upp med återställningsnyckeln.
+
+## Program och kompatibilitet (långsiktigt)
+
+- **Linux-kompatibilitetslager**: översätt Linux-systemanrop till egna (som FreeBSD:s
+  Linuxulator eller WSL1). Ger tillgång till befintliga program utan att bli Linux.
+- **Emulatorer** (öppen källkod) som körs sandlådade och kopplas till filtyper, så att en
+  `.rom` öppnas direkt i rätt emulator.
+- Windows-kompatibilitet via Wine ovanpå Linux-lagret är tänkbart men långt bort.
+
+## Arkitekturer
+
+- x86_64 först (QEMU), sedan aarch64 (QEMU `virt`), sedan Raspberry Pi 5.
+- Allt CPU-specifikt bakom `kernel/src/arch/`. Ny arkitektur = ny mapp med samma funktioner.
+
+## Färdplan (grov ordning)
+
+1. ✅ 0.1: boot, konsol, tangentbord, skal, felskärm
+2. Fysisk minneshanterare + heap (`alloc`)
+3. Avbrott: APIC + timer, tangentbord via avbrott, `uptime`
+4. Egna sidtabeller, W^X, användarläge (ring 3), första systemanropen (capability-baserade)
+5. Processer och schemaläggare
+6. Lagring: virtio-blk, sedan copy-on-write-filsystem med snapshots och kryptering
+7. Skriptspråk (Rhai) i skalet
+8. aarch64 i QEMU, sedan Raspberry Pi 5
+9. Nätverk, Linux-kompatibilitetslager, emulatorer

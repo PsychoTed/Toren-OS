@@ -1,0 +1,57 @@
+# Disruption OS – bygg och kör
+#
+#   make          bygger en startbar ISO (BIOS + UEFI)
+#   make run      kör i QEMU med fönster (BIOS)
+#   make run-uefi kör i QEMU med UEFI-firmware (OVMF)
+#   make run-serial  kör utan fönster, terminalen blir systemets konsol
+#   make check-arm   kontrollerar att kärnan kompilerar för aarch64
+
+ARCH       ?= x86_64
+TARGET     := $(ARCH)-unknown-none
+KERNEL     := kernel/target/$(TARGET)/release/kernel
+ISO        := build/disruption-$(ARCH).iso
+LIMINE_DIR ?= vendor/limine
+LIMINE_TAG := v11.x-binary
+OVMF       ?= /usr/share/ovmf/OVMF.fd
+QEMU_FLAGS := -M q35 -m 512M -cdrom $(ISO) -no-reboot
+
+.PHONY: all kernel iso run run-uefi run-serial check-arm clean
+
+all: iso
+
+kernel:
+	cd kernel && cargo build --release --target $(TARGET)
+
+$(LIMINE_DIR):
+	git clone --depth 1 -b $(LIMINE_TAG) https://github.com/limine-bootloader/limine.git $(LIMINE_DIR)
+
+iso: kernel $(LIMINE_DIR)
+	rm -rf build/iso_root
+	mkdir -p build/iso_root/boot/limine build/iso_root/EFI/BOOT
+	cp $(KERNEL) build/iso_root/boot/kernel
+	cp limine.conf build/iso_root/boot/limine/
+	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
+	   $(LIMINE_DIR)/limine-uefi-cd.bin build/iso_root/boot/limine/
+	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI build/iso_root/EFI/BOOT/
+	xorriso -as mkisofs -R -r -J \
+	   -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
+	   -hfsplus -apm-block-size 2048 \
+	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
+	   --protective-msdos-label build/iso_root -o $(ISO) 2>/dev/null
+	@echo "Klart: $(ISO)"
+
+run: iso
+	qemu-system-x86_64 $(QEMU_FLAGS) -serial stdio
+
+run-uefi: iso
+	qemu-system-x86_64 $(QEMU_FLAGS) -bios $(OVMF) -serial stdio
+
+run-serial: iso
+	qemu-system-x86_64 $(QEMU_FLAGS) -nographic
+
+check-arm:
+	cd kernel && cargo build --release --target aarch64-unknown-none
+
+clean:
+	cd kernel && cargo clean
+	rm -rf build
