@@ -1,0 +1,49 @@
+# Ändringslogg
+
+Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.1.0/). Versioner följer
+färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särskilt (se docs/ABI.md).
+
+## [Ej släppt]
+
+### Dokumentation (2026-12-08, efter extern granskning)
+- Principer 5–7 tillagda i DESIGN.md: användaren har kontrollen, transparens som standard, fel isoleras.
+- En enda färdplan, `docs/ROADMAP.md`. Ny ordning: tester och användarläge först, DFS utvecklas som
+  separat bibliotek och integreras i 0.8, verifierad boot 0.9.
+- Nya dokument: SECURITY_MODEL, THREAT_MODEL, CAPABILITIES, IPC, ABI, DFS, CRYPTO, BOOT, IDENTITY,
+  COMPATIBILITY, TESTING, `adr/` (ADR-0001–0014), samt SECURITY, CONTRIBUTING och
+  THIRD_PARTY_NOTICES i roten.
+- ARCHITECTURE.md är nu en översikt med dokumentkarta. Detaljer har flyttat till egna dokument.
+- Säkerhetslöften nyanserade: varje garanti anger sina förutsättningar (SECURITY_MODEL.md).
+- Kryptografi: SLH-DSA + ML-DSA-87 för signaturer i stället för LMS (tillståndsbaserad signering är en
+  driftsrisk). CNSA 2.0 är referens, inte dogm.
+- DFS: formell nonce-regel som håller vid återställda ögonblicksbilder, kloner och återställda
+  diskavbilder. AES-256-GCM-SIV utvärderas som förstahandsval. Diskformatet har alla kryptofält från
+  första skrivbara versionen. `dfs-recovery` och öppet format är krav.
+- En gemensam nyckelhierarki (slumpad huvudnyckel, inpackad av lösenord och återställningsnyckel).
+- Filnamnspolicy per volym, med lagrad Unicode-version.
+- Kärnan ska skicka strukturerade händelser, översättning (Fluent) sker i användarläge. `--json` tidigt.
+- Rhai kör aldrig i ring 0 och får resursgränser.
+- Ägarskap: User, Administrator, System Owner. Identitetsmodell.
+- CONTRIBUTING: regeln att kod och dokumentation ändras i samma commit.
+- Källkoden flyttad till ett git-repo med historik från v0.1 (taggarna v0.1, v0.1.1, v0.2).
+
+## [0.2] – 2026-12-08
+### Tillagt
+- Buddy-allokator, egna sidtabeller, heap i kärnan.
+- W^X i hela kärnan med granskning av alla sidtabeller, KASLR, skyddssidor, nollställning,
+  SMEP/SMAP/UMIP där CPU:n har dem.
+- JIT-minne via dubbelmappning.
+- APIC-timer (100 Hz), tangentbord och seriell port via avbrott. Processorn sover när inget händer.
+- Kommandon: `security`, `selftest`, `pools`, `acpi`, `uptime`, `sleep`, `crash wx|nx|null|stack`.
+- Licensfiler: MIT OR Apache-2.0.
+
+## [0.1.1] – 2026-12-08
+### Tillagt
+- Flerspråkigt gränssnitt (engelska, svenska) via meddelande-ID:n.
+- Språk och tangentbordslayout som separata inställningar på bootraden.
+
+## [0.1] – 2026-12-08
+### Tillagt
+- Boot via Limine (BIOS och UEFI) i QEMU x86_64, grafisk textkonsol, PS/2-tangentbord (se, us),
+  seriell konsol, skal med DOS- och Linux-namn, felskärm för CPU-undantag.
+- aarch64-stomme som kompilerar.

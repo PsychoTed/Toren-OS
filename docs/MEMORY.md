@@ -1,6 +1,6 @@
-# Minneshantering och avbrott i v0.2
+# Minneshantering och avbrott
 
-Det här beskriver vad som faktiskt är byggt. Målbilden finns i `ARCHITECTURE.md` avsnitt 2.
+Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbild") beskriver vart vi ska. Gränssnittet för pooler ska inte låsas förrän målbilden är genomtänkt.
 
 ## Uppstart
 
@@ -81,3 +81,66 @@ till VRAM-pooler senare, och program kommer att fråga efter egenskaper, inte ef
   ringbuffert, den skriver aldrig till skärmen och allokerar aldrig minne.
 - När skalet väntar på en tangent sover processorn (`hlt`). I v0.1 snurrade den på 100 %.
   Uppmätt i QEMU: ungefär 1 % av en kärna när systemet står still.
+
+---
+
+# Målbild
+
+## Hur hårdvaran ser ut
+
+| Hårdvara | Minnesmodell |
+|---|---|
+| Stationär PC med grafikkort | RAM + separat VRAM över PCIe. CPU når VRAM via ett fönster (BAR), kopiering med DMA |
+| Integrerad grafik (Intel, AMD APU) | Delat systemminne |
+| Raspberry Pi 5 | Delat LPDDR4X mellan CPU och VideoCore VII. Linux reserverar ett sammanhängande område (CMA) för bildskärm och kamera |
+| Apple Silicon | Unified memory |
+| Flerprocessorsystem | NUMA: minne närmare vissa kärnor |
+| Framtida acceleratorer (NPU m.fl.) | Potentiellt flera specialiserade pooler |
+
+## Minnespooler med egenskaper
+
+Program och drivrutiner frågar efter **egenskaper**, aldrig efter hårdvarutyp. Samma idé som Vulkans
+memory heaps/types. I v0.2 har `Pool` fälten `kind`, `base`, `size`, `flags`. Målbilden är bredare, och
+**gränssnittet ska kunna beskriva allt nedan även om bara en del används till en början**:
+
+| Egenskap | Exempel |
+|---|---|
+| Storlek, fritt | |
+| Synlighet per enhet | CPU, GPU, NPU, en viss PCIe-enhet: vilka kan läsa/skriva området, och via vilken väg |
+| Enhetslokal | VRAM är lokalt för GPU:n |
+| Sammanhängande | Krävs av enheter utan IOMMU (t.ex. delar av Pi 5:s bildskärm) |
+| Koherent | Behöver cachen tömmas manuellt eller inte |
+| Cachebar / write-combining | Bildbuffertar är write-combining |
+| DMA-adresserbarhet | Vilket adressintervall en enhet kan nå (vissa enheter bara 32 bitar) |
+| Åtkomstkostnad | Relativ latens från en viss CPU/enhet (NUMA-avstånd, PCIe) |
+| Bandbredd | Ungefärlig, för att välja rätt pool för stora buffertar |
+| NUMA-nod | |
+
+Förfrågan blir t.ex. "CPU-skrivbar, GPU-läsbar, helst enhetslokal, under 4 GiB för DMA". Allokeraren
+väljer pool. Öppen fråga: hur uttrycks "helst" (krav kontra önskemål) i ABI:t.
+
+## Effektivitet
+
+- **Allokerare:** buddy för sidor (finns), slab-cache per CPU för kärnobjekt (v0.3).
+- **Nollkopiering:** delat minne mellan processer är en capability. Bildbuffert, filcache och
+  nätverkspaket lämnas vidare utan kopiering. Det är det som gör IPC i en mikrokärna snabb nog
+  (se [IPC.md](IPC.md)).
+- **Stora sidor** (2 MiB, finns för HHDM) för kärnan och stora buffertar.
+- **Ingen `fork()` i eget API**, `spawn()` i stället. `fork` tvingar fram överbokning och OOM-killer.
+  Linux-lagret emulerar `fork` (se [COMPATIBILITY.md](COMPATIBILITY.md)).
+- **Strikt minnesbokföring som standard** via minnesbudget-capabilities: ett program som fått minne har
+  fått det på riktigt. Nackdel: lite mer reserverat än använt. Undantag kan behövas för Linux-lagret.
+- **Komprimerat minne** i stället för swap till disk.
+- **Signal om minnestryck** så att program kan släppa cachar innan något måste stoppas.
+
+## Säkerhet (målbild utöver det som finns)
+
+- ASLR för processer, skyddssidor runt trådstackar i användarläge.
+- CET skuggstack på x86 där den finns. ARM: PAN/PXN. Cortex-A76 (Pi 5) saknar PAC, BTI och MTE.
+- `unsafe` bara i listade och granskade moduler (K5 i SECURITY_MODEL.md). Rust tar bort den största
+  buggklassen (ungefär 70 % av allvarliga säkerhetsbuggar i Chromium är minnesfel [1]) men är inget
+  bevis.
+
+## Källor
+
+1. Chromium, Memory safety, https://www.chromium.org/Home/chromium-security/memory-safety/

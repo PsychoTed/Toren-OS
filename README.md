@@ -103,10 +103,27 @@ kernel/
   src/arch/mod.rs            arkitekturgränssnittet
   src/arch/x86_64/           sidtabeller, GDT/TSS, IDT, APIC, avbrott, PS/2, seriell port, RTC
   src/arch/aarch64/          stomme
-docs/DESIGN.md               designprinciper och färdplan
-docs/ARCHITECTURE.md         säkerhet, kryptering, minne, lagring (målbild)
-docs/MEMORY.md               minneshantering och avbrott som de är byggda i 0.2
+docs/                        all dokumentation, se nedan
 ```
+
+## Dokumentation
+
+Börja med [docs/DESIGN.md](docs/DESIGN.md) (varför) och [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+(hur, med karta över alla dokument). Färdplanen finns bara i [docs/ROADMAP.md](docs/ROADMAP.md).
+
+| Dokument | Innehåll |
+|---|---|
+| [DESIGN](docs/DESIGN.md) | Principer 1–7 och varför |
+| [ARCHITECTURE](docs/ARCHITECTURE.md) | Översikt och dokumentkarta |
+| [ROADMAP](docs/ROADMAP.md) | Färdplan |
+| [SECURITY_MODEL](docs/SECURITY_MODEL.md), [THREAT_MODEL](docs/THREAT_MODEL.md) | Garantier, gränser och hotbild |
+| [CAPABILITIES](docs/CAPABILITIES.md), [IPC](docs/IPC.md), [ABI](docs/ABI.md) | Rättigheter, kommunikation, gränssnitt mot kärnan |
+| [MEMORY](docs/MEMORY.md) | Minne och avbrott: byggt i 0.2 och målbild |
+| [DFS](docs/DFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md) | Filsystem, kryptografi, bootkedja |
+| [IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md) | Ägarskap, Linux/Wine/emulatorer |
+| [TESTING](docs/TESTING.md) | Verifiering |
+| [adr/](docs/adr/) | Beslut med alternativ och nackdelar |
+| [CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) | |
 
 ## Ärliga begränsningar i 0.2
 
@@ -114,7 +131,10 @@ docs/MEMORY.md               minneshantering och avbrott som de är byggda i 0.2
 - Ingen lagring: "filerna" är inbakade i kärnan.
 - Allt kör i ring 0, det finns inga processer eller användarläge. Skydden i 0.2 gör kärnan
   robustare mot sina egna buggar och angrepp svårare, men det finns ingen gräns mellan program än.
-  Capability-modellen i `docs/DESIGN.md` är fortfarande en plan.
+  Capability-modellen ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) är fortfarande en plan, och
+  garantierna i [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) gäller inte än.
+- Inga automatiska tester ännu: `selftest` och `crash` körs för hand (se [docs/TESTING.md](docs/TESTING.md)).
+- KASLR faller tillbaka på TSC om CPU:n saknar RDRAND, vilket är svag slump.
 - aarch64 kompilerar men bootar inte.
 
 ## Licens
@@ -126,5 +146,4 @@ Sharing is caring.
 Om inget annat sägs uttryckligen licensieras bidrag till projektet under samma två
 licenser, utan ytterligare villkor.
 
-Tredjepartskod: Limine (bootladdare, hämtas vid bygget) är BSD-2-Clause, och typsnittet
-Noto Sans Mono (via noto-sans-mono-bitmap) är under SIL Open Font License.
+Tredjepartskod och licenser: se [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

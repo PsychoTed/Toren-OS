@@ -1,0 +1,42 @@
+# Färdplan
+
+Den enda färdplanen. DESIGN.md och ARCHITECTURE.md hänvisar hit. Ordningen är reviderad efter den
+externa granskningen i december 2026: säkerhetsfundament och tester före funktioner, och filsystemet
+utvecklas separat.
+
+Regel: en milstolpe är klar när dess tester finns och går igenom i QEMU (se [TESTING.md](TESTING.md)),
+inte när koden "fungerar på min maskin".
+
+## Kärnspåret
+
+| Version | Innehåll | Status |
+|---|---|---|
+| 0.1 | Boot (BIOS + UEFI via Limine), textkonsol, tangentbord, skal, felskärm | ✅ |
+| 0.1.1 | Flerspråkigt gränssnitt (en, sv), språk och tangentbord som separata inställningar | ✅ |
+| 0.2 | Buddy-allokator, egna sidtabeller, W^X, KASLR, skyddssidor, heap, JIT-minne, APIC-avbrott och timer. Se [MEMORY.md](MEMORY.md) | ✅ |
+| 0.3 | **Automatiska QEMU-tester** (BIOS + UEFI, `selftest` med utfall via `isa-debug-exit`), kärntrådar och enkel schemaläggare, flera kärnor (SMP), återta bootladdarens minne, slab-cachar, strukturerade händelsekoder och `--json` i skalet | nästa |
+| 0.4 | Användarläge (ring 3), egna adressrymder per process, minimala systemanrop, ABI v0 ([ABI.md](ABI.md)) | |
+| 0.5 | Capability-system, IPC och processisolering ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Skalet och översättningarna flyttar ut ur kärnan. `cap list` | |
+| 0.6 | Drivrutiner i användarläge, delat minne som capability, IOMMU (QEMU `intel-iommu`). Rhai i användarläge med resursgränser | |
+| 0.7 | virtio-blk i användarläge, grundläggande persistent lagring (läsa DFS-avbilder skapade på Linux) | |
+| 0.8 | Integration av det separat utvecklade och testade DFS: läs/skriv, ögonblicksbilder, kryptering, nyckelhierarki, återställningsnyckel vid installation | |
+| 0.9 | Verifierad boot, signerade uppdateringar, A/B, anti-rollback, återställningsläge ([BOOT.md](BOOT.md)) | |
+| 0.10 | Grundläggande nätverk (virtio-net, TCP/IP i användarläge, TLS med hybrid PQ) | |
+| 0.11 | aarch64 i QEMU `virt`, sedan Raspberry Pi 5 | |
+| 0.12 | Grundläggande grafiskt gränssnitt (virtio-gpu, sedan V3D på Pi 5) | |
+| senare | Linux-kompatibilitet (börja med ett statiskt länkat program), USB, ljud, avancerad grafik, emulatorer, Wine | |
+
+## Parallella spår (utanför kärnan, kan göras när som helst)
+
+| Spår | Innehåll | Krav innan det används i kärnspåret |
+|---|---|---|
+| **DFS-biblioteket** | Eget crate (`no_std` + `alloc`, med `std`-läge för Linux). Formatet enligt [DFS.md](DFS.md) med autentiseringstaggar, nyckelgenerationer, nonces och transaktioner **från första skrivbara versionen** | Fuzzing, simulerade strömavbrott, miljontals slumpade operationer på Linux |
+| **dfs-recovery** | Fristående verktyg för Linux, Windows och macOS som läser en volym med återställningsnyckeln | Klart och testat innan 0.8 släpps. Ingen krypterad användardata utan fungerande återställning |
+| **Kryptoformat och signeringsverktyg** | Nyckelpaket, manifestformat, `dsign`-verktyg ([CRYPTO.md](CRYPTO.md)) | Testvektorer, granskade bibliotek |
+| **aarch64-stommen** | `make check-arm` i varje testkörning så att arkitekturlagret inte ruttnar | Körs automatiskt |
+
+## Öppna frågor
+
+- Ska 0.7 ha ett enkelt tillfälligt format, eller direkt läsa DFS-avbilder? Förslaget ovan är det
+  senare, för att slippa skriva ett filsystem som ska slängas.
+- När behövs SMP? Det står i 0.3 men kan flyttas om det försenar testinfrastrukturen.
