@@ -136,6 +136,9 @@ GUI:t ska följa Disruption OS befintliga principer om capabilities, minsta priv
 - Presentation och systemfunktioner ska hållas åtskilda så att olika visuella komponenter kan använda samma kontrollerade gränssnitt.
 - Fel i en komponent bör så långt möjligt isoleras från övriga arbetsytor.
 - Effekter, animationer och levande förhandsvisningar ska vara valfria och anpassas efter tillgängliga resurser.
+- **Inmatning:** inget program eller widget får läsa tangentbord, mus eller annan inmatning globalt. Inmatning levereras bara till det fönster som har fokus. Globala kortkommandon registreras via systemet och ger bara en händelse, aldrig tangenttryckningarna i sig (skydd mot keyloggers, som i X11 där alla program kan läsa all inmatning).
+- **Urklipp:** att läsa urklippet kräver en capability. Ett program får normalt bara det användaren klistrar in i det, när hen gör det, inte fri läsning i bakgrunden.
+- **Skärminnehåll:** bara compositorn får läsa andra fönsters pixlar (för Overview, levande förhandsvisningar och liknande). Program och widgets får det aldrig som standard. Skärminspelning och skärmdelning kräver en uttrycklig capability som användaren ger via systemets egen dialog och som syns medan den används.
 
 ## 9. Öppna frågor
 

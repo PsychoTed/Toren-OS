@@ -25,6 +25,7 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
 | [BOOT.md](BOOT.md) | Bootkedja, verifierad boot, uppdateringar, återställningsläge |
 | [IDENTITY.md](IDENTITY.md) | Identiteter, ägarskap (User, Administrator, System Owner) |
 | [COMPATIBILITY.md](COMPATIBILITY.md) | Linux-lager, Wine, emulatorer |
+| [GUI.md](GUI.md) | Grafiskt gränssnitt och skrivbordsmiljö (koncept, inte beslut) |
 | [TESTING.md](TESTING.md) | Automatisk verifiering, fuzzing, unsafe-granskning |
 | [adr/](adr/) | Beslut med alternativ och accepterade nackdelar |
 

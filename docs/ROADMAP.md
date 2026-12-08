@@ -27,7 +27,7 @@ inte när koden "fungerar på min maskin".
 | 0.9 | Verifierad boot, signerade uppdateringar, A/B med installerad/bekräftad/lägsta version, anti-rollback, signerad kryptopolicy, återställningsläge ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md)) | |
 | 0.10 | Grundläggande nätverk (virtio-net, TCP/IP i användarläge, TLS med hybrid PQ) | |
 | 0.11 | aarch64 i QEMU `virt`, sedan Raspberry Pi 5 | |
-| 0.12 | Grundläggande grafiskt gränssnitt (virtio-gpu, sedan V3D på Pi 5) | |
+| 0.12 | Grundläggande grafiskt gränssnitt (virtio-gpu, sedan V3D på Pi 5). Designriktning: [GUI.md](GUI.md) | |
 | senare | Linux-kompatibilitet (börja med ett statiskt länkat program), USB, ljud, avancerad grafik, emulatorer, Wine | |
 
 ## Parallella spår (utanför kärnan, kan göras när som helst)

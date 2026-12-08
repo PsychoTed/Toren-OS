@@ -5,6 +5,11 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Dokumentation (GUI)
+- Nytt dokument `docs/GUI.md`: designriktning för skrivbordsmiljön (koncept, inte beslut). Länkat från
+  ARCHITECTURE.md, README och ROADMAP (0.12). Avsnitt 8 kompletterat med säkerhetskrav för inmatning,
+  urklipp och skärminnehåll.
+
 ### Säkerhet (rättelse av 0.2)
 - **Fysisk W^X.** I 0.2 var kärnkoden skrivbar via sitt HHDM-alias: alla 14 kodsidor kunde skrivas via
   den direkta mappningen av fysiskt minne, trots att kodens egen mappning var skrivskyddad. Hittat efter
