@@ -5,6 +5,8 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+## [0.2.1] – 2026-12-08
+
 ### Säkerhet (rättelse av 0.2)
 - **Fysisk W^X.** I 0.2 var kärnkoden skrivbar via sitt HHDM-alias: alla 14 kodsidor kunde skrivas via
   den direkta mappningen av fysiskt minne, trots att kodens egen mappning var skrivskyddad. Hittat efter
@@ -15,7 +17,7 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   som försvinner när blocket frigörs (10 tester totalt). Nytt läge `crash hhdm`.
 - JIT-testet frigör sitt minne (`mm::jit::free`).
 
-### Dokumentation (2026-12-08, efter extern granskning)
+### Dokumentation (efter extern granskning)
 - Principer 5–7 tillagda i DESIGN.md: användaren har kontrollen, transparens som standard, fel isoleras.
 - En enda färdplan, `docs/ROADMAP.md`. Ny ordning: tester och användarläge först, DFS utvecklas som
   separat bibliotek och integreras i 0.8, verifierad boot 0.9.
