@@ -201,7 +201,11 @@ messages! {
     SecOn { en: "on", sv: "på" }
     SecOff { en: "off", sv: "av" }
     SecUnsupported { en: "not supported by this CPU", sv: "stöds inte av den här processorn" }
-    SecWx { en: "W^X (no page both writable and executable)", sv: "W^X (ingen sida både skrivbar och körbar)" }
+    SecWx { en: "Virtual W^X (no mapping both writable and executable)", sv: "Virtuell W^X (ingen mappning skrivbar och körbar)" }
+    SecWxPhys { en: "Physical W^X (no code page writable via any alias)", sv: "Fysisk W^X (ingen kodsida skrivbar via alias)" }
+    SecExecPages { en: "executable pages", sv: "körbara sidor" }
+    SecJitAliases { en: "controlled JIT exceptions", sv: "kontrollerade JIT-undantag" }
+    SecMappings { en: "mappings checked", sv: "mappningar kontrollerade" }
     SecNx { en: "NX (data cannot be executed)", sv: "NX (data går inte att köra)" }
     SecWp { en: "WP (read-only applies to the kernel too)", sv: "WP (skrivskydd gäller även kärnan)" }
     SecSmep { en: "SMEP (kernel never runs user code)", sv: "SMEP (kärnan kör aldrig användarkod)" }
@@ -232,13 +236,16 @@ messages! {
     TestJit { en: "JIT: write via RW view, run via RX view", sv: "JIT: skriv via RW-vy, kör via RX-vy" }
     TestRefuse { en: "W^X: map() refuses writable+executable", sv: "W^X: map() vägrar skrivbar+körbar" }
     TestSections { en: "Kernel sections: code RX, constants R, data RW+NX", sv: "Kärnans sektioner: kod RX, konstanter R, data RW+NX" }
-    TestWx { en: "W^X audit of all page tables", sv: "W^X-granskning av alla sidtabeller" }
+    TestWx { en: "W^X audit, virtual and physical (all aliases)", sv: "W^X-granskning, virtuell och fysisk (alla alias)" }
+    TestHhdm { en: "Kernel code is read-only via HHDM too", sv: "Kärnkoden är skrivskyddad även via HHDM" }
+    TestAlias { en: "Audit sees the JIT alias, gone after free", sv: "Granskningen ser JIT-aliaset, borta efter free" }
     TestGuard { en: "Guard pages are unmapped", sv: "Skyddssidorna är omappade" }
     TestTimer { en: "Timer: interrupts arrive", sv: "Timer: avbrott kommer" }
     Pass { en: "OK", sv: "OK" }
     Fail { en: "FAILED", sv: "MISSLYCKADES" }
     TestSummary { en: "tests passed", sv: "tester godkända" }
 
+    FaultAlias { en: "(write through the HHDM alias of kernel code: physical W^X)", sv: "(skrivning via HHDM-aliaset till kärnkoden: fysisk W^X)" }
     FaultGuardStack { en: "Cause: stack guard page hit (stack overflow)", sv: "Orsak: stackens skyddssida (stackspill)" }
     FaultGuardHeap { en: "Cause: heap guard page hit", sv: "Orsak: heapens skyddssida" }
     FaultNull { en: "Cause: null pointer", sv: "Orsak: nollpekare" }

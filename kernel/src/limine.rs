@@ -116,6 +116,7 @@ pub struct MemmapEntry {
 pub const MEMMAP_USABLE: u64 = 0;
 pub const MEMMAP_RESERVED: u64 = 1;
 pub const MEMMAP_BAD_MEMORY: u64 = 4;
+pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
 pub const MEMMAP_FRAMEBUFFER: u64 = 7;
 
 #[repr(C)]

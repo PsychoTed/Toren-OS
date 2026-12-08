@@ -105,8 +105,8 @@ pub mod paging {
     pub fn page_rights(_virt: u64) -> Option<(bool, bool)> {
         None
     }
-    pub fn audit() -> (u64, u64) {
-        (0, 0)
+    pub fn audit() -> crate::mm::WxAudit {
+        crate::mm::WxAudit::default()
     }
     pub fn stats() -> (u64, u64) {
         (0, 0)

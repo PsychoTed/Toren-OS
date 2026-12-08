@@ -93,13 +93,13 @@ fn banner() {
     let mut buf = [0u8; 48];
     cprint!(Color::Dim, "{} · {} · {}\n", t(Msg::Tagline), arch::NAME, arch::cpu_model(&mut buf));
     let s = mm::stats();
-    let (wx, _) = arch::paging::audit();
+    let audit = arch::paging::audit();
     cprint!(
         Color::Dim,
         "{} {} MiB · W^X: {}\n",
         t(Msg::MemFree),
         s.phys_free / (1024 * 1024),
-        if wx == 0 { t(Msg::Ok) } else { t(Msg::Violated) }
+        if audit.ok() { t(Msg::Ok) } else { t(Msg::Violated) }
     );
     cprint!(Color::Yellow, "{}\n", t(Msg::Motd));
     println!("{}\n", t(Msg::TypeHelp));

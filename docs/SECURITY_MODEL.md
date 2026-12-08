@@ -31,7 +31,7 @@ förutsättningarna står bredvid.
 
 | ID | Invariant | Status v0.2 |
 |---|---|---|
-| K1 | Ingen sida är samtidigt skrivbar och körbar i kärnans adressrymd (W^X). | ✅ kontrolleras av `audit()` och `selftest` |
+| K1 | Ingen sida är samtidigt skrivbar och körbar i kärnans adressrymd (virtuell W^X), och ingen körbar fysisk sida i kärnan är skrivbar via något alias, t.ex. HHDM (fysisk W^X, ADR-0015). | ✅ kontrolleras av `audit()` och `selftest` (fysisk W^X sedan rättelsen efter 0.2) |
 | K2 | Inga laddbara moduler i ring 0. All kod i ring 0 är del av den signerade kärnbilden. | ✅ (det finns ingen modulladdare) |
 | K3 | Minne nollställs innan det lämnas ut till en ny ägare. | ✅ för sidor och heap |
 | K4 | Kärnan läser eller kör aldrig användarminne av misstag (SMEP/SMAP på x86, PAN/PXN på ARM). | delvis: på om CPU:n stöder det |

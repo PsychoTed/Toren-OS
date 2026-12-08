@@ -125,8 +125,6 @@ pub fn map(virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapEr
 }
 
 /// Ta bort en 4 KiB-mappning. Returnerar den fysiska sidan.
-/// (Används när processer och fri-givning av virtuellt minne kommer i v0.4–0.5.)
-#[allow(dead_code)]
 pub fn unmap(virt: u64) -> Option<u64> {
     let _g = LOCK.lock();
     let l4 = table(root());
@@ -246,10 +244,14 @@ pub fn init() {
     for e in map.entries().filter(|e| e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED) {
         let start = align_down(e.base, PAGE_SIZE);
         let end = align_up(e.base + e.length, PAGE_SIZE);
-        let flags = if e.kind == limine::MEMMAP_FRAMEBUFFER {
-            MapFlags { cache: CacheMode::WriteCombining, ..MapFlags::RW }
-        } else {
-            MapFlags::RW
+        let flags = match e.kind {
+            limine::MEMMAP_FRAMEBUFFER => MapFlags { cache: CacheMode::WriteCombining, ..MapFlags::RW },
+            // Kärnans egen fysiska avbild (kod, konstanter, data) speglas bara
+            // läsbart. Annars vore kärnkoden skrivbar via HHDM-aliaset trots att
+            // dess egen mappning är skrivskyddad: fysisk W^X. Kärnan skriver sina
+            // data via sina vanliga adresser, aldrig via HHDM.
+            limine::MEMMAP_EXECUTABLE_AND_MODULES => MapFlags::READ,
+            _ => MapFlags::RW,
         };
         map_range(new_root, hhdm + start, start, end - start, flags);
     }
@@ -261,41 +263,96 @@ pub fn init() {
     cpu::enable_protections();
 }
 
-/// Gå igenom kärnans halva av adressrymden: (sidor som är W+X, mappade sidor totalt).
-pub fn audit() -> (u64, u64) {
-    let mut wx = 0;
-    let mut total = 0;
+/// Besök varje mappad sida i kärnans halva: (virtuell, fysisk, storlek, skrivbar, körbar).
+/// Rättigheterna är de effektiva: W kräver W på alla nivåer, NX på någon nivå räcker.
+fn walk(mut f: impl FnMut(u64, u64, u64, bool, bool)) {
     let l4 = table(root());
-    for &e4 in &l4[256..] {
+    for i4 in 256..512u64 {
+        let e4 = l4[i4 as usize];
         if e4 & P == 0 {
             continue;
         }
-        for &e3 in table(e4 & ADDR).iter() {
+        let va4 = 0xffff_0000_0000_0000 | (i4 << 39);
+        for (i3, &e3) in table(e4 & ADDR).iter().enumerate() {
             if e3 & P == 0 {
                 continue;
             }
-            let leaves: &[u64] = if e3 & PS != 0 { core::slice::from_ref(&e3) } else { table(e3 & ADDR) };
-            for &e2 in leaves {
+            let va3 = va4 | ((i3 as u64) << 30);
+            let rights = |e: &[u64]| {
+                let all = e.iter().fold(!0u64, |a, &b| a & b);
+                let any = e.iter().fold(0u64, |a, &b| a | b);
+                (all & W != 0, any & NX == 0)
+            };
+            if e3 & PS != 0 {
+                let (w, x) = rights(&[e4, e3]);
+                f(va3, e3 & ADDR & !0x3fff_ffff, 1 << 30, w, x);
+                continue;
+            }
+            for (i2, &e2) in table(e3 & ADDR).iter().enumerate() {
                 if e2 & P == 0 {
                     continue;
                 }
-                let leaves1: &[u64] = if e2 & PS != 0 { core::slice::from_ref(&e2) } else { table(e2 & ADDR) };
-                for &e1 in leaves1 {
+                let va2 = va3 | ((i2 as u64) << 21);
+                if e2 & PS != 0 {
+                    let (w, x) = rights(&[e4, e3, e2]);
+                    f(va2, e2 & ADDR & !(HUGE - 1), HUGE, w, x);
+                    continue;
+                }
+                for (i1, &e1) in table(e2 & ADDR).iter().enumerate() {
                     if e1 & P == 0 {
                         continue;
                     }
-                    total += 1;
-                    // Effektiv rättighet: W kräver W på alla nivåer, NX på någon nivå räcker.
-                    let w = e4 & e3 & e2 & e1 & W != 0;
-                    let nx = (e4 | e3 | e2 | e1) & NX != 0;
-                    if w && !nx {
-                        wx += 1;
-                    }
+                    let (w, x) = rights(&[e4, e3, e2, e1]);
+                    f(va2 | ((i1 as u64) << 12), e1 & ADDR, PAGE_SIZE, w, x);
                 }
             }
         }
     }
-    (wx, total)
+}
+
+/// W^X-granskning på två nivåer:
+/// - virtuell: ingen enskild mappning är både skrivbar och körbar
+/// - fysisk: ingen fysisk sida är körbar via en adress och skrivbar via en annan
+///   (t.ex. kärnkod som också nås skrivbart via HHDM). JIT-minnets avsiktliga
+///   dubbelmappning räknas separat, som kontrollerat undantag.
+pub fn audit() -> mm::WxAudit {
+    use alloc::vec::Vec;
+    let jit_rx = mm::slot_base(mm::SLOT_JIT_RX);
+    let mut a = mm::WxAudit::default();
+    // 1. Alla fysiska områden som är körbara någonstans.
+    let mut exec: Vec<(u64, u64, bool)> = Vec::new();
+    walk(|va, pa, size, w, x| {
+        a.mappings += 1;
+        if w && x {
+            a.virtual_wx += 1;
+        }
+        if x {
+            let jit = va >= jit_rx && va < jit_rx + (1 << 39);
+            match exec.last_mut() {
+                Some(last) if last.1 == pa && last.2 == jit => last.1 = pa + size,
+                _ => exec.push((pa, pa + size, jit)),
+            }
+        }
+    });
+    a.exec_pages = exec.iter().map(|r| (r.1 - r.0) / PAGE_SIZE).sum();
+    // 2. Varje skrivbar mappning som täcker någon av dem.
+    walk(|_va, pa, size, w, _x| {
+        if !w {
+            return;
+        }
+        for &(start, end, jit) in &exec {
+            let (lo, hi) = (pa.max(start), (pa + size).min(end));
+            if lo < hi {
+                let pages = (hi - lo) / PAGE_SIZE;
+                if jit {
+                    a.jit_aliases += pages;
+                } else {
+                    a.physical_wx += pages;
+                }
+            }
+        }
+    });
+    a
 }
 
 /// (antal sidtabeller, antal stora sidor)
