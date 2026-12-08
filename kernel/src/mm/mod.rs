@@ -127,6 +127,27 @@ pub fn init() {
     heap::init();
 }
 
+/// Resultat av W^X-granskningen (se `arch::paging::audit`).
+#[derive(Default, Clone, Copy)]
+pub struct WxAudit {
+    /// Antal mappningar som granskades.
+    pub mappings: u64,
+    /// Fysiska sidor (4 KiB) som är körbara någonstans.
+    pub exec_pages: u64,
+    /// Mappningar som själva är både skrivbara och körbara. Ska vara 0.
+    pub virtual_wx: u64,
+    /// Körbara fysiska sidor som också är skrivbara via en annan adress. Ska vara 0.
+    pub physical_wx: u64,
+    /// Avsiktliga JIT-dubbelmappningar (kontrollerat undantag). 0 utanför självtestet.
+    pub jit_aliases: u64,
+}
+
+impl WxAudit {
+    pub fn ok(&self) -> bool {
+        self.virtual_wx == 0 && self.physical_wx == 0
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     pub phys_total: u64,
