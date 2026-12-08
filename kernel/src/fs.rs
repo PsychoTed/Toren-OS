@@ -1,5 +1,8 @@
 //! Ett litet, inbyggt och skrivskyddat filsystem i minnet.
 //! Platshållare tills vi har en riktig lagringsdrivrutin och ett riktigt filsystem.
+//!
+//! Filer är innehåll, inte gränssnittstext, så de översätts inte via i18n.
+//! Systemets egna dokument skrivs på engelska (källspråket).
 
 pub struct File {
     pub name: &'static str,
@@ -9,31 +12,28 @@ pub struct File {
 pub static FILES: &[File] = &[
     File {
         name: "readme.txt",
-        data: "Välkommen till Disruption OS!\n\
+        data: "Welcome to Disruption OS!\n\
                \n\
-               Det här är en egen kärna skriven i Rust, från grunden.\n\
-               Ingen Linux under huven, ingen DOS, bara din kod.\n\
+               This is a kernel written from scratch in Rust.\n\
+               No Linux under the hood, no DOS, just your code.\n\
                \n\
-               Skriv 'help' för att se vad som finns.\n",
+               Type 'help' to see what's here. 'lang sv' switches to Swedish.\n",
     },
     File {
         name: "roadmap.txt",
-        data: "Färdplan\n\
-               --------\n\
-               [x] Bootar via Limine (BIOS och UEFI) i QEMU\n\
-               [x] Textkonsol, tangentbord (se/us), seriell port\n\
-               [x] Felskärm för CPU-undantag\n\
-               [ ] Fysisk minneshantering + heap (alloc)\n\
-               [ ] Avbrott: APIC, timer, tangentbord utan polling\n\
-               [ ] Sidtabeller i egen regi, användarläge (ring 3)\n\
-               [ ] Processer och schemaläggare\n\
-               [ ] Lagring (virtio-blk / NVMe) och ett riktigt filsystem\n\
-               [ ] Ögonblicksbilder (snapshots) + kryptering med användarens nyckel\n\
-               [ ] aarch64: QEMU virt, sedan Raspberry Pi 5\n",
-    },
-    File {
-        name: "motd.txt",
-        data: "Omöjligt är bara ett ord som ännu inte har fått en kärna.\n",
+        data: "Roadmap\n\
+               -------\n\
+               [x] Boots via Limine (BIOS and UEFI) in QEMU\n\
+               [x] Text console, keyboard (se/us), serial port\n\
+               [x] Error screen for CPU exceptions\n\
+               [x] Multilingual UI (en, sv)\n\
+               [ ] Physical memory manager + heap (alloc)\n\
+               [ ] Interrupts: APIC, timer, interrupt-driven keyboard\n\
+               [ ] Own page tables, user mode (ring 3)\n\
+               [ ] Processes and scheduler\n\
+               [ ] Storage (virtio-blk / NVMe) and a real file system\n\
+               [ ] Snapshots + encryption with the user's own key\n\
+               [ ] aarch64: QEMU virt, then Raspberry Pi 5\n",
     },
 ];
 

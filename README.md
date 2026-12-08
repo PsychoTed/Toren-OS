@@ -1,4 +1,4 @@
-# Disruption OS 0.1
+# Disruption OS 0.1.1
 
 En egen operativsystemkärna i Rust, skriven från grunden. Ingen Linux under, ingen DOS.
 Version 0.1 bootar i QEMU (BIOS och UEFI) till en textterminal med ett skal vars
@@ -10,7 +10,10 @@ kommandon finns med både DOS- och Linux-namn.
 
 - Bootar via **Limine 11** (BIOS + UEFI) på x86_64
 - Grafisk textkonsol (1280x800 i QEMU) med typsnittet Noto Sans Mono, åäö fungerar
-- PS/2-tangentbord med **svensk** layout (standard) och amerikansk (`keymap us`)
+- **Flerspråkigt**: engelska och svenska (`lang en` / `lang sv`). Språk och tangentbordslayout
+  är separata inställningar och sätts på bootraden i `limine.conf` (`lang=sv keymap=se`).
+  Bootmenyn har ett svenskt och ett engelskt alternativ. Se `docs/DESIGN.md`.
+- PS/2-tangentbord med svensk och amerikansk layout (`keymap se` / `keymap us`)
 - Seriell konsol (COM1) speglar allt, och går att skriva i: `make run-serial`
 - Felskärm för CPU-undantag i stället för tyst omstart (`crash` testar den)
 - Skal med radredigering, historik (pil upp/ned), Tab-komplettering, Ctrl+C, Ctrl+L
@@ -30,7 +33,9 @@ kommandon finns med både DOS- och Linux-namn.
 | | `cpu`, `lscpu` | processormodell |
 | `echo` | `echo` | skriver text |
 | | `whoami`, `history` | |
-| | `keymap`, `loadkeys` `<se\|us>` | tangentbordslayout |
+| `keyb` | `keymap`, `loadkeys` `[se\|us]` | tangentbordslayout |
+| | `lang [en\|sv]` | språk i gränssnittet |
+| | `locale` | visar språk, tangentbord, tidszon |
 | `reboot` | `reboot` | startar om |
 | `shutdown` | `poweroff`, `halt` | stänger av |
 | | `crash` | utlöser ett CPU-undantag med flit |
@@ -72,6 +77,7 @@ kernel/
   src/limine.rs              egen implementation av Limine-protokollet
   src/console.rs             textkonsol på bildbuffert + seriell spegling
   src/shell.rs               skalet och alla kommandon
+  src/i18n.rs                alla texter, per språk
   src/fs.rs                  inbyggda filer (platshållare)
   src/panic.rs               kärnpanik och CPU-undantag
   src/sync.rs                spinnlås
@@ -90,4 +96,14 @@ docs/DESIGN.md               designprinciper och färdplan
   `docs/DESIGN.md` är alltså en plan, inte något som skyddar dig idag.
 - aarch64 kompilerar men bootar inte.
 
-Licens: MIT OR Apache-2.0. Limine är BSD-2-Clause, Noto Sans Mono är SIL OFL.
+## Licens
+
+Dubbellicens: du väljer själv **MIT** ([LICENSE-MIT](LICENSE-MIT)) eller **Apache 2.0**
+([LICENSE-APACHE](LICENSE-APACHE)). Det är samma upplägg som Rust själv använder.
+Sharing is caring.
+
+Om inget annat sägs uttryckligen licensieras bidrag till projektet under samma två
+licenser, utan ytterligare villkor.
+
+Tredjepartskod: Limine (bootladdare, hämtas vid bygget) är BSD-2-Clause, och typsnittet
+Noto Sans Mono (via noto-sans-mono-bitmap) är under SIL Open Font License.

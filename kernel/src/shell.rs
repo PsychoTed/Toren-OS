@@ -5,35 +5,45 @@
 
 use crate::arch::{self, Key, Keymap};
 use crate::console::{CONSOLE, Color};
+use crate::i18n::{self, Lang, Msg, t};
 use crate::{OS_NAME, OS_VERSION, cprint, fs, limine, print, println};
 
 const LINE_MAX: usize = 200;
 const HISTORY: usize = 16;
 const PROMPT: &str = "disruption:/> ";
 
+enum Usage {
+    None,
+    Lit(&'static str),
+    Arg(Msg),
+}
+
 struct Command {
     names: &'static [&'static str],
-    usage: &'static str,
-    help: &'static str,
+    usage: Usage,
+    help: Msg,
     run: fn(&str),
 }
 
+// Kommandonamnen översätts aldrig, bara hjälptexterna.
 static COMMANDS: &[Command] = &[
-    Command { names: &["help", "?", "man"], usage: "", help: "Visar den här listan", run: cmd_help },
-    Command { names: &["clear", "cls"], usage: "", help: "Rensar skärmen (även Ctrl+L)", run: cmd_clear },
-    Command { names: &["echo"], usage: "<text>", help: "Skriver ut text", run: cmd_echo },
-    Command { names: &["ls", "dir"], usage: "", help: "Listar filer", run: cmd_ls },
-    Command { names: &["cat", "type"], usage: "<fil>", help: "Visar innehållet i en fil", run: cmd_cat },
-    Command { names: &["ver", "uname"], usage: "[-a]", help: "Visar systemversion", run: cmd_ver },
-    Command { names: &["mem", "free"], usage: "[-v]", help: "Visar minne (-v: alla regioner)", run: cmd_mem },
-    Command { names: &["cpu", "lscpu"], usage: "", help: "Visar processor", run: cmd_cpu },
-    Command { names: &["date", "time"], usage: "", help: "Visar datum och tid (RTC, UTC)", run: cmd_date },
-    Command { names: &["whoami"], usage: "", help: "Vem är du?", run: cmd_whoami },
-    Command { names: &["history"], usage: "", help: "Visar tidigare kommandon (piltangenter bläddrar)", run: cmd_history },
-    Command { names: &["keymap", "loadkeys"], usage: "<se|us>", help: "Byter tangentbordslayout", run: cmd_keymap },
-    Command { names: &["reboot"], usage: "", help: "Startar om datorn", run: cmd_reboot },
-    Command { names: &["shutdown", "poweroff", "halt"], usage: "", help: "Stänger av datorn", run: cmd_shutdown },
-    Command { names: &["crash"], usage: "", help: "Utlöser ett CPU-undantag (test av felskärmen)", run: cmd_crash },
+    Command { names: &["help", "?", "man"], usage: Usage::None, help: Msg::HelpHelp, run: cmd_help },
+    Command { names: &["clear", "cls"], usage: Usage::None, help: Msg::HelpClear, run: cmd_clear },
+    Command { names: &["echo"], usage: Usage::Arg(Msg::ArgText), help: Msg::HelpEcho, run: cmd_echo },
+    Command { names: &["ls", "dir"], usage: Usage::None, help: Msg::HelpLs, run: cmd_ls },
+    Command { names: &["cat", "type"], usage: Usage::Arg(Msg::ArgFile), help: Msg::HelpCat, run: cmd_cat },
+    Command { names: &["ver", "uname"], usage: Usage::Lit("[-a]"), help: Msg::HelpVer, run: cmd_ver },
+    Command { names: &["mem", "free"], usage: Usage::Lit("[-v]"), help: Msg::HelpMem, run: cmd_mem },
+    Command { names: &["cpu", "lscpu"], usage: Usage::None, help: Msg::HelpCpu, run: cmd_cpu },
+    Command { names: &["date", "time"], usage: Usage::None, help: Msg::HelpDate, run: cmd_date },
+    Command { names: &["whoami"], usage: Usage::None, help: Msg::HelpWhoami, run: cmd_whoami },
+    Command { names: &["history"], usage: Usage::None, help: Msg::HelpHistory, run: cmd_history },
+    Command { names: &["lang"], usage: Usage::Lit("[en|sv]"), help: Msg::HelpLang, run: cmd_lang },
+    Command { names: &["keymap", "loadkeys", "keyb"], usage: Usage::Lit("[se|us]"), help: Msg::HelpKeymap, run: cmd_keymap },
+    Command { names: &["locale"], usage: Usage::None, help: Msg::HelpLocale, run: cmd_locale },
+    Command { names: &["reboot"], usage: Usage::None, help: Msg::HelpReboot, run: cmd_reboot },
+    Command { names: &["shutdown", "poweroff", "halt"], usage: Usage::None, help: Msg::HelpShutdown, run: cmd_shutdown },
+    Command { names: &["crash"], usage: Usage::None, help: Msg::HelpCrash, run: cmd_crash },
 ];
 
 // ---- Radredigerare ----
@@ -250,8 +260,8 @@ fn execute(input: &str) {
     match COMMANDS.iter().find(|c| c.names.contains(&name)) {
         Some(cmd) => (cmd.run)(args),
         None => {
-            cprint!(Color::Red, "Okänt kommando: {}", name);
-            println!("  (skriv 'help')");
+            cprint!(Color::Red, "{} {}", t(Msg::UnknownCommand), name);
+            println!("  {}", t(Msg::TryHelp));
         }
     }
 }
@@ -259,8 +269,8 @@ fn execute(input: &str) {
 // ---- Kommandon ----
 
 fn cmd_help(_: &str) {
-    cprint!(Color::Bright, "Kommandon");
-    cprint!(Color::Dim, "  (DOS- och Linux-namn fungerar båda)\n");
+    cprint!(Color::Bright, "{}", t(Msg::HelpTitle));
+    cprint!(Color::Dim, "  {}\n", t(Msg::HelpAliases));
     for cmd in COMMANDS {
         let mut width = 0;
         for (i, name) in cmd.names.iter().enumerate() {
@@ -269,18 +279,23 @@ fn cmd_help(_: &str) {
                 width += 1;
             }
             cprint!(Color::Cyan, "{}", name);
-            width += name.len();
+            width += name.chars().count();
         }
-        if !cmd.usage.is_empty() {
-            print!(" {}", cmd.usage);
-            width += cmd.usage.len() + 1;
+        let usage = match cmd.usage {
+            Usage::None => "",
+            Usage::Lit(s) => s,
+            Usage::Arg(m) => t(m),
+        };
+        if !usage.is_empty() {
+            print!(" {}", usage);
+            width += usage.chars().count() + 1;
         }
-        for _ in width..30 {
+        for _ in width..32 {
             print!(" ");
         }
-        println!("{}", cmd.help);
+        println!("{}", t(cmd.help));
     }
-    cprint!(Color::Dim, "Tab kompletterar, pil upp/ned bläddrar i historiken, Ctrl+C avbryter raden.\n");
+    cprint!(Color::Dim, "{}\n", t(Msg::HelpFooter));
 }
 
 fn cmd_clear(_: &str) {
@@ -297,59 +312,71 @@ fn cmd_ls(_: &str) {
         println!("{:>8}  {}", f.data.len(), f.name);
         total += f.data.len();
     }
-    cprint!(Color::Dim, "{} fil(er), {} byte\n", fs::FILES.len(), total);
+    cprint!(Color::Dim, "{} {}, {} {}\n", fs::FILES.len(), t(Msg::FilesWord), total, t(Msg::BytesWord));
 }
 
 fn cmd_cat(args: &str) {
     if args.is_empty() {
-        println!("Användning: cat <fil>");
+        println!("{} cat {}", t(Msg::Usage), t(Msg::ArgFile));
         return;
     }
     for name in args.split_whitespace() {
         match fs::find(name) {
             Some(f) => print!("{}", f.data),
-            None => cprint!(Color::Red, "Filen finns inte: {}\n", name),
+            None => cprint!(Color::Red, "{} {}\n", t(Msg::NoSuchFile), name),
         }
     }
 }
 
 fn cmd_ver(args: &str) {
     if args == "-a" {
-        println!("{} {} {} (Rust, egen kärna)", OS_NAME, OS_VERSION, arch::NAME);
+        println!("{} {} {} {}", OS_NAME, OS_VERSION, arch::NAME, t(Msg::UnameNote));
         return;
     }
-    cprint!(Color::Bright, "{} version {}", OS_NAME, OS_VERSION);
+    cprint!(Color::Bright, "{} {} {}", OS_NAME, t(Msg::Version), OS_VERSION);
     println!("  [{}]", arch::NAME);
     if let Some(bl) = limine::BOOTLOADER_INFO.response() {
-        println!("Bootladdare: {} {}", bl.name(), bl.version());
+        println!("{} {} {}", t(Msg::Bootloader), bl.name(), bl.version());
     }
     let c = CONSOLE.lock();
     let (cols, rows) = c.size();
     let res = c.resolution();
     drop(c);
     match res {
-        Some((w, h)) => println!("Skärm: {}x{} pixlar, {}x{} tecken", w, h, cols, rows),
-        None => println!("Skärm: ingen (endast seriell konsol)"),
+        Some((w, h)) => println!(
+            "{} {}x{} {}, {}x{} {}",
+            t(Msg::Screen), w, h, t(Msg::Pixels), cols, rows, t(Msg::Characters)
+        ),
+        None => println!("{} {}", t(Msg::Screen), t(Msg::NoScreen)),
     }
 }
 
-fn mem_kind(kind: u64) -> &'static str {
+fn mem_kind(kind: u64) -> Msg {
     match kind {
-        0 => "ledigt",
-        1 => "reserverat",
-        2 => "ACPI (återvinningsbart)",
-        3 => "ACPI NVS",
-        4 => "trasigt",
-        5 => "bootladdare (återvinningsbart)",
-        6 => "kärna och moduler",
-        7 => "bildbuffert",
-        _ => "okänt",
+        0 => Msg::MemUsable,
+        1 => Msg::MemReserved,
+        2 => Msg::MemAcpiReclaim,
+        3 => Msg::MemAcpiNvs,
+        4 => Msg::MemBad,
+        5 => Msg::MemBootloader,
+        6 => Msg::MemKernelModules,
+        7 => Msg::MemFramebuffer,
+        _ => Msg::MemUnknown,
+    }
+}
+
+/// Skriv en etikett utfylld till en viss bredd (räknat i tecken, inte byte,
+/// så att åäö och andra icke-ASCII-tecken inte förstör kolumnerna).
+fn label(text: &str, width: usize) {
+    print!("{}", text);
+    for _ in text.chars().count()..width {
+        print!(" ");
     }
 }
 
 fn cmd_mem(args: &str) {
     let Some(map) = limine::MEMMAP.response() else {
-        println!("Ingen minneskarta från bootladdaren.");
+        println!("{}", t(Msg::NoMemmap));
         return;
     };
     let (mut usable, mut reclaim, mut kernel, mut regions) = (0u64, 0u64, 0u64, 0);
@@ -362,38 +389,47 @@ fn cmd_mem(args: &str) {
             _ => {}
         }
         if args == "-v" {
-            println!("{:#014x} - {:#014x}  {:>9} KiB  {}", e.base, e.base + e.length, e.length / 1024, mem_kind(e.kind));
+            println!(
+                "{:#014x} - {:#014x}  {:>9} KiB  {}",
+                e.base, e.base + e.length, e.length / 1024, t(mem_kind(e.kind))
+            );
         }
     }
     let mib = |b: u64| b / (1024 * 1024);
-    println!("Ledigt RAM:           {:>6} MiB", mib(usable));
-    println!("Återvinningsbart:     {:>6} MiB  (bootladdarens, kan återtas senare)", mib(reclaim));
-    println!("Kärnan själv:         {:>6} KiB", kernel / 1024);
-    cprint!(Color::Dim, "{} regioner i minneskartan ('mem -v' visar alla)\n", regions);
+    label(t(Msg::MemFree), 20);
+    println!("{:>6} MiB", mib(usable));
+    label(t(Msg::MemReclaim), 20);
+    println!("{:>6} MiB  {}", mib(reclaim), t(Msg::MemReclaimNote));
+    label(t(Msg::MemKernel), 20);
+    println!("{:>6} KiB", kernel / 1024);
+    cprint!(Color::Dim, "{} {}\n", regions, t(Msg::MemRegions));
     if let Some(h) = limine::HHDM.response() {
-        cprint!(Color::Dim, "Fysiskt minne är speglat från {:#x}\n", h.offset);
+        cprint!(Color::Dim, "{} {:#x}\n", t(Msg::MemHhdm), h.offset);
     }
 }
 
 fn cmd_cpu(_: &str) {
     let mut buf = [0u8; 48];
-    println!("Arkitektur: {}", arch::NAME);
-    println!("Processor:  {}", arch::cpu_model(&mut buf));
+    label(t(Msg::Architecture), 14);
+    println!("{}", arch::NAME);
+    label(t(Msg::Processor), 14);
+    println!("{}", arch::cpu_model(&mut buf));
 }
 
 fn cmd_date(_: &str) {
+    // Datumformatet är ISO 8601 för alla språk tills vidare: entydigt överallt.
     match arch::rtc() {
-        Some(t) => println!(
+        Some(d) => println!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
-            t.year, t.month, t.day, t.hour, t.minute, t.second
+            d.year, d.month, d.day, d.hour, d.minute, d.second
         ),
-        None => println!("Ingen realtidsklocka på den här plattformen ännu."),
+        None => println!("{}", t(Msg::NoRtc)),
     }
 }
 
 fn cmd_whoami(_: &str) {
     println!("root");
-    cprint!(Color::Dim, "(det finns inga andra användare än. Du äger allt här – precis som det ska vara.)\n");
+    cprint!(Color::Dim, "{}\n", t(Msg::WhoamiNote));
 }
 
 fn cmd_history(_: &str) {
@@ -406,31 +442,67 @@ fn cmd_history(_: &str) {
     }
 }
 
-fn cmd_keymap(args: &str) {
-    match args {
-        "se" | "sv" => {
-            arch::set_keymap(Keymap::Se);
-            println!("Tangentbord: svenskt (åäö)");
-        }
-        "us" | "en" => {
-            arch::set_keymap(Keymap::Us);
-            println!("Tangentbord: amerikanskt");
-        }
-        _ => println!("Användning: keymap <se|us>"),
+fn print_lang() {
+    let l = i18n::lang();
+    println!("{} {} ({})", t(Msg::Language), l.native_name(), l.code());
+}
+
+fn print_keymap() {
+    let k = arch::keymap();
+    println!("{} {} ({})", t(Msg::Keyboard), t(k.name()), k.code());
+}
+
+fn cmd_lang(args: &str) {
+    if let Some(l) = Lang::from_code(args) {
+        i18n::set_lang(l);
+        print_lang();
+        return;
     }
+    if !args.is_empty() {
+        cprint!(Color::Red, "{} {}\n", t(Msg::UnknownLanguage), args);
+    }
+    print_lang();
+    print!("{}", t(Msg::Available));
+    for l in Lang::ALL {
+        print!(" {} ({})", l.code(), l.native_name());
+    }
+    println!();
+}
+
+fn cmd_keymap(args: &str) {
+    if let Some(k) = Keymap::from_code(args) {
+        arch::set_keymap(k);
+        print_keymap();
+        return;
+    }
+    if !args.is_empty() {
+        cprint!(Color::Red, "{} {}\n", t(Msg::UnknownKeymap), args);
+    }
+    print_keymap();
+    print!("{}", t(Msg::Available));
+    for k in Keymap::ALL {
+        print!(" {} ({})", k.code(), t(k.name()));
+    }
+    println!();
+}
+
+fn cmd_locale(_: &str) {
+    print_lang();
+    print_keymap();
+    println!("{} {}", t(Msg::TimeZone), t(Msg::TimeZoneUtc));
 }
 
 fn cmd_reboot(_: &str) {
-    cprint!(Color::Yellow, "Startar om...\n");
+    cprint!(Color::Yellow, "{}\n", t(Msg::Rebooting));
     arch::reboot();
 }
 
 fn cmd_shutdown(_: &str) {
-    cprint!(Color::Yellow, "Stänger av. Hej då!\n");
+    cprint!(Color::Yellow, "{}\n", t(Msg::ShuttingDown));
     arch::poweroff();
 }
 
 fn cmd_crash(_: &str) {
-    cprint!(Color::Yellow, "Du bad om det...\n");
+    cprint!(Color::Yellow, "{}\n", t(Msg::CrashWarn));
     arch::trigger_exception();
 }

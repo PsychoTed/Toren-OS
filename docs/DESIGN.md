@@ -53,6 +53,34 @@ att ändra senare, så de står här från början.
   `.rom` öppnas direkt i rätt emulator.
 - Windows-kompatibilitet via Wine ovanpå Linux-lagret är tänkbart men långt bort.
 
+## Språk och region (i18n)
+
+Bestämt i 0.1.1 så att det inte blir en överraskning senare:
+
+- **Ingen hårdkodad text.** Allt användaren ser går via ett meddelande-ID
+  (`kernel/src/i18n.rs`). Makrot kräver en text per språk, så bygget stoppas om en
+  översättning saknas.
+- **Engelska är källspråk och reservspråk.** Svenska är en översättning bland andra.
+- **Översätts aldrig:** kommandonamn, flaggor, filnamn, felkoder och tekniska namn
+  (t.ex. `#PF Page fault`). Skript ska fungera likadant oavsett språk, och skript ska
+  aldrig tolka översatt utskrift (strukturerad utdata kommer senare).
+- **Fyra separata inställningar:** språk, tangentbordslayout, tidszon och format
+  (datum, tal). Svenska som språk betyder inte svenskt tangentbord. I dag sätts språk
+  och tangentbord via bootraden (`lang=sv keymap=se`). Senare skriver installationen en
+  konfigurationsfil.
+- **Datum** skrivs i ISO 8601 (`2026-12-08 18:49:00`) tills vi har formatinställningar.
+- **Plural och grammatik:** dagens enkla tabell klarar inte "1 fil / 2 filer" på alla
+  språk. När kärnan har en heap byter vi till Fluent (projectfluent.org, finns i Rust).
+- **UTF-8 överallt.** Konsolen ritar i dag latinska tecken (ASCII + Latin-1).
+  Kyrilliska och grekiska är enkelt (större typsnitt). Kinesiska, japanska och koreanska
+  kräver dubbelbreda tecken i konsolen. Arabiska och hebreiska (höger-till-vänster och
+  formning av tecken) är ett stort jobb och hör hemma i ett grafiskt gränssnitt med en
+  riktig textformare (t.ex. rustybuzz).
+- **Filnamn:** bevara skiftläge, jämför skiftlägesokänsligt med Unicodes standardregler
+  (oberoende av språk, så turkiskans i/İ inte ger olika resultat på olika maskiner), och
+  normalisera till NFC när filer skapas. Annars kan "å" lagras på två sätt och ge två
+  filer som ser identiska ut.
+
 ## Arkitekturer
 
 - x86_64 först (QEMU), sedan aarch64 (QEMU `virt`), sedan Raspberry Pi 5.
@@ -61,6 +89,7 @@ att ändra senare, så de står här från början.
 ## Färdplan (grov ordning)
 
 1. ✅ 0.1: boot, konsol, tangentbord, skal, felskärm
+1. ✅ 0.1.1: flerspråkigt gränssnitt (en, sv), språk och tangentbord som separata inställningar
 2. Fysisk minneshanterare + heap (`alloc`)
 3. Avbrott: APIC + timer, tangentbord via avbrott, `uptime`
 4. Egna sidtabeller, W^X, användarläge (ring 3), första systemanropen (capability-baserade)

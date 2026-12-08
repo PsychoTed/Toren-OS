@@ -10,10 +10,14 @@ static CTRL: AtomicBool = AtomicBool::new(false);
 static ALTGR: AtomicBool = AtomicBool::new(false);
 static CAPS: AtomicBool = AtomicBool::new(false);
 static EXTENDED: AtomicBool = AtomicBool::new(false);
-static MAP: AtomicU8 = AtomicU8::new(0); // 0 = se, 1 = us
+static MAP: AtomicU8 = AtomicU8::new(1); // 0 = se, 1 = us (standard tills bootraden säger annat)
 
 pub fn set_keymap(map: Keymap) {
     MAP.store(if map == Keymap::Se { 0 } else { 1 }, Ordering::Relaxed);
+}
+
+pub fn keymap() -> Keymap {
+    if MAP.load(Ordering::Relaxed) == 0 { Keymap::Se } else { Keymap::Us }
 }
 
 /// Läser en scancode om en finns (och den kommer från tangentbordet, inte musen).

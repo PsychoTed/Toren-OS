@@ -131,6 +131,21 @@ impl MemmapResponse {
 }
 
 #[repr(C)]
+pub struct CmdlineResponse {
+    pub revision: u64,
+    cmdline: *const c_char,
+}
+
+impl CmdlineResponse {
+    pub fn cmdline(&self) -> &str {
+        if self.cmdline.is_null() {
+            return "";
+        }
+        unsafe { CStr::from_ptr(self.cmdline).to_str().unwrap_or("") }
+    }
+}
+
+#[repr(C)]
 pub struct HhdmResponse {
     pub revision: u64,
     pub offset: u64,
@@ -170,6 +185,12 @@ pub static MEMMAP: Request<MemmapResponse> =
 #[unsafe(link_section = ".limine_requests")]
 pub static HHDM: Request<HhdmResponse> =
     Request::new([0x48dcf1cb8ad2b852, 0x63984e959a98244b], 0);
+
+/// Kärnans kommandorad (`cmdline:` i limine.conf).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static CMDLINE: Request<CmdlineResponse> =
+    Request::new([0x4b161536e598651e, 0xb390ad4a2f1f303a], 0);
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]

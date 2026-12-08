@@ -139,6 +139,10 @@ pub fn set_keymap(map: Keymap) {
     keyboard::set_keymap(map);
 }
 
+pub fn keymap() -> Keymap {
+    keyboard::keymap()
+}
+
 pub fn trigger_exception() {
     unsafe { core::arch::asm!("ud2") };
 }

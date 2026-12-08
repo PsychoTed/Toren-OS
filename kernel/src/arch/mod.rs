@@ -13,7 +13,7 @@
 //! - `reboot() -> !`, `poweroff() -> !`
 //! - `rtc() -> Option<DateTime>`  realtidsklockan
 //! - `cpu_model(&mut [u8; 48]) -> &str`
-//! - `set_keymap(Keymap)`
+//! - `set_keymap(Keymap)`, `keymap() -> Keymap`
 //! - `trigger_exception()`      för kommandot `crash`
 
 #[cfg(target_arch = "x86_64")]
@@ -46,6 +46,30 @@ pub enum Key {
 pub enum Keymap {
     Se,
     Us,
+}
+
+impl Keymap {
+    pub const ALL: &[Keymap] = &[Keymap::Se, Keymap::Us];
+
+    /// Koder enligt landsnamn (som DOS `keyb` och Linux `loadkeys`), inte språk:
+    /// layout och språk är olika inställningar.
+    pub fn code(self) -> &'static str {
+        match self {
+            Keymap::Se => "se",
+            Keymap::Us => "us",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Keymap> {
+        Keymap::ALL.iter().copied().find(|k| k.code().eq_ignore_ascii_case(code))
+    }
+
+    pub fn name(self) -> crate::i18n::Msg {
+        match self {
+            Keymap::Se => crate::i18n::Msg::KeymapSe,
+            Keymap::Us => crate::i18n::Msg::KeymapUs,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
