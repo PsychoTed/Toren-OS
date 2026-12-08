@@ -1,6 +1,7 @@
 # ADR-0014: User, Administrator och System Owner
 
 - **Status:** Beslutad
+- **Typ:** Grundprincip
 - **Datum:** 2026-12-08
 
 ## Sammanhang

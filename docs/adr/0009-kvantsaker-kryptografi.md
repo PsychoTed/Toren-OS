@@ -1,6 +1,7 @@
 # ADR-0009: Kvantsäker kryptografi och krypto-agilitet
 
 - **Status:** Beslutad
+- **Typ:** Algoritmval
 - **Datum:** 2026-12-08 (rev. 3)
 
 ## Sammanhang

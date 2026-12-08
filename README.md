@@ -108,6 +108,9 @@ docs/                        all dokumentation, se nedan
 
 ## Dokumentation
 
+Dokumentationen räcker för nu: fokus är tillbaka på koden. Öppna frågor i dokumenten tas när
+respektive milstolpe börjar.
+
 Börja med [docs/DESIGN.md](docs/DESIGN.md) (varför) och [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 (hur, med karta över alla dokument). Färdplanen finns bara i [docs/ROADMAP.md](docs/ROADMAP.md).
 

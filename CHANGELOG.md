@@ -5,6 +5,19 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Dokumentation (2026-12-08, efter andra externa granskningen)
+- ADR:er är historiska dokument: ändringar görs med nya ADR:er (fältet Ersätter / status Ersatt av).
+  ADR-0001–0014 är utgångsläget. Nytt fält **Typ** (grundprincip, arkitektur, säkerhetspolicy,
+  teknikval, implementation, algoritmval) i alla ADR:er och i mallen.
+- BOOT.md: installerad version, bekräftad version och lägsta säkerhetsversion är skilda begrepp, med
+  exakta regler för när var och en flyttas fram, så att automatisk återgång och anti-rollback inte krockar.
+- CAPABILITIES.md: capability-budget per process, gräns för trädets djup och avbrytbar återkallelse är
+  krav före v0.5.
+- CRYPTO.md: signerad kryptopolicy (obligatoriska kombinationer, utfasade och förbjudna algoritmer,
+  verifierade övergångar, skydd mot nedgradering) som krav till v0.9.
+- ADR-0008: MIT och Apache-2.0 kräver att licenstexter och upphovsrättsnotiser följer med vid distribution.
+- README och ROADMAP: dokumentationen räcker för nu, fokus tillbaka på koden.
+
 ### Dokumentation (2026-12-08, efter extern granskning)
 - Principer 5–7 tillagda i DESIGN.md: användaren har kontrollen, transparens som standard, fel isoleras.
 - En enda färdplan, `docs/ROADMAP.md`. Ny ordning: tester och användarläge först, DFS utvecklas som

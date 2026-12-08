@@ -1,6 +1,7 @@
 # ADR-0007: W^X utan undantag i kärnan, dubbelmappning för JIT
 
 - **Status:** Beslutad
+- **Typ:** Säkerhetspolicy
 - **Datum:** 2026-12-08 (v0.2)
 
 ## Sammanhang

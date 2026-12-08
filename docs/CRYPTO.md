@@ -109,10 +109,34 @@ granska. Signaturstorlek totalt cirka 34 KB per signerat objekt.
   minst 64 KiB.
 - **Flera signaturer per objekt** (lista), så att ett byte kan göras med överlapp.
 - **Nyckelbyte och omkryptering i bakgrunden** (DFS `key_gen`).
-- **Återkallelse:** en uppdatering kan förbjuda en algoritm eller nyckel. Systemet vägrar sedan lita på
-  något som bara är signerat med den.
+- **Återkallelse:** en uppdatering av kryptopolicyn (se nedan) kan förbjuda en algoritm eller nyckel.
+  Systemet vägrar sedan lita på något som bara är signerat med den.
 - **Inventering: `crypto status`** (och `--json`) listar varje algoritm och nyckel som används för disk,
   boot, uppdateringar och nätverk.
+
+## Signerad kryptopolicy (öppen punkt, krav till v0.9)
+
+Ett algoritm-ID räcker inte. Om verifieraren accepterar "vilken listad algoritm som helst" kan en
+angripare välja den svagaste, och flexibiliteten blir ett nedgraderingsangrepp. Därför ska systemet ha
+en **kryptopolicy**: ett litet dokument, signerat med rotnyckeln, som säger:
+
+- vilka **kombinationer** som är obligatoriska per användning (t.ex. boot: SLH-DSA-SHA2-256s *och*
+  ML-DSA-87), inte bara vilka algoritmer som finns,
+- vilka algoritmer som är **utfasade** (gammal data får fortfarande läsas och verifieras, men inget nytt
+  signeras eller krypteras med dem),
+- vilka som är **förbjudna** (ingenting som bara vilar på dem godtas),
+- ett **policyversionsnummer** som bara får öka (samma anti-rollback-mekanism som M i BOOT.md).
+
+Regler som ska gälla:
+
+1. Verifieraren kräver den kombination policyn anger för användningen. Objektets eget `alg_id` kan
+   aldrig välja en svagare väg.
+2. **Övergång mellan policyer:** en ny policy måste vara signerad enligt den *gamla* policyns krav (och
+   den nyas), så att en angripare inte kan införa en egen policy.
+3. En policy med lägre version än den senast godtagna avvisas.
+4. Policyns hash ingår i det som mäts vid boot, och `crypto status` visar aktiv policy och version.
+
+Exakt format och var policyn lagras bestäms inför v0.9.
 
 ## Hårdvarurötter, utanför vår kontroll
 
