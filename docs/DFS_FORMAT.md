@@ -1,6 +1,6 @@
 # DFS diskformat v0
 
-Status: **utkast, inte fryst** (formatversion 0.1). Beskriver exakt det som `dfs/src/format/`
+Status: **utkast, inte fryst** (formatversion 0.2). Beskriver exakt det som `dfs/src/format/`
 kodar och avkodar i dag. Kod och detta dokument ändras i samma commit, och testerna i
 `dfs/tests/format.rs` låser varje fältposition mot tabellerna nedan. Designen och motiveringarna
 står i [DFS.md](DFS.md), kryptografin i [CRYPTO.md](CRYPTO.md).
@@ -9,9 +9,10 @@ Varför ett eget dokument: invariant D3 i [SECURITY_MODEL.md](SECURITY_MODEL.md)
 format som `dfs-recovery` och andra kan läsa utan Disruption OS. DFS.md förklarar *varför*, det här
 dokumentet säger *exakt hur* bytes ligger, och blir den frysta specifikationen för v1.
 
-**Vad som finns i v0.1:** etikett, överblock, blockpekare, ordningen för att skapa, montera
-och bekräfta, trädnoder och regler för ledigt utrymme, med fält för kryptering,
-komprimering och nyckelgenerationer från början. **Inte än:** filer och kataloger,
+**Vad som finns i v0.2:** etikett, överblock, blockpekare, ordningen för att skapa, montera
+och bekräfta, trädnoder med värden i lövet eller i datablock, och regler för ledigt utrymme,
+med fält för kryptering, komprimering och nyckelgenerationer från början. **Inte än:** filer
+och kataloger (nyckelsorterna ovanpå trädet),
 nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
 
 ## Allmänt
@@ -169,7 +170,9 @@ sedan skriva en transaktion med samma nummer som den nyare koden.
 
 ## Trädnod
 
-Ett B-träd med nyckel `u64` och värde på högst 1 024 byte. Varje nod är ett block (4 096 byte)
+Ett B-träd med 17 byte stor nyckel (objekt, sort, position) och värden som ligger antingen
+direkt i lövet (högst 1 024 byte) eller i egna datablock (högst 131 072 byte). Varje nod är ett
+block (4 096 byte)
 som en blockpekare med `type` 1 (trädnod), `level` = nodens nivå och **två kopior** pekar på.
 Noden har ingen egen checksumma: pekarens `cksum` täcker hela blocket (Merkle-träd).
 
@@ -183,9 +186,32 @@ Noden har ingen egen checksumma: pekarens `cksum` täcker hela blocket (Merkle-t
 | 16 | … | poster | Se nedan, tätt packade, nycklarna strikt stigande |
 | … | … | resten | 0 |
 
-**Löv:** `key` (8), `len` (2, högst 1 024), `value` (`len` byte).
+**Nyckel** (17 byte): `obj` (8, LE), `kind` (1), `off` (8, LE). Nycklar jämförs fält för fält i
+den ordningen, så allt som hör till ett objekt ligger intill varandra. Trädet tolkar inte
+fälten; filer och kataloger definierar sina sorter ovanpå.
 
-**Inre nod:** `key` (8), blockpekare (128). Högst 30 poster. `key` är en undre gräns för nycklarna
+**Löv:** `key` (17), `vkind` (1), `len` (2), `value` (`len` byte).
+
+| `vkind` | Betydelse | `len` |
+|---|---|---|
+| 0 | Värdet ligger här | högst 1 024 |
+| 1 | Blockpekare till datablock (128 byte) | exakt 128 |
+| övriga | Ogiltigt | |
+
+**Pekare till datablock** (`vkind` 1): `type` 2 (data), `level` 0, `lsize` = `psize` mellan 1 och
+131 072, ingen komprimering eller kryptering (finns inte än), och varje kopia på enhet 0 **helt
+inom dataområdet**. Data har en kopia (`addr1` tom); en andra kopia är tillåten i formatet.
+Värdet upptar `ceil(psize / 4096)` sammanhängande block; resten av sista blocket är nollor och
+täcks inte av checksumman, som gäller `psize` byte. Ett löv med en pekare som bryter mot reglerna
+räknas som en trasig nod, även om dess checksumma stämmer.
+
+Datablock skrivs vid bekräftelsen, före lövet som pekar på dem, och ett värde som ändrats många
+gånger i en transaktion skrivs en gång. Ett ersatt eller borttaget värdes block frigörs i den
+transaktionen (med fördröjningen nedan). Vid montering kontrolleras pekarna och blocken räknas
+som använda, men innehållet läses inte (det vore att läsa hela disken); det verifieras vid
+läsning och vid skrubbning, som räknar ett datablock utan hel kopia som oläsbart.
+
+**Inre nod:** `key` (17), blockpekare (128). Högst 28 poster. `key` är en undre gräns för nycklarna
 i barnets delträd; en nyckel söks i det sista barnet vars `key` är mindre än eller lika med den.
 Barnets pekare måste ha `type` 1 och `level` = nodens nivå − 1.
 
@@ -205,12 +231,18 @@ att den hela skrivs tillbaka.
 så en trasig reservkopia märks inte där. Skrubbning läser båda kopiorna av varje nod i det senast
 bekräftade trädet, rapporterar trasiga kopior och lagar dem när poolen får skrivas. Den körs när
 systemet väljer, inte vid varje montering: den kostar två blockläsningar per nod.
+En lagning räknas som gjord först när den är beständig (DFS-012): skrubbningen flushar enheten
+innan den rapporterar, och misslyckas flushen ger den fel utan att något räknas som lagat.
+Lagningar vid vanliga läsningar räknas på samma sätt först efter nästa flush (bekräftelse,
+skrubbning eller montering).
 
 **Montering med trasigt träd:** går trädet för det senaste överblocket inte att läsa helt
 (någon nod trasig i båda kopiorna eller med ogiltig pekare), används det senaste äldre
 överblocket vars träd är helt. Ett delträd som delas av flera transaktioner bedöms en gång, och
 är det trasigt är det trasigt i alla träd som använder det (DFS-008). Att ett block redan setts
-betyder inte att delträdet under det är helt. Nästa
+betyder inte att delträdet under det är helt. Bara noder som lästs och godkänts räknas som
+använda block; en ogiltig eller oläsbar pekare gör det aldrig, inte heller när samma pekare finns
+i flera överblock (DFS-011). Nästa
 transaktion får ett nummer högre än alla som setts, så att det trasiga överblocket aldrig väljs
 igen. Det är säkert tack vare fördröjningen nedan.
 
@@ -239,7 +271,7 @@ Tre bitmängder, som i ext4:
 | `ro_compat` | Poolen får bara monteras för läsning |
 | `incompat` | Poolen får inte monteras (`UnsupportedFeatures`) |
 
-Format v0.1 definierar **inga** funktioner. Kryptering, komprimering och nya pekartyper läggs till
+Format v0.2 definierar **inga** funktioner. Kryptering, komprimering och nya pekartyper läggs till
 som bitar när de byggs.
 
 ## Blockpekare
@@ -308,3 +340,4 @@ mikrokärnans design köra i användarläge, där SIMD finns, så det gäller ba
 | Version | Ändring |
 |---|---|
 | 0.1 | Första utkastet: etikett, överblock, blockpekare |
+| 0.2 | Trädnoder: nyckel 17 byte (objekt, sort, position) i stället för `u64`; löv får `vkind` och värden i datablock (steg 7a) |

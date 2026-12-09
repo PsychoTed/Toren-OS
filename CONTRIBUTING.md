@@ -28,7 +28,9 @@ Kul att du vill hjälpa till. Projektet är litet och experimentellt, så några
 ## Granskningsfynd
 
 Fynd från granskningar numreras per kodbas, så att det syns var de hör hemma: **DOS-NNN** för
-kärnan och resten av systemet, **DFS-NNN** för DFS-biblioteket (`dfs/`). Numren återanvänds aldrig.
+kärnan och resten av systemet, **DFS-NNN** för DFS-biblioteket (`dfs/`) och **GUI-NNN** för det
+grafiska gränssnittet (verktygslåda, kompositör, visningsdrivrutin; se
+[ADR-0019](docs/adr/0019-gui-i-anvandarlage.md)). Numren återanvänds aldrig.
 En PR som rättar fynd anger dem i titeln eller beskrivningen och redovisar varje ID för sig.
 
 ## Språk

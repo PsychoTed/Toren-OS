@@ -214,11 +214,13 @@ onödan. Ärligt om vad CoW kostar:
 - **Mäts, lovas inte.** Testdisken räknar byte till enheten per byte användardata
   (skrivförstärkning), och testerna har en budget för den, på samma sätt som kärnans storlek.
   Uppmätt i B-trädet (december 2026), slumpade ändringar av 72 byte (nyckel + värde) i ett träd med
-  5 000 poster: **1 ändring per transaktion ≈ 455x, 10 ≈ 210x, 100 ≈ 102x, 1 000 ≈ 22x.** Det är
+  5 000 poster: **1 ändring per transaktion ≈ 455x, 10 ≈ 218x, 100 ≈ 108x, 1 000 ≈ 25x** (med
+  17 byte stora nycklar sedan steg 7a; med 8 byte var det 210x, 102x och 22x). Det är
   värsta fallet: pyttesmå poster utspridda över hela trädet, varje ändrad nod 4 KiB i två kopior,
   plus 8 KiB överblock per transaktion. Siffrorna visar varför transaktionsgrupper och
   avsiktsloggen är avgörande, och att små slumpade skrivningar (databaser) ska gå till en fil där
-  CoW kan stängas av. Fildata i stora block får mycket lägre förstärkning; det mäts när filer finns.
+  CoW kan stängas av. Fildata i stora block får mycket lägre förstärkning: värden om 128 KiB i
+  egna datablock gav 1,18x med ett värde per transaktion och 1,005x med 64 (steg 7a).
 - **Jämförelse:** ext4 skriver metadata två gånger (journal och plats). F2FS är byggt för flash och
   skriver minst vid små slumpade skrivningar, och DFS kommer inte att slå det där. För databaser och
   VM-avbilder kan CoW stängas av per fil (nedan).

@@ -29,7 +29,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (47 st., inklusive användarläge: ett program som gör
+- `test=selftest` kör alla självtester (48 st., inklusive användarläge: ett program som gör
   systemanrop och kontrollerar att registren bevaras, ett som bara snurrar och måste avbrytas av
   timern i ring 3, tio program som gör fel (privilegierade instruktioner, I/O-port, `int 0x20`,
   kärnminne, skrivning till egen kod, körning på stacken, ogiltig instruktion, SSE och x87) och ska
@@ -47,7 +47,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   vinnare för samma intervall, en misslyckad mappning tar aldrig bort en annan tråds sida; DOS-031),
   att heapen växer igen efter ett injicerat fel mitt i en tillväxt (DOS-032), och att `debug_write`
   och trådskapande ger fel i stället för att kärnan stannar när en injicerad allokering
-  misslyckas (DOS-033), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
+  misslyckas (DOS-033), att `mem_map` ger `NO_MEMORY` när en sidtabell inte kan skapas (DOS-034), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
   escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
   ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
   Stacktestet fyller alla platser, återanvänder en plats 200 gånger och simulerar ett sidfel mitt i
@@ -309,6 +309,10 @@ tidigare över den). Skrubbning (DFS-010): bara reservkopian trasig hittas och l
 variant av lagningstestet), rapporteras utan skrivning på en skrivskyddad pool, och en nod utan
 hel kopia stoppar inte resten. Kontrollerat med avsiktliga fel: den gamla "redan besökt"-regeln,
 en borttagen pekarkontroll och skrubbning som slutar vid första hela kopian fäller testen.
+Uppföljning (DFS-011, DFS-012): samma ogiltiga rotpekare i två överblock får inte stoppa
+monteringen (cacheträffen lade in blocket bland de nåbara); Johns strömavbrottstest för
+skrubbning kräver att lagningen finns i det som garanterat överlever ett avbrott
+(`durable_image`) när den rapporterats, och en flush som misslyckas ger fel och noll lagade.
 
 **B-trädet** (`dfs/tests/tree.rs`):
 
@@ -334,7 +338,9 @@ en borttagen pekarkontroll och skrubbning som slutar vid första hela kopian fä
 - `write_amplification_budget`: skrivförstärkning med 1, 10, 100 och 1 000 ändringar per
   transaktion mot en budget (uppmätt värde avrundat uppåt). Kravet att 1 000 per transaktion ger
   minst tio gånger lägre förstärkning än 1 per transaktion visar att batchningen fungerar.
-  Budgeten får aldrig motivera att kopior eller checksummor tas bort.
+  Budgeten får aldrig motivera att kopior eller checksummor tas bort. I steg 7a höjdes
+  budgeten för 100 och 1 000 ändringar (108x och 25x) efter beslut, eftersom nyckeln växte från 8
+  till 17 byte.
 
 Kontrollerat med avsiktliga fel: gamla noder som aldrig frigörs (utrymmet kommer inte tillbaka,
 budgeten sprängs), och TRIM direkt i stället för efter fördröjningen (avbrottstestet visar att en
@@ -343,6 +349,37 @@ tidigare transaktion förstörts). Testerna hittade också ett eget fel under ar
 
 Kvar: miljontals slumpade operationer, fulla diskar och korrupta block i träd, när träd och
 allokering finns.
+
+**Datavärden och nycklar** (steg 7a, `dfs/tests/data.rs`):
+
+- `data_values_roundtrip`, `data_value_limits`: storlekar runt blockgränserna upp till 128 KiB,
+  före och efter bekräftelse och ommontering; tomt och för stort avvisas.
+- `leaf_layout_matches_spec`: lövets byte-positioner (nyckel, `vkind`, längd, datapekare,
+  nollutfyllnad) låses mot DFS_FORMAT.md.
+- `data_written_once_per_txg`: tio ändringar av samma värde i en transaktion ger en skrivning,
+  räknat i block.
+- `replaced_data_blocks_are_freed_and_mount_agrees`: efter varje transaktion räknar allokatorn
+  som byggs vid montering exakt samma block som använda som den levande; allt utrymme kommer
+  tillbaka när allt tagits bort.
+- `keys_order_by_object_kind_offset`, `range_matches_model`: nyckelordning och
+  intervallsökning (med gräns, över flera nivåer, hela objekt) mot en modell.
+- `corrupt_data_block_is_detected_on_read_and_scrub`: ett trasigt datablock märks inte vid
+  monteringen men ger fel vid läsning och räknas av skrubbningen; övriga värden går att läsa.
+- `data_pointer_outside_data_region_makes_leaf_corrupt`: ett löv med giltig checksumma men en
+  datapekare in i ringen räknas som trasigt; monteringen går tillbaka utan att skriva.
+- `data_matches_model` (proptest): blandade värden, intervall, bekräftelser och ommonteringar.
+- `power_cut_at_every_point_with_data`: strömavbrott vid varje anrop med datavärden och TRIM;
+  efter montering är innehållet den bekräftade eller pågående transaktionen, och nya skrivningar
+  förstör inget som används.
+- `write_amplification_for_data`: värden om 128 KiB (som fildata) med 1, 8 och 64 per
+  transaktion: 1,18x, 1,03x och 1,005x (december 2026), med budget.
+
+Kontrollerat med avsiktliga fel: monteringen räknar inte datablocken som använda, ersatta
+datablock frigörs inte, ingen kontroll av datapekare i lövet, intervallsökningen hoppar över
+första barnet och skrubbningen hoppar över data. Varje fel fäller minst ett test.
+Fuzzmålen `tree_ops` (värden i lövet och i datablock, intervall), `forged_tree` (löv med
+godtyckliga datapekare) och `mount_damaged` (skadade datablock: fel tillåtet bara för
+datavärden, aldrig fel innehåll) täcker detsamma.
 
 ## Unsafe-granskning (K5)
 

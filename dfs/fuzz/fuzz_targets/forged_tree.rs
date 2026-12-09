@@ -7,14 +7,16 @@
 //!
 //! Harnesset skriver noderna och sätter pekarna (adresser, checksummor, nivå, typ) så att
 //! fuzzern bara behöver styra innehållet: nod `i`:s inre poster pekar på nod `j > i` (vald av
-//! fuzzerns byte), så att det inte blir cykler, men väl delade barn.
+//! fuzzerns byte), så att det inte blir cykler, men väl delade barn. Ett lövs datavärden (sort 1,
+//! 128 byte) får pekare till datablock med godtycklig längd och plats bakom noderna, med rätt
+//! checksumma för det som står där.
 #![no_main]
 
 use arbitrary::Arbitrary;
 use dfs::dev::{BlockDevice, MemDevice};
 use dfs::format::*;
 use dfs::pool::Pool;
-use dfs::tree::Tree;
+use dfs::tree::{KEY_SIZE, MAX_DATA, Tree};
 use libfuzzer_sys::fuzz_target;
 
 const POOL: [u8; 16] = [5; 16];
@@ -22,7 +24,7 @@ const DEV: [u8; 16] = [6; 16];
 const BLOCKS: u64 = 256;
 const MAX_NODES: usize = 8;
 const HDR: usize = 16;
-const ENTRY: usize = 8 + BLKPTR_SIZE;
+const ENTRY: usize = KEY_SIZE + BLKPTR_SIZE;
 
 #[derive(Debug, Arbitrary)]
 struct Input {
@@ -80,7 +82,7 @@ fuzz_target!(|input: Input| {
             let count = (u16::from_le_bytes([blocks[i][10], blocks[i][11]]) as usize)
                 .min((BLOCK_SIZE - HDR) / ENTRY);
             for e in 0..count {
-                let off = HDR + e * ENTRY + 8;
+                let off = HDR + e * ENTRY + KEY_SIZE;
                 if i + 1 >= n {
                     break;
                 }
@@ -88,6 +90,52 @@ fuzz_target!(|input: Input| {
                 let p = ptr(j, &blocks[j]);
                 blocks[i][off..off + BLKPTR_SIZE].copy_from_slice(&BlockPtr::encode(Some(&p)));
             }
+        }
+    }
+    // Löv: sätt giltiga pekare till datablock (efter nodernas block) där posten säger data.
+    let data_start = data.start + 2 * MAX_NODES as u64;
+    let data_ptr = |sel: &[u8]| -> BlockPtr {
+        let lsize = 1 + (u32::from_le_bytes([sel[0], sel[1], sel[2], 0]) % MAX_DATA as u32);
+        let block = data_start + sel[3] as u64 % 64;
+        let zeros = vec![0u8; lsize as usize];
+        BlockPtr {
+            addr0: BlockAddr { device: 0, block },
+            addr1: BlockAddr::default(),
+            lsize,
+            psize: lsize,
+            birth_txg: 2,
+            key_gen: 0,
+            enc: EncryptionAlg::None,
+            comp: CompressionAlg::None,
+            cksum_alg: ChecksumAlg::Sha384Trunc128,
+            obj_type: ObjectType::Data,
+            level: 0,
+            nonce: [0; 12],
+            salt: [0; 24],
+            cksum: sha384_trunc128(&zeros),
+            tag: [0; 16],
+        }
+    };
+    for b in blocks.iter_mut() {
+        if b[9] != 0 {
+            continue;
+        }
+        let count = u16::from_le_bytes([b[10], b[11]]) as usize;
+        let mut off = HDR;
+        for _ in 0..count {
+            let h = off + KEY_SIZE;
+            if h + 3 > BLOCK_SIZE {
+                break;
+            }
+            let len = u16::from_le_bytes([b[h + 1], b[h + 2]]) as usize;
+            if h + 3 + len > BLOCK_SIZE {
+                break;
+            }
+            if b[h] == 1 && len == BLKPTR_SIZE {
+                let p = data_ptr(&b[h + 3..h + 7].to_vec());
+                b[h + 3..h + 3 + len].copy_from_slice(&BlockPtr::encode(Some(&p)));
+            }
+            off = h + 3 + len;
         }
     }
     let mut pool = pool;
@@ -108,8 +156,9 @@ fuzz_target!(|input: Input| {
     let _ = t.scan();
     for &(k, op) in input.ops.iter().take(64) {
         let k = k as u64;
-        let _ = match op % 4 {
+        let _ = match op % 5 {
             0 => t.insert(k, &[op; 40]).map(|_| ()),
+            4 => t.insert_data(k, &[op; 5000]).map(|_| ()),
             1 => t.remove(k).map(|_| ()),
             2 => t.get(k).map(|_| ()),
             _ => t.commit().map(|_| ()),

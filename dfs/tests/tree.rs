@@ -23,8 +23,24 @@ fn value(k: u64, generation: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Trädets innehåll som modell. Testerna här använder bara `u64`-nycklar (objekt 0, sort 0).
+fn to_model(entries: Vec<(Key, Vec<u8>)>) -> Model {
+    entries
+        .into_iter()
+        .map(|(k, v)| {
+            assert_eq!((k.obj, k.kind), (0, 0), "oväntad nyckel {k:?}");
+            (k.off, v)
+        })
+        .collect()
+}
+
+/// Det gamla värdet, som bara får ligga i lövet i de här testerna.
+fn inl(p: Option<Prev>) -> Option<Vec<u8>> {
+    p.map(|p| p.into_inline().expect("värde i lövet"))
+}
+
 fn assert_same<D: BlockDevice>(t: &mut Tree<D>, m: &Model) {
-    let got: Model = t.scan().unwrap().into_iter().collect();
+    let got = to_model(t.scan().unwrap());
     assert_eq!(got.len(), m.len());
     assert!(got == *m, "trädet skiljer sig från modellen");
 }
@@ -65,9 +81,9 @@ proptest! {
             match op {
                 Op::Insert(k, l) => {
                     let v = value(k, generation as u64, l);
-                    prop_assert_eq!(t.insert(k, &v).unwrap(), m.insert(k, v));
+                    prop_assert_eq!(inl(t.insert(k, &v).unwrap()), m.insert(k, v));
                 }
-                Op::Remove(k) => prop_assert_eq!(t.remove(k).unwrap(), m.remove(&k)),
+                Op::Remove(k) => prop_assert_eq!(inl(t.remove(k).unwrap()), m.remove(&k)),
                 Op::Get(k) => prop_assert_eq!(t.get(k).unwrap(), m.get(&k).cloned()),
                 Op::Commit => {
                     t.commit().unwrap();
@@ -102,7 +118,7 @@ fn many_keys_deep_tree() {
         }
         for _ in 0..30 {
             let k = rng.below(100_000);
-            assert_eq!(t.remove(k).unwrap(), m.remove(&k));
+            assert_eq!(inl(t.remove(k).unwrap()), m.remove(&k));
         }
         t.commit().unwrap();
     }
@@ -336,8 +352,11 @@ fn write_amplification_budget() {
 
 const BUDGET_1: u64 = 480_000;
 const BUDGET_10: u64 = 222_000;
-const BUDGET_100: u64 = 107_000;
-const BUDGET_1000: u64 = 23_000;
+// Höjda i steg 7a (Johns beslut 2026-12-09): nyckeln växte från 8 till 17 byte, så varje post i
+// testet tar 84 byte i lövet i stället för 74 och fler löv skrivs. Uppmätt 107,6x och 24,6x
+// (tidigare 102x och 22x). BUDGET_1 och BUDGET_10 räcker fortfarande.
+const BUDGET_100: u64 = 108_000;
+const BUDGET_1000: u64 = 25_000;
 
 /// Fördröjd återanvändning och TRIM mot rewind: efter 45 transaktioner med TRIM (och discard som
 /// lämnar nollor, gammalt innehåll eller skräp, DFS-002) ska **varje** transaktion som ringen
@@ -373,11 +392,10 @@ fn every_ring_txg_survives_trim() {
             let (mut t, _) = Tree::open(MemDevice::from_image(img).unwrap(), true)
                 .unwrap_or_else(|e| panic!("seed={seed} txg {keep}: {e}"));
             assert_eq!(t.pool().txg(), keep, "seed={seed}");
-            let got: Model = t
-                .scan()
-                .unwrap_or_else(|e| panic!("seed={seed} txg {keep}: {e}"))
-                .into_iter()
-                .collect();
+            let got = to_model(
+                t.scan()
+                    .unwrap_or_else(|e| panic!("seed={seed} txg {keep}: {e}")),
+            );
             assert!(got == snaps[&keep], "seed={seed} txg {keep}: fel innehåll");
         }
     }
@@ -560,7 +578,7 @@ fn child_pointer_level_255_is_corrupt_not_panic() {
     let mut img = dev.into_image();
     let off = root.addr0.block as usize * BLOCK_SIZE;
     let mut node = img[off..off + BLOCK_SIZE].to_vec();
-    node[16 + 8 + 56] = 255; // första postens barnpekare: fältet `level`
+    node[16 + KEY_SIZE + 56] = 255; // första postens barnpekare: fältet `level`
     // Skriv den ändrade noden på två nya platser (sista blocken i dataområdet) och en ny rot.
     let g = Pool::open(MemDevice::from_image(img.clone()).unwrap())
         .unwrap()
@@ -604,7 +622,7 @@ fn children(img: &[u8], p: &BlockPtr) -> Vec<BlockPtr> {
     let n = u16::from_le_bytes([b[10], b[11]]) as usize;
     (0..n)
         .map(|i| {
-            let off = 16 + i * (8 + BLKPTR_SIZE) + 8;
+            let off = 16 + i * (KEY_SIZE + BLKPTR_SIZE) + KEY_SIZE;
             BlockPtr::decode(b[off..off + BLKPTR_SIZE].try_into().unwrap())
                 .unwrap()
                 .unwrap()
@@ -789,4 +807,83 @@ fn scrub_counts_unreadable_nodes_and_continues() {
     let r = t.scrub().unwrap();
     assert_eq!((r.unreadable, r.bad_copies, r.repaired), (1, 3, 1), "{r:?}");
     assert!(r.nodes > kids.len() as u64);
+}
+
+// ---------------------------------------------------------------- DFS-011 och DFS-012
+
+/// DFS-011: samma ogiltiga rotpekare (in i överblocksringen) i två överblock. Första gången
+/// avvisas den, men andra gången (cacheträff) lades dess block tidigare ändå in bland de nåbara
+/// blocken. Blocket ligger utanför dataområdet, så allokatorn stoppade monteringen trots att ett
+/// äldre helt träd fanns. Nu monteras det äldre trädet.
+#[test]
+fn repeated_invalid_pointer_does_not_block_mount() {
+    let (dev, m, txg, root) = small_tree();
+    let g = Pool::open(MemDevice::from_image(dev.image().to_vec()).unwrap())
+        .unwrap()
+        .0
+        .label()
+        .geometry;
+    let mut img = dev.into_image();
+    let mut bad = root;
+    bad.addr1 = root.addr0;
+    bad.addr0.block = g.ring_a.start + Uberblock::slot_for(txg - 1) as u64;
+    bad.birth_txg = txg + 1;
+    for t in [txg + 1, txg + 2] {
+        put_ub_raw(&mut img, &g, t, bad);
+    }
+    let dev = CountingDevice::new(MemDevice::from_image(img).unwrap());
+    let (mut t, r) = Tree::open(dev, false).expect("ett äldre helt träd finns");
+    assert_eq!((r.rewound, t.pool().txg()), (2, txg));
+    assert_eq!(t.pool().device_ref().stats().writes, 0, "monteringen skrev");
+    assert_same(&mut t, &m);
+}
+
+/// Bygger `small_tree`, gör den andra kopian av ett löv trasig och monterar på en
+/// strömavbrottsenhet. Returnerar trädet, modellen och lövets pekare.
+fn crash_tree_with_bad_copy() -> (Tree<CrashDevice>, Model, BlockPtr) {
+    let (dev, m, _, root) = small_tree();
+    let mut img = dev.into_image();
+    let leaf = children(&img, &root)[1];
+    img[leaf.addr1.block as usize * BLOCK_SIZE + 300] ^= 0x04;
+    let dev = CrashDevice::from_image(MemDevice::from_image(img).unwrap());
+    let (t, _) = Tree::open(dev, false).unwrap();
+    (t, m, leaf)
+}
+
+/// DFS-012 (Johns strömavbrottstest): skrubbningen rapporterade en kopia som lagad när
+/// skrivningen lyckats, men utan flush. Ett avbrott direkt efter rapporten kunde lämna
+/// reservkopian trasig. Nu flushas lagningen innan den rapporteras: i det som garanterat finns
+/// kvar efter ett avbrott (bara flushat innehåll) är kopian hel.
+#[test]
+fn scrub_repair_is_durable_when_reported() {
+    let (mut t, m, leaf) = crash_tree_with_bad_copy();
+    let r = t.scrub().unwrap();
+    assert_eq!((r.bad_copies, r.repaired), (1, 1), "{r:?}");
+    assert_eq!(t.stats().repaired, 1);
+    let dev = t.into_device();
+    assert_eq!(dev.pending_blocks(), 0, "lagningen är inte flushad");
+    let durable = dev.durable_image();
+    let img = durable.image();
+    let (a0, a1) = (
+        leaf.addr0.block as usize * BLOCK_SIZE,
+        leaf.addr1.block as usize * BLOCK_SIZE,
+    );
+    assert_eq!(img[a0..a0 + BLOCK_SIZE], img[a1..a1 + BLOCK_SIZE]);
+    let (mut t, _) = Tree::open(durable, false).unwrap();
+    assert_same(&mut t, &m);
+    let r = t.scrub().unwrap();
+    assert_eq!((r.bad_copies, r.repaired), (0, 0), "{r:?}");
+}
+
+/// DFS-012: misslyckas flushen efter lagningen ger skrubbningen fel, och inget räknas som lagat.
+#[test]
+fn scrub_reports_nothing_repaired_when_flush_fails() {
+    let (mut t, _, _) = crash_tree_with_bad_copy();
+    let dev = t.pool().device_mut().unwrap();
+    // Nästa anrop är lagningens skrivning, det efter är flushen: strömmen går vid flushen.
+    let ops = dev.ops();
+    dev.cut_power_after(ops + 2);
+    assert_eq!(t.scrub(), Err(TreeError::Io(IoError::PowerLost)));
+    assert_eq!(t.stats().repaired, 0);
+    assert_eq!(t.pool().device_ref().ops(), ops + 2, "skrivning + flush");
 }

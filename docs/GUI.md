@@ -144,7 +144,9 @@ GUI:t ska följa Disruption OS befintliga principer om capabilities, minsta priv
 
 Följande är ännu inte beslutade och ska utredas först när grafikutvecklingen blir aktuell:
 
-- Compositor, rendering, fönsterprotokoll och komponenternas processgränser.
+- Compositor, rendering, fönsterprotokoll och komponenternas processgränser: processgränserna och
+  kontraktet mellan program och kompositör är beslutade i
+  [ADR-0019](adr/0019-gui-i-anvandarlage.md), preciserat i [ADR-0020](adr/0020-ytkontraktets-livscykel-och-aterhamtning.md). Protokollets binära form och GPU-strategin är fortfarande öppna.
 - Hur inmatningsfokus, skalning, DPI och upplösning hanteras när flera arbetsytor visas samtidigt eller flyttas mellan skärmar.
 - Hur arbetsytor som sträcker sig över flera skärmar representeras och om samma arbetsyta kan visas på flera platser samtidigt.
 - Säker hantering av externa widgets, importerade konfigurationer och betrodda systemdialoger.
