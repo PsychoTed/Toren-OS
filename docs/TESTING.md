@@ -265,6 +265,17 @@ tillbaka exakt efter 32 bekräftade transaktioner, block i TRIM-kön aldrig allo
 dubbelfrigöring, fel ordning, ombyggnad vid montering och att allokeringar i följd ligger i följd.
 Kontrollerat med avsiktliga fel (för kort fördröjning, ingen sammanslagning): testerna fäller.
 
+**Montering, återgång och skrivrätt** (DFS-004–006, `dfs/tests/pool.rs` och `tree.rs`):
+återgång räknar om monteringsläget och ger aldrig mer skrivrätt än det nyaste överblocket;
+överblock med okända incompat-funktioner stoppar monteringen (nyast) eller ger skrivskydd
+(äldre); två giltiga, olika överblock för samma txg väljs aldrig, i någon läsordning, och
+scenariot återskapas utan handskrivna överblock (tillfälligt läsfel + skrivfel mellan ringarna);
+en skrivskyddad pool får inga skrivningar alls (räknas med `CountingDevice`), inte heller från
+lagning vid läsning; ett skrivfel i trädets noder gör poolen trasig så att nästa försök inte
+skriver något. Kontrollerat med avsiktliga fel: att ta bort var och en av åtgärderna fäller
+minst två tester (skrivrättskontrollen i `Tree::commit` och den i `Pool::device_mut` täcker
+varandra; båda borta fäller).
+
 **B-trädet** (`dfs/tests/tree.rs`):
 
 - Slumpade inläggningar, borttagningar, uppslag, bekräftelser och ommonteringar jämförs med en

@@ -599,9 +599,21 @@ fn uberblock_field_rules() {
         with(&|b| b[32..40].copy_from_slice(&0u64.to_le_bytes())),
         Err(FormatError::InvalidField { field: "txg" })
     );
+    // Okänd incompat: giltigt i övrigt, men får inte användas (DFS-004).
+    match with(&|b| b[56] = 1) {
+        Ok(SlotContent::Unsupported(u)) => assert_eq!(
+            u.features.mount_mode(),
+            Err(FormatError::UnsupportedFeatures { incompat: 1 })
+        ),
+        other => panic!("{other:?}"),
+    }
+    // Okänd incompat gör inte ett annars ogiltigt överblock till `Unsupported`.
     assert_eq!(
-        with(&|b| b[56] = 1),
-        Err(FormatError::UnsupportedFeatures { incompat: 1 })
+        with(&|b| {
+            b[56] = 1;
+            b[32..40].copy_from_slice(&0u64.to_le_bytes());
+        }),
+        Err(FormatError::InvalidField { field: "txg" })
     );
     // Okänd ro_compat: godtas, men bara för läsning.
     match with(&|b| b[48] = 1) {

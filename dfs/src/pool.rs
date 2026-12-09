@@ -111,6 +111,12 @@ pub struct OpenReport {
     pub foreign_slots: u32,
     /// Om den valda transaktionens överblock bara fanns i en av ringarna.
     pub single_copy: bool,
+    /// Transaktioner med två giltiga men olika överblock (DFS-005). De väljs aldrig, men deras
+    /// nummer återanvänds inte heller.
+    pub conflicting_txgs: u32,
+    /// Äldre transaktioner skrivna med `incompat`-funktioner som koden inte känner till. Finns
+    /// det någon monteras poolen bara för läsning (DFS-004).
+    pub unsupported_txgs: u32,
 }
 
 /// En monterad pool. Äger enheten.
@@ -127,6 +133,9 @@ pub struct Pool<D> {
     max_txg: u64,
     /// Om något bekräftats sedan monteringen (då är återgång inte längre tillåten).
     committed_since_open: bool,
+    /// Monteringsläget för det nyaste entydiga överblocket. En återgång kan aldrig ge mer
+    /// skrivrätt än det (DFS-004).
+    newest_mode: MountMode,
     mode: MountMode,
     failed: bool,
 }
@@ -171,6 +180,7 @@ impl<D: BlockDevice> Pool<D> {
             ring: Vec::new(),
             max_txg: 0,
             committed_since_open: false,
+            newest_mode: MountMode::ReadWrite,
             mode: MountMode::ReadWrite,
             failed: false,
         };
@@ -208,8 +218,8 @@ impl<D: BlockDevice> Pool<D> {
         }
 
         let g = label.geometry;
-        // txg → (överblock, antal kopior).
-        let mut found: BTreeMap<u64, (Uberblock, u32)> = BTreeMap::new();
+        // txg → (överblock, antal kopior), eller None om txg:n har motstridiga överblock.
+        let mut found: BTreeMap<u64, Option<(Uberblock, u32)>> = BTreeMap::new();
         let mut buf: Block = [0; BLOCK_SIZE];
         for ring in [g.ring_a, g.ring_b] {
             for slot in 0..RING_SLOTS {
@@ -219,28 +229,64 @@ impl<D: BlockDevice> Pool<D> {
                 }
                 match Uberblock::decode(&buf, slot) {
                     Ok(SlotContent::Empty) => {}
-                    Ok(SlotContent::Valid(u)) if u.pool_uuid != label.pool_uuid => {
+                    Ok(SlotContent::Valid(u) | SlotContent::Unsupported(u))
+                        if u.pool_uuid != label.pool_uuid =>
+                    {
                         report.foreign_slots += 1;
                     }
-                    Ok(SlotContent::Valid(u)) => match found.get_mut(&u.txg) {
-                        Some((b, n)) if *b == u => *n += 1,
-                        // Två olika överblock för samma txg kan inte skrivas av den här koden.
-                        // Räknas som skadat; det första behålls.
-                        Some(_) => report.bad_slots += 1,
-                        None => {
-                            found.insert(u.txg, (u, 1));
+                    // Överblock med okända incompat-funktioner tas med här och sorteras ut nedan:
+                    // de räknas för numreringen och för konflikter som alla andra.
+                    Ok(SlotContent::Valid(u) | SlotContent::Unsupported(u)) => {
+                        match found.get_mut(&u.txg) {
+                            Some(Some((b, n))) if *b == u => *n += 1,
+                            // DFS-005: två giltiga men olika överblock för samma txg. Det går inte att
+                            // avgöra vilket som är rätt (läsordningen säger ingenting), så ingetdera
+                            // används. Kan uppstå efter ett skrivfel mitt i en bekräftelse följt av
+                            // en ny montering som återanvände numret, eller på en manipulerad disk.
+                            Some(e @ Some(_)) => *e = None,
+                            Some(None) => {}
+                            None => {
+                                found.insert(u.txg, Some((u, 1)));
+                            }
                         }
-                    },
+                    }
                     Err(_) => report.bad_slots += 1,
                 }
             }
         }
-        let (&max_txg, &(best, copies_of_best)) =
-            found.iter().next_back().ok_or(PoolError::NoUberblock)?;
-        let ring: Vec<Uberblock> = found.values().rev().map(|(u, _)| *u).collect();
+        // Högsta nummer som setts, även motstridiga: nästa transaktion får ett högre.
+        let max_txg = *found.keys().next_back().ok_or(PoolError::NoUberblock)?;
+        report.conflicting_txgs = found.values().filter(|e| e.is_none()).count() as u32;
+        let (best, copies_of_best) = found
+            .values()
+            .rev()
+            .flatten()
+            .next()
+            .copied()
+            .ok_or(PoolError::NoUberblock)?;
         let current = best;
         report.single_copy = copies_of_best < 2;
-        let mode = current.features.mount_mode().map_err(PoolError::Format)?;
+        // Nyaste entydiga överblocket använder funktioner som koden inte kan: montera inte alls.
+        let mut mode = current.features.mount_mode().map_err(PoolError::Format)?;
+        // Ett äldre sådant överblock går inte att följa (dess träd kan ha ett annat format), så
+        // det går inte att veta vilka block det använder. Att skriva skulle kunna förstöra dem:
+        // bara läsning (DFS-004).
+        let supported = |u: &Uberblock| u.features.mount_mode().is_ok();
+        if found.values().flatten().any(|(u, _)| !supported(u)) {
+            report.unsupported_txgs = found
+                .values()
+                .flatten()
+                .filter(|(u, _)| !supported(u))
+                .count() as u32;
+            mode = MountMode::ReadOnly;
+        }
+        let ring: Vec<Uberblock> = found
+            .values()
+            .rev()
+            .flatten()
+            .map(|(u, _)| *u)
+            .filter(supported)
+            .collect();
         Ok((
             Self {
                 dev,
@@ -249,6 +295,7 @@ impl<D: BlockDevice> Pool<D> {
                 ring,
                 max_txg,
                 committed_since_open: false,
+                newest_mode: mode,
                 mode,
                 failed: false,
             },
@@ -263,12 +310,7 @@ impl<D: BlockDevice> Pool<D> {
     /// Vid fel blir poolen obrukbar ([`PoolError::Failed`] för alla senare skrivningar): det går
     /// inte att veta vad som nådde disken. Montera om för att fortsätta från det som är beständigt.
     pub fn commit(&mut self, root: Option<BlockPtr>) -> Result<u64, PoolError> {
-        if self.failed {
-            return Err(PoolError::Failed);
-        }
-        if self.mode != MountMode::ReadWrite {
-            return Err(PoolError::ReadOnly);
-        }
+        self.check_writable()?;
         let txg = self.max_txg.checked_add(1).ok_or(PoolError::TxgOverflow)?;
         let next = Uberblock {
             txg,
@@ -307,17 +349,49 @@ impl<D: BlockDevice> Pool<D> {
     /// Går tillbaka till en äldre transaktion i ringen, t.ex. för att den senastes träd är
     /// skadat. Bara direkt efter montering. Nästa bekräftelse får ändå ett högre txg-nummer än
     /// alla som setts, så de nyare (skadade) överblocken ersätts och aldrig väljs igen.
+    ///
+    /// Monteringsläget räknas om (DFS-004, DFS_FORMAT.md "Återgång"): målets funktioner prövas
+    /// innan något ändras, okända incompat-funktioner ger fel och ingen ändring, och läget blir
+    /// det striktaste av målets och det nyaste överblockets. En återgång får alltså aldrig ge
+    /// skrivrätt till en pool som nyare kod har skrivit med funktioner den här koden inte kan
+    /// skriva: nästa bekräftelse skulle annars ersätta den kodens transaktioner.
     pub fn rewind(&mut self, txg: u64) -> Result<(), PoolError> {
         if self.committed_since_open {
             return Err(PoolError::BadRewind);
         }
-        let u = self
+        let u = *self
             .ring
             .iter()
             .find(|u| u.txg == txg)
             .ok_or(PoolError::BadRewind)?;
-        self.current = *u;
+        let target_mode = u.features.mount_mode().map_err(PoolError::Format)?;
+        let mode =
+            if target_mode == MountMode::ReadWrite && self.newest_mode == MountMode::ReadWrite {
+                MountMode::ReadWrite
+            } else {
+                MountMode::ReadOnly
+            };
+        self.current = u;
+        self.mode = mode;
         Ok(())
+    }
+
+    /// `Ok` om poolen får skrivas just nu: monterad skrivbar och inget tidigare skrivfel. Allt
+    /// som skriver till enheten ska fråga först (DFS-006).
+    pub fn check_writable(&self) -> Result<(), PoolError> {
+        if self.failed {
+            return Err(PoolError::Failed);
+        }
+        if self.mode != MountMode::ReadWrite {
+            return Err(PoolError::ReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Markerar poolen som trasig efter ett skrivfel utanför [`commit`](Self::commit), t.ex.
+    /// när trädets noder inte kunde skrivas. Inga fler skrivningar förrän ommontering.
+    pub(crate) fn mark_failed(&mut self) {
+        self.failed = true;
     }
 
     /// Numret som nästa bekräftade transaktion får.
@@ -345,8 +419,26 @@ impl<D: BlockDevice> Pool<D> {
         self.mode
     }
 
-    /// Enheten, för att läsa och skriva block utanför de fasta områdena (träd och data).
-    pub fn device(&mut self) -> &mut D {
+    /// Läser block från enheten. Alltid tillåtet.
+    pub fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        self.dev.read(block, buf)
+    }
+
+    /// Enheten för skrivning (träd och data utanför de fasta områdena). Bara när poolen får
+    /// skrivas ([`check_writable`](Self::check_writable)), så att en skrivskyddad eller trasig
+    /// pool inte kan ändras den vägen (DFS-006).
+    pub fn device_mut(&mut self) -> Result<&mut D, PoolError> {
+        self.check_writable()?;
+        Ok(&mut self.dev)
+    }
+
+    /// Enheten, bara för att titta (t.ex. räknare i tester).
+    pub fn device_ref(&self) -> &D {
+        &self.dev
+    }
+
+    /// Enheten utan kontroll, för läsvägar i biblioteket som själva avgör om de får laga.
+    pub(crate) fn device_unchecked(&mut self) -> &mut D {
         &mut self.dev
     }
 

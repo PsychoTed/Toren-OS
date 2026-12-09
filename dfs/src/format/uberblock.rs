@@ -67,6 +67,11 @@ pub enum SlotContent {
     Empty,
     /// Ett giltigt överblock.
     Valid(Uberblock),
+    /// Ett överblock som är giltigt i allt utom att det använder `incompat`-funktioner som den
+    /// här koden inte känner till (skrivet av nyare kod). Det får inte användas, men det räknas:
+    /// poolen får inte monteras om det är nyast, och dess txg-nummer får inte återanvändas
+    /// (DFS-004, DFS_FORMAT.md "Återgång").
+    Unsupported(Uberblock),
 }
 
 impl Uberblock {
@@ -76,7 +81,6 @@ impl Uberblock {
         if self.txg == 0 {
             return Err(FormatError::InvalidField { field: "txg" });
         }
-        self.features.mount_mode()?;
         if let Some(root) = &self.root {
             root.validate()?;
             if root.birth_txg > self.txg {
@@ -85,6 +89,8 @@ impl Uberblock {
                 });
             }
         }
+        // Sist, så att `UnsupportedFeatures` betyder att allt annat är giltigt.
+        self.features.mount_mode()?;
         Ok(())
     }
 
@@ -172,7 +178,10 @@ impl Uberblock {
             root,
             mac_alg,
         };
-        u.validate()?;
-        Ok(SlotContent::Valid(u))
+        match u.validate() {
+            Ok(()) => Ok(SlotContent::Valid(u)),
+            Err(FormatError::UnsupportedFeatures { .. }) => Ok(SlotContent::Unsupported(u)),
+            Err(e) => Err(e),
+        }
     }
 }
