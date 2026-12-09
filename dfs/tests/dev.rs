@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use dfs::dev::sim::{CrashDevice, FaultDevice, SECTOR_SIZE, SimRng};
+use dfs::dev::sim::{CrashDevice, DiscardMode, FaultDevice, SECTOR_SIZE, SimRng};
 use dfs::dev::*;
 use dfs::format::BLOCK_SIZE;
 use proptest::prelude::*;
@@ -207,6 +207,7 @@ fn crash_torn_writes_happen() {
 #[test]
 fn crash_discard_and_recovery_image() {
     let mut d = CrashDevice::new(8);
+    d.set_discard_mode(DiscardMode::Zeroes);
     d.write(2, &tagged(2)).unwrap();
     d.flush().unwrap();
     d.discard(2, 1).unwrap();
@@ -217,6 +218,66 @@ fn crash_discard_and_recovery_image() {
     let img = d.crash_image(&mut rng, false);
     let mut again = CrashDevice::from_image(img.clone());
     assert_eq!(read_block(&mut again, 2), img.block(2));
+}
+
+#[test]
+fn discard_default_is_harshest() {
+    assert_eq!(CrashDevice::new(1).discard_mode(), DiscardMode::Any);
+}
+
+/// DFS-002: varje läge ger det innehåll det lovar, både för läsning direkt efter discard och i
+/// avbilden efter ett avbrott, och samma frö ger samma innehåll.
+#[test]
+fn discard_modes() {
+    let run = |mode, seed| {
+        let mut d = CrashDevice::new(8);
+        d.set_discard_mode(mode);
+        d.set_discard_seed(seed);
+        d.write(2, &tagged(2)).unwrap();
+        d.flush().unwrap();
+        d.discard(2, 1).unwrap();
+        let now = read_block(&mut d, 2);
+        assert_eq!(d.possible_versions(2), vec![tagged(2), now.clone()]);
+        now
+    };
+    assert_eq!(run(DiscardMode::Zeroes, 1), vec![0; BLOCK_SIZE]);
+    assert_eq!(run(DiscardMode::Keep, 1), tagged(2));
+    let r = run(DiscardMode::Random, 1);
+    assert!(
+        r != vec![0; BLOCK_SIZE] && r != tagged(2),
+        "skräp ska varken vara nollor eller gammalt"
+    );
+    assert_eq!(run(DiscardMode::Random, 1), r, "samma frö, samma skräp");
+    assert_ne!(run(DiscardMode::Random, 2), r, "annat frö, annat skräp");
+}
+
+/// DFS-002: läget `Any` ger alla tre utfallen, och allt efter blockets egna versioner är skräp
+/// som inte går att förväxla med verklig data. Fröet skrivs ut vid fel.
+#[test]
+fn discard_any_mixes_outcomes() {
+    for seed in 0..4u64 {
+        let mut d = CrashDevice::new(64);
+        d.set_discard_seed(seed);
+        for b in 0..64 {
+            d.write(b, &tagged(b as u32 + 1)).unwrap();
+        }
+        d.discard(0, 64).unwrap();
+        let (mut zero, mut keep, mut junk) = (0, 0, 0);
+        for b in 0..64 {
+            let got = read_block(&mut d, b);
+            if got == vec![0; BLOCK_SIZE] {
+                zero += 1;
+            } else if got == tagged(b as u32 + 1) {
+                keep += 1;
+            } else {
+                junk += 1;
+            }
+        }
+        assert!(
+            zero > 5 && keep > 5 && junk > 5,
+            "seed={seed}: {zero}/{keep}/{junk}"
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,10 +303,25 @@ proptest! {
     /// varje block i avbilden måste vara det senast flushade innehållet eller en skrivning (eller
     /// discard) efter senaste lyckade flush. Med rivna skrivningar gäller det sektor för sektor.
     #[test]
-    fn crash_images_match_model(ops in arb_ops(), cut in 1..70u64, seed in any::<u64>()) {
+    fn crash_images_match_model(
+        ops in arb_ops(),
+        cut in 1..70u64,
+        seed in any::<u64>(),
+        mode in prop_oneof![
+            Just(DiscardMode::Zeroes),
+            Just(DiscardMode::Keep),
+            Just(DiscardMode::Random),
+            Just(DiscardMode::Any),
+        ],
+    ) {
         const N: u64 = 12;
         let mut d = CrashDevice::new(N);
+        d.set_discard_mode(mode);
+        d.set_discard_seed(seed);
         d.cut_power_after(cut);
+        // Block vars innehåll modellen inte kan veta (discard i läge Random/Any som klippte
+        // strömmen, så att innehållet inte gick att läsa). De hoppas över.
+        let mut unknown = std::collections::BTreeSet::new();
         let zero = vec![0; BLOCK_SIZE];
         let mut durable: Vec<Vec<u8>> = vec![zero.clone(); N as usize];
         let mut latest = durable.clone();
@@ -263,9 +339,29 @@ proptest! {
                     r
                 }
                 Op::Discard(b) => {
+                    let before = latest[b as usize].clone();
                     let r = d.discard(b, 1);
-                    since.entry(b).or_default().push(zero.clone());
-                    latest[b as usize] = zero.clone();
+                    let after = match (r, mode) {
+                        (Ok(()), _) => Some(read_block(&mut d, b)),
+                        (_, DiscardMode::Zeroes) => Some(zero.clone()),
+                        (_, DiscardMode::Keep) => Some(before.clone()),
+                        _ => None,
+                    };
+                    match after {
+                        Some(a) => {
+                            // Lägena Zeroes och Keep är exakta, oavsett vad simulatorn säger.
+                            match mode {
+                                DiscardMode::Zeroes => prop_assert_eq!(&a, &zero),
+                                DiscardMode::Keep => prop_assert_eq!(&a, &before),
+                                _ => {}
+                            }
+                            since.entry(b).or_default().push(a.clone());
+                            latest[b as usize] = a;
+                        }
+                        None => {
+                            unknown.insert(b);
+                        }
+                    }
                     r
                 }
                 Op::Flush => {
@@ -285,7 +381,7 @@ proptest! {
         for torn in [false, true] {
             for _ in 0..8 {
                 let img = d.crash_image(&mut rng, torn);
-                for b in 0..N {
+                for b in (0..N).filter(|b| !unknown.contains(b)) {
                     let mut allowed = vec![durable[b as usize].clone()];
                     allowed.extend(since.get(&b).cloned().unwrap_or_default());
                     let got = img.block(b);
@@ -328,6 +424,45 @@ fn fault_read_and_write_errors() {
     d.clear();
     d.write(3, &data).unwrap();
     assert_eq!(read_block(&mut d, 4), tagged(4));
+}
+
+/// DFS-003: delvis skrivning. Blocken före det trasiga landar, det trasiga och resten gör det
+/// inte, och felet pekar ut rätt block.
+#[test]
+fn fault_partial_write() {
+    let mut d = FaultDevice::new(MemDevice::new(8));
+    let data: Vec<u8> = (1..=4).flat_map(tagged).collect();
+    d.fail_writes_partial(4);
+    assert_eq!(d.write(2, &data), Err(IoError::Medium { block: 4 }));
+    assert_eq!(d.inner().block(2), &tagged(1)[..]);
+    assert_eq!(d.inner().block(3), &tagged(2)[..]);
+    assert_eq!(d.inner().block(4), &[0; BLOCK_SIZE][..]);
+    assert_eq!(d.inner().block(5), &[0; BLOCK_SIZE][..]);
+    // Felet först i anropet: inget landar.
+    assert_eq!(
+        d.write(4, &data[..BLOCK_SIZE]),
+        Err(IoError::Medium { block: 4 })
+    );
+    assert_eq!(d.inner().block(4), &[0; BLOCK_SIZE][..]);
+    // Det lägsta trasiga blocket avgör, även när ett odelbart fel finns längre fram.
+    let mut m = FaultDevice::new(MemDevice::new(8));
+    m.fail_writes_partial(3);
+    m.fail_writes(5);
+    assert_eq!(m.write(2, &data), Err(IoError::Medium { block: 3 }));
+    assert_eq!(m.inner().block(2), &tagged(1)[..]);
+    assert_eq!(m.inner().block(3), &[0; BLOCK_SIZE][..]);
+}
+
+/// DFS-003 över en cachad enhet: det som landade före felet är oflushat och kan försvinna eller
+/// finnas kvar efter ett avbrott, precis som vanliga skrivningar.
+#[test]
+fn fault_partial_write_on_crash_device() {
+    let mut d = FaultDevice::new(CrashDevice::new(8));
+    let data: Vec<u8> = (1..=3).flat_map(tagged).collect();
+    d.fail_writes_partial(3);
+    assert_eq!(d.write(1, &data), Err(IoError::Medium { block: 3 }));
+    assert_eq!(d.inner().pending_blocks(), 2);
+    assert_eq!(d.inner().possible_versions(3), vec![vec![0; BLOCK_SIZE]]);
 }
 
 #[test]

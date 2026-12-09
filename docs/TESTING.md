@@ -218,11 +218,18 @@ bli halvskrivet sektor för sektor (512 byte).
   lämna efter sig: allt flushat finns kvar, varje block som skrivits sedan dess har någon av sina
   versioner, och med rivna skrivningar blandas ungefär vart fjärde sådant block sektor för sektor.
   Avbilden kan bli en ny `CrashDevice`, så att avbrott *under återhämtning* också kan testas.
-- **`FaultDevice`** ger läsfel, skrivfel och tyst korruption (bitflippar vid läsning).
+  Ett kastat block (discard/TRIM) får nollor, behåller sitt gamla innehåll eller får
+  pseudoslumpat skräp (`DiscardMode` Zeroes/Keep/Random). Standard är `Any`, där varje block
+  får ett av de tre för sig, så att inget test kan luta sig mot nollor efter TRIM (DFS-002).
+- **`FaultDevice`** ger läsfel, skrivfel och tyst korruption (bitflippar vid läsning). Ett skrivfel
+  är antingen odelbart (`fail_writes`: inget i anropet skrivs) eller delvis (`fail_writes_partial`:
+  blocken före det trasiga skrivs, sedan kommer `IoError::Medium`, DFS-003).
 - **`CountingDevice`** räknar läsningar, skrivningar, flush och TRIM. Skrivförstärkningen anges i
   tusendelar (heltal, så att budgeten blir exakt på alla maskiner) och får en budget när det finns
   ett filsystem att mäta (DFS.md).
 - Slumpen kommer från ett frö (`SimRng`, inte kryptografisk), så varje fel går att återskapa.
+  Även skräpet efter discard kommer från ett frö (`set_discard_seed`). Tester som slumpar skriver
+  ut fröet i felmeddelandet; proptest skriver ut sina indata (fröet ingår) vid fel.
 
 Simulatorn testas själv mot en oberoende modell (`dfs/tests/dev.rs`): slumpade arbetslaster med
 avbrott vid slumpade punkter får bara ge tillåtna block (sektor för sektor med rivna skrivningar),
@@ -247,6 +254,13 @@ snäll simulator skulle annars låta filsystemets tester gå igenom utan att bev
 
 Testerna är kontrollerade med avsiktliga fel: utan första flush i bekräftelsen, eller utan
 nollställningen av etiketterna, fäller de.
+
+**Utrymmesallokeringen** (`dfs/tests/space.rs`): slumpade allokeringar, frigöringar (även av
+pekare från disken), bekräftelser och TRIM jämförs efter varje steg med en modell med ett
+tillstånd per block: exakt samma lediga områden, aldrig överlappande allokeringar, frigjorda block
+tillbaka exakt efter 32 bekräftade transaktioner, block i TRIM-kön aldrig allokerbara. Dessutom
+dubbelfrigöring, fel ordning, ombyggnad vid montering och att allokeringar i följd ligger i följd.
+Kontrollerat med avsiktliga fel (för kort fördröjning, ingen sammanslagning): testerna fäller.
 
 Kvar: miljontals slumpade operationer, fulla diskar och korrupta block i träd, när träd och
 allokering finns.
