@@ -59,3 +59,10 @@ path = "fuzz_targets/fs_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dir_ops"
+path = "fuzz_targets/dir_ops.rs"
+test = false
+doc = false
+bench = false

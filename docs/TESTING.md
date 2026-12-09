@@ -211,7 +211,7 @@ Formatet (`dfs/tests/format.rs`, se [DFS_FORMAT.md](DFS_FORMAT.md)):
   får aldrig ge panik, och allt som godtas kodas om till exakt samma byte.
 
 **Fuzzning** (`dfs/fuzz/`, cargo-fuzz och libFuzzer, kräver nightly). Ett eget paket med egen
-låsfil, så att biblioteket självt bara behöver stabil Rust. Fem mål:
+låsfil, så att biblioteket självt bara behöver stabil Rust. Sju mål:
 
 - `format_roundtrip`: etikett, överblock och blockpekare. Checksumman räknas om före avkodningen.
   Allt som godtas måste koda tillbaka till exakt samma byte.
@@ -223,6 +223,8 @@ låsfil, så att biblioteket självt bara behöver stabil Rust. Fem mål:
   och används. Monteras den måste innehållet vara en bekräftad transaktion.
 - `forged_tree`: ett träd av godtyckliga noder där alla checksummor stämmer, som på en avsiktligt
   skriven disk. Nycklar i fel ordning mellan noder, delade barn, olika djup. Inget får ge panik.
+- `fs_ops`: filoperationer mot en modell (se "Filer" nedan).
+- `dir_ops`: katalogoperationer med godtyckliga namn och sökvägar (se "Kataloger" nedan).
 
 Kör lokalt: `cd dfs/fuzz && cargo +nightly fuzz run <mål> -- -max_total_time=600`. CI-jobbet
 `fuzz` kör först de sparade regressionsindata (`dfs/fuzz/regressions/<mål>/`) och sedan 60
@@ -401,6 +403,33 @@ Kontrollerat med avsiktliga fel: avkortning som lämnar kvar slutet av ett styck
 hela stycket, en snabbväg som tappar slutet av ett stycke, borttagning som lämnar datat,
 huvudposten som aldrig skrivs och ingen kontroll av styckets längd. Varje fel fäller minst ett
 test. Fuzzmålet `fs_ops` gör samma operationer på en liten enhet så att utrymmet tar slut.
+
+**Kataloger** (steg 7c, `dfs/tests/dirs.rs`):
+
+- `dirs_match_model` (proptest): skapa filer och kataloger, länka, ta bort, byta namn (även över
+  befintliga namn och mellan kataloger), skriva, bekräfta och montera om, mot en modell av
+  trädet. En operation som modellen säger ska misslyckas ska ge fel och inte ändra något; efter
+  varje operation jämförs hela trädet, varje fils `nlink` och varje katalogs förälder.
+- `root_exists_and_survives_reopen`, `mkdir_create_lookup_resolve`, `name_rules`,
+  `hard_links_and_unlink`, `rmdir_rules`, `rename_rules`: grundfall och felfall, bland annat att
+  en katalog inte kan flyttas in i sitt eget delträd och att ett namn för en fil med flera namn
+  inte tar bort filen.
+- `dirent_layout_matches_spec`, `forged_entries_are_errors`: hinkens byte-positioner låses mot
+  DFS_FORMAT.md; förfalskade hinkar (fel hash, fel ordning, fel typ, objekt utan inod eller med
+  `nlink` 0) ger `InvalidDirent` och ingen panik, och en föräldracykel stoppas.
+  `unknown_name_policy_is_refused`: en okänd namnpolicy monteras inte. Enhetstestet `bucket_with_collisions` prövar
+  hinkar med flera namn med en konstant hash.
+- `power_cut_at_every_point_with_dirs`: strömavbrott vid varje anrop medan kataloger skapas,
+  flyttas och tas bort, med TRIM. Efter montering är hela trädet exakt den bekräftade eller den
+  pågående transaktionens; ett avbrott medan filsystemet skapas ger ett tomt filsystem eller inget.
+
+Kontrollerat med avsiktliga fel: ingen kontroll av flytt in i eget delträd, `rmdir` och
+`rename` över en katalog som inte är tom, ingen korskontroll av postens typ mot inoden, `nlink`
+som inte räknas ned eller upp, en ersatt fil vars `nlink` inte räknas ned, och föräldraposten som
+inte uppdateras vid flytt. Varje fel fäller minst ett test. Fuzzmålet `dir_ops` kontrollerar
+efter varje operation att trädet är konsistent (varje katalog nås en gång, föräldrar och `nlink`
+stämmer), att en avvisad operation inte ändrat något och att ommontering efter slut på utrymme ger
+senast bekräftade transaktion.
 
 ## Unsafe-granskning (K5)
 
