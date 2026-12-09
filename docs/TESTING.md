@@ -297,8 +297,10 @@ varandra; båda borta fäller).
 nod vars barn är trasigt, och monteringen måste gå förbi alla tre; en rotpekare med `psize` större
 än ett block avvisas före läsning (gav panik); en rotpekare vars första kopia pekar in i
 överblocksringen ger noll skrivningar vid montering och lämnar ringen orörd (lagningen skrev
-tidigare över den). Kontrollerat med avsiktliga fel: den gamla "redan besökt"-regeln och en
-borttagen pekarkontroll fäller testen.
+tidigare över den). Skrubbning (DFS-010): bara reservkopian trasig hittas och lagas (Johns
+variant av lagningstestet), rapporteras utan skrivning på en skrivskyddad pool, och en nod utan
+hel kopia stoppar inte resten. Kontrollerat med avsiktliga fel: den gamla "redan besökt"-regeln,
+en borttagen pekarkontroll och skrubbning som slutar vid första hela kopian fäller testen.
 
 **B-trädet** (`dfs/tests/tree.rs`):
 

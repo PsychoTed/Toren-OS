@@ -726,3 +726,67 @@ fn node_pointer_outside_data_region_is_never_repaired() {
         &ring_before[..]
     );
 }
+
+// ---------------------------------------------------------------- DFS-010
+
+/// DFS-010 (Johns variant av lagningstestet): bara den andra kopian av en nod är trasig.
+/// Monteringen och vanliga läsningar läser bara tills en kopia stämmer och märker inget. Det är
+/// avsiktligt (det dubblar inte varje läsning); skrubbningen läser båda, hittar felet och lagar.
+#[test]
+fn scrub_finds_and_repairs_bad_second_copy() {
+    let (dev, m, _, root) = small_tree();
+    let mut img = dev.into_image();
+    let leaf = children(&img, &root)[1];
+    let a1 = leaf.addr1.block as usize * BLOCK_SIZE;
+    img[a1 + 200] ^= 0x01;
+    let (mut t, _) = Tree::open(MemDevice::from_image(img).unwrap(), false).unwrap();
+    assert_same(&mut t, &m);
+    assert_eq!(
+        t.stats().repaired,
+        0,
+        "vanlig läsning ska inte läsa reservkopian"
+    );
+    let r = t.scrub().unwrap();
+    assert_eq!((r.bad_copies, r.repaired, r.unreadable), (1, 1, 0), "{r:?}");
+    assert!(r.nodes > 2);
+    // Kopian är lagad på disken, och en ny skrubbning hittar inget.
+    let r2 = t.scrub().unwrap();
+    assert_eq!((r2.bad_copies, r2.repaired), (0, 0), "{r2:?}");
+    let img = t.into_device().into_image();
+    let a0 = leaf.addr0.block as usize * BLOCK_SIZE;
+    assert_eq!(img[a0..a0 + BLOCK_SIZE], img[a1..a1 + BLOCK_SIZE]);
+}
+
+/// DFS-010 på en skrivskyddad pool: felet rapporteras men lagas inte, och inget skrivs.
+#[test]
+fn scrub_on_read_only_pool_reports_without_writing() {
+    let (mut dev, _, txg, root) = small_tree();
+    put_ro_ub(&mut dev, txg + 1, Some(root));
+    let mut img = dev.into_image();
+    img[root.addr1.block as usize * BLOCK_SIZE + 50] ^= 0x80;
+    let dev = CountingDevice::new(MemDevice::from_image(img).unwrap());
+    let (mut t, _) = Tree::open(dev, false).unwrap();
+    let r = t.scrub().unwrap();
+    assert_eq!((r.bad_copies, r.repaired), (1, 0), "{r:?}");
+    assert_eq!(t.pool().device_ref().stats().writes, 0);
+}
+
+/// DFS-010: en nod där båda kopiorna är trasiga stoppar inte skrubbningen av resten av trädet.
+/// Skadan görs efter monteringen (annars skulle monteringen gå tillbaka till ett äldre träd).
+#[test]
+fn scrub_counts_unreadable_nodes_and_continues() {
+    let (dev, _, _, root) = small_tree();
+    let kids = children(dev.image(), &root);
+    let (dead, other) = (kids[0], kids[1]);
+    let (mut t, _) = Tree::open(dev, false).unwrap();
+    let dev = t.pool().device_mut().unwrap();
+    for a in [dead.addr0.block, dead.addr1.block, other.addr1.block] {
+        let mut b = vec![0u8; BLOCK_SIZE];
+        dev.read(a, &mut b).unwrap();
+        b[10] ^= 0x01;
+        dev.write(a, &b).unwrap();
+    }
+    let r = t.scrub().unwrap();
+    assert_eq!((r.unreadable, r.bad_copies, r.repaired), (1, 3, 1), "{r:?}");
+    assert!(r.nodes > kids.len() as u64);
+}

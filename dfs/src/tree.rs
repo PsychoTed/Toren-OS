@@ -102,6 +102,8 @@ impl std::error::Error for TreeError {}
 pub struct TreeStats {
     /// Kopior som lagats vid läsning.
     pub repaired: u64,
+    /// Kopior som visade sig trasiga (fel vid läsning eller fel checksumma), lagade eller inte.
+    pub bad_copies: u64,
     /// Noder som skrivits (varje nod räknas en gång, två block).
     pub nodes_written: u64,
     /// Block som kastats med TRIM.
@@ -119,12 +121,27 @@ pub struct TreeOpenReport {
     pub rewound: u32,
 }
 
+/// Vad en skrubbning hittade ([`Tree::scrub`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrubReport {
+    /// Noder som kontrollerades.
+    pub nodes: u64,
+    /// Trasiga kopior som hittades (läsfel eller fel checksumma).
+    pub bad_copies: u64,
+    /// Av dem: lagade (bara när poolen får skrivas).
+    pub repaired: u64,
+    /// Noder där ingen kopia gick att läsa. Deras delträd kunde inte kontrolleras.
+    pub unreadable: u64,
+}
+
 /// Räknare plus om läsningar får laga trasiga kopior. Lagning är en skrivning, så den görs bara
 /// när poolen får skrivas (DFS-006).
 #[derive(Debug)]
 struct Reads {
     stats: TreeStats,
     repair: bool,
+    /// Läs alla kopior, inte bara fram till första hela (skrubbning, DFS-010).
+    check_all: bool,
     /// Poolens dataområde. Trädnoder får bara ligga här, så en pekare utanför det (t.ex. in i
     /// etiketten eller ringen) avvisas innan något läses eller lagas (DFS-009).
     data: Region,
@@ -323,7 +340,9 @@ fn read_verified<D: BlockDevice>(
         if a.is_none() {
             continue;
         }
-        if good.is_some() {
+        // Vanliga läsningar slutar vid första hela kopian. En trasig reservkopia hittas därför
+        // bara av skrubbning (`check_all`), som läser båda (DFS-010).
+        if good.is_some() && !stats.check_all {
             break;
         }
         let mut buf = [0u8; BLOCK_SIZE];
@@ -331,11 +350,12 @@ fn read_verified<D: BlockDevice>(
             && dev.read(a.block, &mut buf).is_ok()
             && sha384_trunc128(&buf[..p.psize as usize]) == p.cksum;
         if ok {
-            good = Some(buf);
+            good.get_or_insert(buf);
         } else {
             bad.push(a);
         }
     }
+    stats.stats.bad_copies += bad.len() as u64;
     let buf = good.ok_or(TreeError::Corrupt {
         block: p.addr0.block,
     })?;
@@ -538,6 +558,7 @@ impl<D: BlockDevice> Tree<D> {
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
+                check_all: false,
                 data: pool_data,
             },
         })
@@ -554,6 +575,7 @@ impl<D: BlockDevice> Tree<D> {
         let mut stats = Reads {
             stats: TreeStats::default(),
             repair: false,
+            check_all: false,
             data: pool.label().geometry.data,
         };
         let ring: Vec<_> = pool.ring().to_vec();
@@ -746,6 +768,33 @@ impl<D: BlockDevice> Tree<D> {
         Ok(txg)
     }
 
+    /// Skrubbning (DFS-010): läser **båda** kopiorna av varje nod i det senast bekräftade trädet,
+    /// kontrollerar checksummorna och lagar en trasig kopia från den hela (bara när poolen får
+    /// skrivas). Vanliga läsningar och monteringen läser bara tills en kopia stämmer, så en trasig
+    /// reservkopia märks först här. Ändringar som inte bekräftats berörs inte.
+    ///
+    /// Kostnaden är en läsning av två block per nod i trädet, så skrubbning körs när systemet
+    /// väljer (t.ex. schemalagt), inte vid varje montering.
+    pub fn scrub(&mut self) -> Result<ScrubReport, TreeError> {
+        let before = self.stats.stats;
+        let mut report = ScrubReport::default();
+        if let Some(root) = self.pool.root() {
+            self.stats.repair = self.pool.check_writable().is_ok();
+            self.stats.check_all = true;
+            let r = scrub_in(
+                self.pool.device_unchecked(),
+                &root,
+                &mut self.stats,
+                &mut report,
+            );
+            self.stats.check_all = false;
+            r?;
+        }
+        report.bad_copies = self.stats.stats.bad_copies - before.bad_copies;
+        report.repaired = self.stats.stats.repaired - before.repaired;
+        Ok(report)
+    }
+
     /// Räknare.
     pub fn stats(&self) -> TreeStats {
         self.stats.stats
@@ -823,6 +872,31 @@ fn scan_in<D: BlockDevice>(
         Entries::Interior(e) => {
             for (_, c) in e {
                 scan_in(dev, c, out, stats)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scrub_in<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    stats: &mut Reads,
+    report: &mut ScrubReport,
+) -> Result<(), TreeError> {
+    report.nodes += 1;
+    let node = match load(dev, p, stats) {
+        Ok(n) => n,
+        Err(TreeError::Corrupt { .. } | TreeError::InvalidNodePointer { .. }) => {
+            report.unreadable += 1;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if let Entries::Interior(e) = &node.entries {
+        for (_, c) in e {
+            if let Child::Clean(cp) = c {
+                scrub_in(dev, cp, stats, report)?;
             }
         }
     }

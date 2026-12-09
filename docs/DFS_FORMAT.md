@@ -201,6 +201,11 @@ kopian allokeras från en egen markör mitt i dataområdet, så att kopiorna ham
 Vid läsning används första kopian som stämmer med checksumman, och en trasig kopia lagas genom
 att den hela skrivs tillbaka.
 
+**Skrubbning (DFS-010).** Vanliga läsningar och monteringen läser bara tills en kopia stämmer,
+så en trasig reservkopia märks inte där. Skrubbning läser båda kopiorna av varje nod i det senast
+bekräftade trädet, rapporterar trasiga kopior och lagar dem när poolen får skrivas. Den körs när
+systemet väljer, inte vid varje montering: den kostar två blockläsningar per nod.
+
 **Montering med trasigt träd:** går trädet för det senaste överblocket inte att läsa helt
 (någon nod trasig i båda kopiorna eller med ogiltig pekare), används det senaste äldre
 överblocket vars träd är helt. Ett delträd som delas av flera transaktioner bedöms en gång, och
