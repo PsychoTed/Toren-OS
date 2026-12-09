@@ -5,6 +5,15 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Mätvärdeshistorik (0.3, steg 6)
+- `tests/metrics.tsv`: kärnans resursmått per PR eller version, incheckad så att långsam tillväxt
+  syns (CI-artefakter försvinner efter 30 dagar). Återskapad i efterhand från 0.2.1 till PR #14:
+  varje merge-commit byggd och testad, mätt med samma skript.
+- `make metrics` visar utvecklingen per mått (värde, skillnad, stapel, total förändring),
+  `make metrics-add LABEL=...` lägger till senaste mätningen. CI påminner (`::notice`) om storleken
+  skiljer sig från sista raden, men underkänner inte.
+- Mätningen är utbruten till `tests/measure.sh`, som både budgeten och historiken använder.
+
 ### Flera kärnor (0.3, steg 5)
 - **SMP:** alla kärnor startas (högst 16) via Limine, med egen GDT/TSS, IST-stack, LAPIC-timer och
   per-CPU-data (GS-basen). Överskjutande kärnor parkeras och startas aldrig (DOS-012). Ny händelse

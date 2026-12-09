@@ -87,6 +87,27 @@ Värdet efter självtestet loggas också (`when=after_selftest`). Där syns att 
 3 MiB under testet och inte lämnar tillbaka minnet: heapen krymper aldrig i dag. Det är känt och
 tas med slab-cacharna.
 
+## Mätvärdeshistorik
+
+Budgeten säger om ett värde är för stort i dag. Historiken visar hur det har vuxit över tid, så att
+långsam tillväxt syns innan den når en gräns. Den ligger i `tests/metrics.tsv`, en rad per PR eller
+version, och är incheckad (CI-artefakter försvinner efter 30 dagar).
+
+- `make test` mäter (`tests/measure.sh`, samma mätning som budgeten) och sparar i
+  `build/test/metrics.txt`.
+- `make metrics-add LABEL="PR #15"` lägger till mätningen som en ny rad. Det görs i varje PR som
+  ändrar kärnan, i samma commit som ändringen. Kolumnen `commit` är den commit som mättes, med `+`
+  om kärnan hade ändringar som checkades in i samma PR.
+- `make metrics` visar utvecklingen per mått: värde, skillnad mot förra raden, en stapel och total
+  förändring. `make metrics KEYS="text_kib bss_kib"` väljer mått.
+- CI jämför mätningen med sista raden (`tests/metrics.py check`). Skiljer sig storleken ges en
+  `::notice` som påminnelse. Det underkänner inte: en PR som bara ändrar dokument behöver ingen rad.
+  RAM jämförs inte där, eftersom det varierar några KiB mellan körningar.
+
+Raderna före 0.3 steg 6 är återskapade i efterhand: varje merge-commit byggd och testad med sina egna
+tester och mätt med dagens `tests/measure.sh`. Före PR #7 fanns inga tester, så för 0.2.1 finns
+bara storlekarna.
+
 ## Testområden
 
 | Område | Vad som ska verifieras | Från version |
