@@ -44,6 +44,17 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - **Storlek:** kärnan 252 → 256 KiB, exakt på den gamla hårda gränsen. **Budgeten reviderad**
   (Johns beslut): `kernel_kib` mjuk 300, hård 384 KiB (var 230/256). RAM-gränserna oförändrade.
 
+### Dokumentation: realtid och ljud (ADR-0018)
+- **ADR-0018:** professionellt låglatensljud är ett långsiktigt arkitekturmål. Kärnan ska inte
+  omöjliggöra det: schemaläggningsklasser med realtid som capability och takgräns, prioritetsarv,
+  låst minne, högupplösta timers, affinitet, begränsad tid med avbrott avstängda, delade buffertar
+  utan kopiering och latensgränser för viloläge. Latens mäts i värsta fall, jitter och missade
+  deadlines.
+- **Färdplanen:** realtidsprimitiv i 0.5 (klasser, prioritetsarv) och 0.6 (timers, affinitet, låst
+  minne), ny 0.13 (USB) och 0.14 (ljud: ljudtjänst, USB Audio Class 2, MIDI), ASIO-brygga för Wine
+  under "senare", och ett avsnitt med utredningar (GPU före 0.12, ljud före 0.14).
+- ARCHITECTURE.md har ett kort realtidsavsnitt. Ingen kod.
+
 ### DFS: utrymmesallokering (steg 4)
 - `dfs::space::Allocator`: sammanhängande områden, next-fit (block som skrivs tillsammans hamnar
   i följd: sekventiella skrivningar och mindre fragmentering), sammanslagning av lediga områden.
