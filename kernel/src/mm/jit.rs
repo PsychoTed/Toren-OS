@@ -114,9 +114,16 @@ pub fn free(block: JitBlock) {
 
 impl JitBlock {
     /// Kopiera in maskinkod via den skrivbara vyn och gör den körbar.
-    pub fn write(&self, offset: usize, code: &[u8]) {
-        assert!(offset + code.len() <= self.len);
+    /// `Err(())` om koden inte ryms helt i blocket från `offset` (kontrollerad
+    /// addition: ingen överströmning, ingen panik).
+    pub fn write(&self, offset: usize, code: &[u8]) -> Result<(), ()> {
+        let end = offset.checked_add(code.len()).ok_or(())?;
+        if end > self.len {
+            return Err(());
+        }
+        // SAFETY: [offset, end) ligger inom blockets skrivbara vy (ovan).
         unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), self.rw.add(offset), code.len()) };
         arch::sync_icache(self.rx as u64 + offset as u64, code.len());
+        Ok(())
     }
 }

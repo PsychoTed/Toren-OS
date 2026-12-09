@@ -1,0 +1,284 @@
+//! Flera processorkärnor (SMP) på x86_64.
+//!
+//! - **Per-CPU-data** (`PerCpu`): en post per kärna i en statisk tabell.
+//!   GS-basen pekar på kärnans egen post, så `cpu_index()` är en enda
+//!   minnesläsning (`gs:[0]`). Ingen `swapgs` behövs förrän ring 3 finns.
+//! - **Start av övriga kärnor (AP)** via Limines MP-svar: kärnan får en adress
+//!   att hoppa till. Den kör då på Limines stack och sidtabeller, i
+//!   bootladdarens minne. Första som händer är därför att den byter till våra
+//!   sidtabeller och en egen stack. BSP väntar tills alla har lämnat
+//!   bootladdarens minne innan det återtas (`mm::reclaim_bootloader`).
+//! - **TLB-shootdown:** när en mappning tas bort (`paging::unmap`) måste
+//!   andra kärnor glömma den ur sina TLB:er. Avsändaren skickar ett IPI och
+//!   väntar tills alla bekräftat. Den som väntar (på bekräftelser eller på
+//!   ett lås, se `sync::Mutex`) hanterar samtidigt egna inkommande
+//!   förfrågningar (`poll`), annars kunde två kärnor vänta på varandra för
+//!   evigt med avbrott avstängda.
+
+use super::{apic, cpu, gdt, idt};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// Samma gräns som låsens per-CPU-tillstånd (`sync`): fler kärnor startas inte (DOS-012).
+pub const MAX_CPUS: usize = crate::sync::MAX_CPUS;
+
+/// Räknare för avbrott per kärna (`irq`).
+pub const IRQ_KINDS: [&str; 5] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious"];
+pub const IRQ_TIMER: usize = 0;
+pub const IRQ_KEYBOARD: usize = 1;
+pub const IRQ_COM1: usize = 2;
+pub const IRQ_TLB: usize = 3;
+pub const IRQ_SPURIOUS: usize = 4;
+
+#[repr(C)]
+pub struct PerCpu {
+    /// Måste ligga först: läses som `gs:[0]`.
+    index: u32,
+    pub lapic_id: AtomicU32,
+    pub online: AtomicBool,
+    pub irqs: [AtomicU64; IRQ_KINDS.len()],
+}
+
+impl PerCpu {
+    const fn new(index: u32) -> PerCpu {
+        PerCpu {
+            index,
+            lapic_id: AtomicU32::new(0),
+            online: AtomicBool::new(false),
+            irqs: [const { AtomicU64::new(0) }; IRQ_KINDS.len()],
+        }
+    }
+}
+
+static PERCPU: [PerCpu; MAX_CPUS] = {
+    let mut a = [const { PerCpu::new(0) }; MAX_CPUS];
+    let mut i = 0;
+    while i < MAX_CPUS {
+        a[i] = PerCpu::new(i as u32);
+        i += 1;
+    }
+    a
+};
+
+/// Antal kärnor som startats (inklusive BSP).
+static ONLINE: AtomicU32 = AtomicU32::new(1);
+/// Antal AP:er som lämnat bootladdarens minne (stack och sidtabeller).
+static LEFT_BOOTLOADER: AtomicU32 = AtomicU32::new(0);
+/// Antal AP:er som gått in i schemaläggaren (har sin tomgångstråd).
+static IN_SCHED: AtomicU32 = AtomicU32::new(0);
+
+/// Anropas av schemaläggaren när en AP har sin tomgångstråd. Efter det
+/// allokerar AP:n inget mer på egen hand under uppstarten.
+pub fn ap_in_scheduler() {
+    IN_SCHED.fetch_add(1, Ordering::Release);
+}
+
+const GS_BASE: u32 = 0xC000_0101;
+
+/// Sätt BSP:ns per-CPU-post. Körs tidigt (före allt som frågar `cpu_index`).
+pub fn init_bsp() {
+    cpu::wrmsr(GS_BASE, &PERCPU[0] as *const PerCpu as u64);
+    PERCPU[0].online.store(true, Ordering::Relaxed);
+    GS_READY.store(true, Ordering::Release);
+}
+
+/// Är GS-basen satt? Låsen (`sync`) frågar efter kärnans index redan innan
+/// `init_bsp` körts, och då finns bara BSP.
+static GS_READY: AtomicBool = AtomicBool::new(false);
+
+/// Den här kärnans index (0 = BSP).
+#[inline]
+pub fn cpu_index() -> usize {
+    if !GS_READY.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let i: u32;
+    // SAFETY: GS-basen pekar på en PerCpu-post (init_bsp / ap_main).
+    unsafe { core::arch::asm!("mov {:e}, gs:[0]", out(reg) i, options(nostack, readonly, preserves_flags)) };
+    i as usize
+}
+
+pub fn this_cpu() -> &'static PerCpu {
+    &PERCPU[cpu_index()]
+}
+
+pub fn count_irq(kind: usize) {
+    this_cpu().irqs[kind].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn online_count() -> usize {
+    ONLINE.load(Ordering::Acquire) as usize
+}
+
+/// Kärnor som är igång: (index, APIC-ID, avbrott per slag i `IRQ_KINDS`).
+pub fn cpus() -> impl Iterator<Item = (usize, u32, [u64; IRQ_KINDS.len()])> {
+    PERCPU.iter().enumerate().filter(|(_, p)| p.online.load(Ordering::Acquire)).map(|(i, p)| {
+        (i, p.lapic_id.load(Ordering::Relaxed), core::array::from_fn(|k| p.irqs[k].load(Ordering::Relaxed)))
+    })
+}
+
+/// Starta alla övriga kärnor och vänta (högst ~1 s) tills de lämnat
+/// bootladdarens minne. Returnerar antal kärnor som är igång.
+pub fn start_aps() -> usize {
+    PERCPU[0].lapic_id.store(apic::lapic_id(), Ordering::Relaxed);
+    let Some(mp) = crate::limine::MP.request.response() else { return 1 };
+    let mut started = 0u32;
+    let mut next = 1usize;
+    for info in mp.cpus() {
+        if info.lapic_id == mp.bsp_lapic_id {
+            continue;
+        }
+        if next >= MAX_CPUS {
+            park(info);
+            continue;
+        }
+        let p = &PERCPU[next];
+        p.lapic_id.store(info.lapic_id, Ordering::Relaxed);
+        // Stackar allokeras här, av BSP, där allt redan fungerar. De används så
+        // länge kärnan kör (startstacken blir kärnans tomgångstråd), därför
+        // `leak`. Finns det inte plats startas inte fler kärnor.
+        let Ok(stack) = crate::mm::stack::alloc(crate::sched::STACK_PAGES) else {
+            park(info);
+            continue;
+        };
+        let ist = match crate::mm::stack::alloc(4) {
+            Ok(ist) => ist,
+            Err(_) => {
+                crate::mm::stack::free(stack);
+                park(info);
+                continue;
+            }
+        };
+        AP_ARGS[next].stack.store(stack.leak(), Ordering::Relaxed);
+        AP_ARGS[next].ist.store(ist.leak(), Ordering::Relaxed);
+        // extra_argument är vårt att använda enligt protokollet. Kärnan läser
+        // det först efter goto_address (release nedan).
+        info.extra_argument.store(next as u64, Ordering::Relaxed);
+        info.goto_address.store(ap_entry as *const () as u64, Ordering::Release);
+        next += 1;
+        started += 1;
+    }
+    // Vänta tills alla lämnat bootladdarens minne.
+    let deadline = crate::time::ticks() + crate::time::HZ;
+    let leaving = started + PARKED.load(Ordering::Relaxed);
+    while LEFT_BOOTLOADER.load(Ordering::Acquire) < leaving && crate::time::ticks() < deadline {
+        core::hint::spin_loop();
+    }
+    BOOTLOADER_UNUSED.store(LEFT_BOOTLOADER.load(Ordering::Acquire) >= leaving, Ordering::Release);
+    // Och tills de som startade är klara (uppstarten ska vara avslutad när
+    // `BOOT_COMPLETE` loggas och testerna mäter minnet). Jämför med antalet vi
+    // startade, inte med `ONLINE`: en AP kan ha lämnat bootladdaren men ännu
+    // inte räknat upp `ONLINE`, och då skulle vi sluta vänta för tidigt.
+    while IN_SCHED.load(Ordering::Acquire) < started && crate::time::ticks() < deadline {
+        core::hint::spin_loop();
+    }
+    online_count()
+}
+
+/// Sant om alla AP:er hann lämna bootladdarens minne före tidsgränsen. Annars
+/// får minnet inte återtas: en sen AP kör kanske fortfarande på Limines stack.
+pub fn bootloader_memory_unused() -> bool {
+    BOOTLOADER_UNUSED.load(Ordering::Acquire)
+}
+
+static BOOTLOADER_UNUSED: AtomicBool = AtomicBool::new(true);
+
+/// En kärna vi inte använder (fler än `MAX_CPUS`, eller ingen plats för
+/// stackar) får inte stå kvar och vänta i bootladdarens minne, som snart
+/// återtas. Den byter till våra sidtabeller och stannar med avbrott avstängda.
+fn park(info: &'static crate::limine::MpInfo) {
+    info.goto_address.store(ap_park as *const () as u64, Ordering::Release);
+    PARKED.fetch_add(1, Ordering::Relaxed);
+}
+
+static PARKED: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn ap_park(_info: &'static crate::limine::MpInfo) -> ! {
+    cpu::write_cr3(super::paging::root_phys());
+    LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
+    loop {
+        // SAFETY: stoppar bara den här kärnan.
+        unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
+
+struct ApArgs {
+    stack: AtomicU64,
+    ist: AtomicU64,
+}
+
+static AP_ARGS: [ApArgs; MAX_CPUS] = [const { ApArgs { stack: AtomicU64::new(0), ist: AtomicU64::new(0) } }; MAX_CPUS];
+
+/// Här börjar en AP, på Limines stack och sidtabeller. Byt till våra så fort
+/// som möjligt och lämna aldrig något kvar i bootladdarens minne.
+extern "C" fn ap_entry(info: &'static crate::limine::MpInfo) -> ! {
+    let index = info.extra_argument.load(Ordering::Acquire) as usize;
+    // Samma CPU-inställningar som BSP före bytet: NX (sidtabellerna använder
+    // den) och PAT (bildbufferten är write-combining).
+    cpu::enable_nx();
+    cpu::set_pat(super::paging::PAT_VALUE);
+    cpu::write_cr3(super::paging::root_phys());
+    cpu::wrmsr(GS_BASE, &PERCPU[index] as *const PerCpu as u64);
+    let top = AP_ARGS[index].stack.load(Ordering::Relaxed);
+    super::switch_stack(top, ap_main)
+}
+
+extern "C" fn ap_main() -> ! {
+    let index = cpu_index();
+    LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
+    gdt::init_ap(AP_ARGS[index].ist.load(Ordering::Relaxed));
+    idt::load();
+    cpu::enable_protections();
+    apic::init_ap();
+    PERCPU[index].online.store(true, Ordering::Release);
+    ONLINE.fetch_add(1, Ordering::AcqRel);
+    crate::sched::ap_idle()
+}
+
+// ---- TLB-shootdown ----
+
+/// Pågående förfrågan: adressintervall och vilka kärnor som inte bekräftat.
+static TLB_BUSY: AtomicBool = AtomicBool::new(false);
+static TLB_START: AtomicU64 = AtomicU64::new(0);
+static TLB_PAGES: AtomicU64 = AtomicU64::new(0);
+static TLB_PENDING: AtomicU64 = AtomicU64::new(0);
+
+/// Låt alla andra kärnor glömma `pages` sidor från `start` ur sina TLB:er.
+/// Den egna kärnan har redan gjort det (`invlpg` i `unmap`).
+pub fn tlb_shootdown(start: u64, pages: u64) {
+    if online_count() < 2 {
+        return;
+    }
+    let me = cpu_index();
+    while TLB_BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        poll();
+        core::hint::spin_loop();
+    }
+    let mut mask = 0u64;
+    for (i, p) in PERCPU.iter().enumerate() {
+        if i != me && p.online.load(Ordering::Acquire) {
+            mask |= 1 << i;
+        }
+    }
+    TLB_START.store(start, Ordering::Relaxed);
+    TLB_PAGES.store(pages, Ordering::Relaxed);
+    TLB_PENDING.store(mask, Ordering::Release);
+    apic::send_ipi_all_but_self(super::irq::VEC_TLB);
+    while TLB_PENDING.load(Ordering::Acquire) != 0 {
+        core::hint::spin_loop();
+    }
+    TLB_BUSY.store(false, Ordering::Release);
+}
+
+/// Hantera en väntande shootdown-förfrågan till den här kärnan, om det finns
+/// en. Anropas från IPI:t och från alla väntslingor med avbrott avstängda.
+pub fn poll() {
+    let bit = 1u64 << cpu_index();
+    if TLB_PENDING.load(Ordering::Acquire) & bit == 0 {
+        return;
+    }
+    let start = TLB_START.load(Ordering::Relaxed);
+    for i in 0..TLB_PAGES.load(Ordering::Relaxed) {
+        cpu::invlpg(start + i * 4096);
+    }
+    TLB_PENDING.fetch_and(!bit, Ordering::AcqRel);
+}

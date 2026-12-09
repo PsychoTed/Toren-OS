@@ -5,44 +5,53 @@
 //!   räknar utan att lämna ifrån sig CPU:n kan inte stoppa de andra.
 //! - En tråd kan också lämna CPU:n själv (`yield_now`) eller sova
 //!   (`sleep_ms`), och då väcks den av timern.
-//! - **Tomgångstråden** kör bara när ingen annan kan köra, och sover med
-//!   `hlt` tills nästa avbrott.
+//! - **En gemensam kö för alla kärnor.** Varje kärna väljer nästa redo tråd
+//!   som ingen annan kärna kör. Enkelt och rättvist, men allt går genom ett
+//!   lås. Per-CPU-köer med lastbalansering är nästa steg när det behövs.
+//! - **En tomgångstråd per kärna** kör bara när inget annat kan köra, och
+//!   sover med `hlt` tills nästa avbrott. På BSP är det en egen tråd, på
+//!   övriga kärnor är det stacken kärnan startade på.
 //! - Tråden som startade kärnan (skalet) blir tråd 0, "main".
 //! - Varje tråd har en egen stack med skyddssida (`mm::stack`). En tråd som
-//!   avslutats städas bort senare av en annan tråd (`reap`, från tomgången
-//!   eller `spawn`): en tråd kan inte frigöra stacken den själv står på.
+//!   avslutats städas bort senare (`reap`): en tråd kan inte frigöra stacken
+//!   den själv står på.
 //!
-//! Låsning (en kärna): schemaläggarens data ändras bara med avbrott
-//! avstängda (`sync::without_interrupts`), så timeravbrottet kan aldrig komma
-//! mitt i en ändring. Med SMP (nästa steg) behövs ett riktigt lås också.
+//! **Låsning mellan kärnor (DOS-003).** Schemaläggarens data skyddas av ett
+//! spinnlås (`G.lock`) som bara tas med avbrott avstängda, alltså både lås
+//! och lokalt avbrottsskydd: annars kunde timeravbrottet på samma kärna
+//! försöka ta låset som den avbrutna tråden håller. Vid ett trådbyte hålls
+//! låset *över* själva bytet och släpps av tråden som tar över
+//! (`finish_switch`). Fram till dess är den gamla tråden markerad `on_cpu`,
+//! så ingen annan kärna kan välja den innan dess register är sparade, och
+//! `reap` kan inte frigöra dess stack.
 //!
-//! **Regler** (se också `sync`):
-//! - Kod som kör med avbrott avstängda får bara ta lås som också alltid tas
-//!   med avbrott avstängda (`sync::Mutex` gör det). Därför frigörs stackar
-//!   (sidtabeller, sidallokatorn) aldrig inne i schemaläggningen, utan i
-//!   `reap` med avbrott påslagna.
+//! **Regler** (se också `sync` och ARCHITECTURE.md, Synkronisering):
+//! - Låsordning: `G.lock` först. Med `G.lock` taget tas inga andra lås, och
+//!   ingenting allokeras (DOS-011): trådtabellen har `MAX_THREADS` platser
+//!   och allokeras en gång i `init`.
+//! - Stackar (sidtabeller, sidallokatorn) frigörs aldrig inne i
+//!   schemaläggningen, utan i `reap` med avbrott påslagna, och bara för en
+//!   tråd som är död och inte körs på någon kärna (`on_cpu`), dubbelkollat
+//!   mot alla kärnors `current` och `prev` (`stack_violations`).
 //! - Frivilliga trådbyten (`yield_now`, `sleep_ms`, `exit`) med ett lås
 //!   hållet stoppar kärnan (`sync::assert_may_schedule`, DOS-009).
-//! - **Ingen allokering med avbrott avstängda** (DOS-011): trådtabellen har
-//!   `MAX_THREADS` platser och allokeras en gång i `init`. Det som kan
-//!   allokera (stacken, trådens closure, listan i `list`) görs före eller
-//!   efter den avstängda delen.
 //! - Avbrottsnästlingen (`sync`) sparas per tråd över ett trådbyte.
 //!
 //! Inga prioriteter än. Det kommer när det finns processer att prioritera.
 
-use crate::arch::context;
+use crate::arch::{self, context};
 use crate::mm;
 use crate::sync;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Stackstorlek för kärntrådar (sidor à 4 KiB).
-const STACK_PAGES: u64 = 4;
-
+pub const STACK_PAGES: u64 = 4;
+const MAX_CPUS: usize = sync::MAX_CPUS;
 /// Högst så många trådar samtidigt (samma som antalet stackar).
 pub const MAX_THREADS: usize = mm::stack::MAX_STACKS;
+const NONE: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -80,14 +89,39 @@ struct Thread {
     state: State,
     /// Sparad stackpekare när tråden inte kör.
     rsp: u64,
-    /// Trådens stack, eller None för main (stacken som kärnan startade på,
-    /// som aldrig frigörs). Ägs av tråden och lämnas till `mm::stack::free`
-    /// först i `reap`, när tråden är död och inte kör.
+    /// Trådens stack, eller None om den inte ägs av schemaläggaren (kärnans
+    /// huvudstack och kärnornas startstackar, som aldrig frigörs). Lämnas
+    /// till `mm::stack::free` först i `reap`.
     stack: Option<mm::stack::KernelStack>,
     stack_pages: u64,
     /// Timertick som tråden kört.
     ticks: u64,
-    idle: bool,
+    /// Kärnan tråden körde på senast.
+    cpu: usize,
+    /// Körs (eller håller på att bytas ut) på någon kärna.
+    on_cpu: bool,
+    /// Tomgångstråd för den här kärnan.
+    idle_for: Option<usize>,
+    /// Får bara köra på den här kärnan.
+    pinned: Option<usize>,
+}
+
+impl Thread {
+    fn new(name: &'static str, state: State) -> Thread {
+        Thread {
+            id: 0,
+            name,
+            state,
+            rsp: 0,
+            stack: None,
+            stack_pages: 0,
+            ticks: 0,
+            cpu: arch::cpu_index(),
+            on_cpu: state == State::Running,
+            idle_for: None,
+            pinned: None,
+        }
+    }
 }
 
 struct Sched {
@@ -95,59 +129,162 @@ struct Sched {
     /// kvar på sin plats tills den städas bort, så adressen till dess
     /// `rsp`-fält står still under ett trådbyte.
     slots: Vec<Option<Thread>>,
-    current: usize,
+    /// Platserna efter den sista använda är tomma: sökningarna (under låset,
+    /// med avbrott avstängda) går bara hit, inte igenom alla `MAX_THREADS`.
+    used: usize,
     next_id: u64,
     switches: u64,
+    /// Senast valda plats (för round robin).
+    cursor: usize,
 }
 
-static mut SCHED: Sched = Sched { slots: Vec::new(), current: 0, next_id: 0, switches: 0 };
-static STARTED: AtomicBool = AtomicBool::new(false);
+/// Per kärna: platsen för tråden som kör och för tråden som just bytts ut.
+#[derive(Clone, Copy)]
+struct Cpu {
+    current: usize,
+    prev: usize,
+}
 
-/// Åtkomst till schemaläggarens data. Bara med avbrott avstängda. `f` får
-/// inte allokera eller ta lås som kan vänta länge.
-fn with<R>(f: impl FnOnce(&mut Sched) -> R) -> R {
+struct Global {
+    lock: AtomicBool,
+    sched: core::cell::UnsafeCell<Sched>,
+    cpus: core::cell::UnsafeCell<[Cpu; MAX_CPUS]>,
+}
+
+// SAFETY: allt nås bara med `lock` tagen och avbrott avstängda.
+unsafe impl Sync for Global {}
+
+static G: Global = Global {
+    lock: AtomicBool::new(false),
+    sched: core::cell::UnsafeCell::new(Sched { slots: Vec::new(), used: 0, next_id: 0, switches: 0, cursor: 0 }),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE }; MAX_CPUS]),
+};
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// Trådar som tagits ur tabellen men vars stack inte frigjorts än (`reap`
+/// på någon kärna håller på).
+static REAPING: AtomicUsize = AtomicUsize::new(0);
+/// Gånger `reap` hittade en död tråd som någon kärna fortfarande pekade på
+/// fast `on_cpu` var av. Ska alltid vara 0 (självtestet kontrollerar).
+static STACK_VIOLATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn lock() {
+    debug_assert!(!arch::interrupts_enabled());
+    while G.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        // Svara på andra kärnors förfrågningar (TLB-shootdown) medan vi väntar.
+        arch::smp_poll();
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock() {
+    G.lock.store(false, Ordering::Release);
+}
+
+/// Schemaläggarens data. Bara med låset taget.
+#[allow(clippy::mut_from_ref)]
+fn data() -> (&'static mut Sched, &'static mut [Cpu; MAX_CPUS]) {
+    // SAFETY: anroparen håller låset med avbrott avstängda.
+    unsafe { (&mut *G.sched.get(), &mut *G.cpus.get()) }
+}
+
+/// Kör `f` med låset taget och avbrott avstängda. `f` får inte allokera
+/// eller ta andra lås.
+fn with<R>(f: impl FnOnce(&mut Sched, &mut [Cpu; MAX_CPUS]) -> R) -> R {
     sync::without_interrupts(|| {
-        // SAFETY: en kärna och avbrott avstängda: ingen annan kan komma åt
-        // SCHED samtidigt (timeravbrottet är det enda andra stället).
-        f(unsafe { &mut *core::ptr::addr_of_mut!(SCHED) })
+        lock();
+        let (s, c) = data();
+        let r = f(s, c);
+        unlock();
+        r
     })
 }
 
 impl Sched {
-    fn cur(&mut self) -> &mut Thread {
-        self.slots[self.current].as_mut().expect("nuvarande tråd saknas")
+    /// Platserna som kan vara använda.
+    fn live(&self) -> &[Option<Thread>] {
+        &self.slots[..self.used]
+    }
+
+    fn live_mut(&mut self) -> &mut [Option<Thread>] {
+        &mut self.slots[..self.used]
+    }
+
+    /// Ta ut en tråd ur tabellen.
+    fn take(&mut self, i: usize) -> Option<Thread> {
+        let t = self.slots[i].take();
+        while self.used > 0 && self.slots[self.used - 1].is_none() {
+            self.used -= 1;
+        }
+        t
+    }
+
+    fn at(&mut self, i: usize) -> &mut Thread {
+        self.slots[i].as_mut().expect("tråd saknas")
+    }
+
+    /// Lägg in en tråd på en ledig plats. Ingen allokering.
+    fn insert(&mut self, mut t: Thread) -> Result<(u64, usize), Thread> {
+        let Some(i) = self.slots.iter().position(Option::is_none) else { return Err(t) };
+        self.used = self.used.max(i + 1);
+        t.id = self.next_id;
+        self.next_id += 1;
+        let id = t.id;
+        self.slots[i] = Some(t);
+        Ok((id, i))
     }
 }
 
-/// Starta schemaläggaren: den nuvarande tråden blir "main" (på kärnans
-/// stack om `main_stack_pages` sidor), och en tomgångstråd skapas.
+/// Starta schemaläggaren på BSP: den nuvarande tråden blir "main" (på
+/// kärnans stack om `main_stack_pages` sidor), och en tomgångstråd skapas.
 pub fn init(main_stack_pages: u64) {
     // Hela tabellen allokeras här, med avbrott påslagna.
     let mut slots = Vec::with_capacity(MAX_THREADS);
     slots.resize_with(MAX_THREADS, || None);
-    slots[0] = Some(Thread {
-        id: 0,
-        name: "main",
-        state: State::Running,
-        rsp: 0,
-        stack: None,
-        stack_pages: main_stack_pages,
-        ticks: 0,
-        idle: false,
-    });
-    with(|s| {
+    let mut main = Thread::new("main", State::Running);
+    main.stack_pages = main_stack_pages;
+    with(|s, c| {
         s.slots = slots;
-        s.current = 0;
-        s.next_id = 1;
+        let (_, i) = s.insert(main).ok().expect("tom tabell");
+        c[arch::cpu_index()].current = i;
     });
-    spawn_inner("idle", true, Box::new(|| {
-        loop {
-            reap();
-            crate::arch::wait_for_interrupt();
-        }
-    }))
-    .expect("ingen plats för tomgångstråden");
+    spawn_inner("idle/0", Some(0), Some(0), Box::new(|| idle_loop())).expect("ingen plats för tomgångstråden");
     STARTED.store(true, Ordering::Release);
+}
+
+/// En AP går in i schemaläggaren: stacken den startade på blir kärnans
+/// tomgångstråd. Kommer aldrig tillbaka.
+pub fn ap_idle() -> ! {
+    let cpu = arch::cpu_index();
+    let mut t = Thread::new(IDLE_NAMES[cpu.min(IDLE_NAMES.len() - 1)], State::Running);
+    t.idle_for = Some(cpu);
+    t.pinned = Some(cpu);
+    t.stack_pages = STACK_PAGES;
+    let placed = with(|s, c| match s.insert(t) {
+        Ok((_, i)) => {
+            c[cpu].current = i;
+            true
+        }
+        Err(_) => false,
+    });
+    if !placed {
+        // Ingen plats i tabellen: kärnan stannar utan att schemalägga.
+        arch::halt();
+    }
+    arch::smp::ap_in_scheduler();
+    context::enable_interrupts();
+    idle_loop()
+}
+
+const IDLE_NAMES: [&str; MAX_CPUS] = [
+    "idle/0", "idle/1", "idle/2", "idle/3", "idle/4", "idle/5", "idle/6", "idle/7", "idle/8", "idle/9", "idle/10",
+    "idle/11", "idle/12", "idle/13", "idle/14", "idle/15",
+];
+
+fn idle_loop() -> ! {
+    loop {
+        reap();
+        arch::wait_for_interrupt();
+    }
 }
 
 pub fn started() -> bool {
@@ -157,10 +294,20 @@ pub fn started() -> bool {
 /// Starta en ny kärntråd. Returnerar trådens id, eller fel om det inte finns
 /// plats för en tråd eller stack till (då körs `f` aldrig och släpps direkt).
 pub fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<u64, SpawnError> {
-    spawn_inner(name, false, Box::new(f))
+    spawn_inner(name, None, None, Box::new(f))
 }
 
-fn spawn_inner(name: &'static str, idle: bool, f: Box<dyn FnOnce() + Send>) -> Result<u64, SpawnError> {
+/// Som `spawn`, men tråden kör bara på kärna `cpu`.
+pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<u64, SpawnError> {
+    spawn_inner(name, None, Some(cpu), Box::new(f))
+}
+
+fn spawn_inner(
+    name: &'static str,
+    idle_for: Option<usize>,
+    pinned: Option<usize>,
+    f: Box<dyn FnOnce() + Send>,
+) -> Result<u64, SpawnError> {
     reap();
     // Stack och closure allokeras här, med avbrott påslagna. Misslyckas
     // stacken har inget annat ändrats.
@@ -169,19 +316,17 @@ fn spawn_inner(name: &'static str, idle: bool, f: Box<dyn FnOnce() + Send>) -> R
     let arg = Box::into_raw(Box::new(f));
     // SAFETY: stacken är nyss allokerad och mappad, och ingen annan använder den.
     let rsp = unsafe { context::init_stack(stack.top(), arg as u64) };
-    let thread = Thread { id: 0, name, state: State::Ready, rsp, stack: Some(stack), stack_pages: STACK_PAGES, ticks: 0, idle };
-    let placed = with(|s| {
-        let Some(i) = s.slots.iter().position(Option::is_none) else { return Err(thread) };
-        let id = s.next_id;
-        s.next_id += 1;
-        s.slots[i] = Some(Thread { id, ..thread });
-        Ok(id)
-    });
-    match placed {
-        Ok(id) => Ok(id),
-        Err(mut thread) => {
+    let mut t = Thread::new(name, State::Ready);
+    t.rsp = rsp;
+    t.stack = Some(stack);
+    t.stack_pages = STACK_PAGES;
+    t.idle_for = idle_for;
+    t.pinned = pinned;
+    match with(|s, _| s.insert(t)) {
+        Ok((id, _)) => Ok(id),
+        Err(mut t) => {
             // Tabellen full: lämna tillbaka det vi tog.
-            if let Some(stack) = thread.stack.take() {
+            if let Some(stack) = t.stack.take() {
                 mm::stack::free(stack);
             }
             // SAFETY: arg kommer från Box::into_raw ovan och har inte använts.
@@ -193,9 +338,10 @@ fn spawn_inner(name: &'static str, idle: bool, f: Box<dyn FnOnce() + Send>) -> R
 
 /// Där en ny tråd börjar (anropas från trampolinen i `arch::context`).
 pub extern "C" fn thread_entry(arg: u64) -> ! {
-    // En ny tråd har inga avbrottsskydd (det gamla tråden hade är sparat på
+    // En ny tråd har inga avbrottsskydd (den gamla trådens läge är sparat på
     // dess egen stack).
     sync::restore(sync::IrqSaved::FRESH);
+    finish_switch();
     context::enable_interrupts();
     // SAFETY: arg kommer från Box::into_raw i spawn_inner och används en gång.
     let f = unsafe { Box::from_raw(arg as *mut Box<dyn FnOnce() + Send>) };
@@ -206,10 +352,14 @@ pub extern "C" fn thread_entry(arg: u64) -> ! {
 /// Avsluta den nuvarande tråden.
 pub fn exit() -> ! {
     sync::assert_may_schedule();
-    with(|s| s.cur().state = State::Dead);
-    loop {
-        yield_now();
-    }
+    sync::without_interrupts(|| {
+        lock();
+        let (s, c) = data();
+        let cur = c[arch::cpu_index()].current;
+        s.at(cur).state = State::Dead;
+        schedule_locked();
+    });
+    unreachable!("död tråd kördes igen")
 }
 
 /// Lämna CPU:n till nästa tråd som kan köra. Får inte anropas med ett lås
@@ -217,7 +367,10 @@ pub fn exit() -> ! {
 pub fn yield_now() {
     if started() {
         sync::assert_may_schedule();
-        sync::without_interrupts(schedule);
+        sync::without_interrupts(|| {
+            lock();
+            schedule_locked();
+        });
     }
 }
 
@@ -237,11 +390,14 @@ pub fn sleep_ms(ms: u64) {
     let until = deadline_after_ms(ms);
     if !started() {
         while crate::time::ticks() < until {
-            crate::arch::wait_for_interrupt();
+            arch::wait_for_interrupt();
         }
         return;
     }
-    with(|s| s.cur().state = State::Sleeping(until));
+    with(|s, c| {
+        let cur = c[arch::cpu_index()].current;
+        s.at(cur).state = State::Sleeping(until);
+    });
     yield_now();
 }
 
@@ -253,7 +409,7 @@ pub fn wait() {
     if started() {
         sleep_ms(1);
     } else {
-        crate::arch::wait_for_interrupt();
+        arch::wait_for_interrupt();
     }
 }
 
@@ -262,76 +418,144 @@ pub fn on_timer() {
     if !started() {
         return;
     }
+    lock();
+    let (s, c) = data();
+    let cur = c[arch::cpu_index()].current;
+    if cur == NONE {
+        // Kärnan har inte gått in i schemaläggaren än.
+        unlock();
+        return;
+    }
     let now = crate::time::ticks();
-    // SAFETY: i avbrottet, avbrott avstängda.
-    let s = unsafe { &mut *core::ptr::addr_of_mut!(SCHED) };
-    s.cur().ticks += 1;
-    for t in s.slots.iter_mut().flatten() {
+    s.at(cur).ticks += 1;
+    for t in s.live_mut().iter_mut().flatten() {
         if let State::Sleeping(until) = t.state
             && now >= until
         {
             t.state = State::Ready;
         }
     }
-    schedule();
+    schedule_locked();
 }
 
-/// Välj nästa tråd och byt till den. Avbrott måste vara avstängda.
-fn schedule() {
-    // SAFETY: avbrott avstängda (se anroparna).
-    let s = unsafe { &mut *core::ptr::addr_of_mut!(SCHED) };
-    let n = s.slots.len();
-    let cur = s.current;
-    if s.cur().state == State::Running {
-        s.cur().state = State::Ready;
+/// Välj nästa tråd och byt till den. Låset ska vara taget (med avbrott
+/// avstängda). Släpps här, eller av tråden vi byter till (`finish_switch`).
+fn schedule_locked() {
+    let me = arch::cpu_index();
+    let (s, c) = data();
+    let cur = c[me].current;
+    if s.at(cur).state == State::Running {
+        s.at(cur).state = State::Ready;
     }
-    let ready = |t: &Option<Thread>| t.as_ref().is_some_and(|t| t.state == State::Ready && !t.idle);
-    // Round robin: nästa redo tråd efter den nuvarande, tomgång sist.
+    let n = s.used;
+    let runnable = |i: usize, t: &Thread| {
+        t.state == State::Ready && t.idle_for.is_none() && (!t.on_cpu || i == cur) && t.pinned.is_none_or(|p| p == me)
+    };
+    // Round robin: nästa redo tråd efter den senast valda, den egna
+    // tomgångstråden sist.
     let next = (1..=n)
-        .map(|i| (cur + i) % n)
-        .find(|&i| ready(&s.slots[i]))
-        .or_else(|| s.slots.iter().position(|t| t.as_ref().is_some_and(|t| t.idle)))
+        .map(|k| (s.cursor + k) % n)
+        .find(|&i| s.slots[i].as_ref().is_some_and(|t| runnable(i, t)))
+        .inspect(|&i| s.cursor = i)
+        .or_else(|| s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.idle_for == Some(me))))
         .unwrap_or(cur);
-    s.slots[next].as_mut().expect("vald tråd saknas").state = State::Running;
+    let next_t = s.at(next);
+    next_t.state = State::Running;
+    next_t.on_cpu = true;
+    next_t.cpu = me;
     if next == cur {
+        unlock();
         return;
     }
-    s.current = next;
     s.switches += 1;
-    let old = &mut s.cur_at(cur).rsp as *mut u64;
-    let new = s.cur_at(next).rsp;
-    // Avbrottsnästlingen hör till tråden: spara den här, på vår egen stack.
+    c[me].prev = cur;
+    c[me].current = next;
+    let old = &mut s.at(cur).rsp as *mut u64;
+    let new = s.at(next).rsp;
+    // Avbrottsnästlingen hör till tråden: spara den på vår egen stack.
     let irq = sync::save();
-    // SAFETY: `old` pekar in i en plats i tabellen som ligger kvar (döda
-    // trådar städas bara när de inte är den nuvarande), och `new` är sparad
-    // av switch/init_stack.
+    // SAFETY: `old` pekar in i en plats som ligger kvar (on_cpu skyddar den
+    // mot reap), och `new` är sparad av switch/init_stack.
     unsafe { context::switch(old, new) };
+    // Här fortsätter `cur` när någon kärna byter tillbaka till den.
     sync::restore(irq);
+    finish_switch();
 }
 
-impl Sched {
-    fn cur_at(&mut self, i: usize) -> &mut Thread {
-        self.slots[i].as_mut().expect("tråd saknas")
+/// Efter ett trådbyte: den gamla tråden är sparad och får väljas igen (eller
+/// städas om den är död). Släpper låset.
+fn finish_switch() {
+    let (s, c) = data();
+    let me = arch::cpu_index();
+    let prev = c[me].prev;
+    if prev != NONE {
+        s.at(prev).on_cpu = false;
+        c[me].prev = NONE;
     }
+    unlock();
 }
 
 /// Ta bort döda trådar och frigör deras stackar. Körs med avbrott påslagna
 /// (se reglerna överst).
 ///
 /// Ägarskapet för en stack lämnas till `mm::stack::free` bara när tråden är
-/// död *och* inte är den som kör: en tråd som just satt sig som död står
-/// fortfarande på sin stack tills den bytt bort sig själv.
+/// död *och* inte körs på någon kärna: en tråd som just satt sig som död står
+/// kvar på sin stack tills `finish_switch` på dess kärna nollställt `on_cpu`.
+/// Som extra kontroll får ingen kärna ha tråden som `current` eller `prev`.
 pub fn reap() {
     loop {
-        let dead = with(|s| {
-            let cur = s.current;
-            let i = s.slots.iter().enumerate().position(|(i, t)| i != cur && t.as_ref().is_some_and(|t| t.state == State::Dead))?;
-            s.slots[i].take()
+        let dead = with(|s, c| {
+            let i = s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.state == State::Dead && !t.on_cpu))?;
+            if c.iter().any(|c| c.current == i || c.prev == i) {
+                // Ska inte kunna hända: on_cpu och kärnornas pekare är oense.
+                // Frigör inte, räkna i stället (testet kräver 0).
+                STACK_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            REAPING.fetch_add(1, Ordering::AcqRel);
+            s.take(i)
         });
         let Some(mut t) = dead else { return };
         if let Some(stack) = t.stack.take() {
             mm::stack::free(stack);
         }
+        REAPING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Se `STACK_VIOLATIONS`.
+pub fn stack_violations() -> u64 {
+    STACK_VIOLATIONS.load(Ordering::Relaxed)
+}
+
+/// Står den nuvarande tråden på en stack som någon kärna kör? (Självtest:
+/// kontrollen i `reap` ska svara ja för den egna tråden.)
+pub fn current_is_in_use() -> bool {
+    with(|_, c| {
+        let me = c[arch::cpu_index()].current;
+        c.iter().any(|c| c.current == me)
+    })
+}
+
+/// Vänta (högst `ms` millisekunder) tills det finns exakt `threads` trådar
+/// och alla avslutade trådar är helt bortstädade, också de som en annan kärna
+/// håller på att städa. För tester som mäter minnet efteråt.
+pub fn wait_threads(threads: usize, ms: u64) -> bool {
+    let deadline = crate::time::ticks() + ms.div_ceil(1000 / crate::time::HZ);
+    loop {
+        reap();
+        let n = with(|s, _| s.live().iter().flatten().count());
+        if n == threads && REAPING.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        if crate::time::ticks() >= deadline {
+            return false;
+        }
+        // Sov i stället för yield_now: en tomgångstråd som avbröts mitt i
+        // `reap` får bara köra igen när den här kärnan inte har annat att
+        // göra. Med yield_now skulle vi välja oss själva igen och vänta på den
+        // för evigt.
+        sleep_ms(10);
     }
 }
 
@@ -343,26 +567,29 @@ pub struct Info {
     pub state: State,
     pub ticks: u64,
     pub stack_kib: u64,
+    pub cpu: usize,
 }
 
 pub fn list() -> Vec<Info> {
-    // Allokera före den avstängda delen, plats för alla (DOS-011).
+    // Allokera före den låsta delen, plats för alla (DOS-011).
     let mut out = Vec::with_capacity(MAX_THREADS);
-    with(|s| {
-        for t in s.slots.iter().flatten() {
-            out.push(Info {
-                id: t.id,
-                name: t.name,
-                state: t.state,
-                ticks: t.ticks,
-                stack_kib: t.stack_pages * 4,
-            });
+    with(|s, _| {
+        for t in s.live().iter().flatten() {
+            out.push(Info { id: t.id, name: t.name, state: t.state, ticks: t.ticks, stack_kib: t.stack_pages * 4, cpu: t.cpu });
         }
     });
     out
 }
 
+/// Namnet på tråden som kör på kärna `cpu` just nu.
+pub fn current_on(cpu: usize) -> Option<&'static str> {
+    with(|s, c| {
+        let i = c.get(cpu)?.current;
+        if i == NONE { None } else { s.slots[i].as_ref().map(|t| t.name) }
+    })
+}
+
 /// Antal trådbyten sedan start.
 pub fn switches() -> u64 {
-    with(|s| s.switches)
+    with(|s, _| s.switches)
 }

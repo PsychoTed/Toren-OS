@@ -29,24 +29,27 @@ BUDGET=tests/budget.txt
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 
-# Fall: namn  firmware  cpu  bootradens test-värde
+# Fall: namn  firmware  cpu  kärnor  bootradens test-värde
 # -cpu max: alla skydd (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: utan dem.
+# Kärnor (-smp): 4 för det mesta, 1 för att en kärna fortfarande fungerar.
 CASES="
-selftest-bios        bios max    selftest
-selftest-uefi        uefi max    selftest
-selftest-bios-qemu64 bios qemu64 selftest
-selftest-uefi-qemu64 uefi qemu64 selftest
-json-bios            bios max    json
-crash-ud             bios max    crash:ud
-crash-wx             bios max    crash:wx
-crash-hhdm           bios max    crash:hhdm
-crash-nx             bios max    crash:nx
-crash-null           bios max    crash:null
-crash-stack          bios max    crash:stack
-crash-yield-locked   bios max    crash:yield_locked
-crash-double-free    bios max    crash:double_free
-crash-bad-order      bios max    crash:bad_order
-crash-wx-uefi        uefi max    crash:wx
+selftest-bios        bios max    4 selftest
+selftest-bios-smp1   bios max    1 selftest
+selftest-uefi        uefi max    4 selftest
+selftest-bios-qemu64 bios qemu64 1 selftest
+selftest-uefi-qemu64 uefi qemu64 2 selftest
+stress-bios          bios max    4 stress
+json-bios            bios max    4 json
+crash-ud             bios max    2 crash:ud
+crash-wx             bios max    2 crash:wx
+crash-hhdm           bios max    1 crash:hhdm
+crash-nx             bios max    1 crash:nx
+crash-null           bios max    1 crash:null
+crash-stack          bios max    2 crash:stack
+crash-yield-locked   bios max    2 crash:yield_locked
+crash-double-free    bios max    2 crash:double_free
+crash-bad-order      bios max    1 crash:bad_order
+crash-wx-uefi        uefi max    4 crash:wx
 "
 
 # Bygg en ISO per test-värde (bara limine.conf skiljer).
@@ -64,11 +67,11 @@ make_iso() {
 }
 
 run_case() {
-    local name=$1 fw=$2 cpu=$3 value=$4 iso="$OUT/iso-${4//:/-}.iso"
+    local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 iso="$OUT/iso-${5//:/-}.iso"
     local fwflag=()
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
-    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp 1 \
+    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
         -cdrom "$iso" -no-reboot -display none -monitor none \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
@@ -83,10 +86,10 @@ run_case() {
     echo "$name|$verdict|$secs" > "$OUT/$name.result"
 }
 
-selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==4 && index($1, f)')
+selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==5 && index($1, f)')
 [ -n "$selected" ] || { echo "Inga fall matchar '$FILTER'." >&2; exit 2; }
 
-echo "$selected" | awk '{print $4}' | sort -u | while read -r v; do make_iso "$v"; done
+echo "$selected" | awk '{print $5}' | sort -u | while read -r v; do make_iso "$v"; done
 
 export -f run_case
 export OUT TIMEOUT OVMF
@@ -118,26 +121,67 @@ kernel_kib=0
 while read -r memsz; do
     kernel_kib=$((kernel_kib + (memsz + 4095) / 4096 * 4))
 done < <(readelf -lW "$KERNEL" | awk '$1=="LOAD" { print $6 }')
-ram_kib=""
-if [ -f "$OUT/selftest-bios.log" ]; then
-    ram_kib=$(grep -a '^TEST: resources when=idle' "$OUT/selftest-bios.log" | sed -n 's/.*ram_used_kib=\([0-9]*\).*/\1/p' | head -1)
-fi
+# Storlek per sektion (KiB, avrundat uppåt): visar om tillväxten är kod,
+# konstanter eller statiska tabeller.
+section_kib() {
+    size -A "$KERNEL" | awk -v s="$1" '$1==s { printf "%d", ($2 + 1023) / 1024 }'
+}
+text_kib=$(section_kib .text)
+rodata_kib=$(section_kib .rodata)
+data_kib=$(section_kib .data)
+bss_kib=$(section_kib .bss)
+
+field() { # field <logg> <rad-prefix> <nyckel>
+    [ -f "$1" ] && grep -a "^TEST: $2" "$1" | sed -n "s/.* $3=\([0-9]*\).*/\1/p" | head -1
+}
+# RAM i vila mäts med en kärna (samma grund som tidigare versioner). Per
+# kärna = skillnaden mot fyra kärnor, delat med tre.
+ram_kib=$(field "$OUT/selftest-bios-smp1.log" "resources when=idle" ram_used_kib)
+ram4_kib=$(field "$OUT/selftest-bios.log" "resources when=idle" ram_used_kib)
+ram_per_cpu_kib=""
+[ -n "$ram_kib" ] && [ -n "$ram4_kib" ] && ram_per_cpu_kib=$(( (ram4_kib - ram_kib) / 3 ))
+heap_kib=$(field "$OUT/selftest-bios-smp1.log" "resources when=idle" heap_kib)
+per_thread_bytes=$(field "$OUT/selftest-bios.log" "per_thread" ram_bytes)
+lat_avg=$(field "$OUT/selftest-bios.log" "irq_latency_us" avg)
+lat_max=$(field "$OUT/selftest-bios.log" "irq_latency_us" max)
 
 echo
 echo "Resurser (jämfört med förra versionen, se $BUDGET):"
+# tests/budget.txt: namn förra mjuk hård. "-" = ingen gräns (bara mätning).
+# Över mjuk gräns: varning, kräver motivering. Över hård: underkänt.
 check_budget() {
-    local key=$1 value=$2 prev limit
-    read -r prev limit < <(awk -v k="$key" '$1==k { print $2, $3 }' "$BUDGET")
+    local key=$1 value=$2 unit=$3 prev soft hard
+    read -r prev soft hard < <(awk -v k="$key" '$1==k { print $2, $3, $4 }' "$BUDGET")
     if [ -z "$value" ]; then
-        printf '  %-14s %8s\n' "$key" "ej mätt"
+        printf '  %-18s %10s\n' "$key" "ej mätt"
         return
     fi
-    local diff=$((value - prev)) status=OK
-    [ "$value" -gt "$limit" ] && { status="ÖVER BUDGET"; fail=1; }
-    printf '  %-14s %6s KiB  (förra: %s KiB, %+d KiB, gräns %s KiB)  %s\n' "$key" "$value" "$prev" "$diff" "$limit" "$status"
+    local status=OK limits=""
+    [ -n "$soft" ] && [ "$soft" != - ] && limits="mjuk $soft"
+    [ -n "$hard" ] && [ "$hard" != - ] && limits="$limits${limits:+, }hård $hard"
+    if [ -n "$hard" ] && [ "$hard" != - ] && [ "$value" -gt "$hard" ]; then
+        status="ÖVER HÅRD GRÄNS"; fail=1
+    elif [ -n "$soft" ] && [ "$soft" != - ] && [ "$value" -gt "$soft" ]; then
+        status="VARNING: över mjuk gräns, motivera i CHANGELOG"
+        [ -n "$GITHUB_ACTIONS" ] && echo "::warning title=Resursbudget::$key=$value $unit över mjuk gräns $soft"
+    fi
+    local cmp=""
+    if [ -n "$prev" ] && [ "$prev" != - ]; then cmp=$(printf '(förra: %s, %+d)' "$prev" $((value - prev))); fi
+    printf '  %-18s %7s %-5s %-22s %-22s %s\n' "$key" "$value" "$unit" "$cmp" "${limits:+[$limits]}" "$status"
 }
-check_budget kernel_kib "$kernel_kib"
-check_budget ram_used_kib "$ram_kib"
+check_budget kernel_kib "$kernel_kib" KiB
+check_budget text_kib "$text_kib" KiB
+check_budget rodata_kib "$rodata_kib" KiB
+check_budget data_kib "$data_kib" KiB
+check_budget bss_kib "$bss_kib" KiB
+check_budget ram_used_kib "$ram_kib" KiB
+check_budget heap_kib "$heap_kib" KiB
+check_budget ram_per_cpu_kib "$ram_per_cpu_kib" KiB
+check_budget ram_per_thread_b "$per_thread_bytes" B
+# Bara information, ingen gräns: TCG (QEMU utan KVM) ger brusiga tider.
+if [ -n "$lat_avg" ]; then
+    printf '  %-18s %7s µs (medel), %s µs (största), bara information\n' "irq_latency" "$lat_avg" "$lat_max"
+fi
 
 echo
 if [ $fail -eq 0 ]; then echo "Alla tester godkända."; else echo "Tester underkända. Loggar: $OUT/"; fi

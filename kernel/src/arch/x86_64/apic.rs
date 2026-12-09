@@ -20,6 +20,8 @@ const LAPIC_LVT_TIMER: u32 = 0x320;
 const LAPIC_TIMER_INIT: u32 = 0x380;
 const LAPIC_TIMER_CURRENT: u32 = 0x390;
 const LAPIC_TIMER_DIV: u32 = 0x3E0;
+const LAPIC_ICR_LOW: u32 = 0x300;
+const LAPIC_ICR_HIGH: u32 = 0x310;
 
 fn lapic_read(off: u32) -> u32 {
     unsafe { core::ptr::read_volatile((LAPIC.load(Ordering::Relaxed) + off as u64) as *const u32) }
@@ -39,6 +41,61 @@ fn ioapic_write(reg: u32, v: u32) {
 
 pub fn eoi() {
     lapic_write(LAPIC_EOI, 0);
+}
+
+/// Den här kärnans Local APIC-ID.
+pub fn lapic_id() -> u32 {
+    lapic_read(LAPIC_ID) >> 24
+}
+
+/// Skicka ett avbrott (IPI) till alla andra kärnor.
+pub fn send_ipi_all_but_self(vector: u8) {
+    // Vänta tills ett tidigare IPI levererats (bit 12, leveransstatus).
+    while lapic_read(LAPIC_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+    lapic_write(LAPIC_ICR_HIGH, 0);
+    // Kortform "alla utom mig" (bit 18–19), fast leverans, nivå aktiv (bit 14).
+    lapic_write(LAPIC_ICR_LOW, (0b11 << 18) | (1 << 14) | vector as u32);
+}
+
+/// Slå på den här kärnans Local APIC och timer (AP). Samma timerinställning
+/// som BSP, som redan kalibrerat den. Varje kärna ser sin egen Local APIC på
+/// samma adress.
+pub fn init_ap() {
+    lapic_write(LAPIC_TPR, 0);
+    lapic_write(LAPIC_SVR, 0x100 | VEC_SPURIOUS as u32);
+    lapic_write(LAPIC_TIMER_DIV, 0x3);
+    lapic_write(LAPIC_LVT_TIMER, VEC_TIMER as u32 | (1 << 17));
+    lapic_write(LAPIC_TIMER_INIT, TIMER_COUNT.load(Ordering::Relaxed) as u32);
+}
+
+/// Timerns fördröjning: hur långt timern hunnit räkna sedan den löste ut,
+/// när hanteraren väl körs (summa, största, antal). Bara information: under
+/// QEMU utan KVM är siffrorna brusiga och används inte som gräns.
+static LAT_SUM: AtomicU64 = AtomicU64::new(0);
+static LAT_MAX: AtomicU64 = AtomicU64::new(0);
+static LAT_N: AtomicU64 = AtomicU64::new(0);
+
+/// Anropas först i timerhanteraren.
+pub fn sample_timer_latency() {
+    let period = TIMER_COUNT.load(Ordering::Relaxed);
+    let current = lapic_read(LAPIC_TIMER_CURRENT) as u64;
+    if period == 0 || current > period {
+        return;
+    }
+    let ticks = period - current;
+    LAT_SUM.fetch_add(ticks, Ordering::Relaxed);
+    LAT_MAX.fetch_max(ticks, Ordering::Relaxed);
+    LAT_N.fetch_add(1, Ordering::Relaxed);
+}
+
+/// (medel, största) fördröjning i mikrosekunder, och antal mätningar.
+pub fn timer_latency_us() -> (u64, u64, u64) {
+    let per_10ms = TIMER_COUNT.load(Ordering::Relaxed).max(1);
+    let n = LAT_N.load(Ordering::Relaxed);
+    let us = |t: u64| t * 10_000 / per_10ms;
+    (us(LAT_SUM.load(Ordering::Relaxed) / n.max(1)), us(LAT_MAX.load(Ordering::Relaxed)), n)
 }
 
 fn disable_pic() {

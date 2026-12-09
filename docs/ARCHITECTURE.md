@@ -104,8 +104,26 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
 - **`sleep_ms(ms)` sover minst `ms`**, med 10 ms upplösning: tidsgränsen räknas med ett tick extra
   eftersom anropet kan komma var som helst i ett tick-intervall. Högst `ms` + 10 ms plus tiden tills
   tråden får köra.
-- **En kärna i taget i 0.3, steg 4.** SMP (nästa steg) kräver per-CPU-köer och lås runt
-  schemaläggarens data.
+- **Flera kärnor (SMP, 0.3 steg 5).** Kärnorna startas via Limines MP-förfrågan innan
+  bootladdarens minne återtas. Varje kärna får egen GDT/TSS, IST-stack, LAPIC-timer, startstack (som
+  blir dess tomgångstråd) och per-CPU-data via GS-basen. Högst 16 kärnor (`sync::MAX_CPUS`):
+  överskjutande kärnor, eller kärnor som inte får stackar, parkeras med avbrott avstängda på
+  kärnans egna sidtabeller och startas aldrig (DOS-012). Händelsen `SMP_STARTED` säger hur många som
+  startade av hur många som fanns. Har inte alla AP:er lämnat bootladdarens stack och sidtabeller
+  inom 1 s återtas det minnet inte alls (varning i `MEMORY_RECLAIMED`): hellre 1–2 MiB kvar i
+  reserv än en kärna som kör i minne som delats ut igen.
+- **En gemensam kö, ett lås.** Schemaläggarens data (trådtabellen och varje kärnas nuvarande och
+  föregående tråd) skyddas av ett spinnlås som alltid tas med lokala avbrott avstängda (DOS-003).
+  Låset hålls *över* trådbytet och släpps av tråden som tar över, och den gamla tråden är markerad
+  `on_cpu` tills dess, så ingen annan kärna kan välja den eller frigöra dess stack innan registren är
+  sparade. `reap` dubbelkollar mot alla kärnors nuvarande och föregående tråd. Per-CPU-köer kommer
+  när ett lås blir en flaskhals.
+- **TLB-shootdown:** när en mappning tas bort på en kärna får de andra ett IPI (vektor 0xF0) och
+  tömmer adressen ur sin TLB innan `unmap` returnerar. Kärnor som snurrar på ett lås med avbrott
+  avstängda svarar ändå (`arch::smp_poll` i spinnslingan), annars kunde två kärnor vänta på varandra.
+- **`sti; nop`:** `sti` verkar först efter nästa instruktion. Med bara `sti; ret` och sedan nästa
+  låsets `cli` fick timeravbrotten nästan aldrig plats i QEMU (ca 4 per sekund i stället för 100 per
+  kärna under stresstestet). `nop` efter `sti` ger ett garanterat fönster.
 
 ## Synkronisering (0.3)
 
@@ -121,9 +139,15 @@ Regler för all kod i kärnan (`kernel/src/sync.rs`):
 | Ingen allokering med avbrott avstängda i schemaläggaren | förallokerad trådtabell | granskning |
 | Ingen läsning av låst data utan lås | `Mutex::peek` finns inte längre, felhanteraren läser atomiska fält | granskning |
 
+| Schemaläggarens data delas säkert mellan kärnor (DOS-003) | spinnlås + lokala avbrott av, hålls över trådbytet, `on_cpu` | självtest `smp`, `spawn_smp`, `stress-bios` |
+| En stack frigörs aldrig medan en kärna står på den | `reap` kräver död tråd, `on_cpu` av, och att ingen kärna har den som nuvarande eller föregående | självtest `spawn_smp` (räknaren `stack_violations` ska vara 0, och kontrollen ska svara ja för en tråd som kör) |
+
 Låsordning (ta aldrig ett lås till vänster medan du håller ett till höger): `mm::stack` →
-sidtabellerna → `mm::frame`, och heapen → sidtabellerna → `mm::frame`. Händelseloggen och konsolen
-tas sist och håller inga andra lås. Med SMP kommer schemaläggarens eget spinnlås först i ordningen.
+sidtabellerna → `mm::frame`, och heapen → sidtabellerna → `mm::frame`. TLB-shootdown sker inifrån
+sidtabellernas lås och väntar på de andra kärnorna, som svarar även medan de snurrar på ett lås.
+Händelseloggen och konsolen tas sist och håller inga andra lås. Schemaläggarens lås tas aldrig
+samtidigt som något annat lås: med det taget tas inga andra, och frivilliga trådbyten med ett lås
+hållet stoppas (ovan), så det kan inte heller tas medan ett annat hålls.
 
 ## Grafik, ärligt
 

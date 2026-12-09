@@ -5,6 +5,48 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Flera kärnor (0.3, steg 5)
+- **SMP:** alla kärnor startas (högst 16) via Limine, med egen GDT/TSS, IST-stack, LAPIC-timer och
+  per-CPU-data (GS-basen). Överskjutande kärnor parkeras och startas aldrig (DOS-012). Ny händelse
+  `SMP_STARTED` (9), nya fältnycklar `cpus` (18) och `expected` (19). Varning om färre kärnor
+  startade än som fanns.
+- **Schemaläggaren delas mellan kärnor** (DOS-003): `static mut SCHED` är ersatt av ett spinnlås som
+  alltid tas med lokala avbrott avstängda och hålls över trådbytet, plus per-kärna nuvarande och
+  föregående tråd. En tomgångstråd per kärna. En stack frigörs bara när tråden är död, inte körs
+  (`on_cpu`) och ingen kärna pekar på den (dubbelkoll med räknare som ska vara 0).
+- **Bootladdarens minne återtas bara när alla AP:er lämnat det.** Hann en kärna inte före
+  tidsgränsen (1 s) behålls minnet och `MEMORY_RECLAIMED` blir en varning med 0 KiB. Startväntan
+  jämför med antalet startade kärnor, inte med `ONLINE` (en AP som lämnat bootladdaren men ännu inte
+  räknat upp `ONLINE` fick väntan att sluta för tidigt; syntes under UEFI med `-cpu qemu64`).
+  Självtestets `bad_event` visar nu fälten, så ett CI-fel går att förstå utan omkörning.
+- **TLB-shootdown** via IPI när en mappning tas bort. Kärnor som snurrar på ett lås svarar ändå.
+- **`sti; nop`** i stället för `sti` när låsen släpps: med `sti; ret` fick timeravbrotten nästan
+  aldrig plats i QEMU och stresstestet tog 70–140 s i stället för 4 s.
+- Schemaläggarens sökningar går bara över använda platser, och per-CPU-räknarna för låsen har en
+  cache-rad var (ingen falsk delning).
+- `JitBlock::write` returnerar `Err` i stället för panik, med kontrollerad addition (granskning av
+  PR #13).
+- Kommandon (från Johns förslagslista): `cpu` och `cpu --json` listar kärnorna och vad som kör,
+  `ps` visar kärna, nya `irq` (`interrupts`) med avbrott per kärna och `stress [s]`, även `--json`.
+  Väntar: central utdata-abstraktion (0.5, användarläge), `bench` (TCG ger inga pålitliga tider),
+  `hexdump` (bara i felsökningsbygge eller med capability), `lspci`, VFS, `exec`, nätverk.
+- Nya självtester `smp`, `spawn_smp` (skapa och avsluta trådar från alla kärnor samtidigt, ingen
+  stack frigjord under körning), `tlb_shootdown`, fler JIT-gränser (22 tester). Nya testfall
+  `stress-bios` och `selftest-bios-smp1`, varje fall har ett antal kärnor (17 fall).
+- **Resursbudget (beslut av John):** kärnan mjuk gräns 230 KiB (varning, kräver motivering), hård
+  256 KiB (underkänt). Principen att budgeten aldrig får motivera borttagning av säkerhetskontroller,
+  validering, synkronisering eller felhantering står i TESTING.md och budget.txt. Nya mått: storlek
+  per sektion, heap i vila, RAM per kärna (36 KiB), RAM per tråd (16,5 KiB), avbrottsfördröjning
+  (bara information).
+- **Storlek:** kärnan 196 → 212 KiB (+16 KiB sidavrundat, +14,8 KiB i sektionerna):
+  kod +9,0 KiB, konstanter +1,2 KiB, relokeringar +1,1 KiB, data +2,1 KiB, bss +1,3 KiB. Uppdelning:
+  SMP-start, IPI och TLB-shootdown ca 2 KiB kod; flerkärnig schemaläggare ca 0,6 KiB netto;
+  skalkommandon `stress`, `irq`, `cpu` med JSON ca 3 KiB; självtester för SMP ca 2,5 KiB; per-CPU-
+  tabeller 2,4 KiB (`PERCPU` 1 KiB, låsräknarna 1 KiB varav 0,9 KiB utfyllnad till en cache-rad per
+  kärna, `AP_ARGS` 0,25 KiB, kärnornas trådpekare 0,3 KiB). Ingen dubblerad kod hittad. Det som går
+  att välja bort är skalkommandona och testerna (ca 5,5 KiB), men de är avsiktliga verktyg.
+  RAM i vila med en kärna oförändrat (1 260 KiB).
+
 ### Rättelser efter granskning av PR #12 (DOS-012, DOS-013)
 - **Kärnindex utan modulo** (DOS-012): per-CPU-tillståndet för låsen indexeras med ett kontrollerat
   index (`sync::check_cpu_index`). Ett index på 16 eller mer stoppar kärnan i stället för att dela

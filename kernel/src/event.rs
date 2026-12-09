@@ -53,6 +53,7 @@ stable_ids! {
         WxAuditFailed = 6, "WX_AUDIT_FAILED";
         SettingChanged = 7, "SETTING_CHANGED";
         MemoryReclaimed = 8, "MEMORY_RECLAIMED";
+        SmpStarted = 9, "SMP_STARTED";
     }
 }
 
@@ -77,6 +78,8 @@ stable_ids! {
         File = 15, "file";
         Line = 16, "line";
         ReclaimedKib = 17, "reclaimed_kib";
+        Cpus = 18, "cpus";
+        Expected = 19, "expected";
     }
 }
 
@@ -103,6 +106,7 @@ impl EventId {
             EventId::WxAuditFailed => Msg::EvWxAuditFailed,
             EventId::SettingChanged => Msg::EvSettingChanged,
             EventId::MemoryReclaimed => Msg::EvMemoryReclaimed,
+            EventId::SmpStarted => Msg::EvSmpStarted,
         }
     }
 }
@@ -208,7 +212,19 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Lägg en händelse i loggen. Väntar aldrig på låset, så det går att anropa
 /// från avbrott och undantag.
 pub fn emit(ev: Event) {
-    match LOG.try_lock() {
+    // Med flera kärnor kan låset vara upptaget en kort stund av en annan
+    // kärna: försök ett tag innan händelsen räknas som förlorad. Aldrig
+    // obegränsat, eftersom felet kan ha inträffat medan den här kärnan
+    // själv höll låset.
+    let mut guard = None;
+    for _ in 0..10_000 {
+        guard = LOG.try_lock();
+        if guard.is_some() {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    match guard {
         Some(mut log) => {
             let i = (log.next % CAPACITY as u64) as usize;
             log.events[i] = Some(ev);

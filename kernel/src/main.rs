@@ -64,9 +64,11 @@ extern "C" fn kmain2() -> ! {
     let acpi = acpi::init();
     arch::init_late(&acpi);
     sched::init(KERNEL_STACK_PAGES);
+    // Övriga kärnor väntar i bootladdarens minne: starta dem före återtagningen.
+    let cpus = arch::smp::start_aps();
     // Sist: efter detta får Limines svar inte läsas (se mm::reclaim_bootloader).
-    mm::reclaim_bootloader();
-    boot_events();
+    mm::reclaim_bootloader(arch::smp::bootloader_memory_unused());
+    boot_events(cpus);
     banner();
     if test::active() {
         test::run()
@@ -99,7 +101,7 @@ fn apply_boot_settings() {
 }
 
 /// Händelser när uppstarten är klar (se `event.rs`).
-fn boot_events() {
+fn boot_events(cpus: usize) {
     use event::{Event, EventId, Key, Severity};
     let audit = arch::paging::audit();
     if !audit.ok() {
@@ -107,6 +109,10 @@ fn boot_events() {
             .with(Key::Violations, audit.virtual_wx + audit.physical_wx)
             .emit();
     }
+    // Varning om inte alla kärnor startade (fler än 16, eller ingen stack).
+    let expected = crate::acpi::info().cpus as u64;
+    let severity = if (cpus as u64) < expected { Severity::Warning } else { Severity::Info };
+    Event::new(EventId::SmpStarted, severity).with(Key::Cpus, cpus as u64).with(Key::Expected, expected).emit();
     Event::new(EventId::BootComplete, Severity::Info)
         .with(Key::Version, OS_VERSION)
         .with(Key::MemFreeKib, mm::stats().phys_free / 1024)

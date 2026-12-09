@@ -9,6 +9,7 @@ pub mod idt;
 mod irq;
 mod keyboard;
 pub mod paging;
+pub mod smp;
 mod port;
 mod ring;
 mod serial;
@@ -23,6 +24,7 @@ pub fn init() {
     unsafe { core::arch::asm!("cli") };
     serial::init();
     gdt::init();
+    smp::init_bsp();
     idt::init();
 }
 
@@ -45,10 +47,15 @@ pub fn wait_for_interrupt() {
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
 }
 
-/// Den här CPU:ns index (0 = den som startade). En kärna tills SMP finns.
+/// Timeravbrottens fördröjning (medel och största i µs, antal). Information.
+pub fn timer_latency_us() -> Option<(u64, u64, u64)> {
+    Some(apic::timer_latency_us())
+}
+
+/// Den här CPU:ns index (0 = den som startade). Se `smp::cpu_index`.
 #[inline]
 pub fn cpu_index() -> usize {
-    0
+    smp::cpu_index()
 }
 
 /// Är avbrotten påslagna?
@@ -56,6 +63,13 @@ pub fn interrupts_enabled() -> bool {
     let flags: u64;
     unsafe { core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags)) };
     flags & 0x200 != 0
+}
+
+/// Hantera väntande förfrågningar från andra kärnor (TLB-shootdown). Anropas
+/// från väntslingor som kör med avbrott avstängda (låsen).
+#[inline]
+pub fn smp_poll() {
+    smp::poll()
 }
 
 /// Stäng av avbrott. Returnerar om de var påslagna innan.
@@ -68,10 +82,17 @@ pub fn interrupts_disable() -> bool {
 }
 
 /// Slå på avbrott igen om de var påslagna (värdet från `interrupts_disable`).
-#[inline]
+///
+/// `sti` verkar först efter nästa instruktion. Följde `ret` direkt och sedan
+/// nästa låsets `cli` blev fönstret för väntande avbrott så litet att QEMU
+/// (som bara tittar efter avbrott mellan översatta block) nästan aldrig
+/// levererade timern: stresstestet gick 25 gånger långsammare i realtid och
+/// alla kärnor fick ca 4 timeravbrott per sekund i stället för 100. `nop`
+/// efter `sti` ger ett säkert fönster (samma mönster som Linux `sti; nop`
+/// i väntslingor). Mätt: 4 s mot 70-140 s.
 pub fn interrupts_restore(was_on: bool) {
     if was_on {
-        unsafe { core::arch::asm!("sti") };
+        unsafe { core::arch::asm!("sti", "nop", options(nomem, nostack)) };
     }
 }
 
@@ -171,6 +192,8 @@ pub fn poll_input() -> Option<Key> {
 }
 
 pub fn halt() -> ! {
+    // Stoppad kärna: ingen ska vänta på att den bekräftar TLB-shootdowns.
+    smp::this_cpu().online.store(false, core::sync::atomic::Ordering::Release);
     loop {
         unsafe { core::arch::asm!("cli; hlt") };
     }

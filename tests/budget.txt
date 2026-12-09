@@ -1,19 +1,36 @@
 # Resursbudget för de automatiska testerna (tests/run.sh).
 #
-# namn          förra_versionen  gräns   (KiB)
+# namn               förra   mjuk   hård    (enhet: se tests/run.sh)
 #
-# kernel_kib    kärnans avbild i minnet (ELF-segmenten, sidavrundade)
-# ram_used_kib  fysiskt minne kärnan tagit från allokatorn i vila efter
-#               uppstart (heap, sidtabeller, stackar), 512 MiB RAM, en kärna
+# förra  värdet för förra versionen (uppdateras vid varje release), "-" om
+#        det inte mättes då.
+# mjuk   över den: varning i CI och krav på motivering av tillväxten i
+#        CHANGELOG.md. "-" = ingen.
+# hård   över den: testet underkänns. Höjs bara med ett medvetet beslut,
+#        dokumenterat i CHANGELOG.md. "-" = ingen (bara mätning).
 #
-# Testet underkänns om ett värde går över gränsen. Gränsen höjs bara medvetet,
-# i samma commit som ändringen och med motivering i CHANGELOG.md.
-# "förra_versionen" uppdateras vid varje release.
-# Förra versionen = 0.2.1. ram_used_kib för 0.2.1 är mätt med testläget, som inte
-# allokerar något före mätningen. Gränserna för 0.3 är +10 % och höjs per PR
-# om en ny funktion motiverar det.
-# 0.3 steg 3: konsolens rutnät flyttade från kärnans avbild till heapen
-# (364 -> 188 KiB). Gränsen sänktes från 370 till 210 så att vinsten inte
-# äts upp i det tysta.
-kernel_kib      336    210
-ram_used_kib    1244   1370
+# kernel_kib         kärnans avbild i minnet (ELF-segmenten, sidavrundade)
+# text/rodata/data/bss_kib  samma per sektion, så tillväxt syns där den sker
+# ram_used_kib       fysiskt minne kärnan tagit i vila efter uppstart (heap,
+#                    sidtabeller, stackar), 512 MiB RAM, en kärna
+# heap_kib           heapens storlek i vila (en del av ram_used_kib)
+# ram_per_cpu_kib    extra RAM per processorkärna (4 kärnor mot 1, delat med 3)
+# ram_per_thread_b   RAM per kärntråd (16 sovande trådar), byte
+#
+# Princip (beslut 2026-12-09): budgeten får aldrig motivera borttagning av
+# säkerhetskontroller, minnesvalidering, korrekt synkronisering eller
+# nödvändig felhantering. Den ska motverka onödig komplexitet, inte nödvändig
+# funktionalitet. Ingen höjning bara för att få CI grön.
+#
+# Historik: 0.2.1 kernel 336 / RAM 1244. 0.3 steg 3: konsolen till heapen
+# (364 -> 188 KiB), hård gräns 210. 0.3 steg 5 (SMP, beslut av John):
+# mjuk 230, hård 256 KiB för hela 0.3, ny prövning vid nästa större fas.
+kernel_kib           336    230    256
+text_kib             -      -      -
+rodata_kib           -      -      -
+data_kib             -      -      -
+bss_kib              -      -      -
+ram_used_kib         1244   -      1370
+heap_kib             -      -      -
+ram_per_cpu_kib      -      -      -
+ram_per_thread_b     -      -      -
