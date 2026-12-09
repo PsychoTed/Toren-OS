@@ -183,6 +183,14 @@ messages! {
     HelpPools { en: "Show memory pools", sv: "Visar minnespooler" }
     HelpSecurity { en: "Show which protections are active", sv: "Visar vilka skydd som är aktiva" }
     HelpAcpi { en: "List ACPI tables (hardware description)", sv: "Listar ACPI-tabeller (maskinens beskrivning)" }
+    HelpPs { en: "List kernel threads", sv: "Listar kärntrådar" }
+    PsName { en: "NAME", sv: "NAMN" }
+    PsState { en: "STATE", sv: "LÄGE" }
+    PsCpu { en: "CPU (s)", sv: "CPU (s)" }
+    PsStack { en: "STACK", sv: "STACK" }
+    PsThreads { en: "threads", sv: "trådar" }
+    PsSwitches { en: "thread switches since start", sv: "trådbyten sedan start" }
+    TestThreads { en: "Threads: run, yield, sleep, preempt, exit", sv: "Trådar: kör, lämnar, sover, avbryts, avslutas" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
     NoJson { en: "No --json for this command:", sv: "Inget --json för det här kommandot:" }

@@ -83,6 +83,22 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   nätverk, skärm) kan vara borta tills dess, och om det var diskdrivrutinen kan pågående skrivningar
   gå förlorade. Isolering begränsar skadan, den gör den inte noll.
 
+## Trådar och schemaläggning (byggt i 0.3)
+
+- **Kärntrådar** (`kernel/src/sched.rs`) med egen stack om 16 KiB och skyddssida. Skalet är tråd 0
+  ("main"), och en tomgångstråd kör `hlt` när inget annat kan köra. `ps` (och `ps --json`) visar
+  trådarna, deras tillstånd och CPU-tid.
+- **Round robin med tidsdelning:** timeravbrottet (100 Hz) byter tråd, så en tråd som aldrig lämnar
+  CPU:n kan inte stoppa de andra. Trådar kan också lämna CPU:n själva eller sova. Inga prioriteter
+  än: de kommer med processer.
+- **Kontextbyte** (`arch::x86_64::context`): bara de register ABI:t kräver bevarade, plus RFLAGS,
+  sparas på trådens egen stack. Ingen FPU-status, eftersom kärnan byggs utan flyttal.
+- **Lås stänger av avbrott** medan de hålls (`sync::Mutex`). En tråd som håller ett lås kan alltså
+  inte avbrytas, och ingen annan tråd kan snurra för evigt på ett lås vars ägare aldrig får köra.
+  Stackar för döda trådar frigörs utanför schemaläggningen, med avbrott påslagna.
+- **En kärna i taget i 0.3, steg 4.** SMP (nästa steg) kräver per-CPU-köer och lås runt
+  schemaläggarens data.
+
 ## Grafik, ärligt
 
 En drivrutin för ett modernt grafikkort är bland det största som finns i ett OS. Väg: ramminne (finns)

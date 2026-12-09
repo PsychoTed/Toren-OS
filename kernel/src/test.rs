@@ -29,7 +29,7 @@ const CASE_CRASH: u8 = 3;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
-    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "log",
+    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "log",
 ];
 
 /// Utfall till `isa-debug-exit`. QEMU avslutas med koden `(värde << 1) | 1`,
@@ -94,13 +94,54 @@ pub fn run() -> ! {
         line(format_args!("result pass"));
         exit(true)
     }
+    let before = usage();
     let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
         line(format_args!("selftest {} {}", test.id, if ok { "pass" } else { "fail" }));
     });
     resources("after_selftest");
-    let ok = passed == total;
+    let after = usage();
+    // Läckor: allt självtestet allokerat ska vara frigjort. Slab-sidor som
+    // sparas som reserv räknas inte (de är lediga, inte läckta).
+    let leak_free = after == before;
+    line(format_args!(
+        "leak_check {} slab_objects={}->{} heap_bytes={}->{} threads={}->{} stacks={}->{}",
+        if leak_free { "pass" } else { "fail" },
+        before.slab_objects, after.slab_objects, before.heap_bytes, after.heap_bytes,
+        before.threads, after.threads, before.stacks, after.stacks
+    ));
+    // Inga varningar eller fel får ha loggats under uppstart och självtest.
+    let mut bad_events = 0;
+    crate::event::for_each(&mut |ev| {
+        if ev.severity as u16 >= crate::event::Severity::Warning as u16 {
+            bad_events += 1;
+            line(format_args!("bad_event {} severity={}", ev.id.code(), ev.severity.code()));
+        }
+    });
+    line(format_args!("event_check {} warnings_or_errors={}", if bad_events == 0 { "pass" } else { "fail" }, bad_events));
+    let ok = passed == total && leak_free && bad_events == 0;
     line(format_args!("result {} passed={} total={}", if ok { "pass" } else { "fail" }, passed, total));
     exit(ok)
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Usage {
+    slab_objects: u64,
+    /// Heapens använda byte utanför slab-sidorna.
+    heap_bytes: u64,
+    threads: usize,
+    stacks: usize,
+}
+
+fn usage() -> Usage {
+    let slabs = crate::mm::heap::slab_stats();
+    let (_, heap_used) = crate::mm::heap::stats();
+    let slab_pages: u64 = slabs.iter().map(|c| c.slabs).sum();
+    Usage {
+        slab_objects: slabs.iter().map(|c| c.in_use).sum(),
+        heap_bytes: heap_used - slab_pages * crate::mm::PAGE_SIZE,
+        threads: crate::sched::list().len(),
+        stacks: crate::mm::stack::count(),
+    }
 }
 
 /// Mät minnet. `ram_used_kib` är fysiska sidor som kärnan tagit från

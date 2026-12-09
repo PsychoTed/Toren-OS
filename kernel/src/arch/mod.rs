@@ -17,6 +17,8 @@
 //! - `trigger_exception()`      för kommandot `crash`
 //! - `init_late(&acpi::Info)`   avbrott och timer, efter minneshanteringen
 //! - `wait_for_interrupt()`     sov tills något händer
+//! - `interrupts_disable() -> bool`, `interrupts_restore(bool)`  (för låsen)
+//! - `context::{switch, init_stack, without_interrupts, enable_interrupts}`  (trådar)
 //! - `switch_stack(top, f)`     byt till kärnans egen stack
 //! - `random_u64()`, `sync_icache()`, `read_fault_address()`, `security()`
 //! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`

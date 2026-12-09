@@ -18,10 +18,8 @@ pub fn uptime_ms() -> u64 {
     ticks() * 1000 / HZ
 }
 
-/// Vänta (och låt CPU:n sova mellan avbrotten).
+/// Vänta. Med schemaläggaren kör andra trådar under tiden, annars sover
+/// CPU:n mellan avbrotten.
 pub fn sleep_ms(ms: u64) {
-    let end = ticks() + ms.div_ceil(1000 / HZ);
-    while ticks() < end {
-        crate::arch::wait_for_interrupt();
-    }
+    crate::sched::sleep_ms(ms)
 }

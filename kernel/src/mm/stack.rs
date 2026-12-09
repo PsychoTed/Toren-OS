@@ -8,7 +8,8 @@ use super::{MapFlags, PAGE_SIZE, SLOT_STACKS, frame, slot_base};
 use crate::arch;
 use crate::sync::Mutex;
 
-const MAX_STACKS: usize = 16;
+/// Högst så många stackar samtidigt (deras skyddssidor listas för felhanteraren).
+const MAX_STACKS: usize = 64;
 
 struct Stacks {
     next: u64,
@@ -33,13 +34,36 @@ pub fn alloc(pages: u64) -> u64 {
     }
     let top = bottom + pages * PAGE_SIZE;
     // Lämna en sida mellan stackarna också (nästa stacks skyddssida).
+    // Virtuella adresser återanvänds aldrig: platsen rymmer 512 GiB.
     s.next = top;
-    if s.count < MAX_STACKS {
-        let c = s.count;
-        s.guards[c] = guard;
-        s.count += 1;
-    }
+    assert!(s.count < MAX_STACKS, "för många stackar");
+    let c = s.count;
+    s.guards[c] = guard;
+    s.count += 1;
     top
+}
+
+/// Frigör en stack från `alloc` (sidorna avmappas och lämnas tillbaka).
+/// Får inte vara stacken som körs.
+pub fn free(top: u64, pages: u64) {
+    let bottom = top - pages * PAGE_SIZE;
+    for i in 0..pages {
+        if let Some(phys) = arch::paging::unmap(bottom + i * PAGE_SIZE) {
+            frame::free(phys);
+        }
+    }
+    let mut s = STACKS.lock();
+    let guard = bottom - PAGE_SIZE;
+    let n = s.count;
+    if let Some(i) = s.guards[..n].iter().position(|&g| g == guard) {
+        s.guards[i] = s.guards[n - 1];
+        s.count -= 1;
+    }
+}
+
+/// Antal stackar som finns just nu.
+pub fn count() -> usize {
+    STACKS.lock().count
 }
 
 /// Är adressen inne i någon stacks skyddssida?
@@ -49,7 +73,8 @@ pub fn is_guard(addr: u64) -> bool {
     s.guards[..s.count].iter().any(|&g| addr >= g && addr < g + PAGE_SIZE)
 }
 
-/// Första stackens skyddssida (för självtestet).
+/// Första stackens skyddssida (för självtestet). Kärnans huvudstack frigörs
+/// aldrig, så den ligger alltid först.
 pub fn first_guard() -> Option<u64> {
     let s = STACKS.lock();
     (s.count > 0).then(|| s.guards[0])

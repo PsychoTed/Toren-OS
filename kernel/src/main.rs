@@ -26,6 +26,7 @@ mod json;
 mod limine;
 mod mm;
 mod panic;
+mod sched;
 mod selftest;
 mod shell;
 mod sync;
@@ -62,6 +63,7 @@ extern "C" fn kmain() -> ! {
 extern "C" fn kmain2() -> ! {
     let acpi = acpi::init();
     arch::init_late(&acpi);
+    sched::init(KERNEL_STACK_PAGES);
     // Sist: efter detta får Limines svar inte läsas (se mm::reclaim_bootloader).
     mm::reclaim_bootloader();
     boot_events();

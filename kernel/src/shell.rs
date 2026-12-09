@@ -51,6 +51,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["security", "sec"], usage: Usage::None, help: Msg::HelpSecurity, run: cmd_security, json: Some(json_security) },
     Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi, json: Some(json_acpi) },
     Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest, json: Some(json_selftest) },
+    Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
     Command { names: &["log", "dmesg"], usage: Usage::None, help: Msg::HelpLog, run: cmd_log, json: Some(json_log) },
     Command { names: &["crash"], usage: Usage::Lit("[ud|wx|hhdm|nx|null|stack]"), help: Msg::HelpCrash, run: cmd_crash, json: None },
 ];
@@ -145,7 +146,7 @@ fn read_line() -> Line {
     let mut hist_pos = HIST.lock().count;
     loop {
         let Some(key) = arch::poll_input() else {
-            arch::wait_for_interrupt(); // sov tills en tangent eller timern väcker oss
+            crate::sched::wait(); // sov tills en tangent eller timern väcker oss (andra trådar kör under tiden)
             continue;
         };
         match key {
@@ -980,5 +981,34 @@ fn json_selftest(_: &str) {
             j.begin_obj().field_str("id", test.id).field_bool("ok", ok).end_obj();
         });
         j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64).end_obj();
+    });
+}
+
+// ---- Trådar ----
+
+fn cmd_ps(_: &str) {
+    let threads = crate::sched::list();
+    cprint!(Color::Dim, "{:>4}  {:<12} {:<10} {:>9} {:>7}\n", "ID", t(Msg::PsName), t(Msg::PsState), t(Msg::PsCpu), t(Msg::PsStack));
+    for th in &threads {
+        let ms = th.ticks * 1000 / crate::time::HZ;
+        println!("{:>4}  {:<12} {:<10} {:>6}.{:02} {:>3} KiB", th.id, th.name, th.state.code(), ms / 1000, (ms % 1000) / 10, th.stack_kib);
+    }
+    cprint!(Color::Dim, "{} {}, {} {}\n", threads.len(), t(Msg::PsThreads), crate::sched::switches(), t(Msg::PsSwitches));
+}
+
+fn json_ps(_: &str) {
+    let threads = crate::sched::list();
+    crate::json::print(&mut |j| {
+        j.begin_obj().key("threads").begin_arr();
+        for th in &threads {
+            j.begin_obj()
+                .field_u64("id", th.id)
+                .field_str("name", th.name)
+                .field_str("state", th.state.code())
+                .field_u64("cpu_ms", th.ticks * 1000 / crate::time::HZ)
+                .field_u64("stack_kib", th.stack_kib)
+                .end_obj();
+        }
+        j.end_arr().field_u64("switches", crate::sched::switches()).end_obj();
     });
 }
