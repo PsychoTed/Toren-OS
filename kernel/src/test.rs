@@ -101,6 +101,10 @@ fn crash_case() -> Option<Crash> {
 
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
 pub fn run() -> ! {
+    // KASLR-förskjutningen, för att tolka adresser i CI (tests/qemu_hang.py
+    // vid tidsgräns): jämför med `nm`.
+    #[cfg(target_arch = "x86_64")]
+    line(format_args!("kaslr exception={:#x}", crate::panic::exception as *const () as usize));
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
     line(format_args!(
