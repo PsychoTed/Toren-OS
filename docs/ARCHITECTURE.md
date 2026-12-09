@@ -21,6 +21,7 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
 | [ABI.md](ABI.md) | Gränssnittet mellan kärna och användarläge, versionering, felkoder |
 | [MEMORY.md](MEMORY.md) | Minneshantering: byggt i 0.2 och målbild |
 | [DFS.md](DFS.md) | Filsystemet: pooler, volymer, diskformat, nonces, återställning |
+| [DFS_FORMAT.md](DFS_FORMAT.md) | DFS diskformat byte för byte (v0, utkast) |
 | [CRYPTO.md](CRYPTO.md) | Algoritmer, nyckelhierarki, krypto-agilitet, kvantsäkerhet |
 | [BOOT.md](BOOT.md) | Bootkedja, verifierad boot, uppdateringar, återställningsläge |
 | [IDENTITY.md](IDENTITY.md) | Identiteter, ägarskap (User, Administrator, System Owner) |
