@@ -95,7 +95,10 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   sparas på trådens egen stack. Ingen FPU-status, eftersom kärnan byggs utan flyttal.
 - **Lås stänger av avbrott** medan de hålls (`sync::Mutex`). En tråd som håller ett lås kan alltså
   inte avbrytas, och ingen annan tråd kan snurra för evigt på ett lås vars ägare aldrig får köra.
-  Stackar för döda trådar frigörs utanför schemaläggningen, med avbrott påslagna.
+  Stackar för döda trådar frigörs utanför schemaläggningen, med avbrott påslagna, och bara för
+  trådar som inte kör. Tråden äger sin stack (`KernelStack`, se MEMORY.md) och ägarskapet lämnas
+  till `mm::stack::free` när den städas bort. `spawn` returnerar fel i stället för panik när det inte
+  finns plats för fler stackar.
 - **En kärna i taget i 0.3, steg 4.** SMP (nästa steg) kräver per-CPU-köer och lås runt
   schemaläggarens data.
 

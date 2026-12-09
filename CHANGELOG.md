@@ -5,6 +5,20 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Rättelser efter granskning av steg 4 (DOS-001, -002, -004)
+- **Stackallokering utan panik** (DOS-001): `mm::stack::alloc` kontrollerar kapaciteten innan något
+  ändras och returnerar `Result`. Ett halvvägs misslyckat försök rullas tillbaka. Förut kontrollerades
+  gränsen efter att sidorna mappats, med `assert!`. `sched::spawn` returnerar nu också `Result`.
+- **Begränsat område med återanvändning** (DOS-002): 128 platser om 256 KiB (32 MiB), frigjorda
+  platser delas ut igen. Förut återanvändes adresserna aldrig. Skyddsområdet under en stack är nu
+  minst 128 KiB i stället för en sida.
+- **Typat ägarskap** (DOS-004): `KernelStack` går inte att kopiera och `free` tar det som värde, så
+  dubbel frigöring och frigöring av en godtycklig adress inte går att skriva. `reap` frigör bara
+  stackar för trådar som är döda och inte kör.
+- Nytt självtest `stacks` (16 tester): full kapacitet plus ett försök till, 200 gånger skapa och
+  frigöra, simulerat fel mitt i, storleksgränser, skyddsområde.
+- DOS-003 (lås mellan kärnor) åtgärdas i SMP-steget, där det går att testa.
+
 ### Trådar och schemaläggare (0.3, steg 4)
 - **Kärntrådar** med egna stackar (16 KiB, skyddssida) och en **schemaläggare** med round robin och
   tidsdelning via timeravbrottet (10 ms). Skalet blir tråd 0, en tomgångstråd sover med `hlt`.
@@ -13,6 +27,7 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - **Låsen stänger av avbrott** medan de hålls, så en tråd som håller ett lås inte kan avbrytas.
   Utan det kunde schemaläggaren låsa sig.
 - Stackar kan frigöras (`mm::stack::free`), och upp till 64 stackar samtidigt (förut 16, utan free).
+  Ersatt av rättelserna ovan.
 - Självtest för trådar (15 tester). Testläget kontrollerar också **läckor** (slab-objekt, heap,
   trådar, stackar före och efter självtestet) och att inga **varnings- eller felhändelser** loggats.
 - Storlek: kärnan oförändrad (188 KiB), RAM i vila +20 KiB (tomgångstrådens stack och trådtabellen).

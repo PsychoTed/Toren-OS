@@ -29,7 +29,7 @@ pub fn init() {
 /// Sen init, när minneshanteringen finns: egen stack för dubbelfel,
 /// APIC, timer och avbrott från tangentbord och seriell port.
 pub fn init_late(acpi: &crate::acpi::Info) {
-    let ist = crate::mm::stack::alloc(4);
+    let ist = crate::mm::stack::alloc(4).expect("ingen stack för dubbelfel").leak();
     gdt::set_ist1(ist);
     idt::use_ist_for_double_fault();
     irq::install();

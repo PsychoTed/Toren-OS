@@ -42,6 +42,31 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
   mappas direkt med egna sidor och avmappas när de frigörs. Det görs när processer och minnestryck
   kommer, inte i 0.3.
 
+## Kärnstackar (0.3)
+
+`mm::stack` delar ut kärnstackar (trådar, kärnans huvudstack, IST-stacken för dubbelfel).
+
+- **Platser med fast gräns:** högst 128 stackar samtidigt, högst 32 sidor (128 KiB) per stack. Varje
+  stack har en egen plats om 256 KiB i ett område på 32 MiB med slumpad start. Stacken ligger överst
+  i sin plats och resten av platsen under den är alltid omappad, så skyddsområdet under en stack är
+  minst 128 KiB.
+- **Återanvändning:** en frigjord plats markeras ledig i en bitkarta och delas ut igen, lägsta lediga
+  först. Sidorna avmappas innan platsen markeras ledig.
+- **Fel i stället för panik:** `alloc` returnerar `Result`. Kapaciteten kontrolleras innan något
+  ändras (`Full`), fel storlek vägras (`BadSize`), och misslyckas en sidallokering eller mappning
+  halvvägs rullas de mappade sidorna tillbaka (`OutOfMemory`). Tillståndet är då detsamma som före
+  anropet. `sched::spawn` skickar felet vidare till den som anropar.
+- **Ägarskap i typen:** `alloc` ger ett `KernelStack` som inte går att kopiera eller klona, och
+  `free` tar det som värde. Dubbel frigöring och frigöring av en godtycklig adress går alltså inte
+  att skriva. Stackar som ska finnas kvar (huvudstacken, IST) görs permanenta med `leak`.
+- **Det typen inte vet:** vilken stack en CPU står på. Schemaläggaren lämnar en tråds stack till
+  `free` först när tråden är död och inte är den som kör (`sched::reap`). Med SMP kompletteras det med
+  en kontroll av att ingen kärna kör tråden (steg 5).
+- Låsordning: stackarnas lås tas före sidtabellerna och sidallokatorn, aldrig tvärtom.
+- Självtestet `stacks` fyller alla platser och försöker en gång till, skapar och frigör 200 gånger
+  (samma plats, alla sidor tillbaka), simulerar ett fel på tredje sidan, och kontrollerar storleks-
+  gränserna och skyddsområdet.
+
 ## Konsolens minne
 
 Fram till 0.3 var konsolens teckenrutnät en statisk tabell för 240x100 tecken, 8 byte per tecken:
@@ -59,7 +84,7 @@ från 364 till 188 KiB.
 | WP: skrivskydd gäller även kärnan | på | `crash wx` |
 | SMEP, SMAP, UMIP | på om CPU:n har dem (`-cpu max` i QEMU) | `security` |
 | KASLR för kärnan, slumpad start för heap, stackar och JIT | på (RDRAND om det finns, annars TSC, som är svagt) | `security` |
-| Skyddssidor under varje stack och före heapen | på. Stackspill ger dubbelfel på en egen IST-stack med tydligt besked | `crash stack` |
+| Skyddssidor under varje stack (minst 128 KiB omappat) och före heapen | på. Stackspill ger dubbelfel på en egen IST-stack med tydligt besked | `crash stack` |
 | Första 4 KiB (och hela nedre halvan) omappad | på | `crash null` |
 | Nollställning: sidor när de lämnas ut, heap och slab-objekt när de frigörs | på | `selftest` |
 | Inga läsningar av bootladdarens minne efter återtagningen | `Request::response` ger panik | `selftest` (reclaim) |

@@ -1,64 +1,183 @@
 //! Kärnstackar med skyddssidor.
 //!
-//! Varje stack får en omappad sida under sig. Växer stacken för långt
-//! (oändlig rekursion, för stor lokal array) blir det ett sidfel på
-//! skyddssidan i stället för att tyst skriva över annat minne.
+//! Varje stack ligger i en egen **plats** (slot) i ett fast, begränsat
+//! område av adressrymden. Stacken ligger överst i platsen och resten av
+//! platsen under den är omappad: växer stacken för långt (oändlig rekursion,
+//! för stor lokal array) blir det ett sidfel i skyddsområdet i stället för att
+//! tyst skriva över annat minne.
+//!
+//! - **Gräns:** högst `MAX_STACKS` stackar samtidigt, och en stack får vara
+//!   högst `MAX_STACK_PAGES` sidor. Hela området är `MAX_STACKS * SLOT_SIZE`
+//!   (32 MiB), med slumpad start inom adressrymdens stackplats.
+//! - **Återanvändning:** en frigjord plats markeras ledig i en bitkarta och
+//!   delas ut igen (lägsta lediga först). Skyddsområdet mappas aldrig.
+//! - **Fel utan panik:** `alloc` kontrollerar kapaciteten innan något ändras
+//!   och returnerar `Err`. Går en sidallokering eller mappning fel halvvägs
+//!   rullas allt tillbaka (avmappas och lämnas tillbaka), så tillståndet är
+//!   detsamma som före anropet.
+//! - **Ägarskap:** `alloc` ger ett `KernelStack`, som inte går att kopiera
+//!   eller klona. `free` tar det som värde, så en stack kan inte frigöras två
+//!   gånger och ingen kan frigöra en godtycklig adress. Stackar som ska finnas
+//!   så länge kärnan kör (kärnans huvudstack, IST-stacken) görs permanenta med
+//!   `KernelStack::leak`.
+//!
+//! Rust vet däremot inte vilken stack processorn står på. Den som anropar
+//! `free` måste veta att ingen CPU kör på stacken längre (schemaläggaren:
+//! bara döda trådar som inte är den nuvarande, se `sched::reap`).
+//!
+//! Låsordning: `STACKS` tas först, sedan sidtabellerna och sidallokatorn
+//! (inuti `alloc`/`free`). Ingen tar `STACKS` medan den håller de andra.
 
 use super::{MapFlags, PAGE_SIZE, SLOT_STACKS, frame, slot_base};
 use crate::arch;
 use crate::sync::Mutex;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Högst så många stackar samtidigt (deras skyddssidor listas för felhanteraren).
-const MAX_STACKS: usize = 64;
+/// Högst så många stackar samtidigt.
+pub const MAX_STACKS: usize = 128;
+/// Största stacken (sidor à 4 KiB). Kärnans huvudstack är 32 sidor.
+pub const MAX_STACK_PAGES: u64 = 32;
+/// Varje plats är dubbelt så stor som största stacken, så skyddsområdet under
+/// en stack är minst `MAX_STACK_PAGES` sidor.
+const SLOT_PAGES: u64 = 2 * MAX_STACK_PAGES;
+const SLOT_SIZE: u64 = SLOT_PAGES * PAGE_SIZE;
+const WORDS: usize = MAX_STACKS / 64;
+
+/// Varför en stack inte kunde skapas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StackError {
+    /// Alla `MAX_STACKS` platser används.
+    Full,
+    /// 0 sidor eller fler än `MAX_STACK_PAGES`.
+    BadSize,
+    /// Slut på fysiska sidor (eller kunde inte mappa).
+    OutOfMemory,
+}
+
+/// En kärnstack. Ägs av exakt en ägare och går inte att kopiera. Lämnas
+/// tillbaka med `free` (som tar ägarskapet) eller görs permanent med `leak`.
+#[must_use = "en stack som tappas utan free läcker sin plats"]
+pub struct KernelStack {
+    slot: u16,
+    pages: u16,
+}
+
+impl KernelStack {
+    /// Adressen till stackens topp (där stackpekaren börjar).
+    pub fn top(&self) -> u64 {
+        slot_addr(self.slot as usize) + SLOT_SIZE
+    }
+
+    pub fn pages(&self) -> u64 {
+        self.pages as u64
+    }
+
+    /// Lägsta mappade adressen. Sidan under är skyddsområde.
+    pub fn bottom(&self) -> u64 {
+        self.top() - self.pages() * PAGE_SIZE
+    }
+
+    /// Behåll stacken så länge kärnan kör. Platsen räknas fortfarande som
+    /// använd och skyddsområdet känns igen av felhanteraren.
+    pub fn leak(self) -> u64 {
+        let top = self.top();
+        core::mem::forget(self);
+        top
+    }
+}
 
 struct Stacks {
-    next: u64,
-    guards: [u64; MAX_STACKS],
+    /// Områdets början (slumpad vid första anropet), 0 = inte bestämt än.
+    base: u64,
+    /// Bit satt = platsen används.
+    used: [u64; WORDS],
+    /// Antal sidor i varje plats som används (för felhanteraren).
+    pages: [u16; MAX_STACKS],
     count: usize,
 }
 
-static STACKS: Mutex<Stacks> = Mutex::new(Stacks { next: 0, guards: [0; MAX_STACKS], count: 0 });
+static STACKS: Mutex<Stacks> = Mutex::new(Stacks { base: 0, used: [0; WORDS], pages: [0; MAX_STACKS], count: 0 });
 
-/// Skapa en ny stack med `pages` sidor. Returnerar adressen till toppen.
-pub fn alloc(pages: u64) -> u64 {
-    let mut s = STACKS.lock();
-    if s.next == 0 {
-        // Slumpad start inom platsen (upp till 64 GiB in).
-        s.next = slot_base(SLOT_STACKS) + super::random_pages(1 << 24) * PAGE_SIZE;
-    }
-    let guard = s.next;
-    let bottom = guard + PAGE_SIZE;
-    for i in 0..pages {
-        let phys = frame::alloc().expect("slut på minne för stack");
-        arch::paging::map(bottom + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RW).expect("kunde inte mappa stack");
-    }
-    let top = bottom + pages * PAGE_SIZE;
-    // Lämna en sida mellan stackarna också (nästa stacks skyddssida).
-    // Virtuella adresser återanvänds aldrig: platsen rymmer 512 GiB.
-    s.next = top;
-    assert!(s.count < MAX_STACKS, "för många stackar");
-    let c = s.count;
-    s.guards[c] = guard;
-    s.count += 1;
-    top
+/// Områdets början, läst utan lås (sätts en gång).
+static BASE: AtomicU64 = AtomicU64::new(0);
+
+fn slot_addr(slot: usize) -> u64 {
+    BASE.load(Ordering::Relaxed) + slot as u64 * SLOT_SIZE
 }
 
-/// Frigör en stack från `alloc` (sidorna avmappas och lämnas tillbaka).
-/// Får inte vara stacken som körs.
-pub fn free(top: u64, pages: u64) {
+/// Felinjektion för självtestet: om satt till n > 0 misslyckas den n:te
+/// sidallokeringen i nästa `alloc` (och injektionen nollställs).
+static FAIL_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Bara för självtest: låt den `n`:te sidan i nästa `alloc` misslyckas.
+pub fn inject_failure_at(n: u64) {
+    FAIL_AT.store(n, Ordering::SeqCst);
+}
+
+/// Skapa en ny stack med `pages` sidor.
+pub fn alloc(pages: u64) -> Result<KernelStack, StackError> {
+    let fail_at = FAIL_AT.swap(0, Ordering::SeqCst);
+    if pages == 0 || pages > MAX_STACK_PAGES {
+        return Err(StackError::BadSize);
+    }
+    let mut s = STACKS.lock();
+    // Kapaciteten kontrolleras innan något ändras.
+    let slot = (0..WORDS)
+        .find(|&w| s.used[w] != u64::MAX)
+        .map(|w| w * 64 + (!s.used[w]).trailing_zeros() as usize)
+        .ok_or(StackError::Full)?;
+    if s.base == 0 {
+        // Slumpad start inom platsen, justerad till en plats (upp till 64 GiB in).
+        let max_slots = (64 << 30) / SLOT_SIZE;
+        s.base = slot_base(SLOT_STACKS) + super::random_pages(max_slots) * SLOT_SIZE;
+        BASE.store(s.base, Ordering::Relaxed);
+    }
+    let top = s.base + (slot as u64 + 1) * SLOT_SIZE;
     let bottom = top - pages * PAGE_SIZE;
+    for i in 0..pages {
+        let va = bottom + i * PAGE_SIZE;
+        let phys = if fail_at == i + 1 { None } else { frame::alloc() };
+        let mapped = match phys {
+            Some(p) => match arch::paging::map(va, p, PAGE_SIZE, MapFlags::RW) {
+                Ok(()) => true,
+                Err(_) => {
+                    frame::free(p);
+                    false
+                }
+            },
+            None => false,
+        };
+        if !mapped {
+            // Rulla tillbaka sidorna som redan mappats. Platsen är inte markerad.
+            unmap_range(bottom, i);
+            return Err(StackError::OutOfMemory);
+        }
+    }
+    s.used[slot / 64] |= 1 << (slot % 64);
+    s.pages[slot] = pages as u16;
+    s.count += 1;
+    Ok(KernelStack { slot: slot as u16, pages: pages as u16 })
+}
+
+fn unmap_range(bottom: u64, pages: u64) {
     for i in 0..pages {
         if let Some(phys) = arch::paging::unmap(bottom + i * PAGE_SIZE) {
             frame::free(phys);
         }
     }
+}
+
+/// Lämna tillbaka en stack: sidorna avmappas och lämnas tillbaka, och platsen
+/// kan delas ut igen. Ingen CPU får köra på stacken (se modulens text).
+pub fn free(stack: KernelStack) {
+    let slot = stack.slot as usize;
     let mut s = STACKS.lock();
-    let guard = bottom - PAGE_SIZE;
-    let n = s.count;
-    if let Some(i) = s.guards[..n].iter().position(|&g| g == guard) {
-        s.guards[i] = s.guards[n - 1];
-        s.count -= 1;
-    }
+    debug_assert!(s.used[slot / 64] & (1 << (slot % 64)) != 0);
+    unmap_range(stack.bottom(), stack.pages());
+    // Avmappat först, sedan ledig: platsen kan inte delas ut medan den har sidor.
+    s.used[slot / 64] &= !(1 << (slot % 64));
+    s.pages[slot] = 0;
+    s.count -= 1;
 }
 
 /// Antal stackar som finns just nu.
@@ -66,16 +185,26 @@ pub fn count() -> usize {
     STACKS.lock().count
 }
 
-/// Är adressen inne i någon stacks skyddssida?
+/// Är adressen i skyddsområdet under en stack som används?
 pub fn is_guard(addr: u64) -> bool {
     // Felhanteraren kan köras medan låset hålls: läs utan lås.
     let s = STACKS.peek();
-    s.guards[..s.count].iter().any(|&g| addr >= g && addr < g + PAGE_SIZE)
+    if s.base == 0 || addr < s.base || addr >= s.base + MAX_STACKS as u64 * SLOT_SIZE {
+        return false;
+    }
+    let slot = ((addr - s.base) / SLOT_SIZE) as usize;
+    let pages = s.pages[slot] as u64;
+    pages > 0 && addr < s.base + (slot as u64 + 1) * SLOT_SIZE - pages * PAGE_SIZE
 }
 
-/// Första stackens skyddssida (för självtestet). Kärnans huvudstack frigörs
-/// aldrig, så den ligger alltid först.
+/// Sidan precis under en stack (för självtestet).
+pub fn guard_of(stack: &KernelStack) -> u64 {
+    stack.bottom() - PAGE_SIZE
+}
+
+/// Skyddssidan under den första platsen som används (för självtestet).
 pub fn first_guard() -> Option<u64> {
     let s = STACKS.lock();
-    (s.count > 0).then(|| s.guards[0])
+    let slot = (0..MAX_STACKS).find(|&i| s.pages[i] > 0)?;
+    Some(s.base + (slot as u64 + 1) * SLOT_SIZE - s.pages[slot] as u64 * PAGE_SIZE - PAGE_SIZE)
 }

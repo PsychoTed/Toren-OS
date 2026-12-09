@@ -25,6 +25,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "alias_detection", name: Msg::TestAlias, run: test_alias_detection },
     Test { id: "guard_pages", name: Msg::TestGuard, run: test_guard },
     Test { id: "timer", name: Msg::TestTimer, run: test_timer },
+    Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
     Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
@@ -153,6 +154,72 @@ fn test_guard() -> bool {
         && stack_guard.map(|g| arch::paging::translate(g).is_none()).unwrap_or(false)
 }
 
+/// Kärnstackar: fyll alla platser och försök en gång till (fel utan att något
+/// ändras), skapa och frigör om och om igen (samma plats återanvänds och alla
+/// sidor kommer tillbaka), låt en sidallokering misslyckas mitt i (allt rullas
+/// tillbaka), fel storlek vägras, och skyddsområdet under en stack är omappat.
+/// Dubbel frigöring och frigöring av godtyckliga adresser kan inte skrivas
+/// alls (`KernelStack` går inte att kopiera och `free` tar det som värde).
+fn test_stacks() -> bool {
+    use crate::mm::stack::{self, MAX_STACKS, StackError};
+    use alloc::vec::Vec;
+    let free_frames = || crate::mm::frame::stats().1;
+    let count0 = stack::count();
+
+    // Full kapacitet och ett försök till.
+    let mut held = Vec::with_capacity(MAX_STACKS);
+    let full = loop {
+        match stack::alloc(1) {
+            Ok(s) => held.push(s),
+            Err(e) => break e == StackError::Full,
+        }
+    };
+    let at_max = stack::count() == MAX_STACKS;
+    let frames_full = free_frames();
+    let again = matches!(stack::alloc(1), Err(StackError::Full));
+    let unchanged = stack::count() == MAX_STACKS && free_frames() == frames_full;
+    for s in held {
+        stack::free(s);
+    }
+    let capacity = full && at_max && again && unchanged && stack::count() == count0;
+
+    // Återanvändning: samma plats varje gång, inga sidor försvinner.
+    let frames0 = free_frames();
+    let Ok(first) = stack::alloc(4) else { return false };
+    let top = first.top();
+    stack::free(first);
+    let mut reused = free_frames() == frames0;
+    for _ in 0..200 {
+        let Ok(s) = stack::alloc(4) else { return false };
+        reused &= s.top() == top;
+        stack::free(s);
+    }
+    reused &= stack::count() == count0 && free_frames() == frames0;
+
+    // Simulerat fel på tredje sidan: inget ändrat, inget mappat, inget läckt.
+    stack::inject_failure_at(3);
+    let failed = matches!(stack::alloc(4), Err(StackError::OutOfMemory));
+    let rolled_back = failed
+        && stack::count() == count0
+        && free_frames() == frames0
+        && (1..=4).all(|i| arch::paging::translate(top - i * crate::mm::PAGE_SIZE).is_none());
+
+    let bad_size = matches!(stack::alloc(0), Err(StackError::BadSize))
+        && matches!(stack::alloc(stack::MAX_STACK_PAGES + 1), Err(StackError::BadSize));
+
+    // Skyddsområdet: sidan under och hela resten av platsen är omappade.
+    let Ok(s) = stack::alloc(2) else { return false };
+    let g = stack::guard_of(&s);
+    let guarded = arch::paging::translate(s.bottom()).is_some()
+        && (0..stack::MAX_STACK_PAGES).all(|i| {
+            let a = g - i * crate::mm::PAGE_SIZE;
+            arch::paging::translate(a).is_none() && stack::is_guard(a)
+        });
+    stack::free(s);
+
+    capacity && reused && rolled_back && bad_size && guarded && stack::count() == count0
+}
+
 fn test_timer() -> bool {
     let t0 = crate::time::ticks();
     crate::time::sleep_ms(50);
@@ -178,24 +245,36 @@ fn test_threads() -> bool {
     let stacks_before = crate::mm::stack::count();
 
     for _ in 0..3 {
-        sched::spawn("test-yield", || {
+        let ok = sched::spawn("test-yield", || {
             for _ in 0..100 {
                 COUNT.fetch_add(1, Ordering::SeqCst);
                 sched::yield_now();
             }
         });
+        if ok.is_err() {
+            return false;
+        }
     }
-    sched::spawn("test-sleep", || {
+    if sched::spawn("test-sleep", || {
         crate::time::sleep_ms(30);
         SLEPT.store(true, Ordering::SeqCst);
-    });
+    })
+    .is_err()
+    {
+        return false;
+    }
     // Snurrar utan att lämna CPU:n. Bara tidsdelningen låter oss köra vidare.
-    sched::spawn("test-spin", || {
+    if sched::spawn("test-spin", || {
         SPINNING.store(true, Ordering::SeqCst);
         while !RELEASE.load(Ordering::SeqCst) {
             core::hint::spin_loop();
         }
-    });
+    })
+    .is_err()
+    {
+        RELEASE.store(true, Ordering::SeqCst);
+        return false;
+    }
 
     let deadline = crate::time::ticks() + 3 * crate::time::HZ;
     let wait_for = |cond: &dyn Fn() -> bool| {
