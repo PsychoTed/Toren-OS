@@ -29,7 +29,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (29 st., inklusive JIT-blockens ägarskap och `map_phys`
+- `test=selftest` kör alla självtester (31 st., inklusive JIT-blockens ägarskap och `map_phys`
   med felinjektion (DOS-016, DOS-017), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
   escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
   ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
@@ -97,6 +97,13 @@ arkitekturbeslut. Utan gräns (`-`) mäts och visas värdet bara.
 synkronisering eller nödvändig felhantering tas bort. Den ska motverka onödig komplexitet, inte
 nödvändig funktionalitet. En liten binär är inte automatiskt en effektiv kärna (statiska tabeller
 kan flyttas till heapen utan att minnet minskar), därför mäts RAM lika noga som binären.
+
+**Snabbhet och säkerhet före storlek (John, 2026-12-09).** Kärnan bantas aldrig på bekostnad av
+snabbhet eller säkerhet för att hålla målet: ingen `opt-level = "z"` och ingen kod som blir
+långsammare bara för att bli mindre. Budgeten är en snubbeltråd som tvingar fram en motivering, inte
+ett mål i sig. Att gå över den mjuka gränsen är godtagbart när tillväxten är motiverad i CHANGELOG.
+När den hårda gränsen nås (väntat med ring 3 och systemanrop i 0.4) föreslås en dokumenterad
+revidering av budgeten i stället för att koden krymps.
 
 | Mätvärde | Vad | Gränser i 0.3 |
 |---|---|---|

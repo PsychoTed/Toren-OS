@@ -57,6 +57,7 @@ pub mod smp {
         super::halt()
     }
     pub fn delay_ms(_ms: u64) {}
+    pub fn tlb_shootdown(_start: u64, _pages: u64) {}
     pub fn shootdown_timeout_mask() -> u64 {
         0
     }
@@ -194,5 +195,36 @@ pub mod paging {
     }
     pub fn stats() -> (u64, u64) {
         (0, 0)
+    }
+    pub const USER_END: u64 = 0x0000_8000_0000_0000;
+    pub fn freeze_kernel_half() {}
+    pub fn root_phys() -> u64 {
+        0
+    }
+    pub fn active_root() -> u64 {
+        0
+    }
+    pub unsafe fn load_root(_root: u64) {}
+    pub fn decode(_e: u64) -> MapFlags {
+        MapFlags::READ
+    }
+    /// Stomme: TTBR0_EL1 per process när porten görs.
+    pub struct UserTables;
+    impl UserTables {
+        pub fn new() -> Result<UserTables, MapError> {
+            Err(MapError::OutOfMemory)
+        }
+        pub fn root(&self) -> u64 {
+            0
+        }
+        pub fn map(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
+            Err(MapError::OutOfMemory)
+        }
+        pub fn unmap(&mut self, _virt: u64) -> Option<u64> {
+            None
+        }
+        pub fn translate(&self, _virt: u64) -> Option<(u64, u64)> {
+            None
+        }
     }
 }

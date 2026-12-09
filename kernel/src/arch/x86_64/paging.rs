@@ -20,11 +20,18 @@
 //! - **Skrivare** (`map`, `unmap`) tar `LOCK`. Låset gör kontrollera-och-sätt
 //!   och allokering av nya mellantabeller till en enhet. En ny tabell är
 //!   nollställd innan posten som pekar på den publiceras (`Release`).
-//! - **`translate`** läser utan lås (`Acquire`). Det är sunt för att tabeller
-//!   **aldrig frigörs**: en pekare som en läsare följer pekar alltid på en
-//!   sidtabell. Svaret är en ögonblicksbild, precis som med lås (mappningen
-//!   kan ändras direkt efteråt). Frigörs tabeller i framtiden måste läsarna
-//!   ta låset eller skyddas på annat sätt (t.ex. epoker).
+//! - **`translate`** läser utan lås (`Acquire`), och **bara kärnans halva**
+//!   (0.4). Det är sunt för att kärnhalvans tabeller **aldrig frigörs**: en
+//!   pekare som en läsare följer pekar alltid på en sidtabell. Svaret är en
+//!   ögonblicksbild, precis som med lås. Användarhalvan har egna tabeller per
+//!   process (`UserTables`), som frigörs när processen försvinner. De nås
+//!   därför bara med adressrymdens lås (`mm::addrspace`), aldrig härifrån.
+//! - **Kärnhalvan är fryst efter uppstarten** (`freeze_kernel_half`, 0.4):
+//!   alla PML4-poster för kärnhalvan som någonsin behövs skapas då, och
+//!   sedan skapas inga nya. Varje process kopierar posterna 256–511 när den
+//!   skapas, och kopian blir aldrig inaktuell, eftersom posterna inte ändras
+//!   (tabellerna under dem delas och ändras som vanligt). En mappning som
+//!   skulle behöva en ny PML4-post i kärnhalvan vägras (`KernelSlotMissing`).
 //! - **`audit`** vill ha en konsekvent bild av alla tabeller, så den går
 //!   igenom dem med `LOCK` taget. Den allokerar aldrig med låset taget
 //!   (heapen kan själv behöva `map`, låsordningen är heap → sidtabeller):
@@ -56,6 +63,11 @@ static ROOT: AtomicU64 = AtomicU64::new(0);
 static TABLES: AtomicU64 = AtomicU64::new(0);
 static HUGE_PAGES: AtomicU64 = AtomicU64::new(0);
 static LOCK: Mutex<()> = Mutex::new(());
+/// Satt av `freeze_kernel_half`: inga nya PML4-poster i kärnhalvan.
+static FROZEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Första adressen ovanför användarhalvan (lägre kanoniska halvan).
+pub const USER_END: u64 = 0x0000_8000_0000_0000;
 
 unsafe extern "C" {
     static __requests_start: u8;
@@ -156,7 +168,11 @@ fn set_leaf(e: &AtomicU64, value: u64) -> Result<(), MapError> {
 }
 
 fn map_in(root: u64, virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapError> {
-    let l3 = next(&entries(root)[index(virt, 3)], flags.user)?;
+    let top = &entries(root)[index(virt, 3)];
+    if virt >= USER_END && FROZEN.load(Ordering::Acquire) && top.load(Ordering::Acquire) & P == 0 {
+        return Err(MapError::KernelSlotMissing);
+    }
+    let l3 = next(top, flags.user)?;
     let l2 = next(&entries(l3)[index(virt, 2)], flags.user)?;
     if size == HUGE {
         set_leaf(&entries(l2)[index(virt, 1)], phys | leaf_bits(flags, true))?;
@@ -168,10 +184,14 @@ fn map_in(root: u64, virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result
     Ok(())
 }
 
-/// Mappa en sida (4 KiB eller 2 MiB). Vägrar W+X.
+/// Mappa en sida (4 KiB eller 2 MiB) i kärnans halva. Vägrar W+X, och
+/// adresser i användarhalvan (de hör till en process, `UserTables`).
 pub fn map(virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapError> {
     if flags.write && flags.exec {
         return Err(MapError::WriteAndExecute);
+    }
+    if virt < USER_END || flags.user {
+        return Err(MapError::InvalidRange);
     }
     let _g = LOCK.lock();
     map_in(root(), virt, phys, size, flags)?;
@@ -196,6 +216,9 @@ pub fn unmap(virt: u64) -> Option<u64> {
 }
 
 fn unmap_local(virt: u64) -> Option<u64> {
+    if virt < USER_END {
+        return None;
+    }
     let _g = LOCK.lock();
     let e4 = entry(root(), index(virt, 3));
     if e4 & P == 0 {
@@ -222,6 +245,10 @@ fn unmap_local(virt: u64) -> Option<u64> {
 /// sunt eftersom tabeller aldrig frigörs (se modulkommentaren), och användbart
 /// i felhanterare där låset kan vara taget.
 pub fn translate(virt: u64) -> Option<(u64, u64)> {
+    // Användarhalvan: bara via adressrymdens lås (`mm::addrspace`).
+    if virt < USER_END {
+        return None;
+    }
     translate_in(root(), virt)
 }
 
@@ -231,14 +258,19 @@ pub fn translate(virt: u64) -> Option<(u64, u64)> {
 /// `mm::map_phys` aldrig godtar dem (DOS-017).
 pub fn mapping(virt: u64) -> Option<(u64, MapFlags)> {
     let (phys, e) = translate(virt)?;
+    Some((phys, decode(e)))
+}
+
+/// Egenskaperna i en lövpost (se `mapping`).
+pub fn decode(e: u64) -> MapFlags {
     let pat = if e & PS != 0 { 1 << 12 } else { PS };
     let cache = match (e & pat != 0, e & (PWT | PCD)) {
         (false, 0) => CacheMode::WriteBack,
         (false, PWT) => CacheMode::WriteCombining,
         (false, b) if b == PWT | PCD => CacheMode::Uncached,
-        _ => return Some((phys, MapFlags { exec: true, ..MapFlags::READ })),
+        _ => return MapFlags { exec: true, ..MapFlags::READ },
     };
-    Some((phys, MapFlags { write: e & W != 0, exec: e & NX == 0, user: e & U != 0, cache }))
+    MapFlags { write: e & W != 0, exec: e & NX == 0, user: e & U != 0, cache }
 }
 
 /// Är sidan på adressen skrivbar/körbar? (för självtest och felmeddelanden)
@@ -516,4 +548,159 @@ pub fn audit_with_capacity(initial: usize) -> mm::WxAudit {
 /// (antal sidtabeller, antal stora sidor)
 pub fn stats() -> (u64, u64) {
     (TABLES.load(Ordering::Relaxed), HUGE_PAGES.load(Ordering::Relaxed))
+}
+
+// ---- 0.4: fryst kärnhalva och användarhalvor per process ----
+
+/// Skapa alla PML4-poster i kärnhalvan som kärnan någonsin behöver, och frys
+/// dem: heap, stackar, båda JIT-vyerna, och HHDM för allt RAM och de första
+/// 4 GiB (där enhetsregister och ACPI-tabeller som `map_phys` mappar finns).
+/// Därefter skapas inga nya, så varje process kan kopiera posterna en gång.
+/// Kostar en sida per post som inte redan fanns (oftast 2: JIT-vyerna).
+pub fn freeze_kernel_half() {
+    use crate::mm::{SLOT_HEAP, SLOT_JIT_RW, SLOT_JIT_RX, SLOT_STACKS, slot_base};
+    let _g = LOCK.lock();
+    let root = root();
+    let ensure = |virt: u64| {
+        if next(&entries(root)[index(virt, 3)], false).is_err() {
+            boot_map_failed("freeze", virt, MapError::OutOfMemory);
+        }
+    };
+    for slot in [SLOT_HEAP, SLOT_STACKS, SLOT_JIT_RW, SLOT_JIT_RX] {
+        ensure(slot_base(slot));
+    }
+    let ram_end = crate::mm::frame::max_phys().max(4 << 30);
+    let (first, last) = (mm::hhdm_offset(), mm::hhdm_offset() + ram_end - 1);
+    for slot in index(first, 3)..=index(last, 3) {
+        ensure(0xffff_0000_0000_0000 | ((slot as u64) << 39));
+    }
+    FROZEN.store(true, Ordering::Release);
+}
+
+/// Läs CR3 (sidtabellsroten som den här kärnan använder just nu).
+pub fn active_root() -> u64 {
+    cpu::read_cr3() & ADDR
+}
+
+/// Byt sidtabellsrot på den här kärnan. Utan PCID tömmer bytet alla
+/// icke-globala TLB-poster och sidtabellscacher, så den gamla adressrymden
+/// finns inte kvar någonstans på den här kärnan efteråt.
+///
+/// # Safety
+/// `root` är kärnans rot eller roten i en levande `UserTables` vars
+/// kärnhalva kopierats från kärnans (`UserTables::new`).
+pub unsafe fn load_root(root: u64) {
+    if active_root() != root {
+        cpu::write_cr3(root);
+    }
+}
+
+/// En process egen användarhalva: PML4-rot (med kärnhalvan kopierad) och
+/// alla tabeller och sidor under posterna 0–255. Äger allt: sidorna som
+/// mappats in (ägarskapet lämnades med `PhysicalBlock::into_raw` i `map`),
+/// tabellerna och roten. Allt lämnas tillbaka i `Drop`.
+///
+/// Nås bara via `mm::addrspace::AddressSpace`, som håller ett lås runt den
+/// och ser till att ingen kärna har roten laddad när den släpps.
+pub struct UserTables {
+    root: u64,
+}
+
+impl UserTables {
+    /// Ny, tom användarhalva. Kärnhalvan kopieras från kärnans rot, som är
+    /// fryst (`freeze_kernel_half`), så kopian gäller för alltid.
+    pub fn new() -> Result<UserTables, MapError> {
+        if !FROZEN.load(Ordering::Acquire) {
+            return Err(MapError::KernelSlotMissing);
+        }
+        let new_root = frame::alloc().ok_or(MapError::OutOfMemory)?.into_raw();
+        let k = entries(root());
+        let u = entries(new_root);
+        for i in 256..512 {
+            u[i].store(k[i].load(Ordering::Acquire), Ordering::Release);
+        }
+        TABLES.fetch_add(1, Ordering::Relaxed);
+        Ok(UserTables { root: new_root })
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    /// Mappa en sida i användarhalvan. `phys` ägs av tabellerna efteråt
+    /// (lämnas tillbaka av `unmap` eller `Drop`). Vägrar W+X, adresser
+    /// utanför användarhalvan och okänt cacheläge.
+    pub fn map(&mut self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
+        if flags.write && flags.exec {
+            return Err(MapError::WriteAndExecute);
+        }
+        if virt >= USER_END || virt % PAGE_SIZE != 0 || flags.cache != CacheMode::WriteBack {
+            return Err(MapError::InvalidRange);
+        }
+        // `&mut self`: anroparen har rymdens lås, så `next` kan skapa
+        // mellantabeller utan det globala låset (de hör bara till rymden).
+        map_in(self.root, virt, phys, PAGE_SIZE, MapFlags { user: true, ..flags })
+    }
+
+    /// Ta bort en mappning och returnera den fysiska sidan (som anroparen nu
+    /// äger igen). Ingen TLB-tömning här: anroparen gör en shootdown innan
+    /// sidan används till något annat.
+    pub fn unmap(&mut self, virt: u64) -> Option<u64> {
+        if virt >= USER_END {
+            return None;
+        }
+        let mut t = self.root;
+        for level in (1..=3).rev() {
+            let e = entry(t, index(virt, level));
+            if e & P == 0 || e & PS != 0 {
+                return None;
+            }
+            t = e & ADDR;
+        }
+        let old = entries(t)[index(virt, 0)].swap(0, Ordering::AcqRel);
+        (old & P != 0).then_some(old & ADDR)
+    }
+
+    /// Slå upp en adress i användarhalvan: (fysisk adress, post).
+    pub fn translate(&self, virt: u64) -> Option<(u64, u64)> {
+        if virt >= USER_END {
+            return None;
+        }
+        translate_in(self.root, virt)
+    }
+}
+
+impl Drop for UserTables {
+    /// Lämna tillbaka varje mappad sida, varje tabell i användarhalvan och
+    /// roten. Kärnhalvans poster är lånade och rörs inte.
+    fn drop(&mut self) {
+        fn free_table(t: u64, level: u32) {
+            for e in entries(t).iter() {
+                let v = e.swap(0, Ordering::AcqRel);
+                if v & P == 0 {
+                    continue;
+                }
+                if level > 0 {
+                    free_table(v & ADDR, level - 1);
+                } else {
+                    // SAFETY: lövet lämnades till tabellerna med into_raw i `map`.
+                    unsafe { frame::free_raw(v & ADDR, 0) };
+                }
+            }
+            // SAFETY: tabellen skapades av `next` med into_raw.
+            unsafe { frame::free_raw(t, 0) };
+            TABLES.fetch_sub(1, Ordering::Relaxed);
+        }
+        let u = entries(self.root);
+        for e in u.iter().take(256) {
+            let v = e.swap(0, Ordering::AcqRel);
+            if v & P != 0 {
+                free_table(v & ADDR, 2);
+            }
+        }
+        // SAFETY: roten skapades i `new` med into_raw; kärnhalvans poster
+        // pekar på kärnans tabeller, som inte frigörs här.
+        unsafe { frame::free_raw(self.root, 0) };
+        TABLES.fetch_sub(1, Ordering::Relaxed);
+    }
 }
