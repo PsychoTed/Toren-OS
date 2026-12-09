@@ -5,6 +5,15 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Dokumentation: Linux-personlighet och ABI-förberedelser (ADR-0017)
+- **ADR-0017:** tre lager för program (minimal kärna; egna program via mlibc och eget Rust
+  `std`-target; oförändrade Linuxprogram via en personlighet per process). Översättningen körs i
+  programmets egen process med några heta anrop i kärnan, inte ett IPC-hopp per anrop.
+- **Sju krav på ABI:t från början:** personlighet per process, uppanrop, vänteprimitiv med
+  vänta-på-flera, tidssida, minnesobjekt med kloning och delning, trådtillstånd (FS/GS, XSAVE,
+  reserverad 32-bitarsplats i GDT:n) och ett gemensamt väntanrop. ABI.md och COMPATIBILITY.md
+  hänvisar dit. Ingen kod och ingen ändring av färdplanen.
+
 ### 0.4 steg 2: användarläge (ring 3) och systemanrop
 - **Program i ring 3.** `process::spawn` skapar adressrymd, kopierar programmet, mappar en stack och
   startar en tråd som hoppar till användarläge. Processen hålls av tråden i schemaläggaren, så inget
