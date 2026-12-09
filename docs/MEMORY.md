@@ -94,9 +94,51 @@ och returnerar `Result`:
   `unsafe`: den som anropar lovar att ingen längre använder bootladdarens minne. Självtest `reclaim`
   (kärnans kod är `Unmanaged`, ett andra återtagande ger 0, märkningen stämmer även med parkerade
   kärnor) och kompileringskontroller.
-- `heap` lämnar aldrig tillbaka sidor och sidtabeller frigörs inte än: de behåller sina sidor via
-  `into_raw`. `paging::translate` läser tabellerna utan lås och förutsätter just det (DOS-014): den
-  dag tabeller frigörs måste läsarna skyddas (lås eller epoker). JIT-allokeringen rullar nu tillbaka halvfärdiga block i stället för att läcka dem.
+- `heap` lämnar aldrig tillbaka sidor, och kärnhalvans sidtabeller frigörs aldrig: de behåller sina
+  sidor via `into_raw`. `paging::translate` läser kärnhalvans tabeller utan lås och förutsätter just
+  det (DOS-014). Användarhalvans tabeller frigörs däremot (0.4), och nås därför bara med lås, se
+  Adressrymder nedan. JIT-allokeringen rullar tillbaka halvfärdiga block i stället för att läcka dem.
+
+## Adressrymder per process (0.4)
+
+Varje process får en egen **användarhalva** (PML4-posterna 0–255, adresserna under
+`0x0000_8000_0000_0000`). **Kärnhalvan** (posterna 256–511) är gemensam: varje ny rymd kopierar
+kärnans PML4-poster en gång, och tabellerna under dem delas.
+
+- **Fryst kärnhalva.** Direkt efter att heapen startat skapas alla PML4-poster i kärnhalvan som
+  kärnan någonsin behöver (heap, stackar, båda JIT-vyerna, HHDM för allt RAM och de första 4 GiB),
+  och sedan skapas inga nya (`freeze_kernel_half`). Kopian i varje rymd blir alltså aldrig
+  inaktuell. En mappning som skulle behöva en ny post vägras (`KernelSlotMissing`). Kostar 2 sidor
+  (8 KiB) RAM i QEMU: JIT-vyernas tabeller skapades tidigare först vid första JIT-blocket.
+  Begränsning: enhetsregister ovanför 4 GiB och utanför RAM (t.ex. 64-bitars PCI-fönster) kan inte
+  mappas med `map_phys` förrän det behövs, och då som ett medvetet tillägg i frysningen.
+- **Egna tabeller per rymd** (`arch::paging::UserTables`), som äger sina sidor, sina tabeller och
+  sin rot, och lämnar tillbaka allt när rymden försvinner. Kärnans `map`, `unmap` och `translate`
+  vägrar eller svarar inte för användarhalvan.
+- **Lås och livslängd (ersätter antagandet i DOS-014 för användarhalvan).** Användarhalvans tabeller
+  nås bara via `mm::addrspace::AddressSpace`, med ett lås per rymd (`translate`, `map`, `unmap`), och
+  frigörs bara i `Drop` när sista `Arc` släppts. Ingen läsare kan alltså följa en pekare till en
+  tabell som frigörs samtidigt.
+- **Ingen kärna har roten laddad när den frigörs.** Schemaläggaren byter CR3 när en tråd i en annan
+  rymd tar över, markerar den nya rymden som aktiv på kärnan **före** bytet och den gamla som lämnad
+  **efter**. `Drop` stoppar kärnan (`address_space_active`) om någon kärna fortfarande är markerad.
+  Utan PCID tömmer CR3-bytet alla icke-globala TLB-poster och sidtabellscacher, så en kärna som
+  lämnat rymden har inget kvar av den. Med PCID (senare) måste det kompletteras med en tömning av
+  rymdens PCID innan tabellerna frigörs.
+- **`unmap` i en rymd:** posten tas bort under låset, sedan TLB-shootdown, och först därefter lämnas
+  sidan tillbaka. Shootdownen går till alla kärnor tills vidare; att bara skicka till kärnorna i
+  rymdens `active`-mask är en optimering för senare.
+- **W^X och adressgränser:** en sida är aldrig både skrivbar och körbar (`WriteAndExecute`), och bara
+  adresser i `0x1_0000..0x0000_8000_0000_0000` godtas (de första 64 KiB, som Linux `mmap_min_addr`,
+  är aldrig mappade). Användarsidor är aldrig globala.
+- **Fysisk W^X och användarkod (beslut):** en körbar användarsida är skrivbar för *kärnan* via HHDM,
+  som allt RAM. Det bryter inte policyn: fysisk W^X utan undantag gäller kärnans egen kod, och
+  programmet självt kan aldrig skriva i sin kod via något alias (JIT är det kontrollerade undantaget
+  med capability). Att också ta bort HHDM-aliaset för användarkod är möjligt senare (som för kärnans
+  avbild) men kräver att 2 MiB-sidor i HHDM delas upp.
+- Självtest `address_space` (fryst kärnhalva, W^X, adressgränser, uppslag med lås, `unmap`, allt
+  tillbaka efter `Drop`) och `address_space_smp` (trådar i samma rymd på varje kärna laddar rymdens
+  rot och ser kärnhalvan, rymden är inaktiv överallt när de städats bort, allt minne tillbaka).
 
 ## Kärnstackar (0.3)
 

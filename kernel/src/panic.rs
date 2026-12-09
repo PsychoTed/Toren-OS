@@ -28,6 +28,8 @@ pub enum Bug {
     ShootdownMigrated = 8,
     /// Avsiktlig panik (testfallet `crash:panic_smp`, DOS-021).
     TestPanic = 9,
+    /// En adressrymd frigjordes medan en kärna hade den laddad (0.4).
+    AddressSpaceActive = 10,
 }
 
 impl Bug {
@@ -42,6 +44,7 @@ impl Bug {
             Bug::TlbShootdownTimeout => "tlb_shootdown_timeout",
             Bug::ShootdownMigrated => "shootdown_migrated",
             Bug::TestPanic => "test_panic",
+            Bug::AddressSpaceActive => "address_space_active",
         }
     }
 }
@@ -74,6 +77,7 @@ pub fn last_bug() -> Option<Bug> {
         7 => Some(Bug::TlbShootdownTimeout),
         8 => Some(Bug::ShootdownMigrated),
         9 => Some(Bug::TestPanic),
+        10 => Some(Bug::AddressSpaceActive),
         _ => None,
     }
 }

@@ -5,6 +5,21 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### 0.4 steg 1: adressrymder per process
+- **Egen användarhalva per process** (`mm::addrspace::AddressSpace`, `arch::paging::UserTables`): egna
+  sidtabeller för PML4 0–255 som äger sina sidor och tabeller och lämnar tillbaka allt när sista
+  `Arc` släpps. W^X, adresser bara i `0x1_0000..USER_END`, användarsidor aldrig globala.
+- **`translate` omdesignad (DOS-014-antagandet):** kärnans `translate` läser fortfarande utan lås,
+  men bara kärnhalvan, vars tabeller aldrig frigörs. Användarhalvan nås bara med rymdens lås.
+- **Fryst kärnhalva:** alla PML4-poster i kärnhalvan skapas vid start och ändras aldrig, så varje
+  rymds kopia gäller för alltid. Ny felkod `MapError::KernelSlotMissing`. +8 KiB RAM (JIT-vyernas
+  tabeller skapas direkt).
+- **Schemaläggaren byter CR3** när en tråd i en annan rymd tar över (`sched::spawn_in`). Rymden
+  markeras aktiv på kärnan före bytet och lämnad efter, och `Drop` stoppar kärnan
+  (`address_space_active`) om någon kärna fortfarande har den laddad.
+- **Tester:** självtesten `address_space` och `address_space_smp` (30 självtester).
+- **Storlek:** kärnan 232 → 240 KiB (mjuk 230, hård 256), RAM i vila +8 KiB.
+
 ### Rättelser efter granskning av 0.3: SMP-robusthet (DOS-020, DOS-021, DOS-023, DOS-024)
 - **TLB-shootdown utan flytt mellan kärnor** (DOS-020): `unmap` och `tlb_shootdown` håller avbrotten
   avstängda från borttagningen och den egna invalideringen till sista bekräftelsen. Tidigare kunde en

@@ -197,6 +197,8 @@ messages! {
     TestCpuInfo { en: "CPU info: registered once, topology unknown, capacity 1024", sv: "CPU-uppgifter: registrerade en gång, okänd topologi, kapacitet 1024" }
     TestJitLimits { en: "JIT: size and range limits", sv: "JIT: storleks- och områdesgränser" }
     TestJitOwnership { en: "JIT: block ownership, release returns all pages", sv: "JIT: blockets ägarskap, frigöring lämnar tillbaka alla sidor" }
+    TestAddressSpace { en: "Address spaces: own user half, locked lookup, everything returned", sv: "Adressrymder: egen användarhalva, uppslag med lås, allt tillbaka" }
+    TestAddressSpaceSmp { en: "Address spaces on all cores: loaded, tracked, released", sv: "Adressrymder på alla kärnor: laddas, följs, släpps" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }
     TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }
