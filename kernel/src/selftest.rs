@@ -44,6 +44,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_smp", name: Msg::TestUserSmp, run: crate::usertest::test_user_smp },
     Test { id: "user_image", name: Msg::TestUserImage, run: crate::usertest::test_user_image },
     Test { id: "fsgsbase", name: Msg::TestFsgsbase, run: crate::usertest::test_fsgsbase },
+    Test { id: "thread_exit_race", name: Msg::TestThreadExitRace, run: crate::usertest::test_thread_exit_race },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "smp", name: Msg::TestSmp, run: test_smp },
