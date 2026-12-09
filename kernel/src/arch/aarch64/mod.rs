@@ -11,6 +11,27 @@ pub const NAME: &str = "aarch64";
 
 pub fn init() {}
 
+/// Stomme: avbrott används inte än på aarch64.
+pub fn interrupts_disable() -> bool {
+    false
+}
+
+pub fn interrupts_restore(_was_on: bool) {}
+
+/// Kontextbyte: inte implementerat än (sparar x19–x30 och sp när porten görs).
+pub mod context {
+    pub unsafe fn switch(_old: *mut u64, _new: u64) {
+        unimplemented!()
+    }
+    pub unsafe fn init_stack(top: u64, _arg: u64) -> u64 {
+        top
+    }
+    pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    pub fn enable_interrupts() {}
+}
+
 pub fn init_late(_acpi: &crate::acpi::Info) {}
 
 pub fn serial_write(_byte: u8) {}

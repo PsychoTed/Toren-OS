@@ -2,6 +2,7 @@
 
 mod apic;
 mod cmos;
+pub mod context;
 mod cpu;
 mod gdt;
 pub mod idt;
@@ -42,6 +43,23 @@ pub fn init_late(acpi: &crate::acpi::Info) {
 /// ett avbrott kan inte smita in mellan kontrollen och sömnen.
 pub fn wait_for_interrupt() {
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
+}
+
+/// Stäng av avbrott. Returnerar om de var påslagna innan.
+#[inline]
+pub fn interrupts_disable() -> bool {
+    let flags: u64;
+    // Ingen `nomem`: kompilatorn får inte flytta minnesåtkomster förbi `cli`.
+    unsafe { core::arch::asm!("pushfq; pop {}; cli", out(reg) flags) };
+    flags & 0x200 != 0
+}
+
+/// Slå på avbrott igen om de var påslagna (värdet från `interrupts_disable`).
+#[inline]
+pub fn interrupts_restore(was_on: bool) {
+    if was_on {
+        unsafe { core::arch::asm!("sti") };
+    }
 }
 
 /// Byt till en ny stack och fortsätt i `f`. Kommer aldrig tillbaka.

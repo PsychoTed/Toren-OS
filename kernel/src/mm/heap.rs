@@ -81,6 +81,16 @@ impl State {
 
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        unsafe { self.alloc_inner(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { self.dealloc_inner(ptr, layout) }
+    }
+}
+
+impl KernelHeap {
+    unsafe fn alloc_inner(&self, layout: Layout) -> *mut u8 {
         let mut guard = self.0.lock();
         let Some(st) = guard.as_mut() else { return core::ptr::null_mut() };
         match super::slab::class_for(layout.size(), layout.align()) {
@@ -101,7 +111,7 @@ unsafe impl GlobalAlloc for KernelHeap {
         }
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    unsafe fn dealloc_inner(&self, ptr: *mut u8, layout: Layout) {
         let mut guard = self.0.lock();
         let Some(st) = guard.as_mut() else { return };
         match super::slab::class_for(layout.size(), layout.align()) {

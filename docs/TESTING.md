@@ -26,8 +26,14 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   trippelfel och omstart räknas också som underkänt. Ett okänt testfall är underkänt, inte överhoppat.
 - `test=json` kör alla kommandon med `--json` och `tests/check_json.py` kräver att var och en ger
   exakt ett giltigt JSON-objekt, och att händelseloggen innehåller `BOOT_COMPLETE`.
-- `test=selftest` kör alla självtester (14 st., inklusive händelseloggen, JSON-skrivarens
-  escaping, slab-cacharna och återtagningen av bootladdarens minne). Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
+- `test=selftest` kör alla självtester (15 st., inklusive händelseloggen, JSON-skrivarens
+  escaping, slab-cacharna, återtagningen av bootladdarens minne och kärntrådarna). Testet för
+  trådar kräver tidsdelning: en tråd som snurrar utan att lämna CPU:n får inte stoppa testet.
+- **Läckkontroll:** före och efter självtestet jämförs slab-objekt, heapens använda byte (utanför
+  slab-sidorna), antal trådar och antal stackar. Minsta skillnad ger underkänt. Kontrollerat att en
+  avsiktligt läckt `Box<u64>` (8 byte) fälls.
+- **Händelsekontroll:** om någon händelse med allvarlighet `warning` eller högre har loggats under
+  uppstart och självtest blir det underkänt. Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
   skydd) och `-cpu qemu64` (utan SMEP, SMAP, UMIP och RDRAND). Raden `TEST: cpu` visar vilka skydd
   som faktiskt var på.
 - `test=crash:<typ>` framkallar ett fel. Godkänt bara om undantagshanteraren fångar **exakt** det

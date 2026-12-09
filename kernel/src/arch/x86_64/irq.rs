@@ -1,5 +1,7 @@
 //! Hårdvaruavbrott. Stubbarna sparar alla register, anropar `dispatch` och
-//! återvänder med `iretq`. Avbrottshanterare får aldrig skriva till konsolen
+//! återvänder med `iretq`. Timeravbrottet kan byta tråd (`sched::on_timer`):
+//! då står den avbrutna trådens register kvar på dess egen stack tills den
+//! väljs igen och fortsätter härifrån. Avbrottshanterare får aldrig skriva till konsolen
 //! eller allokera minne: de lägger bara data i ringbuffertar och räknar tid.
 
 use super::{apic, idt, keyboard, serial};
@@ -65,4 +67,8 @@ extern "C" fn dispatch(vector: u64) {
         _ => {}
     }
     apic::eoi();
+    // Efter EOI, så att nästa timeravbrott kan komma i den tråd vi byter till.
+    if vector as u8 == VEC_TIMER {
+        crate::sched::on_timer();
+    }
 }

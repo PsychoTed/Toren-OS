@@ -25,6 +25,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "alias_detection", name: Msg::TestAlias, run: test_alias_detection },
     Test { id: "guard_pages", name: Msg::TestGuard, run: test_guard },
     Test { id: "timer", name: Msg::TestTimer, run: test_timer },
+    Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
     Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
     Test { id: "events", name: Msg::TestEvents, run: test_events },
@@ -156,6 +157,62 @@ fn test_timer() -> bool {
     let t0 = crate::time::ticks();
     crate::time::sleep_ms(50);
     crate::time::ticks() > t0
+}
+
+/// Kärntrådar: tre trådar som turas om (`yield_now`) och en som sover blir
+/// klara, en tråd som snurrar utan att lämna CPU:n hindrar inte den här
+/// tråden från att köra (tidsdelning), och alla trådar städas bort med sina
+/// stackar efteråt.
+fn test_threads() -> bool {
+    use crate::sched;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static SLEPT: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    static SPINNING: AtomicBool = AtomicBool::new(false);
+    COUNT.store(0, Ordering::SeqCst);
+    SLEPT.store(false, Ordering::SeqCst);
+    RELEASE.store(false, Ordering::SeqCst);
+    SPINNING.store(false, Ordering::SeqCst);
+    let threads_before = sched::list().len();
+    let stacks_before = crate::mm::stack::count();
+
+    for _ in 0..3 {
+        sched::spawn("test-yield", || {
+            for _ in 0..100 {
+                COUNT.fetch_add(1, Ordering::SeqCst);
+                sched::yield_now();
+            }
+        });
+    }
+    sched::spawn("test-sleep", || {
+        crate::time::sleep_ms(30);
+        SLEPT.store(true, Ordering::SeqCst);
+    });
+    // Snurrar utan att lämna CPU:n. Bara tidsdelningen låter oss köra vidare.
+    sched::spawn("test-spin", || {
+        SPINNING.store(true, Ordering::SeqCst);
+        while !RELEASE.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+    });
+
+    let deadline = crate::time::ticks() + 3 * crate::time::HZ;
+    let wait_for = |cond: &dyn Fn() -> bool| {
+        while !cond() && crate::time::ticks() < deadline {
+            sched::yield_now();
+        }
+        cond()
+    };
+    let worked = wait_for(&|| COUNT.load(Ordering::SeqCst) == 300 && SLEPT.load(Ordering::SeqCst));
+    // Vi är här medan spin-tråden snurrar: den avbröts av timern.
+    let preempted = wait_for(&|| SPINNING.load(Ordering::SeqCst));
+    RELEASE.store(true, Ordering::SeqCst);
+    let exited = wait_for(&|| {
+        sched::reap();
+        sched::list().len() == threads_before
+    });
+    worked && preempted && exited && crate::mm::stack::count() == stacks_before
 }
 
 /// Slab-cacharna: många små objekt i en klass får egna, justerade adresser,

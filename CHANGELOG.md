@@ -5,6 +5,18 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Trådar och schemaläggare (0.3, steg 4)
+- **Kärntrådar** med egna stackar (16 KiB, skyddssida) och en **schemaläggare** med round robin och
+  tidsdelning via timeravbrottet (10 ms). Skalet blir tråd 0, en tomgångstråd sover med `hlt`.
+  `sleep` och skalets väntan på tangenter låter andra trådar köra, och väntan räknas som tomgång.
+- Nytt kommando **`ps`** (`tasklist`), även `--json`.
+- **Låsen stänger av avbrott** medan de hålls, så en tråd som håller ett lås inte kan avbrytas.
+  Utan det kunde schemaläggaren låsa sig.
+- Stackar kan frigöras (`mm::stack::free`), och upp till 64 stackar samtidigt (förut 16, utan free).
+- Självtest för trådar (15 tester). Testläget kontrollerar också **läckor** (slab-objekt, heap,
+  trådar, stackar före och efter självtestet) och att inga **varnings- eller felhändelser** loggats.
+- Storlek: kärnan oförändrad (188 KiB), RAM i vila +20 KiB (tomgångstrådens stack och trådtabellen).
+
 ### Minne (0.3, steg 3)
 - **Konsolens rutnät på heapen** i exakt skärmens storlek, tecken och färg packade i 4 byte. Kärnans
   avbild krymper från 364 till 188 KiB (den statiska tabellen för 240x100 tecken tog 188 KiB).
