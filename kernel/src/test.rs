@@ -101,6 +101,10 @@ fn crash_case() -> Option<Crash> {
 
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
 pub fn run() -> ! {
+    // KASLR-förskjutningen, för att tolka adresser i CI (tests/qemu_hang.py
+    // vid tidsgräns): jämför med `nm`.
+    #[cfg(target_arch = "x86_64")]
+    line(format_args!("kaslr exception={:#x}", crate::panic::exception as *const () as usize));
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
     line(format_args!(
@@ -155,8 +159,13 @@ pub fn run() -> ! {
         ));
         (r.ok as usize, 1)
     } else {
+        // Tiden per test (monoton klocka): visar vilka tester som gör ett
+        // fall långsamt, t.ex. med många kärnor i CI (DOS-035).
+        let mut t0 = arch::monotonic_ns();
         crate::selftest::run_all(&mut |test, ok| {
-            line(format_args!("selftest {} {}", test.id, if ok { "pass" } else { "fail" }));
+            let now = arch::monotonic_ns();
+            line(format_args!("selftest {} {} ms={}", test.id, if ok { "pass" } else { "fail" }, (now - t0) / 1_000_000));
+            t0 = now;
         })
     };
     resources("after_selftest");

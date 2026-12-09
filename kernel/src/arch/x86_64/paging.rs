@@ -228,6 +228,39 @@ pub fn unmap(virt: u64) -> Option<u64> {
     Some(phys)
 }
 
+/// Ta bort mappningen av `pages` sidor från `virt` med en enda shootdown för
+/// hela området, och lämna sedan varje borttagen fysisk sida till `freed`.
+/// Samma garanti som `unmap`: när `freed` anropas har alla kärnor glömt
+/// sidan. Sidor som inte var mappade hoppas över.
+///
+/// En shootdown per sida väntar på alla kärnor en gång per sida; med 16
+/// kärnor i CI var det den största kostnaden när trådar startades och
+/// städades bort (DOS-035). Högst `UNMAP_BATCH` sidor per shootdown.
+pub fn unmap_range(virt: u64, pages: u64, mut freed: impl FnMut(u64)) {
+    const UNMAP_BATCH: usize = 64;
+    let _irq = crate::sync::IrqGuard::new();
+    let mut done = 0;
+    while done < pages {
+        let n = (pages - done).min(UNMAP_BATCH as u64);
+        let start = virt + done * 4096;
+        let mut phys = [0u64; UNMAP_BATCH];
+        let mut count = 0;
+        for i in 0..n {
+            if let Some(p) = unmap_local(start + i * 4096) {
+                phys[count] = p;
+                count += 1;
+            }
+        }
+        if count > 0 {
+            super::smp::tlb_shootdown(start, n);
+        }
+        for &p in &phys[..count] {
+            freed(p);
+        }
+        done += n;
+    }
+}
+
 fn unmap_local(virt: u64) -> Option<u64> {
     if virt < USER_END {
         return None;

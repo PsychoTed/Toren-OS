@@ -133,7 +133,9 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   obegränsad längd. Latens mäts i värsta fall och jitter, inte bara i medel. Det som byggs nu ska
   inte låsa fast 100 Hz-ticket eller 10 ms-upplösningen i något gränssnitt.
 - **TLB-shootdown:** när en mappning tas bort på en kärna får de andra ett IPI (vektor 0xF0) och
-  tömmer adressen ur sin TLB innan `unmap` returnerar. Kärnor som snurrar på ett lås med avbrott
+  tömmer adressen ur sin TLB innan `unmap` returnerar. `unmap_range` tar bort ett helt område
+  (högst 64 sidor åt gången) med en enda shootdown och lämnar sidorna först efteråt; kärnstackar
+  frigörs så (DOS-035: en shootdown per sida väntar på alla kärnor en gång per sida). Kärnor som snurrar på ett lås med avbrott
   avstängda svarar ändå (`arch::smp_poll` i spinnslingan), annars kunde två kärnor vänta på varandra.
   **Ingen flytt mitt i (DOS-020):** `unmap` och `tlb_shootdown` håller avbrotten avstängda från
   borttagningen och den egna invalideringen till sista bekräftelsen, så kärnan som räknas som "jag"

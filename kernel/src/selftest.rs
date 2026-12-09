@@ -1282,10 +1282,24 @@ fn test_paging_smp() -> bool {
     }
     let mut audits = 0;
     let mut audits_clean = true;
+    // Utan framsteg i 20 s: skriv trådarnas läge (en gång per 20 s) så att en
+    // hängning i CI går att förstå (DOS-035). Väntan fortsätter: ramarna får
+    // inte frigöras medan någon tråd kan använda dem.
+    let mut last = (0, crate::time::ticks());
     while DONE.load(Ordering::SeqCst) < started {
         audits_clean &= arch::paging::audit().ok();
         audits += 1;
         crate::sched::sleep_ms(2);
+        let done = DONE.load(Ordering::SeqCst);
+        if done != last.0 {
+            last = (done, crate::time::ticks());
+        } else if crate::time::ticks() - last.1 > 20 * crate::time::HZ {
+            last.1 = crate::time::ticks();
+            crate::test::line(format_args!("paging_smp stalled done={} of {}", done, started));
+            for t in crate::sched::list() {
+                crate::test::line(format_args!("thread id={} name={} state={:?} cpu={} ticks={}", t.id, t.name, t.state, t.cpu, t.ticks));
+            }
+        }
     }
     // Ingen tidsgräns i väntan ovan: trådarna gör ett begränsat arbete och
     // använder ramarna nedan, som inte får frigöras förrän alla är klara.

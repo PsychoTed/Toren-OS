@@ -83,12 +83,31 @@ run_case() {
     local fwflag=()
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
+    rm -f "$OUT/$name.mon" "$OUT/$name.hang"
+    # `ap-alloc-fail` har gett sporadiska trippelfel i CI innan kärnan skrivit
+    # något (DOS-035): logga också varje avbrott och undantag (`int`), så att
+    # slutet av QEMU-loggen visar undantagskedjan före trippelfelet. Bara här:
+    # loggen är stor och gör körningen långsammare.
+    local dflags=cpu_reset,guest_errors
+    [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
-        -cdrom "$iso" -no-reboot -display none -monitor none \
+        -cdrom "$iso" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
-        -d cpu_reset,guest_errors -D "$OUT/$name.qemu.log" >/dev/null 2>&1
+        -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>&1 &
+    local qpid=$!
+    # Strax före tidsgränsen: var står varje kärna? (DOS-035)
+    (
+        sleep $((TIMEOUT - 30))
+        if kill -0 "$qpid" 2>/dev/null; then
+            python3 -I tests/qemu_hang.py "$OUT/$name.mon" "$OUT/$name.log" "$KERNEL" > "$OUT/$name.hang" 2>&1
+        fi
+    ) &
+    local wpid=$!
+    wait "$qpid"
     local rc=$?
+    kill "$wpid" 2>/dev/null
+    wait "$wpid" 2>/dev/null
     local secs=$((SECONDS - start)) verdict
     case $rc in
         33) verdict=OK ;;
@@ -105,7 +124,7 @@ selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==5 && index($1, f)')
 echo "$selected" | awk '{print $5}' | sort -u | while read -r v; do make_iso "$v"; done
 
 export -f run_case
-export OUT TIMEOUT OVMF
+export OUT TIMEOUT OVMF KERNEL
 echo "$selected" | xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
 
 fail=0
@@ -128,8 +147,14 @@ while read -r name _; do
             *)
                 echo "      -- seriekonsol (sista 40 rader) --"
                 tail -n 40 "$OUT/$name.log" 2>/dev/null | sed 's/^/      /'
+                if [ -s "$OUT/$name.hang" ]; then
+                    echo "      -- kärnorna vid tidsgränsen (RIP, funktion) --"
+                    sed 's/^/      /' "$OUT/$name.hang"
+                fi
                 echo "      -- QEMU -d cpu_reset,guest_errors (sista 80 rader) --"
                 tail -n 80 "$OUT/$name.qemu.log" 2>/dev/null | sed 's/^/      /'
+                # Med `int`: undantagskedjan (t.ex. "check_exception old: 0xe new 0xd").
+                grep -a -n 'check_exception\|Triple fault' "$OUT/$name.qemu.log" 2>/dev/null | tail -n 20 | sed 's/^/      /'
                 ;;
         esac
     fi
