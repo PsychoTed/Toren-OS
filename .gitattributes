@@ -1,0 +1,2 @@
+# Skalskript måste ha LF, även i en Windows-klon (annars går de inte att köra).
+*.sh text eol=lf

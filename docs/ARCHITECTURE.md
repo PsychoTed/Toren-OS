@@ -158,13 +158,22 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   en kärntråd som hoppar till ring 3 med `iretq`. Processen hålls av tråden i schemaläggaren och
   släpps när tråden städas bort, så inget ägt värde ligger kvar på kärnstacken som aldrig rullas
   tillbaka.
+- **Avbilden kontrolleras före allt annat** (`process::check_image`, DOS-027, DOS-028): varje
+  segment sidjusterat, minst en sida, inte både skrivbart och körbart, helt i användarhalvan med
+  kontrollerad aritmetik (storlek och slut får inte flöda över), inga överlapp med andra segment
+  eller med stacken och dess skyddssida (angränsande går bra), högst 16 segment och högst
+  `MAX_PAGES_PER_PROCESS` sidor med stacken. Ingångspunkten måste ligga i ett körbart segment och
+  är därmed kanonisk och i användarhalvan: `iretq` till en icke-kanonisk adress skulle annars ge #GP
+  i ring 0. Inget allokeras och ingen tråd skapas förrän allt är godkänt.
 - **GDT:** kärnkod, kärndata, användardata, användarkod (64-bitar), TSS. Ordningen är bunden av
   `syscall`/`sysret`. Ingen 32-bitars användarkod finns.
 - **TSS per kärna:** `rsp0` = den körande trådens kärnstack, satt av schemaläggaren före varje
   trådbyte (samma värde i per-CPU-data för `syscall`). IST 1 dubbelfel, IST 2 NMI, IST 3
   maskinkontroll (DOS-025). Ingen I/O-bitmapp.
 - **GS-bas och `swapgs`:** i kärnan pekar GS på per-CPU-data, i användarläge på användarens bas (0;
-  inget anrop kan ändra den än). Systemanrop och hårdvaruavbrott byter med `swapgs` efter CS;
+  inget anrop kan ändra den än). **CR4.FSGSBASE är uttryckligen av** på varje kärna och kontrolleras
+  direkt (DOS-029): med den på kunde ring 3 sätta GS-basen själv (`wrgsbase`), till en adress i
+  kärnhalvan, och undantagsstubben skulle ta den för kärnans. Systemanrop och hårdvaruavbrott byter med `swapgs` efter CS;
   undantagsstubben tittar på själva GS-basen (fungerar även i fönstret runt `swapgs`). `lfence` efter
   grenen (CVE-2019-1125).
 - **Systemanrop (`syscall`/`sysret`):** `SFMASK` nollställer IF, TF, DF, AC, NT, IOPL och RF. Alla
