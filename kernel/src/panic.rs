@@ -16,6 +16,8 @@ pub enum Bug {
     FrameDoubleFree = 2,
     /// En fysisk adress som inte är en sida allokatorn delat ut (DOS-008).
     FrameInvalid = 3,
+    /// Ett kärnindex utanför per-CPU-tabellerna (DOS-012).
+    CpuIndexOutOfRange = 4,
 }
 
 impl Bug {
@@ -24,6 +26,7 @@ impl Bug {
             Bug::ScheduleWithLock => "schedule_with_lock",
             Bug::FrameDoubleFree => "frame_double_free",
             Bug::FrameInvalid => "frame_invalid",
+            Bug::CpuIndexOutOfRange => "cpu_index_out_of_range",
         }
     }
 }
@@ -43,6 +46,7 @@ pub fn last_bug() -> Option<Bug> {
         1 => Some(Bug::ScheduleWithLock),
         2 => Some(Bug::FrameDoubleFree),
         3 => Some(Bug::FrameInvalid),
+        4 => Some(Bug::CpuIndexOutOfRange),
         _ => None,
     }
 }

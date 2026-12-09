@@ -137,6 +137,10 @@ Så här ser den ut:
    sidan aldrig är både och samtidigt. Stora JIT-motorer klarar redan det ena eller andra, eftersom
    macOS på Apple Silicon (MAP_JIT) och OpenBSD kräver det. Att få skapa JIT-minne blir en
    capability, som på macOS där en app behöver ett tillstånd för MAP_JIT.
+   Gränser (DOS-013): ett block är 1 till 16384 sidor (64 MiB), alla block ligger inom de första
+   256 GiB av JIT-platserna, beräkningarna är kontrollerade mot överströmning, och ett försök som
+   misslyckas mappar inget och lämnar tillbaka sitt adressutrymme om inget annat block tagits efter.
+   Självtest `jit_limits`.
 3. **Äldre program som kräver riktigt RWX-minne** (vissa Windows-program via Wine, gamla JIT:ar som
    anropar `mprotect(RWX)`): en uttrycklig capability per program, ungefär som OpenBSD:s `wxallowed`
    och macOS tillstånd för osignerat körbart minne. Den syns för användaren och ges aldrig som
