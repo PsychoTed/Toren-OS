@@ -18,6 +18,14 @@ pub fn interrupts_disable() -> bool {
 
 pub fn interrupts_restore(_was_on: bool) {}
 
+pub fn interrupts_enabled() -> bool {
+    false
+}
+
+pub fn cpu_index() -> usize {
+    0
+}
+
 /// Kontextbyte: inte implementerat än (sparar x19–x30 och sp när porten görs).
 pub mod context {
     pub unsafe fn switch(_old: *mut u64, _new: u64) {
@@ -25,9 +33,6 @@ pub mod context {
     }
     pub unsafe fn init_stack(top: u64, _arg: u64) -> u64 {
         top
-    }
-    pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
-        f()
     }
     pub fn enable_interrupts() {}
 }

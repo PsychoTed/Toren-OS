@@ -45,6 +45,19 @@ pub fn wait_for_interrupt() {
     unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
 }
 
+/// Den här CPU:ns index (0 = den som startade). En kärna tills SMP finns.
+#[inline]
+pub fn cpu_index() -> usize {
+    0
+}
+
+/// Är avbrotten påslagna?
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    unsafe { core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags & 0x200 != 0
+}
+
 /// Stäng av avbrott. Returnerar om de var påslagna innan.
 #[inline]
 pub fn interrupts_disable() -> bool {

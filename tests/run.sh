@@ -43,6 +43,9 @@ crash-hhdm           bios max    crash:hhdm
 crash-nx             bios max    crash:nx
 crash-null           bios max    crash:null
 crash-stack          bios max    crash:stack
+crash-yield-locked   bios max    crash:yield_locked
+crash-double-free    bios max    crash:double_free
+crash-bad-order      bios max    crash:bad_order
 crash-wx-uefi        uefi max    crash:wx
 "
 

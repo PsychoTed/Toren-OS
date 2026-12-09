@@ -95,12 +95,34 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   sparas på trådens egen stack. Ingen FPU-status, eftersom kärnan byggs utan flyttal.
 - **Lås stänger av avbrott** medan de hålls (`sync::Mutex`). En tråd som håller ett lås kan alltså
   inte avbrytas, och ingen annan tråd kan snurra för evigt på ett lås vars ägare aldrig får köra.
-  Stackar för döda trådar frigörs utanför schemaläggningen, med avbrott påslagna, och bara för
+  Se Synkronisering nedan. Stackar för döda trådar frigörs utanför schemaläggningen, med avbrott påslagna, och bara för
   trådar som inte kör. Tråden äger sin stack (`KernelStack`, se MEMORY.md) och ägarskapet lämnas
   till `mm::stack::free` när den städas bort. `spawn` returnerar fel i stället för panik när det inte
   finns plats för fler stackar.
+- **Trådtabellen är förallokerad** (128 platser, en gång vid start), så schemaläggaren allokerar
+  aldrig med avbrott avstängda. `spawn` ger `TooManyThreads` när den är full.
+- **`sleep_ms(ms)` sover minst `ms`**, med 10 ms upplösning: tidsgränsen räknas med ett tick extra
+  eftersom anropet kan komma var som helst i ett tick-intervall. Högst `ms` + 10 ms plus tiden tills
+  tråden får köra.
 - **En kärna i taget i 0.3, steg 4.** SMP (nästa steg) kräver per-CPU-köer och lås runt
   schemaläggarens data.
+
+## Synkronisering (0.3)
+
+Regler för all kod i kärnan (`kernel/src/sync.rs`):
+
+| Regel | Hur det upprätthålls | Test |
+|---|---|---|
+| Ett lås stänger av avbrotten på sin CPU tills **alla** lås och avbrottsskydd där är släppta, i vilken ordning som helst | räknare per CPU (`IrqGuard`): första skyddet sparar läget, sista återställer det | självtest `irq_nesting` |
+| Ett lås kan inte släppas på en annan CPU än där det togs | `Guard` och `IrqGuard` är inte `Send` | kontroll vid kompilering i `sync.rs` |
+| Ingen frivillig schemaläggning (`yield_now`, `sleep_ms`, `exit`) med ett lås hållet | räknaren måste vara noll, annars stoppas kärnan (`schedule_with_lock`) | `crash:yield_locked` |
+| Avbrottsläget hör till tråden | sparas på trådens stack vid trådbyte, nollställs för nya trådar | alla trådtester |
+| Ingen allokering med avbrott avstängda i schemaläggaren | förallokerad trådtabell | granskning |
+| Ingen läsning av låst data utan lås | `Mutex::peek` finns inte längre, felhanteraren läser atomiska fält | granskning |
+
+Låsordning (ta aldrig ett lås till vänster medan du håller ett till höger): `mm::stack` →
+sidtabellerna → `mm::frame`, och heapen → sidtabellerna → `mm::frame`. Händelseloggen och konsolen
+tas sist och håller inga andra lås. Med SMP kommer schemaläggarens eget spinnlås först i ordningen.
 
 ## Grafik, ärligt
 

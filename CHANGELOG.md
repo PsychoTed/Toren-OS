@@ -5,6 +5,24 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Synkronisering och minne före SMP (DOS-005 till DOS-011)
+- **Avbrottsskydd med nästling per CPU** (DOS-006): lås som släpps i annan ordning än de togs slår
+  inte på avbrotten förrän det sista är släppt. Läget sparas per tråd vid trådbyte.
+- **`Guard` är inte `Send`** (DOS-005), kontrollerat vid kompilering. Avbrottsläget ligger inte
+  längre i mutexen.
+- **`Mutex::peek` borttagen** (DOS-007): felhanteraren läser heapens början och stackarnas storlek
+  från atomiska fält.
+- **Ägda fysiska block** (DOS-008): `PhysicalBlock`, `free_block`, och `into_raw`/`free_raw` där en
+  mappning äger sidan. Dubbel frigöring, fel storlek och okända adresser stoppar kärnan innan
+  något ändras. JIT-minnet läckte sidor om en allokering misslyckades halvvägs: rättat.
+- **Trådbyte med lås hållet stoppar kärnan** (DOS-009): `yield_now`, `sleep_ms` och `exit`.
+- **`sleep_ms` sover minst den begärda tiden** (DOS-010): ett tick extra i tidsgränsen.
+- **Förallokerad trådtabell** (DOS-011): 128 platser, ingen allokering med avbrott avstängda i
+  schemaläggaren. `spawn` returnerar `SpawnError` (stack eller full tabell).
+- Nya självtester `irq_nesting`, `frame_ownership`, `sleep_contract` (19 tester) och testfallen
+  `crash:yield_locked`, `crash:double_free`, `crash:bad_order` (15 fall).
+- Storlek: kärnan 192 KiB, RAM i vila 1260 KiB.
+
 ### Rättelser efter granskning av steg 4 (DOS-001, -002, -004)
 - **Stackallokering utan panik** (DOS-001): `mm::stack::alloc` kontrollerar kapaciteten innan något
   ändras och returnerar `Result`. Ett halvvägs misslyckat försök rullas tillbaka. Förut kontrollerades

@@ -31,7 +31,7 @@
 use super::{MapFlags, PAGE_SIZE, SLOT_STACKS, frame, slot_base};
 use crate::arch;
 use crate::sync::Mutex;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 /// Högst så många stackar samtidigt.
 pub const MAX_STACKS: usize = 128;
@@ -80,8 +80,9 @@ impl KernelStack {
     /// Behåll stacken så länge kärnan kör. Platsen räknas fortfarande som
     /// använd och skyddsområdet känns igen av felhanteraren.
     pub fn leak(self) -> u64 {
+        // Ingen Drop att hoppa över: värdet förbrukas, platsen förblir använd.
         let top = self.top();
-        core::mem::forget(self);
+        let KernelStack { .. } = self;
         top
     }
 }
@@ -91,12 +92,15 @@ struct Stacks {
     base: u64,
     /// Bit satt = platsen används.
     used: [u64; WORDS],
-    /// Antal sidor i varje plats som används (för felhanteraren).
-    pages: [u16; MAX_STACKS],
     count: usize,
 }
 
-static STACKS: Mutex<Stacks> = Mutex::new(Stacks { base: 0, used: [0; WORDS], pages: [0; MAX_STACKS], count: 0 });
+static STACKS: Mutex<Stacks> = Mutex::new(Stacks { base: 0, used: [0; WORDS], count: 0 });
+
+/// Antal sidor i varje plats som används, 0 = ledig. Skrivs med `STACKS`
+/// taget men är atomiska, så felhanteraren kan läsa dem utan lås (låset kan
+/// hållas av koden som kraschade).
+static PAGES: [AtomicU16; MAX_STACKS] = [const { AtomicU16::new(0) }; MAX_STACKS];
 
 /// Områdets början, läst utan lås (sätts en gång).
 static BASE: AtomicU64 = AtomicU64::new(0);
@@ -136,12 +140,16 @@ pub fn alloc(pages: u64) -> Result<KernelStack, StackError> {
     let bottom = top - pages * PAGE_SIZE;
     for i in 0..pages {
         let va = bottom + i * PAGE_SIZE;
-        let phys = if fail_at == i + 1 { None } else { frame::alloc() };
-        let mapped = match phys {
-            Some(p) => match arch::paging::map(va, p, PAGE_SIZE, MapFlags::RW) {
-                Ok(()) => true,
+        let page = if fail_at == i + 1 { None } else { frame::alloc() };
+        let mapped = match page {
+            Some(p) => match arch::paging::map(va, p.phys(), PAGE_SIZE, MapFlags::RW) {
+                Ok(()) => {
+                    // Mappningen äger sidan tills `unmap_range`.
+                    let _ = p.into_raw();
+                    true
+                }
                 Err(_) => {
-                    frame::free(p);
+                    frame::free_block(p);
                     false
                 }
             },
@@ -154,7 +162,7 @@ pub fn alloc(pages: u64) -> Result<KernelStack, StackError> {
         }
     }
     s.used[slot / 64] |= 1 << (slot % 64);
-    s.pages[slot] = pages as u16;
+    PAGES[slot].store(pages as u16, Ordering::Release);
     s.count += 1;
     Ok(KernelStack { slot: slot as u16, pages: pages as u16 })
 }
@@ -162,7 +170,9 @@ pub fn alloc(pages: u64) -> Result<KernelStack, StackError> {
 fn unmap_range(bottom: u64, pages: u64) {
     for i in 0..pages {
         if let Some(phys) = arch::paging::unmap(bottom + i * PAGE_SIZE) {
-            frame::free(phys);
+            // SAFETY: sidan lämnades till mappningen med into_raw i `alloc`,
+            // och mappningen är borta.
+            unsafe { frame::free_raw(phys, 0) };
         }
     }
 }
@@ -176,7 +186,7 @@ pub fn free(stack: KernelStack) {
     unmap_range(stack.bottom(), stack.pages());
     // Avmappat först, sedan ledig: platsen kan inte delas ut medan den har sidor.
     s.used[slot / 64] &= !(1 << (slot % 64));
-    s.pages[slot] = 0;
+    PAGES[slot].store(0, Ordering::Release);
     s.count -= 1;
 }
 
@@ -187,14 +197,14 @@ pub fn count() -> usize {
 
 /// Är adressen i skyddsområdet under en stack som används?
 pub fn is_guard(addr: u64) -> bool {
-    // Felhanteraren kan köras medan låset hålls: läs utan lås.
-    let s = STACKS.peek();
-    if s.base == 0 || addr < s.base || addr >= s.base + MAX_STACKS as u64 * SLOT_SIZE {
+    // Felhanteraren kan köras medan låset hålls: bara atomiska fält.
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 || addr < base || addr >= base + MAX_STACKS as u64 * SLOT_SIZE {
         return false;
     }
-    let slot = ((addr - s.base) / SLOT_SIZE) as usize;
-    let pages = s.pages[slot] as u64;
-    pages > 0 && addr < s.base + (slot as u64 + 1) * SLOT_SIZE - pages * PAGE_SIZE
+    let slot = ((addr - base) / SLOT_SIZE) as usize;
+    let pages = PAGES[slot].load(Ordering::Acquire) as u64;
+    pages > 0 && addr < base + (slot as u64 + 1) * SLOT_SIZE - pages * PAGE_SIZE
 }
 
 /// Sidan precis under en stack (för självtestet).
@@ -204,7 +214,8 @@ pub fn guard_of(stack: &KernelStack) -> u64 {
 
 /// Skyddssidan under den första platsen som används (för självtestet).
 pub fn first_guard() -> Option<u64> {
-    let s = STACKS.lock();
-    let slot = (0..MAX_STACKS).find(|&i| s.pages[i] > 0)?;
-    Some(s.base + (slot as u64 + 1) * SLOT_SIZE - s.pages[slot] as u64 * PAGE_SIZE - PAGE_SIZE)
+    let _s = STACKS.lock();
+    let slot = (0..MAX_STACKS).find(|&i| PAGES[i].load(Ordering::Relaxed) > 0)?;
+    let pages = PAGES[slot].load(Ordering::Relaxed) as u64;
+    Some(slot_addr(slot) + SLOT_SIZE - pages * PAGE_SIZE - PAGE_SIZE)
 }

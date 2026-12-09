@@ -4,6 +4,49 @@ use crate::console::{CONSOLE, Color};
 use crate::i18n::{Msg, t};
 use crate::{arch, cprint, println};
 
+/// Kända programmeringsfel som kärnan upptäcker själv och stoppar för, i
+/// stället för att fortsätta med trasigt tillstånd. Koden står i panik-
+/// meddelandet och testläget jämför den.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Bug {
+    /// Frivilligt trådbyte (yield, sleep) medan ett lås hålls (DOS-009).
+    ScheduleWithLock = 1,
+    /// En fysisk sida frigjordes som redan var ledig (DOS-008).
+    FrameDoubleFree = 2,
+    /// En fysisk adress som inte är en sida allokatorn delat ut (DOS-008).
+    FrameInvalid = 3,
+}
+
+impl Bug {
+    pub fn code(self) -> &'static str {
+        match self {
+            Bug::ScheduleWithLock => "schedule_with_lock",
+            Bug::FrameDoubleFree => "frame_double_free",
+            Bug::FrameInvalid => "frame_invalid",
+        }
+    }
+}
+
+static LAST_BUG: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Stoppa kärnan för ett upptäckt programmeringsfel.
+#[track_caller]
+pub fn bug(b: Bug) -> ! {
+    LAST_BUG.store(b as u8, core::sync::atomic::Ordering::SeqCst);
+    panic!("bug: {}", b.code())
+}
+
+/// Felet som `bug` stoppade för, om något.
+pub fn last_bug() -> Option<Bug> {
+    match LAST_BUG.load(core::sync::atomic::Ordering::SeqCst) {
+        1 => Some(Bug::ScheduleWithLock),
+        2 => Some(Bug::FrameDoubleFree),
+        3 => Some(Bug::FrameInvalid),
+        _ => None,
+    }
+}
+
 fn take_console() {
     // Vi kan ha kraschat mitt i en utskrift.
     unsafe { CONSOLE.force_unlock() };

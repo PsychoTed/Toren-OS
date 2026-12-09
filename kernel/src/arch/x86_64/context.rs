@@ -68,14 +68,6 @@ pub unsafe fn init_stack(top: u64, arg: u64) -> u64 {
     sp
 }
 
-/// Kör `f` med avbrott avstängda och återställ läget efteråt.
-pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
-    let was_on = super::interrupts_disable();
-    let r = f();
-    super::interrupts_restore(was_on);
-    r
-}
-
 /// Slå på avbrott (en ny tråd gör det när den startar).
 pub fn enable_interrupts() {
     unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
