@@ -11,11 +11,25 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   låg efter dem i tabellen hittade alltid sin egen tråd igen före en bunden tråd som låg tidigare: den
   bundna tråden fick aldrig köra (sågs i 20 s med 16 kärnor, i det nya testet för DOS-030). Nu har
   varje kärna en egen markör, så kärnan når varje tråd den får köra inom ett varv av sina egna val.
-- **Test:** självtest `pinned_fairness` (41 självtester): en bunden tråd per kärna som sover och
+- **Test:** självtest `pinned_fairness` (42 självtester): en bunden tråd per kärna som sover och
   sedan ska köra inom 2 s medan lika många obundna trådar som kärnor snurrar. Underkänns varje gång
   med den gamla schemaläggaren och 16 kärnor (`parked-bios-smp20`), godkänt med den nya.
 - Relevant för realtidsmålen i ADR-0018 (RT1, RT5), men ger inga garantier än: prioriteter och
   klasser kommer i 0.5.
+
+### Granskningsfynd DOS-030
+- **DOS-030:** två trådar som gjorde `thread_exit` samtidigt kunde båda läsa "2 trådar", båda hoppa
+  över avslutet och lämna processen med 0 trådar men utan status (`wait` gav aldrig svar). Nu avgör
+  själva nedräkningen (compare-exchange) vem som är sist, och den sista sätter `Exited(0)` *innan*
+  räknaren når 0. `finish` är först-till-kvarn, så en tidigare status (`exit` med kod, fel i
+  programmet) bevaras. Alla vägar ut (`thread_exit`, `exit`, `check_killed`, `user_fault`) går genom
+  samma funktion.
+- **Test:** självtest `thread_exit_race` (41 självtester): 16 omgångar med upp till 8 processer, vardera
+  med fyra trådar som gör `thread_exit` samtidigt efter en gemensam flagga. Med den gamla koden
+  underkändes testet i 2 av 3 körningar med 4 kärnor.
+- **Upptäckt på vägen (inte rättat här):** en *bunden* tråd kan svältas ut av obundna trådar som
+  snurrar, eftersom schemaläggarens round robin har en gemensam markör för alla kärnor. Testet binder
+  därför inte processerna. Rättas i en egen PR.
 
 ### DFS: granskningsfynd DFS-004–006
 - **DFS-004:** `Pool::rewind` räknar om monteringsläget innan något ändras. Läget blir det
