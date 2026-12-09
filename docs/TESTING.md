@@ -293,6 +293,13 @@ skriver något. Kontrollerat med avsiktliga fel: att ta bort var och en av åtg�
 minst två tester (skrivrättskontrollen i `Tree::commit` och den i `Pool::device_mut` täcker
 varandra; båda borta fäller).
 
+**Återgång och pekare** (DFS-008, DFS-009, `dfs/tests/tree.rs`): tre transaktioner delar en inre
+nod vars barn är trasigt, och monteringen måste gå förbi alla tre; en rotpekare med `psize` större
+än ett block avvisas före läsning (gav panik); en rotpekare vars första kopia pekar in i
+överblocksringen ger noll skrivningar vid montering och lämnar ringen orörd (lagningen skrev
+tidigare över den). Kontrollerat med avsiktliga fel: den gamla "redan besökt"-regeln och en
+borttagen pekarkontroll fäller testen.
+
 **B-trädet** (`dfs/tests/tree.rs`):
 
 - Slumpade inläggningar, borttagningar, uppslag, bekräftelser och ommonteringar jämförs med en

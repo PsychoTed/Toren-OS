@@ -29,7 +29,7 @@ use core::fmt;
 use crate::dev::{BlockDevice, IoError};
 use crate::format::{
     BLKPTR_SIZE, BLOCK_SIZE, BlockAddr, BlockPtr, ChecksumAlg, CompressionAlg, EncryptionAlg,
-    FormatError, ObjectType, Uuid, sha384_trunc128,
+    FormatError, ObjectType, Region, Uuid, sha384_trunc128,
 };
 use crate::pool::{OpenReport, Pool, PoolError};
 use crate::space::{AllocError, Allocator, Reachable};
@@ -62,6 +62,12 @@ pub enum TreeError {
     },
     /// Inget överblock i ringen har ett helt träd.
     NoValidTree,
+    /// En pekare till en trädnod bryter mot reglerna för trädnoder (typ, storlek, adresser
+    /// utanför dataområdet). Upptäcks innan något läses (DFS-009).
+    InvalidNodePointer {
+        /// Första kopians block.
+        block: u64,
+    },
     /// Värdet är större än [`MAX_VALUE`].
     ValueTooLarge,
 }
@@ -115,10 +121,13 @@ pub struct TreeOpenReport {
 
 /// Räknare plus om läsningar får laga trasiga kopior. Lagning är en skrivning, så den görs bara
 /// när poolen får skrivas (DFS-006).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Reads {
     stats: TreeStats,
     repair: bool,
+    /// Poolens dataområde. Trädnoder får bara ligga här, så en pekare utanför det (t.ex. in i
+    /// etiketten eller ringen) avvisas innan något läses eller lagas (DFS-009).
+    data: Region,
 }
 
 #[derive(Debug)]
@@ -273,6 +282,33 @@ pub fn fuzz_node_roundtrip(b: &[u8; BLOCK_SIZE], level: u8) {
     }
 }
 
+/// Reglerna för en pekare till en trädnod, utöver blockpekarens allmänna regler: rätt typ, ett
+/// helt block, ingen komprimering eller kryptering (finns inte än), och båda kopiorna på enhet 0
+/// inom dataområdet. Kontrolleras innan något läses eller lagas (DFS-009), så att en manipulerad
+/// pekare varken kan ge panik (`psize` större än ett block) eller få lagningen att skriva över
+/// etiketten eller ringen.
+fn check_node_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
+    let bad = TreeError::InvalidNodePointer {
+        block: p.addr0.block,
+    };
+    if p.validate().is_err()
+        || p.obj_type != ObjectType::TreeNode
+        || p.lsize as usize != BLOCK_SIZE
+        || p.psize as usize != BLOCK_SIZE
+        || p.comp != CompressionAlg::None
+        || p.enc != EncryptionAlg::None
+        || p.level > MAX_LEVEL
+    {
+        return Err(bad);
+    }
+    for a in [p.addr0, p.addr1] {
+        if a.device != 0 || !data.contains(a.block) {
+            return Err(bad);
+        }
+    }
+    Ok(())
+}
+
 /// Läser ett block via en pekare och verifierar checksumman. Lagar en trasig kopia om den
 /// andra är hel.
 fn read_verified<D: BlockDevice>(
@@ -280,6 +316,7 @@ fn read_verified<D: BlockDevice>(
     p: &BlockPtr,
     stats: &mut Reads,
 ) -> Result<[u8; BLOCK_SIZE], TreeError> {
+    check_node_ptr(p, &stats.data)?;
     let mut good: Option<[u8; BLOCK_SIZE]> = None;
     let mut bad: Vec<BlockAddr> = Vec::new();
     for a in [p.addr0, p.addr1] {
@@ -491,6 +528,7 @@ impl<D: BlockDevice> Tree<D> {
         trim: bool,
     ) -> Result<Self, TreeError> {
         let pool = Pool::create(dev, pool_uuid, device_uuid)?;
+        let pool_data = pool.label().geometry.data;
         let space = Allocator::new(pool.label().geometry.data, pool.txg(), trim);
         Ok(Self {
             pool,
@@ -500,6 +538,7 @@ impl<D: BlockDevice> Tree<D> {
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
+                data: pool_data,
             },
         })
     }
@@ -512,10 +551,15 @@ impl<D: BlockDevice> Tree<D> {
         // Lagning vid läsning bara om det nyaste överblocket får skrivas, och för varje träd
         // bara om dess eget överblock också får det (samma regel som Pool::rewind, DFS-004).
         let newest_rw = pool.check_writable().is_ok();
-        let mut stats = Reads::default();
+        let mut stats = Reads {
+            stats: TreeStats::default(),
+            repair: false,
+            data: pool.label().geometry.data,
+        };
         let ring: Vec<_> = pool.ring().to_vec();
         // block → (längd, högsta txg som pekar på det)
         let mut reach: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut verified = BTreeMap::new();
         let mut chosen = None;
         let mut rewound = 0;
         for ub in &ring {
@@ -523,7 +567,14 @@ impl<D: BlockDevice> Tree<D> {
                 newest_rw && ub.features.mount_mode() == Ok(crate::format::MountMode::ReadWrite);
             let complete = match &ub.root {
                 None => true,
-                Some(r) => walk(pool.device_unchecked(), r, ub.txg, &mut reach, &mut stats)?,
+                Some(r) => walk(
+                    pool.device_unchecked(),
+                    r,
+                    ub.txg,
+                    &mut reach,
+                    &mut verified,
+                    &mut stats,
+                )?,
             };
             if chosen.is_none() {
                 if complete {
@@ -831,34 +882,52 @@ fn write_child<D: BlockDevice>(
 }
 
 /// Går igenom ett träd vid montering och noterar alla block. Returnerar om trädet var helt.
-/// Delade delträd som redan setts (från ett nyare överblock) hoppas över.
+/// Delade delträd som redan gåtts igenom (från ett nyare överblock) läses inte igen, men deras
+/// resultat (helt eller inte) gäller också här.
 fn walk<D: BlockDevice>(
     dev: &mut D,
     p: &BlockPtr,
     txg: u64,
     reach: &mut BTreeMap<u64, (u64, u64)>,
+    verified: &mut BTreeMap<[u8; BLKPTR_SIZE], bool>,
     stats: &mut Reads,
 ) -> Result<bool, TreeError> {
-    if reach.contains_key(&p.addr0.block) {
-        return Ok(true);
+    // DFS-008: att ett block är nåbart och att delträdet under det är helt är två olika saker.
+    // Resultatet för delträdet sparas per pekare, så att ett äldre träd som delar en nod med ett
+    // trasigt barn också räknas som trasigt. Tidigare räckte det att noden redan var besökt.
+    // Nyckeln är hela pekaren: en annan pekare till samma block (t.ex. en ogiltig) får inte ärva
+    // eller förstöra resultatet. Ett delat delträd nås alltid via samma pekare.
+    let key = BlockPtr::encode(Some(p));
+    if let Some(&complete) = verified.get(&key) {
+        record(reach, p, txg);
+        return Ok(complete);
     }
     let node = match load(dev, p, stats) {
         Ok(n) => n,
-        Err(TreeError::Corrupt { .. }) => return Ok(false),
+        Err(TreeError::Corrupt { .. } | TreeError::InvalidNodePointer { .. }) => {
+            verified.insert(key, false);
+            return Ok(false);
+        }
         Err(e) => return Err(e),
     };
+    record(reach, p, txg);
+    let mut complete = true;
+    if let Entries::Interior(e) = &node.entries {
+        for (_, c) in e {
+            if let Child::Clean(cp) = c {
+                complete &= walk(dev, cp, txg, reach, verified, stats)?;
+            }
+        }
+    }
+    verified.insert(key, complete);
+    Ok(complete)
+}
+
+/// Noterar en nods block som nåbara (båda kopiorna), med högsta txg som pekar på dem.
+fn record(reach: &mut BTreeMap<u64, (u64, u64)>, p: &BlockPtr, txg: u64) {
     for a in [p.addr0, p.addr1] {
         if !a.is_none() {
             reach.entry(a.block).or_insert((p.blocks(), txg));
         }
     }
-    let mut complete = true;
-    if let Entries::Interior(e) = &node.entries {
-        for (_, c) in e {
-            if let Child::Clean(cp) = c {
-                complete &= walk(dev, cp, txg, reach, stats)?;
-            }
-        }
-    }
-    Ok(complete)
 }

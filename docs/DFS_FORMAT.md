@@ -189,13 +189,23 @@ Noden har ingen egen checksumma: pekarens `cksum` täcker hela blocket (Merkle-t
 i barnets delträd; en nyckel söks i det sista barnet vars `key` är mindre än eller lika med den.
 Barnets pekare måste ha `type` 1 och `level` = nodens nivå − 1.
 
+**Pekare till en trädnod (DFS-009)**, utöver blockpekarens allmänna regler: `type` 1, `lsize` =
+`psize` = 4 096, ingen komprimering eller kryptering (finns inte än), `level` högst 16, och båda
+kopiorna på enhet 0 **inom dataområdet**. En pekare som bryter mot det avvisas innan något läses
+eller lagas, och noden räknas som trasig. Annars kunde en manipulerad rotpekare få läsningen att
+räkna checksumma över fler byte än blocket har, eller få lagningen att skriva en trädnod över
+etiketten eller överblocksringen.
+
 En ändrad nod skrivs alltid till nya block (copy-on-write), en gång per transaktion. Den andra
 kopian allokeras från en egen markör mitt i dataområdet, så att kopiorna hamnar långt isär.
 Vid läsning används första kopian som stämmer med checksumman, och en trasig kopia lagas genom
 att den hela skrivs tillbaka.
 
 **Montering med trasigt träd:** går trädet för det senaste överblocket inte att läsa helt
-(någon nod trasig i båda kopiorna), används det senaste äldre överblocket vars träd är helt. Nästa
+(någon nod trasig i båda kopiorna eller med ogiltig pekare), används det senaste äldre
+överblocket vars träd är helt. Ett delträd som delas av flera transaktioner bedöms en gång, och
+är det trasigt är det trasigt i alla träd som använder det (DFS-008). Att ett block redan setts
+betyder inte att delträdet under det är helt. Nästa
 transaktion får ett nummer högre än alla som setts, så att det trasiga överblocket aldrig väljs
 igen. Det är säkert tack vare fördröjningen nedan.
 
