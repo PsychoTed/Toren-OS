@@ -212,8 +212,13 @@ onödan. Ärligt om vad CoW kostar:
   5. Dubbla kopior av metadata (Redundans) fördubblar metadataskrivningarna. Det är en medveten
      kostnad för att inte förlora hela träd på en trasig sektor.
 - **Mäts, lovas inte.** Testdisken räknar byte till enheten per byte användardata
-  (skrivförstärkning). Värdet blir ett mätvärde med budget i testerna, på samma sätt som kärnans
-  storlek, så att en ändring som ökar slitaget syns i granskningen.
+  (skrivförstärkning), och testerna har en budget för den, på samma sätt som kärnans storlek.
+  Uppmätt i B-trädet (december 2026), slumpade ändringar av 72 byte (nyckel + värde) i ett träd med
+  5 000 poster: **1 ändring per transaktion ≈ 455x, 10 ≈ 210x, 100 ≈ 102x, 1 000 ≈ 22x.** Det är
+  värsta fallet: pyttesmå poster utspridda över hela trädet, varje ändrad nod 4 KiB i två kopior,
+  plus 8 KiB överblock per transaktion. Siffrorna visar varför transaktionsgrupper och
+  avsiktsloggen är avgörande, och att små slumpade skrivningar (databaser) ska gå till en fil där
+  CoW kan stängas av. Fildata i stora block får mycket lägre förstärkning; det mäts när filer finns.
 - **Jämförelse:** ext4 skriver metadata två gånger (journal och plats). F2FS är byggt för flash och
   skriver minst vid små slumpade skrivningar, och DFS kommer inte att slå det där. För databaser och
   VM-avbilder kan CoW stängas av per fil (nedan).
