@@ -56,7 +56,7 @@ extern "C" fn kmain() -> ! {
 
     mm::init();
     console::enable_grid();
-    let top = mm::stack::alloc(KERNEL_STACK_PAGES);
+    let top = mm::stack::alloc(KERNEL_STACK_PAGES).expect("ingen stack för kärnan").leak();
     arch::switch_stack(top, kmain2)
 }
 

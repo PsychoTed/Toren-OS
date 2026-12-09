@@ -190,6 +190,7 @@ messages! {
     PsStack { en: "STACK", sv: "STACK" }
     PsThreads { en: "threads", sv: "trådar" }
     PsSwitches { en: "thread switches since start", sv: "trådbyten sedan start" }
+    TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }
     TestThreads { en: "Threads: run, yield, sleep, preempt, exit", sv: "Trådar: kör, lämnar, sover, avbryts, avslutas" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }

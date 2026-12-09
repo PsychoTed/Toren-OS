@@ -60,8 +60,10 @@ struct Thread {
     state: State,
     /// Sparad stackpekare när tråden inte kör.
     rsp: u64,
-    /// Stackens topp, eller 0 för main (stacken som kärnan startade på).
-    stack_top: u64,
+    /// Trådens stack, eller None för main (stacken som kärnan startade på,
+    /// som aldrig frigörs). Ägs av tråden och lämnas till `mm::stack::free`
+    /// först i `reap`, när tråden är död och inte kör på någon CPU.
+    stack: Option<mm::stack::KernelStack>,
     stack_pages: u64,
     /// Timertick som tråden kört.
     ticks: u64,
@@ -97,7 +99,7 @@ pub fn init(main_stack_pages: u64) {
             name: "main",
             state: State::Running,
             rsp: 0,
-            stack_top: 0,
+            stack: None,
             stack_pages: main_stack_pages,
             ticks: 0,
             idle: false,
@@ -109,7 +111,8 @@ pub fn init(main_stack_pages: u64) {
             reap();
             crate::arch::wait_for_interrupt();
         }
-    }));
+    }))
+    .expect("ingen stack för tomgångstråden");
     STARTED.store(true, Ordering::Release);
 }
 
@@ -117,24 +120,28 @@ pub fn started() -> bool {
     STARTED.load(Ordering::Acquire)
 }
 
-/// Starta en ny kärntråd. Returnerar trådens id.
-pub fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) -> u64 {
+/// Starta en ny kärntråd. Returnerar trådens id, eller fel om det inte finns
+/// plats för en stack till (då körs `f` aldrig och släpps direkt).
+pub fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<u64, mm::stack::StackError> {
     spawn_inner(name, false, Box::new(f))
 }
 
-fn spawn_inner(name: &'static str, idle: bool, f: Box<dyn FnOnce() + Send>) -> u64 {
+fn spawn_inner(name: &'static str, idle: bool, f: Box<dyn FnOnce() + Send>) -> Result<u64, mm::stack::StackError> {
     reap();
-    let top = mm::stack::alloc(STACK_PAGES);
+    // Stacken först: misslyckas den har inget annat ändrats.
+    let stack = mm::stack::alloc(STACK_PAGES)?;
     // Dubbel Box: `dyn FnOnce` är en fet pekare, men vi har bara ett register.
     let arg = Box::into_raw(Box::new(f)) as u64;
-    // SAFETY: stacken är nyss allokerad och mappad.
-    let rsp = unsafe { context::init_stack(top, arg) };
-    with(|s| {
+    // SAFETY: stacken är nyss allokerad och mappad, och ingen annan använder den.
+    let rsp = unsafe { context::init_stack(stack.top(), arg) };
+    let mut thread = Box::new(Thread { id: 0, name, state: State::Ready, rsp, stack: Some(stack), stack_pages: STACK_PAGES, ticks: 0, idle });
+    Ok(with(|s| {
         let id = s.next_id;
         s.next_id += 1;
-        s.threads.push(Box::new(Thread { id, name, state: State::Ready, rsp, stack_top: top, stack_pages: STACK_PAGES, ticks: 0, idle }));
+        thread.id = id;
+        s.threads.push(thread);
         id
-    })
+    }))
 }
 
 /// Där en ny tråd börjar (anropas från trampolinen i `arch::context`).
@@ -234,21 +241,25 @@ fn schedule() {
 }
 
 /// Ta bort döda trådar och frigör deras stackar. Körs med avbrott påslagna
-/// (se låsregeln överst). Den nuvarande tråden är aldrig död här.
+/// (se låsregeln överst).
+///
+/// Ägarskapet för en stack lämnas till `mm::stack::free` bara när tråden är
+/// död *och* inte är den som kör: en tråd som just satt sig som död står
+/// fortfarande på sin stack tills den bytt bort sig själv.
 pub fn reap() {
     loop {
         let dead = with(|s| {
-            let i = s.threads.iter().position(|t| t.state == State::Dead)?;
-            debug_assert_ne!(i, s.current);
+            let cur = s.current;
+            let i = s.threads.iter().enumerate().position(|(i, t)| t.state == State::Dead && i != cur)?;
             let t = s.threads.remove(i);
             if s.current > i {
                 s.current -= 1;
             }
             Some(t)
         });
-        let Some(t) = dead else { return };
-        if t.stack_top != 0 {
-            mm::stack::free(t.stack_top, STACK_PAGES);
+        let Some(mut t) = dead else { return };
+        if let Some(stack) = t.stack.take() {
+            mm::stack::free(stack);
         }
     }
 }
