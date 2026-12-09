@@ -247,6 +247,11 @@ pub unsafe fn reclaim_bootloader() -> u64 {
     pages
 }
 
+/// Första fysiska adressen ovanför allt minne som allokatorn hanterar.
+pub fn max_phys() -> u64 {
+    BUDDY.lock().frames * PAGE_SIZE
+}
+
 /// Vad allokatorn vet om en fysisk sida (för självtest och felsökning).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PageState {

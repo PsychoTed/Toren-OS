@@ -16,6 +16,21 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   oberoende modell med slumpade arbetslaster och avbrott, och krav på att varje tillåten version och
   rivna block verkligen förekommer. TESTING.md beskriver simuleringen.
 
+### 0.4 steg 1: adressrymder per process
+- **Egen användarhalva per process** (`mm::addrspace::AddressSpace`, `arch::paging::UserTables`): egna
+  sidtabeller för PML4 0–255 som äger sina sidor och tabeller och lämnar tillbaka allt när sista
+  `Arc` släpps. W^X, adresser bara i `0x1_0000..USER_END`, användarsidor aldrig globala.
+- **`translate` omdesignad (DOS-014-antagandet):** kärnans `translate` läser fortfarande utan lås,
+  men bara kärnhalvan, vars tabeller aldrig frigörs. Användarhalvan nås bara med rymdens lås.
+- **Fryst kärnhalva:** alla PML4-poster i kärnhalvan skapas vid start och ändras aldrig, så varje
+  rymds kopia gäller för alltid. Ny felkod `MapError::KernelSlotMissing`. +8 KiB RAM (JIT-vyernas
+  tabeller skapas direkt).
+- **Schemaläggaren byter CR3** när en tråd i en annan rymd tar över (`sched::spawn_in`). Rymden
+  markeras aktiv på kärnan före bytet och lämnad efter, och `Drop` stoppar kärnan
+  (`address_space_active`) om någon kärna fortfarande har den laddad.
+- **Tester:** självtesten `address_space` och `address_space_smp` (31 självtester med `shootdown_stall`).
+- **Storlek:** kärnan 232 → 240 KiB (mjuk 230, hård 256), RAM i vila +8 KiB.
+
 ### DFS: diskformat v0 och biblioteket `dfs/` (första steget)
 - Nytt fristående crate `dfs/` (`no_std` + `alloc`, `std`-läge för tester), helt utan `unsafe`
   (`#![forbid(unsafe_code)]`). Inte en del av kärnan än (integration i 0.8, ADR-0010).

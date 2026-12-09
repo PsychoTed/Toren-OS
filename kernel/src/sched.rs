@@ -104,6 +104,9 @@ struct Thread {
     idle_for: Option<usize>,
     /// Får bara köra på den här kärnan.
     pinned: Option<usize>,
+    /// Adressrymden (användarhalvan) tråden kör i, eller `None` för en ren
+    /// kärntråd (kärnans rot). Släpps i `reap`, utanför schemaläggarens lås.
+    space: Option<alloc::sync::Arc<mm::addrspace::AddressSpace>>,
 }
 
 impl Thread {
@@ -120,6 +123,7 @@ impl Thread {
             on_cpu: state == State::Running,
             idle_for: None,
             pinned: None,
+            space: None,
         }
     }
 }
@@ -297,6 +301,17 @@ pub fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<u6
     spawn_inner(name, None, None, Box::new(f))
 }
 
+/// Som `spawn`, men tråden kör i adressrymden `space` (och, om `cpu` anges,
+/// bara på den kärnan). Tråden håller rymden vid liv tills den städats bort.
+pub fn spawn_in(
+    space: alloc::sync::Arc<mm::addrspace::AddressSpace>,
+    cpu: Option<usize>,
+    name: &'static str,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<u64, SpawnError> {
+    spawn_full(name, None, cpu, Some(space), Box::new(f))
+}
+
 /// Som `spawn`, men tråden kör bara på kärna `cpu`.
 pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<u64, SpawnError> {
     spawn_inner(name, None, Some(cpu), Box::new(f))
@@ -306,6 +321,16 @@ fn spawn_inner(
     name: &'static str,
     idle_for: Option<usize>,
     pinned: Option<usize>,
+    f: Box<dyn FnOnce() + Send>,
+) -> Result<u64, SpawnError> {
+    spawn_full(name, idle_for, pinned, None, f)
+}
+
+fn spawn_full(
+    name: &'static str,
+    idle_for: Option<usize>,
+    pinned: Option<usize>,
+    space: Option<alloc::sync::Arc<mm::addrspace::AddressSpace>>,
     f: Box<dyn FnOnce() + Send>,
 ) -> Result<u64, SpawnError> {
     reap();
@@ -322,6 +347,7 @@ fn spawn_inner(
     t.stack_pages = STACK_PAGES;
     t.idle_for = idle_for;
     t.pinned = pinned;
+    t.space = space;
     match with(|s, _| s.insert(t)) {
         Ok((id, _)) => Ok(id),
         Err(mut t) => {
@@ -472,6 +498,7 @@ fn schedule_locked() {
     s.switches += 1;
     c[me].prev = cur;
     c[me].current = next;
+    switch_address_space(s, cur, next, me);
     let old = &mut s.at(cur).rsp as *mut u64;
     let new = s.at(next).rsp;
     // Avbrottsnästlingen hör till tråden: spara den på vår egen stack.
@@ -485,6 +512,31 @@ fn schedule_locked() {
     // SAFETY: direkt efter bytet tillbaka, med värdet tråden själv sparade.
     unsafe { sync::restore_after_switch(irq) };
     finish_switch();
+}
+
+/// Byt sidtabellsrot om den nya tråden kör i en annan adressrymd. Under
+/// schemaläggarens lås, före registerbytet. Den nya rymden markeras aktiv på
+/// den här kärnan innan CR3 byts, och den gamla som lämnad efteråt, så att
+/// `AddressSpace::drop` aldrig ser en rymd som inaktiv medan den är laddad.
+/// Allokerar inget och släpper ingen `Arc`.
+fn switch_address_space(s: &mut Sched, cur: usize, next: usize, me: usize) {
+    let ptr = |t: &Thread| t.space.as_ref().map(alloc::sync::Arc::as_ptr);
+    if ptr(s.at(cur)) == ptr(s.at(next)) {
+        return;
+    }
+    let root = match &s.at(next).space {
+        Some(sp) => {
+            sp.mark_active(me);
+            sp.root()
+        }
+        None => arch::paging::root_phys(),
+    };
+    // SAFETY: kärnans rot, eller roten i en rymd som hålls vid liv av tråden
+    // (som inte kan städas bort medan den är `on_cpu`).
+    unsafe { arch::paging::load_root(root) };
+    if let Some(sp) = &s.at(cur).space {
+        sp.mark_inactive(me);
+    }
 }
 
 /// Efter ett trådbyte: den gamla tråden är sparad och får väljas igen (eller

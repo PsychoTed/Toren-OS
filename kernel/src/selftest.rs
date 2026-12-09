@@ -33,6 +33,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "jit_limits", name: Msg::TestJitLimits, run: test_jit_limits },
     Test { id: "jit_ownership", name: Msg::TestJitOwnership, run: test_jit_ownership },
     Test { id: "map_phys", name: Msg::TestMapPhys, run: test_map_phys },
+    Test { id: "address_space", name: Msg::TestAddressSpace, run: test_address_space },
+    Test { id: "address_space_smp", name: Msg::TestAddressSpaceSmp, run: test_address_space_smp },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "smp", name: Msg::TestSmp, run: test_smp },
@@ -464,6 +466,132 @@ fn test_map_phys() -> bool {
     // Städa: sida 1 är den enda som ska finnas kvar.
     ok &= arch::paging::unmap(page(1) + hhdm_offset()) == Some(page(1));
     ok && (0..8).all(|i| mapped(page(i)).is_none())
+}
+
+/// Adressrymder (0.4): kärnhalvan är fryst, användarhalvan har egna tabeller
+/// som bara nås med lås, W^X och adressgränser gäller, `unmap` lämnar
+/// tillbaka sidan, och när rymden släpps kommer varje sida och tabell tillbaka.
+fn test_address_space() -> bool {
+    use crate::mm::addrspace::{AddressSpace, USER_MIN};
+    use crate::mm::{MapError, MapFlags, PAGE_SIZE, frame, slot_base};
+    let mut ok = true;
+    // Kärnhalvan: ingen ny PML4-post efter uppstarten.
+    let unused_slot = slot_base(404);
+    ok &= matches!(arch::paging::map(unused_slot, 0, PAGE_SIZE, MapFlags::READ), Err(MapError::KernelSlotMissing));
+    // Kärnans `map`/`translate` rör aldrig användarhalvan.
+    ok &= matches!(arch::paging::map(USER_MIN, 0, PAGE_SIZE, MapFlags::READ), Err(MapError::InvalidRange));
+    let kept_before = kept_frames();
+    let Ok(space) = AddressSpace::new() else { return false };
+    let page = || frame::alloc();
+    let base = 0x40_0000u64;
+    let user_rw = MapFlags { user: true, ..MapFlags::RW };
+    let user_rx = MapFlags { user: true, ..MapFlags::RX };
+    // Tre giltiga mappningar.
+    for (i, flags) in [(0u64, user_rw), (1, user_rx), (2, MapFlags::READ)] {
+        let Some(p) = page() else { return false };
+        ok &= space.map(base + i * PAGE_SIZE, p, flags).is_ok();
+    }
+    // Vägras, och sidan kommer tillbaka till anroparen.
+    let refused = |virt: u64, flags: MapFlags, want: fn(&MapError) -> bool| match page() {
+        Some(p) => match space.map(virt, p, flags) {
+            Err((e, p)) => {
+                frame::free_block(p);
+                want(&e)
+            }
+            Ok(()) => false,
+        },
+        None => false,
+    };
+    ok &= refused(base + 3 * PAGE_SIZE, MapFlags { user: true, write: true, exec: true, ..MapFlags::READ }, |e| matches!(e, MapError::WriteAndExecute));
+    ok &= refused(0, user_rw, |e| matches!(e, MapError::InvalidRange));
+    ok &= refused(USER_MIN - PAGE_SIZE, user_rw, |e| matches!(e, MapError::InvalidRange));
+    ok &= refused(arch::paging::USER_END, user_rw, |e| matches!(e, MapError::InvalidRange));
+    ok &= refused(base + 1, user_rw, |e| matches!(e, MapError::InvalidRange));
+    ok &= refused(base, user_rw, |e| matches!(e, MapError::AlreadyMapped));
+    // Uppslag under lås, med användarbiten och rätt rättigheter.
+    ok &= space.translate(base).is_some_and(|(_, f)| f.user && f.write && !f.exec);
+    ok &= space.translate(base + PAGE_SIZE).is_some_and(|(_, f)| f.user && !f.write && f.exec);
+    ok &= arch::paging::translate(base).is_none();
+    ok &= space.pages() == 3;
+    // `unmap`: borta, sidan tillbaka.
+    let (_, free_mid) = frame::stats();
+    ok &= space.unmap(base + 2 * PAGE_SIZE) && !space.unmap(base + 2 * PAGE_SIZE);
+    let (_, free_after_unmap) = frame::stats();
+    ok &= free_after_unmap == free_mid + 1 && space.translate(base + 2 * PAGE_SIZE).is_none();
+    // Ingen kärna har den laddad, så den kan släppas: allt tillbaka.
+    ok &= space.active_cpus() == 0;
+    drop(space);
+    ok && kept_frames() == kept_before
+}
+
+/// Adressrymder på flera kärnor: trådar i samma rymd på varje kärna laddar
+/// rymdens rot, ser kärnhalvan, syns i `active` medan de kör, och när de
+/// städats bort är rymden inaktiv överallt och allt minne tillbaka.
+fn test_address_space_smp() -> bool {
+    use crate::mm::addrspace::AddressSpace;
+    use crate::mm::{MapFlags, frame};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static GO: AtomicBool = AtomicBool::new(false);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static BAD: AtomicU64 = AtomicU64::new(0);
+    static KERNEL_VALUE: AtomicU64 = AtomicU64::new(0x5EED);
+    GO.store(false, Ordering::SeqCst);
+    SEEN.store(0, Ordering::SeqCst);
+    BAD.store(0, Ordering::SeqCst);
+    let cpus = arch::smp::online_count();
+    let threads = crate::sched::list().len();
+    let kept_before = kept_frames();
+    let Ok(space) = AddressSpace::new() else { return false };
+    let Some(p) = frame::alloc() else { return false };
+    if space.map(0x40_0000, p, MapFlags { user: true, ..MapFlags::RW }).is_err() {
+        return false;
+    }
+    let root = space.root();
+    let mut ok = true;
+    for cpu in 0..cpus {
+        ok &= crate::sched::spawn_in(space.clone(), Some(cpu), "as-test", move || {
+            let me = arch::cpu_index();
+            // Rymdens rot är laddad, och kärnhalvan (en static) syns.
+            if arch::paging::active_root() != root || KERNEL_VALUE.load(Ordering::SeqCst) != 0x5EED {
+                BAD.fetch_or(1 << me, Ordering::SeqCst);
+            }
+            SEEN.fetch_or(1 << me, Ordering::SeqCst);
+            while !GO.load(Ordering::SeqCst) {
+                crate::sched::sleep_ms(1);
+            }
+            if arch::paging::active_root() != root {
+                BAD.fetch_or(1 << me, Ordering::SeqCst);
+            }
+        })
+        .is_ok();
+    }
+    let all = (1u64 << cpus) - 1;
+    let deadline = crate::time::ticks() + 3 * crate::time::HZ;
+    while SEEN.load(Ordering::SeqCst) != all && crate::time::ticks() < deadline {
+        crate::sched::sleep_ms(10);
+    }
+    ok &= SEEN.load(Ordering::SeqCst) == all;
+    // Den här tråden är en kärntråd: kärnans rot, inte rymdens.
+    ok &= arch::paging::active_root() == arch::paging::root_phys();
+    GO.store(true, Ordering::SeqCst);
+    ok &= crate::sched::wait_threads(threads, 3000);
+    ok &= BAD.load(Ordering::SeqCst) == 0;
+    // Trådarna är borta: ingen kärna har rymden kvar.
+    ok &= space.active_cpus() == 0 && alloc::sync::Arc::strong_count(&space) == 1;
+    drop(space);
+    // Heapen (trådarnas closures, slab) och nya sidtabeller för stackplatser
+    // kan ha växt under testet; de lämnar aldrig tillbaka sidor och räknas
+    // för sig. Allt som rymden ägde ska vara tillbaka.
+    ok && kept_frames() == kept_before
+}
+
+/// Lediga sidor plus sidor som heapen och sidtabellerna håller. Heapen och
+/// kärnans tabeller lämnar aldrig tillbaka sidor, så de kan växa under ett
+/// test utan att något läckt; summan ändras bara om sidor försvinner någon
+/// annanstans (eller kommer tillbaka från en rymd).
+fn kept_frames() -> u64 {
+    let (_, free) = crate::mm::frame::stats();
+    free + crate::mm::heap::stats().0 / crate::mm::PAGE_SIZE + arch::paging::stats().0
 }
 
 fn test_timer() -> bool {

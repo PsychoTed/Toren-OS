@@ -9,7 +9,9 @@
 //! 5. `jit`    – minne för JIT-kompilerad kod via dubbelmappning (W^X utan undantag).
 //! 6. `pool`   – beskrivning av minnespooler (systemminne, bildbuffert, senare VRAM).
 //!
-//! Virtuella adressrymdens övre halva (kärnan):
+//! Undre halvan (PML4 0–255) är användarläge, egen per process
+//! (`addrspace`, 0.4). Övre halvan (kärnan) är gemensam, och dess PML4-poster
+//! skapas vid start och fryses (`arch::paging::freeze_kernel_half`):
 //!
 //! | PML4-plats | Innehåll                                     |
 //! |------------|----------------------------------------------|
@@ -20,6 +22,7 @@
 //! | 403        | JIT, körbar vy (aldrig skriv)                 |
 //! | 511        | kärnans kod och data (slumpad av Limine, KASLR) |
 
+pub mod addrspace;
 pub mod frame;
 pub mod heap;
 pub mod jit;
@@ -102,6 +105,9 @@ pub enum MapError {
     InvalidRange,
     /// Flaggor som inte får användas här (t.ex. körbart eller användarläge i HHDM).
     InvalidFlags,
+    /// Mappningen skulle kräva en ny PML4-post i kärnhalvan efter att den
+    /// frysts (0.4, se `arch::paging::freeze_kernel_half`).
+    KernelSlotMissing,
 }
 
 /// Mappa ett fysiskt område (t.ex. ACPI-tabeller eller enhetsregister) i
@@ -217,6 +223,7 @@ pub fn init() {
     arch::paging::init();
     pool::init();
     heap::init();
+    arch::paging::freeze_kernel_half();
 }
 
 /// Återta bootladdarens minne (Limines sidtabeller, minneskarta, startstack).

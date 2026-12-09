@@ -3,7 +3,7 @@
 Status: målbild, reviderad 2026-12-08 (rev. 3, efter extern granskning). DESIGN.md säger *varför*,
 det här säger *hur* på övergripande nivå, och detaljdokumenten nedan säger resten.
 
-**Läget i dag (v0.3):** kärnan har egen minneshantering med W^X, KASLR och skyddssidor, avbrott,
+**Läget i dag (v0.3, 0.4 under arbete: adressrymder per process finns, ring 3 inte än):** kärnan har egen minneshantering med W^X, KASLR och skyddssidor, avbrott,
 kärntrådar och flera kärnor (SMP), och testas automatiskt i QEMU. Men allt kör fortfarande i ring 0, det finns inga processer och inget användarläge. Skydden gör kärnan
 robustare mot sina egna buggar, men **det finns ingen gräns mellan program ännu**. Allt om
 capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan är plan.
@@ -165,7 +165,7 @@ Regler för all kod i kärnan (`kernel/src/sync.rs`):
 | Ingen allokering med avbrott avstängda i schemaläggaren | förallokerad trådtabell | granskning |
 | Ingen läsning av låst data utan lås | `Mutex::peek` finns inte längre, felhanteraren läser atomiska fält | granskning |
 | Schemaläggarens data delas säkert mellan kärnor (DOS-003) | spinnlås + lokala avbrott av, hålls över trådbytet, `on_cpu` | självtest `smp`, `spawn_smp`, `stress-bios` |
-| Sidtabellerna nås minnessäkert av flera kärnor och av processorn (DOS-014) | posterna är `AtomicU64` via delade referenser, aldrig `&mut`; `map`/`unmap` under lås; `translate` läser utan lås (tabeller frigörs aldrig); A/D-bitarna bevaras (bara `store` i icke-närvarande poster, `swap` vid borttagning) | självtest `paging_smp` (alla kärnor samtidigt, granskning parallellt) |
+| Sidtabellerna nås minnessäkert av flera kärnor och av processorn (DOS-014) | posterna är `AtomicU64` via delade referenser, aldrig `&mut`; `map`/`unmap` under lås; `translate` läser utan lås, men bara kärnhalvan (de tabellerna frigörs aldrig, och PML4-posterna är frysta efter uppstarten); användarhalvans tabeller frigörs och nås bara med adressrymdens lås (0.4, MEMORY.md); A/D-bitarna bevaras (bara `store` i icke-närvarande poster, `swap` vid borttagning) | självtest `paging_smp` (alla kärnor samtidigt, granskning parallellt) |
 | `audit` allokerar aldrig med sidtabellslåset taget | bufferten reserveras före låset; räcker den inte släpps låset och genomgången görs om | självtest `paging_smp` (`audit_with_capacity(1)` ger samma svar) |
 | Bootladdarens minne återtas inte när en kärna kan använda det (DOS-015) | AP räknas fri först efter egen GDT/IDT; parkerad kärna stoppar återtagningen | testfall `parked-bios-smp20` (inget återtaget), självtest `reclaim` |
 | En stack frigörs aldrig medan en kärna står på den | `reap` kräver död tråd, `on_cpu` av, och att ingen kärna har den som nuvarande eller föregående | självtest `spawn_smp` (räknaren `stack_violations` ska vara 0, och kontrollen ska svara ja för en tråd som kör) |
