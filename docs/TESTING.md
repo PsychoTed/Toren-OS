@@ -100,7 +100,8 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   skrivs slutet av båda direkt i utdata, så att ett fel i CI går att läsa utan artefakterna. Vid
   tidsgräns hämtar `tests/qemu_hang.py` dessutom, 5 s innan QEMU stoppas, varje kärnas register från
   QEMU:s monitor och skriver RIP och funktion (med inlinade anropare) per kärna; KASLR-förskjutningen
-  kommer från raden `TEST: kaslr exception=...` som testläget skriver först (DOS-035). `TEST_FILTER=crash make test`
+  kommer från raden `TEST: kaslr exception=...` som testläget skriver först (DOS-035). Fallet `ap-alloc-fail` loggar
+  också varje avbrott (`-d int`) och visar undantagskedjan före ett trippelfel. `TEST_FILTER=crash make test`
   kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`).
 
 - **Flera kärnor:** varje fall har ett antal kärnor (`-smp`). Självtester körs med 4, 2 och 1 kärna,

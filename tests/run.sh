@@ -84,11 +84,17 @@ run_case() {
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
+    # `ap-alloc-fail` har gett sporadiska trippelfel i CI innan kärnan skrivit
+    # något (DOS-035): logga också varje avbrott och undantag (`int`), så att
+    # slutet av QEMU-loggen visar undantagskedjan före trippelfelet. Bara här:
+    # loggen är stor och gör körningen långsammare.
+    local dflags=cpu_reset,guest_errors
+    [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
         -cdrom "$iso" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
-        -d cpu_reset,guest_errors -D "$OUT/$name.qemu.log" >/dev/null 2>&1 &
+        -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>&1 &
     local qpid=$!
     # Strax före tidsgränsen: var står varje kärna? (DOS-035)
     (
@@ -147,6 +153,8 @@ while read -r name _; do
                 fi
                 echo "      -- QEMU -d cpu_reset,guest_errors (sista 80 rader) --"
                 tail -n 80 "$OUT/$name.qemu.log" 2>/dev/null | sed 's/^/      /'
+                # Med `int`: undantagskedjan (t.ex. "check_exception old: 0xe new 0xd").
+                grep -a -n 'check_exception\|Triple fault' "$OUT/$name.qemu.log" 2>/dev/null | tail -n 20 | sed 's/^/      /'
                 ;;
         esac
     fi
