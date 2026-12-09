@@ -193,6 +193,8 @@ messages! {
     TestIrqNesting { en: "Locks: interrupts stay off until the last lock is released", sv: "Lås: avbrott av tills sista låset släpps" }
     TestFrameOwnership { en: "Physical blocks: owned, returned with the right size", sv: "Fysiska block: ägda, tillbaka med rätt storlek" }
     TestSleep { en: "Sleep: at least the requested time", sv: "Sömn: minst den begärda tiden" }
+    TestCpuIndex { en: "Per-CPU state: valid index, no wraparound", sv: "Per-CPU-tillstånd: giltigt index, ingen modulo" }
+    TestJitLimits { en: "JIT: size and range limits", sv: "JIT: storleks- och områdesgränser" }
     TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }
     TestThreads { en: "Threads: run, yield, sleep, preempt, exit", sv: "Trådar: kör, lämnar, sover, avbryts, avslutas" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }

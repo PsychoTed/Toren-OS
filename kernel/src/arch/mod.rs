@@ -19,7 +19,8 @@
 //! - `wait_for_interrupt()`     sov tills något händer
 //! - `interrupts_disable() -> bool`, `interrupts_restore(bool)`, `interrupts_enabled()`
 //!   (för `sync`, som sköter nästlingen)
-//! - `cpu_index() -> usize`     den här CPU:ns index (0 = BSP)
+//! - `cpu_index() -> usize`     den här CPU:ns index (0 = BSP), unikt per kärna och
+//!                              mindre än `sync::MAX_CPUS` (fler kärnor startas inte)
 //! - `context::{switch, init_stack, enable_interrupts}`  (trådar)
 //! - `switch_stack(top, f)`     byt till kärnans egen stack
 //! - `random_u64()`, `sync_icache()`, `read_fault_address()`, `security()`

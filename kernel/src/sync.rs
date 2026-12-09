@@ -49,10 +49,21 @@ struct IrqState {
 
 static IRQ: [IrqState; MAX_CPUS] = [const { IrqState { depth: AtomicU32::new(0), was_on: AtomicBool::new(false) } }; MAX_CPUS];
 
+/// Kontrollera ett kärnindex för per-CPU-tillstånd (DOS-012). Indexet ska
+/// vara unikt per kärna och mindre än `MAX_CPUS`. Ingen modulo: två kärnor
+/// får aldrig dela tillstånd. Arkitekturlagrets SMP-start får därför aldrig
+/// starta fler än `MAX_CPUS` kärnor.
+pub fn check_cpu_index(i: usize) -> Result<usize, crate::panic::Bug> {
+    if i < MAX_CPUS { Ok(i) } else { Err(crate::panic::Bug::CpuIndexOutOfRange) }
+}
+
 fn this_cpu() -> &'static IrqState {
     // Anropas bara med avbrott avstängda, så tråden kan inte flyttas mellan
     // kontrollen och användningen.
-    &IRQ[crate::arch::cpu_index() % MAX_CPUS]
+    match check_cpu_index(crate::arch::cpu_index()) {
+        Ok(i) => &IRQ[i],
+        Err(bug) => crate::panic::bug(bug),
+    }
 }
 
 /// Ett aktivt avbrottsskydd. Avbrotten är avstängda så länge minst ett finns

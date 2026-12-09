@@ -26,8 +26,8 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   trippelfel och omstart räknas också som underkänt. Ett okänt testfall är underkänt, inte överhoppat.
 - `test=json` kör alla kommandon med `--json` och `tests/check_json.py` kräver att var och en ger
   exakt ett giltigt JSON-objekt, och att händelseloggen innehåller `BOOT_COMPLETE`.
-- `test=selftest` kör alla självtester (19 st., inklusive händelseloggen, JSON-skrivarens
-  escaping, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
+- `test=selftest` kör alla självtester (21 st., inklusive händelseloggen, JSON-skrivarens
+  escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
   ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
   Stacktestet fyller alla platser, återanvänder en plats 200 gånger och simulerar ett sidfel mitt i
   en allokering (se MEMORY.md, Kärnstackar). Testet för

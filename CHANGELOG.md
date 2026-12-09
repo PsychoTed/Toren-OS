@@ -5,6 +5,15 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Rättelser efter granskning av PR #12 (DOS-012, DOS-013)
+- **Kärnindex utan modulo** (DOS-012): per-CPU-tillståndet för låsen indexeras med ett kontrollerat
+  index (`sync::check_cpu_index`). Ett index på 16 eller mer stoppar kärnan i stället för att dela
+  tillstånd med kärna 0. Kravet att SMP-starten inte startar fler kärnor står i arkitekturlagrets
+  kontrakt. Självtest `cpu_index`.
+- **JIT-gränser** (DOS-013): 1 till 16384 sidor per block, området begränsat till 256 GiB,
+  kontrollerad aritmetik, och ett misslyckat försök lämnar tillbaka sitt adressutrymme. Självtest
+  `jit_limits` (21 tester).
+
 ### Synkronisering och minne före SMP (DOS-005 till DOS-011)
 - **Avbrottsskydd med nästling per CPU** (DOS-006): lås som släpps i annan ordning än de togs slår
   inte på avbrotten förrän det sista är släppt. Läget sparas per tråd vid trådbyte.

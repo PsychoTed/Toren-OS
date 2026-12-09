@@ -27,15 +27,47 @@ pub struct JitBlock {
 
 static NEXT: Mutex<u64> = Mutex::new(0);
 
+/// JIT-blocken ligger inom de första 256 GiB av JIT-platserna (av 512).
+/// Resten används inte.
+pub const REGION_END: u64 = 256 << 30;
+/// Största blocket (sidor): 64 MiB.
+pub const MAX_PAGES: u64 = 16384;
+
+/// Skapa ett JIT-block om `pages` sidor. `None` om storleken är 0 eller för
+/// stor, om området är fullt, eller om minnet tar slut. Vid fel är allt som
+/// hunnit mappas borttaget, och adressutrymmet lämnas tillbaka om inget annat
+/// block tagits efter (DOS-013).
+/// Adressutrymmet för ett block om `pages` sidor, med skyddssidan efter.
+/// `None` för 0 sidor eller fler än `MAX_PAGES`.
+pub fn span(pages: u64) -> Option<u64> {
+    if pages == 0 || pages > MAX_PAGES {
+        return None;
+    }
+    pages.checked_add(1)?.checked_mul(PAGE_SIZE)
+}
+
+/// Slutet på ett block som börjar vid `offset`, om hela blocket ryms i
+/// området. Kontrollerad aritmetik: ingen överströmning.
+pub fn reserve(offset: u64, span: u64) -> Option<u64> {
+    offset.checked_add(span).filter(|&end| end <= REGION_END)
+}
+
 pub fn alloc(pages: u64) -> Option<JitBlock> {
+    let span = span(pages)?;
     let offset = {
         let mut n = NEXT.lock();
         if *n == 0 {
             *n = PAGE_SIZE + super::random_pages(1 << 24) * PAGE_SIZE;
         }
         let o = *n;
-        *n += (pages + 1) * PAGE_SIZE; // +1: skyddssida mellan block
+        *n = reserve(o, span)?;
         o
+    };
+    let give_back = || {
+        let mut n = NEXT.lock();
+        if *n == offset + span {
+            *n = offset;
+        }
     };
     let rw = slot_base(SLOT_JIT_RW) + offset;
     let rx = slot_base(SLOT_JIT_RX) + offset;
@@ -44,11 +76,13 @@ pub fn alloc(pages: u64) -> Option<JitBlock> {
         let Some(page) = frame::alloc() else {
             // Rulla tillbaka det som redan mappats.
             free(JitBlock { len: (i * PAGE_SIZE) as usize, ..block });
+            give_back();
             return None;
         };
         if arch::paging::map(rw + i * PAGE_SIZE, page.phys(), PAGE_SIZE, MapFlags::RW).is_err() {
             frame::free_block(page);
             free(JitBlock { len: (i * PAGE_SIZE) as usize, ..block });
+            give_back();
             return None;
         }
         // Vyerna äger sidan nu (tillbaka i `free`, som också tar bort en
@@ -56,6 +90,7 @@ pub fn alloc(pages: u64) -> Option<JitBlock> {
         let phys = page.into_raw();
         if arch::paging::map(rx + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RX).is_err() {
             free(JitBlock { len: ((i + 1) * PAGE_SIZE) as usize, ..block });
+            give_back();
             return None;
         }
     }

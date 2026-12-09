@@ -28,6 +28,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "irq_nesting", name: Msg::TestIrqNesting, run: test_irq_nesting },
     Test { id: "frame_ownership", name: Msg::TestFrameOwnership, run: test_frame_ownership },
     Test { id: "sleep_contract", name: Msg::TestSleep, run: test_sleep },
+    Test { id: "cpu_index", name: Msg::TestCpuIndex, run: test_cpu_index },
+    Test { id: "jit_limits", name: Msg::TestJitLimits, run: test_jit_limits },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
@@ -289,6 +291,46 @@ fn test_sleep() -> bool {
         ok &= (crate::time::ticks() - t1) * ms_per_tick >= ms;
     }
     ok
+}
+
+/// Kärnindex för per-CPU-tillstånd (DOS-012): den här kärnans index är
+/// giltigt, sista platsen godtas och första utanför vägras (ingen modulo).
+fn test_cpu_index() -> bool {
+    use crate::sync::{MAX_CPUS, check_cpu_index};
+    check_cpu_index(arch::cpu_index()).is_ok()
+        && check_cpu_index(MAX_CPUS - 1) == Ok(MAX_CPUS - 1)
+        && check_cpu_index(MAX_CPUS).is_err()
+        && check_cpu_index(usize::MAX).is_err()
+}
+
+/// JIT-blockens gränser (DOS-013): 0 sidor och för stora block vägras,
+/// beräkningen av adressutrymmet svämmar inte över och stannar inom området,
+/// och ett vägrat försök tar inget adressutrymme. (Att ett försök som
+/// misslyckas på minnesbrist lämnar tillbaka sitt utrymme testas inte: det
+/// går inte att framkalla utan felinjektion i sidallokatorn.)
+fn test_jit_limits() -> bool {
+    use crate::mm::{PAGE_SIZE, jit};
+    let sizes = jit::span(0).is_none()
+        && jit::span(jit::MAX_PAGES + 1).is_none()
+        && jit::span(u64::MAX).is_none()
+        && jit::span(1) == Some(2 * PAGE_SIZE);
+    let max = jit::span(jit::MAX_PAGES).unwrap_or(0);
+    let range = jit::reserve(0, max) == Some(max)
+        && jit::reserve(jit::REGION_END - max, max) == Some(jit::REGION_END)
+        && jit::reserve(jit::REGION_END - max + PAGE_SIZE, max).is_none()
+        && jit::reserve(u64::MAX - PAGE_SIZE, max).is_none();
+    let refused = jit::alloc(0).is_none() && jit::alloc(u64::MAX).is_none();
+    // Ett vägrat försök tar inget adressutrymme: nästa block hamnar direkt
+    // efter det förra (ett block om 1 sida + skyddssida).
+    let Some(a) = jit::alloc(1) else { return false };
+    let a_rw = a.rw as u64;
+    jit::free(a);
+    let _ = jit::alloc(0);
+    let _ = jit::alloc(jit::MAX_PAGES + 1);
+    let Some(c) = jit::alloc(1) else { return false };
+    let next_ok = c.rw as u64 == a_rw + 2 * PAGE_SIZE;
+    jit::free(c);
+    sizes && range && refused && next_ok
 }
 
 fn test_timer() -> bool {
