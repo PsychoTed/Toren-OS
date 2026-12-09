@@ -5,14 +5,19 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
-### Dokumentation: Linux-personlighet och ABI-förberedelser (ADR-0017)
+### Dokumentation: Linux-personlighet och krav på ABI:t (ADR-0017)
 - **ADR-0017:** tre lager för program (minimal kärna; egna program via mlibc och eget Rust
   `std`-target; oförändrade Linuxprogram via en personlighet per process). Översättningen körs i
-  programmets egen process med några heta anrop i kärnan, inte ett IPC-hopp per anrop.
-- **Sju krav på ABI:t från början:** personlighet per process, uppanrop, vänteprimitiv med
-  vänta-på-flera, tidssida, minnesobjekt med kloning och delning, trådtillstånd (FS/GS, XSAVE,
-  reserverad 32-bitarsplats i GDT:n) och ett gemensamt väntanrop. ABI.md och COMPATIBILITY.md
-  hänvisar dit. Ingen kod och ingen ändring av färdplanen.
+  programmets egen process, inte med ett IPC-hopp per anrop.
+- **Tio krav:** personlighet per process, uppanrop med säkerhetskontrakt (validerad kontext, egen
+  stack, nästlingstak, avbrutna anrop, köer), vänteprimitiv med vänta-på-flera, tidssida, minnesobjekt
+  med kloning och delning, trådtillstånd (FS/GS via systemanrop, XSAVE, 32-bitarsplats i GDT:n), ett
+  gemensamt väntanrop, behovsstyrd aktivering, mätning före snabbvägar i kärnan (med en planerad
+  prestandasvit) och oförändrad säkerhetsmodell för Linuxprogram.
+- **FSGSBASE förblir avstängt** tills `swapgs`-hanteringen är säker med användarstyrd GS-bas (DOS-029).
+- **Licenspolicy** för kompatibilitetsarbetet och **GPU-strategin hålls öppen** till en separat
+  utredning före 0.12. ABI.md och COMPATIBILITY.md hänvisar till ADR:en. Ingen kod och ingen ändring
+  av färdplanen.
 
 ### 0.4 steg 2: användarläge (ring 3) och systemanrop
 - **Program i ring 3.** `process::spawn` skapar adressrymd, kopierar programmet, mappar en stack och

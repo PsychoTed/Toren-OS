@@ -142,20 +142,26 @@ Ingen global miljö, inga ärvda rättigheter utöver dem.
 
 ## Förberett för personligheter (ADR-0017)
 
-Sju krav som ABI:t ska uppfylla från början, så att Linux-personligheten och egna program kan byggas
-utan att kärnan görs om. Detaljer och tidpunkter i
-[ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md):
+Krav som ABI:t ska uppfylla från början, så att Linux-personligheten och egna program kan byggas utan
+att kärnan görs om. Beteendet och säkerhetskontraktet är låsta, inte implementationen. Detaljer och
+tidpunkter i [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md):
 
-1. **Personlighet per process** väljer systemanropstabell (0 = eget ABI, 1 reserverad för Linux).
-2. **Uppanrop** till en hanterare i processen vid fel och reflekterade anrop. Utan hanterare
-   avslutas processen som i dag.
+1. **Personlighet per process**, bestämd när processen skapas (0 = eget ABI, 1 reserverad för Linux).
+   Den ändrar aldrig processens capabilities.
+2. **Uppanrop** till en hanterare i processen vid fel och reflekterade anrop, med säkerhetskontrakt:
+   validerad kontext vid återgång (aldrig högre privilegier), egen uppanropsstack, tak för nästling,
+   avbrutna anrop med uttrycklig status, begränsad kö per tråd. Utan hanterare avslutas processen som
+   i dag.
 3. **Vänteprimitiv på användaradress** med vänta-på-flera, nycklar i delat minne och absolut tidsgräns.
 4. **Tidssida** (skrivskyddad, TSC-parametrar under sekvensräknare, adress i startblocket).
    `clock_get` finns kvar som reserv.
 5. **Minnesobjekt** som kan delas och klonas med kopiering-vid-skrivning.
-6. **Trådtillstånd:** FS/GS-bas per tråd, XSAVE-område av rätt storlek, reserverad GDT-plats för
-   32-bitars användarkod.
+6. **Trådtillstånd:** FS/GS-bas per tråd via systemanrop (FSGSBASE avstängt tills DOS-029 är löst),
+   XSAVE-område av rätt storlek, reserverad GDT-plats för 32-bitars användarkod.
 7. **Ett väntanrop** för notifieringar, köer och vänteord.
+
+Snabbvägar i kärnan för Linux-anrop läggs bara till efter mätningar med prestandasviten (ADR-0017,
+krav 9).
 
 ## Öppna frågor
 

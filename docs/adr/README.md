@@ -45,4 +45,4 @@ behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
 | [0014](0014-agarskap.md) | User, Administrator och System Owner | Grundprincip | Beslutad |
 | [0015](0015-fysisk-wx.md) | Fysisk W^X i kärnan, kontrollerade JIT-undantag bara i användarläge | Säkerhetspolicy | Beslutad |
 | [0016](0016-konsolpalett.md) | Konsolens färgschema är fastställt | Implementation | Beslutad |
-| [0017](0017-personligheter-och-abi-forberedelser.md) | Lagermodell för program, Linux som personlighet i processen och sju ABI-förberedelser | Arkitektur | Beslutad |
+| [0017](0017-personligheter-och-abi-forberedelser.md) | Lagermodell för program, Linux som personlighet i processen, tio krav på ABI och kompatibilitet | Arkitektur | Beslutad |
