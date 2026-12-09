@@ -394,10 +394,14 @@ fn test_jit_limits() -> bool {
 /// alias kvar.
 fn test_jit_ownership() -> bool {
     use crate::mm::{PAGE_SIZE, frame, jit};
-    // Uppvärmning: första blocket kan behöva nya sidtabeller (som behålls).
-    drop(jit::alloc(4));
+    // Ett block kan behöva nya sidtabeller (blocken läggs efter varandra från
+    // en slumpad start, och korsar ibland en 2 MiB-gräns). Tabellerna frigörs
+    // aldrig och räknas för sig.
+    let tables = || arch::paging::stats().0;
     let (_, free_before) = frame::stats();
+    let tables_before = tables();
     let Some(b) = jit::alloc(4) else { return false };
+    let new_tables = tables() - tables_before;
     let (_, free_during) = frame::stats();
     let (rw, rx) = (b.rw_addr(), b.rx_ptr() as u64);
     let mapped = (0..4).all(|i| {
@@ -410,7 +414,7 @@ fn test_jit_ownership() -> bool {
     let gone = (0..4).all(|i| {
         arch::paging::translate(rw + i * PAGE_SIZE).is_none() && arch::paging::translate(rx + i * PAGE_SIZE).is_none()
     });
-    mapped && len_ok && gone && free_during + 4 == free_before && free_after == free_before
+    mapped && len_ok && gone && free_during + 4 + new_tables == free_before && free_after + new_tables == free_before
         && arch::paging::audit().jit_aliases == 0
 }
 
