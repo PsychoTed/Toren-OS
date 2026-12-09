@@ -21,6 +21,24 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   lagning och återgång, varje transaktion i ringen monterbar efter TRIM (med alla discard-lägen,
   DFS-002), skrivfel mitt i bekräftelsen (DFS-003), skrivförstärkning.
 
+### Rättat: två slumpvisa CI-fel
+- **`sched::reap` räknade ned `REAPING` innan den städade tråden släpptes.** Höll tråden den sista
+  `Arc<Process>` frigjordes adressrymden (sidor och sidtabeller) först efteråt, så `wait_threads` på
+  en annan kärna kunde mäta minnet för tidigt: självtestet `user_smp` underkändes ibland (sågs i
+  `ap-alloc-fail`). Tråden släpps nu innan räknaren går ned. Bekräftat genom att förlänga fönstret:
+  med den gamla ordningen underkänns `user_smp`, `user_mode`, `user_mem` och `address_space_smp`
+  varje gång, med den nya inga.
+- **Självtestet `shootdown_stall` krävde att mindre än 5 ms förflöt mellan två rader.** I QEMU kan
+  den virtuella kärnan stå still längre än så när värden är belastad, så testet underkändes ibland
+  (sågs i `selftest-bios-qemu64` lokalt). `Stall` provas nu med en påhittad klocka (exakt vid
+  gränsen och ett steg före, ändrad mask räknas som rörelse), och med riktig klocka bara åt det håll
+  som en fördröjning inte kan göra falskt. Själva tidsgränsen för shootdown är oförändrad.
+- **Diagnostik för det tredje felet** (`ap-alloc-fail` slutar ibland med QEMU-kod 0 efter 3–4 s, bara
+  i CI och där bara i `pull_request`-körningar hittills; 97 lokala körningar under belastning gick
+  igenom): `tests/run.sh` sparar QEMU:s `-d cpu_reset,guest_errors` och skriver slutet av
+  seriekonsolen och QEMU-loggen i utdata när ett fall slutar utan testresultat. Orsaken är inte
+  hittad än; ingen omkörning eller ändrad tidsgräns.
+
 ### Dokumentation: realtid och ljud (ADR-0018)
 - **ADR-0018:** professionellt låglatensljud är ett långsiktigt arkitekturmål. Kärnan ska inte
   omöjliggöra det: schemaläggningsklasser med realtid som capability och takgräns, prioritetsarv,
