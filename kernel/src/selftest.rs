@@ -25,7 +25,27 @@ pub const TESTS: &[Test] = &[
     Test { id: "alias_detection", name: Msg::TestAlias, run: test_alias_detection },
     Test { id: "guard_pages", name: Msg::TestGuard, run: test_guard },
     Test { id: "timer", name: Msg::TestTimer, run: test_timer },
+    Test { id: "events", name: Msg::TestEvents, run: test_events },
+    Test { id: "json", name: Msg::TestJson, run: test_json },
 ];
+
+/// Kör alla tester, anropar `report` efter varje och lägger en händelse i
+/// loggen när de är klara. Returnerar (godkända, totalt).
+pub fn run_all(report: &mut dyn FnMut(&Test, bool)) -> (usize, usize) {
+    let mut passed = 0;
+    for test in TESTS {
+        let ok = (test.run)();
+        passed += ok as usize;
+        report(test, ok);
+    }
+    use crate::event::{Event, EventId, Key, Severity};
+    let severity = if passed == TESTS.len() { Severity::Info } else { Severity::Error };
+    Event::new(EventId::SelftestFinished, severity)
+        .with(Key::Passed, passed as u64)
+        .with(Key::Total, TESTS.len() as u64)
+        .emit();
+    (passed, TESTS.len())
+}
 
 fn test_audit() -> bool {
     arch::paging::audit().ok()
@@ -136,6 +156,44 @@ fn test_timer() -> bool {
     crate::time::ticks() > t0
 }
 
+/// En händelse hamnar i loggen med rätt ID och fält, och uppstarten loggades.
+fn test_events() -> bool {
+    use crate::event::{self, Event, EventId, Key, Severity, Value};
+    let mut boot = false;
+    event::for_each(&mut |ev| boot |= ev.id == EventId::BootComplete);
+    Event::new(EventId::SettingChanged, Severity::Debug).with(Key::Setting, "selftest").with(Key::Value, 42).emit();
+    let mut found = false;
+    event::for_each(&mut |ev| {
+        if ev.id == EventId::SettingChanged && ev.severity == Severity::Debug {
+            found = matches!(ev.fields(), [(Key::Setting, Value::Text(s)), (Key::Value, Value::U64(42))] if s.as_str() == "selftest");
+        }
+    });
+    // Stabila nummer: får aldrig ändras (se event.rs).
+    let stable = EventId::BootComplete.number() == 1 && EventId::SettingChanged.number() == 7 && Key::Line.number() == 16;
+    boot && found && stable
+}
+
+/// JSON-skrivaren: struktur, kommatecken och escaping enligt RFC 8259.
+fn test_json() -> bool {
+    use alloc::string::String;
+    let mut out = String::new();
+    let mut j = crate::json::Json::new(&mut out);
+    j.begin_obj()
+        .field_str("a", "x\"y\\z\n\u{1}å")
+        .field_u64("b", 7)
+        .key("c")
+        .begin_arr()
+        .bool(true)
+        .null()
+        .hex(255)
+        .end_arr()
+        .key("d")
+        .begin_obj()
+        .end_obj()
+        .end_obj();
+    out == r#"{"a":"x\"y\\z\n\u0001å","b":7,"c":[true,null,"0xff"],"d":{}}"#
+}
+
 // ---- Avsiktliga fel ----
 
 /// Ett fel som `crash` och testläget kan framkalla.
@@ -162,6 +220,20 @@ pub enum Expected {
     Vector(u64),
     /// Sidfel (eller dubbelfel på skyddssida) med den här förklaringen.
     Reason(Msg),
+}
+
+/// Stabil kod för ett sidfels förklaring (händelsefältet `reason`, testloggar).
+/// Översätts aldrig.
+pub fn reason_code(reason: Msg) -> &'static str {
+    match reason {
+        Msg::FaultGuardStack => "stack_guard",
+        Msg::FaultGuardHeap => "heap_guard",
+        Msg::FaultNull => "null",
+        Msg::FaultNotMapped => "not_mapped",
+        Msg::FaultExec => "exec_nx",
+        Msg::FaultWrite => "write_readonly",
+        _ => "other",
+    }
 }
 
 impl Crash {

@@ -23,33 +23,36 @@ struct Command {
     usage: Usage,
     help: Msg,
     run: fn(&str),
+    /// Samma information som JSON (`--json`), för skript. `None` = stöds inte.
+    json: Option<fn(&str)>,
 }
 
 // Kommandonamnen översätts aldrig, bara hjälptexterna.
 static COMMANDS: &[Command] = &[
-    Command { names: &["help", "?", "man"], usage: Usage::None, help: Msg::HelpHelp, run: cmd_help },
-    Command { names: &["clear", "cls"], usage: Usage::None, help: Msg::HelpClear, run: cmd_clear },
-    Command { names: &["echo"], usage: Usage::Arg(Msg::ArgText), help: Msg::HelpEcho, run: cmd_echo },
-    Command { names: &["ls", "dir"], usage: Usage::None, help: Msg::HelpLs, run: cmd_ls },
-    Command { names: &["cat", "type"], usage: Usage::Arg(Msg::ArgFile), help: Msg::HelpCat, run: cmd_cat },
-    Command { names: &["ver", "uname"], usage: Usage::Lit("[-a]"), help: Msg::HelpVer, run: cmd_ver },
-    Command { names: &["mem", "free"], usage: Usage::Lit("[-v]"), help: Msg::HelpMem, run: cmd_mem },
-    Command { names: &["cpu", "lscpu"], usage: Usage::None, help: Msg::HelpCpu, run: cmd_cpu },
-    Command { names: &["date", "time"], usage: Usage::None, help: Msg::HelpDate, run: cmd_date },
-    Command { names: &["whoami"], usage: Usage::None, help: Msg::HelpWhoami, run: cmd_whoami },
-    Command { names: &["history"], usage: Usage::None, help: Msg::HelpHistory, run: cmd_history },
-    Command { names: &["lang"], usage: Usage::Lit("[en|sv]"), help: Msg::HelpLang, run: cmd_lang },
-    Command { names: &["keymap", "loadkeys", "keyb"], usage: Usage::Lit("[se|us]"), help: Msg::HelpKeymap, run: cmd_keymap },
-    Command { names: &["locale"], usage: Usage::None, help: Msg::HelpLocale, run: cmd_locale },
-    Command { names: &["reboot"], usage: Usage::None, help: Msg::HelpReboot, run: cmd_reboot },
-    Command { names: &["shutdown", "poweroff", "halt"], usage: Usage::None, help: Msg::HelpShutdown, run: cmd_shutdown },
-    Command { names: &["uptime"], usage: Usage::None, help: Msg::HelpUptime, run: cmd_uptime },
-    Command { names: &["sleep"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpSleep, run: cmd_sleep },
-    Command { names: &["pools"], usage: Usage::None, help: Msg::HelpPools, run: cmd_pools },
-    Command { names: &["security", "sec"], usage: Usage::None, help: Msg::HelpSecurity, run: cmd_security },
-    Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi },
-    Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest },
-    Command { names: &["crash"], usage: Usage::Lit("[ud|wx|hhdm|nx|null|stack]"), help: Msg::HelpCrash, run: cmd_crash },
+    Command { names: &["help", "?", "man"], usage: Usage::None, help: Msg::HelpHelp, run: cmd_help, json: None },
+    Command { names: &["clear", "cls"], usage: Usage::None, help: Msg::HelpClear, run: cmd_clear, json: None },
+    Command { names: &["echo"], usage: Usage::Arg(Msg::ArgText), help: Msg::HelpEcho, run: cmd_echo, json: None },
+    Command { names: &["ls", "dir"], usage: Usage::None, help: Msg::HelpLs, run: cmd_ls, json: Some(json_ls) },
+    Command { names: &["cat", "type"], usage: Usage::Arg(Msg::ArgFile), help: Msg::HelpCat, run: cmd_cat, json: None },
+    Command { names: &["ver", "uname"], usage: Usage::Lit("[-a]"), help: Msg::HelpVer, run: cmd_ver, json: Some(json_ver) },
+    Command { names: &["mem", "free"], usage: Usage::Lit("[-v]"), help: Msg::HelpMem, run: cmd_mem, json: Some(json_mem) },
+    Command { names: &["cpu", "lscpu"], usage: Usage::None, help: Msg::HelpCpu, run: cmd_cpu, json: Some(json_cpu) },
+    Command { names: &["date", "time"], usage: Usage::None, help: Msg::HelpDate, run: cmd_date, json: Some(json_date) },
+    Command { names: &["whoami"], usage: Usage::None, help: Msg::HelpWhoami, run: cmd_whoami, json: None },
+    Command { names: &["history"], usage: Usage::None, help: Msg::HelpHistory, run: cmd_history, json: None },
+    Command { names: &["lang"], usage: Usage::Lit("[en|sv]"), help: Msg::HelpLang, run: cmd_lang, json: None },
+    Command { names: &["keymap", "loadkeys", "keyb"], usage: Usage::Lit("[se|us]"), help: Msg::HelpKeymap, run: cmd_keymap, json: None },
+    Command { names: &["locale"], usage: Usage::None, help: Msg::HelpLocale, run: cmd_locale, json: Some(json_locale) },
+    Command { names: &["reboot"], usage: Usage::None, help: Msg::HelpReboot, run: cmd_reboot, json: None },
+    Command { names: &["shutdown", "poweroff", "halt"], usage: Usage::None, help: Msg::HelpShutdown, run: cmd_shutdown, json: None },
+    Command { names: &["uptime"], usage: Usage::None, help: Msg::HelpUptime, run: cmd_uptime, json: Some(json_uptime) },
+    Command { names: &["sleep"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpSleep, run: cmd_sleep, json: None },
+    Command { names: &["pools"], usage: Usage::None, help: Msg::HelpPools, run: cmd_pools, json: Some(json_pools) },
+    Command { names: &["security", "sec"], usage: Usage::None, help: Msg::HelpSecurity, run: cmd_security, json: Some(json_security) },
+    Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi, json: Some(json_acpi) },
+    Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest, json: Some(json_selftest) },
+    Command { names: &["log", "dmesg"], usage: Usage::None, help: Msg::HelpLog, run: cmd_log, json: Some(json_log) },
+    Command { names: &["crash"], usage: Usage::Lit("[ud|wx|hhdm|nx|null|stack]"), help: Msg::HelpCrash, run: cmd_crash, json: None },
 ];
 
 // ---- Radredigerare ----
@@ -244,7 +247,8 @@ pub fn run() -> ! {
     }
 }
 
-fn execute(input: &str) {
+/// Kör en kommandorad. Används av skalet och av testläget (`test=json`).
+pub fn execute(input: &str) {
     let input = input.trim();
     if input.is_empty() {
         return;
@@ -263,7 +267,27 @@ fn execute(input: &str) {
     } else {
         name
     };
+    // `--json` kan stå var som helst bland argumenten.
+    let json = args.split_whitespace().any(|a| a == "--json");
+    let rest;
+    let args = if json {
+        let mut r = alloc::string::String::new();
+        for a in args.split_whitespace().filter(|a| *a != "--json") {
+            if !r.is_empty() {
+                r.push(' ');
+            }
+            r.push_str(a);
+        }
+        rest = r;
+        rest.as_str()
+    } else {
+        args
+    };
     match COMMANDS.iter().find(|c| c.names.contains(&name)) {
+        Some(cmd) if json => match cmd.json {
+            Some(f) => f(args),
+            None => cprint!(Color::Red, "{} {}\n", t(Msg::NoJson), name),
+        },
         Some(cmd) => (cmd.run)(args),
         None => {
             cprint!(Color::Red, "{} {}", t(Msg::UnknownCommand), name);
@@ -299,9 +323,14 @@ fn cmd_help(_: &str) {
         for _ in width..32 {
             print!(" ");
         }
-        println!("{}", t(cmd.help));
+        print!("{}", t(cmd.help));
+        if cmd.json.is_some() {
+            cprint!(Color::Dim, " *");
+        }
+        println!();
     }
     cprint!(Color::Dim, "{}\n", t(Msg::HelpFooter));
+    cprint!(Color::Dim, "{}\n", t(Msg::HelpJson));
 }
 
 fn cmd_clear(_: &str) {
@@ -477,6 +506,7 @@ fn print_keymap() {
 fn cmd_lang(args: &str) {
     if let Some(l) = Lang::from_code(args) {
         i18n::set_lang(l);
+        setting_changed("lang", l.code());
         print_lang();
         return;
     }
@@ -494,6 +524,7 @@ fn cmd_lang(args: &str) {
 fn cmd_keymap(args: &str) {
     if let Some(k) = Keymap::from_code(args) {
         arch::set_keymap(k);
+        setting_changed("keymap", k.code());
         print_keymap();
         return;
     }
@@ -536,26 +567,21 @@ fn cmd_sleep(args: &str) {
     }
 }
 
-fn pool_flag_names(flags: u32) -> alloc::string::String {
+/// Poolernas egenskaper med stabila namn (används även i `--json`).
+const POOL_FLAGS: [(u32, &str); 6] = {
     use crate::mm::pool::*;
-    let names = [
+    [
         (CPU_VISIBLE, "cpu-visible"),
         (DEVICE_LOCAL, "device-local"),
         (CONTIGUOUS, "contiguous"),
         (COHERENT, "coherent"),
         (CACHEABLE, "cacheable"),
         (WRITE_COMBINING, "write-combining"),
-    ];
-    let mut out = alloc::string::String::new();
-    for (bit, name) in names {
-        if flags & bit != 0 {
-            if !out.is_empty() {
-                out.push_str(", ");
-            }
-            out.push_str(name);
-        }
-    }
-    out
+    ]
+};
+
+fn pool_flag_names(flags: u32) -> impl Iterator<Item = &'static str> {
+    POOL_FLAGS.iter().filter(move |(bit, _)| flags & bit != 0).map(|(_, name)| *name)
 }
 
 fn cmd_pools(_: &str) {
@@ -572,7 +598,10 @@ fn cmd_pools(_: &str) {
         if p.base != 0 {
             print!("@ {:#x}  ", p.base);
         }
-        cprint!(Color::Dim, "{}\n", pool_flag_names(p.flags));
+        for (i, name) in pool_flag_names(p.flags).enumerate() {
+            cprint!(Color::Dim, "{}{}", if i > 0 { ", " } else { "" }, name);
+        }
+        println!();
     }
     cprint!(Color::Dim, "{}\n", t(Msg::PoolNote));
 }
@@ -661,19 +690,16 @@ fn cmd_acpi(_: &str) {
 }
 
 fn cmd_selftest(_: &str) {
-    let tests = crate::selftest::TESTS;
-    let mut passed = 0;
-    for test in tests {
+    let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
         label(t(test.name), 56);
-        if (test.run)() {
-            passed += 1;
+        if ok {
             cprint!(Color::Green, "{}\n", t(Msg::Pass));
         } else {
             cprint!(Color::Red, "{}\n", t(Msg::Fail));
         }
-    }
-    let color = if passed == tests.len() { Color::Green } else { Color::Red };
-    cprint!(color, "{}/{} {}\n", passed, tests.len(), t(Msg::TestSummary));
+    });
+    let color = if passed == total { Color::Green } else { Color::Red };
+    cprint!(color, "{}/{} {}\n", passed, total, t(Msg::TestSummary));
 }
 
 fn cmd_crash(args: &str) {
@@ -684,4 +710,253 @@ fn cmd_crash(args: &str) {
         cprint!(Color::Dim, "{}\n", t(Msg::FaultAlias));
     }
     crate::selftest::trigger(crash);
+}
+
+fn setting_changed(setting: &str, value: &str) {
+    use crate::event::{Event, EventId, Key, Severity};
+    Event::new(EventId::SettingChanged, Severity::Info).with(Key::Setting, setting).with(Key::Value, value).emit();
+}
+
+// ---- Händelseloggen ----
+
+fn cmd_log(_: &str) {
+    use crate::event::{Severity, Value};
+    let (total, dropped) = crate::event::for_each(&mut |ev| {
+        let color = match ev.severity {
+            Severity::Debug => Color::Dim,
+            Severity::Info => Color::Normal,
+            Severity::Warning => Color::Yellow,
+            Severity::Error | Severity::Fatal => Color::Red,
+        };
+        cprint!(Color::Dim, "[{:>5}.{:03}] ", ev.time_ms / 1000, ev.time_ms % 1000);
+        cprint!(color, "{:<7} {}", ev.severity.code(), t(ev.id.text()));
+        cprint!(Color::Dim, "  {}", ev.id.code());
+        for (k, v) in ev.fields() {
+            match v {
+                Value::U64(n) => cprint!(Color::Dim, " {}={}", k.code(), n),
+                Value::Addr(a) => cprint!(Color::Dim, " {}={:#x}", k.code(), a),
+                Value::Text(s) => cprint!(Color::Dim, " {}={}", k.code(), s.as_str()),
+            }
+        }
+        println!();
+    });
+    cprint!(Color::Dim, "{} {}", t(Msg::LogTotal), total);
+    if dropped > 0 {
+        cprint!(Color::Yellow, ", {} {}", dropped, t(Msg::LogDropped));
+    }
+    println!();
+}
+
+// ---- --json ----
+//
+// Nycklar och värden följer konventionerna i json.rs. Ändras de är det en
+// ändring som skript märker: skriv den i CHANGELOG.
+
+fn json_log(_: &str) {
+    crate::json::print(&mut |j| {
+        j.begin_obj().key("events").begin_arr();
+        let (total, dropped) = crate::event::for_each(&mut |ev| crate::event::write_json(j, ev));
+        j.end_arr().field_u64("total", total).field_u64("dropped", dropped).end_obj();
+    });
+}
+
+fn json_ver(_: &str) {
+    crate::json::print(&mut |j| {
+        j.begin_obj().field_str("os", OS_NAME).field_str("version", OS_VERSION).field_str("arch", arch::NAME);
+        j.key("bootloader");
+        match limine::BOOTLOADER_INFO.response() {
+            Some(bl) => j.begin_obj().field_str("name", bl.name()).field_str("version", bl.version()).end_obj(),
+            None => j.null(),
+        };
+        let c = CONSOLE.lock();
+        let (cols, rows) = c.size();
+        let res = c.resolution();
+        drop(c);
+        j.key("screen");
+        match res {
+            Some((w, h)) => j
+                .begin_obj()
+                .field_u64("width", w as u64)
+                .field_u64("height", h as u64)
+                .field_u64("columns", cols as u64)
+                .field_u64("rows", rows as u64)
+                .end_obj(),
+            None => j.null(),
+        };
+        j.end_obj();
+    });
+}
+
+/// Limines minnestyper som stabila namn.
+fn mem_kind_code(kind: u64) -> &'static str {
+    match kind {
+        0 => "usable",
+        1 => "reserved",
+        2 => "acpi_reclaimable",
+        3 => "acpi_nvs",
+        4 => "bad",
+        5 => "bootloader_reclaimable",
+        6 => "kernel_and_modules",
+        7 => "framebuffer",
+        _ => "unknown",
+    }
+}
+
+fn json_mem(_: &str) {
+    crate::json::print(&mut |j| {
+        let st = crate::mm::stats();
+        j.begin_obj()
+            .field_u64("phys_total", st.phys_total)
+            .field_u64("phys_free", st.phys_free)
+            .field_u64("phys_used", st.phys_total - st.phys_free)
+            .field_u64("heap_size", st.heap_size)
+            .field_u64("heap_used", st.heap_used)
+            .field_u64("page_tables", st.page_tables)
+            .field_u64("huge_pages", st.huge_pages);
+        j.key("buddy_free_blocks").begin_arr();
+        for n in crate::mm::frame::free_blocks() {
+            j.u64(n);
+        }
+        j.end_arr();
+        j.key("regions").begin_arr();
+        if let Some(map) = limine::MEMMAP.response() {
+            for e in map.entries() {
+                j.begin_obj().field_hex("base", e.base).field_u64("length", e.length).field_str("kind", mem_kind_code(e.kind)).end_obj();
+            }
+        }
+        j.end_arr().end_obj();
+    });
+}
+
+fn json_cpu(_: &str) {
+    crate::json::print(&mut |j| {
+        let mut buf = [0u8; 48];
+        j.begin_obj().field_str("arch", arch::NAME).field_str("model", arch::cpu_model(&mut buf)).field_u64("cpus", crate::acpi::info().cpus as u64).end_obj();
+    });
+}
+
+fn json_date(_: &str) {
+    crate::json::print(&mut |j| {
+        match arch::rtc() {
+            Some(d) => {
+                let iso = alloc::format!(
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                    d.year, d.month, d.day, d.hour, d.minute, d.second
+                );
+                j.begin_obj().field_str("utc", &iso).end_obj();
+            }
+            None => {
+                j.begin_obj().key("utc").null().end_obj();
+            }
+        }
+    });
+}
+
+fn json_uptime(_: &str) {
+    crate::json::print(&mut |j| {
+        j.begin_obj().field_u64("uptime_ms", crate::time::uptime_ms()).end_obj();
+    });
+}
+
+fn json_locale(_: &str) {
+    crate::json::print(&mut |j| {
+        j.begin_obj().field_str("lang", i18n::lang().code()).field_str("keymap", arch::keymap().code()).field_str("timezone", "UTC").end_obj();
+    });
+}
+
+fn json_ls(_: &str) {
+    crate::json::print(&mut |j| {
+        j.begin_obj().key("files").begin_arr();
+        for f in fs::FILES {
+            j.begin_obj().field_str("name", f.name).field_u64("size", f.data.len() as u64).end_obj();
+        }
+        j.end_arr().end_obj();
+    });
+}
+
+fn json_pools(_: &str) {
+    crate::json::print(&mut |j| {
+        use crate::mm::pool::{self, PoolKind};
+        let (pools, n) = pool::list();
+        j.begin_obj().key("pools").begin_arr();
+        for p in pools[..n].iter().flatten() {
+            let kind = match p.kind {
+                PoolKind::System => "system",
+                PoolKind::Framebuffer => "framebuffer",
+            };
+            j.begin_obj().field_str("kind", kind).field_hex("base", p.base).field_u64("size", p.size);
+            j.key("flags").begin_arr();
+            for name in pool_flag_names(p.flags) {
+                j.str(name);
+            }
+            j.end_arr().end_obj();
+        }
+        j.end_arr().end_obj();
+    });
+}
+
+fn json_security(_: &str) {
+    crate::json::print(&mut |j| {
+        use crate::arch::Protection;
+        let sec = arch::security();
+        let a = arch::paging::audit();
+        let on = |p: Protection| p == Protection::On;
+        j.begin_obj();
+        j.key("wx")
+            .begin_obj()
+            .field_bool("ok", a.ok())
+            .field_u64("mappings", a.mappings)
+            .field_u64("exec_pages", a.exec_pages)
+            .field_u64("virtual_violations", a.virtual_wx)
+            .field_u64("physical_violations", a.physical_wx)
+            .field_u64("jit_aliases", a.jit_aliases)
+            .end_obj();
+        j.field_bool("nx", on(sec.nx))
+            .field_bool("kernel_wp", on(sec.kernel_wp))
+            .field_bool("smep", on(sec.smep))
+            .field_bool("smap", on(sec.smap))
+            .field_bool("umip", on(sec.umip))
+            .field_bool("hw_random", sec.hw_random);
+        j.key("kaslr");
+        match limine::EXECUTABLE_ADDRESS.response() {
+            Some(exe) => j.begin_obj().field_bool("on", exe.virtual_base != 0xffff_ffff_8000_0000).field_hex("kernel_base", exe.virtual_base).end_obj(),
+            None => j.null(),
+        };
+        j.field_bool("guard_pages", true).field_bool("zero_on_free", true);
+        let acpi = crate::acpi::info();
+        j.field_bool("iommu_present", acpi.has_table(b"DMAR") || acpi.has_table(b"IVRS"));
+        j.key("mem_encryption_supported");
+        match sec.mem_encryption {
+            Some(name) => j.str(name),
+            None => j.null(),
+        };
+        j.end_obj();
+    });
+}
+
+fn json_acpi(_: &str) {
+    crate::json::print(&mut |j| {
+        let info = crate::acpi::info();
+        j.begin_obj().key("tables").begin_arr();
+        for name in info.table_names() {
+            j.str(name);
+        }
+        j.end_arr().field_u64("cpus", info.cpus as u64);
+        if info.ioapic_addr != 0 {
+            j.field_hex("ioapic", info.ioapic_addr);
+        } else {
+            j.key("ioapic").null();
+        }
+        j.end_obj();
+    });
+}
+
+fn json_selftest(_: &str) {
+    crate::json::print(&mut |j| {
+        j.begin_obj().key("tests").begin_arr();
+        let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
+            j.begin_obj().field_str("id", test.id).field_bool("ok", ok).end_obj();
+        });
+        j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64).end_obj();
+    });
 }

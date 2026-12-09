@@ -36,6 +36,7 @@ selftest-bios        bios max    selftest
 selftest-uefi        uefi max    selftest
 selftest-bios-qemu64 bios qemu64 selftest
 selftest-uefi-qemu64 uefi qemu64 selftest
+json-bios            bios max    json
 crash-ud             bios max    crash:ud
 crash-wx             bios max    crash:wx
 crash-hhdm           bios max    crash:hhdm
@@ -99,6 +100,13 @@ while read -r name _; do
         grep -a '^TEST: ' "$OUT/$name.log" | sed 's/^/      /' | tail -5
     fi
 done <<< "$selected"
+
+# ---- JSON ----
+if [ -f "$OUT/json-bios.log" ]; then
+    echo
+    echo "JSON-utdata (--json):"
+    python3 -I tests/check_json.py "$OUT/json-bios.log" || fail=1
+fi
 
 # ---- Resursbudget ----
 # Kärnans storlek: summan av ELF-filens laddade segment (sidavrundade), dvs.

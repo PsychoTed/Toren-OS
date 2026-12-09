@@ -182,7 +182,19 @@ messages! {
     HelpPools { en: "Show memory pools", sv: "Visar minnespooler" }
     HelpSecurity { en: "Show which protections are active", sv: "Visar vilka skydd som är aktiva" }
     HelpAcpi { en: "List ACPI tables (hardware description)", sv: "Listar ACPI-tabeller (maskinens beskrivning)" }
-    HelpSelftest { en: "Test memory, heap, JIT, W^X and timer", sv: "Testar minne, heap, JIT, W^X och timer" }
+    HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
+    HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
+    NoJson { en: "No --json for this command:", sv: "Inget --json för det här kommandot:" }
+    LogTotal { en: "Events since start:", sv: "Händelser sedan start:" }
+    LogDropped { en: "lost (log busy)", sv: "förlorade (loggen upptagen)" }
+    EvBootComplete { en: "System started", sv: "Systemet har startat" }
+    EvCpuException { en: "CPU exception", sv: "CPU-undantag" }
+    EvKernelPanic { en: "Kernel panic", sv: "Kärnpanik" }
+    EvMemoryAllocationFailed { en: "Memory allocation failed", sv: "Minnesallokeringen misslyckades" }
+    EvSelftestFinished { en: "Self-test finished", sv: "Självtestet är klart" }
+    EvWxAuditFailed { en: "W^X audit found violations", sv: "W^X-granskningen hittade överträdelser" }
+    EvSettingChanged { en: "Setting changed", sv: "Inställningen ändrades" }
+    HelpSelftest { en: "Test memory, W^X, timer, events and JSON", sv: "Testar minne, W^X, timer, händelser och JSON" }
     ArgSeconds { en: "<seconds>", sv: "<sekunder>" }
     Uptime { en: "Up:", sv: "Igång:" }
 
@@ -241,6 +253,8 @@ messages! {
     TestAlias { en: "Audit sees the JIT alias, gone after free", sv: "Granskningen ser JIT-aliaset, borta efter free" }
     TestGuard { en: "Guard pages are unmapped", sv: "Skyddssidorna är omappade" }
     TestTimer { en: "Timer: interrupts arrive", sv: "Timer: avbrott kommer" }
+    TestEvents { en: "Events: logged with stable IDs and fields", sv: "Händelser: loggas med stabila ID:n och fält" }
+    TestJson { en: "JSON: structure and escaping (RFC 8259)", sv: "JSON: struktur och escaping (RFC 8259)" }
     Pass { en: "OK", sv: "OK" }
     Fail { en: "FAILED", sv: "MISSLYCKADES" }
     TestSummary { en: "tests passed", sv: "tester godkända" }

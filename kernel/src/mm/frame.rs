@@ -149,7 +149,16 @@ pub fn init() {
 
 /// Allokera 2^order sammanhängande, nollställda sidor. Returnerar fysisk adress.
 pub fn alloc_order(order: usize) -> Option<u64> {
-    let pfn = BUDDY.lock().alloc(order)?;
+    let pfn = BUDDY.lock().alloc(order);
+    let Some(pfn) = pfn else {
+        let (_, free) = stats();
+        use crate::event::{Event, EventId, Key, Severity};
+        Event::new(EventId::MemoryAllocationFailed, Severity::Error)
+            .with(Key::Requested, PAGE_SIZE << order)
+            .with(Key::Available, free * PAGE_SIZE)
+            .emit();
+        return None;
+    };
     let phys = pfn * PAGE_SIZE;
     unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (PAGE_SIZE << order) as usize) };
     Some(phys)

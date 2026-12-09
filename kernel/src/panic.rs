@@ -11,6 +11,16 @@ fn take_console() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    {
+        use crate::event::{Event, EventId, Key, Severity};
+        let mut ev = Event::new(EventId::KernelPanic, Severity::Fatal);
+        if let Some(loc) = info.location() {
+            // Filnamnet utan katalog, så att det får plats i händelsen.
+            let file = loc.file().rsplit('/').next().unwrap_or("");
+            ev = ev.with(Key::File, file).with(Key::Line, loc.line() as u64);
+        }
+        ev.emit();
+    }
     crate::test::on_panic(info);
     take_console();
     println!();
@@ -63,16 +73,26 @@ fn fault_reason(vector: u64, err: u64, addr: u64) -> Msg {
 pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     take_console();
     let name = EXCEPTIONS.get(f.vector as usize).copied().unwrap_or("?");
+    let fault = (f.vector == 14 || f.vector == 8).then(|| {
+        let addr = arch::read_fault_address();
+        (addr, fault_reason(f.vector, f.error, addr))
+    });
+    {
+        use crate::event::{Event, EventId, Key, Severity};
+        let mut ev = Event::new(EventId::CpuException, Severity::Fatal).with(Key::Vector, f.vector).addr(Key::Rip, f.rip);
+        if let Some((addr, reason)) = fault {
+            ev = ev.addr(Key::Address, addr).with(Key::Reason, crate::selftest::reason_code(reason));
+        }
+        ev.emit();
+    }
     println!();
     cprint!(Color::Red, "{} {}: {} ***\n", t(Msg::CpuException), f.vector, name);
     println!("RIP={:#018x}  CS={:#x}  RFLAGS={:#x}  {}={:#x}", f.rip, f.cs, f.rflags, t(Msg::ErrorCode), f.error);
     println!("RSP={:#018x}  RBP={:#018x}", f.rsp, f.rbp);
     println!("RAX={:#018x}  RBX={:#018x}  RCX={:#018x}", f.rax, f.rbx, f.rcx);
     println!("RDX={:#018x}  RSI={:#018x}  RDI={:#018x}", f.rdx, f.rsi, f.rdi);
-    if f.vector == 14 || f.vector == 8 {
-        let addr = arch::read_fault_address();
+    if let Some((addr, reason)) = fault {
         println!("{} {:#018x}", t(Msg::PageFaultAddr), addr);
-        let reason = fault_reason(f.vector, f.error, addr);
         cprint!(Color::Yellow, "{}\n", t(reason));
         crate::test::on_exception(f.vector, Some(reason));
     }
