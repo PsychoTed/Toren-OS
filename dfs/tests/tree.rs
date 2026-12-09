@@ -594,3 +594,199 @@ fn child_pointer_level_255_is_corrupt_not_panic() {
     assert_eq!(t.pool().txg(), txg);
     assert_same(&mut t, &m);
 }
+
+// ---------------------------------------------------------------- DFS-008 och DFS-009
+
+/// Barnpekarna i en inre nod, lästa direkt ur avbilden (format i DFS_FORMAT.md "Trädnod").
+fn children(img: &[u8], p: &BlockPtr) -> Vec<BlockPtr> {
+    let b = &img[p.addr0.block as usize * BLOCK_SIZE..][..BLOCK_SIZE];
+    assert_eq!(b[9], 1, "inte en inre nod");
+    let n = u16::from_le_bytes([b[10], b[11]]) as usize;
+    (0..n)
+        .map(|i| {
+            let off = 16 + i * (8 + BLKPTR_SIZE) + 8;
+            BlockPtr::decode(b[off..off + BLKPTR_SIZE].try_into().unwrap())
+                .unwrap()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// Lägger ett vanligt (skrivbart) överblock för `txg` med roten `root` i båda ringarna.
+fn put_ub_raw(img: &mut [u8], g: &Geometry, txg: u64, root: BlockPtr) {
+    let ub = Uberblock {
+        pool_uuid: POOL,
+        txg,
+        features: Features::default(),
+        root: Some(root),
+        mac_alg: MacAlg::None,
+    };
+    let b = ub.encode().unwrap();
+    let slot = Uberblock::slot_for(txg) as usize;
+    for ring in [g.ring_a.start, g.ring_b.start] {
+        let o = (ring as usize + slot) * BLOCK_SIZE;
+        img[o..o + BLOCK_SIZE].copy_from_slice(&b);
+    }
+}
+
+/// DFS-008: två transaktioner delar en inre nod vars barn är trasigt (båda kopiorna). Det
+/// nyaste trädet är trasigt, och det äldre också, eftersom det delar samma delträd. Tidigare
+/// räknades det äldre som helt (noden var redan "besökt"), monteringen valde det och läsningen
+/// misslyckades sedan. Nu går monteringen tillbaka till transaktionen före båda.
+#[test]
+fn shared_damaged_subtree_is_damaged_in_every_tree() {
+    let mut t = Tree::create(MemDevice::new(2048), POOL, DEV, false).unwrap();
+    // Stora värden ger tre nivåer med få nycklar.
+    for k in 0..200u64 {
+        t.insert(k, &value(k, 1, 900)).unwrap();
+    }
+    t.commit().unwrap();
+    let first = t.pool().txg();
+    // Nästa två transaktioner ändrar bara nyckel 0: resten av trädet delas.
+    t.insert(0, b"a").unwrap();
+    let shared_txg = t.commit().unwrap();
+    t.insert(0, b"b").unwrap();
+    let newest = t.commit().unwrap();
+    let root = t.pool().root().unwrap();
+    assert_eq!(root.level, 2, "testet kräver tre nivåer");
+    let mut img = t.into_device().into_image();
+    // Sista inre noden (inte på nyckel 0:s väg) och dess första barn.
+    let inner = *children(&img, &root).last().unwrap();
+    assert!(
+        inner.birth_txg <= first,
+        "noden ska delas av alla tre träden"
+    );
+    let leaf = children(&img, &inner)[0];
+    for a in [leaf.addr0.block, leaf.addr1.block] {
+        img[a as usize * BLOCK_SIZE + 100] ^= 0xFF;
+    }
+    let (mut t, r) = Tree::open(MemDevice::from_image(img).unwrap(), false).unwrap();
+    // Alla tre träden delar det trasiga lövet: inget av dem är helt. Kvar finns txg 1 (tom).
+    assert!(
+        t.pool().txg() < first,
+        "valde txg {} (nyast {newest}, delad {shared_txg})",
+        t.pool().txg()
+    );
+    assert_eq!(r.rewound, 3);
+    assert_same(&mut t, &Model::new());
+}
+
+/// DFS-009: en rotpekare med `psize` större än ett block (godkänd av blockpekarens allmänna
+/// regler, upp till 1 MiB) gav panik vid checksummeberäkningen. Nu avvisas den före läsning,
+/// trädet räknas som trasigt och monteringen går tillbaka.
+#[test]
+fn oversized_root_pointer_is_rejected_before_read() {
+    let (dev, m, txg, root) = small_tree();
+    let g = Pool::open(MemDevice::from_image(dev.image().to_vec()).unwrap())
+        .unwrap()
+        .0
+        .label()
+        .geometry;
+    let mut img = dev.into_image();
+    let mut bad = root;
+    bad.lsize = 2 * BLOCK_SIZE as u32;
+    bad.psize = bad.lsize;
+    bad.addr1.block = bad.addr0.block + 2; // får inte överlappa (DFS-001)
+    bad.birth_txg = txg + 1;
+    put_ub_raw(&mut img, &g, txg + 1, bad);
+    let (mut t, r) = Tree::open(MemDevice::from_image(img).unwrap(), false).unwrap();
+    assert_eq!((r.rewound, t.pool().txg()), (1, txg));
+    assert_same(&mut t, &m);
+}
+
+/// DFS-009: en rotpekare vars första kopia pekar in i överblocksringen och andra kopia på den
+/// riktiga roten. Tidigare lästes kopia 1 (fel checksumma), kopia 2 godtogs, och lagningen skrev
+/// trädnoden över en plats i ringen. Nu avvisas pekaren innan något läses: ingen skrivning alls
+/// under monteringen, och ringen är orörd.
+#[test]
+fn node_pointer_outside_data_region_is_never_repaired() {
+    let (dev, m, txg, root) = small_tree();
+    let g = Pool::open(MemDevice::from_image(dev.image().to_vec()).unwrap())
+        .unwrap()
+        .0
+        .label()
+        .geometry;
+    let mut img = dev.into_image();
+    let target = g.ring_a.start + Uberblock::slot_for(txg - 1) as u64;
+    let mut bad = root;
+    bad.addr1 = root.addr0;
+    bad.addr0.block = target;
+    bad.birth_txg = txg + 1;
+    put_ub_raw(&mut img, &g, txg + 1, bad);
+    let ring_before = img[target as usize * BLOCK_SIZE..][..BLOCK_SIZE].to_vec();
+    let dev = CountingDevice::new(MemDevice::from_image(img).unwrap());
+    let (mut t, r) = Tree::open(dev, false).unwrap();
+    assert_eq!((r.rewound, t.pool().txg()), (1, txg));
+    assert_eq!(t.pool().device_ref().stats().writes, 0, "monteringen skrev");
+    assert_eq!(t.stats().repaired, 0);
+    assert_same(&mut t, &m);
+    let img = t.into_device().into_inner().into_image();
+    assert_eq!(
+        &img[target as usize * BLOCK_SIZE..][..BLOCK_SIZE],
+        &ring_before[..]
+    );
+}
+
+// ---------------------------------------------------------------- DFS-010
+
+/// DFS-010 (Johns variant av lagningstestet): bara den andra kopian av en nod är trasig.
+/// Monteringen och vanliga läsningar läser bara tills en kopia stämmer och märker inget. Det är
+/// avsiktligt (det dubblar inte varje läsning); skrubbningen läser båda, hittar felet och lagar.
+#[test]
+fn scrub_finds_and_repairs_bad_second_copy() {
+    let (dev, m, _, root) = small_tree();
+    let mut img = dev.into_image();
+    let leaf = children(&img, &root)[1];
+    let a1 = leaf.addr1.block as usize * BLOCK_SIZE;
+    img[a1 + 200] ^= 0x01;
+    let (mut t, _) = Tree::open(MemDevice::from_image(img).unwrap(), false).unwrap();
+    assert_same(&mut t, &m);
+    assert_eq!(
+        t.stats().repaired,
+        0,
+        "vanlig läsning ska inte läsa reservkopian"
+    );
+    let r = t.scrub().unwrap();
+    assert_eq!((r.bad_copies, r.repaired, r.unreadable), (1, 1, 0), "{r:?}");
+    assert!(r.nodes > 2);
+    // Kopian är lagad på disken, och en ny skrubbning hittar inget.
+    let r2 = t.scrub().unwrap();
+    assert_eq!((r2.bad_copies, r2.repaired), (0, 0), "{r2:?}");
+    let img = t.into_device().into_image();
+    let a0 = leaf.addr0.block as usize * BLOCK_SIZE;
+    assert_eq!(img[a0..a0 + BLOCK_SIZE], img[a1..a1 + BLOCK_SIZE]);
+}
+
+/// DFS-010 på en skrivskyddad pool: felet rapporteras men lagas inte, och inget skrivs.
+#[test]
+fn scrub_on_read_only_pool_reports_without_writing() {
+    let (mut dev, _, txg, root) = small_tree();
+    put_ro_ub(&mut dev, txg + 1, Some(root));
+    let mut img = dev.into_image();
+    img[root.addr1.block as usize * BLOCK_SIZE + 50] ^= 0x80;
+    let dev = CountingDevice::new(MemDevice::from_image(img).unwrap());
+    let (mut t, _) = Tree::open(dev, false).unwrap();
+    let r = t.scrub().unwrap();
+    assert_eq!((r.bad_copies, r.repaired), (1, 0), "{r:?}");
+    assert_eq!(t.pool().device_ref().stats().writes, 0);
+}
+
+/// DFS-010: en nod där båda kopiorna är trasiga stoppar inte skrubbningen av resten av trädet.
+/// Skadan görs efter monteringen (annars skulle monteringen gå tillbaka till ett äldre träd).
+#[test]
+fn scrub_counts_unreadable_nodes_and_continues() {
+    let (dev, _, _, root) = small_tree();
+    let kids = children(dev.image(), &root);
+    let (dead, other) = (kids[0], kids[1]);
+    let (mut t, _) = Tree::open(dev, false).unwrap();
+    let dev = t.pool().device_mut().unwrap();
+    for a in [dead.addr0.block, dead.addr1.block, other.addr1.block] {
+        let mut b = vec![0u8; BLOCK_SIZE];
+        dev.read(a, &mut b).unwrap();
+        b[10] ^= 0x01;
+        dev.write(a, &b).unwrap();
+    }
+    let r = t.scrub().unwrap();
+    assert_eq!((r.unreadable, r.bad_copies, r.repaired), (1, 3, 1), "{r:?}");
+    assert!(r.nodes > kids.len() as u64);
+}

@@ -297,6 +297,15 @@ skriver något. Kontrollerat med avsiktliga fel: att ta bort var och en av åtg�
 minst två tester (skrivrättskontrollen i `Tree::commit` och den i `Pool::device_mut` täcker
 varandra; båda borta fäller).
 
+**Återgång och pekare** (DFS-008, DFS-009, `dfs/tests/tree.rs`): tre transaktioner delar en inre
+nod vars barn är trasigt, och monteringen måste gå förbi alla tre; en rotpekare med `psize` större
+än ett block avvisas före läsning (gav panik); en rotpekare vars första kopia pekar in i
+överblocksringen ger noll skrivningar vid montering och lämnar ringen orörd (lagningen skrev
+tidigare över den). Skrubbning (DFS-010): bara reservkopian trasig hittas och lagas (Johns
+variant av lagningstestet), rapporteras utan skrivning på en skrivskyddad pool, och en nod utan
+hel kopia stoppar inte resten. Kontrollerat med avsiktliga fel: den gamla "redan besökt"-regeln,
+en borttagen pekarkontroll och skrubbning som slutar vid första hela kopian fäller testen.
+
 **B-trädet** (`dfs/tests/tree.rs`):
 
 - Slumpade inläggningar, borttagningar, uppslag, bekräftelser och ommonteringar jämförs med en
