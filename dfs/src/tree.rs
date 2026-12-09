@@ -113,6 +113,14 @@ pub struct TreeOpenReport {
     pub rewound: u32,
 }
 
+/// Räknare plus om läsningar får laga trasiga kopior. Lagning är en skrivning, så den görs bara
+/// när poolen får skrivas (DFS-006).
+#[derive(Debug, Default)]
+struct Reads {
+    stats: TreeStats,
+    repair: bool,
+}
+
 #[derive(Debug)]
 enum Child {
     Clean(BlockPtr),
@@ -259,7 +267,7 @@ impl Node {
 fn read_verified<D: BlockDevice>(
     dev: &mut D,
     p: &BlockPtr,
-    stats: &mut TreeStats,
+    stats: &mut Reads,
 ) -> Result<[u8; BLOCK_SIZE], TreeError> {
     let mut good: Option<[u8; BLOCK_SIZE]> = None;
     let mut bad: Vec<BlockAddr> = Vec::new();
@@ -284,18 +292,14 @@ fn read_verified<D: BlockDevice>(
         block: p.addr0.block,
     })?;
     for a in bad {
-        if a.device == 0 && dev.write(a.block, &buf).is_ok() {
-            stats.repaired += 1;
+        if stats.repair && a.device == 0 && dev.write(a.block, &buf).is_ok() {
+            stats.stats.repaired += 1;
         }
     }
     Ok(buf)
 }
 
-fn load<D: BlockDevice>(
-    dev: &mut D,
-    p: &BlockPtr,
-    stats: &mut TreeStats,
-) -> Result<Node, TreeError> {
+fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<Node, TreeError> {
     let b = read_verified(dev, p, stats)?;
     Node::decode(&b, p.level).ok_or(TreeError::Corrupt {
         block: p.addr0.block,
@@ -317,7 +321,7 @@ type InsertResult = Result<(Option<Vec<u8>>, Option<(u64, Node)>), TreeError>;
 struct Ctx<'a, D> {
     dev: &'a mut D,
     to_free: &'a mut Vec<BlockPtr>,
-    stats: &'a mut TreeStats,
+    stats: &'a mut Reads,
 }
 
 impl<D: BlockDevice> Ctx<'_, D> {
@@ -396,7 +400,7 @@ fn get_in<D: BlockDevice>(
     dev: &mut D,
     c: &Child,
     k: u64,
-    stats: &mut TreeStats,
+    stats: &mut Reads,
 ) -> Result<Option<Vec<u8>>, TreeError> {
     let loaded;
     let node: &Node = match c {
@@ -464,7 +468,7 @@ pub struct Tree<D> {
     space: Allocator,
     root: Option<Child>,
     to_free: Vec<BlockPtr>,
-    stats: TreeStats,
+    stats: Reads,
 }
 
 impl<D: BlockDevice> Tree<D> {
@@ -482,7 +486,10 @@ impl<D: BlockDevice> Tree<D> {
             space,
             root: None,
             to_free: Vec::new(),
-            stats: TreeStats::default(),
+            stats: Reads {
+                stats: TreeStats::default(),
+                repair: true,
+            },
         })
     }
 
@@ -491,16 +498,21 @@ impl<D: BlockDevice> Tree<D> {
     /// överblocket vars träd är helt. Allokatorn byggs från allt som går att nå från ringen.
     pub fn open(dev: D, trim: bool) -> Result<(Self, TreeOpenReport), TreeError> {
         let (mut pool, pool_report) = Pool::open(dev)?;
-        let mut stats = TreeStats::default();
+        // Lagning vid läsning bara om det nyaste överblocket får skrivas, och för varje träd
+        // bara om dess eget överblock också får det (samma regel som Pool::rewind, DFS-004).
+        let newest_rw = pool.check_writable().is_ok();
+        let mut stats = Reads::default();
         let ring: Vec<_> = pool.ring().to_vec();
         // block → (längd, högsta txg som pekar på det)
         let mut reach: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
         let mut chosen = None;
         let mut rewound = 0;
         for ub in &ring {
+            stats.repair =
+                newest_rw && ub.features.mount_mode() == Ok(crate::format::MountMode::ReadWrite);
             let complete = match &ub.root {
                 None => true,
-                Some(r) => walk(pool.device(), r, ub.txg, &mut reach, &mut stats)?,
+                Some(r) => walk(pool.device_unchecked(), r, ub.txg, &mut reach, &mut stats)?,
             };
             if chosen.is_none() {
                 if complete {
@@ -523,6 +535,7 @@ impl<D: BlockDevice> Tree<D> {
             });
         let space = Allocator::from_reachable(pool.label().geometry.data, chosen.txg, trim, items)?;
         let root = chosen.root.map(Child::Clean);
+        stats.repair = pool.check_writable().is_ok();
         let tree = Self {
             pool,
             space,
@@ -543,7 +556,7 @@ impl<D: BlockDevice> Tree<D> {
     pub fn get(&mut self, k: u64) -> Result<Option<Vec<u8>>, TreeError> {
         match &self.root {
             None => Ok(None),
-            Some(c) => get_in(self.pool.device(), c, k, &mut self.stats),
+            Some(c) => get_in(self.pool.device_unchecked(), c, k, &mut self.stats),
         }
     }
 
@@ -617,19 +630,34 @@ impl<D: BlockDevice> Tree<D> {
     pub fn scan(&mut self) -> Result<Vec<(u64, Vec<u8>)>, TreeError> {
         let mut out = Vec::new();
         if let Some(c) = &self.root {
-            scan_in(self.pool.device(), c, &mut out, &mut self.stats)?;
+            scan_in(self.pool.device_unchecked(), c, &mut out, &mut self.stats)?;
         }
         Ok(out)
     }
 
     /// Skriver alla ändrade noder (barn före föräldrar, varje nod en gång, två kopior),
     /// frigör de gamla och bekräftar transaktionen. Efter `Ok` är allt beständigt.
+    ///
+    /// Skrivrätten prövas innan något skrivs (DFS-006): en skrivskyddad eller trasig pool ger
+    /// fel utan en enda skrivning. Ett fel efter att skrivningarna börjat gör poolen trasig
+    /// ([`PoolError::Failed`]) tills den monteras om, eftersom det inte går att veta vad som
+    /// nådde disken och allokatorns tillstånd inte längre stämmer.
     pub fn commit(&mut self) -> Result<u64, TreeError> {
+        self.pool.check_writable()?;
         let txg = self.pool.next_txg();
+        let r = self.commit_inner(txg);
+        if r.is_err() {
+            self.pool.mark_failed();
+            self.stats.repair = false;
+        }
+        r
+    }
+
+    fn commit_inner(&mut self, txg: u64) -> Result<u64, TreeError> {
         let root_ptr = match &mut self.root {
             None => None,
             Some(c) => Some(write_child(
-                self.pool.device(),
+                self.pool.device_mut()?,
                 &mut self.space,
                 c,
                 txg,
@@ -647,10 +675,10 @@ impl<D: BlockDevice> Tree<D> {
         debug_assert_eq!(committed, txg);
         self.space.txg_committed(txg)?;
         for (s, l) in self.space.take_trim() {
-            if self.pool.device().discard(s, l).is_err() {
-                self.stats.trim_errors += 1;
+            if self.pool.device_mut()?.discard(s, l).is_err() {
+                self.stats.stats.trim_errors += 1;
             } else {
-                self.stats.trimmed_blocks += l;
+                self.stats.stats.trimmed_blocks += l;
             }
         }
         Ok(txg)
@@ -658,10 +686,11 @@ impl<D: BlockDevice> Tree<D> {
 
     /// Räknare.
     pub fn stats(&self) -> TreeStats {
-        self.stats
+        self.stats.stats
     }
 
-    /// Poolen (för diagnostik och för att nå enheten).
+    /// Poolen (för diagnostik). Skrivning till enheten går bara via
+    /// [`Pool::device_mut`], som kontrollerar skrivrätten.
     pub fn pool(&mut self) -> &mut Pool<D> {
         &mut self.pool
     }
@@ -681,7 +710,7 @@ impl<D: BlockDevice> Tree<D> {
         f: impl FnOnce(&mut Ctx<'_, D>) -> Result<T, TreeError>,
     ) -> Result<T, TreeError> {
         let mut ctx = Ctx {
-            dev: self.pool.device(),
+            dev: self.pool.device_unchecked(),
             to_free: &mut self.to_free,
             stats: &mut self.stats,
         };
@@ -717,7 +746,7 @@ fn scan_in<D: BlockDevice>(
     dev: &mut D,
     c: &Child,
     out: &mut Vec<(u64, Vec<u8>)>,
-    stats: &mut TreeStats,
+    stats: &mut Reads,
 ) -> Result<(), TreeError> {
     let loaded;
     let node: &Node = match c {
@@ -744,7 +773,7 @@ fn write_child<D: BlockDevice>(
     space: &mut Allocator,
     c: &mut Child,
     txg: u64,
-    stats: &mut TreeStats,
+    stats: &mut Reads,
 ) -> Result<BlockPtr, TreeError> {
     let node = match c {
         Child::Clean(p) => return Ok(*p),
@@ -785,7 +814,7 @@ fn write_child<D: BlockDevice>(
     };
     p.validate()
         .map_err(|_: FormatError| TreeError::Corrupt { block: a0.start() })?;
-    stats.nodes_written += 1;
+    stats.stats.nodes_written += 1;
     *c = Child::Clean(p);
     Ok(p)
 }
@@ -797,7 +826,7 @@ fn walk<D: BlockDevice>(
     p: &BlockPtr,
     txg: u64,
     reach: &mut BTreeMap<u64, (u64, u64)>,
-    stats: &mut TreeStats,
+    stats: &mut Reads,
 ) -> Result<bool, TreeError> {
     if reach.contains_key(&p.addr0.block) {
         return Ok(true);

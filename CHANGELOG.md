@@ -17,6 +17,20 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - Relevant för realtidsmålen i ADR-0018 (RT1, RT5), men ger inga garantier än: prioriteter och
   klasser kommer i 0.5.
 
+### DFS: granskningsfynd DFS-004–006
+- **DFS-004:** `Pool::rewind` räknar om monteringsläget innan något ändras. Läget blir det
+  striktaste av målets och det nyaste överblockets, så en återgång ger aldrig skrivrätt till en
+  pool som nyare kod skrivit. Dessutom (hittat under arbetet): ett överblock med okända
+  incompat-funktioner räknades som skadat, så monteringen kunde välja ett äldre och skriva över
+  den nyare kodens transaktion. Nu `SlotContent::Unsupported`: nyast → ingen montering, äldre →
+  bara läsning. Policyn står i DFS_FORMAT.md.
+- **DFS-005:** två giltiga, olika överblock för samma txg väljs aldrig (tidigare vann det som
+  lästes först). Numret räknas som sett, och `OpenReport::conflicting_txgs` rapporterar det.
+- **DFS-006:** `Tree::commit` prövar skrivrätten innan något skrivs. Lagning vid läsning görs bara
+  på en skrivbar pool. Ett fel efter att skrivningarna börjat gör poolen trasig. Skrivning till
+  enheten går bara via `Pool::device_mut`, som kontrollerar skrivrätten; `Pool::device` är
+  ersatt av `read`, `device_mut` och `device_ref`.
+
 ### DFS: CoW-B-träd (steg 5)
 - `dfs::tree::Tree`: B-träd (nyckel `u64`, värde ≤ 1 024 byte) med copy-on-write, Merkle-
   checksummor och två kopior av varje nod, långt isär. Ändrade noder skrivs en gång per
