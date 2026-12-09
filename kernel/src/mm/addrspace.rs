@@ -50,6 +50,20 @@ pub const USER_MIN: u64 = 0x1_0000;
 /// hålls under kopieringen, så den ska vara kort.
 pub const MAX_USER_COPY: usize = 64 * 1024;
 
+/// Varför `map_new` vägrades. Inget är mappat när ett fel returneras.
+#[derive(Debug)]
+#[allow(dead_code)] // fälten läses genom `Debug`
+pub enum MapNewError {
+    /// Ojusterad adress, 0 sidor, utanför `USER_MIN..USER_END` eller överflöd.
+    BadRange,
+    /// Rymden skulle få fler sidor än gränsen.
+    Quota,
+    /// Inga fysiska sidor kvar.
+    NoMemory,
+    /// En sida i intervallet var redan mappad, eller W^X (`WriteAndExecute`).
+    Map(MapError),
+}
+
 /// Varför en kopiering till eller från användarminne vägrades. Inget har
 /// kopierats när ett fel returneras.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,7 +82,10 @@ pub struct AddressSpace {
     root: u64,
     /// Kärnor som har rymden laddad (bit = kärnindex).
     active: AtomicU64,
-    /// Sidor som rymden äger (bara för statistik och tester).
+    /// Sidor som rymden äger. Ökas under låset (`map`, `map_new`) och
+    /// minskas efter att låset släppts (`unmap`), så under låset är värdet
+    /// aldrig lägre än det verkliga: kvoten i `map_new` kan bara vara för
+    /// sträng ett ögonblick, aldrig för generös (DOS-031).
     pages: AtomicU64,
 }
 
@@ -95,6 +112,88 @@ impl AddressSpace {
             }
             Err(e) => Err((e, page)),
         }
+    }
+
+    /// Mappa `pages` nya, nollställda sidor från `virt`, allt eller inget, med
+    /// högst `limit` sidor i rymden efteråt (DOS-031).
+    ///
+    /// Kvotkontrollen, alla mappningar och en eventuell återställning görs
+    /// under **ett** grepp om rymdens lås. Ingen annan tråd kan alltså mappa
+    /// eller avmappa i rymden mitt i: två samtidiga anrop kan inte båda klara
+    /// kvoten och tillsammans gå över den, och återställningen tar bara bort
+    /// sidor som just det här anropet mappade (en annan tråd kan inte ha
+    /// hunnit ersätta dem). Sidorna lämnas tillbaka först efter
+    /// TLB-shootdown, utanför låset.
+    pub fn map_new(&self, virt: u64, pages: u64, flags: MapFlags, limit: u64) -> Result<(), MapNewError> {
+        let end = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)).ok_or(MapNewError::BadRange)?;
+        if pages == 0 || virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
+            return Err(MapNewError::BadRange);
+        }
+        // Sidorna (som nollställs) och platsen för återställningen tas före
+        // låset: inget nollställande av upp till 16 MiB med låset hållet.
+        let mut frames: alloc::vec::Vec<PhysicalBlock> = alloc::vec::Vec::new();
+        let mut undo: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        if frames.try_reserve_exact(pages as usize).is_err() || undo.try_reserve_exact(pages as usize).is_err() {
+            return Err(MapNewError::NoMemory);
+        }
+        for _ in 0..pages {
+            match frame::alloc() {
+                Some(page) => frames.push(page),
+                None => {
+                    frames.into_iter().for_each(frame::free_block);
+                    return Err(MapNewError::NoMemory);
+                }
+            }
+        }
+        let mut frames = frames.into_iter();
+        let err = {
+            let mut t = self.tables.lock();
+            if self.pages.load(Ordering::Relaxed).saturating_add(pages) > limit {
+                drop(t);
+                frames.for_each(frame::free_block);
+                return Err(MapNewError::Quota);
+            }
+            let mut err = None;
+            let mut mapped = 0;
+            for page in frames.by_ref() {
+                let v = virt + mapped * PAGE_SIZE;
+                match t.map(v, page.phys(), flags) {
+                    Ok(()) => {
+                        let _ = page.into_raw();
+                        self.pages.fetch_add(1, Ordering::Relaxed);
+                        mapped += 1;
+                    }
+                    Err(e) => {
+                        frame::free_block(page);
+                        err = Some(MapNewError::Map(e));
+                        break;
+                    }
+                }
+            }
+            if err.is_some() {
+                // Exakt de sidor det här anropet mappade, under samma lås:
+                // sidan som krockade tillhör någon annan och rörs inte.
+                for i in 0..mapped {
+                    if let Some(phys) = t.unmap(virt + i * PAGE_SIZE) {
+                        undo.push(phys);
+                    }
+                }
+            }
+            err
+        };
+        // Sidor som aldrig hann mappas.
+        frames.for_each(frame::free_block);
+        let Some(err) = err else { return Ok(()) };
+        if !undo.is_empty() {
+            crate::arch::smp::tlb_shootdown(virt, undo.len() as u64);
+            self.pages.fetch_sub(undo.len() as u64, Ordering::Relaxed);
+            for phys in undo {
+                // SAFETY: sidan mappades av det här anropet (into_raw ovan),
+                // posten är borta och ingen kärna har den kvar i sin TLB.
+                unsafe { frame::free_raw(phys, 0) };
+            }
+        }
+        Err(err)
     }
 
     /// Ta bort mappningen på `virt` och lämna tillbaka sidan, efter att alla

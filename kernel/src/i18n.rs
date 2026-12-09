@@ -199,6 +199,11 @@ messages! {
     TestJitOwnership { en: "JIT: block ownership, release returns all pages", sv: "JIT: blockets ägarskap, frigöring lämnar tillbaka alla sidor" }
     TestAddressSpace { en: "Address spaces: own user half, locked lookup, everything returned", sv: "Adressrymder: egen användarhalva, uppslag med lås, allt tillbaka" }
     TestAddressSpaceSmp { en: "Address spaces on all cores: loaded, tracked, released", sv: "Adressrymder på alla kärnor: laddas, följs, släpps" }
+    TestMapNew { en: "mem_map: ranges, quota, rollback leaves others' pages", sv: "mem_map: intervall, kvot, återställning rör inte andras sidor" }
+    TestMapNewSmp { en: "mem_map on all cores at once: quota holds, one winner, safe rollback", sv: "mem_map på alla kärnor samtidigt: kvoten håller, en vinnare, säker återställning" }
+    TestHeapGrowFault { en: "Heap grows again after a temporary failure", sv: "Heapen växer igen efter ett tillfälligt fel" }
+    TestSpawnOom { en: "Creating a thread without memory gives an error, not a stop", sv: "Att skapa en tråd utan minne ger fel, inte stopp" }
+    TestDebugWriteOom { en: "User mode: debug_write without memory gives NO_MEMORY", sv: "Användarläge: debug_write utan minne ger NO_MEMORY" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }
     TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }

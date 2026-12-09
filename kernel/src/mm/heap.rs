@@ -35,19 +35,101 @@ pub struct KernelHeap(Mutex<Option<State>>);
 #[global_allocator]
 static HEAP: KernelHeap = KernelHeap(Mutex::new(None));
 
+/// Mappa `[start, end)` med nya sidor, allt eller inget (DOS-032). Går det
+/// inte hela vägen tas sidorna som hann mappas bort igen och lämnas
+/// tillbaka, så att heapens slut och de mappade sidorna alltid stämmer
+/// överens: nästa försök att växa börjar på en omappad sida och kan lyckas
+/// när minnet räcker igen.
 fn map_range(start: u64, end: u64) -> bool {
     let mut v = start;
     while v < end {
-        let Some(block) = frame::alloc() else { return false };
-        if arch::paging::map(v, block.phys(), PAGE_SIZE, MapFlags::RW).is_err() {
-            frame::free_block(block);
+        let ok = !inject_grow_fault() && match frame::alloc() {
+            None => false,
+            Some(block) => match arch::paging::map(v, block.phys(), PAGE_SIZE, MapFlags::RW) {
+                Ok(()) => {
+                    // Mappningen äger sidan nu.
+                    let _ = block.into_raw();
+                    true
+                }
+                Err(_) => {
+                    frame::free_block(block);
+                    false
+                }
+            },
+        };
+        if !ok {
+            let mut u = start;
+            while u < v {
+                if let Some(phys) = arch::paging::unmap(u) {
+                    // SAFETY: sidan mappades ovan (into_raw) och är nu borta
+                    // ur alla kärnors TLB:er (`unmap` gör shootdown).
+                    unsafe { frame::free_raw(phys, 0) };
+                }
+                u += PAGE_SIZE;
+            }
             return false;
         }
-        // Mappningen äger sidan nu (heapen lämnar aldrig tillbaka sidor).
-        let _ = block.into_raw();
         v += PAGE_SIZE;
     }
     true
+}
+
+/// Felinjektion för självtestet `heap_grow_fault`: så många sidor till
+/// mappas, sedan misslyckas nästa (en gång). `u64::MAX` = av.
+static GROW_FAULT_AFTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn inject_grow_fault() -> bool {
+    use core::sync::atomic::Ordering;
+    let n = GROW_FAULT_AFTER.load(Ordering::Relaxed);
+    if n == u64::MAX {
+        return false;
+    }
+    if n == 0 {
+        GROW_FAULT_AFTER.store(u64::MAX, Ordering::Relaxed);
+        return true;
+    }
+    GROW_FAULT_AFTER.store(n - 1, Ordering::Relaxed);
+    false
+}
+
+/// Låt nästa tillväxt misslyckas efter `pages` mappade sidor (självtest).
+pub fn fail_next_grow_after(pages: u64) {
+    GROW_FAULT_AFTER.store(pages, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Felinjektion för självtester (DOS-033): nästa allokering av exakt
+/// `FAIL_SIZE` byte (på kärnan `FAIL_CPU`, eller vilken som helst om den är
+/// `u64::MAX`) misslyckas, en gång. 0 = av. Kostar en atomisk läsning per
+/// allokering när den är av.
+static FAIL_SIZE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAIL_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Låt nästa allokering av `size` byte misslyckas, en gång (självtest).
+/// `cpu`: bara på den kärnan (för storlekar som annan kod också använder;
+/// testet måste då köra bundet till kärnan). 0 = stäng av.
+pub fn fail_next_alloc(size: usize, cpu: Option<usize>) {
+    use core::sync::atomic::Ordering;
+    FAIL_CPU.store(cpu.map_or(u64::MAX, |c| c as u64), Ordering::SeqCst);
+    FAIL_SIZE.store(size as u64, Ordering::SeqCst);
+}
+
+fn inject_alloc_fault(size: usize) -> bool {
+    use core::sync::atomic::Ordering;
+    let want = FAIL_SIZE.load(Ordering::Relaxed);
+    if want == 0 || want != size as u64 {
+        return false;
+    }
+    let cpu = FAIL_CPU.load(Ordering::SeqCst);
+    if cpu != u64::MAX && cpu != arch::cpu_index() as u64 {
+        return false;
+    }
+    // Bara en gång, även om två kärnor kommer hit samtidigt.
+    FAIL_SIZE.compare_exchange(want, 0, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+}
+
+/// Heapens slut (första omappade sidan efter heapen), för självtestet.
+pub fn end() -> u64 {
+    HEAP.0.lock().as_ref().map_or(0, |st| st.end)
 }
 
 pub fn init() {
@@ -94,6 +176,9 @@ unsafe impl GlobalAlloc for KernelHeap {
 
 impl KernelHeap {
     unsafe fn alloc_inner(&self, layout: Layout) -> *mut u8 {
+        if inject_alloc_fault(layout.size()) {
+            return core::ptr::null_mut();
+        }
         let mut guard = self.0.lock();
         let Some(st) = guard.as_mut() else { return core::ptr::null_mut() };
         match super::slab::class_for(layout.size(), layout.align()) {

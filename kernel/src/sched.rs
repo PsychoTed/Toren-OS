@@ -81,6 +81,8 @@ pub enum SpawnError {
     Stack(mm::stack::StackError),
     /// Trådtabellen är full (`MAX_THREADS`).
     TooManyThreads,
+    /// Heapen räckte inte till trådens closure (DOS-033).
+    NoMemory,
 }
 
 struct Thread {
@@ -258,7 +260,7 @@ pub fn init(main_stack_pages: u64) {
         let (_, i) = s.insert(main).ok().expect("tom tabell");
         c[arch::cpu_index()].current = i;
     });
-    spawn_inner("idle/0", Some(0), Some(0), Box::new(|| idle_loop())).expect("ingen plats för tomgångstråden");
+    spawn_inner("idle/0", Some(0), Some(0), || idle_loop()).expect("ingen plats för tomgångstråden");
     STARTED.store(true, Ordering::Release);
 }
 
@@ -305,7 +307,7 @@ pub fn started() -> bool {
 /// Starta en ny kärntråd. Returnerar trådens id, eller fel om det inte finns
 /// plats för en tråd eller stack till (då körs `f` aldrig och släpps direkt).
 pub fn spawn(name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<u64, SpawnError> {
-    spawn_inner(name, None, None, Box::new(f))
+    spawn_inner(name, None, None, f)
 }
 
 /// Som `spawn`, men tråden kör i adressrymden `space` (och, om `cpu` anges,
@@ -316,7 +318,7 @@ pub fn spawn_in(
     name: &'static str,
     f: impl FnOnce() + Send + 'static,
 ) -> Result<u64, SpawnError> {
-    spawn_full(name, None, cpu, Some(space), None, Box::new(f))
+    spawn_full(name, None, cpu, Some(space), None, f)
 }
 
 /// Tråden för en process: kör i processens adressrymd och håller processen
@@ -329,7 +331,7 @@ pub fn spawn_user(
     f: impl FnOnce() + Send + 'static,
 ) -> Result<u64, SpawnError> {
     let space = process.space().clone();
-    spawn_full(name, None, cpu, Some(space), Some((process, start)), Box::new(f))
+    spawn_full(name, None, cpu, Some(space), Some((process, start)), f)
 }
 
 /// Var den nuvarande tråden börjar i användarläge (`spawn_user`).
@@ -350,14 +352,14 @@ pub fn current_process() -> Option<alloc::sync::Arc<crate::process::Process>> {
 
 /// Som `spawn`, men tråden kör bara på kärna `cpu`.
 pub fn spawn_on(cpu: usize, name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<u64, SpawnError> {
-    spawn_inner(name, None, Some(cpu), Box::new(f))
+    spawn_inner(name, None, Some(cpu), f)
 }
 
 fn spawn_inner(
     name: &'static str,
     idle_for: Option<usize>,
     pinned: Option<usize>,
-    f: Box<dyn FnOnce() + Send>,
+    f: impl FnOnce() + Send + 'static,
 ) -> Result<u64, SpawnError> {
     spawn_full(name, idle_for, pinned, None, None, f)
 }
@@ -368,14 +370,23 @@ fn spawn_full(
     pinned: Option<usize>,
     space: Option<alloc::sync::Arc<mm::addrspace::AddressSpace>>,
     process: Option<(alloc::sync::Arc<crate::process::Process>, (u64, u64, u64))>,
-    f: Box<dyn FnOnce() + Send>,
+    f: impl FnOnce() + Send + 'static,
 ) -> Result<u64, SpawnError> {
     reap();
-    // Stack och closure allokeras här, med avbrott påslagna. Misslyckas
-    // stacken har inget annat ändrats.
-    let stack = mm::stack::alloc(STACK_PAGES).map_err(SpawnError::Stack)?;
+    // Closure och stack allokeras här, med avbrott påslagna, och fallibelt
+    // (DOS-033): `thread_create` ska kunna svara NO_MEMORY i stället för att
+    // kärnan stannar. Misslyckas något har inget annat ändrats.
     // Dubbel Box: `dyn FnOnce` är en fet pekare, men vi har bara ett register.
-    let arg = Box::into_raw(Box::new(f));
+    let f: Box<dyn FnOnce() + Send> = mm::try_box(f).map_err(|_| SpawnError::NoMemory)?;
+    let arg = Box::into_raw(mm::try_box(f).map_err(|_| SpawnError::NoMemory)?);
+    let stack = match mm::stack::alloc(STACK_PAGES) {
+        Ok(stack) => stack,
+        Err(e) => {
+            // SAFETY: arg kommer från Box::into_raw ovan och har inte använts.
+            drop(unsafe { Box::from_raw(arg) });
+            return Err(SpawnError::Stack(e));
+        }
+    };
     // SAFETY: stacken är nyss allokerad och mappad, och ingen annan använder den.
     let rsp = unsafe { context::init_stack(stack.top(), arg as u64) };
     let mut t = Thread::new(name, State::Ready);

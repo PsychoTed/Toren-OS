@@ -29,7 +29,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (41 st., inklusive användarläge: ett program som gör
+- `test=selftest` kör alla självtester (46 st., inklusive användarläge: ett program som gör
   systemanrop och kontrollerar att registren bevaras, ett som bara snurrar och måste avbrytas av
   timern i ring 3, tio program som gör fel (privilegierade instruktioner, I/O-port, `int 0x20`,
   kärnminne, skrivning till egen kod, körning på stacken, ogiltig instruktion, SSE och x87) och ska
@@ -43,7 +43,11 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   NX-segment, i kärnhalvan, icke-kanonisk; DOS-027, DOS-028), att FSGSBASE är av på varje kärna
   (CR4 läst på kärnan själv, och `rdgsbase` i ring 3 ger #UD på varje kärna; DOS-029), och egna IST-stackar för
   dubbelfel, NMI och maskinkontroll på varje kärna (DOS-025); vidare JIT-blockens ägarskap och `map_phys`
-  med felinjektion (DOS-016, DOS-017), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
+  med felinjektion (DOS-016, DOS-017), `mem_map` på alla kärnor samtidigt (kvoten håller, exakt en
+  vinnare för samma intervall, en misslyckad mappning tar aldrig bort en annan tråds sida; DOS-031),
+  att heapen växer igen efter ett injicerat fel mitt i en tillväxt (DOS-032), och att `debug_write`
+  och trådskapande ger fel i stället för att kärnan stannar när en injicerad allokering
+  misslyckas (DOS-033), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
   escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
   ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
   Stacktestet fyller alla platser, återanvänder en plats 200 gånger och simulerar ett sidfel mitt i

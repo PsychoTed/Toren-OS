@@ -126,10 +126,10 @@ aldrig ett fel i kärnan.
 | 0 | `abi_version` | → `(major << 32) \| minor`, i dag 0.1 |
 | 1 | `exit` | `code` (32 bitar). Avslutar processen och alla dess trådar. Returnerar aldrig |
 | 2 | `yield` | Lämna CPU:n |
-| 3 | `debug_write` | `ptr`, `len` (högst 4096, UTF-8) → antal byte. Tillfälligt: tas bort när konsolen blir en tjänst |
-| 4 | `mem_map` | `addr`, `len` (sidjusterade, högst 16 MiB), `flags` (bit 0 skrivbart, bit 1 körbart) → antal sidor. Nollställt minne. Skrivbart + körbart ger `WX_VIOLATION`; bara körbart ger `NOT_SUPPORTED` i 0.4. Allt eller inget. Högst 64 MiB per process (`NO_MEMORY`) |
+| 3 | `debug_write` | `ptr`, `len` (högst 4096, UTF-8) → antal byte. `NO_MEMORY` om kärnan inte kan allokera bufferten. Tillfälligt: tas bort när konsolen blir en tjänst |
+| 4 | `mem_map` | `addr`, `len` (sidjusterade, högst 16 MiB), `flags` (bit 0 skrivbart, bit 1 körbart) → antal sidor. Nollställt minne. Skrivbart + körbart ger `WX_VIOLATION`; bara körbart ger `NOT_SUPPORTED` i 0.4. Allt eller inget. Högst 64 MiB per process (`NO_MEMORY`). Kvoten, mappningen och en eventuell återställning sker som en enhet per adressrymd: samtidiga anrop går aldrig tillsammans över gränsen, och ett misslyckat anrop tar bara bort sina egna sidor (DOS-031) |
 | 5 | `mem_unmap` | `addr`, `len` (sidjusterade) → antal borttagna sidor |
-| 6 | `thread_create` | `entry`, `stack` (16-justerad), `arg` (blir `rdi`) → tråd-id. Högst 16 trådar per process (`NO_MEMORY`) |
+| 6 | `thread_create` | `entry`, `stack` (16-justerad), `arg` (blir `rdi`) → tråd-id. Högst 16 trådar per process; `NO_MEMORY` också när kärnan saknar minne för tråden |
 | 7 | `clock_get` | → monoton tid i nanosekunder sedan start (TSC) |
 | 8 | `thread_exit` | Avslutar den anropande tråden; var den den sista slutar processen med kod 0 |
 
