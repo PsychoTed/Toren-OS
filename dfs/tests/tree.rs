@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use dfs::dev::sim::{CrashDevice, FaultDevice, SimRng};
 use dfs::dev::*;
 use dfs::format::*;
+use dfs::pool::{Pool, PoolError};
 use dfs::tree::*;
 use proptest::prelude::*;
 
@@ -295,7 +296,7 @@ fn write_amplification_budget() {
     t.commit().unwrap();
     let mut results = Vec::new();
     for per_txg in [1u64, 10, 100, 1000] {
-        t.pool().device().reset_stats();
+        t.pool().device_mut().unwrap().reset_stats();
         let txgs = 2000 / per_txg;
         let mut user = 0u64;
         for _ in 0..txgs {
@@ -309,7 +310,7 @@ fn write_amplification_budget() {
         }
         let wa = t
             .pool()
-            .device()
+            .device_ref()
             .stats()
             .write_amplification_milli(user)
             .unwrap();
@@ -408,7 +409,7 @@ fn write_error_during_commit_keeps_old_or_new() {
             t.insert(k, &v).unwrap();
             new.insert(k, v);
         }
-        t.pool().device().fail_writes_partial(bad);
+        t.pool().device_mut().unwrap().fail_writes_partial(bad);
         let r = t.commit();
         if r.is_err() {
             failed += 1;
@@ -430,4 +431,119 @@ fn write_error_during_commit_keeps_old_or_new() {
     // Bekräftelsen skriver noderna (två kopior var) och två överblock: varje sådant block ska
     // ha prövats.
     assert!(failed >= 6, "felen träffade för sällan: {failed}");
+}
+
+// ---------------------------------------------------------------- DFS-004 och DFS-006
+
+/// Ett träd med några transaktioner på en räknande enhet. Returnerar avbilden, modellen och
+/// rotpekaren för senaste transaktionen.
+fn small_tree() -> (MemDevice, Model, u64, BlockPtr) {
+    let mut t = Tree::create(MemDevice::new(512), POOL, DEV, false).unwrap();
+    let mut m = Model::new();
+    for round in 0..3u64 {
+        for k in 0..120 {
+            let v = value(k, round, 40);
+            t.insert(k, &v).unwrap();
+            m.insert(k, v);
+        }
+        t.commit().unwrap();
+    }
+    let txg = t.pool().txg();
+    let root = t.pool().root().unwrap();
+    (t.into_device(), m, txg, root)
+}
+
+/// Lägger ett överblock för `txg` med okänd ro_compat (nyare kod) i båda ringarna.
+fn put_ro_ub(dev: &mut MemDevice, txg: u64, root: Option<BlockPtr>) {
+    let g = Pool::open(MemDevice::from_image(dev.image().to_vec()).unwrap())
+        .unwrap()
+        .0
+        .label()
+        .geometry;
+    let ub = Uberblock {
+        pool_uuid: POOL,
+        txg,
+        features: Features {
+            ro_compat: 1 << 40,
+            ..Features::default()
+        },
+        root,
+        mac_alg: MacAlg::None,
+    };
+    let b = ub.encode().unwrap();
+    let slot = Uberblock::slot_for(txg) as u64;
+    dev.write(g.ring_a.start + slot, &b).unwrap();
+    dev.write(g.ring_b.start + slot, &b).unwrap();
+}
+
+/// DFS-006: en skrivskyddad pool får inga skrivningar alls, varken från `commit` (som tidigare
+/// skrev noderna innan poolen sa nej) eller från lagning av en trasig kopia vid läsning.
+#[test]
+fn read_only_tree_never_writes() {
+    let (mut dev, m, txg, root) = small_tree();
+    put_ro_ub(&mut dev, txg + 1, Some(root));
+    let mut img = dev.into_image();
+    img[root.addr0.block as usize * BLOCK_SIZE + 300] ^= 0x40; // en trasig kopia av roten
+    let dev = CountingDevice::new(MemDevice::from_image(img).unwrap());
+    let (mut t, _) = Tree::open(dev, false).unwrap();
+    assert_eq!(t.pool().mode(), MountMode::ReadOnly);
+    assert_same(&mut t, &m);
+    t.insert(5, b"ny").unwrap();
+    assert!(matches!(
+        t.commit(),
+        Err(TreeError::Pool(PoolError::ReadOnly))
+    ));
+    let s = t.pool().device_ref().stats();
+    assert_eq!((s.writes, s.flushes, s.discards), (0, 0, 0), "{s:?}");
+    assert_eq!(t.stats().repaired, 0, "lagning på skrivskyddad pool");
+    assert!(t.pool().device_mut().is_err());
+}
+
+/// DFS-004 + DFS-006: nyaste trädet trasigt och nyaste överblocket skrivskyddat. Monteringen
+/// går tillbaka till ett skrivbart överblock, men poolen förblir skrivskyddad och skrivs inte.
+#[test]
+fn rewind_from_read_only_newest_stays_read_only() {
+    let (mut dev, m, txg, root) = small_tree();
+    let mut bad = root;
+    bad.cksum[0] ^= 1; // pekar på roten men med fel checksumma: trädet är trasigt
+    put_ro_ub(&mut dev, txg + 1, Some(bad));
+    let dev = CountingDevice::new(dev);
+    let (mut t, r) = Tree::open(dev, false).unwrap();
+    assert_eq!(r.rewound, 1);
+    assert_eq!(t.pool().txg(), txg);
+    assert_eq!(t.pool().mode(), MountMode::ReadOnly);
+    assert_same(&mut t, &m);
+    assert!(t.commit().is_err());
+    assert_eq!(t.pool().device_ref().stats().writes, 0);
+}
+
+/// DFS-006: ett skrivfel mitt i trädets bekräftelse (innan poolen ens nåtts) gör poolen trasig.
+/// Nästa försök skriver ingenting, och ommontering ger förra transaktionen.
+#[test]
+fn node_write_error_fails_pool() {
+    let (dev, m, txg, _) = small_tree();
+    let (mut t, _) = Tree::open(FaultDevice::new(CountingDevice::new(dev)), false).unwrap();
+    t.insert(7, b"ny").unwrap();
+    // Alla block i dataområdet ger skrivfel: första nodskrivningen misslyckas.
+    let data = t.pool().label().geometry.data;
+    for b in data.start..data.start + data.len {
+        t.pool().device_mut().unwrap().fail_writes(b);
+    }
+    assert!(matches!(t.commit(), Err(TreeError::Io(_))));
+    let before = t.pool().device_ref().inner().stats();
+    assert!(matches!(
+        t.commit(),
+        Err(TreeError::Pool(PoolError::Failed))
+    ));
+    assert!(t.pool().device_mut().is_err());
+    let after = t.pool().device_ref().inner().stats();
+    assert_eq!(
+        (after.writes, after.flushes),
+        (before.writes, before.flushes)
+    );
+    let mut f = t.into_device();
+    f.clear();
+    let (mut t, _) = Tree::open(f, false).unwrap();
+    assert_eq!(t.pool().txg(), txg);
+    assert_same(&mut t, &m);
 }
