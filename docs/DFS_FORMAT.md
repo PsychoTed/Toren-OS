@@ -1,6 +1,6 @@
 # DFS diskformat v0
 
-Status: **utkast, inte fryst** (formatversion 0.3). Beskriver exakt det som `dfs/src/format/`
+Status: **utkast, inte fryst** (formatversion 0.4). Beskriver exakt det som `dfs/src/format/`
 kodar och avkodar i dag. Kod och detta dokument ändras i samma commit, och testerna i
 `dfs/tests/format.rs` låser varje fältposition mot tabellerna nedan. Designen och motiveringarna
 står i [DFS.md](DFS.md), kryptografin i [CRYPTO.md](CRYPTO.md).
@@ -9,11 +9,10 @@ Varför ett eget dokument: invariant D3 i [SECURITY_MODEL.md](SECURITY_MODEL.md)
 format som `dfs-recovery` och andra kan läsa utan Disruption OS. DFS.md förklarar *varför*, det här
 dokumentet säger *exakt hur* bytes ligger, och blir den frysta specifikationen för v1.
 
-**Vad som finns i v0.3:** etikett, överblock, blockpekare, ordningen för att skapa, montera
-och bekräfta, trädnoder med värden i lövet eller i datablock, filer, och regler för ledigt
-utrymme, med fält för kryptering, komprimering och nyckelgenerationer från början. **Inte än:**
-kataloger,
-nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
+**Vad som finns i v0.4:** etikett, överblock, blockpekare, ordningen för att skapa, montera
+och bekräfta, trädnoder med värden i lövet eller i datablock, filer, kataloger, och regler för
+ledigt utrymme, med fält för kryptering, komprimering och nyckelgenerationer från början. **Inte
+än:** nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
 
 ## Allmänt
 
@@ -256,9 +255,11 @@ har nycklar `(obj, sort, position)`:
 | `(0, 0, 0)` | Huvudpost (32 byte, nedan) | I lövet |
 | `(obj, 1, 0)` | Inod (64 byte, nedan) | I lövet |
 | `(obj, 2, pos)` | Filens stycke som börjar vid byte `pos` | I lövet om högst 1 024 byte, annars i datablock |
+| `(dir, 3, hash)` | Katalogens poster vars namn har hashen `hash` (se "Kataloger") | I lövet |
+| `(dir, 4, 0)` | Katalogens förälder | I lövet |
 
-Objekt 0 är filsystemets eget, objekt 1 är reserverat för rotkatalogen, och nya objekt får
-nummer från 2 och uppåt. Ett nummer återanvänds aldrig.
+Objekt 0 är filsystemets eget, objekt 1 är rotkatalogen (skapas med filsystemet), och nya
+objekt får nummer från 2 och uppåt. Ett nummer återanvänds aldrig.
 
 **Huvudpost:**
 
@@ -266,7 +267,8 @@ nummer från 2 och uppåt. Ett nummer återanvänds aldrig.
 |---|---|---|---|
 | 0 | 8 | `magic` | `"DFS-FSYS"` |
 | 8 | 2 | `version` | 1 |
-| 10 | 6 | reserverat | 0 |
+| 10 | 1 | `name_policy` | 0 = namn jämförs byte för byte (se "Kataloger") |
+| 11 | 5 | reserverat | 0 |
 | 16 | 8 | `next_obj` | Nästa lediga objektnummer, minst 2 |
 | 24 | 8 | reserverat | 0 |
 
@@ -296,6 +298,48 @@ KiB mitt i ett stycke om 128 KiB skriver om 128 KiB. Uppmätt med slumpade skriv
 i en fil på 16 MiB: 31x med 128 KiB-stycken och 4,8x med 4 KiB-stycken; sekventiell skrivning
 med 128 KiB-stycken: 1,03x. Filer med små slumpade skrivningar (databaser, VM-avbilder) ska
 därför få små stycken.
+
+## Kataloger
+
+En katalog är ett objekt med inodtyp 2. Dess `size` är 0, `chunk_log2` 17 och `nlink` 1 (en
+katalog har exakt ett namn; `.` och `..` lagras inte). En fils `nlink` är antalet katalogposter
+som pekar på den. Rotkatalogen (objekt 1) har `nlink` 1 utan att någon post pekar på den.
+
+**Namn** (namnpolicy 0): 1–255 byte, inte `.` eller `..`, och varken `/` eller NUL. Namnet är
+bytes, inte tolkad text: ingen teckenkodning, normalisering eller skiftlägesvikning, och två namn
+är lika bara om alla byte är lika (som på Linux). En senare policy (t.ex. för skiftlägesokänsliga
+kataloger) får ett nytt värde i huvudpostens `name_policy`; en läsare som inte känner igen värdet
+monterar inte filsystemet.
+
+**Poster:** namnets hash är de första 8 byte (LE) av SHA-384 över namnet. Alla namn i katalogen
+`dir` med samma hash ligger i en **hink** under nyckeln `(dir, 3, hash)`. En hink är en följd av
+poster, sorterade strikt stigande efter namn (bytevis, utan dubbletter), utan mellanrum:
+
+| Storlek | Fält | Regel |
+|---|---|---|
+| 1 | `name_len` | 1–255 |
+| `name_len` | `name` | Följer namnreglerna och har hinkens hash |
+| 8 | `obj` | LE, minst 2 |
+| 1 | `type` | 1 = fil, 2 = katalog; samma som objektets inod |
+
+En hink är aldrig tom (den tas bort med sin sista post) och ryms i ett lövvärde (1 024 byte):
+minst tre namn om 255 byte. Ett namn som inte ryms i sin hink avvisas (`BucketFull`); med 64
+bitars hash kräver det flera namn med samma hash, vilket i praktiken bara händer om någon letar
+fram kollisioner. Läsningen sker med nyckeln, så uppslag kostar ett trädsök oavsett katalogens
+storlek, och listning går igenom nycklarna `(dir, 3, *)` i hashordning (inte namnordning).
+
+**Förälder:** `(dir, 4, 0)` är föräldrakatalogens objektnummer (8 byte, LE). Roten är sin egen
+förälder. `..` slås upp här, och en flytt av en katalog kontrollerar via föräldrakedjan att målet
+inte ligger i katalogens eget delträd.
+
+**Regler som läsaren kontrollerar:** en hink som bryter mot tabellen, en post vars typ inte
+stämmer med inoden eller som pekar på ett objekt med `nlink` 0, och en saknad inod ger felet
+`InvalidDirent` och ändrar ingenting. En föräldrakedja längre än 2^16 steg ger `InvalidInode`.
+
+**Ändringar är allt eller inget:** varje katalogoperation (skapa, länka, ta bort, byta namn)
+kontrollerar namn, typer, tomhet och hinkarnas storlek innan något ändras, och ändringen blir
+beständig först med transaktionen (som allt annat). Att byta namn över ett befintligt namn
+ersätter det, som `rename(2)`: fil över fil, eller katalog över tom katalog.
 
 ## Ledigt utrymme
 
@@ -393,3 +437,4 @@ mikrokärnans design köra i användarläge, där SIMD finns, så det gäller ba
 | 0.1 | Första utkastet: etikett, överblock, blockpekare |
 | 0.2 | Trädnoder: nyckel 17 byte (objekt, sort, position) i stället för `u64`; löv får `vkind` och värden i datablock (steg 7a) |
 | 0.3 | Filer: huvudpost, inod och stycken ovanpå trädet (steg 7b) |
+| 0.4 | Kataloger: hinkar `(dir, 3, hash)`, förälder `(dir, 4, 0)`, `name_policy` i huvudposten, rotkatalogen skapas med filsystemet (steg 7c) |
