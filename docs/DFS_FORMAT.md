@@ -1,0 +1,190 @@
+# DFS diskformat v0
+
+Status: **utkast, inte fryst** (formatversion 0.1). Beskriver exakt det som `dfs/src/format/`
+kodar och avkodar i dag. Kod och detta dokument ändras i samma commit, och testerna i
+`dfs/tests/format.rs` låser varje fältposition mot tabellerna nedan. Designen och motiveringarna
+står i [DFS.md](DFS.md), kryptografin i [CRYPTO.md](CRYPTO.md).
+
+Varför ett eget dokument: invariant D3 i [SECURITY_MODEL.md](SECURITY_MODEL.md) kräver ett öppet
+format som `dfs-recovery` och andra kan läsa utan Disruption OS. DFS.md förklarar *varför*, det här
+dokumentet säger *exakt hur* bytes ligger, och blir den frysta specifikationen för v1.
+
+**Vad som finns i v0.1:** etikett, överblock och blockpekare, med fält för kryptering,
+komprimering och nyckelgenerationer från början. **Inte än:** träd, allokering, transaktioner,
+nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
+
+## Allmänt
+
+- Allt är **little-endian**. Positioner och storlekar i byte om inget annat sägs.
+- Blockstorlek **4096 byte** (lagras i etiketten som log2 = 12). Blocknummer räknas från enhetens
+  början.
+- **Reserverade fält måste vara noll** när de skrivs och kontrolleras när de läses. Ett reserverat
+  fält som inte är noll avvisas (`ReservedNotZero`), så att en senare version kan ge fältet en
+  betydelse utan att äldre kod missförstår det.
+- **Kanonisk kodning:** varje struktur som godtas kodas om till exakt samma byte (testat med
+  slumpade indata). Det finns alltså aldrig två olika byte-följder för samma värde.
+- **Versionsregel under utveckling:** huvudversion 0 lovar ingen kompatibilitet. Varje ändring av
+  formatet ökar underversionen, och koden läser bara exakt sin egen version. Från v1 gäller
+  funktionsflaggorna nedan i stället.
+- **Checksummor** är SHA-384 (RustCrypto `sha2`). De skyddar mot korruption, inte mot angripare:
+  den som kan skriva på disken kan räkna om dem. Autentisering (MAC, AEAD) kommer med krypteringen.
+
+## Enhetens layout
+
+| Område | Block | Storlek |
+|---|---|---|
+| Etikett A | 0 | 1 block |
+| Nyckelplatser A | 1 till 16 | 16 block (64 KiB) |
+| Överblocksring A | 17 till 48 | 32 platser à 1 block |
+| Dataområde | 49 till N − 50 | resten |
+| Överblocksring B | N − 49 till N − 18 | 32 platser |
+| Nyckelplatser B | N − 17 till N − 2 | 16 block |
+| Etikett B | N − 1 | 1 block |
+
+N = enhetens storlek i block. Minsta enhet: 2 × 49 + 64 = **162 block** (648 KiB). Layouten är en
+deterministisk funktion av N. Etiketten lagrar ändå alla positioner, och läsaren kräver att de
+stämmer med den beräknade layouten (`GeometryMismatch`), så att en ändrad layout aldrig tolkas fel.
+
+Kopiorna ligger i var sin ände av enheten, så att ett trasigt område i början (t.ex. en överskriven
+partitionstabell) eller slutet inte förstör båda.
+
+**Nyckelplatser:** reserverat område, skrivs som nollor i v0. Formatet definieras när krypteringen
+byggs och skyddas då av en incompat-funktionsflagga.
+
+## Etikett
+
+Enhetens statiska beskrivning. Skrivs när poolen skapas och ändras inte vid vanliga transaktioner.
+Ett block, båda kopiorna identiska utom fältet `copy`.
+
+| Position | Storlek | Fält | Regel |
+|---|---|---|---|
+| 0 | 8 | `magic` | `"DFS-LABL"` |
+| 8 | 2 | `format_major` | 0 |
+| 10 | 2 | `format_minor` | 1 |
+| 12 | 1 | `block_size_log2` | 12 |
+| 13 | 1 | `copy` | 0 = A (block 0), 1 = B (block N − 1). Måste stämma med var etiketten lästes |
+| 14 | 2 | reserverat | 0 |
+| 16 | 16 | `pool_uuid` | Poolens UUID |
+| 32 | 16 | `device_uuid` | Enhetens UUID |
+| 48 | 8 | `device_blocks` | N, minst 162 |
+| 56 | 8 | `keyslots_a` | 1 |
+| 64 | 8 | `ring_a` | 17 |
+| 72 | 8 | `data_start` | 49 |
+| 80 | 8 | `data_blocks` | N − 98 |
+| 88 | 8 | `ring_b` | N − 49 |
+| 96 | 8 | `keyslots_b` | N − 17 |
+| 104 | 4 | `keyslot_blocks` | 16 |
+| 108 | 4 | `ring_slots` | 32 |
+| 112 | 3936 | reserverat | 0 |
+| 4048 | 48 | `checksum` | SHA-384 över byte 0 till 4047 |
+
+Läsordning: magiskt värde, checksumma, version, övriga fält. Inget fält används innan checksumman
+stämt. UUID:er genereras inte av biblioteket utan tillhandahålls av den som skapar poolen, från en
+kryptografisk slumpkälla.
+
+## Överblock
+
+Roten för en bekräftad transaktion (txg). Överblocket för `txg` skrivs till plats `txg mod 32` i
+**båda** ringarna. Vid montering läses alla 64 platserna, och det giltiga överblocket med högst txg
+vinner. Platsen ska vara skriven efter att data och metadata för transaktionen är flushade (DFS.md,
+skrivordning), så varje överblock som finns på disken pekar på ett fullständigt träd.
+
+En plats med bara nollor är **tom** (aldrig skriven). Allt annat måste vara ett giltigt överblock,
+annars räknas platsen som skadad.
+
+| Position | Storlek | Fält | Regel |
+|---|---|---|---|
+| 0 | 8 | `magic` | `"DFS-UBER"` |
+| 8 | 2 | `format_major` | 0 |
+| 10 | 2 | `format_minor` | 1 |
+| 12 | 4 | reserverat | 0 |
+| 16 | 16 | `pool_uuid` | Samma som i etiketten (kontrolleras vid montering) |
+| 32 | 8 | `txg` | ≥ 1, och `txg mod 32` = platsens index (`WrongSlot`) |
+| 40 | 8 | `features_compat` | Se funktionsflaggor |
+| 48 | 8 | `features_ro_compat` | Se funktionsflaggor |
+| 56 | 8 | `features_incompat` | Se funktionsflaggor |
+| 64 | 128 | `root` | Blockpekare till poolens rotträd, eller 128 nollor (inget träd än). Rotens `birth_txg` ≤ `txg` |
+| 192 | 1 | `mac_alg` | 0 = ingen. 1 reserverat för HMAC-SHA-384 |
+| 193 | 3 | reserverat | 0 |
+| 196 | 4 | `mac_key_gen` | 0 när `mac_alg` = 0 |
+| 200 | 48 | `mac` | 0 när `mac_alg` = 0 |
+| 248 | 3800 | reserverat | 0 |
+| 4048 | 48 | `checksum` | SHA-384 över byte 0 till 4047 |
+
+Ingen tidsstämpel: den skulle ligga okrypterad och visa när poolen användes. Behövs tid (t.ex. för
+att välja en äldre transaktion vid återställning) läggs den i det krypterade trädet.
+
+Kodaren kontrollerar samma regler som avkodaren innan den skriver, så koden skriver aldrig ett
+överblock som den själv skulle avvisa.
+
+## Funktionsflaggor
+
+Tre bitmängder, som i ext4:
+
+| Klass | Okänd bit betyder |
+|---|---|
+| `compat` | Ignoreras. Äldre kod kan läsa och skriva |
+| `ro_compat` | Poolen får bara monteras för läsning |
+| `incompat` | Poolen får inte monteras (`UnsupportedFeatures`) |
+
+Format v0.1 definierar **inga** funktioner. Kryptering, komprimering och nya pekartyper läggs till
+som bitar när de byggs.
+
+## Blockpekare
+
+128 byte. Säger var ett block ligger (en eller två kopior), hur stort det är och hur det
+kontrolleras. Checksummorna i föräldrapekarna bildar ett Merkle-träd. 128 nollor är en **tom
+pekare**.
+
+| Position | Storlek | Fält | Regel |
+|---|---|---|---|
+| 0 | 16 | `addr0` | Första kopian (se adress nedan). Aldrig tom |
+| 16 | 16 | `addr1` | Andra kopian, eller tom. **Krävs för metadata** (`type` 1). Får inte vara lika med `addr0` |
+| 32 | 4 | `lsize` | Logisk storlek i byte, 1 till 1 MiB |
+| 36 | 4 | `psize` | Lagrad storlek i byte, 1 till `lsize`. Utan komprimering = `lsize` |
+| 40 | 8 | `birth_txg` | Transaktionen där blocket skrevs, ≥ 1 |
+| 48 | 4 | `key_gen` | Volymnyckelns generation. 0 när okrypterat |
+| 52 | 1 | `enc_alg` | 0 = ingen. Reserverat: 1 AES-256-GCM-SIV, 2 AES-256-GCM, 3 XChaCha20-Poly1305 |
+| 53 | 1 | `comp_alg` | 0 = ingen. Reserverat: 1 LZ4, 2 zstd |
+| 54 | 1 | `cksum_alg` | 1 = SHA-384, första 128 bitarna. 0 är otillåtet |
+| 55 | 1 | `type` | 1 = trädnod (metadata), 2 = fildata |
+| 56 | 1 | `level` | Nivå i trädet, 0 = löv. Fildata har alltid 0 |
+| 57 | 1 | `flags` | Inga definierade, 0 |
+| 58 | 2 | reserverat | 0 |
+| 60 | 12 | `nonce` | 96-bitars räknare inom transaktionen. 0 när okrypterat |
+| 72 | 24 | `salt` | Transaktionens 192-bitars salt. 0 när okrypterat |
+| 96 | 16 | `cksum` | Checksumma över blockets lagrade byte (`psize` byte), alltid |
+| 112 | 16 | `tag` | AEAD-tagg. 0 när okrypterat |
+
+**Adress** (16 byte):
+
+| Position | Storlek | Fält | Regel |
+|---|---|---|---|
+| 0 | 4 | `device` | Enhetens index i poolen |
+| 4 | 4 | reserverat | 0 |
+| 8 | 8 | `block` | Blocknummer. 0 = tom adress (block 0 är alltid etiketten), och då måste `device` också vara 0 |
+
+Adressen tolkas via poolens **indirektionstabell** (DFS.md: krympning och flytt). I v0 är tabellen
+tom och adressen är den fysiska platsen. En kopia upptar `ceil(psize / 4096)` block. Byte efter
+`psize` i sista blocket skrivs som noll och ingår inte i checksumman.
+
+**`cksum` och `tag` är skilda fält.** Checksumman räknas över de lagrade (eventuellt krypterade)
+byten, så skrubbning och lagning från den andra kopian fungerar utan nycklar. Taggen autentiserar
+innehållet när krypteringen finns. Okrypterat är taggen noll och checksumman det enda skyddet.
+
+**Saltet ligger i varje pekare** (24 byte), inte i en salttabell per transaktion. Det besvarar den
+öppna frågan i DFS.md: enklast och robustast, ingen extra struktur som kan gå förlorad, och pekaren
+ryms ändå i 128 byte.
+
+## Bygga för kärnan (`no_std`)
+
+`dfs` bygger utan `std` (`--no-default-features`). Kärnans mål `x86_64-unknown-none` saknar
+flyttalsregister (soft-float), och `sha2` väljer annars SIMD-varianter som inte går att kompilera
+där. Lägg då till `--cfg sha2_backend="soft"` i `RUSTFLAGS`, som CI gör. DFS ska enligt
+mikrokärnans design köra i användarläge, där SIMD finns, så det gäller bara kontrollbygget.
+
+## Ändringar
+
+| Version | Ändring |
+|---|---|
+| 0.1 | Första utkastet: etikett, överblock, blockpekare |

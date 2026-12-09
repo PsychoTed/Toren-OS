@@ -23,6 +23,12 @@ Kul att du vill hjälpa till. Projektet är litet och experimentellt, så några
 7. **Skriv kryptografi aldrig själv.** Använd granskade bibliotek (se [docs/CRYPTO.md](docs/CRYPTO.md)).
 8. **Ärliga påståenden** i dokumentationen: varje garanti anger sina förutsättningar.
 
+## Granskningsfynd
+
+Fynd från granskningar numreras per kodbas, så att det syns var de hör hemma: **DOS-NNN** för
+kärnan och resten av systemet, **DFS-NNN** för DFS-biblioteket (`dfs/`). Numren återanvänds aldrig.
+En PR som rättar fynd anger dem i titeln eller beskrivningen och redovisar varje ID för sig.
+
 ## Språk
 
 - Kod, identifierare, kommandonamn och systemets egna filer: engelska.

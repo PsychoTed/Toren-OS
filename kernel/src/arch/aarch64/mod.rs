@@ -61,6 +61,9 @@ pub mod smp {
     pub fn shootdown_timeout_mask() -> u64 {
         0
     }
+    pub fn stall_check() -> bool {
+        true
+    }
     pub fn parked_count() -> usize {
         0
     }

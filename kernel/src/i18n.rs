@@ -213,6 +213,7 @@ messages! {
     TestSmp { en: "SMP: threads on several cores, shared lock", sv: "SMP: trådar på flera kärnor, delat lås" }
     TestPagingSmp { en: "Page tables: map, unmap, translate and audit on all cores at once", sv: "Sidtabeller: map, unmap, translate och granskning på alla kärnor samtidigt" }
     TestTlb { en: "TLB shootdown: other core forgets old mapping", sv: "TLB-shootdown: annan kärna glömmer gammal mappning" }
+    TestShootdownStall { en: "Shootdown time limit counts standstill, not waiting", sv: "Shootdownens tidsgräns räknar stillastående, inte väntan" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
     NoJson { en: "No --json for this command:", sv: "Inget --json för det här kommandot:" }

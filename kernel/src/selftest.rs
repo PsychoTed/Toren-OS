@@ -40,6 +40,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "smp", name: Msg::TestSmp, run: test_smp },
     Test { id: "spawn_smp", name: Msg::TestSpawnSmp, run: test_spawn_smp },
     Test { id: "tlb_shootdown", name: Msg::TestTlb, run: test_tlb },
+    Test { id: "shootdown_stall", name: Msg::TestShootdownStall, run: arch::smp::stall_check },
     Test { id: "paging_smp", name: Msg::TestPagingSmp, run: test_paging_smp },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
     Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
