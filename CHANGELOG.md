@@ -5,6 +5,11 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Granskningsfynd DOS-026–029
+- **DOS-026:** `JitBlock::write` tar `&mut self`. Överlappande samtidiga skrivningar gick redan inte
+  att nå från säker kod (blocket är `!Sync`), men skyddet vilar nu på lånereglerna i stället för på en
+  markör. Kontraktet för samtidig skrivning och körning står i MEMORY.md. Tre nya
+  kompileringskontroller (`jit_sync`, `jit_write_shared`, `jit_write_aliased`).
 ### 0.4 steg 3: ABI v0, systemanrop med pekare, minne och trådar
 - **Systemanrop 3–8** (ABI 0.1, docs/ABI.md): `debug_write`, `mem_map`, `mem_unmap`,
   `thread_create`, `clock_get` (TSC, monoton över kärnor) och det nya `thread_exit`.

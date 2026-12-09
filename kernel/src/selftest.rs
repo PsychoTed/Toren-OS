@@ -114,7 +114,7 @@ fn test_heap() -> bool {
 }
 
 fn test_jit() -> bool {
-    let Some(block) = crate::mm::jit::alloc(1) else { return false };
+    let Some(mut block) = crate::mm::jit::alloc(1) else { return false };
     // x86_64: mov eax, 42 ; ret
     #[cfg(target_arch = "x86_64")]
     let code: &[u8] = &[0xB8, 42, 0, 0, 0, 0xC3];
@@ -373,7 +373,7 @@ fn test_jit_limits() -> bool {
     let refused = jit::alloc(0).is_none() && jit::alloc(u64::MAX).is_none();
     // Skrivningar utanför blocket vägras, även när offset + längd svämmar över.
     let writes = match jit::alloc(1) {
-        Some(b) => {
+        Some(mut b) => {
             let page = PAGE_SIZE as usize;
             let ok = b.len() == page
                 && b.write(page - 1, &[0xC3]).is_ok()

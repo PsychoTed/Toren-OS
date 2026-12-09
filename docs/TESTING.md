@@ -80,7 +80,8 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - **Kompileringskontroller** (`tests/compile_fail.sh`, först i `make test`): kod som ska vara omöjlig
   att skriva läggs i en kopia av kärnan och måste ge exakt den förväntade felkoden i just den
   modulen. Ett första kontrollfall med tillåten användning måste kompilera. Fall: förfalska, läsa
-  fälten i, kopiera eller skicka ett `JitBlock` (DOS-016); läsa, återställa eller nollställa
+  fälten i, kopiera eller skicka ett `JitBlock` (DOS-016); dela det mellan trådar eller skriva i det
+  genom en delad referens eller medan en annan referens lever (DOS-026); läsa, återställa eller nollställa
   kontextbytets avbrottsläge utan `unsafe`, skapa eller kopiera det, eller använda de gamla säkra
   funktionerna (DOS-019); lägga till godtyckligt minne som ledigt eller återta bootladdarens minne
   utan `unsafe` (DOS-022). Tar några sekunder.

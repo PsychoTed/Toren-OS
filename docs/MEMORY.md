@@ -241,6 +241,12 @@ Så här ser den ut:
    instruktioner ur en sida som delats ut igen. Kod som fortfarande kör i blocket får sidfel; att
    anropa koden är `unsafe` och den som gör det lovar att blocket lever under anropet. Självtest
    `jit_ownership`, kompileringskontroller i `tests/compile_fail.sh`.
+   **Samtidighet (DOS-026):** `write` tar `&mut self`, så två skrivningar i samma block kan aldrig
+   överlappa: det följer av lånereglerna och gäller även om blocket en dag skulle bli `Sync`. Att
+   köra kod i blocket medan samma intervall skrivs om går bara via `rx_ptr` och ett `unsafe`-anrop,
+   och den som anropar lovar att ingen kärna kör i intervallet som skrivs (som för all
+   självmodifierande kod). Kompileringskontroller: blocket är inte `Sync`, och `write` går inte att
+   anropa genom en delad referens eller medan en annan referens lever.
 3. **Äldre program som kräver riktigt RWX-minne** (vissa Windows-program via Wine, gamla JIT:ar som
    anropar `mprotect(RWX)`): en uttrycklig capability per program, ungefär som OpenBSD:s `wxallowed`
    och macOS tillstånd för osignerat körbart minne. Den syns för användaren och ges aldrig som
