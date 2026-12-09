@@ -41,6 +41,11 @@ pub mod smp {
         1
     }
     pub fn start_aps() -> usize {
+        // Affinitetsfälten Aff3..Aff0 ur MPIDR_EL1 (bit 39:32 och 23:0).
+        let mpidr: u64;
+        // SAFETY: läser bara ett identitetsregister.
+        unsafe { core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack)) };
+        let _ = crate::cpu::register(crate::cpu::CpuInfo::new(0, mpidr & 0xFF_00FF_FFFF));
         1
     }
     pub fn ap_in_scheduler() {}
@@ -48,8 +53,8 @@ pub mod smp {
         true
     }
     pub const IRQ_KINDS: [&str; 5] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious"];
-    pub fn cpus() -> impl Iterator<Item = (usize, u32, [u64; 5])> {
-        core::iter::once((0, 0, [0; 5]))
+    pub fn cpus() -> impl Iterator<Item = (usize, [u64; 5])> {
+        core::iter::once((0, [0; 5]))
     }
 }
 

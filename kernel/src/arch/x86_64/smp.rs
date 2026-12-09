@@ -33,7 +33,6 @@ pub const IRQ_SPURIOUS: usize = 4;
 pub struct PerCpu {
     /// Måste ligga först: läses som `gs:[0]`.
     index: u32,
-    pub lapic_id: AtomicU32,
     pub online: AtomicBool,
     pub irqs: [AtomicU64; IRQ_KINDS.len()],
 }
@@ -42,7 +41,6 @@ impl PerCpu {
     const fn new(index: u32) -> PerCpu {
         PerCpu {
             index,
-            lapic_id: AtomicU32::new(0),
             online: AtomicBool::new(false),
             irqs: [const { AtomicU64::new(0) }; IRQ_KINDS.len()],
         }
@@ -109,17 +107,23 @@ pub fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire) as usize
 }
 
-/// Kärnor som är igång: (index, APIC-ID, avbrott per slag i `IRQ_KINDS`).
-pub fn cpus() -> impl Iterator<Item = (usize, u32, [u64; IRQ_KINDS.len()])> {
-    PERCPU.iter().enumerate().filter(|(_, p)| p.online.load(Ordering::Acquire)).map(|(i, p)| {
-        (i, p.lapic_id.load(Ordering::Relaxed), core::array::from_fn(|k| p.irqs[k].load(Ordering::Relaxed)))
-    })
+/// Kärnor som är igång: (index, avbrott per slag i `IRQ_KINDS`). Identitet
+/// och topologi finns i `crate::cpu::info`.
+pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
+    PERCPU
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.online.load(Ordering::Acquire))
+        .map(|(i, p)| (i, core::array::from_fn(|k| p.irqs[k].load(Ordering::Relaxed))))
 }
 
 /// Starta alla övriga kärnor och vänta (högst ~1 s) tills de lämnat
 /// bootladdarens minne. Returnerar antal kärnor som är igång.
 pub fn start_aps() -> usize {
-    PERCPU[0].lapic_id.store(apic::lapic_id(), Ordering::Relaxed);
+    // CpuInfo registreras av BSP innan kärnan startas (se crate::cpu).
+    // Registrering kan bara misslyckas vid fel index eller dubbel
+    // registrering, och index delas ut här i ordning.
+    let _ = crate::cpu::register(crate::cpu::CpuInfo::new(0, apic::lapic_id() as u64));
     let Some(mp) = crate::limine::MP.request.response() else { return 1 };
     let mut started = 0u32;
     let mut next = 1usize;
@@ -131,8 +135,10 @@ pub fn start_aps() -> usize {
             park(info);
             continue;
         }
-        let p = &PERCPU[next];
-        p.lapic_id.store(info.lapic_id, Ordering::Relaxed);
+        if crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err() {
+            park(info);
+            continue;
+        }
         // Stackar allokeras här, av BSP, där allt redan fungerar. De används så
         // länge kärnan kör (startstacken blir kärnans tomgångstråd), därför
         // `leak`. Finns det inte plats startas inte fler kärnor.

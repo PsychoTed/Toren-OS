@@ -42,7 +42,7 @@ kommandon finns med både DOS- och Linux-namn.
 | `ver` | `uname [-a]` | version, bootladdare, skärm |
 | `mem` | `free [-v]` | minneskarta från bootladdaren |
 | `time`, `date` | `date` | datum och tid från RTC (UTC) |
-| | `cpu`, `lscpu` | processormodell |
+| | `cpu`, `lscpu` | processormodell, kärnor (hårdvaru-id, kapacitet, cache, vad som kör) |
 | `echo` | `echo` | skriver text |
 | | `whoami`, `history` | |
 | `keyb` | `keymap`, `loadkeys` `[se\|us]` | tangentbordslayout |

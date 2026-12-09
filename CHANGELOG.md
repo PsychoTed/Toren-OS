@@ -5,6 +5,19 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Kärnornas identitet och topologi förberedd (0.3, steg 7)
+- `kernel/src/cpu.rs`: `CpuInfo` per kärna med internt index, hårdvaru-id (64 bitar, APIC-ID nu,
+  MPIDR på AArch64), sockel, kärna, SMT-tråd, L2- och LLC-domän, NUMA-nod och kapacitet. Topologin
+  är `None` (okänd) och kapaciteten 1024 tills den läses in. Skrivs en gång av BSP innan kärnan
+  startas och läses sedan utan lås (Release/Acquire). Schemaläggaren är oförändrad.
+- APIC-ID flyttat från `arch::smp::PerCpu` till `CpuInfo`. `cpu` visar hårdvaru-id, kapacitet och
+  LLC-domän; `cpu --json` har `hw_id` (ersätter `apic_id`), `capacity` och topologifälten (`null`).
+- Nytt självtest `cpu_info` (25 tester).
+- ARCHITECTURE.md: princip för minnesmodellen (gemensam kod förutsätter aldrig x86 TSO, `unsafe` är
+  ingen genväg), uppdelningen CpuInfo / CPU-lokalt / schemaläggning, och faserna symmetrisk SMP,
+  topologi, cache-, kapacitets- och energimedveten schemaläggning. Färdplanen är oförändrad.
+- Tabellen över synkroniseringsregler var avbruten av en tom rad: rättat.
+
 ### Mätvärdeshistorik (0.3, steg 6)
 - `tests/metrics.tsv`: kärnans resursmått per PR eller version, incheckad så att långsam tillväxt
   syns (CI-artefakter försvinner efter 30 dagar). Återskapad i efterhand från 0.2.1 till PR #14:
