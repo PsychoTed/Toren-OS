@@ -224,10 +224,27 @@ avbrott vid slumpade punkter får bara ge tillåtna block (sektor för sektor me
 och testerna kräver också att varje tillåten version och rivna block faktiskt *förekommer*. En för
 snäll simulator skulle annars låta filsystemets tester gå igenom utan att bevisa något.
 
-Nästa steg: transaktioner och montering, som testas genom att köra en arbetslast, klippa strömmen
-vid varje möjlig punkt, montera avbilden och kräva att resultatet är exakt en bekräftad transaktion.
-Samma idé som CrashMonkey och dm-log-writes på Linux. Miljontals slumpade operationer, fulla diskar
-och korrupta block ingår.
+**Poolen** (`dfs/tests/pool.rs`, se DFS_FORMAT.md "Skapa, montera och bekräfta"):
+
+- `power_cut_at_every_point`: arbetslasten skapar poolen och bekräftar 40 transaktioner (ringen
+  slår runt). Strömmen klipps vid **varje** anrop (212 punkter), och för varje punkt monteras
+  fem avbilder, tre med rivna block. Kravet: en bekräftad pool går alltid att montera, txg är den
+  senast bekräftade eller den som pågick, roten pekar på data som stämmer med sin checksumma, och
+  poolen går att fortsätta skriva i och montera igen.
+- `power_cut_during_recovery`: nytt avbrott när poolen används efter ett avbrott.
+- `power_cut_during_create_over_old_pool`: `create` över en gammal pool med *samma* UUID. Ett
+  avbrott får bara ge den gamla poolen orörd, ingen pool eller den nya. Testet hittade att en
+  delvis nollställd ring annars kan visa en äldre transaktion; därför nollställs etiketterna först.
+- Felinjektion: ring A och etikett A oläsbara, tyst korruption i en kopia, båda etiketterna borta,
+  överblock från en annan pool, skrivfel mitt i en bekräftelse (poolen vägrar sedan skriva tills
+  den monterats om), okänd ro_compat-funktion (bara läsning), fel enhetsstorlek.
+- En bekräftelse kostar exakt två block och två flush (mäts med `CountingDevice`).
+
+Testerna är kontrollerade med avsiktliga fel: utan första flush i bekräftelsen, eller utan
+nollställningen av etiketterna, fäller de.
+
+Kvar: miljontals slumpade operationer, fulla diskar och korrupta block i träd, när träd och
+allokering finns.
 
 ## Unsafe-granskning (K5)
 

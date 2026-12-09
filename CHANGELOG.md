@@ -23,6 +23,33 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - **Storlek:** kärnan 252 → 256 KiB, exakt på den gamla hårda gränsen. **Budgeten reviderad**
   (Johns beslut): `kernel_kib` mjuk 300, hård 384 KiB (var 230/256). RAM-gränserna oförändrade.
 
+### Dokumentation: Linux-personlighet och krav på ABI:t (ADR-0017)
+- **ADR-0017:** tre lager för program (minimal kärna; egna program via mlibc och eget Rust
+  `std`-target; oförändrade Linuxprogram via en personlighet per process). Översättningen körs i
+  programmets egen process, inte med ett IPC-hopp per anrop.
+- **Tio krav:** personlighet per process, uppanrop med säkerhetskontrakt (validerad kontext, egen
+  stack, nästlingstak, avbrutna anrop, köer), vänteprimitiv med vänta-på-flera, tidssida, minnesobjekt
+  med kloning och delning, trådtillstånd (FS/GS via systemanrop, XSAVE, 32-bitarsplats i GDT:n), ett
+  gemensamt väntanrop, behovsstyrd aktivering, mätning före snabbvägar i kärnan (med en planerad
+  prestandasvit) och oförändrad säkerhetsmodell för Linuxprogram.
+- **FSGSBASE förblir avstängt** tills `swapgs`-hanteringen är säker med användarstyrd GS-bas (DOS-029).
+- **Licenspolicy** för kompatibilitetsarbetet och **GPU-strategin hålls öppen** till en separat
+  utredning före 0.12. ABI.md och COMPATIBILITY.md hänvisar till ADR:en. Ingen kod och ingen ändring
+  av färdplanen.
+
+### DFS: poolen, transaktioner och montering (steg 3)
+- `dfs::pool::Pool`: skapa, montera och bekräfta transaktioner enligt nya avsnittet "Skapa,
+  montera och bekräfta" i DFS_FORMAT.md. Monteringen tål en trasig etikett, en hel trasig ring,
+  skadade och främmande överblock, och rapporterar vad som var trasigt (`OpenReport`).
+- Efter ett skrivfel vägrar poolen fler skrivningar tills den monterats om (`PoolError::Failed`).
+- `create` nollställer etiketterna först, så att ett avbrott aldrig visar en äldre transaktion ur
+  en tidigare pool på samma enhet (hittat av det nya testet).
+- `BlockDevice` gäller också för `&mut T`, så att en pool kan låna en enhet.
+- Tester (`dfs/tests/pool.rs`, 10 st.): strömavbrott vid varje anrop i en arbetslast med 40
+  transaktioner, avbrott under återhämtning, `create` över en gammal pool, felinjektion.
+- Känt krav till allokeringen: frigjorda block får inte återanvändas så länge ringen kan ge
+  tillbaka en transaktion som pekar på dem (dokumenterat i `pool.rs`).
+
 ### 0.4 steg 2: användarläge (ring 3) och systemanrop
 - **Program i ring 3.** `process::spawn` skapar adressrymd, kopierar programmet, mappar en stack och
   startar en tråd som hoppar till användarläge. Processen hålls av tråden i schemaläggaren, så inget
