@@ -138,27 +138,57 @@ fn disable_pic() {
     }
 }
 
-/// Mät hur många APIC-timertick som går på 10 ms, med PIT:ens kanal 2 som facit.
+/// Mät hur många APIC-timertick (och TSC-tick) som går på 10 ms, med PIT:ens
+/// kanal 2 som facit.
+///
+/// **Felet får bara gå åt säkra hållet.** Båda räknarna startas *före* PIT:en,
+/// så ett avbrott i mätningen (t.ex. att en virtuell kärna inte får köra på
+/// värden) bara kan göra mätvärdet för stort: längre tidsgränser och en
+/// långsammare timer, aldrig kortare. PIT:en startar när räknevärdets höga
+/// byte skrivs: på riktig hårdvara därför att grinden redan är öppen, i QEMU
+/// därför att grinden inte används alls i läge 0 (räkningen startar när
+/// värdet laddas, `pit_load_count`). Tidigare lästes TSC först efter att
+/// värdet laddats, och ett avbrott där gav för få TSC-tick per ms: i CI med
+/// 20 virtuella kärnor blev 2 s tidsgräns för shootdown då en bråkdel av det.
+///
+/// Tre mätningar, den minsta gäller: avbrott kan bara lägga till tid.
 fn calibrate() -> u32 {
-    unsafe {
+    let mut best: Option<(u64, u32)> = None;
+    for _ in 0..3 {
+        let (tsc, lapic) = calibrate_once();
+        if best.is_none_or(|(t, _)| tsc < t) {
+            best = Some((tsc, lapic));
+        }
+    }
+    let (tsc, lapic) = best.unwrap_or((0, 1));
+    TSC_PER_MS.store(tsc / 10, Ordering::Relaxed);
+    lapic
+}
+
+/// En mätning: (TSC-tick, APIC-timertick) på 10 ms enligt PIT:en.
+fn calibrate_once() -> (u64, u32) {
+    // SAFETY: PIT kanal 2 och port 0x61 används bara här, vid start och med
+    // avbrott avstängda.
+    let tsc = unsafe {
         let gate = inb(0x61) & 0xFC;
-        outb(0x61, gate); // grind av, högtalare av
-        outb(0x43, 0xB0); // kanal 2, läge 0
+        outb(0x61, gate | 1); // grind öppen, högtalare av
+        outb(0x43, 0xB0); // kanal 2, läge 0 (utgången låg tills räkningen är klar)
         let count: u16 = 11932; // 1 193 182 Hz / 100
         outb(0x42, count as u8);
-        outb(0x42, (count >> 8) as u8);
         lapic_write(LAPIC_TIMER_DIV, 0x3); // dela med 16
         lapic_write(LAPIC_TIMER_INIT, u32::MAX);
         let tsc0 = super::cpu::rdtsc();
-        outb(0x61, gate | 1); // starta
+        outb(0x42, (count >> 8) as u8); // startar PIT:en
         while inb(0x61) & 0x20 == 0 {
             core::hint::spin_loop();
         }
-        TSC_PER_MS.store((super::cpu::rdtsc() - tsc0) / 10, Ordering::Relaxed);
-    }
+        let tsc = super::cpu::rdtsc() - tsc0;
+        outb(0x61, gate);
+        tsc
+    };
     let elapsed = u32::MAX - lapic_read(LAPIC_TIMER_CURRENT);
     lapic_write(LAPIC_TIMER_INIT, 0);
-    elapsed
+    (tsc, elapsed)
 }
 
 fn route(info: &acpi::Info, irq: u8, vector: u8, dest: u32) {
