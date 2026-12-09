@@ -77,7 +77,14 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
         return (INVALID_ARGUMENT, 0);
     }
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    let mut buf = alloc::vec![0u8; len as usize];
+    // Fallibel allokering (DOS-033): vid minnesbrist får programmet
+    // NO_MEMORY i stället för att kärnan stannar (`vec!` kan inte
+    // misslyckas, bara avbryta).
+    let mut buf = alloc::vec::Vec::new();
+    if buf.try_reserve_exact(len as usize).is_err() {
+        return (NO_MEMORY, 0);
+    }
+    buf.resize(len as usize, 0u8);
     if p.space().copy_from_user(ptr, &mut buf).is_err() {
         return (INVALID_ARGUMENT, 0);
     }
@@ -85,6 +92,9 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
     {
         let mut c = CAPTURE.lock();
         if let Some(v) = c.as_mut() {
+            if v.try_reserve(text.len()).is_err() {
+                return (NO_MEMORY, 0);
+            }
             v.extend_from_slice(text.as_bytes());
             return (OK, len);
         }
@@ -112,7 +122,7 @@ fn user_pages(addr: u64, len: u64, max_pages: u64) -> Option<(u64, u64)> {
 /// Allt eller inget: misslyckas en sida tas de redan mappade bort igen.
 /// Värde: antal mappade sidor.
 fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
-    use crate::mm::{MapFlags, PAGE_SIZE, frame};
+    use crate::mm::MapFlags;
     if flags & !(MAP_WRITE | MAP_EXEC) != 0 {
         return (INVALID_ARGUMENT, 0);
     }
@@ -124,30 +134,16 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
     }
     let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_MAP_PAGES) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    let space = p.space();
-    if space.pages() + pages > crate::process::MAX_PAGES_PER_PROCESS {
-        return (NO_MEMORY, 0);
-    }
     let fl = if flags & MAP_WRITE != 0 { MapFlags::RW } else { MapFlags::READ };
-    for i in 0..pages {
-        let fail = match frame::alloc() {
-            None => Some(NO_MEMORY),
-            Some(page) => match space.map(addr + i * PAGE_SIZE, page, fl) {
-                Ok(()) => None,
-                Err((_, page)) => {
-                    frame::free_block(page);
-                    Some(INVALID_ARGUMENT)
-                }
-            },
-        };
-        if let Some(code) = fail {
-            for j in 0..i {
-                space.unmap(addr + j * PAGE_SIZE);
-            }
-            return (code, 0);
-        }
+    // Kvot, mappning och återställning under ett grepp om rymdens lås
+    // (DOS-031): samtidiga anrop kan inte tillsammans gå över gränsen, och
+    // ett misslyckat anrop tar bara bort sina egna sidor.
+    use crate::mm::addrspace::MapNewError;
+    match p.space().map_new(addr, pages, fl, crate::process::MAX_PAGES_PER_PROCESS) {
+        Ok(()) => (OK, pages),
+        Err(MapNewError::Quota | MapNewError::NoMemory) => (NO_MEMORY, 0),
+        Err(MapNewError::BadRange | MapNewError::Map(_)) => (INVALID_ARGUMENT, 0),
     }
-    (OK, pages)
 }
 
 /// `mem_unmap(addr, len)`: ta bort mappningarna i intervallet (sidor som

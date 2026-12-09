@@ -210,6 +210,28 @@ fn check_existing(existing: (u64, MapFlags), phys: u64, want: MapFlags) -> Resul
 }
 
 /// Slumptal för adressrymdens layout. Använder RDRAND om CPU:n har det.
+/// `Box::new` som kan misslyckas: `Err(value)` tillbaka om heapen inte
+/// räcker, i stället för att kärnan stannar (DOS-033). `Box::try_new` är
+/// fortfarande instabil.
+pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, T> {
+    let layout = core::alloc::Layout::new::<T>();
+    if layout.size() == 0 {
+        // Ingen allokering för typer utan storlek.
+        return Ok(alloc::boxed::Box::new(value));
+    }
+    // SAFETY: storleken är inte 0.
+    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<T>();
+    if p.is_null() {
+        return Err(value);
+    }
+    // SAFETY: `p` är allokerad med den globala allokatorn och `Layout::new::<T>()`,
+    // precis som `Box` själv gör, och skrivs innan den används.
+    unsafe {
+        p.write(value);
+        Ok(alloc::boxed::Box::from_raw(p))
+    }
+}
+
 pub fn random_pages(max_pages: u64) -> u64 {
     arch::random_u64() % max_pages.max(1)
 }

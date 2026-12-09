@@ -59,7 +59,13 @@ och returnerar `Result`:
 
 - **Heapen** (`mm::heap`) har en slumpad start i en egen del av adressrymden, en skyddssida före,
   växer i steg om 256 KiB och nollställer allt som frigörs. Stora allokeringar (över 1 KiB) använder
-  `linked_list_allocator`.
+  `linked_list_allocator`. En tillväxt är allt eller inget (DOS-032): misslyckas en sida avmappas de
+  som hann mappas (med TLB-shootdown) och lämnas tillbaka, så heapens slut och de mappade sidorna
+  alltid stämmer och nästa försök kan lyckas när minnet räcker igen.
+- **Allokeringsfel i systemanrop (DOS-033).** Ett systemanrop får inte stoppa kärnan för att heapen
+  är full: allt som systemanrop allokerar görs fallibelt (`try_reserve`, `mm::try_box`) och blir
+  `NO_MEMORY`. `vec!`, `Box::new` och liknande, som avbryter vid minnesbrist, används bara där ett
+  fel ändå vore fatalt (uppstarten).
 - **Slab-cachar** (`mm::slab`) för allokeringar upp till 1 KiB, i sju storleksklasser (16 till 1024
   byte). Varje slab är en sida om 4 KiB med ett litet huvud först och lika stora objekt efter, justerade
   till sin storlek. Allokering och frigöring tar konstant tid. Slab-sidorna lånas från heapen, så de
@@ -398,5 +404,10 @@ rör aldrig en användaradress direkt, så det finns inget fönster där en fela
 och inget sidfel i kärnan att fånga upp. Låset hindrar en annan tråd i processen från att avmappa
 (och frigöra) en sida mitt i kopieringen. Kostnaden är en sidtabellsuppslagning per sida, och att
 `mem_map`/`mem_unmap` i samma process väntar under kopieringen; båda är små för de korta buffertar
-systemanropen har i 0.4. Behövs stora kopior eller sidor som läses in vid behov (swap, CoW) senare
+systemanropen har i 0.4. Samma lås gör `mem_map` till en enhet (DOS-031, `AddressSpace::map_new`):
+sidorna allokeras och nollställs före låset, och sedan görs kvotkontrollen, alla mappningar och en
+eventuell återställning under **ett** grepp om låset. Två samtidiga anrop kan därför inte båda klara
+kvoten, och återställningen tar bara bort de sidor som anropet själv mappade. Räknaren `pages` ökas
+under låset och minskas först efter shootdown vid avmappning, så den är aldrig lägre än det verkliga
+värdet medan låset hålls (kvoten kan vara för sträng ett ögonblick, aldrig för generös). Behövs stora kopior eller sidor som läses in vid behov (swap, CoW) senare
 blir det `stac`/`clac` med felhantering, som ett medvetet beslut.

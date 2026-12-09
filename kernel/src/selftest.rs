@@ -17,6 +17,8 @@ pub struct Test {
 pub const TESTS: &[Test] = &[
     Test { id: "frames", name: Msg::TestFrames, run: test_frames },
     Test { id: "heap", name: Msg::TestHeap, run: test_heap },
+    Test { id: "heap_grow_fault", name: Msg::TestHeapGrowFault, run: test_heap_grow_fault },
+    Test { id: "spawn_oom", name: Msg::TestSpawnOom, run: test_spawn_oom },
     Test { id: "jit", name: Msg::TestJit, run: test_jit },
     Test { id: "wx_refuse", name: Msg::TestRefuse, run: test_refuse },
     Test { id: "sections", name: Msg::TestSections, run: test_sections },
@@ -35,6 +37,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "map_phys", name: Msg::TestMapPhys, run: test_map_phys },
     Test { id: "address_space", name: Msg::TestAddressSpace, run: test_address_space },
     Test { id: "address_space_smp", name: Msg::TestAddressSpaceSmp, run: test_address_space_smp },
+    Test { id: "map_new", name: Msg::TestMapNew, run: test_map_new },
+    Test { id: "map_new_smp", name: Msg::TestMapNewSmp, run: test_map_new_smp },
     Test { id: "ist_stacks", name: Msg::TestIst, run: crate::usertest::test_ist },
     Test { id: "user_mode", name: Msg::TestUserMode, run: crate::usertest::test_user_mode },
     Test { id: "user_preempt", name: Msg::TestUserPreempt, run: crate::usertest::test_user_preempt },
@@ -44,6 +48,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_smp", name: Msg::TestUserSmp, run: crate::usertest::test_user_smp },
     Test { id: "user_image", name: Msg::TestUserImage, run: crate::usertest::test_user_image },
     Test { id: "fsgsbase", name: Msg::TestFsgsbase, run: crate::usertest::test_fsgsbase },
+    Test { id: "debug_write_oom", name: Msg::TestDebugWriteOom, run: crate::usertest::test_debug_write_oom },
     Test { id: "thread_exit_race", name: Msg::TestThreadExitRace, run: crate::usertest::test_thread_exit_race },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
@@ -594,6 +599,289 @@ fn test_address_space_smp() -> bool {
     // kan ha växt under testet; de lämnar aldrig tillbaka sidor och räknas
     // för sig. Allt som rymden ägde ska vara tillbaka.
     ok && kept_frames() == kept_before
+}
+
+/// `map_new` (DOS-031), en tråd: ogiltiga intervall, kvoten, och att en
+/// krock mitt i intervallet tar bort exakt de sidor anropet hann mappa och
+/// lämnar den andras sida orörd.
+fn test_map_new() -> bool {
+    use crate::mm::addrspace::{AddressSpace, MapNewError, USER_MIN};
+    use crate::mm::{MapError, MapFlags, PAGE_SIZE, frame};
+    let user_rw = MapFlags { user: true, ..MapFlags::RW };
+    let kept_before = kept_frames();
+    let Ok(space) = AddressSpace::new() else { return false };
+    let mut ok = true;
+    let x = 0x40_0000u64;
+    // Ogiltiga intervall: ingenting mappas, inga sidor tas.
+    for (virt, pages) in [(x, 0), (x + 1, 1), (USER_MIN - PAGE_SIZE, 1), (arch::paging::USER_END - PAGE_SIZE, 2), (x, u64::MAX / 2), (u64::MAX & !(PAGE_SIZE - 1), 1)] {
+        ok &= matches!(space.map_new(virt, pages, user_rw, 1 << 20), Err(MapNewError::BadRange));
+    }
+    ok &= space.pages() == 0;
+    // Kvoten: exakt upp till gränsen går, en sida till vägras.
+    ok &= space.map_new(x, 4, user_rw, 6).is_ok();
+    ok &= matches!(space.map_new(x + 8 * PAGE_SIZE, 3, user_rw, 6), Err(MapNewError::Quota));
+    ok &= space.translate(x + 8 * PAGE_SIZE).is_none() && space.pages() == 4;
+    ok &= space.map_new(x + 8 * PAGE_SIZE, 2, user_rw, 6).is_ok() && space.pages() == 6;
+    for i in [0, 1, 2, 3, 8, 9] {
+        ok &= space.unmap(x + i * PAGE_SIZE);
+    }
+    // Krock på tredje sidan: de två första tas bort igen, den krockande
+    // sidan (någon annans) ligger kvar med samma fysiska sida.
+    let Some(p) = frame::alloc() else { return false };
+    let theirs = p.phys();
+    ok &= space.map(x + 2 * PAGE_SIZE, p, user_rw).is_ok();
+    ok &= matches!(space.map_new(x, 4, user_rw, 1 << 20), Err(MapNewError::Map(MapError::AlreadyMapped)));
+    ok &= space.translate(x).is_none() && space.translate(x + PAGE_SIZE).is_none() && space.translate(x + 3 * PAGE_SIZE).is_none();
+    ok &= space.translate(x + 2 * PAGE_SIZE).is_some_and(|(phys, _)| phys == theirs);
+    ok &= space.pages() == 1;
+    // W^X vägras före allt annat.
+    let wx = MapFlags { user: true, write: true, exec: true, ..MapFlags::READ };
+    ok &= matches!(space.map_new(x + 16 * PAGE_SIZE, 1, wx, 1 << 20), Err(MapNewError::Map(MapError::WriteAndExecute)));
+    ok &= space.pages() == 1 && space.translate(x + 16 * PAGE_SIZE).is_none();
+    // Nya sidor är nollställda.
+    ok &= space.map_new(x + 16 * PAGE_SIZE, 1, user_rw, 1 << 20).is_ok();
+    let mut buf = [0xFFu8; 64];
+    ok &= space.copy_from_user(x + 16 * PAGE_SIZE, &mut buf).is_ok() && buf.iter().all(|&b| b == 0);
+    drop(space);
+    ok && kept_frames() == kept_before
+}
+
+/// `map_new` på flera kärnor samtidigt (DOS-031):
+/// 1. Kvoten: lika många anrop som kärnor (minst 4) mappar var sitt
+///    intervall på en gång. Gränsen räcker till exakt tre, så exakt tre
+///    lyckas, och rymden har exakt deras sidor.
+/// 2. Samma intervall från alla: exakt en vinner och alla dess sidor finns.
+/// 3. Återställningen: en tråd mappar om och om igen ett intervall vars sista
+///    sida redan är mappad (så varje anrop misslyckas efter att ha mappat
+///    resten), medan en annan tråd gör `unmap` och sedan `map` med en egen
+///    sida på samma adress. Adressen ska alltid vara ledig efter `unmap`
+///    (den första trådens sidor syns aldrig utanför dess lås), och den andra
+///    trådens sida får aldrig försvinna eller bytas ut.
+/// Med den gamla ordningen (kvot läst före mappningen, en sida i taget,
+/// återställning med `unmap` efteråt) går både 1 och 3 sönder.
+fn test_map_new_smp() -> bool {
+    use crate::mm::addrspace::AddressSpace;
+    use crate::mm::{MapFlags, PAGE_SIZE, frame};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static GO: AtomicBool = AtomicBool::new(false);
+    static READY: AtomicU64 = AtomicU64::new(0);
+    static WON: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    static BAD: AtomicU64 = AtomicU64::new(0);
+    const CHUNK: u64 = 16;
+    const ROUNDS: u64 = 20;
+    let user_rw = MapFlags { user: true, ..MapFlags::RW };
+    let cpus = arch::smp::online_count();
+    let workers = cpus.clamp(4, 16);
+    let threads = crate::sched::list().len();
+    let kept_before = kept_frames();
+    let base = 0x40_0000u64;
+    let mut ok = true;
+
+    // Startar `workers` trådar som väntar på GO och sedan kör `f(i)`.
+    let race = |space: &Arc<AddressSpace>, f: fn(&AddressSpace, u64) -> bool| -> bool {
+        GO.store(false, Ordering::SeqCst);
+        READY.store(0, Ordering::SeqCst);
+        WON.store(0, Ordering::SeqCst);
+        let mut ok = true;
+        for i in 0..workers {
+            let s = space.clone();
+            ok &= crate::sched::spawn_on(i % cpus, "map-race", move || {
+                READY.fetch_add(1, Ordering::SeqCst);
+                while !GO.load(Ordering::SeqCst) {
+                    core::hint::spin_loop();
+                }
+                if f(&s, i as u64) {
+                    WON.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .is_ok();
+        }
+        let deadline = crate::time::ticks() + 3 * crate::time::HZ;
+        while READY.load(Ordering::SeqCst) != workers as u64 && crate::time::ticks() < deadline {
+            crate::sched::sleep_ms(1);
+        }
+        GO.store(true, Ordering::SeqCst);
+        ok && crate::sched::wait_threads(threads, 5000)
+    };
+
+    for _ in 0..ROUNDS {
+        // 1. Kvoten.
+        let Ok(space) = AddressSpace::new() else { return false };
+        ok &= race(&space, |s, i| {
+            let fl = MapFlags { user: true, ..MapFlags::RW };
+            s.map_new(0x40_0000 + i * 2 * CHUNK * PAGE_SIZE, CHUNK, fl, 3 * CHUNK + CHUNK / 2).is_ok()
+        });
+        let mapped = (0..workers as u64 * 2 * CHUNK).filter(|&p| space.translate(base + p * PAGE_SIZE).is_some()).count() as u64;
+        if WON.load(Ordering::SeqCst) != 3 || space.pages() != 3 * CHUNK || mapped != 3 * CHUNK {
+            crate::test::line(format_args!("map_new_smp quota won={} pages={} mapped={}", WON.load(Ordering::SeqCst), space.pages(), mapped));
+            ok = false;
+        }
+        drop(space);
+
+        // 2. Samma intervall från alla.
+        let Ok(space) = AddressSpace::new() else { return false };
+        ok &= race(&space, |s, _| s.map_new(0x40_0000, CHUNK, MapFlags { user: true, ..MapFlags::RW }, 1 << 20).is_ok());
+        let all = (0..CHUNK).all(|p| space.translate(base + p * PAGE_SIZE).is_some());
+        if WON.load(Ordering::SeqCst) != 1 || !all || space.pages() != CHUNK {
+            crate::test::line(format_args!("map_new_smp same_range won={} all={} pages={}", WON.load(Ordering::SeqCst), all, space.pages()));
+            ok = false;
+        }
+        drop(space);
+    }
+
+    // 3. Återställningen mot en tråd som mappar på samma adress.
+    DONE.store(false, Ordering::SeqCst);
+    BAD.store(0, Ordering::SeqCst);
+    let Ok(space) = AddressSpace::new() else { return false };
+    let Some(p) = frame::alloc() else { return false };
+    ok &= space.map(base + 3 * PAGE_SIZE, p, user_rw).is_ok();
+    let a = space.clone();
+    ok &= crate::sched::spawn_on(0, "map-undo", move || {
+        let fl = MapFlags { user: true, ..MapFlags::RW };
+        for _ in 0..3000 {
+            if a.map_new(0x40_0000, 4, fl, 1 << 20).is_ok() {
+                BAD.fetch_or(1, Ordering::SeqCst);
+            }
+        }
+        DONE.store(true, Ordering::SeqCst);
+    })
+    .is_ok();
+    let b = space.clone();
+    ok &= crate::sched::spawn_on(1 % cpus, "map-own", move || {
+        let fl = MapFlags { user: true, ..MapFlags::RW };
+        while !DONE.load(Ordering::SeqCst) {
+            // Som `mem_unmap` på adressen: tar bort det som ligger där (vår
+            // förra sida, eller med den gamla ordningen den andra trådens).
+            b.unmap(0x40_0000);
+            let Some(p) = frame::alloc() else { break };
+            let mine = p.phys();
+            match b.map(0x40_0000, p, fl) {
+                Ok(()) => {
+                    // Sidan är vår tills vi själva tar bort den.
+                    for _ in 0..50 {
+                        if !b.translate(0x40_0000).is_some_and(|(phys, _)| phys == mine) {
+                            BAD.fetch_or(2, Ordering::SeqCst);
+                        }
+                    }
+                }
+                // Med `map_new` syns den andra trådens sidor aldrig utanför
+                // dess lås, så adressen är alltid ledig här.
+                Err((_, p)) => {
+                    frame::free_block(p);
+                    BAD.fetch_or(4, Ordering::SeqCst);
+                }
+            }
+        }
+        b.unmap(0x40_0000);
+    })
+    .is_ok();
+    ok &= crate::sched::wait_threads(threads, 20_000);
+    if BAD.load(Ordering::SeqCst) != 0 || !DONE.load(Ordering::SeqCst) {
+        crate::test::line(format_args!("map_new_smp rollback bad={:#x} done={}", BAD.load(Ordering::SeqCst), DONE.load(Ordering::SeqCst)));
+        ok = false;
+    }
+    ok &= space.pages() == 1 && (0..3).all(|i| space.translate(base + i * PAGE_SIZE).is_none());
+    ok &= Arc::strong_count(&space) == 1;
+    drop(space);
+    ok && kept_frames() == kept_before
+}
+
+/// Heapen kan växa igen efter ett tillfälligt fel mitt i en tillväxt
+/// (DOS-032): sidorna som hann mappas tas bort och lämnas tillbaka, slutet
+/// är oförändrat, och nästa försök lyckas.
+fn test_heap_grow_fault() -> bool {
+    use crate::mm::{PAGE_SIZE, heap};
+    use core::alloc::Layout;
+    // Större än heapen: måste växa, och tillväxten är fler än 2 sidor.
+    let (size, _) = heap::stats();
+    let Ok(layout) = Layout::from_size_align(size as usize, 8) else { return false };
+    let end = heap::end();
+    let kept = kept_frames();
+    heap::fail_next_grow_after(2);
+    // `black_box`: kompilatorn får annars ta bort en allokering som inte
+    // används och anta att den lyckades.
+    let p = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
+    if !p.is_null() {
+        unsafe { alloc::alloc::dealloc(p, layout) };
+        return false;
+    }
+    let mut ok = true;
+    ok &= heap::end() == end && heap::stats().0 == size;
+    ok &= (0..4).all(|i| arch::paging::translate(end + i * PAGE_SIZE).is_none());
+    // Sidorna tillbaka (sidtabeller som skapades räknas i `kept_frames`).
+    ok &= kept_frames() == kept;
+    // Felet var tillfälligt: samma allokering lyckas nu.
+    heap::fail_next_grow_after(u64::MAX);
+    let p = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
+    if p.is_null() {
+        return false;
+    }
+    ok &= heap::end() > end && arch::paging::translate(end).is_some();
+    unsafe { alloc::alloc::dealloc(p, layout) };
+    ok
+}
+
+/// Att skapa en tråd vid minnesbrist (DOS-033, vägen `thread_create`):
+/// closuren och den inre `Box` allokeras fallibelt. Misslyckas någon av dem
+/// blir det `SpawnError::NoMemory`, closuren släpps (exakt en gång), ingen
+/// stack eller trådplats tas, och nästa försök lyckas. Körs i en tråd bunden
+/// till en kärna, eftersom felet injiceras för en storlek (16 byte) som
+/// annan kod också använder, men bara på den kärnan.
+fn test_spawn_oom() -> bool {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static DROPS: AtomicU64 = AtomicU64::new(0);
+    static RAN: AtomicU64 = AtomicU64::new(0);
+    static OK: AtomicBool = AtomicBool::new(false);
+    // En closure med udda storlek, som räknar när den släpps.
+    struct Payload([u8; 296]);
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    DROPS.store(0, Ordering::SeqCst);
+    RAN.store(0, Ordering::SeqCst);
+    OK.store(false, Ordering::SeqCst);
+    let threads = crate::sched::list().len();
+    let kept = kept_frames();
+    let cpu = arch::smp::online_count() - 1;
+    let started = crate::sched::spawn_on(cpu, "spawn-oom", move || {
+        use crate::mm::heap::fail_next_alloc;
+        use crate::sched::SpawnError;
+        let me = arch::cpu_index();
+        let make = || {
+            let p = Payload([7; 296]);
+            move || {
+                if p.0[295] == 7 {
+                    RAN.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        };
+        let mut ok = me == cpu;
+        let size = core::mem::size_of_val(&make());
+        DROPS.store(0, Ordering::SeqCst);
+        let stacks = crate::mm::stack::count();
+        let n = crate::sched::list().len();
+        // Closurens egen Box (296 byte).
+        fail_next_alloc(size, Some(me));
+        ok &= matches!(crate::sched::spawn("oom-a", make()), Err(SpawnError::NoMemory));
+        ok &= DROPS.load(Ordering::SeqCst) == 1;
+        // Den inre Box (fet pekare, 16 byte): closuren är redan i en Box.
+        fail_next_alloc(16, Some(me));
+        ok &= matches!(crate::sched::spawn("oom-b", make()), Err(SpawnError::NoMemory));
+        ok &= DROPS.load(Ordering::SeqCst) == 2;
+        ok &= crate::mm::stack::count() == stacks && crate::sched::list().len() == n;
+        // Felet var tillfälligt.
+        ok &= crate::sched::spawn("oom-c", make()).is_ok();
+        OK.store(ok, Ordering::SeqCst);
+    })
+    .is_ok();
+    let mut ok = started && crate::sched::wait_threads(threads, 3000);
+    crate::mm::heap::fail_next_alloc(0, None);
+    ok &= OK.load(Ordering::SeqCst) && RAN.load(Ordering::SeqCst) == 1 && DROPS.load(Ordering::SeqCst) == 3;
+    ok && kept_frames() == kept
 }
 
 /// Lediga sidor plus sidor som heapen och sidtabellerna håller. Heapen och

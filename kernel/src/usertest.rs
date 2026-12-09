@@ -233,6 +233,22 @@ core::arch::global_asm!(
     "6:", "jmp 6b",
     ".global disruption_ut_mem_end",
     "disruption_ut_mem_end:",
+    // dwoom: `debug_write` av 3001 byte (nollor från en ny sida) när kärnan
+    // inte kan allokera bufferten ska ge NO_MEMORY (4), inte stoppa kärnan,
+    // och samma anrop ska lyckas när minnet räcker igen (DOS-033).
+    ".global disruption_ut_dwoom_start",
+    "disruption_ut_dwoom_start:",
+    "mov r15d, 1",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "inc r15d",
+    "mov eax, 3", "mov edi, 0x10000000", "mov esi, 3001", "syscall", "cmp rax, 4", "jne 7f", "test rdx, rdx", "jnz 7f",
+    "inc r15d",
+    "mov eax, 3", "mov edi, 0x10000000", "mov esi, 3001", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 3001", "jne 7f",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global disruption_ut_dwoom_end",
+    "disruption_ut_dwoom_end:",
     ".section .text",
 );
 
@@ -261,6 +277,8 @@ unsafe extern "C" {
     static disruption_ut_io_end: u8;
     static disruption_ut_mem_start: u8;
     static disruption_ut_mem_end: u8;
+    static disruption_ut_dwoom_start: u8;
+    static disruption_ut_dwoom_end: u8;
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
@@ -639,6 +657,29 @@ pub fn test_thread_exit_race() -> bool {
     ok & crate::sched::wait_threads(threads, 5000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// `debug_write` vid minnesbrist (DOS-033): bufferten allokeras fallibelt,
+/// så programmet får NO_MEMORY och kärnan kör vidare. Felet injiceras för
+/// exakt den storleken (3001 byte, ingen annan kod allokerar just den) och
+/// bara en gång; nästa anrop lyckas.
+#[cfg(target_arch = "x86_64")]
+pub fn test_debug_write_oom() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_dwoom_start, &disruption_ut_dwoom_end) };
+    let mut got = None;
+    let text = crate::syscall::capture_debug_write(|| {
+        crate::mm::heap::fail_next_alloc(3001, None);
+        got = run_wait("user-dwoom", code, None);
+    });
+    crate::mm::heap::fail_next_alloc(0, None);
+    if got != Some(ExitStatus::Exited(42)) {
+        crate::test::line(format_args!("debug_write_oom got={:?} text={}", got, text.len()));
+    }
+    let ok = got == Some(ExitStatus::Exited(42)) && text.len() == 3001 && text.iter().all(|&b| b == 0);
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Varje kärna har tre egna IST-stackar (dubbelfel, NMI, maskinkontroll),
 /// och IDT:n skickar just de tre undantagen dit (DOS-025).
 #[cfg(target_arch = "x86_64")]
@@ -700,5 +741,9 @@ pub fn test_fsgsbase() -> bool {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_thread_exit_race() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_debug_write_oom() -> bool {
     true
 }
