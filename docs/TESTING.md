@@ -201,13 +201,31 @@ Rust i varje CI-körning.
 
 ## DFS: simulering av strömavbrott
 
-Plan för nästa steg i DFS-biblioteket:
+DFS-biblioteket testas på Linux mot simulerade diskar (`dfs/src/dev/sim.rs`), som följer det
+svaga diskkontraktet i `dfs/src/dev/mod.rs`: en skrivning är beständig först efter en lyckad
+flush, skrivningar mellan två flush kan nå disken i vilken ordning som helst, och ett block kan
+bli halvskrivet sektor för sektor (512 byte).
 
-DFS-biblioteket testas på Linux mot en simulerad disk som loggar varje skrivning och flush. Testet
-"klipper" strömmen vid slumpade punkter (även mitt i ett block, och med omsorterade skrivningar som en
-disk får göra mellan två flush), monterar och kontrollerar att resultatet är en bekräftad transaktion.
-Samma idé som CrashMonkey och dm-log-writes på Linux. Miljontals slumpade operationer, fulla diskar och
-korrupta block ingår.
+- **`CrashDevice`** har en skrivcache. `cut_power_after(n)` klipper strömmen vid anrop nummer
+  `n` (det anropet kan ändå ha nått disken), och `crash_image` ger ett av de tillstånd disken får
+  lämna efter sig: allt flushat finns kvar, varje block som skrivits sedan dess har någon av sina
+  versioner, och med rivna skrivningar blandas ungefär vart fjärde sådant block sektor för sektor.
+  Avbilden kan bli en ny `CrashDevice`, så att avbrott *under återhämtning* också kan testas.
+- **`FaultDevice`** ger läsfel, skrivfel och tyst korruption (bitflippar vid läsning).
+- **`CountingDevice`** räknar läsningar, skrivningar, flush och TRIM. Skrivförstärkningen anges i
+  tusendelar (heltal, så att budgeten blir exakt på alla maskiner) och får en budget när det finns
+  ett filsystem att mäta (DFS.md).
+- Slumpen kommer från ett frö (`SimRng`, inte kryptografisk), så varje fel går att återskapa.
+
+Simulatorn testas själv mot en oberoende modell (`dfs/tests/dev.rs`): slumpade arbetslaster med
+avbrott vid slumpade punkter får bara ge tillåtna block (sektor för sektor med rivna skrivningar),
+och testerna kräver också att varje tillåten version och rivna block faktiskt *förekommer*. En för
+snäll simulator skulle annars låta filsystemets tester gå igenom utan att bevisa något.
+
+Nästa steg: transaktioner och montering, som testas genom att köra en arbetslast, klippa strömmen
+vid varje möjlig punkt, montera avbilden och kräva att resultatet är exakt en bekräftad transaktion.
+Samma idé som CrashMonkey och dm-log-writes på Linux. Miljontals slumpade operationer, fulla diskar
+och korrupta block ingår.
 
 ## Unsafe-granskning (K5)
 
