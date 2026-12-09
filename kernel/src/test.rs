@@ -7,6 +7,10 @@
 //! - `test=selftest`     alla självtester, plus resursmätning i vila
 //! - `test=stress`       stresstest på alla kärnor (`stress`) i 3 sekunder,
 //!   med läck- och händelsekontroll efteråt.
+//! - `test=parked`      som `selftest`, men för fler kärnor än `MAX_CPUS`
+//!   (`-smp 20`, fallet `parked-bios-smp20`): kräver att 16 kärnor startat, att
+//!   resten parkerats och att bootladdarens minne då inte återtagits
+//!   (DOS-015). Varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` ska finnas.
 //! - `test=json`         kör alla kommandon med `--json`. Testskriptet
 //!   kontrollerar att utdata är giltig JSON.
 //! - `test=crash:<typ>`  framkalla ett fel (samma typer som `crash`). Godkänt
@@ -23,12 +27,14 @@ use crate::{arch, mm};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// 0 = inget testläge, 1 = självtest, 2 = JSON, 3 = stress, 4.. = krasch nummer (värde - 4) i `Crash::ALL`.
+/// 0 = inget testläge, 1 = självtest, 2 = JSON, 3 = stress, 4 = parkerade
+/// kärnor, 5.. = krasch nummer (värde - 5) i `Crash::ALL`.
 static CASE: AtomicU8 = AtomicU8::new(0);
 const CASE_SELFTEST: u8 = 1;
 const CASE_JSON: u8 = 2;
 const CASE_STRESS: u8 = 3;
-const CASE_CRASH: u8 = 4;
+const CASE_PARKED: u8 = 4;
+const CASE_CRASH: u8 = 5;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
@@ -48,6 +54,7 @@ pub fn set(value: &str) {
         "selftest" => CASE_SELFTEST,
         "json" => CASE_JSON,
         "stress" => CASE_STRESS,
+        "parked" => CASE_PARKED,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -77,7 +84,8 @@ pub fn run() -> ! {
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random
     ));
     resources("idle");
-    if CASE.load(Ordering::Relaxed) == CASE_SELFTEST {
+    let case = CASE.load(Ordering::Relaxed);
+    if case == CASE_SELFTEST {
         per_thread_cost();
     }
     if let Some(crash) = crash_case() {
@@ -127,8 +135,19 @@ pub fn run() -> ! {
         before.threads, after.threads, before.stacks, after.stacks
     ));
     // Inga varningar eller fel får ha loggats under uppstart och självtest.
+    // Med parkerade kärnor ska just de två varningarna för det finnas.
+    let parked_case = case == CASE_PARKED;
+    let mut expected_warnings = 0;
     let mut bad_events = 0;
     crate::event::for_each(&mut |ev| {
+        use crate::event::{EventId, Severity};
+        if parked_case
+            && ev.severity == Severity::Warning
+            && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed)
+        {
+            expected_warnings += 1;
+            return;
+        }
         if ev.severity as u16 >= crate::event::Severity::Warning as u16 {
             bad_events += 1;
             line(format_args!("bad_event {} severity={}", ev.id.code(), ev.severity.code()));
@@ -145,7 +164,18 @@ pub fn run() -> ! {
         // Bara information: TCG ger brusiga tider (se TESTING.md).
         line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
     }
-    let ok = passed == total && leak_free && bad_events == 0;
+    let mut ok = passed == total && leak_free && bad_events == 0;
+    if parked_case {
+        let online = arch::smp::online_count();
+        let parked = arch::smp::parked_count();
+        let reclaimed = mm::reclaimed_bytes();
+        let parked_ok = online == crate::sync::MAX_CPUS && parked > 0 && reclaimed == 0 && expected_warnings == 2;
+        line(format_args!(
+            "parked_check {} online={} parked={} reclaimed_bytes={} expected_warnings={}",
+            if parked_ok { "pass" } else { "fail" }, online, parked, reclaimed, expected_warnings
+        ));
+        ok &= parked_ok;
+    }
     line(format_args!("result {} passed={} total={}", if ok { "pass" } else { "fail" }, passed, total));
     exit(ok)
 }

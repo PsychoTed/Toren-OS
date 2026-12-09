@@ -3,6 +3,34 @@
 //! Här upprätthålls W^X för hela kärnan: `map` vägrar skapa en sida som är både
 //! skrivbar och körbar, och `audit` går igenom alla tabeller och räknar efter.
 //!
+//! **Åtkomstmodell (DOS-014).** Sidtabellerna delas av alla kärnor, och
+//! processorn själv skriver i dem (A- och D-bitarna) medan vi läser. Därför
+//! nås en tabell aldrig som `&mut [u64; 512]` eller vanliga `u64`, utan som
+//! `&[AtomicU64; 512]` (`entries`): delade referenser till atomiska poster, så
+//! att Rusts regler om aliasering och datakapplöpning håller även när flera
+//! kärnor och MMU:n läser och skriver samtidigt.
+//!
+//! - **Processorn** sätter A- och D-bitarna i närvarande poster med egna
+//!   atomiska skrivningar, när som helst och på vilken kärna som helst. Därför
+//!   skriver vi bara med `store` i poster som inte är närvarande (där rör
+//!   processorn dem inte) och tar bort med `swap`. En framtida ändring av en
+//!   närvarande post (t.ex. ändrade rättigheter) måste göras med
+//!   `compare_exchange`/`fetch_and`/`fetch_or`, aldrig läs-och-skriv-tillbaka,
+//!   som skulle kunna radera en A/D-bit som processorn satt emellan.
+//! - **Skrivare** (`map`, `unmap`) tar `LOCK`. Låset gör kontrollera-och-sätt
+//!   och allokering av nya mellantabeller till en enhet. En ny tabell är
+//!   nollställd innan posten som pekar på den publiceras (`Release`).
+//! - **`translate`** läser utan lås (`Acquire`). Det är sunt för att tabeller
+//!   **aldrig frigörs**: en pekare som en läsare följer pekar alltid på en
+//!   sidtabell. Svaret är en ögonblicksbild, precis som med lås (mappningen
+//!   kan ändras direkt efteråt). Frigörs tabeller i framtiden måste läsarna
+//!   ta låset eller skyddas på annat sätt (t.ex. epoker).
+//! - **`audit`** vill ha en konsekvent bild av alla tabeller, så den går
+//!   igenom dem med `LOCK` taget. Den allokerar aldrig med låset taget
+//!   (heapen kan själv behöva `map`, låsordningen är heap → sidtabeller):
+//!   bufferten reserveras först, och räcker den inte släpps låset, bufferten
+//!   växer och genomgången görs om.
+//!
 //! Bitarna i en sidtabellspost som vi använder:
 //!   P (närvarande), W (skrivbar), U (användarläge), PWT/PCD (cache, via PAT),
 //!   PS (stor sida), G (global), NX (får inte köras).
@@ -40,8 +68,19 @@ unsafe extern "C" {
     static __data_end: u8;
 }
 
-fn table(phys: u64) -> &'static mut [u64; 512] {
-    unsafe { &mut *(phys_to_virt(phys) as *mut [u64; 512]) }
+/// Posterna i sidtabellen på `phys`, som delade atomiska värden (se
+/// modulkommentaren). Ger aldrig `&mut`.
+fn entries(phys: u64) -> &'static [AtomicU64; 512] {
+    // SAFETY: `phys` är en sidtabell: en 4 KiB-justerad sida som tabellerna
+    // äger, som aldrig frigörs och som nås skrivbart via HHDM. `AtomicU64` har
+    // samma storlek och justering som `u64`, och all åtkomst till posterna går
+    // via atomiska operationer.
+    unsafe { &*(phys_to_virt(phys) as *const [AtomicU64; 512]) }
+}
+
+/// Läs post `i` i tabellen på `phys`.
+fn entry(phys: u64, i: usize) -> u64 {
+    entries(phys)[i].load(Ordering::Acquire)
 }
 
 /// PAT: 0=WB, 1=WC, 2=UC-, 3=UC (samma upplägg som Linux). Alla kärnor måste
@@ -89,36 +128,42 @@ fn leaf_bits(f: MapFlags, huge: bool) -> u64 {
     b
 }
 
-fn next(entry: &mut u64, user: bool) -> Result<u64, MapError> {
-    if *entry & P == 0 {
-        // Sidtabellen äger sidan (tabeller frigörs inte än).
+/// Följ en post till nästa nivå och skapa tabellen om den saknas. Kräver
+/// `LOCK` (eller att tabellerna ännu inte används, se `init`).
+fn next(e: &AtomicU64, user: bool) -> Result<u64, MapError> {
+    let mut v = e.load(Ordering::Acquire);
+    if v & P == 0 {
+        // Sidtabellen äger sidan (tabeller frigörs aldrig, se ovan). Ramen
+        // kommer nollställd; `Release` gör nollorna synliga för den som
+        // följer posten med `Acquire`.
         let f = frame::alloc().ok_or(MapError::OutOfMemory)?.into_raw();
         TABLES.fetch_add(1, Ordering::Relaxed);
-        *entry = f | P | W | if user { U } else { 0 };
-    } else if *entry & PS != 0 {
+        v = f | P | W | if user { U } else { 0 };
+        e.store(v, Ordering::Release);
+    } else if v & PS != 0 {
         return Err(MapError::HugePageInTheWay);
     }
-    Ok(*entry & ADDR)
+    Ok(v & ADDR)
+}
+
+/// Sätt en lövpost om den är ledig. Kräver `LOCK` (eller `init`).
+fn set_leaf(e: &AtomicU64, value: u64) -> Result<(), MapError> {
+    if e.load(Ordering::Acquire) & P != 0 {
+        return Err(MapError::AlreadyMapped);
+    }
+    e.store(value, Ordering::Release);
+    Ok(())
 }
 
 fn map_in(root: u64, virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapError> {
-    let l4 = table(root);
-    let l3 = table(next(&mut l4[index(virt, 3)], flags.user)?);
-    let l2 = table(next(&mut l3[index(virt, 2)], flags.user)?);
+    let l3 = next(&entries(root)[index(virt, 3)], flags.user)?;
+    let l2 = next(&entries(l3)[index(virt, 2)], flags.user)?;
     if size == HUGE {
-        let e = &mut l2[index(virt, 1)];
-        if *e & P != 0 {
-            return Err(MapError::AlreadyMapped);
-        }
-        *e = phys | leaf_bits(flags, true);
+        set_leaf(&entries(l2)[index(virt, 1)], phys | leaf_bits(flags, true))?;
         HUGE_PAGES.fetch_add(1, Ordering::Relaxed);
     } else {
-        let l1 = table(next(&mut l2[index(virt, 1)], flags.user)?);
-        let e = &mut l1[index(virt, 0)];
-        if *e & P != 0 {
-            return Err(MapError::AlreadyMapped);
-        }
-        *e = phys | leaf_bits(flags, false);
+        let l1 = next(&entries(l2)[index(virt, 1)], flags.user)?;
+        set_leaf(&entries(l1)[index(virt, 0)], phys | leaf_bits(flags, false))?;
     }
     Ok(())
 }
@@ -146,50 +191,50 @@ pub fn unmap(virt: u64) -> Option<u64> {
 
 fn unmap_local(virt: u64) -> Option<u64> {
     let _g = LOCK.lock();
-    let l4 = table(root());
-    let e4 = l4[index(virt, 3)];
+    let e4 = entry(root(), index(virt, 3));
     if e4 & P == 0 {
         return None;
     }
-    let e3 = table(e4 & ADDR)[index(virt, 2)];
+    let e3 = entry(e4 & ADDR, index(virt, 2));
     if e3 & P == 0 || e3 & PS != 0 {
         return None;
     }
-    let e2 = table(e3 & ADDR)[index(virt, 1)];
+    let e2 = entry(e3 & ADDR, index(virt, 1));
     if e2 & P == 0 || e2 & PS != 0 {
         return None;
     }
-    let l1 = table(e2 & ADDR);
-    let old = l1[index(virt, 0)];
+    // `swap`: processorn kan sätta A/D-bitarna i posten samtidigt.
+    let old = entries(e2 & ADDR)[index(virt, 0)].swap(0, Ordering::AcqRel);
     if old & P == 0 {
         return None;
     }
-    l1[index(virt, 0)] = 0;
     cpu::invlpg(virt);
     Some(old & ADDR)
 }
 
-/// Slå upp en virtuell adress: (fysisk adress, sidtabellspost).
+/// Slå upp en virtuell adress: (fysisk adress, sidtabellspost). Utan lås:
+/// sunt eftersom tabeller aldrig frigörs (se modulkommentaren), och användbart
+/// i felhanterare där låset kan vara taget.
 pub fn translate(virt: u64) -> Option<(u64, u64)> {
-    let e4 = table(root())[index(virt, 3)];
+    let e4 = entry(root(), index(virt, 3));
     if e4 & P == 0 {
         return None;
     }
-    let e3 = table(e4 & ADDR)[index(virt, 2)];
+    let e3 = entry(e4 & ADDR, index(virt, 2));
     if e3 & P == 0 {
         return None;
     }
     if e3 & PS != 0 {
         return Some(((e3 & ADDR & !0x3fff_ffff) + (virt & 0x3fff_ffff), e3));
     }
-    let e2 = table(e3 & ADDR)[index(virt, 1)];
+    let e2 = entry(e3 & ADDR, index(virt, 1));
     if e2 & P == 0 {
         return None;
     }
     if e2 & PS != 0 {
         return Some(((e2 & ADDR & !(HUGE - 1)) + (virt & (HUGE - 1)), e2));
     }
-    let e1 = table(e2 & ADDR)[index(virt, 0)];
+    let e1 = entry(e2 & ADDR, index(virt, 0));
     if e1 & P == 0 {
         return None;
     }
@@ -283,18 +328,22 @@ pub fn init() {
 
 /// Besök varje mappad sida i kärnans halva: (virtuell, fysisk, storlek, skrivbar, körbar).
 /// Rättigheterna är de effektiva: W kräver W på alla nivåer, NX på någon nivå räcker.
-fn walk(mut f: impl FnMut(u64, u64, u64, bool, bool)) {
-    let l4 = table(root());
+/// Anroparen håller `LOCK` (för en konsekvent bild); `f` får inte allokera.
+fn walk(_locked: &crate::sync::Guard<'_, ()>, mut f: impl FnMut(u64, u64, u64, bool, bool)) {
+    let load = |phys: u64| entries(phys).iter().map(|e| e.load(Ordering::Acquire));
     for i4 in 256..512u64 {
-        let e4 = l4[i4 as usize];
+        let e4 = entry(root(), i4 as usize);
         if e4 & P == 0 {
             continue;
         }
         let va4 = 0xffff_0000_0000_0000 | (i4 << 39);
-        for (i3, &e3) in table(e4 & ADDR).iter().enumerate() {
+        for (i3, e3) in load(e4 & ADDR).enumerate() {
             if e3 & P == 0 {
                 continue;
             }
+            // Låset hålls länge med avbrott avstängda: svara på andra kärnors
+            // TLB-shootdowns under tiden, annars väntar alla `unmap` på oss.
+            super::smp::poll();
             let va3 = va4 | ((i3 as u64) << 30);
             let rights = |e: &[u64]| {
                 let all = e.iter().fold(!0u64, |a, &b| a & b);
@@ -306,7 +355,7 @@ fn walk(mut f: impl FnMut(u64, u64, u64, bool, bool)) {
                 f(va3, e3 & ADDR & !0x3fff_ffff, 1 << 30, w, x);
                 continue;
             }
-            for (i2, &e2) in table(e3 & ADDR).iter().enumerate() {
+            for (i2, e2) in load(e3 & ADDR).enumerate() {
                 if e2 & P == 0 {
                     continue;
                 }
@@ -316,7 +365,7 @@ fn walk(mut f: impl FnMut(u64, u64, u64, bool, bool)) {
                     f(va2, e2 & ADDR & !(HUGE - 1), HUGE, w, x);
                     continue;
                 }
-                for (i1, &e1) in table(e2 & ADDR).iter().enumerate() {
+                for (i1, e1) in load(e2 & ADDR).enumerate() {
                     if e1 & P == 0 {
                         continue;
                     }
@@ -334,43 +383,65 @@ fn walk(mut f: impl FnMut(u64, u64, u64, bool, bool)) {
 ///   (t.ex. kärnkod som också nås skrivbart via HHDM). JIT-minnets avsiktliga
 ///   dubbelmappning räknas separat, som kontrollerat undantag.
 pub fn audit() -> mm::WxAudit {
+    audit_with_capacity(64)
+}
+
+/// `audit` med en vald startstorlek på bufferten. Självtestet använder 1 för
+/// att prova att genomgången görs om när bufferten inte räcker.
+pub fn audit_with_capacity(initial: usize) -> mm::WxAudit {
     use alloc::vec::Vec;
     let jit_rx = mm::slot_base(mm::SLOT_JIT_RX);
-    let mut a = mm::WxAudit::default();
-    // 1. Alla fysiska områden som är körbara någonstans.
+    // Körbara fysiska områden: (start, slut, är JIT). Bufferten allokeras
+    // innan låset tas; räcker den inte görs genomgången om med större buffert.
     let mut exec: Vec<(u64, u64, bool)> = Vec::new();
-    walk(|va, pa, size, w, x| {
-        a.mappings += 1;
-        if w && x {
-            a.virtual_wx += 1;
-        }
-        if x {
-            let jit = va >= jit_rx && va < jit_rx + (1 << 39);
-            match exec.last_mut() {
-                Some(last) if last.1 == pa && last.2 == jit => last.1 = pa + size,
-                _ => exec.push((pa, pa + size, jit)),
+    let mut want = initial.max(1);
+    loop {
+        exec.clear();
+        exec.reserve(want);
+        let g = LOCK.lock();
+        let mut a = mm::WxAudit::default();
+        let mut overflow = false;
+        // 1. Alla fysiska områden som är körbara någonstans.
+        walk(&g, |va, pa, size, w, x| {
+            a.mappings += 1;
+            if w && x {
+                a.virtual_wx += 1;
             }
-        }
-    });
-    a.exec_pages = exec.iter().map(|r| (r.1 - r.0) / PAGE_SIZE).sum();
-    // 2. Varje skrivbar mappning som täcker någon av dem.
-    walk(|_va, pa, size, w, _x| {
-        if !w {
-            return;
-        }
-        for &(start, end, jit) in &exec {
-            let (lo, hi) = (pa.max(start), (pa + size).min(end));
-            if lo < hi {
-                let pages = (hi - lo) / PAGE_SIZE;
-                if jit {
-                    a.jit_aliases += pages;
-                } else {
-                    a.physical_wx += pages;
+            if x {
+                let jit = va >= jit_rx && va < jit_rx + (1 << 39);
+                let room = exec.len() < exec.capacity();
+                match exec.last_mut() {
+                    Some(last) if last.1 == pa && last.2 == jit => last.1 = pa + size,
+                    _ if room => exec.push((pa, pa + size, jit)),
+                    _ => overflow = true,
                 }
             }
+        });
+        if overflow {
+            drop(g);
+            want = exec.capacity() * 2;
+            continue;
         }
-    });
-    a
+        a.exec_pages = exec.iter().map(|r| (r.1 - r.0) / PAGE_SIZE).sum();
+        // 2. Varje skrivbar mappning som täcker någon av dem.
+        walk(&g, |_va, pa, size, w, _x| {
+            if !w {
+                return;
+            }
+            for &(start, end, jit) in &exec {
+                let (lo, hi) = (pa.max(start), (pa + size).min(end));
+                if lo < hi {
+                    let pages = (hi - lo) / PAGE_SIZE;
+                    if jit {
+                        a.jit_aliases += pages;
+                    } else {
+                        a.physical_wx += pages;
+                    }
+                }
+            }
+        });
+        return a;
+    }
 }
 
 /// (antal sidtabeller, antal stora sidor)

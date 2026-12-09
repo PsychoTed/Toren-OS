@@ -31,7 +31,9 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 
 # Fall: namn  firmware  cpu  kärnor  bootradens test-värde
 # -cpu max: alla skydd (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: utan dem.
-# Kärnor (-smp): 4 för det mesta, 1 för att en kärna fortfarande fungerar.
+# Kärnor (-smp): 4 för det mesta, 1 för att en kärna fortfarande fungerar,
+# 20 för fler kärnor än MAX_CPUS (16): parkering och att bootladdarens
+# minne då inte återtas (DOS-015).
 CASES="
 selftest-bios        bios max    4 selftest
 selftest-bios-smp1   bios max    1 selftest
@@ -50,6 +52,7 @@ crash-yield-locked   bios max    2 crash:yield_locked
 crash-double-free    bios max    2 crash:double_free
 crash-bad-order      bios max    1 crash:bad_order
 crash-wx-uefi        uefi max    4 crash:wx
+parked-bios-smp20    bios max   20 parked
 "
 
 # Bygg en ISO per test-värde (bara limine.conf skiljer).
@@ -103,7 +106,7 @@ while read -r name _; do
     printf '  %-24s %-28s %3s s\n' "$n" "$verdict" "$secs"
     if [ "$verdict" != OK ]; then
         fail=1
-        grep -a '^TEST: ' "$OUT/$name.log" | sed 's/^/      /' | tail -5
+        { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
     fi
 done <<< "$selected"
 

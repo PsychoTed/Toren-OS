@@ -80,7 +80,7 @@ namn ändras aldrig och återanvänds aldrig.
 | 5 | `SELFTEST_FINISHED` | info/error | `passed`, `total` |
 | 6 | `WX_AUDIT_FAILED` | error | `violations` |
 | 7 | `SETTING_CHANGED` | info | `setting`, `value` |
-| 8 | `MEMORY_RECLAIMED` | info, warning (med 0) om en kärna inte hann lämna bootladdarens minne | `reclaimed_kib` |
+| 8 | `MEMORY_RECLAIMED` | info, warning (med 0) om en kärna inte hann lämna bootladdarens minne eller parkerades | `reclaimed_kib` |
 | 9 | `SMP_STARTED` | info, warning om färre kärnor startade än som fanns | `cpus`, `expected` |
 
 Fältnycklar (`u16`): 1 `version`, 2 `mem_free_kib`, 3 `boot_ms` (reserverad), 4 `vector`, 5 `rip`,

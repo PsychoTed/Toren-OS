@@ -207,6 +207,7 @@ messages! {
     CpuCores { en: "Cores:", sv: "Kärnor:" }
     CpuRunning { en: "RUNNING", sv: "KÖR" }
     TestSmp { en: "SMP: threads on several cores, shared lock", sv: "SMP: trådar på flera kärnor, delat lås" }
+    TestPagingSmp { en: "Page tables: map, unmap, translate and audit on all cores at once", sv: "Sidtabeller: map, unmap, translate och granskning på alla kärnor samtidigt" }
     TestTlb { en: "TLB shootdown: other core forgets old mapping", sv: "TLB-shootdown: annan kärna glömmer gammal mappning" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
