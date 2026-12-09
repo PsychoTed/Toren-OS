@@ -51,19 +51,37 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log`. `TEST_FILTER=crash make test`
   kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`).
 
-Begränsningar: ingen KVM i testerna (TCG), en processor (`-smp 1`) tills SMP finns, och tangentbord
-och skärm testas inte (bara att kärnan startar till den punkt där skalet annars tar över).
+- **Flera kärnor:** varje fall har ett antal kärnor (`-smp`). Självtester körs med 4, 2 och 1 kärna,
+  `stress-bios` kör `test=stress` (trådar på alla kärnor i 3 s, delat lås, allokeringar) med 4.
+  Självtestet `spawn_smp` skapar och avslutar trådar från alla kärnor samtidigt och kontrollerar att
+  ingen stack frigjorts medan en kärna stod på den, `tlb_shootdown` att en annan kärna glömmer en
+  gammal mappning.
+
+Begränsningar: ingen KVM i testerna (TCG). Tangentbord och skärm testas inte (bara att kärnan
+startar till den punkt där skalet annars tar över). Tider under TCG är brusiga: avbrottsfördröjningen
+mäts och visas, men används inte som gräns.
 
 ## Resursbudget
 
-`tests/budget.txt` innehåller för varje mätvärde förra versionens värde och en gräns. Testet
-underkänns om gränsen passeras. Gränsen höjs bara medvetet, i samma commit som ändringen och med
-motivering i CHANGELOG.
+`tests/budget.txt` innehåller för varje mätvärde förra versionens värde, en **mjuk** och en **hård**
+gräns (beslut 2026-12-09). Över den mjuka: varning (i CI som `::warning`) och krav på motivering av
+tillväxten i CHANGELOG. Över den hårda: underkänt. Den hårda höjs bara med ett medvetet
+arkitekturbeslut. Utan gräns (`-`) mäts och visas värdet bara.
 
-| Mätvärde | Vad | 0.2.1 |
+**Princip:** budgeten får aldrig motivera att säkerhetskontroller, minnesvalidering, korrekt
+synkronisering eller nödvändig felhantering tas bort. Den ska motverka onödig komplexitet, inte
+nödvändig funktionalitet. En liten binär är inte automatiskt en effektiv kärna (statiska tabeller
+kan flyttas till heapen utan att minnet minskar), därför mäts RAM lika noga som binären.
+
+| Mätvärde | Vad | Gränser i 0.3 |
 |---|---|---|
-| `kernel_kib` | Kärnans avbild i minnet (ELF-segmenten, sidavrundade). Inte filstorleken, som innehåller felsökningsinfo | 336 KiB |
-| `ram_used_kib` | Fysiskt minne som kärnan tagit från allokatorn i vila efter uppstart (heap, sidtabeller, stackar), 512 MiB RAM | 1 244 KiB |
+| `kernel_kib` | Kärnans avbild i minnet (ELF-segmenten, sidavrundade). Inte filstorleken, som innehåller felsökningsinfo. 0.2.1: 336 KiB | mjuk 230, hård 256 |
+| `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Samma per sektion: kod, konstanter, initierad data, nollställd data | mäts |
+| `ram_used_kib` | Fysiskt minne som kärnan tagit från allokatorn i vila efter uppstart (heap, sidtabeller, stackar), 512 MiB RAM, en kärna. 0.2.1: 1 244 KiB | hård 1 370 |
+| `heap_kib` | Heapens storlek i vila (ingår i `ram_used_kib`) | mäts |
+| `ram_per_cpu_kib` | Extra RAM per kärna: (4 kärnor − 1 kärna) / 3 | mäts |
+| `ram_per_thread_b` | RAM per kärntråd, med 16 sovande trådar | mäts |
+| `irq_latency` | Tid från att timern löser ut till att hanteraren körs (medel, största) | bara information |
 
 Värdet efter självtestet loggas också (`when=after_selftest`). Där syns att heapen växer till drygt
 3 MiB under testet och inte lämnar tillbaka minnet: heapen krymper aldrig i dag. Det är känt och

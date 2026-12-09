@@ -26,6 +26,33 @@ pub fn cpu_index() -> usize {
     0
 }
 
+pub fn timer_latency_us() -> Option<(u64, u64, u64)> {
+    None
+}
+
+pub fn smp_poll() {}
+
+/// Stomme: en kärna.
+pub mod smp {
+    pub fn cpu_index() -> usize {
+        0
+    }
+    pub fn online_count() -> usize {
+        1
+    }
+    pub fn start_aps() -> usize {
+        1
+    }
+    pub fn ap_in_scheduler() {}
+    pub fn bootloader_memory_unused() -> bool {
+        true
+    }
+    pub const IRQ_KINDS: [&str; 5] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious"];
+    pub fn cpus() -> impl Iterator<Item = (usize, u32, [u64; 5])> {
+        core::iter::once((0, 0, [0; 5]))
+    }
+}
+
 /// Kontextbyte: inte implementerat än (sparar x19–x30 och sp när porten görs).
 pub mod context {
     pub unsafe fn switch(_old: *mut u64, _new: u64) {

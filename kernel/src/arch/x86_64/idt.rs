@@ -112,6 +112,11 @@ pub fn init() {
     for i in 0..32 {
         set_gate(i as u8, unsafe { isr_table[i] }, 0);
     }
+    load();
+}
+
+/// Ladda tabellen på den här kärnan (alla kärnor delar samma tabell).
+pub fn load() {
     unsafe {
         let idt = &*core::ptr::addr_of!(IDT);
         let ptr = Pointer { limit: (core::mem::size_of::<[Entry; 256]>() - 1) as u16, base: idt.as_ptr() as u64 };

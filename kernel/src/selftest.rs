@@ -32,6 +32,9 @@ pub const TESTS: &[Test] = &[
     Test { id: "jit_limits", name: Msg::TestJitLimits, run: test_jit_limits },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
+    Test { id: "smp", name: Msg::TestSmp, run: test_smp },
+    Test { id: "spawn_smp", name: Msg::TestSpawnSmp, run: test_spawn_smp },
+    Test { id: "tlb_shootdown", name: Msg::TestTlb, run: test_tlb },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
     Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
     Test { id: "events", name: Msg::TestEvents, run: test_events },
@@ -103,7 +106,10 @@ fn test_jit() -> bool {
     let code: &[u8] = &[0xB8, 42, 0, 0, 0, 0xC3];
     #[cfg(not(target_arch = "x86_64"))]
     let code: &[u8] = &[];
-    block.write(0, code);
+    if block.write(0, code).is_err() {
+        crate::mm::jit::free(block);
+        return false;
+    }
     let rights_ok = arch::paging::page_rights(block.rw as u64) == Some((true, false))
         && arch::paging::page_rights(block.rx as u64) == Some((false, true));
     let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx) };
@@ -320,6 +326,19 @@ fn test_jit_limits() -> bool {
         && jit::reserve(jit::REGION_END - max + PAGE_SIZE, max).is_none()
         && jit::reserve(u64::MAX - PAGE_SIZE, max).is_none();
     let refused = jit::alloc(0).is_none() && jit::alloc(u64::MAX).is_none();
+    // Skrivningar utanför blocket vägras, även när offset + längd svämmar över.
+    let writes = match jit::alloc(1) {
+        Some(b) => {
+            let page = PAGE_SIZE as usize;
+            let ok = b.write(page - 1, &[0xC3]).is_ok()
+                && b.write(page, &[0xC3]).is_err()
+                && b.write(page - 1, &[0xC3, 0xC3]).is_err()
+                && b.write(usize::MAX, &[0xC3]).is_err();
+            jit::free(b);
+            ok
+        }
+        None => false,
+    };
     // Ett vägrat försök tar inget adressutrymme: nästa block hamnar direkt
     // efter det förra (ett block om 1 sida + skyddssida).
     let Some(a) = jit::alloc(1) else { return false };
@@ -330,7 +349,7 @@ fn test_jit_limits() -> bool {
     let Some(c) = jit::alloc(1) else { return false };
     let next_ok = c.rw as u64 == a_rw + 2 * PAGE_SIZE;
     jit::free(c);
-    sizes && range && refused && next_ok
+    sizes && range && refused && writes && next_ok
 }
 
 fn test_timer() -> bool {
@@ -400,11 +419,202 @@ fn test_threads() -> bool {
     // Vi är här medan spin-tråden snurrar: den avbröts av timern.
     let preempted = wait_for(&|| SPINNING.load(Ordering::SeqCst));
     RELEASE.store(true, Ordering::SeqCst);
-    let exited = wait_for(&|| {
-        sched::reap();
-        sched::list().len() == threads_before
-    });
+    let exited = sched::wait_threads(threads_before, 3000);
     worked && preempted && exited && crate::mm::stack::count() == stacks_before
+}
+
+pub struct StressResult {
+    pub ok: bool,
+    pub threads: usize,
+    pub cpus_used: usize,
+    pub ops: u64,
+}
+
+/// Stresstest: fler trådar än kärnor som under `ms` millisekunder räknar upp
+/// en räknare bakom ett delat lås, allokerar och frigör små objekt och
+/// lämnar CPU:n ibland. Godkänt om räknaren stämmer exakt med antalet
+/// operationer (låset håller), alla trådar blir klara, och fler än en kärna
+/// användes när fler än en finns.
+pub fn stress(ms: u64) -> StressResult {
+    use crate::sched;
+    use crate::sync::Mutex;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    static COUNTER: Mutex<u64> = Mutex::new(0);
+    static OPS: AtomicU64 = AtomicU64::new(0);
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    static END: AtomicU64 = AtomicU64::new(0);
+    *COUNTER.lock() = 0;
+    OPS.store(0, Ordering::SeqCst);
+    SEEN.store(0, Ordering::SeqCst);
+    DONE.store(0, Ordering::SeqCst);
+    END.store(crate::time::ticks() + ms.div_ceil(1000 / crate::time::HZ), Ordering::SeqCst);
+
+    let threads_before = sched::list().len();
+    let cpus = arch::smp::online_count();
+    let wanted = cpus * 2 + 1;
+    let mut threads = 0;
+    for _ in 0..wanted {
+        let spawned = sched::spawn("stress", || {
+            let mut n = 0u64;
+            while crate::time::ticks() < END.load(Ordering::SeqCst) {
+                *COUNTER.lock() += 1;
+                let b = core::hint::black_box(alloc::boxed::Box::new([n; 4]));
+                drop(b);
+                SEEN.fetch_or(1 << arch::smp::cpu_index(), Ordering::SeqCst);
+                n += 1;
+                if n.is_multiple_of(64) {
+                    sched::yield_now();
+                }
+            }
+            OPS.fetch_add(n, Ordering::SeqCst);
+            DONE.fetch_add(1, Ordering::SeqCst);
+        });
+        // Finns inte plats för fler stackar körs testet med färre trådar.
+        threads += spawned.is_ok() as usize;
+    }
+    let deadline = END.load(Ordering::SeqCst) + 3 * crate::time::HZ;
+    while DONE.load(Ordering::SeqCst) < threads && crate::time::ticks() < deadline {
+        sched::sleep_ms(10);
+    }
+    let settled = sched::wait_threads(threads_before, 3000);
+    let ops = OPS.load(Ordering::SeqCst);
+    let cpus_used = SEEN.load(Ordering::SeqCst).count_ones() as usize;
+    let ok = DONE.load(Ordering::SeqCst) == threads && *COUNTER.lock() == ops && ops > 0 && settled && (cpus == 1 || cpus_used > 1);
+    StressResult { ok, threads, cpus_used, ops }
+}
+
+fn test_smp() -> bool {
+    stress(300).ok
+}
+
+/// Trådar skapas och avslutas samtidigt från alla kärnor (DOS-003): en
+/// trådskapare per kärna, låst till den, skapar 25 korta trådar var. Alla
+/// barn ska ha kört, allt ska vara bortstädat efteråt, varje skapare ska ha
+/// sett sitt eget kärnindex (unikt per kärna, DOS-012), och ingen stack får
+/// ha frigjorts medan en kärna stod på den. Kontrollen för det sista
+/// (`sched::reap`) måste också svara ja för en tråd som kör.
+fn test_spawn_smp() -> bool {
+    use crate::sched;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    const PER_CPU: usize = 25;
+    static CHILDREN_RAN: AtomicUsize = AtomicUsize::new(0);
+    static SPAWNED: AtomicUsize = AtomicUsize::new(0);
+    static SPAWNERS_DONE: AtomicUsize = AtomicUsize::new(0);
+    static WRONG_CPU: AtomicUsize = AtomicUsize::new(0);
+    static CPUS_SEEN: AtomicU64 = AtomicU64::new(0);
+    CHILDREN_RAN.store(0, Ordering::SeqCst);
+    SPAWNED.store(0, Ordering::SeqCst);
+    SPAWNERS_DONE.store(0, Ordering::SeqCst);
+    WRONG_CPU.store(0, Ordering::SeqCst);
+    CPUS_SEEN.store(0, Ordering::SeqCst);
+    let threads_before = sched::list().len();
+    let stacks_before = crate::mm::stack::count();
+    let violations_before = sched::stack_violations();
+    let detector_works = sched::current_is_in_use();
+
+    let cpus = arch::smp::online_count();
+    let mut spawners = 0;
+    for cpu in 0..cpus {
+        let r = sched::spawn_on(cpu, "spawner", move || {
+            if arch::cpu_index() != cpu {
+                WRONG_CPU.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut made = 0;
+            let mut tries = 0;
+            while made < PER_CPU && tries < 1000 {
+                tries += 1;
+                let child = sched::spawn("child", || {
+                    CPUS_SEEN.fetch_or(1 << arch::cpu_index(), Ordering::SeqCst);
+                    CHILDREN_RAN.fetch_add(1, Ordering::SeqCst);
+                });
+                match child {
+                    Ok(_) => made += 1,
+                    // Fullt just nu: vänta tills andra städats bort.
+                    Err(_) => sched::sleep_ms(1),
+                }
+                if made % 4 == 0 {
+                    sched::yield_now();
+                }
+            }
+            SPAWNED.fetch_add(made, Ordering::SeqCst);
+            SPAWNERS_DONE.fetch_add(1, Ordering::SeqCst);
+        });
+        spawners += r.is_ok() as usize;
+    }
+    let deadline = crate::time::ticks() + 5 * crate::time::HZ;
+    while SPAWNERS_DONE.load(Ordering::SeqCst) < spawners && crate::time::ticks() < deadline {
+        sched::sleep_ms(10);
+    }
+    let settled = sched::wait_threads(threads_before, 3000);
+    let spawned = SPAWNED.load(Ordering::SeqCst);
+    let ran = CHILDREN_RAN.load(Ordering::SeqCst);
+    detector_works
+        && spawners == cpus
+        && spawned == cpus * PER_CPU
+        && ran == spawned
+        && settled
+        && WRONG_CPU.load(Ordering::SeqCst) == 0
+        && crate::mm::stack::count() == stacks_before
+        && sched::stack_violations() == violations_before
+        && (cpus == 1 || CPUS_SEEN.load(Ordering::SeqCst).count_ones() > 1)
+}
+
+
+/// TLB-shootdown: en tråd på kärna 1 läser en sida (som då hamnar i kärnans
+/// TLB). Sidan mappas om till en annan fysisk sida på den här kärnan. Läser
+/// tråden sedan det nya innehållet har kärna 1 glömt den gamla mappningen.
+/// Med en kärna finns inget att testa (godkänt).
+fn test_tlb() -> bool {
+    use crate::mm::{MapFlags, frame, phys_to_virt, slot_base};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static GO: AtomicBool = AtomicBool::new(false);
+    static VA: AtomicU64 = AtomicU64::new(0);
+    if arch::smp::online_count() < 2 {
+        return true;
+    }
+    FIRST.store(0, Ordering::SeqCst);
+    SECOND.store(0, Ordering::SeqCst);
+    GO.store(false, Ordering::SeqCst);
+    let (Some(b1), Some(b2)) = (frame::alloc(), frame::alloc()) else { return false };
+    let (p1, p2) = (b1.phys(), b2.phys());
+    unsafe {
+        *(phys_to_virt(p1) as *mut u64) = 0x1111;
+        *(phys_to_virt(p2) as *mut u64) = 0x2222;
+    }
+    // En adress i JIT-platsen ovanför JIT-området (`mm::jit::REGION_END`),
+    // som inget annat använder.
+    let va = slot_base(crate::mm::SLOT_JIT_RW) + (256 << 30);
+    VA.store(va, Ordering::SeqCst);
+    let threads_before = crate::sched::list().len();
+    let mut ok = arch::paging::map(va, p1, 4096, MapFlags::READ).is_ok();
+    ok &= crate::sched::spawn_on(1, "test-tlb", || {
+        let p = VA.load(Ordering::SeqCst) as *const u64;
+        FIRST.store(unsafe { core::ptr::read_volatile(p) }, Ordering::SeqCst);
+        while !GO.load(Ordering::SeqCst) {
+            core::hint::spin_loop();
+        }
+        SECOND.store(unsafe { core::ptr::read_volatile(p) }, Ordering::SeqCst);
+    })
+    .is_ok();
+    let deadline = crate::time::ticks() + 2 * crate::time::HZ;
+    while ok && FIRST.load(Ordering::SeqCst) == 0 && crate::time::ticks() < deadline {
+        crate::sched::yield_now();
+    }
+    ok &= FIRST.load(Ordering::SeqCst) == 0x1111;
+    ok &= arch::paging::unmap(va) == Some(p1);
+    ok &= arch::paging::map(va, p2, 4096, MapFlags::READ).is_ok();
+    GO.store(true, Ordering::SeqCst);
+    while SECOND.load(Ordering::SeqCst) == 0 && crate::time::ticks() < deadline {
+        crate::sched::yield_now();
+    }
+    ok &= SECOND.load(Ordering::SeqCst) == 0x2222;
+    let _ = arch::paging::unmap(va);
+    frame::free_block(b1);
+    frame::free_block(b2);
+    ok & crate::sched::wait_threads(threads_before, 2000)
 }
 
 /// Slab-cacharna: många små objekt i en klass får egna, justerade adresser,
@@ -424,7 +634,7 @@ fn test_slab() -> bool {
         b.fill(i);
         objs.push(b);
     }
-    let addrs_ok = objs.iter().all(|b| b.as_ptr() as usize % 128 == 0)
+    let addrs_ok = objs.iter().all(|b| (b.as_ptr() as usize).is_multiple_of(128))
         && objs.windows(2).all(|w| w[0].as_ptr() != w[1].as_ptr())
         && objs.iter().enumerate().all(|(i, b)| b.iter().all(|&x| x == i as u8));
     let Some(during) = class(&crate::mm::heap::slab_stats()) else { return false };

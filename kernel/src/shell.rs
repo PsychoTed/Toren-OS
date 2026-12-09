@@ -52,6 +52,8 @@ static COMMANDS: &[Command] = &[
     Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi, json: Some(json_acpi) },
     Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest, json: Some(json_selftest) },
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
+    Command { names: &["irq", "interrupts"], usage: Usage::None, help: Msg::HelpIrq, run: cmd_irq, json: Some(json_irq) },
+    Command { names: &["stress"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpStress, run: cmd_stress, json: Some(json_stress) },
     Command { names: &["log", "dmesg"], usage: Usage::None, help: Msg::HelpLog, run: cmd_log, json: Some(json_log) },
     Command { names: &["crash"], usage: Usage::Lit("[ud|wx|hhdm|nx|null|stack]"), help: Msg::HelpCrash, run: cmd_crash, json: None },
 ];
@@ -479,6 +481,63 @@ fn cmd_cpu(_: &str) {
     println!("{}", arch::NAME);
     label(t(Msg::Processor), 14);
     println!("{}", arch::cpu_model(&mut buf));
+    label(t(Msg::CpuCores), 14);
+    println!("{} / {}", arch::smp::online_count(), crate::acpi::info().cpus);
+    cprint!(Color::Dim, "  CPU  APIC  {}\n", t(Msg::CpuRunning));
+    for (i, apic, _) in arch::smp::cpus() {
+        println!("  {:>3}  {:>4}  {}", i, apic, crate::sched::current_on(i).unwrap_or("-"));
+    }
+}
+
+fn cmd_irq(_: &str) {
+    cprint!(Color::Dim, "  CPU");
+    for k in arch::smp::IRQ_KINDS {
+        cprint!(Color::Dim, " {:>10}", k);
+    }
+    println!();
+    for (i, _, counts) in arch::smp::cpus() {
+        print!("  {:>3}", i);
+        for n in counts {
+            print!(" {:>10}", n);
+        }
+        println!();
+    }
+}
+
+fn json_irq(_: &str) {
+    crate::json::print(&mut |j| {
+        j.begin_obj().key("cpus").begin_arr();
+        for (i, _, counts) in arch::smp::cpus() {
+            j.begin_obj().field_u64("cpu", i as u64);
+            for (k, n) in arch::smp::IRQ_KINDS.iter().zip(counts) {
+                j.field_u64(k, n);
+            }
+            j.end_obj();
+        }
+        j.end_arr().end_obj();
+    });
+}
+
+fn cmd_stress(args: &str) {
+    let secs = args.parse::<u64>().unwrap_or(2).clamp(1, 60);
+    cprint!(Color::Dim, "{} {} s...\n", t(Msg::StressRunning), secs);
+    let r = crate::selftest::stress(secs * 1000);
+    let color = if r.ok { Color::Green } else { Color::Red };
+    cprint!(color, "{}", if r.ok { t(Msg::Pass) } else { t(Msg::Fail) });
+    println!(": {} {}, {} {}, {} {}", r.threads, t(Msg::PsThreads), r.cpus_used, t(Msg::StressCpusUsed), r.ops, t(Msg::StressOps));
+}
+
+fn json_stress(args: &str) {
+    let secs = args.parse::<u64>().unwrap_or(2).clamp(1, 60);
+    let r = crate::selftest::stress(secs * 1000);
+    crate::json::print(&mut |j| {
+        j.begin_obj()
+            .field_bool("ok", r.ok)
+            .field_u64("threads", r.threads as u64)
+            .field_u64("cpus_used", r.cpus_used as u64)
+            .field_u64("ops", r.ops)
+            .end_obj();
+    });
 }
 
 fn cmd_date(_: &str) {
@@ -854,7 +913,21 @@ fn json_mem(_: &str) {
 fn json_cpu(_: &str) {
     crate::json::print(&mut |j| {
         let mut buf = [0u8; 48];
-        j.begin_obj().field_str("arch", arch::NAME).field_str("model", arch::cpu_model(&mut buf)).field_u64("cpus", crate::acpi::info().cpus as u64).end_obj();
+        j.begin_obj()
+            .field_str("arch", arch::NAME)
+            .field_str("model", arch::cpu_model(&mut buf))
+            .field_u64("cpus", crate::acpi::info().cpus as u64)
+            .field_u64("online", arch::smp::online_count() as u64);
+        j.key("cores").begin_arr();
+        for (i, apic, _) in arch::smp::cpus() {
+            j.begin_obj().field_u64("cpu", i as u64).field_u64("apic_id", apic as u64).key("running");
+            match crate::sched::current_on(i) {
+                Some(name) => j.str(name),
+                None => j.null(),
+            };
+            j.end_obj();
+        }
+        j.end_arr().end_obj();
     });
 }
 
@@ -988,10 +1061,13 @@ fn json_selftest(_: &str) {
 
 fn cmd_ps(_: &str) {
     let threads = crate::sched::list();
-    cprint!(Color::Dim, "{:>4}  {:<12} {:<10} {:>9} {:>7}\n", "ID", t(Msg::PsName), t(Msg::PsState), t(Msg::PsCpu), t(Msg::PsStack));
+    cprint!(Color::Dim, "{:>4}  {:<12} {:<10} {:>4} {:>9} {:>7}\n", "ID", t(Msg::PsName), t(Msg::PsState), "CPU#", t(Msg::PsCpu), t(Msg::PsStack));
     for th in &threads {
         let ms = th.ticks * 1000 / crate::time::HZ;
-        println!("{:>4}  {:<12} {:<10} {:>6}.{:02} {:>3} KiB", th.id, th.name, th.state.code(), ms / 1000, (ms % 1000) / 10, th.stack_kib);
+        println!(
+            "{:>4}  {:<12} {:<10} {:>4} {:>6}.{:02} {:>3} KiB",
+            th.id, th.name, th.state.code(), th.cpu, ms / 1000, (ms % 1000) / 10, th.stack_kib
+        );
     }
     cprint!(Color::Dim, "{} {}, {} {}\n", threads.len(), t(Msg::PsThreads), crate::sched::switches(), t(Msg::PsSwitches));
 }
@@ -1005,6 +1081,7 @@ fn json_ps(_: &str) {
                 .field_u64("id", th.id)
                 .field_str("name", th.name)
                 .field_str("state", th.state.code())
+                .field_u64("cpu", th.cpu as u64)
                 .field_u64("cpu_ms", th.ticks * 1000 / crate::time::HZ)
                 .field_u64("stack_kib", th.stack_kib)
                 .end_obj();

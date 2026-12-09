@@ -195,8 +195,18 @@ messages! {
     TestSleep { en: "Sleep: at least the requested time", sv: "Sömn: minst den begärda tiden" }
     TestCpuIndex { en: "Per-CPU state: valid index, no wraparound", sv: "Per-CPU-tillstånd: giltigt index, ingen modulo" }
     TestJitLimits { en: "JIT: size and range limits", sv: "JIT: storleks- och områdesgränser" }
+    TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }
     TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }
     TestThreads { en: "Threads: run, yield, sleep, preempt, exit", sv: "Trådar: kör, lämnar, sover, avbryts, avslutas" }
+    HelpIrq { en: "Interrupts per processor core", sv: "Avbrott per processorkärna" }
+    HelpStress { en: "Stress test threads on all cores", sv: "Stresstestar trådar på alla kärnor" }
+    StressRunning { en: "Stress test running for", sv: "Stresstest pågår i" }
+    StressCpusUsed { en: "cores used", sv: "kärnor användes" }
+    StressOps { en: "operations", sv: "operationer" }
+    CpuCores { en: "Cores:", sv: "Kärnor:" }
+    CpuRunning { en: "RUNNING", sv: "KÖR" }
+    TestSmp { en: "SMP: threads on several cores, shared lock", sv: "SMP: trådar på flera kärnor, delat lås" }
+    TestTlb { en: "TLB shootdown: other core forgets old mapping", sv: "TLB-shootdown: annan kärna glömmer gammal mappning" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
     NoJson { en: "No --json for this command:", sv: "Inget --json för det här kommandot:" }
@@ -208,6 +218,7 @@ messages! {
     EvMemoryAllocationFailed { en: "Memory allocation failed", sv: "Minnesallokeringen misslyckades" }
     EvSelftestFinished { en: "Self-test finished", sv: "Självtestet är klart" }
     EvWxAuditFailed { en: "W^X audit found violations", sv: "W^X-granskningen hittade överträdelser" }
+    EvSmpStarted { en: "Processor cores started", sv: "Processorkärnor startade" }
     EvMemoryReclaimed { en: "Bootloader memory reclaimed", sv: "Bootladdarens minne återtaget" }
     EvSettingChanged { en: "Setting changed", sv: "Inställningen ändrades" }
     HelpSelftest { en: "Test memory, W^X, timer, events and JSON", sv: "Testar minne, W^X, timer, händelser och JSON" }

@@ -134,16 +134,19 @@ pub fn init() {
 /// kopieras först (`limine::keep_and_release`), och efteråt stoppar
 /// `Request::response` alla läsningar. Kärnan kör sedan länge på egna
 /// sidtabeller och egen stack. Måste ske efter att andra kärnor startats
-/// (SMP via Limine väntar i bootladdarens minne). Returnerar återtagna byte.
-pub fn reclaim_bootloader() -> u64 {
+/// (SMP via Limine väntar i bootladdarens minne). Med `free == false` (en AP
+/// hann inte lämna bootladdarens minne) kopieras svaren ändå, men minnet
+/// behålls och händelsen blir en varning. Returnerar återtagna byte.
+pub fn reclaim_bootloader(free: bool) -> u64 {
     let mut pages = 0;
     for e in crate::limine::keep_and_release() {
-        if e.kind == crate::limine::MEMMAP_BOOTLOADER_RECLAIMABLE {
+        if free && e.kind == crate::limine::MEMMAP_BOOTLOADER_RECLAIMABLE {
             pages += frame::add_free(e.base, e.base + e.length);
         }
     }
     use crate::event::{Event, EventId, Key, Severity};
-    Event::new(EventId::MemoryReclaimed, Severity::Info).with(Key::ReclaimedKib, pages * PAGE_SIZE / 1024).emit();
+    let severity = if free { Severity::Info } else { Severity::Warning };
+    Event::new(EventId::MemoryReclaimed, severity).with(Key::ReclaimedKib, pages * PAGE_SIZE / 1024).emit();
     RECLAIMED_BYTES.store(pages * PAGE_SIZE, Ordering::Relaxed);
     pages * PAGE_SIZE
 }

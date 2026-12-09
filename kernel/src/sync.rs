@@ -40,6 +40,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 /// Högst så många CPU:er har egna räknare.
 pub const MAX_CPUS: usize = 16;
 
+/// En egen cache-rad per kärna: annars skriver alla kärnor i samma rad vid
+/// varje lås (falsk delning), vilket i QEMU gjorde stresstestet 25 gånger
+/// långsammare.
+#[repr(align(64))]
 struct IrqState {
     /// Antal aktiva avbrottsskydd på CPU:n.
     depth: AtomicU32,
@@ -79,7 +83,9 @@ impl IrqGuard {
         if c.depth.load(Ordering::Relaxed) == 0 {
             c.was_on.store(was_on, Ordering::Relaxed);
         }
-        c.depth.fetch_add(1, Ordering::Relaxed);
+        // Bara den egna kärnan skriver sin post (med avbrott avstängda), så
+        // läs + skriv räcker. Ingen låst RMW-instruktion behövs.
+        c.depth.store(c.depth.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
         IrqGuard { _not_send: PhantomData }
     }
 }
@@ -168,6 +174,9 @@ impl<T> Mutex<T> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            // Med avbrott avstängda: svara på andra kärnors förfrågningar
+            // medan vi väntar, annars kan de vänta på oss (TLB-shootdown).
+            crate::arch::smp_poll();
             core::hint::spin_loop();
         }
         Guard { mutex: self, _irq: irq }

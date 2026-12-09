@@ -10,6 +10,8 @@ use core::arch::global_asm;
 pub const VEC_TIMER: u8 = 32;
 pub const VEC_KEYBOARD: u8 = 33;
 pub const VEC_COM1: u8 = 36;
+/// IPI: glöm mappningar ur TLB (se `smp::tlb_shootdown`).
+pub const VEC_TLB: u8 = 0xF0;
 pub const VEC_SPURIOUS: u8 = 0xFF;
 
 macro_rules! stub {
@@ -22,7 +24,7 @@ global_asm!(
     ".section .text",
     stub!(32), stub!(33), stub!(34), stub!(35), stub!(36), stub!(37), stub!(38), stub!(39),
     stub!(40), stub!(41), stub!(42), stub!(43), stub!(44), stub!(45), stub!(46), stub!(47),
-    stub!(255),
+    stub!(240), stub!(255),
     "irq_common:",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
@@ -41,29 +43,51 @@ global_asm!(
     "irq_table:",
     ".quad irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39",
     ".quad irq40, irq41, irq42, irq43, irq44, irq45, irq46, irq47",
-    ".quad irq255",
+    ".quad irq240, irq255",
     ".section .text",
     dispatch = sym dispatch,
 );
 
 unsafe extern "C" {
-    static irq_table: [u64; 17];
+    static irq_table: [u64; 18];
 }
 
 pub fn install() {
     for i in 0..16 {
         idt::set_gate(32 + i as u8, unsafe { irq_table[i] }, 0);
     }
-    idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[16] }, 0);
+    idt::set_gate(VEC_TLB, unsafe { irq_table[16] }, 0);
+    idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[17] }, 0);
 }
 
 extern "C" fn dispatch(vector: u64) {
+    use super::smp::{self, count_irq};
     match vector as u8 {
-        VEC_TIMER => crate::time::tick(),
-        VEC_KEYBOARD => keyboard::irq(),
-        VEC_COM1 => serial::irq(),
+        VEC_TIMER => {
+            apic::sample_timer_latency();
+            count_irq(smp::IRQ_TIMER);
+            // Tiden räknas av en kärna (BSP), alla kärnor schemalägger.
+            if smp::cpu_index() == 0 {
+                crate::time::tick();
+            }
+        }
+        VEC_KEYBOARD => {
+            count_irq(smp::IRQ_KEYBOARD);
+            keyboard::irq()
+        }
+        VEC_COM1 => {
+            count_irq(smp::IRQ_COM1);
+            serial::irq()
+        }
+        VEC_TLB => {
+            count_irq(smp::IRQ_TLB);
+            smp::poll()
+        }
         // Falska avbrott (från APIC eller den avstängda gamla PIC:en): ingen EOI.
-        VEC_SPURIOUS | 39 | 47 => return,
+        VEC_SPURIOUS | 39 | 47 => {
+            count_irq(smp::IRQ_SPURIOUS);
+            return;
+        }
         _ => {}
     }
     apic::eoi();

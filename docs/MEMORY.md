@@ -85,6 +85,14 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
   (samma plats, alla sidor tillbaka), simulerar ett fel på tredje sidan, och kontrollerar storleks-
   gränserna och skyddsområdet.
 
+## Per kärna (0.3, SMP)
+
+Varje extra kärna kostar ca 36 KiB RAM (mätt, `ram_per_cpu_kib`): startstack 16 KiB (blir kärnans
+tomgångstråd), IST-stack för dubbelfel 16 KiB, egen GDT och TSS på heapen och en post i den statiska
+per-CPU-tabellen. Stackarna görs permanenta (`KernelStack::leak`), eftersom kärnan aldrig stängs av.
+En kärntråd kostar ca 16,5 KiB (`ram_per_thread_b`): 16 KiB stack plus trådens closure. Trådtabellen
+(128 platser) allokeras en gång vid start.
+
 ## Konsolens minne
 
 Fram till 0.3 var konsolens teckenrutnät en statisk tabell för 240x100 tecken, 8 byte per tecken:

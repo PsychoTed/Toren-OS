@@ -5,6 +5,8 @@
 //! avslutar QEMU med utfallet via enheten `isa-debug-exit`. Fall:
 //!
 //! - `test=selftest`     alla självtester, plus resursmätning i vila
+//! - `test=stress`       stresstest på alla kärnor (`stress`) i 3 sekunder,
+//!   med läck- och händelsekontroll efteråt.
 //! - `test=json`         kör alla kommandon med `--json`. Testskriptet
 //!   kontrollerar att utdata är giltig JSON.
 //! - `test=crash:<typ>`  framkalla ett fel (samma typer som `crash`). Godkänt
@@ -21,15 +23,16 @@ use crate::{arch, mm};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// 0 = inget testläge, 1 = självtest, 2 = JSON, 3.. = krasch nummer (värde - 3) i `Crash::ALL`.
+/// 0 = inget testläge, 1 = självtest, 2 = JSON, 3 = stress, 4.. = krasch nummer (värde - 4) i `Crash::ALL`.
 static CASE: AtomicU8 = AtomicU8::new(0);
 const CASE_SELFTEST: u8 = 1;
 const CASE_JSON: u8 = 2;
-const CASE_CRASH: u8 = 3;
+const CASE_STRESS: u8 = 3;
+const CASE_CRASH: u8 = 4;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
-    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "log",
+    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "irq", "log",
 ];
 
 /// Utfall till `isa-debug-exit`. QEMU avslutas med koden `(värde << 1) | 1`,
@@ -44,6 +47,7 @@ pub fn set(value: &str) {
     let case = match value {
         "selftest" => CASE_SELFTEST,
         "json" => CASE_JSON,
+        "stress" => CASE_STRESS,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -73,6 +77,9 @@ pub fn run() -> ! {
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random
     ));
     resources("idle");
+    if CASE.load(Ordering::Relaxed) == CASE_SELFTEST {
+        per_thread_cost();
+    }
     if let Some(crash) = crash_case() {
         match crash.expected() {
             Expected::Vector(v) => line(format_args!("crash {} expect_vector={}", crash.code(), v)),
@@ -96,9 +103,18 @@ pub fn run() -> ! {
         exit(true)
     }
     let before = usage();
-    let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
-        line(format_args!("selftest {} {}", test.id, if ok { "pass" } else { "fail" }));
-    });
+    let (passed, total) = if CASE.load(Ordering::Relaxed) == CASE_STRESS {
+        let r = crate::selftest::stress(3000);
+        line(format_args!(
+            "stress {} threads={} cpus={} cpus_used={} ops={}",
+            if r.ok { "pass" } else { "fail" }, r.threads, arch::smp::online_count(), r.cpus_used, r.ops
+        ));
+        (r.ok as usize, 1)
+    } else {
+        crate::selftest::run_all(&mut |test, ok| {
+            line(format_args!("selftest {} {}", test.id, if ok { "pass" } else { "fail" }));
+        })
+    };
     resources("after_selftest");
     let after = usage();
     // Läckor: allt självtestet allokerat ska vara frigjort. Slab-sidor som
@@ -116,9 +132,19 @@ pub fn run() -> ! {
         if ev.severity as u16 >= crate::event::Severity::Warning as u16 {
             bad_events += 1;
             line(format_args!("bad_event {} severity={}", ev.id.code(), ev.severity.code()));
+            // Fälten visas så att ett fel i CI går att förstå utan omkörning.
+            for (k, v) in ev.fields() {
+                if let crate::event::Value::U64(n) | crate::event::Value::Addr(n) = v {
+                    line(format_args!("bad_event_field {}={}", k.code(), n));
+                }
+            }
         }
     });
     line(format_args!("event_check {} warnings_or_errors={}", if bad_events == 0 { "pass" } else { "fail" }, bad_events));
+    if let Some((avg, max, n)) = arch::timer_latency_us() {
+        // Bara information: TCG ger brusiga tider (se TESTING.md).
+        line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
+    }
     let ok = passed == total && leak_free && bad_events == 0;
     line(format_args!("result {} passed={} total={}", if ok { "pass" } else { "fail" }, passed, total));
     exit(ok)
@@ -158,6 +184,38 @@ fn resources(when: &str) {
         s.heap_size / 1024,
         s.heap_used / 1024,
         s.page_tables
+    ));
+}
+
+/// Minne per kärntråd: 16 trådar som sover, mät, släpp dem och städa.
+fn per_thread_cost() {
+    use core::sync::atomic::AtomicBool;
+    static GO: AtomicBool = AtomicBool::new(false);
+    const N: u64 = 16;
+    GO.store(false, Ordering::SeqCst);
+    let used = || {
+        let s = mm::stats();
+        s.phys_total - s.phys_free
+    };
+    let threads = crate::sched::list().len();
+    let before = used();
+    let mut made = 0;
+    for _ in 0..N {
+        let ok = crate::sched::spawn("cost", || {
+            while !GO.load(Ordering::SeqCst) {
+                crate::sched::sleep_ms(10);
+            }
+        });
+        made += ok.is_ok() as u64;
+    }
+    let after = used();
+    GO.store(true, Ordering::SeqCst);
+    let settled = crate::sched::wait_threads(threads, 2000);
+    line(format_args!(
+        "per_thread ram_bytes={} threads={} settled={}",
+        after.saturating_sub(before) / made.max(1),
+        made,
+        settled
     ));
 }
 

@@ -53,9 +53,11 @@ kommandon finns med både DOS- och Linux-namn.
 | | `uptime`, `sleep <s>` | tid sedan start, vänta |
 | | `security`, `sec` | vilka skydd som är aktiva (W^X, KASLR, SMEP ...) |
 | | `selftest` | testar minne, heap, JIT, W^X, timer, händelser och JSON |
-| | `ps`, `tasklist` | kärntrådar, tillstånd och CPU-tid |
+| | `ps`, `tasklist` | kärntrådar, tillstånd, CPU-tid och kärna |
+| | `irq`, `interrupts` | avbrott per kärna (timer, tangentbord, seriell port, TLB-shootdown) |
+| | `stress [s]` | stresstestar trådar på alla kärnor (delat lås, allokeringar) |
 | | `log`, `dmesg` | händelseloggen (strukturerade händelser med stabila ID:n) |
-| | `--json` | efter `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `log`: maskinläsbar utdata |
+| | `--json` | efter `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `irq`, `log`: maskinläsbar utdata |
 | | `pools` | minnespooler |
 | | `acpi` | maskinens ACPI-tabeller |
 | | `crash [ud\|wx\|hhdm\|nx\|null\|stack\|yield_locked\|double_free\|bad_order]` | orsakar ett fel med flit, för att se att skydden stoppar det |

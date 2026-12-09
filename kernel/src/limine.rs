@@ -180,6 +180,42 @@ pub struct HhdmResponse {
     pub offset: u64,
 }
 
+/// Information om en processorkärna (x86_64). Ligger i bootladdarens minne.
+#[repr(C)]
+pub struct MpInfo {
+    pub processor_id: u32,
+    pub lapic_id: u32,
+    reserved: u64,
+    /// Skriv en adress hit (release) så hoppar den väntande kärnan dit, med
+    /// en pekare till sin `MpInfo` i rdi.
+    pub goto_address: core::sync::atomic::AtomicU64,
+    pub extra_argument: core::sync::atomic::AtomicU64,
+}
+
+#[repr(C)]
+pub struct MpResponse {
+    pub revision: u64,
+    pub flags: u32,
+    pub bsp_lapic_id: u32,
+    count: u64,
+    cpus: *const *const MpInfo,
+}
+
+impl MpResponse {
+    pub fn cpus(&self) -> impl Iterator<Item = &'static MpInfo> {
+        let (n, p) = (self.count as usize, self.cpus);
+        (0..n).filter_map(move |i| unsafe { (*p.add(i)).as_ref() })
+    }
+}
+
+/// MP-förfrågan har ett extra fält (flaggor) efter svaret.
+#[repr(C)]
+pub struct MpRequest {
+    pub request: Request<MpResponse>,
+    /// Bit 0 = be om x2APIC. Vi använder xAPIC (MMIO), så 0.
+    flags: u64,
+}
+
 // ---- Själva förfrågningarna, placerade i en egen sektion som Limine söker igenom ----
 
 #[used]
@@ -225,6 +261,13 @@ pub static EXECUTABLE_ADDRESS: Request<ExecutableAddressResponse> =
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 pub static RSDP: Request<RsdpResponse> = Request::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c], 0);
+
+/// Övriga processorkärnor (SMP). De väntar i bootladdarens minne tills de
+/// får en adress att hoppa till (`arch::smp`).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static MP: MpRequest =
+    MpRequest { request: Request::new([0x95a67b819a1b857e, 0xa0b61b723b6a73e0], 0), flags: 0 };
 
 /// Kärnans kommandorad (`cmdline:` i limine.conf).
 #[used]

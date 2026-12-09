@@ -44,6 +44,15 @@ fn table(phys: u64) -> &'static mut [u64; 512] {
     unsafe { &mut *(phys_to_virt(phys) as *mut [u64; 512]) }
 }
 
+/// PAT: 0=WB, 1=WC, 2=UC-, 3=UC (samma upplägg som Linux). Alla kärnor måste
+/// ha samma värde.
+pub const PAT_VALUE: u64 = 0x0007_0106_0007_0106;
+
+/// Kärnans sidtabellsrot (fysisk adress), för övriga kärnor.
+pub fn root_phys() -> u64 {
+    root()
+}
+
 fn root() -> u64 {
     match ROOT.load(Ordering::Relaxed) {
         0 => cpu::read_cr3() & ADDR,
@@ -126,7 +135,16 @@ pub fn map(virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapEr
 }
 
 /// Ta bort en 4 KiB-mappning. Returnerar den fysiska sidan.
+/// Ta bort mappningen av en sida och returnera den fysiska adressen. Övriga
+/// kärnor glömmer den också ur sina TLB:er (`smp::tlb_shootdown`) innan
+/// funktionen returnerar, så sidan kan frigöras direkt efteråt.
 pub fn unmap(virt: u64) -> Option<u64> {
+    let phys = unmap_local(virt)?;
+    super::smp::tlb_shootdown(virt, 1);
+    Some(phys)
+}
+
+fn unmap_local(virt: u64) -> Option<u64> {
     let _g = LOCK.lock();
     let l4 = table(root());
     let e4 = l4[index(virt, 3)];
@@ -212,8 +230,7 @@ pub fn init() {
 
     // NX-biten måste vara på innan vi laddar tabeller som använder den.
     cpu::enable_nx();
-    // PAT: 0=WB, 1=WC, 2=UC-, 3=UC (samma upplägg som Linux).
-    cpu::set_pat(0x0007_0106_0007_0106);
+    cpu::set_pat(PAT_VALUE);
 
     let new_root = frame::alloc().expect("slut på minne").into_raw();
     TABLES.fetch_add(1, Ordering::Relaxed);
