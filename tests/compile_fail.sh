@@ -8,7 +8,8 @@
 # misslyckas av någon annan anledning, är underkänt.
 #
 # Fall: ett JitBlock går inte att förfalska, läsa fälten i, kopiera eller
-# skicka till en annan tråd (DOS-016). Kontextbytets avbrottsläge går inte
+# skicka till en annan tråd (DOS-016), inte delas mellan trådar eller skrivas
+# genom en delad referens eller medan en annan referens lever (DOS-026). Kontextbytets avbrottsläge går inte
 # att läsa, återställa eller nollställa utan `unsafe`, inte att skapa eller
 # kopiera, och den gamla säkra vägen finns inte kvar (DOS-019). Inget
 # godtyckligt område kan läggas till som ledigt minne, och återtagandet av
@@ -29,12 +30,15 @@ export CARGO_TARGET_DIR="$PWD/build/compile-fail-target"
 # Första fallet är en kontroll: tillåten användning ska kompilera, annars
 # säger de andra fallen ingenting.
 CASES='
-jit_allowed|-|let b = crate::mm::jit::alloc(1).unwrap(); let _ = (b.len(), b.rw_addr(), b.rx_ptr()); let _ = b.write(0, &[0xC3]); crate::mm::jit::free(b);
+jit_allowed|-|let mut b = crate::mm::jit::alloc(1).unwrap(); let _ = (b.len(), b.rw_addr(), b.rx_ptr()); let _ = b.write(0, &[0xC3]); crate::mm::jit::free(b);
 jit_forge|E0451|let _b = crate::mm::jit::JitBlock { rw: 0, rx: 0, len: 4096, _not_send: core::marker::PhantomData };
 jit_read_field|E0616|let b = crate::mm::jit::alloc(1).unwrap(); let _p = b.rw;
 jit_set_len|E0616|let mut b = crate::mm::jit::alloc(1).unwrap(); b.len = 1 << 30;
 jit_clone|E0599|let b = crate::mm::jit::alloc(1).unwrap(); let _c = b.clone();
 jit_send|E0277|fn send<T: Send>(_: T) {} send(crate::mm::jit::alloc(1).unwrap());
+jit_sync|E0277|fn sync<T: Sync>(_: &T) {} sync(&crate::mm::jit::alloc(1).unwrap());
+jit_write_shared|E0596|let b = crate::mm::jit::alloc(1).unwrap(); let r = &b; let _ = r.write(0, &[0xC3]);
+jit_write_aliased|E0502|let mut b = crate::mm::jit::alloc(1).unwrap(); let r = &b; let _ = b.write(0, &[0xC3]); let _ = r.len();
 irq_restore_safe|E0133|let s = unsafe { crate::sync::save_for_switch() }; crate::sync::restore_after_switch(s);
 irq_reset_safe|E0133|crate::sync::reset_for_new_thread();
 irq_save_safe|E0133|let _s = crate::sync::save_for_switch();

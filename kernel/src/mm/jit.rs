@@ -150,7 +150,15 @@ impl JitBlock {
     /// Kopiera in maskinkod via den skrivbara vyn och gör den körbar.
     /// `Err(())` om koden inte ryms helt i blocket från `offset` (kontrollerad
     /// addition: ingen överströmning, ingen panik).
-    pub fn write(&self, offset: usize, code: &[u8]) -> Result<(), ()> {
+    ///
+    /// **Kontrakt för samtidighet (DOS-026).** `&mut self`: medan en skrivning
+    /// pågår finns ingen annan referens till blocket, så två skrivningar kan
+    /// aldrig överlappa, oavsett om blocket är `Sync` eller inte. Det vilar
+    /// alltså på lånereglerna, inte bara på att råpekaren gör blocket `!Sync`.
+    /// Att köra kod i blocket samtidigt som det skrivs går bara via `rx_ptr`
+    /// och ett `unsafe`-anrop: den som anropar lovar att ingen kärna kör i
+    /// intervallet som skrivs om (som för all självmodifierande kod).
+    pub fn write(&mut self, offset: usize, code: &[u8]) -> Result<(), ()> {
         let end = offset.checked_add(code.len()).ok_or(())?;
         if end > self.len {
             return Err(());
