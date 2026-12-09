@@ -205,12 +205,18 @@ att den hela skrivs tillbaka.
 så en trasig reservkopia märks inte där. Skrubbning läser båda kopiorna av varje nod i det senast
 bekräftade trädet, rapporterar trasiga kopior och lagar dem när poolen får skrivas. Den körs när
 systemet väljer, inte vid varje montering: den kostar två blockläsningar per nod.
+En lagning räknas som gjord först när den är beständig (DFS-012): skrubbningen flushar enheten
+innan den rapporterar, och misslyckas flushen ger den fel utan att något räknas som lagat.
+Lagningar vid vanliga läsningar räknas på samma sätt först efter nästa flush (bekräftelse,
+skrubbning eller montering).
 
 **Montering med trasigt träd:** går trädet för det senaste överblocket inte att läsa helt
 (någon nod trasig i båda kopiorna eller med ogiltig pekare), används det senaste äldre
 överblocket vars träd är helt. Ett delträd som delas av flera transaktioner bedöms en gång, och
 är det trasigt är det trasigt i alla träd som använder det (DFS-008). Att ett block redan setts
-betyder inte att delträdet under det är helt. Nästa
+betyder inte att delträdet under det är helt. Bara noder som lästs och godkänts räknas som
+använda block; en ogiltig eller oläsbar pekare gör det aldrig, inte heller när samma pekare finns
+i flera överblock (DFS-011). Nästa
 transaktion får ett nummer högre än alla som setts, så att det trasiga överblocket aldrig väljs
 igen. Det är säkert tack vare fördröjningen nedan.
 

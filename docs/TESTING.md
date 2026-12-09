@@ -305,6 +305,10 @@ tidigare över den). Skrubbning (DFS-010): bara reservkopian trasig hittas och l
 variant av lagningstestet), rapporteras utan skrivning på en skrivskyddad pool, och en nod utan
 hel kopia stoppar inte resten. Kontrollerat med avsiktliga fel: den gamla "redan besökt"-regeln,
 en borttagen pekarkontroll och skrubbning som slutar vid första hela kopian fäller testen.
+Uppföljning (DFS-011, DFS-012): samma ogiltiga rotpekare i två överblock får inte stoppa
+monteringen (cacheträffen lade in blocket bland de nåbara); Johns strömavbrottstest för
+skrubbning kräver att lagningen finns i det som garanterat överlever ett avbrott
+(`durable_image`) när den rapporterats, och en flush som misslyckas ger fel och noll lagade.
 
 **B-trädet** (`dfs/tests/tree.rs`):
 
