@@ -100,7 +100,8 @@ impl std::error::Error for TreeError {}
 /// Räknare för diagnostik.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TreeStats {
-    /// Kopior som lagats vid läsning.
+    /// Kopior som lagats vid läsning och vars lagning är beständig (enheten har flushats efter
+    /// skrivningen, DFS-012). En lagning räknas först när den nått disken.
     pub repaired: u64,
     /// Kopior som visade sig trasiga (fel vid läsning eller fel checksumma), lagade eller inte.
     pub bad_copies: u64,
@@ -128,7 +129,8 @@ pub struct ScrubReport {
     pub nodes: u64,
     /// Trasiga kopior som hittades (läsfel eller fel checksumma).
     pub bad_copies: u64,
-    /// Av dem: lagade (bara när poolen får skrivas).
+    /// Av dem: lagade och beständiga (bara när poolen får skrivas). Skrubbningen flushar enheten
+    /// innan den rapporterar (DFS-012).
     pub repaired: u64,
     /// Noder där ingen kopia gick att läsa. Deras delträd kunde inte kontrolleras.
     pub unreadable: u64,
@@ -142,6 +144,9 @@ struct Reads {
     repair: bool,
     /// Läs alla kopior, inte bara fram till första hela (skrubbning, DFS-010).
     check_all: bool,
+    /// Lagningar som skrivits men ännu inte flushats. De räknas i `stats.repaired` först efter
+    /// en lyckad flush (DFS-012): ett avbrott före den kan lämna kopian trasig.
+    unflushed: u64,
     /// Poolens dataområde. Trädnoder får bara ligga här, så en pekare utanför det (t.ex. in i
     /// etiketten eller ringen) avvisas innan något läses eller lagas (DFS-009).
     data: Region,
@@ -361,10 +366,21 @@ fn read_verified<D: BlockDevice>(
     })?;
     for a in bad {
         if stats.repair && a.device == 0 && dev.write(a.block, &buf).is_ok() {
-            stats.stats.repaired += 1;
+            stats.unflushed += 1;
         }
     }
     Ok(buf)
+}
+
+/// Gör skrivna lagningar beständiga (DFS-012): flushar enheten och räknar dem först därefter.
+/// Misslyckas flushen vet vi inte vad som nådde disken, så de räknas inte alls.
+fn persist_repairs<D: BlockDevice>(dev: &mut D, stats: &mut Reads) -> Result<(), IoError> {
+    let n = core::mem::take(&mut stats.unflushed);
+    if n > 0 {
+        dev.flush()?;
+        stats.stats.repaired += n;
+    }
+    Ok(())
 }
 
 fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<Node, TreeError> {
@@ -559,6 +575,7 @@ impl<D: BlockDevice> Tree<D> {
                 stats: TreeStats::default(),
                 repair: true,
                 check_all: false,
+                unflushed: 0,
                 data: pool_data,
             },
         })
@@ -576,6 +593,7 @@ impl<D: BlockDevice> Tree<D> {
             stats: TreeStats::default(),
             repair: false,
             check_all: false,
+            unflushed: 0,
             data: pool.label().geometry.data,
         };
         let ring: Vec<_> = pool.ring().to_vec();
@@ -606,6 +624,10 @@ impl<D: BlockDevice> Tree<D> {
                 }
             }
         }
+        // Lagningar under monteringen räknas bara om de blev beständiga (DFS-012). Lagningen är
+        // ett tillägg: misslyckas flushen går det ändå att läsa från den hela kopian, så
+        // monteringen fortsätter.
+        let _ = persist_repairs(pool.device_unchecked(), &mut stats);
         let chosen = chosen.ok_or(TreeError::NoValidTree)?;
         if chosen.txg != pool.txg() {
             pool.rewind(chosen.txg)?;
@@ -757,6 +779,8 @@ impl<D: BlockDevice> Tree<D> {
         }
         let committed = self.pool.commit(root_ptr)?;
         debug_assert_eq!(committed, txg);
+        // Bekräftelsen flushar efter alla tidigare skrivningar, också lagningar (DFS-012).
+        self.stats.stats.repaired += core::mem::take(&mut self.stats.unflushed);
         self.space.txg_committed(txg)?;
         for (s, l) in self.space.take_trim() {
             if self.pool.device_mut()?.discard(s, l).is_err() {
@@ -789,6 +813,18 @@ impl<D: BlockDevice> Tree<D> {
             );
             self.stats.check_all = false;
             r?;
+        }
+        // DFS-012: en lagning är klar först när den är beständig. Flusha innan den rapporteras;
+        // misslyckas flushen returneras felet och inget räknas som lagat.
+        if self.stats.unflushed > 0 {
+            let dev = match self.pool.device_mut() {
+                Ok(d) => d,
+                Err(e) => {
+                    self.stats.unflushed = 0;
+                    return Err(e.into());
+                }
+            };
+            persist_repairs(dev, &mut self.stats)?;
         }
         report.bad_copies = self.stats.stats.bad_copies - before.bad_copies;
         report.repaired = self.stats.stats.repaired - before.repaired;
@@ -963,7 +999,7 @@ fn walk<D: BlockDevice>(
     p: &BlockPtr,
     txg: u64,
     reach: &mut BTreeMap<u64, (u64, u64)>,
-    verified: &mut BTreeMap<[u8; BLKPTR_SIZE], bool>,
+    verified: &mut BTreeMap<[u8; BLKPTR_SIZE], Visit>,
     stats: &mut Reads,
 ) -> Result<bool, TreeError> {
     // DFS-008: att ett block är nåbart och att delträdet under det är helt är två olika saker.
@@ -972,14 +1008,22 @@ fn walk<D: BlockDevice>(
     // Nyckeln är hela pekaren: en annan pekare till samma block (t.ex. en ogiltig) får inte ärva
     // eller förstöra resultatet. Ett delat delträd nås alltid via samma pekare.
     let key = BlockPtr::encode(Some(p));
-    if let Some(&complete) = verified.get(&key) {
-        record(reach, p, txg);
-        return Ok(complete);
+    // DFS-011: bara en nod som faktiskt lästs och godkänts får läggas in bland de nåbara blocken,
+    // också när samma pekare dyker upp igen i ett annat överblock. En ogiltig eller oläsbar pekare
+    // (t.ex. in i ringen) skulle annars hamna i allokatorn och stoppa monteringen, trots att ett
+    // äldre helt träd hittats.
+    match verified.get(&key) {
+        Some(Visit::Rejected) => return Ok(false),
+        Some(&Visit::Loaded { complete }) => {
+            record(reach, p, txg);
+            return Ok(complete);
+        }
+        None => {}
     }
     let node = match load(dev, p, stats) {
         Ok(n) => n,
         Err(TreeError::Corrupt { .. } | TreeError::InvalidNodePointer { .. }) => {
-            verified.insert(key, false);
+            verified.insert(key, Visit::Rejected);
             return Ok(false);
         }
         Err(e) => return Err(e),
@@ -993,8 +1037,17 @@ fn walk<D: BlockDevice>(
             }
         }
     }
-    verified.insert(key, complete);
+    verified.insert(key, Visit::Loaded { complete });
     Ok(complete)
+}
+
+/// Resultatet av att gå igenom ett delträd vid montering, sparat per pekare.
+#[derive(Debug, Clone, Copy)]
+enum Visit {
+    /// Pekaren var ogiltig eller noden oläsbar. Dess block är inte nåbara.
+    Rejected,
+    /// Noden lästes; `complete` säger om hela delträdet under den var helt.
+    Loaded { complete: bool },
 }
 
 /// Noterar en nods block som nåbara (båda kopiorna), med högsta txg som pekar på dem.
