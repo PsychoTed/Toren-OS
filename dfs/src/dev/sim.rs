@@ -7,8 +7,11 @@
 //!   block som skrivits sedan dess har vilken som helst av sina versioner (eller en blandning
 //!   sektor för sektor om rivna skrivningar är påslagna). Samma idé som CrashMonkey och
 //!   dm-log-writes på Linux (TESTING.md).
+//!   Vad ett kastat block (discard/TRIM) innehåller styrs av [`DiscardMode`]; standard är det
+//!   hårdaste läget, [`DiscardMode::Any`] (DFS-002).
 //! - [`FaultDevice`] lägger läsfel, skrivfel och tyst korruption (bitflippar vid läsning) runt en
-//!   annan enhet.
+//!   annan enhet. Ett skrivfel kan vara odelbart eller lämna en del av skrivningen på disken
+//!   (DFS-003).
 //!
 //! Slumpen kommer från [`SimRng`], som är deterministisk så att varje fel går att återskapa från
 //! ett frö. Den är **inte** kryptografisk och får bara användas i tester.
@@ -50,13 +53,22 @@ impl SimRng {
     }
 }
 
-/// En version av ett block som skrivits sedan senaste flush.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Version {
-    Data(Vec<u8>),
-    /// Kastat (TRIM). Blir nollor om det når disken.
-    Discarded,
+/// Vad ett block innehåller efter discard (TRIM). Kontraktet i [`super`] säger att innehållet är
+/// ospecificerat; de här lägena täcker det verkliga diskar gör (DFS-002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscardMode {
+    /// Nollor (som många SSD:er med "deterministic read zero after TRIM").
+    Zeroes,
+    /// Det gamla innehållet ligger kvar (discard är bara ett råd till disken).
+    Keep,
+    /// Deterministiskt pseudoslumpat skräp (t.ex. avkrypterad eller omappad flash).
+    Random,
+    /// Varje block får för sig ett av de tre utfallen ovan. Standard: det hårdaste läget.
+    Any,
 }
+
+/// Fröet som kastade blocks pseudoslumpade innehåll utgår från om inget annat anges.
+const DEFAULT_DISCARD_SEED: u64 = 0xD15C_A4D0;
 
 /// Enhet med skrivcache och simulerat strömavbrott. Se modulens dokumentation.
 #[derive(Debug, Clone)]
@@ -65,8 +77,11 @@ pub struct CrashDevice {
     durable: Vec<u8>,
     /// Det läsningar ser.
     current: Vec<u8>,
-    /// Versioner per block sedan senaste lyckade flush, i skrivordning.
-    pending: BTreeMap<u64, Vec<Version>>,
+    /// Versioner per block sedan senaste lyckade flush, i skrivordning (även discard, med det
+    /// innehåll [`DiscardMode`] gav blocket).
+    pending: BTreeMap<u64, Vec<Vec<u8>>>,
+    discard_mode: DiscardMode,
+    discard_rng: SimRng,
     /// Antal skriv-, flush- och discard-anrop hittills.
     ops: u64,
     /// Strömmen går när `ops` når det här värdet.
@@ -88,10 +103,27 @@ impl CrashDevice {
             current: data.clone(),
             durable: data,
             pending: BTreeMap::new(),
+            discard_mode: DiscardMode::Any,
+            discard_rng: SimRng::new(DEFAULT_DISCARD_SEED),
             ops: 0,
             cut_at: None,
             powered: true,
         }
+    }
+
+    /// Väljer vad kastade block innehåller. Standard är [`DiscardMode::Any`].
+    pub fn set_discard_mode(&mut self, mode: DiscardMode) {
+        self.discard_mode = mode;
+    }
+
+    /// Byter frö för det pseudoslumpade innehållet i kastade block (lägena `Random` och `Any`).
+    pub fn set_discard_seed(&mut self, seed: u64) {
+        self.discard_rng = SimRng::new(seed);
+    }
+
+    /// Aktuellt läge för kastade block.
+    pub fn discard_mode(&self) -> DiscardMode {
+        self.discard_mode
     }
 
     /// Klipper strömmen när `n` skriv-, flush- eller discard-anrop har gjorts (räknat från
@@ -136,10 +168,7 @@ impl CrashDevice {
             let off = block as usize * BLOCK_SIZE;
             let old = self.durable[off..off + BLOCK_SIZE].to_vec();
             let choices: Vec<&[u8]> = core::iter::once(old.as_slice())
-                .chain(versions.iter().map(|v| match v {
-                    Version::Data(d) => d.as_slice(),
-                    Version::Discarded => &ZERO_BLOCK[..],
-                }))
+                .chain(versions.iter().map(Vec::as_slice))
                 .collect();
             let n = choices.len() as u64;
             let dst = &mut img[off..off + BLOCK_SIZE];
@@ -160,12 +189,7 @@ impl CrashDevice {
     pub fn possible_versions(&self, block: u64) -> Vec<Vec<u8>> {
         let off = block as usize * BLOCK_SIZE;
         let mut out = vec![self.durable[off..off + BLOCK_SIZE].to_vec()];
-        for v in self.pending.get(&block).into_iter().flatten() {
-            out.push(match v {
-                Version::Data(d) => d.clone(),
-                Version::Discarded => ZERO_BLOCK.to_vec(),
-            });
-        }
+        out.extend(self.pending.get(&block).into_iter().flatten().cloned());
         out
     }
 
@@ -182,8 +206,6 @@ impl CrashDevice {
         Ok(false)
     }
 }
-
-const ZERO_BLOCK: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
 
 impl BlockDevice for CrashDevice {
     fn block_count(&self) -> u64 {
@@ -207,10 +229,7 @@ impl BlockDevice for CrashDevice {
             let b = block + i as u64;
             let off = b as usize * BLOCK_SIZE;
             self.current[off..off + BLOCK_SIZE].copy_from_slice(data);
-            self.pending
-                .entry(b)
-                .or_default()
-                .push(Version::Data(data.to_vec()));
+            self.pending.entry(b).or_default().push(data.to_vec());
         }
         if cut { Err(IoError::PowerLost) } else { Ok(()) }
     }
@@ -230,8 +249,26 @@ impl BlockDevice for CrashDevice {
         let cut = self.begin_op()?;
         for b in block..block + count {
             let off = b as usize * BLOCK_SIZE;
-            self.current[off..off + BLOCK_SIZE].fill(0);
-            self.pending.entry(b).or_default().push(Version::Discarded);
+            let mode = match self.discard_mode {
+                DiscardMode::Any => match self.discard_rng.below(3) {
+                    0 => DiscardMode::Zeroes,
+                    1 => DiscardMode::Keep,
+                    _ => DiscardMode::Random,
+                },
+                m => m,
+            };
+            let dst = &mut self.current[off..off + BLOCK_SIZE];
+            match mode {
+                DiscardMode::Zeroes => dst.fill(0),
+                DiscardMode::Keep => {}
+                _ => {
+                    for chunk in dst.chunks_mut(8) {
+                        chunk.copy_from_slice(&self.discard_rng.next_u64().to_le_bytes());
+                    }
+                }
+            }
+            let now = dst.to_vec();
+            self.pending.entry(b).or_default().push(now);
         }
         if cut { Err(IoError::PowerLost) } else { Ok(()) }
     }
@@ -242,7 +279,8 @@ impl BlockDevice for CrashDevice {
 pub struct FaultDevice<D> {
     inner: D,
     read_errors: BTreeSet<u64>,
-    write_errors: BTreeSet<u64>,
+    /// Block → om skrivningen före felet hinner landa (`true`, DFS-003) eller inte alls.
+    write_errors: BTreeMap<u64, bool>,
     /// Bitflippar som läggs på vid läsning: block → (byte i blocket, mask).
     flips: BTreeMap<u64, Vec<(usize, u8)>>,
 }
@@ -253,7 +291,7 @@ impl<D: BlockDevice> FaultDevice<D> {
         Self {
             inner,
             read_errors: BTreeSet::new(),
-            write_errors: BTreeSet::new(),
+            write_errors: BTreeMap::new(),
             flips: BTreeMap::new(),
         }
     }
@@ -265,7 +303,14 @@ impl<D: BlockDevice> FaultDevice<D> {
 
     /// Skrivning till `block` ger [`IoError::Medium`], och inget i anropet skrivs.
     pub fn fail_writes(&mut self, block: u64) {
-        self.write_errors.insert(block);
+        self.write_errors.insert(block, false);
+    }
+
+    /// Skrivning till `block` ger [`IoError::Medium`], men blocken före `block` i samma anrop
+    /// skrivs först (en disk som skriver i ordning och ger upp vid en trasig sektor, DFS-003).
+    /// Det trasiga blocket och allt efter det lämnas orört.
+    pub fn fail_writes_partial(&mut self, block: u64) {
+        self.write_errors.insert(block, true);
     }
 
     /// Tyst korruption: läsning av `block` lyckas men byte `byte` XOR:as med `mask`.
@@ -320,7 +365,11 @@ impl<D: BlockDevice> BlockDevice for FaultDevice<D> {
 
     fn write(&mut self, block: u64, buf: &[u8]) -> Result<(), IoError> {
         let count = check_range(self.block_count(), block, buf.len())?;
-        if let Some(&b) = self.write_errors.range(block..block + count).next() {
+        if let Some((&b, &partial)) = self.write_errors.range(block..block + count).next() {
+            if partial && b > block {
+                let landed = (b - block) as usize * BLOCK_SIZE;
+                self.inner.write(block, &buf[..landed])?;
+            }
             return Err(IoError::Medium { block: b });
         }
         self.inner.write(block, buf)

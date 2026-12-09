@@ -164,7 +164,7 @@ pekare**.
 | Position | Storlek | Fält | Regel |
 |---|---|---|---|
 | 0 | 16 | `addr0` | Första kopian (se adress nedan). Aldrig tom |
-| 16 | 16 | `addr1` | Andra kopian, eller tom. **Krävs för metadata** (`type` 1). Får inte vara lika med `addr0` |
+| 16 | 16 | `addr1` | Andra kopian, eller tom. **Krävs för metadata** (`type` 1). Får inte överlappa `addr0` på samma enhet (se nedan) |
 | 32 | 4 | `lsize` | Logisk storlek i byte, 1 till 1 MiB |
 | 36 | 4 | `psize` | Lagrad storlek i byte, 1 till `lsize`. Utan komprimering = `lsize` |
 | 40 | 8 | `birth_txg` | Transaktionen där blocket skrevs, ≥ 1 |
@@ -192,6 +192,14 @@ pekare**.
 Adressen tolkas via poolens **indirektionstabell** (DFS.md: krympning och flytt). I v0 är tabellen
 tom och adressen är den fysiska platsen. En kopia upptar `ceil(psize / 4096)` block. Byte efter
 `psize` i sista blocket skrivs som noll och ingår inte i checksumman.
+
+**Kopiornas intervall (DFS-001, fryst regel).** Varje kopia upptar intervallet
+`[block, block + ceil(psize / 4096))`. Slutet räknas med kontrollerad aritmetik: om
+`block + ceil(psize / 4096)` inte ryms i u64 är pekaren ogiltig. Ligger `addr0` och `addr1` på
+samma `device` får intervallen inte överlappa, inte ens med ett block (100–103 och 102–105 är
+ogiltigt, 100–103 och 104–107 är giltigt). På olika enheter är samma blocknummer tillåtet. En
+läsare som ser överlappande kopior avvisar pekaren i stället för att läsa den, eftersom två
+"kopior" som delar block inte ger någon redundans.
 
 **`cksum` och `tag` är skilda fält.** Checksumman räknas över de lagrade (eventuellt krypterade)
 byten, så skrubbning och lagning från den andra kopian fungerar utan nycklar. Taggen autentiserar

@@ -243,9 +243,6 @@ impl BlockPtr {
         if self.addr0.is_none() {
             return invalid("addr0");
         }
-        if !self.addr1.is_none() && self.addr1 == self.addr0 {
-            return invalid("addr1");
-        }
         if self.obj_type.requires_redundancy() && self.addr1.is_none() {
             return invalid("addr1");
         }
@@ -257,6 +254,25 @@ impl BlockPtr {
         }
         if self.comp == CompressionAlg::None && self.psize != self.lsize {
             return invalid("psize");
+        }
+        // DFS-001: varje kopias blockintervall måste få plats i u64, och två kopior på samma
+        // enhet får inte överlappa (olika startblock räcker inte).
+        let n = self.blocks();
+        let end0 = self
+            .addr0
+            .block
+            .checked_add(n)
+            .ok_or(FormatError::InvalidField { field: "addr0" })?;
+        if !self.addr1.is_none() {
+            let end1 = self
+                .addr1
+                .block
+                .checked_add(n)
+                .ok_or(FormatError::InvalidField { field: "addr1" })?;
+            let overlap = self.addr0.block < end1 && self.addr1.block < end0;
+            if self.addr1.device == self.addr0.device && overlap {
+                return invalid("addr1");
+            }
         }
         if self.birth_txg == 0 {
             return invalid("birth_txg");
