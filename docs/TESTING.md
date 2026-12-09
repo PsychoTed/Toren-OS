@@ -98,7 +98,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log` (seriekonsolen) och `build/test/<fall>.qemu.log` (QEMU:s
   återställningar och gästfel). Slutar QEMU utan testresultat (tidsgräns, trippelfel = QEMU-kod 0)
   skrivs slutet av båda direkt i utdata, så att ett fel i CI går att läsa utan artefakterna. Vid
-  tidsgräns hämtar `tests/qemu_hang.py` dessutom, 5 s innan QEMU stoppas, varje kärnas register från
+  tidsgräns hämtar `tests/qemu_hang.py` dessutom, 30 s innan QEMU stoppas, varje kärnas register från
   QEMU:s monitor och skriver RIP och funktion (med inlinade anropare) per kärna; KASLR-förskjutningen
   kommer från raden `TEST: kaslr exception=...` som testläget skriver först (DOS-035). Fallet `ap-alloc-fail` loggar
   också varje avbrott (`-d int`) och visar undantagskedjan före ett trippelfel. `TEST_FILTER=crash make test`

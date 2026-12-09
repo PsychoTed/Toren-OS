@@ -98,7 +98,7 @@ run_case() {
     local qpid=$!
     # Strax före tidsgränsen: var står varje kärna? (DOS-035)
     (
-        sleep $((TIMEOUT - 5))
+        sleep $((TIMEOUT - 30))
         if kill -0 "$qpid" 2>/dev/null; then
             python3 -I tests/qemu_hang.py "$OUT/$name.mon" "$OUT/$name.log" "$KERNEL" > "$OUT/$name.hang" 2>&1
         fi
