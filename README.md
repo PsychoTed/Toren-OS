@@ -132,6 +132,7 @@ Börja med [docs/DESIGN.md](docs/DESIGN.md) (varför) och [docs/ARCHITECTURE.md]
 | [DFS](docs/DFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md) | Filsystem, kryptografi, bootkedja |
 | [IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md) | Ägarskap, Linux/Wine/emulatorer |
 | [GUI](docs/GUI.md) | Skrivbordsmiljö (koncept) |
+| [HARDWARE_PORTABILITY](docs/HARDWARE_PORTABILITY.md) | Antaganden om hårdvara som koden inte får bygga in |
 | [TESTING](docs/TESTING.md) | Verifiering |
 | [adr/](docs/adr/) | Beslut med alternativ och nackdelar |
 | [CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) | |

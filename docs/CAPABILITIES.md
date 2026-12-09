@@ -56,7 +56,9 @@ men **inte allt ska ligga i kärnan**, för då växer kärnan (princip 4). Uppd
 - **Delat minne:** återkallas en minnes-capability tas mappningen bort i alla adressrymder och TLB:n
   töms på alla kärnor (TLB shootdown) innan återkallelsen returnerar.
 - **DMA:** återkallas en DMA-capability tas IOMMU-mappningen bort och IOTLB töms innan återkallelsen
-  returnerar.
+  returnerar. När en drivrutin kraschar räcker återkallelsen inte: enheten tystas också, och utan
+  IOMMU sätts buffertarna i karantän (se [HARDWARE_PORTABILITY.md](HARDWARE_PORTABILITY.md), "När en
+  drivrutin kraschar").
 
 ### Gränsen för återkallelse
 

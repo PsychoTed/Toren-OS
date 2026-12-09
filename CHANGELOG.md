@@ -5,6 +5,16 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Dokument: hårdvaruportabilitet
+- Nytt `docs/HARDWARE_PORTABILITY.md`: tolv antaganden om hårdvara som koden inte får bygga in
+  (lika kärnor, lika minneskostnad, koherent DMA, fysisk adress = DMA-adress, avbrott till CPU 0,
+  periodiska tick, synkron TSC, bara ACPI, bara UEFI, x86:s minnesmodell, schemaläggaren styr ström),
+  med läget i dag, riktning för gränssnittet och var i färdplanen det hör hemma. Ansvarsfördelning
+  mellan kärnan och drivrutinernas körtidsbibliotek, ordningen när en drivrutin kraschar (återkalla,
+  tysta enheten, stäng IOMMU-domänen, sedan återanvänd; karantän utan IOMMU), och AML-tolk i
+  användarläge. Länkad från ARCHITECTURE.md, README och CAPABILITIES.md. Ingen kod och ingen
+  ändring av färdplanen.
+
 ### Rättelser efter granskning av PR #14 (DOS-014, DOS-015)
 - **Sidtabellerna är minnessäkra med flera kärnor** (DOS-014): `table() -> &'static mut [u64; 512]`
   är borta. Posterna nås som `&[AtomicU64; 512]`, så ingen `&mut` skapas och samtidiga läsningar och
