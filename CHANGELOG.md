@@ -5,6 +5,19 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### DFS: poolen, transaktioner och montering (steg 3)
+- `dfs::pool::Pool`: skapa, montera och bekräfta transaktioner enligt nya avsnittet "Skapa,
+  montera och bekräfta" i DFS_FORMAT.md. Monteringen tål en trasig etikett, en hel trasig ring,
+  skadade och främmande överblock, och rapporterar vad som var trasigt (`OpenReport`).
+- Efter ett skrivfel vägrar poolen fler skrivningar tills den monterats om (`PoolError::Failed`).
+- `create` nollställer etiketterna först, så att ett avbrott aldrig visar en äldre transaktion ur
+  en tidigare pool på samma enhet (hittat av det nya testet).
+- `BlockDevice` gäller också för `&mut T`, så att en pool kan låna en enhet.
+- Tester (`dfs/tests/pool.rs`, 10 st.): strömavbrott vid varje anrop i en arbetslast med 40
+  transaktioner, avbrott under återhämtning, `create` över en gammal pool, felinjektion.
+- Känt krav till allokeringen: frigjorda block får inte återanvändas så länge ringen kan ge
+  tillbaka en transaktion som pekar på dem (dokumenterat i `pool.rs`).
+
 ### DFS: blockenheter och simulerade strömavbrott (steg 2)
 - `dfs::dev`: gränssnittet `BlockDevice` med ett uttryckligt, svagt kontrakt (beständigt först
   efter flush, valfri ordning mellan flush, rivna sektorer, ospecificerat innehåll efter TRIM),

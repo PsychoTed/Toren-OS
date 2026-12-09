@@ -18,3 +18,4 @@ extern crate std;
 
 pub mod dev;
 pub mod format;
+pub mod pool;
