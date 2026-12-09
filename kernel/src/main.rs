@@ -68,7 +68,9 @@ extern "C" fn kmain2() -> ! {
     // Övriga kärnor väntar i bootladdarens minne: starta dem före återtagningen.
     let cpus = arch::smp::start_aps();
     // Sist: efter detta får Limines svar inte läsas (se mm::reclaim_bootloader).
-    mm::reclaim_bootloader(arch::smp::bootloader_memory_unused());
+    // SAFETY: egna sidtabeller och egen stack sedan länge, och övriga kärnor
+    // har startats; `bootloader_memory_unused` säger om någon står kvar där.
+    unsafe { mm::reclaim_bootloader(arch::smp::bootloader_memory_unused()) };
     boot_events(cpus);
     banner();
     if test::active() {

@@ -19,10 +19,27 @@ use super::{MapFlags, PAGE_SIZE, SLOT_JIT_RW, SLOT_JIT_RX, frame, slot_base};
 use crate::arch;
 use crate::sync::Mutex;
 
+/// Ett JIT-block: en skrivbar och en körbar vy av samma fysiska sidor.
+///
+/// **Ägarskap (DOS-016).** Fälten är privata och bara `alloc` skapar ett
+/// block, så säker kod kan inte förfalska ett block med en godtycklig adress
+/// eller längd och sedan få `write` eller `free` att röra minne som blocket
+/// aldrig ägt. Blocket går inte att kopiera eller klona, och det frigörs när
+/// det släpps (`Drop`): dubbel frigöring går inte att skriva. Råpekarna gör
+/// det dessutom varken `Send` eller `Sync`, så bara tråden som äger blocket
+/// kan skriva i det.
+///
+/// **Frigöring och körning.** Den körbara vyn tas bort först, och varje sida
+/// glöms av alla kärnors TLB:er (`paging::unmap` gör TLB-shootdown och väntar
+/// på bekräftelse) innan sidan lämnas tillbaka. Ingen kärna kan alltså hämta
+/// instruktioner ur en sida som delats ut på nytt. Kod som fortfarande kör i
+/// blocket när det frigörs får ett sidfel i stället: att anropa koden är
+/// `unsafe`, och den som gör det lovar att blocket lever under anropet.
 pub struct JitBlock {
-    pub rw: *mut u8,
-    pub rx: *const u8,
-    pub len: usize,
+    rw: u64,
+    rx: u64,
+    len: usize,
+    _not_send: core::marker::PhantomData<*mut u8>,
 }
 
 static NEXT: Mutex<u64> = Mutex::new(0);
@@ -71,25 +88,30 @@ pub fn alloc(pages: u64) -> Option<JitBlock> {
     };
     let rw = slot_base(SLOT_JIT_RW) + offset;
     let rx = slot_base(SLOT_JIT_RX) + offset;
-    let block = JitBlock { rw: rw as *mut u8, rx: rx as *const u8, len: (pages * PAGE_SIZE) as usize };
+    // Blocket byggs upp sida för sida. `len` räknar bara sidor som har båda
+    // vyerna; misslyckas något släpps blocket, och `Drop` tar bort det som
+    // hunnit mappas (även en halvfärdig sida med bara den skrivbara vyn).
+    let mut block = JitBlock { rw, rx, len: 0, _not_send: core::marker::PhantomData };
     for i in 0..pages {
         let Some(page) = frame::alloc() else {
-            // Rulla tillbaka det som redan mappats.
-            free(JitBlock { len: (i * PAGE_SIZE) as usize, ..block });
+            drop(block);
             give_back();
             return None;
         };
         if arch::paging::map(rw + i * PAGE_SIZE, page.phys(), PAGE_SIZE, MapFlags::RW).is_err() {
             frame::free_block(page);
-            free(JitBlock { len: (i * PAGE_SIZE) as usize, ..block });
+            drop(block);
             give_back();
             return None;
         }
-        // Vyerna äger sidan nu (tillbaka i `free`, som också tar bort en
-        // halvfärdig sida med bara den skrivbara vyn).
+        // Vyerna äger sidan nu (tillbaka i `release`).
         let phys = page.into_raw();
-        if arch::paging::map(rx + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RX).is_err() {
-            free(JitBlock { len: ((i + 1) * PAGE_SIZE) as usize, ..block });
+        let rx_ok = arch::paging::map(rx + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RX).is_ok();
+        // Sidan räknas med även om bara den skrivbara vyn finns: `release`
+        // tar bort båda vyerna om de finns och lämnar tillbaka sidan.
+        block.len = ((i + 1) * PAGE_SIZE) as usize;
+        if !rx_ok {
+            drop(block);
             give_back();
             return None;
         }
@@ -98,17 +120,29 @@ pub fn alloc(pages: u64) -> Option<JitBlock> {
 }
 
 /// Ta bort båda vyerna och lämna tillbaka minnet (som nollställs vid nästa
-/// allokering). Efter det finns inget alias kvar för granskningen att se.
+/// allokering). Samma sak som att släppa blocket; finns för tydlighetens skull.
 pub fn free(block: JitBlock) {
-    let pages = block.len as u64 / PAGE_SIZE;
-    for i in 0..pages {
-        let rx = arch::paging::unmap(block.rx as u64 + i * PAGE_SIZE);
-        let rw = arch::paging::unmap(block.rw as u64 + i * PAGE_SIZE);
-        if let Some(p) = rw.or(rx) {
-            // SAFETY: sidan lämnades ut med into_raw i `alloc` och båda vyerna
-            // är borta.
-            unsafe { frame::free_raw(p, 0) };
+    drop(block)
+}
+
+impl Drop for JitBlock {
+    /// Efter det finns inget alias kvar för granskningen att se.
+    fn drop(&mut self) {
+        let pages = self.len as u64 / PAGE_SIZE;
+        for i in 0..pages {
+            // Körbara vyn först: ingen kärna ska kunna köra koden medan sidan
+            // fortfarande är skrivbar via den andra vyn och på väg tillbaka.
+            // `unmap` väntar tills alla kärnor glömt sidan (TLB-shootdown).
+            let rx = arch::paging::unmap(self.rx + i * PAGE_SIZE);
+            let rw = arch::paging::unmap(self.rw + i * PAGE_SIZE);
+            if let Some(p) = rw.or(rx) {
+                // SAFETY: sidan lämnades ut med into_raw i `alloc` till just det
+                // här blocket (fälten är privata, DOS-016), och båda vyerna är
+                // borta ur alla kärnors TLB:er.
+                unsafe { frame::free_raw(p, 0) };
+            }
         }
+        self.len = 0;
     }
 }
 
@@ -121,9 +155,26 @@ impl JitBlock {
         if end > self.len {
             return Err(());
         }
-        // SAFETY: [offset, end) ligger inom blockets skrivbara vy (ovan).
-        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), self.rw.add(offset), code.len()) };
-        arch::sync_icache(self.rx as u64 + offset as u64, code.len());
+        // SAFETY: [offset, end) ligger inom blockets skrivbara vy (ovan), som
+        // bara det här blocket äger (privata fält, skapas bara av `alloc`).
+        unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), (self.rw as *mut u8).add(offset), code.len()) };
+        arch::sync_icache(self.rx + offset as u64, code.len());
         Ok(())
+    }
+
+    /// Den skrivbara vyns adress (bara för granskning och test: skriv med `write`).
+    pub fn rw_addr(&self) -> u64 {
+        self.rw
+    }
+
+    /// Den körbara vyns början. Att anropa kod där är `unsafe`: den som gör
+    /// det lovar att blocket inte släpps under anropet.
+    pub fn rx_ptr(&self) -> *const u8 {
+        self.rx as *const u8
+    }
+
+    /// Blockets storlek i byte.
+    pub fn len(&self) -> usize {
+        self.len
     }
 }

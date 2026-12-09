@@ -13,6 +13,9 @@
 //!   (DOS-015). Varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` ska finnas.
 //! - `test=json`         kör alla kommandon med `--json`. Testskriptet
 //!   kontrollerar att utdata är giltig JSON.
+//! - `test=boot_map_fail` felinjektion när sidtabellerna byggs: första
+//!   kodsidan "misslyckas". Godkänt bara om uppstarten stoppas med
+//!   `boot_map_failed` innan CR3 byts (DOS-018).
 //! - `test=crash:<typ>`  framkalla ett fel (samma typer som `crash`). Godkänt
 //!   bara om undantagshanteraren fångar exakt det förväntade felet.
 //!
@@ -35,6 +38,8 @@ const CASE_JSON: u8 = 2;
 const CASE_STRESS: u8 = 3;
 const CASE_PARKED: u8 = 4;
 const CASE_CRASH: u8 = 5;
+/// Utanför krascherna (som räknas uppåt från `CASE_CRASH`).
+const CASE_BOOT_MAP: u8 = 255;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
@@ -55,6 +60,7 @@ pub fn set(value: &str) {
         "json" => CASE_JSON,
         "stress" => CASE_STRESS,
         "parked" => CASE_PARKED,
+        "boot_map_fail" => CASE_BOOT_MAP,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -70,9 +76,15 @@ pub fn active() -> bool {
     CASE.load(Ordering::Relaxed) != 0
 }
 
+/// Ska `paging::init` låtsas att en obligatorisk mappning misslyckas? Bara i
+/// testfallet `boot_map_fail` (DOS-018).
+pub fn boot_map_fault() -> bool {
+    CASE.load(Ordering::Relaxed) == CASE_BOOT_MAP
+}
+
 fn crash_case() -> Option<Crash> {
     let c = CASE.load(Ordering::Relaxed);
-    if c >= CASE_CRASH { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
+    if c >= CASE_CRASH && c != CASE_BOOT_MAP { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
 }
 
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
@@ -274,7 +286,15 @@ pub fn on_panic(info: &core::panic::PanicInfo) {
     }
     line(format_args!("panic {}", info));
     let bug = crate::panic::last_bug();
-    let ok = matches!(crash_case().map(Crash::expected), Some(Expected::Bug(b)) if Some(b) == bug);
+    let expected = if boot_map_fault() {
+        Some(crate::panic::Bug::BootMapFailed)
+    } else {
+        match crash_case().map(Crash::expected) {
+            Some(Expected::Bug(b)) => Some(b),
+            _ => None,
+        }
+    };
+    let ok = expected.is_some() && expected == bug;
     if let Some(b) = bug {
         line(format_args!("crash bug={}", b.code()));
     }

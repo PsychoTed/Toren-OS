@@ -154,7 +154,9 @@ pub fn init(info: &acpi::Info) {
     disable_pic();
 
     let phys = rdmsr(0x1B) & 0x000f_ffff_ffff_f000;
-    LAPIC.store(mm::map_phys(phys, 4096, MapFlags::MMIO) as u64, Ordering::Relaxed);
+    // Utan LAPIC finns ingen timer och inga avbrott: stoppa med tydligt besked.
+    let lapic = mm::map_phys(phys, 4096, MapFlags::MMIO).expect("LAPIC kan inte mappas okachat");
+    LAPIC.store(lapic as u64, Ordering::Relaxed);
     lapic_write(LAPIC_TPR, 0);
     lapic_write(LAPIC_SVR, 0x100 | VEC_SPURIOUS as u32);
 
@@ -167,7 +169,8 @@ pub fn init(info: &acpi::Info) {
 
     // Externa avbrott via I/O APIC till den här processorn.
     if info.ioapic_addr != 0 {
-        IOAPIC.store(mm::map_phys(info.ioapic_addr, 4096, MapFlags::MMIO) as u64, Ordering::Relaxed);
+        let ioapic = mm::map_phys(info.ioapic_addr, 4096, MapFlags::MMIO).expect("I/O APIC kan inte mappas okachat");
+        IOAPIC.store(ioapic as u64, Ordering::Relaxed);
         let me = lapic_read(LAPIC_ID) >> 24;
         route(info, 1, VEC_KEYBOARD, me);
         route(info, 4, VEC_COM1, me);

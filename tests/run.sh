@@ -51,8 +51,11 @@ crash-stack          bios max    2 crash:stack
 crash-yield-locked   bios max    2 crash:yield_locked
 crash-double-free    bios max    2 crash:double_free
 crash-bad-order      bios max    1 crash:bad_order
+crash-switch-state   bios max    2 crash:switch_state
 crash-wx-uefi        uefi max    4 crash:wx
 parked-bios-smp20    bios max   20 parked
+boot-map-fail        bios max    1 boot_map_fail
+boot-map-fail-uefi   uefi max    1 boot_map_fail
 "
 
 # Bygg en ISO per test-värde (bara limine.conf skiljer).

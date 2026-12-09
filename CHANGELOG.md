@@ -5,6 +5,34 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Rättelser efter granskning av 0.3: säkra gränssnitt (DOS-016 till DOS-019, DOS-022)
+- **JIT-blockens ägarskap** (DOS-016): `JitBlock` har privata fält och skapas bara av `jit::alloc`.
+  Säker kod kan inte längre förfalska ett block och få `write` eller `free` att skriva i, avmappa
+  eller frigöra minne som blocket inte äger. Blocket frigörs när det släpps (`Drop`), kan inte
+  kopieras och är varken `Send` eller `Sync`. Frigöringen tar bort den körbara vyn först och väntar
+  på TLB-shootdown innan sidan lämnas tillbaka. Åtkomst via `rw_addr`, `rx_ptr`, `len` och `write`.
+- **`map_phys` returnerar `Result`** (DOS-017) och kontrollerar befintliga mappningar: samma fysiska
+  sida, exakt samma cacheläge, aldrig körbart, minst de begärda rättigheterna. Hela området
+  kontrolleras innan något ändras, och vid fel tas de sidor anropet hunnit mappa bort igen. ACPI
+  hoppar över tabeller som inte går att mappa; LAPIC och I/O APIC stoppar med tydligt besked.
+  Nya felkoder i `MapError`: `Conflict`, `InvalidRange`, `InvalidFlags`. Nytt `paging::mapping`.
+- **Uppstartens sidtabeller** (DOS-018): ett fel i en obligatorisk mappning (kärnans sektioner,
+  HHDM) stoppar uppstarten med `boot_map_failed`, område, adress och fel, innan CR3 byts. Bara en
+  kantsida som redan pekar på samma fysiska adress räknas som tillåten överlappning. Varje sida i
+  kärnans sektioner kontrolleras mot de nya tabellerna före bytet.
+- **Kontextbytets avbrottsläge** (DOS-019): `sync::save`, `sync::restore` och `IrqSaved::FRESH` är
+  borta. I stället `unsafe fn save_for_switch`, `restore_after_switch` och `reset_for_new_thread`
+  med uttryckliga villkor, som bara schemaläggaren använder. `IrqSaved` går inte att skapa eller
+  kopiera utanför `sync`. Anrop med avbrott påslagna stoppar kärnan (`switch_state_misuse`).
+- **Bootladdarens minne** (DOS-022): `frame::add_free` är borttagen. Bara sidor som minneskartan
+  kallar bootladdarens återvinningsbara minne märks vid start och kan återtas, en gång, via
+  `unsafe fn frame::reclaim_bootloader`. Kärnan och allokatorns metadata kan aldrig hamna i de fria
+  listorna. `mm::reclaim_bootloader` är också `unsafe`.
+- **Tester:** nya `tests/compile_fail.sh` (16 kompileringskontroller, först i `make test`), självtesten
+  `jit_ownership` och `map_phys` (med felinjektion), testfallen `crash-switch-state`, `boot-map-fail`
+  och `boot-map-fail-uefi` (21 fall, 28 självtester). `reclaim` kontrollerar märkningen.
+- **Storlek:** kärnan 216 → 220 KiB (kontrollerna och felvägarna), RAM i vila oförändrat.
+
 ## [0.3] – 2026-12-09
 
 Sammanfattning: flera kärnor (SMP, upp till 16) med kärntrådar och schemaläggare, automatiska

@@ -31,6 +31,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "cpu_index", name: Msg::TestCpuIndex, run: test_cpu_index },
     Test { id: "cpu_info", name: Msg::TestCpuInfo, run: test_cpu_info },
     Test { id: "jit_limits", name: Msg::TestJitLimits, run: test_jit_limits },
+    Test { id: "jit_ownership", name: Msg::TestJitOwnership, run: test_jit_ownership },
+    Test { id: "map_phys", name: Msg::TestMapPhys, run: test_map_phys },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "smp", name: Msg::TestSmp, run: test_smp },
@@ -112,9 +114,9 @@ fn test_jit() -> bool {
         crate::mm::jit::free(block);
         return false;
     }
-    let rights_ok = arch::paging::page_rights(block.rw as u64) == Some((true, false))
-        && arch::paging::page_rights(block.rx as u64) == Some((false, true));
-    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx) };
+    let rights_ok = arch::paging::page_rights(block.rw_addr()) == Some((true, false))
+        && arch::paging::page_rights(block.rx_ptr() as u64) == Some((false, true));
+    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx_ptr()) };
     let ran = f() == 42;
     crate::mm::jit::free(block);
     rights_ok && ran
@@ -363,7 +365,8 @@ fn test_jit_limits() -> bool {
     let writes = match jit::alloc(1) {
         Some(b) => {
             let page = PAGE_SIZE as usize;
-            let ok = b.write(page - 1, &[0xC3]).is_ok()
+            let ok = b.len() == page
+                && b.write(page - 1, &[0xC3]).is_ok()
                 && b.write(page, &[0xC3]).is_err()
                 && b.write(page - 1, &[0xC3, 0xC3]).is_err()
                 && b.write(usize::MAX, &[0xC3]).is_err();
@@ -375,14 +378,91 @@ fn test_jit_limits() -> bool {
     // Ett vägrat försök tar inget adressutrymme: nästa block hamnar direkt
     // efter det förra (ett block om 1 sida + skyddssida).
     let Some(a) = jit::alloc(1) else { return false };
-    let a_rw = a.rw as u64;
+    let a_rw = a.rw_addr();
     jit::free(a);
     let _ = jit::alloc(0);
     let _ = jit::alloc(jit::MAX_PAGES + 1);
     let Some(c) = jit::alloc(1) else { return false };
-    let next_ok = c.rw as u64 == a_rw + 2 * PAGE_SIZE;
+    let next_ok = c.rw_addr() == a_rw + 2 * PAGE_SIZE;
     jit::free(c);
     sizes && range && refused && writes && next_ok
+}
+
+/// JIT-blockets ägarskap (DOS-016): att förfalska eller kopiera ett block
+/// testas vid kompilering (`tests/compile_fail.sh`). Här: att släppa blocket
+/// lämnar tillbaka exakt dess sidor, tar bort båda vyerna och lämnar inga
+/// alias kvar.
+fn test_jit_ownership() -> bool {
+    use crate::mm::{PAGE_SIZE, frame, jit};
+    // Ett block kan behöva nya sidtabeller (blocken läggs efter varandra från
+    // en slumpad start, och korsar ibland en 2 MiB-gräns). Tabellerna frigörs
+    // aldrig och räknas för sig.
+    let tables = || arch::paging::stats().0;
+    let (_, free_before) = frame::stats();
+    let tables_before = tables();
+    let Some(b) = jit::alloc(4) else { return false };
+    let new_tables = tables() - tables_before;
+    let (_, free_during) = frame::stats();
+    let (rw, rx) = (b.rw_addr(), b.rx_ptr() as u64);
+    let mapped = (0..4).all(|i| {
+        arch::paging::page_rights(rw + i * PAGE_SIZE) == Some((true, false))
+            && arch::paging::page_rights(rx + i * PAGE_SIZE) == Some((false, true))
+    });
+    let len_ok = b.len() == 4 * PAGE_SIZE as usize;
+    drop(b);
+    let (_, free_after) = frame::stats();
+    let gone = (0..4).all(|i| {
+        arch::paging::translate(rw + i * PAGE_SIZE).is_none() && arch::paging::translate(rx + i * PAGE_SIZE).is_none()
+    });
+    mapped && len_ok && gone && free_during + 4 + new_tables == free_before && free_after + new_tables == free_before
+        && arch::paging::audit().jit_aliases == 0
+}
+
+/// `map_phys` (DOS-017): fel returneras, befintliga mappningar kontrolleras
+/// (cacheläge exakt, rättigheter, fysisk adress), och ett misslyckat anrop
+/// lämnar inget halvfärdigt efter sig (felinjektion).
+fn test_map_phys() -> bool {
+    use crate::mm::{self, MapError, MapFlags, PAGE_SIZE, frame, hhdm_offset, map_phys};
+    // Ett fysiskt område långt utanför RAM i QEMU (256 GiB), som bara mappas,
+    // aldrig läses.
+    let base: u64 = 256 << 30;
+    let page = |i: u64| base + i * PAGE_SIZE;
+    let mapped = |p: u64| arch::paging::mapping(p + hhdm_offset());
+    if (0..8).any(|i| mapped(page(i)).is_some()) {
+        return false;
+    }
+    let mut ok = true;
+    // 1. Ny okachad mappning, och samma igen.
+    ok &= map_phys(page(1), PAGE_SIZE, MapFlags::MMIO).is_ok();
+    ok &= mapped(page(1)) == Some((page(1), MapFlags::MMIO));
+    ok &= map_phys(page(1), 8, MapFlags::MMIO).ok() == Some(mm::phys_to_virt(page(1)));
+    // 2. Samma sida som cachebar: vägras, och mappningen är oförändrad.
+    ok &= matches!(map_phys(page(1), PAGE_SIZE, MapFlags::READ), Err(MapError::Conflict));
+    // 3. Ett område där en sida är i konflikt: inget mappas (kontroll först).
+    ok &= matches!(map_phys(page(0), 2 * PAGE_SIZE, MapFlags::READ), Err(MapError::Conflict));
+    ok &= mapped(page(0)).is_none();
+    // 4. Fel mitt i (felinjektion vid andra nya sidan): det här anropets sidor
+    //    tas bort igen, den befintliga (sida 1) rörs inte.
+    let r = mm::with_map_phys_failure(1, || map_phys(page(0), 3 * PAGE_SIZE, MapFlags::MMIO));
+    ok &= matches!(r, Err(MapError::OutOfMemory));
+    ok &= mapped(page(0)).is_none() && mapped(page(2)).is_none();
+    ok &= mapped(page(1)) == Some((page(1), MapFlags::MMIO));
+    let r = mm::with_map_phys_failure(2, || map_phys(page(4), 3 * PAGE_SIZE, MapFlags::MMIO));
+    ok &= matches!(r, Err(MapError::OutOfMemory)) && (4..7).all(|i| mapped(page(i)).is_none());
+    // 5. RAM (cachebart i HHDM): okachat vägras, läsning godtas.
+    let Some(b) = frame::alloc() else { return false };
+    ok &= matches!(map_phys(b.phys(), PAGE_SIZE, MapFlags::MMIO), Err(MapError::Conflict));
+    ok &= map_phys(b.phys(), PAGE_SIZE, MapFlags::READ).is_ok();
+    frame::free_block(b);
+    // 6. Ogiltiga anrop.
+    ok &= matches!(map_phys(page(0), 0, MapFlags::READ), Err(MapError::InvalidRange));
+    ok &= matches!(map_phys(u64::MAX - 10, 100, MapFlags::READ), Err(MapError::InvalidRange));
+    ok &= matches!(map_phys(1 << 52, PAGE_SIZE, MapFlags::READ), Err(MapError::InvalidRange));
+    ok &= matches!(map_phys(page(0), PAGE_SIZE, MapFlags::RX), Err(MapError::InvalidFlags));
+    ok &= matches!(map_phys(page(0), PAGE_SIZE, MapFlags { user: true, ..MapFlags::READ }), Err(MapError::InvalidFlags));
+    // Städa: sida 1 är den enda som ska finnas kvar.
+    ok &= arch::paging::unmap(page(1) + hhdm_offset()) == Some(page(1));
+    ok && (0..8).all(|i| mapped(page(i)).is_none())
 }
 
 fn test_timer() -> bool {
@@ -791,7 +871,26 @@ fn test_reclaim() -> bool {
     let reclaimable = if freed { pages(MEMMAP_BOOTLOADER_RECLAIMABLE) } else { 0 };
     // Allokatorns metadata tas från användbart minne, därför "nästan".
     let expected = pages(MEMMAP_USABLE) + reclaimable;
-    limine::reclaimed()
+    // DOS-022: kärnans egen kod är aldrig något allokatorn kan få, ett andra
+    // återtagande lägger inte till något, och bootladdarens sidor är antingen
+    // återtagna eller fortfarande märkta (parkerade kärnor).
+    use crate::mm::frame::{self, PageState};
+    let code = test_reclaim as *const () as u64;
+    let kernel_ok = arch::paging::translate(code).is_some_and(|(p, _)| frame::page_state(p) == PageState::Unmanaged);
+    // SAFETY: allt återvinningsbart är redan återtaget (eller hålls kvar för
+    // parkerade kärnor och är då märkt `Reclaimable`, vilket kontrolleras
+    // nedan i stället): när `freed` är sant finns inga sådana sidor kvar, och
+    // anropet lägger inte till något.
+    let again = if freed { unsafe { frame::reclaim_bootloader() } } else { 0 };
+    let marks_ok = map.iter().filter(|e| e.kind == MEMMAP_BOOTLOADER_RECLAIMABLE && e.length >= crate::mm::PAGE_SIZE).all(|e| {
+        let first = crate::mm::align_up(e.base, crate::mm::PAGE_SIZE);
+        let st = frame::page_state(first);
+        if freed { st != PageState::Reclaimable && st != PageState::Unmanaged } else { st == PageState::Reclaimable }
+    });
+    kernel_ok
+        && again == 0
+        && marks_ok
+        && limine::reclaimed()
         && crate::mm::reclaimed_bytes() == reclaimable * crate::mm::PAGE_SIZE
         && total <= expected
         && total + 64 >= expected
@@ -860,6 +959,9 @@ pub enum Crash {
     DoubleFree,
     /// Frigör ett block med fel storlek: upptäcks och stoppas (DOS-008).
     BadOrder,
+    /// Rör kontextbytets avbrottsläge med avbrott påslagna: upptäcks och
+    /// stoppas (DOS-019).
+    SwitchState,
 }
 
 /// Vilket fel kärnan ska rapportera för en framkallad krasch.
@@ -888,7 +990,7 @@ pub fn reason_code(reason: Msg) -> &'static str {
 }
 
 impl Crash {
-    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder];
+    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -901,6 +1003,7 @@ impl Crash {
             Crash::YieldLocked => "yield_locked",
             Crash::DoubleFree => "double_free",
             Crash::BadOrder => "bad_order",
+            Crash::SwitchState => "switch_state",
         }
     }
 
@@ -918,6 +1021,7 @@ impl Crash {
             Crash::YieldLocked => Expected::Bug(crate::panic::Bug::ScheduleWithLock),
             Crash::DoubleFree => Expected::Bug(crate::panic::Bug::FrameDoubleFree),
             Crash::BadOrder => Expected::Bug(crate::panic::Bug::FrameInvalid),
+            Crash::SwitchState => Expected::Bug(crate::panic::Bug::SwitchStateMisuse),
         }
     }
 }
@@ -963,6 +1067,11 @@ pub fn trigger(crash: Crash) {
                     crate::mm::frame::free_raw(phys, 0);
                 }
             }
+        }
+        Crash::SwitchState => {
+            // SAFETY: avsiktligt fel (avbrotten är påslagna), för att visa att
+            // det upptäcks innan räknaren ändras.
+            unsafe { crate::sync::reset_for_new_thread() };
         }
         Crash::BadOrder => {
             if let Some(p) = crate::mm::frame::alloc_block(1) {

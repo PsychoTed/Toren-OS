@@ -196,6 +196,8 @@ messages! {
     TestCpuIndex { en: "Per-CPU state: valid index, no wraparound", sv: "Per-CPU-tillstånd: giltigt index, ingen modulo" }
     TestCpuInfo { en: "CPU info: registered once, topology unknown, capacity 1024", sv: "CPU-uppgifter: registrerade en gång, okänd topologi, kapacitet 1024" }
     TestJitLimits { en: "JIT: size and range limits", sv: "JIT: storleks- och områdesgränser" }
+    TestJitOwnership { en: "JIT: block ownership, release returns all pages", sv: "JIT: blockets ägarskap, frigöring lämnar tillbaka alla sidor" }
+    TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }
     TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }
     TestThreads { en: "Threads: run, yield, sleep, preempt, exit", sv: "Trådar: kör, lämnar, sover, avbryts, avslutas" }

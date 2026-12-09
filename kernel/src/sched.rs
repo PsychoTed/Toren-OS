@@ -340,7 +340,9 @@ fn spawn_inner(
 pub extern "C" fn thread_entry(arg: u64) -> ! {
     // En ny tråd har inga avbrottsskydd (den gamla trådens läge är sparat på
     // dess egen stack).
-    sync::restore(sync::IrqSaved::FRESH);
+    // SAFETY: det första en ny tråd gör, med avbrott avstängda (init_stack);
+    // tråden som körde innan sparade sitt läge i `schedule_locked`.
+    unsafe { sync::reset_for_new_thread() };
     finish_switch();
     context::enable_interrupts();
     // SAFETY: arg kommer från Box::into_raw i spawn_inner och används en gång.
@@ -473,12 +475,15 @@ fn schedule_locked() {
     let old = &mut s.at(cur).rsp as *mut u64;
     let new = s.at(next).rsp;
     // Avbrottsnästlingen hör till tråden: spara den på vår egen stack.
-    let irq = sync::save();
+    // SAFETY: schemaläggaren, avbrott avstängda, omedelbart före bytet;
+    // återställs nedan när tråden körs igen.
+    let irq = unsafe { sync::save_for_switch() };
     // SAFETY: `old` pekar in i en plats som ligger kvar (on_cpu skyddar den
     // mot reap), och `new` är sparad av switch/init_stack.
     unsafe { context::switch(old, new) };
     // Här fortsätter `cur` när någon kärna byter tillbaka till den.
-    sync::restore(irq);
+    // SAFETY: direkt efter bytet tillbaka, med värdet tråden själv sparade.
+    unsafe { sync::restore_after_switch(irq) };
     finish_switch();
 }
 

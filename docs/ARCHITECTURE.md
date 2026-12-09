@@ -140,6 +140,7 @@ Regler för all kod i kärnan (`kernel/src/sync.rs`):
 | Ingen frivillig schemaläggning (`yield_now`, `sleep_ms`, `exit`) med ett lås hållet | räknaren måste vara noll, annars stoppas kärnan (`schedule_with_lock`) | `crash:yield_locked` |
 | Per-CPU-tillstånd delas aldrig mellan kärnor | kärnindex kontrolleras mot `MAX_CPUS` (16), ingen modulo. Ett index utanför stoppar kärnan (`cpu_index_out_of_range`). SMP-starten får inte starta fler kärnor än så (DOS-012) | självtest `cpu_index` |
 | Avbrottsläget hör till tråden | sparas på trådens stack vid trådbyte, nollställs för nya trådar | alla trådtester |
+| Avbrottsräknaren kan inte nollställas eller skrivas över av säker kod (DOS-019) | `save_for_switch`, `restore_after_switch` och `reset_for_new_thread` är `unsafe` med uttryckliga villkor och används bara av schemaläggaren; `IrqSaved` går inte att skapa, kopiera eller klona utanför `sync`, och det finns ingen konstant för "inga skydd". Anrop med avbrott påslagna stoppar kärnan (`switch_state_misuse`) | `tests/compile_fail.sh`, `crash:switch_state` |
 | Ingen allokering med avbrott avstängda i schemaläggaren | förallokerad trådtabell | granskning |
 | Ingen läsning av låst data utan lås | `Mutex::peek` finns inte längre, felhanteraren läser atomiska fält | granskning |
 | Schemaläggarens data delas säkert mellan kärnor (DOS-003) | spinnlås + lokala avbrott av, hålls över trådbytet, `on_cpu` | självtest `smp`, `spawn_smp`, `stress-bios` |
