@@ -377,6 +377,31 @@ Fuzzmålen `tree_ops` (värden i lövet och i datablock, intervall), `forged_tre
 godtyckliga datapekare) och `mount_damaged` (skadade datablock: fel tillåtet bara för
 datavärden, aldrig fel innehåll) täcker detsamma.
 
+**Filer** (steg 7b, `dfs/tests/fs.rs`):
+
+- `files_match_model` (proptest, max 64 fall): skapa, skriva, korta av, läsa, ta bort,
+  bekräfta och montera om, med alla styckstorlekar (4–128 KiB), mot en modell.
+- `create_write_read_reopen`, `reads_past_end_and_partial`, `errors`: grundfall, läsning vid och
+  efter slutet, gränsen 2^62 och ogiltiga styckstorlekar.
+- `sparse_files_and_zero_chunks`: en skrivning vid 1 TiB lagrar ett stycke; hål läses som nollor;
+  avslutande nollor lagras inte och ett stycke med bara nollor tas bort.
+- `small_chunks_inline_large_in_data_blocks`, `truncate_shrink_then_grow_gives_zeros`,
+  `remove_object_frees_everything` (borttagning läser inte datat och allt utrymme kommer
+  tillbaka).
+- `invalid_inode_and_chunk_are_errors`, `inode_layout_matches_spec`: manipulerade inoder, för
+  långa stycken och en trasig huvudpost ger fel; inodens byte-positioner låses mot
+  DFS_FORMAT.md.
+- `power_cut_at_every_point_with_files`: strömavbrott vid varje anrop under skrivningar,
+  avkortning och borttagning med TRIM.
+- `write_amplification_for_files`: fil på 16 MiB, sekventiellt 1,03x; slumpade 4 KiB-skrivningar
+  31x med 128 KiB-stycken och 4,8x med 4 KiB-stycken (december 2026), med budget och kravet att
+  små stycken ger minst fyra gånger lägre förstärkning vid slumpade skrivningar.
+
+Kontrollerat med avsiktliga fel: avkortning som lämnar kvar slutet av ett stycke eller tar bort
+hela stycket, en snabbväg som tappar slutet av ett stycke, borttagning som lämnar datat,
+huvudposten som aldrig skrivs och ingen kontroll av styckets längd. Varje fel fäller minst ett
+test. Fuzzmålet `fs_ops` gör samma operationer på en liten enhet så att utrymmet tar slut.
+
 ## Unsafe-granskning (K5)
 
 - Varje modul som innehåller `unsafe` listas i `docs/UNSAFE.md` (skapas i v0.3) med motivering.

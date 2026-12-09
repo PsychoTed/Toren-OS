@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc db10a1f70edd21a34989650f463ee8c39e71a037411457fa8e734fa7207811d7 # shrinks to ops = [Create { log2: 12 }, Create { log2: 16 }, Write { file: 1, pos: 197509, len: 1996, seed: 5460572 }, Truncate { file: 1, size: 196609 }, Truncate { file: 1, size: 197510 }], trim = false
+cc 8c58ab7e554b6e64eb4e160ad784be5c327544b06eeac6f0cf44e04e855a3301 # shrinks to ops = [Create { log2: 12 }, Write { file: 0, pos: 221880, len: 43036, seed: 0 }, Truncate { file: 0, size: 221881 }], trim = false
+cc 2c5afb74ccc0314045e4b68bb3f9b47c96826c11e5a6e80993a4621de11bc955 # shrinks to ops = [Create { log2: 13 }, Commit, Reopen, Write { file: 0, pos: 0, len: 1, seed: 0 }, Create { log2: 12 }, Write { file: 0, pos: 1, len: 0, seed: 0 }], trim = false

@@ -759,17 +759,20 @@ fn get_in<D: BlockDevice>(
     }
 }
 
-/// Lägger alla poster med nyckel i `[lo, hi]` i `out`, i ordning, tills `out` har `limit`
-/// poster. Barn utanför intervallet läses inte.
+/// Anropas för varje post i ett intervall; `Ok(false)` avbryter.
+type Visitor<'a, D> = dyn FnMut(&mut D, &mut Reads, Key, &Val) -> Result<bool, TreeError> + 'a;
+
+/// Besöker posterna med nyckel i `[lo, hi]` i ordning tills `visit` returnerar `false`.
+/// Barn utanför intervallet läses inte. Returnerar `false` när inget mer ska besökas (gränsen
+/// nådd eller besöket avbrutet).
 fn range_in<D: BlockDevice>(
     dev: &mut D,
     c: &Child,
     lo: Key,
     hi: Key,
-    limit: usize,
-    out: &mut Vec<(Key, Vec<u8>)>,
     stats: &mut Reads,
-) -> Result<(), TreeError> {
+    visit: &mut Visitor<'_, D>,
+) -> Result<bool, TreeError> {
     let loaded;
     let node: &Node = match c {
         Child::Dirty(n) => n,
@@ -782,25 +785,22 @@ fn range_in<D: BlockDevice>(
         Entries::Leaf(e) => {
             let start = e.partition_point(|x| x.0 < lo);
             for (k, v) in &e[start..] {
-                if *k > hi || out.len() >= limit {
-                    break;
+                if *k > hi || !visit(dev, stats, *k, v)? {
+                    return Ok(false);
                 }
-                let bytes = materialize(dev, v, stats)?;
-                out.push((*k, bytes));
             }
         }
         Entries::Interior(e) => {
             // Barn i täcker nycklarna från e[i].0 till (men inte med) e[i + 1].0.
             let first = if lo < e[0].0 { 0 } else { child_index(e, lo) };
             for (_, child) in e[first..].iter().take_while(|x| x.0 <= hi) {
-                if out.len() >= limit {
-                    break;
+                if !range_in(dev, child, lo, hi, stats, visit)? {
+                    return Ok(false);
                 }
-                range_in(dev, child, lo, hi, limit, out, stats)?;
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Delar en nod som inte ryms i ett block. Returnerar högerhalvan och dess minsta nyckel.
@@ -1064,6 +1064,34 @@ impl<D: BlockDevice> Tree<D> {
         limit: usize,
     ) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
         let mut out = Vec::new();
+        if limit > 0 {
+            self.visit_range(lo, hi, &mut |dev, stats, k, v| {
+                out.push((k, materialize(dev, v, stats)?));
+                Ok(out.len() < limit)
+            })?;
+        }
+        Ok(out)
+    }
+
+    /// Nycklarna i `[lo, hi]`, i ordning, högst `limit` stycken. Datablock läses inte (för att
+    /// t.ex. ta bort en fils innehåll utan att läsa det).
+    pub fn range_keys(&mut self, lo: Key, hi: Key, limit: usize) -> Result<Vec<Key>, TreeError> {
+        let mut out = Vec::new();
+        if limit > 0 {
+            self.visit_range(lo, hi, &mut |_, _, k, _| {
+                out.push(k);
+                Ok(out.len() < limit)
+            })?;
+        }
+        Ok(out)
+    }
+
+    fn visit_range(
+        &mut self,
+        lo: Key,
+        hi: Key,
+        visit: &mut Visitor<'_, D>,
+    ) -> Result<(), TreeError> {
         if let Some(c) = &self.root
             && lo <= hi
         {
@@ -1072,12 +1100,11 @@ impl<D: BlockDevice> Tree<D> {
                 c,
                 lo,
                 hi,
-                limit,
-                &mut out,
                 &mut self.stats,
+                visit,
             )?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Alla nycklar och värden i ordning (för tester och `dfs-recovery`).
