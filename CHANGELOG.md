@@ -15,6 +15,11 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - **Trådar i processer:** högst 16 per process; `exit` avslutar alla trådar (de övriga vid nästa
   systemanrop eller avbrott i användarläge).
 - **Tester:** 38 självtester (`user_io`, `user_mem`).
+- **Rättat (CI-fel i `ap-alloc-fail`):** `sched::reap` räknade ned `REAPING` innan den städade
+  tråden släpptes. Höll tråden den sista `Arc<Process>` frigjordes adressrymden först efteråt, så
+  `wait_threads` på en annan kärna kunde mäta minnet för tidigt (självtestet `user_smp` underkänt).
+  Tråden släpps nu först. Bekräftat genom att förlänga fönstret: med gamla ordningen underkänns
+  `user_smp`, `user_mode`, `user_mem` och `address_space_smp` varje gång, med den nya inga.
 - **Storlek:** kärnan 252 → 256 KiB, exakt på den gamla hårda gränsen. **Budgeten reviderad**
   (Johns beslut): `kernel_kib` mjuk 300, hård 384 KiB (var 230/256). RAM-gränserna oförändrade.
 

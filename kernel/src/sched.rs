@@ -623,6 +623,11 @@ pub fn reap() {
         if let Some(stack) = t.stack.take() {
             mm::stack::free(stack);
         }
+        // Hela tråden släpps innan räknaren går ned: den kan hålla den sista
+        // `Arc<Process>`, och då frigörs adressrymden (sidor och sidtabeller)
+        // här. Släpptes den efter `fetch_sub` kunde `wait_threads` på en annan
+        // kärna se allt städat medan minnet ännu inte var tillbaka.
+        drop(t);
         REAPING.fetch_sub(1, Ordering::AcqRel);
     }
 }
