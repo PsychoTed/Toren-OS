@@ -5,6 +5,17 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### DFS: blockenheter och simulerade strömavbrott (steg 2)
+- `dfs::dev`: gränssnittet `BlockDevice` med ett uttryckligt, svagt kontrakt (beständigt först
+  efter flush, valfri ordning mellan flush, rivna sektorer, ospecificerat innehåll efter TRIM),
+  `MemDevice` i RAM och `CountingDevice` som räknar I/O och skrivförstärkning (i tusendelar).
+- `dfs::dev::sim`: `CrashDevice` (skrivcache, strömavbrott vid valt anrop, avbilder med valfri
+  ordning och rivna sektorer), `FaultDevice` (läsfel, skrivfel, tysta bitflippar) och `SimRng`
+  (deterministisk, bara för tester).
+- Tester (`dfs/tests/dev.rs`, 11 st.): samma kontrakt för alla enheter, simulatorn mot en
+  oberoende modell med slumpade arbetslaster och avbrott, och krav på att varje tillåten version och
+  rivna block verkligen förekommer. TESTING.md beskriver simuleringen.
+
 ### DFS: diskformat v0 och biblioteket `dfs/` (första steget)
 - Nytt fristående crate `dfs/` (`no_std` + `alloc`, `std`-läge för tester), helt utan `unsafe`
   (`#![forbid(unsafe_code)]`). Inte en del av kärnan än (integration i 0.8, ADR-0010).
