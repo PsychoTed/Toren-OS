@@ -23,7 +23,7 @@ inte när koden "fungerar på min maskin".
 | 0.5 | Capability-system, IPC och processisolering ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Skalet och översättningarna flyttar ut ur kärnan. `cap list`. **Krav: capability-budget per process** (CAPABILITIES.md) | |
 | 0.6 | Drivrutiner i användarläge, delat minne som capability, IOMMU (QEMU `intel-iommu`). Rhai i användarläge med resursgränser | |
 | 0.7 | virtio-blk i användarläge, grundläggande persistent lagring (läsa DFS-avbilder skapade på Linux) | |
-| 0.8 | Integration av det separat utvecklade och testade DFS: läs/skriv, ögonblicksbilder, kryptering, nyckelhierarki, återställningsnyckel vid installation, låsklasser L0–L4 och `lock status` (ADR-0018), `kopior` och spegling | |
+| 0.8 | Integration av det separat utvecklade och testade DFS: läs/skriv, ögonblicksbilder, kryptering, nyckelhierarki, återställningsnyckel vid installation | |
 | 0.9 | Verifierad boot, signerade uppdateringar, A/B med installerad/bekräftad/lägsta version, anti-rollback, signerad kryptopolicy, återställningsläge ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md)) | |
 | 0.10 | Grundläggande nätverk (virtio-net, TCP/IP i användarläge, TLS med hybrid PQ) | |
 | 0.11 | aarch64 i QEMU `virt`, sedan Raspberry Pi 5 | |

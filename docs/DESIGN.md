@@ -18,7 +18,8 @@ en princip kräver en ADR som förklarar varför.
 
 1. **Din data är din.** Användaren håller nyckeln, inte tillverkaren och inte systemet. Data ska gå att
    läsa även om Disruption OS slutar utvecklas (öppet dokumenterat format, fristående
-   återställningsverktyg).
+   återställningsverktyg). Det finns inga bakdörrar och ingen nyckeldeposition, och inget skydd
+   försvagas för att det skulle kunna missbrukas. Systemet byggs för användarens rätt till privatliv.
 2. **Alltid återställbart, så långt det går.** Systemet ska kunna rullas tillbaka till ett känt läge.
    Gränserna för det löftet står uttryckligen i [SECURITY_MODEL.md](SECURITY_MODEL.md).
 3. **Minsta möjliga privilegium.** Ingen kod får mer åtkomst än den uttryckligen fått, och inget
@@ -31,9 +32,6 @@ en princip kräver en ADR som förklarar varför.
    kryptografi som används (`crypto status`).
 7. **Fel isoleras, de sprids inte.** En komponent som slutar fungera ska påverka så liten del av
    systemet som möjligt. Kraschar ljudet förlorar du ljudet, inte datorn eller dokumentet.
-8. **Inga bakdörrar, ingen försvagning.** Systemet byggs för användarens rätt till privatliv och till
-   sin egen data. Ingen huvudnyckel, ingen nyckeldeposition, ingen dold väg in, och inget skydd
-   försvagas för att det kan missbrukas ([ADR-0017](adr/0017-inga-bakdorrar.md)).
 
 Och en arbetsregel som följer av dem: **verifiera fundamentet innan nästa funktion byggs ovanpå.**
 Rust ger ett försprång, inte ett bevis. Se [TESTING.md](TESTING.md).

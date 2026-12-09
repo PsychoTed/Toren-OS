@@ -95,39 +95,54 @@ granska. Signaturstorlek totalt cirka 34 KB per signerat objekt.
 ### Nyckelplatser och flyttbarhet
 
 Varje inpackad kopia av huvudnyckeln ligger i en **nyckelplats** (key slot). Platserna är oberoende av
-varandra, och vilken som helst av dem räcker:
+varandra, och vilken som helst av dem räcker.
 
-| Plats | Skyddas av | Krav |
-|---|---|---|
-| Lösenord | Argon2id | Alltid |
-| Återställning | HKDF-SHA-384 av 24 ord | Alltid |
-| TPM + PIN | TPM (begränsar gissningar) | Valfri. **Aldrig den enda platsen** |
-| Bärbar nyckel | Nyckelfil på USB, FIDO2 `hmac-secret`, eller ML-KEM-1024 + X25519 mot en hårdvarunyckel | Valfri |
-
-- **Disken ska gå att flytta till en annan dator.** Ingenting som behövs för att låsa upp eller
-  verifiera disken får vara bundet till den första datorns TPM. TPM-platsen är en bekvämlighet, och
-  installationen vägrar skapa en disk där den är den enda vägen in.
+- **Återställningsnyckeln (256 bitar, 24 ord) är hårdvaruoberoende och finns alltid.** Den fungerar på
+  vilken dator som helst och i `dfs-recovery`, utan TPM, utan Secure Boot och utan Disruption OS.
+- **TPM + PIN är en bekvämlighet, aldrig den enda vägen in.** Ingenting som behövs för att låsa upp eller
+  verifiera disken får vara bundet till den första datorns TPM, så att disken kan flyttas.
+- En bärbar nyckel (nyckelfil på USB eller FIDO2 `hmac-secret`) kan bli ytterligare en plats senare.
 - Varje nyckelplats är AEAD-krypterad med platsens metadata (typ, `alg_id`, Argon2id-parametrar,
-  volym-UUID) som associerad data. Den som ändrar parametrarna på disken får bara en misslyckad
-  upplåsning, aldrig en svagare.
-- **Asymmetrisk krypto behövs bara där någon ska kunna kryptera utan hemligheten:** bärbar
-  hårdvarunyckel och låsklass L3. Lösenords- och återställningsplatsen är redan kvantsäkra (Argon2id,
-  HKDF och AES-256), och ML-KEM där vore bara mer kod att granska.
+  volym-UUID) som associerad data. Den som ändrar parametrarna på disken får en misslyckad upplåsning,
+  inte en svagare.
+- Lösenords- och återställningsplatsen är redan kvantsäkra (Argon2id, HKDF, AES-256). Asymmetrisk
+  krypto (ML-KEM) behövs bara där någon ska kunna kryptera utan att ha hemligheten.
 
-### Låsklasser: när nycklar finns i RAM
+### Låsning: framtida designkoncept
 
-Användaren styr inte bara vem som får läsa en volym utan också **när** den alls går att avkryptera.
-Varje volym har en låsklass (L0 System, L1 Efter inloggning, L2 Bara upplåst, L3 Skriv när låst,
-L4 Valv). Beslut och gränser: [ADR-0018](adr/0018-lasklasser.md). Regler för nyckelhierarkin:
+**Inte beslutat, inte byggt och ingen säkerhetsgaranti.** Idén (John, 2026-12-09): användaren ska
+inte bara styra *vem* som får läsa data (capabilities), utan också *när* datan alls är kryptografiskt
+tillgänglig. Tre koncept att utreda inför DFS-integrationen:
 
-- **Huvudnyckeln nollställs direkt efter inloggning.** Den finns bara i RAM medan volymnycklarna packas
-  upp. Annars kunde den som läser RAM packa upp L2-nycklarna igen efter låsning.
-- Volymnycklar i L2 och L4 nollställs vid låsning, tillsammans med transaktionsundernycklar och
-  expanderade AES-rundnycklar. Upplåsning kräver en nyckelplats igen.
-- L3-volymer har ett nyckelpar (ML-KEM-1024 + X25519). Filer som skapas medan skärmen är låst får en
-  slumpad filnyckel som kapslas in mot den publika nyckeln.
-- Nyckelsidor får aldrig hamna i växlingsfil eller vilolägesavbild, och nollställs med `zeroize`.
-- Inga bakdörrar och ingen nyckeldeposition: [ADR-0017](adr/0017-inga-bakdorrar.md).
+| Koncept | Vad som händer | Förebild |
+|---|---|---|
+| **Standard Lock** | Skärmen låses. Nycklarna för användarens vanliga domäner finns kvar i RAM, så bakgrundsarbete kan fortsätta | Vanligt skärmlås, Apple klass C [13] |
+| **Vault Lock** | Nycklarna för utvalda krypteringsdomäner (t.ex. en volym med dokument) nollställs vid låsning. Upplåsning kräver en nyckelplats igen | Apple klass A, som kastar klassnyckeln strax efter låsning [13] |
+| **Secure Logout** | Alla användarens nycklar nollställs, användarens processer avslutas och filsystemets cache töms. Samma läge som före inloggning | Android före första upplåsning (BFU) [14], GrapheneOS automatiska omstart [15] |
+
+Krav om konceptet byggs:
+
+- **Oberoende krypteringsdomäner ska kunna låsas utan att någon kvarvarande nyckel kan öppna dem igen.**
+  Ligger huvudnyckeln (eller någon annan nyckel som packar in domänens nyckel) kvar i RAM, är låsningen
+  meningslös: den som läser RAM packar bara upp domännyckeln igen. Huvudnyckeln får därför inte finnas
+  kvar i RAM efter inloggning, eller så måste låsbara domäner packas in av en nyckel som själv nollställs.
+- Låsning ska vara en sekvens i användarläge (sessionstjänst, nyckeltjänst, DFS), inte logik i kärnan.
+  Kärnan bidrar med frysning av processer och återkallelse av capabilities (mikrokärna, ADR-0003).
+- Nollställning måste överleva kompilatorn (`zeroize`) och omfatta kopior, t.ex. expanderade
+  AES-rundnycklar. Det ska testas, inte antas.
+
+Begränsningar, som ska stå i gränssnittet:
+
+- **Processfrysning och nyckelradering tar inte bort data som redan är dekrypterad.** Det ett program
+  har läst finns kvar i programmets minne, i delat minne och i grafikkortets VRAM (texturer, bildbuffertar)
+  tills programmet avslutas och minnet skrivs över. Samma gräns som för återkallelse av capabilities
+  (CAPABILITIES.md).
+- Skydd mot DMA-angrepp förutsätter IOMMU (MEMORY.md). Skydd mot kylda minnen förutsätter
+  minneskryptering (SME/TME), som inte finns än.
+- Medan skärmen är upplåst skyddar inget av detta mot kod som kör som användaren.
+- Program och nätverkssessioner kan bete sig oväntat när de fryses.
+
+Inga bakdörrar och ingen försvagning av låsning för att den kan missbrukas (princip 1 i DESIGN.md).
 
 ## Krav från dag ett
 
@@ -187,8 +202,8 @@ allt därefter med vårt eget format. Firmwarens RSA-steg är den svaga länken,
 - Räcker SLH-DSA-SHA2-192s för boot-komponenter (hälften så stora signaturer), med 256s bara för rotnyckeln?
 - Ska nätverksidentiteter (TLS-klientcertifikat, SSH) följa samma kombination eller standardernas?
 - HQC (utvald av NIST mars 2025, FIPS på gång [12]) som andra nyckelutväxlingsfamilj när standarden finns.
-- Snabb upplåsning av L2 (biometri, kort PIN) utan TPM: går det utan att försvaga ADR-0018? Utan
-  hårdvara som begränsar gissningar är svaret troligen nej.
+- Låsning (ovan): ska Vault Lock gälla volymer eller kataloger? Går snabb upplåsning (biometri, kort PIN)
+  utan TPM utan att försvaga kravet på oberoende domäner? Troligen inte.
 
 ## Källor
 
@@ -204,3 +219,6 @@ allt därefter med vårt eget format. Firmwarens RSA-steg är den svaga länken,
 10. RFC 10024 (aug 2026), https://datatracker.ietf.org/doc/rfc10024/
 11. Raspberry Pi, Security architecture, https://www.raspberrypi.com/documentation/security/security-architecture.html
 12. NIST, HQC, https://csrc.nist.gov/News/2025/hqc-announced-as-a-4th-round-selection
+13. Apple Platform Security, Data Protection classes, https://support.apple.com/guide/security/secb010e978a/web
+14. Android, File-based encryption, https://source.android.com/docs/security/features/encryption/file-based
+15. GrapheneOS automatisk omstart (sekundärkälla), https://dev.to/onsen/grapheneos-protecting-your-locked-device-from-data-extraction-1bj1
