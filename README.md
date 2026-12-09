@@ -9,6 +9,18 @@ kommandon finns med både DOS- och Linux-namn.
 
 ## Vad som finns
 
+**Nytt i 0.3** (detaljer i [CHANGELOG.md](CHANGELOG.md) och [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+- **Flera kärnor (SMP)**, upp till 16, med kärntrådar och en gemensam schemaläggare. Kärnor utöver 16
+  parkeras. Sidtabellerna, låsen och TLB-shootdowns är byggda för samtidig användning
+- **Automatiska tester**: `make test` bootar 18 fall i QEMU (BIOS och UEFI, 1–20 kärnor), med 26
+  självtester, framkallade krascher, läck- och händelsekontroll. Körs i CI vid varje push
+- **Resursbudget och mätvärdeshistorik**: kärnans storlek (mjuk gräns 230 KiB, hård 256 KiB), RAM i
+  vila, per kärna och per tråd mäts i varje testkörning. `make metrics` visar utvecklingen
+- Kärnan krympte från 336 till 216 KiB (konsolen flyttade till heapen), och bootladdarens minne
+  återtas (ca 3 MiB i QEMU)
+- Slab-cachar för små objekt, strukturerade händelsekoder (`log`) och `--json` på 14 kommandon
+- Nya kommandon: `ps`, `irq`, `stress`, `log`, `cpu` med kärnor och topologi
+
 **Nytt i 0.2** (detaljer i [docs/MEMORY.md](docs/MEMORY.md)):
 - Buddy-allokator för fysiskt minne, egna sidtabeller, heap i kärnan (`Box`, `Vec`, `String`)
 - **W^X** i hela kärnan, både per mappning och per fysisk sida (inga skrivbara alias till kärnkoden),
@@ -137,15 +149,16 @@ Börja med [docs/DESIGN.md](docs/DESIGN.md) (varför) och [docs/ARCHITECTURE.md]
 | [adr/](docs/adr/) | Beslut med alternativ och nackdelar |
 | [CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) | |
 
-## Ärliga begränsningar i 0.2
+## Ärliga begränsningar i 0.3
 
-- En processorkärna. Bootladdarens minne (några MiB) återtas inte än.
+- Högst 16 kärnor. På maskiner med fler parkeras resten, och då återtas inte bootladdarens minne.
+- En gemensam körkö och ett lås för schemaläggaren: bra nog nu, inte för många kärnor.
 - Ingen lagring: "filerna" är inbakade i kärnan.
-- Allt kör i ring 0, det finns inga processer eller användarläge. Skydden i 0.2 gör kärnan
+- Allt kör i ring 0, det finns inga processer eller användarläge. Skydden gör kärnan
   robustare mot sina egna buggar och angrepp svårare, men det finns ingen gräns mellan program än.
   Capability-modellen ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) är fortfarande en plan, och
   garantierna i [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) gäller inte än.
-- Inga automatiska tester ännu: `selftest` och `crash` körs för hand (se [docs/TESTING.md](docs/TESTING.md)).
+- Testerna kör i QEMU utan KVM: tider är brusiga, och verklig hårdvara är inte provad än.
 - KASLR faller tillbaka på TSC om CPU:n saknar RDRAND, vilket är svag slump.
 - aarch64 kompilerar men bootar inte.
 

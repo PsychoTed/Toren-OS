@@ -25,12 +25,13 @@
 # Historik: 0.2.1 kernel 336 / RAM 1244. 0.3 steg 3: konsolen till heapen
 # (364 -> 188 KiB), hård gräns 210. 0.3 steg 5 (SMP, beslut av John):
 # mjuk 230, hård 256 KiB för hela 0.3, ny prövning vid nästa större fas.
-kernel_kib           336    230    256
-text_kib             -      -      -
-rodata_kib           -      -      -
-data_kib             -      -      -
-bss_kib              -      -      -
-ram_used_kib         1244   -      1370
-heap_kib             -      -      -
-ram_per_cpu_kib      -      -      -
-ram_per_thread_b     -      -      -
+# 0.3 (släppt 2026-12-09): kernel 216 / RAM 1264, "förra" nedan är 0.3.
+kernel_kib           216    230    256
+text_kib             106    -      -
+rodata_kib           61     -      -
+data_kib             12     -      -
+bss_kib              16     -      -
+ram_used_kib         1264   -      1370
+heap_kib             1024   -      -
+ram_per_cpu_kib      32     -      -
+ram_per_thread_b     16896  -      -
