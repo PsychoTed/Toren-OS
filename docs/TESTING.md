@@ -164,6 +164,7 @@ Körs på värden, inte i QEMU: `cd dfs && cargo test`. CI-jobbet `dfs` (`.githu
 kör dessutom `cargo fmt --check`, `cargo clippy -D warnings`, slumptesterna med 4 096 fall per
 egenskap (`PROPTEST_CASES`) och bygger `no_std` för `x86_64-unknown-none` och `aarch64-unknown-none`.
 Jobbet är fristående från kärnans `qemu`-jobb.
+Granskningsfynd för DFS numreras DFS-001 och framåt (se CONTRIBUTING.md).
 
 Formatet (`dfs/tests/format.rs`, se [DFS_FORMAT.md](DFS_FORMAT.md)):
 

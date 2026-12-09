@@ -19,6 +19,7 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   (`dfs/tests/format.rs`, 23 tester). Nytt CI-jobb `dfs` vid sidan av kärnans.
 - DFS.md: nytt avsnitt om slitage på flash och fragmentering på hårddiskar (skrivförstärkning ska
   mätas med budget, TRIM, transaktionsgrupper, defragmentering bara på roterande enheter).
+- Granskningsfynd för DFS numreras DFS-NNN, kärnans DOS-NNN (CONTRIBUTING.md).
 - Nya beroenden (bara i `dfs/`, alla MIT OR Apache-2.0): `sha2` med `digest`, `block-buffer`,
   `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`. Bara för tester: `proptest`.
 
