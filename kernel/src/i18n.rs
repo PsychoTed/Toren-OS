@@ -147,6 +147,7 @@ messages! {
     MemAcpiNvs { en: "ACPI NVS", sv: "ACPI NVS" }
     MemBad { en: "bad", sv: "trasigt" }
     MemBootloader { en: "bootloader (reclaimable)", sv: "bootladdare (återvinningsbart)" }
+    MemBootloaderReclaimed { en: "bootloader (reclaimed, now free RAM)", sv: "bootladdare (återtaget, nu ledigt RAM)" }
     MemKernelModules { en: "kernel and modules", sv: "kärna och moduler" }
     MemFramebuffer { en: "framebuffer", sv: "bildbuffert" }
     MemUnknown { en: "unknown", sv: "okänt" }
@@ -193,6 +194,7 @@ messages! {
     EvMemoryAllocationFailed { en: "Memory allocation failed", sv: "Minnesallokeringen misslyckades" }
     EvSelftestFinished { en: "Self-test finished", sv: "Självtestet är klart" }
     EvWxAuditFailed { en: "W^X audit found violations", sv: "W^X-granskningen hittade överträdelser" }
+    EvMemoryReclaimed { en: "Bootloader memory reclaimed", sv: "Bootladdarens minne återtaget" }
     EvSettingChanged { en: "Setting changed", sv: "Inställningen ändrades" }
     HelpSelftest { en: "Test memory, W^X, timer, events and JSON", sv: "Testar minne, W^X, timer, händelser och JSON" }
     ArgSeconds { en: "<seconds>", sv: "<sekunder>" }
@@ -204,6 +206,10 @@ messages! {
     MemOfWhichUsed { en: "used", sv: "använt" }
     MemPageTables { en: "Page tables:", sv: "Sidtabeller:" }
     MemHugePages { en: "large pages (2 MiB)", sv: "stora sidor (2 MiB)" }
+    MemSlab { en: "Slab caches:", sv: "Slab-cachar:" }
+    MemSlabObjects { en: "objects in use", sv: "objekt används" }
+    MemSlabClasses { en: "Slab caches per size (in use / capacity):", sv: "Slab-cachar per storlek (används / kapacitet):" }
+    TestSlab { en: "Slab: separate objects, zeroed, empty slabs returned", sv: "Slab: separata objekt, nollställt, tomma slabs tillbaka" }
     MemBuddy { en: "Free blocks per size:", sv: "Lediga block per storlek:" }
 
     PoolSystem { en: "System RAM", sv: "Systemminne" }
@@ -253,6 +259,7 @@ messages! {
     TestAlias { en: "Audit sees the JIT alias, gone after free", sv: "Granskningen ser JIT-aliaset, borta efter free" }
     TestGuard { en: "Guard pages are unmapped", sv: "Skyddssidorna är omappade" }
     TestTimer { en: "Timer: interrupts arrive", sv: "Timer: avbrott kommer" }
+    TestReclaim { en: "Bootloader memory reclaimed, copies kept", sv: "Bootladdarens minne återtaget, kopior sparade" }
     TestEvents { en: "Events: logged with stable IDs and fields", sv: "Händelser: loggas med stabila ID:n och fält" }
     TestJson { en: "JSON: structure and escaping (RFC 8259)", sv: "JSON: struktur och escaping (RFC 8259)" }
     Pass { en: "OK", sv: "OK" }

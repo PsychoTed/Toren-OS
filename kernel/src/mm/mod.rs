@@ -5,6 +5,7 @@
 //! 2. `arch::paging` – egna sidtabeller med W^X, kärnan mappas sektion för sektion.
 //! 3. `stack`  – egna stackar med skyddssidor (guard pages).
 //! 4. `heap`   – kärnans heap (`alloc`), växer vid behov, nollställer vid free.
+//!    Små allokeringar (≤ 1 KiB) går till slab-cachar (`slab`) ovanpå heapen.
 //! 5. `jit`    – minne för JIT-kompilerad kod via dubbelmappning (W^X utan undantag).
 //! 6. `pool`   – beskrivning av minnespooler (systemminne, bildbuffert, senare VRAM).
 //!
@@ -23,6 +24,7 @@ pub mod frame;
 pub mod heap;
 pub mod jit;
 pub mod pool;
+pub mod slab;
 pub mod stack;
 
 use crate::arch;
@@ -125,6 +127,32 @@ pub fn init() {
     arch::paging::init();
     pool::init();
     heap::init();
+}
+
+/// Återta bootladdarens minne (Limines sidtabeller, minneskarta, startstack).
+/// Får anropas först när inget längre läser Limines svar: det som behövs
+/// kopieras först (`limine::keep_and_release`), och efteråt stoppar
+/// `Request::response` alla läsningar. Kärnan kör sedan länge på egna
+/// sidtabeller och egen stack. Måste ske efter att andra kärnor startats
+/// (SMP via Limine väntar i bootladdarens minne). Returnerar återtagna byte.
+pub fn reclaim_bootloader() -> u64 {
+    let mut pages = 0;
+    for e in crate::limine::keep_and_release() {
+        if e.kind == crate::limine::MEMMAP_BOOTLOADER_RECLAIMABLE {
+            pages += frame::add_free(e.base, e.base + e.length);
+        }
+    }
+    use crate::event::{Event, EventId, Key, Severity};
+    Event::new(EventId::MemoryReclaimed, Severity::Info).with(Key::ReclaimedKib, pages * PAGE_SIZE / 1024).emit();
+    RECLAIMED_BYTES.store(pages * PAGE_SIZE, Ordering::Relaxed);
+    pages * PAGE_SIZE
+}
+
+static RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Byte som återtogs från bootladdaren.
+pub fn reclaimed_bytes() -> u64 {
+    RECLAIMED_BYTES.load(Ordering::Relaxed)
 }
 
 /// Resultat av W^X-granskningen (se `arch::paging::audit`).
