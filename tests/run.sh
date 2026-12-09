@@ -121,6 +121,8 @@ while read -r name _; do
         # visa slutet av seriekonsolen och QEMU:s egen logg (återställningar
         # med registerdump, gästfel), så att felet går att förstå direkt i
         # CI-loggen. Artefakterna går inte alltid att hämta.
+        # Ett oväntat undantag i kärnan: visa registren (`exception_regs`).
+        grep -a '^TEST: exception_regs' "$OUT/$name.log" | sed 's/^/      /'
         case $verdict in
             OK|UNDERKÄNT) ;;
             *)

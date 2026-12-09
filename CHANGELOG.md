@@ -5,6 +5,13 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Diagnostik: oväntade undantag i CI
+- `ap-alloc-fail` har underkänts några gånger i CI (aldrig lokalt): QEMU-kod 0 (troligen trippelfel)
+  och en gång ett sidfel i kärnan på `rip=0x2` (adress 0) direkt efter start. I testläget skriver
+  undantagshanteraren nu alla register, CR3, APIC-ID (via CPUID) och hanterarens egen adress (ger
+  KASLR-förskjutningen) som `TEST: exception_regs`, och `tests/run.sh` visar dem för underkända fall.
+  Orsaken är inte hittad än.
+
 ### DFS: CoW-B-träd (steg 5)
 - `dfs::tree::Tree`: B-träd (nyckel `u64`, värde ≤ 1 024 byte) med copy-on-write, Merkle-
   checksummor och två kopior av varje nod, långt isär. Ändrade noder skrivs en gång per
