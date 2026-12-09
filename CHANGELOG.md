@@ -22,6 +22,32 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - Nya beroenden (bara i `dfs/`, alla MIT OR Apache-2.0): `sha2` med `digest`, `block-buffer`,
   `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`. Bara för tester: `proptest`.
 
+### Rättelser efter granskning av 0.3: SMP-robusthet (DOS-020, DOS-021, DOS-023, DOS-024)
+- **TLB-shootdown utan flytt mellan kärnor** (DOS-020): `unmap` och `tlb_shootdown` håller avbrotten
+  avstängda från borttagningen och den egna invalideringen till sista bekräftelsen. Tidigare kunde en
+  tråd flyttas mellan sin egen `invlpg` och shootdownen, och då hade den första kärnan varken
+  invaliderat eller fått ett IPI. `poll` läser, invaliderar och bekräftar utan avbrott. Kontroll att
+  operationen slutade på samma kärna (`shootdown_migrated`).
+- **Panik med flera kärnor** (DOS-021): en kärna väljs atomiskt och stoppar de andra med riktade NMI.
+  Konsolens lås bryts bara om alla andra kärnor bekräftat att de stoppat; annars skrivs felet bara
+  till serieporten, utan lås. Panik på en annan kärna samtidigt stoppar den tyst, panik under paniken
+  skriver en rad och stannar. Händelse och testläge före konsolen, och ingen av dem väntar
+  obegränsat på ett lås.
+- **Misslyckad start av en kärna** (DOS-023): stackarna allokeras före `cpu::register`. Vid fel lämnas
+  de tillbaka, kärnan parkeras och dess index går till nästa kärna, i stället för att alla följande
+  kärnor parkerades.
+- **Tidsgräns för TLB-shootdown** (DOS-024): 2 s, mätt med TSC (kalibrerad mot PIT tillsammans med
+  APIC-timern), även för att få skicka. Därefter kontrollerat stopp `tlb_shootdown_timeout` med
+  kärnorna som inte svarat. Aldrig fortsättning, så sidan frigörs aldrig. En kärna som stoppas räknas
+  inte längre och bekräftar det som väntar.
+- **Tester:** `crash-panic-smp` (BIOS och UEFI), `crash-tlb-timeout`, `ap-alloc-fail` och
+  `boot_stacks`-kontrollen i varje körning (25 fall). `tests/run.sh` kraschade lokalt (`set -u`) när ett
+  värde gick över den mjuka gränsen: rättat.
+- **Storlek: över den mjuka gränsen.** Kärnan 220 → 232 KiB (mjuk 230, hård 256). Motivering: felvägen
+  vid panik finns nu i två former (konsol och låsfri serieport), NMI-stopp, tidsgränser med TSC och tre
+  nya krasch-/felinjektionsfall i samma kärna som testas. Inget av det kan tas bort utan att
+  garantierna ovan försvinner. Budgeten höjs inte.
+
 ### Rättelser efter granskning av 0.3: säkra gränssnitt (DOS-016 till DOS-019, DOS-022)
 - **JIT-blockens ägarskap** (DOS-016): `JitBlock` har privata fält och skapas bara av `jit::alloc`.
   Säker kod kan inte längre förfalska ett block och få `write` eller `free` att skriva i, avmappa

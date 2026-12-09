@@ -52,6 +52,16 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   `double_free` (samma sida frigjord två gånger) och `bad_order` (block frigjort med fel storlek).
   Godkänt bara om paniken gäller exakt det förväntade felet. `switch_state` (DOS-019) gör samma sak
   för kontextbytets avbrottsläge som rörs med avbrott påslagna.
+- `panic_smp` (DOS-021, BIOS med 4 kärnor och UEFI med 2): en tråd på kärna 1 tar konsolens lås och
+  räknar för evigt, sedan panik på kärna 0. Godkänt bara om alla andra kärnor bekräftat att de
+  stoppats av panik-NMI:t och räknaren står still efteråt. `tlb_timeout` (DOS-024): kärna 1 stänger av
+  avbrotten och svarar aldrig, kärna 0 avmappar en sida. Godkänt bara om shootdownen ger upp med
+  `tlb_shootdown_timeout`, masken är exakt kärna 1, och kärnan stoppas (sidan frigörs aldrig).
+  Alla krasch- och panikfall skriver också `TEST: panic_stop stopped=N expected=M`.
+- `test=ap_alloc_fail` (fallet `ap-alloc-fail`, 4 kärnor, DOS-023): felinjektion när första AP:ns
+  IST-stack ska allokeras. Godkänt om just den kärnan parkerats, de andra startat med index utan hål,
+  inget index registrerats utan kärna, och stacken lämnats tillbaka. Varje testkörning kontrollerar
+  dessutom antalet kärnstackar efter uppstarten (`boot_stacks`: 3 för BSP + 2 per AP).
 - `test=boot_map_fail` (fallen `boot-map-fail` och `boot-map-fail-uefi`, DOS-018): felinjektion när
   sidtabellerna byggs. Godkänt bara om uppstarten stoppas med `boot_map_failed` (område, adress och
   fel i paniken) innan CR3 byts, i stället för ett obegripligt sidfel senare.

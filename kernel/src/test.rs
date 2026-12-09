@@ -16,6 +16,10 @@
 //! - `test=boot_map_fail` felinjektion när sidtabellerna byggs: första
 //!   kodsidan "misslyckas". Godkänt bara om uppstarten stoppas med
 //!   `boot_map_failed` innan CR3 byts (DOS-018).
+//! - `test=ap_alloc_fail` felinjektion när övriga kärnor startas: första
+//!   AP:ns IST-stack "misslyckas". Godkänt om den kärnan parkerats, alla
+//!   andra startat med sammanhängande index och stacken lämnats tillbaka
+//!   (DOS-023). Kör annars som `selftest`.
 //! - `test=crash:<typ>`  framkalla ett fel (samma typer som `crash`). Godkänt
 //!   bara om undantagshanteraren fångar exakt det förväntade felet.
 //!
@@ -40,6 +44,7 @@ const CASE_PARKED: u8 = 4;
 const CASE_CRASH: u8 = 5;
 /// Utanför krascherna (som räknas uppåt från `CASE_CRASH`).
 const CASE_BOOT_MAP: u8 = 255;
+const CASE_AP_ALLOC: u8 = 254;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
@@ -61,6 +66,7 @@ pub fn set(value: &str) {
         "stress" => CASE_STRESS,
         "parked" => CASE_PARKED,
         "boot_map_fail" => CASE_BOOT_MAP,
+        "ap_alloc_fail" => CASE_AP_ALLOC,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -82,9 +88,15 @@ pub fn boot_map_fault() -> bool {
     CASE.load(Ordering::Relaxed) == CASE_BOOT_MAP
 }
 
+/// Ska SMP-starten låtsas att första AP:ns IST-stack inte kan allokeras?
+/// Bara i testfallet `ap_alloc_fail` (DOS-023).
+pub fn ap_alloc_fault() -> bool {
+    CASE.load(Ordering::Relaxed) == CASE_AP_ALLOC
+}
+
 fn crash_case() -> Option<Crash> {
     let c = CASE.load(Ordering::Relaxed);
-    if c >= CASE_CRASH && c != CASE_BOOT_MAP { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
+    if c >= CASE_CRASH && c != CASE_BOOT_MAP && c != CASE_AP_ALLOC { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
 }
 
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
@@ -95,6 +107,12 @@ pub fn run() -> ! {
         "cpu nx={} smep={} smap={} umip={} rdrand={}",
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random
     ));
+    // Före allt annat: kärnstackar som finns efter uppstarten. BSP har tre
+    // (kärnans, dubbelfelets IST, tomgångstrådens), varje AP två (start och
+    // IST). En stack som läckt vid en misslyckad AP-start syns här (DOS-023).
+    let boot_stacks = crate::mm::stack::count();
+    let stacks_ok = boot_stacks == 3 + 2 * (arch::smp::online_count() - 1);
+    line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
     let case = CASE.load(Ordering::Relaxed);
     if case == CASE_SELFTEST {
@@ -148,7 +166,7 @@ pub fn run() -> ! {
     ));
     // Inga varningar eller fel får ha loggats under uppstart och självtest.
     // Med parkerade kärnor ska just de två varningarna för det finnas.
-    let parked_case = case == CASE_PARKED;
+    let parked_case = case == CASE_PARKED || case == CASE_AP_ALLOC;
     let mut expected_warnings = 0;
     let mut bad_events = 0;
     crate::event::for_each(&mut |ev| {
@@ -176,8 +194,20 @@ pub fn run() -> ! {
         // Bara information: TCG ger brusiga tider (se TESTING.md).
         line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
     }
-    let mut ok = passed == total && leak_free && bad_events == 0;
-    if parked_case {
+    let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok;
+    if case == CASE_AP_ALLOC {
+        // En kärna parkerad, de andra igång med index 0..online utan hål, och
+        // inget index registrerat utan kärna.
+        let online = arch::smp::online_count();
+        let parked = arch::smp::parked_count();
+        let contiguous = (0..online).all(|i| crate::cpu::info(i).is_some()) && crate::cpu::info(online).is_none();
+        let started_ok = parked == 1 && online + parked == crate::acpi::info().cpus as usize && contiguous && expected_warnings == 2;
+        line(format_args!(
+            "ap_alloc_check {} online={} parked={} contiguous={} expected_warnings={}",
+            if started_ok { "pass" } else { "fail" }, online, parked, contiguous, expected_warnings
+        ));
+        ok &= started_ok;
+    } else if parked_case {
         let online = arch::smp::online_count();
         let parked = arch::smp::parked_count();
         let reclaimed = mm::reclaimed_bytes();
@@ -294,12 +324,40 @@ pub fn on_panic(info: &core::panic::PanicInfo) {
             _ => None,
         }
     };
-    let ok = expected.is_some() && expected == bug;
+    let mut ok = expected.is_some() && expected == bug;
     if let Some(b) = bug {
         line(format_args!("crash bug={}", b.code()));
     }
+    // Alla andra kärnor ska ha stoppats av panik-NMI:t (DOS-021).
+    let (stopped, expected_stop) = crate::panic::stop_result();
+    line(format_args!("panic_stop stopped={} expected={}", stopped, expected_stop));
+    match crash_case() {
+        Some(Crash::PanicSmp) => {
+            // Kärnan som höll konsolens lås ska stå still (räknaren ändras inte).
+            let a = crate::selftest::panic_smp_counter();
+            arch::smp::delay_ms(50);
+            let frozen = a == crate::selftest::panic_smp_counter() && a > 0;
+            line(format_args!("panic_smp holder_frozen={} stopped={}/{}", frozen, stopped, expected_stop));
+            ok &= frozen && expected_stop > 0 && stopped == expected_stop;
+        }
+        Some(Crash::TlbTimeout) => {
+            // Kärnan som inte svarade är just den med avbrott avstängda.
+            let mask = arch::smp::shootdown_timeout_mask();
+            line(format_args!("tlb_timeout missing={:#x}", mask));
+            ok &= mask == 1 << 1;
+        }
+        _ => {}
+    }
     line(format_args!("result {}", if ok { "pass" } else { "fail" }));
     exit(ok)
+}
+
+/// Panik under paniken: i testläget är det alltid underkänt.
+pub fn on_nested_panic() {
+    if active() {
+        line(format_args!("result fail reason=nested_panic"));
+        exit(false);
+    }
 }
 
 /// Senaste händelsen i loggen som JSON (undantagshanteraren har lagt den där).
