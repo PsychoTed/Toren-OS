@@ -5,6 +5,8 @@
 //! avslutar QEMU med utfallet via enheten `isa-debug-exit`. Fall:
 //!
 //! - `test=selftest`     alla självtester, plus resursmätning i vila
+//! - `test=json`         kör alla kommandon med `--json`. Testskriptet
+//!   kontrollerar att utdata är giltig JSON.
 //! - `test=crash:<typ>`  framkalla ett fel (samma typer som `crash`). Godkänt
 //!   bara om undantagshanteraren fångar exakt det förväntade felet.
 //!
@@ -19,10 +21,16 @@ use crate::{arch, mm};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// 0 = inget testläge, 1 = självtest, 2.. = krasch nummer (värde - 2) i `Crash::ALL`.
+/// 0 = inget testläge, 1 = självtest, 2 = JSON, 3.. = krasch nummer (värde - 3) i `Crash::ALL`.
 static CASE: AtomicU8 = AtomicU8::new(0);
 const CASE_SELFTEST: u8 = 1;
-const CASE_CRASH: u8 = 2;
+const CASE_JSON: u8 = 2;
+const CASE_CRASH: u8 = 3;
+
+/// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
+const JSON_COMMANDS: &[&str] = &[
+    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "log",
+];
 
 /// Utfall till `isa-debug-exit`. QEMU avslutas med koden `(värde << 1) | 1`,
 /// alltså 33 för godkänt och 35 för underkänt. 0 och 1 kan inte förväxlas med
@@ -35,6 +43,7 @@ const EXIT_FAIL: u8 = 0x11;
 pub fn set(value: &str) {
     let case = match value {
         "selftest" => CASE_SELFTEST,
+        "json" => CASE_JSON,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -65,22 +74,32 @@ pub fn run() -> ! {
     ));
     resources("idle");
     if let Some(crash) = crash_case() {
-        line(format_args!("crash {} expect={:?}", crash.code(), crash.expected()));
+        match crash.expected() {
+            Expected::Vector(v) => line(format_args!("crash {} expect_vector={}", crash.code(), v)),
+            Expected::Reason(r) => line(format_args!("crash {} expect_reason={}", crash.code(), crate::selftest::reason_code(r))),
+        }
         crate::selftest::trigger(crash);
         // Hit ska vi aldrig komma: felet stoppades inte.
         line(format_args!("result fail reason=no_exception"));
         exit(false);
     }
-    let tests = crate::selftest::TESTS;
-    let mut passed = 0;
-    for test in tests {
-        let ok = (test.run)();
-        passed += ok as usize;
-        line(format_args!("selftest {} {}", test.id, if ok { "pass" } else { "fail" }));
+    if CASE.load(Ordering::Relaxed) == CASE_JSON {
+        // Utdata går till konsolen (och serieporten). Skriptet plockar ut
+        // texten mellan markörerna och tolkar den som JSON.
+        for cmd in JSON_COMMANDS {
+            line(format_args!("json-begin {}", cmd));
+            crate::shell::execute(&alloc::format!("{} --json", cmd));
+            line(format_args!("json-end {}", cmd));
+        }
+        line(format_args!("result pass"));
+        exit(true)
     }
+    let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
+        line(format_args!("selftest {} {}", test.id, if ok { "pass" } else { "fail" }));
+    });
     resources("after_selftest");
-    let ok = passed == tests.len();
-    line(format_args!("result {} passed={} total={}", if ok { "pass" } else { "fail" }, passed, tests.len()));
+    let ok = passed == total;
+    line(format_args!("result {} passed={} total={}", if ok { "pass" } else { "fail" }, passed, total));
     exit(ok)
 }
 
@@ -110,7 +129,8 @@ pub fn on_exception(vector: u64, reason: Option<Msg>) {
         Some(Expected::Reason(r)) => reason == Some(r),
         None => false, // självtestet ska inte krascha
     };
-    line(format_args!("exception vector={} reason={:?}", vector, reason));
+    line(format_args!("exception vector={} reason={}", vector, reason.map(crate::selftest::reason_code).unwrap_or("none")));
+    last_event();
     line(format_args!("result {}", if ok { "pass" } else { "fail" }));
     exit(ok)
 }
@@ -123,6 +143,18 @@ pub fn on_panic(info: &core::panic::PanicInfo) {
     line(format_args!("panic {}", info));
     line(format_args!("result fail"));
     exit(false)
+}
+
+/// Senaste händelsen i loggen som JSON (undantagshanteraren har lagt den där).
+fn last_event() {
+    let mut last = None;
+    // Låset kan hållas av koden som kraschade: hoppa då över.
+    crate::event::for_each_nowait(&mut |ev| last = Some(*ev));
+    if let Some(ev) = last {
+        let _ = write!(Serial, "\r\nTEST: event ");
+        crate::event::write_json(&mut crate::json::Json::new(&mut Serial), &ev);
+        let _ = write!(Serial, "\r\n");
+    }
 }
 
 struct Serial;

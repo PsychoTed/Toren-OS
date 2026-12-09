@@ -5,6 +5,20 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Händelser och `--json` (0.3, steg 2)
+- **Strukturerade händelser** (`event.rs`, ADR-0006): stabila händelse-ID:n och fältnycklar, listade
+  i ABI.md. Sju händelser i dag, bl.a. `BOOT_COMPLETE`, `CPU_EXCEPTION`, `KERNEL_PANIC` och
+  `MEMORY_ALLOCATION_FAILED`. Loggen är en statisk ringbuffert (32 händelser) som aldrig väntar på
+  sitt lås, så den fungerar även i undantagshanteraren.
+- Nytt kommando **`log`** (`dmesg`): beskrivning på användarens språk, ID och fält oöversatta.
+- **`--json`** för 12 kommandon (`ver mem cpu date uptime locale ls pools security acpi selftest
+  log`). Egen minimal JSON-skrivare utan beroenden (`json.rs`). `help` markerar kommandona med `*`.
+- Nya självtester: händelseloggen och JSON-skrivarens escaping (12 tester).
+- Nytt testfall `test=json`: alla `--json`-utdata tolkas och måste vara giltig JSON.
+- Krasch-testerna visar också händelsen som hamnade i loggen.
+- Storlek: kärnan +20 KiB (344 → 364 KiB, gräns 370). JSON-skrivaren är avsiktligt `inline(never)`
+  och icke-generisk, vilket sparade 16 KiB mot första versionen.
+
 ### Tester (0.3, steg 1)
 - **`make test`**: automatiska tester i QEMU utan grafik. Bootraden `test=<fall>` startar kärnans
   testläge i stället för skalet, och utfallet rapporteras via `isa-debug-exit` (33 = godkänt,

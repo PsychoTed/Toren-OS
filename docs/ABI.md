@@ -66,6 +66,39 @@ Exempel: `MEMORY_ALLOCATION_FAILED requested=4096 available=1024 pid=1042`. Skal
 översätts aldrig. Panikskärmen och tidig boot är undantag: där skriver kärnan själv en minimal text,
 eftersom inga tjänster finns.
 
+### Händelse-ID:n (stabila nummer, sedan 0.3)
+
+Definieras i `kernel/src/event.rs`. Samma regler som felkoderna: nya läggs till i slutet, nummer och
+namn ändras aldrig och återanvänds aldrig.
+
+| ID | Namn | Allvar | Fält |
+|---|---|---|---|
+| 1 | `BOOT_COMPLETE` | info | `version`, `mem_free_kib` |
+| 2 | `CPU_EXCEPTION` | fatal | `vector`, `rip`, vid sidfel även `address`, `reason` |
+| 3 | `KERNEL_PANIC` | fatal | `file`, `line` |
+| 4 | `MEMORY_ALLOCATION_FAILED` | error | `requested`, `available` (byte) |
+| 5 | `SELFTEST_FINISHED` | info/error | `passed`, `total` |
+| 6 | `WX_AUDIT_FAILED` | error | `violations` |
+| 7 | `SETTING_CHANGED` | info | `setting`, `value` |
+
+Fältnycklar (`u16`): 1 `version`, 2 `mem_free_kib`, 3 `boot_ms` (reserverad), 4 `vector`, 5 `rip`,
+6 `address`, 7 `reason`, 8 `requested`, 9 `available`, 10 `passed`, 11 `total`, 12 `violations`,
+13 `setting`, 14 `value`, 15 `file`, 16 `line`.
+
+`reason` för sidfel: `stack_guard`, `heap_guard`, `null`, `not_mapped`, `exec_nx`, `write_readonly`,
+`other`.
+
+I 0.3 finns händelserna bara inne i kärnan: en ringbuffert med de senaste 32, som skalet visar med
+`log` (översatt beskrivning + oöversatta fält) och `log --json`. Den binära formen ovan används när
+händelser går över gränsen till användarläge (0.4 och 0.5). JSON-formen:
+
+```json
+{"id":2,"event":"CPU_EXCEPTION","severity":"fatal","time_ms":20,"pid":0,
+ "fields":{"vector":14,"rip":"0xffffffff8000a1b2","address":"0x10","reason":"null"}}
+```
+
+Adresser är strängar i hex, eftersom JSON-tal över 2^53 tappar precision i många språk.
+
 ## Systemanrop i ABI v0 (v0.4, förslag)
 
 | Nr | Namn | Syfte |
@@ -92,5 +125,6 @@ Ingen global miljö, inga ärvda rättigheter utöver dem.
 
 - Ska program anropa kärnan direkt eller alltid via ett litet bibliotek (`libdisruption`)? Förslag:
   ABI:t är kontraktet, biblioteket är bekvämlighet.
-- Format för fältnycklarna i händelser (registry i en fil som både kärna och översättning läser).
+- Fältnycklarnas registry ligger i dag i `event.rs`. När översättningen flyttar till användarläge
+  (0.5) behövs en fil som både kärna och översättning läser.
 - Hur visas ABI-versionen för Linux-lagret, som har sitt eget ABI (se COMPATIBILITY.md)?

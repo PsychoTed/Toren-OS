@@ -23,12 +23,16 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - Kärnan skriver maskinläsbara rader som börjar med `TEST: ` på serieporten och avslutar QEMU via
   enheten `isa-debug-exit` (port 0xF4): QEMU-kod **33 = godkänt, 35 = underkänt**. Tidsgräns, panik,
   trippelfel och omstart räknas också som underkänt. Ett okänt testfall är underkänt, inte överhoppat.
-- `test=selftest` kör alla självtester. Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
+- `test=json` kör alla kommandon med `--json` och `tests/check_json.py` kräver att var och en ger
+  exakt ett giltigt JSON-objekt, och att händelseloggen innehåller `BOOT_COMPLETE`.
+- `test=selftest` kör alla självtester (12 st., inklusive händelseloggen och JSON-skrivarens
+  escaping). Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
   skydd) och `-cpu qemu64` (utan SMEP, SMAP, UMIP och RDRAND). Raden `TEST: cpu` visar vilka skydd
   som faktiskt var på.
 - `test=crash:<typ>` framkallar ett fel. Godkänt bara om undantagshanteraren fångar **exakt** det
   förväntade felet (rätt vektor eller rätt förklaring, t.ex. skrivning till skrivskyddad sida för
-  `wx` och `hhdm`, skyddssida för `stack`). Alla typer på BIOS, `wx` även på UEFI.
+  `wx` och `hhdm`, skyddssida för `stack`). Alla typer på BIOS, `wx` även på UEFI. Loggen visar
+  också händelsen `CPU_EXCEPTION` som undantagshanteraren lade i loggen.
 - `make check-arm` ingår.
 - Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log`. `TEST_FILTER=crash make test`
   kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`).

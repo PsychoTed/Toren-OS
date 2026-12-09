@@ -27,6 +27,15 @@ impl<T> Mutex<T> {
         Guard { mutex: self }
     }
 
+    /// Ta låset om det är ledigt, annars `None`. För kod som inte får vänta,
+    /// t.ex. avbrott och undantag (som kan ha avbrutit den som håller låset).
+    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Guard { mutex: self })
+    }
+
     /// Läs utan att ta låset. Bara för felhanteraren, som kan köras medan
     /// låset redan hålls (vi stoppar ändå systemet efteråt).
     pub fn peek(&self) -> &T {

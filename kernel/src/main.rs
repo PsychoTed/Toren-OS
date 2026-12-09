@@ -19,8 +19,10 @@ extern crate alloc;
 mod acpi;
 mod arch;
 mod console;
+mod event;
 mod fs;
 mod i18n;
+mod json;
 mod limine;
 mod mm;
 mod panic;
@@ -59,6 +61,7 @@ extern "C" fn kmain() -> ! {
 extern "C" fn kmain2() -> ! {
     let acpi = acpi::init();
     arch::init_late(&acpi);
+    boot_events();
     banner();
     if test::active() {
         test::run()
@@ -88,6 +91,21 @@ fn apply_boot_settings() {
             _ => {}
         }
     }
+}
+
+/// Händelser när uppstarten är klar (se `event.rs`).
+fn boot_events() {
+    use event::{Event, EventId, Key, Severity};
+    let audit = arch::paging::audit();
+    if !audit.ok() {
+        Event::new(EventId::WxAuditFailed, Severity::Error)
+            .with(Key::Violations, audit.virtual_wx + audit.physical_wx)
+            .emit();
+    }
+    Event::new(EventId::BootComplete, Severity::Info)
+        .with(Key::Version, OS_VERSION)
+        .with(Key::MemFreeKib, mm::stats().phys_free / 1024)
+        .emit();
 }
 
 fn banner() {
