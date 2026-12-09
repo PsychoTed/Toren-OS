@@ -962,6 +962,12 @@ pub enum Crash {
     /// Rör kontextbytets avbrottsläge med avbrott påslagna: upptäcks och
     /// stoppas (DOS-019).
     SwitchState,
+    /// Panik medan en annan kärna håller konsolens lås: de andra kärnorna
+    /// stoppas, utskriften fungerar ändå (DOS-021).
+    PanicSmp,
+    /// En kärna med avbrott avstängda som inte svarar på TLB-shootdown:
+    /// kontrollerat stopp efter tidsgränsen, inget minne frigörs (DOS-024).
+    TlbTimeout,
 }
 
 /// Vilket fel kärnan ska rapportera för en framkallad krasch.
@@ -990,7 +996,7 @@ pub fn reason_code(reason: Msg) -> &'static str {
 }
 
 impl Crash {
-    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState];
+    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -1004,6 +1010,8 @@ impl Crash {
             Crash::DoubleFree => "double_free",
             Crash::BadOrder => "bad_order",
             Crash::SwitchState => "switch_state",
+            Crash::PanicSmp => "panic_smp",
+            Crash::TlbTimeout => "tlb_timeout",
         }
     }
 
@@ -1022,8 +1030,18 @@ impl Crash {
             Crash::DoubleFree => Expected::Bug(crate::panic::Bug::FrameDoubleFree),
             Crash::BadOrder => Expected::Bug(crate::panic::Bug::FrameInvalid),
             Crash::SwitchState => Expected::Bug(crate::panic::Bug::SwitchStateMisuse),
+            Crash::PanicSmp => Expected::Bug(crate::panic::Bug::TestPanic),
+            Crash::TlbTimeout => Expected::Bug(crate::panic::Bug::TlbShootdownTimeout),
         }
     }
+}
+
+static PANIC_SMP_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Räknaren som tråden i `crash:panic_smp` ökar (testläget kontrollerar att
+/// den står still när kärnan stoppats).
+pub fn panic_smp_counter() -> u64 {
+    PANIC_SMP_COUNTER.load(core::sync::atomic::Ordering::SeqCst)
 }
 
 #[allow(unconditional_recursion)]
@@ -1065,6 +1083,49 @@ pub fn trigger(crash: Crash) {
                 unsafe {
                     crate::mm::frame::free_raw(phys, 0);
                     crate::mm::frame::free_raw(phys, 0);
+                }
+            }
+        }
+        Crash::PanicSmp => {
+            // Kärna 1 tar konsolens lås och räknar för evigt; sedan panik här.
+            use core::sync::atomic::Ordering;
+            let _ = crate::sched::spawn_on(1, "hold-console", || {
+                let _held = crate::console::CONSOLE.lock();
+                loop {
+                    PANIC_SMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+                    core::hint::spin_loop();
+                }
+            });
+            let deadline = crate::time::ticks() + 2 * crate::time::HZ;
+            while PANIC_SMP_COUNTER.load(Ordering::SeqCst) == 0 && crate::time::ticks() < deadline {
+                crate::sched::yield_now();
+            }
+            crate::panic::bug(crate::panic::Bug::TestPanic);
+        }
+        Crash::TlbTimeout => {
+            // Kärna 1 stänger av avbrotten och svarar aldrig; sedan avmappas en
+            // sida här. Shootdownen ska ge upp med ett kontrollerat stopp.
+            use crate::mm::{MapFlags, frame, slot_base};
+            use core::sync::atomic::Ordering;
+            let _ = crate::sched::spawn_on(1, "deaf", || {
+                // Avsiktligt: avbrott av för gott på den här kärnan, utan
+                // avbrottsskydd och utan att svara på shootdowns.
+                let _ = arch::interrupts_disable();
+                loop {
+                    PANIC_SMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+                    core::hint::spin_loop();
+                }
+            });
+            let deadline = crate::time::ticks() + 2 * crate::time::HZ;
+            while PANIC_SMP_COUNTER.load(Ordering::SeqCst) == 0 && crate::time::ticks() < deadline {
+                crate::sched::yield_now();
+            }
+            let va = slot_base(crate::mm::SLOT_JIT_RW) + (256 << 30) + 0x10_0000;
+            if let Some(page) = frame::alloc() {
+                let phys = page.into_raw();
+                if arch::paging::map(va, phys, 4096, MapFlags::READ).is_ok() {
+                    // Kommer aldrig tillbaka: shootdownen stoppar kärnan.
+                    let _ = arch::paging::unmap(va);
                 }
             }
         }

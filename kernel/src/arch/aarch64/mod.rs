@@ -49,6 +49,17 @@ pub mod smp {
         1
     }
     pub fn ap_in_scheduler() {}
+    /// Stomme: en kärna, inget att stoppa.
+    pub fn stop_other_cpus() -> (u32, u32) {
+        (0, 0)
+    }
+    pub fn stop_this_cpu() -> ! {
+        super::halt()
+    }
+    pub fn delay_ms(_ms: u64) {}
+    pub fn shootdown_timeout_mask() -> u64 {
+        0
+    }
     pub fn parked_count() -> usize {
         0
     }
