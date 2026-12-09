@@ -29,6 +29,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "frame_ownership", name: Msg::TestFrameOwnership, run: test_frame_ownership },
     Test { id: "sleep_contract", name: Msg::TestSleep, run: test_sleep },
     Test { id: "cpu_index", name: Msg::TestCpuIndex, run: test_cpu_index },
+    Test { id: "cpu_info", name: Msg::TestCpuInfo, run: test_cpu_info },
     Test { id: "jit_limits", name: Msg::TestJitLimits, run: test_jit_limits },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
@@ -307,6 +308,37 @@ fn test_cpu_index() -> bool {
         && check_cpu_index(MAX_CPUS - 1) == Ok(MAX_CPUS - 1)
         && check_cpu_index(MAX_CPUS).is_err()
         && check_cpu_index(usize::MAX).is_err()
+}
+
+/// CPU-uppgifter (crate::cpu): varje kärna som är igång är registrerad med
+/// sitt eget index och ett unikt hårdvaru-id, topologin är okänd (`None`, inte
+/// 0) och kapaciteten 1024. En andra registrering och ett index utanför
+/// tabellen vägras, och den befintliga posten är oförändrad.
+fn test_cpu_info() -> bool {
+    use crate::cpu::{self, CAPACITY_DEFAULT, CpuInfo, RegisterError};
+    let mut ids = alloc::vec::Vec::new();
+    for (i, _) in arch::smp::cpus() {
+        let Some(c) = cpu::info(i) else { return false };
+        let unknown = c.package_id.is_none()
+            && c.core_id.is_none()
+            && c.thread_id.is_none()
+            && c.l2_domain.is_none()
+            && c.llc_domain.is_none()
+            && c.numa_node.is_none();
+        if c.cpu_id as usize != i || c.capacity != CAPACITY_DEFAULT || !unknown || ids.contains(&c.hw_id) {
+            return false;
+        }
+        ids.push(c.hw_id);
+    }
+    let me = arch::cpu_index();
+    let before = cpu::info(me);
+    let mut other = CpuInfo::new(me as u32, u64::MAX);
+    other.capacity = 1;
+    !ids.is_empty()
+        && cpu::register(other) == Err(RegisterError::AlreadyRegistered)
+        && cpu::info(me) == before
+        && cpu::register(CpuInfo::new(crate::sync::MAX_CPUS as u32, 0)) == Err(RegisterError::OutOfRange)
+        && cpu::register(CpuInfo::new(u32::MAX, 0)) == Err(RegisterError::OutOfRange)
 }
 
 /// JIT-blockens gränser (DOS-013): 0 sidor och för stora block vägras,

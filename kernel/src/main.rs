@@ -19,6 +19,7 @@ extern crate alloc;
 mod acpi;
 mod arch;
 mod console;
+mod cpu;
 mod event;
 mod fs;
 mod i18n;

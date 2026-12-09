@@ -138,7 +138,6 @@ Regler för all kod i kärnan (`kernel/src/sync.rs`):
 | Avbrottsläget hör till tråden | sparas på trådens stack vid trådbyte, nollställs för nya trådar | alla trådtester |
 | Ingen allokering med avbrott avstängda i schemaläggaren | förallokerad trådtabell | granskning |
 | Ingen läsning av låst data utan lås | `Mutex::peek` finns inte längre, felhanteraren läser atomiska fält | granskning |
-
 | Schemaläggarens data delas säkert mellan kärnor (DOS-003) | spinnlås + lokala avbrott av, hålls över trådbytet, `on_cpu` | självtest `smp`, `spawn_smp`, `stress-bios` |
 | En stack frigörs aldrig medan en kärna står på den | `reap` kräver död tråd, `on_cpu` av, och att ingen kärna har den som nuvarande eller föregående | självtest `spawn_smp` (räknaren `stack_violations` ska vara 0, och kontrollen ska svara ja för en tråd som kör) |
 
@@ -148,6 +147,57 @@ sidtabellernas lås och väntar på de andra kärnorna, som svarar även medan d
 Händelseloggen och konsolen tas sist och håller inga andra lås. Schemaläggarens lås tas aldrig
 samtidigt som något annat lås: med det taget tas inga andra, och frivilliga trådbyten med ett lås
 hållet stoppas (ovan), så det kan inte heller tas medan ett annat hålls.
+
+**Minnesmodellen (princip):** gemensam kärnkod får aldrig förutsätta x86:s minnesmodell (TSO).
+Synkronisering ska vara korrekt enligt Rusts minnesmodell, så att den håller även på svagt ordnade
+arkitekturer som AArch64, och `unsafe` får aldrig användas för att kringgå det. I praktiken: data
+mellan kärnor går bara via atomiska typer eller lås, aldrig via vanliga variabler eller `volatile`.
+Ta ett lås och läsa publicerad data görs med `Acquire`. Släppa ett lås och publicera initierad data
+görs med `Release`. Oberoende räknare (statistik) får använda `Relaxed`. `volatile` är bara till för
+enhetsregister (MMIO). Vilka barriärer det blir (inga extra på x86, `LDAR`/`STLR` eller `DMB` på ARM)
+avgör kompilatorn. Arkitekturens egenheter (som `sti; nop` ovan) stannar i `arch/` och dokumenteras där.
+
+## Kärnor: identitet, topologi och plan
+
+Per kärna finns tre slags data, logiskt åtskilda eftersom de ändras olika ofta och av olika kod.
+Det är en ansvarsfördelning, inte tre allokeringar:
+
+| Slag | Innehåll | Var | Ändras |
+|---|---|---|---|
+| `CpuInfo` | internt index (`cpu_id`), hårdvaru-id (`hw_id`: APIC-ID, senare MPIDR), sockel, kärna, SMT-tråd, L2- och LLC-domän, NUMA-nod, kapacitet | `kernel/src/cpu.rs` | en gång, vid start, sedan bara läsning utan lås |
+| CPU-lokalt | avbrottsnästling (`sync`), index och avbrottsräknare (`arch::smp`), per-CPU-basregister (GS_BASE, senare TPIDR_EL1) | `sync`, `arch` | hela tiden, bara av kärnan själv, en cache-rad per kärna |
+| Schemaläggning | nuvarande och föregående tråd, senare körkö och belastning | `sched` | under schemaläggarens lås |
+
+Topologin är `None` tills den faktiskt lästs in. `None` betyder "okänt", inte "alla delar samma
+cache", vilket 0 hade kunnat tolkas som. Kapaciteten är 1024 för alla kärnor (samma skala som Linux:
+den snabbaste kärnan har 1024). Schemaläggaren använder ingenting av detta än.
+
+**Hur kärnorna startas är en sak för arkitekturlagret.** På x86_64 startar Limine dem (INIT/SIPI och
+trampolinen till 64 bitar sköts av Limine). På AArch64 kan Limine göra motsvarande med PSCI. Resten
+av kärnan ser bara `crate::cpu` och `arch::smp`: index, `CpuInfo`, IPI och TLB-shootdown.
+
+| | x86_64 | AArch64 |
+|---|---|---|
+| Hårdvaru-id | APIC-/x2APIC-ID | MPIDR_EL1 (affinitetsfälten) |
+| Topologi | ACPI MADT, PPTT, SRAT, CPUID | ACPI eller Device Tree |
+| Start | Limine (INIT/SIPI) | Limine eller PSCI |
+| Lokala avbrott, IPI | Local APIC | GIC, SGI |
+| Timer | LAPIC-timer | ARM Generic Timer |
+| CPU-lokal data | GS_BASE | TPIDR_EL1 |
+
+Plan i faser (ingen ändring av färdplanen, faserna läggs in där de passar):
+
+| Fas | Innehåll | När |
+|---|---|---|
+| Symmetrisk SMP | alla kärnor lika, unika index, IPI, TLB-shootdown, korrekt minnesordning | klart i 0.3 |
+| Topologi | fyll `CpuInfo` från MADT/PPTT/SRAT, CPUID eller Device Tree: SMT, cache, kluster, NUMA | efter stabil SMP |
+| Cachemedveten schemaläggning | undvik onödig flytt mellan kärnor och cachedomäner | senare |
+| Kapacitetsmedveten schemaläggning | P/E-kärnor, big.LITTLE, kluster med olika cache (X3D) | senare, testas för sig |
+| Energimedveten schemaläggning | prestanda mot energi | betydligt senare |
+
+Cache och kapacitet är skilda frågor och ska kunna byggas och testas var för sig. Ett enda
+kapacitetstal räcker inte i längden: en kärna med mer cache är inte snabbare för allt, och SMT-trådar
+delar exekveringsresurser. Därför finns fälten för topologi redan, men ingen logik som använder dem.
 
 ## Grafik, ärligt
 

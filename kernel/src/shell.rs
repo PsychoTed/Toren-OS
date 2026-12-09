@@ -483,9 +483,23 @@ fn cmd_cpu(_: &str) {
     println!("{}", arch::cpu_model(&mut buf));
     label(t(Msg::CpuCores), 14);
     println!("{} / {}", arch::smp::online_count(), crate::acpi::info().cpus);
-    cprint!(Color::Dim, "  CPU  APIC  {}\n", t(Msg::CpuRunning));
-    for (i, apic, _) in arch::smp::cpus() {
-        println!("  {:>3}  {:>4}  {}", i, apic, crate::sched::current_on(i).unwrap_or("-"));
+    cprint!(Color::Dim, "  CPU    HW-ID  KAP   LLC  {}\n", t(Msg::CpuRunning));
+    for (i, _) in arch::smp::cpus() {
+        let Some(c) = crate::cpu::info(i) else { continue };
+        let llc = OrDash(c.llc_domain);
+        println!("  {:>3}  {:>7}  {:>4}  {:>4}  {}", i, c.hw_id, c.capacity, llc, crate::sched::current_on(i).unwrap_or("-"));
+    }
+}
+
+/// Visar `-` för ett okänt värde (`None`), med samma bredd och justering.
+struct OrDash(Option<u32>);
+
+impl core::fmt::Display for OrDash {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match self.0 {
+            Some(n) => core::fmt::Display::fmt(&n, f),
+            None => f.pad("-"),
+        }
     }
 }
 
@@ -495,7 +509,7 @@ fn cmd_irq(_: &str) {
         cprint!(Color::Dim, " {:>10}", k);
     }
     println!();
-    for (i, _, counts) in arch::smp::cpus() {
+    for (i, counts) in arch::smp::cpus() {
         print!("  {:>3}", i);
         for n in counts {
             print!(" {:>10}", n);
@@ -507,7 +521,7 @@ fn cmd_irq(_: &str) {
 fn json_irq(_: &str) {
     crate::json::print(&mut |j| {
         j.begin_obj().key("cpus").begin_arr();
-        for (i, _, counts) in arch::smp::cpus() {
+        for (i, counts) in arch::smp::cpus() {
             j.begin_obj().field_u64("cpu", i as u64);
             for (k, n) in arch::smp::IRQ_KINDS.iter().zip(counts) {
                 j.field_u64(k, n);
@@ -919,8 +933,26 @@ fn json_cpu(_: &str) {
             .field_u64("cpus", crate::acpi::info().cpus as u64)
             .field_u64("online", arch::smp::online_count() as u64);
         j.key("cores").begin_arr();
-        for (i, apic, _) in arch::smp::cpus() {
-            j.begin_obj().field_u64("cpu", i as u64).field_u64("apic_id", apic as u64).key("running");
+        for (i, _) in arch::smp::cpus() {
+            j.begin_obj().field_u64("cpu", i as u64);
+            if let Some(c) = crate::cpu::info(i) {
+                j.field_u64("hw_id", c.hw_id).field_u64("capacity", c.capacity as u64);
+                for (k, v) in [
+                    ("package_id", c.package_id),
+                    ("core_id", c.core_id),
+                    ("thread_id", c.thread_id),
+                    ("l2_domain", c.l2_domain),
+                    ("llc_domain", c.llc_domain),
+                    ("numa_node", c.numa_node),
+                ] {
+                    j.key(k);
+                    match v {
+                        Some(n) => j.u64(n as u64),
+                        None => j.null(),
+                    };
+                }
+            }
+            j.key("running");
             match crate::sched::current_on(i) {
                 Some(name) => j.str(name),
                 None => j.null(),
