@@ -26,10 +26,19 @@ global_asm!(
     stub!(40), stub!(41), stub!(42), stub!(43), stub!(44), stub!(45), stub!(46), stub!(47),
     stub!(240), stub!(255),
     "irq_common:",
+    // Från användarläge (CS på stacken har RPL 3): byt till kärnans GS-bas.
+    // Hårdvaruavbrott kan inte komma i systemanropets fönster runt `swapgs`
+    // (avbrotten är avstängda där), så CS räcker här. `lfence` mot
+    // spekulation förbi grenen med fel GS (CVE-2019-1125).
+    "test byte ptr [rsp + 16], 3",
+    "jz 3f",
+    "swapgs",
+    "3: lfence",
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
     "mov rdi, [rsp + 15*8]",
+    "mov rsi, [rsp + 17*8]",
     "mov rbp, rsp",
     "and rsp, -16",
     "call {dispatch}",
@@ -37,7 +46,12 @@ global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "add rsp, 8",
-    "iretq",
+    // Tillbaka till användarläge: användarens GS-bas igen. Avbrotten är
+    // avstängda ända till `iretq`.
+    "test byte ptr [rsp + 8], 3",
+    "jz 4f",
+    "swapgs",
+    "4: iretq",
     ".section .data.rel.ro,\"aw\"",
     ".balign 8",
     "irq_table:",
@@ -60,8 +74,11 @@ pub fn install() {
     idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[17] }, 0);
 }
 
-extern "C" fn dispatch(vector: u64) {
+extern "C" fn dispatch(vector: u64, cs: u64) {
     use super::smp::{self, count_irq};
+    if cs & 3 == 3 {
+        super::user::count_user_irq();
+    }
     match vector as u8 {
         VEC_TIMER => {
             apic::sample_timer_latency();

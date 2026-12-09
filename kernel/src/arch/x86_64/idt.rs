@@ -2,7 +2,8 @@
 //!
 //! Utan den här skulle ett enda fel (t.ex. division med noll eller en felaktig
 //! pekare) få processorn att trippelfela och starta om tyst. Nu får vi i
-//! stället en tydlig felskärm med register och adress.
+//! stället en tydlig felskärm med register och adress. Undantag i
+//! användarläge avslutar processen i stället (`crate::process::user_fault`).
 
 use core::arch::global_asm;
 
@@ -66,6 +67,20 @@ global_asm!(
     "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
     "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
     "cld",
+    // GS-basen: kom undantaget i användarläge, eller i systemanropets
+    // ingång/utgång innan/efter `swapgs`, pekar GS på användarens bas. Titta
+    // på själva basen i stället för på CS (som inte räcker i fönstret runt
+    // `swapgs`): kärnans per-CPU-data ligger i övre halvan, användarens bas
+    // aldrig. Undantagshanteraren återvänder aldrig hit, så ingen `swapgs`
+    // tillbaka behövs.
+    "mov ecx, 0xC0000101",
+    "rdmsr",
+    "test edx, edx",
+    "js 3f",
+    "swapgs",
+    // Spekulativ körning förbi grenen ovan med fel GS (CVE-2019-1125):
+    // `lfence` på båda vägarna.
+    "3: lfence",
     "mov rdi, rsp",
     "and rsp, -16",
     "call {handler}",
@@ -103,9 +118,22 @@ pub fn set_gate(vector: u8, addr: u64, ist: u8) {
     }
 }
 
-/// Låt dubbelfel (8) köras på IST-stack 1.
-pub fn use_ist_for_double_fault() {
-    set_gate(8, unsafe { isr_table[8] }, 1);
+/// Låt dubbelfel (8), NMI (2) och maskinkontroll (18) köras på egna
+/// IST-stackar (se `gdt`). Alla kärnor delar IDT:n; stackarna är per kärna.
+pub fn use_ist() {
+    use super::gdt::{IST_DOUBLE_FAULT, IST_MACHINE_CHECK, IST_NMI};
+    // SAFETY: tabellen fylls i av assemblern och relokeras av Limine.
+    unsafe {
+        set_gate(8, isr_table[8], IST_DOUBLE_FAULT);
+        set_gate(2, isr_table[2], IST_NMI);
+        set_gate(18, isr_table[18], IST_MACHINE_CHECK);
+    }
+}
+
+/// IST-platsen för en vektor (för självtestet).
+pub fn gate_ist(vector: u8) -> u8 {
+    // SAFETY: läsning av en post; tabellen ändras bara vid start.
+    unsafe { (*core::ptr::addr_of!(IDT))[vector as usize].ist }
 }
 
 pub fn init() {

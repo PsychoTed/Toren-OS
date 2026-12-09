@@ -27,12 +27,15 @@ mod json;
 mod limine;
 mod mm;
 mod panic;
+mod process;
 mod sched;
 mod selftest;
 mod shell;
 mod sync;
+mod syscall;
 mod test;
 mod time;
+mod usertest;
 
 use console::Color;
 use i18n::{Msg, t};

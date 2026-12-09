@@ -1,12 +1,27 @@
 //! Egen GDT och TSS, en uppsättning per processorkärna.
 //!
-//! Limines GDT ligger i bootladdarens minne, så vi byter till en egen.
-//! TSS:en behövs för IST: en separat stack för dubbelfel, så att även ett
-//! stackspill (som ju förstör den vanliga stacken) kan rapporteras. Varje
-//! kärna måste ha en egen TSS (och därmed en egen GDT-post för den): BSP
-//! använder de statiska, övriga kärnor får sina från heapen (`init_ap`).
+//! Limines GDT ligger i bootladdarens minne, så vi byter till en egen. Den har
+//! kärnans segment, användarlägets segment (ring 3) och kärnans TSS.
+//!
+//! **TSS per kärna.** TSS:en säger vilken stack processorn byter till:
+//! - `rsp0`: när ett avbrott eller undantag kommer i användarläge. Sätts av
+//!   schemaläggaren till den körande trådens kärnstack (`set_kernel_stack`).
+//! - IST 1: dubbelfel (ett stackspill förstör den vanliga stacken).
+//! - IST 2: NMI (DOS-025). Ett NMI kan komma var som helst, även i
+//!   systemanropets första instruktioner, innan kärnstacken laddats, eller
+//!   precis före `sysret` när `rsp` redan är användarens. Därför aldrig på den
+//!   stack som råkar vara aktiv.
+//! - IST 3: maskinkontroll (#MC), av samma skäl.
+//!
+//! Varje kärna har en egen TSS och en egen GDT (TSS-posten pekar på den):
+//! BSP använder de statiska, övriga kärnor får sina från heapen (`init_ap`).
+//!
+//! **Selektorernas ordning är bunden av `syscall`/`sysret`** (STAR-registret):
+//! kärnans data direkt efter kärnans kod, användarens data direkt före
+//! användarens kod.
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
@@ -20,21 +35,40 @@ struct Tss {
     iomap: u16,
 }
 
+/// Ingen I/O-bitmapp (`iomap` efter TSS:ens slut): användarläget får aldrig
+/// röra I/O-portar.
 const TSS_EMPTY: Tss = Tss { _r0: 0, rsp: [0; 3], _r1: 0, ist: [0; 7], _r2: 0, _r3: 0, iomap: 104 };
 static mut TSS: Tss = TSS_EMPTY;
 
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
-const TSS_SEL: u16 = 0x18;
+/// Användarlägets data/stack (RPL 3).
+pub const USER_DS: u16 = 0x18 | 3;
+/// Användarlägets kod, 64-bitar (RPL 3).
+pub const USER_CS: u16 = 0x20 | 3;
+const TSS_SEL: u16 = 0x28;
 
-const GDT_TEMPLATE: [u64; 5] = [
+/// IST-platser (1-baserade, som i IDT:n).
+pub const IST_DOUBLE_FAULT: u8 = 1;
+pub const IST_NMI: u8 = 2;
+pub const IST_MACHINE_CHECK: u8 = 3;
+/// Antal IST-stackar varje kärna har.
+pub const IST_COUNT: usize = 3;
+
+const GDT_LEN: usize = 7;
+const GDT_TEMPLATE: [u64; GDT_LEN] = [
     0,
-    0x00AF_9A00_0000_FFFF, // kärnkod, 64-bitar
-    0x00CF_9200_0000_FFFF, // kärndata
-    0,                     // TSS (låg del), fylls i av init
+    0x00AF_9A00_0000_FFFF, // kärnkod, 64-bitar, DPL 0
+    0x00CF_9200_0000_FFFF, // kärndata, DPL 0
+    0x00CF_F200_0000_FFFF, // användardata, DPL 3
+    0x00AF_FA00_0000_FFFF, // användarkod, 64-bitar, DPL 3
+    0,                     // TSS (låg del), fylls i av load
     0,                     // TSS (hög del)
 ];
-static mut GDT: [u64; 5] = GDT_TEMPLATE;
+static mut GDT: [u64; GDT_LEN] = GDT_TEMPLATE;
+
+/// Adressen till varje kärnas TSS (0 = inte laddad än), för `set_kernel_stack`.
+static TSS_OF: [AtomicU64; super::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; super::smp::MAX_CPUS];
 
 #[repr(C, packed)]
 struct Pointer {
@@ -42,30 +76,72 @@ struct Pointer {
     base: u64,
 }
 
+/// BSP:s GDT och TSS (statiska). IST-stackarna sätts i `set_ist_bsp` när
+/// minneshanteringen finns.
 pub fn init() {
+    TSS_OF[0].store(&raw const TSS as u64, Ordering::Release);
+    // SAFETY: körs en gång på BSP vid start; GDT och TSS är statiska.
     unsafe { load(&mut *(&raw mut GDT), &raw const TSS as u64) };
 }
 
-/// GDT och TSS för en annan kärna (AP), med egen IST-stack för dubbelfel.
-pub fn init_ap(ist_top: u64) {
+/// Sätt BSP:s IST-stackar (toppar, i ordningen `IST_*`).
+pub fn set_ist_bsp(tops: [u64; IST_COUNT]) {
+    // SAFETY: BSP:s TSS, ändras bara här vid start innan stackarna används.
+    unsafe {
+        let tss = &mut *(&raw mut TSS);
+        for (i, t) in tops.iter().enumerate() {
+            tss.ist[i] = *t;
+        }
+    }
+}
+
+/// GDT och TSS för en annan kärna (AP), med egna IST-stackar.
+pub fn init_ap(index: usize, tops: [u64; IST_COUNT]) {
     let tss = alloc::boxed::Box::leak(alloc::boxed::Box::new(TSS_EMPTY));
-    tss.ist[0] = ist_top;
+    for (i, t) in tops.iter().enumerate() {
+        tss.ist[i] = *t;
+    }
+    TSS_OF[index].store(tss as *const Tss as u64, Ordering::Release);
     let gdt = alloc::boxed::Box::leak(alloc::boxed::Box::new(GDT_TEMPLATE));
+    // SAFETY: nyss allokerade, läckta (lever för alltid), bara den här kärnan.
     unsafe { load(gdt, tss as *const Tss as u64) };
 }
 
+/// Stacken processorn byter till när ett avbrott, undantag eller
+/// systemanrop kommer i användarläge på kärnan `cpu`. Anropas av
+/// schemaläggaren med avbrott avstängda, före varje trådbyte.
+pub fn set_kernel_stack(cpu: usize, top: u64) {
+    let tss = TSS_OF[cpu].load(Ordering::Acquire) as *mut Tss;
+    if !tss.is_null() {
+        // SAFETY: den här kärnans TSS, som bara den här kärnan skriver
+        // (avbrott avstängda). Fältet är packat: skriv utan referens.
+        unsafe { core::ptr::write_unaligned(core::ptr::addr_of_mut!((*tss).rsp[0]), top) };
+    }
+}
+
+/// IST-stackarnas toppar för kärnan `cpu` (för självtestet).
+pub fn ist_tops(cpu: usize) -> Option<[u64; IST_COUNT]> {
+    let tss = TSS_OF[cpu].load(Ordering::Acquire) as *const Tss;
+    if tss.is_null() {
+        return None;
+    }
+    // SAFETY: TSS:en lever för alltid; läsning av packade fält utan referens.
+    let ist = unsafe { core::ptr::read_unaligned(core::ptr::addr_of!((*tss).ist)) };
+    Some([ist[0], ist[1], ist[2]])
+}
+
 /// Fyll i TSS-posten och ladda GDT, segmentregister och TSS.
-unsafe fn load(gdt: &'static mut [u64; 5], tss: u64) {
+unsafe fn load(gdt: &'static mut [u64; GDT_LEN], tss: u64) {
     unsafe {
         let limit = (core::mem::size_of::<Tss>() - 1) as u64;
-        gdt[3] = (limit & 0xFFFF)
+        gdt[5] = (limit & 0xFFFF)
             | ((tss & 0xFF_FFFF) << 16)
             | (0x89 << 40) // närvarande, 64-bitars TSS (ledig)
             | (((limit >> 16) & 0xF) << 48)
             | (((tss >> 24) & 0xFF) << 56);
-        gdt[4] = tss >> 32;
+        gdt[6] = tss >> 32;
 
-        let ptr = Pointer { limit: (core::mem::size_of::<[u64; 5]>() - 1) as u16, base: gdt.as_ptr() as u64 };
+        let ptr = Pointer { limit: (core::mem::size_of::<[u64; GDT_LEN]>() - 1) as u16, base: gdt.as_ptr() as u64 };
         asm!(
             "lgdt [{ptr}]",
             "push {cs}",
@@ -87,9 +163,4 @@ unsafe fn load(gdt: &'static mut [u64; 5], tss: u64) {
             tmp = out(reg) _,
         );
     }
-}
-
-/// Sätt stacken som används för IST-plats 1 (dubbelfel).
-pub fn set_ist1(top: u64) {
-    unsafe { (*(&raw mut TSS)).ist[0] = top };
 }

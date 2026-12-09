@@ -55,6 +55,8 @@ crash-switch-state   bios max    2 crash:switch_state
 crash-panic-smp      bios max    4 crash:panic_smp
 crash-panic-smp-uefi uefi max    2 crash:panic_smp
 crash-tlb-timeout    bios max    2 crash:tlb_timeout
+crash-smap           bios max    1 crash:smap
+crash-smep           bios max    1 crash:smep
 crash-wx-uefi        uefi max    4 crash:wx
 parked-bios-smp20    bios max   20 parked
 boot-map-fail        bios max    1 boot_map_fail
