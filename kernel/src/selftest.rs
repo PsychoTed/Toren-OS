@@ -36,6 +36,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "smp", name: Msg::TestSmp, run: test_smp },
     Test { id: "spawn_smp", name: Msg::TestSpawnSmp, run: test_spawn_smp },
     Test { id: "tlb_shootdown", name: Msg::TestTlb, run: test_tlb },
+    Test { id: "paging_smp", name: Msg::TestPagingSmp, run: test_paging_smp },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
     Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
     Test { id: "events", name: Msg::TestEvents, run: test_events },
@@ -649,6 +650,99 @@ fn test_tlb() -> bool {
     ok & crate::sched::wait_threads(threads_before, 2000)
 }
 
+/// Sidtabellerna under samtidig användning (DOS-014). En tråd per kärna
+/// mappar, läser via, slår upp och tar bort sin egen sida i samma L1-tabell
+/// som de andra (den första skapar mellantabellerna medan de andra försöker),
+/// och slår samtidigt upp grannens sida: svaret ska vara ingen mappning eller
+/// grannens egen sida, aldrig något annat. Under tiden kör huvudtråden W^X-
+/// granskningen gång på gång, som ska vara ren varje gång. Granskningen med
+/// en buffert på 1 (görs om tills den räcker) ska ge samma svar som vanligt.
+fn test_paging_smp() -> bool {
+    use crate::mm::{MapFlags, PAGE_SIZE, frame, slot_base};
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    const ITER: usize = 200;
+    const MAX: usize = crate::sync::MAX_CPUS;
+    static PHYS: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
+    static ERRORS: AtomicUsize = AtomicUsize::new(0);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
+    ERRORS.store(0, Ordering::SeqCst);
+    DONE.store(0, Ordering::SeqCst);
+
+    let quiet = arch::paging::audit();
+    let retried_same = arch::paging::audit_with_capacity(1) == quiet;
+
+    let cpus = arch::smp::online_count();
+    // Ovanför JIT-området och tlb_shootdown-testets adress (se test_tlb).
+    let base = slot_base(crate::mm::SLOT_JIT_RW) + (257 << 30);
+    let mut blocks = alloc::vec::Vec::new();
+    for (cpu, phys) in PHYS.iter().enumerate().take(cpus) {
+        let Some(b) = frame::alloc() else { return false };
+        // SAFETY: ramen är vår och nås skrivbart via HHDM.
+        unsafe { *(crate::mm::phys_to_virt(b.phys()) as *mut u64) = 0xA0 + cpu as u64 };
+        phys.store(b.phys(), Ordering::SeqCst);
+        blocks.push(b);
+    }
+    let threads_before = crate::sched::list().len();
+    let mut started = 0;
+    // `cpu` är både kärnan tråden nålas till och index i PHYS.
+    #[allow(clippy::needless_range_loop)]
+    for cpu in 0..cpus {
+        let r = crate::sched::spawn_on(cpu, "test-paging", move || {
+            let va = base + cpu as u64 * PAGE_SIZE;
+            let mine = PHYS[cpu].load(Ordering::SeqCst);
+            let other_cpu = (cpu + 1) % cpus;
+            let other_va = base + other_cpu as u64 * PAGE_SIZE;
+            let other = PHYS[other_cpu].load(Ordering::SeqCst);
+            let mut errors = 0;
+            for i in 0..ITER {
+                if arch::paging::map(va, mine, PAGE_SIZE, MapFlags::READ).is_err() {
+                    errors += 1;
+                    continue;
+                }
+                errors += (arch::paging::translate(va).map(|t| t.0) != Some(mine)) as usize;
+                // SAFETY: sidan är mappad (läsbar) av den här tråden just nu.
+                let seen = unsafe { core::ptr::read_volatile(va as *const u64) };
+                errors += (seen != 0xA0 + cpu as u64) as usize;
+                match arch::paging::translate(other_va) {
+                    None => {}
+                    Some((p, _)) if p == other => {}
+                    Some(_) => errors += 1,
+                }
+                errors += (arch::paging::unmap(va) != Some(mine)) as usize;
+                errors += arch::paging::translate(va).is_some() as usize;
+                if i % 16 == 0 {
+                    crate::sched::yield_now();
+                }
+            }
+            ERRORS.fetch_add(errors, Ordering::SeqCst);
+            DONE.fetch_add(1, Ordering::SeqCst);
+        });
+        started += r.is_ok() as usize;
+    }
+    let mut audits = 0;
+    let mut audits_clean = true;
+    let deadline = crate::time::ticks() + 10 * crate::time::HZ;
+    while DONE.load(Ordering::SeqCst) < started && crate::time::ticks() < deadline {
+        audits_clean &= arch::paging::audit().ok();
+        audits += 1;
+        crate::sched::yield_now();
+    }
+    let settled = crate::sched::wait_threads(threads_before, 3000);
+    let unmapped = (0..cpus).all(|c| arch::paging::translate(base + c as u64 * PAGE_SIZE).is_none());
+    for b in blocks {
+        frame::free_block(b);
+    }
+    started == cpus
+        && DONE.load(Ordering::SeqCst) == cpus
+        && ERRORS.load(Ordering::SeqCst) == 0
+        && audits > 0
+        && audits_clean
+        && retried_same
+        && quiet.ok()
+        && unmapped
+        && settled
+}
+
 /// Slab-cacharna: många små objekt i en klass får egna, justerade adresser,
 /// kommer nollställda, och när alla frigjorts finns högst en reservslab kvar.
 fn test_slab() -> bool {
@@ -687,10 +781,14 @@ fn test_reclaim() -> bool {
     let map = limine::memmap();
     let pages = |kind| map.iter().filter(|e| e.kind == kind).map(|e| e.length / crate::mm::PAGE_SIZE).sum::<u64>();
     let (total, _) = crate::mm::frame::stats();
+    // Hann inte alla kärnor lämna bootladdarens minne, eller parkerades någon
+    // (DOS-015), ska inget av det ha lämnats till allokatorn.
+    let freed = arch::smp::bootloader_memory_unused();
+    let reclaimable = if freed { pages(MEMMAP_BOOTLOADER_RECLAIMABLE) } else { 0 };
     // Allokatorns metadata tas från användbart minne, därför "nästan".
-    let expected = pages(MEMMAP_USABLE) + pages(MEMMAP_BOOTLOADER_RECLAIMABLE);
+    let expected = pages(MEMMAP_USABLE) + reclaimable;
     limine::reclaimed()
-        && crate::mm::reclaimed_bytes() == pages(MEMMAP_BOOTLOADER_RECLAIMABLE) * crate::mm::PAGE_SIZE
+        && crate::mm::reclaimed_bytes() == reclaimable * crate::mm::PAGE_SIZE
         && total <= expected
         && total + 64 >= expected
         && limine::bootloader().is_some()

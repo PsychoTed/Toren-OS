@@ -58,7 +58,8 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
   Därför är `free_raw` unsafe.
 - Testas av `crash:double_free` och `crash:bad_order` (ska stoppas) och självtestet `frame_ownership`.
 - `heap` lämnar aldrig tillbaka sidor och sidtabeller frigörs inte än: de behåller sina sidor via
-  `into_raw`. JIT-allokeringen rullar nu tillbaka halvfärdiga block i stället för att läcka dem.
+  `into_raw`. `paging::translate` läser tabellerna utan lås och förutsätter just det (DOS-014): den
+  dag tabeller frigörs måste läsarna skyddas (lås eller epoker). JIT-allokeringen rullar nu tillbaka halvfärdiga block i stället för att läcka dem.
 
 ## Kärnstackar (0.3)
 

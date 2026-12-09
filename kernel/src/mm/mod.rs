@@ -159,7 +159,7 @@ pub fn reclaimed_bytes() -> u64 {
 }
 
 /// Resultat av W^X-granskningen (se `arch::paging::audit`).
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WxAudit {
     /// Antal mappningar som granskades.
     pub mappings: u64,

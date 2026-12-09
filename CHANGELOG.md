@@ -5,6 +5,28 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Rättelser efter granskning av PR #14 (DOS-014, DOS-015)
+- **Sidtabellerna är minnessäkra med flera kärnor** (DOS-014): `table() -> &'static mut [u64; 512]`
+  är borta. Posterna nås som `&[AtomicU64; 512]`, så ingen `&mut` skapas och samtidiga läsningar och
+  skrivningar (även processorns egna A/D-bitar) är atomiska. `map`/`unmap` under lås, nya
+  mellantabeller publiceras med `Release` efter nollställning, borttagning med `swap`. `translate`
+  läser utan lås, vilket är sunt eftersom tabeller aldrig frigörs (dokumenterat som förutsättning).
+  `audit` går igenom tabellerna med låset taget för en konsekvent bild, men allokerar bara utan låset:
+  bufferten reserveras först och genomgången görs om om den inte räcker (ingen låsordningskonflikt
+  med heapen).
+- **Bootladdarens minne återtas inte när en parkerad kärna står kvar i det** (DOS-015, alternativ B):
+  parkerade kärnor räknas inte längre som fria från bootladdaren, och en parkerad kärna stoppar
+  återtagningen (varning i `MEMORY_RECLAIMED`). Startade AP:er räknas fria först efter egen GDT och
+  IDT, inte före.
+- Nytt självtest `paging_smp`: alla kärnor mappar, läser via, slår upp och tar bort sidor i samma
+  tabell samtidigt, slår upp grannens sida, och huvudtråden kör W^X-granskningen parallellt; plus
+  granskning med buffert 1 som ska ge samma svar (26 tester).
+- Nytt testfall `parked-bios-smp20` (20 kärnor, körs varje gång): 16 startade, 4 parkerade,
+  inget bootladdarminne återtaget, de två varningarna loggade. Självtestet `reclaim` kontrollerar
+  båda fallen (18 fall).
+- Storlek: 212 → 216 KiB laddad (kod +2 KiB: självtestet och testfallet, granskningens omförsök;
+  resten är sidavrundning).
+
 ### Kärnornas identitet och topologi förberedd (0.3, steg 7)
 - `kernel/src/cpu.rs`: `CpuInfo` per kärna med internt index, hårdvaru-id (64 bitar, APIC-ID nu,
   MPIDR på AArch64), sockel, kärna, SMT-tråd, L2- och LLC-domän, NUMA-nod och kapacitet. Topologin

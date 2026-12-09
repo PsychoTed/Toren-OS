@@ -107,11 +107,14 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
 - **Flera kärnor (SMP, 0.3 steg 5).** Kärnorna startas via Limines MP-förfrågan innan
   bootladdarens minne återtas. Varje kärna får egen GDT/TSS, IST-stack, LAPIC-timer, startstack (som
   blir dess tomgångstråd) och per-CPU-data via GS-basen. Högst 16 kärnor (`sync::MAX_CPUS`):
-  överskjutande kärnor, eller kärnor som inte får stackar, parkeras med avbrott avstängda på
-  kärnans egna sidtabeller och startas aldrig (DOS-012). Händelsen `SMP_STARTED` säger hur många som
-  startade av hur många som fanns. Har inte alla AP:er lämnat bootladdarens stack och sidtabeller
-  inom 1 s återtas det minnet inte alls (varning i `MEMORY_RECLAIMED`): hellre 1–2 MiB kvar i
-  reserv än en kärna som kör i minne som delats ut igen.
+  överskjutande kärnor, eller kärnor som inte får stackar, parkeras med avbrott avstängda och
+  startas aldrig (DOS-012). Händelsen `SMP_STARTED` säger hur många som startade av hur många som
+  fanns. En kärna räknas som fri från bootladdaren först när den har egen stack, egna sidtabeller,
+  egen GDT och egen IDT. En parkerad kärna står kvar på Limines stack, GDT och IDT (ett NMI kan
+  använda dem trots `cli`), så **när någon kärna parkerats återtas inget av bootladdarens minne**
+  (DOS-015, alternativ B). Detsamma gäller om inte alla AP:er hunnit lämna det inom 1 s. Båda ger
+  varning i `MEMORY_RECLAIMED`: hellre 1–2 MiB kvar i reserv än en kärna som kör i minne som delats
+  ut igen. Att ge parkerade kärnor egen stack och egna tabeller (alternativ A) kan göras senare.
 - **En gemensam kö, ett lås.** Schemaläggarens data (trådtabellen och varje kärnas nuvarande och
   föregående tråd) skyddas av ett spinnlås som alltid tas med lokala avbrott avstängda (DOS-003).
   Låset hålls *över* trådbytet och släpps av tråden som tar över, och den gamla tråden är markerad
@@ -139,11 +142,16 @@ Regler för all kod i kärnan (`kernel/src/sync.rs`):
 | Ingen allokering med avbrott avstängda i schemaläggaren | förallokerad trådtabell | granskning |
 | Ingen läsning av låst data utan lås | `Mutex::peek` finns inte längre, felhanteraren läser atomiska fält | granskning |
 | Schemaläggarens data delas säkert mellan kärnor (DOS-003) | spinnlås + lokala avbrott av, hålls över trådbytet, `on_cpu` | självtest `smp`, `spawn_smp`, `stress-bios` |
+| Sidtabellerna nås minnessäkert av flera kärnor och av processorn (DOS-014) | posterna är `AtomicU64` via delade referenser, aldrig `&mut`; `map`/`unmap` under lås; `translate` läser utan lås (tabeller frigörs aldrig); A/D-bitarna bevaras (bara `store` i icke-närvarande poster, `swap` vid borttagning) | självtest `paging_smp` (alla kärnor samtidigt, granskning parallellt) |
+| `audit` allokerar aldrig med sidtabellslåset taget | bufferten reserveras före låset; räcker den inte släpps låset och genomgången görs om | självtest `paging_smp` (`audit_with_capacity(1)` ger samma svar) |
+| Bootladdarens minne återtas inte när en kärna kan använda det (DOS-015) | AP räknas fri först efter egen GDT/IDT; parkerad kärna stoppar återtagningen | testfall `parked-bios-smp20` (inget återtaget), självtest `reclaim` |
 | En stack frigörs aldrig medan en kärna står på den | `reap` kräver död tråd, `on_cpu` av, och att ingen kärna har den som nuvarande eller föregående | självtest `spawn_smp` (räknaren `stack_violations` ska vara 0, och kontrollen ska svara ja för en tråd som kör) |
 
 Låsordning (ta aldrig ett lås till vänster medan du håller ett till höger): `mm::stack` →
-sidtabellerna → `mm::frame`, och heapen → sidtabellerna → `mm::frame`. TLB-shootdown sker inifrån
-sidtabellernas lås och väntar på de andra kärnorna, som svarar även medan de snurrar på ett lås.
+sidtabellerna → `mm::frame`, och heapen → sidtabellerna → `mm::frame`. `audit` allokerar bara
+utan sidtabellslåset. TLB-shootdown sker efter att sidtabellernas lås släppts men innan `unmap`
+returnerar, och väntar på de andra kärnorna, som svarar även medan de snurrar på ett lås. En kärna
+som granskar (`audit`) med låset taget svarar när granskningen är klar.
 Händelseloggen och konsolen tas sist och håller inga andra lås. Schemaläggarens lås tas aldrig
 samtidigt som något annat lås: med det taget tas inga andra, och frivilliga trådbyten med ett lås
 hållet stoppas (ovan), så det kan inte heller tas medan ett annat hålls.

@@ -49,6 +49,9 @@ pub mod smp {
         1
     }
     pub fn ap_in_scheduler() {}
+    pub fn parked_count() -> usize {
+        0
+    }
     pub fn bootloader_memory_unused() -> bool {
         true
     }
@@ -167,6 +170,9 @@ pub mod paging {
         None
     }
     pub fn audit() -> crate::mm::WxAudit {
+        crate::mm::WxAudit::default()
+    }
+    pub fn audit_with_capacity(_initial: usize) -> crate::mm::WxAudit {
         crate::mm::WxAudit::default()
     }
     pub fn stats() -> (u64, u64) {

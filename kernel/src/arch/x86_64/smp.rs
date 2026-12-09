@@ -165,11 +165,14 @@ pub fn start_aps() -> usize {
     }
     // Vänta tills alla lämnat bootladdarens minne.
     let deadline = crate::time::ticks() + crate::time::HZ;
-    let leaving = started + PARKED.load(Ordering::Relaxed);
-    while LEFT_BOOTLOADER.load(Ordering::Acquire) < leaving && crate::time::ticks() < deadline {
+    while LEFT_BOOTLOADER.load(Ordering::Acquire) < started && crate::time::ticks() < deadline {
         core::hint::spin_loop();
     }
-    BOOTLOADER_UNUSED.store(LEFT_BOOTLOADER.load(Ordering::Acquire) >= leaving, Ordering::Release);
+    // Parkerade kärnor står kvar på Limines stack, GDT och IDT (DOS-015), och
+    // ett NMI kan använda dem trots `cli`. Då återtas inget av bootladdarens
+    // minne (alternativ B i granskningen).
+    let parked = PARKED.load(Ordering::Acquire);
+    BOOTLOADER_UNUSED.store(LEFT_BOOTLOADER.load(Ordering::Acquire) >= started && parked == 0, Ordering::Release);
     // Och tills de som startade är klara (uppstarten ska vara avslutad när
     // `BOOT_COMPLETE` loggas och testerna mäter minnet). Jämför med antalet vi
     // startade, inte med `ONLINE`: en AP kan ha lämnat bootladdaren men ännu
@@ -180,8 +183,9 @@ pub fn start_aps() -> usize {
     online_count()
 }
 
-/// Sant om alla AP:er hann lämna bootladdarens minne före tidsgränsen. Annars
-/// får minnet inte återtas: en sen AP kör kanske fortfarande på Limines stack.
+/// Sant om alla AP:er hann lämna bootladdarens minne (stack, sidtabeller, GDT
+/// och IDT) före tidsgränsen och ingen kärna parkerades. Annars får minnet
+/// inte återtas: en sen eller parkerad AP kan fortfarande använda det.
 pub fn bootloader_memory_unused() -> bool {
     BOOTLOADER_UNUSED.load(Ordering::Acquire)
 }
@@ -189,18 +193,23 @@ pub fn bootloader_memory_unused() -> bool {
 static BOOTLOADER_UNUSED: AtomicBool = AtomicBool::new(true);
 
 /// En kärna vi inte använder (fler än `MAX_CPUS`, eller ingen plats för
-/// stackar) får inte stå kvar och vänta i bootladdarens minne, som snart
-/// återtas. Den byter till våra sidtabeller och stannar med avbrott avstängda.
+/// stackar) stannar med avbrott avstängda. Den står kvar på Limines stack, GDT
+/// och IDT, så bootladdarens minne återtas inte alls när någon kärna
+/// parkerats (DOS-015, se `bootloader_memory_unused`). Att ge parkerade
+/// kärnor egen stack och egna tabeller (alternativ A) är en senare förbättring.
 fn park(info: &'static crate::limine::MpInfo) {
+    PARKED.fetch_add(1, Ordering::Release);
     info.goto_address.store(ap_park as *const () as u64, Ordering::Release);
-    PARKED.fetch_add(1, Ordering::Relaxed);
 }
 
 static PARKED: AtomicU32 = AtomicU32::new(0);
 
+/// Antal parkerade kärnor (för självtest och `SMP_STARTED`).
+pub fn parked_count() -> usize {
+    PARKED.load(Ordering::Acquire) as usize
+}
+
 extern "C" fn ap_park(_info: &'static crate::limine::MpInfo) -> ! {
-    cpu::write_cr3(super::paging::root_phys());
-    LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
     loop {
         // SAFETY: stoppar bara den här kärnan.
         unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
@@ -230,9 +239,11 @@ extern "C" fn ap_entry(info: &'static crate::limine::MpInfo) -> ! {
 
 extern "C" fn ap_main() -> ! {
     let index = cpu_index();
-    LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
+    // Egen GDT och IDT innan kärnan räknas som fri från bootladdaren: fram
+    // till dess skulle ett NMI använda Limines tabeller (DOS-015).
     gdt::init_ap(AP_ARGS[index].ist.load(Ordering::Relaxed));
     idt::load();
+    LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
     cpu::enable_protections();
     apic::init_ap();
     PERCPU[index].online.store(true, Ordering::Release);
