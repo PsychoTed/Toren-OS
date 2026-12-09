@@ -5,6 +5,13 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Diagnostik: oväntade undantag i CI
+- `ap-alloc-fail` har underkänts några gånger i CI (aldrig lokalt): QEMU-kod 0 (troligen trippelfel)
+  och en gång ett sidfel i kärnan på `rip=0x2` (adress 0) direkt efter start. I testläget skriver
+  undantagshanteraren nu alla register, CR3, APIC-ID (via CPUID) och hanterarens egen adress (ger
+  KASLR-förskjutningen) som `TEST: exception_regs`, och `tests/run.sh` visar dem för underkända fall.
+  Orsaken är inte hittad än.
+
 ### Granskningsfynd DOS-030
 - **DOS-030:** två trådar som gjorde `thread_exit` samtidigt kunde båda läsa "2 trådar", båda hoppa
   över avslutet och lämna processen med 0 trådar men utan status (`wait` gav aldrig svar). Nu avgör
