@@ -3,8 +3,8 @@
 Status: målbild, reviderad 2026-12-08 (rev. 3, efter extern granskning). DESIGN.md säger *varför*,
 det här säger *hur* på övergripande nivå, och detaljdokumenten nedan säger resten.
 
-**Läget i dag (v0.2):** kärnan har egen minneshantering med W^X, KASLR och skyddssidor, och avbrott.
-Men allt kör fortfarande i ring 0, det finns inga processer och inget användarläge. Skydden gör kärnan
+**Läget i dag (v0.3):** kärnan har egen minneshantering med W^X, KASLR och skyddssidor, avbrott,
+kärntrådar och flera kärnor (SMP), och testas automatiskt i QEMU. Men allt kör fortfarande i ring 0, det finns inga processer och inget användarläge. Skydden gör kärnan
 robustare mot sina egna buggar, men **det finns ingen gräns mellan program ännu**. Allt om
 capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan är plan.
 

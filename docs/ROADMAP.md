@@ -18,8 +18,8 @@ inte när koden "fungerar på min maskin".
 | 0.1 | Boot (BIOS + UEFI via Limine), textkonsol, tangentbord, skal, felskärm | ✅ |
 | 0.1.1 | Flerspråkigt gränssnitt (en, sv), språk och tangentbord som separata inställningar | ✅ |
 | 0.2 | Buddy-allokator, egna sidtabeller, W^X, KASLR, skyddssidor, heap, JIT-minne, APIC-avbrott och timer. Se [MEMORY.md](MEMORY.md) | ✅ |
-| 0.3 | **Automatiska QEMU-tester** (BIOS + UEFI, `selftest` med utfall via `isa-debug-exit`), kärntrådar och enkel schemaläggare, flera kärnor (SMP), återta bootladdarens minne, slab-cachar, strukturerade händelsekoder och `--json` i skalet, resursbudget i testerna (kärnans storlek och RAM i vila mäts och jämförs med förra versionen) | nästa |
-| 0.4 | Användarläge (ring 3), egna adressrymder per process, minimala systemanrop, ABI v0 ([ABI.md](ABI.md)) | |
+| 0.3 | **Automatiska QEMU-tester** (BIOS + UEFI, `selftest` med utfall via `isa-debug-exit`), kärntrådar och enkel schemaläggare, flera kärnor (SMP), återta bootladdarens minne, slab-cachar, strukturerade händelsekoder och `--json` i skalet, resursbudget i testerna (kärnans storlek och RAM i vila mäts och jämförs med förra versionen) | ✅ |
+| 0.4 | Användarläge (ring 3), egna adressrymder per process, minimala systemanrop, ABI v0 ([ABI.md](ABI.md)) | nästa |
 | 0.5 | Capability-system, IPC och processisolering ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Skalet och översättningarna flyttar ut ur kärnan. `cap list`. **Krav: capability-budget per process** (CAPABILITIES.md) | |
 | 0.6 | Drivrutiner i användarläge, delat minne som capability, IOMMU (QEMU `intel-iommu`). Rhai i användarläge med resursgränser | |
 | 0.7 | virtio-blk i användarläge, grundläggande persistent lagring (läsa DFS-avbilder skapade på Linux) | |

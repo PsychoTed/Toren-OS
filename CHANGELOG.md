@@ -5,6 +5,13 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+## [0.3] – 2026-12-09
+
+Sammanfattning: flera kärnor (SMP, upp till 16) med kärntrådar och schemaläggare, automatiska
+QEMU-tester i CI (18 fall, 26 självtester), resursbudget och mätvärdeshistorik, slab-cachar,
+återtagning av bootladdarens minne, händelsekoder och `--json`. Kärnan 336 → 216 KiB, RAM i vila
+1 244 → 1 264 KiB. Granskningsfynden DOS-001 till DOS-015 är åtgärdade. Detaljer nedan, steg för steg.
+
 ### Dokument: hårdvaruportabilitet
 - Nytt `docs/HARDWARE_PORTABILITY.md`: tolv antaganden om hårdvara som koden inte får bygga in
   (lika kärnor, lika minneskostnad, koherent DMA, fysisk adress = DMA-adress, avbrott till CPU 0,
