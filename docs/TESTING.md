@@ -29,7 +29,8 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (26 st., inklusive sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
+- `test=selftest` kör alla självtester (28 st., inklusive JIT-blockens ägarskap och `map_phys`
+  med felinjektion (DOS-016, DOS-017), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
   escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
   ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
   Stacktestet fyller alla platser, återanvänder en plats 200 gånger och simulerar ett sidfel mitt i
@@ -49,7 +50,18 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - Tre fall visar att kärnan själv upptäcker programmeringsfel och stoppar (`panic::bug`) i stället
   för att fortsätta med trasigt tillstånd: `yield_locked` (trådbyte med ett lås hållet),
   `double_free` (samma sida frigjord två gånger) och `bad_order` (block frigjort med fel storlek).
-  Godkänt bara om paniken gäller exakt det förväntade felet.
+  Godkänt bara om paniken gäller exakt det förväntade felet. `switch_state` (DOS-019) gör samma sak
+  för kontextbytets avbrottsläge som rörs med avbrott påslagna.
+- `test=boot_map_fail` (fallen `boot-map-fail` och `boot-map-fail-uefi`, DOS-018): felinjektion när
+  sidtabellerna byggs. Godkänt bara om uppstarten stoppas med `boot_map_failed` (område, adress och
+  fel i paniken) innan CR3 byts, i stället för ett obegripligt sidfel senare.
+- **Kompileringskontroller** (`tests/compile_fail.sh`, först i `make test`): kod som ska vara omöjlig
+  att skriva läggs i en kopia av kärnan och måste ge exakt den förväntade felkoden i just den
+  modulen. Ett första kontrollfall med tillåten användning måste kompilera. Fall: förfalska, läsa
+  fälten i, kopiera eller skicka ett `JitBlock` (DOS-016); läsa, återställa eller nollställa
+  kontextbytets avbrottsläge utan `unsafe`, skapa eller kopiera det, eller använda de gamla säkra
+  funktionerna (DOS-019); lägga till godtyckligt minne som ledigt eller återta bootladdarens minne
+  utan `unsafe` (DOS-022). Tar några sekunder.
 - `make check-arm` ingår.
 - Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log`. `TEST_FILTER=crash make test`
   kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`).

@@ -57,6 +57,7 @@ check-arm:
 
 # Testerna bygger om ISO:n och kontrollerar att aarch64-stommen kompilerar.
 test: iso check-arm
+	tests/compile_fail.sh
 	OVMF=$(OVMF) tests/run.sh
 
 metrics:

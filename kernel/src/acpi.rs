@@ -69,11 +69,15 @@ fn read<T: Copy>(p: *const u8, off: usize) -> T {
     unsafe { core::ptr::read_unaligned(p.add(off) as *const T) }
 }
 
-/// Mappa en tabell (först huvudet, sedan hela längden).
-fn map_table(phys: u64) -> (*const u8, usize) {
-    let head = mm::map_phys(phys, 36, MapFlags::READ);
+/// Mappa en tabell (först huvudet, sedan hela längden). `None` om den inte
+/// kan mappas (DOS-017) eller om längden är mindre än huvudet.
+fn map_table(phys: u64) -> Option<(*const u8, usize)> {
+    let head = mm::map_phys(phys, 36, MapFlags::READ).ok()?;
     let len = read::<u32>(head, 4) as usize;
-    (mm::map_phys(phys, len as u64, MapFlags::READ), len)
+    if len < 36 {
+        return None;
+    }
+    Some((mm::map_phys(phys, len as u64, MapFlags::READ).ok()?, len))
 }
 
 pub fn init() -> Info {
@@ -84,7 +88,7 @@ pub fn init() -> Info {
     if rsdp_phys >= mm::hhdm_offset() {
         rsdp_phys -= mm::hhdm_offset();
     }
-    let r = mm::map_phys(rsdp_phys, 36, MapFlags::READ);
+    let Ok(r) = mm::map_phys(rsdp_phys, 36, MapFlags::READ) else { return info };
     if unsafe { core::slice::from_raw_parts(r, 8) } != b"RSD PTR " {
         return info;
     }
@@ -94,11 +98,11 @@ pub fn init() -> Info {
     } else {
         (read::<u32>(r, 16) as u64, 4)
     };
-    let (sdt, len) = map_table(root);
+    let Some((sdt, len)) = map_table(root) else { return info };
     let n = (len - 36) / entry_size;
     for i in 0..n {
         let phys = if entry_size == 8 { read::<u64>(sdt, 36 + i * 8) } else { read::<u32>(sdt, 36 + i * 4) as u64 };
-        let (t, tlen) = map_table(phys);
+        let Some((t, tlen)) = map_table(phys) else { continue };
         let sig: [u8; 4] = read(t, 0);
         if info.table_count < MAX_TABLES {
             info.tables[info.table_count] = sig;

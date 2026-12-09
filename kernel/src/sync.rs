@@ -27,7 +27,8 @@
 //! avbrotten var påslagna, alltså när inget lås hölls.
 //!
 //! Vid ett trådbyte sparar den gamla tråden CPU:ns räknare på sin egen stack
-//! och läser tillbaka den när den körs igen (`save`/`restore`), så varje tråd
+//! och läser tillbaka den när den körs igen (`save_for_switch`/`restore_after_switch`, `unsafe` och bara för
+//! schemaläggaren, DOS-019), så varje tråd
 //! har sitt eget läge.
 //!
 //! Priset: avbrott väntar medan ett lås hålls, så lås ska hållas kort.
@@ -130,29 +131,65 @@ pub fn assert_may_schedule() {
 }
 
 /// CPU:ns avbrottsläge, sparat av en tråd som byts ut.
-#[derive(Clone, Copy)]
+///
+/// **Bara för kontextbytet (DOS-019).** Värdet går inte att skapa, kopiera
+/// eller klona utanför den här modulen, och det finns ingen konstant för "inga
+/// skydd". Att läsa och skriva CPU:ns räknare går bara via `unsafe`
+/// funktioner med uttryckliga villkor, så säker kod kan inte nollställa
+/// räknaren medan ett lås hålls (vilket skulle bryta DOS-005, -006 och -009).
+#[must_use = "läget måste återställas efter trådbytet"]
 pub struct IrqSaved {
     depth: u32,
     was_on: bool,
 }
 
-/// För kontextbytet: läs CPU:ns läge (före bytet, avbrott avstängda).
-pub fn save() -> IrqSaved {
+/// Kontextbytet: läs CPU:ns läge innan den nuvarande tråden byts ut.
+///
+/// # Safety
+/// Får bara anropas av schemaläggaren, med avbrott avstängda, omedelbart
+/// före `arch::context::switch`, och värdet måste lämnas till
+/// `restore_after_switch` på samma tråd när den körs igen. Ingen annan kod får
+/// ändra räknaren mellan anropet och bytet.
+pub unsafe fn save_for_switch() -> IrqSaved {
+    assert_irqs_off();
     let c = this_cpu();
     IrqSaved { depth: c.depth.load(Ordering::Relaxed), was_on: c.was_on.load(Ordering::Relaxed) }
 }
 
-/// För kontextbytet: återställ läget som tråden sparade (efter bytet, eller
-/// `IrqSaved::FRESH` för en ny tråd som ska slå på avbrotten själv).
-pub fn restore(s: IrqSaved) {
+/// Kontextbytet: återställ läget som den här tråden sparade när den byttes ut.
+///
+/// # Safety
+/// Får bara anropas av schemaläggaren, med avbrott avstängda, direkt efter
+/// att `arch::context::switch` kommit tillbaka till tråden, med värdet som
+/// samma tråd fick av `save_for_switch`. CPU:ns räknare hör då till den
+/// tråd som körde innan, och den tråden har redan sparat sitt läge.
+pub unsafe fn restore_after_switch(s: IrqSaved) {
+    assert_irqs_off();
     let c = this_cpu();
     c.depth.store(s.depth, Ordering::Relaxed);
     c.was_on.store(s.was_on, Ordering::Relaxed);
 }
 
-impl IrqSaved {
-    /// En ny tråd: inga skydd aktiva.
-    pub const FRESH: IrqSaved = IrqSaved { depth: 0, was_on: false };
+/// Kontextbytet: en ny tråds första instruktioner. Den har inga skydd, och
+/// slår själv på avbrotten.
+///
+/// # Safety
+/// Får bara anropas som det första en ny tråd gör (`sched::thread_entry`),
+/// med avbrott avstängda. Tråden som körde innan har sparat sitt läge med
+/// `save_for_switch`, så räknaren som skrivs över hör inte till någon.
+pub unsafe fn reset_for_new_thread() {
+    assert_irqs_off();
+    let c = this_cpu();
+    c.depth.store(0, Ordering::Relaxed);
+    c.was_on.store(false, Ordering::Relaxed);
+}
+
+/// Kontextbytets funktioner körs alltid med avbrott avstängda; annat är en
+/// bugg i anroparen.
+fn assert_irqs_off() {
+    if crate::arch::interrupts_enabled() {
+        crate::panic::bug(crate::panic::Bug::SwitchStateMisuse);
+    }
 }
 
 pub struct Mutex<T> {

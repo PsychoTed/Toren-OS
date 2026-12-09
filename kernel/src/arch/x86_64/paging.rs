@@ -216,7 +216,59 @@ fn unmap_local(virt: u64) -> Option<u64> {
 /// sunt eftersom tabeller aldrig frigörs (se modulkommentaren), och användbart
 /// i felhanterare där låset kan vara taget.
 pub fn translate(virt: u64) -> Option<(u64, u64)> {
-    let e4 = entry(root(), index(virt, 3));
+    translate_in(root(), virt)
+}
+
+/// Mappningen för en adress i kärnans halva: (fysisk adress, egenskaper).
+/// Cacheläget avkodas ur PAT-indexet (se `PAT_VALUE`). Index som vi aldrig
+/// använder (UC- och de övre fyra) rapporteras som körbara, så att
+/// `mm::map_phys` aldrig godtar dem (DOS-017).
+pub fn mapping(virt: u64) -> Option<(u64, MapFlags)> {
+    let (phys, e) = translate(virt)?;
+    let pat = if e & PS != 0 { 1 << 12 } else { PS };
+    let cache = match (e & pat != 0, e & (PWT | PCD)) {
+        (false, 0) => CacheMode::WriteBack,
+        (false, PWT) => CacheMode::WriteCombining,
+        (false, b) if b == PWT | PCD => CacheMode::Uncached,
+        _ => return Some((phys, MapFlags { exec: true, ..MapFlags::READ })),
+    };
+    Some((phys, MapFlags { write: e & W != 0, exec: e & NX == 0, user: e & U != 0, cache }))
+}
+
+/// Är sidan på adressen skrivbar/körbar? (för självtest och felmeddelanden)
+pub fn page_rights(virt: u64) -> Option<(bool, bool)> {
+    translate(virt).map(|(_, e)| (e & W != 0, e & NX == 0))
+}
+
+/// Mappa ett område i HHDM under uppstarten, med 2 MiB-sidor där det går.
+///
+/// Skillnaden mellan tillåten överlappning och fel (DOS-018): två poster i
+/// minneskartan kan dela en sida i kanten (de justeras ut till hela sidor), så
+/// en sida som redan är mappad **till samma fysiska adress** är tillåten. Allt
+/// annat (slut på minne för en sidtabell, en sida mappad till en annan fysisk
+/// adress) är ett fel som returneras med adressen.
+fn map_range(root: u64, virt: u64, phys: u64, len: u64, flags: MapFlags) -> Result<(), (u64, MapError)> {
+    let mut off = 0;
+    while off < len {
+        let (v, p) = (virt + off, phys + off);
+        if v % HUGE == 0 && p % HUGE == 0 && len - off >= HUGE && map_in(root, v, p, HUGE, flags).is_ok() {
+            off += HUGE;
+            continue;
+        }
+        // Gick inte en stor sida (delvis mappat redan): 4 KiB-sidor.
+        match map_in(root, v, p, PAGE_SIZE, flags) {
+            Ok(()) => {}
+            Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) if translate_in(root, v).map(|t| t.0) == Some(p) => {}
+            Err(e) => return Err((v, e)),
+        }
+        off += PAGE_SIZE;
+    }
+    Ok(())
+}
+
+/// Som `translate`, men i en given rot (under uppstarten, innan den laddats).
+fn translate_in(root: u64, virt: u64) -> Option<(u64, u64)> {
+    let e4 = entry(root, index(virt, 3));
     if e4 & P == 0 {
         return None;
     }
@@ -241,27 +293,12 @@ pub fn translate(virt: u64) -> Option<(u64, u64)> {
     Some(((e1 & ADDR) + (virt & 0xfff), e1))
 }
 
-/// Är sidan på adressen skrivbar/körbar? (för självtest och felmeddelanden)
-pub fn page_rights(virt: u64) -> Option<(bool, bool)> {
-    translate(virt).map(|(_, e)| (e & W != 0, e & NX == 0))
-}
-
-fn map_range(root: u64, virt: u64, phys: u64, len: u64, flags: MapFlags) {
-    let mut off = 0;
-    while off < len {
-        let (v, p) = (virt + off, phys + off);
-        if v % HUGE == 0 && p % HUGE == 0 && len - off >= HUGE {
-            match map_in(root, v, p, HUGE, flags) {
-                Ok(()) => {
-                    off += HUGE;
-                    continue;
-                }
-                Err(_) => {} // redan delvis mappat: ta 4 KiB-sidor i stället
-            }
-        }
-        let _ = map_in(root, v, p, PAGE_SIZE, flags);
-        off += PAGE_SIZE;
-    }
+/// Ett fel i en obligatorisk mappning under uppstarten (DOS-018). Stoppar
+/// kärnan **innan** CR3 byts, med område, adress och fel, i stället för ett
+/// obegripligt sidfel senare. Vi står fortfarande på Limines sidtabeller, så
+/// panikhanteraren, serieporten och konsolen fungerar.
+fn boot_map_failed(what: &str, virt: u64, err: MapError) -> ! {
+    crate::panic::bug_with(crate::panic::Bug::BootMapFailed, format_args!("{} {:#x}: {:?}", what, virt, err))
 }
 
 fn addr(s: &u8) -> u64 {
@@ -277,24 +314,33 @@ pub fn init() {
     cpu::enable_nx();
     cpu::set_pat(PAT_VALUE);
 
-    let new_root = frame::alloc().expect("slut på minne").into_raw();
+    let Some(new_root) = frame::alloc() else { boot_map_failed("root", 0, MapError::OutOfMemory) };
+    let new_root = new_root.into_raw();
     TABLES.fetch_add(1, Ordering::Relaxed);
 
     // 1. Kärnan, sektion för sektion, med exakt rätt rättigheter.
     let to_phys = |v: u64| v - exe.virtual_base + exe.physical_base;
-    let sections: [(u64, u64, MapFlags); 4] = unsafe {
+    //    Obligatoriskt: varje fel stoppar uppstarten här (DOS-018). Sektionerna
+    //    är sidjusterade i länkskriptet, så ingen sida delas och ingen
+    //    överlappning är tillåten.
+    let sections: [(&str, u64, u64, MapFlags); 4] = unsafe {
         [
-            (addr(&__requests_start), addr(&__requests_end), MapFlags::RW),
-            (addr(&__text_start), addr(&__text_end), MapFlags::RX),
-            (addr(&__rodata_start), addr(&__rodata_end), MapFlags::READ),
-            (addr(&__data_start), addr(&__data_end), MapFlags::RW),
+            ("requests", addr(&__requests_start), addr(&__requests_end), MapFlags::RW),
+            ("text", addr(&__text_start), addr(&__text_end), MapFlags::RX),
+            ("rodata", addr(&__rodata_start), addr(&__rodata_end), MapFlags::READ),
+            ("data", addr(&__data_start), addr(&__data_end), MapFlags::RW),
         ]
     };
-    for (start, end, flags) in sections {
+    let inject = crate::test::boot_map_fault();
+    for (name, start, end, flags) in sections {
         let (s, e) = (align_down(start, PAGE_SIZE), align_up(end, PAGE_SIZE));
         let mut v = s;
         while v < e {
-            let _ = map_in(new_root, v, to_phys(v), PAGE_SIZE, flags);
+            // Felinjektion för testfallet `boot-map-fail`: första kodsidan.
+            let r = if inject && name == "text" { Err(MapError::OutOfMemory) } else { map_in(new_root, v, to_phys(v), PAGE_SIZE, flags) };
+            if let Err(err) = r {
+                boot_map_failed(name, v, err);
+            }
             v += PAGE_SIZE;
         }
     }
@@ -316,7 +362,24 @@ pub fn init() {
             limine::MEMMAP_EXECUTABLE_AND_MODULES => MapFlags::READ,
             _ => MapFlags::RW,
         };
-        map_range(new_root, hhdm + start, start, end - start, flags);
+        // Obligatoriskt: allokatorerna når allt RAM via HHDM.
+        if let Err((v, err)) = map_range(new_root, hhdm + start, start, end - start, flags) {
+            boot_map_failed("hhdm", v, err);
+        }
+    }
+
+    // Kontroll innan bytet: varje sida i kärnans sektioner finns i de nya
+    // tabellerna, på rätt fysisk adress och med exakt rätt rättigheter.
+    for (name, start, end, flags) in sections {
+        let mut v = align_down(start, PAGE_SIZE);
+        while v < align_up(end, PAGE_SIZE) {
+            let want = to_phys(v) | leaf_bits(flags, false);
+            let mask = ADDR | P | W | U | PWT | PCD | PS | G | NX;
+            if translate_in(new_root, v).map(|(_, e)| e & mask) != Some(want) {
+                boot_map_failed(name, v, MapError::Conflict);
+            }
+            v += PAGE_SIZE;
+        }
     }
 
     // 3. Byt. Stacken, konsolen och allt annat vi använder ligger i HHDM

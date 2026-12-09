@@ -27,6 +27,15 @@
 //! Bootladdarens återvinningsbara minne (Limines sidtabeller, minneskarta och
 //! startstack) läggs till när kärnan inte behöver det längre, se
 //! `mm::reclaim_bootloader`. Metadatan dimensioneras för det från början.
+//!
+//! **Vilket minne som får återtas (DOS-022).** Det finns ingen funktion som
+//! lägger till ett godtyckligt område. Vid start märks varje sida som enligt
+//! minneskartan är bootladdarens återvinningsbara minne `RECLAIMABLE`, och
+//! `reclaim_bootloader` lägger till exakt de sidorna, en gång. Kärnans avbild,
+//! allokatorns metadata, reserverat minne och allt annat som är `UNMANAGED`
+//! kan aldrig hamna i de fria listorna. `reclaim_bootloader` är `unsafe`:
+//! den som anropar lovar att ingen (bootladdaren, en annan kärna) längre
+//! använder det minnet.
 
 use super::{PAGE_SIZE, phys_to_virt};
 use crate::limine::{self, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
@@ -38,6 +47,7 @@ const NONE: u64 = u64::MAX;
 // 0..=MAX_ORDER        början på ett ledigt block av den storleken
 const ALLOC_HEAD: u8 = 0x40; // | order: början på ett allokerat block
 const ALLOC_TAIL: u8 = 0x80; // inne i ett allokerat block
+const RECLAIMABLE: u8 = 0xFD; // bootladdarens återvinningsbara minne, inte återtaget än
 const FREE_TAIL: u8 = 0xFE; // inne i ett ledigt block
 const UNMANAGED: u8 = 0xFF; // inte i allokatorn (kärnan, metadatan, ...)
 
@@ -186,6 +196,15 @@ pub fn init() {
     b.frames = frames;
     unsafe { core::ptr::write_bytes(b.meta, UNMANAGED, frames as usize) };
 
+    // Bootladdarens minne: märks nu, återtas senare (DOS-022).
+    for e in map.entries().filter(|e| e.kind == MEMMAP_BOOTLOADER_RECLAIMABLE) {
+        let start = super::align_up(e.base, PAGE_SIZE) / PAGE_SIZE;
+        let end = super::align_down(e.base + e.length, PAGE_SIZE) / PAGE_SIZE;
+        for p in start..end.min(frames) {
+            b.set_meta(p, RECLAIMABLE);
+        }
+    }
+
     for e in usable() {
         let mut start = super::align_up(e.base, PAGE_SIZE);
         let end = super::align_down(e.base + e.length, PAGE_SIZE);
@@ -198,16 +217,59 @@ pub fn init() {
     }
 }
 
-/// Lägg till ett fysiskt område som ledigt (bootladdarens minne när det
-/// återtas). Returnerar antal sidor.
-pub fn add_free(start: u64, end: u64) -> u64 {
-    let (s, e) = (super::align_up(start, PAGE_SIZE) / PAGE_SIZE, super::align_down(end, PAGE_SIZE) / PAGE_SIZE);
+/// Lämna bootladdarens återvinningsbara minne till allokatorn: exakt de sidor
+/// som märktes `RECLAIMABLE` vid start, och bara en gång (märkningen tas bort
+/// när en sida läggs till). Returnerar antal sidor (0 vid ett andra anrop).
+///
+/// # Safety
+/// Ingen får längre använda bootladdarens minne: kärnan kör på egna
+/// sidtabeller och egen stack, Limines svar har kopierats
+/// (`limine::keep_and_release`) och ingen annan kärna står kvar på Limines
+/// stack, GDT, IDT eller sidtabeller (`arch::smp::bootloader_memory_unused`).
+pub unsafe fn reclaim_bootloader() -> u64 {
     let mut b = BUDDY.lock();
-    if s >= e || e > b.frames || (s..e).any(|p| b.meta(p) != UNMANAGED) {
-        return 0;
+    let mut pages = 0;
+    let mut p = 0;
+    while p < b.frames {
+        if b.meta(p) != RECLAIMABLE {
+            p += 1;
+            continue;
+        }
+        let start = p;
+        while p < b.frames && b.meta(p) == RECLAIMABLE {
+            p += 1;
+        }
+        // Svep över tusentals sidor med låset taget: svara på TLB-shootdowns.
+        crate::arch::smp_poll();
+        b.add_range(start, p);
+        pages += p - start;
     }
-    b.add_range(s, e);
-    e - s
+    pages
+}
+
+/// Vad allokatorn vet om en fysisk sida (för självtest och felsökning).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PageState {
+    Free,
+    Allocated,
+    /// Bootladdarens minne som ännu inte återtagits.
+    Reclaimable,
+    /// Inte i allokatorn (kärnan, metadatan, reserverat, utanför RAM).
+    Unmanaged,
+}
+
+pub fn page_state(phys: u64) -> PageState {
+    let b = BUDDY.lock();
+    let pfn = phys / PAGE_SIZE;
+    if pfn >= b.frames {
+        return PageState::Unmanaged;
+    }
+    match b.meta(pfn) {
+        UNMANAGED => PageState::Unmanaged,
+        RECLAIMABLE => PageState::Reclaimable,
+        m if m <= MAX_ORDER as u8 || m == FREE_TAIL => PageState::Free,
+        _ => PageState::Allocated,
+    }
 }
 
 /// Ett ägt block om 2^order sammanhängande fysiska sidor. Går inte att

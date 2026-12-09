@@ -18,6 +18,10 @@ pub enum Bug {
     FrameInvalid = 3,
     /// Ett kärnindex utanför per-CPU-tabellerna (DOS-012).
     CpuIndexOutOfRange = 4,
+    /// En obligatorisk mappning misslyckades när sidtabellerna byggdes (DOS-018).
+    BootMapFailed = 5,
+    /// Kontextbytets avbrottsläge rördes med avbrott påslagna (DOS-019).
+    SwitchStateMisuse = 6,
 }
 
 impl Bug {
@@ -27,6 +31,8 @@ impl Bug {
             Bug::FrameDoubleFree => "frame_double_free",
             Bug::FrameInvalid => "frame_invalid",
             Bug::CpuIndexOutOfRange => "cpu_index_out_of_range",
+            Bug::BootMapFailed => "boot_map_failed",
+            Bug::SwitchStateMisuse => "switch_state_misuse",
         }
     }
 }
@@ -40,6 +46,13 @@ pub fn bug(b: Bug) -> ! {
     panic!("bug: {}", b.code())
 }
 
+/// Som `bug`, med en förklaring (t.ex. vilken adress som inte gick att mappa).
+#[track_caller]
+pub fn bug_with(b: Bug, detail: core::fmt::Arguments) -> ! {
+    LAST_BUG.store(b as u8, core::sync::atomic::Ordering::SeqCst);
+    panic!("bug: {}: {}", b.code(), detail)
+}
+
 /// Felet som `bug` stoppade för, om något.
 pub fn last_bug() -> Option<Bug> {
     match LAST_BUG.load(core::sync::atomic::Ordering::SeqCst) {
@@ -47,6 +60,8 @@ pub fn last_bug() -> Option<Bug> {
         2 => Some(Bug::FrameDoubleFree),
         3 => Some(Bug::FrameInvalid),
         4 => Some(Bug::CpuIndexOutOfRange),
+        5 => Some(Bug::BootMapFailed),
+        6 => Some(Bug::SwitchStateMisuse),
         _ => None,
     }
 }

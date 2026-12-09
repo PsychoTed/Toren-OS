@@ -95,22 +95,112 @@ pub enum MapError {
     OutOfMemory,
     AlreadyMapped,
     HugePageInTheWay,
+    /// Adressen är redan mappad till en annan fysisk adress, med ett annat
+    /// cacheläge, körbar, eller med färre rättigheter än begärt (DOS-017).
+    Conflict,
+    /// Tomt område, överströmning, eller utanför HHDM-fönstret (DOS-017).
+    InvalidRange,
+    /// Flaggor som inte får användas här (t.ex. körbart eller användarläge i HHDM).
+    InvalidFlags,
 }
 
 /// Mappa ett fysiskt område (t.ex. ACPI-tabeller eller enhetsregister) i
-/// HHDM om det inte redan är mappat, och returnera den virtuella adressen.
-pub fn map_phys(phys: u64, len: u64, flags: MapFlags) -> *mut u8 {
-    let start = align_down(phys, PAGE_SIZE);
-    let end = align_up(phys + len.max(1), PAGE_SIZE);
-    let mut p = start;
-    while p < end {
-        let v = p + hhdm_offset();
-        if arch::paging::translate(v).is_none() {
-            let _ = arch::paging::map(v, p, PAGE_SIZE, flags);
-        }
-        p += PAGE_SIZE;
+/// HHDM och returnera den virtuella adressen (DOS-017).
+///
+/// - **Befintliga mappningar kontrolleras.** En sida som redan är mappad
+///   (t.ex. RAM i HHDM, eller en tidigare `map_phys`) godtas bara om den pekar
+///   på samma fysiska sida, har **exakt** det begärda cacheläget, inte är
+///   körbar och har minst de begärda rättigheterna. Ett okachat
+///   enhetsregister får alltså aldrig en cachebar mappning, och tvärtom.
+///   Annars `Err(Conflict)`. En skrivbar mappning godtas när bara läsning
+///   begärts (RAM i HHDM är alltid läs + skriv).
+/// - **Allt eller inget.** Först kontrolleras hela området, sedan mappas de
+///   sidor som saknas. Misslyckas en mappning tas sidorna som det här anropet
+///   mappat bort igen (med TLB-shootdown), och befintliga sidor rörs inte.
+/// - Körbart och användarläge vägras (`InvalidFlags`), liksom tomma områden,
+///   överströmning och områden utanför HHDM-fönstret (`InvalidRange`).
+///
+/// Låsordning: `MAP_PHYS` → sidtabellerna → `mm::frame`. Bitkartan över egna
+/// sidor allokeras innan låset tas.
+pub fn map_phys(phys: u64, len: u64, flags: MapFlags) -> Result<*mut u8, MapError> {
+    use alloc::vec::Vec;
+    if flags.exec || flags.user {
+        return Err(MapError::InvalidFlags);
     }
-    phys_to_virt(phys)
+    if len == 0 {
+        return Err(MapError::InvalidRange);
+    }
+    let start = align_down(phys, PAGE_SIZE);
+    let end = phys
+        .checked_add(len)
+        .and_then(|e| e.checked_add(PAGE_SIZE - 1))
+        .map(|e| align_down(e, PAGE_SIZE))
+        .ok_or(MapError::InvalidRange)?;
+    // HHDM-fönstret slutar där heapens plats börjar.
+    if hhdm_offset().checked_add(end).is_none_or(|v| v > slot_base(SLOT_HEAP)) {
+        return Err(MapError::InvalidRange);
+    }
+    let pages = (end - start) / PAGE_SIZE;
+    // Vilka sidor det här anropet mappat (för återställning vid fel).
+    let mut ours: Vec<u64> = Vec::new();
+    ours.try_reserve_exact(pages.div_ceil(64) as usize).map_err(|_| MapError::OutOfMemory)?;
+    ours.resize(pages.div_ceil(64) as usize, 0);
+
+    let _g = MAP_PHYS.lock();
+    // 1. Kontrollera allt innan något ändras.
+    for i in 0..pages {
+        let p = start + i * PAGE_SIZE;
+        if let Some(existing) = arch::paging::mapping(p + hhdm_offset()) {
+            check_existing(existing, p, flags)?;
+        }
+    }
+    // 2. Mappa det som saknas. Inget annat mappar i HHDM-fönstret efter
+    //    uppstarten (`MAP_PHYS` hålls), så det som saknades saknas fortfarande.
+    let mut new_pages = 0u64;
+    for i in 0..pages {
+        let p = start + i * PAGE_SIZE;
+        let v = p + hhdm_offset();
+        if arch::paging::mapping(v).is_some() {
+            continue;
+        }
+        // Felinjektion för självtestet (`MAP_PHYS_FAIL_AT`).
+        let injected = MAP_PHYS_FAIL_AT.load(Ordering::Relaxed) == new_pages;
+        new_pages += 1;
+        let r = if injected { Err(MapError::OutOfMemory) } else { arch::paging::map(v, p, PAGE_SIZE, flags) };
+        match r {
+            Ok(()) => ours[(i / 64) as usize] |= 1 << (i % 64),
+            Err(e) => {
+                for j in 0..i {
+                    if ours[(j / 64) as usize] & (1 << (j % 64)) != 0 {
+                        arch::paging::unmap(start + j * PAGE_SIZE + hhdm_offset());
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(phys_to_virt(phys))
+}
+
+static MAP_PHYS: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
+/// Felinjektion (bara självtestet): nästa `map_phys` misslyckas när den ska
+/// mappa sin n:te nya sida (räknat från 0). `u64::MAX` = av.
+static MAP_PHYS_FAIL_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Kör `f` med felinjektion i `map_phys` (se `MAP_PHYS_FAIL_AT`).
+pub fn with_map_phys_failure<R>(at: u64, f: impl FnOnce() -> R) -> R {
+    MAP_PHYS_FAIL_AT.store(at, Ordering::Relaxed);
+    let r = f();
+    MAP_PHYS_FAIL_AT.store(u64::MAX, Ordering::Relaxed);
+    r
+}
+
+/// Godtas en befintlig mappning för `map_phys`? (Se regeln där.)
+fn check_existing(existing: (u64, MapFlags), phys: u64, want: MapFlags) -> Result<(), MapError> {
+    let (at, have) = existing;
+    let ok = at == phys && have.cache == want.cache && !have.exec && !have.user && (have.write || !want.write);
+    if ok { Ok(()) } else { Err(MapError::Conflict) }
 }
 
 /// Slumptal för adressrymdens layout. Använder RDRAND om CPU:n har det.
@@ -130,20 +220,22 @@ pub fn init() {
 }
 
 /// Återta bootladdarens minne (Limines sidtabeller, minneskarta, startstack).
-/// Får anropas först när inget längre läser Limines svar: det som behövs
-/// kopieras först (`limine::keep_and_release`), och efteråt stoppar
-/// `Request::response` alla läsningar. Kärnan kör sedan länge på egna
-/// sidtabeller och egen stack. Måste ske efter att andra kärnor startats
-/// (SMP via Limine väntar i bootladdarens minne). Med `free == false` (en AP
-/// hann inte lämna bootladdarens minne) kopieras svaren ändå, men minnet
-/// behålls och händelsen blir en varning. Returnerar återtagna byte.
-pub fn reclaim_bootloader(free: bool) -> u64 {
-    let mut pages = 0;
-    for e in crate::limine::keep_and_release() {
-        if free && e.kind == crate::limine::MEMMAP_BOOTLOADER_RECLAIMABLE {
-            pages += frame::add_free(e.base, e.base + e.length);
-        }
-    }
+/// Det som behövs kopieras först (`limine::keep_and_release`), och efteråt
+/// stoppar `Request::response` alla läsningar. Med `free == false` (en AP
+/// hann inte lämna bootladdarens minne, eller parkerades) kopieras svaren
+/// ändå, men minnet behålls och händelsen blir en varning. Bara sidor som
+/// minneskartan kallade återvinningsbara kan återtas (DOS-022). Returnerar
+/// återtagna byte.
+///
+/// # Safety
+/// Kärnan kör sedan länge på egna sidtabeller och egen stack, och med
+/// `free == true` står ingen annan kärna kvar i bootladdarens minne
+/// (`arch::smp::bootloader_memory_unused`). Övriga kärnor måste alltså ha
+/// startats först (SMP via Limine väntar i bootladdarens minne).
+pub unsafe fn reclaim_bootloader(free: bool) -> u64 {
+    crate::limine::keep_and_release();
+    // SAFETY: enligt villkoren ovan, och svaren är kopierade.
+    let pages = if free { unsafe { frame::reclaim_bootloader() } } else { 0 };
     use crate::event::{Event, EventId, Key, Severity};
     let severity = if free { Severity::Info } else { Severity::Warning };
     Event::new(EventId::MemoryReclaimed, severity).with(Key::ReclaimedKib, pages * PAGE_SIZE / 1024).emit();

@@ -166,6 +166,9 @@ pub mod paging {
     pub fn translate(_virt: u64) -> Option<(u64, u64)> {
         None
     }
+    pub fn mapping(_virt: u64) -> Option<(u64, MapFlags)> {
+        None
+    }
     pub fn page_rights(_virt: u64) -> Option<(bool, bool)> {
         None
     }

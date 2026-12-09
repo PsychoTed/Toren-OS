@@ -14,7 +14,14 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
    kod = läs + kör, konstanter = bara läs, data = läs + skriv, aldrig kör.
    Allt RAM speglas (HHDM) som läs + skriv, aldrig kör, med 2 MiB-sidor där det går.
    Bildbufferten mappas write-combining (via PAT). Reserverade områden (enhetsregister,
-   PCI-fönster) mappas inte i förväg, utan vid behov och okachat.
+   PCI-fönster) mappas inte i förväg, utan vid behov och okachat (`mm::map_phys`, se nedan).
+   **Alla mappningar här är obligatoriska (DOS-018):** misslyckas en (slut på minne för en
+   sidtabell, en sida redan mappad till en annan fysisk adress) stoppas uppstarten med
+   `boot_map_failed`, område, adress och fel, **innan** CR3 byts. Den enda tillåtna överlappningen
+   är två poster i minneskartan som delar en kantsida, och då bara om sidan redan pekar på samma
+   fysiska adress. Före bytet kontrolleras dessutom varje sida i kärnans sektioner mot de nya
+   tabellerna: rätt fysisk adress och exakt rätt rättigheter. Testfall `boot-map-fail` (BIOS och
+   UEFI) med felinjektion.
 5. Kärnan byter till en **egen stack med skyddssida** och fortsätter där.
 6. Heap, sedan konsolens rutnät på heapen, ACPI (MADT), APIC, timer på 100 Hz, tangentbord och
    seriell port via avbrott.
@@ -25,6 +32,28 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
    panik, eftersom minnet kan ha delats ut till annat: en sådan läsning är alltid en bugg.
    Ordningen är viktig: andra processorkärnor som startas via Limine väntar i bootladdarens minne,
    så SMP måste starta dem före återtagningen.
+
+## Enhetsregister och fasta fysiska områden: `map_phys` (DOS-017)
+
+`mm::map_phys(phys, len, flags)` mappar ett fysiskt område i HHDM (ACPI-tabeller, LAPIC, I/O APIC)
+och returnerar `Result`:
+
+- **Befintliga mappningar kontrolleras.** En sida som redan är mappad godtas bara om den pekar på
+  samma fysiska sida, har **exakt** det begärda cacheläget, inte är körbar och har minst de begärda
+  rättigheterna. Ett okachat enhetsregister får alltså aldrig en cachebar mappning och tvärtom
+  (`Conflict`). En skrivbar mappning godtas när bara läsning begärts, eftersom RAM i HHDM alltid är
+  läs + skriv. Cacheläget avkodas ur PAT-indexet; index som kärnan aldrig använder godtas inte.
+- **Allt eller inget.** Hela området kontrolleras innan något ändras. Misslyckas sedan en mappning
+  tas de sidor som just det anropet mappat bort igen (med TLB-shootdown), och befintliga sidor rörs
+  inte. Ett eget lås (`MAP_PHYS`, före sidtabellerna i låsordningen) gör att inget annat ändrar
+  fönstret under tiden.
+- Körbart och användarläge vägras (`InvalidFlags`), liksom tomma områden, överströmning och
+  områden utanför HHDM-fönstret (`InvalidRange`).
+- Anroparna hanterar felet: en ACPI-tabell som inte kan mappas hoppas över, LAPIC och I/O APIC
+  stoppar uppstarten med tydligt besked (utan dem finns ingen timer).
+- Självtest `map_phys`: ny okachad mappning, samma igen, cachebar mot okachad (vägras),
+  konflikt mitt i ett område (inget mappas), felinjektion vid andra nya sidan (det anropet mappat
+  tas bort, befintlig sida orörd), RAM mot okachat, ogiltiga anrop.
 
 ## Heap och slab-cachar (0.3)
 
@@ -57,6 +86,14 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
 - Det allokatorn inte kan se: att någon annan fortfarande använder en sida som frigörs korrekt.
   Därför är `free_raw` unsafe.
 - Testas av `crash:double_free` och `crash:bad_order` (ska stoppas) och självtestet `frame_ownership`.
+- **Bootladdarens minne (DOS-022):** det finns ingen funktion som lägger till ett godtyckligt område
+  som ledigt (`add_free` är borttagen). Vid start märks varje sida som minneskartan kallar
+  bootladdarens återvinningsbara minne `RECLAIMABLE`, och `frame::reclaim_bootloader` lägger till
+  exakt de sidorna, en gång. Kärnans avbild, allokatorns metadata och reserverat minne är
+  `UNMANAGED` och kan aldrig hamna i de fria listorna. Funktionen (och `mm::reclaim_bootloader`) är
+  `unsafe`: den som anropar lovar att ingen längre använder bootladdarens minne. Självtest `reclaim`
+  (kärnans kod är `Unmanaged`, ett andra återtagande ger 0, märkningen stämmer även med parkerade
+  kärnor) och kompileringskontroller.
 - `heap` lämnar aldrig tillbaka sidor och sidtabeller frigörs inte än: de behåller sina sidor via
   `into_raw`. `paging::translate` läser tabellerna utan lås och förutsätter just det (DOS-014): den
   dag tabeller frigörs måste läsarna skyddas (lås eller epoker). JIT-allokeringen rullar nu tillbaka halvfärdiga block i stället för att läcka dem.
@@ -150,6 +187,14 @@ Så här ser den ut:
    256 GiB av JIT-platserna, beräkningarna är kontrollerade mot överströmning, och ett försök som
    misslyckas mappar inget och lämnar tillbaka sitt adressutrymme om inget annat block tagits efter.
    Självtest `jit_limits`.
+   **Ägarskap (DOS-016):** `JitBlock` har privata fält och skapas bara av `jit::alloc`, så säker kod
+   kan inte förfalska ett block med godtycklig adress eller längd och få `write` eller frigöringen att
+   röra annat minne. Blocket går inte att kopiera eller klona, är varken `Send` eller `Sync`, och
+   frigörs när det släpps (`Drop`). Den körbara vyn tas bort först, och varje sida glöms av alla
+   kärnors TLB:er (`unmap` väntar på bekräftelse) innan den lämnas tillbaka: ingen kärna kan hämta
+   instruktioner ur en sida som delats ut igen. Kod som fortfarande kör i blocket får sidfel; att
+   anropa koden är `unsafe` och den som gör det lovar att blocket lever under anropet. Självtest
+   `jit_ownership`, kompileringskontroller i `tests/compile_fail.sh`.
 3. **Äldre program som kräver riktigt RWX-minne** (vissa Windows-program via Wine, gamla JIT:ar som
    anropar `mprotect(RWX)`): en uttrycklig capability per program, ungefär som OpenBSD:s `wxallowed`
    och macOS tillstånd för osignerat körbart minne. Den syns för användaren och ges aldrig som
