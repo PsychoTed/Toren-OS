@@ -92,6 +92,58 @@ granska. Signaturstorlek totalt cirka 34 KB per signerat objekt.
 - Nyckelpaketen och deras format är öppet dokumenterade, så att `dfs-recovery` kan läsa dem (princip 1).
 - Vid installation måste användaren spara återställningsnyckeln och bekräfta den innan något krypteras.
 
+### Nyckelplatser och flyttbarhet
+
+Varje inpackad kopia av huvudnyckeln ligger i en **nyckelplats** (key slot). Platserna är oberoende av
+varandra, och vilken som helst av dem räcker.
+
+- **Återställningsnyckeln (256 bitar, 24 ord) är hårdvaruoberoende och finns alltid.** Den fungerar på
+  vilken dator som helst och i `dfs-recovery`, utan TPM, utan Secure Boot och utan Disruption OS.
+- **TPM + PIN är en bekvämlighet, aldrig den enda vägen in.** Ingenting som behövs för att låsa upp eller
+  verifiera disken får vara bundet till den första datorns TPM, så att disken kan flyttas.
+- En bärbar nyckel (nyckelfil på USB eller FIDO2 `hmac-secret`) kan bli ytterligare en plats senare.
+- Varje nyckelplats är AEAD-krypterad med platsens metadata (typ, `alg_id`, Argon2id-parametrar,
+  volym-UUID) som associerad data. Den som ändrar parametrarna på disken får en misslyckad upplåsning,
+  inte en svagare.
+- Lösenords- och återställningsplatsen är redan kvantsäkra (Argon2id, HKDF, AES-256). Asymmetrisk
+  krypto (ML-KEM) behövs bara där någon ska kunna kryptera utan att ha hemligheten.
+
+### Låsning: framtida designkoncept
+
+**Inte beslutat, inte byggt och ingen säkerhetsgaranti.** Idén (John, 2026-12-09): användaren ska
+inte bara styra *vem* som får läsa data (capabilities), utan också *när* datan alls är kryptografiskt
+tillgänglig. Tre koncept att utreda inför DFS-integrationen:
+
+| Koncept | Vad som händer | Förebild |
+|---|---|---|
+| **Standard Lock** | Skärmen låses. Nycklarna för användarens vanliga domäner finns kvar i RAM, så bakgrundsarbete kan fortsätta | Vanligt skärmlås, Apple klass C [13] |
+| **Vault Lock** | Nycklarna för utvalda krypteringsdomäner (t.ex. en volym med dokument) nollställs vid låsning. Upplåsning kräver en nyckelplats igen | Apple klass A, som kastar klassnyckeln strax efter låsning [13] |
+| **Secure Logout** | Alla användarens nycklar nollställs, användarens processer avslutas och filsystemets cache töms. Samma läge som före inloggning | Android före första upplåsning (BFU) [14], GrapheneOS automatiska omstart [15] |
+
+Krav om konceptet byggs:
+
+- **Oberoende krypteringsdomäner ska kunna låsas utan att någon kvarvarande nyckel kan öppna dem igen.**
+  Ligger huvudnyckeln (eller någon annan nyckel som packar in domänens nyckel) kvar i RAM, är låsningen
+  meningslös: den som läser RAM packar bara upp domännyckeln igen. Huvudnyckeln får därför inte finnas
+  kvar i RAM efter inloggning, eller så måste låsbara domäner packas in av en nyckel som själv nollställs.
+- Låsning ska vara en sekvens i användarläge (sessionstjänst, nyckeltjänst, DFS), inte logik i kärnan.
+  Kärnan bidrar med frysning av processer och återkallelse av capabilities (mikrokärna, ADR-0003).
+- Nollställning måste överleva kompilatorn (`zeroize`) och omfatta kopior, t.ex. expanderade
+  AES-rundnycklar. Det ska testas, inte antas.
+
+Begränsningar, som ska stå i gränssnittet:
+
+- **Processfrysning och nyckelradering tar inte bort data som redan är dekrypterad.** Det ett program
+  har läst finns kvar i programmets minne, i delat minne och i grafikkortets VRAM (texturer, bildbuffertar)
+  tills programmet avslutas och minnet skrivs över. Samma gräns som för återkallelse av capabilities
+  (CAPABILITIES.md).
+- Skydd mot DMA-angrepp förutsätter IOMMU (MEMORY.md). Skydd mot kylda minnen förutsätter
+  minneskryptering (SME/TME), som inte finns än.
+- Medan skärmen är upplåst skyddar inget av detta mot kod som kör som användaren.
+- Program och nätverkssessioner kan bete sig oväntat när de fryses.
+
+Inga bakdörrar och ingen försvagning av låsning för att den kan missbrukas (princip 1 i DESIGN.md).
+
 ## Krav från dag ett
 
 1. Det första Disruption OS någonsin signerar använder signaturformatet ovan. Det finns aldrig en
@@ -150,6 +202,8 @@ allt därefter med vårt eget format. Firmwarens RSA-steg är den svaga länken,
 - Räcker SLH-DSA-SHA2-192s för boot-komponenter (hälften så stora signaturer), med 256s bara för rotnyckeln?
 - Ska nätverksidentiteter (TLS-klientcertifikat, SSH) följa samma kombination eller standardernas?
 - HQC (utvald av NIST mars 2025, FIPS på gång [12]) som andra nyckelutväxlingsfamilj när standarden finns.
+- Låsning (ovan): ska Vault Lock gälla volymer eller kataloger? Går snabb upplåsning (biometri, kort PIN)
+  utan TPM utan att försvaga kravet på oberoende domäner? Troligen inte.
 
 ## Källor
 
@@ -165,3 +219,6 @@ allt därefter med vårt eget format. Firmwarens RSA-steg är den svaga länken,
 10. RFC 10024 (aug 2026), https://datatracker.ietf.org/doc/rfc10024/
 11. Raspberry Pi, Security architecture, https://www.raspberrypi.com/documentation/security/security-architecture.html
 12. NIST, HQC, https://csrc.nist.gov/News/2025/hqc-announced-as-a-4th-round-selection
+13. Apple Platform Security, Data Protection classes, https://support.apple.com/guide/security/secb010e978a/web
+14. Android, File-based encryption, https://source.android.com/docs/security/features/encryption/file-based
+15. GrapheneOS automatisk omstart (sekundärkälla), https://dev.to/onsen/grapheneos-protecting-your-locked-device-from-data-extraction-1bj1

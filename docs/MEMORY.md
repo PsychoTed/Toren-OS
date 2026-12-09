@@ -158,6 +158,44 @@ väljer pool. Öppen fråga: hur uttrycks "helst" (krav kontra önskemål) i ABI
   buggklassen (ungefär 70 % av allvarliga säkerhetsbuggar i Chromium är minnesfel [1]) men är inget
   bevis.
 
+## DMA-buffertar: ägande och livscykel (inför drivrutiner i användarläge)
+
+Plan, inte byggt. Gäller från drivrutiner i användarläge och IOMMU (se ROADMAP). Återkallelse av
+DMA-capabilities står i [CAPABILITIES.md](CAPABILITIES.md). Det här avsnittet beskriver bufferten själv.
+
+**Ägande:** en DMA-buffert är ett minnesobjekt med exakt en ägande capability. Ägaren är drivrutinen
+som fick den. Bufferten mappas bara in i den drivrutinens IOMMU-domän, aldrig i en annan enhets domän
+utan en uttrycklig capability. Kärnans eget minne och sidor med nycklar mappas aldrig in i någon
+enhetsdomän.
+
+**Livscykel:**
+
+| Steg | Vad som gäller |
+|---|---|
+| 1. Allokering | Hela sidor ur en pool med rätt DMA-adresserbarhet. Nollställda (K3) |
+| 2. Mappning | In i drivrutinens IOMMU-domän, bara buffertens egna sidor, med minsta rättighet (bara läs eller bara skriv om det räcker) |
+| 3. Användning | Enheten läser eller skriver via sin I/O-adress. Drivrutinen och eventuellt ett program delar bufferten via capabilities |
+| 4. Avmappning | Mappningen tas bort i IOMMU och IOTLB (och enhetens egna översättningscacher vid ATS) töms. **Kärnan väntar tills tömningen är bekräftad** |
+| 5. Nollställning | Bufferten nollställs om den kan ha innehållit klartext |
+| 6. Återlämning | Först nu får sidorna återanvändas eller lämnas ut till någon annan |
+
+**Regler:**
+
+- **Ingen återanvändning före bekräftad avmappning.** Fördröjd tömning av IOTLB (som Linux "lazy"-läge)
+  är inte tillåten för sidor som byter ägare, eftersom enheten under tiden kan nå minne som redan har en
+  ny ägare. Thunderclap (NDSS 2019) visade att just sådana luckor och delade sidor räckte för att läsa
+  data trots IOMMU [2].
+- **Inga delade sidor:** en buffert upptar hela sidor. En enhet som får åtkomst till en sida ser allt
+  på den, så annan data får inte ligga på samma sida.
+- **Kraschad drivrutin:** enheten kan fortfarande ha I/O i gång. Kärnan stänger av enhetens
+  bussmasterfunktion eller låter IOMMU-domänen blockera all åtkomst innan buffertarna går igenom steg 4–6.
+- **Klartext:** buffertar som innehållit dekrypterad data (t.ex. filinnehåll eller bildbuffertar)
+  nollställs innan de återanvänds eller exponeras. Det gäller även när en krypteringsdomän låses (CRYPTO.md).
+- **Utan IOMMU** (eller med begränsad IOMMU, som på Pi 5) gäller inga av dessa garantier mot enheten
+  själv. Det ska synas i `security`.
+
 ## Källor
 
 1. Chromium, Memory safety, https://www.chromium.org/Home/chromium-security/memory-safety/
+2. Markettos m.fl., "Thunderclap: Exploring Vulnerabilities in Operating System IOMMU Protection via DMA
+   from Untrustworthy Peripherals", NDSS 2019, https://www.ndss-symposium.org/ndss-paper/thunderclap/

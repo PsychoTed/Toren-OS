@@ -5,6 +5,19 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Dokumentation (dataskydd, 2026-12-09)
+- DESIGN.md, princip 1: inga bakdörrar, ingen nyckeldeposition och ingen försvagning av skydd för att
+  de kan missbrukas.
+- CRYPTO.md: nyckelplatser och flyttbarhet. Återställningsnyckeln (256 bitar) är hårdvaruoberoende,
+  TPM är aldrig enda vägen in. Låsning (Standard Lock, Vault Lock, Secure Logout) beskrivs som framtida
+  designkoncept med krav och begränsningar, inte som garanti. Frysning och nyckelradering tar inte bort
+  redan dekrypterad data ur RAM eller VRAM.
+- DFS.md: DFS-metadata autentiseras symmetriskt (AEAD, MAC). Inget asymmetriskt signerat överblock
+  utan konkret behov. SLH-DSA + ML-DSA gäller signerade systemartefakter. Redundant kritisk metadata
+  är en grundprincip, spegling och paritet framtida tillval.
+- MEMORY.md: DMA-buffertarnas ägande och livscykel inför drivrutiner i användarläge. IOMMU-mappningar
+  avmappas och IOTLB töms bekräftat innan buffertar återanvänds eller exponeras.
+
 ## [0.2.1] – 2026-12-08
 
 ### Säkerhet (rättelse av 0.2)

@@ -60,6 +60,21 @@ filsystemet inte behöver byggas om när kryptering slås på.
 formatversion, funktionsflaggor i tre klasser (kompatibla, skrivskyddat kompatibla, inkompatibla, som
 ext4), poolens UUID, senaste bekräftade transaktion (txg), pekare till rotträdet, checksumma.
 
+**Autentisering av överblock och metadata: symmetrisk, inte signaturer.** DFS-metadata ändras hela
+tiden och skrivs bara av den som har nycklarna, så den autentiseras symmetriskt: AEAD-taggar i
+Merkle-trädet, AEAD-skyddade nyckelplatser och en MAC (HMAC-SHA-384) över överblocket med en nyckel ur
+nyckelhierarkin. Före upplåsning skyddar en checksumma (SHA-384) mot korruption. Ett asymmetriskt
+signerat överblock införs inte utan ett konkret motiverat behov:
+
+- En signatur vars publika nyckel ligger på samma disk bevisar ingenting, eftersom en angripare byter båda.
+- Förankras nyckeln i TPM kan disken inte flyttas till en annan dator.
+- Signering vid varje skrivning av överblocket kräver att den privata nyckeln finns tillgänglig hela
+  tiden, och SLH-DSA-256s är långsam att signera.
+
+SLH-DSA-SHA2-256s + ML-DSA-87 används för **signerade systemartefakter**: kärnbild, systemvolymens
+rothash, uppdateringar och kryptopolicy (BOOT.md, CRYPTO.md). Nyckelplatsområdet får ändå gott om
+plats (förslag: 64 KiB per kopia), så att fler platser och större PQ-objekt ryms utan nytt format.
+
 **Blockpekare** (varje pekare till ett block):
 
 | Fält | Syfte |
@@ -145,6 +160,23 @@ XChaCha20-Poly1305 (192 bitars nonce). Valet ligger i `alg_id`, så det kan änd
   7 dagar) och bekräftelse via säker väg (D4).
 - **Ögonblicksbilder är inte backup.** Inbyggd krypterad `send/receive` till extern disk eller annan maskin.
 
+## Redundans
+
+**Grundprincip: kritisk metadata är alltid redundant.** Autentiserad kryptering och checksummor gör att
+DFS vägrar lämna ut ett block där en enda bit har ändrats (trasig sektor, bitröta). Det är rätt, men utan
+en extra kopia är blocket förlorat, och tappas ett metadatablock kan ett helt träd gå förlorat. Därför:
+
+- Överblock, nyckelplatser och trädens metadata finns alltid i minst två kopior på skilda platser på
+  disken, oavsett andra inställningar (jämför ZFS ditto-block [7]).
+- Vid läsfel läses nästa kopia, och den trasiga lagas. Skrubbning gör samma sak för allt.
+- När ingen kopia finns ska felet ange vilken fil och vilket område som är skadat, så att filen kan
+  hämtas från en ögonblicksbild eller backup.
+- RAM-fel före krypteringen upptäcks inte: datan autentiseras som den ser ut i minnet.
+
+**Framtida tillval** (inte i första versionen): extra kopior av data på samma disk, spegling till en
+annan disk, paritet (t.ex. Reed-Solomon). Kopior på samma disk skyddar inte mot att disken går sönder,
+och ingen av dem är backup.
+
 ## Återställning utan Disruption OS
 
 Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
@@ -180,7 +212,7 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 - **Strömavbrott:** filsystemet är efter omstart i den senast bekräftade transaktionen, *förutsatt* att
   disken respekterar flush/FUA och skrivordningen. Testas med simulerade avbrott (se
   [TESTING.md](TESTING.md)).
-- **Skrubbning:** läs och verifiera allt periodiskt, laga från spegel om det finns.
+- **Skrubbning:** läs och verifiera allt periodiskt, laga från en redundant kopia om det finns.
 - **TRIM** på krypterad disk visar vilka block som är lediga. Accepterat läckage, dokumenterat.
 - **SD-kort på Pi 5** är långsamt och slits. Rekommendera NVMe.
 
@@ -197,8 +229,8 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 
 - Ska blockpekaren bära hela saltet (24 byte) eller en referens till en salttabell per txg? Hela saltet
   är enklast och robustast, men gör pekarna större.
-- Spegling/RAID: bara spegling i första versionen? (Förslag: ja. RAID5/6 är där btrfs har haft mest
-  problem.)
+- Spegling/RAID: när spegling och paritet kommer, bara spegling först? (Förslag: ja. RAID5/6 är där
+  btrfs har haft mest problem.)
 - Fryses formatet till v1 när DFS integreras (v0.8) eller senare?
 
 ## Källor
@@ -209,3 +241,4 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 4. Microsoft, "Announcing ReFS Boot for Windows Server Insiders" (feb 2026), https://techcommunity.microsoft.com/blog/WindowsServerNewsandBestPractices/announcing-refs-boot-for-windows-server-insiders/4496592
 5. RedoxFS, https://docs.rs/crate/redoxfs/latest
 6. RFC 8452, AES-GCM-SIV, https://www.rfc-editor.org/rfc/rfc8452
+7. OpenZFS, `zfsprops(7)`, `copies` och `redundant_metadata`, https://man.freebsd.org/zfsprops
