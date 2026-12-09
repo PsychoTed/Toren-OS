@@ -16,6 +16,8 @@
 //! tillbaka en transaktion som använder dem, eller så måste monteringen verifiera trädet och gå
 //! vidare bakåt. Det byggs och testas tillsammans med allokatorn.
 
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 use core::fmt;
 
 use crate::dev::{BlockDevice, IoError};
@@ -56,6 +58,8 @@ pub enum PoolError {
     Failed,
     /// Transaktionsnumret skulle slå runt (u64). Kan inte hända i praktiken.
     TxgOverflow,
+    /// Återgång till en transaktion som inte finns i ringen, eller efter en bekräftelse.
+    BadRewind,
 }
 
 /// Varför en kopia (etikett eller överblock) inte kunde användas.
@@ -87,6 +91,7 @@ impl fmt::Display for PoolError {
             Self::ReadOnly => f.write_str("pool can only be opened read-only"),
             Self::Failed => f.write_str("pool failed after a write error; reopen it"),
             Self::TxgOverflow => f.write_str("transaction number overflow"),
+            Self::BadRewind => f.write_str("invalid rewind"),
         }
     }
 }
@@ -115,6 +120,13 @@ pub struct Pool<D> {
     label: Label,
     /// Senaste bekräftade (eller funna) transaktion.
     current: Uberblock,
+    /// Alla giltiga överblock för poolen som fanns i ringen vid montering, högst txg först.
+    ring: Vec<Uberblock>,
+    /// Högsta txg som någonsin setts eller skrivits. Nästa transaktion får ett högre nummer,
+    /// även efter en återgång, så att numren alltid ökar.
+    max_txg: u64,
+    /// Om något bekräftats sedan monteringen (då är återgång inte längre tillåten).
+    committed_since_open: bool,
     mode: MountMode,
     failed: bool,
 }
@@ -156,6 +168,9 @@ impl<D: BlockDevice> Pool<D> {
                 root: None,
                 mac_alg: crate::format::MacAlg::None,
             },
+            ring: Vec::new(),
+            max_txg: 0,
+            committed_since_open: false,
             mode: MountMode::ReadWrite,
             failed: false,
         };
@@ -193,8 +208,8 @@ impl<D: BlockDevice> Pool<D> {
         }
 
         let g = label.geometry;
-        let mut best: Option<Uberblock> = None;
-        let mut copies_of_best = 0;
+        // txg → (överblock, antal kopior).
+        let mut found: BTreeMap<u64, (Uberblock, u32)> = BTreeMap::new();
         let mut buf: Block = [0; BLOCK_SIZE];
         for ring in [g.ring_a, g.ring_b] {
             for slot in 0..RING_SLOTS {
@@ -207,27 +222,23 @@ impl<D: BlockDevice> Pool<D> {
                     Ok(SlotContent::Valid(u)) if u.pool_uuid != label.pool_uuid => {
                         report.foreign_slots += 1;
                     }
-                    Ok(SlotContent::Valid(u)) => match best {
-                        Some(b) if b.txg > u.txg => {}
-                        Some(b) if b.txg == u.txg => {
-                            if b == u {
-                                copies_of_best += 1;
-                            } else {
-                                // Två olika överblock för samma txg kan inte skrivas av den här
-                                // koden. Räknas som skadat; det första behålls.
-                                report.bad_slots += 1;
-                            }
-                        }
-                        _ => {
-                            best = Some(u);
-                            copies_of_best = 1;
+                    Ok(SlotContent::Valid(u)) => match found.get_mut(&u.txg) {
+                        Some((b, n)) if *b == u => *n += 1,
+                        // Två olika överblock för samma txg kan inte skrivas av den här koden.
+                        // Räknas som skadat; det första behålls.
+                        Some(_) => report.bad_slots += 1,
+                        None => {
+                            found.insert(u.txg, (u, 1));
                         }
                     },
                     Err(_) => report.bad_slots += 1,
                 }
             }
         }
-        let current = best.ok_or(PoolError::NoUberblock)?;
+        let (&max_txg, &(best, copies_of_best)) =
+            found.iter().next_back().ok_or(PoolError::NoUberblock)?;
+        let ring: Vec<Uberblock> = found.values().rev().map(|(u, _)| *u).collect();
+        let current = best;
         report.single_copy = copies_of_best < 2;
         let mode = current.features.mount_mode().map_err(PoolError::Format)?;
         Ok((
@@ -235,6 +246,9 @@ impl<D: BlockDevice> Pool<D> {
                 dev,
                 label,
                 current,
+                ring,
+                max_txg,
+                committed_since_open: false,
                 mode,
                 failed: false,
             },
@@ -255,11 +269,7 @@ impl<D: BlockDevice> Pool<D> {
         if self.mode != MountMode::ReadWrite {
             return Err(PoolError::ReadOnly);
         }
-        let txg = self
-            .current
-            .txg
-            .checked_add(1)
-            .ok_or(PoolError::TxgOverflow)?;
+        let txg = self.max_txg.checked_add(1).ok_or(PoolError::TxgOverflow)?;
         let next = Uberblock {
             txg,
             root,
@@ -278,6 +288,8 @@ impl<D: BlockDevice> Pool<D> {
         match result {
             Ok(()) => {
                 self.current = next;
+                self.max_txg = txg;
+                self.committed_since_open = true;
                 Ok(txg)
             }
             Err(e) => {
@@ -285,6 +297,32 @@ impl<D: BlockDevice> Pool<D> {
                 Err(PoolError::Io(e))
             }
         }
+    }
+
+    /// Alla giltiga överblock för poolen som fanns i ringen vid montering, högst txg först.
+    pub fn ring(&self) -> &[Uberblock] {
+        &self.ring
+    }
+
+    /// Går tillbaka till en äldre transaktion i ringen, t.ex. för att den senastes träd är
+    /// skadat. Bara direkt efter montering. Nästa bekräftelse får ändå ett högre txg-nummer än
+    /// alla som setts, så de nyare (skadade) överblocken ersätts och aldrig väljs igen.
+    pub fn rewind(&mut self, txg: u64) -> Result<(), PoolError> {
+        if self.committed_since_open {
+            return Err(PoolError::BadRewind);
+        }
+        let u = self
+            .ring
+            .iter()
+            .find(|u| u.txg == txg)
+            .ok_or(PoolError::BadRewind)?;
+        self.current = *u;
+        Ok(())
+    }
+
+    /// Numret som nästa bekräftade transaktion får.
+    pub fn next_txg(&self) -> u64 {
+        self.max_txg.saturating_add(1)
     }
 
     /// Senaste bekräftade transaktion.

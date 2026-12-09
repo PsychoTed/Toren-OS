@@ -9,9 +9,9 @@ Varför ett eget dokument: invariant D3 i [SECURITY_MODEL.md](SECURITY_MODEL.md)
 format som `dfs-recovery` och andra kan läsa utan Disruption OS. DFS.md förklarar *varför*, det här
 dokumentet säger *exakt hur* bytes ligger, och blir den frysta specifikationen för v1.
 
-**Vad som finns i v0.1:** etikett, överblock, blockpekare och ordningen för att skapa, montera
-och bekräfta, med fält för kryptering,
-komprimering och nyckelgenerationer från början. **Inte än:** träd, allokering,
+**Vad som finns i v0.1:** etikett, överblock, blockpekare, ordningen för att skapa, montera
+och bekräfta, trädnoder och regler för ledigt utrymme, med fält för kryptering,
+komprimering och nyckelgenerationer från början. **Inte än:** filer och kataloger,
 nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
 
 ## Allmänt
@@ -141,6 +141,38 @@ bekräftad. Misslyckas någon skrivning får inget mer skrivas förrän poolen m
 **Montera:** läs båda etiketterna. Används en giltig; är båda giltiga måste de vara lika. Storleken
 i etiketten måste vara enhetens storlek. Läs alla 64 ringplatser, hoppa över tomma, skadade och
 sådana med annan `pool_uuid`, och välj det giltiga överblocket med högst `txg`.
+
+## Trädnod
+
+Ett B-träd med nyckel `u64` och värde på högst 1 024 byte. Varje nod är ett block (4 096 byte)
+som en blockpekare med `type` 1 (trädnod), `level` = nodens nivå och **två kopior** pekar på.
+Noden har ingen egen checksumma: pekarens `cksum` täcker hela blocket (Merkle-träd).
+
+| Position | Storlek | Fält | Regel |
+|---|---|---|---|
+| 0 | 8 | `magic` | `"DFS-NODE"` |
+| 8 | 1 | `level` | Samma som i pekaren. 0 = löv, högst 16 |
+| 9 | 1 | `kind` | 0 = löv (bara när `level` = 0), 1 = inre nod (bara när `level` > 0) |
+| 10 | 2 | `count` | Antal poster, minst 1 |
+| 12 | 4 | reserverat | 0 |
+| 16 | … | poster | Se nedan, tätt packade, nycklarna strikt stigande |
+| … | … | resten | 0 |
+
+**Löv:** `key` (8), `len` (2, högst 1 024), `value` (`len` byte).
+
+**Inre nod:** `key` (8), blockpekare (128). Högst 30 poster. `key` är en undre gräns för nycklarna
+i barnets delträd; en nyckel söks i det sista barnet vars `key` är mindre än eller lika med den.
+Barnets pekare måste ha `type` 1 och `level` = nodens nivå − 1.
+
+En ändrad nod skrivs alltid till nya block (copy-on-write), en gång per transaktion. Den andra
+kopian allokeras från en egen markör mitt i dataområdet, så att kopiorna hamnar långt isär.
+Vid läsning används första kopian som stämmer med checksumman, och en trasig kopia lagas genom
+att den hela skrivs tillbaka.
+
+**Montering med trasigt träd:** går trädet för det senaste överblocket inte att läsa helt
+(någon nod trasig i båda kopiorna), används det senaste äldre överblocket vars träd är helt. Nästa
+transaktion får ett nummer högre än alla som setts, så att det trasiga överblocket aldrig väljs
+igen. Det är säkert tack vare fördröjningen nedan.
 
 ## Ledigt utrymme
 

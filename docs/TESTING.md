@@ -255,6 +255,37 @@ tillbaka exakt efter 32 bekräftade transaktioner, block i TRIM-kön aldrig allo
 dubbelfrigöring, fel ordning, ombyggnad vid montering och att allokeringar i följd ligger i följd.
 Kontrollerat med avsiktliga fel (för kort fördröjning, ingen sammanslagning): testerna fäller.
 
+**B-trädet** (`dfs/tests/tree.rs`):
+
+- Slumpade inläggningar, borttagningar, uppslag, bekräftelser och ommonteringar jämförs med en
+  `BTreeMap` (ommontering utan bekräftelse tappar ändringarna, som i modellen). Max 64 fall per
+  körning, eftersom varje fall är en hel arbetslast.
+- `many_keys_deep_tree`: över 4 000 nycklar i flera nivåer, ommontering, allt borttaget och allt
+  utrymme tillbaka efter fördröjningen.
+- `power_cut_at_every_point`: 45 transaktioner med TRIM påslaget, strömavbrott vid **varje**
+  anrop, tre avbilder per punkt (två med rivna block). Innehållet måste vara exakt den bekräftade
+  eller den pågående transaktionens, och trädet ska gå att fortsätta. Arbetslasten är så lång att
+  TRIM faktiskt sker (kontrolleras).
+- `repair_and_rewind`: en trasig kopia lagas vid läsning. Båda kopiorna av den nyaste roten
+  trasiga: monteringen går tillbaka en transaktion, och nästa får ett högre nummer.
+- `every_ring_txg_survives_trim`: efter 45 transaktioner med TRIM (discard i läget `Any`, tre
+  frön) går **varje** transaktion som ringen har att montera med exakt sin modell. Fångar en för
+  kort fördröjning, vilket avbrottstestet inte gör (det kräver bara senaste eller pågående
+  transaktion). Kontrollerat: `DEFER_TXGS` 29 eller lägre fäller; 30 räcker i praktiken eftersom
+  TRIM-kön skjuter återanvändningen en transaktion till. Vi har 32 (ringens storlek), alltså två
+  transaktioners marginal.
+- `write_error_during_commit_keeps_old_or_new`: skrivfel (delvis, DFS-003) på varje block i tur
+  och ordning under en bekräftelse. Efter ommontering finns förra eller nya transaktionen, hel.
+- `write_amplification_budget`: skrivförstärkning med 1, 10, 100 och 1 000 ändringar per
+  transaktion mot en budget (uppmätt värde avrundat uppåt). Kravet att 1 000 per transaktion ger
+  minst tio gånger lägre förstärkning än 1 per transaktion visar att batchningen fungerar.
+  Budgeten får aldrig motivera att kopior eller checksummor tas bort.
+
+Kontrollerat med avsiktliga fel: gamla noder som aldrig frigörs (utrymmet kommer inte tillbaka,
+budgeten sprängs), och TRIM direkt i stället för efter fördröjningen (avbrottstestet visar att en
+tidigare transaktion förstörts). Testerna hittade också ett eget fel under arbetet: efter en
+återgång fick nästa transaktion fel nummer.
+
 Kvar: miljontals slumpade operationer, fulla diskar och korrupta block i träd, när träd och
 allokering finns.
 

@@ -123,6 +123,9 @@ pub struct Allocator {
     trim_queue: Vec<(u64, u64)>,
     trim: bool,
     cursor: u64,
+    /// Separat markör för andra kopior av metadata, som börjar mitt i området så att de två
+    /// kopiorna hamnar långt från varandra (en skadad del av disken tar inte båda).
+    ditto_cursor: u64,
     free_blocks: u64,
     /// Senaste bekräftade transaktion som allokatorn känner till.
     committed_txg: u64,
@@ -143,6 +146,7 @@ impl Allocator {
             trim_queue: Vec::new(),
             trim,
             cursor: region.start,
+            ditto_cursor: region.start + region.len / 2,
             free_blocks: region.len,
             committed_txg,
         }
@@ -182,13 +186,26 @@ impl Allocator {
 
     /// Allokerar `len` sammanhängande block (next-fit).
     pub fn alloc(&mut self, len: u64) -> Result<Extent, AllocError> {
+        let e = self.alloc_from(self.cursor, len)?;
+        self.cursor = e.start + e.len;
+        Ok(e)
+    }
+
+    /// Allokerar den andra kopian av metadata, med en egen markör som börjar mitt i området.
+    pub fn alloc_ditto(&mut self, len: u64) -> Result<Extent, AllocError> {
+        let e = self.alloc_from(self.ditto_cursor, len)?;
+        self.ditto_cursor = e.start + e.len;
+        Ok(e)
+    }
+
+    fn alloc_from(&mut self, cursor: u64, len: u64) -> Result<Extent, AllocError> {
         if len == 0 {
             return Err(AllocError::ZeroLength);
         }
         let found = self
             .free
-            .range(self.cursor..)
-            .chain(self.free.range(..self.cursor))
+            .range(cursor..)
+            .chain(self.free.range(..cursor))
             .find(|&(_, &l)| l >= len)
             .map(|(&s, _)| s);
         let Some(start) = found else {
@@ -199,7 +216,6 @@ impl Allocator {
             });
         };
         self.take_free(start, len);
-        self.cursor = start + len;
         Ok(Extent { start, len })
     }
 

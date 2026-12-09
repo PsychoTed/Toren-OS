@@ -5,6 +5,22 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### DFS: CoW-B-träd (steg 5)
+- `dfs::tree::Tree`: B-träd (nyckel `u64`, värde ≤ 1 024 byte) med copy-on-write, Merkle-
+  checksummor och två kopior av varje nod, långt isär. Ändrade noder skrivs en gång per
+  transaktion. Trädnodens format i DFS_FORMAT.md.
+- Läsning lagar en trasig kopia. Montering verifierar hela det senaste trädet och går vid behov
+  tillbaka till senaste hela transaktion (`Pool::rewind`); nästa transaktion får alltid ett högre
+  nummer än alla som setts (`Pool::next_txg`).
+- Allokatorn bygger upp sig vid montering från alla träd i ringen, och TRIM sker efter
+  fördröjningen.
+- Skrivförstärkning uppmätt och med budget i testerna (DFS.md): 455x med en ändring per
+  transaktion, 22x med 1 000. Ärligt dåligt för små slumpade poster; därför batchning och senare
+  avsiktslogg.
+- Tester (`dfs/tests/tree.rs`, 8 st.): modell, djupt träd, strömavbrott vid varje anrop med TRIM,
+  lagning och återgång, varje transaktion i ringen monterbar efter TRIM (med alla discard-lägen,
+  DFS-002), skrivfel mitt i bekräftelsen (DFS-003), skrivförstärkning.
+
 ### DFS: utrymmesallokering (steg 4)
 - `dfs::space::Allocator`: sammanhängande områden, next-fit (block som skrivs tillsammans hamnar
   i följd: sekventiella skrivningar och mindre fragmentering), sammanslagning av lediga områden.

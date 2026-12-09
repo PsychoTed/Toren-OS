@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tester för CoW-B-trädet (dfs/src/tree.rs): mot en modell (BTreeMap), strömavbrott vid varje
+//! anrop, korruption av kopior och skrivförstärkning.
+
+use std::collections::BTreeMap;
+
+use dfs::dev::sim::{CrashDevice, FaultDevice, SimRng};
+use dfs::dev::*;
+use dfs::format::*;
+use dfs::tree::*;
+use proptest::prelude::*;
+
+const POOL: Uuid = [0x33; 16];
+const DEV: Uuid = [0x44; 16];
+
+type Model = BTreeMap<u64, Vec<u8>>;
+
+fn value(k: u64, generation: u64, len: usize) -> Vec<u8> {
+    let seed = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ generation;
+    (0..len)
+        .map(|i| (seed >> (i % 8 * 8)) as u8 ^ i as u8)
+        .collect()
+}
+
+fn assert_same<D: BlockDevice>(t: &mut Tree<D>, m: &Model) {
+    let got: Model = t.scan().unwrap().into_iter().collect();
+    assert_eq!(got.len(), m.len());
+    assert!(got == *m, "trädet skiljer sig från modellen");
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Insert(u64, usize),
+    Remove(u64),
+    Get(u64),
+    Commit,
+    Reopen,
+}
+
+fn arb_ops() -> impl Strategy<Value = Vec<Op>> {
+    prop::collection::vec(
+        prop_oneof![
+            8 => (0..400u64, 0..300usize).prop_map(|(k, l)| Op::Insert(k, l)),
+            3 => (0..400u64).prop_map(Op::Remove),
+            2 => (0..400u64).prop_map(Op::Get),
+            2 => Just(Op::Commit),
+            1 => Just(Op::Reopen),
+        ],
+        1..300,
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: ProptestConfig::default().cases.min(64), ..ProptestConfig::default() })]
+
+    /// Slumpade operationer mot en modell. Ommontering utan bekräftelse tappar ändringarna,
+    /// precis som modellen.
+    #[test]
+    fn matches_model(ops in arb_ops(), trim in any::<bool>()) {
+        let mut t = Tree::create(MemDevice::new(2048), POOL, DEV, trim).unwrap();
+        let mut m = Model::new();
+        let mut committed = Model::new();
+        for (generation, op) in ops.into_iter().enumerate() {
+            match op {
+                Op::Insert(k, l) => {
+                    let v = value(k, generation as u64, l);
+                    prop_assert_eq!(t.insert(k, &v).unwrap(), m.insert(k, v));
+                }
+                Op::Remove(k) => prop_assert_eq!(t.remove(k).unwrap(), m.remove(&k)),
+                Op::Get(k) => prop_assert_eq!(t.get(k).unwrap(), m.get(&k).cloned()),
+                Op::Commit => {
+                    t.commit().unwrap();
+                    committed = m.clone();
+                }
+                Op::Reopen => {
+                    let (t2, report) = Tree::open(t.into_device(), trim).unwrap();
+                    prop_assert_eq!(report.rewound, 0);
+                    t = t2;
+                    m = committed.clone();
+                    assert_same(&mut t, &m);
+                }
+            }
+        }
+        t.commit().unwrap();
+        let (mut t, _) = Tree::open(t.into_device(), trim).unwrap();
+        assert_same(&mut t, &m);
+    }
+}
+
+#[test]
+fn many_keys_deep_tree() {
+    let mut t = Tree::create(MemDevice::new(8192), POOL, DEV, true).unwrap();
+    let mut m = Model::new();
+    let mut rng = SimRng::new(1);
+    for round in 0..40u64 {
+        for _ in 0..150 {
+            let k = rng.below(100_000);
+            let v = value(k, round, 40 + rng.below(80) as usize);
+            t.insert(k, &v).unwrap();
+            m.insert(k, v);
+        }
+        for _ in 0..30 {
+            let k = rng.below(100_000);
+            assert_eq!(t.remove(k).unwrap(), m.remove(&k));
+        }
+        t.commit().unwrap();
+    }
+    assert!(m.len() > 4000);
+    assert_same(&mut t, &m);
+    let (mut t, r) = Tree::open(t.into_device(), true).unwrap();
+    assert_eq!(r.rewound, 0);
+    assert_same(&mut t, &m);
+    // Ta bort allt: trädet blir tomt och utrymmet kommer tillbaka efter fördröjningen.
+    for k in m.keys().copied().collect::<Vec<_>>() {
+        t.remove(k).unwrap();
+    }
+    t.commit().unwrap();
+    assert!(t.scan().unwrap().is_empty());
+    for _ in 0..33 {
+        t.commit().unwrap();
+    }
+    let total = t.pool().label().geometry.data.len;
+    assert_eq!(
+        t.space().free_blocks(),
+        total,
+        "allt utrymme ska vara tillbaka"
+    );
+}
+
+#[test]
+fn value_too_large() {
+    let mut t = Tree::create(MemDevice::new(512), POOL, DEV, false).unwrap();
+    assert_eq!(
+        t.insert(1, &[0; MAX_VALUE + 1]),
+        Err(TreeError::ValueTooLarge)
+    );
+    t.insert(1, &[7; MAX_VALUE]).unwrap();
+    assert_eq!(t.get(1).unwrap(), Some(vec![7; MAX_VALUE]));
+}
+
+/// Arbetslast för avbrottstestet: 20 transaktioner med blandade ändringar. Returnerar modellen
+/// efter varje bekräftad transaktion (index = txg).
+fn crash_workload(dev: &mut CrashDevice) -> (BTreeMap<u64, Model>, u64, bool, u64) {
+    let mut snaps = BTreeMap::new();
+    let mut t = match Tree::create(&mut *dev, POOL, DEV, true) {
+        Ok(t) => t,
+        Err(_) => return (snaps, 0, false, 0),
+    };
+    let mut m = Model::new();
+    snaps.insert(1, m.clone());
+    let mut acked = 1;
+    let mut rng = SimRng::new(99);
+    'outer: for round in 2..46u64 {
+        for _ in 0..12 {
+            let k = rng.below(300);
+            if rng.below(4) == 0 {
+                if t.remove(k).is_err() {
+                    break 'outer;
+                }
+                m.remove(&k);
+            } else {
+                let v = value(k, round, 20 + rng.below(200) as usize);
+                if t.insert(k, &v).is_err() {
+                    break 'outer;
+                }
+                m.insert(k, v);
+            }
+        }
+        // Spara modellen för txg innan bekräftelsen: den kan bli beständig även om anropet felar.
+        snaps.insert(round, m.clone());
+        match t.commit() {
+            Ok(txg) => {
+                assert_eq!(txg, round);
+                acked = txg;
+            }
+            Err(_) => break,
+        }
+    }
+    let trimmed = t.stats().trimmed_blocks;
+    (snaps, acked, true, trimmed)
+}
+
+/// Strömavbrott vid varje anrop, med TRIM påslaget: efter montering finns exakt den bekräftade
+/// eller den pågående transaktionens innehåll, aldrig något annat, och trädet går att fortsätta.
+#[test]
+fn power_cut_at_every_point() {
+    let mut full = CrashDevice::new(1024);
+    let (_, acked, _, trimmed) = crash_workload(&mut full);
+    assert_eq!(acked, 45);
+    assert!(trimmed > 0, "arbetslasten måste nå TRIM för att testa det");
+    let total = full.ops();
+    let mut checked = 0;
+    for cut in 1..=total {
+        let mut dev = CrashDevice::new(1024);
+        dev.cut_power_after(cut);
+        let (snaps, acked, created, _) = crash_workload(&mut dev);
+        let mut rng = SimRng::new(cut * 7 + 1);
+        for torn in [false, true, true] {
+            let img = dev.crash_image(&mut rng, torn);
+            match Tree::open(img, true) {
+                Ok((mut t, _)) => {
+                    let txg = t.pool().txg();
+                    assert!(created || txg == 1);
+                    assert!(
+                        txg == acked || txg == acked + 1,
+                        "avbrott vid {cut}: txg {txg}, bekräftad {acked}"
+                    );
+                    let want = snaps.get(&txg).cloned().unwrap_or_default();
+                    assert_same(&mut t, &want);
+                    t.insert(1_000_000, b"efter avbrottet").unwrap();
+                    t.commit().unwrap();
+                    let (mut t2, _) = Tree::open(t.into_device(), true).unwrap();
+                    assert_eq!(
+                        t2.get(1_000_000).unwrap().as_deref(),
+                        Some(&b"efter avbrottet"[..])
+                    );
+                }
+                Err(e) => assert!(
+                    !created,
+                    "avbrott vid {cut}: bekräftad pool gick inte att montera: {e}"
+                ),
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 1000, "för få fall: {checked} ({total} anrop)");
+}
+
+/// En trasig kopia lagas vid läsning. Båda kopiorna av den nyaste roten trasiga: monteringen går
+/// tillbaka till förra transaktionen, och nästa bekräftelse får ett högre nummer än den trasiga.
+#[test]
+fn repair_and_rewind() {
+    let mut t = Tree::create(MemDevice::new(1024), POOL, DEV, false).unwrap();
+    let mut m = Model::new();
+    for round in 0..3u64 {
+        for k in 0..200 {
+            let v = value(k, round, 50);
+            t.insert(k, &v).unwrap();
+            m.insert(k, v);
+        }
+        t.commit().unwrap();
+    }
+    let before = m.clone();
+    t.insert(5, b"ny").unwrap();
+    m.insert(5, b"ny".to_vec());
+    let last = t.commit().unwrap();
+    let root = t.pool().root().unwrap();
+    let dev = t.into_device();
+
+    // En kopia trasig: lagas.
+    let mut f = FaultDevice::new(dev);
+    f.flip_on_read(root.addr0.block, 100, 0x10);
+    let (mut t, r) = Tree::open(f, false).unwrap();
+    assert_eq!(r.rewound, 0);
+    assert!(t.stats().repaired >= 1);
+    assert_same(&mut t, &m);
+    let mut f = t.into_device();
+    f.clear();
+    let dev = f.into_inner();
+
+    // Båda kopiorna trasiga på disken.
+    let mut img = dev.into_image();
+    for a in [root.addr0.block, root.addr1.block] {
+        img[a as usize * BLOCK_SIZE + 200] ^= 0xFF;
+    }
+    let (mut t, r) = Tree::open(MemDevice::from_image(img).unwrap(), false).unwrap();
+    assert_eq!(r.rewound, 1);
+    assert_eq!(t.pool().txg(), last - 1);
+    assert_same(&mut t, &before);
+    t.insert(9, b"efter").unwrap();
+    assert_eq!(
+        t.commit().unwrap(),
+        last + 1,
+        "nytt nummer högre än det trasiga"
+    );
+    let (mut t, r) = Tree::open(t.into_device(), false).unwrap();
+    assert_eq!(r.rewound, 0);
+    assert_eq!(t.get(9).unwrap().as_deref(), Some(&b"efter"[..]));
+}
+
+/// Skrivförstärkning med budget. Användardata = nyckel + värde. Mätningen är deterministisk.
+/// Budgeten fångar regressioner (t.ex. om noder skrevs en gång per ändring i stället för en gång
+/// per transaktion). Den får aldrig motivera att kopior eller checksummor tas bort.
+#[test]
+fn write_amplification_budget() {
+    let mut t = Tree::create(CountingDevice::new(MemDevice::new(16384)), POOL, DEV, true).unwrap();
+    let mut rng = SimRng::new(7);
+    // Fyll med 5 000 nycklar först (räknas inte).
+    for k in 0..5000u64 {
+        t.insert(k * 16, &value(k, 0, 64)).unwrap();
+        if k % 500 == 499 {
+            t.commit().unwrap();
+        }
+    }
+    t.commit().unwrap();
+    let mut results = Vec::new();
+    for per_txg in [1u64, 10, 100, 1000] {
+        t.pool().device().reset_stats();
+        let txgs = 2000 / per_txg;
+        let mut user = 0u64;
+        for _ in 0..txgs {
+            for _ in 0..per_txg {
+                let k = rng.below(5000) * 16;
+                let v = value(k, rng.next_u64(), 64);
+                user += 8 + v.len() as u64;
+                t.insert(k, &v).unwrap();
+            }
+            t.commit().unwrap();
+        }
+        let wa = t
+            .pool()
+            .device()
+            .stats()
+            .write_amplification_milli(user)
+            .unwrap();
+        println!(
+            "skrivförstärkning: {per_txg:>4} ändringar/txg → {:.1}x",
+            wa as f64 / 1000.0
+        );
+        results.push((per_txg, wa));
+    }
+    // Budget i tusendelar (uppmätt 2026-12-09 och avrundat uppåt, se TESTING.md).
+    let budget = [
+        (1u64, BUDGET_1),
+        (10, BUDGET_10),
+        (100, BUDGET_100),
+        (1000, BUDGET_1000),
+    ];
+    for ((per, wa), (_, max)) in results.iter().zip(budget) {
+        assert!(*wa <= max, "{per} ändringar/txg: {wa} > budget {max}");
+    }
+    // Det viktigaste: att samla ändringar i transaktioner ska ge stor skillnad.
+    assert!(results[3].1 * 10 < results[0].1);
+}
+
+const BUDGET_1: u64 = 480_000;
+const BUDGET_10: u64 = 222_000;
+const BUDGET_100: u64 = 107_000;
+const BUDGET_1000: u64 = 23_000;
+
+/// Fördröjd återanvändning och TRIM mot rewind: efter 45 transaktioner med TRIM (och discard som
+/// lämnar nollor, gammalt innehåll eller skräp, DFS-002) ska **varje** transaktion som ringen
+/// fortfarande har gå att montera och ge exakt sin modell. Testet tar bort de `k` nyaste
+/// överblocken ur båda ringarna. Fångar en för kort fördröjning (t.ex. `DEFER_TXGS = 2`), som
+/// avbrottstestet ensamt inte ser eftersom ett avbrott bara kräver den senaste eller pågående
+/// transaktionen.
+#[test]
+fn every_ring_txg_survives_trim() {
+    for seed in [1u64, 2, 3] {
+        let mut dev = CrashDevice::new(1024);
+        dev.set_discard_seed(seed);
+        let (snaps, acked, _, trimmed) = crash_workload(&mut dev);
+        assert_eq!(acked, 45);
+        assert!(trimmed > 0);
+        let base = dev.durable_image();
+        let g = Tree::open(base.clone(), true)
+            .unwrap()
+            .0
+            .pool()
+            .label()
+            .geometry;
+        let oldest = acked - (RING_SLOTS as u64 - 1);
+        for keep in oldest..=acked {
+            let mut img = base.clone().into_image();
+            for txg in keep + 1..=acked {
+                let slot = Uberblock::slot_for(txg) as u64;
+                for ring in [g.ring_a.start, g.ring_b.start] {
+                    let off = (ring + slot) as usize * BLOCK_SIZE;
+                    img[off..off + BLOCK_SIZE].fill(0);
+                }
+            }
+            let (mut t, _) = Tree::open(MemDevice::from_image(img).unwrap(), true)
+                .unwrap_or_else(|e| panic!("seed={seed} txg {keep}: {e}"));
+            assert_eq!(t.pool().txg(), keep, "seed={seed}");
+            let got: Model = t
+                .scan()
+                .unwrap_or_else(|e| panic!("seed={seed} txg {keep}: {e}"))
+                .into_iter()
+                .collect();
+            assert!(got == snaps[&keep], "seed={seed} txg {keep}: fel innehåll");
+        }
+    }
+}
+
+/// DFS-003: skrivfel mitt i en bekräftelse, på varje block i enheten i tur och ordning, i
+/// läget där delen före felet landar. Efter ommontering (felen borta) finns den förra eller den
+/// nya transaktionen, hel, aldrig något annat. Noder och överblock är enstaka block, så delvis
+/// och odelbart fel ger här samma utfall; testet låser fast det om noder någon gång skrivs i
+/// följder.
+#[test]
+fn write_error_during_commit_keeps_old_or_new() {
+    let mut t = Tree::create(MemDevice::new(512), POOL, DEV, true).unwrap();
+    let mut old = Model::new();
+    for k in 0..150u64 {
+        let v = value(k, 1, 40);
+        t.insert(k, &v).unwrap();
+        old.insert(k, v);
+    }
+    let old_txg = t.commit().unwrap();
+    let base = t.into_device().into_image();
+    let mut failed = 0;
+    for bad in 0..512u64 {
+        let dev = MemDevice::from_image(base.clone()).unwrap();
+        let (mut t, _) = Tree::open(FaultDevice::new(dev), true).unwrap();
+        let mut new = old.clone();
+        for k in (0..150u64).step_by(7) {
+            let v = value(k, 2, 60);
+            t.insert(k, &v).unwrap();
+            new.insert(k, v);
+        }
+        t.pool().device().fail_writes_partial(bad);
+        let r = t.commit();
+        if r.is_err() {
+            failed += 1;
+        }
+        let mut f = t.into_device();
+        f.clear();
+        let (mut t, _) = Tree::open(f, true).unwrap_or_else(|e| panic!("block {bad}: {e}"));
+        let txg = t.pool().txg();
+        let want = match txg {
+            t if t == old_txg => &old,
+            t if t == old_txg + 1 => &new,
+            t => panic!("block {bad}: txg {t}"),
+        };
+        if r.is_ok() {
+            assert_eq!(txg, old_txg + 1, "block {bad}: bekräftad men borta");
+        }
+        assert_same(&mut t, want);
+    }
+    // Bekräftelsen skriver noderna (två kopior var) och två överblock: varje sådant block ska
+    // ha prövats.
+    assert!(failed >= 6, "felen träffade för sällan: {failed}");
+}
