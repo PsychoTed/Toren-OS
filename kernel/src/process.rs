@@ -127,9 +127,82 @@ pub struct Segment<'a> {
 pub enum SpawnError {
     Map(MapError),
     NoMemory,
-    /// Segmentet ryms inte i sina sidor eller ligger inte sidjusterat.
+    /// Segmentet ligger inte sidjusterat, har 0 sidor, har fler byte än
+    /// sidor, eller är både skrivbart och körbart.
     BadSegment,
+    /// Segmentet ligger (helt eller delvis) utanför `USER_MIN..USER_END`,
+    /// eller adress + storlek flödar över.
+    BadRange,
+    /// Två segment, eller ett segment och stacken med sin skyddssida,
+    /// täcker samma sida.
+    Overlap,
+    /// Fler än `MAX_SEGMENTS` segment, eller fler sidor totalt (med stacken)
+    /// än `MAX_PAGES_PER_PROCESS`.
+    TooLarge,
+    /// Ingångspunkten ligger inte i ett körbart segment (DOS-028).
+    BadEntry,
     Thread(crate::sched::SpawnError),
+}
+
+/// Högst så många segment i en programavbild.
+pub const MAX_SEGMENTS: usize = 16;
+
+/// Stacken och skyddssidan under den: inget segment får ligga där.
+pub const STACK_REGION: core::ops::Range<u64> = (USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE_SIZE)..USER_STACK_TOP;
+
+/// Kontrollera en hel programavbild innan något allokeras eller mappas
+/// (DOS-027, DOS-028). Returnerar antal sidor processen får från start
+/// (segment och stack).
+///
+/// - Varje segment: sidjusterat, minst en sida, `bytes` ryms i sidorna,
+///   inte både skrivbart och körbart, och hela `[vaddr, vaddr + sidor *
+///   PAGE_SIZE)` i `USER_MIN..USER_END`. All aritmetik är kontrollerad:
+///   ett segment vars storlek eller slut flödar över avvisas, det får aldrig
+///   slå runt till en liten giltig siffra.
+/// - Segmenten överlappar inte varandra eller stacken med skyddssidan.
+///   Direkt angränsande segment är tillåtna.
+/// - Totalt högst `MAX_PAGES_PER_PROCESS` sidor, stacken inräknad.
+/// - Ingångspunkten ligger i ett körbart segment, och därmed i
+///   användarhalvan och kanonisk. Att hoppa dit kan alltså aldrig ge ett
+///   undantag i kärnan (`iretq` till en icke-kanonisk adress ger #GP i
+///   ring 0) eller börja i kärnans adressrymd.
+pub fn check_image(segments: &[Segment], entry: u64) -> Result<u64, SpawnError> {
+    use crate::arch::paging::USER_END;
+    use mm::addrspace::USER_MIN;
+    if segments.len() > MAX_SEGMENTS {
+        return Err(SpawnError::TooLarge);
+    }
+    let mut total = USER_STACK_PAGES;
+    let mut entry_ok = false;
+    for (i, s) in segments.iter().enumerate() {
+        let size = s.pages.checked_mul(PAGE_SIZE).ok_or(SpawnError::BadRange)?;
+        if s.vaddr % PAGE_SIZE != 0 || s.pages == 0 || s.bytes.len() as u64 > size || (s.flags.write && s.flags.exec) {
+            return Err(SpawnError::BadSegment);
+        }
+        let end = s.vaddr.checked_add(size).ok_or(SpawnError::BadRange)?;
+        if s.vaddr < USER_MIN || end > USER_END {
+            return Err(SpawnError::BadRange);
+        }
+        if s.vaddr < STACK_REGION.end && STACK_REGION.start < end {
+            return Err(SpawnError::Overlap);
+        }
+        // Föregående segment är redan kontrollerade, så deras slut flödar
+        // inte över.
+        for t in &segments[..i] {
+            if s.vaddr < t.vaddr + t.pages * PAGE_SIZE && t.vaddr < end {
+                return Err(SpawnError::Overlap);
+            }
+        }
+        total = total.checked_add(s.pages).ok_or(SpawnError::TooLarge)?;
+        if total > MAX_PAGES_PER_PROCESS {
+            return Err(SpawnError::TooLarge);
+        }
+        entry_ok |= s.flags.exec && (s.vaddr..end).contains(&entry);
+    }
+    if !entry_ok || !(USER_MIN..USER_END).contains(&entry) {
+        return Err(SpawnError::BadEntry);
+    }
+    Ok(total)
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -137,15 +210,16 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Skapa en process: ny adressrymd, segmenten och en stack, och en tråd som
 /// startar på `entry` i användarläge (på kärnan `cpu` om den anges).
 ///
-/// Sidorna fylls via HHDM innan de mappas, så användarkod är aldrig
-/// skrivbar i användarrymden (W^X; HHDM-aliaset är bara kärnans, se
-/// docs/MEMORY.md). Vid fel släpps allt som hunnit skapas.
+/// Hela avbilden och ingångspunkten kontrolleras först (`check_image`),
+/// innan något allokeras. Sidorna fylls via HHDM innan de mappas, så
+/// användarkod är aldrig skrivbar i användarrymden (W^X; HHDM-aliaset är
+/// bara kärnans, se docs/MEMORY.md). Vid fel släpps allt som hunnit skapas.
 pub fn spawn(name: &'static str, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
+    check_image(segments, entry)?;
     let space = AddressSpace::new().map_err(SpawnError::Map)?;
     for s in segments {
-        if s.vaddr % PAGE_SIZE != 0 || s.bytes.len() as u64 > s.pages * PAGE_SIZE {
-            return Err(SpawnError::BadSegment);
-        }
+        // Kontrollerat i `check_image`: `i * PAGE_SIZE` och `vaddr + i *
+        // PAGE_SIZE` flödar inte över.
         for i in 0..s.pages {
             let page = frame::alloc().ok_or(SpawnError::NoMemory)?;
             let off = (i * PAGE_SIZE) as usize;

@@ -135,6 +135,40 @@ pub fn init_cpu() {
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(EFER, rdmsr(EFER) | 1); // SCE: syscall/sysret på
     disable_fpu();
+    disable_fsgsbase();
+}
+
+const CR4_FSGSBASE: u64 = 1 << 16;
+
+/// FSGSBASE av (DOS-029), uttryckligen, oavsett vad firmware eller
+/// bootladdaren lämnade i CR4. Med biten på kan ring 3 sätta sin GS-bas
+/// själv (`wrgsbase`), till exempel till en adress i kärnhalvan.
+/// Undantagsstubben avgör `swapgs` efter GS-basens tecken och skulle då
+/// köra kärnan med en GS-bas som programmet valt. Kontrolleras direkt
+/// efteråt: är biten fortfarande på stoppas kärnan.
+fn disable_fsgsbase() {
+    // SAFETY: ändrar bara FSGSBASE-biten i den här kärnans CR4.
+    unsafe {
+        core::arch::asm!(
+            "mov {t}, cr4",
+            "and {t}, {mask}",
+            "mov cr4, {t}",
+            t = out(reg) _,
+            mask = in(reg) !CR4_FSGSBASE,
+            options(nostack)
+        );
+    }
+    if fsgsbase_enabled() {
+        crate::panic::bug(crate::panic::Bug::FsgsbaseEnabled);
+    }
+}
+
+/// Är FSGSBASE på i den här kärnans CR4? Ska alltid vara nej.
+pub fn fsgsbase_enabled() -> bool {
+    let cr4: u64;
+    // SAFETY: läser bara CR4.
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    cr4 & CR4_FSGSBASE != 0
 }
 
 /// Flyttal och SIMD av, tills deras tillstånd sparas per tråd: annars kunde

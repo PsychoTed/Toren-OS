@@ -106,6 +106,17 @@ core::arch::global_asm!(
     ".global disruption_ut_x87", "disruption_ut_x87: fninit",
     ".global disruption_ut_end",
     "disruption_ut_end:",
+    // rdgsbase: ska ge #UD (CR4.FSGSBASE av, DOS-029). Lyckas den avslutas
+    // programmet med 0 och testet underkänns.
+    ".global disruption_ut_rdgsbase_start",
+    "disruption_ut_rdgsbase_start:",
+    "rdgsbase rax",
+    "xor edi, edi",
+    "mov eax, 1",
+    "syscall",
+    "ud2",
+    ".global disruption_ut_rdgsbase_end",
+    "disruption_ut_rdgsbase_end:",
     // io: debug_write med giltig och ogiltiga pekare, clock_get. Exit 42
     // om alla svar är rätt, annars numret på första felet (10 + n).
     ".global disruption_ut_io_start",
@@ -212,6 +223,8 @@ unsafe extern "C" {
     static disruption_ut_sse: u8;
     static disruption_ut_x87: u8;
     static disruption_ut_end: u8;
+    static disruption_ut_rdgsbase_start: u8;
+    static disruption_ut_rdgsbase_end: u8;
     static disruption_ut_io_start: u8;
     static disruption_ut_io_end: u8;
     static disruption_ut_mem_start: u8;
@@ -404,6 +417,155 @@ pub fn test_user_smp() -> bool {
     ok & crate::sched::wait_threads(threads, 5000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Programavbilden och ingångspunkten kontrolleras innan något allokeras
+/// (DOS-027, DOS-028): extrema storlekar, adressöverflöd, segment utanför
+/// användarhalvan, överlappande och angränsande segment, segment i stacken
+/// eller dess skyddssida, för många segment och sidor, samt ingångspunkter i
+/// omappat minne, i ett icke-körbart segment, i kärnhalvan, icke-kanoniska,
+/// precis efter ett segment och på 0. Varje fall ska ge exakt det väntade
+/// felet. Därefter `spawn` med felaktiga avbilder: inget minne tas och ingen
+/// tråd skapas.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_image() -> bool {
+    use crate::arch::paging::USER_END;
+    use crate::mm::addrspace::USER_MIN;
+    use process::{STACK_REGION, SpawnError as E, check_image};
+    const P: u64 = PAGE_SIZE;
+    fn seg(vaddr: u64, pages: u64, flags: MapFlags) -> Segment<'static> {
+        Segment { vaddr, bytes: &[], pages, flags }
+    }
+    let rx = |v, n| seg(v, n, MapFlags::RX);
+    let rw = |v, n| seg(v, n, MapFlags::RW);
+    let wx = MapFlags { exec: true, ..MapFlags::RW };
+    let big = alloc::vec![0u8; P as usize + 1];
+    let many: alloc::vec::Vec<Segment> = (0..process::MAX_SEGMENTS as u64 + 1).map(|i| rx(CODE + i * P, 1)).collect();
+    let max = process::MAX_PAGES_PER_PROCESS;
+    let stack_pages = process::USER_STACK_PAGES;
+    let below_stack = STACK_REGION.start - P;
+    let check = |name: &str, segs: &[Segment], entry: u64, want: Result<(), E>| {
+        let got = check_image(segs, entry);
+        let ok = match (&got, &want) {
+            (Ok(_), Ok(())) => true,
+            (Err(a), Err(b)) => core::mem::discriminant(a) == core::mem::discriminant(b),
+            _ => false,
+        };
+        if !ok {
+            crate::test::line(format_args!("user_image {} got={:?}", name, got));
+        }
+        ok
+    };
+    let mut ok = true;
+    // DOS-027: storlekar och adresser.
+    ok &= check("ok", &[rx(CODE, 1)], CODE, Ok(()));
+    ok &= check("pages_max", &[rx(CODE, u64::MAX)], CODE, Err(E::BadRange));
+    ok &= check("pages_2^52", &[rx(CODE, 1 << 52)], CODE, Err(E::BadRange));
+    ok &= check("pages_2^40", &[rx(CODE, 1 << 40)], CODE, Err(E::BadRange));
+    ok &= check("vaddr_wrap", &[rx(0xFFFF_FFFF_FFFF_F000, 2)], CODE, Err(E::BadRange));
+    ok &= check("vaddr_kernel", &[rx(0xFFFF_8000_0000_0000, 1)], 0xFFFF_8000_0000_0000, Err(E::BadRange));
+    ok &= check("cross_user_end", &[rx(USER_END - P, 2)], USER_END - P, Err(E::BadRange));
+    ok &= check("below_min", &[rx(USER_MIN - P, 1)], USER_MIN - P, Err(E::BadRange));
+    ok &= check("zero_page", &[rx(0, 1)], 0, Err(E::BadRange));
+    ok &= check("unaligned", &[rx(CODE + 1, 1)], CODE + 1, Err(E::BadSegment));
+    ok &= check("no_pages", &[rx(CODE, 0)], CODE, Err(E::BadSegment));
+    ok &= check("bytes_too_long", &[Segment { vaddr: CODE, bytes: &big, pages: 1, flags: MapFlags::RX }], CODE, Err(E::BadSegment));
+    ok &= check("w_and_x", &[seg(CODE, 1, wx)], CODE, Err(E::BadSegment));
+    ok &= check("too_many_pages", &[rx(CODE, max - stack_pages + 1)], CODE, Err(E::TooLarge));
+    ok &= check("max_pages", &[rx(CODE, max - stack_pages)], CODE, Ok(()));
+    ok &= check("sum_too_large", &[rx(CODE, max / 2), rw(CODE + (max / 2) * P, max / 2)], CODE, Err(E::TooLarge));
+    ok &= check("too_many_segments", &many, CODE, Err(E::TooLarge));
+    // Överlapp: delvis, helt, inneslutet, angränsande (tillåtet).
+    ok &= check("overlap_partial", &[rx(CODE, 2), rw(CODE + P, 2)], CODE, Err(E::Overlap));
+    ok &= check("overlap_full", &[rx(CODE, 2), rw(CODE, 2)], CODE, Err(E::Overlap));
+    ok &= check("overlap_inside", &[rx(CODE, 4), rw(CODE + P, 1)], CODE, Err(E::Overlap));
+    ok &= check("overlap_reverse", &[rw(CODE + P, 1), rx(CODE, 4)], CODE, Err(E::Overlap));
+    ok &= check("adjacent", &[rx(CODE, 2), rw(CODE + 2 * P, 2)], CODE, Ok(()));
+    // Stacken och skyddssidan under den.
+    ok &= check("stack_overlap", &[rx(STACK_REGION.start + P, 1)], STACK_REGION.start + P, Err(E::Overlap));
+    ok &= check("stack_guard", &[rx(STACK_REGION.start, 1)], STACK_REGION.start, Err(E::Overlap));
+    ok &= check("into_stack", &[rx(below_stack, 2)], below_stack, Err(E::Overlap));
+    ok &= check("over_stack", &[rx(STACK_REGION.start - P, 8)], STACK_REGION.start - P, Err(E::Overlap));
+    ok &= check("below_guard", &[rx(below_stack, 1)], below_stack, Ok(()));
+    // DOS-028: ingångspunkten.
+    ok &= check("entry_unmapped", &[rx(CODE, 1)], CODE + 16 * P, Err(E::BadEntry));
+    ok &= check("entry_nx", &[rx(CODE, 1), rw(CODE + P, 1)], CODE + P, Err(E::BadEntry));
+    ok &= check("entry_kernel", &[rx(CODE, 1)], 0xFFFF_FFFF_8000_0000, Err(E::BadEntry));
+    ok &= check("entry_noncanonical", &[rx(CODE, 1)], USER_END, Err(E::BadEntry));
+    ok &= check("entry_noncanonical_high", &[rx(CODE, 1)], 0x8000_0000_0000_0000, Err(E::BadEntry));
+    ok &= check("entry_after_end", &[rx(CODE, 1)], CODE + P, Err(E::BadEntry));
+    ok &= check("entry_last_byte", &[rx(CODE, 1)], CODE + P - 1, Ok(()));
+    ok &= check("entry_zero", &[rx(CODE, 1)], 0, Err(E::BadEntry));
+    ok &= check("no_segments", &[], CODE, Err(E::BadEntry));
+    // `spawn` med felaktiga avbilder: inga sidor, inga trådar, ingen process.
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let bad: [(&[Segment], u64); 4] = [
+        (&[rx(CODE, 1), rw(CODE + P, 1)], CODE + P),
+        (&[rx(CODE, 2), rw(CODE + P, 2)], CODE),
+        (&[rx(CODE, 1 << 40)], CODE),
+        (&[rx(CODE, 1)], 0xFFFF_FFFF_8000_0000),
+    ];
+    for (segs, entry) in bad {
+        if process::spawn("user-bad-image", segs, entry, None).is_ok() {
+            crate::test::line(format_args!("user_image spawn accepted entry={:#x}", entry));
+            ok = false;
+        }
+    }
+    drop(big);
+    drop(many);
+    ok & (crate::sched::list().len() == threads) & (crate::selftest::kept_frames() == kept)
+}
+
+/// FSGSBASE är av på varje kärna som är igång (DOS-029): CR4-biten läses
+/// på varje kärna av en tråd som körs just där, och ett program som provar
+/// `rdgsbase` får #UD på varje kärna. Med FSGSBASE på kunde ett program sätta
+/// sin GS-bas till en adress i kärnhalvan, och undantagsstubben (som avgör
+/// `swapgs` efter GS-basens tecken) skulle då tro att undantaget kom från
+/// kärnan.
+#[cfg(target_arch = "x86_64")]
+pub fn test_fsgsbase() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static ON: AtomicU64 = AtomicU64::new(0);
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    ON.store(0, Ordering::Relaxed);
+    CHECKED.store(0, Ordering::Relaxed);
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let mut want = 0u64;
+    let mut ok = true;
+    for (cpu, _) in crate::arch::smp::cpus() {
+        want |= 1 << cpu;
+        let r = crate::sched::spawn_on(cpu, "fsgsbase-check", move || {
+            let me = crate::arch::cpu_index();
+            if crate::arch::user::fsgsbase_enabled() || me != cpu {
+                ON.fetch_or(1 << cpu, Ordering::Relaxed);
+            }
+            CHECKED.fetch_or(1 << cpu, Ordering::Release);
+        });
+        ok &= r.is_ok();
+    }
+    let deadline = crate::sched::deadline_after_ms(5000);
+    while CHECKED.load(Ordering::Acquire) != want && crate::time::ticks() < deadline {
+        crate::sched::sleep_ms(1);
+    }
+    let checked = CHECKED.load(Ordering::Acquire);
+    let on = ON.load(Ordering::Relaxed);
+    if checked != want || on != 0 {
+        crate::test::line(format_args!("fsgsbase cpus={:#x} checked={:#x} on={:#x}", want, checked, on));
+        ok = false;
+    }
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_rdgsbase_start, &disruption_ut_rdgsbase_end) };
+    for (cpu, _) in crate::arch::smp::cpus() {
+        EXPECTED_FAULTS.fetch_add(1, Ordering::Relaxed);
+        let got = run("user-rdgsbase", code, Some(cpu)).and_then(|p| p.wait(10_000));
+        if got != Some(ExitStatus::Faulted(6)) {
+            crate::test::line(format_args!("fsgsbase rdgsbase cpu={} got={:?}", cpu, got));
+            ok = false;
+        }
+    }
+    ok & crate::sched::wait_threads(threads, 5000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Varje kärna har tre egna IST-stackar (dubbelfel, NMI, maskinkontroll),
 /// och IDT:n skickar just de tre undantagen dit (DOS-025).
 #[cfg(target_arch = "x86_64")]
@@ -453,5 +615,13 @@ pub fn test_user_mem() -> bool {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_ist() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_image() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_fsgsbase() -> bool {
     true
 }

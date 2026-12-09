@@ -221,6 +221,8 @@ messages! {
     TestUserIo { en: "User mode: system calls with pointers, bad pointers refused", sv: "Användarläge: systemanrop med pekare, felaktiga pekare vägras" }
     TestUserMem { en: "User mode: memory and threads, exit ends all threads", sv: "Användarläge: minne och trådar, exit avslutar alla trådar" }
     TestUserSmp { en: "User mode: programs on all cores at once", sv: "Användarläge: program på alla kärnor samtidigt" }
+    TestUserImage { en: "User mode: program image and entry point checked before allocation", sv: "Användarläge: programavbild och ingångspunkt kontrolleras före allokering" }
+    TestFsgsbase { en: "FSGSBASE off on all cores", sv: "FSGSBASE av på alla kärnor" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
     NoJson { en: "No --json for this command:", sv: "Inget --json för det här kommandot:" }

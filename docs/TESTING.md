@@ -29,14 +29,18 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (38 st., inklusive användarläge: ett program som gör
+- `test=selftest` kör alla självtester (40 st., inklusive användarläge: ett program som gör
   systemanrop och kontrollerar att registren bevaras, ett som bara snurrar och måste avbrytas av
   timern i ring 3, tio program som gör fel (privilegierade instruktioner, I/O-port, `int 0x20`,
   kärnminne, skrivning till egen kod, körning på stacken, ogiltig instruktion, SSE och x87) och ska
   avslutas med exakt rätt undantag medan kärnan fortsätter, ett systemanrop på användarhalvans sista
   byte (icke-kanonisk returadress), systemanrop med giltiga och felaktiga pekare (kärnminne, omappat,
   0, överflöd, för långt, in på omappad sida, ogiltig UTF-8), `mem_map`/`mem_unmap` (W^X,
-  allt-eller-inget), trådar och att `exit` avslutar alla trådar, två program per kärna samtidigt, och egna IST-stackar för
+  allt-eller-inget), trådar och att `exit` avslutar alla trådar, två program per kärna samtidigt, programavbilder och
+  ingångspunkter som ska avvisas innan något allokeras (extrema storlekar, adressöverflöd, delvis,
+  helt och direkt angränsande segment, stacken och skyddssidan, ingångspunkt i omappat minne, i
+  NX-segment, i kärnhalvan, icke-kanonisk; DOS-027, DOS-028), att FSGSBASE är av på varje kärna
+  (CR4 läst på kärnan själv, och `rdgsbase` i ring 3 ger #UD på varje kärna; DOS-029), och egna IST-stackar för
   dubbelfel, NMI och maskinkontroll på varje kärna (DOS-025); vidare JIT-blockens ägarskap och `map_phys`
   med felinjektion (DOS-016, DOS-017), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
   escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
@@ -80,7 +84,8 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - **Kompileringskontroller** (`tests/compile_fail.sh`, först i `make test`): kod som ska vara omöjlig
   att skriva läggs i en kopia av kärnan och måste ge exakt den förväntade felkoden i just den
   modulen. Ett första kontrollfall med tillåten användning måste kompilera. Fall: förfalska, läsa
-  fälten i, kopiera eller skicka ett `JitBlock` (DOS-016); läsa, återställa eller nollställa
+  fälten i, kopiera eller skicka ett `JitBlock` (DOS-016); dela det mellan trådar eller skriva i det
+  genom en delad referens eller medan en annan referens lever (DOS-026); läsa, återställa eller nollställa
   kontextbytets avbrottsläge utan `unsafe`, skapa eller kopiera det, eller använda de gamla säkra
   funktionerna (DOS-019); lägga till godtyckligt minne som ledigt eller återta bootladdarens minne
   utan `unsafe` (DOS-022). Tar några sekunder.
