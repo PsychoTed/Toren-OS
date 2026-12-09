@@ -47,3 +47,4 @@ behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
 | [0016](0016-konsolpalett.md) | Konsolens färgschema är fastställt | Implementation | Beslutad |
 | [0017](0017-personligheter-och-abi-forberedelser.md) | Lagermodell för program, Linux som personlighet i processen, tio krav på ABI och kompatibilitet | Arkitektur | Beslutad |
 | [0018](0018-realtid-och-ljud.md) | Realtid och professionellt låglatensljud som arkitekturmål | Arkitektur | Beslutad |
+| [0019](0019-gui-i-anvandarlage.md) | Grafiskt gränssnitt helt i användarläge: kompositör, ytkontrakt och verktygslåda | Arkitektur | Beslutad |
