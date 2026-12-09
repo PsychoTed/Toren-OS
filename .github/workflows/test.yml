@@ -24,6 +24,8 @@ jobs:
         run: rustup show
       - name: make test
         run: make test
+      - name: Mätvärdeshistorik
+        run: python3 -I tests/metrics.py check
       - name: Spara ISO
         uses: actions/upload-artifact@v6
         with:

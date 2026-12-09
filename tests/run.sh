@@ -115,35 +115,21 @@ if [ -f "$OUT/json-bios.log" ]; then
 fi
 
 # ---- Resursbudget ----
-# Kärnans storlek: summan av ELF-filens laddade segment (sidavrundade), dvs.
-# det minne kärnans avbild tar, inte filstorleken (som innehåller felsökningsinfo).
-kernel_kib=0
-while read -r memsz; do
-    kernel_kib=$((kernel_kib + (memsz + 4095) / 4096 * 4))
-done < <(readelf -lW "$KERNEL" | awk '$1=="LOAD" { print $6 }')
-# Storlek per sektion (KiB, avrundat uppåt): visar om tillväxten är kod,
-# konstanter eller statiska tabeller.
-section_kib() {
-    size -A "$KERNEL" | awk -v s="$1" '$1==s { printf "%d", ($2 + 1023) / 1024 }'
-}
-text_kib=$(section_kib .text)
-rodata_kib=$(section_kib .rodata)
-data_kib=$(section_kib .data)
-bss_kib=$(section_kib .bss)
-
-field() { # field <logg> <rad-prefix> <nyckel>
-    [ -f "$1" ] && grep -a "^TEST: $2" "$1" | sed -n "s/.* $3=\([0-9]*\).*/\1/p" | head -1
-}
-# RAM i vila mäts med en kärna (samma grund som tidigare versioner). Per
-# kärna = skillnaden mot fyra kärnor, delat med tre.
-ram_kib=$(field "$OUT/selftest-bios-smp1.log" "resources when=idle" ram_used_kib)
-ram4_kib=$(field "$OUT/selftest-bios.log" "resources when=idle" ram_used_kib)
-ram_per_cpu_kib=""
-[ -n "$ram_kib" ] && [ -n "$ram4_kib" ] && ram_per_cpu_kib=$(( (ram4_kib - ram_kib) / 3 ))
-heap_kib=$(field "$OUT/selftest-bios-smp1.log" "resources when=idle" heap_kib)
-per_thread_bytes=$(field "$OUT/selftest-bios.log" "per_thread" ram_bytes)
-lat_avg=$(field "$OUT/selftest-bios.log" "irq_latency_us" avg)
-lat_max=$(field "$OUT/selftest-bios.log" "irq_latency_us" max)
+# Mätningen (tests/measure.sh) sparas i $OUT/metrics.txt, som
+# tests/metrics.sh lägger till i historiken.
+tests/measure.sh "$KERNEL" "$OUT" > "$OUT/metrics.txt"
+m() { awk -v k="$1" '$1==k && $2!="-" { print $2 }' "$OUT/metrics.txt"; }
+kernel_kib=$(m kernel_kib)
+text_kib=$(m text_kib)
+rodata_kib=$(m rodata_kib)
+data_kib=$(m data_kib)
+bss_kib=$(m bss_kib)
+ram_kib=$(m ram_used_kib)
+heap_kib=$(m heap_kib)
+ram_per_cpu_kib=$(m ram_per_cpu_kib)
+per_thread_bytes=$(m ram_per_thread_b)
+lat_avg=$(m irq_latency_avg)
+lat_max=$(m irq_latency_max)
 
 echo
 echo "Resurser (jämfört med förra versionen, se $BUDGET):"

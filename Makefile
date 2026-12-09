@@ -6,6 +6,8 @@
 #   make run-serial  kör utan fönster, terminalen blir systemets konsol
 #   make check-arm   kontrollerar att kärnan kompilerar för aarch64
 #   make test        automatiska tester i QEMU (BIOS + UEFI), se docs/TESTING.md
+#   make metrics     visar resursmåttens utveckling (tests/metrics.tsv)
+#   make metrics-add LABEL="PR #15"  lägger till senaste `make test`-mätningen
 
 ARCH       ?= x86_64
 TARGET     := $(ARCH)-unknown-none
@@ -16,7 +18,7 @@ LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all kernel iso run run-uefi run-serial check-arm test clean
+.PHONY: all kernel iso run run-uefi run-serial check-arm test metrics metrics-add clean
 
 all: iso
 
@@ -56,6 +58,13 @@ check-arm:
 # Testerna bygger om ISO:n och kontrollerar att aarch64-stommen kompilerar.
 test: iso check-arm
 	OVMF=$(OVMF) tests/run.sh
+
+metrics:
+	python3 -I tests/metrics.py trend $(KEYS)
+
+metrics-add:
+	@test -n "$(LABEL)" || { echo 'Ange LABEL, t.ex. make metrics-add LABEL="PR #15"'; exit 2; }
+	python3 -I tests/metrics.py add "$(LABEL)"
 
 clean:
 	cd kernel && cargo clean
