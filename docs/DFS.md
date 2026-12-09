@@ -1,7 +1,8 @@
 # DFS: Disruption File System
 
 Status: design, bygget har börjat. Diskformatet v0 (utkast) är specificerat byte för byte i
-[DFS_FORMAT.md](DFS_FORMAT.md) och kodat i `dfs/` (etikett, överblock, blockpekare). Resten av
+[DFS_FORMAT.md](DFS_FORMAT.md) och kodat i `dfs/` (etikett, överblock, blockpekare). Blockenheter och simulerade strömavbrott
+finns för testerna (TESTING.md). Resten av
 dokumentet är målbild. **DFS utvecklas som ett separat bibliotek** (eget crate, `no_std` + `alloc`, med ett
 `std`-läge) som testas på Linux långt innan det integreras i Disruption OS (v0.8 i
 [ROADMAP.md](ROADMAP.md)). Då kan miljontals operationer, korrupta block, fulla diskar och
