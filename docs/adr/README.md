@@ -8,6 +8,9 @@ Varje beslut: varför det togs, vilka alternativ som fanns och vilka nackdelar v
   får en ny ADR med fältet "Ersätter: ADR-XXXX", och den gamla får bara statusen
   "Ersatt av ADR-YYYY" (och en länk). Så kan man följa hela resonemanget, t.ex.
   ADR-0009 → ADR-0042 (ny signaturkombination) → ADR-0078 (utfasning), utan att gräva i Git-historiken.
+- **Preciseringar utan ändring i sak** får också en ny ADR, med fältet "Kompletterar: ADR-XXXX". Den
+  gamla får då bara en hänvisning i statusraden ("Kompletterad av ADR-YYYY"), så att ingen läser den
+  utan preciseringarna.
 - Rättelser av stavfel och trasiga länkar är tillåtna. Ändringar i sak är det inte.
 - **ADR-0001–0014 är utgångsläget**, fastställt 2026-12-08 när den första dokumentationen sattes upp.
   Några av dem reviderades under den dagen (t.ex. ADR-0009, där LMS byttes mot SLH-DSA). Från och med
@@ -47,4 +50,5 @@ behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
 | [0016](0016-konsolpalett.md) | Konsolens färgschema är fastställt | Implementation | Beslutad |
 | [0017](0017-personligheter-och-abi-forberedelser.md) | Lagermodell för program, Linux som personlighet i processen, tio krav på ABI och kompatibilitet | Arkitektur | Beslutad |
 | [0018](0018-realtid-och-ljud.md) | Realtid och professionellt låglatensljud som arkitekturmål | Arkitektur | Beslutad |
-| [0019](0019-gui-i-anvandarlage.md) | Grafiskt gränssnitt helt i användarläge: kompositör, ytkontrakt och verktygslåda | Arkitektur | Beslutad |
+| [0019](0019-gui-i-anvandarlage.md) | Grafiskt gränssnitt helt i användarläge: kompositör, ytkontrakt och verktygslåda | Arkitektur | Beslutad, kompletterad av [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) |
+| [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) | Ytkontraktet: ägarskap, buffertars livscykel, kompositörens budget och återhämtning | Arkitektur | Beslutad |

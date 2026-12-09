@@ -1,6 +1,6 @@
 # ADR-0019: Grafiskt gränssnitt helt i användarläge: kompositör, ytkontrakt och verktygslåda
 
-- **Status:** Beslutad
+- **Status:** Beslutad. Kompletterad av [ADR-0020](0020-ytkontraktets-livscykel-och-aterhamtning.md), som ska läsas tillsammans med den här
 - **Typ:** Arkitektur
 - **Datum:** 2026-12-09
 
