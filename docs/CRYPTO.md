@@ -92,6 +92,43 @@ granska. Signaturstorlek totalt cirka 34 KB per signerat objekt.
 - Nyckelpaketen och deras format är öppet dokumenterade, så att `dfs-recovery` kan läsa dem (princip 1).
 - Vid installation måste användaren spara återställningsnyckeln och bekräfta den innan något krypteras.
 
+### Nyckelplatser och flyttbarhet
+
+Varje inpackad kopia av huvudnyckeln ligger i en **nyckelplats** (key slot). Platserna är oberoende av
+varandra, och vilken som helst av dem räcker:
+
+| Plats | Skyddas av | Krav |
+|---|---|---|
+| Lösenord | Argon2id | Alltid |
+| Återställning | HKDF-SHA-384 av 24 ord | Alltid |
+| TPM + PIN | TPM (begränsar gissningar) | Valfri. **Aldrig den enda platsen** |
+| Bärbar nyckel | Nyckelfil på USB, FIDO2 `hmac-secret`, eller ML-KEM-1024 + X25519 mot en hårdvarunyckel | Valfri |
+
+- **Disken ska gå att flytta till en annan dator.** Ingenting som behövs för att låsa upp eller
+  verifiera disken får vara bundet till den första datorns TPM. TPM-platsen är en bekvämlighet, och
+  installationen vägrar skapa en disk där den är den enda vägen in.
+- Varje nyckelplats är AEAD-krypterad med platsens metadata (typ, `alg_id`, Argon2id-parametrar,
+  volym-UUID) som associerad data. Den som ändrar parametrarna på disken får bara en misslyckad
+  upplåsning, aldrig en svagare.
+- **Asymmetrisk krypto behövs bara där någon ska kunna kryptera utan hemligheten:** bärbar
+  hårdvarunyckel och låsklass L3. Lösenords- och återställningsplatsen är redan kvantsäkra (Argon2id,
+  HKDF och AES-256), och ML-KEM där vore bara mer kod att granska.
+
+### Låsklasser: när nycklar finns i RAM
+
+Användaren styr inte bara vem som får läsa en volym utan också **när** den alls går att avkryptera.
+Varje volym har en låsklass (L0 System, L1 Efter inloggning, L2 Bara upplåst, L3 Skriv när låst,
+L4 Valv). Beslut och gränser: [ADR-0018](adr/0018-lasklasser.md). Regler för nyckelhierarkin:
+
+- **Huvudnyckeln nollställs direkt efter inloggning.** Den finns bara i RAM medan volymnycklarna packas
+  upp. Annars kunde den som läser RAM packa upp L2-nycklarna igen efter låsning.
+- Volymnycklar i L2 och L4 nollställs vid låsning, tillsammans med transaktionsundernycklar och
+  expanderade AES-rundnycklar. Upplåsning kräver en nyckelplats igen.
+- L3-volymer har ett nyckelpar (ML-KEM-1024 + X25519). Filer som skapas medan skärmen är låst får en
+  slumpad filnyckel som kapslas in mot den publika nyckeln.
+- Nyckelsidor får aldrig hamna i växlingsfil eller vilolägesavbild, och nollställs med `zeroize`.
+- Inga bakdörrar och ingen nyckeldeposition: [ADR-0017](adr/0017-inga-bakdorrar.md).
+
 ## Krav från dag ett
 
 1. Det första Disruption OS någonsin signerar använder signaturformatet ovan. Det finns aldrig en
@@ -150,6 +187,8 @@ allt därefter med vårt eget format. Firmwarens RSA-steg är den svaga länken,
 - Räcker SLH-DSA-SHA2-192s för boot-komponenter (hälften så stora signaturer), med 256s bara för rotnyckeln?
 - Ska nätverksidentiteter (TLS-klientcertifikat, SSH) följa samma kombination eller standardernas?
 - HQC (utvald av NIST mars 2025, FIPS på gång [12]) som andra nyckelutväxlingsfamilj när standarden finns.
+- Snabb upplåsning av L2 (biometri, kort PIN) utan TPM: går det utan att försvaga ADR-0018? Utan
+  hårdvara som begränsar gissningar är svaret troligen nej.
 
 ## Källor
 

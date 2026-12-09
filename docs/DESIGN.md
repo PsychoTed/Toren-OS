@@ -31,6 +31,9 @@ en princip kräver en ADR som förklarar varför.
    kryptografi som används (`crypto status`).
 7. **Fel isoleras, de sprids inte.** En komponent som slutar fungera ska påverka så liten del av
    systemet som möjligt. Kraschar ljudet förlorar du ljudet, inte datorn eller dokumentet.
+8. **Inga bakdörrar, ingen försvagning.** Systemet byggs för användarens rätt till privatliv och till
+   sin egen data. Ingen huvudnyckel, ingen nyckeldeposition, ingen dold väg in, och inget skydd
+   försvagas för att det kan missbrukas ([ADR-0017](adr/0017-inga-bakdorrar.md)).
 
 Och en arbetsregel som följer av dem: **verifiera fundamentet innan nästa funktion byggs ovanpå.**
 Rust ger ett försprång, inte ett bevis. Se [TESTING.md](TESTING.md).

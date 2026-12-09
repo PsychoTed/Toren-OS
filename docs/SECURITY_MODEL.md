@@ -45,6 +45,8 @@ förutsättningarna står bredvid.
 | D2 | Ett (nyckel, nonce)-par krypterar aldrig två olika klartexter, även efter återställning av ögonblicksbilder, kloning eller återställning av hela diskavbilden. Se [DFS.md](DFS.md). |
 | D3 | Med återställningsnyckeln kan data läsas utan Disruption OS (`dfs-recovery`, öppet format). |
 | D4 | Ögonblicksbilder kan bara tas bort via en capability som vanliga program aldrig får. |
+| D5 | När låsningen av en volym i låsklass L2–L4 är klar finns varken volymnyckeln, huvudnyckeln eller volymens sidor i filsystemets cache kvar i RAM ([ADR-0018](adr/0018-lasklasser.md)). |
+| D6 | Det finns ingen väg till en användares data utom de nyckelplatser användaren själv har skapat och kan se ([ADR-0017](adr/0017-inga-bakdorrar.md)). |
 
 ## Löften och deras förutsättningar
 
@@ -59,6 +61,7 @@ Den första versionen av arkitekturdokumenten var för kategorisk på flera stä
 | "Att förstöra volymnyckeln raderar volymen på riktigt" | Data blir oläsbar för den som saknar en kopia av nyckeln. | Förutsätter att inga kopior av nyckeln finns kvar: inte i gamla nyckelpaket, backuper, minnesdumpar eller hos en angripare som redan läst den. |
 | "Kraschar en drivrutin lever maskinen vidare" | Kärnan och orelaterade program lever vidare. | Den funktion drivrutinen gav kan vara borta. Kraschar diskdrivrutinen kan osparad data gå förlorad. |
 | "Din data är din även efter intrång" | Integritet och tillgänglighet kan återställas från ögonblicksbilder. | **Sekretess kan inte återställas.** Kod som kör som användaren medan volymen är upplåst kan läsa det användaren kan läsa. Capabilities och separat låsta volymer begränsar hur mycket. |
+| "Låst skärm = datan är kryptografiskt låst" | Gäller volymer i L2–L4 efter att låsningen är klar (D5). | Data som ett program redan har läst finns kvar i programmets minne om programmet bara fryses. L1-volymer är fortfarande upplåsta. Skydd mot DMA kräver IOMMU, skydd mot kylda minnen kräver minneskryptering. |
 | "Drivrutiner kan inte äga maskinen" | En drivrutin i användarläge kan inte komma åt minne utanför sina capabilities (I7). | Gäller bara fullt ut med IOMMU. Pi 5 har begränsat IOMMU-stöd. Hårdvarubuggar i själva enheten är utanför modellen. |
 
 ## Vad modellen inte omfattar

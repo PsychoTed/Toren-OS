@@ -34,7 +34,10 @@ strömavbrott är tillsammans ett projekt i storleksordningen av en egen kärna.
 - Poolen kan växa och ska **kunna krympa och tömma en disk** (ZFS svaga punkt). Det kräver indirektion
   i blockadresser från början.
 - Varje volym har egen nyckel, egna ögonblicksbilder och egna inställningar, däribland
-  **filnamnspolicy**.
+  **filnamnspolicy**, **låsklass** och **redundans** (se nedan).
+- **Låsklassen** bestämmer när volymnyckeln får finnas i RAM: från start, efter inloggning, bara när
+  skärmen är upplåst, skriv när låst, eller bara när volymen uttryckligen öppnas (valv). En känslig mapp
+  blir en egen volym med strängare klass. Se [ADR-0018](adr/0018-lasklasser.md) och CRYPTO.md.
 
 ## Filnamnspolicy per volym
 
@@ -59,6 +62,23 @@ filsystemet inte behöver byggas om när kryptering slås på.
 **Superblock/överblock** (flera kopior i en ring, som ZFS uberblocks):
 formatversion, funktionsflaggor i tre klasser (kompatibla, skrivskyddat kompatibla, inkompatibla, som
 ext4), poolens UUID, senaste bekräftade transaktion (txg), pekare till rotträdet, checksumma.
+
+**Storlek och autentisering av överblocket.** Varje kopia av överblocket och nyckelplatsområdet får en
+fast plats på **64 KiB**, så att nyckelplatser med ML-KEM-chiffertexter (1 568 byte styck), fler
+platser och framtida algoritmer får plats utan nytt format (CRYPTO.md: fält för stora PQ-objekt).
+Överblocket bär däremot **ingen asymmetrisk signatur**:
+
+- En signatur vars publika nyckel ligger på samma disk bevisar ingenting. En angripare byter båda.
+- Förankras nyckeln i TPM kan disken inte flyttas till en annan dator (se nyckelplatser i CRYPTO.md).
+- Disken skrivs bara av den som har nycklarna, så en MAC räcker. Före upplåsning skyddar en checksumma
+  (SHA-384) mot korruption, och varje nyckelplats är AEAD-skyddad (ändringar ger misslyckad upplåsning,
+  inte läckage). Efter upplåsning kontrolleras överblocket med en HMAC-SHA-384 vars nyckel härleds ur
+  nyckelhierarkin.
+- Signaturer (SLH-DSA-SHA2-256s + ML-DSA-87, cirka 34 KB) hör hemma där någon annan än diskens ägare
+  har skrivit innehållet: systemvolymens signerade rothash och uppdateringar (BOOT.md, CRYPTO.md).
+
+Det externa förslaget (dec 2026) hade ett överblock på 64 KB med en SLH-DSA-signatur och fyra platser
+med ML-KEM. Storleken tar vi, signaturen och ML-KEM på alla platser tar vi inte.
 
 **Blockpekare** (varje pekare till ett block):
 
@@ -145,6 +165,29 @@ XChaCha20-Poly1305 (192 bitars nonce). Valet ligger i `alg_id`, så det kan änd
   7 dagar) och bekräftelse via säker väg (D4).
 - **Ögonblicksbilder är inte backup.** Inbyggd krypterad `send/receive` till extern disk eller annan maskin.
 
+## Redundans: ett vänt bit ska inte kosta ett helt block
+
+Autentiserad kryptering och checksummor gör att DFS **vägrar lämna ut** ett block där en enda bit har
+ändrats (trasig sektor, bitröta, dålig RAM). Det är rätt beteende, men utan en extra kopia betyder det
+att hela blocket är förlorat. Med stora block (64 KiB eller mer, för fart på snurrdiskar) blir förlusten
+större. Därför är redundans en egenskap per volym:
+
+| Inställning | Vad den gör | Skyddar mot | Skyddar inte mot |
+|---|---|---|---|
+| `kopior=1` (standard för data) | En kopia | – | Bitröta |
+| `kopior=2` eller `3` | Extra kopior på samma disk, på skilda platser (som ZFS `copies`) [7] | Trasiga sektorer, bitröta | Att disken går sönder |
+| Spegling | Kopia på en annan disk i poolen | Trasig disk | Att båda går sönder, brand, stöld |
+| Paritet (Reed-Solomon, senare) | Felrättande data per grupp av block | Enstaka trasiga block med mindre utrymme än kopior | Trasig disk |
+
+- **Metadata har alltid minst två kopior**, oavsett inställning, och överblocket finns i flera kopior
+  på skilda platser på disken. Tappar man ett metadatablock kan man tappa ett helt träd.
+- Vid läsfel läses nästa kopia, och den trasiga **lagas automatiskt**. Skrubbning gör samma sak för allt.
+- När inga kopior finns: felet anger exakt vilken fil och vilket område som är skadat, så att filen kan
+  hämtas från en ögonblicksbild eller backup.
+- **RAM-fel före krypteringen** upptäcks inte: datan krypteras och autentiseras som den ser ut i minnet.
+  ECC-minne rekommenderas för den som vill ha hela kedjan skyddad.
+- Kopior på samma disk är inte backup. Se send/receive.
+
 ## Återställning utan Disruption OS
 
 Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
@@ -197,8 +240,11 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 
 - Ska blockpekaren bära hela saltet (24 byte) eller en referens till en salttabell per txg? Hela saltet
   är enklast och robustast, men gör pekarna större.
-- Spegling/RAID: bara spegling i första versionen? (Förslag: ja. RAID5/6 är där btrfs har haft mest
-  problem.)
+- Spegling/RAID: bara spegling och `kopior` i första versionen? (Förslag: ja. RAID5/6 är där btrfs har
+  haft mest problem. Paritet per blockgrupp kan komma senare, se Redundans.)
+- Räddningsläsning: ska `dfs-recovery` kunna lämna ut ett block vars tagg inte stämmer (en vänd bit i
+  CTR-baserad kryptering ger bara en vänd bit i klartexten), uttryckligen märkt som overifierat? Det
+  kan rädda en fil, men är ett undantag från D1 och kräver ett eget beslut.
 - Fryses formatet till v1 när DFS integreras (v0.8) eller senare?
 
 ## Källor
@@ -209,3 +255,4 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 4. Microsoft, "Announcing ReFS Boot for Windows Server Insiders" (feb 2026), https://techcommunity.microsoft.com/blog/WindowsServerNewsandBestPractices/announcing-refs-boot-for-windows-server-insiders/4496592
 5. RedoxFS, https://docs.rs/crate/redoxfs/latest
 6. RFC 8452, AES-GCM-SIV, https://www.rfc-editor.org/rfc/rfc8452
+7. OpenZFS, `zfsprops(7)`, egenskaperna `copies` och `redundant_metadata`, https://man.freebsd.org/zfsprops

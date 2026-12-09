@@ -5,6 +5,20 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Dokumentation (låsklasser, redundans och flyttbarhet, 2026-12-09)
+- ADR-0017 (grundprincip, princip 8 i DESIGN.md): inga bakdörrar, ingen nyckeldeposition och ingen
+  försvagning av skydd för att de kan missbrukas.
+- ADR-0018: låsklasser per volym (L0 System, L1 Efter inloggning, L2 Bara upplåst, L3 Skriv när låst,
+  L4 Valv). Användaren styr när data är kryptografiskt tillgänglig. Huvudnyckeln finns aldrig kvar i
+  RAM. Låsningssekvens, kallt läge och ärliga gränser (frusna program behåller det de läst).
+  Nya invarianter D5 och D6 i SECURITY_MODEL.md.
+- CRYPTO.md: nyckelplatser och flyttbarhet (TPM aldrig enda vägen in, AEAD-skyddade platser,
+  ML-KEM bara där någon ska kryptera utan hemligheten).
+- DFS.md: redundans per volym (`kopior`, spegling, senare paritet; metadata alltid två kopior),
+  överblock på 64 KiB utan asymmetrisk signatur (MAC räcker, signaturer hör till systemvolym och
+  uppdateringar). Underlag: externt förslag (Gemini) som John delade, granskat och delvis avvisat.
+- ROADMAP 0.8: låsklasser och redundans.
+
 ## [0.2.1] – 2026-12-08
 
 ### Säkerhet (rättelse av 0.2)
