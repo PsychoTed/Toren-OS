@@ -106,6 +106,92 @@ core::arch::global_asm!(
     ".global disruption_ut_x87", "disruption_ut_x87: fninit",
     ".global disruption_ut_end",
     "disruption_ut_end:",
+    // io: debug_write med giltig och ogiltiga pekare, clock_get. Exit 42
+    // om alla svar är rätt, annars numret på första felet (10 + n).
+    ".global disruption_ut_io_start",
+    "disruption_ut_io_start:",
+    "mov r15d, 11",
+    "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 6", "syscall",
+    "test rax, rax", "jnz 7f", "cmp rdx, 6", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "movabs rdi, 0xffffffff80000000", "mov esi, 4", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "mov edi, 0x10000000", "mov esi, 4", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "xor edi, edi", "mov esi, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "mov rdi, -16", "mov esi, 32", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 0x100000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Från texten och 4000 byte framåt: nästa sida är inte mappad.
+    "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 4000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "lea rdi, [rip + 9f]", "mov esi, 2", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "test rdx, rdx", "jz 7f", "mov r12, rdx",
+    "mov eax, 7", "syscall", "cmp rdx, r12", "jb 7f",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d",
+    "mov eax, 1",
+    "syscall",
+    "ud2",
+    "8: .ascii \"hello\\n\"",
+    "9: .byte 0xC3, 0x28",
+    ".global disruption_ut_io_end",
+    "disruption_ut_io_end:",
+    // mem: mem_map/mem_unmap, trådar och att `exit` avslutar alla trådar.
+    // Exit 42 om allt stämmer, annars 20 + steg.
+    ".global disruption_ut_mem_start",
+    "disruption_ut_mem_start:",
+    "mov r15d, 21",
+    // 1: två skrivbara sidor på 0x1000_0000.
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 8192", "mov edx, 1", "syscall",
+    "test rax, rax", "jnz 7f", "cmp rdx, 2", "jne 7f",
+    "inc r15d",
+    "mov rax, 0x12345678", "mov [0x10001ff8], rax", "cmp [0x10001ff8], rax", "jne 7f",
+    "inc r15d",
+    // W+X, bara X, okänd flagga, ojusterad adress, för stort.
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 3", "syscall", "cmp rax, 10", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 2", "syscall", "cmp rax, 9", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 4", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000010", "mov esi, 4096", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 0x1001000", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Delvis överlapp: 0x0FFF_F000 + 2 sidor krockar på andra sidan. Allt
+    // eller inget: första sidan får inte finnas kvar.
+    "mov eax, 4", "mov edi, 0x0FFFF000", "mov esi, 8192", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 3", "mov edi, 0x0FFFF000", "mov esi, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Ta bort, och sedan är minnet borta.
+    "mov eax, 5", "mov edi, 0x10000000", "mov esi, 8192", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 2", "jne 7f",
+    "mov eax, 3", "mov edi, 0x10001000", "mov esi, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Tråd: stack på 0x2000_0000 (4 sidor), flagga på 0x2000_0000.
+    "mov eax, 4", "mov edi, 0x20000000", "mov esi, 16384", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20003ff1", "mov edx, 0x20000000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20004000", "mov edx, 0x20000000", "syscall", "test rax, rax", "jnz 7f",
+    "mov r13d, 2000",
+    "2:", "cmp qword ptr [0x20000000], 0x55", "je 3f",
+    "mov eax, 2", "syscall", "dec r13d", "jnz 2b", "jmp 7f",
+    "3:",
+    "inc r15d",
+    // En tråd som snurrar för evigt; `exit` måste avsluta den också.
+    "mov eax, 6", "lea rdi, [rip + 6f]", "mov esi, 0x20002000", "xor edx, edx", "syscall", "test rax, rax", "jnz 7f",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    // Trådens kod: skriv 0x55 till [rdi] och avsluta tråden.
+    "5:", "mov qword ptr [rdi], 0x55", "mov eax, 8", "syscall", "ud2",
+    "6:", "jmp 6b",
+    ".global disruption_ut_mem_end",
+    "disruption_ut_mem_end:",
     ".section .text",
 );
 
@@ -126,6 +212,10 @@ unsafe extern "C" {
     static disruption_ut_sse: u8;
     static disruption_ut_x87: u8;
     static disruption_ut_end: u8;
+    static disruption_ut_io_start: u8;
+    static disruption_ut_io_end: u8;
+    static disruption_ut_mem_start: u8;
+    static disruption_ut_mem_end: u8;
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
@@ -221,6 +311,78 @@ pub fn test_user_faults() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Systemanrop med pekare: `debug_write` med en giltig text och med pekare
+/// till kärnminne, omappat minne, adress 0, ett intervall som flödar över,
+/// för lång text, en text som går in på en omappad sida och ogiltig UTF-8
+/// (alla ska ge `INVALID_ARGUMENT` utan fel i kärnan), och `clock_get` som
+/// aldrig går bakåt. Programmet avslutas med 42 bara om alla svar stämmer,
+/// och texten som skrevs är exakt `hello\n` (fångad, inte till konsolen).
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_io() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_io_start, &disruption_ut_io_end) };
+    let mut got = None;
+    let text = crate::syscall::capture_debug_write(|| got = run_wait("user-io", code, None));
+    if got != Some(ExitStatus::Exited(42)) {
+        crate::test::line(format_args!("user_io got={:?}", got));
+    }
+    let ok = got == Some(ExitStatus::Exited(42)) && text == b"hello\n";
+    ok & copy_checks() & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// `copy_to_user`/`copy_from_user` direkt: skrivning till en sida som bara är
+/// läsbar för programmet vägras, ett intervall som går in på en omappad sida
+/// vägras utan att något kopieras, och en kopiering över en sidgräns mellan
+/// två mappade sidor går fram och tillbaka.
+fn copy_checks() -> bool {
+    use crate::mm::addrspace::{AddressSpace, UserCopyError};
+    use crate::mm::frame;
+    let Ok(space) = AddressSpace::new() else { return false };
+    let (a, b, ro) = (0x50_0000u64, 0x50_1000u64, 0x60_0000u64);
+    for (va, flags) in [(a, MapFlags::RW), (b, MapFlags::RW), (ro, MapFlags::READ)] {
+        let Some(p) = frame::alloc() else { return false };
+        if space.map(va, p, flags).is_err() {
+            return false;
+        }
+    }
+    let data: alloc::vec::Vec<u8> = (0..64u8).collect();
+    let mut back = [0u8; 64];
+    let cross = b - 32;
+    let mut ok = space.copy_to_user(cross, &data).is_ok()
+        && space.copy_from_user(cross, &mut back).is_ok()
+        && back[..] == data[..];
+    ok &= space.copy_to_user(ro, &data) == Err(UserCopyError::NotMapped);
+    // b + 4096 är inte mappad: inget får skrivas, inte heller på b.
+    let tail = b + PAGE_SIZE - 16;
+    ok &= space.copy_to_user(tail, &[0xEE; 32]) == Err(UserCopyError::NotMapped);
+    let mut probe = [0u8; 16];
+    ok &= space.copy_from_user(tail, &mut probe).is_ok() && probe == [0u8; 16];
+    ok &= space.copy_from_user(u64::MAX - 8, &mut probe) == Err(UserCopyError::BadRange);
+    ok &= space.copy_from_user(0x1000, &mut probe) == Err(UserCopyError::BadRange);
+    ok &= space.copy_from_user(crate::arch::paging::USER_END - 8, &mut probe) == Err(UserCopyError::BadRange);
+    ok
+}
+
+/// Minne och trådar: `mem_map` (skrivbart, W^X-vägran, felaktiga argument,
+/// allt-eller-inget vid delvis överlapp), `mem_unmap`, `thread_create` med en
+/// tråd som skriver en flagga och avslutar sig själv, och `exit` medan en
+/// annan tråd snurrar: processen räknas som slut först när alla trådar
+/// avslutats. Inget minne läcker.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_mem() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_mem_start, &disruption_ut_mem_end) };
+    let got = run_wait("user-mem", code, None);
+    if got != Some(ExitStatus::Exited(42)) {
+        crate::test::line(format_args!("user_mem got={:?}", got));
+    }
+    (got == Some(ExitStatus::Exited(42))) & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Program på alla kärnor samtidigt (TSS, kärnstack och GS-bas per kärna):
 /// två per kärna, nålade, alla avslutas med rätt kod och inget minne läcker.
 #[cfg(target_arch = "x86_64")]
@@ -279,6 +441,14 @@ pub fn test_user_faults() -> bool {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_smp() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_io() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_mem() -> bool {
     true
 }
 #[cfg(not(target_arch = "x86_64"))]

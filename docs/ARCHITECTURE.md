@@ -175,13 +175,17 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   fortsätter. NMI, dubbelfel och maskinkontroll från användarläge räknas som kärnans/hårdvarans fel
   (de kör på IST-stackar som inte får lämnas genom ett trådbyte).
 - **SMEP/SMAP** är på när CPU:n har dem: kärnan kan varken köra eller läsa användarminne av misstag
-  (`crash smep`, `crash smap`). Kontrollerad kopiering till och från användarläge (`stac`/`clac`)
-  kommer med systemanropen som tar pekare.
+  (`crash smep`, `crash smap`). Systemanrop med pekare kopierar via rymdens lås och HHDM, aldrig med
+  `stac` (MEMORY.md, Användarpekare).
+- **Trådar i en process** (`thread_create`, `thread_exit`): `exit` sätter processens status, och
+  övriga trådar avslutas vid nästa systemanrop eller avbrott i användarläge (minst var 10:e ms med
+  timern). Processen räknas som slut när status är satt och alla trådar avslutats.
 - **Flyttal och SIMD är avstängda i användarläge** (CR0.EM, utan CR4.OSFXSR/OSXSAVE) tills
   tillståndet sparas per tråd: x87 ger #NM och SSE/AVX #UD, så processen avslutas i stället för att
   kunna läsa en annan process register. Kärnan själv använder inga flyttal.
-- **Begränsningar i steg 2:** systemanropen är bara `abi_version`, `exit` och `yield`; en tråd per
-  process; ingen PCID (varje byte av rymd tömmer TLB:n); inga flyttal i program (se ovan).
+- **Begränsningar i 0.4:** minne bara på fasta adresser och utan körbart (JIT kommer med
+  capabilities); ingen PCID (varje byte av rymd tömmer TLB:n); shootdown till alla kärnor; inga
+  flyttal i program (se ovan).
 
 ## Synkronisering (0.3)
 

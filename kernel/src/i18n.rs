@@ -218,6 +218,8 @@ messages! {
     TestUserMode { en: "User mode: program runs, makes system calls and exits", sv: "Användarläge: program kör, gör systemanrop och avslutas" }
     TestUserPreempt { en: "User mode: timer interrupts a program that never yields", sv: "Användarläge: timern avbryter ett program som aldrig lämnar CPU:n" }
     TestUserFaults { en: "User mode: faults stop the program, not the kernel", sv: "Användarläge: fel stoppar programmet, inte kärnan" }
+    TestUserIo { en: "User mode: system calls with pointers, bad pointers refused", sv: "Användarläge: systemanrop med pekare, felaktiga pekare vägras" }
+    TestUserMem { en: "User mode: memory and threads, exit ends all threads", sv: "Användarläge: minne och trådar, exit avslutar alla trådar" }
     TestUserSmp { en: "User mode: programs on all cores at once", sv: "Användarläge: program på alla kärnor samtidigt" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }

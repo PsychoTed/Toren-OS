@@ -30,9 +30,9 @@
 //!
 //! Låsordning: `tables` → `mm::frame`. Aldrig schemaläggarens lås samtidigt.
 //!
-//! Användarminne nås från kärnan bara via HHDM i 0.4 PR 1 (självtester).
-//! Kopiering till och från användarläge med SMAP (`stac`/`clac`) och
-//! kontrollerade pekare kommer med systemanropen.
+//! Användarminne nås från kärnan bara via HHDM, med rymdens lås hållet
+//! (`copy_from_user`, `copy_to_user`). SMAP är på hela tiden; kärnan sätter
+//! aldrig AC (`stac`).
 
 use super::frame::{self, PhysicalBlock};
 use super::{MapError, MapFlags, PAGE_SIZE};
@@ -45,6 +45,22 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// `mmap_min_addr`): en nollpekare plus en liten förskjutning hamnar aldrig
 /// på en mappad sida.
 pub const USER_MIN: u64 = 0x1_0000;
+
+/// Längsta kopiering till eller från användarminne i ett anrop (64 KiB): låset
+/// hålls under kopieringen, så den ska vara kort.
+pub const MAX_USER_COPY: usize = 64 * 1024;
+
+/// Varför en kopiering till eller från användarminne vägrades. Inget har
+/// kopierats när ett fel returneras.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UserCopyError {
+    /// Utanför användarhalvan, under `USER_MIN`, eller adress + längd flödar över.
+    BadRange,
+    /// Längre än `MAX_USER_COPY`.
+    TooLong,
+    /// Någon sida saknas, eller är inte skrivbar för programmet (vid skrivning).
+    NotMapped,
+}
 
 pub struct AddressSpace {
     tables: Mutex<UserTables>,
@@ -98,6 +114,69 @@ impl AddressSpace {
         let t = self.tables.lock();
         let (phys, e) = t.translate(virt)?;
         Some((phys, crate::arch::paging::decode(e)))
+    }
+
+    /// Kopiera från användarminne `[src, src + buf.len())` till `buf`.
+    ///
+    /// **Ingen `stac`/`clac`, inga fel att fånga.** Intervallet kontrolleras
+    /// och varje sida slås upp under rymdens lås, och kopieringen sker via
+    /// HHDM medan låset hålls. Ingen annan tråd kan avmappa en sida mitt i
+    /// (unmap tar samma lås), så kärnan rör aldrig en frigjord sida, och SMAP
+    /// är på hela tiden: kärnan rör aldrig användaradresser direkt.
+    pub fn copy_from_user(&self, src: u64, buf: &mut [u8]) -> Result<(), UserCopyError> {
+        self.copy(src, buf.len(), false, |off, page, n| {
+            // SAFETY: sidan är mappad i rymden och kan inte frigöras medan
+            // låset hålls; HHDM-adressen är kärnans egen.
+            unsafe { core::ptr::copy_nonoverlapping(page, buf[off..].as_mut_ptr(), n) }
+        })
+    }
+
+    /// Kopiera `data` till användarminne från `dst`. Varje sida måste vara
+    /// skrivbar för programmet. Se `copy_from_user`.
+    pub fn copy_to_user(&self, dst: u64, data: &[u8]) -> Result<(), UserCopyError> {
+        self.copy(dst, data.len(), true, |off, page, n| {
+            // SAFETY: som ovan; sidan är skrivbar för programmet och ägs av rymden.
+            unsafe { core::ptr::copy_nonoverlapping(data[off..].as_ptr(), page, n) }
+        })
+    }
+
+    /// Gemensam del: kontrollera hela intervallet först (inget kopieras om
+    /// någon sida saknas eller har fel rättigheter), sedan kopiera, allt
+    /// under låset.
+    fn copy(&self, addr: u64, len: usize, write: bool, mut f: impl FnMut(usize, *mut u8, usize)) -> Result<(), UserCopyError> {
+        if len == 0 {
+            return Ok(());
+        }
+        if len > MAX_USER_COPY {
+            return Err(UserCopyError::TooLong);
+        }
+        let end = addr.checked_add(len as u64).ok_or(UserCopyError::BadRange)?;
+        if addr < USER_MIN || end > USER_END {
+            return Err(UserCopyError::BadRange);
+        }
+        let t = self.tables.lock();
+        let ok = |virt: u64| {
+            let (_, e) = t.translate(virt)?;
+            let fl = crate::arch::paging::decode(e);
+            (fl.user && (!write || fl.write)).then_some(())
+        };
+        let first = addr & !(PAGE_SIZE - 1);
+        let mut page = first;
+        while page < end {
+            ok(page).ok_or(UserCopyError::NotMapped)?;
+            page += PAGE_SIZE;
+        }
+        let mut off = 0usize;
+        while off < len {
+            let virt = addr + off as u64;
+            let in_page = (virt & (PAGE_SIZE - 1)) as usize;
+            let n = (PAGE_SIZE as usize - in_page).min(len - off);
+            let (phys, _) = t.translate(virt).ok_or(UserCopyError::NotMapped)?;
+            let phys = (phys & !(PAGE_SIZE - 1)) + in_page as u64;
+            f(off, super::phys_to_virt(phys), n);
+            off += n;
+        }
+        Ok(())
     }
 
     /// Sidtabellsroten (för CR3).

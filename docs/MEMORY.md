@@ -379,3 +379,18 @@ enhetsdomän.
 1. Chromium, Memory safety, https://www.chromium.org/Home/chromium-security/memory-safety/
 2. Markettos m.fl., "Thunderclap: Exploring Vulnerabilities in Operating System IOMMU Protection via DMA
    from Untrustworthy Peripherals", NDSS 2019, https://www.ndss-symposium.org/ndss-paper/thunderclap/
+
+## Användarpekare i systemanrop (0.4 steg 3, beslut)
+
+Kärnan läser och skriver programmets minne bara genom `AddressSpace::copy_from_user` och
+`copy_to_user`: intervallet kontrolleras (inom `USER_MIN..USER_END`, ingen överflödning, högst
+64 KiB), varje sida slås upp **under rymdens lås** och måste vara användarsida (och skrivbar vid
+skrivning), och sedan kopieras via HHDM medan låset hålls. Saknas en sida kopieras ingenting.
+
+Därför används **inte** `stac`/`clac` (som planerat i färdplanen): SMAP är på hela tiden och kärnan
+rör aldrig en användaradress direkt, så det finns inget fönster där en felaktig pekare kan läsas,
+och inget sidfel i kärnan att fånga upp. Låset hindrar en annan tråd i processen från att avmappa
+(och frigöra) en sida mitt i kopieringen. Kostnaden är en sidtabellsuppslagning per sida, och att
+`mem_map`/`mem_unmap` i samma process väntar under kopieringen; båda är små för de korta buffertar
+systemanropen har i 0.4. Behövs stora kopior eller sidor som läses in vid behov (swap, CoW) senare
+blir det `stac`/`clac` med felhantering, som ett medvetet beslut.

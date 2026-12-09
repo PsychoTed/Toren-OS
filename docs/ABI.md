@@ -118,18 +118,20 @@ Adresser är strängar i hex, eftersom JSON-tal över 2^53 tappar precision i m�
 
 ## Systemanrop i ABI v0 (v0.4)
 
-Status: 0–2 finns sedan 0.4 steg 2 (ABI 0.1). Övriga är förslag tills de byggs.
+Status: 0–8 finns sedan 0.4 steg 3 (ABI 0.1). Felaktiga pekare och argument ger alltid en felkod,
+aldrig ett fel i kärnan.
 
-| Nr | Namn | Syfte |
+| Nr | Namn | Argument → värde |
 |---|---|---|
-| 0 | `abi_version` | Värde: `(major << 32) \| minor`, i dag 0.1 |
-| 1 | `exit` | Avsluta processen. Argument 1: utfallskod (32 bitar). Returnerar aldrig |
+| 0 | `abi_version` | → `(major << 32) \| minor`, i dag 0.1 |
+| 1 | `exit` | `code` (32 bitar). Avslutar processen och alla dess trådar. Returnerar aldrig |
 | 2 | `yield` | Lämna CPU:n |
-| 3 | `debug_write` | Tillfälligt: skriv till konsolen. Tas bort när konsolen blir en tjänst |
-| 4 | `mem_map` | Mappa minne från en minnes-capability (W^X kontrolleras) |
-| 5 | `mem_unmap` | |
-| 6 | `thread_create` | |
-| 7 | `clock_get` | Monoton tid |
+| 3 | `debug_write` | `ptr`, `len` (högst 4096, UTF-8) → antal byte. Tillfälligt: tas bort när konsolen blir en tjänst |
+| 4 | `mem_map` | `addr`, `len` (sidjusterade, högst 16 MiB), `flags` (bit 0 skrivbart, bit 1 körbart) → antal sidor. Nollställt minne. Skrivbart + körbart ger `WX_VIOLATION`; bara körbart ger `NOT_SUPPORTED` i 0.4. Allt eller inget. Högst 64 MiB per process (`NO_MEMORY`) |
+| 5 | `mem_unmap` | `addr`, `len` (sidjusterade) → antal borttagna sidor |
+| 6 | `thread_create` | `entry`, `stack` (16-justerad), `arg` (blir `rdi`) → tråd-id. Högst 16 trådar per process (`NO_MEMORY`) |
+| 7 | `clock_get` | → monoton tid i nanosekunder sedan start (TSC) |
+| 8 | `thread_exit` | Avslutar den anropande tråden; var den den sista slutar processen med kod 0 |
 
 v0.5 lägger till `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, `ipc_call`, `ipc_recv`,
 `ipc_reply`, `notify_signal`, `notify_wait`.

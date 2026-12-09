@@ -1,7 +1,7 @@
 //! Processer (0.4): ett program i användarläge med egen adressrymd.
 //!
-//! En process är i 0.4 en adressrymd (`mm::addrspace::AddressSpace`) med en
-//! tråd. Tråden är en vanlig kärntråd som hoppar till användarläge
+//! En process är i 0.4 en adressrymd (`mm::addrspace::AddressSpace`) med
+//! en eller flera trådar (`thread_create`). Varje tråd är en vanlig kärntråd som hoppar till användarläge
 //! (`arch::user::enter`) och därefter bara kommer tillbaka till kärnan via
 //! systemanrop och avbrott.
 //!
@@ -18,7 +18,7 @@
 use crate::mm::addrspace::AddressSpace;
 use crate::mm::{self, MapError, MapFlags, PAGE_SIZE, frame};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Användarstackens topp. Stacken växer nedåt, med en omappad sida under
 /// som skydd (ett spill ger sidfel och avslutar processen).
@@ -60,9 +60,18 @@ impl ExitStatus {
 pub struct Process {
     pub id: u64,
     space: Arc<AddressSpace>,
-    entry: u64,
     status: AtomicU64,
+    /// Trådar som inte avslutats än. Processen är slut när status är satt
+    /// och den här är 0.
+    threads: AtomicU32,
 }
+
+/// Högst så många trådar per process.
+pub const MAX_THREADS_PER_PROCESS: u32 = 16;
+/// Högst så många sidor (kod, stackar och `mem_map`) per process: 64 MiB.
+pub const MAX_PAGES_PER_PROCESS: u64 = 16 * 1024;
+/// Högst så många sidor i ett `mem_map`.
+pub const MAX_MAP_PAGES: u64 = 4096;
 
 impl Process {
     pub fn space(&self) -> &Arc<AddressSpace> {
@@ -74,11 +83,19 @@ impl Process {
         ExitStatus::decode(self.status.load(Ordering::Acquire))
     }
 
-    /// Vänta tills processen slutat, högst `ms` millisekunder.
+    /// Trådar som fortfarande kör.
+    pub fn threads(&self) -> u32 {
+        self.threads.load(Ordering::Acquire)
+    }
+
+    /// Vänta tills processen slutat och alla dess trådar avslutats, högst
+    /// `ms` millisekunder.
     pub fn wait(&self, ms: u64) -> Option<ExitStatus> {
         let deadline = crate::sched::deadline_after_ms(ms);
         loop {
-            if let Some(s) = self.status() {
+            if let Some(s) = self.status()
+                && self.threads() == 0
+            {
                 return Some(s);
             }
             if crate::time::ticks() >= deadline {
@@ -88,8 +105,9 @@ impl Process {
         }
     }
 
-    /// Första avslutet gäller (t.ex. `exit` och ett fel samtidigt kan inte
-    /// förekomma med en tråd, men regeln är enkel att hålla).
+    /// Första avslutet gäller (två trådar kan avsluta samtidigt). Övriga
+    /// trådar ser statusen och avslutas vid nästa systemanrop eller avbrott
+    /// i användarläge (`check_killed`).
     fn finish(&self, s: ExitStatus) {
         let _ = self.status.compare_exchange(0, s.encode(), Ordering::AcqRel, Ordering::Acquire);
     }
@@ -149,29 +167,91 @@ pub fn spawn(name: &'static str, segments: &[Segment], entry: u64, cpu: Option<u
         })?;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let p = Arc::new(Process { id, space, entry, status: AtomicU64::new(0) });
-    crate::sched::spawn_user(p.clone(), cpu, name, start).map_err(SpawnError::Thread)?;
+    let p = Arc::new(Process { id, space, status: AtomicU64::new(0), threads: AtomicU32::new(1) });
+    crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, 0), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }
 
+/// En ny tråd i den nuvarande processen (systemanropet `thread_create`), som
+/// startar på `entry` med `stack` som stackpekare och `arg` i första
+/// argumentregistret. Programmet äger stacken (mappad med `mem_map`).
+pub fn spawn_thread(entry: u64, stack: u64, arg: u64) -> Result<u64, ThreadError> {
+    use crate::arch::paging::USER_END;
+    use crate::mm::addrspace::USER_MIN;
+    let p = crate::sched::current_process().ok_or(ThreadError::NoProcess)?;
+    if !(USER_MIN..USER_END).contains(&entry) || !(USER_MIN..=USER_END).contains(&stack) || stack % 16 != 0 {
+        return Err(ThreadError::BadArgument);
+    }
+    // Platsen reserveras först, så att två samtidiga anrop inte båda kommer
+    // förbi gränsen.
+    if p.threads.fetch_add(1, Ordering::AcqRel) >= MAX_THREADS_PER_PROCESS {
+        p.threads.fetch_sub(1, Ordering::AcqRel);
+        return Err(ThreadError::TooMany);
+    }
+    match crate::sched::spawn_user(p.clone(), None, "user-thread", (entry, stack, arg), start) {
+        Ok(id) => Ok(id),
+        Err(_) => {
+            p.threads.fetch_sub(1, Ordering::AcqRel);
+            Err(ThreadError::TooMany)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThreadError {
+    NoProcess,
+    BadArgument,
+    TooMany,
+}
+
 /// Processtrådens första kod i kärnan. Fångar inga värden (se modulens
-/// kommentar): ingången hämtas från processen, och `Arc`:en släpps innan hoppet.
+/// kommentar): ingången hämtas från tråden i schemaläggaren.
 fn start() {
-    let entry = match crate::sched::current_process() {
-        Some(p) => p.entry,
-        None => return,
-    };
+    let Some((entry, stack, arg)) = crate::sched::current_user_start() else { return };
     // SAFETY: tråden kör i processens rymd (schemaläggaren laddade CR3),
-    // ingången och stacken är mappade av `spawn`, och schemaläggaren har
-    // satt trådens kärnstack.
-    unsafe { crate::arch::user::enter(entry, USER_STACK_TOP) }
+    // ingången ligger i användarhalvan (kontrollerat i `spawn`/
+    // `spawn_thread`; är den inte mappad blir det ett sidfel i ring 3 som
+    // avslutar processen), och schemaläggaren har satt trådens kärnstack.
+    unsafe { crate::arch::user::enter(entry, stack, arg) }
 }
 
 /// Avsluta den nuvarande processen (systemanropet `exit`, eller kärnan när
-/// ett systemanrop inte kan returnera).
+/// ett systemanrop inte kan returnera). Övriga trådar avslutas vid sitt nästa
+/// systemanrop eller avbrott i användarläge.
 pub fn exit_current(status: ExitStatus) -> ! {
     if let Some(p) = crate::sched::current_process() {
         p.finish(status);
+    }
+    leave_thread()
+}
+
+/// Avsluta bara den nuvarande tråden (systemanropet `thread_exit`). Var
+/// den den sista, slutar processen med kod 0.
+pub fn exit_thread() -> ! {
+    if let Some(p) = crate::sched::current_process()
+        && p.threads() == 1
+    {
+        p.finish(ExitStatus::Exited(0));
+    }
+    leave_thread()
+}
+
+/// Om den nuvarande processen har avslutats av en annan tråd: avsluta
+/// den här tråden också. Anropas vid systemanrop och vid avbrott som
+/// kom i användarläge, på trådens egen kärnstack.
+pub fn check_killed() {
+    if let Some(p) = crate::sched::current_process()
+        && p.status().is_some()
+    {
+        drop(p);
+        leave_thread()
+    }
+}
+
+/// Räkna ned processens trådar och avsluta tråden. Ingen `Arc` på stacken.
+fn leave_thread() -> ! {
+    if let Some(p) = crate::sched::current_process() {
+        p.threads.fetch_sub(1, Ordering::AcqRel);
     }
     crate::sched::exit()
 }
@@ -196,5 +276,5 @@ pub fn user_fault(vector: u64, rip: u64, address: Option<(u64, &'static str)>) {
     }
     p.finish(ExitStatus::Faulted(vector as u8));
     drop(p);
-    crate::sched::exit()
+    leave_thread()
 }

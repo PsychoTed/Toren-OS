@@ -95,6 +95,11 @@ pub fn poll_input() -> Option<Key> {
     None
 }
 
+/// Stomme: ingen finkornig klocka än (timerns tick).
+pub fn monotonic_ns() -> u64 {
+    crate::time::uptime_ms() * 1_000_000
+}
+
 /// Stomme: inget användarläge på aarch64 än.
 pub fn set_kernel_stack(_top: u64) {}
 
@@ -103,7 +108,7 @@ pub mod user {
     ///
     /// # Safety
     /// Samma kontrakt som på x86_64.
-    pub unsafe fn enter(_entry: u64, _stack: u64) -> ! {
+    pub unsafe fn enter(_entry: u64, _stack: u64, _arg: u64) -> ! {
         unimplemented!("aarch64-användarläge")
     }
     pub fn user_irqs() -> u64 {

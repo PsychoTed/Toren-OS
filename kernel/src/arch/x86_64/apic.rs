@@ -13,6 +13,22 @@ static IOAPIC: AtomicU64 = AtomicU64::new(0);
 static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
 /// TSC-tick per millisekund, mätt mot PIT vid start (0 = inte mätt).
 static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
+/// TSC när kalibreringen var klar: nollpunkten för `monotonic_ns`.
+static TSC_ZERO: AtomicU64 = AtomicU64::new(0);
+/// Största tid som lämnats ut, så att tiden aldrig går bakåt mellan kärnor.
+static LAST_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Monoton tid i nanosekunder sedan kalibreringen (TSC). Aldrig mindre än
+/// ett tidigare svar, på någon kärna. 0 innan TSC mätts.
+pub fn monotonic_ns() -> u64 {
+    let per_ms = TSC_PER_MS.load(Ordering::Relaxed);
+    if per_ms == 0 {
+        return 0;
+    }
+    let d = super::cpu::rdtsc().saturating_sub(TSC_ZERO.load(Ordering::Relaxed));
+    let ns = (d as u128 * 1_000_000 / per_ms as u128).min(u64::MAX as u128) as u64;
+    LAST_NS.fetch_max(ns, Ordering::AcqRel).max(ns)
+}
 
 /// TSC-tick per millisekund, eller 0 om det inte mätts än. För tidsgränser
 /// som måste fungera med avbrott avstängda (där timerns tick inte räknas).
@@ -161,6 +177,7 @@ fn calibrate() -> u32 {
         }
     }
     let (tsc, lapic) = best.unwrap_or((0, 1));
+    TSC_ZERO.store(super::cpu::rdtsc(), Ordering::Relaxed);
     TSC_PER_MS.store(tsc / 10, Ordering::Relaxed);
     lapic
 }

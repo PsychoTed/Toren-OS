@@ -5,6 +5,18 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### 0.4 steg 3: ABI v0, systemanrop med pekare, minne och trådar
+- **Systemanrop 3–8** (ABI 0.1, docs/ABI.md): `debug_write`, `mem_map`, `mem_unmap`,
+  `thread_create`, `clock_get` (TSC, monoton över kärnor) och det nya `thread_exit`.
+- **Användarpekare** kopieras via rymdens lås och HHDM (`copy_from_user`/`copy_to_user`), aldrig med
+  `stac`: SMAP är på hela tiden. Felaktiga pekare ger `INVALID_ARGUMENT` (MEMORY.md).
+- **`mem_map`** ger nollställt minne på fasta adresser, allt eller inget, W^X (`WX_VIOLATION`), högst
+  64 MiB per process.
+- **Trådar i processer:** högst 16 per process; `exit` avslutar alla trådar (de övriga vid nästa
+  systemanrop eller avbrott i användarläge).
+- **Tester:** 38 självtester (`user_io`, `user_mem`).
+- **Storlek:** kärnan 252 → 256 KiB, exakt på den hårda gränsen. Förslag på budgetrevidering i PR:en.
+
 ### 0.4 steg 2: användarläge (ring 3) och systemanrop
 - **Program i ring 3.** `process::spawn` skapar adressrymd, kopierar programmet, mappar en stack och
   startar en tråd som hoppar till användarläge. Processen hålls av tråden i schemaläggaren, så inget

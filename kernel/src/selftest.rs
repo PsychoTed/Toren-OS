@@ -39,6 +39,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_mode", name: Msg::TestUserMode, run: crate::usertest::test_user_mode },
     Test { id: "user_preempt", name: Msg::TestUserPreempt, run: crate::usertest::test_user_preempt },
     Test { id: "user_faults", name: Msg::TestUserFaults, run: crate::usertest::test_user_faults },
+    Test { id: "user_io", name: Msg::TestUserIo, run: crate::usertest::test_user_io },
+    Test { id: "user_mem", name: Msg::TestUserMem, run: crate::usertest::test_user_mem },
     Test { id: "user_smp", name: Msg::TestUserSmp, run: crate::usertest::test_user_smp },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
