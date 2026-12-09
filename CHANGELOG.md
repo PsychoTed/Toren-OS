@@ -18,6 +18,9 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   parkerade kärnor räknas inte längre som fria från bootladdaren, och en parkerad kärna stoppar
   återtagningen (varning i `MEMORY_RECLAIMED`). Startade AP:er räknas fria först efter egen GDT och
   IDT, inte före.
+- `audit` svarar på andra kärnors TLB-shootdowns medan den går igenom tabellerna med låset taget.
+  Utan det väntade varje `unmap` på hela granskningen; med 16 kärnor på en långsam CI-maskin tog
+  självtestet över en minut och fick tidsgränsen.
 - Nytt självtest `paging_smp`: alla kärnor mappar, läser via, slår upp och tar bort sidor i samma
   tabell samtidigt, slår upp grannens sida, och huvudtråden kör W^X-granskningen parallellt; plus
   granskning med buffert 1 som ska ge samma svar (26 tester).

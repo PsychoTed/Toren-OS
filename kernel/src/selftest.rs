@@ -660,7 +660,6 @@ fn test_tlb() -> bool {
 fn test_paging_smp() -> bool {
     use crate::mm::{MapFlags, PAGE_SIZE, frame, slot_base};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    const ITER: usize = 200;
     const MAX: usize = crate::sync::MAX_CPUS;
     static PHYS: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
     static ERRORS: AtomicUsize = AtomicUsize::new(0);
@@ -672,6 +671,9 @@ fn test_paging_smp() -> bool {
     let retried_same = arch::paging::audit_with_capacity(1) == quiet;
 
     let cpus = arch::smp::online_count();
+    // Varje `unmap` väntar på alla andra kärnor (TLB-shootdown), så arbetet
+    // växer med kärnantalet i kvadrat: färre varv per kärna när de är många.
+    let iter = (800 / cpus).clamp(25, 200);
     // Ovanför JIT-området och tlb_shootdown-testets adress (se test_tlb).
     let base = slot_base(crate::mm::SLOT_JIT_RW) + (257 << 30);
     let mut blocks = alloc::vec::Vec::new();
@@ -694,7 +696,7 @@ fn test_paging_smp() -> bool {
             let other_va = base + other_cpu as u64 * PAGE_SIZE;
             let other = PHYS[other_cpu].load(Ordering::SeqCst);
             let mut errors = 0;
-            for i in 0..ITER {
+            for i in 0..iter {
                 if arch::paging::map(va, mine, PAGE_SIZE, MapFlags::READ).is_err() {
                     errors += 1;
                     continue;
@@ -721,12 +723,14 @@ fn test_paging_smp() -> bool {
     }
     let mut audits = 0;
     let mut audits_clean = true;
-    let deadline = crate::time::ticks() + 10 * crate::time::HZ;
-    while DONE.load(Ordering::SeqCst) < started && crate::time::ticks() < deadline {
+    while DONE.load(Ordering::SeqCst) < started {
         audits_clean &= arch::paging::audit().ok();
         audits += 1;
-        crate::sched::yield_now();
+        crate::sched::sleep_ms(2);
     }
+    // Ingen tidsgräns i väntan ovan: trådarna gör ett begränsat arbete och
+    // använder ramarna nedan, som inte får frigöras förrän alla är klara.
+    // Hänger något fångas det av testskriptets tidsgräns.
     let settled = crate::sched::wait_threads(threads_before, 3000);
     let unmapped = (0..cpus).all(|c| arch::paging::translate(base + c as u64 * PAGE_SIZE).is_none());
     for b in blocks {

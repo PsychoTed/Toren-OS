@@ -341,6 +341,9 @@ fn walk(_locked: &crate::sync::Guard<'_, ()>, mut f: impl FnMut(u64, u64, u64, b
             if e3 & P == 0 {
                 continue;
             }
+            // Låset hålls länge med avbrott avstängda: svara på andra kärnors
+            // TLB-shootdowns under tiden, annars väntar alla `unmap` på oss.
+            super::smp::poll();
             let va3 = va4 | ((i3 as u64) << 30);
             let rights = |e: &[u64]| {
                 let all = e.iter().fold(!0u64, |a, &b| a & b);
