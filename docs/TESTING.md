@@ -115,12 +115,12 @@ kan flyttas till heapen utan att minnet minskar), därför mäts RAM lika noga s
 snabbhet eller säkerhet för att hålla målet: ingen `opt-level = "z"` och ingen kod som blir
 långsammare bara för att bli mindre. Budgeten är en snubbeltråd som tvingar fram en motivering, inte
 ett mål i sig. Att gå över den mjuka gränsen är godtagbart när tillväxten är motiverad i CHANGELOG.
-När den hårda gränsen nås (väntat med ring 3 och systemanrop i 0.4) föreslås en dokumenterad
-revidering av budgeten i stället för att koden krymps.
+När den hårda gränsen nås föreslås en dokumenterad revidering av budgeten i stället för att koden
+krymps. Första gången: 0.4 steg 3 nådde 256 KiB, och John beslutade mjuk 300, hård 384 KiB.
 
 | Mätvärde | Vad | Gränser i 0.3 |
 |---|---|---|
-| `kernel_kib` | Kärnans avbild i minnet (ELF-segmenten, sidavrundade). Inte filstorleken, som innehåller felsökningsinfo. 0.2.1: 336 KiB | mjuk 230, hård 256 |
+| `kernel_kib` | Kärnans avbild i minnet (ELF-segmenten, sidavrundade). Inte filstorleken, som innehåller felsökningsinfo. 0.2.1: 336 KiB | mjuk 300, hård 384 (0.3: 230/256) |
 | `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Samma per sektion: kod, konstanter, initierad data, nollställd data | mäts |
 | `ram_used_kib` | Fysiskt minne som kärnan tagit från allokatorn i vila efter uppstart (heap, sidtabeller, stackar), 512 MiB RAM, en kärna. 0.2.1: 1 244 KiB | hård 1 370 |
 | `heap_kib` | Heapens storlek i vila (ingår i `ram_used_kib`) | mäts |

@@ -15,7 +15,8 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - **Trådar i processer:** högst 16 per process; `exit` avslutar alla trådar (de övriga vid nästa
   systemanrop eller avbrott i användarläge).
 - **Tester:** 38 självtester (`user_io`, `user_mem`).
-- **Storlek:** kärnan 252 → 256 KiB, exakt på den hårda gränsen. Förslag på budgetrevidering i PR:en.
+- **Storlek:** kärnan 252 → 256 KiB, exakt på den gamla hårda gränsen. **Budgeten reviderad**
+  (Johns beslut): `kernel_kib` mjuk 300, hård 384 KiB (var 230/256). RAM-gränserna oförändrade.
 
 ### 0.4 steg 2: användarläge (ring 3) och systemanrop
 - **Program i ring 3.** `process::spawn` skapar adressrymd, kopierar programmet, mappar en stack och
