@@ -106,6 +106,36 @@ core::arch::global_asm!(
     ".global disruption_ut_x87", "disruption_ut_x87: fninit",
     ".global disruption_ut_end",
     "disruption_ut_end:",
+    // threxit: tre trådar och huvudtråden väntar på samma flagga och gör
+    // sedan `thread_exit` samtidigt (DOS-030). Stackar på 0x2000_0000
+    // (16 sidor), flaggan på 0x3000_0000. Processen ska alltid sluta med
+    // `Exited(0)`. Misslyckas en förberedelse: exit(1).
+    ".global disruption_ut_threxit_start",
+    "disruption_ut_threxit_start:",
+    "mov eax, 4", "mov edi, 0x20000000", "mov esi, 65536", "mov edx, 1", "syscall", "test rax, rax", "jnz 3f",
+    "mov eax, 4", "mov edi, 0x30000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 3f",
+    "mov r12d, 0x20004000",
+    "mov r13d, 3",
+    "2:",
+    "mov eax, 6", "lea rdi, [rip + 4f]", "mov rsi, r12", "xor edx, edx", "syscall", "test rax, rax", "jnz 3f",
+    "add r12d, 0x4000",
+    "dec r13d", "jnz 2b",
+    // Ge trådarna en chans att hamna på andra kärnor och börja snurra.
+    "mov r13d, 3",
+    "5: mov eax, 2", "syscall", "dec r13d", "jnz 5b",
+    "mov dword ptr [0x30000000], 1",
+    "mov eax, 8", "syscall",
+    "ud2",
+    "3:",
+    "mov edi, 1", "mov eax, 1", "syscall", "ud2",
+    "4:",
+    "pause",
+    "cmp dword ptr [0x30000000], 1",
+    "jne 4b",
+    "mov eax, 8", "syscall",
+    "ud2",
+    ".global disruption_ut_threxit_end",
+    "disruption_ut_threxit_end:",
     // rdgsbase: ska ge #UD (CR4.FSGSBASE av, DOS-029). Lyckas den avslutas
     // programmet med 0 och testet underkänns.
     ".global disruption_ut_rdgsbase_start",
@@ -223,6 +253,8 @@ unsafe extern "C" {
     static disruption_ut_sse: u8;
     static disruption_ut_x87: u8;
     static disruption_ut_end: u8;
+    static disruption_ut_threxit_start: u8;
+    static disruption_ut_threxit_end: u8;
     static disruption_ut_rdgsbase_start: u8;
     static disruption_ut_rdgsbase_end: u8;
     static disruption_ut_io_start: u8;
@@ -566,6 +598,47 @@ pub fn test_fsgsbase() -> bool {
     ok & crate::sched::wait_threads(threads, 5000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Samtidiga trådavslut (DOS-030): fyra trådar per process gör
+/// `thread_exit` i samma ögonblick, på flera kärnor, i många processer
+/// samtidigt. Varje process ska sluta med `Exited(0)` och 0 trådar; förut
+/// kunde två trådar båda tro att de inte var sist och lämna processen utan
+/// status (då ger `wait` `None`).
+#[cfg(target_arch = "x86_64")]
+pub fn test_thread_exit_race() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_threxit_start, &disruption_ut_threxit_end) };
+    let cpus = crate::arch::smp::online_count();
+    let mut ok = true;
+    for round in 0..16 {
+        let mut procs = alloc::vec::Vec::new();
+        // Inte bundna till kärnor: trådarna sprids ändå över alla kärnor av
+        // schemaläggaren. (En bunden huvudtråd kunde svältas ut av de
+        // snurrande trådarna med 16 kärnor; se CHANGELOG, eget fel.)
+        // Högst 8 processer (32 trådar): med 16 kärnor tar IST- och
+        // startstackarna redan 64 av de 128 stackplatserna.
+        for _ in 0..cpus.clamp(2, 8) {
+            match run("user-threxit", code, None) {
+                Some(p) => procs.push(p),
+                None => return false,
+            }
+        }
+        for p in &procs {
+            let got = p.wait(20_000);
+            if got != Some(ExitStatus::Exited(0)) || p.threads() != 0 {
+                crate::test::line(format_args!("thread_exit_race round={} got={:?} threads={}", round, got, p.threads()));
+                ok = false;
+            }
+        }
+        // Städa bort trådarna innan nästa omgång (tråd- och stackplatserna
+        // är begränsade).
+        drop(procs);
+        ok &= crate::sched::wait_threads(threads, 5000);
+    }
+    ok & crate::sched::wait_threads(threads, 5000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Varje kärna har tre egna IST-stackar (dubbelfel, NMI, maskinkontroll),
 /// och IDT:n skickar just de tre undantagen dit (DOS-025).
 #[cfg(target_arch = "x86_64")]
@@ -623,5 +696,9 @@ pub fn test_user_image() -> bool {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_fsgsbase() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_thread_exit_race() -> bool {
     true
 }

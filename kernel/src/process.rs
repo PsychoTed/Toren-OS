@@ -105,6 +105,27 @@ impl Process {
         }
     }
 
+    /// En tråd lämnar processen (se `leave_thread`, DOS-030). Sant om det
+    /// var den sista.
+    fn leave(&self) -> bool {
+        let mut n = self.threads.load(Ordering::Acquire);
+        loop {
+            // Är vi den enda tråden kan ingen annan skapa nya (det görs bara
+            // av en tråd i processen), så n ändras inte mellan avslutet och
+            // nedräkningen nedan.
+            if n == 1 {
+                self.finish(ExitStatus::Exited(0));
+            }
+            // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
+            // hellre än att räkna runt.
+            let next = n.checked_sub(1).expect("process: trådräknaren redan 0");
+            match self.threads.compare_exchange(n, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return n == 1,
+                Err(now) => n = now,
+            }
+        }
+    }
+
     /// Första avslutet gäller (två trådar kan avsluta samtidigt). Övriga
     /// trådar ser statusen och avslutas vid nästa systemanrop eller avbrott
     /// i användarläge (`check_killed`).
@@ -300,13 +321,8 @@ pub fn exit_current(status: ExitStatus) -> ! {
 }
 
 /// Avsluta bara den nuvarande tråden (systemanropet `thread_exit`). Var
-/// den den sista, slutar processen med kod 0.
+/// den den sista, slutar processen med kod 0 (se `leave_thread`).
 pub fn exit_thread() -> ! {
-    if let Some(p) = crate::sched::current_process()
-        && p.threads() == 1
-    {
-        p.finish(ExitStatus::Exited(0));
-    }
     leave_thread()
 }
 
@@ -323,9 +339,18 @@ pub fn check_killed() {
 }
 
 /// Räkna ned processens trådar och avsluta tråden. Ingen `Arc` på stacken.
+///
+/// **Den sista tråden sätter status (DOS-030).** Vem som är sist avgörs av
+/// själva nedräkningen (compare-exchange), inte av en separat läsning före:
+/// annars kunde två trådar båda läsa 2, båda hoppa över avslutet och lämna
+/// processen med 0 trådar men utan status. Den sista sätter `Exited(0)`
+/// *innan* den räknar ned till 0, så "0 trådar" betyder alltid att status är
+/// satt. `finish` är först-till-kvarn, så en tidigare status (`exit` med kod,
+/// fel i programmet) bevaras. Alla vägar ut ur en process går hit:
+/// `thread_exit`, `exit`, `check_killed` och `user_fault`.
 fn leave_thread() -> ! {
     if let Some(p) = crate::sched::current_process() {
-        p.threads.fetch_sub(1, Ordering::AcqRel);
+        p.leave();
     }
     crate::sched::exit()
 }
