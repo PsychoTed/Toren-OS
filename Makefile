@@ -8,6 +8,9 @@
 #   make test        automatiska tester i QEMU (BIOS + UEFI), se docs/TESTING.md
 #   make metrics     visar resursmåttens utveckling (tests/metrics.tsv)
 #   make metrics-add LABEL="PR #15"  lägger till senaste `make test`-mätningen
+#   make changelog-check    kontrollerar ändringsloggens fragment (changelog.d/)
+#   make changelog-preview  visar "Ej släppt" med fragmenten insamlade
+#   make changelog-release VERSION=0.4  samlar in fragmenten i CHANGELOG.md
 
 ARCH       ?= x86_64
 TARGET     := $(ARCH)-unknown-none
@@ -18,7 +21,8 @@ LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all kernel iso run run-uefi run-serial check-arm test metrics metrics-add clean
+.PHONY: all kernel iso run run-uefi run-serial check-arm test metrics metrics-add \
+        changelog-check changelog-preview changelog-release clean
 
 all: iso
 
@@ -66,6 +70,16 @@ metrics:
 metrics-add:
 	@test -n "$(LABEL)" || { echo 'Ange LABEL, t.ex. make metrics-add LABEL="PR #15"'; exit 2; }
 	python3 -I tests/metrics.py add "$(LABEL)"
+
+changelog-check:
+	tools/changelog.sh check
+
+changelog-preview:
+	tools/changelog.sh preview
+
+changelog-release:
+	@test -n "$(VERSION)" || { echo 'Ange VERSION, t.ex. make changelog-release VERSION=0.4'; exit 2; }
+	tools/changelog.sh release "$(VERSION)" $(DATE)
 
 clean:
 	cd kernel && cargo clean
