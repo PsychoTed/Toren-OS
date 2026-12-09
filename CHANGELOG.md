@@ -22,6 +22,31 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   igenom): `tests/run.sh` sparar QEMU:s `-d cpu_reset,guest_errors` och skriver slutet av
   seriekonsolen och QEMU-loggen i utdata när ett fall slutar utan testresultat. Orsaken är inte
   hittad än; ingen omkörning eller ändrad tidsgräns.
+
+### DFS: utrymmesallokering (steg 4)
+- `dfs::space::Allocator`: sammanhängande områden, next-fit (block som skrivs tillsammans hamnar
+  i följd: sekventiella skrivningar och mindre fragmentering), sammanslagning av lediga områden.
+- Ingen karta över ledigt utrymme på disken: allokatorn byggs vid montering från det som går att nå
+  från ringens överblock (`from_reachable`), nytt avsnitt "Ledigt utrymme" i DFS_FORMAT.md.
+- **Fördröjd återanvändning:** frigjorda block återanvänds först efter 32 bekräftade transaktioner,
+  så att monteringen säkert kan falla tillbaka på en äldre transaktion (kravet från steg 3).
+- **TRIM:** släppta block går via en TRIM-kö och blir allokerbara först när kön hämtats.
+- `Extent` kan inte kopieras eller skapas utanför allokatorn; frigöring av pekare från disken
+  kontrolleras mot allokatorns tillstånd (dubbelfrigöring avvisas).
+- Tester (`dfs/tests/space.rs`, 7 st.) mot en modell med ett tillstånd per block.
+
+### DFS: granskningsfynd DFS-001–003
+- **DFS-001:** blockpekarens två kopior får inte överlappa på samma enhet. Tidigare jämfördes bara
+  startblocken, så 100–103 och 102–105 godtogs. Nu jämförs hela intervallen
+  `[block, block + ceil(psize/4096))`, slutet räknas med kontrollerad aritmetik, och regeln är
+  fryst i DFS_FORMAT.md. Testas uttömmande mot en mängdmodell (1–5 block, alla startpar i ett
+  fönster): delvis, helt och angränsande (tillåtet), samt överflöd vid `u64::MAX`.
+- **DFS-002:** `CrashDevice` modellerade discard bara som nollor. Nu `DiscardMode`
+  (Zeroes/Keep/Random/Any, standard Any) med fröstyrt skräp. Modelltestet körs i alla lägen.
+- **DFS-003:** `FaultDevice::fail_writes_partial` låter blocken före det trasiga landa innan
+  `IoError::Medium`. Nytt pooltest: delvis fel på varje etikett- och ringblock under `create` över
+  en gammal pool ger aldrig en blandning.
+
 ### Dokumentation: Linux-personlighet och krav på ABI:t (ADR-0017)
 - **ADR-0017:** tre lager för program (minimal kärna; egna program via mlibc och eget Rust
   `std`-target; oförändrade Linuxprogram via en personlighet per process). Översättningen körs i
