@@ -119,7 +119,7 @@ fn label_field_offsets() {
     let b = l.encode(LabelCopy::B);
     assert_eq!(&b[0..8], b"DFS-LABL");
     assert_eq!(u16_at(&b, 8), 0); // major
-    assert_eq!(u16_at(&b, 10), 1); // minor
+    assert_eq!(u16_at(&b, 10), 2); // minor
     assert_eq!(b[12], 12); // block_size_log2
     assert_eq!(b[13], 1); // copy = B
     assert_eq!(&b[16..32], &POOL);
@@ -159,7 +159,7 @@ fn label_golden() {
     assert_eq!(hex(&sha384(&b)[..16]), GOLDEN_LABEL);
 }
 
-const GOLDEN_LABEL: &str = "9ea8f648a3cf2cbc52671e26e5edc4c7";
+const GOLDEN_LABEL: &str = "199a1aacc1e2cc0c3f1f6acc3b2cd47d";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -196,13 +196,19 @@ fn label_reserved_must_be_zero() {
 fn label_rejects_wrong_version_and_geometry() {
     let good = Label::new(POOL, DEV, 5000).unwrap().encode(LabelCopy::A);
 
-    let mut b = good;
-    b[10] = 2; // minor
-    fix_checksum(&mut b);
-    assert_eq!(
-        Label::decode(&b, LabelCopy::A),
-        Err(FormatError::UnsupportedVersion { major: 0, minor: 2 })
-    );
+    // Både en äldre och en nyare underversion avvisas (huvudversion 0: bara exakt den egna).
+    for minor in [1u8, 3] {
+        let mut b = good;
+        b[10] = minor;
+        fix_checksum(&mut b);
+        assert_eq!(
+            Label::decode(&b, LabelCopy::A),
+            Err(FormatError::UnsupportedVersion {
+                major: 0,
+                minor: minor as u16
+            })
+        );
+    }
 
     let mut b = good;
     b[64] += 1; // ring_a
@@ -535,7 +541,7 @@ fn uberblock_field_offsets() {
     let b = u.encode().unwrap();
     assert_eq!(&b[0..8], b"DFS-UBER");
     assert_eq!(u16_at(&b, 8), 0);
-    assert_eq!(u16_at(&b, 10), 1);
+    assert_eq!(u16_at(&b, 10), 2); // minor
     assert_eq!(&b[16..32], &POOL);
     assert_eq!(u64_at(&b, 32), 70);
     assert_eq!(u64_at(&b, 40), 1 << 60);

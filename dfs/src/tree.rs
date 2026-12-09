@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Copy-on-write B-träd med Merkle-checksummor och två kopior av varje nod.
 //!
-//! Nyckel `u64` → värde (högst [`MAX_VALUE`] byte). Träden ändras i minnet och skrivs i en följd
-//! när transaktionen bekräftas ([`Tree::commit`]): varje ändrad nod skrivs **en gång per
+//! Nyckel ([`Key`]: objekt, sort, position) → värde. Ett värde ligger antingen direkt i lövet
+//! (högst [`MAX_VALUE`] byte) eller i egna datablock som lövet pekar på (högst [`MAX_DATA`] byte,
+//! [`Tree::insert_data`]). Träden ändras i minnet och skrivs i en följd när transaktionen
+//! bekräftas ([`Tree::commit`]): varje ändrad nod och varje ändrat datavärde skrivs **en gång per
 //! transaktion**, oavsett hur många ändringar som gjorts i den. Det är motmedlet mot det
 //! vandrande trädet (DFS.md, slitage): många små ändringar i samma transaktion delar på
 //! omskrivningen av vägen till roten.
@@ -16,6 +18,10 @@
 //! - Vid montering verifieras hela trädet för det senaste överblocket. Går det inte (en nod
 //!   trasig i båda kopiorna) går poolen tillbaka till den senaste äldre transaktion vars träd är
 //!   helt, och nästa bekräftelse ersätter de nyare överblocken.
+//!
+//! Datablock har en kopia (fildata, inte metadata) och läses inte vid monteringen: pekaren
+//! kontrolleras och blocken räknas som använda, men innehållet verifieras först när det läses
+//! eller skrubbas. Att läsa all data vid varje montering vore att läsa hela disken.
 //!
 //! Ingen ombalansering vid borttagning i v0: noder kan bli glesa men aldrig felaktiga. Tomma noder
 //! tas bort, och en rot med ett enda barn ersätts av barnet.
@@ -34,17 +40,94 @@ use crate::format::{
 use crate::pool::{OpenReport, Pool, PoolError};
 use crate::space::{AllocError, Allocator, Reachable};
 
-/// Största värde i byte.
+/// Största värde i byte som ligger direkt i lövet.
 pub const MAX_VALUE: usize = 1024;
+/// Största värde i byte som ligger i egna datablock ([`Tree::insert_data`]): 32 block.
+pub const MAX_DATA: usize = 128 * 1024;
+/// Storlek på en kodad nyckel.
+pub const KEY_SIZE: usize = 17;
 /// Högsta nivå (0 = löv). Med minst två barn per inre nod räcker det långt.
 pub const MAX_LEVEL: u8 = 16;
 
 const NODE_MAGIC: [u8; 8] = *b"DFS-NODE";
 const HDR: usize = 16;
-const LEAF_ENTRY_HDR: usize = 10;
-const INTERIOR_ENTRY: usize = 8 + BLKPTR_SIZE;
+/// Nyckel, värdets sort (0 = i lövet, 1 = pekare till datablock) och längd.
+const LEAF_ENTRY_HDR: usize = KEY_SIZE + 1 + 2;
+const INTERIOR_ENTRY: usize = KEY_SIZE + BLKPTR_SIZE;
+const VAL_INLINE: u8 = 0;
+const VAL_DATA: u8 = 1;
 /// Största antal barn i en inre nod.
 pub const MAX_CHILDREN: usize = (BLOCK_SIZE - HDR) / INTERIOR_ENTRY;
+
+/// Nyckel i trädet. Ordnas efter objekt, sort och position i den ordningen, så att allt som hör
+/// till ett objekt ligger intill varandra och kan läsas med [`Tree::range`]. Trädet tolkar inte
+/// fälten; det gör lagret ovanpå (filer och kataloger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Key {
+    /// Objekt (t.ex. en fil).
+    pub obj: u64,
+    /// Sort av post för objektet.
+    pub kind: u8,
+    /// Position inom sorten (t.ex. byteposition i en fil).
+    pub off: u64,
+}
+
+impl Key {
+    /// Minsta nyckeln.
+    pub const MIN: Self = Self::new(0, 0, 0);
+    /// Största nyckeln.
+    pub const MAX: Self = Self::new(u64::MAX, u8::MAX, u64::MAX);
+
+    /// Ny nyckel.
+    pub const fn new(obj: u64, kind: u8, off: u64) -> Self {
+        Self { obj, kind, off }
+    }
+
+    fn encode(&self, b: &mut [u8]) {
+        b[0..8].copy_from_slice(&self.obj.to_le_bytes());
+        b[8] = self.kind;
+        b[9..17].copy_from_slice(&self.off.to_le_bytes());
+    }
+
+    fn decode(b: &[u8]) -> Self {
+        let u = |r: core::ops::Range<usize>| {
+            let mut x = [0u8; 8];
+            x.copy_from_slice(&b[r]);
+            u64::from_le_bytes(x)
+        };
+        Self::new(u(0..8), b[8], u(9..17))
+    }
+}
+
+/// En `u64` som nyckel: objekt 0, sort 0, position `off`. För tester och enkla användare av
+/// trädet som bara behöver ett tal som nyckel.
+impl From<u64> for Key {
+    fn from(off: u64) -> Self {
+        Self::new(0, 0, off)
+    }
+}
+
+/// Det tidigare värdet vid [`Tree::insert`], [`Tree::insert_data`] och [`Tree::remove`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prev {
+    /// Värdet låg i lövet.
+    Inline(Vec<u8>),
+    /// Värdet låg i datablock (läses inte i onödan; blocken frigörs vid bekräftelsen).
+    Data {
+        /// Längd i byte.
+        len: u32,
+    },
+}
+
+impl Prev {
+    /// Värdet om det låg i lövet.
+    pub fn into_inline(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Inline(v) => Some(v),
+            Self::Data { .. } => None,
+        }
+    }
+}
 
 /// Fel från trädet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +151,15 @@ pub enum TreeError {
         /// Första kopians block.
         block: u64,
     },
-    /// Värdet är större än [`MAX_VALUE`].
+    /// Värdet är större än [`MAX_VALUE`] (i lövet) eller [`MAX_DATA`] (i datablock), eller ett
+    /// datavärde är tomt.
     ValueTooLarge,
+    /// En pekare till datablock bryter mot reglerna (typ, storlek, adresser utanför
+    /// dataområdet). Upptäcks innan något läses.
+    InvalidDataPointer {
+        /// Första kopians block.
+        block: u64,
+    },
 }
 
 impl From<PoolError> for TreeError {
@@ -107,6 +197,8 @@ pub struct TreeStats {
     pub bad_copies: u64,
     /// Noder som skrivits (varje nod räknas en gång, två block).
     pub nodes_written: u64,
+    /// Datavärden som skrivits till datablock.
+    pub data_written: u64,
     /// Block som kastats med TRIM.
     pub trimmed_blocks: u64,
     /// TRIM-anrop som misslyckades (påverkar inte data).
@@ -127,6 +219,8 @@ pub struct TreeOpenReport {
 pub struct ScrubReport {
     /// Noder som kontrollerades.
     pub nodes: u64,
+    /// Datavärden (pekare till datablock) som kontrollerades.
+    pub data: u64,
     /// Trasiga kopior som hittades (läsfel eller fel checksumma).
     pub bad_copies: u64,
     /// Av dem: lagade och beständiga (bara när poolen får skrivas). Skrubbningen flushar enheten
@@ -166,8 +260,54 @@ struct Node {
 
 #[derive(Debug)]
 enum Entries {
-    Leaf(Vec<(u64, Vec<u8>)>),
-    Interior(Vec<(u64, Child)>),
+    Leaf(Vec<(Key, Val)>),
+    Interior(Vec<(Key, Child)>),
+}
+
+/// Ett värde i ett löv.
+#[derive(Debug, Clone)]
+enum Val {
+    /// Ligger direkt i lövet.
+    Inline(Vec<u8>),
+    /// Ligger i egna datablock.
+    Data(Data),
+}
+
+#[derive(Debug, Clone)]
+enum Data {
+    /// Skrivet; pekaren ligger i lövet.
+    Clean(BlockPtr),
+    /// Ändrat i den här transaktionen; skrivs vid bekräftelsen (en gång, hur många gånger värdet
+    /// än ändrats).
+    Dirty(Vec<u8>),
+}
+
+impl Val {
+    /// Byte som värdet tar i lövet.
+    fn disk_len(&self) -> usize {
+        match self {
+            Self::Inline(v) => v.len(),
+            Self::Data(_) => BLKPTR_SIZE,
+        }
+    }
+
+    fn prev(self) -> Prev {
+        match self {
+            Self::Inline(v) => Prev::Inline(v),
+            Self::Data(Data::Clean(p)) => Prev::Data { len: p.lsize },
+            Self::Data(Data::Dirty(v)) => Prev::Data {
+                len: v.len() as u32,
+            },
+        }
+    }
+
+    /// Pekaren till datablock som inte längre används när värdet ersätts eller tas bort.
+    fn freed(&self) -> Option<BlockPtr> {
+        match self {
+            Self::Data(Data::Clean(p)) => Some(*p),
+            _ => None,
+        }
+    }
 }
 
 impl Node {
@@ -180,12 +320,15 @@ impl Node {
 
     fn encoded_size(&self) -> usize {
         HDR + match &self.entries {
-            Entries::Leaf(v) => v.iter().map(|(_, val)| LEAF_ENTRY_HDR + val.len()).sum(),
+            Entries::Leaf(v) => v
+                .iter()
+                .map(|(_, val)| LEAF_ENTRY_HDR + val.disk_len())
+                .sum(),
             Entries::Interior(v) => v.len() * INTERIOR_ENTRY,
         }
     }
 
-    fn min_key(&self) -> Option<u64> {
+    fn min_key(&self) -> Option<Key> {
         match &self.entries {
             Entries::Leaf(v) => v.first().map(|e| e.0),
             Entries::Interior(v) => v.first().map(|e| e.0),
@@ -203,10 +346,23 @@ impl Node {
         match &self.entries {
             Entries::Leaf(v) => {
                 for (k, val) in v {
-                    b[off..off + 8].copy_from_slice(&k.to_le_bytes());
-                    b[off + 8..off + 10].copy_from_slice(&(val.len() as u16).to_le_bytes());
-                    b[off + 10..off + 10 + val.len()].copy_from_slice(val);
-                    off += LEAF_ENTRY_HDR + val.len();
+                    k.encode(&mut b[off..off + KEY_SIZE]);
+                    let len = val.disk_len();
+                    let h = off + KEY_SIZE;
+                    b[h + 1..h + 3].copy_from_slice(&(len as u16).to_le_bytes());
+                    let d = h + 3..h + 3 + len;
+                    match val {
+                        Val::Inline(x) => {
+                            b[h] = VAL_INLINE;
+                            b[d].copy_from_slice(x);
+                        }
+                        Val::Data(Data::Clean(p)) => {
+                            b[h] = VAL_DATA;
+                            b[d].copy_from_slice(&BlockPtr::encode(Some(p)));
+                        }
+                        Val::Data(Data::Dirty(_)) => unreachable!("data skrivs före lövet"),
+                    }
+                    off += LEAF_ENTRY_HDR + len;
                 }
             }
             Entries::Interior(v) => {
@@ -214,8 +370,9 @@ impl Node {
                     let Child::Clean(p) = c else {
                         unreachable!("barn skrivs före föräldern")
                     };
-                    b[off..off + 8].copy_from_slice(&k.to_le_bytes());
-                    b[off + 8..off + INTERIOR_ENTRY].copy_from_slice(&BlockPtr::encode(Some(p)));
+                    k.encode(&mut b[off..off + KEY_SIZE]);
+                    b[off + KEY_SIZE..off + INTERIOR_ENTRY]
+                        .copy_from_slice(&BlockPtr::encode(Some(p)));
                     off += INTERIOR_ENTRY;
                 }
             }
@@ -241,9 +398,9 @@ impl Node {
             return None;
         }
         let mut off = HDR;
-        let mut prev: Option<u64> = None;
-        let mut key_at = |off: usize| -> Option<u64> {
-            let k = u64::from_le_bytes(b[off..off + 8].try_into().ok()?);
+        let mut prev: Option<Key> = None;
+        let mut key_at = |off: usize| -> Option<Key> {
+            let k = Key::decode(&b[off..off + KEY_SIZE]);
             if prev.is_some_and(|p| p >= k) {
                 return None;
             }
@@ -257,7 +414,8 @@ impl Node {
             let mut v = Vec::with_capacity(n);
             for _ in 0..n {
                 let k = key_at(off)?;
-                let raw: [u8; BLKPTR_SIZE] = b[off + 8..off + INTERIOR_ENTRY].try_into().ok()?;
+                let raw: [u8; BLKPTR_SIZE] =
+                    b[off + KEY_SIZE..off + INTERIOR_ENTRY].try_into().ok()?;
                 let p = BlockPtr::decode(&raw).ok()??;
                 if p.obj_type != ObjectType::TreeNode
                     || p.level.checked_add(1) != Some(level)
@@ -276,11 +434,25 @@ impl Node {
                     return None;
                 }
                 let k = key_at(off)?;
-                let len = u16::from_le_bytes([b[off + 8], b[off + 9]]) as usize;
+                let h = off + KEY_SIZE;
+                let len = u16::from_le_bytes([b[h + 1], b[h + 2]]) as usize;
                 if len > MAX_VALUE || off + LEAF_ENTRY_HDR + len > BLOCK_SIZE {
                     return None;
                 }
-                v.push((k, b[off + 10..off + 10 + len].to_vec()));
+                let d = &b[h + 3..h + 3 + len];
+                let val = match b[h] {
+                    VAL_INLINE => Val::Inline(d.to_vec()),
+                    VAL_DATA => {
+                        let raw: [u8; BLKPTR_SIZE] = d.try_into().ok()?;
+                        let p = BlockPtr::decode(&raw).ok()??;
+                        if p.obj_type != ObjectType::Data {
+                            return None;
+                        }
+                        Val::Data(Data::Clean(p))
+                    }
+                    _ => return None,
+                };
+                v.push((k, val));
                 off += LEAF_ENTRY_HDR + len;
             }
             Entries::Leaf(v)
@@ -331,7 +503,35 @@ fn check_node_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
     Ok(())
 }
 
-/// Läser ett block via en pekare och verifierar checksumman. Lagar en trasig kopia om den
+/// Reglerna för en pekare till datablock: rätt typ, högst [`MAX_DATA`] byte, ingen komprimering
+/// eller kryptering (finns inte än), och varje kopia på enhet 0 helt inom dataområdet.
+/// Kontrolleras när lövet läses, innan något datablock läses, räknas som använt eller lagas.
+fn check_data_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
+    let bad = TreeError::InvalidDataPointer {
+        block: p.addr0.block,
+    };
+    if p.validate().is_err()
+        || p.obj_type != ObjectType::Data
+        || p.lsize as usize > MAX_DATA
+        || p.comp != CompressionAlg::None
+        || p.enc != EncryptionAlg::None
+    {
+        return Err(bad);
+    }
+    let n = p.blocks();
+    for a in [p.addr0, p.addr1] {
+        if a.is_none() {
+            continue;
+        }
+        // `validate` har kontrollerat att a.block + n inte slår runt.
+        if a.device != 0 || !data.contains(a.block) || !data.contains(a.block + n - 1) {
+            return Err(bad);
+        }
+    }
+    Ok(())
+}
+
+/// Läser en trädnod via en pekare och verifierar checksumman. Lagar en trasig kopia om den
 /// andra är hel.
 fn read_verified<D: BlockDevice>(
     dev: &mut D,
@@ -339,7 +539,34 @@ fn read_verified<D: BlockDevice>(
     stats: &mut Reads,
 ) -> Result<[u8; BLOCK_SIZE], TreeError> {
     check_node_ptr(p, &stats.data)?;
-    let mut good: Option<[u8; BLOCK_SIZE]> = None;
+    let v = read_copies(dev, p, stats)?;
+    let mut b = [0u8; BLOCK_SIZE];
+    b.copy_from_slice(&v);
+    Ok(b)
+}
+
+/// Läser ett datavärde via en pekare och verifierar checksumman. Returnerar `lsize` byte.
+fn read_data<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    stats: &mut Reads,
+) -> Result<Vec<u8>, TreeError> {
+    check_data_ptr(p, &stats.data)?;
+    let mut v = read_copies(dev, p, stats)?;
+    v.truncate(p.lsize as usize);
+    Ok(v)
+}
+
+/// Läser kopiorna som en redan kontrollerad pekare anger (hela block, `p.blocks()` per kopia)
+/// och returnerar den första som stämmer med checksumman. Lagar trasiga kopior när det är
+/// tillåtet.
+fn read_copies<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    stats: &mut Reads,
+) -> Result<Vec<u8>, TreeError> {
+    let size = p.blocks() as usize * BLOCK_SIZE;
+    let mut good: Option<Vec<u8>> = None;
     let mut bad: Vec<BlockAddr> = Vec::new();
     for a in [p.addr0, p.addr1] {
         if a.is_none() {
@@ -350,7 +577,7 @@ fn read_verified<D: BlockDevice>(
         if good.is_some() && !stats.check_all {
             break;
         }
-        let mut buf = [0u8; BLOCK_SIZE];
+        let mut buf = vec![0u8; size];
         let ok = a.device == 0
             && dev.read(a.block, &mut buf).is_ok()
             && sha384_trunc128(&buf[..p.psize as usize]) == p.cksum;
@@ -383,15 +610,38 @@ fn persist_repairs<D: BlockDevice>(dev: &mut D, stats: &mut Reads) -> Result<(),
     Ok(())
 }
 
+/// Läser och avkodar en nod. Ett löv med en ogiltig pekare till datablock räknas som en trasig
+/// nod: checksumman stämmer, men innehållet bryter mot formatet.
 fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<Node, TreeError> {
-    let b = read_verified(dev, p, stats)?;
-    Node::decode(&b, p.level).ok_or(TreeError::Corrupt {
+    let corrupt = TreeError::Corrupt {
         block: p.addr0.block,
-    })
+    };
+    let b = read_verified(dev, p, stats)?;
+    let node = Node::decode(&b, p.level).ok_or(corrupt)?;
+    if let Entries::Leaf(e) = &node.entries {
+        for (_, v) in e {
+            if let Val::Data(Data::Clean(d)) = v {
+                check_data_ptr(d, &stats.data).map_err(|_| corrupt)?;
+            }
+        }
+    }
+    Ok(node)
+}
+
+/// Värdets innehåll: läser datablock vid behov.
+fn materialize<D: BlockDevice>(
+    dev: &mut D,
+    v: &Val,
+    stats: &mut Reads,
+) -> Result<Vec<u8>, TreeError> {
+    match v {
+        Val::Inline(x) | Val::Data(Data::Dirty(x)) => Ok(x.clone()),
+        Val::Data(Data::Clean(p)) => read_data(dev, p, stats),
+    }
 }
 
 /// Index för barnet som täcker `k`: sista nyckeln ≤ `k`, eller 0.
-fn child_index<T>(v: &[(u64, T)], k: u64) -> usize {
+fn child_index<T>(v: &[(Key, T)], k: Key) -> usize {
     match v.binary_search_by_key(&k, |e| e.0) {
         Ok(i) => i,
         Err(0) => 0,
@@ -400,7 +650,7 @@ fn child_index<T>(v: &[(u64, T)], k: u64) -> usize {
 }
 
 /// Resultat av en inläggning: gammalt värde och eventuell ny högersyskon (minsta nyckel, nod).
-type InsertResult = Result<(Option<Vec<u8>>, Option<(u64, Node)>), TreeError>;
+type InsertResult = Result<(Option<Val>, Option<(Key, Node)>), TreeError>;
 
 struct Ctx<'a, D> {
     dev: &'a mut D,
@@ -424,7 +674,7 @@ impl<D: BlockDevice> Ctx<'_, D> {
     }
 
     /// Lägger in i `node`. Returnerar en ny högersyskon om noden delades.
-    fn insert(&mut self, node: &mut Node, k: u64, v: Vec<u8>) -> InsertResult {
+    fn insert(&mut self, node: &mut Node, k: Key, v: Val) -> InsertResult {
         let old = match &mut node.entries {
             Entries::Leaf(e) => match e.binary_search_by_key(&k, |x| x.0) {
                 Ok(i) => Some(core::mem::replace(&mut e[i].1, v)),
@@ -450,7 +700,7 @@ impl<D: BlockDevice> Ctx<'_, D> {
     }
 
     /// Tar bort ur `node`. Tomma barn tas bort.
-    fn remove(&mut self, node: &mut Node, k: u64) -> Result<Option<Vec<u8>>, TreeError> {
+    fn remove(&mut self, node: &mut Node, k: Key) -> Result<Option<Val>, TreeError> {
         match &mut node.entries {
             Entries::Leaf(e) => Ok(match e.binary_search_by_key(&k, |x| x.0) {
                 Ok(i) => Some(e.remove(i).1),
@@ -475,17 +725,18 @@ impl<D: BlockDevice> Ctx<'_, D> {
         }
     }
 
-    fn contains(&mut self, c: &mut Child, k: u64) -> Result<bool, TreeError> {
+    fn contains(&mut self, c: &mut Child, k: Key) -> Result<bool, TreeError> {
         Ok(get_in(self.dev, c, k, self.stats)?.is_some())
     }
 }
 
+/// Värdet för `k` som det ligger i trädet (datablock läses inte).
 fn get_in<D: BlockDevice>(
     dev: &mut D,
     c: &Child,
-    k: u64,
+    k: Key,
     stats: &mut Reads,
-) -> Result<Option<Vec<u8>>, TreeError> {
+) -> Result<Option<Val>, TreeError> {
     let loaded;
     let node: &Node = match c {
         Child::Dirty(n) => n,
@@ -508,8 +759,52 @@ fn get_in<D: BlockDevice>(
     }
 }
 
+/// Lägger alla poster med nyckel i `[lo, hi]` i `out`, i ordning, tills `out` har `limit`
+/// poster. Barn utanför intervallet läses inte.
+fn range_in<D: BlockDevice>(
+    dev: &mut D,
+    c: &Child,
+    lo: Key,
+    hi: Key,
+    limit: usize,
+    out: &mut Vec<(Key, Vec<u8>)>,
+    stats: &mut Reads,
+) -> Result<(), TreeError> {
+    let loaded;
+    let node: &Node = match c {
+        Child::Dirty(n) => n,
+        Child::Clean(p) => {
+            loaded = load(dev, p, stats)?;
+            &loaded
+        }
+    };
+    match &node.entries {
+        Entries::Leaf(e) => {
+            let start = e.partition_point(|x| x.0 < lo);
+            for (k, v) in &e[start..] {
+                if *k > hi || out.len() >= limit {
+                    break;
+                }
+                let bytes = materialize(dev, v, stats)?;
+                out.push((*k, bytes));
+            }
+        }
+        Entries::Interior(e) => {
+            // Barn i täcker nycklarna från e[i].0 till (men inte med) e[i + 1].0.
+            let first = if lo < e[0].0 { 0 } else { child_index(e, lo) };
+            for (_, child) in e[first..].iter().take_while(|x| x.0 <= hi) {
+                if out.len() >= limit {
+                    break;
+                }
+                range_in(dev, child, lo, hi, limit, out, stats)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Delar en nod som inte ryms i ett block. Returnerar högerhalvan och dess minsta nyckel.
-fn split_if_needed(node: &mut Node) -> Option<(u64, Node)> {
+fn split_if_needed(node: &mut Node) -> Option<(Key, Node)> {
     let fits = match &node.entries {
         Entries::Leaf(_) => node.encoded_size() <= BLOCK_SIZE,
         Entries::Interior(e) => e.len() <= MAX_CHILDREN,
@@ -520,11 +815,11 @@ fn split_if_needed(node: &mut Node) -> Option<(u64, Node)> {
     let right = match &mut node.entries {
         Entries::Leaf(e) => {
             // Dela efter storlek så att båda halvorna ryms.
-            let total: usize = e.iter().map(|x| LEAF_ENTRY_HDR + x.1.len()).sum();
+            let total: usize = e.iter().map(|x| LEAF_ENTRY_HDR + x.1.disk_len()).sum();
             let mut acc = 0;
             let mut at = e.len() - 1;
             for (i, x) in e.iter().enumerate() {
-                acc += LEAF_ENTRY_HDR + x.1.len();
+                acc += LEAF_ENTRY_HDR + x.1.disk_len();
                 if acc * 2 >= total {
                     at = (i + 1).min(e.len() - 1);
                     break;
@@ -658,20 +953,38 @@ impl<D: BlockDevice> Tree<D> {
         ))
     }
 
-    /// Värdet för `k`.
-    pub fn get(&mut self, k: u64) -> Result<Option<Vec<u8>>, TreeError> {
-        match &self.root {
-            None => Ok(None),
-            Some(c) => get_in(self.pool.device_unchecked(), c, k, &mut self.stats),
-        }
+    /// Värdet för `k`. Ett värde i datablock läses och verifieras.
+    pub fn get(&mut self, k: impl Into<Key>) -> Result<Option<Vec<u8>>, TreeError> {
+        let k = k.into();
+        let dev = self.pool.device_unchecked();
+        let v = match &self.root {
+            None => return Ok(None),
+            Some(c) => get_in(dev, c, k, &mut self.stats)?,
+        };
+        v.map(|v| materialize(dev, &v, &mut self.stats)).transpose()
     }
 
-    /// Lägger in eller ersätter. Returnerar det gamla värdet. Beständigt först efter
-    /// [`commit`](Self::commit).
-    pub fn insert(&mut self, k: u64, v: &[u8]) -> Result<Option<Vec<u8>>, TreeError> {
+    /// Lägger in eller ersätter ett värde som ligger direkt i lövet (högst [`MAX_VALUE`] byte).
+    /// Returnerar det gamla värdet. Beständigt först efter [`commit`](Self::commit).
+    pub fn insert(&mut self, k: impl Into<Key>, v: &[u8]) -> Result<Option<Prev>, TreeError> {
         if v.len() > MAX_VALUE {
             return Err(TreeError::ValueTooLarge);
         }
+        self.put(k.into(), Val::Inline(v.to_vec()))
+    }
+
+    /// Lägger in eller ersätter ett värde som lagras i egna datablock (1 till [`MAX_DATA`]
+    /// byte, en kopia). Värdet hålls i minnet och skrivs vid [`commit`](Self::commit), en gång
+    /// hur många gånger det än ändras i transaktionen. Ersatta datablock frigörs vid
+    /// bekräftelsen.
+    pub fn insert_data(&mut self, k: impl Into<Key>, v: &[u8]) -> Result<Option<Prev>, TreeError> {
+        if v.is_empty() || v.len() > MAX_DATA {
+            return Err(TreeError::ValueTooLarge);
+        }
+        self.put(k.into(), Val::Data(Data::Dirty(v.to_vec())))
+    }
+
+    fn put(&mut self, k: Key, v: Val) -> Result<Option<Prev>, TreeError> {
         let mut root = match self.root.take() {
             None => Child::Dirty(Box::new(Node {
                 level: 0,
@@ -681,9 +994,9 @@ impl<D: BlockDevice> Tree<D> {
         };
         let r = self.with_ctx(|ctx| {
             let node = ctx.dirty(&mut root)?;
-            let (old, split) = ctx.insert(node, k, v.to_vec())?;
+            let (old, split) = ctx.insert(node, k, v)?;
             if let Some((sk, right)) = split {
-                let left_key = node.min_key().unwrap_or(0).min(k);
+                let left_key = node.min_key().unwrap_or(Key::MIN).min(k);
                 let level = node.level + 1;
                 let left = core::mem::replace(&mut root, Child::Clean(dummy_ptr()));
                 root = Child::Dirty(Box::new(Node {
@@ -697,11 +1010,21 @@ impl<D: BlockDevice> Tree<D> {
             Ok(old)
         });
         self.root = Some(root);
-        r
+        Ok(self.retire(r?))
+    }
+
+    /// Frigör (vid bekräftelsen) datablocken för ett värde som ersatts eller tagits bort.
+    fn retire(&mut self, old: Option<Val>) -> Option<Prev> {
+        let old = old?;
+        if let Some(p) = old.freed() {
+            self.to_free.push(p);
+        }
+        Some(old.prev())
     }
 
     /// Tar bort `k`. Returnerar det gamla värdet.
-    pub fn remove(&mut self, k: u64) -> Result<Option<Vec<u8>>, TreeError> {
+    pub fn remove(&mut self, k: impl Into<Key>) -> Result<Option<Prev>, TreeError> {
+        let k = k.into();
         let Some(mut root) = self.root.take() else {
             return Ok(None);
         };
@@ -717,7 +1040,7 @@ impl<D: BlockDevice> Tree<D> {
             match &mut root {
                 Child::Dirty(n) if n.len() == 0 => {
                     self.root = None;
-                    return r;
+                    return Ok(self.retire(r?));
                 }
                 Child::Dirty(n) if n.len() == 1 && n.level > 0 => {
                     let Entries::Interior(e) = &mut n.entries else {
@@ -729,16 +1052,37 @@ impl<D: BlockDevice> Tree<D> {
             }
         }
         self.root = Some(root);
-        r
+        Ok(self.retire(r?))
+    }
+
+    /// Posterna med nyckel i `[lo, hi]`, i ordning, högst `limit` stycken. Värden i datablock
+    /// läses och verifieras. Delträd utanför intervallet läses inte.
+    pub fn range(
+        &mut self,
+        lo: Key,
+        hi: Key,
+        limit: usize,
+    ) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
+        let mut out = Vec::new();
+        if let Some(c) = &self.root
+            && lo <= hi
+        {
+            range_in(
+                self.pool.device_unchecked(),
+                c,
+                lo,
+                hi,
+                limit,
+                &mut out,
+                &mut self.stats,
+            )?;
+        }
+        Ok(out)
     }
 
     /// Alla nycklar och värden i ordning (för tester och `dfs-recovery`).
-    pub fn scan(&mut self) -> Result<Vec<(u64, Vec<u8>)>, TreeError> {
-        let mut out = Vec::new();
-        if let Some(c) = &self.root {
-            scan_in(self.pool.device_unchecked(), c, &mut out, &mut self.stats)?;
-        }
-        Ok(out)
+    pub fn scan(&mut self) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
+        self.range(Key::MIN, Key::MAX, usize::MAX)
     }
 
     /// Skriver alla ändrade noder (barn före föräldrar, varje nod en gång, två kopior),
@@ -889,31 +1233,6 @@ fn dummy_ptr() -> BlockPtr {
     }
 }
 
-fn scan_in<D: BlockDevice>(
-    dev: &mut D,
-    c: &Child,
-    out: &mut Vec<(u64, Vec<u8>)>,
-    stats: &mut Reads,
-) -> Result<(), TreeError> {
-    let loaded;
-    let node: &Node = match c {
-        Child::Dirty(n) => n,
-        Child::Clean(p) => {
-            loaded = load(dev, p, stats)?;
-            &loaded
-        }
-    };
-    match &node.entries {
-        Entries::Leaf(e) => out.extend(e.iter().cloned()),
-        Entries::Interior(e) => {
-            for (_, c) in e {
-                scan_in(dev, c, out, stats)?;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn scrub_in<D: BlockDevice>(
     dev: &mut D,
     p: &BlockPtr,
@@ -929,10 +1248,24 @@ fn scrub_in<D: BlockDevice>(
         }
         Err(e) => return Err(e),
     };
-    if let Entries::Interior(e) = &node.entries {
-        for (_, c) in e {
-            if let Child::Clean(cp) = c {
-                scrub_in(dev, cp, stats, report)?;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Clean(cp) = c {
+                    scrub_in(dev, cp, stats, report)?;
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                if let Val::Data(Data::Clean(dp)) = v {
+                    report.data += 1;
+                    match read_data(dev, dp, stats) {
+                        Ok(_) => {}
+                        Err(TreeError::Corrupt { .. }) => report.unreadable += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
     }
@@ -951,9 +1284,23 @@ fn write_child<D: BlockDevice>(
         Child::Clean(p) => return Ok(*p),
         Child::Dirty(n) => n,
     };
-    if let Entries::Interior(e) = &mut node.entries {
-        for (_, child) in e.iter_mut() {
-            write_child(dev, space, child, txg, stats)?;
+    match &mut node.entries {
+        Entries::Interior(e) => {
+            for (_, child) in e.iter_mut() {
+                write_child(dev, space, child, txg, stats)?;
+            }
+        }
+        Entries::Leaf(e) => {
+            // Data före lövet som pekar på den (skrivordningen data → metadata, DFS.md).
+            for (_, v) in e.iter_mut() {
+                if let Val::Data(d @ Data::Dirty(_)) = v {
+                    let Data::Dirty(bytes) = &*d else {
+                        unreachable!()
+                    };
+                    *d = Data::Clean(write_data(dev, space, bytes, txg)?);
+                    stats.stats.data_written += 1;
+                }
+            }
         }
     }
     let block = node.encode();
@@ -988,6 +1335,46 @@ fn write_child<D: BlockDevice>(
         .map_err(|_: FormatError| TreeError::Corrupt { block: a0.start() })?;
     stats.stats.nodes_written += 1;
     *c = Child::Clean(p);
+    Ok(p)
+}
+
+/// Skriver ett datavärde till nya, sammanhängande block (en kopia). Resten av sista blocket fylls
+/// med nollor; checksumman gäller de `len` byte som värdet har.
+fn write_data<D: BlockDevice>(
+    dev: &mut D,
+    space: &mut Allocator,
+    bytes: &[u8],
+    txg: u64,
+) -> Result<BlockPtr, TreeError> {
+    let len = bytes.len();
+    debug_assert!(len > 0 && len <= MAX_DATA);
+    let n = len.div_ceil(BLOCK_SIZE);
+    let ext = space.alloc(n as u64)?;
+    let mut buf = vec![0u8; n * BLOCK_SIZE];
+    buf[..len].copy_from_slice(bytes);
+    dev.write(ext.start(), &buf)?;
+    let p = BlockPtr {
+        addr0: BlockAddr {
+            device: 0,
+            block: ext.start(),
+        },
+        addr1: BlockAddr::default(),
+        lsize: len as u32,
+        psize: len as u32,
+        birth_txg: txg,
+        key_gen: 0,
+        enc: EncryptionAlg::None,
+        comp: CompressionAlg::None,
+        cksum_alg: ChecksumAlg::Sha384Trunc128,
+        obj_type: ObjectType::Data,
+        level: 0,
+        nonce: [0; 12],
+        salt: [0; 24],
+        cksum: sha384_trunc128(bytes),
+        tag: [0; 16],
+    };
+    p.validate()
+        .map_err(|_: FormatError| TreeError::InvalidDataPointer { block: ext.start() })?;
     Ok(p)
 }
 
@@ -1030,10 +1417,21 @@ fn walk<D: BlockDevice>(
     };
     record(reach, p, txg);
     let mut complete = true;
-    if let Entries::Interior(e) = &node.entries {
-        for (_, c) in e {
-            if let Child::Clean(cp) = c {
-                complete &= walk(dev, cp, txg, reach, verified, stats)?;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Clean(cp) = c {
+                    complete &= walk(dev, cp, txg, reach, verified, stats)?;
+                }
+            }
+        }
+        // Datablock läses inte vid monteringen (det vore att läsa hela disken). Pekarna är
+        // kontrollerade av `load`, så blocken ligger inom dataområdet och kan räknas som använda.
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                if let Val::Data(Data::Clean(dp)) = v {
+                    record(reach, dp, txg);
+                }
             }
         }
     }
@@ -1050,7 +1448,7 @@ enum Visit {
     Loaded { complete: bool },
 }
 
-/// Noterar en nods block som nåbara (båda kopiorna), med högsta txg som pekar på dem.
+/// Noterar ett blocks kopior som nåbara, med högsta txg som pekar på dem.
 fn record(reach: &mut BTreeMap<u64, (u64, u64)>, p: &BlockPtr, txg: u64) {
     for a in [p.addr0, p.addr1] {
         if !a.is_none() {

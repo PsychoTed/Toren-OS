@@ -4,7 +4,9 @@
 //! Krav: ingen panik och ingen oändlig loop, oavsett vad som står på disken. Fel är tillåtna.
 //!
 //! Utöver det: om skadan bara träffade block som ingen giltig struktur använder (eller lagades
-//! från den andra kopian) ska innehållet vara en av de bekräftade transaktionerna.
+//! från den andra kopian) ska innehållet vara en av de bekräftade transaktionerna. Datablock
+//! läses inte vid monteringen, så en skada i ett datablock får ge fel vid läsning av just det
+//! värdet, men aldrig fel innehåll.
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -52,6 +54,11 @@ fn base() -> &'static (Vec<u8>, Vec<Model>) {
                 if (i + round) % 5 == 0 {
                     t.remove(k).unwrap();
                     m.remove(&k);
+                } else if k % 20 == 0 {
+                    // Några värden i datablock (ett block var).
+                    let v = vec![(k ^ round) as u8; 100 + (k as usize * 37 % 3900)];
+                    t.insert_data(k, &v).unwrap();
+                    m.insert(k, v);
                 } else {
                     let v = vec![(k ^ round) as u8; 30 + (k as usize % 90)];
                     t.insert(k, &v).unwrap();
@@ -96,15 +103,26 @@ fuzz_target!(|input: Input| {
     };
     // Monteringen verifierade hela trädet: innehållet måste vara en bekräftad transaktion.
     let txg = t.pool().txg();
-    let got: Model = t
-        .scan()
-        .expect("verifierat träd gick inte att läsa")
-        .into_iter()
-        .collect();
-    assert!(
-        snaps.get(txg as usize - 1) == Some(&got),
-        "txg {txg}: innehållet är inte den bekräftade transaktionen"
-    );
+    let want = snaps.get(txg as usize - 1).expect("bekräftad txg");
+    match t.scan() {
+        Ok(all) => {
+            let got: Model = all.into_iter().map(|(k, v)| (k.off, v)).collect();
+            assert!(
+                *want == got,
+                "txg {txg}: innehållet är inte den bekräftade transaktionen"
+            );
+        }
+        Err(_) => {
+            // Ett skadat datablock: varje värde som går att läsa ska vara rätt, och bara
+            // datavärden får ge fel.
+            for (k, v) in want {
+                match t.get(*k) {
+                    Ok(got) => assert_eq!(got.as_ref(), Some(v), "txg {txg} nyckel {k}"),
+                    Err(e) => assert!(k % 20 == 0, "txg {txg} nyckel {k}: {e}"),
+                }
+            }
+        }
+    }
     // Och det går att fortsätta (fel tillåtna, t.ex. fullt, men ingen panik).
     for &k in input.keys.iter().take(64) {
         let _ = t.insert(k as u64, &[k as u8; 50]);

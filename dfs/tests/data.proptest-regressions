@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc db3d005ed04a20eb070af9b709eb873dc5fb3d24a7705043f9d58adb1cd2a46a # shrinks to ops = [Put { obj: 0, off: 0, len: 1, data: true }, Commit, Reopen], trim = false
+cc 9af80d71996e27ceafb91744a67685c651db949fe02d0ce28b8143c9fd6e7fa4 # shrinks to ops = [Put { obj: 5, off: 11, len: 1, data: true }, Commit, Remove { obj: 5, off: 11 }, Commit, Reopen], trim = false
+cc a762cc56c42d7e2846cf5dcbbdb6846fbe4cec34f2fcc5edb06b91fd3ba1f2ee # shrinks to ops = [Put { obj: 0, off: 0, len: 930, data: false }, Put { obj: 0, off: 1, len: 932, data: false }, Put { obj: 0, off: 2, len: 684, data: false }, Put { obj: 0, off: 3, len: 1, data: false }, Put { obj: 0, off: 3, len: 939, data: false }, Put { obj: 0, off: 4, len: 1, data: true }, Put { obj: 0, off: 7, len: 2, data: false }, Put { obj: 1, off: 0, len: 1, data: true }, Put { obj: 0, off: 8, len: 30, data: false }, Put { obj: 0, off: 5, len: 1, data: true }, Put { obj: 0, off: 0, len: 1, data: false }], trim = false
