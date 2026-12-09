@@ -29,7 +29,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (47 st., inklusive användarläge: ett program som gör
+- `test=selftest` kör alla självtester (48 st., inklusive användarläge: ett program som gör
   systemanrop och kontrollerar att registren bevaras, ett som bara snurrar och måste avbrytas av
   timern i ring 3, tio program som gör fel (privilegierade instruktioner, I/O-port, `int 0x20`,
   kärnminne, skrivning till egen kod, körning på stacken, ogiltig instruktion, SSE och x87) och ska
@@ -47,7 +47,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   vinnare för samma intervall, en misslyckad mappning tar aldrig bort en annan tråds sida; DOS-031),
   att heapen växer igen efter ett injicerat fel mitt i en tillväxt (DOS-032), och att `debug_write`
   och trådskapande ger fel i stället för att kärnan stannar när en injicerad allokering
-  misslyckas (DOS-033), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
+  misslyckas (DOS-033), att `mem_map` ger `NO_MEMORY` när en sidtabell inte kan skapas (DOS-034), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
   escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
   ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
   Stacktestet fyller alla platser, återanvänder en plats 200 gånger och simulerar ett sidfel mitt i

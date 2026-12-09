@@ -249,6 +249,34 @@ core::arch::global_asm!(
     "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
     ".global disruption_ut_dwoom_end",
     "disruption_ut_dwoom_end:",
+    // tblom: `mem_map` när en mellanliggande sidtabell inte kan skapas ska ge
+    // NO_MEMORY (4), inte INVALID_ARGUMENT (DOS-034). Programmet sätter
+    // [0x1000_0000] = 1 och väntar på 2 (felet är då injicerat), mappar på
+    // 0x40_0000_0000 (256 GiB: nya mellantabeller), och sedan igen när
+    // felet är borta.
+    ".global disruption_ut_tblom_start",
+    "disruption_ut_tblom_start:",
+    "mov r15d, 1",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov qword ptr [0x10000000], 1",
+    "inc r15d",
+    "mov r13d, 200000",
+    "2:", "cmp qword ptr [0x10000000], 2", "je 3f",
+    "mov eax, 2", "syscall", "dec r13d", "jnz 2b", "jmp 7f",
+    "3:",
+    "inc r15d",
+    "mov eax, 4", "movabs rdi, 0x4000000000", "mov esi, 4096", "mov edx, 1", "syscall", "cmp rax, 4", "jne 7f", "test rdx, rdx", "jnz 7f",
+    "inc r15d",
+    // Inget ligger kvar på adressen.
+    "mov eax, 3", "movabs rdi, 0x4000000000", "mov esi, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "movabs rdi, 0x4000000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 1", "jne 7f",
+    "movabs rax, 0x4000000000", "mov qword ptr [rax], 7",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global disruption_ut_tblom_end",
+    "disruption_ut_tblom_end:",
     ".section .text",
 );
 
@@ -279,6 +307,8 @@ unsafe extern "C" {
     static disruption_ut_mem_end: u8;
     static disruption_ut_dwoom_start: u8;
     static disruption_ut_dwoom_end: u8;
+    static disruption_ut_tblom_start: u8;
+    static disruption_ut_tblom_end: u8;
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
@@ -680,6 +710,39 @@ pub fn test_debug_write_oom() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// `mem_map` när en mellanliggande sidtabell inte kan skapas (DOS-034):
+/// felkoden ska vara NO_MEMORY som vid annan minnesbrist, inget ska ligga
+/// kvar, och samma anrop ska lyckas när minnet räcker igen. Felet injiceras
+/// först när programmet kört igång (dess egna tabeller är redan skapade).
+#[cfg(target_arch = "x86_64")]
+pub fn test_mem_map_table_oom() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_tblom_start, &disruption_ut_tblom_end) };
+    let Some(p) = run("user-tblom", code, None) else { return false };
+    let flag = 0x1000_0000u64;
+    let deadline = crate::time::ticks() + 5 * crate::time::HZ;
+    let mut ready = false;
+    while !ready && crate::time::ticks() < deadline {
+        let mut v = [0u8; 8];
+        ready = p.space().copy_from_user(flag, &mut v).is_ok() && u64::from_le_bytes(v) == 1;
+        if !ready {
+            crate::sched::sleep_ms(1);
+        }
+    }
+    crate::arch::paging::fail_next_user_table(true);
+    let mut ok = ready && p.space().copy_to_user(flag, &2u64.to_le_bytes()).is_ok();
+    let got = p.wait(10_000);
+    crate::arch::paging::fail_next_user_table(false);
+    if got != Some(ExitStatus::Exited(42)) {
+        crate::test::line(format_args!("mem_map_table_oom got={:?}", got));
+        ok = false;
+    }
+    drop(p);
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Varje kärna har tre egna IST-stackar (dubbelfel, NMI, maskinkontroll),
 /// och IDT:n skickar just de tre undantagen dit (DOS-025).
 #[cfg(target_arch = "x86_64")]
@@ -745,5 +808,9 @@ pub fn test_thread_exit_race() -> bool {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_debug_write_oom() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_mem_map_table_oom() -> bool {
     true
 }

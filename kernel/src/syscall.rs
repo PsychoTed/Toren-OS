@@ -141,7 +141,8 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
     use crate::mm::addrspace::MapNewError;
     match p.space().map_new(addr, pages, fl, crate::process::MAX_PAGES_PER_PROCESS) {
         Ok(()) => (OK, pages),
-        Err(MapNewError::Quota | MapNewError::NoMemory) => (NO_MEMORY, 0),
+        // Också när en mellanliggande sidtabell inte kan skapas (DOS-034).
+        Err(MapNewError::Quota | MapNewError::NoMemory | MapNewError::Map(crate::mm::MapError::OutOfMemory)) => (NO_MEMORY, 0),
         Err(MapNewError::BadRange | MapNewError::Map(_)) => (INVALID_ARGUMENT, 0),
     }
 }

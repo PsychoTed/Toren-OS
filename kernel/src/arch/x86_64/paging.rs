@@ -140,11 +140,24 @@ fn leaf_bits(f: MapFlags, huge: bool) -> u64 {
     b
 }
 
+/// Felinjektion för självtestet `mem_map_table_oom` (DOS-034): nästa
+/// mellantabell i en användarrymd kan inte skapas, en gång. Rör aldrig
+/// kärnans tabeller.
+static FAIL_USER_TABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Låt nästa mellantabell i en användarrymd misslyckas (självtest).
+pub fn fail_next_user_table(on: bool) {
+    FAIL_USER_TABLE.store(on, Ordering::SeqCst);
+}
+
 /// Följ en post till nästa nivå och skapa tabellen om den saknas. Kräver
 /// `LOCK` (eller att tabellerna ännu inte används, se `init`).
 fn next(e: &AtomicU64, user: bool) -> Result<u64, MapError> {
     let mut v = e.load(Ordering::Acquire);
     if v & P == 0 {
+        if user && FAIL_USER_TABLE.load(Ordering::Relaxed) && FAIL_USER_TABLE.swap(false, Ordering::SeqCst) {
+            return Err(MapError::OutOfMemory);
+        }
         // Sidtabellen äger sidan (tabeller frigörs aldrig, se ovan). Ramen
         // kommer nollställd; `Release` gör nollorna synliga för den som
         // följer posten med `Acquire`.
