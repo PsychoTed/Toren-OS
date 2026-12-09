@@ -30,6 +30,18 @@ men varje ändring är medveten, versionerad och står i CHANGELOG.md.
 Status och värde returneras separat, så att ett giltigt värde aldrig kan förväxlas med ett fel.
 Strängar är UTF-8 som (pekare, längd), aldrig nollterminerade.
 
+Ett okänt anropsnummer ger `NOT_SUPPORTED`. På x86_64 skriver processorn över `rcx` och `r11`
+(`syscall`); alla andra register än `rax` och `rdx` är oförändrade efter anropet. Flaggorna IOPL, NT,
+RF och VM kan aldrig sättas av ett program.
+
+### Start och fel (x86_64, sedan 0.4)
+
+- Programmet startar i 64-bitarsläge på sin ingång med `rsp` = stackens topp (`0x7FFF_FFF0_0000`,
+  16 KiB), alla andra register 0 och avbrott på. Startblocket (nedan) kommer senare.
+- Flyttal och SIMD (x87, SSE, AVX) finns inte än: de ger #NM eller #UD och avslutar processen.
+- Ett undantag i programmet avslutar processen och ger händelsen `USER_FAULT`. Ett systemanrop vars
+  returadress inte ligger i användarhalvan avslutar också processen.
+
 ## Felkoder (stabila nummer)
 
 | Kod | Namn | Betydelse |
@@ -82,13 +94,16 @@ namn ändras aldrig och återanvänds aldrig.
 | 7 | `SETTING_CHANGED` | info | `setting`, `value` |
 | 8 | `MEMORY_RECLAIMED` | info, warning (med 0) om en kärna inte hann lämna bootladdarens minne eller parkerades | `reclaimed_kib` |
 | 9 | `SMP_STARTED` | info, warning om färre kärnor startade än som fanns | `cpus`, `expected` |
+| 10 | `USER_FAULT` | warning | `pid`, `vector`, `rip`, vid sidfel även `address`, `reason` (sedan 0.4) |
 
 Fältnycklar (`u16`): 1 `version`, 2 `mem_free_kib`, 3 `boot_ms` (reserverad), 4 `vector`, 5 `rip`,
 6 `address`, 7 `reason`, 8 `requested`, 9 `available`, 10 `passed`, 11 `total`, 12 `violations`,
-13 `setting`, 14 `value`, 15 `file`, 16 `line`, 17 `reclaimed_kib`, 18 `cpus`, 19 `expected`.
+13 `setting`, 14 `value`, 15 `file`, 16 `line`, 17 `reclaimed_kib`, 18 `cpus`, 19 `expected`,
+20 `pid`.
 
 `reason` för sidfel: `stack_guard`, `heap_guard`, `null`, `not_mapped`, `exec_nx`, `write_readonly`,
-`other`.
+`user_access` (kärnan läste eller skrev användarminne, SMAP), `user_exec` (kärnan körde
+användarminne, SMEP), `other`.
 
 I 0.3 finns händelserna bara inne i kärnan: en ringbuffert med de senaste 32, som skalet visar med
 `log` (översatt beskrivning + oöversatta fält) och `log --json`. Den binära formen ovan används när
@@ -101,12 +116,14 @@ händelser går över gränsen till användarläge (0.4 och 0.5). JSON-formen:
 
 Adresser är strängar i hex, eftersom JSON-tal över 2^53 tappar precision i många språk.
 
-## Systemanrop i ABI v0 (v0.4, förslag)
+## Systemanrop i ABI v0 (v0.4)
+
+Status: 0–2 finns sedan 0.4 steg 2 (ABI 0.1). Övriga är förslag tills de byggs.
 
 | Nr | Namn | Syfte |
 |---|---|---|
-| 0 | `abi_version` | Major/minor |
-| 1 | `exit` | Avsluta processen |
+| 0 | `abi_version` | Värde: `(major << 32) \| minor`, i dag 0.1 |
+| 1 | `exit` | Avsluta processen. Argument 1: utfallskod (32 bitar). Returnerar aldrig |
 | 2 | `yield` | Lämna CPU:n |
 | 3 | `debug_write` | Tillfälligt: skriv till konsolen. Tas bort när konsolen blir en tjänst |
 | 4 | `mem_map` | Mappa minne från en minnes-capability (W^X kontrolleras) |

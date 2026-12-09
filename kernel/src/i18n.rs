@@ -214,6 +214,11 @@ messages! {
     TestPagingSmp { en: "Page tables: map, unmap, translate and audit on all cores at once", sv: "Sidtabeller: map, unmap, translate och granskning på alla kärnor samtidigt" }
     TestTlb { en: "TLB shootdown: other core forgets old mapping", sv: "TLB-shootdown: annan kärna glömmer gammal mappning" }
     TestShootdownStall { en: "Shootdown time limit counts standstill, not waiting", sv: "Shootdownens tidsgräns räknar stillastående, inte väntan" }
+    TestIst { en: "Own stacks for double fault, NMI and machine check on every core", sv: "Egna stackar för dubbelfel, NMI och maskinkontroll på varje kärna" }
+    TestUserMode { en: "User mode: program runs, makes system calls and exits", sv: "Användarläge: program kör, gör systemanrop och avslutas" }
+    TestUserPreempt { en: "User mode: timer interrupts a program that never yields", sv: "Användarläge: timern avbryter ett program som aldrig lämnar CPU:n" }
+    TestUserFaults { en: "User mode: faults stop the program, not the kernel", sv: "Användarläge: fel stoppar programmet, inte kärnan" }
+    TestUserSmp { en: "User mode: programs on all cores at once", sv: "Användarläge: program på alla kärnor samtidigt" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
     NoJson { en: "No --json for this command:", sv: "Inget --json för det här kommandot:" }
@@ -226,6 +231,7 @@ messages! {
     EvSelftestFinished { en: "Self-test finished", sv: "Självtestet är klart" }
     EvWxAuditFailed { en: "W^X audit found violations", sv: "W^X-granskningen hittade överträdelser" }
     EvSmpStarted { en: "Processor cores started", sv: "Processorkärnor startade" }
+    EvUserFault { en: "A program was stopped after a CPU exception", sv: "Ett program stoppades efter ett processorundantag" }
     EvMemoryReclaimed { en: "Bootloader memory reclaimed", sv: "Bootladdarens minne återtaget" }
     EvSettingChanged { en: "Setting changed", sv: "Inställningen ändrades" }
     HelpSelftest { en: "Test memory, W^X, timer, events and JSON", sv: "Testar minne, W^X, timer, händelser och JSON" }
@@ -306,6 +312,8 @@ messages! {
     FaultWrite { en: "Cause: write to read-only page (W^X / write protection)", sv: "Orsak: skrivning till skrivskyddad sida (W^X / skrivskydd)" }
     FaultExec { en: "Cause: tried to run memory that may not be run (NX / W^X)", sv: "Orsak: försök att köra minne som inte får köras (NX / W^X)" }
     FaultOther { en: "Cause: protection violation", sv: "Orsak: skyddsbrott" }
+    FaultUserAccess { en: "Cause: the kernel touched user memory directly (SMAP)", sv: "Orsak: kärnan rörde användarminne direkt (SMAP)" }
+    FaultUserExec { en: "Cause: the kernel tried to run user memory (SMEP)", sv: "Orsak: kärnan försökte köra användarminne (SMEP)" }
 
     // ---- Fel ----
     KernelPanic { en: "*** KERNEL PANIC ***", sv: "*** KÄRNPANIK ***" }

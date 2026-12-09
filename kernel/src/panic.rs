@@ -219,6 +219,10 @@ fn fault_reason(vector: u64, err: u64, addr: u64) -> Msg {
     if !present {
         return if addr < 0x1000 { Msg::FaultNull } else { Msg::FaultNotMapped };
     }
+    // Kärnan (U-biten 0) rörde en användarsida: SMEP (körning) eller SMAP.
+    if err & 0x04 == 0 && addr < arch::paging::USER_END {
+        return if err & 0x10 != 0 { Msg::FaultUserExec } else { Msg::FaultUserAccess };
+    }
     if err & 0x10 != 0 {
         Msg::FaultExec
     } else if err & 0x02 != 0 {
@@ -234,6 +238,17 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     // NMI från en kärna som har panik: stanna här, tyst (DOS-021).
     if f.vector == 2 && other_cpu_panicking() {
         arch::smp::stop_this_cpu()
+    }
+    // Undantag i användarläge avslutar processen, inte kärnan. Inte för
+    // vektorer med egen IST-stack (NMI 2, dubbelfel 8, maskinkontroll 18):
+    // den stacken får inte lämnas genom ett trådbyte, och felen är kärnans
+    // eller hårdvarans.
+    if f.cs & 3 == 3 && !matches!(f.vector, 2 | 8 | 18) {
+        let address = (f.vector == 14).then(|| {
+            let addr = arch::read_fault_address();
+            (addr, crate::selftest::reason_code(fault_reason(f.vector, f.error, addr)))
+        });
+        crate::process::user_fault(f.vector, f.rip, address);
     }
     let all_stopped = enter_panic();
     let name = EXCEPTIONS.get(f.vector as usize).copied().unwrap_or("?");

@@ -1,0 +1,209 @@
+//! Användarläge (ring 3) på x86_64: systemanropets ingång och utgång
+//! (`syscall`/`sysret`), första hoppet till ett program och MSR:erna per kärna.
+//!
+//! **GS-basen.** I kärnan pekar GS på kärnans per-CPU-data, i användarläge
+//! på användarens bas (0; inget systemanrop kan ändra den än). `swapgs` byter
+//! vid varje övergång: här, i avbrottsstubbarna (`irq`) och i
+//! undantagsstubben (`idt`, som tittar på själva basen).
+//!
+//! **Systemanropets ingång** körs med avbrott avstängda (`SFMASK` nollställer
+//! IF, och TF, DF, AC, NT, IOPL och RF). Användarens `rsp` sparas i per-CPU-data,
+//! kärnstacken (`PerCpu::kernel_rsp`, samma som TSS:ens `rsp0`) laddas, och
+//! registren sparas i samma `Frame` som undantagen använder.
+//!
+//! **Utgången med `sysret`.** `sysret` laddar RIP från RCX. Är RCX inte
+//! kanonisk ger Intel-processorer #GP *i ring 0 med användarens rsp*
+//! (CVE-2012-0217). Därför returnerar ett systemanrop aldrig till en adress
+//! utanför användarhalvan: processen avslutas i stället
+//! (`process::ExitStatus::BadReturnAddress`). RFLAGS rensas från IOPL, NT,
+//! RF och VM, och IF slås alltid på.
+
+use super::cpu::{rdmsr, wrmsr};
+use super::gdt::{KERNEL_CS, USER_CS, USER_DS};
+use super::idt::Frame;
+use super::smp::{PERCPU_KERNEL_RSP, PERCPU_USER_RSP};
+use core::arch::global_asm;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const EFER: u32 = 0xC000_0080;
+const STAR: u32 = 0xC000_0081;
+const LSTAR: u32 = 0xC000_0082;
+const CSTAR: u32 = 0xC000_0083;
+const SFMASK: u32 = 0xC000_0084;
+const KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+const RFLAGS_TF: u64 = 1 << 8;
+const RFLAGS_IF: u64 = 1 << 9;
+const RFLAGS_DF: u64 = 1 << 10;
+const RFLAGS_IOPL: u64 = 3 << 12;
+const RFLAGS_NT: u64 = 1 << 14;
+const RFLAGS_RF: u64 = 1 << 16;
+const RFLAGS_VM: u64 = 1 << 17;
+const RFLAGS_AC: u64 = 1 << 18;
+const RFLAGS_VIF: u64 = 1 << 19;
+const RFLAGS_VIP: u64 = 1 << 20;
+
+/// Nollställs av processorn vid `syscall`.
+const SYSCALL_MASK: u64 = RFLAGS_TF | RFLAGS_IF | RFLAGS_DF | RFLAGS_IOPL | RFLAGS_NT | RFLAGS_RF | RFLAGS_AC;
+/// Får aldrig följa med tillbaka till användarläge.
+const USER_FORBIDDEN: u64 = RFLAGS_IOPL | RFLAGS_NT | RFLAGS_RF | RFLAGS_VM | RFLAGS_VIF | RFLAGS_VIP;
+
+/// Markering i `Frame::vector` för ett systemanrop (inte ett undantag).
+const SYSCALL_MARK: u64 = 0x100;
+
+global_asm!(
+    ".section .text",
+    ".global disruption_syscall_entry",
+    "disruption_syscall_entry:",
+    "swapgs",
+    "mov gs:[{user_rsp}], rsp",
+    "mov rsp, gs:[{kernel_rsp}]",
+    // Samma ram som ett undantag från ring 3: ss, rsp, rflags, cs, rip,
+    // felkod, vektor och sedan registren.
+    "push {user_ds}",
+    "push qword ptr gs:[{user_rsp}]",
+    "push r11",
+    "push {user_cs}",
+    "push rcx",
+    "push 0",
+    "push {mark}",
+    "push rax", "push rbx", "push rcx", "push rdx", "push rsi", "push rdi", "push rbp",
+    "push r8", "push r9", "push r10", "push r11", "push r12", "push r13", "push r14", "push r15",
+    "cld",
+    // Kärnstacken är sidjusterad och 22 värden (176 byte) har lagts på:
+    // rsp är 16-justerad vid `call`.
+    "mov rdi, rsp",
+    "call {handler}",
+    // Avbrotten är avstängda igen (handler). Alla användarens register
+    // tillbaka, utom rcx och r11 som `sysret` använder.
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
+    "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
+    "add rsp, 16",
+    "mov rcx, [rsp]",
+    "mov r11, [rsp + 16]",
+    // Från och med här är rsp användarens; ett NMI eller #MC hamnar på sin
+    // egen IST-stack (gdt), och undantagsstubben ser användarens GS-bas.
+    "mov rsp, [rsp + 24]",
+    "swapgs",
+    "sysretq",
+    "",
+    // Första hoppet till användarläge. rdi = ingång, rsi = stack.
+    ".global disruption_enter_user",
+    "disruption_enter_user:",
+    "cli",
+    "push {user_ds}",
+    "push rsi",
+    "push {user_flags}",
+    "push {user_cs}",
+    "push rdi",
+    // Inga kärnvärden följer med i registren.
+    "xor eax, eax", "xor ebx, ebx", "xor ecx, ecx", "xor edx, edx",
+    "xor esi, esi", "xor edi, edi", "xor ebp, ebp",
+    "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",
+    "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
+    "swapgs",
+    "iretq",
+    user_rsp = const PERCPU_USER_RSP,
+    kernel_rsp = const PERCPU_KERNEL_RSP,
+    user_ds = const USER_DS as u64,
+    user_cs = const USER_CS as u64,
+    user_flags = const RFLAGS_IF | 0x2,
+    mark = const SYSCALL_MARK,
+    handler = sym syscall_handler,
+);
+
+unsafe extern "C" {
+    fn disruption_syscall_entry();
+    fn disruption_enter_user(entry: u64, stack: u64) -> !;
+}
+
+/// Systemanropen på den här kärnan: MSR:erna för `syscall`, och användarens
+/// GS-bas (0). Anropas en gång per kärna, efter GDT:n.
+pub fn init_cpu() {
+    // STAR: kärnans CS (och SS = CS + 8) för `syscall`; för `sysret` i
+    // 64-bitarsläge CS = bas + 16 och SS = bas + 8, med RPL 3.
+    let sysret_base = (USER_DS & !3) as u64 - 8;
+    wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
+    wrmsr(LSTAR, disruption_syscall_entry as *const () as u64);
+    // Inga 32-bitarsprogram (GDT:n saknar 32-bitars användarkod); en
+    // `syscall` därifrån kan inte förekomma. Ingång 0 vore SMEP-fel i ring 0,
+    // så samma ingång, där en icke-kanonisk retur ändå stoppas.
+    wrmsr(CSTAR, disruption_syscall_entry as *const () as u64);
+    wrmsr(SFMASK, SYSCALL_MASK);
+    wrmsr(KERNEL_GS_BASE, 0);
+    wrmsr(EFER, rdmsr(EFER) | 1); // SCE: syscall/sysret på
+    disable_fpu();
+}
+
+/// Flyttal och SIMD av, tills deras tillstånd sparas per tråd: annars kunde
+/// ett program läsa ett annat programs register (x87, SSE, AVX). CR0.EM ger
+/// #NM för x87, och utan CR4.OSFXSR/OSXSAVE ger SSE och AVX #UD, så ett
+/// program som försöker avslutas i stället för att se någon annans data.
+/// Kärnan använder själv inga flyttal (målet bygger med mjukvaruflyttal).
+fn disable_fpu() {
+    // SAFETY: ändrar bara flyttalsbitarna i den här kärnans CR0 och CR4.
+    unsafe {
+        core::arch::asm!(
+            "mov {t}, cr0",
+            "or {t}, 0x4",   // EM
+            "and {t}, -3",   // MP av
+            "mov cr0, {t}",
+            "mov {t}, cr4",
+            "and {t}, {mask}",
+            "mov cr4, {t}",
+            t = out(reg) _,
+            mask = in(reg) !((1u64 << 9) | (1 << 10) | (1 << 18)), // OSFXSR, OSXMMEXCPT, OSXSAVE
+            options(nostack)
+        );
+    }
+}
+
+/// Hoppa till användarläge i den nuvarande trådens adressrymd. Kommer
+/// aldrig tillbaka: tråden lämnar användarläge bara via systemanrop eller
+/// avbrott, och avslutas med `exit` eller när processen dödas.
+///
+/// # Safety
+/// Tråden måste köra i en användarrymd (CR3), där `entry` är mappad körbar
+/// och `stack` är toppen av en mappad skrivbar stack, båda i användarhalvan.
+/// Schemaläggaren måste ha satt trådens kärnstack (`gdt::set_kernel_stack`).
+pub unsafe fn enter(entry: u64, stack: u64) -> ! {
+    // SAFETY: enligt kontraktet ovan.
+    unsafe { disruption_enter_user(entry, stack) }
+}
+
+/// Sätt kärnstacken som systemanrop och avbrott i användarläge använder på
+/// den här kärnan (`PerCpu::kernel_rsp` och TSS:ens `rsp0`). Schemaläggaren,
+/// avbrott avstängda, före varje trådbyte.
+pub fn set_kernel_stack(top: u64) {
+    let cpu = super::smp::cpu_index();
+    super::smp::this_cpu().kernel_rsp.store(top, Ordering::Relaxed);
+    super::gdt::set_kernel_stack(cpu, top);
+}
+
+extern "C" fn syscall_handler(f: &mut Frame) {
+    // Avbrott på under själva anropet: det kan ta tid och får schemaläggas.
+    super::context::enable_interrupts();
+    let (status, value) = crate::syscall::dispatch(f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
+    f.rax = status;
+    f.rdx = value;
+    // Returadressen måste ligga i användarhalvan, annars kunde `sysret` ge
+    // #GP i ring 0 (se modulens kommentar). Processen avslutas.
+    if f.rip >= super::paging::USER_END {
+        crate::process::exit_current(crate::process::ExitStatus::BadReturnAddress);
+    }
+    // SAFETY: stänger bara av avbrotten fram till `sysret`.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    f.rflags = (f.rflags & !USER_FORBIDDEN) | RFLAGS_IF | 0x2;
+}
+
+/// Avbrott som kommit medan en kärna körde i användarläge (alla kärnor).
+/// Visar att vägen ring 3 -> avbrott -> ring 3 (med `swapgs`) används.
+static USER_IRQS: AtomicU64 = AtomicU64::new(0);
+
+pub fn count_user_irq() {
+    USER_IRQS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn user_irqs() -> u64 {
+    USER_IRQS.load(Ordering::Relaxed)
+}

@@ -54,6 +54,7 @@ stable_ids! {
         SettingChanged = 7, "SETTING_CHANGED";
         MemoryReclaimed = 8, "MEMORY_RECLAIMED";
         SmpStarted = 9, "SMP_STARTED";
+        UserFault = 10, "USER_FAULT";
     }
 }
 
@@ -80,6 +81,7 @@ stable_ids! {
         ReclaimedKib = 17, "reclaimed_kib";
         Cpus = 18, "cpus";
         Expected = 19, "expected";
+        Pid = 20, "pid";
     }
 }
 
@@ -107,6 +109,7 @@ impl EventId {
             EventId::SettingChanged => Msg::EvSettingChanged,
             EventId::MemoryReclaimed => Msg::EvMemoryReclaimed,
             EventId::SmpStarted => Msg::EvSmpStarted,
+            EventId::UserFault => Msg::EvUserFault,
         }
     }
 }

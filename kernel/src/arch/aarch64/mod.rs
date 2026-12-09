@@ -95,6 +95,22 @@ pub fn poll_input() -> Option<Key> {
     None
 }
 
+/// Stomme: inget användarläge på aarch64 än.
+pub fn set_kernel_stack(_top: u64) {}
+
+pub mod user {
+    /// Stomme: användarläge (EL0) kommer med aarch64-porten.
+    ///
+    /// # Safety
+    /// Samma kontrakt som på x86_64.
+    pub unsafe fn enter(_entry: u64, _stack: u64) -> ! {
+        unimplemented!("aarch64-användarläge")
+    }
+    pub fn user_irqs() -> u64 {
+        0
+    }
+}
+
 pub fn wait_for_interrupt() {
     unsafe { core::arch::asm!("wfi") };
 }

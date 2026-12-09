@@ -142,7 +142,8 @@ kärnans PML4-poster en gång, och tabellerna under dem delas.
 
 ## Kärnstackar (0.3)
 
-`mm::stack` delar ut kärnstackar (trådar, kärnans huvudstack, IST-stacken för dubbelfel).
+`mm::stack` delar ut kärnstackar (trådar, kärnans huvudstack, IST-stackarna för dubbelfel, NMI och
+maskinkontroll).
 
 - **Platser med fast gräns:** högst 128 stackar samtidigt, högst 32 sidor (128 KiB) per stack. Varje
   stack har en egen plats om 256 KiB i ett område på 32 MiB med slumpad start. Stacken ligger överst
@@ -167,9 +168,11 @@ kärnans PML4-poster en gång, och tabellerna under dem delas.
 
 ## Per kärna (0.3, SMP)
 
-Varje extra kärna kostar ca 36 KiB RAM (mätt, `ram_per_cpu_kib`): startstack 16 KiB (blir kärnans
-tomgångstråd), IST-stack för dubbelfel 16 KiB, egen GDT och TSS på heapen och en post i den statiska
-per-CPU-tabellen. Stackarna görs permanenta (`KernelStack::leak`), eftersom kärnan aldrig stängs av.
+Varje extra kärna kostar ca 66 KiB RAM (mätt, `ram_per_cpu_kib`; 0.3: ca 36 KiB): startstack 16 KiB
+(blir kärnans tomgångstråd), tre IST-stackar à 16 KiB (dubbelfel, NMI och maskinkontroll, sedan 0.4
+steg 2, DOS-025), egen GDT och TSS på heapen och en post i den statiska per-CPU-tabellen. NMI och #MC
+får egna stackar för att de kan komma var som helst, även i systemanropets första och sista
+instruktioner när `rsp` fortfarande är användarens. Stackarna görs permanenta (`KernelStack::leak`), eftersom kärnan aldrig stängs av.
 En kärntråd kostar ca 16,5 KiB (`ram_per_thread_b`): 16 KiB stack plus trådens closure. Trådtabellen
 (128 platser) allokeras en gång vid start.
 
@@ -188,7 +191,8 @@ från 364 till 188 KiB.
 | Fysisk W^X: ingen körbar fysisk sida skrivbar via något alias | kärnans avbild speglas bara läsbart i HHDM, och `audit()` jämför alla skrivbara mappningar mot alla körbara fysiska sidor | `selftest`, `security`, `crash hhdm` |
 | NX på all data, heap och stack | på | `crash nx` |
 | WP: skrivskydd gäller även kärnan | på | `crash wx` |
-| SMEP, SMAP, UMIP | på om CPU:n har dem (`-cpu max` i QEMU) | `security` |
+| SMEP, SMAP, UMIP | på om CPU:n har dem (`-cpu max` i QEMU). Kärnan rör aldrig användarminne direkt | `security`, `crash smap`, `crash smep` |
+| Program i användarläge kan inte stoppa kärnan | undantag i ring 3 avslutar processen (`USER_FAULT`); grindarna i IDT:n har DPL 0; ingen I/O-bitmapp | `selftest` (user_faults) |
 | KASLR för kärnan, slumpad start för heap, stackar och JIT | på (RDRAND om det finns, annars TSC, som är svagt) | `security` |
 | Skyddssidor under varje stack (minst 128 KiB omappat) och före heapen | på. Stackspill ger dubbelfel på en egen IST-stack med tydligt besked | `crash stack` |
 | Första 4 KiB (och hela nedre halvan) omappad | på | `crash null` |

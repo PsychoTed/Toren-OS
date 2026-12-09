@@ -18,6 +18,37 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - Känt krav till allokeringen: frigjorda block får inte återanvändas så länge ringen kan ge
   tillbaka en transaktion som pekar på dem (dokumenterat i `pool.rs`).
 
+### 0.4 steg 2: användarläge (ring 3) och systemanrop
+- **Program i ring 3.** `process::spawn` skapar adressrymd, kopierar programmet, mappar en stack och
+  startar en tråd som hoppar till användarläge. Processen hålls av tråden i schemaläggaren, så inget
+  ägt värde blir kvar på kärnstacken. (Rättat på köpet: en tråd som aldrig återvände läckte sin
+  startlåda, 16 byte, eftersom lådan släpptes först efter anropet.)
+- **Systemanrop med `syscall`/`sysret`** (ABI 0.1): `abi_version`, `exit`, `yield`; okänt nummer ger
+  `NOT_SUPPORTED`. `SFMASK` nollställer IF, TF, DF, AC, NT, IOPL och RF. En returadress utanför
+  användarhalvan avslutar processen i stället för `sysret` (CVE-2012-0217). RFLAGS rensas från IOPL,
+  NT, RF och VM före återgången.
+- **`swapgs` på alla vägar** in och ut ur ring 3, med `lfence` mot spekulation (CVE-2019-1125).
+  Undantagsstubben avgör efter själva GS-basen, så även ett undantag i fönstret runt `swapgs` får
+  rätt bas.
+- **TSS per kärna med `rsp0`** (sätts av schemaläggaren före varje trådbyte) och **egna IST-stackar
+  för NMI och maskinkontroll** utöver dubbelfel (DOS-025). GDT med användarsegment.
+- **Fel i program stoppar inte kärnan:** undantag i ring 3 avslutar processen och loggar den nya
+  händelsen `USER_FAULT` (id 10, fältnyckel `pid` = 20). Grindarna i IDT:n har DPL 0 och TSS:en ingen
+  I/O-bitmapp.
+- **Flyttal och SIMD avstängda i användarläge** tills tillståndet sparas per tråd (annars kunde ett
+  program läsa ett annats register).
+- **SMEP/SMAP** verifierade: nya förklaringar `user_access` och `user_exec` för sidfel när kärnan rör
+  användarminne, och kraschfallen `smap` och `smep`.
+- **Tester:** 36 självtester (fem nya: `ist_stacks`, `user_mode`, `user_preempt`, `user_faults`,
+  `user_smp`), 27 QEMU-fall (`crash-smap`, `crash-smep`). Läckkontrollen väntar nu tills BSP:s
+  tomgångstråd startat (dess startlåda släpps då).
+- **Storlek:** kärnan 240 → 252 KiB (mjuk 230, hård 256): GDT/TSS-hantering, systemanropets in- och
+  utgång, processer och testprogrammen. RAM per extra kärna 32 → 66 KiB: två nya IST-stackar à
+  16 KiB (NMI och maskinkontroll), som DOS-025 kräver. Nästa steg (systemanrop med pekare) går över
+  256 KiB; då föreslås en dokumenterad budgetrevidering enligt principen i TESTING.md.
+- **Budgetprincipen** i TESTING.md nämner nu prestanda uttryckligen: budgeten får aldrig motivera att
+  systemets hastighet offras.
+
 ### DFS: blockenheter och simulerade strömavbrott (steg 2)
 - `dfs::dev`: gränssnittet `BlockDevice` med ett uttryckligt, svagt kontrakt (beständigt först
   efter flush, valfri ordning mellan flush, rivna sektorer, ospecificerat innehåll efter TRIM),
