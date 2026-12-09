@@ -330,43 +330,75 @@ pub fn delay_ms(ms: u64) {
 /// något är fel. Bara ett läge som inte ändrats på hela tidsgränsen räknas
 /// som att en kärna inte svarar.
 struct Stall {
-    deadline: Deadline,
-    ms: u64,
+    /// Tidsgränsen i klockans enheter (TSC-steg, eller anrop före kalibrering).
+    limit: u64,
     seen: (u64, u64),
+    changed_at: u64,
+    /// Ingen TSC-kalibrering än: räkna anrop i stället (grovt, tidig uppstart).
+    calls: Option<u64>,
 }
 
 impl Stall {
     fn new(ms: u64, state: (u64, u64)) -> Stall {
-        Stall { deadline: Deadline::after_ms(ms), ms, seen: state }
+        let per_ms = apic::tsc_per_ms();
+        if per_ms == 0 {
+            Stall { limit: ms.saturating_mul(100_000), seen: state, changed_at: 0, calls: Some(0) }
+        } else {
+            Stall { limit: per_ms.saturating_mul(ms), seen: state, changed_at: cpu::rdtsc(), calls: None }
+        }
     }
 
     /// Sant om `state` varit oförändrat i hela tidsgränsen.
     fn stalled(&mut self, state: (u64, u64)) -> bool {
+        let now = match &mut self.calls {
+            Some(n) => {
+                *n += 1;
+                *n
+            }
+            None => cpu::rdtsc(),
+        };
+        self.stalled_at(state, now)
+    }
+
+    /// Samma sak med en given tidpunkt (för självtestet, som då inte beror
+    /// på hur värden schemalägger den virtuella kärnan).
+    fn stalled_at(&mut self, state: (u64, u64), now: u64) -> bool {
         if state != self.seen {
             self.seen = state;
-            self.deadline = Deadline::after_ms(self.ms);
+            self.changed_at = now;
             return false;
         }
-        self.deadline.passed()
+        now.saturating_sub(self.changed_at) >= self.limit
     }
 }
 
-/// Självtest av `Stall` (som shootdownens tidsgränser bygger på): ett läge
-/// som ändras hela tiden ger aldrig stopp, även när den totala väntan är
-/// många gånger tidsgränsen, och ett läge som står still ger stopp efter
-/// tidsgränsen men inte före.
+/// Självtest av `Stall` (som shootdownens tidsgränser bygger på).
+///
+/// Logiken provas med en påhittad klocka, så att resultatet inte beror på
+/// värden: i QEMU kan den virtuella kärnan stå still i flera millisekunder
+/// mellan två instruktioner, och ett test som krävde att *mindre* än
+/// tidsgränsen förflutit mellan två rader underkändes ibland i CI. Kraven:
+/// ett läge som ändras hela tiden ger aldrig stopp, även när den totala
+/// väntan är många gånger tidsgränsen; ett läge som står still ger stopp
+/// precis vid tidsgränsen men inte ett steg före. Med riktig klocka provas
+/// bara riktningen som en fördröjning inte kan göra falsk: står läget still
+/// längre än tidsgränsen blir det stopp.
 pub fn stall_check() -> bool {
-    const MS: u64 = 5;
-    let mut s = Stall::new(MS, (0, 0b10));
+    const LIMIT: u64 = 100;
+    let mut s = Stall { limit: LIMIT, seen: (0, 0b10), changed_at: 0, calls: None };
     let mut moving = true;
     for i in 1..=8u64 {
-        delay_ms(MS / 2 + 1);
-        moving &= !s.stalled((i, 0b10));
+        moving &= !s.stalled_at((i, 0b10), i * (LIMIT - 1));
     }
-    let not_yet = !s.stalled((8, 0b10));
-    delay_ms(MS + 1);
-    let still = s.stalled((8, 0b10));
-    moving && not_yet && still
+    let last = 8 * (LIMIT - 1);
+    let not_yet = !s.stalled_at((8, 0b10), last + LIMIT - 1);
+    let still = s.stalled_at((8, 0b10), last + LIMIT);
+    // Ändrad bitmask räknas också som rörelse.
+    let mask_moves = !s.stalled_at((8, 0b00), last + 10 * LIMIT);
+    let mut real = Stall::new(5, (0, 0b10));
+    delay_ms(6);
+    let real_still = real.stalled((0, 0b10));
+    moving && not_yet && still && mask_moves && real_still
 }
 
 // ---- TLB-shootdown ----
