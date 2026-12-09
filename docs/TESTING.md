@@ -85,7 +85,9 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   funktionerna (DOS-019); lägga till godtyckligt minne som ledigt eller återta bootladdarens minne
   utan `unsafe` (DOS-022). Tar några sekunder.
 - `make check-arm` ingår.
-- Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log`. `TEST_FILTER=crash make test`
+- Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log` (seriekonsolen) och `build/test/<fall>.qemu.log` (QEMU:s
+  återställningar och gästfel). Slutar QEMU utan testresultat (tidsgräns, trippelfel = QEMU-kod 0)
+  skrivs slutet av båda direkt i utdata, så att ett fel i CI går att läsa utan artefakterna. `TEST_FILTER=crash make test`
   kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`).
 
 - **Flera kärnor:** varje fall har ett antal kärnor (`-smp`). Självtester körs med 4, 2 och 1 kärna,

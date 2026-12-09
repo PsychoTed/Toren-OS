@@ -15,13 +15,26 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - **Trådar i processer:** högst 16 per process; `exit` avslutar alla trådar (de övriga vid nästa
   systemanrop eller avbrott i användarläge).
 - **Tester:** 38 självtester (`user_io`, `user_mem`).
-- **Rättat (CI-fel i `ap-alloc-fail`):** `sched::reap` räknade ned `REAPING` innan den städade
-  tråden släpptes. Höll tråden den sista `Arc<Process>` frigjordes adressrymden först efteråt, så
-  `wait_threads` på en annan kärna kunde mäta minnet för tidigt (självtestet `user_smp` underkänt).
-  Tråden släpps nu först. Bekräftat genom att förlänga fönstret: med gamla ordningen underkänns
-  `user_smp`, `user_mode`, `user_mem` och `address_space_smp` varje gång, med den nya inga.
 - **Storlek:** kärnan 252 → 256 KiB, exakt på den gamla hårda gränsen. **Budgeten reviderad**
   (Johns beslut): `kernel_kib` mjuk 300, hård 384 KiB (var 230/256). RAM-gränserna oförändrade.
+
+### Rättat: två slumpvisa CI-fel
+- **`sched::reap` räknade ned `REAPING` innan den städade tråden släpptes.** Höll tråden den sista
+  `Arc<Process>` frigjordes adressrymden (sidor och sidtabeller) först efteråt, så `wait_threads` på
+  en annan kärna kunde mäta minnet för tidigt: självtestet `user_smp` underkändes ibland (sågs i
+  `ap-alloc-fail`). Tråden släpps nu innan räknaren går ned. Bekräftat genom att förlänga fönstret:
+  med den gamla ordningen underkänns `user_smp`, `user_mode`, `user_mem` och `address_space_smp`
+  varje gång, med den nya inga.
+- **Självtestet `shootdown_stall` krävde att mindre än 5 ms förflöt mellan två rader.** I QEMU kan
+  den virtuella kärnan stå still längre än så när värden är belastad, så testet underkändes ibland
+  (sågs i `selftest-bios-qemu64` lokalt). `Stall` provas nu med en påhittad klocka (exakt vid
+  gränsen och ett steg före, ändrad mask räknas som rörelse), och med riktig klocka bara åt det håll
+  som en fördröjning inte kan göra falskt. Själva tidsgränsen för shootdown är oförändrad.
+- **Diagnostik för det tredje felet** (`ap-alloc-fail` slutar ibland med QEMU-kod 0 efter 3–4 s, bara
+  i CI och där bara i `pull_request`-körningar hittills; 97 lokala körningar under belastning gick
+  igenom): `tests/run.sh` sparar QEMU:s `-d cpu_reset,guest_errors` och skriver slutet av
+  seriekonsolen och QEMU-loggen i utdata när ett fall slutar utan testresultat. Orsaken är inte
+  hittad än; ingen omkörning eller ändrad tidsgräns.
 
 ### Dokumentation: realtid och ljud (ADR-0018)
 - **ADR-0018:** professionellt låglatensljud är ett långsiktigt arkitekturmål. Kärnan ska inte
