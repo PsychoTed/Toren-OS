@@ -30,7 +30,7 @@ fn data_block(txg: u64) -> Vec<u8> {
 fn write_data<D: BlockDevice>(pool: &mut Pool<D>, txg: u64) -> Result<BlockPtr, PoolError> {
     let start = pool.label().geometry.data.start;
     let data = data_block(txg);
-    pool.device().write(start + txg, &data)?;
+    pool.device_mut()?.write(start + txg, &data)?;
     Ok(BlockPtr {
         addr0: BlockAddr {
             device: 0,
@@ -62,7 +62,7 @@ fn verify_root<D: BlockDevice>(pool: &mut Pool<D>) {
     };
     assert_eq!(root.birth_txg, txg);
     let mut buf = vec![0; BLOCK_SIZE];
-    pool.device().read(root.addr0.block, &mut buf).unwrap();
+    pool.read(root.addr0.block, &mut buf).unwrap();
     assert_eq!(
         sha384_trunc128(&buf),
         root.cksum,
@@ -132,9 +132,9 @@ fn create_open_commit() {
 fn commit_costs_two_blocks_and_two_flushes() {
     let pool = Pool::create(CountingDevice::new(MemDevice::new(BLOCKS)), POOL, DEV).unwrap();
     let (mut pool, _) = Pool::open(pool.into_device()).unwrap();
-    pool.device().reset_stats();
+    pool.device_mut().unwrap().reset_stats();
     pool.commit(None).unwrap();
-    let s = pool.device().stats();
+    let s = pool.device_ref().stats();
     assert_eq!((s.writes, s.blocks_written, s.flushes), (2, 2, 2));
 }
 
@@ -414,4 +414,170 @@ fn partial_write_failure_during_create_over_old_pool() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- DFS-004 och DFS-005
+
+/// Skriver ett överblock till båda ringarna (eller bara den ena).
+fn put_ub(dev: &mut impl BlockDevice, g: &Geometry, ub: &Uberblock, rings: (bool, bool)) {
+    let slot = Uberblock::slot_for(ub.txg) as u64;
+    let b = ub.encode().unwrap();
+    if rings.0 {
+        dev.write(g.ring_a.start + slot, &b).unwrap();
+    }
+    if rings.1 {
+        dev.write(g.ring_b.start + slot, &b).unwrap();
+    }
+}
+
+fn ub(txg: u64, ro_compat: u64, incompat: u64, compat: u64) -> Uberblock {
+    Uberblock {
+        pool_uuid: POOL,
+        txg,
+        features: Features {
+            compat,
+            ro_compat,
+            incompat,
+        },
+        root: None,
+        mac_alg: MacAlg::None,
+    }
+}
+
+const UNKNOWN_RO: u64 = 1 << 40;
+const UNKNOWN_INCOMPAT: u64 = 1 << 41;
+
+/// Pool med txg 1 (från create) och de givna överblocken i båda ringarna.
+fn pool_with(ubs: &[Uberblock]) -> MemDevice {
+    let pool = Pool::create(MemDevice::new(BLOCKS), POOL, DEV).unwrap();
+    let g = pool.label().geometry;
+    let mut dev = pool.into_device();
+    for u in ubs {
+        put_ub(&mut dev, &g, u, (true, true));
+    }
+    dev
+}
+
+/// DFS-004: återgång till ett överblock med okänd ro_compat gör poolen skrivskyddad.
+#[test]
+fn rewind_to_read_only_txg_is_read_only() {
+    let dev = pool_with(&[ub(2, UNKNOWN_RO, 0, 0), ub(3, 0, 0, 0)]);
+    let (mut pool, _) = Pool::open(dev).unwrap();
+    assert_eq!(pool.mode(), MountMode::ReadWrite);
+    pool.rewind(2).unwrap();
+    assert_eq!(pool.txg(), 2);
+    assert_eq!(pool.mode(), MountMode::ReadOnly);
+    assert_eq!(pool.check_writable(), Err(PoolError::ReadOnly));
+    assert_eq!(pool.commit(None), Err(PoolError::ReadOnly));
+    assert!(pool.device_mut().is_err());
+}
+
+/// DFS-004: är det nyaste överblocket skrivskyddat (nyare kod har skrivit poolen) blir poolen
+/// inte skrivbar av att gå tillbaka till ett äldre, skrivbart överblock.
+#[test]
+fn rewind_never_gains_write_access() {
+    let dev = pool_with(&[ub(2, 0, 0, 0), ub(3, UNKNOWN_RO, 0, 0)]);
+    let (mut pool, _) = Pool::open(dev).unwrap();
+    assert_eq!(pool.mode(), MountMode::ReadOnly);
+    pool.rewind(2).unwrap();
+    assert_eq!(pool.mode(), MountMode::ReadOnly);
+    assert_eq!(pool.commit(None), Err(PoolError::ReadOnly));
+}
+
+/// Ett överblock med okänd incompat-funktion (bara nyare kod kan skriva det). `encode` vägrar,
+/// så bitarna sätts i den kodade formen och checksumman räknas om.
+fn put_unsupported_ub(dev: &mut impl BlockDevice, g: &Geometry, txg: u64) {
+    let mut b = ub(txg, 0, 0, 0).encode().unwrap();
+    b[56..64].copy_from_slice(&UNKNOWN_INCOMPAT.to_le_bytes());
+    let sum = sha384(&b[..CHECKSUM_OFFSET]);
+    b[CHECKSUM_OFFSET..].copy_from_slice(&sum);
+    let slot = Uberblock::slot_for(txg) as u64;
+    dev.write(g.ring_a.start + slot, &b).unwrap();
+    dev.write(g.ring_b.start + slot, &b).unwrap();
+}
+
+/// DFS-004: är det nyaste överblocket skrivet med okända incompat-funktioner monteras poolen
+/// inte alls. Tidigare räknades det som skadat, och monteringen valde ett äldre och kunde sedan
+/// skriva över den nyare kodens transaktion med samma nummer.
+#[test]
+fn newest_unsupported_uberblock_refuses_mount() {
+    let pool = Pool::create(MemDevice::new(BLOCKS), POOL, DEV).unwrap();
+    let g = pool.label().geometry;
+    let mut dev = pool.into_device();
+    put_ub(&mut dev, &g, &ub(2, 0, 0, 0), (true, true));
+    put_unsupported_ub(&mut dev, &g, 3);
+    assert!(matches!(
+        Pool::open(dev),
+        Err(PoolError::Format(FormatError::UnsupportedFeatures { .. }))
+    ));
+}
+
+/// DFS-004: ett äldre sådant överblock går inte att följa, så det går inte att veta vilka block
+/// det använder: bara läsning, och det är aldrig ett mål för återgång.
+#[test]
+fn older_unsupported_uberblock_makes_pool_read_only() {
+    let pool = Pool::create(MemDevice::new(BLOCKS), POOL, DEV).unwrap();
+    let g = pool.label().geometry;
+    let mut dev = pool.into_device();
+    put_unsupported_ub(&mut dev, &g, 2);
+    put_ub(&mut dev, &g, &ub(3, 0, 0, 0), (true, true));
+    let (mut pool, report) = Pool::open(dev).unwrap();
+    assert_eq!(pool.txg(), 3);
+    assert_eq!(report.unsupported_txgs, 1);
+    assert_eq!(pool.mode(), MountMode::ReadOnly);
+    assert!(pool.ring().iter().all(|u| u.txg != 2));
+    assert_eq!(pool.rewind(2), Err(PoolError::BadRewind));
+    assert_eq!(pool.commit(None), Err(PoolError::ReadOnly));
+}
+
+/// DFS-005: två giltiga, olika överblock för samma txg. Ingetdera väljs, oavsett ordning, och
+/// numret återanvänds inte.
+#[test]
+fn conflicting_uberblocks_are_never_chosen() {
+    for swap in [false, true] {
+        let pool = Pool::create(MemDevice::new(BLOCKS), POOL, DEV).unwrap();
+        let g = pool.label().geometry;
+        let mut dev = pool.into_device();
+        put_ub(&mut dev, &g, &ub(2, 0, 0, 0), (true, true));
+        let (x, y) = (ub(3, 0, 0, 0), ub(3, 0, 0, 1)); // skiljer sig bara i compat
+        let (a, b) = if swap { (y, x) } else { (x, y) };
+        put_ub(&mut dev, &g, &a, (true, false));
+        put_ub(&mut dev, &g, &b, (false, true));
+        let (mut pool, report) = Pool::open(dev).unwrap();
+        assert_eq!(pool.txg(), 2, "swap={swap}");
+        assert_eq!(report.conflicting_txgs, 1);
+        assert!(pool.ring().iter().all(|u| u.txg != 3));
+        assert_eq!(pool.next_txg(), 4);
+        assert_eq!(pool.commit(None), Ok(4));
+        let (pool, report) = Pool::open(pool.into_device()).unwrap();
+        assert_eq!((pool.txg(), report.conflicting_txgs), (4, 1));
+    }
+}
+
+/// DFS-005 hela vägen, utan handskrivna överblock: txg 3 går inte att läsa vid en montering
+/// (tillfälligt läsfel i båda ringarna), så nästa bekräftelse får också nummer 3. Den skrivs
+/// till ring A men skrivningen till ring B misslyckas. Efter ommontering finns två giltiga,
+/// olika överblock för txg 3: det gamla bekräftade i ring B och det nya obekräftade i ring A.
+/// Tidigare valdes det som lästes först (ring A). Nu väljs ingetdera.
+#[test]
+fn conflict_from_transient_read_error_and_failed_commit() {
+    let pool = Pool::create(MemDevice::new(BLOCKS), POOL, DEV).unwrap();
+    let g = pool.label().geometry;
+    let (mut pool, _) = Pool::open(FaultDevice::new(pool.into_device())).unwrap();
+    pool.commit(None).unwrap(); // 2
+    pool.commit(None).unwrap(); // 3
+    let mut dev = pool.into_device();
+    dev.fail_reads(g.ring_a.start + 3);
+    dev.fail_reads(g.ring_b.start + 3);
+    dev.fail_writes(g.ring_b.start + 3);
+    let (mut pool, _) = Pool::open(dev).unwrap();
+    assert_eq!(pool.txg(), 2);
+    let ptr = write_data(&mut pool, 3).unwrap();
+    assert!(matches!(pool.commit(Some(ptr)), Err(PoolError::Io(_))));
+    let mut dev = pool.into_device();
+    dev.clear();
+    let (pool, report) = Pool::open(dev).unwrap();
+    assert_eq!(report.conflicting_txgs, 1);
+    assert_eq!(pool.txg(), 2, "varken den gamla eller den nya txg 3");
+    assert_eq!(pool.next_txg(), 4);
 }

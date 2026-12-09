@@ -142,6 +142,31 @@ bekräftad. Misslyckas någon skrivning får inget mer skrivas förrän poolen m
 i etiketten måste vara enhetens storlek. Läs alla 64 ringplatser, hoppa över tomma, skadade och
 sådana med annan `pool_uuid`, och välj det giltiga överblocket med högst `txg`.
 
+**Motstridiga överblock (DFS-005).** Finns två giltiga överblock med samma `txg` men olika innehåll
+väljs ingetdera, oavsett i vilken ordning de lästes: checksumman visar bara att båda skrivits
+avsiktligt, inte vilket som är rätt. Transaktionen hoppas över som om den vore skadad, och
+monteringen tar den högsta entydiga. Numret räknas ändå som sett, så nästa transaktion får ett
+högre och ersätter aldrig någotdera. Det är säkert, eftersom block återanvänds först när ringen
+inte längre kan ge tillbaka en transaktion som använder dem (Ledigt utrymme). Det kan uppstå efter
+ett skrivfel mellan ring A och B följt av en ny montering som inte såg numret, eller på en
+manipulerad disk. Att undersöka båda träden skulle inte hjälpa när båda är hela.
+
+**Återgång (DFS-004).** Om det valda överblockets träd är trasigt går monteringen tillbaka till
+det senaste äldre överblocket i ringen vars träd är helt. Monteringsläget räknas om för målet
+innan något ändras: okända `incompat`-funktioner i målet ger fel och ingen återgång, och läget
+blir det striktaste av målets och det nyaste entydiga överblockets. Har nyare kod skrivit poolen
+med funktioner som den här koden bara kan läsa, får en återgång alltså inte göra poolen
+skrivbar: nästa bekräftelse skulle annars ersätta den kodens transaktioner. Lagning av trasiga
+kopior vid läsning är en skrivning och görs bara när poolen får skrivas (DFS-006).
+
+**Okända `incompat`-funktioner (DFS-004).** Ett överblock som är giltigt i allt utom att det
+använder `incompat`-funktioner som koden inte känner till är skrivet av nyare kod. Det räknas som
+sett (numret återanvänds aldrig) men används aldrig. Är det det nyaste entydiga överblocket
+monteras poolen inte alls. Är det äldre monteras poolen bara för läsning: dess träd går inte att
+följa, så det går inte att veta vilka block det använder, och en skrivning kunde förstöra dem.
+Tidigare räknades ett sådant överblock som skadat, och monteringen kunde välja ett äldre och
+sedan skriva en transaktion med samma nummer som den nyare koden.
+
 ## Trädnod
 
 Ett B-träd med nyckel `u64` och värde på högst 1 024 byte. Varje nod är ett block (4 096 byte)
