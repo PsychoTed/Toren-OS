@@ -1,0 +1,16 @@
+# Resursbudget för de automatiska testerna (tests/run.sh).
+#
+# namn          förra_versionen  gräns   (KiB)
+#
+# kernel_kib    kärnans avbild i minnet (ELF-segmenten, sidavrundade)
+# ram_used_kib  fysiskt minne kärnan tagit från allokatorn i vila efter
+#               uppstart (heap, sidtabeller, stackar), 512 MiB RAM, en kärna
+#
+# Testet underkänns om ett värde går över gränsen. Gränsen höjs bara medvetet,
+# i samma commit som ändringen och med motivering i CHANGELOG.md.
+# "förra_versionen" uppdateras vid varje release.
+# Förra versionen = 0.2.1. ram_used_kib för 0.2.1 är mätt med testläget, som inte
+# allokerar något före mätningen. Gränserna för 0.3 är +10 % och höjs per PR
+# om en ny funktion motiverar det.
+kernel_kib      336    370
+ram_used_kib    1244   1370

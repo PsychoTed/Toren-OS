@@ -1,0 +1,225 @@
+//! Självtester. Samma tester körs av skalets `selftest` och av testläget
+//! (`test=selftest` på bootraden, se `test.rs`), så att det som testas
+//! automatiskt är exakt det som användaren kan köra för hand.
+//!
+//! Här finns också felen som `crash` och testläget framkallar med flit.
+
+use crate::arch;
+use crate::i18n::Msg;
+
+pub struct Test {
+    /// Stabilt namn för loggar och maskinläsbar utdata. Översätts aldrig.
+    pub id: &'static str,
+    pub name: Msg,
+    pub run: fn() -> bool,
+}
+
+pub const TESTS: &[Test] = &[
+    Test { id: "frames", name: Msg::TestFrames, run: test_frames },
+    Test { id: "heap", name: Msg::TestHeap, run: test_heap },
+    Test { id: "jit", name: Msg::TestJit, run: test_jit },
+    Test { id: "wx_refuse", name: Msg::TestRefuse, run: test_refuse },
+    Test { id: "sections", name: Msg::TestSections, run: test_sections },
+    Test { id: "wx_audit", name: Msg::TestWx, run: test_audit },
+    Test { id: "hhdm_readonly", name: Msg::TestHhdm, run: test_hhdm_readonly },
+    Test { id: "alias_detection", name: Msg::TestAlias, run: test_alias_detection },
+    Test { id: "guard_pages", name: Msg::TestGuard, run: test_guard },
+    Test { id: "timer", name: Msg::TestTimer, run: test_timer },
+];
+
+fn test_audit() -> bool {
+    arch::paging::audit().ok()
+}
+
+fn test_frames() -> bool {
+    use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
+    let (_, free_before) = frame::stats();
+    let Some(p) = frame::alloc_order(3) else { return false };
+    let bytes = |p: u64| unsafe { core::slice::from_raw_parts_mut(phys_to_virt(p), (PAGE_SIZE * 8) as usize) };
+    let zeroed = bytes(p).iter().all(|&b| b == 0);
+    bytes(p).fill(0xAB);
+    frame::free_order(p, 3);
+    let Some(q) = frame::alloc_order(3) else { return false };
+    let zeroed_again = bytes(q).iter().all(|&b| b == 0);
+    frame::free_order(q, 3);
+    let (_, free_after) = frame::stats();
+    zeroed && zeroed_again && free_before == free_after
+}
+
+fn test_heap() -> bool {
+    use alloc::boxed::Box;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    let (size_before, _) = crate::mm::heap::stats();
+    let v: Vec<u64> = (0..300_000u64).collect(); // ~2.4 MB: tvingar heapen att växa
+    let sum_ok = v.iter().sum::<u64>() == 300_000 * 299_999 / 2;
+    let (size_after, _) = crate::mm::heap::stats();
+    drop(v);
+    let s = alloc::format!("{}-{}", "hej", 42);
+    let mut text = String::from("Disruption");
+    text.push_str(" OS");
+    // Nollställning vid free: läs (med flit) minnet efter att det frigjorts.
+    // De första 16 byten används av allokatorn själv för sin fria lista.
+    let b = Box::new([0xAAu8; 64]);
+    let raw = Box::into_raw(b) as *const u8;
+    unsafe { drop(Box::from_raw(raw as *mut [u8; 64])) };
+    let wiped = (16..64).all(|i| unsafe { core::ptr::read_volatile(raw.add(i)) } == 0);
+    sum_ok && size_after > size_before && s == "hej-42" && text == "Disruption OS" && wiped
+}
+
+fn test_jit() -> bool {
+    let Some(block) = crate::mm::jit::alloc(1) else { return false };
+    // x86_64: mov eax, 42 ; ret
+    #[cfg(target_arch = "x86_64")]
+    let code: &[u8] = &[0xB8, 42, 0, 0, 0, 0xC3];
+    #[cfg(not(target_arch = "x86_64"))]
+    let code: &[u8] = &[];
+    block.write(0, code);
+    let rights_ok = arch::paging::page_rights(block.rw as u64) == Some((true, false))
+        && arch::paging::page_rights(block.rx as u64) == Some((false, true));
+    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx) };
+    let ran = f() == 42;
+    crate::mm::jit::free(block);
+    rights_ok && ran
+}
+
+/// Kärnkodens fysiska sidor får inte vara skrivbara via HHDM (fysisk W^X).
+fn test_hhdm_readonly() -> bool {
+    let code = test_hhdm_readonly as *const () as u64;
+    let Some((phys, _)) = arch::paging::translate(code) else { return false };
+    let alias = crate::mm::phys_to_virt(phys) as u64;
+    matches!(arch::paging::page_rights(alias), Some((false, false)) | None)
+}
+
+/// Granskningen ska upptäcka en avsiktlig dubbelmappning, och den ska vara
+/// borta när JIT-blocket frigjorts.
+fn test_alias_detection() -> bool {
+    let Some(block) = crate::mm::jit::alloc(1) else { return false };
+    let during = arch::paging::audit();
+    crate::mm::jit::free(block);
+    let after = arch::paging::audit();
+    during.jit_aliases > 0 && during.physical_wx == 0 && after.jit_aliases == 0 && after.ok()
+}
+
+fn test_refuse() -> bool {
+    use crate::mm::{MapError, MapFlags, frame, slot_base};
+    let Some(p) = frame::alloc() else { return false };
+    let wx = MapFlags { write: true, exec: true, ..MapFlags::READ };
+    let r = arch::paging::map(slot_base(crate::mm::SLOT_JIT_RW) - 0x1000, p, 4096, wx);
+    frame::free(p);
+    matches!(r, Err(MapError::WriteAndExecute))
+}
+
+static TEST_DATA: crate::sync::Mutex<u32> = crate::sync::Mutex::new(7);
+static TEST_CONST: [u8; 4] = *b"W^X!";
+
+fn test_sections() -> bool {
+    let code = test_sections as *const () as u64;
+    let rodata = TEST_CONST.as_ptr() as u64;
+    let data = &TEST_DATA as *const _ as u64;
+    arch::paging::page_rights(code) == Some((false, true))
+        && arch::paging::page_rights(rodata) == Some((false, false))
+        && arch::paging::page_rights(data) == Some((true, false))
+}
+
+fn test_guard() -> bool {
+    let heap_guard = crate::mm::heap::base() - crate::mm::PAGE_SIZE;
+    let stack_guard = crate::mm::stack::first_guard();
+    arch::paging::translate(heap_guard).is_none()
+        && crate::mm::heap::is_guard(heap_guard)
+        && stack_guard.map(|g| arch::paging::translate(g).is_none()).unwrap_or(false)
+}
+
+fn test_timer() -> bool {
+    let t0 = crate::time::ticks();
+    crate::time::sleep_ms(50);
+    crate::time::ticks() > t0
+}
+
+// ---- Avsiktliga fel ----
+
+/// Ett fel som `crash` och testläget kan framkalla.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Crash {
+    /// Ogiltig instruktion.
+    Ud,
+    /// Skriv till kärnans egen kod: stoppas av W^X.
+    Wx,
+    /// Skriv till kärnkoden via HHDM-aliaset: stoppas av fysisk W^X.
+    Hhdm,
+    /// Kör data: stoppas av NX.
+    Nx,
+    /// Läs nära adress noll: första sidan är aldrig mappad.
+    Null,
+    /// Oändlig rekursion: stoppas av stackens skyddssida.
+    Stack,
+}
+
+/// Vilket fel kärnan ska rapportera för en framkallad krasch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Expected {
+    /// CPU-undantag med det här numret.
+    Vector(u64),
+    /// Sidfel (eller dubbelfel på skyddssida) med den här förklaringen.
+    Reason(Msg),
+}
+
+impl Crash {
+    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Crash::Ud => "ud",
+            Crash::Wx => "wx",
+            Crash::Hhdm => "hhdm",
+            Crash::Nx => "nx",
+            Crash::Null => "null",
+            Crash::Stack => "stack",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Crash> {
+        Crash::ALL.iter().copied().find(|c| c.code() == code)
+    }
+
+    pub fn expected(self) -> Expected {
+        match self {
+            Crash::Ud => Expected::Vector(6),
+            Crash::Wx | Crash::Hhdm => Expected::Reason(Msg::FaultWrite),
+            Crash::Nx => Expected::Reason(Msg::FaultExec),
+            Crash::Null => Expected::Reason(Msg::FaultNull),
+            Crash::Stack => Expected::Reason(Msg::FaultGuardStack),
+        }
+    }
+}
+
+#[allow(unconditional_recursion)]
+fn recurse(depth: u64) -> u64 {
+    let buf = core::hint::black_box([depth; 64]);
+    recurse(depth + 1) + buf[0]
+}
+
+/// Framkalla felet. Kommer normalt inte tillbaka: undantagshanteraren tar över.
+pub fn trigger(crash: Crash) {
+    match crash {
+        Crash::Wx => unsafe { core::ptr::write_volatile(trigger as *const () as *mut u8, 0xC3) },
+        Crash::Hhdm => {
+            let code = trigger as *const () as u64;
+            if let Some((phys, _)) = arch::paging::translate(code) {
+                unsafe { core::ptr::write_volatile(crate::mm::phys_to_virt(phys), 0xC3) };
+            }
+        }
+        Crash::Nx => {
+            let code = alloc::vec![0xC3u8; 16];
+            let f: extern "C" fn() = unsafe { core::mem::transmute(code.as_ptr()) };
+            f();
+        }
+        Crash::Null => unsafe {
+            core::ptr::read_volatile(core::hint::black_box(0x10usize) as *const u64);
+        },
+        Crash::Stack => {
+            core::hint::black_box(recurse(0));
+        }
+        Crash::Ud => arch::trigger_exception(),
+    }
+}

@@ -11,6 +11,7 @@ fn take_console() {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    crate::test::on_panic(info);
     take_console();
     println!();
     cprint!(Color::Red, "{}\n", t(Msg::KernelPanic));
@@ -71,8 +72,11 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     if f.vector == 14 || f.vector == 8 {
         let addr = arch::read_fault_address();
         println!("{} {:#018x}", t(Msg::PageFaultAddr), addr);
-        cprint!(Color::Yellow, "{}\n", t(fault_reason(f.vector, f.error, addr)));
+        let reason = fault_reason(f.vector, f.error, addr);
+        cprint!(Color::Yellow, "{}\n", t(reason));
+        crate::test::on_exception(f.vector, Some(reason));
     }
+    crate::test::on_exception(f.vector, None);
     println!("{}", t(Msg::Halted));
     arch::halt()
 }

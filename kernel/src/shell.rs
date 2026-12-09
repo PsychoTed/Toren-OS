@@ -660,172 +660,28 @@ fn cmd_acpi(_: &str) {
     }
 }
 
-fn check(name: Msg, ok: bool, passed: &mut u32, total: &mut u32) {
-    *total += 1;
-    label(t(name), 56);
-    if ok {
-        *passed += 1;
-        cprint!(Color::Green, "{}\n", t(Msg::Pass));
-    } else {
-        cprint!(Color::Red, "{}\n", t(Msg::Fail));
-    }
-}
-
-fn test_frames() -> bool {
-    use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
-    let (_, free_before) = frame::stats();
-    let Some(p) = frame::alloc_order(3) else { return false };
-    let bytes = |p: u64| unsafe { core::slice::from_raw_parts_mut(phys_to_virt(p), (PAGE_SIZE * 8) as usize) };
-    let zeroed = bytes(p).iter().all(|&b| b == 0);
-    bytes(p).fill(0xAB);
-    frame::free_order(p, 3);
-    let Some(q) = frame::alloc_order(3) else { return false };
-    let zeroed_again = bytes(q).iter().all(|&b| b == 0);
-    frame::free_order(q, 3);
-    let (_, free_after) = frame::stats();
-    zeroed && zeroed_again && free_before == free_after
-}
-
-fn test_heap() -> bool {
-    use alloc::boxed::Box;
-    use alloc::string::String;
-    use alloc::vec::Vec;
-    let (size_before, _) = crate::mm::heap::stats();
-    let v: Vec<u64> = (0..300_000u64).collect(); // ~2.4 MB: tvingar heapen att växa
-    let sum_ok = v.iter().sum::<u64>() == 300_000 * 299_999 / 2;
-    let (size_after, _) = crate::mm::heap::stats();
-    drop(v);
-    let s = alloc::format!("{}-{}", "hej", 42);
-    let mut text = String::from("Disruption");
-    text.push_str(" OS");
-    // Nollställning vid free: läs (med flit) minnet efter att det frigjorts.
-    // De första 16 byten används av allokatorn själv för sin fria lista.
-    let b = Box::new([0xAAu8; 64]);
-    let raw = Box::into_raw(b) as *const u8;
-    unsafe { drop(Box::from_raw(raw as *mut [u8; 64])) };
-    let wiped = (16..64).all(|i| unsafe { core::ptr::read_volatile(raw.add(i)) } == 0);
-    sum_ok && size_after > size_before && s == "hej-42" && text == "Disruption OS" && wiped
-}
-
-fn test_jit() -> bool {
-    let Some(block) = crate::mm::jit::alloc(1) else { return false };
-    // x86_64: mov eax, 42 ; ret
-    #[cfg(target_arch = "x86_64")]
-    let code: &[u8] = &[0xB8, 42, 0, 0, 0, 0xC3];
-    #[cfg(not(target_arch = "x86_64"))]
-    let code: &[u8] = &[];
-    block.write(0, code);
-    let rights_ok = arch::paging::page_rights(block.rw as u64) == Some((true, false))
-        && arch::paging::page_rights(block.rx as u64) == Some((false, true));
-    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx) };
-    let ran = f() == 42;
-    crate::mm::jit::free(block);
-    rights_ok && ran
-}
-
-/// Kärnkodens fysiska sidor får inte vara skrivbara via HHDM (fysisk W^X).
-fn test_hhdm_readonly() -> bool {
-    let code = test_hhdm_readonly as *const () as u64;
-    let Some((phys, _)) = arch::paging::translate(code) else { return false };
-    let alias = crate::mm::phys_to_virt(phys) as u64;
-    matches!(arch::paging::page_rights(alias), Some((false, false)) | None)
-}
-
-/// Granskningen ska upptäcka en avsiktlig dubbelmappning, och den ska vara
-/// borta när JIT-blocket frigjorts.
-fn test_alias_detection() -> bool {
-    let Some(block) = crate::mm::jit::alloc(1) else { return false };
-    let during = arch::paging::audit();
-    crate::mm::jit::free(block);
-    let after = arch::paging::audit();
-    during.jit_aliases > 0 && during.physical_wx == 0 && after.jit_aliases == 0 && after.ok()
-}
-
-fn test_refuse() -> bool {
-    use crate::mm::{MapError, MapFlags, frame, slot_base};
-    let Some(p) = frame::alloc() else { return false };
-    let wx = MapFlags { write: true, exec: true, ..MapFlags::READ };
-    let r = arch::paging::map(slot_base(crate::mm::SLOT_JIT_RW) - 0x1000, p, 4096, wx);
-    frame::free(p);
-    matches!(r, Err(MapError::WriteAndExecute))
-}
-
-static TEST_DATA: crate::sync::Mutex<u32> = crate::sync::Mutex::new(7);
-static TEST_CONST: [u8; 4] = *b"W^X!";
-
-fn test_sections() -> bool {
-    let code = test_sections as *const () as u64;
-    let rodata = TEST_CONST.as_ptr() as u64;
-    let data = &TEST_DATA as *const _ as u64;
-    arch::paging::page_rights(code) == Some((false, true))
-        && arch::paging::page_rights(rodata) == Some((false, false))
-        && arch::paging::page_rights(data) == Some((true, false))
-}
-
-fn test_guard() -> bool {
-    let heap_guard = crate::mm::heap::base() - crate::mm::PAGE_SIZE;
-    let stack_guard = crate::mm::stack::first_guard();
-    arch::paging::translate(heap_guard).is_none()
-        && crate::mm::heap::is_guard(heap_guard)
-        && stack_guard.map(|g| arch::paging::translate(g).is_none()).unwrap_or(false)
-}
-
-fn test_timer() -> bool {
-    let t0 = crate::time::ticks();
-    crate::time::sleep_ms(50);
-    crate::time::ticks() > t0
-}
-
 fn cmd_selftest(_: &str) {
-    let (mut passed, mut total) = (0, 0);
-    check(Msg::TestFrames, test_frames(), &mut passed, &mut total);
-    check(Msg::TestHeap, test_heap(), &mut passed, &mut total);
-    check(Msg::TestJit, test_jit(), &mut passed, &mut total);
-    check(Msg::TestRefuse, test_refuse(), &mut passed, &mut total);
-    check(Msg::TestSections, test_sections(), &mut passed, &mut total);
-    check(Msg::TestWx, arch::paging::audit().ok(), &mut passed, &mut total);
-    check(Msg::TestHhdm, test_hhdm_readonly(), &mut passed, &mut total);
-    check(Msg::TestAlias, test_alias_detection(), &mut passed, &mut total);
-    check(Msg::TestGuard, test_guard(), &mut passed, &mut total);
-    check(Msg::TestTimer, test_timer(), &mut passed, &mut total);
-    let color = if passed == total { Color::Green } else { Color::Red };
-    cprint!(color, "{}/{} {}\n", passed, total, t(Msg::TestSummary));
-}
-
-#[allow(unconditional_recursion)]
-fn recurse(depth: u64) -> u64 {
-    let buf = core::hint::black_box([depth; 64]);
-    recurse(depth + 1) + buf[0]
+    let tests = crate::selftest::TESTS;
+    let mut passed = 0;
+    for test in tests {
+        label(t(test.name), 56);
+        if (test.run)() {
+            passed += 1;
+            cprint!(Color::Green, "{}\n", t(Msg::Pass));
+        } else {
+            cprint!(Color::Red, "{}\n", t(Msg::Fail));
+        }
+    }
+    let color = if passed == tests.len() { Color::Green } else { Color::Red };
+    cprint!(color, "{}/{} {}\n", passed, tests.len(), t(Msg::TestSummary));
 }
 
 fn cmd_crash(args: &str) {
+    use crate::selftest::Crash;
     cprint!(Color::Yellow, "{}\n", t(Msg::CrashWarn));
-    match args {
-        // Skriv till kärnans egen kod: stoppas av W^X (koden är skrivskyddad).
-        "wx" => unsafe { core::ptr::write_volatile(cmd_crash as *const () as *mut u8, 0xC3) },
-        // Skriv till kärnkoden via HHDM-aliaset (samma fysiska minne, annan
-        // adress): stoppas av fysisk W^X, aliaset är skrivskyddat.
-        "hhdm" => {
-            let code = cmd_crash as *const () as u64;
-            if let Some((phys, _)) = arch::paging::translate(code) {
-                cprint!(Color::Dim, "{}\n", t(Msg::FaultAlias));
-                unsafe { core::ptr::write_volatile(crate::mm::phys_to_virt(phys), 0xC3) };
-            }
-        }
-        // Kör data: stoppas av NX.
-        "nx" => {
-            let code = alloc::vec![0xC3u8; 16];
-            let f: extern "C" fn() = unsafe { core::mem::transmute(code.as_ptr()) };
-            f();
-        }
-        // Läs från adress nära noll: första sidan är aldrig mappad.
-        "null" => unsafe {
-            core::ptr::read_volatile(core::hint::black_box(0x10usize) as *const u64);
-        },
-        // Oändlig rekursion: stoppas av stackens skyddssida.
-        "stack" => {
-            core::hint::black_box(recurse(0));
-        }
-        _ => arch::trigger_exception(),
+    let crash = Crash::from_code(args).unwrap_or(Crash::Ud);
+    if crash == Crash::Hhdm {
+        cprint!(Color::Dim, "{}\n", t(Msg::FaultAlias));
     }
+    crate::selftest::trigger(crash);
 }

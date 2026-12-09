@@ -24,8 +24,10 @@ mod i18n;
 mod limine;
 mod mm;
 mod panic;
+mod selftest;
 mod shell;
 mod sync;
+mod test;
 mod time;
 
 use console::Color;
@@ -58,10 +60,14 @@ extern "C" fn kmain2() -> ! {
     let acpi = acpi::init();
     arch::init_late(&acpi);
     banner();
+    if test::active() {
+        test::run()
+    }
     shell::run()
 }
 
 /// Läser inställningar från kärnans kommandorad, t.ex. `lang=sv keymap=se`.
+/// `test=<fall>` startar testläget (se `test.rs`).
 /// Standard när inget anges: engelska och amerikanskt tangentbord.
 /// (Senare: en konfigurationsfil som installationsprogrammet skriver.)
 fn apply_boot_settings() {
@@ -78,6 +84,7 @@ fn apply_boot_settings() {
                     arch::set_keymap(k);
                 }
             }
+            Some(("test", v)) => test::set(v),
             _ => {}
         }
     }

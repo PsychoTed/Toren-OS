@@ -10,6 +10,7 @@
 //! - `poll_input() -> Option<Key>`  läs tangentbord/seriell port utan att blockera
 //! - `halt() -> !`              stoppa CPU:n för gott
 //! - `reboot() -> !`, `poweroff() -> !`
+//! - `exit_emulator(u8)`         avsluta QEMU med testutfall (testläget)
 //! - `rtc() -> Option<DateTime>`  realtidsklockan
 //! - `cpu_model(&mut [u8; 48]) -> &str`
 //! - `set_keymap(Keymap)`, `keymap() -> Keymap`

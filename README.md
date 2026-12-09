@@ -76,6 +76,7 @@ make run          # QEMU-fönster, BIOS-boot
 make run-uefi     # QEMU-fönster, UEFI-boot (OVMF)
 make run-serial   # ingen grafik: din terminal blir systemets konsol (Ctrl+A X avslutar)
 make check-arm    # kontrollerar att kärnan kompilerar för aarch64
+make test         # automatiska tester i QEMU, BIOS + UEFI (docs/TESTING.md)
 ```
 
 `make` hämtar Limines färdiga binärer (gren `v11.x-binary`) till `vendor/limine` första gången.

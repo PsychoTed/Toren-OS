@@ -145,6 +145,12 @@ pub fn halt() -> ! {
     }
 }
 
+/// Avsluta QEMU med en utfallskod via enheten `isa-debug-exit` på port 0xF4
+/// (bara testläget, se `test.rs`). Utan enheten händer ingenting.
+pub fn exit_emulator(code: u8) {
+    unsafe { port::outb(0xF4, code) };
+}
+
 pub fn reboot() -> ! {
     unsafe {
         // Be tangentbordskretsen pulsa reset-linjen.
