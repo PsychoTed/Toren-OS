@@ -142,6 +142,21 @@ bekräftad. Misslyckas någon skrivning får inget mer skrivas förrän poolen m
 i etiketten måste vara enhetens storlek. Läs alla 64 ringplatser, hoppa över tomma, skadade och
 sådana med annan `pool_uuid`, och välj det giltiga överblocket med högst `txg`.
 
+## Ledigt utrymme
+
+Format v0 lagrar **ingen** karta över ledigt utrymme. Ett block i dataområdet är upptaget om det
+går att nå från något giltigt överblock i ringarna för poolen, annars ledigt. Allokatorn byggs upp
+så vid montering. Det kan aldrig bli inkonsekvent med träden, men kostar en genomgång av träden;
+beständiga utrymmeskartor kan komma som funktionsflagga när pooler blir stora.
+
+Regler som en skrivande implementation måste följa:
+
+- Ett block som frigörs i transaktion `T` (den första vars träd inte pekar på det) får skrivas
+  över eller kastas (TRIM) först när transaktion `T + 32` är bekräftad. Då finns inget överblock
+  kvar i ringen som kan peka på det, så monteringen kan alltid falla tillbaka på en äldre
+  transaktion om den senaste är skadad.
+- Ett block som kastas med TRIM får inte allokeras förrän kastet är gjort.
+
 ## Funktionsflaggor
 
 Tre bitmängder, som i ext4:

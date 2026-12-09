@@ -5,6 +5,18 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### DFS: utrymmesallokering (steg 4)
+- `dfs::space::Allocator`: sammanhängande områden, next-fit (block som skrivs tillsammans hamnar
+  i följd: sekventiella skrivningar och mindre fragmentering), sammanslagning av lediga områden.
+- Ingen karta över ledigt utrymme på disken: allokatorn byggs vid montering från det som går att nå
+  från ringens överblock (`from_reachable`), nytt avsnitt "Ledigt utrymme" i DFS_FORMAT.md.
+- **Fördröjd återanvändning:** frigjorda block återanvänds först efter 32 bekräftade transaktioner,
+  så att monteringen säkert kan falla tillbaka på en äldre transaktion (kravet från steg 3).
+- **TRIM:** släppta block går via en TRIM-kö och blir allokerbara först när kön hämtats.
+- `Extent` kan inte kopieras eller skapas utanför allokatorn; frigöring av pekare från disken
+  kontrolleras mot allokatorns tillstånd (dubbelfrigöring avvisas).
+- Tester (`dfs/tests/space.rs`, 7 st.) mot en modell med ett tillstånd per block.
+
 ### DFS: granskningsfynd DFS-001–003
 - **DFS-001:** blockpekarens två kopior får inte överlappa på samma enhet. Tidigare jämfördes bara
   startblocken, så 100–103 och 102–105 godtogs. Nu jämförs hela intervallen

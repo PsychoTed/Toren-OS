@@ -248,6 +248,13 @@ snäll simulator skulle annars låta filsystemets tester gå igenom utan att bev
 Testerna är kontrollerade med avsiktliga fel: utan första flush i bekräftelsen, eller utan
 nollställningen av etiketterna, fäller de.
 
+**Utrymmesallokeringen** (`dfs/tests/space.rs`): slumpade allokeringar, frigöringar (även av
+pekare från disken), bekräftelser och TRIM jämförs efter varje steg med en modell med ett
+tillstånd per block: exakt samma lediga områden, aldrig överlappande allokeringar, frigjorda block
+tillbaka exakt efter 32 bekräftade transaktioner, block i TRIM-kön aldrig allokerbara. Dessutom
+dubbelfrigöring, fel ordning, ombyggnad vid montering och att allokeringar i följd ligger i följd.
+Kontrollerat med avsiktliga fel (för kort fördröjning, ingen sammanslagning): testerna fäller.
+
 Kvar: miljontals slumpade operationer, fulla diskar och korrupta block i träd, när träd och
 allokering finns.
 
