@@ -29,7 +29,13 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (31 st., inklusive JIT-blockens ägarskap och `map_phys`
+- `test=selftest` kör alla självtester (36 st., inklusive användarläge: ett program som gör
+  systemanrop och kontrollerar att registren bevaras, ett som bara snurrar och måste avbrytas av
+  timern i ring 3, tio program som gör fel (privilegierade instruktioner, I/O-port, `int 0x20`,
+  kärnminne, skrivning till egen kod, körning på stacken, ogiltig instruktion, SSE och x87) och ska
+  avslutas med exakt rätt undantag medan kärnan fortsätter, ett systemanrop på användarhalvans sista
+  byte (icke-kanonisk returadress), två program per kärna samtidigt, och egna IST-stackar för
+  dubbelfel, NMI och maskinkontroll på varje kärna (DOS-025); vidare JIT-blockens ägarskap och `map_phys`
   med felinjektion (DOS-016, DOS-017), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
   escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
   ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
@@ -40,7 +46,8 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   slab-sidorna), antal trådar och antal stackar. Minsta skillnad ger underkänt. Kontrollerat att en
   avsiktligt läckt `Box<u64>` (8 byte) fälls.
 - **Händelsekontroll:** om någon händelse med allvarlighet `warning` eller högre har loggats under
-  uppstart och självtest blir det underkänt. Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
+  uppstart och självtest blir det underkänt. Undantag: `USER_FAULT` från programmen som gör fel med
+  flit, men exakt lika många som självtestet framkallat. Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
   skydd) och `-cpu qemu64` (utan SMEP, SMAP, UMIP och RDRAND). Raden `TEST: cpu` visar vilka skydd
   som faktiskt var på.
 - `test=crash:<typ>` framkallar ett fel. Godkänt bara om undantagshanteraren fångar **exakt** det
@@ -58,6 +65,9 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   avbrotten och svarar aldrig, kärna 0 avmappar en sida. Godkänt bara om shootdownen ger upp med
   `tlb_shootdown_timeout`, masken är exakt kärna 1, och kärnan stoppas (sidan frigörs aldrig).
   Alla krasch- och panikfall skriver också `TEST: panic_stop stopped=N expected=M`.
+- `smap` och `smep` (BIOS, `-cpu max`): en kärntråd i en adressrymd med en användarsida läser
+  respektive anropar den. Godkänt bara om sidfelet har förklaringen `user_access` respektive
+  `user_exec`.
 - `test=ap_alloc_fail` (fallet `ap-alloc-fail`, 4 kärnor, DOS-023): felinjektion när första AP:ns
   IST-stack ska allokeras. Godkänt om just den kärnan parkerats, de andra startat med index utan hål,
   inget index registrerats utan kärna, och stacken lämnats tillbaka. Varje testkörning kontrollerar
@@ -94,7 +104,8 @@ tillväxten i CHANGELOG. Över den hårda: underkänt. Den hårda höjs bara med
 arkitekturbeslut. Utan gräns (`-`) mäts och visas värdet bara.
 
 **Princip:** budgeten får aldrig motivera att säkerhetskontroller, minnesvalidering, korrekt
-synkronisering eller nödvändig felhantering tas bort. Den ska motverka onödig komplexitet, inte
+synkronisering eller nödvändig felhantering tas bort, eller att systemets prestanda offras (John,
+2026-12-09: maximal hastighet är lika viktig som säkerheten). Den ska motverka onödig komplexitet, inte
 nödvändig funktionalitet. En liten binär är inte automatiskt en effektiv kärna (statiska tabeller
 kan flyttas till heapen utan att minnet minskar), därför mäts RAM lika noga som binären.
 

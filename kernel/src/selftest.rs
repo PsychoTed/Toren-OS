@@ -35,6 +35,11 @@ pub const TESTS: &[Test] = &[
     Test { id: "map_phys", name: Msg::TestMapPhys, run: test_map_phys },
     Test { id: "address_space", name: Msg::TestAddressSpace, run: test_address_space },
     Test { id: "address_space_smp", name: Msg::TestAddressSpaceSmp, run: test_address_space_smp },
+    Test { id: "ist_stacks", name: Msg::TestIst, run: crate::usertest::test_ist },
+    Test { id: "user_mode", name: Msg::TestUserMode, run: crate::usertest::test_user_mode },
+    Test { id: "user_preempt", name: Msg::TestUserPreempt, run: crate::usertest::test_user_preempt },
+    Test { id: "user_faults", name: Msg::TestUserFaults, run: crate::usertest::test_user_faults },
+    Test { id: "user_smp", name: Msg::TestUserSmp, run: crate::usertest::test_user_smp },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "smp", name: Msg::TestSmp, run: test_smp },
@@ -589,7 +594,7 @@ fn test_address_space_smp() -> bool {
 /// kärnans tabeller lämnar aldrig tillbaka sidor, så de kan växa under ett
 /// test utan att något läckt; summan ändras bara om sidor försvinner någon
 /// annanstans (eller kommer tillbaka från en rymd).
-fn kept_frames() -> u64 {
+pub(crate) fn kept_frames() -> u64 {
     let (_, free) = crate::mm::frame::stats();
     free + crate::mm::heap::stats().0 / crate::mm::PAGE_SIZE + arch::paging::stats().0
 }
@@ -1097,6 +1102,10 @@ pub enum Crash {
     /// En kärna med avbrott avstängda som inte svarar på TLB-shootdown:
     /// kontrollerat stopp efter tidsgränsen, inget minne frigörs (DOS-024).
     TlbTimeout,
+    /// Kärnan läser en användarsida: stoppas av SMAP.
+    Smap,
+    /// Kärnan kör en användarsida: stoppas av SMEP.
+    Smep,
 }
 
 /// Vilket fel kärnan ska rapportera för en framkallad krasch.
@@ -1119,13 +1128,15 @@ pub fn reason_code(reason: Msg) -> &'static str {
         Msg::FaultNull => "null",
         Msg::FaultNotMapped => "not_mapped",
         Msg::FaultExec => "exec_nx",
+        Msg::FaultUserAccess => "user_access",
+        Msg::FaultUserExec => "user_exec",
         Msg::FaultWrite => "write_readonly",
         _ => "other",
     }
 }
 
 impl Crash {
-    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout];
+    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout, Crash::Smap, Crash::Smep];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -1141,6 +1152,8 @@ impl Crash {
             Crash::SwitchState => "switch_state",
             Crash::PanicSmp => "panic_smp",
             Crash::TlbTimeout => "tlb_timeout",
+            Crash::Smap => "smap",
+            Crash::Smep => "smep",
         }
     }
 
@@ -1161,6 +1174,8 @@ impl Crash {
             Crash::SwitchState => Expected::Bug(crate::panic::Bug::SwitchStateMisuse),
             Crash::PanicSmp => Expected::Bug(crate::panic::Bug::TestPanic),
             Crash::TlbTimeout => Expected::Bug(crate::panic::Bug::TlbShootdownTimeout),
+            Crash::Smap => Expected::Reason(Msg::FaultUserAccess),
+            Crash::Smep => Expected::Reason(Msg::FaultUserExec),
         }
     }
 }
@@ -1230,6 +1245,32 @@ pub fn trigger(crash: Crash) {
                 crate::sched::yield_now();
             }
             crate::panic::bug(crate::panic::Bug::TestPanic);
+        }
+        Crash::Smap | Crash::Smep => {
+            // En användarsida (läsbar och körbar, `ret`) i en egen rymd, och
+            // en kärntråd i den rymden som läser respektive anropar den.
+            use crate::mm::{MapFlags, addrspace::AddressSpace, frame};
+            const VA: u64 = 0x40_0000;
+            let Ok(space) = AddressSpace::new() else { return };
+            let Some(page) = frame::alloc() else { return };
+            // SAFETY: ny sida, bara vår, nås via HHDM.
+            unsafe { *crate::mm::phys_to_virt(page.phys()) = 0xC3 };
+            if space.map(VA, page, MapFlags::RX).is_err() {
+                return;
+            }
+            let exec = crash == Crash::Smep;
+            let _ = crate::sched::spawn_in(space, None, "smap-smep", move || {
+                if exec {
+                    // SAFETY: avsiktligt fel: SMEP ska stoppa anropet.
+                    let f: extern "C" fn() = unsafe { core::mem::transmute(VA as usize) };
+                    f();
+                } else {
+                    // SAFETY: avsiktligt fel: SMAP ska stoppa läsningen.
+                    let _ = unsafe { core::ptr::read_volatile(VA as *const u8) };
+                }
+            });
+            // Felet kommer i den andra tråden; vänta på det.
+            crate::sched::sleep_ms(2000);
         }
         Crash::TlbTimeout => {
             // Kärna 1 stänger av avbrotten och svarar aldrig; sedan avmappas en

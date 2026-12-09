@@ -34,14 +34,28 @@ pub struct PerCpu {
     /// Måste ligga först: läses som `gs:[0]`.
     index: u32,
     pub online: AtomicBool,
+    /// Kärnstacken systemanropet byter till (`gs:[8]`, samma som TSS:ens
+    /// `rsp0`). Sätts av schemaläggaren före varje trådbyte.
+    pub kernel_rsp: AtomicU64,
+    /// Användarens `rsp` under systemanropets första instruktioner (`gs:[16]`).
+    pub user_rsp: AtomicU64,
     pub irqs: [AtomicU64; IRQ_KINDS.len()],
 }
+
+/// Fältens platser, som systemanropets ingång (`user.rs`) läser via `gs`.
+pub const PERCPU_KERNEL_RSP: usize = 8;
+pub const PERCPU_USER_RSP: usize = 16;
+const _: () = assert!(core::mem::offset_of!(PerCpu, index) == 0);
+const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == PERCPU_KERNEL_RSP);
+const _: () = assert!(core::mem::offset_of!(PerCpu, user_rsp) == PERCPU_USER_RSP);
 
 impl PerCpu {
     const fn new(index: u32) -> PerCpu {
         PerCpu {
             index,
             online: AtomicBool::new(false),
+            kernel_rsp: AtomicU64::new(0),
+            user_rsp: AtomicU64::new(0),
             irqs: [const { AtomicU64::new(0) }; IRQ_KINDS.len()],
         }
     }
@@ -143,30 +157,38 @@ pub fn start_aps() -> usize {
             park(info);
             continue;
         };
-        // Felinjektion för testfallet `ap-alloc-fail`: första AP:ns IST-stack.
-        let ist = if crate::test::ap_alloc_fault() && next == 1 && PARKED.load(Ordering::Relaxed) == 0 {
-            Err(crate::mm::stack::StackError::OutOfMemory)
-        } else {
-            crate::mm::stack::alloc(4)
-        };
-        let ist = match ist {
-            Ok(ist) => ist,
-            Err(_) => {
-                crate::mm::stack::free(stack);
-                park(info);
-                continue;
+        // IST-stackarna (dubbelfel, NMI, maskinkontroll). Felinjektion för
+        // testfallet `ap-alloc-fail`: första AP:ns andra IST-stack, så att
+        // en redan allokerad också måste lämnas tillbaka.
+        let mut ist = alloc::vec::Vec::with_capacity(gdt::IST_COUNT);
+        for k in 0..gdt::IST_COUNT {
+            let r = if crate::test::ap_alloc_fault() && next == 1 && k == 1 && PARKED.load(Ordering::Relaxed) == 0 {
+                Err(crate::mm::stack::StackError::OutOfMemory)
+            } else {
+                crate::mm::stack::alloc(IST_PAGES)
+            };
+            match r {
+                Ok(s) => ist.push(s),
+                Err(_) => break,
             }
-        };
-        if crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err() {
-            // Kan bara hända vid fel index eller dubbel registrering, och
-            // index delas ut här i ordning. Lämna tillbaka och parkera.
+        }
+        if ist.len() < gdt::IST_COUNT
+            || crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err()
+        {
+            // Registreringen kan bara misslyckas vid fel index eller dubbel
+            // registrering, och index delas ut här i ordning. Lämna tillbaka
+            // allt och parkera.
             crate::mm::stack::free(stack);
-            crate::mm::stack::free(ist);
+            for s in ist {
+                crate::mm::stack::free(s);
+            }
             park(info);
             continue;
         }
         AP_ARGS[next].stack.store(stack.leak(), Ordering::Relaxed);
-        AP_ARGS[next].ist.store(ist.leak(), Ordering::Relaxed);
+        for (slot, s) in AP_ARGS[next].ist.iter().zip(ist) {
+            slot.store(s.leak(), Ordering::Relaxed);
+        }
         // extra_argument är vårt att använda enligt protokollet. Kärnan läser
         // det först efter goto_address (release nedan).
         info.extra_argument.store(next as u64, Ordering::Relaxed);
@@ -229,10 +251,14 @@ extern "C" fn ap_park(_info: &'static crate::limine::MpInfo) -> ! {
 
 struct ApArgs {
     stack: AtomicU64,
-    ist: AtomicU64,
+    ist: [AtomicU64; gdt::IST_COUNT],
 }
 
-static AP_ARGS: [ApArgs; MAX_CPUS] = [const { ApArgs { stack: AtomicU64::new(0), ist: AtomicU64::new(0) } }; MAX_CPUS];
+/// Sidor per IST-stack (dubbelfel, NMI, maskinkontroll).
+pub const IST_PAGES: u64 = 4;
+
+static AP_ARGS: [ApArgs; MAX_CPUS] =
+    [const { ApArgs { stack: AtomicU64::new(0), ist: [const { AtomicU64::new(0) }; gdt::IST_COUNT] } }; MAX_CPUS];
 
 /// Här börjar en AP, på Limines stack och sidtabeller. Byt till våra så fort
 /// som möjligt och lämna aldrig något kvar i bootladdarens minne.
@@ -252,8 +278,10 @@ extern "C" fn ap_main() -> ! {
     let index = cpu_index();
     // Egen GDT och IDT innan kärnan räknas som fri från bootladdaren: fram
     // till dess skulle ett NMI använda Limines tabeller (DOS-015).
-    gdt::init_ap(AP_ARGS[index].ist.load(Ordering::Relaxed));
+    let ist = core::array::from_fn(|k| AP_ARGS[index].ist[k].load(Ordering::Relaxed));
+    gdt::init_ap(index, ist);
     idt::load();
+    super::user::init_cpu();
     LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
     cpu::enable_protections();
     apic::init_ap();

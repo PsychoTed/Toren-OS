@@ -107,6 +107,9 @@ struct Thread {
     /// Adressrymden (användarhalvan) tråden kör i, eller `None` för en ren
     /// kärntråd (kärnans rot). Släpps i `reap`, utanför schemaläggarens lås.
     space: Option<alloc::sync::Arc<mm::addrspace::AddressSpace>>,
+    /// Processen tråden tillhör (användarläge), eller `None`. Släpps i
+    /// `reap`, utanför schemaläggarens lås.
+    process: Option<alloc::sync::Arc<crate::process::Process>>,
 }
 
 impl Thread {
@@ -124,6 +127,7 @@ impl Thread {
             idle_for: None,
             pinned: None,
             space: None,
+            process: None,
         }
     }
 }
@@ -309,7 +313,27 @@ pub fn spawn_in(
     name: &'static str,
     f: impl FnOnce() + Send + 'static,
 ) -> Result<u64, SpawnError> {
-    spawn_full(name, None, cpu, Some(space), Box::new(f))
+    spawn_full(name, None, cpu, Some(space), None, Box::new(f))
+}
+
+/// Tråden för en process: kör i processens adressrymd och håller processen
+/// vid liv tills den städats bort (`current_process`).
+pub fn spawn_user(
+    process: alloc::sync::Arc<crate::process::Process>,
+    cpu: Option<usize>,
+    name: &'static str,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<u64, SpawnError> {
+    let space = process.space().clone();
+    spawn_full(name, None, cpu, Some(space), Some(process), Box::new(f))
+}
+
+/// Processen som den nuvarande tråden tillhör.
+pub fn current_process() -> Option<alloc::sync::Arc<crate::process::Process>> {
+    if !started() {
+        return None;
+    }
+    with(|s, c| s.at(c[arch::cpu_index()].current).process.clone())
 }
 
 /// Som `spawn`, men tråden kör bara på kärna `cpu`.
@@ -323,7 +347,7 @@ fn spawn_inner(
     pinned: Option<usize>,
     f: Box<dyn FnOnce() + Send>,
 ) -> Result<u64, SpawnError> {
-    spawn_full(name, idle_for, pinned, None, f)
+    spawn_full(name, idle_for, pinned, None, None, f)
 }
 
 fn spawn_full(
@@ -331,6 +355,7 @@ fn spawn_full(
     idle_for: Option<usize>,
     pinned: Option<usize>,
     space: Option<alloc::sync::Arc<mm::addrspace::AddressSpace>>,
+    process: Option<alloc::sync::Arc<crate::process::Process>>,
     f: Box<dyn FnOnce() + Send>,
 ) -> Result<u64, SpawnError> {
     reap();
@@ -348,6 +373,7 @@ fn spawn_full(
     t.idle_for = idle_for;
     t.pinned = pinned;
     t.space = space;
+    t.process = process;
     match with(|s, _| s.insert(t)) {
         Ok((id, _)) => Ok(id),
         Err(mut t) => {
@@ -372,7 +398,9 @@ pub extern "C" fn thread_entry(arg: u64) -> ! {
     finish_switch();
     context::enable_interrupts();
     // SAFETY: arg kommer från Box::into_raw i spawn_inner och används en gång.
-    let f = unsafe { Box::from_raw(arg as *mut Box<dyn FnOnce() + Send>) };
+    // Den yttre lådan släpps direkt (värdet flyttas ut): en tråd som aldrig
+    // återvänder från `f` (användarläge) får inte lämna den kvar.
+    let f = *unsafe { Box::from_raw(arg as *mut Box<dyn FnOnce() + Send>) };
     f();
     exit()
 }
@@ -499,6 +527,10 @@ fn schedule_locked() {
     c[me].prev = cur;
     c[me].current = next;
     switch_address_space(s, cur, next, me);
+    // Stacken som avbrott och systemanrop i användarläge byter till.
+    if let Some(st) = &s.at(next).stack {
+        arch::set_kernel_stack(st.top());
+    }
     let old = &mut s.at(cur).rsp as *mut u64;
     let new = s.at(next).rsp;
     // Avbrottsnästlingen hör till tråden: spara den på vår egen stack.

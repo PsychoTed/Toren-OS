@@ -4,7 +4,7 @@ mod apic;
 mod cmos;
 pub mod context;
 mod cpu;
-mod gdt;
+pub mod gdt;
 pub mod idt;
 mod irq;
 mod keyboard;
@@ -13,6 +13,7 @@ pub mod smp;
 mod port;
 mod ring;
 mod serial;
+pub mod user;
 
 use super::{DateTime, Key, Keymap, Protection, Security};
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -31,14 +32,24 @@ pub fn init() {
 /// Sen init, när minneshanteringen finns: egen stack för dubbelfel,
 /// APIC, timer och avbrott från tangentbord och seriell port.
 pub fn init_late(acpi: &crate::acpi::Info) {
-    let ist = crate::mm::stack::alloc(4).expect("ingen stack för dubbelfel").leak();
-    gdt::set_ist1(ist);
-    idt::use_ist_for_double_fault();
+    let ist = core::array::from_fn(|_| {
+        crate::mm::stack::alloc(smp::IST_PAGES).expect("ingen IST-stack (dubbelfel, NMI, maskinkontroll)").leak()
+    });
+    gdt::set_ist_bsp(ist);
+    idt::use_ist();
+    user::init_cpu();
     irq::install();
     apic::init(acpi);
     keyboard::enable_irq();
     serial::enable_irq();
     unsafe { core::arch::asm!("sti") };
+}
+
+/// Kärnstacken för avbrott och systemanrop i användarläge (schemaläggaren,
+/// före varje trådbyte).
+#[inline]
+pub fn set_kernel_stack(top: u64) {
+    user::set_kernel_stack(top)
 }
 
 /// Sov tills nästa avbrott (tangent, timer). `sti; hlt` i följd är atomiskt:

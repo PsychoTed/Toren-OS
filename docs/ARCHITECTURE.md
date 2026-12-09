@@ -107,7 +107,7 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   eftersom anropet kan komma var som helst i ett tick-intervall. Högst `ms` + 10 ms plus tiden tills
   tråden får köra.
 - **Flera kärnor (SMP, 0.3 steg 5).** Kärnorna startas via Limines MP-förfrågan innan
-  bootladdarens minne återtas. Varje kärna får egen GDT/TSS, IST-stack, LAPIC-timer, startstack (som
+  bootladdarens minne återtas. Varje kärna får egen GDT/TSS, IST-stackar (dubbelfel, NMI, maskinkontroll), LAPIC-timer, startstack (som
   blir dess tomgångstråd) och per-CPU-data via GS-basen. Högst 16 kärnor (`sync::MAX_CPUS`):
   överskjutande kärnor, eller kärnor som inte får stackar, parkeras med avbrott avstängda och
   startas aldrig (DOS-012). Händelsen `SMP_STARTED` säger hur många som startade av hur många som
@@ -149,6 +149,39 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
 - **`sti; nop`:** `sti` verkar först efter nästa instruktion. Med bara `sti; ret` och sedan nästa
   låsets `cli` fick timeravbrotten nästan aldrig plats i QEMU (ca 4 per sekund i stället för 100 per
   kärna under stresstestet). `nop` efter `sti` ger ett garanterat fönster.
+
+## Användarläge och processer (0.4)
+
+- **Process = adressrymd + tråd.** `process::spawn` skapar en `AddressSpace`, kopierar programmets
+  segment till nya sidor (via HHDM, innan de mappas, så att användarkod aldrig är skrivbar i
+  användarrymden), mappar en stack (16 KiB under `0x7FFF_FFF0_0000`, skyddssida under) och startar
+  en kärntråd som hoppar till ring 3 med `iretq`. Processen hålls av tråden i schemaläggaren och
+  släpps när tråden städas bort, så inget ägt värde ligger kvar på kärnstacken som aldrig rullas
+  tillbaka.
+- **GDT:** kärnkod, kärndata, användardata, användarkod (64-bitar), TSS. Ordningen är bunden av
+  `syscall`/`sysret`. Ingen 32-bitars användarkod finns.
+- **TSS per kärna:** `rsp0` = den körande trådens kärnstack, satt av schemaläggaren före varje
+  trådbyte (samma värde i per-CPU-data för `syscall`). IST 1 dubbelfel, IST 2 NMI, IST 3
+  maskinkontroll (DOS-025). Ingen I/O-bitmapp.
+- **GS-bas och `swapgs`:** i kärnan pekar GS på per-CPU-data, i användarläge på användarens bas (0;
+  inget anrop kan ändra den än). Systemanrop och hårdvaruavbrott byter med `swapgs` efter CS;
+  undantagsstubben tittar på själva GS-basen (fungerar även i fönstret runt `swapgs`). `lfence` efter
+  grenen (CVE-2019-1125).
+- **Systemanrop (`syscall`/`sysret`):** `SFMASK` nollställer IF, TF, DF, AC, NT, IOPL och RF. Alla
+  register utom `rcx`, `r11` (och returvärdena `rax`, `rdx`) bevaras. En returadress utanför
+  användarhalvan avslutar processen i stället för `sysret` (icke-kanonisk RCX ger annars #GP i
+  ring 0 med användarens stack på Intel, CVE-2012-0217). RFLAGS rensas från IOPL, NT, RF och VM.
+- **Fel i användarläge** (sidfel, #GP, #UD …) avslutar processen och loggas som `USER_FAULT`; kärnan
+  fortsätter. NMI, dubbelfel och maskinkontroll från användarläge räknas som kärnans/hårdvarans fel
+  (de kör på IST-stackar som inte får lämnas genom ett trådbyte).
+- **SMEP/SMAP** är på när CPU:n har dem: kärnan kan varken köra eller läsa användarminne av misstag
+  (`crash smep`, `crash smap`). Kontrollerad kopiering till och från användarläge (`stac`/`clac`)
+  kommer med systemanropen som tar pekare.
+- **Flyttal och SIMD är avstängda i användarläge** (CR0.EM, utan CR4.OSFXSR/OSXSAVE) tills
+  tillståndet sparas per tråd: x87 ger #NM och SSE/AVX #UD, så processen avslutas i stället för att
+  kunna läsa en annan process register. Kärnan själv använder inga flyttal.
+- **Begränsningar i steg 2:** systemanropen är bara `abi_version`, `exit` och `yield`; en tråd per
+  process; ingen PCID (varje byte av rymd tömmer TLB:n); inga flyttal i program (se ovan).
 
 ## Synkronisering (0.3)
 

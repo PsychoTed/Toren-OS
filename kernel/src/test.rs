@@ -107,11 +107,12 @@ pub fn run() -> ! {
         "cpu nx={} smep={} smap={} umip={} rdrand={}",
         on(sec.nx), on(sec.smep), on(sec.smap), on(sec.umip), sec.hw_random
     ));
-    // Före allt annat: kärnstackar som finns efter uppstarten. BSP har tre
-    // (kärnans, dubbelfelets IST, tomgångstrådens), varje AP två (start och
-    // IST). En stack som läckt vid en misslyckad AP-start syns här (DOS-023).
+    // Före allt annat: kärnstackar som finns efter uppstarten. BSP har fem
+    // (kärnans, tomgångstrådens och tre IST: dubbelfel, NMI, maskinkontroll),
+    // varje AP fyra (start och tre IST). En stack som läckt vid en
+    // misslyckad AP-start syns här (DOS-023).
     let boot_stacks = crate::mm::stack::count();
-    let stacks_ok = boot_stacks == 3 + 2 * (arch::smp::online_count() - 1);
+    let stacks_ok = boot_stacks == 5 + 4 * (arch::smp::online_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
     let case = CASE.load(Ordering::Relaxed);
@@ -140,6 +141,11 @@ pub fn run() -> ! {
         line(format_args!("result pass"));
         exit(true)
     }
+    // BSP:s tomgångstråd har inte kört än om testtråden aldrig väntat. När
+    // den startar släpps dess startlåda (en slab-post, se
+    // `sched::thread_entry`), vilket annars syns som en skillnad i
+    // läckkontrollen. Låt den starta före mätningen.
+    crate::sched::sleep_ms(20);
     let before = usage();
     let (passed, total) = if CASE.load(Ordering::Relaxed) == CASE_STRESS {
         let r = crate::selftest::stress(3000);
@@ -169,8 +175,15 @@ pub fn run() -> ! {
     let parked_case = case == CASE_PARKED || case == CASE_AP_ALLOC;
     let mut expected_warnings = 0;
     let mut bad_events = 0;
+    // Självtestet `user_faults` framkallar fel i program med flit: exakt så
+    // många `USER_FAULT` ska finnas, inte fler.
+    let mut user_faults = 0;
     crate::event::for_each(&mut |ev| {
         use crate::event::{EventId, Severity};
+        if ev.id == EventId::UserFault {
+            user_faults += 1;
+            return;
+        }
         if parked_case
             && ev.severity == Severity::Warning
             && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed)
@@ -189,6 +202,11 @@ pub fn run() -> ! {
             }
         }
     });
+    let faults_expected = crate::usertest::expected_user_faults();
+    if user_faults != faults_expected {
+        bad_events += 1;
+        line(format_args!("bad_event USER_FAULT count={} expected={}", user_faults, faults_expected));
+    }
     line(format_args!("event_check {} warnings_or_errors={}", if bad_events == 0 { "pass" } else { "fail" }, bad_events));
     if let Some((avg, max, n)) = arch::timer_latency_us() {
         // Bara information: TCG ger brusiga tider (se TESTING.md).
@@ -384,7 +402,7 @@ impl Write for Serial {
 }
 
 /// En maskinläsbar rad, utan färgkoder, alltid på en egen rad.
-fn line(args: fmt::Arguments) {
+pub(crate) fn line(args: fmt::Arguments) {
     let _ = write!(Serial, "\r\nTEST: {}\r\n", args);
 }
 
