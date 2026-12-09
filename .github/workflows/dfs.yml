@@ -46,3 +46,45 @@ jobs:
         run: |
           cargo build --locked --no-default-features --target x86_64-unknown-none
           cargo build --locked --no-default-features --target aarch64-unknown-none
+
+  # Fuzzning (dfs/fuzz, cargo-fuzz + libFuzzer, kräver nightly). Kort körning per mål: fångar
+  # regressioner och nya enkla fel. Längre körningar görs lokalt (TESTING.md). Sparade
+  # regressionsindata (dfs/fuzz/regressions/) körs först.
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: dfs/fuzz
+    env:
+      NIGHTLY: nightly-2026-12-08
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust nightly och cargo-fuzz
+        run: |
+          rustup show
+          rustup component add rustfmt
+          rustup toolchain install "$NIGHTLY" --profile minimal
+          cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: Formatering
+        run: cargo fmt --check
+      - name: Regressionsindata
+        run: |
+          for dir in regressions/*/; do
+            target=$(basename "$dir")
+            for f in "$dir"*; do
+              cargo +"$NIGHTLY" fuzz run "$target" "$f" -- -runs=1
+            done
+          done
+      - name: Fuzzning, 60 s per mål
+        run: |
+          for target in $(cargo +"$NIGHTLY" fuzz list); do
+            cargo +"$NIGHTLY" fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+          done
+      - name: Spara fynd
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fuzz-fynd
+          path: dfs/fuzz/artifacts/
+          if-no-files-found: ignore

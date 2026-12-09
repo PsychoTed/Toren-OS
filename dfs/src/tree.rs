@@ -229,7 +229,7 @@ impl Node {
                 let raw: [u8; BLKPTR_SIZE] = b[off + 8..off + INTERIOR_ENTRY].try_into().ok()?;
                 let p = BlockPtr::decode(&raw).ok()??;
                 if p.obj_type != ObjectType::TreeNode
-                    || p.level + 1 != level
+                    || p.level.checked_add(1) != Some(level)
                     || p.lsize as usize != BLOCK_SIZE
                 {
                     return None;
@@ -259,6 +259,17 @@ impl Node {
             return None;
         }
         Some(Self { level, entries })
+    }
+}
+
+/// Bara för fuzzning (`cargo fuzz` bygger med `--cfg fuzzing`): avkodar ett block som en nod på
+/// nivå `level`, och kontrollerar att det som godtas kodar tillbaka till exakt samma byte
+/// (kanonisk kodning). Panik betyder fel. Finns inte i vanliga byggen.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_node_roundtrip(b: &[u8; BLOCK_SIZE], level: u8) {
+    if let Some(n) = Node::decode(b, level) {
+        assert_eq!(&n.encode(), b, "noden inte kanonisk");
     }
 }
 

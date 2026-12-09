@@ -22,3 +22,7 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [profile.test]
 opt-level = 1
+
+[lints.rust]
+# `cargo fuzz` bygger med `--cfg fuzzing` (dfs/fuzz). Bara fuzzkrokar hänger på den.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
