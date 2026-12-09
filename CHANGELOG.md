@@ -5,6 +5,40 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Granskningsfynd DOS-026–029
+- **DOS-026:** `JitBlock::write` tar `&mut self`. Överlappande samtidiga skrivningar gick redan inte
+  att nå från säker kod (blocket är `!Sync`), men skyddet vilar nu på lånereglerna i stället för på en
+  markör. Kontraktet för samtidig skrivning och körning står i MEMORY.md. Tre nya
+  kompileringskontroller (`jit_sync`, `jit_write_shared`, `jit_write_aliased`).
+- **DOS-027:** `process::check_image` kontrollerar hela avbilden innan något allokeras: kontrollerad
+  `pages * PAGE_SIZE` och `vaddr + storlek`, hela segmentet i användarhalvan, inga överlapp mellan
+  segment eller med stacken *och dess skyddssida* (annars kunde ett segment direkt under stacken ta
+  bort skyddet), högst 16 segment och `MAX_PAGES_PER_PROCESS` sidor totalt (gränsen gällde tidigare
+  bara `mem_map`), och W+X avvisas redan här. Nya fel: `BadRange`, `Overlap`, `TooLarge`.
+- **DOS-028:** ingångspunkten måste ligga i ett körbart segment (därmed kanonisk och i
+  användarhalvan) innan processen skapas; annars `BadEntry`. Självtest `user_image` (36 fall plus
+  `spawn` med felaktiga avbilder utan att minne tas eller trådar skapas).
+- **DOS-029:** CR4.FSGSBASE stängs uttryckligen av på varje kärna i `user::init_cpu` och
+  kontrolleras direkt (ny buggkod 11 `fsgsbase_enabled`). Självtest `fsgsbase`: biten läses på varje
+  kärna av en tråd som kör där, och `rdgsbase` i ring 3 ger #UD på varje kärna.
+- **`.gitattributes`:** skalskript checkas alltid ut med LF (`*.sh text eol=lf`), så att `make test`
+  fungerar från en Windows-klon.
+- **Tester:** 40 självtester.
+- **Storlek:** kärnan 256 → 268 KiB (mjuk 300): mest de nya självtesterna (36 avbildsfall, program
+  och kontroller per kärna); själva kontrollerna i `check_image` och `init_cpu` är små.
+### 0.4 steg 3: ABI v0, systemanrop med pekare, minne och trådar
+- **Systemanrop 3–8** (ABI 0.1, docs/ABI.md): `debug_write`, `mem_map`, `mem_unmap`,
+  `thread_create`, `clock_get` (TSC, monoton över kärnor) och det nya `thread_exit`.
+- **Användarpekare** kopieras via rymdens lås och HHDM (`copy_from_user`/`copy_to_user`), aldrig med
+  `stac`: SMAP är på hela tiden. Felaktiga pekare ger `INVALID_ARGUMENT` (MEMORY.md).
+- **`mem_map`** ger nollställt minne på fasta adresser, allt eller inget, W^X (`WX_VIOLATION`), högst
+  64 MiB per process.
+- **Trådar i processer:** högst 16 per process; `exit` avslutar alla trådar (de övriga vid nästa
+  systemanrop eller avbrott i användarläge).
+- **Tester:** 38 självtester (`user_io`, `user_mem`).
+- **Storlek:** kärnan 252 → 256 KiB, exakt på den gamla hårda gränsen. **Budgeten reviderad**
+  (Johns beslut): `kernel_kib` mjuk 300, hård 384 KiB (var 230/256). RAM-gränserna oförändrade.
+
 ### Rättat: två slumpvisa CI-fel
 - **`sched::reap` räknade ned `REAPING` innan den städade tråden släpptes.** Höll tråden den sista
   `Arc<Process>` frigjordes adressrymden (sidor och sidtabeller) först efteråt, så `wait_threads` på

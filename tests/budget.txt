@@ -19,14 +19,17 @@
 #
 # Princip (beslut 2026-12-09): budgeten får aldrig motivera borttagning av
 # säkerhetskontroller, minnesvalidering, korrekt synkronisering eller
-# nödvändig felhantering. Den ska motverka onödig komplexitet, inte nödvändig
+# nödvändig felhantering, eller att systemets prestanda offras. Den ska motverka onödig komplexitet, inte nödvändig
 # funktionalitet. Ingen höjning bara för att få CI grön.
 #
 # Historik: 0.2.1 kernel 336 / RAM 1244. 0.3 steg 3: konsolen till heapen
 # (364 -> 188 KiB), hård gräns 210. 0.3 steg 5 (SMP, beslut av John):
 # mjuk 230, hård 256 KiB för hela 0.3, ny prövning vid nästa större fas.
 # 0.3 (släppt 2026-12-09): kernel 216 / RAM 1264, "förra" nedan är 0.3.
-kernel_kib           216    230    256
+# 0.4 steg 3 (beslut av John 2026-12-09): kärnan nådde 256 KiB med ring 3
+# och ABI v0; reviderad till mjuk 300, hård 384 KiB. Snabbhet och säkerhet
+# går före storlek; varje ökning motiveras fortfarande i CHANGELOG.
+kernel_kib           216    300    384
 text_kib             106    -      -
 rodata_kib           61     -      -
 data_kib             12     -      -

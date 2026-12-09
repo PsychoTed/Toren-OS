@@ -30,6 +30,8 @@ pub enum Bug {
     TestPanic = 9,
     /// En adressrymd frigjordes medan en kärna hade den laddad (0.4).
     AddressSpaceActive = 10,
+    /// CR4.FSGSBASE gick inte att stänga av (DOS-029).
+    FsgsbaseEnabled = 11,
 }
 
 impl Bug {
@@ -45,6 +47,7 @@ impl Bug {
             Bug::ShootdownMigrated => "shootdown_migrated",
             Bug::TestPanic => "test_panic",
             Bug::AddressSpaceActive => "address_space_active",
+            Bug::FsgsbaseEnabled => "fsgsbase_enabled",
         }
     }
 }
@@ -78,6 +81,7 @@ pub fn last_bug() -> Option<Bug> {
         8 => Some(Bug::ShootdownMigrated),
         9 => Some(Bug::TestPanic),
         10 => Some(Bug::AddressSpaceActive),
+        11 => Some(Bug::FsgsbaseEnabled),
         _ => None,
     }
 }

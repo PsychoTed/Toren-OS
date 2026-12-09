@@ -112,4 +112,9 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
     if vector as u8 == VEC_TIMER {
         crate::sched::on_timer();
     }
+    // Avbrottet kom i användarläge: har processen avslutats av en annan
+    // tråd slutar den här tråden här (på sin kärnstack, efter EOI).
+    if cs & 3 == 3 {
+        crate::process::check_killed();
+    }
 }
