@@ -18,6 +18,7 @@ extern crate std;
 
 pub mod dev;
 pub mod format;
+pub mod fs;
 pub mod pool;
 pub mod space;
 pub mod tree;

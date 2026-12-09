@@ -1,6 +1,6 @@
 # DFS diskformat v0
 
-Status: **utkast, inte fryst** (formatversion 0.2). Beskriver exakt det som `dfs/src/format/`
+Status: **utkast, inte fryst** (formatversion 0.3). Beskriver exakt det som `dfs/src/format/`
 kodar och avkodar i dag. Kod och detta dokument ändras i samma commit, och testerna i
 `dfs/tests/format.rs` låser varje fältposition mot tabellerna nedan. Designen och motiveringarna
 står i [DFS.md](DFS.md), kryptografin i [CRYPTO.md](CRYPTO.md).
@@ -9,10 +9,10 @@ Varför ett eget dokument: invariant D3 i [SECURITY_MODEL.md](SECURITY_MODEL.md)
 format som `dfs-recovery` och andra kan läsa utan Disruption OS. DFS.md förklarar *varför*, det här
 dokumentet säger *exakt hur* bytes ligger, och blir den frysta specifikationen för v1.
 
-**Vad som finns i v0.2:** etikett, överblock, blockpekare, ordningen för att skapa, montera
-och bekräfta, trädnoder med värden i lövet eller i datablock, och regler för ledigt utrymme,
-med fält för kryptering, komprimering och nyckelgenerationer från början. **Inte än:** filer
-och kataloger (nyckelsorterna ovanpå trädet),
+**Vad som finns i v0.3:** etikett, överblock, blockpekare, ordningen för att skapa, montera
+och bekräfta, trädnoder med värden i lövet eller i datablock, filer, och regler för ledigt
+utrymme, med fält för kryptering, komprimering och nyckelgenerationer från början. **Inte än:**
+kataloger,
 nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
 
 ## Allmänt
@@ -246,6 +246,57 @@ i flera överblock (DFS-011). Nästa
 transaktion får ett nummer högre än alla som setts, så att det trasiga överblocket aldrig väljs
 igen. Det är säkert tack vare fördröjningen nedan.
 
+## Filer
+
+Filsystemet ligger i trädet. Varje fil är ett **objekt** med ett 64-bitars nummer, och dess poster
+har nycklar `(obj, sort, position)`:
+
+| Nyckel | Värde | Lagring |
+|---|---|---|
+| `(0, 0, 0)` | Huvudpost (32 byte, nedan) | I lövet |
+| `(obj, 1, 0)` | Inod (64 byte, nedan) | I lövet |
+| `(obj, 2, pos)` | Filens stycke som börjar vid byte `pos` | I lövet om högst 1 024 byte, annars i datablock |
+
+Objekt 0 är filsystemets eget, objekt 1 är reserverat för rotkatalogen, och nya objekt får
+nummer från 2 och uppåt. Ett nummer återanvänds aldrig.
+
+**Huvudpost:**
+
+| Position | Storlek | Fält | Regel |
+|---|---|---|---|
+| 0 | 8 | `magic` | `"DFS-FSYS"` |
+| 8 | 2 | `version` | 1 |
+| 10 | 6 | reserverat | 0 |
+| 16 | 8 | `next_obj` | Nästa lediga objektnummer, minst 2 |
+| 24 | 8 | reserverat | 0 |
+
+**Inod:**
+
+| Position | Storlek | Fält | Regel |
+|---|---|---|---|
+| 0 | 1 | `version` | 1 |
+| 1 | 1 | `type` | 1 = fil, 2 = katalog |
+| 2 | 1 | `chunk_log2` | Styckstorlek, 12–17 (4 KiB–128 KiB) |
+| 3 | 1 | `flags` | 0 |
+| 4 | 4 | `nlink` | Antal kataloglänkar |
+| 8 | 8 | `size` | Storlek i byte, högst 2^62 |
+| 16 | 8 | `mtime` | Senaste ändring av innehållet (ns) |
+| 24 | 8 | `ctime` | Senaste ändring av inoden (ns) |
+| 32 | 8 | `btime` | När objektet skapades (ns) |
+| 40 | 24 | reserverat | 0 |
+
+**Stycken:** filens innehåll delas i stycken om `2^chunk_log2` byte, och `pos` är styckets
+första byte (en multipel av styckstorleken). Ett stycke lagras utan avslutande nollor och får
+inte vara längre än styckstorleken. Ett stycke som saknas, och byte efter ett styckes lagrade
+längd, läses som nollor (hål). Ett stycke som bara innehåller nollor lagras inte. Stycken efter
+`size` finns inte: avkortning tar bort dem och kortar stycket som `size` hamnar mitt i.
+
+Styckstorleken är en avvägning, som `recordsize` i ZFS. En skrivning ändrar hela stycken, så 4
+KiB mitt i ett stycke om 128 KiB skriver om 128 KiB. Uppmätt med slumpade skrivningar om 4 KiB
+i en fil på 16 MiB: 31x med 128 KiB-stycken och 4,8x med 4 KiB-stycken; sekventiell skrivning
+med 128 KiB-stycken: 1,03x. Filer med små slumpade skrivningar (databaser, VM-avbilder) ska
+därför få små stycken.
+
 ## Ledigt utrymme
 
 Format v0 lagrar **ingen** karta över ledigt utrymme. Ett block i dataområdet är upptaget om det
@@ -341,3 +392,4 @@ mikrokärnans design köra i användarläge, där SIMD finns, så det gäller ba
 |---|---|
 | 0.1 | Första utkastet: etikett, överblock, blockpekare |
 | 0.2 | Trädnoder: nyckel 17 byte (objekt, sort, position) i stället för `u64`; löv får `vkind` och värden i datablock (steg 7a) |
+| 0.3 | Filer: huvudpost, inod och stycken ovanpå trädet (steg 7b) |

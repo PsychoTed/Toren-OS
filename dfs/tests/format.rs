@@ -119,7 +119,7 @@ fn label_field_offsets() {
     let b = l.encode(LabelCopy::B);
     assert_eq!(&b[0..8], b"DFS-LABL");
     assert_eq!(u16_at(&b, 8), 0); // major
-    assert_eq!(u16_at(&b, 10), 2); // minor
+    assert_eq!(u16_at(&b, 10), FORMAT_MINOR); // minor
     assert_eq!(b[12], 12); // block_size_log2
     assert_eq!(b[13], 1); // copy = B
     assert_eq!(&b[16..32], &POOL);
@@ -159,7 +159,7 @@ fn label_golden() {
     assert_eq!(hex(&sha384(&b)[..16]), GOLDEN_LABEL);
 }
 
-const GOLDEN_LABEL: &str = "199a1aacc1e2cc0c3f1f6acc3b2cd47d";
+const GOLDEN_LABEL: &str = "4f5fc4d459034b1880fadffcfd2716ba";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -197,7 +197,7 @@ fn label_rejects_wrong_version_and_geometry() {
     let good = Label::new(POOL, DEV, 5000).unwrap().encode(LabelCopy::A);
 
     // Både en äldre och en nyare underversion avvisas (huvudversion 0: bara exakt den egna).
-    for minor in [1u8, 3] {
+    for minor in [FORMAT_MINOR as u8 - 1, FORMAT_MINOR as u8 + 1] {
         let mut b = good;
         b[10] = minor;
         fix_checksum(&mut b);
@@ -541,7 +541,7 @@ fn uberblock_field_offsets() {
     let b = u.encode().unwrap();
     assert_eq!(&b[0..8], b"DFS-UBER");
     assert_eq!(u16_at(&b, 8), 0);
-    assert_eq!(u16_at(&b, 10), 2); // minor
+    assert_eq!(u16_at(&b, 10), FORMAT_MINOR); // minor
     assert_eq!(&b[16..32], &POOL);
     assert_eq!(u64_at(&b, 32), 70);
     assert_eq!(u64_at(&b, 40), 1 << 60);
