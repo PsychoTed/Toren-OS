@@ -104,7 +104,8 @@ tillväxten i CHANGELOG. Över den hårda: underkänt. Den hårda höjs bara med
 arkitekturbeslut. Utan gräns (`-`) mäts och visas värdet bara.
 
 **Princip:** budgeten får aldrig motivera att säkerhetskontroller, minnesvalidering, korrekt
-synkronisering eller nödvändig felhantering tas bort. Den ska motverka onödig komplexitet, inte
+synkronisering eller nödvändig felhantering tas bort, eller att systemets prestanda offras (John,
+2026-12-09: maximal hastighet är lika viktig som säkerheten). Den ska motverka onödig komplexitet, inte
 nödvändig funktionalitet. En liten binär är inte automatiskt en effektiv kärna (statiska tabeller
 kan flyttas till heapen utan att minnet minskar), därför mäts RAM lika noga som binären.
 

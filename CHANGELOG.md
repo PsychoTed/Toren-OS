@@ -33,6 +33,8 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   utgång, processer och testprogrammen. RAM per extra kärna 32 → 66 KiB: två nya IST-stackar à
   16 KiB (NMI och maskinkontroll), som DOS-025 kräver. Nästa steg (systemanrop med pekare) går över
   256 KiB; då föreslås en dokumenterad budgetrevidering enligt principen i TESTING.md.
+- **Budgetprincipen** i TESTING.md nämner nu prestanda uttryckligen: budgeten får aldrig motivera att
+  systemets hastighet offras.
 
 ### 0.4 steg 1: adressrymder per process
 - **Egen användarhalva per process** (`mm::addrspace::AddressSpace`, `arch::paging::UserTables`): egna
