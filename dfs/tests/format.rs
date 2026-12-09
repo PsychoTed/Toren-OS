@@ -293,6 +293,72 @@ fn blkptr_rules() {
     p.addr0 = BlockAddr::default();
     assert_eq!(check(p), invalid("addr0"));
 
+    // DFS-001: kopiornas hela intervall får inte överlappa på samma enhet. Exemplet ur
+    // granskningen: fyra block, A på 100–103 och B på 102–105.
+    let four = |a0: u64, d1: u32, a1: u64| BlockPtr {
+        addr0: BlockAddr {
+            device: 0,
+            block: a0,
+        },
+        addr1: BlockAddr {
+            device: d1,
+            block: a1,
+        },
+        lsize: 4 * BLOCK_SIZE as u32,
+        psize: 4 * BLOCK_SIZE as u32,
+        ..sample_ptr(ObjectType::TreeNode)
+    };
+    assert_eq!(
+        check(four(100, 0, 100)),
+        invalid("addr1"),
+        "helt överlappande"
+    );
+    assert_eq!(check(four(100, 0, 102)), invalid("addr1"));
+    assert_eq!(check(four(102, 0, 100)), invalid("addr1"));
+    assert_eq!(check(four(100, 0, 103)), invalid("addr1"));
+    assert_eq!(check(four(100, 0, 97)), invalid("addr1"));
+    assert_eq!(check(four(100, 0, 104)), Ok(()), "angränsande är tillåtet");
+    assert_eq!(check(four(100, 0, 96)), Ok(()), "angränsande är tillåtet");
+    assert_eq!(
+        check(four(100, 1, 101)),
+        Ok(()),
+        "annan enhet får ha samma blocknummer"
+    );
+    // Ett block som delvis ligger på samma plats (psize ej jämnt delbart med blockstorleken).
+    let mut p = four(100, 0, 103);
+    p.psize = 3 * BLOCK_SIZE as u32 + 1;
+    p.lsize = p.psize;
+    assert_eq!(check(p), invalid("addr1"));
+    p.addr1.block = 104;
+    assert_eq!(
+        check(p),
+        Ok(()),
+        "angränsande med ofullständigt sista block"
+    );
+    // Uttömmande mot en oberoende modell (mängdsnitt av blocknummer): alla storlekar 1–5 block,
+    // alla startpar i ett fönster, båda ordningarna.
+    for n in 1..=5u32 {
+        for a0 in 90..110u64 {
+            for a1 in 90..110u64 {
+                let mut p = four(a0, 0, a1);
+                p.lsize = n * BLOCK_SIZE as u32;
+                p.psize = p.lsize;
+                let set0: std::collections::BTreeSet<u64> = (a0..a0 + n as u64).collect();
+                let overlaps = (a1..a1 + n as u64).any(|b| set0.contains(&b));
+                let want = if overlaps { invalid("addr1") } else { Ok(()) };
+                assert_eq!(check(p), want, "n={n} a0={a0} a1={a1}");
+            }
+        }
+    }
+    // Kontrollerad aritmetik: intervallet får inte slå runt.
+    assert_eq!(check(four(u64::MAX - 2, 0, 50)), invalid("addr0"));
+    assert_eq!(check(four(50, 0, u64::MAX - 1)), invalid("addr1"));
+    assert_eq!(
+        check(four(u64::MAX - 4, 0, 50)),
+        Ok(()),
+        "slutar exakt vid u64::MAX"
+    );
+
     let mut p = sample_ptr(ObjectType::Data);
     p.lsize = MAX_LSIZE + 1;
     p.psize = MAX_LSIZE + 1;
