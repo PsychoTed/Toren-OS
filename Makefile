@@ -5,6 +5,7 @@
 #   make run-uefi kör i QEMU med UEFI-firmware (OVMF)
 #   make run-serial  kör utan fönster, terminalen blir systemets konsol
 #   make check-arm   kontrollerar att kärnan kompilerar för aarch64
+#   make test        automatiska tester i QEMU (BIOS + UEFI), se docs/TESTING.md
 
 ARCH       ?= x86_64
 TARGET     := $(ARCH)-unknown-none
@@ -15,7 +16,7 @@ LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all kernel iso run run-uefi run-serial check-arm clean
+.PHONY: all kernel iso run run-uefi run-serial check-arm test clean
 
 all: iso
 
@@ -51,6 +52,10 @@ run-serial: iso
 
 check-arm:
 	cd kernel && cargo build --release --target aarch64-unknown-none
+
+# Testerna bygger om ISO:n och kontrollerar att aarch64-stommen kompilerar.
+test: iso check-arm
+	OVMF=$(OVMF) tests/run.sh
 
 clean:
 	cd kernel && cargo clean

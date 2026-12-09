@@ -5,6 +5,17 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Tester (0.3, steg 1)
+- **`make test`**: automatiska tester i QEMU utan grafik. Bootraden `test=<fall>` startar kärnans
+  testläge i stället för skalet, och utfallet rapporteras via `isa-debug-exit` (33 = godkänt,
+  35 = underkänt). 11 fall: självtestet på BIOS och UEFI, med `-cpu max` och `-cpu qemu64`, samt alla
+  `crash`-typer, där bara exakt rätt fångat fel godkänns.
+- Resursbudget i `tests/budget.txt`: kärnans storlek (0.2.1: 336 KiB) och RAM i vila (0.2.1:
+  1 244 KiB) mäts och jämförs med förra versionen. Testläget kostar 8 KiB kod.
+- Självtesterna och de avsiktliga felen flyttade från `shell.rs` till `selftest.rs`, som delas av
+  skalet och testläget. Varje test har ett stabilt namn för loggar.
+- GitHub Actions kör `make test` vid varje push och pull request.
+
 ### Dokumentation (dataskydd, 2026-12-09)
 - DESIGN.md, princip 1: inga bakdörrar, ingen nyckeldeposition och ingen försvagning av skydd för att
   de kan missbrukas.

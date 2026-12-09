@@ -6,21 +6,50 @@ dem en annan, särskilt när säkerhet är projektets huvudsyfte.
 
 Regel: en milstolpe i [ROADMAP.md](ROADMAP.md) är klar när dess tester finns och går igenom.
 
-## Läget i v0.2
+## Läget (0.3, under arbete)
 
 - `selftest` i skalet testar minne, heap, JIT, W^X (virtuell och fysisk) och timer.
-- `crash wx|nx|null|stack|ud` visar att skydden stoppar fel.
-- `make check-arm` kontrollerar att aarch64 kompilerar.
-- **Saknas:** allt detta körs för hand. Inget körs automatiskt.
+- `crash wx|hhdm|nx|null|stack|ud` visar att skydden stoppar fel.
+- **`make test`** kör allt automatiskt i QEMU, utan grafik. Se nästa avsnitt.
+- GitHub Actions kör `make test` vid varje push och pull request (`.github/workflows/test.yml`).
+  Loggarna sparas som artefakt.
 
-## Automatiska QEMU-tester (v0.3, högsta prioritet)
+## Automatiska QEMU-tester (`make test`)
 
-- `make test` startar QEMU utan grafik med en testkärna (eller bootrad `test=1`), kör `selftest` och
-  avslutar QEMU med utfallet via enheten `isa-debug-exit`. Seriell utdata sparas som logg.
-- Körs för **både BIOS och UEFI** (OVMF), och med och utan `-cpu max` (med och utan SMEP/SMAP/RDRAND).
-- `crash`-testerna körs också: förväntat utfall är rätt undantag, inte omstart.
+Samma kärna som vanligt, ingen separat testkärna: bootraden `test=<fall>` startar testläget
+(`kernel/src/test.rs`) i stället för skalet. Testerna själva finns i `kernel/src/selftest.rs` och
+delas med skalets `selftest`, så det som testas automatiskt är exakt det som går att köra för hand.
+
+- Kärnan skriver maskinläsbara rader som börjar med `TEST: ` på serieporten och avslutar QEMU via
+  enheten `isa-debug-exit` (port 0xF4): QEMU-kod **33 = godkänt, 35 = underkänt**. Tidsgräns, panik,
+  trippelfel och omstart räknas också som underkänt. Ett okänt testfall är underkänt, inte överhoppat.
+- `test=selftest` kör alla självtester. Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
+  skydd) och `-cpu qemu64` (utan SMEP, SMAP, UMIP och RDRAND). Raden `TEST: cpu` visar vilka skydd
+  som faktiskt var på.
+- `test=crash:<typ>` framkallar ett fel. Godkänt bara om undantagshanteraren fångar **exakt** det
+  förväntade felet (rätt vektor eller rätt förklaring, t.ex. skrivning till skrivskyddad sida för
+  `wx` och `hhdm`, skyddssida för `stack`). Alla typer på BIOS, `wx` även på UEFI.
 - `make check-arm` ingår.
-- När projektet får ett repo körs allt i CI vid varje ändring.
+- Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log`. `TEST_FILTER=crash make test`
+  kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`).
+
+Begränsningar: ingen KVM i testerna (TCG), en processor (`-smp 1`) tills SMP finns, och tangentbord
+och skärm testas inte (bara att kärnan startar till den punkt där skalet annars tar över).
+
+## Resursbudget
+
+`tests/budget.txt` innehåller för varje mätvärde förra versionens värde och en gräns. Testet
+underkänns om gränsen passeras. Gränsen höjs bara medvetet, i samma commit som ändringen och med
+motivering i CHANGELOG.
+
+| Mätvärde | Vad | 0.2.1 |
+|---|---|---|
+| `kernel_kib` | Kärnans avbild i minnet (ELF-segmenten, sidavrundade). Inte filstorleken, som innehåller felsökningsinfo | 336 KiB |
+| `ram_used_kib` | Fysiskt minne som kärnan tagit från allokatorn i vila efter uppstart (heap, sidtabeller, stackar), 512 MiB RAM | 1 244 KiB |
+
+Värdet efter självtestet loggas också (`when=after_selftest`). Där syns att heapen växer till drygt
+3 MiB under testet och inte lämnar tillbaka minnet: heapen krymper aldrig i dag. Det är känt och
+tas med slab-cacharna.
 
 ## Testområden
 
@@ -72,6 +101,4 @@ korrupta block ingår.
 
 ## Öppna frågor
 
-- Egen testkärna eller samma kärna med testflagga? (Förslag: samma kärna, bootrad `test=1`, så att det
-  som testas är det som körs.)
 - Formell verifiering (TLA+ eller Lean) av capability-trädet innan v0.5?

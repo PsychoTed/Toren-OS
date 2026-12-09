@@ -1,0 +1,32 @@
+# Automatiska tester vid varje push och pull request (docs/TESTING.md).
+# Kör `make test`: bygger kärnan och ISO:n, kontrollerar aarch64-stommen och
+# bootar testfallen i QEMU (BIOS + UEFI). Utan KVM (TCG), samma som lokalt.
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verktyg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso
+      - name: Rust (enligt rust-toolchain.toml)
+        run: rustup show
+      - name: make test
+        run: make test
+      - name: Spara loggar
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: testloggar
+          path: build/test/*.log
