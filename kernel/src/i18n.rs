@@ -219,6 +219,7 @@ messages! {
     TestPagingSmp { en: "Page tables: map, unmap, translate and audit on all cores at once", sv: "Sidtabeller: map, unmap, translate och granskning på alla kärnor samtidigt" }
     TestTlb { en: "TLB shootdown: other core forgets old mapping", sv: "TLB-shootdown: annan kärna glömmer gammal mappning" }
     TestShootdownStall { en: "Shootdown time limit counts standstill, not waiting", sv: "Shootdownens tidsgräns räknar stillastående, inte väntan" }
+    TestPinnedFairness { en: "Scheduler: a pinned thread runs soon even when other threads spin", sv: "Schemaläggaren: en bunden tråd får köra snart även när andra trådar snurrar" }
     TestIst { en: "Own stacks for double fault, NMI and machine check on every core", sv: "Egna stackar för dubbelfel, NMI och maskinkontroll på varje kärna" }
     TestUserMode { en: "User mode: program runs, makes system calls and exits", sv: "Användarläge: program kör, gör systemanrop och avslutas" }
     TestUserPreempt { en: "User mode: timer interrupts a program that never yields", sv: "Användarläge: timern avbryter ett program som aldrig lämnar CPU:n" }

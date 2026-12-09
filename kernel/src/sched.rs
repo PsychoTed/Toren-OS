@@ -147,8 +147,6 @@ struct Sched {
     used: usize,
     next_id: u64,
     switches: u64,
-    /// Senast valda plats (för round robin).
-    cursor: usize,
 }
 
 /// Per kärna: platsen för tråden som kör och för tråden som just bytts ut.
@@ -156,6 +154,13 @@ struct Sched {
 struct Cpu {
     current: usize,
     prev: usize,
+    /// Platsen som den här kärnan valde senast: round robin går vidare
+    /// därifrån. En markör per kärna, inte en gemensam: med en gemensam
+    /// satte de andra kärnorna hela tiden markören till sina egna trådar, och
+    /// en bunden tråd kunde svältas ut (se självtestet `pinned_fairness`).
+    /// Med en egen markör når kärnan varje tråd som den får köra inom ett
+    /// varv av sina egna val.
+    cursor: usize,
 }
 
 struct Global {
@@ -169,8 +174,8 @@ unsafe impl Sync for Global {}
 
 static G: Global = Global {
     lock: AtomicBool::new(false),
-    sched: core::cell::UnsafeCell::new(Sched { slots: Vec::new(), used: 0, next_id: 0, switches: 0, cursor: 0 }),
-    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE }; MAX_CPUS]),
+    sched: core::cell::UnsafeCell::new(Sched { slots: Vec::new(), used: 0, next_id: 0, switches: 0 }),
+    cpus: core::cell::UnsafeCell::new([Cpu { current: NONE, prev: NONE, cursor: 0 }; MAX_CPUS]),
 };
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Trådar som tagits ur tabellen men vars stack inte frigjorts än (`reap`
@@ -533,12 +538,13 @@ fn schedule_locked() {
     let runnable = |i: usize, t: &Thread| {
         t.state == State::Ready && t.idle_for.is_none() && (!t.on_cpu || i == cur) && t.pinned.is_none_or(|p| p == me)
     };
-    // Round robin: nästa redo tråd efter den senast valda, den egna
+    // Round robin: nästa redo tråd efter den som den här kärnan valde
+    // senast (egen markör per kärna), den egna
     // tomgångstråden sist.
     let next = (1..=n)
-        .map(|k| (s.cursor + k) % n)
+        .map(|k| (c[me].cursor + k) % n)
         .find(|&i| s.slots[i].as_ref().is_some_and(|t| runnable(i, t)))
-        .inspect(|&i| s.cursor = i)
+        .inspect(|&i| c[me].cursor = i)
         .or_else(|| s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.idle_for == Some(me))))
         .unwrap_or(cur);
     let next_t = s.at(next);

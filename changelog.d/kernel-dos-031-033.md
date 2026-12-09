@@ -13,7 +13,7 @@
   `thread_create`: trådens closure lades i `Box::new` (två gånger). Nu `mm::try_box` och
   `SpawnError::NoMemory`, och closuren allokeras före stacken så att ett fel inte tar en stackplats.
   `mem_map` (DOS-031) allokerar redan fallibelt; övriga anrop allokerar inte.
-- **Test (46 självtester):** `map_new` (intervall, kvot, krock mitt i: egna sidor bort, den andras
+- **Test (47 självtester med `pinned_fairness`):** `map_new` (intervall, kvot, krock mitt i: egna sidor bort, den andras
   kvar), `map_new_smp` (20 omgångar där minst 4 trådar på olika kärnor mappar samtidigt mot en kvot
   som räcker till exakt tre, och samma intervall från alla där exakt en vinner; sedan en tråd vars
   `map_new` alltid misslyckas på sista sidan mot en tråd som gör `unmap` + `map` på samma adress),
