@@ -9,8 +9,9 @@ Varför ett eget dokument: invariant D3 i [SECURITY_MODEL.md](SECURITY_MODEL.md)
 format som `dfs-recovery` och andra kan läsa utan Disruption OS. DFS.md förklarar *varför*, det här
 dokumentet säger *exakt hur* bytes ligger, och blir den frysta specifikationen för v1.
 
-**Vad som finns i v0.1:** etikett, överblock och blockpekare, med fält för kryptering,
-komprimering och nyckelgenerationer från början. **Inte än:** träd, allokering, transaktioner,
+**Vad som finns i v0.1:** etikett, överblock, blockpekare och ordningen för att skapa, montera
+och bekräfta, med fält för kryptering,
+komprimering och nyckelgenerationer från början. **Inte än:** träd, allokering,
 nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
 
 ## Allmänt
@@ -116,6 +117,30 @@ att välja en äldre transaktion vid återställning) läggs den i det krypterad
 
 Kodaren kontrollerar samma regler som avkodaren innan den skriver, så koden skriver aldrig ett
 överblock som den själv skulle avvisa.
+
+## Skapa, montera och bekräfta
+
+Ordningen är en del av formatet: en annan implementation som skriver DFS måste följa den för att
+garantierna efter strömavbrott ska gälla. `flush` betyder att allt skrivet före är beständigt.
+
+**Skapa en pool:**
+
+1. Skriv nollor i båda etiketterna → flush. Nu finns ingen pool på enheten.
+2. Skriv nollor i båda ringarna → flush. Gamla överblock är borta innan någon etikett finns.
+3. Skriv etikett A och B, och bekräfta transaktion 1 (nedan) med tom rot.
+
+Avbryts det ger montering den gamla poolen orörd (avbrott före steg 1:s flush), ingen pool, eller
+den nya poolen, aldrig en äldre transaktion ur den gamla poolen. Utan steg 1 kunde en delvis
+nollställd ring visa ett äldre överblock från den gamla poolen, vars block kan ha återanvänts
+(hittat av testet `power_cut_during_create_over_old_pool`).
+
+**Bekräfta transaktion `txg`:** alla block som roten pekar på är skrivna → flush → skriv
+överblocket till plats `txg mod 32` i ring A och ring B → flush. Först därefter är transaktionen
+bekräftad. Misslyckas någon skrivning får inget mer skrivas förrän poolen monterats om.
+
+**Montera:** läs båda etiketterna. Används en giltig; är båda giltiga måste de vara lika. Storleken
+i etiketten måste vara enhetens storlek. Läs alla 64 ringplatser, hoppa över tomma, skadade och
+sådana med annan `pool_uuid`, och välj det giltiga överblocket med högst `txg`.
 
 ## Funktionsflaggor
 
