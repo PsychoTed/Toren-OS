@@ -125,6 +125,24 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
 - **TLB-shootdown:** när en mappning tas bort på en kärna får de andra ett IPI (vektor 0xF0) och
   tömmer adressen ur sin TLB innan `unmap` returnerar. Kärnor som snurrar på ett lås med avbrott
   avstängda svarar ändå (`arch::smp_poll` i spinnslingan), annars kunde två kärnor vänta på varandra.
+  **Ingen flytt mitt i (DOS-020):** `unmap` och `tlb_shootdown` håller avbrotten avstängda från
+  borttagningen och den egna invalideringen till sista bekräftelsen, så kärnan som räknas som "jag"
+  i masken är samma kärna hela vägen (kontrolleras, `shootdown_migrated`). `poll` läser, invaliderar
+  och bekräftar också utan avbrott. **Tidsgräns (DOS-024):** svarar inte alla inom 2 s (mätt med TSC,
+  som fungerar med avbrott avstängda) stoppas kärnan med `tlb_shootdown_timeout` och masken över
+  kärnorna som inte svarat. `unmap` returnerar aldrig utan alla bekräftelser, så sidan frigörs
+  aldrig. En kärna som stoppas (`halt`, panik) räknas inte längre och bekräftar det som väntar.
+- **Panik med flera kärnor (DOS-021):** avbrotten stängs av och **en** kärna väljs atomiskt. Den
+  stoppar övriga startade kärnor med riktade NMI (som kommer fram även med avbrott avstängda;
+  parkerade kärnor får inget, de står på Limines tabeller) och väntar högst 100 ms på bekräftelse.
+  En kärna som får panik efter den stoppas tyst; panik under paniken skriver en rad direkt på
+  serieporten och stannar. Inget i felvägen väntar obegränsat på ett lås: händelseloggen försöker
+  med gräns, testläget och nödutskriften skriver direkt på serieporten. Konsolens lås bryts **bara**
+  om alla andra kärnor bekräftat att de stoppat; annars skrivs felet bara till serieporten. Samma väg
+  används när en shootdown ger upp, eftersom kärnan som inte svarar kan hålla vilket lås som helst.
+- **Misslyckad start av en kärna (DOS-023):** stackarna allokeras först och `CpuInfo` registreras
+  sist. Misslyckas något lämnas det som tagits tillbaka, kärnan parkeras och dess index förbrukas
+  inte, så nästa kärna startar som vanligt.
 - **`sti; nop`:** `sti` verkar först efter nästa instruktion. Med bara `sti; ret` och sedan nästa
   låsets `cli` fick timeravbrotten nästan aldrig plats i QEMU (ca 4 per sekund i stället för 100 per
   kärna under stresstestet). `nop` efter `sti` ger ett garanterat fönster.

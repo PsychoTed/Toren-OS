@@ -183,7 +183,13 @@ pub fn map(virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapEr
 /// Ta bort mappningen av en sida och returnera den fysiska adressen. Övriga
 /// kärnor glömmer den också ur sina TLB:er (`smp::tlb_shootdown`) innan
 /// funktionen returnerar, så sidan kan frigöras direkt efteråt.
+///
+/// Borttagningen och shootdownen sker med avbrott avstängda, alltså på samma
+/// kärna (DOS-020): annars kunde tråden flyttas mellan den egna `invlpg` och
+/// shootdownen, och den första kärnan skulle varken ha invaliderat (den gör
+/// det i shootdownen) eller fått ett IPI (den räknas som "jag"... av ingen).
 pub fn unmap(virt: u64) -> Option<u64> {
+    let _irq = crate::sync::IrqGuard::new();
     let phys = unmap_local(virt)?;
     super::smp::tlb_shootdown(virt, 1);
     Some(phys)

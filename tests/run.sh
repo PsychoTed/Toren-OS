@@ -52,10 +52,14 @@ crash-yield-locked   bios max    2 crash:yield_locked
 crash-double-free    bios max    2 crash:double_free
 crash-bad-order      bios max    1 crash:bad_order
 crash-switch-state   bios max    2 crash:switch_state
+crash-panic-smp      bios max    4 crash:panic_smp
+crash-panic-smp-uefi uefi max    2 crash:panic_smp
+crash-tlb-timeout    bios max    2 crash:tlb_timeout
 crash-wx-uefi        uefi max    4 crash:wx
 parked-bios-smp20    bios max   20 parked
 boot-map-fail        bios max    1 boot_map_fail
 boot-map-fail-uefi   uefi max    1 boot_map_fail
+ap-alloc-fail        bios max    4 ap_alloc_fail
 "
 
 # Bygg en ISO per test-värde (bara limine.conf skiljer).
@@ -155,7 +159,7 @@ check_budget() {
         status="ÖVER HÅRD GRÄNS"; fail=1
     elif [ -n "$soft" ] && [ "$soft" != - ] && [ "$value" -gt "$soft" ]; then
         status="VARNING: över mjuk gräns, motivera i CHANGELOG"
-        [ -n "$GITHUB_ACTIONS" ] && echo "::warning title=Resursbudget::$key=$value $unit över mjuk gräns $soft"
+        [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning title=Resursbudget::$key=$value $unit över mjuk gräns $soft"
     fi
     local cmp=""
     if [ -n "$prev" ] && [ "$prev" != - ]; then cmp=$(printf '(förra: %s, %+d)' "$prev" $((value - prev))); fi

@@ -192,8 +192,10 @@ pub fn poll_input() -> Option<Key> {
 }
 
 pub fn halt() -> ! {
-    // Stoppad kärna: ingen ska vänta på att den bekräftar TLB-shootdowns.
-    smp::this_cpu().online.store(false, core::sync::atomic::Ordering::Release);
+    // Stoppad kärna: ingen ska vänta på att den bekräftar TLB-shootdowns,
+    // inte heller en som redan väntar (DOS-024).
+    unsafe { core::arch::asm!("cli") };
+    smp::go_offline();
     loop {
         unsafe { core::arch::asm!("cli; hlt") };
     }

@@ -22,6 +22,12 @@ pub enum Bug {
     BootMapFailed = 5,
     /// Kontextbytets avbrottsläge rördes med avbrott påslagna (DOS-019).
     SwitchStateMisuse = 6,
+    /// En kärna bekräftade inte en TLB-shootdown inom tidsgränsen (DOS-024).
+    TlbShootdownTimeout = 7,
+    /// En TLB-shootdown slutade på en annan kärna än den började (DOS-020).
+    ShootdownMigrated = 8,
+    /// Avsiktlig panik (testfallet `crash:panic_smp`, DOS-021).
+    TestPanic = 9,
 }
 
 impl Bug {
@@ -33,6 +39,9 @@ impl Bug {
             Bug::CpuIndexOutOfRange => "cpu_index_out_of_range",
             Bug::BootMapFailed => "boot_map_failed",
             Bug::SwitchStateMisuse => "switch_state_misuse",
+            Bug::TlbShootdownTimeout => "tlb_shootdown_timeout",
+            Bug::ShootdownMigrated => "shootdown_migrated",
+            Bug::TestPanic => "test_panic",
         }
     }
 }
@@ -62,17 +71,99 @@ pub fn last_bug() -> Option<Bug> {
         4 => Some(Bug::CpuIndexOutOfRange),
         5 => Some(Bug::BootMapFailed),
         6 => Some(Bug::SwitchStateMisuse),
+        7 => Some(Bug::TlbShootdownTimeout),
+        8 => Some(Bug::ShootdownMigrated),
+        9 => Some(Bug::TestPanic),
         _ => None,
     }
 }
 
-fn take_console() {
-    // Vi kan ha kraschat mitt i en utskrift.
-    unsafe { CONSOLE.force_unlock() };
+// ---- En kärna i taget (DOS-021) ----
+//
+// Med flera kärnor kan en annan kärna hålla konsolens (eller vilket annat)
+// lås, och skriva, när en kärna får panik. Därför:
+// 1. Avbrotten stängs av, och **en** kärna väljs (`PANIC_CPU`, atomiskt).
+//    En kärna som kommer efter stoppas tyst, och samma kärna en gång till
+//    (panik under paniken) skriver en rad direkt på serieporten och stannar.
+// 2. Den valda kärnan stoppar alla andra med NMI (kommer fram även med
+//    avbrott avstängda) och väntar en begränsad tid på att de bekräftat.
+// 3. Först därefter skrivs något. Händelseloggen och testläget tar inga lås
+//    som kan vänta för evigt (försök med gräns, serieporten är låsfri).
+//    Konsolens lås bryts **bara** om alla andra kärnor bekräftat att de
+//    stoppat: då kan ingen annan använda konsolen. Annars skrivs allt bara
+//    till serieporten, utan lås.
+//
+// Inget här beror på ett lås som en kärna som inte svarar kan hålla. Det är
+// också felvägen för en TLB-shootdown som inte bekräftas (DOS-024).
+
+const NO_CPU: usize = usize::MAX;
+static PANIC_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(NO_CPU);
+/// (stoppade, förväntade) kärnor, när den valda kärnan stoppat de andra.
+static STOP_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Har en annan kärna än den här redan panik? (NMI-hanteraren frågar.)
+pub fn other_cpu_panicking() -> bool {
+    let p = PANIC_CPU.load(core::sync::atomic::Ordering::Acquire);
+    p != NO_CPU && p != arch::cpu_index()
+}
+
+/// (stoppade, förväntade) andra kärnor vid den här paniken.
+pub fn stop_result() -> (u32, u32) {
+    let v = STOP_RESULT.load(core::sync::atomic::Ordering::Acquire);
+    ((v >> 32) as u32, v as u32)
+}
+
+/// Steg 1 och 2 ovan. Kommer bara tillbaka på den kärna som valts, första
+/// gången. Returnerar om alla andra kärnor bekräftat att de stoppat.
+fn enter_panic() -> bool {
+    use core::sync::atomic::Ordering;
+    arch::interrupts_disable();
+    let me = arch::cpu_index();
+    match PANIC_CPU.compare_exchange(NO_CPU, me, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(p) if p == me => {
+            // Panik under paniken: ingenting här är längre pålitligt.
+            emergency(format_args!("\r\n*** nested panic, halted ***\r\n"));
+            crate::test::on_nested_panic();
+            arch::halt()
+        }
+        Err(_) => arch::smp::stop_this_cpu(),
+    }
+    let (stopped, expected) = arch::smp::stop_other_cpus();
+    STOP_RESULT.store(((stopped as u64) << 32) | expected as u64, Ordering::Release);
+    stopped == expected
+}
+
+/// Skriv direkt på serieporten: inga lås, ingen heap.
+fn emergency(args: core::fmt::Arguments) {
+    struct Raw;
+    impl core::fmt::Write for Raw {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            for b in s.bytes() {
+                arch::serial_write(b);
+            }
+            Ok(())
+        }
+    }
+    let _ = core::fmt::Write::write_fmt(&mut Raw, args);
+}
+
+/// Konsolen får användas bara om alla andra kärnor stoppat: då kan ingen
+/// annan hålla eller vänta på dess lås, och det bryts. (Var det den här
+/// kärnan som höll det, mitt i en utskrift, är rutnätet i värsta fall
+/// halvskrivet, men ingen annan rör det samtidigt.)
+fn take_console(all_stopped: bool) -> bool {
+    if all_stopped {
+        // SAFETY: inga andra kärnor kör (bekräftat ovan) och den här kärnan
+        // kommer aldrig tillbaka till koden som höll låset.
+        unsafe { CONSOLE.force_unlock() };
+    }
+    all_stopped
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    let all_stopped = enter_panic();
     {
         use crate::event::{Event, EventId, Key, Severity};
         let mut ev = Event::new(EventId::KernelPanic, Severity::Fatal);
@@ -84,11 +175,14 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         ev.emit();
     }
     crate::test::on_panic(info);
-    take_console();
-    println!();
-    cprint!(Color::Red, "{}\n", t(Msg::KernelPanic));
-    println!("{}", info);
-    println!("{}", t(Msg::Halted));
+    if take_console(all_stopped) {
+        println!();
+        cprint!(Color::Red, "{}\n", t(Msg::KernelPanic));
+        println!("{}", info);
+        println!("{}", t(Msg::Halted));
+    } else {
+        emergency(format_args!("\r\n{}\r\n{}\r\n{}\r\n", t(Msg::KernelPanic), info, t(Msg::Halted)));
+    }
     arch::halt()
 }
 
@@ -133,7 +227,11 @@ fn fault_reason(vector: u64, err: u64, addr: u64) -> Msg {
 /// Anropas från assembler-stubben i `arch::x86_64::idt`.
 #[cfg(target_arch = "x86_64")]
 pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
-    take_console();
+    // NMI från en kärna som har panik: stanna här, tyst (DOS-021).
+    if f.vector == 2 && other_cpu_panicking() {
+        arch::smp::stop_this_cpu()
+    }
+    let all_stopped = enter_panic();
     let name = EXCEPTIONS.get(f.vector as usize).copied().unwrap_or("?");
     let fault = (f.vector == 14 || f.vector == 8).then(|| {
         let addr = arch::read_fault_address();
@@ -147,18 +245,26 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         }
         ev.emit();
     }
-    println!();
-    cprint!(Color::Red, "{} {}: {} ***\n", t(Msg::CpuException), f.vector, name);
-    println!("RIP={:#018x}  CS={:#x}  RFLAGS={:#x}  {}={:#x}", f.rip, f.cs, f.rflags, t(Msg::ErrorCode), f.error);
-    println!("RSP={:#018x}  RBP={:#018x}", f.rsp, f.rbp);
-    println!("RAX={:#018x}  RBX={:#018x}  RCX={:#018x}", f.rax, f.rbx, f.rcx);
-    println!("RDX={:#018x}  RSI={:#018x}  RDI={:#018x}", f.rdx, f.rsi, f.rdi);
+    // Testläget först: det skriver bara på serieporten och avslutar QEMU.
+    crate::test::on_exception(f.vector, fault.map(|(_, r)| r));
+    let console = take_console(all_stopped);
+    let say = |color: Color, args: core::fmt::Arguments| {
+        if console {
+            cprint!(color, "{}\n", args);
+        } else {
+            emergency(format_args!("{}\r\n", args));
+        }
+    };
+    say(Color::Normal, format_args!(""));
+    say(Color::Red, format_args!("{} {}: {} ***", t(Msg::CpuException), f.vector, name));
+    say(Color::Normal, format_args!("RIP={:#018x}  CS={:#x}  RFLAGS={:#x}  {}={:#x}", f.rip, f.cs, f.rflags, t(Msg::ErrorCode), f.error));
+    say(Color::Normal, format_args!("RSP={:#018x}  RBP={:#018x}", f.rsp, f.rbp));
+    say(Color::Normal, format_args!("RAX={:#018x}  RBX={:#018x}  RCX={:#018x}", f.rax, f.rbx, f.rcx));
+    say(Color::Normal, format_args!("RDX={:#018x}  RSI={:#018x}  RDI={:#018x}", f.rdx, f.rsi, f.rdi));
     if let Some((addr, reason)) = fault {
-        println!("{} {:#018x}", t(Msg::PageFaultAddr), addr);
-        cprint!(Color::Yellow, "{}\n", t(reason));
-        crate::test::on_exception(f.vector, Some(reason));
+        say(Color::Normal, format_args!("{} {:#018x}", t(Msg::PageFaultAddr), addr));
+        say(Color::Yellow, format_args!("{}", t(reason)));
     }
-    crate::test::on_exception(f.vector, None);
-    println!("{}", t(Msg::Halted));
+    say(Color::Normal, format_args!("{}", t(Msg::Halted)));
     arch::halt()
 }

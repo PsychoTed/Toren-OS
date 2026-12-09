@@ -11,6 +11,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 static LAPIC: AtomicU64 = AtomicU64::new(0);
 static IOAPIC: AtomicU64 = AtomicU64::new(0);
 static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
+/// TSC-tick per millisekund, mätt mot PIT vid start (0 = inte mätt).
+static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
+
+/// TSC-tick per millisekund, eller 0 om det inte mätts än. För tidsgränser
+/// som måste fungera med avbrott avstängda (där timerns tick inte räknas).
+pub fn tsc_per_ms() -> u64 {
+    TSC_PER_MS.load(Ordering::Relaxed)
+}
 
 const LAPIC_ID: u32 = 0x20;
 const LAPIC_TPR: u32 = 0x80;
@@ -57,6 +65,21 @@ pub fn send_ipi_all_but_self(vector: u8) {
     lapic_write(LAPIC_ICR_HIGH, 0);
     // Kortform "alla utom mig" (bit 18–19), fast leverans, nivå aktiv (bit 14).
     lapic_write(LAPIC_ICR_LOW, (0b11 << 18) | (1 << 14) | vector as u32);
+}
+
+/// Skicka ett NMI till kärnan med Local APIC-ID `apic_id` (panik: stoppa
+/// övriga kärnor). Ett NMI kommer fram även med avbrott avstängda. Väntar
+/// en begränsad tid på att ett tidigare IPI levererats, och tar inga lås.
+pub fn send_nmi(apic_id: u32) {
+    for _ in 0..1_000_000 {
+        if lapic_read(LAPIC_ICR_LOW) & (1 << 12) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    lapic_write(LAPIC_ICR_HIGH, apic_id << 24);
+    // Leveransläge NMI (0b100, bit 8–10), nivå aktiv, fysisk destination.
+    lapic_write(LAPIC_ICR_LOW, (0b100 << 8) | (1 << 14));
 }
 
 /// Slå på den här kärnans Local APIC och timer (AP). Samma timerinställning
@@ -126,10 +149,12 @@ fn calibrate() -> u32 {
         outb(0x42, (count >> 8) as u8);
         lapic_write(LAPIC_TIMER_DIV, 0x3); // dela med 16
         lapic_write(LAPIC_TIMER_INIT, u32::MAX);
+        let tsc0 = super::cpu::rdtsc();
         outb(0x61, gate | 1); // starta
         while inb(0x61) & 0x20 == 0 {
             core::hint::spin_loop();
         }
+        TSC_PER_MS.store((super::cpu::rdtsc() - tsc0) / 10, Ordering::Relaxed);
     }
     let elapsed = u32::MAX - lapic_read(LAPIC_TIMER_CURRENT);
     lapic_write(LAPIC_TIMER_INIT, 0);

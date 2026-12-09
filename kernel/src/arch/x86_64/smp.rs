@@ -135,18 +135,21 @@ pub fn start_aps() -> usize {
             park(info);
             continue;
         }
-        if crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err() {
-            park(info);
-            continue;
-        }
-        // Stackar allokeras här, av BSP, där allt redan fungerar. De används så
-        // länge kärnan kör (startstacken blir kärnans tomgångstråd), därför
-        // `leak`. Finns det inte plats startas inte fler kärnor.
+        // Resurserna först, registreringen sist (DOS-023): misslyckas något
+        // parkeras kärnan utan att index `next` förbrukas, och nästa kärna får
+        // samma index. Stackarna används så länge kärnan kör (startstacken
+        // blir kärnans tomgångstråd), därför `leak` när allt lyckats.
         let Ok(stack) = crate::mm::stack::alloc(crate::sched::STACK_PAGES) else {
             park(info);
             continue;
         };
-        let ist = match crate::mm::stack::alloc(4) {
+        // Felinjektion för testfallet `ap-alloc-fail`: första AP:ns IST-stack.
+        let ist = if crate::test::ap_alloc_fault() && next == 1 && PARKED.load(Ordering::Relaxed) == 0 {
+            Err(crate::mm::stack::StackError::OutOfMemory)
+        } else {
+            crate::mm::stack::alloc(4)
+        };
+        let ist = match ist {
             Ok(ist) => ist,
             Err(_) => {
                 crate::mm::stack::free(stack);
@@ -154,6 +157,14 @@ pub fn start_aps() -> usize {
                 continue;
             }
         };
+        if crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err() {
+            // Kan bara hända vid fel index eller dubbel registrering, och
+            // index delas ut här i ordning. Lämna tillbaka och parkera.
+            crate::mm::stack::free(stack);
+            crate::mm::stack::free(ist);
+            park(info);
+            continue;
+        }
         AP_ARGS[next].stack.store(stack.leak(), Ordering::Relaxed);
         AP_ARGS[next].ist.store(ist.leak(), Ordering::Relaxed);
         // extra_argument är vårt att använda enligt protokollet. Kärnan läser
@@ -251,6 +262,40 @@ extern "C" fn ap_main() -> ! {
     crate::sched::ap_idle()
 }
 
+// ---- Tidsgränser utan avbrott ----
+
+/// En tidsgräns som fungerar med avbrott avstängda (timerns tick räknas inte
+/// då, åtminstone inte på den här kärnan): TSC, mätt mot PIT vid start. Innan
+/// TSC mätts räknas varv i stället (grovt, bara tidig uppstart).
+struct Deadline {
+    tsc_end: u64,
+    spins_left: u64,
+}
+
+impl Deadline {
+    fn after_ms(ms: u64) -> Deadline {
+        let per_ms = apic::tsc_per_ms();
+        let tsc_end = if per_ms == 0 { 0 } else { cpu::rdtsc().saturating_add(per_ms.saturating_mul(ms)) };
+        Deadline { tsc_end, spins_left: ms.saturating_mul(100_000) }
+    }
+
+    fn passed(&mut self) -> bool {
+        if self.tsc_end != 0 {
+            return cpu::rdtsc() >= self.tsc_end;
+        }
+        self.spins_left = self.spins_left.saturating_sub(1);
+        self.spins_left == 0
+    }
+}
+
+/// Vänta ungefär `ms` millisekunder utan avbrott och utan lås (panik, test).
+pub fn delay_ms(ms: u64) {
+    let mut d = Deadline::after_ms(ms);
+    while !d.passed() {
+        core::hint::spin_loop();
+    }
+}
+
 // ---- TLB-shootdown ----
 
 /// Pågående förfrågan: adressintervall och vilka kärnor som inte bekräftat.
@@ -258,16 +303,47 @@ static TLB_BUSY: AtomicBool = AtomicBool::new(false);
 static TLB_START: AtomicU64 = AtomicU64::new(0);
 static TLB_PAGES: AtomicU64 = AtomicU64::new(0);
 static TLB_PENDING: AtomicU64 = AtomicU64::new(0);
+/// Kärnorna som inte svarade när en shootdown gav upp (för testet och
+/// felmeddelandet). 0 = har inte hänt.
+static TLB_TIMEOUT_MASK: AtomicU64 = AtomicU64::new(0);
 
-/// Låt alla andra kärnor glömma `pages` sidor från `start` ur sina TLB:er.
-/// Den egna kärnan har redan gjort det (`invlpg` i `unmap`).
+/// Så länge väntar en shootdown på andra kärnor (och på att få skicka) innan
+/// kärnan stoppas. Ingen kärna har normalt avbrotten avstängda i närheten av
+/// så länge: lås hålls kort och alla väntslingor svarar (`poll`).
+pub const SHOOTDOWN_TIMEOUT_MS: u64 = 2000;
+
+/// Låt alla kärnor glömma `pages` sidor från `start` ur sina TLB:er, den egna
+/// också, innan funktionen returnerar.
+///
+/// **Ingen flytt mellan kärnor (DOS-020).** Hela operationen, från den egna
+/// invalideringen till sista bekräftelsen, körs med avbrott avstängda
+/// (`IrqGuard`), så tråden kan inte byta kärna mitt i: kärnan som räknas som
+/// "jag" i masken är den som invaliderat sin egen TLB och den som skickar IPI:t.
+/// Anroparen (`paging::unmap`) håller dessutom samma skydd runt både
+/// borttagningen och shootdownen.
+///
+/// **Tidsgräns (DOS-024).** Svarar inte alla inom `SHOOTDOWN_TIMEOUT_MS`
+/// stoppas kärnan (`tlb_shootdown_timeout`, med de kärnor som inte svarat).
+/// Funktionen returnerar aldrig utan att alla bekräftat, så anroparen kan
+/// aldrig frigöra en sida som någon kärna fortfarande kan nå. Felvägen tar
+/// inga lås (se `panic`), eftersom kärnan som inte svarar kan hålla vilket
+/// lås som helst.
 pub fn tlb_shootdown(start: u64, pages: u64) {
+    let _irq = crate::sync::IrqGuard::new();
+    let me = cpu_index();
+    for i in 0..pages {
+        cpu::invlpg(start + i * 4096);
+    }
     if online_count() < 2 {
         return;
     }
-    let me = cpu_index();
+    let mut deadline = Deadline::after_ms(SHOOTDOWN_TIMEOUT_MS);
     while TLB_BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         poll();
+        if deadline.passed() {
+            // Den som har förfrågan svarar inte själv: alla som väntar på den.
+            shootdown_timeout(TLB_PENDING.load(Ordering::Acquire));
+        }
         core::hint::spin_loop();
     }
     let mut mask = 0u64;
@@ -280,15 +356,44 @@ pub fn tlb_shootdown(start: u64, pages: u64) {
     TLB_PAGES.store(pages, Ordering::Relaxed);
     TLB_PENDING.store(mask, Ordering::Release);
     apic::send_ipi_all_but_self(super::irq::VEC_TLB);
-    while TLB_PENDING.load(Ordering::Acquire) != 0 {
+    let mut deadline = Deadline::after_ms(SHOOTDOWN_TIMEOUT_MS);
+    loop {
+        let pending = TLB_PENDING.load(Ordering::Acquire);
+        if pending == 0 {
+            break;
+        }
+        if deadline.passed() {
+            shootdown_timeout(pending);
+        }
         core::hint::spin_loop();
+    }
+    // Avbrotten har varit avstängda hela tiden: samma kärna. Kontrollen är
+    // billig och gör antagandet synligt.
+    if cpu_index() != me {
+        crate::panic::bug(crate::panic::Bug::ShootdownMigrated);
     }
     TLB_BUSY.store(false, Ordering::Release);
 }
 
+/// Stoppa kärnan: någon kärna bekräftade inte en shootdown. Fortsätter aldrig
+/// (minnet som skulle frigöras får aldrig återanvändas).
+fn shootdown_timeout(missing: u64) -> ! {
+    TLB_TIMEOUT_MASK.store(missing, Ordering::SeqCst);
+    crate::panic::bug_with(crate::panic::Bug::TlbShootdownTimeout, format_args!("cpus_not_responding={:#x}", missing))
+}
+
+/// Kärnorna som inte svarade senast en shootdown gav upp (0 = aldrig).
+pub fn shootdown_timeout_mask() -> u64 {
+    TLB_TIMEOUT_MASK.load(Ordering::SeqCst)
+}
+
 /// Hantera en väntande shootdown-förfrågan till den här kärnan, om det finns
 /// en. Anropas från IPI:t och från alla väntslingor med avbrott avstängda.
+/// Läsning, invalidering och bekräftelse sker utan avbrott (DOS-020): ett
+/// avbrott kan inte komma emellan, och tråden kan inte byta kärna så att en
+/// annan kärnas bit bekräftas.
 pub fn poll() {
+    let _irq = crate::sync::IrqGuard::new();
     let bit = 1u64 << cpu_index();
     if TLB_PENDING.load(Ordering::Acquire) & bit == 0 {
         return;
@@ -298,4 +403,54 @@ pub fn poll() {
         cpu::invlpg(start + i * 4096);
     }
     TLB_PENDING.fetch_and(!bit, Ordering::AcqRel);
+}
+
+/// Den här kärnan slutar för gott (`halt`, panik): den använder inga
+/// mappningar mer, så den räknas inte längre och en väntande shootdown
+/// behöver inte vänta på den.
+pub fn go_offline() {
+    let i = cpu_index();
+    PERCPU[i].online.store(false, Ordering::Release);
+    TLB_PENDING.fetch_and(!(1u64 << i), Ordering::AcqRel);
+}
+
+// ---- Panik: stoppa övriga kärnor (DOS-021) ----
+
+/// Kärnor som stoppats av panik-NMI:t.
+static STOPPED: AtomicU32 = AtomicU32::new(0);
+
+/// Skicka NMI till alla andra kärnor som är igång och vänta (högst 100 ms)
+/// tills de stoppat. Bara riktade NMI till kärnor vi själva startat (inte
+/// parkerade, som står på Limines tabeller). Tar inga lås. Returnerar
+/// (stoppade, förväntade).
+pub fn stop_other_cpus() -> (u32, u32) {
+    let me = cpu_index();
+    let mut expected = 0;
+    for (i, p) in PERCPU.iter().enumerate() {
+        if i == me || !p.online.load(Ordering::Acquire) {
+            continue;
+        }
+        if let Some(info) = crate::cpu::info(i) {
+            apic::send_nmi(info.hw_id as u32);
+            expected += 1;
+        }
+    }
+    let mut d = Deadline::after_ms(100);
+    while STOPPED.load(Ordering::Acquire) < expected && !d.passed() {
+        core::hint::spin_loop();
+    }
+    (STOPPED.load(Ordering::Acquire).min(expected), expected)
+}
+
+/// Stoppa den här kärnan för gott (en annan kärna har panik). Från NMI:t:
+/// fler NMI blockeras tills `iretq`, som aldrig kommer.
+pub fn stop_this_cpu() -> ! {
+    // SAFETY: stänger bara av avbrotten på den här kärnan.
+    unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
+    go_offline();
+    STOPPED.fetch_add(1, Ordering::AcqRel);
+    loop {
+        // SAFETY: stoppar bara den här kärnan.
+        unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+    }
 }
