@@ -148,7 +148,31 @@ bara storlekarna.
   uppdateringsmanifest, (senare) nätverkspaket och filformat i sökindexet.
 - `cargo-fuzz` för kod som kan köras på Linux (DFS, tolkare). Systemanropsfuzzing inne i QEMU från v0.4.
 
+## DFS-biblioteket (`dfs/`)
+
+Körs på värden, inte i QEMU: `cd dfs && cargo test`. CI-jobbet `dfs` (`.github/workflows/dfs.yml`)
+kör dessutom `cargo fmt --check`, `cargo clippy -D warnings`, slumptesterna med 4 096 fall per
+egenskap (`PROPTEST_CASES`) och bygger `no_std` för `x86_64-unknown-none` och `aarch64-unknown-none`.
+Jobbet är fristående från kärnans `qemu`-jobb.
+
+Formatet (`dfs/tests/format.rs`, se [DFS_FORMAT.md](DFS_FORMAT.md)):
+
+- **Fältpositioner:** kodade byte jämförs med specifikationens tabeller, skrivna som siffror i testet.
+  En låst summa över en etikett med fasta värden fäller oavsiktliga formatändringar.
+- **Korruption:** varje enskild bitflipp (32 768 st.) i en etikett och i ett överblock upptäcks.
+- **Reserverade fält:** varje reserverad byte som inte är noll avvisas, med rätt position.
+- **Regler:** metadatapekare utan andra kopia, okända algoritmer, kryptofält satta utan kryptering,
+  fel storlekar, överblock på fel plats i ringen, okända incompat-funktioner, rot från en senare
+  transaktion. Kodaren vägrar skriva ett överblock som avkodaren skulle avvisa.
+- **Slumpade indata** (proptest): slumpade byte och slumpade ändringar *bakom en korrekt checksumma*
+  får aldrig ge panik, och allt som godtas kodas om till exakt samma byte.
+
+`cargo-fuzz` (kräver nightly) införs när det finns trädstrukturer att tolka. Proptest körs på stabil
+Rust i varje CI-körning.
+
 ## DFS: simulering av strömavbrott
+
+Plan för nästa steg i DFS-biblioteket:
 
 DFS-biblioteket testas på Linux mot en simulerad disk som loggar varje skrivning och flush. Testet
 "klipper" strömmen vid slumpade punkter (även mitt i ett block, och med omsorterade skrivningar som en

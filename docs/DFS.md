@@ -1,6 +1,8 @@
 # DFS: Disruption File System
 
-Status: design. **DFS utvecklas som ett separat bibliotek** (eget crate, `no_std` + `alloc`, med ett
+Status: design, bygget har börjat. Diskformatet v0 (utkast) är specificerat byte för byte i
+[DFS_FORMAT.md](DFS_FORMAT.md) och kodat i `dfs/` (etikett, överblock, blockpekare). Resten av
+dokumentet är målbild. **DFS utvecklas som ett separat bibliotek** (eget crate, `no_std` + `alloc`, med ett
 `std`-läge) som testas på Linux långt innan det integreras i Disruption OS (v0.8 i
 [ROADMAP.md](ROADMAP.md)). Då kan miljontals operationer, korrupta block, fulla diskar och
 strömavbrott simuleras utan att samtidigt felsöka den egna kärnan, och DFS kan bli användbart som eget
@@ -189,6 +191,40 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 - Testvektorer i repot: små DFS-avbilder med känd nyckel och känt innehåll, som `dfs-recovery` måste
   kunna läsa i varje version.
 
+## Slitage på flash och hårddiskar (avvägningar)
+
+Mål: DFS ska fungera bra på både SSD/NVMe/SD-kort och vanliga hårddiskar, utan att slita ut flash i
+onödan. Ärligt om vad CoW kostar:
+
+- **Det vandrande trädet.** CoW skriver aldrig över ett block. Ändras ett block får det en ny plats,
+  så föräldern får en ny pekare och måste också skrivas om, hela vägen upp till roten. En ensam
+  ändring på 4 KiB i ett träd med fyra nivåer kan, om den bekräftas ensam, ge ett datablock plus fyra
+  metadatablock i två kopior: ungefär nio gånger så mycket skrivet som användaren skrev. Det är den
+  största risken för skrivförstärkning i en CoW-design.
+- **Motmedel:**
+  1. Transaktionsgrupper samlar många ändringar under några sekunder. Delade vägar i trädet skrivs
+     en gång per transaktion, inte en gång per ändring.
+  2. Avsiktsloggen (nedan) gör att `fsync` inte tvingar fram en hel transaktion.
+  3. Stora noder och sammanhängande utsträckningar (extents), justerade till blockstorleken.
+  4. **TRIM/discard** för block som inte längre används. Fördröjs tills inget giltigt överblock i
+     ringen pekar på dem, eftersom äldre transaktioner behövs för återställning efter avbrott.
+  5. Dubbla kopior av metadata (Redundans) fördubblar metadataskrivningarna. Det är en medveten
+     kostnad för att inte förlora hela träd på en trasig sektor.
+- **Mäts, lovas inte.** Testdisken räknar byte till enheten per byte användardata
+  (skrivförstärkning). Värdet blir ett mätvärde med budget i testerna, på samma sätt som kärnans
+  storlek, så att en ändring som ökar slitaget syns i granskningen.
+- **Jämförelse:** ext4 skriver metadata två gånger (journal och plats). F2FS är byggt för flash och
+  skriver minst vid små slumpade skrivningar, och DFS kommer inte att slå det där. För databaser och
+  VM-avbilder kan CoW stängas av per fil (nedan).
+- **Storleksordning:** en Samsung 990 Pro 1 TB är klassad för 600 TB skrivet (TBW) [8], ungefär
+  20 GB om dagen i 80 år. Slitaget är verkligt och ska hållas nere, men det är inte så att ett
+  CoW-filsystem slår ut en modern SSD i förtid vid vanlig användning. SD-kort tål betydligt mindre.
+- **Hårddiskar:** där är fragmentering problemet, inte slitage. CoW sprider ändrade block, och varje
+  hopp kostar en sökning (millisekunder). Allokatorn ska därför skriva varje transaktion
+  sekventiellt, hålla en fils block nära varandra och flytta ihop fragmenterade filer i bakgrunden.
+  Defragmentering skriver om data, så den görs bara på roterande enheter, aldrig på flash.
+  Enhetstypen (roterande eller flash) väljer allokeringspolicy och kan sättas för hand.
+
 ## Hastighet
 
 - CoW fragmenterar vid slumpvisa skrivningar (databaser, VM-avbilder): CoW kan stängas av per fil eller
@@ -227,8 +263,8 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 
 ## Öppna frågor
 
-- Ska blockpekaren bära hela saltet (24 byte) eller en referens till en salttabell per txg? Hela saltet
-  är enklast och robustast, men gör pekarna större.
+- ~~Ska blockpekaren bära hela saltet eller en referens till en salttabell per txg?~~ Besvarad i
+  format v0: hela saltet ligger i pekaren (se [DFS_FORMAT.md](DFS_FORMAT.md)).
 - Spegling/RAID: när spegling och paritet kommer, bara spegling först? (Förslag: ja. RAID5/6 är där
   btrfs har haft mest problem.)
 - Fryses formatet till v1 när DFS integreras (v0.8) eller senare?
@@ -242,3 +278,4 @@ Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
 5. RedoxFS, https://docs.rs/crate/redoxfs/latest
 6. RFC 8452, AES-GCM-SIV, https://www.rfc-editor.org/rfc/rfc8452
 7. OpenZFS, `zfsprops(7)`, `copies` och `redundant_metadata`, https://man.freebsd.org/zfsprops
+8. Samsung, 990 PRO datablad (TBW per kapacitet), https://download.semiconductor.samsung.com/resources/data-sheet/Samsung_NVMe_SSD_990_PRO_Datasheet_Rev.1.0_10129514072296.pdf

@@ -5,6 +5,23 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### DFS: diskformat v0 och biblioteket `dfs/` (första steget)
+- Nytt fristående crate `dfs/` (`no_std` + `alloc`, `std`-läge för tester), helt utan `unsafe`
+  (`#![forbid(unsafe_code)]`). Inte en del av kärnan än (integration i 0.8, ADR-0010).
+- **Diskformat v0.1 (utkast, inte fryst)** specificerat byte för byte i `docs/DFS_FORMAT.md`:
+  enhetens layout med två kopior i var sin ände, etikett, överblocksring (32 platser × 2),
+  blockpekare på 128 byte med fält för kryptering (`key_gen`, salt, nonce, tagg), komprimering och
+  två kopior. Metadata utan andra kopia avvisas redan i formatet. Saltet ligger i varje pekare
+  (öppen fråga i DFS.md besvarad).
+- Avkodning kontrollerar magiskt värde, checksumma (SHA-384, RustCrypto `sha2` 0.11), version,
+  reserverade fält och alla regler, och kan inte få panik. Kodaren vägrar skriva ogiltiga överblock.
+- Tester: fältpositioner, alla bitflippar, reserverade fält, regler och slumpade indata
+  (`dfs/tests/format.rs`, 23 tester). Nytt CI-jobb `dfs` vid sidan av kärnans.
+- DFS.md: nytt avsnitt om slitage på flash och fragmentering på hårddiskar (skrivförstärkning ska
+  mätas med budget, TRIM, transaktionsgrupper, defragmentering bara på roterande enheter).
+- Nya beroenden (bara i `dfs/`, alla MIT OR Apache-2.0): `sha2` med `digest`, `block-buffer`,
+  `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`. Bara för tester: `proptest`.
+
 ### Rättelser efter granskning av 0.3: säkra gränssnitt (DOS-016 till DOS-019, DOS-022)
 - **JIT-blockens ägarskap** (DOS-016): `JitBlock` har privata fält och skapas bara av `jit::alloc`.
   Säker kod kan inte längre förfalska ett block och få `write` eller `free` att skriva i, avmappa
