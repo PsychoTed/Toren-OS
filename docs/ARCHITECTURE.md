@@ -194,7 +194,9 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   `stac` (MEMORY.md, Användarpekare).
 - **Trådar i en process** (`thread_create`, `thread_exit`): `exit` sätter processens status, och
   övriga trådar avslutas vid nästa systemanrop eller avbrott i användarläge (minst var 10:e ms med
-  timern). Processen räknas som slut när status är satt och alla trådar avslutats.
+  timern). Processen räknas som slut när status är satt och alla trådar avslutats. Vem som är sista
+  tråd avgörs av själva nedräkningen (compare-exchange), och den sista sätter status (`Exited(0)` om
+  ingen satts förut) innan räknaren når 0 (DOS-030): 0 trådar betyder alltid att status finns.
 - **Flyttal och SIMD är avstängda i användarläge** (CR0.EM, utan CR4.OSFXSR/OSXSAVE) tills
   tillståndet sparas per tråd: x87 ger #NM och SSE/AVX #UD, så processen avslutas i stället för att
   kunna läsa en annan process register. Kärnan själv använder inga flyttal.
