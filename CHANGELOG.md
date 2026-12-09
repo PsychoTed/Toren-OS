@@ -12,6 +12,20 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   KASLR-förskjutningen) som `TEST: exception_regs`, och `tests/run.sh` visar dem för underkända fall.
   Orsaken är inte hittad än.
 
+### Granskningsfynd DOS-030
+- **DOS-030:** två trådar som gjorde `thread_exit` samtidigt kunde båda läsa "2 trådar", båda hoppa
+  över avslutet och lämna processen med 0 trådar men utan status (`wait` gav aldrig svar). Nu avgör
+  själva nedräkningen (compare-exchange) vem som är sist, och den sista sätter `Exited(0)` *innan*
+  räknaren når 0. `finish` är först-till-kvarn, så en tidigare status (`exit` med kod, fel i
+  programmet) bevaras. Alla vägar ut (`thread_exit`, `exit`, `check_killed`, `user_fault`) går genom
+  samma funktion.
+- **Test:** självtest `thread_exit_race` (41 självtester): 16 omgångar med upp till 8 processer, vardera
+  med fyra trådar som gör `thread_exit` samtidigt efter en gemensam flagga. Med den gamla koden
+  underkändes testet i 2 av 3 körningar med 4 kärnor.
+- **Upptäckt på vägen (inte rättat här):** en *bunden* tråd kan svältas ut av obundna trådar som
+  snurrar, eftersom schemaläggarens round robin har en gemensam markör för alla kärnor. Testet binder
+  därför inte processerna. Rättas i en egen PR.
+
 ### DFS: granskningsfynd DFS-004–006
 - **DFS-004:** `Pool::rewind` räknar om monteringsläget innan något ändras. Läget blir det
   striktaste av målets och det nyaste överblockets, så en återgång ger aldrig skrivrätt till en
