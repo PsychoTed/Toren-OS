@@ -54,6 +54,7 @@ extern "C" fn kmain() -> ! {
     }
 
     mm::init();
+    console::enable_grid();
     let top = mm::stack::alloc(KERNEL_STACK_PAGES);
     arch::switch_stack(top, kmain2)
 }
@@ -61,6 +62,8 @@ extern "C" fn kmain() -> ! {
 extern "C" fn kmain2() -> ! {
     let acpi = acpi::init();
     arch::init_late(&acpi);
+    // Sist: efter detta får Limines svar inte läsas (se mm::reclaim_bootloader).
+    mm::reclaim_bootloader();
     boot_events();
     banner();
     if test::active() {

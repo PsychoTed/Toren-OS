@@ -12,7 +12,8 @@ Regel: en milstolpe i [ROADMAP.md](ROADMAP.md) är klar när dess tester finns o
 - `crash wx|hhdm|nx|null|stack|ud` visar att skydden stoppar fel.
 - **`make test`** kör allt automatiskt i QEMU, utan grafik. Se nästa avsnitt.
 - GitHub Actions kör `make test` vid varje push och pull request (`.github/workflows/test.yml`).
-  Loggarna sparas som artefakt.
+  Loggarna och den testade ISO:n sparas som artefakter (ISO:n i 30 dagar), så en ny version kan
+  provas utan att bygga själv: Actions → körningen → Artifacts.
 
 ## Automatiska QEMU-tester (`make test`)
 
@@ -25,8 +26,8 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   trippelfel och omstart räknas också som underkänt. Ett okänt testfall är underkänt, inte överhoppat.
 - `test=json` kör alla kommandon med `--json` och `tests/check_json.py` kräver att var och en ger
   exakt ett giltigt JSON-objekt, och att händelseloggen innehåller `BOOT_COMPLETE`.
-- `test=selftest` kör alla självtester (12 st., inklusive händelseloggen och JSON-skrivarens
-  escaping). Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
+- `test=selftest` kör alla självtester (14 st., inklusive händelseloggen, JSON-skrivarens
+  escaping, slab-cacharna och återtagningen av bootladdarens minne). Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
   skydd) och `-cpu qemu64` (utan SMEP, SMAP, UMIP och RDRAND). Raden `TEST: cpu` visar vilka skydd
   som faktiskt var på.
 - `test=crash:<typ>` framkallar ett fel. Godkänt bara om undantagshanteraren fångar **exakt** det

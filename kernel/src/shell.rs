@@ -370,8 +370,8 @@ fn cmd_ver(args: &str) {
     }
     cprint!(Color::Bright, "{} {} {}", OS_NAME, t(Msg::Version), OS_VERSION);
     println!("  [{}]", arch::NAME);
-    if let Some(bl) = limine::BOOTLOADER_INFO.response() {
-        println!("{} {} {}", t(Msg::Bootloader), bl.name(), bl.version());
+    if let Some((name, version)) = limine::bootloader() {
+        println!("{} {} {}", t(Msg::Bootloader), name, version);
     }
     let c = CONSOLE.lock();
     let (cols, rows) = c.size();
@@ -393,6 +393,7 @@ fn mem_kind(kind: u64) -> Msg {
         2 => Msg::MemAcpiReclaim,
         3 => Msg::MemAcpiNvs,
         4 => Msg::MemBad,
+        5 if crate::limine::reclaimed() => Msg::MemBootloaderReclaimed,
         5 => Msg::MemBootloader,
         6 => Msg::MemKernelModules,
         7 => Msg::MemFramebuffer,
@@ -423,6 +424,14 @@ fn cmd_mem(args: &str) {
     println!("{:>7} KiB  ({} KiB {})", kib(st.heap_size), kib(st.heap_used), t(Msg::MemOfWhichUsed));
     label(t(Msg::MemPageTables), 26);
     println!("{:>7}      ({} {})", st.page_tables, st.huge_pages, t(Msg::MemHugePages));
+    let slabs = crate::mm::heap::slab_stats();
+    label(t(Msg::MemSlab), 26);
+    println!(
+        "{:>7} KiB  ({} {})",
+        slabs.iter().map(|c| c.slabs * 4).sum::<u64>(),
+        slabs.iter().map(|c| c.in_use).sum::<u64>(),
+        t(Msg::MemSlabObjects)
+    );
     if args != "-v" {
         cprint!(Color::Dim, "(mem -v)\n");
         return;
@@ -441,12 +450,18 @@ fn cmd_mem(args: &str) {
         }
     }
     println!();
-    let Some(map) = limine::MEMMAP.response() else {
+    println!("{}", t(Msg::MemSlabClasses));
+    for c in slabs {
+        println!("  {:>5} B: {:>5} / {:<5} ({} slabs)", c.size, c.in_use, c.capacity, c.slabs);
+    }
+    println!();
+    let map = limine::memmap();
+    if map.is_empty() {
         println!("{}", t(Msg::NoMemmap));
         return;
-    };
+    }
     let mut regions = 0;
-    for e in map.entries() {
+    for e in map {
         regions += 1;
         println!(
             "{:#014x} - {:#014x}  {:>9} KiB  {}",
@@ -454,9 +469,7 @@ fn cmd_mem(args: &str) {
         );
     }
     cprint!(Color::Dim, "{} {}\n", regions, t(Msg::MemRegions));
-    if let Some(h) = limine::HHDM.response() {
-        cprint!(Color::Dim, "{} {:#x}\n", t(Msg::MemHhdm), h.offset);
-    }
+    cprint!(Color::Dim, "{} {:#x}\n", t(Msg::MemHhdm), crate::mm::hhdm_offset());
 }
 
 fn cmd_cpu(_: &str) {
@@ -647,13 +660,13 @@ fn cmd_security(_: &str) {
         let (ok, text) = prot(p);
         status_line(t(label_msg), ok, text);
     }
-    if let Some(exe) = limine::EXECUTABLE_ADDRESS.response() {
-        let kaslr = exe.virtual_base != 0xffff_ffff_8000_0000;
+    if let Some((_, virtual_base)) = limine::executable_address() {
+        let kaslr = virtual_base != 0xffff_ffff_8000_0000;
         detail = alloc::format!(
             "{} ({} {:#x})",
             if kaslr { t(Msg::SecOn) } else { t(Msg::SecOff) },
             t(Msg::SecKernelAt),
-            exe.virtual_base
+            virtual_base
         );
         status_line(t(Msg::SecKaslr), kaslr, &detail);
     }
@@ -764,8 +777,8 @@ fn json_ver(_: &str) {
     crate::json::print(&mut |j| {
         j.begin_obj().field_str("os", OS_NAME).field_str("version", OS_VERSION).field_str("arch", arch::NAME);
         j.key("bootloader");
-        match limine::BOOTLOADER_INFO.response() {
-            Some(bl) => j.begin_obj().field_str("name", bl.name()).field_str("version", bl.version()).end_obj(),
+        match limine::bootloader() {
+            Some((name, version)) => j.begin_obj().field_str("name", name).field_str("version", version).end_obj(),
             None => j.null(),
         };
         let c = CONSOLE.lock();
@@ -809,20 +822,29 @@ fn json_mem(_: &str) {
             .field_u64("phys_total", st.phys_total)
             .field_u64("phys_free", st.phys_free)
             .field_u64("phys_used", st.phys_total - st.phys_free)
+            .field_u64("reclaimed_from_bootloader", crate::mm::reclaimed_bytes())
             .field_u64("heap_size", st.heap_size)
             .field_u64("heap_used", st.heap_used)
             .field_u64("page_tables", st.page_tables)
             .field_u64("huge_pages", st.huge_pages);
+        j.key("slab_classes").begin_arr();
+        for c in crate::mm::heap::slab_stats() {
+            j.begin_obj()
+                .field_u64("size", c.size as u64)
+                .field_u64("slabs", c.slabs)
+                .field_u64("in_use", c.in_use)
+                .field_u64("capacity", c.capacity)
+                .end_obj();
+        }
+        j.end_arr();
         j.key("buddy_free_blocks").begin_arr();
         for n in crate::mm::frame::free_blocks() {
             j.u64(n);
         }
         j.end_arr();
         j.key("regions").begin_arr();
-        if let Some(map) = limine::MEMMAP.response() {
-            for e in map.entries() {
-                j.begin_obj().field_hex("base", e.base).field_u64("length", e.length).field_str("kind", mem_kind_code(e.kind)).end_obj();
-            }
+        for e in limine::memmap() {
+            j.begin_obj().field_hex("base", e.base).field_u64("length", e.length).field_str("kind", mem_kind_code(e.kind)).end_obj();
         }
         j.end_arr().end_obj();
     });
@@ -918,8 +940,8 @@ fn json_security(_: &str) {
             .field_bool("umip", on(sec.umip))
             .field_bool("hw_random", sec.hw_random);
         j.key("kaslr");
-        match limine::EXECUTABLE_ADDRESS.response() {
-            Some(exe) => j.begin_obj().field_bool("on", exe.virtual_base != 0xffff_ffff_8000_0000).field_hex("kernel_base", exe.virtual_base).end_obj(),
+        match limine::executable_address() {
+            Some((_, v)) => j.begin_obj().field_bool("on", v != 0xffff_ffff_8000_0000).field_hex("kernel_base", v).end_obj(),
             None => j.null(),
         };
         j.field_bool("guard_pages", true).field_bool("zero_on_free", true);

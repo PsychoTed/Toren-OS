@@ -6,6 +6,11 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+/// Sant när bootladdarens minne har återtagits (`mm::reclaim_bootloader`).
+/// Därefter ligger Limines svar i minne som kan ha delats ut till annat.
+static RECLAIMED: AtomicBool = AtomicBool::new(false);
 
 const COMMON_MAGIC: [u64; 2] = [0xc7b1dd30df4c8b88, 0x0a82e883a194f07b];
 
@@ -30,6 +35,10 @@ impl<R> Request<R> {
     }
 
     pub fn response(&self) -> Option<&'static R> {
+        // Att läsa ett svar efter återtagningen vore att använda frigjort
+        // minne. Det är alltid en bugg, så stoppa direkt i stället för att
+        // läsa skräp. Använd kopiorna (`memmap()`, `bootloader()`, ...).
+        assert!(!RECLAIMED.load(Ordering::Relaxed), "Limine-svar läst efter att bootladdarens minne återtagits");
         let p = unsafe { core::ptr::read_volatile(self.response.get()) };
         unsafe { p.as_ref() }
     }
@@ -107,6 +116,7 @@ impl FramebufferResponse {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MemmapEntry {
     pub base: u64,
     pub length: u64,
@@ -116,6 +126,7 @@ pub struct MemmapEntry {
 pub const MEMMAP_USABLE: u64 = 0;
 pub const MEMMAP_RESERVED: u64 = 1;
 pub const MEMMAP_BAD_MEMORY: u64 = 4;
+pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
 pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
 pub const MEMMAP_FRAMEBUFFER: u64 = 7;
 
@@ -224,3 +235,54 @@ pub static CMDLINE: Request<CmdlineResponse> =
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static END: Marker<2> = Marker([0xadc0e0531bb10d03, 0x9572709f31764c62]);
+
+// ---- Kopior som överlever återtagningen ----
+
+/// Det kärnan behöver från Limine efter uppstarten, kopierat till kärnans heap.
+struct Kept {
+    bootloader: Option<(alloc::string::String, alloc::string::String)>,
+    memmap: alloc::vec::Vec<MemmapEntry>,
+    executable: Option<(u64, u64)>,
+}
+
+static KEPT: AtomicPtr<Kept> = AtomicPtr::new(core::ptr::null_mut());
+
+fn kept() -> Option<&'static Kept> {
+    // SAFETY: sätts en gång (Box::leak) och ändras aldrig efter det.
+    unsafe { KEPT.load(Ordering::Acquire).as_ref() }
+}
+
+/// Kopiera svaren och markera dem som oanvändbara. Anropas av
+/// `mm::reclaim_bootloader` precis innan minnet lämnas till allokatorn.
+pub fn keep_and_release() -> &'static [MemmapEntry] {
+    let k = alloc::boxed::Box::new(Kept {
+        bootloader: BOOTLOADER_INFO.response().map(|b| (b.name().into(), b.version().into())),
+        memmap: MEMMAP.response().map(|m| m.entries().copied().collect()).unwrap_or_default(),
+        executable: EXECUTABLE_ADDRESS.response().map(|e| (e.physical_base, e.virtual_base)),
+    });
+    KEPT.store(alloc::boxed::Box::leak(k), Ordering::Release);
+    RECLAIMED.store(true, Ordering::Release);
+    memmap()
+}
+
+pub fn reclaimed() -> bool {
+    RECLAIMED.load(Ordering::Relaxed)
+}
+
+/// Minneskartan (kopian efter återtagningen, annars Limines svar).
+pub fn memmap() -> &'static [MemmapEntry] {
+    match kept() {
+        Some(k) => &k.memmap,
+        None => &[],
+    }
+}
+
+/// (namn, version)
+pub fn bootloader() -> Option<(&'static str, &'static str)> {
+    kept()?.bootloader.as_ref().map(|(n, v)| (n.as_str(), v.as_str()))
+}
+
+/// (fysisk, virtuell) startadress för kärnan.
+pub fn executable_address() -> Option<(u64, u64)> {
+    kept()?.executable
+}

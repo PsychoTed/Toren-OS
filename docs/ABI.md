@@ -80,10 +80,11 @@ namn ändras aldrig och återanvänds aldrig.
 | 5 | `SELFTEST_FINISHED` | info/error | `passed`, `total` |
 | 6 | `WX_AUDIT_FAILED` | error | `violations` |
 | 7 | `SETTING_CHANGED` | info | `setting`, `value` |
+| 8 | `MEMORY_RECLAIMED` | info | `reclaimed_kib` |
 
 Fältnycklar (`u16`): 1 `version`, 2 `mem_free_kib`, 3 `boot_ms` (reserverad), 4 `vector`, 5 `rip`,
 6 `address`, 7 `reason`, 8 `requested`, 9 `available`, 10 `passed`, 11 `total`, 12 `violations`,
-13 `setting`, 14 `value`, 15 `file`, 16 `line`.
+13 `setting`, 14 `value`, 15 `file`, 16 `line`, 17 `reclaimed_kib`.
 
 `reason` för sidfel: `stack_guard`, `heap_guard`, `null`, `not_mapped`, `exec_nx`, `write_readonly`,
 `other`.

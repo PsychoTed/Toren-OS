@@ -5,6 +5,19 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Minne (0.3, steg 3)
+- **Konsolens rutnät på heapen** i exakt skärmens storlek, tecken och färg packade i 4 byte. Kärnans
+  avbild krymper från 364 till 188 KiB (den statiska tabellen för 240x100 tecken tog 188 KiB).
+  Budgetgränsen sänks från 370 till 210 KiB.
+- **Bootladdarens minne återtas** efter uppstarten (ca 2,5 MiB i QEMU med BIOS). Det kärnan behöver
+  kopieras först, och läsningar av Limine-svar efter återtagningen stoppas med panik i stället för att
+  läsa frigjort minne. Ny händelse `MEMORY_RECLAIMED` (8). `mem -v` visar regionerna som återtagna.
+- **Slab-cachar** för allokeringar upp till 1 KiB (sju storleksklasser), ovanpå heapen. Objekt
+  nollställs när de frigörs, tomma slabs lämnas tillbaka. `mem` och `mem --json` visar dem.
+- Nya självtester: slab-cacharna och återtagningen (14 tester).
+- Känt kvar: heapen lämnar aldrig tillbaka sidor till buddy-allokatorn (se MEMORY.md).
+- CI laddar upp den testade ISO:n som artefakt vid varje push (30 dagar).
+
 ### Händelser och `--json` (0.3, steg 2)
 - **Strukturerade händelser** (`event.rs`, ADR-0006): stabila händelse-ID:n och fältnycklar, listade
   i ABI.md. Sju händelser i dag, bl.a. `BOOT_COMPLETE`, `CPU_EXCEPTION`, `KERNEL_PANIC` och

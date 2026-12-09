@@ -15,7 +15,39 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
    Bildbufferten mappas write-combining (via PAT). Reserverade områden (enhetsregister,
    PCI-fönster) mappas inte i förväg, utan vid behov och okachat.
 5. Kärnan byter till en **egen stack med skyddssida** och fortsätter där.
-6. Heap, ACPI (MADT), APIC, timer på 100 Hz, tangentbord och seriell port via avbrott.
+6. Heap, sedan konsolens rutnät på heapen, ACPI (MADT), APIC, timer på 100 Hz, tangentbord och
+   seriell port via avbrott.
+7. **Bootladdarens minne återtas** (0.3, `mm::reclaim_bootloader`): det kärnan behöver från Limine
+   (minneskarta, bootladdarens namn, kärnans adress) kopieras till heapen, och sedan lämnas Limines
+   sidtabeller, minneskarta och startstack till buddy-allokatorn. I QEMU med 512 MiB är det ca 2,5 MiB
+   (BIOS). Efter det stoppar `limine::Request::response` varje läsning av ett Limine-svar med en
+   panik, eftersom minnet kan ha delats ut till annat: en sådan läsning är alltid en bugg.
+   Ordningen är viktig: andra processorkärnor som startas via Limine väntar i bootladdarens minne,
+   så SMP måste starta dem före återtagningen.
+
+## Heap och slab-cachar (0.3)
+
+- **Heapen** (`mm::heap`) har en slumpad start i en egen del av adressrymden, en skyddssida före,
+  växer i steg om 256 KiB och nollställer allt som frigörs. Stora allokeringar (över 1 KiB) använder
+  `linked_list_allocator`.
+- **Slab-cachar** (`mm::slab`) för allokeringar upp till 1 KiB, i sju storleksklasser (16 till 1024
+  byte). Varje slab är en sida om 4 KiB med ett litet huvud först och lika stora objekt efter, justerade
+  till sin storlek. Allokering och frigöring tar konstant tid. Slab-sidorna lånas från heapen, så de
+  får heapens slumpade placering och skyddssida. En helt tom slab lämnas tillbaka till heapen, utom en
+  reserv per klass. Objekt nollställs när de frigörs. `mem -v` visar klasserna.
+- En uppsättning cachar för hela systemet, skyddad av heapens lås. Per CPU kommer med SMP.
+- **Känd begränsning:** heapen lämnar aldrig tillbaka sidor till buddy-allokatorn. Självtestet
+  allokerar 2,4 MB i en `Vec`, och heapen stannar på ca 3,3 MiB efteråt. Slab-cacharna ändrar inte
+  det, eftersom det är en stor allokering. Lösningen är att stora allokeringar (t.ex. 64 KiB och mer)
+  mappas direkt med egna sidor och avmappas när de frigörs. Det görs när processer och minnestryck
+  kommer, inte i 0.3.
+
+## Konsolens minne
+
+Fram till 0.3 var konsolens teckenrutnät en statisk tabell för 240x100 tecken, 8 byte per tecken:
+188 KiB i kärnans avbild oavsett skärm. Nu allokeras rutnätet på heapen i exakt skärmens storlek, med
+tecken och färg packade i 4 byte (1280x800 i QEMU: 158x36 tecken = 22 KiB). Kärnans avbild krympte
+från 364 till 188 KiB.
 
 ## Säkerhet i minnet
 
@@ -29,7 +61,8 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
 | KASLR för kärnan, slumpad start för heap, stackar och JIT | på (RDRAND om det finns, annars TSC, som är svagt) | `security` |
 | Skyddssidor under varje stack och före heapen | på. Stackspill ger dubbelfel på en egen IST-stack med tydligt besked | `crash stack` |
 | Första 4 KiB (och hela nedre halvan) omappad | på | `crash null` |
-| Nollställning: sidor när de lämnas ut, heap när den frigörs | på | `selftest` |
+| Nollställning: sidor när de lämnas ut, heap och slab-objekt när de frigörs | på | `selftest` |
+| Inga läsningar av bootladdarens minne efter återtagningen | `Request::response` ger panik | `selftest` (reclaim) |
 
 ## Tre nivåer av W^X (ADR-0015)
 
@@ -87,7 +120,7 @@ till VRAM-pooler senare, och program kommer att fråga efter egenskaper, inte ef
   osynligt för OS:et.
 - **Komprimerat minne (zram-liknande)** i stället för swap: kommer med processer och minnestryck.
   Ingen swap till disk alls som standard (läcker data och sliter SD-kort).
-- **Återta bootladdarens minne** (några MiB), **slab-cachar per CPU**, **flera kärnor**.
+- **Slab-cachar per CPU** och **flera kärnor** (resten av 0.3).
 - **Pekarautentisering och minnestaggning** (ARM PAC/MTE) finns inte i Pi 5:s Cortex-A76.
 
 ## Avbrott
@@ -138,7 +171,7 @@ väljer pool. Öppen fråga: hur uttrycks "helst" (krav kontra önskemål) i ABI
 
 ## Effektivitet
 
-- **Allokerare:** buddy för sidor (finns), slab-cache per CPU för kärnobjekt (v0.3).
+- **Allokerare:** buddy för sidor och slab-cachar för små objekt (finns), per CPU med SMP.
 - **Nollkopiering:** delat minne mellan processer är en capability. Bildbuffert, filcache och
   nätverkspaket lämnas vidare utan kopiering. Det är det som gör IPC i en mikrokärna snabb nog
   (se [IPC.md](IPC.md)).

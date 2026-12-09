@@ -12,5 +12,8 @@
 # Förra versionen = 0.2.1. ram_used_kib för 0.2.1 är mätt med testläget, som inte
 # allokerar något före mätningen. Gränserna för 0.3 är +10 % och höjs per PR
 # om en ny funktion motiverar det.
-kernel_kib      336    370
+# 0.3 steg 3: konsolens rutnät flyttade från kärnans avbild till heapen
+# (364 -> 188 KiB). Gränsen sänktes från 370 till 210 så att vinsten inte
+# äts upp i det tysta.
+kernel_kib      336    210
 ram_used_kib    1244   1370

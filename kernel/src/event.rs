@@ -52,6 +52,7 @@ stable_ids! {
         SelftestFinished = 5, "SELFTEST_FINISHED";
         WxAuditFailed = 6, "WX_AUDIT_FAILED";
         SettingChanged = 7, "SETTING_CHANGED";
+        MemoryReclaimed = 8, "MEMORY_RECLAIMED";
     }
 }
 
@@ -75,6 +76,7 @@ stable_ids! {
         Value = 14, "value";
         File = 15, "file";
         Line = 16, "line";
+        ReclaimedKib = 17, "reclaimed_kib";
     }
 }
 
@@ -100,6 +102,7 @@ impl EventId {
             EventId::SelftestFinished => Msg::EvSelftestFinished,
             EventId::WxAuditFailed => Msg::EvWxAuditFailed,
             EventId::SettingChanged => Msg::EvSettingChanged,
+            EventId::MemoryReclaimed => Msg::EvMemoryReclaimed,
         }
     }
 }

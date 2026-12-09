@@ -7,8 +7,10 @@
 //! - Allt som frigörs skrivs över med nollor, så gammal data (lösenord,
 //!   nycklar) inte ligger kvar och kan läcka via en bugg.
 //!
-//! Själva allokeringsalgoritmen är `linked_list_allocator` (enkel, beprövad).
-//! Byts mot slab-cachar per CPU när vi har flera kärnor (ARCHITECTURE.md 2.3).
+//! Små allokeringar (upp till 1 KiB) går till slab-cacharna (`slab.rs`), som
+//! lånar sina sidor härifrån. Resten använder `linked_list_allocator` (enkel,
+//! beprövad). Valet görs från storlek och justering, så samma `Layout` går
+//! alltid samma väg vid både allokering och frigöring.
 
 use super::{MapFlags, PAGE_SIZE, SLOT_HEAP, align_up, frame, slot_base};
 use crate::arch;
@@ -23,6 +25,7 @@ const MAX_SIZE: u64 = 1 << 30;
 
 struct State {
     heap: Heap,
+    slab: super::slab::Cache,
     base: u64,
     end: u64,
 }
@@ -52,30 +55,66 @@ pub fn init() {
     assert!(map_range(base, end), "kunde inte skapa heap");
     let mut heap = Heap::empty();
     unsafe { heap.init(base as *mut u8, INITIAL_SIZE as usize) };
-    *HEAP.0.lock() = Some(State { heap, base, end });
+    *HEAP.0.lock() = Some(State { heap, slab: super::slab::Cache::new(), base, end });
+}
+
+const SLAB_PAGE: Layout = match Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize) {
+    Ok(l) => l,
+    Err(_) => panic!(),
+};
+
+impl State {
+    fn alloc_big(&mut self, layout: Layout) -> *mut u8 {
+        if let Ok(p) = self.heap.allocate_first_fit(layout) {
+            return p.as_ptr();
+        }
+        // Växa: mappa fler sidor direkt efter nuvarande slut.
+        let need = align_up((layout.size() + layout.align()) as u64, PAGE_SIZE).max(GROW_STEP);
+        if self.end - self.base + need > MAX_SIZE || !map_range(self.end, self.end + need) {
+            return core::ptr::null_mut();
+        }
+        unsafe { self.heap.extend(need as usize) };
+        self.end += need;
+        self.heap.allocate_first_fit(layout).map(|p| p.as_ptr()).unwrap_or(core::ptr::null_mut())
+    }
 }
 
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let mut guard = self.0.lock();
         let Some(st) = guard.as_mut() else { return core::ptr::null_mut() };
-        if let Ok(p) = st.heap.allocate_first_fit(layout) {
-            return p.as_ptr();
+        match super::slab::class_for(layout.size(), layout.align()) {
+            Some(class) => {
+                if let Some(p) = st.slab.alloc(class) {
+                    return p;
+                }
+                // Klassen behöver en ny slab: en sida från heapen.
+                let page = st.alloc_big(SLAB_PAGE);
+                if page.is_null() {
+                    return page;
+                }
+                // SAFETY: sidan är nyss allokerad med SLAB_PAGE (4 KiB, sidjusterad).
+                unsafe { st.slab.add_slab(class, page) };
+                st.slab.alloc(class).unwrap_or(core::ptr::null_mut())
+            }
+            None => st.alloc_big(layout),
         }
-        // Växa: mappa fler sidor direkt efter nuvarande slut.
-        let need = align_up((layout.size() + layout.align()) as u64, PAGE_SIZE).max(GROW_STEP);
-        if st.end - st.base + need > MAX_SIZE || !map_range(st.end, st.end + need) {
-            return core::ptr::null_mut();
-        }
-        unsafe { st.heap.extend(need as usize) };
-        st.end += need;
-        st.heap.allocate_first_fit(layout).map(|p| p.as_ptr()).unwrap_or(core::ptr::null_mut())
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { core::ptr::write_bytes(ptr, 0, layout.size()) };
-        if let Some(st) = self.0.lock().as_mut() {
-            unsafe { st.heap.deallocate(NonNull::new_unchecked(ptr), layout) };
+        let mut guard = self.0.lock();
+        let Some(st) = guard.as_mut() else { return };
+        match super::slab::class_for(layout.size(), layout.align()) {
+            Some(class) => {
+                // SAFETY: samma layout gav samma klass vid allokeringen.
+                if let Some(page) = unsafe { st.slab.free(class, ptr) } {
+                    unsafe { st.heap.deallocate(NonNull::new_unchecked(page), SLAB_PAGE) };
+                }
+            }
+            None => unsafe {
+                core::ptr::write_bytes(ptr, 0, layout.size());
+                st.heap.deallocate(NonNull::new_unchecked(ptr), layout);
+            },
         }
     }
 }
@@ -96,4 +135,12 @@ pub fn base() -> u64 {
 pub fn is_guard(addr: u64) -> bool {
     let b = HEAP.0.peek().as_ref().map(|s| s.base).unwrap_or(0);
     b != 0 && addr >= b - PAGE_SIZE && addr < b
+}
+
+/// Statistik per storleksklass i slab-cacharna.
+pub fn slab_stats() -> [super::slab::ClassStats; super::slab::CLASSES.len()] {
+    match HEAP.0.lock().as_ref() {
+        Some(st) => st.slab.stats(),
+        None => super::slab::Cache::new().stats(),
+    }
 }

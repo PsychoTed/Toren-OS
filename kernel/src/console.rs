@@ -1,7 +1,13 @@
 //! Textkonsol ovanpå en grafisk bildbuffert (framebuffer).
 //!
 //! Vi håller ett rutnät av tecken i minnet och ritar varje tecken med ett
-//! förrastrerat typsnitt (Noto Sans Mono). Allt som skrivs speglas också till
+//! förrastrerat typsnitt (Noto Sans Mono). Rutnätet behövs för att kunna rulla
+//! texten utan att läsa från bildbufferten (som är långsam att läsa från).
+//!
+//! Rutnätet allokeras på heapen i exakt skärmens storlek (`enable_grid`, när
+//! minneshanteringen startat). Före det ritas tecknen direkt, och när skärmen
+//! är full börjar den om uppifrån. (Fram till 0.3 var rutnätet en statisk
+//! tabell för 240x100 tecken: 188 KiB i kärnans avbild oavsett skärm.) Allt som skrivs speglas också till
 //! seriekonsolen, så att man kan köra systemet "huvudlöst" via `-serial stdio`.
 
 use crate::arch;
@@ -14,8 +20,8 @@ const WEIGHT: FontWeight = FontWeight::Regular;
 const HEIGHT: RasterHeight = RasterHeight::Size20;
 const LINE_GAP: usize = 2;
 const MARGIN: usize = 8;
-const MAX_COLS: usize = 240;
-const MAX_ROWS: usize = 100;
+const MAX_COLS: usize = 400;
+const MAX_ROWS: usize = 200;
 
 /// Konsolens färgroller. Paletten är fastställd i ADR-0016 (docs/adr/0016-konsolpalett.md):
 /// ändra inte värdena i `rgb`, `ansi` eller `BACKGROUND` utan en ny ADR.
@@ -57,13 +63,31 @@ impl Color {
 
 const BACKGROUND: u32 = 0x10141C;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Cell {
-    ch: char,
-    color: Color,
+impl Color {
+    const ALL: [Color; 7] = [Color::Normal, Color::Bright, Color::Dim, Color::Green, Color::Cyan, Color::Yellow, Color::Red];
 }
 
-const BLANK: Cell = Cell { ch: ' ', color: Color::Normal };
+/// Ett tecken och dess färg packat i 4 byte: tecknet (21 bitar) och färgen
+/// (index i `Color::ALL`) i de översta bitarna.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cell(u32);
+
+impl Cell {
+    const fn new(ch: char, color: Color) -> Cell {
+        Cell(ch as u32 | (color as u32) << 24)
+    }
+    fn ch(self) -> char {
+        char::from_u32(self.0 & 0x1F_FFFF).unwrap_or('?')
+    }
+    fn color(self) -> Color {
+        Color::ALL.get((self.0 >> 24) as usize).copied().unwrap_or(Color::Normal)
+    }
+}
+
+const BLANK: Cell = Cell::new(' ', Color::Normal);
+/// Tecken som ritades innan rutnätet fanns. Räknas som tomt när det ritas om,
+/// men skiljer sig från `BLANK` så att det skrivs över vid rullning.
+const UNKNOWN: Cell = Cell::new('\0', Color::Normal);
 
 struct Screen {
     addr: *mut u8,
@@ -81,7 +105,8 @@ pub struct Console {
     cx: usize,
     cy: usize,
     color: Color,
-    grid: [[Cell; MAX_COLS]; MAX_ROWS],
+    /// `cols * rows` celler på heapen, eller null före `enable_grid`.
+    grid: *mut Cell,
     cell_w: usize,
     cell_h: usize,
 }
@@ -95,7 +120,7 @@ pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
     cx: 0,
     cy: 0,
     color: Color::Normal,
-    grid: [[BLANK; MAX_COLS]; MAX_ROWS],
+    grid: core::ptr::null_mut(),
     cell_w: 1,
     cell_h: 1,
 });
@@ -123,6 +148,17 @@ pub fn init(fb: Option<&Framebuffer>) {
     c.clear();
 }
 
+/// Skapa rutnätet på heapen. Anropas en gång, när heapen finns.
+pub fn enable_grid() {
+    let mut c = CONSOLE.lock();
+    let n = c.cols * c.rows;
+    let mut cells = alloc::vec![BLANK; n];
+    // Det som redan står på skärmen finns inte i rutnätet.
+    let drawn = (c.cy * c.cols + c.cx).min(n);
+    cells[..drawn].fill(UNKNOWN);
+    c.grid = alloc::boxed::Box::leak(cells.into_boxed_slice()).as_mut_ptr();
+}
+
 impl Console {
     pub fn size(&self) -> (usize, usize) {
         (self.cols, self.rows)
@@ -130,6 +166,21 @@ impl Console {
 
     pub fn resolution(&self) -> Option<(usize, usize)> {
         self.screen.as_ref().map(|s| (s.width, s.height))
+    }
+
+    fn cell(&self, col: usize, row: usize) -> Cell {
+        if self.grid.is_null() {
+            return BLANK;
+        }
+        // SAFETY: grid pekar på cols * rows celler (enable_grid), och col < cols, row < rows.
+        unsafe { *self.grid.add(row * self.cols + col) }
+    }
+
+    fn set_cell(&mut self, col: usize, row: usize, cell: Cell) {
+        if !self.grid.is_null() {
+            // SAFETY: som i `cell`.
+            unsafe { *self.grid.add(row * self.cols + col) = cell };
+        }
     }
 
     fn put_pixel(&self, x: usize, y: usize, rgb: u32) {
@@ -161,14 +212,18 @@ impl Console {
     }
 
     fn draw_cell(&self, col: usize, row: usize) {
+        self.draw(col, row, self.cell(col, row));
+    }
+
+    fn draw(&self, col: usize, row: usize, cell: Cell) {
         if self.screen.is_none() {
             return;
         }
-        let cell = self.grid[row][col];
+        let cell = if cell == UNKNOWN { BLANK } else { cell };
         let x0 = MARGIN + col * self.cell_w;
         let y0 = MARGIN + row * self.cell_h;
-        let raster = get_raster(cell.ch, WEIGHT, HEIGHT).or_else(|| get_raster('?', WEIGHT, HEIGHT));
-        let fg = cell.color.rgb();
+        let raster = get_raster(cell.ch(), WEIGHT, HEIGHT).or_else(|| get_raster('?', WEIGHT, HEIGHT));
+        let fg = cell.color().rgb();
         for y in 0..self.cell_h {
             for x in 0..self.cell_w {
                 let i = raster.as_ref().and_then(|r| r.pixel(x, y)).unwrap_or(0);
@@ -195,8 +250,9 @@ impl Console {
     }
 
     pub fn clear(&mut self) {
-        for row in self.grid.iter_mut() {
-            row.fill(BLANK);
+        if !self.grid.is_null() {
+            // SAFETY: som i `cell`.
+            unsafe { core::slice::from_raw_parts_mut(self.grid, self.cols * self.rows).fill(BLANK) };
         }
         self.cx = 0;
         self.cy = 0;
@@ -211,11 +267,16 @@ impl Console {
     }
 
     fn scroll(&mut self) {
+        if self.grid.is_null() {
+            // Inget rutnät än: börja om uppifrån.
+            self.fill_screen(BACKGROUND);
+            return;
+        }
         for row in 0..self.rows {
             for col in 0..self.cols {
-                let new = if row + 1 < self.rows { self.grid[row + 1][col] } else { BLANK };
-                if self.grid[row][col] != new {
-                    self.grid[row][col] = new;
+                let new = if row + 1 < self.rows { self.cell(col, row + 1) } else { BLANK };
+                if self.cell(col, row) != new {
+                    self.set_cell(col, row, new);
                     self.draw_cell(col, row);
                 }
             }
@@ -227,7 +288,7 @@ impl Console {
         self.cy += 1;
         if self.cy >= self.rows {
             self.scroll();
-            self.cy = self.rows - 1;
+            self.cy = if self.grid.is_null() { 0 } else { self.rows - 1 };
         }
     }
 
@@ -246,8 +307,8 @@ impl Console {
                     self.cy -= 1;
                     self.cx = self.cols - 1;
                 }
-                self.grid[self.cy][self.cx] = BLANK;
-                self.draw_cell(self.cx, self.cy);
+                self.set_cell(self.cx, self.cy, BLANK);
+                self.draw(self.cx, self.cy, BLANK);
                 serial_str("\x08 \x08");
             }
             '\t' => {
@@ -259,8 +320,9 @@ impl Console {
                 if self.cx >= self.cols {
                     self.newline();
                 }
-                self.grid[self.cy][self.cx] = Cell { ch: c, color: self.color };
-                self.draw_cell(self.cx, self.cy);
+                let cell = Cell::new(c, self.color);
+                self.set_cell(self.cx, self.cy, cell);
+                self.draw(self.cx, self.cy, cell);
                 self.cx += 1;
                 let mut buf = [0u8; 4];
                 serial_str(c.encode_utf8(&mut buf));

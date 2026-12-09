@@ -9,11 +9,12 @@
 //! Säkerhet: varje block nollställs innan det lämnas ut. Ingen får se data
 //! som någon annan lämnat kvar.
 //!
-//! Bootladdarens återvinningsbara minne tas inte med ännu: där ligger Limines
-//! sidtabeller, minneskartan och startstacken. Det kan återtas senare.
+//! Bootladdarens återvinningsbara minne (Limines sidtabeller, minneskarta och
+//! startstack) läggs till när kärnan inte behöver det längre, se
+//! `mm::reclaim_bootloader`. Metadatan dimensioneras för det från början.
 
 use super::{PAGE_SIZE, phys_to_virt};
-use crate::limine::{self, MEMMAP_USABLE};
+use crate::limine::{self, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
 use crate::sync::Mutex;
 
 pub const MAX_ORDER: usize = 10;
@@ -121,8 +122,14 @@ pub fn init() {
     let map = limine::MEMMAP.response().expect("minneskarta saknas");
     let usable = || map.entries().filter(|e| e.kind == MEMMAP_USABLE);
 
-    // Högsta sidnumret vi hanterar avgör hur stor metadatan blir.
-    let frames = usable().map(|e| (e.base + e.length) / PAGE_SIZE).max().unwrap_or(0);
+    // Högsta sidnumret vi hanterar avgör hur stor metadatan blir. Räkna med
+    // bootladdarens minne också, det läggs till senare.
+    let frames = map
+        .entries()
+        .filter(|e| e.kind == MEMMAP_USABLE || e.kind == MEMMAP_BOOTLOADER_RECLAIMABLE)
+        .map(|e| (e.base + e.length) / PAGE_SIZE)
+        .max()
+        .unwrap_or(0);
     let meta_pages = super::align_up(frames, PAGE_SIZE) / PAGE_SIZE;
 
     // Ta metadatan från första lediga område som är stort nog.
@@ -145,6 +152,18 @@ pub fn init() {
             b.add_range(start / PAGE_SIZE, end / PAGE_SIZE);
         }
     }
+}
+
+/// Lägg till ett fysiskt område som ledigt (bootladdarens minne när det
+/// återtas). Returnerar antal sidor.
+pub fn add_free(start: u64, end: u64) -> u64 {
+    let (s, e) = (super::align_up(start, PAGE_SIZE) / PAGE_SIZE, super::align_down(end, PAGE_SIZE) / PAGE_SIZE);
+    let mut b = BUDDY.lock();
+    if s >= e || e > b.frames {
+        return 0;
+    }
+    b.add_range(s, e);
+    e - s
 }
 
 /// Allokera 2^order sammanhängande, nollställda sidor. Returnerar fysisk adress.

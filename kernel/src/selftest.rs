@@ -25,6 +25,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "alias_detection", name: Msg::TestAlias, run: test_alias_detection },
     Test { id: "guard_pages", name: Msg::TestGuard, run: test_guard },
     Test { id: "timer", name: Msg::TestTimer, run: test_timer },
+    Test { id: "slab", name: Msg::TestSlab, run: test_slab },
+    Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
     Test { id: "events", name: Msg::TestEvents, run: test_events },
     Test { id: "json", name: Msg::TestJson, run: test_json },
 ];
@@ -154,6 +156,54 @@ fn test_timer() -> bool {
     let t0 = crate::time::ticks();
     crate::time::sleep_ms(50);
     crate::time::ticks() > t0
+}
+
+/// Slab-cacharna: många små objekt i en klass får egna, justerade adresser,
+/// kommer nollställda, och när alla frigjorts finns högst en reservslab kvar.
+fn test_slab() -> bool {
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    let class = |s: &[crate::mm::slab::ClassStats]| s.iter().find(|c| c.size == 128).copied();
+    let Some(before) = class(&crate::mm::heap::slab_stats()) else { return false };
+    // 200 objekt om 100 byte (klass 128): mer än en slab rymmer.
+    let mut objs: Vec<Box<[u8; 100]>> = Vec::with_capacity(200);
+    let mut zeroed = true;
+    for i in 0..200u8 {
+        let b = Box::new([0u8; 100]);
+        zeroed &= b.iter().all(|&x| x == 0);
+        let mut b = b;
+        b.fill(i);
+        objs.push(b);
+    }
+    let addrs_ok = objs.iter().all(|b| b.as_ptr() as usize % 128 == 0)
+        && objs.windows(2).all(|w| w[0].as_ptr() != w[1].as_ptr())
+        && objs.iter().enumerate().all(|(i, b)| b.iter().all(|&x| x == i as u8));
+    let Some(during) = class(&crate::mm::heap::slab_stats()) else { return false };
+    drop(objs);
+    let Some(after) = class(&crate::mm::heap::slab_stats()) else { return false };
+    zeroed
+        && addrs_ok
+        && during.in_use == before.in_use + 200
+        && during.slabs >= 2
+        && after.in_use == before.in_use
+        && after.slabs <= before.slabs + 1
+}
+
+/// Bootladdarens minne är återtaget: Limines svar är spärrade, kopiorna finns,
+/// och de återtagna sidorna räknas som systemets minne.
+fn test_reclaim() -> bool {
+    use crate::limine::{self, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
+    let map = limine::memmap();
+    let pages = |kind| map.iter().filter(|e| e.kind == kind).map(|e| e.length / crate::mm::PAGE_SIZE).sum::<u64>();
+    let (total, _) = crate::mm::frame::stats();
+    // Allokatorns metadata tas från användbart minne, därför "nästan".
+    let expected = pages(MEMMAP_USABLE) + pages(MEMMAP_BOOTLOADER_RECLAIMABLE);
+    limine::reclaimed()
+        && crate::mm::reclaimed_bytes() == pages(MEMMAP_BOOTLOADER_RECLAIMABLE) * crate::mm::PAGE_SIZE
+        && total <= expected
+        && total + 64 >= expected
+        && limine::bootloader().is_some()
+        && limine::executable_address().is_some()
 }
 
 /// En händelse hamnar i loggen med rätt ID och fält, och uppstarten loggades.
