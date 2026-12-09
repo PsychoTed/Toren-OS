@@ -123,6 +123,12 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   `on_cpu` tills dess, så ingen annan kärna kan välja den eller frigöra dess stack innan registren är
   sparade. `reap` dubbelkollar mot alla kärnors nuvarande och föregående tråd. Per-CPU-köer kommer
   när ett lås blir en flaskhals.
+- **Realtid (mål, [ADR-0018](adr/0018-realtid-och-ljud.md)):** schemaläggaren saknar prioriteter i
+  dag, men ska få klasser (tidsdelning, realtid med fast prioritet som capability och takgräns,
+  senare reservation per period) och prioritetsarv i 0.5, och högupplösta engångstimrar, affinitet
+  och låst minne i 0.6. Inget arbete med avbrott avstängda eller under schemaläggarens lås får ha
+  obegränsad längd. Latens mäts i värsta fall och jitter, inte bara i medel. Det som byggs nu ska
+  inte låsa fast 100 Hz-ticket eller 10 ms-upplösningen i något gränssnitt.
 - **TLB-shootdown:** när en mappning tas bort på en kärna får de andra ett IPI (vektor 0xF0) och
   tömmer adressen ur sin TLB innan `unmap` returnerar. Kärnor som snurrar på ett lås med avbrott
   avstängda svarar ändå (`arch::smp_poll` i spinnslingan), annars kunde två kärnor vänta på varandra.
