@@ -3,6 +3,9 @@
 Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.1.0/). Versioner följer
 färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särskilt (se docs/ABI.md).
 
+Nya poster skrivs inte här utan som fragment i [changelog.d/](changelog.d/README.md); de samlas in
+under en versionsrubrik vid varje release (`tools/changelog.sh release`).
+
 ## [Ej släppt]
 
 ### DFS: fuzzning (steg 6)
