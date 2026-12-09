@@ -86,7 +86,8 @@ run_case() {
     timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
         -cdrom "$iso" -no-reboot -display none -monitor none \
         -serial "file:$OUT/$name.log" \
-        -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
+        -d cpu_reset,guest_errors -D "$OUT/$name.qemu.log" >/dev/null 2>&1
     local rc=$?
     local secs=$((SECONDS - start)) verdict
     case $rc in
@@ -116,6 +117,19 @@ while read -r name _; do
     if [ "$verdict" != OK ]; then
         fail=1
         { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
+        # Ingen testrad alls (t.ex. trippelfel: QEMU-kod 0 med -no-reboot):
+        # visa slutet av seriekonsolen och QEMU:s egen logg (återställningar
+        # med registerdump, gästfel), så att felet går att förstå direkt i
+        # CI-loggen. Artefakterna går inte alltid att hämta.
+        case $verdict in
+            OK|UNDERKÄNT) ;;
+            *)
+                echo "      -- seriekonsol (sista 40 rader) --"
+                tail -n 40 "$OUT/$name.log" 2>/dev/null | sed 's/^/      /'
+                echo "      -- QEMU -d cpu_reset,guest_errors (sista 80 rader) --"
+                tail -n 80 "$OUT/$name.qemu.log" 2>/dev/null | sed 's/^/      /'
+                ;;
+        esac
     fi
 done <<< "$selected"
 
