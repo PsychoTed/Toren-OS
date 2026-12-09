@@ -103,6 +103,9 @@ pub fn monotonic_ns() -> u64 {
 /// Stomme: inget användarläge på aarch64 än.
 pub fn set_kernel_stack(_top: u64) {}
 
+/// Stub: the thread pointer (TPIDR_EL0) comes with the aarch64 port.
+pub fn set_user_tls(_fs: u64, _gs: u64) {}
+
 pub mod user {
     /// Stomme: användarläge (EL0) kommer med aarch64-porten.
     ///

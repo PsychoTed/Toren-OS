@@ -206,6 +206,8 @@ messages! {
     TestSpawnOom { en: "Creating a thread without memory gives an error, not a stop", sv: "Att skapa en tråd utan minne ger fel, inte stopp" }
     TestDebugWriteOom { en: "User mode: debug_write without memory gives NO_MEMORY", sv: "Användarläge: debug_write utan minne ger NO_MEMORY" }
     TestMemMapTableOom { en: "User mode: mem_map without memory for page tables gives NO_MEMORY", sv: "Användarläge: mem_map utan minne för sidtabeller ger NO_MEMORY" }
+    TestUserTls { en: "User mode: FS/GS base per thread, checked values", sv: "Användarläge: FS/GS-bas per tråd, kontrollerade värden" }
+    TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }
     TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }

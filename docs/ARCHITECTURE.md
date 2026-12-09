@@ -175,13 +175,24 @@ or with the stack and its guard page (adjacent is fine), at most 16 segments and
 `MAX\_PAGES\_PER\_PROCESS` pages including the stack. The entry point must lie in an executable segment and
 is thus canonical and in the user half: `iretq` to a non-canonical address would otherwise raise #GP
 in ring 0. Nothing is allocated and no thread is created until everything passes.
-* **GDT:** kernel code, kernel data, user data, user code (64-bit), TSS. The order is fixed by
-`syscall`/`sysret`. No 32-bit user code exists.
+* **GDT:** kernel code (0x08), kernel data (0x10), **reserved slot for 32-bit user code (0x18,
+empty)**, user data (0x20), user code 64-bit (0x28), TSS (0x30). The order is fixed by
+`syscall`/`sysret`: the `sysret` base in STAR is 0x18, so 64-bit code sits at base + 16 and data at
+base + 8, and a future 32-bit path (base + 0) needs no move (ADR-0017 requirement 6). The slot is an
+empty entry: a selector there raises #GP (self-test `user\_faults`, case `user-cs32`).
+* **Personality per process** (ADR-0017 requirement 1): `process::Personality`, Native = 0 and Linux = 1
+(reserved), set in `process::spawn` and never changed. The scheduler writes the running thread's
+personality into a per-CPU table before every switch to a user thread, and the syscall path reads it
+without a lock. Anything but Native gets `NOT\_SUPPORTED` on every call in 0.4 (no Linux table yet); an
+unknown number creates no process (`SpawnError::NotSupported`).
 * **Per-core TSS:** `rsp0` = the running thread's kernel stack, set by the scheduler before every
 thread switch (same value in per-CPU data for `syscall`). IST 1 double fault, IST 2 NMI, IST 3
 machine check (DOS-025). No I/O bitmap.
-* **GS base and `swapgs`:** in the kernel GS points to per-CPU data, in user mode to the user's base (0;
-no call can change it yet). **CR4.FSGSBASE is explicitly off** on each core and checked
+* **GS base and `swapgs`:** in the kernel GS points to per-CPU data, in user mode to the user's base.
+The FS and GS base are per thread and set only with syscall 9 `thread\_set\_base`, which requires a value
+in the user half (ADR-0017 requirement 6). The scheduler writes the thread's values to `FS\_BASE` and
+`KERNEL\_GS\_BASE` before every switch to a user thread (the user's GS base sits in `KERNEL\_GS\_BASE`
+while the kernel runs, and `swapgs` on the way out swaps); a new thread starts at 0. **CR4.FSGSBASE is explicitly off** on each core and checked
 immediately (DOS-029): with it on, ring 3 could set the GS base itself (`wrgsbase`), to an address in
 the kernel half, and the exception stub would mistake it for the kernel's. Syscalls and hardware interrupts switch with `swapgs` based on CS;
 the exception stub looks at the GS base itself (works even in the window around `swapgs`). `lfence` after

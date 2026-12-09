@@ -182,26 +182,28 @@ pub fn run() -> ! {
     // Inga varningar eller fel får ha loggats under uppstart och självtest.
     // Med parkerade kärnor ska just de två varningarna för det finnas.
     let parked_case = case == CASE_PARKED || case == CASE_AP_ALLOC;
-    let mut expected_warnings = 0;
+    // The per-id counters (`event::count`), not the log: the log holds only
+    // the latest 32 events, and with many CPUs the self-test produces more,
+    // so a warning could be evicted and go unnoticed.
+    use crate::event::EventId;
+    let severe = |id: EventId| crate::event::count(id).1;
+    let expected_warnings = if parked_case { severe(EventId::SmpStarted) + severe(EventId::MemoryReclaimed) } else { 0 };
+    // The self-test provokes faults in programs on purpose: exactly that
+    // many `USER_FAULT` must exist, no more.
+    let user_faults = crate::event::count(EventId::UserFault).0;
     let mut bad_events = 0;
-    // Självtestet `user_faults` framkallar fel i program med flit: exakt så
-    // många `USER_FAULT` ska finnas, inte fler.
-    let mut user_faults = 0;
+    for &id in EventId::ALL {
+        let expected = id == EventId::UserFault || (parked_case && matches!(id, EventId::SmpStarted | EventId::MemoryReclaimed));
+        if !expected && severe(id) > 0 {
+            bad_events += severe(id);
+            line(format_args!("bad_event {} count={}", id.code(), severe(id)));
+        }
+    }
+    // Details of the unexpected ones still in the log.
     crate::event::for_each(&mut |ev| {
-        use crate::event::{EventId, Severity};
-        if ev.id == EventId::UserFault {
-            user_faults += 1;
-            return;
-        }
-        if parked_case
-            && ev.severity == Severity::Warning
-            && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed)
-        {
-            expected_warnings += 1;
-            return;
-        }
-        if ev.severity as u16 >= crate::event::Severity::Warning as u16 {
-            bad_events += 1;
+        use crate::event::Severity;
+        let expected = ev.id == EventId::UserFault || (parked_case && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed));
+        if !expected && ev.severity as u16 >= Severity::Warning as u16 {
             line(format_args!("bad_event {} severity={}", ev.id.code(), ev.severity.code()));
             // Fälten visas så att ett fel i CI går att förstå utan omkörning.
             for (k, v) in ev.fields() {

@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 1;
+pub const ABI_MINOR: u64 = 2;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -29,6 +29,7 @@ pub const SYS_MEM_UNMAP: u64 = 5;
 pub const SYS_THREAD_CREATE: u64 = 6;
 pub const SYS_CLOCK_GET: u64 = 7;
 pub const SYS_THREAD_EXIT: u64 = 8;
+pub const SYS_THREAD_SET_BASE: u64 = 9;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -49,6 +50,11 @@ pub fn capture_debug_write(f: impl FnOnce()) -> alloc::vec::Vec<u8> {
 }
 
 pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
+    // The personality selects the table (ADR-0017 requirement 1). Only the
+    // native ABI exists in 0.4; another personality never gets a native call.
+    if crate::process::current_personality() != Some(crate::process::Personality::Native) {
+        return (NOT_SUPPORTED, 0);
+    }
     match nr {
         SYS_ABI_VERSION => (OK, (ABI_MAJOR << 32) | ABI_MINOR),
         SYS_EXIT => crate::process::exit_current(crate::process::ExitStatus::Exited(args[0] as u32)),
@@ -66,6 +72,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
             Err(_) => (INVALID_ARGUMENT, 0),
         },
         SYS_THREAD_EXIT => crate::process::exit_thread(),
+        SYS_THREAD_SET_BASE => thread_set_base(args[0], args[1]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -101,6 +108,19 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
     }
     crate::print!("{}", text);
     (OK, len)
+}
+
+/// `thread_set_base(which, value)`: the calling thread's FS base (`which` =
+/// 0) or GS base (1) in user mode (ADR-0017 requirement 6). `value` must be
+/// in the user half (0 is fine): the exception stub decides `swapgs` by the
+/// sign of the GS base, so a kernel-half base must never reach the register
+/// (DOS-029). Applies only to the calling thread; a new thread starts at 0.
+fn thread_set_base(which: u64, value: u64) -> (u64, u64) {
+    if which > 1 || value >= crate::arch::paging::USER_END {
+        return (INVALID_ARGUMENT, 0);
+    }
+    crate::sched::set_current_tls(which == 1, value);
+    (OK, 0)
 }
 
 /// Sidorna `[addr, addr + len)`, om intervallet är sidjusterat, inte tomt

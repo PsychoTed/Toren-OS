@@ -29,10 +29,11 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `test=selftest` runs all self-tests (48 total, including user mode: a program that makes
+- `test=selftest` runs all self-tests (50 total, including user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
-  the timer in ring 3, ten programs that fault (privileged instructions, I/O port, `int 0x20`,
-  kernel memory, writing to own code, executing on the stack, invalid instruction, SSE and x87) and must
+  the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
+  kernel memory, writing to own code, executing on the stack, invalid instruction, SSE, x87 and the
+  empty 32-bit code selector 0x1b) and must
   terminate with the exact right exception while the kernel continues, a syscall on the last byte of the user half
   (non-canonical return address), syscalls with valid and invalid pointers (kernel memory, unmapped,
   0, overflow, too long, into unmapped page, invalid UTF-8), `mem_map`/`mem_unmap` (W^X,
@@ -47,7 +48,11 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
   winner for the same range, a failed mapping never removes another thread's page; DOS-031),
   that the heap grows again after an injected fault mid-growth (DOS-032), and that `debug_write`
   and thread creation return errors instead of halting the kernel when an injected allocation
-  fails (DOS-033), that `mem_map` returns `NO_MEMORY` when a page table cannot be created (DOS-034), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
+  fails (DOS-033), that `mem_map` returns `NO_MEMORY` when a page table cannot be created (DOS-034), FS/GS base per
+  thread via `thread_set_base` (set and read via `fs:`/`gs:`, invalid values refused, a new thread starts
+  at 0, the bases survive switches and interrupts, an exception with a user GS base set; ADR-0017
+  requirement 6), personality per process (a Linux-personality process gets `NOT_SUPPORTED` on every
+  call while native programs on the same CPUs work; ADR-0017 requirement 1), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
   escaping, core index and JIT limits, the slab caches, reclamation of bootloader memory, locks released out of order,
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation
@@ -57,7 +62,8 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
   the slab pages), thread count and stack count are compared. The slightest difference fails. Verified that an
   intentionally leaked `Box<u64>` (8 bytes) fails.
 - **Event check:** if any event with severity `warning` or higher was logged during
-  boot and self-test, it fails. Exception: `USER_FAULT` from the programs that fault intentionally,
+  boot and self-test, it fails. It uses per-id counters (`event::count`), not the 32-entry log, so no
+  warning can be evicted unnoticed. Exception: `USER_FAULT` from the programs that fault intentionally,
   but exact the same number as the self-test provoked. Runs for **BIOS and UEFI** (OVMF), and with `-cpu max` (all
   protections) and `-cpu qemu64` (without SMEP, SMAP, UMIP and RDRAND). The line `TEST: cpu` shows which protections
   were actually on.

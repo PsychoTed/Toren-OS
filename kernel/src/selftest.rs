@@ -49,6 +49,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_image", name: Msg::TestUserImage, run: crate::usertest::test_user_image },
     Test { id: "fsgsbase", name: Msg::TestFsgsbase, run: crate::usertest::test_fsgsbase },
     Test { id: "mem_map_table_oom", name: Msg::TestMemMapTableOom, run: crate::usertest::test_mem_map_table_oom },
+    Test { id: "user_tls", name: Msg::TestUserTls, run: crate::usertest::test_user_tls },
+    Test { id: "personality", name: Msg::TestPersonality, run: crate::usertest::test_personality },
     Test { id: "debug_write_oom", name: Msg::TestDebugWriteOom, run: crate::usertest::test_debug_write_oom },
     Test { id: "thread_exit_race", name: Msg::TestThreadExitRace, run: crate::usertest::test_thread_exit_race },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
@@ -1394,8 +1396,9 @@ fn test_reclaim() -> bool {
 /// En händelse hamnar i loggen med rätt ID och fält, och uppstarten loggades.
 fn test_events() -> bool {
     use crate::event::{self, Event, EventId, Key, Severity, Value};
-    let mut boot = false;
-    event::for_each(&mut |ev| boot |= ev.id == EventId::BootComplete);
+    // The counter, not the log: with many CPUs the boot event has been
+    // evicted from the log (the latest 32) by the time this test runs.
+    let boot = event::count(EventId::BootComplete).0 == 1;
     Event::new(EventId::SettingChanged, Severity::Debug).with(Key::Setting, "selftest").with(Key::Value, 42).emit();
     let mut found = false;
     event::for_each(&mut |ev| {
