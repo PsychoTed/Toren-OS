@@ -19,6 +19,19 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   utredning före 0.12. ABI.md och COMPATIBILITY.md hänvisar till ADR:en. Ingen kod och ingen ändring
   av färdplanen.
 
+### DFS: poolen, transaktioner och montering (steg 3)
+- `dfs::pool::Pool`: skapa, montera och bekräfta transaktioner enligt nya avsnittet "Skapa,
+  montera och bekräfta" i DFS_FORMAT.md. Monteringen tål en trasig etikett, en hel trasig ring,
+  skadade och främmande överblock, och rapporterar vad som var trasigt (`OpenReport`).
+- Efter ett skrivfel vägrar poolen fler skrivningar tills den monterats om (`PoolError::Failed`).
+- `create` nollställer etiketterna först, så att ett avbrott aldrig visar en äldre transaktion ur
+  en tidigare pool på samma enhet (hittat av det nya testet).
+- `BlockDevice` gäller också för `&mut T`, så att en pool kan låna en enhet.
+- Tester (`dfs/tests/pool.rs`, 10 st.): strömavbrott vid varje anrop i en arbetslast med 40
+  transaktioner, avbrott under återhämtning, `create` över en gammal pool, felinjektion.
+- Känt krav till allokeringen: frigjorda block får inte återanvändas så länge ringen kan ge
+  tillbaka en transaktion som pekar på dem (dokumenterat i `pool.rs`).
+
 ### 0.4 steg 2: användarläge (ring 3) och systemanrop
 - **Program i ring 3.** `process::spawn` skapar adressrymd, kopierar programmet, mappar en stack och
   startar en tråd som hoppar till användarläge. Processen hålls av tråden i schemaläggaren, så inget

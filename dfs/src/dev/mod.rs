@@ -106,3 +106,27 @@ pub fn check_blocks(device_blocks: u64, block: u64, count: u64) -> Result<(), Io
         _ => Err(IoError::OutOfRange { block, count }),
     }
 }
+
+/// En lånad enhet är också en enhet, så att en pool kan använda en enhet som anroparen behåller
+/// (t.ex. för att undersöka den efter ett fel).
+impl<T: BlockDevice + ?Sized> BlockDevice for &mut T {
+    fn block_count(&self) -> u64 {
+        (**self).block_count()
+    }
+
+    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        (**self).read(block, buf)
+    }
+
+    fn write(&mut self, block: u64, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write(block, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        (**self).flush()
+    }
+
+    fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {
+        (**self).discard(block, count)
+    }
+}
