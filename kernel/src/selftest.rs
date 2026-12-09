@@ -51,6 +51,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "spawn_smp", name: Msg::TestSpawnSmp, run: test_spawn_smp },
     Test { id: "tlb_shootdown", name: Msg::TestTlb, run: test_tlb },
     Test { id: "shootdown_stall", name: Msg::TestShootdownStall, run: arch::smp::stall_check },
+    Test { id: "pinned_fairness", name: Msg::TestPinnedFairness, run: test_pinned_fairness },
     Test { id: "paging_smp", name: Msg::TestPagingSmp, run: test_paging_smp },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
     Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
@@ -614,6 +615,56 @@ fn test_timer() -> bool {
 /// klara, en tråd som snurrar utan att lämna CPU:n hindrar inte den här
 /// tråden från att köra (tidsdelning), och alla trådar städas bort med sina
 /// stackar efteråt.
+/// En tråd bunden till en kärna får köra inom kort tid även när obundna
+/// trådar snurrar på alla kärnor. Förut delade alla kärnor en markör för
+/// round robin. När varje kärna har en egen snurrande tråd sätter de andra
+/// kärnorna hela tiden markören till sina trådar, och en kärna vars
+/// snurrande tråd ligger efter dem hittar alltid sin egen tråd igen innan
+/// den bundna (som ligger tidigare i tabellen): den bundna tråden kunde
+/// vänta hur länge som helst (sågs i 20 s med 16 kärnor).
+///
+/// Uppställning: först en bunden tråd per kärna som sover en stund (så den
+/// hamnar tidigt i tabellen), sedan lika många obundna snurrande trådar som
+/// kärnor. När de bundna vaknar ska alla ha kört inom 2 s.
+fn test_pinned_fairness() -> bool {
+    use crate::sched;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static RAN: AtomicU64 = AtomicU64::new(0);
+    STOP.store(false, Ordering::SeqCst);
+    RAN.store(0, Ordering::SeqCst);
+    let threads = sched::list().len();
+    let cpus: alloc::vec::Vec<usize> = arch::smp::cpus().map(|(i, _)| i).collect();
+    let want = cpus.iter().fold(0u64, |m, &c| m | 1 << c);
+    let mut ok = true;
+    for &cpu in &cpus {
+        ok &= sched::spawn_on(cpu, "test-fair-pinned", move || {
+            crate::time::sleep_ms(100);
+            RAN.fetch_or(1 << cpu, Ordering::SeqCst);
+        })
+        .is_ok();
+    }
+    for _ in 0..cpus.len() {
+        ok &= sched::spawn("test-fair-spin", || {
+            while !STOP.load(Ordering::Relaxed) {
+                core::hint::spin_loop();
+            }
+        })
+        .is_ok();
+    }
+    let deadline = sched::deadline_after_ms(2100);
+    while RAN.load(Ordering::SeqCst) != want && crate::time::ticks() < deadline {
+        crate::time::sleep_ms(5);
+    }
+    let ran = RAN.load(Ordering::SeqCst);
+    STOP.store(true, Ordering::SeqCst);
+    if ran != want {
+        crate::test::line(format_args!("pinned_fairness want={:#x} ran={:#x}", want, ran));
+        ok = false;
+    }
+    ok & sched::wait_threads(threads, 5000)
+}
+
 fn test_threads() -> bool {
     use crate::sched;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};

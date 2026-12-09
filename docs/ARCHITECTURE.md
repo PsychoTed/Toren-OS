@@ -92,7 +92,10 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   trådarna, deras tillstånd och CPU-tid.
 - **Round robin med tidsdelning:** timeravbrottet (100 Hz) byter tråd, så en tråd som aldrig lämnar
   CPU:n kan inte stoppa de andra. Trådar kan också lämna CPU:n själva eller sova. Inga prioriteter
-  än: de kommer med processer.
+  än: de kommer med processer. Varje kärna har en egen markör och går vidare från den tråd den själv
+  valde senast, så varje tråd som kärnan får köra nås inom ett varv av kärnans egna val. (Med en
+  gemensam markör kunde en bunden tråd svältas ut när de andra kärnorna hela tiden flyttade
+  markören; självtest `pinned_fairness`.)
 - **Kontextbyte** (`arch::x86_64::context`): bara de register ABI:t kräver bevarade, plus RFLAGS,
   sparas på trådens egen stack. Ingen FPU-status, eftersom kärnan byggs utan flyttal.
 - **Lås stänger av avbrott** medan de hålls (`sync::Mutex`). En tråd som håller ett lås kan alltså

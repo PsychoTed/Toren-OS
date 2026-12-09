@@ -29,7 +29,7 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
 - `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
   kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
   varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (41 st., inklusive användarläge: ett program som gör
+- `test=selftest` kör alla självtester (42 st., inklusive användarläge: ett program som gör
   systemanrop och kontrollerar att registren bevaras, ett som bara snurrar och måste avbrytas av
   timern i ring 3, tio program som gör fel (privilegierade instruktioner, I/O-port, `int 0x20`,
   kärnminne, skrivning till egen kod, körning på stacken, ogiltig instruktion, SSE och x87) och ska
