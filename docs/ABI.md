@@ -140,10 +140,34 @@ En ny process får ett startblock (på en känd adress, beskriven av ett registe
 ABI-version, argument (UTF-8), och en tabell över de capabilities föräldern gett den (namn → handtag).
 Ingen global miljö, inga ärvda rättigheter utöver dem.
 
+## Förberett för personligheter (ADR-0017)
+
+Krav som ABI:t ska uppfylla från början, så att Linux-personligheten och egna program kan byggas utan
+att kärnan görs om. Beteendet och säkerhetskontraktet är låsta, inte implementationen. Detaljer och
+tidpunkter i [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md):
+
+1. **Personlighet per process**, bestämd när processen skapas (0 = eget ABI, 1 reserverad för Linux).
+   Den ändrar aldrig processens capabilities.
+2. **Uppanrop** till en hanterare i processen vid fel och reflekterade anrop, med säkerhetskontrakt:
+   validerad kontext vid återgång (aldrig högre privilegier), egen uppanropsstack, tak för nästling,
+   avbrutna anrop med uttrycklig status, begränsad kö per tråd. Utan hanterare avslutas processen som
+   i dag.
+3. **Vänteprimitiv på användaradress** med vänta-på-flera, nycklar i delat minne och absolut tidsgräns.
+4. **Tidssida** (skrivskyddad, TSC-parametrar under sekvensräknare, adress i startblocket).
+   `clock_get` finns kvar som reserv.
+5. **Minnesobjekt** som kan delas och klonas med kopiering-vid-skrivning.
+6. **Trådtillstånd:** FS/GS-bas per tråd via systemanrop (FSGSBASE avstängt tills DOS-029 är löst),
+   XSAVE-område av rätt storlek, reserverad GDT-plats för 32-bitars användarkod.
+7. **Ett väntanrop** för notifieringar, köer och vänteord.
+
+Snabbvägar i kärnan för Linux-anrop läggs bara till efter mätningar med prestandasviten (ADR-0017,
+krav 9).
+
 ## Öppna frågor
 
 - Ska program anropa kärnan direkt eller alltid via ett litet bibliotek (`libdisruption`)? Förslag:
   ABI:t är kontraktet, biblioteket är bekvämlighet.
 - Fältnycklarnas registry ligger i dag i `event.rs`. När översättningen flyttar till användarläge
   (0.5) behövs en fil som både kärna och översättning läser.
-- Hur visas ABI-versionen för Linux-lagret, som har sitt eget ABI (se COMPATIBILITY.md)?
+- Hur visas ABI-versionen för Linux-lagret, som har sitt eget ABI (se COMPATIBILITY.md)? Personligheten
+  (ADR-0017) har sin egen tabell, så `abi_version` gäller bara det egna ABI:t.

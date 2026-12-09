@@ -5,6 +5,20 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Dokumentation: Linux-personlighet och krav på ABI:t (ADR-0017)
+- **ADR-0017:** tre lager för program (minimal kärna; egna program via mlibc och eget Rust
+  `std`-target; oförändrade Linuxprogram via en personlighet per process). Översättningen körs i
+  programmets egen process, inte med ett IPC-hopp per anrop.
+- **Tio krav:** personlighet per process, uppanrop med säkerhetskontrakt (validerad kontext, egen
+  stack, nästlingstak, avbrutna anrop, köer), vänteprimitiv med vänta-på-flera, tidssida, minnesobjekt
+  med kloning och delning, trådtillstånd (FS/GS via systemanrop, XSAVE, 32-bitarsplats i GDT:n), ett
+  gemensamt väntanrop, behovsstyrd aktivering, mätning före snabbvägar i kärnan (med en planerad
+  prestandasvit) och oförändrad säkerhetsmodell för Linuxprogram.
+- **FSGSBASE förblir avstängt** tills `swapgs`-hanteringen är säker med användarstyrd GS-bas (DOS-029).
+- **Licenspolicy** för kompatibilitetsarbetet och **GPU-strategin hålls öppen** till en separat
+  utredning före 0.12. ABI.md och COMPATIBILITY.md hänvisar till ADR:en. Ingen kod och ingen ändring
+  av färdplanen.
+
 ### DFS: poolen, transaktioner och montering (steg 3)
 - `dfs::pool::Pool`: skapa, montera och bekräfta transaktioner enligt nya avsnittet "Skapa,
   montera och bekräfta" i DFS_FORMAT.md. Monteringen tål en trasig etikett, en hel trasig ring,
