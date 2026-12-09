@@ -106,6 +106,103 @@ core::arch::global_asm!(
     ".global disruption_ut_x87", "disruption_ut_x87: fninit",
     ".global disruption_ut_end",
     "disruption_ut_end:",
+    // rdgsbase: ska ge #UD (CR4.FSGSBASE av, DOS-029). Lyckas den avslutas
+    // programmet med 0 och testet underkänns.
+    ".global disruption_ut_rdgsbase_start",
+    "disruption_ut_rdgsbase_start:",
+    "rdgsbase rax",
+    "xor edi, edi",
+    "mov eax, 1",
+    "syscall",
+    "ud2",
+    ".global disruption_ut_rdgsbase_end",
+    "disruption_ut_rdgsbase_end:",
+    // io: debug_write med giltig och ogiltiga pekare, clock_get. Exit 42
+    // om alla svar är rätt, annars numret på första felet (10 + n).
+    ".global disruption_ut_io_start",
+    "disruption_ut_io_start:",
+    "mov r15d, 11",
+    "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 6", "syscall",
+    "test rax, rax", "jnz 7f", "cmp rdx, 6", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "movabs rdi, 0xffffffff80000000", "mov esi, 4", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "mov edi, 0x10000000", "mov esi, 4", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "xor edi, edi", "mov esi, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "mov rdi, -16", "mov esi, 32", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 0x100000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Från texten och 4000 byte framåt: nästa sida är inte mappad.
+    "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 4000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 3", "lea rdi, [rip + 9f]", "mov esi, 2", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "test rdx, rdx", "jz 7f", "mov r12, rdx",
+    "mov eax, 7", "syscall", "cmp rdx, r12", "jb 7f",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d",
+    "mov eax, 1",
+    "syscall",
+    "ud2",
+    "8: .ascii \"hello\\n\"",
+    "9: .byte 0xC3, 0x28",
+    ".global disruption_ut_io_end",
+    "disruption_ut_io_end:",
+    // mem: mem_map/mem_unmap, trådar och att `exit` avslutar alla trådar.
+    // Exit 42 om allt stämmer, annars 20 + steg.
+    ".global disruption_ut_mem_start",
+    "disruption_ut_mem_start:",
+    "mov r15d, 21",
+    // 1: två skrivbara sidor på 0x1000_0000.
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 8192", "mov edx, 1", "syscall",
+    "test rax, rax", "jnz 7f", "cmp rdx, 2", "jne 7f",
+    "inc r15d",
+    "mov rax, 0x12345678", "mov [0x10001ff8], rax", "cmp [0x10001ff8], rax", "jne 7f",
+    "inc r15d",
+    // W+X, bara X, okänd flagga, ojusterad adress, för stort.
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 3", "syscall", "cmp rax, 10", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 2", "syscall", "cmp rax, 9", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 4096", "mov edx, 4", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000010", "mov esi, 4096", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 4", "mov edi, 0x11000000", "mov esi, 0x1001000", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Delvis överlapp: 0x0FFF_F000 + 2 sidor krockar på andra sidan. Allt
+    // eller inget: första sidan får inte finnas kvar.
+    "mov eax, 4", "mov edi, 0x0FFFF000", "mov esi, 8192", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 3", "mov edi, 0x0FFFF000", "mov esi, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Ta bort, och sedan är minnet borta.
+    "mov eax, 5", "mov edi, 0x10000000", "mov esi, 8192", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 2", "jne 7f",
+    "mov eax, 3", "mov edi, 0x10001000", "mov esi, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // Tråd: stack på 0x2000_0000 (4 sidor), flagga på 0x2000_0000.
+    "mov eax, 4", "mov edi, 0x20000000", "mov esi, 16384", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20003ff1", "mov edx, 0x20000000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20004000", "mov edx, 0x20000000", "syscall", "test rax, rax", "jnz 7f",
+    "mov r13d, 2000",
+    "2:", "cmp qword ptr [0x20000000], 0x55", "je 3f",
+    "mov eax, 2", "syscall", "dec r13d", "jnz 2b", "jmp 7f",
+    "3:",
+    "inc r15d",
+    // En tråd som snurrar för evigt; `exit` måste avsluta den också.
+    "mov eax, 6", "lea rdi, [rip + 6f]", "mov esi, 0x20002000", "xor edx, edx", "syscall", "test rax, rax", "jnz 7f",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    // Trådens kod: skriv 0x55 till [rdi] och avsluta tråden.
+    "5:", "mov qword ptr [rdi], 0x55", "mov eax, 8", "syscall", "ud2",
+    "6:", "jmp 6b",
+    ".global disruption_ut_mem_end",
+    "disruption_ut_mem_end:",
     ".section .text",
 );
 
@@ -126,6 +223,12 @@ unsafe extern "C" {
     static disruption_ut_sse: u8;
     static disruption_ut_x87: u8;
     static disruption_ut_end: u8;
+    static disruption_ut_rdgsbase_start: u8;
+    static disruption_ut_rdgsbase_end: u8;
+    static disruption_ut_io_start: u8;
+    static disruption_ut_io_end: u8;
+    static disruption_ut_mem_start: u8;
+    static disruption_ut_mem_end: u8;
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
@@ -221,6 +324,78 @@ pub fn test_user_faults() -> bool {
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
 
+/// Systemanrop med pekare: `debug_write` med en giltig text och med pekare
+/// till kärnminne, omappat minne, adress 0, ett intervall som flödar över,
+/// för lång text, en text som går in på en omappad sida och ogiltig UTF-8
+/// (alla ska ge `INVALID_ARGUMENT` utan fel i kärnan), och `clock_get` som
+/// aldrig går bakåt. Programmet avslutas med 42 bara om alla svar stämmer,
+/// och texten som skrevs är exakt `hello\n` (fångad, inte till konsolen).
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_io() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_io_start, &disruption_ut_io_end) };
+    let mut got = None;
+    let text = crate::syscall::capture_debug_write(|| got = run_wait("user-io", code, None));
+    if got != Some(ExitStatus::Exited(42)) {
+        crate::test::line(format_args!("user_io got={:?}", got));
+    }
+    let ok = got == Some(ExitStatus::Exited(42)) && text == b"hello\n";
+    ok & copy_checks() & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// `copy_to_user`/`copy_from_user` direkt: skrivning till en sida som bara är
+/// läsbar för programmet vägras, ett intervall som går in på en omappad sida
+/// vägras utan att något kopieras, och en kopiering över en sidgräns mellan
+/// två mappade sidor går fram och tillbaka.
+fn copy_checks() -> bool {
+    use crate::mm::addrspace::{AddressSpace, UserCopyError};
+    use crate::mm::frame;
+    let Ok(space) = AddressSpace::new() else { return false };
+    let (a, b, ro) = (0x50_0000u64, 0x50_1000u64, 0x60_0000u64);
+    for (va, flags) in [(a, MapFlags::RW), (b, MapFlags::RW), (ro, MapFlags::READ)] {
+        let Some(p) = frame::alloc() else { return false };
+        if space.map(va, p, flags).is_err() {
+            return false;
+        }
+    }
+    let data: alloc::vec::Vec<u8> = (0..64u8).collect();
+    let mut back = [0u8; 64];
+    let cross = b - 32;
+    let mut ok = space.copy_to_user(cross, &data).is_ok()
+        && space.copy_from_user(cross, &mut back).is_ok()
+        && back[..] == data[..];
+    ok &= space.copy_to_user(ro, &data) == Err(UserCopyError::NotMapped);
+    // b + 4096 är inte mappad: inget får skrivas, inte heller på b.
+    let tail = b + PAGE_SIZE - 16;
+    ok &= space.copy_to_user(tail, &[0xEE; 32]) == Err(UserCopyError::NotMapped);
+    let mut probe = [0u8; 16];
+    ok &= space.copy_from_user(tail, &mut probe).is_ok() && probe == [0u8; 16];
+    ok &= space.copy_from_user(u64::MAX - 8, &mut probe) == Err(UserCopyError::BadRange);
+    ok &= space.copy_from_user(0x1000, &mut probe) == Err(UserCopyError::BadRange);
+    ok &= space.copy_from_user(crate::arch::paging::USER_END - 8, &mut probe) == Err(UserCopyError::BadRange);
+    ok
+}
+
+/// Minne och trådar: `mem_map` (skrivbart, W^X-vägran, felaktiga argument,
+/// allt-eller-inget vid delvis överlapp), `mem_unmap`, `thread_create` med en
+/// tråd som skriver en flagga och avslutar sig själv, och `exit` medan en
+/// annan tråd snurrar: processen räknas som slut först när alla trådar
+/// avslutats. Inget minne läcker.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_mem() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_mem_start, &disruption_ut_mem_end) };
+    let got = run_wait("user-mem", code, None);
+    if got != Some(ExitStatus::Exited(42)) {
+        crate::test::line(format_args!("user_mem got={:?}", got));
+    }
+    (got == Some(ExitStatus::Exited(42))) & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
 /// Program på alla kärnor samtidigt (TSS, kärnstack och GS-bas per kärna):
 /// två per kärna, nålade, alla avslutas med rätt kod och inget minne läcker.
 #[cfg(target_arch = "x86_64")]
@@ -239,6 +414,155 @@ pub fn test_user_smp() -> bool {
     }
     let ok = procs.iter().all(|p| p.wait(20_000) == Some(ExitStatus::Exited(42)));
     drop(procs);
+    ok & crate::sched::wait_threads(threads, 5000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// Programavbilden och ingångspunkten kontrolleras innan något allokeras
+/// (DOS-027, DOS-028): extrema storlekar, adressöverflöd, segment utanför
+/// användarhalvan, överlappande och angränsande segment, segment i stacken
+/// eller dess skyddssida, för många segment och sidor, samt ingångspunkter i
+/// omappat minne, i ett icke-körbart segment, i kärnhalvan, icke-kanoniska,
+/// precis efter ett segment och på 0. Varje fall ska ge exakt det väntade
+/// felet. Därefter `spawn` med felaktiga avbilder: inget minne tas och ingen
+/// tråd skapas.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_image() -> bool {
+    use crate::arch::paging::USER_END;
+    use crate::mm::addrspace::USER_MIN;
+    use process::{STACK_REGION, SpawnError as E, check_image};
+    const P: u64 = PAGE_SIZE;
+    fn seg(vaddr: u64, pages: u64, flags: MapFlags) -> Segment<'static> {
+        Segment { vaddr, bytes: &[], pages, flags }
+    }
+    let rx = |v, n| seg(v, n, MapFlags::RX);
+    let rw = |v, n| seg(v, n, MapFlags::RW);
+    let wx = MapFlags { exec: true, ..MapFlags::RW };
+    let big = alloc::vec![0u8; P as usize + 1];
+    let many: alloc::vec::Vec<Segment> = (0..process::MAX_SEGMENTS as u64 + 1).map(|i| rx(CODE + i * P, 1)).collect();
+    let max = process::MAX_PAGES_PER_PROCESS;
+    let stack_pages = process::USER_STACK_PAGES;
+    let below_stack = STACK_REGION.start - P;
+    let check = |name: &str, segs: &[Segment], entry: u64, want: Result<(), E>| {
+        let got = check_image(segs, entry);
+        let ok = match (&got, &want) {
+            (Ok(_), Ok(())) => true,
+            (Err(a), Err(b)) => core::mem::discriminant(a) == core::mem::discriminant(b),
+            _ => false,
+        };
+        if !ok {
+            crate::test::line(format_args!("user_image {} got={:?}", name, got));
+        }
+        ok
+    };
+    let mut ok = true;
+    // DOS-027: storlekar och adresser.
+    ok &= check("ok", &[rx(CODE, 1)], CODE, Ok(()));
+    ok &= check("pages_max", &[rx(CODE, u64::MAX)], CODE, Err(E::BadRange));
+    ok &= check("pages_2^52", &[rx(CODE, 1 << 52)], CODE, Err(E::BadRange));
+    ok &= check("pages_2^40", &[rx(CODE, 1 << 40)], CODE, Err(E::BadRange));
+    ok &= check("vaddr_wrap", &[rx(0xFFFF_FFFF_FFFF_F000, 2)], CODE, Err(E::BadRange));
+    ok &= check("vaddr_kernel", &[rx(0xFFFF_8000_0000_0000, 1)], 0xFFFF_8000_0000_0000, Err(E::BadRange));
+    ok &= check("cross_user_end", &[rx(USER_END - P, 2)], USER_END - P, Err(E::BadRange));
+    ok &= check("below_min", &[rx(USER_MIN - P, 1)], USER_MIN - P, Err(E::BadRange));
+    ok &= check("zero_page", &[rx(0, 1)], 0, Err(E::BadRange));
+    ok &= check("unaligned", &[rx(CODE + 1, 1)], CODE + 1, Err(E::BadSegment));
+    ok &= check("no_pages", &[rx(CODE, 0)], CODE, Err(E::BadSegment));
+    ok &= check("bytes_too_long", &[Segment { vaddr: CODE, bytes: &big, pages: 1, flags: MapFlags::RX }], CODE, Err(E::BadSegment));
+    ok &= check("w_and_x", &[seg(CODE, 1, wx)], CODE, Err(E::BadSegment));
+    ok &= check("too_many_pages", &[rx(CODE, max - stack_pages + 1)], CODE, Err(E::TooLarge));
+    ok &= check("max_pages", &[rx(CODE, max - stack_pages)], CODE, Ok(()));
+    ok &= check("sum_too_large", &[rx(CODE, max / 2), rw(CODE + (max / 2) * P, max / 2)], CODE, Err(E::TooLarge));
+    ok &= check("too_many_segments", &many, CODE, Err(E::TooLarge));
+    // Överlapp: delvis, helt, inneslutet, angränsande (tillåtet).
+    ok &= check("overlap_partial", &[rx(CODE, 2), rw(CODE + P, 2)], CODE, Err(E::Overlap));
+    ok &= check("overlap_full", &[rx(CODE, 2), rw(CODE, 2)], CODE, Err(E::Overlap));
+    ok &= check("overlap_inside", &[rx(CODE, 4), rw(CODE + P, 1)], CODE, Err(E::Overlap));
+    ok &= check("overlap_reverse", &[rw(CODE + P, 1), rx(CODE, 4)], CODE, Err(E::Overlap));
+    ok &= check("adjacent", &[rx(CODE, 2), rw(CODE + 2 * P, 2)], CODE, Ok(()));
+    // Stacken och skyddssidan under den.
+    ok &= check("stack_overlap", &[rx(STACK_REGION.start + P, 1)], STACK_REGION.start + P, Err(E::Overlap));
+    ok &= check("stack_guard", &[rx(STACK_REGION.start, 1)], STACK_REGION.start, Err(E::Overlap));
+    ok &= check("into_stack", &[rx(below_stack, 2)], below_stack, Err(E::Overlap));
+    ok &= check("over_stack", &[rx(STACK_REGION.start - P, 8)], STACK_REGION.start - P, Err(E::Overlap));
+    ok &= check("below_guard", &[rx(below_stack, 1)], below_stack, Ok(()));
+    // DOS-028: ingångspunkten.
+    ok &= check("entry_unmapped", &[rx(CODE, 1)], CODE + 16 * P, Err(E::BadEntry));
+    ok &= check("entry_nx", &[rx(CODE, 1), rw(CODE + P, 1)], CODE + P, Err(E::BadEntry));
+    ok &= check("entry_kernel", &[rx(CODE, 1)], 0xFFFF_FFFF_8000_0000, Err(E::BadEntry));
+    ok &= check("entry_noncanonical", &[rx(CODE, 1)], USER_END, Err(E::BadEntry));
+    ok &= check("entry_noncanonical_high", &[rx(CODE, 1)], 0x8000_0000_0000_0000, Err(E::BadEntry));
+    ok &= check("entry_after_end", &[rx(CODE, 1)], CODE + P, Err(E::BadEntry));
+    ok &= check("entry_last_byte", &[rx(CODE, 1)], CODE + P - 1, Ok(()));
+    ok &= check("entry_zero", &[rx(CODE, 1)], 0, Err(E::BadEntry));
+    ok &= check("no_segments", &[], CODE, Err(E::BadEntry));
+    // `spawn` med felaktiga avbilder: inga sidor, inga trådar, ingen process.
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let bad: [(&[Segment], u64); 4] = [
+        (&[rx(CODE, 1), rw(CODE + P, 1)], CODE + P),
+        (&[rx(CODE, 2), rw(CODE + P, 2)], CODE),
+        (&[rx(CODE, 1 << 40)], CODE),
+        (&[rx(CODE, 1)], 0xFFFF_FFFF_8000_0000),
+    ];
+    for (segs, entry) in bad {
+        if process::spawn("user-bad-image", segs, entry, None).is_ok() {
+            crate::test::line(format_args!("user_image spawn accepted entry={:#x}", entry));
+            ok = false;
+        }
+    }
+    drop(big);
+    drop(many);
+    ok & (crate::sched::list().len() == threads) & (crate::selftest::kept_frames() == kept)
+}
+
+/// FSGSBASE är av på varje kärna som är igång (DOS-029): CR4-biten läses
+/// på varje kärna av en tråd som körs just där, och ett program som provar
+/// `rdgsbase` får #UD på varje kärna. Med FSGSBASE på kunde ett program sätta
+/// sin GS-bas till en adress i kärnhalvan, och undantagsstubben (som avgör
+/// `swapgs` efter GS-basens tecken) skulle då tro att undantaget kom från
+/// kärnan.
+#[cfg(target_arch = "x86_64")]
+pub fn test_fsgsbase() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static ON: AtomicU64 = AtomicU64::new(0);
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    ON.store(0, Ordering::Relaxed);
+    CHECKED.store(0, Ordering::Relaxed);
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let mut want = 0u64;
+    let mut ok = true;
+    for (cpu, _) in crate::arch::smp::cpus() {
+        want |= 1 << cpu;
+        let r = crate::sched::spawn_on(cpu, "fsgsbase-check", move || {
+            let me = crate::arch::cpu_index();
+            if crate::arch::user::fsgsbase_enabled() || me != cpu {
+                ON.fetch_or(1 << cpu, Ordering::Relaxed);
+            }
+            CHECKED.fetch_or(1 << cpu, Ordering::Release);
+        });
+        ok &= r.is_ok();
+    }
+    let deadline = crate::sched::deadline_after_ms(5000);
+    while CHECKED.load(Ordering::Acquire) != want && crate::time::ticks() < deadline {
+        crate::sched::sleep_ms(1);
+    }
+    let checked = CHECKED.load(Ordering::Acquire);
+    let on = ON.load(Ordering::Relaxed);
+    if checked != want || on != 0 {
+        crate::test::line(format_args!("fsgsbase cpus={:#x} checked={:#x} on={:#x}", want, checked, on));
+        ok = false;
+    }
+    // SAFETY: symboler från global_asm ovan.
+    let code = unsafe { bytes(&disruption_ut_rdgsbase_start, &disruption_ut_rdgsbase_end) };
+    for (cpu, _) in crate::arch::smp::cpus() {
+        EXPECTED_FAULTS.fetch_add(1, Ordering::Relaxed);
+        let got = run("user-rdgsbase", code, Some(cpu)).and_then(|p| p.wait(10_000));
+        if got != Some(ExitStatus::Faulted(6)) {
+            crate::test::line(format_args!("fsgsbase rdgsbase cpu={} got={:?}", cpu, got));
+            ok = false;
+        }
+    }
     ok & crate::sched::wait_threads(threads, 5000) & (crate::selftest::kept_frames() == kept)
 }
 
@@ -282,6 +606,22 @@ pub fn test_user_smp() -> bool {
     true
 }
 #[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_io() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_mem() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
 pub fn test_ist() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_image() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_fsgsbase() -> bool {
     true
 }

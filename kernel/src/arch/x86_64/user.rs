@@ -87,7 +87,8 @@ global_asm!(
     "swapgs",
     "sysretq",
     "",
-    // Första hoppet till användarläge. rdi = ingång, rsi = stack.
+    // Första hoppet till användarläge. rdi = ingång, rsi = stack, rdx =
+    // argument (blir rdi i programmet).
     ".global disruption_enter_user",
     "disruption_enter_user:",
     "cli",
@@ -97,8 +98,9 @@ global_asm!(
     "push {user_cs}",
     "push rdi",
     // Inga kärnvärden följer med i registren.
+    "mov rdi, rdx",
     "xor eax, eax", "xor ebx, ebx", "xor ecx, ecx", "xor edx, edx",
-    "xor esi, esi", "xor edi, edi", "xor ebp, ebp",
+    "xor esi, esi", "xor ebp, ebp",
     "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",
     "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
     "swapgs",
@@ -114,7 +116,7 @@ global_asm!(
 
 unsafe extern "C" {
     fn disruption_syscall_entry();
-    fn disruption_enter_user(entry: u64, stack: u64) -> !;
+    fn disruption_enter_user(entry: u64, stack: u64, arg: u64) -> !;
 }
 
 /// Systemanropen på den här kärnan: MSR:erna för `syscall`, och användarens
@@ -133,6 +135,40 @@ pub fn init_cpu() {
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(EFER, rdmsr(EFER) | 1); // SCE: syscall/sysret på
     disable_fpu();
+    disable_fsgsbase();
+}
+
+const CR4_FSGSBASE: u64 = 1 << 16;
+
+/// FSGSBASE av (DOS-029), uttryckligen, oavsett vad firmware eller
+/// bootladdaren lämnade i CR4. Med biten på kan ring 3 sätta sin GS-bas
+/// själv (`wrgsbase`), till exempel till en adress i kärnhalvan.
+/// Undantagsstubben avgör `swapgs` efter GS-basens tecken och skulle då
+/// köra kärnan med en GS-bas som programmet valt. Kontrolleras direkt
+/// efteråt: är biten fortfarande på stoppas kärnan.
+fn disable_fsgsbase() {
+    // SAFETY: ändrar bara FSGSBASE-biten i den här kärnans CR4.
+    unsafe {
+        core::arch::asm!(
+            "mov {t}, cr4",
+            "and {t}, {mask}",
+            "mov cr4, {t}",
+            t = out(reg) _,
+            mask = in(reg) !CR4_FSGSBASE,
+            options(nostack)
+        );
+    }
+    if fsgsbase_enabled() {
+        crate::panic::bug(crate::panic::Bug::FsgsbaseEnabled);
+    }
+}
+
+/// Är FSGSBASE på i den här kärnans CR4? Ska alltid vara nej.
+pub fn fsgsbase_enabled() -> bool {
+    let cr4: u64;
+    // SAFETY: läser bara CR4.
+    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
+    cr4 & CR4_FSGSBASE != 0
 }
 
 /// Flyttal och SIMD av, tills deras tillstånd sparas per tråd: annars kunde
@@ -164,11 +200,12 @@ fn disable_fpu() {
 ///
 /// # Safety
 /// Tråden måste köra i en användarrymd (CR3), där `entry` är mappad körbar
-/// och `stack` är toppen av en mappad skrivbar stack, båda i användarhalvan.
+/// och `stack` en adress i användarhalvan (en omappad ingång eller stack ger
+/// sidfel i ring 3, som avslutar processen, aldrig fel i kärnan).
 /// Schemaläggaren måste ha satt trådens kärnstack (`gdt::set_kernel_stack`).
-pub unsafe fn enter(entry: u64, stack: u64) -> ! {
+pub unsafe fn enter(entry: u64, stack: u64, arg: u64) -> ! {
     // SAFETY: enligt kontraktet ovan.
-    unsafe { disruption_enter_user(entry, stack) }
+    unsafe { disruption_enter_user(entry, stack, arg) }
 }
 
 /// Sätt kärnstacken som systemanrop och avbrott i användarläge använder på
@@ -183,6 +220,8 @@ pub fn set_kernel_stack(top: u64) {
 extern "C" fn syscall_handler(f: &mut Frame) {
     // Avbrott på under själva anropet: det kan ta tid och får schemaläggas.
     super::context::enable_interrupts();
+    // Har en annan tråd avslutat processen slutar den här också.
+    crate::process::check_killed();
     let (status, value) = crate::syscall::dispatch(f.rax, [f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9]);
     f.rax = status;
     f.rdx = value;
@@ -191,6 +230,7 @@ extern "C" fn syscall_handler(f: &mut Frame) {
     if f.rip >= super::paging::USER_END {
         crate::process::exit_current(crate::process::ExitStatus::BadReturnAddress);
     }
+    crate::process::check_killed();
     // SAFETY: stänger bara av avbrotten fram till `sysret`.
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
     f.rflags = (f.rflags & !USER_FORBIDDEN) | RFLAGS_IF | 0x2;

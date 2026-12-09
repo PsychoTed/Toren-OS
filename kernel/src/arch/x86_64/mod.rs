@@ -52,6 +52,11 @@ pub fn set_kernel_stack(top: u64) {
     user::set_kernel_stack(top)
 }
 
+/// Monoton tid i nanosekunder sedan start (TSC; 0 innan den mätts).
+pub fn monotonic_ns() -> u64 {
+    apic::monotonic_ns()
+}
+
 /// Sov tills nästa avbrott (tangent, timer). `sti; hlt` i följd är atomiskt:
 /// ett avbrott kan inte smita in mellan kontrollen och sömnen.
 pub fn wait_for_interrupt() {

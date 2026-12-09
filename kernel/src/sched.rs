@@ -110,6 +110,8 @@ struct Thread {
     /// Processen tråden tillhör (användarläge), eller `None`. Släpps i
     /// `reap`, utanför schemaläggarens lås.
     process: Option<alloc::sync::Arc<crate::process::Process>>,
+    /// Var tråden börjar i användarläge: (ingång, stack, argument).
+    user_start: Option<(u64, u64, u64)>,
 }
 
 impl Thread {
@@ -128,6 +130,7 @@ impl Thread {
             pinned: None,
             space: None,
             process: None,
+            user_start: None,
         }
     }
 }
@@ -322,10 +325,19 @@ pub fn spawn_user(
     process: alloc::sync::Arc<crate::process::Process>,
     cpu: Option<usize>,
     name: &'static str,
+    start: (u64, u64, u64),
     f: impl FnOnce() + Send + 'static,
 ) -> Result<u64, SpawnError> {
     let space = process.space().clone();
-    spawn_full(name, None, cpu, Some(space), Some(process), Box::new(f))
+    spawn_full(name, None, cpu, Some(space), Some((process, start)), Box::new(f))
+}
+
+/// Var den nuvarande tråden börjar i användarläge (`spawn_user`).
+pub fn current_user_start() -> Option<(u64, u64, u64)> {
+    if !started() {
+        return None;
+    }
+    with(|s, c| s.at(c[arch::cpu_index()].current).user_start)
 }
 
 /// Processen som den nuvarande tråden tillhör.
@@ -355,7 +367,7 @@ fn spawn_full(
     idle_for: Option<usize>,
     pinned: Option<usize>,
     space: Option<alloc::sync::Arc<mm::addrspace::AddressSpace>>,
-    process: Option<alloc::sync::Arc<crate::process::Process>>,
+    process: Option<(alloc::sync::Arc<crate::process::Process>, (u64, u64, u64))>,
     f: Box<dyn FnOnce() + Send>,
 ) -> Result<u64, SpawnError> {
     reap();
@@ -373,7 +385,10 @@ fn spawn_full(
     t.idle_for = idle_for;
     t.pinned = pinned;
     t.space = space;
-    t.process = process;
+    if let Some((p, start)) = process {
+        t.process = Some(p);
+        t.user_start = Some(start);
+    }
     match with(|s, _| s.insert(t)) {
         Ok((id, _)) => Ok(id),
         Err(mut t) => {
