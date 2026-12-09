@@ -199,6 +199,7 @@ pub mod paging {
     pub fn unmap(_virt: u64) -> Option<u64> {
         None
     }
+    pub fn unmap_range(_virt: u64, _pages: u64, _freed: impl FnMut(u64)) {}
     pub fn translate(_virt: u64) -> Option<(u64, u64)> {
         None
     }

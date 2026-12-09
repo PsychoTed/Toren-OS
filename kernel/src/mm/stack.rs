@@ -168,13 +168,12 @@ pub fn alloc(pages: u64) -> Result<KernelStack, StackError> {
 }
 
 fn unmap_range(bottom: u64, pages: u64) {
-    for i in 0..pages {
-        if let Some(phys) = arch::paging::unmap(bottom + i * PAGE_SIZE) {
-            // SAFETY: sidan lämnades till mappningen med into_raw i `alloc`,
-            // och mappningen är borta.
-            unsafe { frame::free_raw(phys, 0) };
-        }
-    }
+    // En shootdown för hela stacken, inte en per sida (DOS-035).
+    arch::paging::unmap_range(bottom, pages, |phys| {
+        // SAFETY: sidan lämnades till mappningen med into_raw i `alloc`,
+        // mappningen är borta och alla kärnor har glömt den.
+        unsafe { frame::free_raw(phys, 0) };
+    });
 }
 
 /// Lämna tillbaka en stack: sidorna avmappas och lämnas tillbaka, och platsen
