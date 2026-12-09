@@ -12,7 +12,8 @@ Regel: en milstolpe i [ROADMAP.md](ROADMAP.md) är klar när dess tester finns o
 - `crash wx|hhdm|nx|null|stack|ud` visar att skydden stoppar fel.
 - **`make test`** kör allt automatiskt i QEMU, utan grafik. Se nästa avsnitt.
 - GitHub Actions kör `make test` vid varje push och pull request (`.github/workflows/test.yml`).
-  Loggarna sparas som artefakt.
+  Loggarna och den testade ISO:n sparas som artefakter (ISO:n i 30 dagar), så en ny version kan
+  provas utan att bygga själv: Actions → körningen → Artifacts.
 
 ## Automatiska QEMU-tester (`make test`)
 

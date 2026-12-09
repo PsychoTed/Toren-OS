@@ -24,6 +24,12 @@ jobs:
         run: rustup show
       - name: make test
         run: make test
+      - name: Spara ISO
+        uses: actions/upload-artifact@v6
+        with:
+          name: disruption-os-iso-${{ github.sha }}
+          path: build/disruption-x86_64.iso
+          retention-days: 30
       - name: Spara loggar
         if: always()
         uses: actions/upload-artifact@v6

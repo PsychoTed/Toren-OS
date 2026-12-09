@@ -16,6 +16,7 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
   nollställs när de frigörs, tomma slabs lämnas tillbaka. `mem` och `mem --json` visar dem.
 - Nya självtester: slab-cacharna och återtagningen (14 tester).
 - Känt kvar: heapen lämnar aldrig tillbaka sidor till buddy-allokatorn (se MEMORY.md).
+- CI laddar upp den testade ISO:n som artefakt vid varje push (30 dagar).
 
 ### Händelser och `--json` (0.3, steg 2)
 - **Strukturerade händelser** (`event.rs`, ADR-0006): stabila händelse-ID:n och fältnycklar, listade
