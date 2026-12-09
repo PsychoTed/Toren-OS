@@ -38,11 +38,13 @@ static HEAP: KernelHeap = KernelHeap(Mutex::new(None));
 fn map_range(start: u64, end: u64) -> bool {
     let mut v = start;
     while v < end {
-        let Some(phys) = frame::alloc() else { return false };
-        if arch::paging::map(v, phys, PAGE_SIZE, MapFlags::RW).is_err() {
-            frame::free(phys);
+        let Some(block) = frame::alloc() else { return false };
+        if arch::paging::map(v, block.phys(), PAGE_SIZE, MapFlags::RW).is_err() {
+            frame::free_block(block);
             return false;
         }
+        // Mappningen äger sidan nu (heapen lämnar aldrig tillbaka sidor).
+        let _ = block.into_raw();
         v += PAGE_SIZE;
     }
     true
@@ -56,6 +58,7 @@ pub fn init() {
     let mut heap = Heap::empty();
     unsafe { heap.init(base as *mut u8, INITIAL_SIZE as usize) };
     *HEAP.0.lock() = Some(State { heap, slab: super::slab::Cache::new(), base, end });
+    BASE.store(base, core::sync::atomic::Ordering::Relaxed);
 }
 
 const SLAB_PAGE: Layout = match Layout::from_size_align(PAGE_SIZE as usize, PAGE_SIZE as usize) {
@@ -137,13 +140,17 @@ pub fn stats() -> (u64, u64) {
     }
 }
 
+/// Heapens början, för felhanteraren som inte får ta heapens lås (det kan
+/// hållas av koden som kraschade). Sätts en gång.
+static BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn base() -> u64 {
-    HEAP.0.lock().as_ref().map(|s| s.base).unwrap_or(0)
+    BASE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Sidan precis före heapen (alltid omappad).
 pub fn is_guard(addr: u64) -> bool {
-    let b = HEAP.0.peek().as_ref().map(|s| s.base).unwrap_or(0);
+    let b = base();
     b != 0 && addr >= b - PAGE_SIZE && addr < b
 }
 

@@ -39,12 +39,27 @@ pub fn alloc(pages: u64) -> Option<JitBlock> {
     };
     let rw = slot_base(SLOT_JIT_RW) + offset;
     let rx = slot_base(SLOT_JIT_RX) + offset;
+    let block = JitBlock { rw: rw as *mut u8, rx: rx as *const u8, len: (pages * PAGE_SIZE) as usize };
     for i in 0..pages {
-        let phys = frame::alloc()?;
-        arch::paging::map(rw + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RW).ok()?;
-        arch::paging::map(rx + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RX).ok()?;
+        let Some(page) = frame::alloc() else {
+            // Rulla tillbaka det som redan mappats.
+            free(JitBlock { len: (i * PAGE_SIZE) as usize, ..block });
+            return None;
+        };
+        if arch::paging::map(rw + i * PAGE_SIZE, page.phys(), PAGE_SIZE, MapFlags::RW).is_err() {
+            frame::free_block(page);
+            free(JitBlock { len: (i * PAGE_SIZE) as usize, ..block });
+            return None;
+        }
+        // Vyerna äger sidan nu (tillbaka i `free`, som också tar bort en
+        // halvfärdig sida med bara den skrivbara vyn).
+        let phys = page.into_raw();
+        if arch::paging::map(rx + i * PAGE_SIZE, phys, PAGE_SIZE, MapFlags::RX).is_err() {
+            free(JitBlock { len: ((i + 1) * PAGE_SIZE) as usize, ..block });
+            return None;
+        }
     }
-    Some(JitBlock { rw: rw as *mut u8, rx: rx as *const u8, len: (pages * PAGE_SIZE) as usize })
+    Some(block)
 }
 
 /// Ta bort båda vyerna och lämna tillbaka minnet (som nollställs vid nästa
@@ -55,7 +70,9 @@ pub fn free(block: JitBlock) {
         let rx = arch::paging::unmap(block.rx as u64 + i * PAGE_SIZE);
         let rw = arch::paging::unmap(block.rw as u64 + i * PAGE_SIZE);
         if let Some(p) = rw.or(rx) {
-            frame::free(p);
+            // SAFETY: sidan lämnades ut med into_raw i `alloc` och båda vyerna
+            // är borta.
+            unsafe { frame::free_raw(p, 0) };
         }
     }
 }

@@ -25,6 +25,9 @@ pub const TESTS: &[Test] = &[
     Test { id: "alias_detection", name: Msg::TestAlias, run: test_alias_detection },
     Test { id: "guard_pages", name: Msg::TestGuard, run: test_guard },
     Test { id: "timer", name: Msg::TestTimer, run: test_timer },
+    Test { id: "irq_nesting", name: Msg::TestIrqNesting, run: test_irq_nesting },
+    Test { id: "frame_ownership", name: Msg::TestFrameOwnership, run: test_frame_ownership },
+    Test { id: "sleep_contract", name: Msg::TestSleep, run: test_sleep },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
@@ -58,14 +61,14 @@ fn test_audit() -> bool {
 fn test_frames() -> bool {
     use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
     let (_, free_before) = frame::stats();
-    let Some(p) = frame::alloc_order(3) else { return false };
+    let Some(p) = frame::alloc_block(3) else { return false };
     let bytes = |p: u64| unsafe { core::slice::from_raw_parts_mut(phys_to_virt(p), (PAGE_SIZE * 8) as usize) };
-    let zeroed = bytes(p).iter().all(|&b| b == 0);
-    bytes(p).fill(0xAB);
-    frame::free_order(p, 3);
-    let Some(q) = frame::alloc_order(3) else { return false };
-    let zeroed_again = bytes(q).iter().all(|&b| b == 0);
-    frame::free_order(q, 3);
+    let zeroed = bytes(p.phys()).iter().all(|&b| b == 0);
+    bytes(p.phys()).fill(0xAB);
+    frame::free_block(p);
+    let Some(q) = frame::alloc_block(3) else { return false };
+    let zeroed_again = bytes(q.phys()).iter().all(|&b| b == 0);
+    frame::free_block(q);
     let (_, free_after) = frame::stats();
     zeroed && zeroed_again && free_before == free_after
 }
@@ -129,8 +132,8 @@ fn test_refuse() -> bool {
     use crate::mm::{MapError, MapFlags, frame, slot_base};
     let Some(p) = frame::alloc() else { return false };
     let wx = MapFlags { write: true, exec: true, ..MapFlags::READ };
-    let r = arch::paging::map(slot_base(crate::mm::SLOT_JIT_RW) - 0x1000, p, 4096, wx);
-    frame::free(p);
+    let r = arch::paging::map(slot_base(crate::mm::SLOT_JIT_RW) - 0x1000, p.phys(), 4096, wx);
+    frame::free_block(p);
     matches!(r, Err(MapError::WriteAndExecute))
 }
 
@@ -218,6 +221,74 @@ fn test_stacks() -> bool {
     stack::free(s);
 
     capacity && reused && rolled_back && bad_size && guarded && stack::count() == count0
+}
+
+/// Nästlade lås som släpps i annan ordning än de togs: avbrotten är
+/// avstängda tills det sista släpps (DOS-006). Att `Guard` inte kan flyttas
+/// till en annan tråd kontrolleras vid kompilering (sync.rs, DOS-005).
+fn test_irq_nesting() -> bool {
+    use crate::sync::{Mutex, irq_depth};
+    static A: Mutex<u8> = Mutex::new(0);
+    static B: Mutex<u8> = Mutex::new(0);
+    let on_before = arch::interrupts_enabled();
+    let depth_before = irq_depth();
+    let a = A.lock();
+    let b = B.lock();
+    let both = !arch::interrupts_enabled() && irq_depth() == depth_before + 2;
+    drop(a);
+    let still_off = !arch::interrupts_enabled() && irq_depth() == depth_before + 1;
+    drop(b);
+    let restored = arch::interrupts_enabled() == on_before && irq_depth() == depth_before;
+    // try_lock som misslyckas lämnar inget skydd kvar.
+    let held = A.lock();
+    let failed = B.try_lock().is_some() && A.try_lock().is_none();
+    drop(held);
+    let after_try = arch::interrupts_enabled() == on_before && irq_depth() == depth_before;
+    on_before && both && still_off && restored && failed && after_try
+}
+
+/// Fysiska block: ett ägt block lämnas tillbaka med rätt storlek, övergången
+/// till och från en rå adress (för mappningar) fungerar, och alla sidor kommer
+/// tillbaka. Att dubbel frigöring och fel storlek stoppas visas av
+/// testfallen `crash:double_free` och `crash:bad_order` (de stoppar kärnan).
+fn test_frame_ownership() -> bool {
+    use crate::mm::frame;
+    let (_, free0) = frame::stats();
+    let Some(a) = frame::alloc_block(2) else { return false };
+    let Some(b) = frame::alloc() else { return false };
+    let sizes = a.order() == 2 && b.order() == 0 && a.phys() % (4 * crate::mm::PAGE_SIZE) == 0;
+    let used = frame::stats().1 == free0 - 5;
+    let raw = b.into_raw();
+    frame::free_block(a);
+    // SAFETY: `raw` kom från into_raw ovan och används inte mer.
+    unsafe { frame::free_raw(raw, 0) };
+    sizes && used && frame::stats().1 == free0
+}
+
+/// `sleep_ms` sover minst den tid som begärts (DOS-010). Sämsta fallet är en
+/// begäran precis före ett tick, och det kan testet inte framkalla utan en
+/// finare klocka. Därför kontrolleras beräkningen: även om ett tick kommer
+/// direkt efter anropet ska tidsgränsen ligga minst `ms` bort (den gamla
+/// beräkningen fälls här för 10 ms). Sedan en verklig sömn per värde.
+fn test_sleep() -> bool {
+    let ms_per_tick = 1000 / crate::time::HZ;
+    let mut ok = true;
+    for ms in [1, 10, 15, 30] {
+        let t0 = crate::time::ticks();
+        let until = crate::sched::deadline_after_ms(ms);
+        // Även om ett tick kommer direkt efter `t0` har (until - t0 - 1)
+        // hela intervall gått när vi väcks.
+        ok &= (until - t0 - 1) * ms_per_tick >= ms;
+        // Börja precis efter ett tick och mät.
+        let start = crate::time::ticks();
+        while crate::time::ticks() == start {
+            core::hint::spin_loop();
+        }
+        let t1 = crate::time::ticks();
+        crate::sched::sleep_ms(ms);
+        ok &= (crate::time::ticks() - t1) * ms_per_tick >= ms;
+    }
+    ok
 }
 
 fn test_timer() -> bool {
@@ -397,6 +468,12 @@ pub enum Crash {
     Null,
     /// Oändlig rekursion: stoppas av stackens skyddssida.
     Stack,
+    /// Lämna CPU:n med ett lås hållet: upptäcks och stoppas (DOS-009).
+    YieldLocked,
+    /// Frigör samma fysiska sida två gånger: upptäcks och stoppas (DOS-008).
+    DoubleFree,
+    /// Frigör ett block med fel storlek: upptäcks och stoppas (DOS-008).
+    BadOrder,
 }
 
 /// Vilket fel kärnan ska rapportera för en framkallad krasch.
@@ -406,6 +483,8 @@ pub enum Expected {
     Vector(u64),
     /// Sidfel (eller dubbelfel på skyddssida) med den här förklaringen.
     Reason(Msg),
+    /// Ett fel som kärnan själv upptäcker och stoppar för (`panic::bug`).
+    Bug(crate::panic::Bug),
 }
 
 /// Stabil kod för ett sidfels förklaring (händelsefältet `reason`, testloggar).
@@ -423,7 +502,7 @@ pub fn reason_code(reason: Msg) -> &'static str {
 }
 
 impl Crash {
-    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack];
+    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -433,6 +512,9 @@ impl Crash {
             Crash::Nx => "nx",
             Crash::Null => "null",
             Crash::Stack => "stack",
+            Crash::YieldLocked => "yield_locked",
+            Crash::DoubleFree => "double_free",
+            Crash::BadOrder => "bad_order",
         }
     }
 
@@ -447,6 +529,9 @@ impl Crash {
             Crash::Nx => Expected::Reason(Msg::FaultExec),
             Crash::Null => Expected::Reason(Msg::FaultNull),
             Crash::Stack => Expected::Reason(Msg::FaultGuardStack),
+            Crash::YieldLocked => Expected::Bug(crate::panic::Bug::ScheduleWithLock),
+            Crash::DoubleFree => Expected::Bug(crate::panic::Bug::FrameDoubleFree),
+            Crash::BadOrder => Expected::Bug(crate::panic::Bug::FrameInvalid),
         }
     }
 }
@@ -479,5 +564,26 @@ pub fn trigger(crash: Crash) {
             core::hint::black_box(recurse(0));
         }
         Crash::Ud => arch::trigger_exception(),
+        Crash::YieldLocked => {
+            let _held = TEST_DATA.lock();
+            crate::sched::yield_now();
+        }
+        Crash::DoubleFree => {
+            if let Some(p) = crate::mm::frame::alloc() {
+                let phys = p.into_raw();
+                // SAFETY: avsiktligt fel, för att visa att det upptäcks.
+                unsafe {
+                    crate::mm::frame::free_raw(phys, 0);
+                    crate::mm::frame::free_raw(phys, 0);
+                }
+            }
+        }
+        Crash::BadOrder => {
+            if let Some(p) = crate::mm::frame::alloc_block(1) {
+                let phys = p.into_raw();
+                // SAFETY: avsiktligt fel (block om 2 sidor frigörs som 1).
+                unsafe { crate::mm::frame::free_raw(phys, 0) };
+            }
+        }
     }
 }

@@ -8,7 +8,8 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
    (static PIE) och `limine.conf` har `kaslr: yes`. Utan båda delarna blir det ingen KASLR.
 2. Egen GDT och TSS (Limines ligger i minne som ska kunna återtas).
 3. **Buddy-allokatorn** byggs från Limines minneskarta: block om 4 KiB till 4 MiB, en byte
-   metadata per sida, lediga listor lagras i de lediga sidorna själva.
+   metadata per sida, lediga listor lagras i de lediga sidorna själva. Block lämnas ut som ägda
+   `PhysicalBlock` och kontrolleras när de frigörs (se Fysiska block nedan).
 4. **Egna sidtabeller** byggs och laddas. Kärnan mappas sektion för sektion:
    kod = läs + kör, konstanter = bara läs, data = läs + skriv, aldrig kör.
    Allt RAM speglas (HHDM) som läs + skriv, aldrig kör, med 2 MiB-sidor där det går.
@@ -41,6 +42,23 @@ Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbil
   det, eftersom det är en stor allokering. Lösningen är att stora allokeringar (t.ex. 64 KiB och mer)
   mappas direkt med egna sidor och avmappas när de frigörs. Det görs när processer och minnestryck
   kommer, inte i 0.3.
+
+## Fysiska block: ägarskap och kontroll (0.3, DOS-008)
+
+- `frame::alloc_block(order)` ger ett `PhysicalBlock` (adress + storlek) som inte går att kopiera, och
+  `free_block` tar det som värde. Fel storlek eller dubbel frigöring går inte att skriva med det.
+- Där en mappning eller sidtabell äger sidan görs övergången uttrycklig: `into_raw()` lämnar ifrån
+  sig ägarskapet och `unsafe fn free_raw(phys, order)` tar tillbaka det.
+- **Kontroll vid frigöring:** metadatabyten per sida säger om sidan är början på ett allokerat block
+  (och dess storlek), inne i ett allokerat block, ledig, eller inte hanterad alls. `free_raw` kräver
+  början på ett allokerat block med exakt den storleken. Annars stoppas kärnan (`panic::bug`,
+  `frame_double_free` eller `frame_invalid`) innan de fria listorna rörs. Ingen extra metadata, men
+  varje sida i ett block skrivs när det delas ut och frigörs (högst 1024 byte för ett block om 4 MiB).
+- Det allokatorn inte kan se: att någon annan fortfarande använder en sida som frigörs korrekt.
+  Därför är `free_raw` unsafe.
+- Testas av `crash:double_free` och `crash:bad_order` (ska stoppas) och självtestet `frame_ownership`.
+- `heap` lämnar aldrig tillbaka sidor och sidtabeller frigörs inte än: de behåller sina sidor via
+  `into_raw`. JIT-allokeringen rullar nu tillbaka halvfärdiga block i stället för att läcka dem.
 
 ## Kärnstackar (0.3)
 

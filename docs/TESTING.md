@@ -26,8 +26,9 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   trippelfel och omstart räknas också som underkänt. Ett okänt testfall är underkänt, inte överhoppat.
 - `test=json` kör alla kommandon med `--json` och `tests/check_json.py` kräver att var och en ger
   exakt ett giltigt JSON-objekt, och att händelseloggen innehåller `BOOT_COMPLETE`.
-- `test=selftest` kör alla självtester (16 st., inklusive händelseloggen, JSON-skrivarens
-  escaping, slab-cacharna, återtagningen av bootladdarens minne, kärnstackarna och kärntrådarna).
+- `test=selftest` kör alla självtester (19 st., inklusive händelseloggen, JSON-skrivarens
+  escaping, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
+  ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
   Stacktestet fyller alla platser, återanvänder en plats 200 gånger och simulerar ett sidfel mitt i
   en allokering (se MEMORY.md, Kärnstackar). Testet för
   trådar kräver tidsdelning: en tråd som snurrar utan att lämna CPU:n får inte stoppa testet.
@@ -42,6 +43,10 @@ delas med skalets `selftest`, så det som testas automatiskt är exakt det som g
   förväntade felet (rätt vektor eller rätt förklaring, t.ex. skrivning till skrivskyddad sida för
   `wx` och `hhdm`, skyddssida för `stack`). Alla typer på BIOS, `wx` även på UEFI. Loggen visar
   också händelsen `CPU_EXCEPTION` som undantagshanteraren lade i loggen.
+- Tre fall visar att kärnan själv upptäcker programmeringsfel och stoppar (`panic::bug`) i stället
+  för att fortsätta med trasigt tillstånd: `yield_locked` (trådbyte med ett lås hållet),
+  `double_free` (samma sida frigjord två gånger) och `bad_order` (block frigjort med fel storlek).
+  Godkänt bara om paniken gäller exakt det förväntade felet.
 - `make check-arm` ingår.
 - Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log`. `TEST_FILTER=crash make test`
   kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`).

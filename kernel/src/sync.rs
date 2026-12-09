@@ -1,24 +1,145 @@
-//! Ett spinnlås som stänger av avbrott medan det hålls.
+//! Spinnlås och avbrottsskydd.
 //!
-//! Avbrotten är avstängda från att låset tas tills det släpps, och återställs
-//! sedan till det läge de hade. Det gör två saker:
+//! **Avbrottsskydd med nästling (`IrqGuard`).** Varje CPU har en räknare för
+//! hur många avbrottsskydd som är aktiva. Det första sparar om avbrotten var
+//! påslagna och stänger av dem, ytterligare skydd ökar bara räknaren, och
+//! avbrotten slås på igen först när räknaren når noll. Ordningen skydden
+//! släpps i spelar alltså ingen roll: så länge något lås hålls är avbrotten
+//! avstängda (DOS-006).
+//!
+//! **Spinnlås (`Mutex`).** Tar ett avbrottsskydd och snurrar sedan på en
+//! atomisk flagga. Avbrotten är avstängda från att låset tas tills det
+//! släpps. Det gör två saker:
 //! - En tråd som håller ett lås kan inte avbrytas av schemaläggaren. Annars
 //!   kunde en annan tråd snurra på låset med avbrott avstängda för evigt
 //!   (dödläge), eftersom ägaren aldrig fick köra igen.
 //! - En avbrottshanterare kan aldrig komma in mitt i kod som håller ett lås
 //!   som hanteraren också behöver.
 //!
-//! Priset: avbrott väntar medan låset hålls, så lås ska hållas kort.
-//! Med SMP snurrar andra kärnor på låset precis som förut.
+//! Avbrottsläget hör till CPU:n, inte till låset. Därför är `Guard` och
+//! `IrqGuard` inte `Send`: de kan inte flyttas till en annan tråd (som kunde
+//! släppa dem på en annan CPU) (DOS-005). Det kontrolleras vid kompilering
+//! längst ner i filen.
+//!
+//! **Schemaläggning med lås hållet är en bugg** (DOS-009): `sched::yield_now`
+//! och `sleep_ms` stoppar kärnan med panik om räknaren inte är noll
+//! (`assert_may_schedule`). Ett trådbyte från timeravbrottet sker bara när
+//! avbrotten var påslagna, alltså när inget lås hölls.
+//!
+//! Vid ett trådbyte sparar den gamla tråden CPU:ns räknare på sin egen stack
+//! och läser tillbaka den när den körs igen (`save`/`restore`), så varje tråd
+//! har sitt eget läge.
+//!
+//! Priset: avbrott väntar medan ett lås hålls, så lås ska hållas kort.
 
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Högst så många CPU:er har egna räknare.
+pub const MAX_CPUS: usize = 16;
+
+struct IrqState {
+    /// Antal aktiva avbrottsskydd på CPU:n.
+    depth: AtomicU32,
+    /// Var avbrotten påslagna när det första skyddet togs?
+    was_on: AtomicBool,
+}
+
+static IRQ: [IrqState; MAX_CPUS] = [const { IrqState { depth: AtomicU32::new(0), was_on: AtomicBool::new(false) } }; MAX_CPUS];
+
+fn this_cpu() -> &'static IrqState {
+    // Anropas bara med avbrott avstängda, så tråden kan inte flyttas mellan
+    // kontrollen och användningen.
+    &IRQ[crate::arch::cpu_index() % MAX_CPUS]
+}
+
+/// Ett aktivt avbrottsskydd. Avbrotten är avstängda så länge minst ett finns
+/// på CPU:n. Inte `Send`.
+pub struct IrqGuard {
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl IrqGuard {
+    pub fn new() -> Self {
+        let was_on = crate::arch::interrupts_disable();
+        let c = this_cpu();
+        if c.depth.load(Ordering::Relaxed) == 0 {
+            c.was_on.store(was_on, Ordering::Relaxed);
+        }
+        c.depth.fetch_add(1, Ordering::Relaxed);
+        IrqGuard { _not_send: PhantomData }
+    }
+}
+
+impl Default for IrqGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for IrqGuard {
+    fn drop(&mut self) {
+        let c = this_cpu();
+        let depth = c.depth.load(Ordering::Relaxed);
+        debug_assert!(depth > 0);
+        c.depth.store(depth - 1, Ordering::Relaxed);
+        if depth == 1 && c.was_on.load(Ordering::Relaxed) {
+            crate::arch::interrupts_restore(true);
+        }
+    }
+}
+
+/// Kör `f` med avbrott avstängda.
+pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let _g = IrqGuard::new();
+    f()
+}
+
+/// Antal aktiva avbrottsskydd (lås och `without_interrupts`) på CPU:n.
+pub fn irq_depth() -> u32 {
+    let _g = IrqGuard::new();
+    this_cpu().depth.load(Ordering::Relaxed) - 1
+}
+
+/// Stoppa med panik om den nuvarande tråden håller ett lås eller ett annat
+/// avbrottsskydd. Anropas av schemaläggaren före frivilliga trådbyten.
+#[track_caller]
+pub fn assert_may_schedule() {
+    if irq_depth() != 0 {
+        crate::panic::bug(crate::panic::Bug::ScheduleWithLock);
+    }
+}
+
+/// CPU:ns avbrottsläge, sparat av en tråd som byts ut.
+#[derive(Clone, Copy)]
+pub struct IrqSaved {
+    depth: u32,
+    was_on: bool,
+}
+
+/// För kontextbytet: läs CPU:ns läge (före bytet, avbrott avstängda).
+pub fn save() -> IrqSaved {
+    let c = this_cpu();
+    IrqSaved { depth: c.depth.load(Ordering::Relaxed), was_on: c.was_on.load(Ordering::Relaxed) }
+}
+
+/// För kontextbytet: återställ läget som tråden sparade (efter bytet, eller
+/// `IrqSaved::FRESH` för en ny tråd som ska slå på avbrotten själv).
+pub fn restore(s: IrqSaved) {
+    let c = this_cpu();
+    c.depth.store(s.depth, Ordering::Relaxed);
+    c.was_on.store(s.was_on, Ordering::Relaxed);
+}
+
+impl IrqSaved {
+    /// En ny tråd: inga skydd aktiva.
+    pub const FRESH: IrqSaved = IrqSaved { depth: 0, was_on: false };
+}
 
 pub struct Mutex<T> {
     locked: AtomicBool,
-    /// Avbrottsläget innan låset togs (återställs när det släpps).
-    irq_was_on: AtomicBool,
     value: UnsafeCell<T>,
 }
 
@@ -26,11 +147,11 @@ unsafe impl<T: Send> Sync for Mutex<T> {}
 
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
-        Self { locked: AtomicBool::new(false), irq_was_on: AtomicBool::new(false), value: UnsafeCell::new(value) }
+        Self { locked: AtomicBool::new(false), value: UnsafeCell::new(value) }
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
-        let was_on = crate::arch::interrupts_disable();
+        let irq = IrqGuard::new();
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -38,26 +159,17 @@ impl<T> Mutex<T> {
         {
             core::hint::spin_loop();
         }
-        self.irq_was_on.store(was_on, Ordering::Relaxed);
-        Guard { mutex: self }
+        Guard { mutex: self, _irq: irq }
     }
 
     /// Ta låset om det är ledigt, annars `None`. För kod som inte får vänta,
     /// t.ex. avbrott och undantag (som kan ha avbrutit den som håller låset).
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        let was_on = crate::arch::interrupts_disable();
+        let irq = IrqGuard::new();
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            crate::arch::interrupts_restore(was_on);
             return None;
         }
-        self.irq_was_on.store(was_on, Ordering::Relaxed);
-        Some(Guard { mutex: self })
-    }
-
-    /// Läs utan att ta låset. Bara för felhanteraren, som kan köras medan
-    /// låset redan hålls (vi stoppar ändå systemet efteråt).
-    pub fn peek(&self) -> &T {
-        unsafe { &*self.value.get() }
+        Some(Guard { mutex: self, _irq: irq })
     }
 
     /// Bara för felhanteraren: släpp låset om vi kraschade medan det hölls.
@@ -66,8 +178,11 @@ impl<T> Mutex<T> {
     }
 }
 
+/// Låset hålls så länge det här objektet finns. Släpper först låset och
+/// sedan sitt avbrottsskydd. Inte `Send` (se modulens text).
 pub struct Guard<'a, T> {
     mutex: &'a Mutex<T>,
+    _irq: IrqGuard,
 }
 
 impl<T> Deref for Guard<'_, T> {
@@ -85,8 +200,23 @@ impl<T> DerefMut for Guard<'_, T> {
 
 impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
-        let was_on = self.mutex.irq_was_on.load(Ordering::Relaxed);
         self.mutex.locked.store(false, Ordering::Release);
-        crate::arch::interrupts_restore(was_on);
+        // `_irq` släpps efter den här funktionen.
     }
 }
+
+// Kontroll vid kompilering: `Guard` och `IrqGuard` får inte vara `Send`.
+// Om de vore det skulle båda impl-blocken nedan passa och anropet bli
+// tvetydigt (samma knep som `static_assertions::assert_not_impl_any`).
+#[allow(dead_code)]
+trait AmbiguousIfSend<A> {
+    fn check() {}
+}
+impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+#[allow(dead_code)]
+struct IsSend;
+impl<T: ?Sized + Send> AmbiguousIfSend<IsSend> for T {}
+const _: fn() = || {
+    let _ = <Guard<'static, u8> as AmbiguousIfSend<_>>::check;
+    let _ = <IrqGuard as AmbiguousIfSend<_>>::check;
+};

@@ -77,6 +77,7 @@ pub fn run() -> ! {
         match crash.expected() {
             Expected::Vector(v) => line(format_args!("crash {} expect_vector={}", crash.code(), v)),
             Expected::Reason(r) => line(format_args!("crash {} expect_reason={}", crash.code(), crate::selftest::reason_code(r))),
+            Expected::Bug(b) => line(format_args!("crash {} expect_bug={}", crash.code(), b.code())),
         }
         crate::selftest::trigger(crash);
         // Hit ska vi aldrig komma: felet stoppades inte.
@@ -168,6 +169,7 @@ pub fn on_exception(vector: u64, reason: Option<Msg>) {
     let ok = match crash_case().map(Crash::expected) {
         Some(Expected::Vector(v)) => v == vector,
         Some(Expected::Reason(r)) => reason == Some(r),
+        Some(Expected::Bug(_)) => false,
         None => false, // självtestet ska inte krascha
     };
     line(format_args!("exception vector={} reason={}", vector, reason.map(crate::selftest::reason_code).unwrap_or("none")));
@@ -176,14 +178,20 @@ pub fn on_exception(vector: u64, reason: Option<Msg>) {
     exit(ok)
 }
 
-/// Anropas av panikhanteraren. En panik är alltid underkänt i testläget.
+/// Anropas av panikhanteraren. En panik är underkänt i testläget, utom när
+/// testfallet väntar sig just det upptäckta felet (`panic::bug`).
 pub fn on_panic(info: &core::panic::PanicInfo) {
     if !active() {
         return;
     }
     line(format_args!("panic {}", info));
-    line(format_args!("result fail"));
-    exit(false)
+    let bug = crate::panic::last_bug();
+    let ok = matches!(crash_case().map(Crash::expected), Some(Expected::Bug(b)) if Some(b) == bug);
+    if let Some(b) = bug {
+        line(format_args!("crash bug={}", b.code()));
+    }
+    line(format_args!("result {}", if ok { "pass" } else { "fail" }));
+    exit(ok)
 }
 
 /// Senaste händelsen i loggen som JSON (undantagshanteraren har lagt den där).

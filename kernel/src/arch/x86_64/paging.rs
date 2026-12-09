@@ -82,7 +82,8 @@ fn leaf_bits(f: MapFlags, huge: bool) -> u64 {
 
 fn next(entry: &mut u64, user: bool) -> Result<u64, MapError> {
     if *entry & P == 0 {
-        let f = frame::alloc().ok_or(MapError::OutOfMemory)?;
+        // Sidtabellen äger sidan (tabeller frigörs inte än).
+        let f = frame::alloc().ok_or(MapError::OutOfMemory)?.into_raw();
         TABLES.fetch_add(1, Ordering::Relaxed);
         *entry = f | P | W | if user { U } else { 0 };
     } else if *entry & PS != 0 {
@@ -214,7 +215,7 @@ pub fn init() {
     // PAT: 0=WB, 1=WC, 2=UC-, 3=UC (samma upplägg som Linux).
     cpu::set_pat(0x0007_0106_0007_0106);
 
-    let new_root = frame::alloc().expect("slut på minne");
+    let new_root = frame::alloc().expect("slut på minne").into_raw();
     TABLES.fetch_add(1, Ordering::Relaxed);
 
     // 1. Kärnan, sektion för sektion, med exakt rätt rättigheter.

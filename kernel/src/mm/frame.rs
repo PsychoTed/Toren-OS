@@ -6,6 +6,21 @@
 //! stora sidor). Lediga block bildar dubbellänkade listor som lagras i själva
 //! de lediga sidorna, så allokatorn kostar bara en byte metadata per sida.
 //!
+//! **Ägarskap (DOS-008).** `alloc_block` ger ett `PhysicalBlock` som inte går
+//! att kopiera, och `free_block` tar det som värde, med rätt storlek. Där
+//! blocket i stället ägs av en mappning (sidtabeller, heap, stackar) görs
+//! övergången uttrycklig: `into_raw` lämnar ifrån sig ägarskapet och
+//! `free_raw` (unsafe) tar tillbaka det.
+//!
+//! **Kontroll vid frigöring.** Metadatabyten säger för varje sida om den är
+//! början på ett allokerat block (och dess storlek), inne i ett allokerat
+//! block, ledig eller inte hanterad alls. `free` kräver att adressen är början
+//! på ett allokerat block med exakt den storleken. Dubbel frigöring, fel
+//! storlek, en adress mitt i ett block eller utanför hanterat minne stoppar
+//! kärnan (`panic::bug`) innan något ändras, i stället för att förstöra de
+//! fria listorna. Det kostar ingen extra metadata, bara att varje sida i ett
+//! block märks när det delas ut och frigörs.
+//!
 //! Säkerhet: varje block nollställs innan det lämnas ut. Ingen får se data
 //! som någon annan lämnat kvar.
 //!
@@ -19,7 +34,12 @@ use crate::sync::Mutex;
 
 pub const MAX_ORDER: usize = 10;
 const NONE: u64 = u64::MAX;
-const NOT_FREE: u8 = 0xFF;
+// Metadata per sida:
+// 0..=MAX_ORDER        början på ett ledigt block av den storleken
+const ALLOC_HEAD: u8 = 0x40; // | order: början på ett allokerat block
+const ALLOC_TAIL: u8 = 0x80; // inne i ett allokerat block
+const FREE_TAIL: u8 = 0xFE; // inne i ett ledigt block
+const UNMANAGED: u8 = 0xFF; // inte i allokatorn (kärnan, metadatan, ...)
 
 #[repr(C)]
 struct Node {
@@ -75,7 +95,14 @@ impl Buddy {
         if next != NONE {
             unsafe { (*node(next)).prev = prev };
         }
-        self.set_meta(pfn, NOT_FREE);
+        self.set_meta(pfn, FREE_TAIL);
+    }
+
+    fn mark(&mut self, pfn: u64, order: usize, head: u8, tail: u8) {
+        self.set_meta(pfn, head);
+        for p in pfn + 1..pfn + (1 << order) {
+            self.set_meta(p, tail);
+        }
     }
 
     fn alloc(&mut self, order: usize) -> Option<u64> {
@@ -87,11 +114,27 @@ impl Buddy {
             self.push(k, pfn + (1 << k));
         }
         self.free -= 1 << order;
+        self.mark(pfn, order, ALLOC_HEAD | order as u8, ALLOC_TAIL);
         Some(pfn)
     }
 
+    /// Kontrollera att `pfn` är början på ett allokerat block om 2^order sidor.
+    fn check_free(&self, pfn: u64, order: usize) -> Result<(), crate::panic::Bug> {
+        use crate::panic::Bug;
+        if order > MAX_ORDER || pfn >= self.frames || pfn & ((1 << order) - 1) != 0 {
+            return Err(Bug::FrameInvalid);
+        }
+        match self.meta(pfn) {
+            m if m == ALLOC_HEAD | order as u8 => Ok(()),
+            m if m <= MAX_ORDER as u8 || m == FREE_TAIL => Err(Bug::FrameDoubleFree),
+            _ => Err(Bug::FrameInvalid),
+        }
+    }
+
+    /// Lägg tillbaka ett block (kontrollerat av anroparen) och slå ihop.
     fn free(&mut self, mut pfn: u64, mut order: usize) {
         self.free += 1 << order;
+        self.mark(pfn, order, FREE_TAIL, FREE_TAIL);
         while order < MAX_ORDER {
             let buddy = pfn ^ (1 << order);
             if buddy >= self.frames || self.meta(buddy) != order as u8 {
@@ -112,6 +155,7 @@ impl Buddy {
                 k -= 1;
             }
             self.total += 1 << k;
+            self.mark(p, k, ALLOC_HEAD | k as u8, ALLOC_TAIL);
             self.free(p, k);
             p += 1 << k;
         }
@@ -140,7 +184,7 @@ pub fn init() {
     let mut b = BUDDY.lock();
     b.meta = phys_to_virt(meta_phys);
     b.frames = frames;
-    unsafe { core::ptr::write_bytes(b.meta, NOT_FREE, frames as usize) };
+    unsafe { core::ptr::write_bytes(b.meta, UNMANAGED, frames as usize) };
 
     for e in usable() {
         let mut start = super::align_up(e.base, PAGE_SIZE);
@@ -159,15 +203,45 @@ pub fn init() {
 pub fn add_free(start: u64, end: u64) -> u64 {
     let (s, e) = (super::align_up(start, PAGE_SIZE) / PAGE_SIZE, super::align_down(end, PAGE_SIZE) / PAGE_SIZE);
     let mut b = BUDDY.lock();
-    if s >= e || e > b.frames {
+    if s >= e || e > b.frames || (s..e).any(|p| b.meta(p) != UNMANAGED) {
         return 0;
     }
     b.add_range(s, e);
     e - s
 }
 
-/// Allokera 2^order sammanhängande, nollställda sidor. Returnerar fysisk adress.
-pub fn alloc_order(order: usize) -> Option<u64> {
+/// Ett ägt block om 2^order sammanhängande fysiska sidor. Går inte att
+/// kopiera. Lämnas tillbaka med `free_block`, eller lämnar ifrån sig
+/// ägarskapet med `into_raw`.
+#[must_use = "ett block som tappas utan free_block läcker"]
+pub struct PhysicalBlock {
+    phys: u64,
+    order: u8,
+}
+
+impl PhysicalBlock {
+    pub fn phys(&self) -> u64 {
+        self.phys
+    }
+
+    pub fn order(&self) -> usize {
+        self.order as usize
+    }
+
+    /// Lämna ifrån sig ägarskapet, t.ex. till en mappning eller sidtabell.
+    /// Tillbaka med `free_raw` med samma storlek.
+    pub fn into_raw(self) -> u64 {
+        // Ingen Drop att hoppa över: värdet förbrukas, adressen lämnas ut.
+        let PhysicalBlock { phys, .. } = self;
+        phys
+    }
+}
+
+/// Allokera 2^order sammanhängande, nollställda sidor.
+pub fn alloc_block(order: usize) -> Option<PhysicalBlock> {
+    if order > MAX_ORDER {
+        return None;
+    }
     let pfn = BUDDY.lock().alloc(order);
     let Some(pfn) = pfn else {
         let (_, free) = stats();
@@ -180,20 +254,41 @@ pub fn alloc_order(order: usize) -> Option<u64> {
     };
     let phys = pfn * PAGE_SIZE;
     unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (PAGE_SIZE << order) as usize) };
-    Some(phys)
+    Some(PhysicalBlock { phys, order: order as u8 })
 }
 
 /// En nollställd sida.
-pub fn alloc() -> Option<u64> {
-    alloc_order(0)
+pub fn alloc() -> Option<PhysicalBlock> {
+    alloc_block(0)
 }
 
-pub fn free_order(phys: u64, order: usize) {
-    BUDDY.lock().free(phys / PAGE_SIZE, order);
+/// Lämna tillbaka ett block.
+pub fn free_block(block: PhysicalBlock) {
+    let order = block.order();
+    // SAFETY: blocket ägdes av `block`, som tas här.
+    unsafe { free_raw(block.into_raw(), order) }
 }
 
-pub fn free(phys: u64) {
-    free_order(phys, 0)
+/// Lämna tillbaka ett block som lämnats ut med `into_raw`.
+///
+/// # Safety
+/// `phys` och `order` ska komma från ett `PhysicalBlock` som lämnats ut med
+/// `into_raw`, och ingen får använda sidorna efteråt. Dubbel frigöring, fel
+/// storlek och adresser som inte är början på ett allokerat block upptäcks
+/// och stoppar kärnan, men att sidorna fortfarande används av någon annan
+/// kan allokatorn inte se.
+pub unsafe fn free_raw(phys: u64, order: usize) {
+    let mut b = BUDDY.lock();
+    let pfn = phys / PAGE_SIZE;
+    if !phys.is_multiple_of(PAGE_SIZE) {
+        drop(b);
+        crate::panic::bug(crate::panic::Bug::FrameInvalid);
+    }
+    if let Err(bug) = b.check_free(pfn, order) {
+        drop(b);
+        crate::panic::bug(bug);
+    }
+    b.free(pfn, order);
 }
 
 /// (totalt antal sidor, lediga sidor)

@@ -58,7 +58,7 @@ kommandon finns med både DOS- och Linux-namn.
 | | `--json` | efter `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `log`: maskinläsbar utdata |
 | | `pools` | minnespooler |
 | | `acpi` | maskinens ACPI-tabeller |
-| | `crash [ud\|wx\|hhdm\|nx\|null\|stack]` | orsakar ett fel med flit, för att se att skydden stoppar det |
+| | `crash [ud\|wx\|hhdm\|nx\|null\|stack\|yield_locked\|double_free\|bad_order]` | orsakar ett fel med flit, för att se att skydden stoppar det |
 
 Kommandonamn är skiftlägesokänsliga, som i DOS.
 
