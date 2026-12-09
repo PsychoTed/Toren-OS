@@ -24,6 +24,8 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 - **`.gitattributes`:** skalskript checkas alltid ut med LF (`*.sh text eol=lf`), så att `make test`
   fungerar från en Windows-klon.
 - **Tester:** 40 självtester.
+- **Storlek:** kärnan 256 → 268 KiB (mjuk 300): mest de nya självtesterna (36 avbildsfall, program
+  och kontroller per kärna); själva kontrollerna i `check_image` och `init_cpu` är små.
 ### 0.4 steg 3: ABI v0, systemanrop med pekare, minne och trådar
 - **Systemanrop 3–8** (ABI 0.1, docs/ABI.md): `debug_write`, `mem_map`, `mem_unmap`,
   `thread_create`, `clock_get` (TSC, monoton över kärnor) och det nya `thread_exit`.
