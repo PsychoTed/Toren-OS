@@ -269,6 +269,33 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         ev.emit();
     }
     // Testläget först: det skriver bara på serieporten och avslutar QEMU.
+    // Registren skrivs också där, så att ett oväntat undantag i CI går att
+    // förstå utan omkörning (testloggarna går inte alltid att hämta). Kärnans
+    // adress till `exception` ger KASLR-förskjutningen (jämför med `nm`).
+    if crate::test::active() {
+        let cr3: u64;
+        // SAFETY: läser bara CR3.
+        unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags)) };
+        // Ursprungligt APIC-ID via CPUID (inte via GS eller LAPIC-MMIO, som
+        // kanske inte är uppsatta när felet kom).
+        let apic = (core::arch::x86_64::__cpuid(1).ebx >> 24) & 0xff;
+        crate::test::line(format_args!(
+            "exception_regs apic={} rip={:#x} cs={:#x} rflags={:#x} err={:#x} rsp={:#x} rbp={:#x} cr3={:#x} handler={:#x}",
+            apic,
+            f.rip,
+            f.cs,
+            f.rflags,
+            f.error,
+            f.rsp,
+            f.rbp,
+            cr3,
+            exception as *const () as u64
+        ));
+        crate::test::line(format_args!(
+            "exception_regs rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
+            f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.r8, f.r12, f.r13, f.r14, f.r15
+        ));
+    }
     crate::test::on_exception(f.vector, fault.map(|(_, r)| r));
     let console = take_console(all_stopped);
     let say = |color: Color, args: core::fmt::Arguments| {

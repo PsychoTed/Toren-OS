@@ -3,19 +3,17 @@
 Formatet följer [Keep a Changelog](https://keepachangelog.com/sv/1.1.0/). Versioner följer
 färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särskilt (se docs/ABI.md).
 
+Nya poster skrivs inte här utan som fragment i [changelog.d/](changelog.d/README.md); de samlas in
+under en versionsrubrik vid varje release (`tools/changelog.sh release`).
+
 ## [Ej släppt]
 
-### Rättat: en bunden tråd kunde svältas ut
-- Schemaläggarens round robin hade **en markör för alla kärnor**. När varje kärna hade en egen
-  snurrande tråd satte de andra kärnorna hela tiden markören till sina trådar, och en kärna vars tråd
-  låg efter dem i tabellen hittade alltid sin egen tråd igen före en bunden tråd som låg tidigare: den
-  bundna tråden fick aldrig köra (sågs i 20 s med 16 kärnor, i det nya testet för DOS-030). Nu har
-  varje kärna en egen markör, så kärnan når varje tråd den får köra inom ett varv av sina egna val.
-- **Test:** självtest `pinned_fairness` (42 självtester): en bunden tråd per kärna som sover och
-  sedan ska köra inom 2 s medan lika många obundna trådar som kärnor snurrar. Underkänns varje gång
-  med den gamla schemaläggaren och 16 kärnor (`parked-bios-smp20`), godkänt med den nya.
-- Relevant för realtidsmålen i ADR-0018 (RT1, RT5), men ger inga garantier än: prioriteter och
-  klasser kommer i 0.5.
+### Diagnostik: oväntade undantag i CI
+- `ap-alloc-fail` har underkänts några gånger i CI (aldrig lokalt): QEMU-kod 0 (troligen trippelfel)
+  och en gång ett sidfel i kärnan på `rip=0x2` (adress 0) direkt efter start. I testläget skriver
+  undantagshanteraren nu alla register, CR3, APIC-ID (via CPUID) och hanterarens egen adress (ger
+  KASLR-förskjutningen) som `TEST: exception_regs`, och `tests/run.sh` visar dem för underkända fall.
+  Orsaken är inte hittad än.
 
 ### Granskningsfynd DOS-030
 - **DOS-030:** två trådar som gjorde `thread_exit` samtidigt kunde båda läsa "2 trådar", båda hoppa

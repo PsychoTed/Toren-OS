@@ -6,7 +6,9 @@ Kul att du vill hjälpa till. Projektet är litet och experimentellt, så några
 
 0. **Kod och dokumentation ändras i samma commit.** Ändrar en commit hur något fungerar
    (kommandon, minneslayout, säkerhetsskydd, format, gränssnitt) ska samma commit uppdatera
-   dokumentet som beskriver det, plus `CHANGELOG.md` under "Ej släppt". En granskare ska kunna
+   dokumentet som beskriver det, plus en post i ändringsloggen. Posten skrivs som ett **fragment**,
+   en egen fil i [`changelog.d/`](changelog.d/README.md), inte direkt under "Ej släppt" i
+   `CHANGELOG.md` (så krockar inte parallella PR:er). En granskare ska kunna
    avvisa en ändring enbart för att dokumentationen inte följt med. Dokument som beskriver något
    som inte är byggt än ska säga det uttryckligen ("plan", "målbild").
 1. **Läs principerna** i [docs/DESIGN.md](docs/DESIGN.md). Ett förslag som bryter mot en princip
