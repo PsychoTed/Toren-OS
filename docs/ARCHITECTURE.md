@@ -128,9 +128,11 @@ capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan
   **Ingen flytt mitt i (DOS-020):** `unmap` och `tlb_shootdown` håller avbrotten avstängda från
   borttagningen och den egna invalideringen till sista bekräftelsen, så kärnan som räknas som "jag"
   i masken är samma kärna hela vägen (kontrolleras, `shootdown_migrated`). `poll` läser, invaliderar
-  och bekräftar också utan avbrott. **Tidsgräns (DOS-024):** svarar inte alla inom 2 s (mätt med TSC,
+  och bekräftar också utan avbrott. **Tidsgräns (DOS-024):** står shootdownen helt still i 2 s (mätt med TSC,
   som fungerar med avbrott avstängda) stoppas kärnan med `tlb_shootdown_timeout` och masken över
-  kärnorna som inte svarat. `unmap` returnerar aldrig utan alla bekräftelser, så sidan frigörs
+  kärnorna som inte svarat. "Still" betyder ingen ny bekräftelse och, i kön, ingen ny förfrågan:
+  att vänta länge på sin tur när alla svarar är inte ett fel (många virtuella kärnor på få
+  värdkärnor). TSC mäts mot PIT så att felet bara kan göra tidsgränserna längre, aldrig kortare. `unmap` returnerar aldrig utan alla bekräftelser, så sidan frigörs
   aldrig. En kärna som stoppas (`halt`, panik) räknas inte längre och bekräftar det som väntar.
 - **Panik med flera kärnor (DOS-021):** avbrotten stängs av och **en** kärna väljs atomiskt. Den
   stoppar övriga startade kärnor med riktade NMI (som kommer fram även med avbrott avstängda;

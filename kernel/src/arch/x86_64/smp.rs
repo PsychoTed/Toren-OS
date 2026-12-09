@@ -296,6 +296,51 @@ pub fn delay_ms(ms: u64) {
     }
 }
 
+/// Upptäcker att något *står still*, inte att det tar tid: tidsgränsen börjar
+/// om varje gång det observerade läget ändras. Med många virtuella kärnor på
+/// få värdkärnor (CI) kan en kö av shootdowns ta många sekunder utan att
+/// något är fel. Bara ett läge som inte ändrats på hela tidsgränsen räknas
+/// som att en kärna inte svarar.
+struct Stall {
+    deadline: Deadline,
+    ms: u64,
+    seen: (u64, u64),
+}
+
+impl Stall {
+    fn new(ms: u64, state: (u64, u64)) -> Stall {
+        Stall { deadline: Deadline::after_ms(ms), ms, seen: state }
+    }
+
+    /// Sant om `state` varit oförändrat i hela tidsgränsen.
+    fn stalled(&mut self, state: (u64, u64)) -> bool {
+        if state != self.seen {
+            self.seen = state;
+            self.deadline = Deadline::after_ms(self.ms);
+            return false;
+        }
+        self.deadline.passed()
+    }
+}
+
+/// Självtest av `Stall` (som shootdownens tidsgränser bygger på): ett läge
+/// som ändras hela tiden ger aldrig stopp, även när den totala väntan är
+/// många gånger tidsgränsen, och ett läge som står still ger stopp efter
+/// tidsgränsen men inte före.
+pub fn stall_check() -> bool {
+    const MS: u64 = 5;
+    let mut s = Stall::new(MS, (0, 0b10));
+    let mut moving = true;
+    for i in 1..=8u64 {
+        delay_ms(MS / 2 + 1);
+        moving &= !s.stalled((i, 0b10));
+    }
+    let not_yet = !s.stalled((8, 0b10));
+    delay_ms(MS + 1);
+    let still = s.stalled((8, 0b10));
+    moving && not_yet && still
+}
+
 // ---- TLB-shootdown ----
 
 /// Pågående förfrågan: adressintervall och vilka kärnor som inte bekräftat.
@@ -303,13 +348,16 @@ static TLB_BUSY: AtomicBool = AtomicBool::new(false);
 static TLB_START: AtomicU64 = AtomicU64::new(0);
 static TLB_PAGES: AtomicU64 = AtomicU64::new(0);
 static TLB_PENDING: AtomicU64 = AtomicU64::new(0);
+/// Löpnummer för förfrågningar: ändras det har kön kommit framåt.
+static TLB_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Kärnorna som inte svarade när en shootdown gav upp (för testet och
 /// felmeddelandet). 0 = har inte hänt.
 static TLB_TIMEOUT_MASK: AtomicU64 = AtomicU64::new(0);
 
-/// Så länge väntar en shootdown på andra kärnor (och på att få skicka) innan
-/// kärnan stoppas. Ingen kärna har normalt avbrotten avstängda i närheten av
-/// så länge: lås hålls kort och alla väntslingor svarar (`poll`).
+/// Så länge får en shootdown stå helt still (ingen ny bekräftelse, ingen ny
+/// förfrågan i kön) innan kärnan stoppas. Ingen kärna har normalt avbrotten
+/// avstängda i närheten av så länge: lås hålls kort och alla väntslingor
+/// svarar (`poll`).
 pub const SHOOTDOWN_TIMEOUT_MS: u64 = 2000;
 
 /// Låt alla kärnor glömma `pages` sidor från `start` ur sina TLB:er, den egna
@@ -322,8 +370,13 @@ pub const SHOOTDOWN_TIMEOUT_MS: u64 = 2000;
 /// Anroparen (`paging::unmap`) håller dessutom samma skydd runt både
 /// borttagningen och shootdownen.
 ///
-/// **Tidsgräns (DOS-024).** Svarar inte alla inom `SHOOTDOWN_TIMEOUT_MS`
-/// stoppas kärnan (`tlb_shootdown_timeout`, med de kärnor som inte svarat).
+/// **Tidsgräns (DOS-024).** Står det still i `SHOOTDOWN_TIMEOUT_MS` stoppas
+/// kärnan (`tlb_shootdown_timeout`, med de kärnor som inte svarat). "Still"
+/// betyder: i kön ingen ny förfrågan och ingen ny bekräftelse, i väntan på
+/// bekräftelser ingen ny bekräftelse. Tidigare räknades hela väntan, och med
+/// 16 kärnor som turades om (låset är inte rättvist) kunde en kärna vänta mer
+/// än 2 s i kön fast alla svarade, och stoppa systemet och peka ut kärnor
+/// som inte gjort något fel.
 /// Funktionen returnerar aldrig utan att alla bekräftat, så anroparen kan
 /// aldrig frigöra en sida som någon kärna fortfarande kan nå. Felvägen tar
 /// inga lås (se `panic`), eftersom kärnan som inte svarar kan hålla vilket
@@ -337,12 +390,14 @@ pub fn tlb_shootdown(start: u64, pages: u64) {
     if online_count() < 2 {
         return;
     }
-    let mut deadline = Deadline::after_ms(SHOOTDOWN_TIMEOUT_MS);
+    let queue = || (TLB_SEQ.load(Ordering::Acquire), TLB_PENDING.load(Ordering::Acquire));
+    let mut stall = Stall::new(SHOOTDOWN_TIMEOUT_MS, queue());
     while TLB_BUSY.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         poll();
-        if deadline.passed() {
-            // Den som har förfrågan svarar inte själv: alla som väntar på den.
-            shootdown_timeout(TLB_PENDING.load(Ordering::Acquire));
+        let now = queue();
+        if stall.stalled(now) {
+            // Förfrågan som står först svarar inte: alla som väntar på den.
+            shootdown_timeout(now.1);
         }
         core::hint::spin_loop();
     }
@@ -355,14 +410,17 @@ pub fn tlb_shootdown(start: u64, pages: u64) {
     TLB_START.store(start, Ordering::Relaxed);
     TLB_PAGES.store(pages, Ordering::Relaxed);
     TLB_PENDING.store(mask, Ordering::Release);
+    TLB_SEQ.fetch_add(1, Ordering::AcqRel);
     apic::send_ipi_all_but_self(super::irq::VEC_TLB);
-    let mut deadline = Deadline::after_ms(SHOOTDOWN_TIMEOUT_MS);
+    // Varje bekräftelse startar om tidsgränsen; en kärna som aldrig svarar
+    // stoppar systemet senast `SHOOTDOWN_TIMEOUT_MS` efter den sista som gjorde det.
+    let mut stall = Stall::new(SHOOTDOWN_TIMEOUT_MS, (0, mask));
     loop {
         let pending = TLB_PENDING.load(Ordering::Acquire);
         if pending == 0 {
             break;
         }
-        if deadline.passed() {
+        if stall.stalled((0, pending)) {
             shootdown_timeout(pending);
         }
         core::hint::spin_loop();

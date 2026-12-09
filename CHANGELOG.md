@@ -5,6 +5,25 @@ färdplanen i [docs/ROADMAP.md](docs/ROADMAP.md). ABI-ändringar markeras särsk
 
 ## [Ej släppt]
 
+### Rättelse: falsk tidsgräns för TLB-shootdown i CI (main röd efter #21)
+- **Orsak 1, tidsgränsen räknade väntan i stället för stillastående.** En kärna som väntade på sin
+  tur i shootdown-kön hade 2 s totalt. Med 16 kärnor som gör shootdowns samtidigt (självtestet
+  `paging_smp`) och ett lås som inte är rättvist kunde turen dröja längre än så fast alla kärnor
+  svarade, och då stoppades systemet och pekade ut kärnor som inte gjort fel. Återskapat lokalt med
+  `-smp 20` på en enda värdkärna (`taskset -c 0`): fallerade varje gång. Nu börjar tidsgränsen om
+  när kön går framåt (ny förfrågan) eller någon bekräftar. Felvägen är oförändrad: står det helt
+  still i 2 s stoppas kärnan med `tlb_shootdown_timeout`, och `unmap` returnerar aldrig utan alla
+  bekräftelser.
+- **Orsak 2, TSC-mätningen kunde bli för låg.** QEMU:s PIT räknar från att värdet laddas, inte från
+  grinden, och TSC lästes först efter laddningen. Fick den virtuella kärnan inte köra just där
+  blev TSC-tick per ms för få, och alla tidsgränser (shootdown 2 s, panikstopp 100 ms) kortare i
+  verkligheten. Det förklarar CI-körningen där inte en enda kärna hann bekräfta panik-NMI:t
+  (`stopped=0`): 100 ms var i praktiken mycket kortare. Nu startas TSC och APIC-timern före PIT:en,
+  så ett avbrott bara kan göra mätvärdet större, och den minsta av tre mätningar gäller.
+- **Test:** självtestet `shootdown_stall` (29 självtester): ett läge som ändras ger aldrig stopp,
+  ett som står still ger stopp efter tidsgränsen men inte före. `crash-tlb-timeout` visar som förut
+  att en kärna som aldrig svarar stoppar systemet.
+
 ### Rättelser efter granskning av 0.3: SMP-robusthet (DOS-020, DOS-021, DOS-023, DOS-024)
 - **TLB-shootdown utan flytt mellan kärnor** (DOS-020): `unmap` och `tlb_shootdown` håller avbrotten
   avstängda från borttagningen och den egna invalideringen till sista bekräftelsen. Tidigare kunde en
