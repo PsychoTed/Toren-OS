@@ -98,6 +98,13 @@ synkronisering eller nödvändig felhantering tas bort. Den ska motverka onödig
 nödvändig funktionalitet. En liten binär är inte automatiskt en effektiv kärna (statiska tabeller
 kan flyttas till heapen utan att minnet minskar), därför mäts RAM lika noga som binären.
 
+**Snabbhet och säkerhet före storlek (John, 2026-12-09).** Kärnan bantas aldrig på bekostnad av
+snabbhet eller säkerhet för att hålla målet: ingen `opt-level = "z"` och ingen kod som blir
+långsammare bara för att bli mindre. Budgeten är en snubbeltråd som tvingar fram en motivering, inte
+ett mål i sig. Att gå över den mjuka gränsen är godtagbart när tillväxten är motiverad i CHANGELOG.
+När den hårda gränsen nås (väntat med ring 3 och systemanrop i 0.4) föreslås en dokumenterad
+revidering av budgeten i stället för att koden krymps.
+
 | Mätvärde | Vad | Gränser i 0.3 |
 |---|---|---|
 | `kernel_kib` | Kärnans avbild i minnet (ELF-segmenten, sidavrundade). Inte filstorleken, som innehåller felsökningsinfo. 0.2.1: 336 KiB | mjuk 230, hård 256 |
