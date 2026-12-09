@@ -547,3 +547,50 @@ fn node_write_error_fails_pool() {
     assert_eq!(t.pool().txg(), txg);
     assert_same(&mut t, &m);
 }
+
+// ---------------------------------------------------------------- DFS-007 (hittat av fuzzning)
+
+/// DFS-007: en barnpekare med nivå 255 i en inre nod (giltig checksumma, alltså en avsiktligt
+/// skriven eller manipulerad disk) gav `attempt to add with overflow` i nodavkodaren. Nu är
+/// noden ogiltig, monteringen går tillbaka till förra transaktionen och ingen panik uppstår.
+#[test]
+fn child_pointer_level_255_is_corrupt_not_panic() {
+    let (dev, m, txg, root) = small_tree();
+    assert!(root.level > 0, "testet kräver en inre rot");
+    let mut img = dev.into_image();
+    let off = root.addr0.block as usize * BLOCK_SIZE;
+    let mut node = img[off..off + BLOCK_SIZE].to_vec();
+    node[16 + 8 + 56] = 255; // första postens barnpekare: fältet `level`
+    // Skriv den ändrade noden på två nya platser (sista blocken i dataområdet) och en ny rot.
+    let g = Pool::open(MemDevice::from_image(img.clone()).unwrap())
+        .unwrap()
+        .0
+        .label()
+        .geometry;
+    let (a0, a1) = (g.data.start + g.data.len - 1, g.data.start + g.data.len - 3);
+    for a in [a0, a1] {
+        img[a as usize * BLOCK_SIZE..(a as usize + 1) * BLOCK_SIZE].copy_from_slice(&node);
+    }
+    let mut forged = root;
+    forged.addr0.block = a0;
+    forged.addr1.block = a1;
+    forged.birth_txg = txg + 1;
+    forged.cksum = sha384_trunc128(&node);
+    let ub = Uberblock {
+        pool_uuid: POOL,
+        txg: txg + 1,
+        features: Features::default(),
+        root: Some(forged),
+        mac_alg: MacAlg::None,
+    };
+    let b = ub.encode().unwrap();
+    let slot = Uberblock::slot_for(txg + 1) as usize;
+    for ring in [g.ring_a.start, g.ring_b.start] {
+        let o = (ring as usize + slot) * BLOCK_SIZE;
+        img[o..o + BLOCK_SIZE].copy_from_slice(&b);
+    }
+    let (mut t, r) = Tree::open(MemDevice::from_image(img).unwrap(), false).unwrap();
+    assert_eq!(r.rewound, 1);
+    assert_eq!(t.pool().txg(), txg);
+    assert_same(&mut t, &m);
+}

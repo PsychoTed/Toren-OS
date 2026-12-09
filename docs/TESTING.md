@@ -205,8 +205,25 @@ Formatet (`dfs/tests/format.rs`, se [DFS_FORMAT.md](DFS_FORMAT.md)):
 - **Slumpade indata** (proptest): slumpade byte och slumpade ändringar *bakom en korrekt checksumma*
   får aldrig ge panik, och allt som godtas kodas om till exakt samma byte.
 
-`cargo-fuzz` (kräver nightly) införs när det finns trädstrukturer att tolka. Proptest körs på stabil
-Rust i varje CI-körning.
+**Fuzzning** (`dfs/fuzz/`, cargo-fuzz och libFuzzer, kräver nightly). Ett eget paket med egen
+låsfil, så att biblioteket självt bara behöver stabil Rust. Fem mål:
+
+- `format_roundtrip`: etikett, överblock och blockpekare. Checksumman räknas om före avkodningen.
+  Allt som godtas måste koda tillbaka till exakt samma byte.
+- `node_decode`: trädnodens avkodare, samma krav (kroken `tree::fuzz_node_roundtrip` finns bara
+  med `--cfg fuzzing`, som cargo-fuzz sätter).
+- `tree_ops`: godtyckliga operationer mot en `BTreeMap` på en liten enhet, så att utrymmet tar
+  slut. Efter ett fel ger ommontering exakt senast bekräftade transaktion.
+- `mount_damaged`: en riktig pool skadas (bitflippar, överskrivna och kopierade block), monteras
+  och används. Monteras den måste innehållet vara en bekräftad transaktion.
+- `forged_tree`: ett träd av godtyckliga noder där alla checksummor stämmer, som på en avsiktligt
+  skriven disk. Nycklar i fel ordning mellan noder, delade barn, olika djup. Inget får ge panik.
+
+Kör lokalt: `cd dfs/fuzz && cargo +nightly fuzz run <mål> -- -max_total_time=600`. CI-jobbet
+`fuzz` kör först de sparade regressionsindata (`dfs/fuzz/regressions/<mål>/`) och sedan 60
+sekunder per mål. Ett fynd sparas som artefakt och läggs, när det är rättat, i `regressions/`
+tillsammans med ett vanligt test. Första körningen (4 minuter per mål, cirka 22 miljoner körningar)
+hittade DFS-007. Proptest körs på stabil Rust i varje CI-körning.
 
 ## DFS: simulering av strömavbrott
 
