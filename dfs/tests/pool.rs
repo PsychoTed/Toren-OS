@@ -366,3 +366,52 @@ fn power_cut_during_create_over_old_pool() {
         }
     }
 }
+
+/// DFS-003: `create` över en gammal pool där en flerblocksskrivning (nollning av en ring) eller
+/// en etikettskrivning delvis landar och sedan ger `IoError::Medium`. För varje block i
+/// etiketter och ringar: `create` ska misslyckas, och varken den flushade avbilden eller någon
+/// avbild efter avbrott får visa en blandning. Den gamla poolen får bara finnas kvar, och då hel,
+/// om felet kom innan etiketterna nollats och flushats. Fröet skrivs ut vid fel.
+#[test]
+fn partial_write_failure_during_create_over_old_pool() {
+    let (o, old) = workload_on(CrashDevice::new(BLOCKS));
+    assert_eq!(o.acked, COMMITS + 1);
+    let old_image = old.durable_image();
+    let g = Pool::open(old_image.clone()).unwrap().0.label().geometry;
+    let targets = [g.label_a.start, g.label_b.start]
+        .into_iter()
+        .chain(g.ring_a.start..g.ring_a.start + RING_SLOTS as u64)
+        .chain(g.ring_b.start..g.ring_b.start + RING_SLOTS as u64);
+    for (i, bad) in targets.enumerate() {
+        let seed = 0xDF5_0003 + i as u64;
+        let mut rng = SimRng::new(seed);
+        let mut dev = FaultDevice::new(CrashDevice::from_image(old_image.clone()));
+        dev.fail_writes_partial(bad);
+        let r = Pool::create(&mut dev, POOL, DEV);
+        assert!(
+            matches!(r, Err(PoolError::Io(IoError::Medium { block })) if block == bad),
+            "seed={seed} block {bad}: create gav {:?}",
+            r.as_ref().err()
+        );
+        let crash = dev.into_inner();
+        let images = [crash.durable_image()]
+            .into_iter()
+            .chain((0..4).map(|k| crash.crash_image(&mut rng, k % 2 == 1)));
+        for img in images {
+            match Pool::open(img) {
+                // Felet kom innan något av create var flushat: den gamla poolen får finnas kvar,
+                // men bara hel (senaste txg och giltig rot), aldrig en blandning.
+                Ok((mut pool, _)) => {
+                    assert_eq!(pool.txg(), COMMITS + 1, "seed={seed} block {bad}");
+                    assert!(
+                        bad == g.label_a.start || bad == g.label_b.start,
+                        "seed={seed} block {bad}: gamla poolen efter nollade etiketter"
+                    );
+                    verify_root(&mut pool);
+                }
+                Err(PoolError::NoLabel { .. }) | Err(PoolError::NoUberblock) => {}
+                Err(e) => panic!("seed={seed} block {bad}: oväntat fel {e}"),
+            }
+        }
+    }
+}
