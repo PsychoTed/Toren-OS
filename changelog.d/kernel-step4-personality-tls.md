@@ -26,6 +26,6 @@
   program waited for its new thread for at most 2000 `yield`s, and a `yield` can return at once, so
   the wait depended on host load. Now the program (and `user_tls`) waits on the clock
   (`clock_get`), at most 10 s.
-- **Size:** see the metrics row. Growth since 0.3 is mostly self-tests, which are built into the
+- **Size:** the kernel is 304 KiB (main: 296), over the soft limit of 300 KiB (hard 384). Growth since 0.3 is mostly self-tests, which are built into the
   kernel; the features themselves are small (one table per CPU, two MSR writes per switch, one
   syscall). Nothing was removed or simplified to stay under the limit.
