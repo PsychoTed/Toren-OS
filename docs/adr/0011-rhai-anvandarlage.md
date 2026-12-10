@@ -1,21 +1,21 @@
-# ADR-0011: Rhai som skriptspråk, aldrig i ring 0
+# ADR-0011: Rhai as scripting language, never in ring 0
 
-- **Status:** Beslutad
-- **Typ:** Teknikval
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Technology choice
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-Automatisering behövs, men ett skriptspråk är en stor angreppsyta och kan äta resurser.
+Automation is needed, but a scripting language is a large attack surface and can consume resources.
 
-## Beslut
+## Decision
 
-Rhai (reserv: Lua), skilt från skalets kommandospråk. Kör som egna processer i användarläge med egna capabilities och gränser för tid, minne och rekursion. Fil- och nätverksåtkomst bara via uttryckliga capabilities.
+Rhai (fallback: Lua), separate from the shell's command language. Runs as separate processes in user mode with own capabilities and limits for time, memory and recursion. File and network access only via explicit capabilities.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Python (för stort, svårt att sandlåda), bara skalspråk (för svagt), Rhai i kärnan (bryter princip 4).
+Python (too large, hard to sandbox), shell language only (too weak), Rhai in the kernel (violates principle 4).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Kräver användarläge (v0.6) innan skript finns.
+Requires user mode (v0.6) before scripts exist.
