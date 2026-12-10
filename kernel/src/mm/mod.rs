@@ -29,6 +29,7 @@ pub mod jit;
 pub mod pool;
 pub mod slab;
 pub mod stack;
+pub mod tryarc;
 
 use crate::arch;
 use core::sync::atomic::{AtomicU64, Ordering};

@@ -113,6 +113,9 @@ pub struct Process {
     /// Trådar som inte avslutats än. Processen är slut när status är satt
     /// och den här är 0.
     threads: AtomicU32,
+    /// The process's capabilities (0.5, ADR-0023). Closed when the last
+    /// thread ends, not when the last `Arc` goes (the shell may hold one).
+    caps: crate::cap::Table,
 }
 
 /// Högst så många trådar per process.
@@ -130,6 +133,10 @@ impl Process {
 
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    pub fn caps(&self) -> &crate::cap::Table {
+        &self.caps
     }
 
     pub fn space(&self) -> &Arc<AddressSpace> {
@@ -173,6 +180,9 @@ impl Process {
             // nedräkningen nedan.
             if n == 1 {
                 self.finish(ExitStatus::Exited(0));
+                // No thread is left to use them. Before the count reaches
+                // 0, so whoever waits for the process sees them gone.
+                self.caps.close_all();
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
             // hellre än att räkna runt.
@@ -321,8 +331,9 @@ pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment],
             SpawnError::Map(e)
         })?;
     }
+    let caps = crate::cap::Table::new().map_err(|_| SpawnError::NoMemory)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1) });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), caps });
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, 0), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }
