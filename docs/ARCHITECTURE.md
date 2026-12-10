@@ -1,303 +1,303 @@
-# Arkitektur: översikt
+# Architecture: overview
 
-Status: målbild, reviderad 2026-12-08 (rev. 3, efter extern granskning). DESIGN.md säger *varför*,
-det här säger *hur* på övergripande nivå, och detaljdokumenten nedan säger resten.
+Status: target state, revised 2026-12-08 (rev. 3, after external review). DESIGN.md states *why*,
+this states *how* at a high level, and the detail documents below state the rest.
 
-**Läget i dag (v0.3, 0.4 under arbete: adressrymder per process finns, ring 3 inte än):** kärnan har egen minneshantering med W^X, KASLR och skyddssidor, avbrott,
-kärntrådar och flera kärnor (SMP), och testas automatiskt i QEMU. Men allt kör fortfarande i ring 0, det finns inga processer och inget användarläge. Skydden gör kärnan
-robustare mot sina egna buggar, men **det finns ingen gräns mellan program ännu**. Allt om
-capabilities, drivrutiner i användarläge, kryptering och verifierad boot nedan är plan.
+**Current state (v0.3, 0.4 in progress: per-process address spaces exist, ring 3 not yet):** the kernel has its own memory management with W^X, KASLR and guard pages, interrupts,
+kernel threads and multiple cores (SMP), and is tested automatically in QEMU. However, everything still runs in ring 0, there are no processes and no user mode. The protections make the kernel
+more robust against its own bugs, but **there is no boundary between programs yet**. Everything regarding
+capabilities, user-mode drivers, encryption and verified boot below is plan.
 
-## Dokumentkarta
+## Document map
 
-| Dokument | Innehåll |
-|---|---|
-| [DESIGN.md](DESIGN.md) | Principer 1–7 och varför |
-| [ROADMAP.md](ROADMAP.md) | Den enda färdplanen |
-| [SECURITY_MODEL.md](SECURITY_MODEL.md) | Garantier (invarianter) systemet ska ge, och gränserna för dem |
-| [THREAT_MODEL.md](THREAT_MODEL.md) | Angripare, lärdomar från verkliga angrepp, vad som är utanför vår kontroll |
-| [CAPABILITIES.md](CAPABILITIES.md) | Capabilities: livscykel, delegering, återkallelse |
-| [IPC.md](IPC.md) | Kommunikation mellan processer och tjänster |
-| [ABI.md](ABI.md) | Gränssnittet mellan kärna och användarläge, versionering, felkoder |
-| [MEMORY.md](MEMORY.md) | Minneshantering: byggt i 0.2 och målbild |
-| [DFS.md](DFS.md) | Filsystemet: pooler, volymer, diskformat, nonces, återställning |
-| [DFS_FORMAT.md](DFS_FORMAT.md) | DFS diskformat byte för byte (v0, utkast) |
-| [CRYPTO.md](CRYPTO.md) | Algoritmer, nyckelhierarki, krypto-agilitet, kvantsäkerhet |
-| [BOOT.md](BOOT.md) | Bootkedja, verifierad boot, uppdateringar, återställningsläge |
-| [IDENTITY.md](IDENTITY.md) | Identiteter, ägarskap (User, Administrator, System Owner) |
-| [COMPATIBILITY.md](COMPATIBILITY.md) | Linux-lager, Wine, emulatorer |
-| [GUI.md](GUI.md) | Grafiskt gränssnitt och skrivbordsmiljö (koncept, inte beslut) |
-| [HARDWARE_PORTABILITY.md](HARDWARE_PORTABILITY.md) | Antaganden om hårdvara som koden inte får bygga in (NUMA, DMA, IOMMU, avbrott, tid, firmware, ström) |
-| [TESTING.md](TESTING.md) | Automatisk verifiering, fuzzing, unsafe-granskning |
-| [adr/](adr/) | Beslut med alternativ och accepterade nackdelar |
+|Document|Contents|
+|-|-|
+|[DESIGN.md](DESIGN.md)|Principles 1–7 and why|
+|[ROADMAP.md](ROADMAP.md)|The single roadmap|
+|[SECURITY\_MODEL.md](SECURITY_MODEL.md)|Guarantees (invariants) the system shall provide, and their boundaries|
+|[THREAT\_MODEL.md](THREAT_MODEL.md)|Attackers, lessons from real attacks, what is outside our control|
+|[CAPABILITIES.md](CAPABILITIES.md)|Capabilities: lifecycle, delegation, revocation|
+|[IPC.md](IPC.md)|Communication between processes and services|
+|[ABI.md](ABI.md)|Interface between kernel and user mode, versioning, error codes|
+|[MEMORY.md](MEMORY.md)|Memory management: built in 0.2 and target state|
+|[DFS.md](DFS.md)|Filesystem: pools, volumes, disk format, nonces, recovery|
+|[DFS\_FORMAT.md](DFS_FORMAT.md)|DFS disk format byte for byte (v0, draft)|
+|[CRYPTO.md](CRYPTO.md)|Algorithms, key hierarchy, crypto agility, quantum safety|
+|[BOOT.md](BOOT.md)|Boot chain, verified boot, updates, recovery mode|
+|[IDENTITY.md](IDENTITY.md)|Identities, ownership (User, Administrator, System Owner)|
+|[COMPATIBILITY.md](COMPATIBILITY.md)|Linux layer, Wine, emulators|
+|[GUI.md](GUI.md)|Graphical interface and desktop environment (concept, not decision)|
+|[HARDWARE\_PORTABILITY.md](HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in (NUMA, DMA, IOMMU, interrupts, time, firmware, power)|
+|[TESTING.md](TESTING.md)|Automated verification, fuzzing, unsafe audit|
+|[adr/](adr/)|Decisions with alternatives and accepted drawbacks|
 
-## Lagren
+## The layers
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│ Program                                                  │
-│   egna program (Disruption API)  │  Linuxprogram (lager) │
+│ Programs                                                 │
+│   native programs (Toren API) │ Linux programs (layer) │
 ├──────────────────────────────────────────────────────────┤
-│ Systemtjänster i användarläge                            │
-│   filsystem (DFS) · nätverk · fönster · sökindex ·       │
-│   översättning (Fluent) · powerbox · uppdatering         │
+│ System services in user mode                             │
+│   filesystem (DFS) · network · window · search index ·   │
+│   translation (Fluent) · powerbox · update               │
 ├──────────────────────────────────────────────────────────┤
-│ Drivrutiner i användarläge (MMIO, avbrott, DMA via IOMMU │
-│ – allt som capabilities)                                 │
+│ Drivers in user mode (MMIO, interrupts, DMA via IOMMU    │
+│ – everything as capabilities)                            │
 ├──────────────────────────────────────────────────────────┤
-│ Mikrokärna (ring 0): minne · schemaläggning · IPC ·      │
-│ capabilities · avbrottsroutning. Inga laddbara moduler.  │
+│ Microkernel (ring 0): memory · scheduling · IPC ·        │
+│ capabilities · interrupt routing. No loadable modules.   │
 ├──────────────────────────────────────────────────────────┤
-│ Bootkedja: firmware → Limine → kärna (verifierad, BOOT)  │
+│ Boot chain: firmware → Limine → kernel (verified, BOOT)  │
 ├──────────────────────────────────────────────────────────┤
-│ Hårdvara och firmware (mestadels utanför vår kontroll)   │
+│ Hardware and firmware (mostly outside our control)       │
 └──────────────────────────────────────────────────────────┘
 ```
 
-## Beslut i sammandrag
+## Decisions in summary
 
-| Område | Beslut | Detaljer |
-|---|---|---|
-| Kärnmodell | Mikrokärna. Drivrutiner, filsystem, nätverk, grafik i användarläge. **Inga laddbara moduler i ring 0** | [ADR-0003](adr/0003-mikrokarna.md) |
-| Behörighet | Capabilities, inga globala sökvägar, ingen root. Kärnan håller rättigheter och återkallelse, tjänster håller rikare policy | [CAPABILITIES.md](CAPABILITIES.md) |
-| ABI | Versionerat, språkneutralt, inte Rusts interna ABI | [ABI.md](ABI.md) |
-| Minne | Pooler med egenskaper (även kostnad, bandbredd, DMA-adresserbarhet, synlighet per enhet), buddy + slab, W^X utan undantag i kärnan | [MEMORY.md](MEMORY.md) |
-| Filsystem | Eget CoW-filsystem (DFS) som separat bibliotek, testat på Linux innan integration. Öppet format, `dfs-recovery` | [DFS.md](DFS.md) |
-| Diskkryptering | AEAD per block med per-transaktion härledda nycklar. AES-256-GCM-SIV utvärderas mot AES-256-GCM | [CRYPTO.md](CRYPTO.md), [DFS.md](DFS.md) |
-| Signaturer | **SLH-DSA-SHA2-256s + ML-DSA-87**, båda måste stämma, för rot, boot och uppdateringar (tillståndslöst, LMS valdes bort) | [CRYPTO.md](CRYPTO.md), [ADR-0009](adr/0009-kvantsaker-kryptografi.md) |
-| Krypto-agilitet | Krav. Algoritm-ID och version i varje format | [CRYPTO.md](CRYPTO.md) |
-| Systemvolym | Skrivskyddad, Merkle-verifierad, A/B med automatisk återgång | [BOOT.md](BOOT.md) |
-| Ägarskap | User, Administrator, System Owner | [IDENTITY.md](IDENTITY.md) |
-| Licens | MIT OR Apache-2.0 | [ADR-0008](adr/0008-licens.md) |
+|Area|Decision|Details|
+|-|-|-|
+|Kernel model|Microkernel. Drivers, filesystem, network, graphics in user mode. **No loadable modules in ring 0**|[ADR-0003](adr/0003-mikrokarna.md)|
+|Authorization|Capabilities, no global paths, no root. The kernel holds permissions and revocation, services hold richer policy|[CAPABILITIES.md](CAPABILITIES.md)|
+|ABI|Versioned, language-neutral, not Rust's internal ABI|[ABI.md](ABI.md)|
+|Memory|Pools with properties (also cost, bandwidth, DMA addressability, per-device visibility), buddy + slab, W^X without exception in the kernel|[MEMORY.md](MEMORY.md)|
+|Filesystem|Own CoW filesystem (DFS) as a separate library, tested on Linux before integration. Open format, `dfs-recovery`|[DFS.md](DFS.md)|
+|Disk encryption|Per-block AEAD with per-transaction derived keys. AES-256-GCM-SIV is evaluated against AES-256-GCM|[CRYPTO.md](CRYPTO.md), [DFS.md](DFS.md)|
+|Signatures|**SLH-DSA-SHA2-256s + ML-DSA-87**, both must verify, for root, boot and updates (stateless, LMS was rejected)|[CRYPTO.md](CRYPTO.md), [ADR-0009](adr/0009-kvantsaker-kryptografi.md)|
+|Crypto agility|Requirement. Algorithm ID and version in every format|[CRYPTO.md](CRYPTO.md)|
+|System volume|Read-only, Merkle-verified, A/B with automatic rollback|[BOOT.md](BOOT.md)|
+|Ownership|User, Administrator, System Owner|[IDENTITY.md](IDENTITY.md)|
+|License|MIT OR Apache-2.0|[ADR-0008](adr/0008-licens.md)|
 
-## Mikrokärnan i korthet
+## The microkernel in brief
 
-- **I kärnan:** fysiskt och virtuellt minne, adressrymder, schemaläggning, IPC, capability-tabeller,
-  avbrottsroutning, tidtagning. Inget annat.
-- **Kostnaden, ärligt:** fler kontextbyten och mer komplex drivrutinsdesign. seL4 och QNX visar att IPC
-  kan vara snabb nog, och Redox går samma väg. Delat minne och asynkrona köer håller overheaden nere.
-  Grafik är det svåraste fallet.
-- **Användarläge räcker inte:** en drivrutin i ring 3 som kan programmera DMA mot godtyckligt minne är
-  lika farlig som en i ring 0. Därför får en drivrutin exakt tre sorters capabilities: sina
-  MMIO-register, sina avbrott, och DMA begränsad av IOMMU till sina egna buffertar. Utan IOMMU (t.ex.
-  delvis på Pi 5) är skyddet svagare, och systemet ska säga det (`security`).
-- **När en drivrutin kraschar** kan kärnan starta om den. Men den funktion drivrutinen gav (disk,
-  nätverk, skärm) kan vara borta tills dess, och om det var diskdrivrutinen kan pågående skrivningar
-  gå förlorade. Isolering begränsar skadan, den gör den inte noll.
+* **In the kernel:** physical and virtual memory, address spaces, scheduling, IPC, capability tables,
+interrupt routing, timekeeping. Nothing else.
+* **The cost, honestly:** more context switches and more complex driver design. seL4 and QNX show that IPC
+can be fast enough, and Redox takes the same path. Shared memory and asynchronous queues keep overhead down.
+Graphics is the hardest case.
+* **User mode is not enough:** a driver in ring 3 that can program DMA to arbitrary memory is
+just as dangerous as one in ring 0. Therefore a driver gets exact three kinds of capabilities: its
+MMIO registers, its interrupts, and DMA restricted by IOMMU to its own buffers. Without IOMMU (e.g.
+partially on Pi 5) protection is weaker, and the system shall state that (`security`).
+* **When a driver crashes** the kernel can restart it. However, the function the driver provided (disk,
+network, display) may be gone until then, and if it was the disk driver, ongoing writes
+may be lost. Isolation limits the damage, it does not reduce it to zero.
 
-## Trådar och schemaläggning (byggt i 0.3)
+## Threads and scheduling (built in 0.3)
 
-- **Kärntrådar** (`kernel/src/sched.rs`) med egen stack om 16 KiB och skyddssida. Skalet är tråd 0
-  ("main"), och en tomgångstråd kör `hlt` när inget annat kan köra. `ps` (och `ps --json`) visar
-  trådarna, deras tillstånd och CPU-tid.
-- **Round robin med tidsdelning:** timeravbrottet (100 Hz) byter tråd, så en tråd som aldrig lämnar
-  CPU:n kan inte stoppa de andra. Trådar kan också lämna CPU:n själva eller sova. Inga prioriteter
-  än: de kommer med processer. Varje kärna har en egen markör och går vidare från den tråd den själv
-  valde senast, så varje tråd som kärnan får köra nås inom ett varv av kärnans egna val. (Med en
-  gemensam markör kunde en bunden tråd svältas ut när de andra kärnorna hela tiden flyttade
-  markören; självtest `pinned_fairness`.)
-- **Kontextbyte** (`arch::x86_64::context`): bara de register ABI:t kräver bevarade, plus RFLAGS,
-  sparas på trådens egen stack. Ingen FPU-status, eftersom kärnan byggs utan flyttal.
-- **Lås stänger av avbrott** medan de hålls (`sync::Mutex`). En tråd som håller ett lås kan alltså
-  inte avbrytas, och ingen annan tråd kan snurra för evigt på ett lås vars ägare aldrig får köra.
-  Se Synkronisering nedan. Stackar för döda trådar frigörs utanför schemaläggningen, med avbrott påslagna, och bara för
-  trådar som inte kör. Tråden äger sin stack (`KernelStack`, se MEMORY.md) och ägarskapet lämnas
-  till `mm::stack::free` när den städas bort. `spawn` returnerar fel i stället för panik när det inte
-  finns plats för fler stackar.
-- **Trådtabellen är förallokerad** (128 platser, en gång vid start), så schemaläggaren allokerar
-  aldrig med avbrott avstängda. `spawn` ger `TooManyThreads` när den är full.
-- **`sleep_ms(ms)` sover minst `ms`**, med 10 ms upplösning: tidsgränsen räknas med ett tick extra
-  eftersom anropet kan komma var som helst i ett tick-intervall. Högst `ms` + 10 ms plus tiden tills
-  tråden får köra.
-- **Flera kärnor (SMP, 0.3 steg 5).** Kärnorna startas via Limines MP-förfrågan innan
-  bootladdarens minne återtas. Varje kärna får egen GDT/TSS, IST-stackar (dubbelfel, NMI, maskinkontroll), LAPIC-timer, startstack (som
-  blir dess tomgångstråd) och per-CPU-data via GS-basen. Högst 16 kärnor (`sync::MAX_CPUS`):
-  överskjutande kärnor, eller kärnor som inte får stackar, parkeras med avbrott avstängda och
-  startas aldrig (DOS-012). Händelsen `SMP_STARTED` säger hur många som startade av hur många som
-  fanns. En kärna räknas som fri från bootladdaren först när den har egen stack, egna sidtabeller,
-  egen GDT och egen IDT. En parkerad kärna står kvar på Limines stack, GDT och IDT (ett NMI kan
-  använda dem trots `cli`), så **när någon kärna parkerats återtas inget av bootladdarens minne**
-  (DOS-015, alternativ B). Detsamma gäller om inte alla AP:er hunnit lämna det inom 1 s. Båda ger
-  varning i `MEMORY_RECLAIMED`: hellre 1–2 MiB kvar i reserv än en kärna som kör i minne som delats
-  ut igen. Att ge parkerade kärnor egen stack och egna tabeller (alternativ A) kan göras senare.
-- **En gemensam kö, ett lås.** Schemaläggarens data (trådtabellen och varje kärnas nuvarande och
-  föregående tråd) skyddas av ett spinnlås som alltid tas med lokala avbrott avstängda (DOS-003).
-  Låset hålls *över* trådbytet och släpps av tråden som tar över, och den gamla tråden är markerad
-  `on_cpu` tills dess, så ingen annan kärna kan välja den eller frigöra dess stack innan registren är
-  sparade. `reap` dubbelkollar mot alla kärnors nuvarande och föregående tråd. Per-CPU-köer kommer
-  när ett lås blir en flaskhals.
-- **Realtid (mål, [ADR-0018](adr/0018-realtid-och-ljud.md)):** schemaläggaren saknar prioriteter i
-  dag, men ska få klasser (tidsdelning, realtid med fast prioritet som capability och takgräns,
-  senare reservation per period) och prioritetsarv i 0.5, och högupplösta engångstimrar, affinitet
-  och låst minne i 0.6. Inget arbete med avbrott avstängda eller under schemaläggarens lås får ha
-  obegränsad längd. Latens mäts i värsta fall och jitter, inte bara i medel. Det som byggs nu ska
-  inte låsa fast 100 Hz-ticket eller 10 ms-upplösningen i något gränssnitt.
-- **TLB-shootdown:** när en mappning tas bort på en kärna får de andra ett IPI (vektor 0xF0) och
-  tömmer adressen ur sin TLB innan `unmap` returnerar. `unmap_range` tar bort ett helt område
-  (högst 64 sidor åt gången) med en enda shootdown och lämnar sidorna först efteråt; kärnstackar
-  frigörs så (DOS-035: en shootdown per sida väntar på alla kärnor en gång per sida). Kärnor som snurrar på ett lås med avbrott
-  avstängda svarar ändå (`arch::smp_poll` i spinnslingan), annars kunde två kärnor vänta på varandra.
-  **Ingen flytt mitt i (DOS-020):** `unmap` och `tlb_shootdown` håller avbrotten avstängda från
-  borttagningen och den egna invalideringen till sista bekräftelsen, så kärnan som räknas som "jag"
-  i masken är samma kärna hela vägen (kontrolleras, `shootdown_migrated`). `poll` läser, invaliderar
-  och bekräftar också utan avbrott. **Tidsgräns (DOS-024):** står shootdownen helt still i 2 s (mätt med TSC,
-  som fungerar med avbrott avstängda) stoppas kärnan med `tlb_shootdown_timeout` och masken över
-  kärnorna som inte svarat. "Still" betyder ingen ny bekräftelse och, i kön, ingen ny förfrågan:
-  att vänta länge på sin tur när alla svarar är inte ett fel (många virtuella kärnor på få
-  värdkärnor). TSC mäts mot PIT så att felet bara kan göra tidsgränserna längre, aldrig kortare. `unmap` returnerar aldrig utan alla bekräftelser, så sidan frigörs
-  aldrig. En kärna som stoppas (`halt`, panik) räknas inte längre och bekräftar det som väntar.
-- **Panik med flera kärnor (DOS-021):** avbrotten stängs av och **en** kärna väljs atomiskt. Den
-  stoppar övriga startade kärnor med riktade NMI (som kommer fram även med avbrott avstängda;
-  parkerade kärnor får inget, de står på Limines tabeller) och väntar högst 100 ms på bekräftelse.
-  En kärna som får panik efter den stoppas tyst; panik under paniken skriver en rad direkt på
-  serieporten och stannar. Inget i felvägen väntar obegränsat på ett lås: händelseloggen försöker
-  med gräns, testläget och nödutskriften skriver direkt på serieporten. Konsolens lås bryts **bara**
-  om alla andra kärnor bekräftat att de stoppat; annars skrivs felet bara till serieporten. Samma väg
-  används när en shootdown ger upp, eftersom kärnan som inte svarar kan hålla vilket lås som helst.
-- **Misslyckad start av en kärna (DOS-023):** stackarna allokeras först och `CpuInfo` registreras
-  sist. Misslyckas något lämnas det som tagits tillbaka, kärnan parkeras och dess index förbrukas
-  inte, så nästa kärna startar som vanligt.
-- **`sti; nop`:** `sti` verkar först efter nästa instruktion. Med bara `sti; ret` och sedan nästa
-  låsets `cli` fick timeravbrotten nästan aldrig plats i QEMU (ca 4 per sekund i stället för 100 per
-  kärna under stresstestet). `nop` efter `sti` ger ett garanterat fönster.
+* **Kernel threads** (`kernel/src/sched.rs`) with dedicated 16 KiB stack and guard page. The shell is thread 0
+("main"), and an idle thread runs `hlt` when nothing else can run. `ps` (and `ps --json`) shows
+the threads, their state and CPU time.
+* **Round robin with time slicing:** the timer interrupt (100 Hz) switches threads, so a thread that never yields
+the CPU cannot stop the others. Threads can also yield the CPU themselves or sleep. No priorities
+yet: those come with processes. Each core has its own cursor and advances from the thread it itself
+selected last, so every thread that the core is allowed to run is reached within one revolution of the core's own choices. (With a
+shared cursor a pinned thread could be starved out when the other cores constantly moved
+the cursor; self-test `pinned\_fairness`.)
+* **Context switch** (`arch::x86\_64::context`): only the registers the ABI requires preserved, plus RFLAGS,
+are saved on the thread's own stack. No FPU state, since the kernel is built without floating-point.
+* **Locks disable interrupts** while held (`sync::Mutex`). A thread holding a lock can thus
+not be preempted, and no other thread can spin forever on a lock whose owner never gets to run.
+See Synchronization below. Stacks for dead threads are freed outside scheduling, with interrupts enabled, and only for
+threads that are not running. The thread owns its stack (`KernelStack`, see MEMORY.md) and ownership is passed
+to `mm::stack::free` when reaped. `spawn` returns an error instead of panicking when there is no
+room for more stacks.
+* **The thread table is preallocated** (128 slots, once at boot), so the scheduler never allocates
+with interrupts disabled. `spawn` returns `TooManyThreads` when full.
+* **`sleep\_ms(ms)` sleeps at least `ms`**, with 10 ms resolution: the deadline is calculated with one extra tick
+since the call can arrive anywhere in a tick interval. At most `ms` + 10 ms plus the time until
+the thread gets to run.
+* **Multiple cores (SMP, 0.3 step 5).** Cores are started via Limine's MP request before
+bootloader memory is reclaimed. Each core gets its own GDT/TSS, IST stacks (double fault, NMI, machine check), LAPIC timer, boot stack (which
+becomes its idle thread) and per-CPU data via the GS base. At most 16 cores (`sync::MAX\_CPUS`):
+excess cores, or cores that do not get stacks, are parked with interrupts disabled and
+never started (DOS-012). The event `SMP\_STARTED` states how many started out of how many
+existed. A core is counted as free from the bootloader only once it has its own stack, own page tables,
+own GDT and own IDT. A parked core remains on Limine's stack, GDT and IDT (an NMI can
+use them despite `cli`), so **when any core has been parked, none of the bootloader's memory is reclaimed**
+(DOS-015, option B). The same applies if not all APs have left it within 1 s. Both emit
+a warning in `MEMORY\_RECLAIMED`: better 1–2 MiB left in reserve than a core running in memory that has been handed
+out again. Giving parked cores their own stack and own tables (option A) can be done later.
+* **One shared queue, one lock.** The scheduler's data (the thread table and each core's current and
+previous thread) is protected by a spinlock that is always acquired with local interrupts disabled (DOS-003).
+The lock is held *across* the thread switch and released by the thread taking over, and the old thread is marked
+`on\_cpu` until then, so no other core can select it or free its stack before registers are
+saved. `reap` double-checks against all cores' current and previous thread. Per-CPU queues come
+when a single lock becomes a bottleneck.
+* **Real-time (goal,** [**ADR-0018**](adr/0018-realtid-och-ljud.md)**):** the scheduler lacks priorities today,
+but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,
+later reservation per period) and priority inheritance in 0.5, and high-resolution one-shot timers, affinity
+and locked memory in 0.6. No work with interrupts disabled or under the scheduler's lock may have
+unbounded length. Latency is measured in worst case and jitter, not only average. What is built now must
+not lock the 100 Hz tick or the 10 ms resolution into any interface.
+* **TLB shootdown:** when a mapping is removed on one core, the others receive an IPI (vector 0xF0) and
+flush the address from their TLB before `unmap` returns. `unmap\_range` removes an entire range
+(at most 64 pages at a time) with a single shootdown and returns the pages only afterward; kernel stacks
+are freed this way (DOS-035: one shootdown per page waits on all cores once per page). Cores spinning on a lock with interrupts
+disabled still respond (`arch::smp\_poll` in the spin loop), otherwise two cores could wait on each other.
+**No migration mid-way (DOS-020):** `unmap` and `tlb\_shootdown` keep interrupts disabled from
+removal and local invalidation until the last acknowledgment, so the core counted as "me"
+in the mask is the same core all the way (checked, `shootdown\_migrated`). `poll` reads, invalidates
+and acknowledges also without interrupts. **Timeout (DOS-024):** if the shootdown is completely stalled for 2 s (measured with TSC,
+which works with interrupts disabled) the kernel halts with `tlb\_shootdown\_timeout` and the mask of
+cores that did not respond. "Stalled" means no new acknowledgment and, in the queue, no new request:
+waiting a long time for one's turn when everyone responds is not a fault (many virtual cores on few
+host cores). TSC is measured against PIT so that error can only make timeouts longer, never shorter. `unmap` never returns without all acknowledgments, so the page is never
+freed. A core that is halted (`halt`, panic) is no longer counted and acknowledges what is waiting.
+* **Panic with multiple cores (DOS-021):** interrupts are disabled and **one** core is chosen atomically. It
+stops other started cores with directed NMIs (which arrive even with interrupts disabled;
+parked cores receive none, they sit on Limine's tables) and waits at most 100 ms for acknowledgment.
+A core that panics after it is stopped silently; panic during panic writes one line directly to
+the serial port and halts. Nothing in the error path waits indefinitely on a lock: the event log tries
+with a limit, test mode and emergency output write directly to the serial port. The console's lock is broken **only**
+if all other cores have confirmed they have stopped; otherwise the error is written only to the serial port. The same path
+is used when a shootdown gives up, since the core that does not respond could hold any lock.
+* **Failed startup of a core (DOS-023):** stacks are allocated first and `CpuInfo` is registered
+last. If anything fails, whatever was taken is returned, the core is parked and its index is not consumed,
+so the next core starts as usual.
+* **`sti; nop`:** `sti` takes effect only after the next instruction. With only `sti; ret` and then the next
+lock's `cli`, timer interrupts almost never got a slot in QEMU (approx. 4 per second instead of 100 per
+core during the stress test). `nop` after `sti` provides a guaranteed window.
 
-## Användarläge och processer (0.4)
+## User mode and processes (0.4)
 
-- **Process = adressrymd + tråd.** `process::spawn` skapar en `AddressSpace`, kopierar programmets
-  segment till nya sidor (via HHDM, innan de mappas, så att användarkod aldrig är skrivbar i
-  användarrymden), mappar en stack (16 KiB under `0x7FFF_FFF0_0000`, skyddssida under) och startar
-  en kärntråd som hoppar till ring 3 med `iretq`. Processen hålls av tråden i schemaläggaren och
-  släpps när tråden städas bort, så inget ägt värde ligger kvar på kärnstacken som aldrig rullas
-  tillbaka.
-- **Avbilden kontrolleras före allt annat** (`process::check_image`, DOS-027, DOS-028): varje
-  segment sidjusterat, minst en sida, inte både skrivbart och körbart, helt i användarhalvan med
-  kontrollerad aritmetik (storlek och slut får inte flöda över), inga överlapp med andra segment
-  eller med stacken och dess skyddssida (angränsande går bra), högst 16 segment och högst
-  `MAX_PAGES_PER_PROCESS` sidor med stacken. Ingångspunkten måste ligga i ett körbart segment och
-  är därmed kanonisk och i användarhalvan: `iretq` till en icke-kanonisk adress skulle annars ge #GP
-  i ring 0. Inget allokeras och ingen tråd skapas förrän allt är godkänt.
-- **GDT:** kärnkod, kärndata, användardata, användarkod (64-bitar), TSS. Ordningen är bunden av
-  `syscall`/`sysret`. Ingen 32-bitars användarkod finns.
-- **TSS per kärna:** `rsp0` = den körande trådens kärnstack, satt av schemaläggaren före varje
-  trådbyte (samma värde i per-CPU-data för `syscall`). IST 1 dubbelfel, IST 2 NMI, IST 3
-  maskinkontroll (DOS-025). Ingen I/O-bitmapp.
-- **GS-bas och `swapgs`:** i kärnan pekar GS på per-CPU-data, i användarläge på användarens bas (0;
-  inget anrop kan ändra den än). **CR4.FSGSBASE är uttryckligen av** på varje kärna och kontrolleras
-  direkt (DOS-029): med den på kunde ring 3 sätta GS-basen själv (`wrgsbase`), till en adress i
-  kärnhalvan, och undantagsstubben skulle ta den för kärnans. Systemanrop och hårdvaruavbrott byter med `swapgs` efter CS;
-  undantagsstubben tittar på själva GS-basen (fungerar även i fönstret runt `swapgs`). `lfence` efter
-  grenen (CVE-2019-1125).
-- **Systemanrop (`syscall`/`sysret`):** `SFMASK` nollställer IF, TF, DF, AC, NT, IOPL och RF. Alla
-  register utom `rcx`, `r11` (och returvärdena `rax`, `rdx`) bevaras. En returadress utanför
-  användarhalvan avslutar processen i stället för `sysret` (icke-kanonisk RCX ger annars #GP i
-  ring 0 med användarens stack på Intel, CVE-2012-0217). RFLAGS rensas från IOPL, NT, RF och VM.
-- **Fel i användarläge** (sidfel, #GP, #UD …) avslutar processen och loggas som `USER_FAULT`; kärnan
-  fortsätter. NMI, dubbelfel och maskinkontroll från användarläge räknas som kärnans/hårdvarans fel
-  (de kör på IST-stackar som inte får lämnas genom ett trådbyte).
-- **SMEP/SMAP** är på när CPU:n har dem: kärnan kan varken köra eller läsa användarminne av misstag
-  (`crash smep`, `crash smap`). Systemanrop med pekare kopierar via rymdens lås och HHDM, aldrig med
-  `stac` (MEMORY.md, Användarpekare).
-- **Trådar i en process** (`thread_create`, `thread_exit`): `exit` sätter processens status, och
-  övriga trådar avslutas vid nästa systemanrop eller avbrott i användarläge (minst var 10:e ms med
-  timern). Processen räknas som slut när status är satt och alla trådar avslutats. Vem som är sista
-  tråd avgörs av själva nedräkningen (compare-exchange), och den sista sätter status (`Exited(0)` om
-  ingen satts förut) innan räknaren når 0 (DOS-030): 0 trådar betyder alltid att status finns.
-- **Flyttal och SIMD är avstängda i användarläge** (CR0.EM, utan CR4.OSFXSR/OSXSAVE) tills
-  tillståndet sparas per tråd: x87 ger #NM och SSE/AVX #UD, så processen avslutas i stället för att
-  kunna läsa en annan process register. Kärnan själv använder inga flyttal.
-- **Begränsningar i 0.4:** minne bara på fasta adresser och utan körbart (JIT kommer med
-  capabilities); ingen PCID (varje byte av rymd tömmer TLB:n); shootdown till alla kärnor; inga
-  flyttal i program (se ovan).
+* **Process = address space + thread.** `process::spawn` creates an `AddressSpace`, copies the program's
+segments to new pages (via HHDM, before they are mapped, so that user code is never writable in
+user space), maps a stack (16 KiB below `0x7FFF\_FFF0\_0000`, guard page below) and starts
+a kernel thread that jumps to ring 3 with `iretq`. The process is held by the thread in the scheduler and
+dropped when the thread is reaped, so no owned value remains on the kernel stack which is never unwound.
+* **The image is checked before anything else** (`process::check\_image`, DOS-027, DOS-028): each
+segment page-aligned, at least one page, not both writable and executable, entirely in the user half with
+checked arithmetic (size and end must not overflow), no overlaps with other segments
+or with the stack and its guard page (adjacent is fine), at most 16 segments and at most
+`MAX\_PAGES\_PER\_PROCESS` pages including the stack. The entry point must lie in an executable segment and
+is thus canonical and in the user half: `iretq` to a non-canonical address would otherwise raise #GP
+in ring 0. Nothing is allocated and no thread is created until everything passes.
+* **GDT:** kernel code, kernel data, user data, user code (64-bit), TSS. The order is fixed by
+`syscall`/`sysret`. No 32-bit user code exists.
+* **Per-core TSS:** `rsp0` = the running thread's kernel stack, set by the scheduler before every
+thread switch (same value in per-CPU data for `syscall`). IST 1 double fault, IST 2 NMI, IST 3
+machine check (DOS-025). No I/O bitmap.
+* **GS base and `swapgs`:** in the kernel GS points to per-CPU data, in user mode to the user's base (0;
+no call can change it yet). **CR4.FSGSBASE is explicitly off** on each core and checked
+immediately (DOS-029): with it on, ring 3 could set the GS base itself (`wrgsbase`), to an address in
+the kernel half, and the exception stub would mistake it for the kernel's. Syscalls and hardware interrupts switch with `swapgs` based on CS;
+the exception stub looks at the GS base itself (works even in the window around `swapgs`). `lfence` after
+the branch (CVE-2019-1125).
+* **Syscalls (`syscall`/`sysret`):** `SFMASK` clears IF, TF, DF, AC, NT, IOPL and RF. All
+registers except `rcx`, `r11` (and the return values `rax`, `rdx`) are preserved. A return address outside
+the user half terminates the process instead of `sysret` (non-canonical RCX otherwise raises #GP in
+ring 0 with the user's stack on Intel, CVE-2012-0217). RFLAGS is cleared of IOPL, NT, RF and VM.
+* **Faults in user mode** (page fault, #GP, #UD …) terminate the process and are logged as `USER\_FAULT`; the kernel
+continues. NMI, double fault and machine check from user mode count as kernel/hardware faults
+(they run on IST stacks which must not be left via a thread switch).
+* **SMEP/SMAP** are enabled when the CPU has them: the kernel can neither execute nor read user memory by accident
+(`crash smep`, `crash smap`). Syscalls with pointers copy via the space's lock and HHDM, never with
+`stac` (MEMORY.md, User pointers).
+* **Threads in a process** (`thread\_create`, `thread\_exit`): `exit` sets the process's status, and
+other threads terminate at the next syscall or interrupt in user mode (at least every 10 ms with
+the timer). The process counts as finished once status is set and all threads have terminated. Who is the last
+thread is determined by the decrement itself (compare-exchange), and the last one sets status (`Exited(0)` if
+none was set before) before the counter reaches 0 (DOS-030): 0 threads always means status exists.
+* **Floating-point and SIMD are disabled in user mode** (CR0.EM, without CR4.OSFXSR/OSXSAVE) until
+state is saved per thread: x87 raises #NM and SSE/AVX #UD, so the process terminates instead of
+being able to read another process's registers. The kernel itself uses no floating-point.
+* **Limitations in 0.4:** memory only at fixed addresses and without executable (JIT comes with
+capabilities); no PCID (every switch of space flushes the TLB); shootdown to all cores; no
+floating-point in programs (see above).
 
-## Synkronisering (0.3)
+## Synchronization (0.3)
 
-Regler för all kod i kärnan (`kernel/src/sync.rs`):
+Rules for all code in the kernel (`kernel/src/sync.rs`):
 
-| Regel | Hur det upprätthålls | Test |
-|---|---|---|
-| Ett lås stänger av avbrotten på sin CPU tills **alla** lås och avbrottsskydd där är släppta, i vilken ordning som helst | räknare per CPU (`IrqGuard`): första skyddet sparar läget, sista återställer det | självtest `irq_nesting` |
-| Ett lås kan inte släppas på en annan CPU än där det togs | `Guard` och `IrqGuard` är inte `Send` | kontroll vid kompilering i `sync.rs` |
-| Ingen frivillig schemaläggning (`yield_now`, `sleep_ms`, `exit`) med ett lås hållet | räknaren måste vara noll, annars stoppas kärnan (`schedule_with_lock`) | `crash:yield_locked` |
-| Per-CPU-tillstånd delas aldrig mellan kärnor | kärnindex kontrolleras mot `MAX_CPUS` (16), ingen modulo. Ett index utanför stoppar kärnan (`cpu_index_out_of_range`). SMP-starten får inte starta fler kärnor än så (DOS-012) | självtest `cpu_index` |
-| Avbrottsläget hör till tråden | sparas på trådens stack vid trådbyte, nollställs för nya trådar | alla trådtester |
-| Avbrottsräknaren kan inte nollställas eller skrivas över av säker kod (DOS-019) | `save_for_switch`, `restore_after_switch` och `reset_for_new_thread` är `unsafe` med uttryckliga villkor och används bara av schemaläggaren; `IrqSaved` går inte att skapa, kopiera eller klona utanför `sync`, och det finns ingen konstant för "inga skydd". Anrop med avbrott påslagna stoppar kärnan (`switch_state_misuse`) | `tests/compile_fail.sh`, `crash:switch_state` |
-| Ingen allokering med avbrott avstängda i schemaläggaren | förallokerad trådtabell | granskning |
-| Ingen läsning av låst data utan lås | `Mutex::peek` finns inte längre, felhanteraren läser atomiska fält | granskning |
-| Schemaläggarens data delas säkert mellan kärnor (DOS-003) | spinnlås + lokala avbrott av, hålls över trådbytet, `on_cpu` | självtest `smp`, `spawn_smp`, `stress-bios` |
-| Sidtabellerna nås minnessäkert av flera kärnor och av processorn (DOS-014) | posterna är `AtomicU64` via delade referenser, aldrig `&mut`; `map`/`unmap` under lås; `translate` läser utan lås, men bara kärnhalvan (de tabellerna frigörs aldrig, och PML4-posterna är frysta efter uppstarten); användarhalvans tabeller frigörs och nås bara med adressrymdens lås (0.4, MEMORY.md); A/D-bitarna bevaras (bara `store` i icke-närvarande poster, `swap` vid borttagning) | självtest `paging_smp` (alla kärnor samtidigt, granskning parallellt) |
-| `audit` allokerar aldrig med sidtabellslåset taget | bufferten reserveras före låset; räcker den inte släpps låset och genomgången görs om | självtest `paging_smp` (`audit_with_capacity(1)` ger samma svar) |
-| Bootladdarens minne återtas inte när en kärna kan använda det (DOS-015) | AP räknas fri först efter egen GDT/IDT; parkerad kärna stoppar återtagningen | testfall `parked-bios-smp20` (inget återtaget), självtest `reclaim` |
-| En stack frigörs aldrig medan en kärna står på den | `reap` kräver död tråd, `on_cpu` av, och att ingen kärna har den som nuvarande eller föregående | självtest `spawn_smp` (räknaren `stack_violations` ska vara 0, och kontrollen ska svara ja för en tråd som kör) |
+|Rule|How it is enforced|Test|
+|-|-|-|
+|A lock disables interrupts on its CPU until **all** locks and interrupt guards there are released, in any order|per-CPU counter (`IrqGuard`): first guard saves state, last restores it|self-test `irq\_nesting`|
+|A lock cannot be released on a different CPU than where it was acquired|`Guard` and `IrqGuard` are not `Send`|compile-time check in `sync.rs`|
+|No voluntary scheduling (`yield\_now`, `sleep\_ms`, `exit`) with a lock held|counter must be zero, otherwise kernel halts (`schedule\_with\_lock`)|`crash:yield\_locked`|
+|Per-CPU state is never shared between cores|core index is checked against `MAX\_CPUS` (16), no modulo. An out-of-range index halts the kernel (`cpu\_index\_out\_of\_range`). SMP startup must not start more cores than that (DOS-012)|self-test `cpu\_index`|
+|Interrupt state belongs to the thread|saved on the thread's stack at thread switch, zeroed for new threads|all thread tests|
+|The interrupt counter cannot be zeroed or overwritten by safe code (DOS-019)|`save\_for\_switch`, `restore\_after\_switch` and `reset\_for\_new\_thread` are `unsafe` with explicit preconditions and used only by the scheduler; `IrqSaved` cannot be created, copied or cloned outside `sync`, and there is no constant for "no guards". Calling with interrupts enabled halts the kernel (`switch\_state\_misuse`)|`tests/compile\_fail.sh`, `crash:switch\_state`|
+|No allocation with interrupts disabled in the scheduler|preallocated thread table|audit|
+|No reading of locked data without a lock|`Mutex::peek` no longer exists, fault handler reads atomic fields|audit|
+|Scheduler data is shared safely between cores (DOS-003)|spinlock + local interrupts off, held across thread switch, `on\_cpu`|self-test `smp`, `spawn\_smp`, `stress-bios`|
+|Page tables are accessed memory-safely by multiple cores and by the CPU (DOS-014)|entries are `AtomicU64` via shared references, never `\&mut`; `map`/`unmap` under lock; `translate` reads lock-free, but only the kernel half (those tables are never freed, and PML4 entries are frozen after boot); user-half tables are freed and accessed only with the address space's lock (0.4, MEMORY.md); A/D bits are preserved (only `store` into non-present entries, `swap` on removal)|self-test `paging\_smp` (all cores simultaneously, audit in parallel)|
+|`audit` never allocates with the page table lock held|buffer is reserved before the lock; if insufficient the lock is released and the walk is retried|self-test `paging\_smp` (`audit\_with\_capacity(1)` gives the same answer)|
+|Bootloader memory is not reclaimed when a core might use it (DOS-015)|AP is counted free only after own GDT/IDT; parked core prevents reclamation|test case `parked-bios-smp20` (nothing reclaimed), self-test `reclaim`|
+|A stack is never freed while a core is standing on it|`reap` requires dead thread, `on\_cpu` off, and no core having it as current or previous|self-test `spawn\_smp` (counter `stack\_violations` must be 0, and the check must answer yes for a running thread)|
 
-Låsordning (ta aldrig ett lås till vänster medan du håller ett till höger): `mm::stack` →
-sidtabellerna → `mm::frame`, och heapen → sidtabellerna → `mm::frame`. `audit` allokerar bara
-utan sidtabellslåset. TLB-shootdown sker efter att sidtabellernas lås släppts men innan `unmap`
-returnerar, och väntar på de andra kärnorna, som svarar även medan de snurrar på ett lås. En kärna
-som granskar (`audit`) med låset taget svarar när granskningen är klar.
-Händelseloggen och konsolen tas sist och håller inga andra lås. Schemaläggarens lås tas aldrig
-samtidigt som något annat lås: med det taget tas inga andra, och frivilliga trådbyten med ett lås
-hållet stoppas (ovan), så det kan inte heller tas medan ett annat hålls.
+Lock order (never acquire a lock to the left while holding one to the right): `mm::stack` →
+page tables → `mm::frame`, and heap → page tables → `mm::frame`. `audit` allocates only
+without the page table lock. TLB shootdown occurs after the page table lock is released but before `unmap`
+returns, and waits on the other cores, which respond even while spinning on a lock. A core
+auditing (`audit`) with the lock held responds when the audit is done.
+The event log and console are acquired last and hold no other locks. The scheduler's lock is never acquired
+simultaneously with any other lock: with it held no others are acquired, and voluntary thread switches with a lock
+held are halted (above), so it cannot be acquired while another is held either.
 
-**Minnesmodellen (princip):** gemensam kärnkod får aldrig förutsätta x86:s minnesmodell (TSO).
-Synkronisering ska vara korrekt enligt Rusts minnesmodell, så att den håller även på svagt ordnade
-arkitekturer som AArch64, och `unsafe` får aldrig användas för att kringgå det. I praktiken: data
-mellan kärnor går bara via atomiska typer eller lås, aldrig via vanliga variabler eller `volatile`.
-Ta ett lås och läsa publicerad data görs med `Acquire`. Släppa ett lås och publicera initierad data
-görs med `Release`. Oberoende räknare (statistik) får använda `Relaxed`. `volatile` är bara till för
-enhetsregister (MMIO). Vilka barriärer det blir (inga extra på x86, `LDAR`/`STLR` eller `DMB` på ARM)
-avgör kompilatorn. Arkitekturens egenheter (som `sti; nop` ovan) stannar i `arch/` och dokumenteras där.
+**The memory model (principle):** common kernel code must never assume x86's memory model (TSO).
+Synchronization shall be correct according to Rust's memory model, so that it holds even on weakly ordered
+architectures like AArch64, and `unsafe` must never be used to bypass that. In practice: data
+between cores passes only via atomic types or locks, never via plain variables or `volatile`.
+Acquiring a lock and reading published data is done with `Acquire`. Releasing a lock and publishing initialized data
+is done with `Release`. Independent counters (statistics) may use `Relaxed`. `volatile` is only for
+device registers (MMIO). What barriers result (none extra on x86, `LDAR`/`STLR` or `DMB` on ARM)
+is decided by the compiler. Architecture quirks (like `sti; nop` above) stay in `arch/` and are documented there.
 
-## Kärnor: identitet, topologi och plan
+## Cores: identity, topology and plan
 
-Per kärna finns tre slags data, logiskt åtskilda eftersom de ändras olika ofta och av olika kod.
-Det är en ansvarsfördelning, inte tre allokeringar:
+Per core there are three kinds of data, logically separated because they change at different rates and by different code.
+This is a separation of responsibilities, not three allocations:
 
-| Slag | Innehåll | Var | Ändras |
-|---|---|---|---|
-| `CpuInfo` | internt index (`cpu_id`), hårdvaru-id (`hw_id`: APIC-ID, senare MPIDR), sockel, kärna, SMT-tråd, L2- och LLC-domän, NUMA-nod, kapacitet | `kernel/src/cpu.rs` | en gång, vid start, sedan bara läsning utan lås |
-| CPU-lokalt | avbrottsnästling (`sync`), index och avbrottsräknare (`arch::smp`), per-CPU-basregister (GS_BASE, senare TPIDR_EL1) | `sync`, `arch` | hela tiden, bara av kärnan själv, en cache-rad per kärna |
-| Schemaläggning | nuvarande och föregående tråd, senare körkö och belastning | `sched` | under schemaläggarens lås |
+|Kind|Contents|Where|Changes|
+|-|-|-|-|
+|`CpuInfo`|internal index (`cpu\_id`), hardware id (`hw\_id`: APIC-ID, later MPIDR), socket, core, SMT thread, L2 and LLC domain, NUMA node, capacity|`kernel/src/cpu.rs`|once, at boot, thereafter read-only lock-free|
+|CPU-local|interrupt nesting (`sync`), index and interrupt counters (`arch::smp`), per-CPU base register (GS\_BASE, later TPIDR\_EL1)|`sync`, `arch`|constantly, only by the core itself, one cache line per core|
+|Scheduling|current and previous thread, later run queue and load|`sched`|under the scheduler's lock|
 
-Topologin är `None` tills den faktiskt lästs in. `None` betyder "okänt", inte "alla delar samma
-cache", vilket 0 hade kunnat tolkas som. Kapaciteten är 1024 för alla kärnor (samma skala som Linux:
-den snabbaste kärnan har 1024). Schemaläggaren använder ingenting av detta än.
+Topology is `None` until actually read in. `None` means "unknown", not "all share the same
+cache", which 0 could have been interpreted as. Capacity is 1024 for all cores (same scale as Linux:
+the fastest core has 1024). The scheduler uses none of this yet.
 
-**Hur kärnorna startas är en sak för arkitekturlagret.** På x86_64 startar Limine dem (INIT/SIPI och
-trampolinen till 64 bitar sköts av Limine). På AArch64 kan Limine göra motsvarande med PSCI. Resten
-av kärnan ser bara `crate::cpu` och `arch::smp`: index, `CpuInfo`, IPI och TLB-shootdown.
+**How cores are started is a matter for the architecture layer.** On x86\_64 Limine starts them (INIT/SIPI and
+the trampoline to 64-bit are handled by Limine). On AArch64 Limine can do the equivalent with PSCI. The rest
+of the kernel sees only `crate::cpu` and `arch::smp`: index, `CpuInfo`, IPI and TLB shootdown.
 
-| | x86_64 | AArch64 |
-|---|---|---|
-| Hårdvaru-id | APIC-/x2APIC-ID | MPIDR_EL1 (affinitetsfälten) |
-| Topologi | ACPI MADT, PPTT, SRAT, CPUID | ACPI eller Device Tree |
-| Start | Limine (INIT/SIPI) | Limine eller PSCI |
-| Lokala avbrott, IPI | Local APIC | GIC, SGI |
-| Timer | LAPIC-timer | ARM Generic Timer |
-| CPU-lokal data | GS_BASE | TPIDR_EL1 |
+||x86\_64|AArch64|
+|-|-|-|
+|Hardware id|APIC/x2APIC ID|MPIDR\_EL1 (affinity fields)|
+|Topology|ACPI MADT, PPTT, SRAT, CPUID|ACPI or Device Tree|
+|Startup|Limine (INIT/SIPI)|Limine or PSCI|
+|Local interrupts, IPI|Local APIC|GIC, SGI|
+|Timer|LAPIC timer|ARM Generic Timer|
+|CPU-local data|GS\_BASE|TPIDR\_EL1|
 
-Plan i faser (ingen ändring av färdplanen, faserna läggs in där de passar):
+Plan in phases (no change to the roadmap, phases are inserted where they fit):
 
-| Fas | Innehåll | När |
-|---|---|---|
-| Symmetrisk SMP | alla kärnor lika, unika index, IPI, TLB-shootdown, korrekt minnesordning | klart i 0.3 |
-| Topologi | fyll `CpuInfo` från MADT/PPTT/SRAT, CPUID eller Device Tree: SMT, cache, kluster, NUMA | efter stabil SMP |
-| Cachemedveten schemaläggning | undvik onödig flytt mellan kärnor och cachedomäner | senare |
-| Kapacitetsmedveten schemaläggning | P/E-kärnor, big.LITTLE, kluster med olika cache (X3D) | senare, testas för sig |
-| Energimedveten schemaläggning | prestanda mot energi | betydligt senare |
+|Phase|Contents|When|
+|-|-|-|
+|Symmetric SMP|all cores equal, unique indices, IPI, TLB shootdown, correct memory ordering|done in 0.3|
+|Topology|populate `CpuInfo` from MADT/PPTT/SRAT, CPUID or Device Tree: SMT, cache, clusters, NUMA|after stable SMP|
+|Cache-aware scheduling|avoid unnecessary migration between cores and cache domains|later|
+|Capacity-aware scheduling|P/E cores, big.LITTLE, clusters with different cache (X3D)|later, tested separately|
+|Energy-aware scheduling|performance vs. energy|considerably later|
 
-Cache och kapacitet är skilda frågor och ska kunna byggas och testas var för sig. Ett enda
-kapacitetstal räcker inte i längden: en kärna med mer cache är inte snabbare för allt, och SMT-trådar
-delar exekveringsresurser. Därför finns fälten för topologi redan, men ingen logik som använder dem.
+Cache and capacity are separate concerns and shall be buildable and testable separately. A single
+capacity number is not enough in the long run: a core with more cache is not faster for everything, and SMT threads
+share execution resources. Therefore the fields for topology already exist, but no logic uses them.
 
-## Grafik, ärligt
+## Graphics, honestly
 
-En drivrutin för ett modernt grafikkort är bland det största som finns i ett OS. Väg: ramminne (finns)
-→ virtio-gpu i QEMU → V3D på Pi 5 (öppen dokumentation och öppen Mesa-drivrutin finns) → AMD/NVIDIA
-långt senare, möjligen via Linux-lagret.
+A driver for a modern graphics card is among the largest things in an OS. Path: framebuffer (exists)
+→ virtio-gpu in QEMU → V3D on Pi 5 (open documentation and open Mesa driver exist) → AMD/NVIDIA
+much later, possibly via the Linux layer.
 
-## Utanför ett OS:s kontroll
+## Outside an OS's control
 
-Firmware-buggar och firmware-rootkits, tillverkarens Secure Boot-nycklar, Raspberry Pis RSA-baserade
-bootkedja, CPU-buggar och mikrokod, stängd firmware i GPU/Wi-Fi/SSD/Intel ME/AMD PSP, fysiska
-labbangrepp, och en användare som ger bort sin återställningsnyckel. Se
-[THREAT_MODEL.md](THREAT_MODEL.md).
+Firmware bugs and firmware rootkits, vendor Secure Boot keys, Raspberry Pi's RSA-based
+boot chain, CPU bugs and microcode, closed firmware in GPU/Wi-Fi/SSD/Intel ME/AMD PSP, physical
+lab attacks, and a user who gives away their recovery key. See
+[THREAT\_MODEL.md](THREAT_MODEL.md).
+
