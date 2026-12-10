@@ -26,3 +26,7 @@ Upstream-commit: `d64451917eb513f3737f7366637cd1e8504b0f84`.
 SHA-256 för det publicerade arkivet: `afb2c147b67bf5ad46522480d38b45d84977b47b835a692e8635801d9c7e94e3`.
 Licenstexten finns i `kernel/third_party/x86_vcpu/LICENSE`. Manifestet väljer
 `x86_64` utan dess standardfunktioner och aktiverar `instructions`.
+
+Prototypgrenen har också en lokal VMX-rättning. Den lämnar EPT:s
+accessed/dirty-bitar avstängda, väljer en INVEPT-variant som processorn
+stöder och läser instruktionens felstatus direkt.

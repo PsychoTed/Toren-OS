@@ -14,29 +14,7 @@
 
 use core::arch::asm;
 
-use x86::{
-    bits64::rflags::{self, RFlags},
-    vmx::{Result, VmFail},
-};
-
-/// Helper used to extract VMX-specific Result in accordance with
-/// conventions described in Intel SDM, Volume 3C, Section 30.2.
-// We inline this to provide an obstruction-free path from this function's
-// call site to the moment where `rflags::read()` reads RFLAGS. Otherwise it's
-// possible for RFLAGS register to be clobbered by a function prologue,
-// see https://github.com/gz/rust-x86/pull/50.
-#[inline(always)]
-fn vmx_capture_status() -> Result<()> {
-    let flags = rflags::read();
-
-    if flags.contains(RFlags::FLAGS_ZF) {
-        Err(VmFail::VmFailValid)
-    } else if flags.contains(RFlags::FLAGS_CF) {
-        Err(VmFail::VmFailInvalid)
-    } else {
-        Ok(())
-    }
-}
+use x86::vmx::{Result, VmFail};
 
 /// INVEPT type. (SDM Vol. 3C, Section 30.3)
 #[repr(u64)]
@@ -60,8 +38,25 @@ pub enum InvEptType {
 /// descriptor specified in the memory operand.
 pub unsafe fn invept(inv_type: InvEptType, eptp: u64) -> Result<()> {
     let invept_desc = [eptp, 0];
+    let invalid: u8;
+    let valid: u8;
     unsafe {
-        asm!("invept {0}, [{1}]", in(reg) inv_type as u64, in(reg) &invept_desc);
+        asm!(
+            "invept {kind}, [{desc}]",
+            "setc {invalid}",
+            "setz {valid}",
+            kind = in(reg) inv_type as u64,
+            desc = in(reg) &invept_desc,
+            invalid = lateout(reg_byte) invalid,
+            valid = lateout(reg_byte) valid,
+            options(nostack, readonly)
+        );
     }
-    vmx_capture_status()
+    if valid != 0 {
+        Err(VmFail::VmFailValid)
+    } else if invalid != 0 {
+        Err(VmFail::VmFailInvalid)
+    } else {
+        Ok(())
+    }
 }

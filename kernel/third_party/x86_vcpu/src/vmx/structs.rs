@@ -279,7 +279,9 @@ impl EPTPointer {
     pub fn from_table_phys(pml4_paddr: X86HostPhysAddr) -> Self {
         let aligned_addr = pml4_paddr.as_usize() & !(PAGE_SIZE - 1);
         let flags = Self::from_bits_retain(aligned_addr as u64);
-        flags | Self::MEM_TYPE_WB | Self::WALK_LENGTH_4 | Self::ENABLE_ACCESSED_DIRTY
+        // This VMM does not consume EPT accessed/dirty bits. Leave them disabled
+        // so the pointer also works when the host does not expose the feature.
+        flags | Self::MEM_TYPE_WB | Self::WALK_LENGTH_4
     }
 }
 
@@ -337,9 +339,8 @@ mod tests {
         assert_ne!(bits, 0);
 
         // Should have the expected flags set
-        let expected_flags =
-            EPTPointer::MEM_TYPE_WB | EPTPointer::WALK_LENGTH_4 | EPTPointer::ENABLE_ACCESSED_DIRTY;
-        assert_eq!(bits & expected_flags.bits(), expected_flags.bits());
+        let expected_flags = EPTPointer::MEM_TYPE_WB | EPTPointer::WALK_LENGTH_4;
+        assert_eq!(bits & 0xfff, expected_flags.bits());
     }
 
     #[test]
@@ -371,7 +372,7 @@ mod tests {
         // Should have the correct flags set
         assert!(ept_ptr.contains(EPTPointer::MEM_TYPE_WB));
         assert!(ept_ptr.contains(EPTPointer::WALK_LENGTH_4));
-        assert!(ept_ptr.contains(EPTPointer::ENABLE_ACCESSED_DIRTY));
+        assert!(!ept_ptr.contains(EPTPointer::ENABLE_ACCESSED_DIRTY));
 
         // Address should be preserved (and aligned)
         let addr_part = ept_ptr.bits() & !0xfff;
