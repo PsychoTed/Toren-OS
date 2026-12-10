@@ -1,440 +1,443 @@
-# DFS diskformat v0
-
-Status: **utkast, inte fryst** (formatversion 0.4). Beskriver exakt det som `dfs/src/format/`
-kodar och avkodar i dag. Kod och detta dokument ändras i samma commit, och testerna i
-`dfs/tests/format.rs` låser varje fältposition mot tabellerna nedan. Designen och motiveringarna
-står i [DFS.md](DFS.md), kryptografin i [CRYPTO.md](CRYPTO.md).
-
-Varför ett eget dokument: invariant D3 i [SECURITY_MODEL.md](SECURITY_MODEL.md) kräver ett öppet
-format som `dfs-recovery` och andra kan läsa utan Disruption OS. DFS.md förklarar *varför*, det här
-dokumentet säger *exakt hur* bytes ligger, och blir den frysta specifikationen för v1.
-
-**Vad som finns i v0.4:** etikett, överblock, blockpekare, ordningen för att skapa, montera
-och bekräfta, trädnoder med värden i lövet eller i datablock, filer, kataloger, och regler för
-ledigt utrymme, med fält för kryptering, komprimering och nyckelgenerationer från början. **Inte
-än:** nyckelplatsernas innehåll, kryptering. Det som inte finns står uttryckligen som reserverat.
-
-## Allmänt
-
-- Allt är **little-endian**. Positioner och storlekar i byte om inget annat sägs.
-- Blockstorlek **4096 byte** (lagras i etiketten som log2 = 12). Blocknummer räknas från enhetens
-  början.
-- **Reserverade fält måste vara noll** när de skrivs och kontrolleras när de läses. Ett reserverat
-  fält som inte är noll avvisas (`ReservedNotZero`), så att en senare version kan ge fältet en
-  betydelse utan att äldre kod missförstår det.
-- **Kanonisk kodning:** varje struktur som godtas kodas om till exakt samma byte (testat med
-  slumpade indata). Det finns alltså aldrig två olika byte-följder för samma värde.
-- **Versionsregel under utveckling:** huvudversion 0 lovar ingen kompatibilitet. Varje ändring av
-  formatet ökar underversionen, och koden läser bara exakt sin egen version. Från v1 gäller
-  funktionsflaggorna nedan i stället.
-- **Checksummor** är SHA-384 (RustCrypto `sha2`). De skyddar mot korruption, inte mot angripare:
-  den som kan skriva på disken kan räkna om dem. Autentisering (MAC, AEAD) kommer med krypteringen.
-
-## Enhetens layout
-
-| Område | Block | Storlek |
-|---|---|---|
-| Etikett A | 0 | 1 block |
-| Nyckelplatser A | 1 till 16 | 16 block (64 KiB) |
-| Överblocksring A | 17 till 48 | 32 platser à 1 block |
-| Dataområde | 49 till N − 50 | resten |
-| Överblocksring B | N − 49 till N − 18 | 32 platser |
-| Nyckelplatser B | N − 17 till N − 2 | 16 block |
-| Etikett B | N − 1 | 1 block |
-
-N = enhetens storlek i block. Minsta enhet: 2 × 49 + 64 = **162 block** (648 KiB). Layouten är en
-deterministisk funktion av N. Etiketten lagrar ändå alla positioner, och läsaren kräver att de
-stämmer med den beräknade layouten (`GeometryMismatch`), så att en ändrad layout aldrig tolkas fel.
-
-Kopiorna ligger i var sin ände av enheten, så att ett trasigt område i början (t.ex. en överskriven
-partitionstabell) eller slutet inte förstör båda.
-
-**Nyckelplatser:** reserverat område, skrivs som nollor i v0. Formatet definieras när krypteringen
-byggs och skyddas då av en incompat-funktionsflagga.
-
-## Etikett
-
-Enhetens statiska beskrivning. Skrivs när poolen skapas och ändras inte vid vanliga transaktioner.
-Ett block, båda kopiorna identiska utom fältet `copy`.
-
-| Position | Storlek | Fält | Regel |
-|---|---|---|---|
-| 0 | 8 | `magic` | `"DFS-LABL"` |
-| 8 | 2 | `format_major` | 0 |
-| 10 | 2 | `format_minor` | 1 |
-| 12 | 1 | `block_size_log2` | 12 |
-| 13 | 1 | `copy` | 0 = A (block 0), 1 = B (block N − 1). Måste stämma med var etiketten lästes |
-| 14 | 2 | reserverat | 0 |
-| 16 | 16 | `pool_uuid` | Poolens UUID |
-| 32 | 16 | `device_uuid` | Enhetens UUID |
-| 48 | 8 | `device_blocks` | N, minst 162 |
-| 56 | 8 | `keyslots_a` | 1 |
-| 64 | 8 | `ring_a` | 17 |
-| 72 | 8 | `data_start` | 49 |
-| 80 | 8 | `data_blocks` | N − 98 |
-| 88 | 8 | `ring_b` | N − 49 |
-| 96 | 8 | `keyslots_b` | N − 17 |
-| 104 | 4 | `keyslot_blocks` | 16 |
-| 108 | 4 | `ring_slots` | 32 |
-| 112 | 3936 | reserverat | 0 |
-| 4048 | 48 | `checksum` | SHA-384 över byte 0 till 4047 |
-
-Läsordning: magiskt värde, checksumma, version, övriga fält. Inget fält används innan checksumman
-stämt. UUID:er genereras inte av biblioteket utan tillhandahålls av den som skapar poolen, från en
-kryptografisk slumpkälla.
-
-## Överblock
-
-Roten för en bekräftad transaktion (txg). Överblocket för `txg` skrivs till plats `txg mod 32` i
-**båda** ringarna. Vid montering läses alla 64 platserna, och det giltiga överblocket med högst txg
-vinner. Platsen ska vara skriven efter att data och metadata för transaktionen är flushade (DFS.md,
-skrivordning), så varje överblock som finns på disken pekar på ett fullständigt träd.
-
-En plats med bara nollor är **tom** (aldrig skriven). Allt annat måste vara ett giltigt överblock,
-annars räknas platsen som skadad.
-
-| Position | Storlek | Fält | Regel |
-|---|---|---|---|
-| 0 | 8 | `magic` | `"DFS-UBER"` |
-| 8 | 2 | `format_major` | 0 |
-| 10 | 2 | `format_minor` | 1 |
-| 12 | 4 | reserverat | 0 |
-| 16 | 16 | `pool_uuid` | Samma som i etiketten (kontrolleras vid montering) |
-| 32 | 8 | `txg` | ≥ 1, och `txg mod 32` = platsens index (`WrongSlot`) |
-| 40 | 8 | `features_compat` | Se funktionsflaggor |
-| 48 | 8 | `features_ro_compat` | Se funktionsflaggor |
-| 56 | 8 | `features_incompat` | Se funktionsflaggor |
-| 64 | 128 | `root` | Blockpekare till poolens rotträd, eller 128 nollor (inget träd än). Rotens `birth_txg` ≤ `txg` |
-| 192 | 1 | `mac_alg` | 0 = ingen. 1 reserverat för HMAC-SHA-384 |
-| 193 | 3 | reserverat | 0 |
-| 196 | 4 | `mac_key_gen` | 0 när `mac_alg` = 0 |
-| 200 | 48 | `mac` | 0 när `mac_alg` = 0 |
-| 248 | 3800 | reserverat | 0 |
-| 4048 | 48 | `checksum` | SHA-384 över byte 0 till 4047 |
-
-Ingen tidsstämpel: den skulle ligga okrypterad och visa när poolen användes. Behövs tid (t.ex. för
-att välja en äldre transaktion vid återställning) läggs den i det krypterade trädet.
-
-Kodaren kontrollerar samma regler som avkodaren innan den skriver, så koden skriver aldrig ett
-överblock som den själv skulle avvisa.
-
-## Skapa, montera och bekräfta
-
-Ordningen är en del av formatet: en annan implementation som skriver DFS måste följa den för att
-garantierna efter strömavbrott ska gälla. `flush` betyder att allt skrivet före är beständigt.
-
-**Skapa en pool:**
-
-1. Skriv nollor i båda etiketterna → flush. Nu finns ingen pool på enheten.
-2. Skriv nollor i båda ringarna → flush. Gamla överblock är borta innan någon etikett finns.
-3. Skriv etikett A och B, och bekräfta transaktion 1 (nedan) med tom rot.
-
-Avbryts det ger montering den gamla poolen orörd (avbrott före steg 1:s flush), ingen pool, eller
-den nya poolen, aldrig en äldre transaktion ur den gamla poolen. Utan steg 1 kunde en delvis
-nollställd ring visa ett äldre överblock från den gamla poolen, vars block kan ha återanvänts
-(hittat av testet `power_cut_during_create_over_old_pool`).
-
-**Bekräfta transaktion `txg`:** alla block som roten pekar på är skrivna → flush → skriv
-överblocket till plats `txg mod 32` i ring A och ring B → flush. Först därefter är transaktionen
-bekräftad. Misslyckas någon skrivning får inget mer skrivas förrän poolen monterats om.
-
-**Montera:** läs båda etiketterna. Används en giltig; är båda giltiga måste de vara lika. Storleken
-i etiketten måste vara enhetens storlek. Läs alla 64 ringplatser, hoppa över tomma, skadade och
-sådana med annan `pool_uuid`, och välj det giltiga överblocket med högst `txg`.
-
-**Motstridiga överblock (DFS-005).** Finns två giltiga överblock med samma `txg` men olika innehåll
-väljs ingetdera, oavsett i vilken ordning de lästes: checksumman visar bara att båda skrivits
-avsiktligt, inte vilket som är rätt. Transaktionen hoppas över som om den vore skadad, och
-monteringen tar den högsta entydiga. Numret räknas ändå som sett, så nästa transaktion får ett
-högre och ersätter aldrig någotdera. Det är säkert, eftersom block återanvänds först när ringen
-inte längre kan ge tillbaka en transaktion som använder dem (Ledigt utrymme). Det kan uppstå efter
-ett skrivfel mellan ring A och B följt av en ny montering som inte såg numret, eller på en
-manipulerad disk. Att undersöka båda träden skulle inte hjälpa när båda är hela.
-
-**Återgång (DFS-004).** Om det valda överblockets träd är trasigt går monteringen tillbaka till
-det senaste äldre överblocket i ringen vars träd är helt. Monteringsläget räknas om för målet
-innan något ändras: okända `incompat`-funktioner i målet ger fel och ingen återgång, och läget
-blir det striktaste av målets och det nyaste entydiga överblockets. Har nyare kod skrivit poolen
-med funktioner som den här koden bara kan läsa, får en återgång alltså inte göra poolen
-skrivbar: nästa bekräftelse skulle annars ersätta den kodens transaktioner. Lagning av trasiga
-kopior vid läsning är en skrivning och görs bara när poolen får skrivas (DFS-006).
-
-**Okända `incompat`-funktioner (DFS-004).** Ett överblock som är giltigt i allt utom att det
-använder `incompat`-funktioner som koden inte känner till är skrivet av nyare kod. Det räknas som
-sett (numret återanvänds aldrig) men används aldrig. Är det det nyaste entydiga överblocket
-monteras poolen inte alls. Är det äldre monteras poolen bara för läsning: dess träd går inte att
-följa, så det går inte att veta vilka block det använder, och en skrivning kunde förstöra dem.
-Tidigare räknades ett sådant överblock som skadat, och monteringen kunde välja ett äldre och
-sedan skriva en transaktion med samma nummer som den nyare koden.
-
-## Trädnod
-
-Ett B-träd med 17 byte stor nyckel (objekt, sort, position) och värden som ligger antingen
-direkt i lövet (högst 1 024 byte) eller i egna datablock (högst 131 072 byte). Varje nod är ett
-block (4 096 byte)
-som en blockpekare med `type` 1 (trädnod), `level` = nodens nivå och **två kopior** pekar på.
-Noden har ingen egen checksumma: pekarens `cksum` täcker hela blocket (Merkle-träd).
-
-| Position | Storlek | Fält | Regel |
-|---|---|---|---|
-| 0 | 8 | `magic` | `"DFS-NODE"` |
-| 8 | 1 | `level` | Samma som i pekaren. 0 = löv, högst 16 |
-| 9 | 1 | `kind` | 0 = löv (bara när `level` = 0), 1 = inre nod (bara när `level` > 0) |
-| 10 | 2 | `count` | Antal poster, minst 1 |
-| 12 | 4 | reserverat | 0 |
-| 16 | … | poster | Se nedan, tätt packade, nycklarna strikt stigande |
-| … | … | resten | 0 |
-
-**Nyckel** (17 byte): `obj` (8, LE), `kind` (1), `off` (8, LE). Nycklar jämförs fält för fält i
-den ordningen, så allt som hör till ett objekt ligger intill varandra. Trädet tolkar inte
-fälten; filer och kataloger definierar sina sorter ovanpå.
-
-**Löv:** `key` (17), `vkind` (1), `len` (2), `value` (`len` byte).
-
-| `vkind` | Betydelse | `len` |
-|---|---|---|
-| 0 | Värdet ligger här | högst 1 024 |
-| 1 | Blockpekare till datablock (128 byte) | exakt 128 |
-| övriga | Ogiltigt | |
-
-**Pekare till datablock** (`vkind` 1): `type` 2 (data), `level` 0, `lsize` = `psize` mellan 1 och
-131 072, ingen komprimering eller kryptering (finns inte än), och varje kopia på enhet 0 **helt
-inom dataområdet**. Data har en kopia (`addr1` tom); en andra kopia är tillåten i formatet.
-Värdet upptar `ceil(psize / 4096)` sammanhängande block; resten av sista blocket är nollor och
-täcks inte av checksumman, som gäller `psize` byte. Ett löv med en pekare som bryter mot reglerna
-räknas som en trasig nod, även om dess checksumma stämmer.
-
-Datablock skrivs vid bekräftelsen, före lövet som pekar på dem, och ett värde som ändrats många
-gånger i en transaktion skrivs en gång. Ett ersatt eller borttaget värdes block frigörs i den
-transaktionen (med fördröjningen nedan). Vid montering kontrolleras pekarna och blocken räknas
-som använda, men innehållet läses inte (det vore att läsa hela disken); det verifieras vid
-läsning och vid skrubbning, som räknar ett datablock utan hel kopia som oläsbart.
-
-**Inre nod:** `key` (17), blockpekare (128). Högst 28 poster. `key` är en undre gräns för nycklarna
-i barnets delträd; en nyckel söks i det sista barnet vars `key` är mindre än eller lika med den.
-Barnets pekare måste ha `type` 1 och `level` = nodens nivå − 1.
-
-**Pekare till en trädnod (DFS-009)**, utöver blockpekarens allmänna regler: `type` 1, `lsize` =
-`psize` = 4 096, ingen komprimering eller kryptering (finns inte än), `level` högst 16, och båda
-kopiorna på enhet 0 **inom dataområdet**. En pekare som bryter mot det avvisas innan något läses
-eller lagas, och noden räknas som trasig. Annars kunde en manipulerad rotpekare få läsningen att
-räkna checksumma över fler byte än blocket har, eller få lagningen att skriva en trädnod över
-etiketten eller överblocksringen.
-
-En ändrad nod skrivs alltid till nya block (copy-on-write), en gång per transaktion. Den andra
-kopian allokeras från en egen markör mitt i dataområdet, så att kopiorna hamnar långt isär.
-Vid läsning används första kopian som stämmer med checksumman, och en trasig kopia lagas genom
-att den hela skrivs tillbaka.
-
-**Skrubbning (DFS-010).** Vanliga läsningar och monteringen läser bara tills en kopia stämmer,
-så en trasig reservkopia märks inte där. Skrubbning läser båda kopiorna av varje nod i det senast
-bekräftade trädet, rapporterar trasiga kopior och lagar dem när poolen får skrivas. Den körs när
-systemet väljer, inte vid varje montering: den kostar två blockläsningar per nod.
-En lagning räknas som gjord först när den är beständig (DFS-012): skrubbningen flushar enheten
-innan den rapporterar, och misslyckas flushen ger den fel utan att något räknas som lagat.
-Lagningar vid vanliga läsningar räknas på samma sätt först efter nästa flush (bekräftelse,
-skrubbning eller montering).
-
-**Montering med trasigt träd:** går trädet för det senaste överblocket inte att läsa helt
-(någon nod trasig i båda kopiorna eller med ogiltig pekare), används det senaste äldre
-överblocket vars träd är helt. Ett delträd som delas av flera transaktioner bedöms en gång, och
-är det trasigt är det trasigt i alla träd som använder det (DFS-008). Att ett block redan setts
-betyder inte att delträdet under det är helt. Bara noder som lästs och godkänts räknas som
-använda block; en ogiltig eller oläsbar pekare gör det aldrig, inte heller när samma pekare finns
-i flera överblock (DFS-011). Nästa
-transaktion får ett nummer högre än alla som setts, så att det trasiga överblocket aldrig väljs
-igen. Det är säkert tack vare fördröjningen nedan.
-
-## Filer
-
-Filsystemet ligger i trädet. Varje fil är ett **objekt** med ett 64-bitars nummer, och dess poster
-har nycklar `(obj, sort, position)`:
-
-| Nyckel | Värde | Lagring |
-|---|---|---|
-| `(0, 0, 0)` | Huvudpost (32 byte, nedan) | I lövet |
-| `(obj, 1, 0)` | Inod (64 byte, nedan) | I lövet |
-| `(obj, 2, pos)` | Filens stycke som börjar vid byte `pos` | I lövet om högst 1 024 byte, annars i datablock |
-| `(dir, 3, hash)` | Katalogens poster vars namn har hashen `hash` (se "Kataloger") | I lövet |
-| `(dir, 4, 0)` | Katalogens förälder | I lövet |
-
-Objekt 0 är filsystemets eget, objekt 1 är rotkatalogen (skapas med filsystemet), och nya
-objekt får nummer från 2 och uppåt. Ett nummer återanvänds aldrig.
-
-**Huvudpost:**
-
-| Position | Storlek | Fält | Regel |
-|---|---|---|---|
-| 0 | 8 | `magic` | `"DFS-FSYS"` |
-| 8 | 2 | `version` | 1 |
-| 10 | 1 | `name_policy` | 0 = namn jämförs byte för byte (se "Kataloger") |
-| 11 | 5 | reserverat | 0 |
-| 16 | 8 | `next_obj` | Nästa lediga objektnummer, minst 2 |
-| 24 | 8 | reserverat | 0 |
-
-**Inod:**
-
-| Position | Storlek | Fält | Regel |
-|---|---|---|---|
-| 0 | 1 | `version` | 1 |
-| 1 | 1 | `type` | 1 = fil, 2 = katalog |
-| 2 | 1 | `chunk_log2` | Styckstorlek, 12–17 (4 KiB–128 KiB) |
-| 3 | 1 | `flags` | 0 |
-| 4 | 4 | `nlink` | Antal kataloglänkar |
-| 8 | 8 | `size` | Storlek i byte, högst 2^62 |
-| 16 | 8 | `mtime` | Senaste ändring av innehållet (ns) |
-| 24 | 8 | `ctime` | Senaste ändring av inoden (ns) |
-| 32 | 8 | `btime` | När objektet skapades (ns) |
-| 40 | 24 | reserverat | 0 |
-
-**Stycken:** filens innehåll delas i stycken om `2^chunk_log2` byte, och `pos` är styckets
-första byte (en multipel av styckstorleken). Ett stycke lagras utan avslutande nollor och får
-inte vara längre än styckstorleken. Ett stycke som saknas, och byte efter ett styckes lagrade
-längd, läses som nollor (hål). Ett stycke som bara innehåller nollor lagras inte. Stycken efter
-`size` finns inte: avkortning tar bort dem och kortar stycket som `size` hamnar mitt i.
-
-Styckstorleken är en avvägning, som `recordsize` i ZFS. En skrivning ändrar hela stycken, så 4
-KiB mitt i ett stycke om 128 KiB skriver om 128 KiB. Uppmätt med slumpade skrivningar om 4 KiB
-i en fil på 16 MiB: 31x med 128 KiB-stycken och 4,8x med 4 KiB-stycken; sekventiell skrivning
-med 128 KiB-stycken: 1,03x. Filer med små slumpade skrivningar (databaser, VM-avbilder) ska
-därför få små stycken.
-
-## Kataloger
-
-En katalog är ett objekt med inodtyp 2. Dess `size` är 0, `chunk_log2` 17 och `nlink` 1 (en
-katalog har exakt ett namn; `.` och `..` lagras inte). En fils `nlink` är antalet katalogposter
-som pekar på den. Rotkatalogen (objekt 1) har `nlink` 1 utan att någon post pekar på den.
-
-**Namn** (namnpolicy 0): 1–255 byte, inte `.` eller `..`, och varken `/` eller NUL. Namnet är
-bytes, inte tolkad text: ingen teckenkodning, normalisering eller skiftlägesvikning, och två namn
-är lika bara om alla byte är lika (som på Linux). En senare policy (t.ex. för skiftlägesokänsliga
-kataloger) får ett nytt värde i huvudpostens `name_policy`; en läsare som inte känner igen värdet
-monterar inte filsystemet.
-
-**Poster:** namnets hash är de första 8 byte (LE) av SHA-384 över namnet. Alla namn i katalogen
-`dir` med samma hash ligger i en **hink** under nyckeln `(dir, 3, hash)`. En hink är en följd av
-poster, sorterade strikt stigande efter namn (bytevis, utan dubbletter), utan mellanrum:
-
-| Storlek | Fält | Regel |
-|---|---|---|
-| 1 | `name_len` | 1–255 |
-| `name_len` | `name` | Följer namnreglerna och har hinkens hash |
-| 8 | `obj` | LE, minst 2 |
-| 1 | `type` | 1 = fil, 2 = katalog; samma som objektets inod |
-
-En hink är aldrig tom (den tas bort med sin sista post) och ryms i ett lövvärde (1 024 byte):
-minst tre namn om 255 byte. Ett namn som inte ryms i sin hink avvisas (`BucketFull`); med 64
-bitars hash kräver det flera namn med samma hash, vilket i praktiken bara händer om någon letar
-fram kollisioner. Läsningen sker med nyckeln, så uppslag kostar ett trädsök oavsett katalogens
-storlek, och listning går igenom nycklarna `(dir, 3, *)` i hashordning (inte namnordning).
-
-**Förälder:** `(dir, 4, 0)` är föräldrakatalogens objektnummer (8 byte, LE). Roten är sin egen
-förälder. `..` slås upp här, och en flytt av en katalog kontrollerar via föräldrakedjan att målet
-inte ligger i katalogens eget delträd.
-
-**Regler som läsaren kontrollerar:** en hink som bryter mot tabellen, en post vars typ inte
-stämmer med inoden eller som pekar på ett objekt med `nlink` 0, och en saknad inod ger felet
-`InvalidDirent` och ändrar ingenting. En föräldrakedja längre än 2^16 steg ger `InvalidInode`.
-
-**Ändringar är allt eller inget:** varje katalogoperation (skapa, länka, ta bort, byta namn)
-kontrollerar namn, typer, tomhet och hinkarnas storlek innan något ändras, och ändringen blir
-beständig först med transaktionen (som allt annat). Att byta namn över ett befintligt namn
-ersätter det, som `rename(2)`: fil över fil, eller katalog över tom katalog.
-
-## Ledigt utrymme
-
-Format v0 lagrar **ingen** karta över ledigt utrymme. Ett block i dataområdet är upptaget om det
-går att nå från något giltigt överblock i ringarna för poolen, annars ledigt. Allokatorn byggs upp
-så vid montering. Det kan aldrig bli inkonsekvent med träden, men kostar en genomgång av träden;
-beständiga utrymmeskartor kan komma som funktionsflagga när pooler blir stora.
-
-Regler som en skrivande implementation måste följa:
-
-- Ett block som frigörs i transaktion `T` (den första vars träd inte pekar på det) får skrivas
-  över eller kastas (TRIM) först när transaktion `T + 32` är bekräftad. Då finns inget överblock
-  kvar i ringen som kan peka på det, så monteringen kan alltid falla tillbaka på en äldre
-  transaktion om den senaste är skadad.
-- Ett block som kastas med TRIM får inte allokeras förrän kastet är gjort.
-
-## Funktionsflaggor
-
-Tre bitmängder, som i ext4:
-
-| Klass | Okänd bit betyder |
-|---|---|
-| `compat` | Ignoreras. Äldre kod kan läsa och skriva |
-| `ro_compat` | Poolen får bara monteras för läsning |
-| `incompat` | Poolen får inte monteras (`UnsupportedFeatures`) |
-
-Format v0.2 definierar **inga** funktioner. Kryptering, komprimering och nya pekartyper läggs till
-som bitar när de byggs.
-
-## Blockpekare
-
-128 byte. Säger var ett block ligger (en eller två kopior), hur stort det är och hur det
-kontrolleras. Checksummorna i föräldrapekarna bildar ett Merkle-träd. 128 nollor är en **tom
-pekare**.
-
-| Position | Storlek | Fält | Regel |
-|---|---|---|---|
-| 0 | 16 | `addr0` | Första kopian (se adress nedan). Aldrig tom |
-| 16 | 16 | `addr1` | Andra kopian, eller tom. **Krävs för metadata** (`type` 1). Får inte överlappa `addr0` på samma enhet (se nedan) |
-| 32 | 4 | `lsize` | Logisk storlek i byte, 1 till 1 MiB |
-| 36 | 4 | `psize` | Lagrad storlek i byte, 1 till `lsize`. Utan komprimering = `lsize` |
-| 40 | 8 | `birth_txg` | Transaktionen där blocket skrevs, ≥ 1 |
-| 48 | 4 | `key_gen` | Volymnyckelns generation. 0 när okrypterat |
-| 52 | 1 | `enc_alg` | 0 = ingen. Reserverat: 1 AES-256-GCM-SIV, 2 AES-256-GCM, 3 XChaCha20-Poly1305 |
-| 53 | 1 | `comp_alg` | 0 = ingen. Reserverat: 1 LZ4, 2 zstd |
-| 54 | 1 | `cksum_alg` | 1 = SHA-384, första 128 bitarna. 0 är otillåtet |
-| 55 | 1 | `type` | 1 = trädnod (metadata), 2 = fildata |
-| 56 | 1 | `level` | Nivå i trädet, 0 = löv. Fildata har alltid 0 |
-| 57 | 1 | `flags` | Inga definierade, 0 |
-| 58 | 2 | reserverat | 0 |
-| 60 | 12 | `nonce` | 96-bitars räknare inom transaktionen. 0 när okrypterat |
-| 72 | 24 | `salt` | Transaktionens 192-bitars salt. 0 när okrypterat |
-| 96 | 16 | `cksum` | Checksumma över blockets lagrade byte (`psize` byte), alltid |
-| 112 | 16 | `tag` | AEAD-tagg. 0 när okrypterat |
-
-**Adress** (16 byte):
-
-| Position | Storlek | Fält | Regel |
-|---|---|---|---|
-| 0 | 4 | `device` | Enhetens index i poolen |
-| 4 | 4 | reserverat | 0 |
-| 8 | 8 | `block` | Blocknummer. 0 = tom adress (block 0 är alltid etiketten), och då måste `device` också vara 0 |
-
-Adressen tolkas via poolens **indirektionstabell** (DFS.md: krympning och flytt). I v0 är tabellen
-tom och adressen är den fysiska platsen. En kopia upptar `ceil(psize / 4096)` block. Byte efter
-`psize` i sista blocket skrivs som noll och ingår inte i checksumman.
-
-**Kopiornas intervall (DFS-001, fryst regel).** Varje kopia upptar intervallet
-`[block, block + ceil(psize / 4096))`. Slutet räknas med kontrollerad aritmetik: om
-`block + ceil(psize / 4096)` inte ryms i u64 är pekaren ogiltig. Ligger `addr0` och `addr1` på
-samma `device` får intervallen inte överlappa, inte ens med ett block (100–103 och 102–105 är
-ogiltigt, 100–103 och 104–107 är giltigt). På olika enheter är samma blocknummer tillåtet. En
-läsare som ser överlappande kopior avvisar pekaren i stället för att läsa den, eftersom två
-"kopior" som delar block inte ger någon redundans.
-
-**`cksum` och `tag` är skilda fält.** Checksumman räknas över de lagrade (eventuellt krypterade)
-byten, så skrubbning och lagning från den andra kopian fungerar utan nycklar. Taggen autentiserar
-innehållet när krypteringen finns. Okrypterat är taggen noll och checksumman det enda skyddet.
-
-**Saltet ligger i varje pekare** (24 byte), inte i en salttabell per transaktion. Det besvarar den
-öppna frågan i DFS.md: enklast och robustast, ingen extra struktur som kan gå förlorad, och pekaren
-ryms ändå i 128 byte.
-
-## Bygga för kärnan (`no_std`)
-
-`dfs` bygger utan `std` (`--no-default-features`). Kärnans mål `x86_64-unknown-none` saknar
-flyttalsregister (soft-float), och `sha2` väljer annars SIMD-varianter som inte går att kompilera
-där. Lägg då till `--cfg sha2_backend="soft"` i `RUSTFLAGS`, som CI gör. DFS ska enligt
-mikrokärnans design köra i användarläge, där SIMD finns, så det gäller bara kontrollbygget.
-
-## Ändringar
-
-| Version | Ändring |
-|---|---|
-| 0.1 | Första utkastet: etikett, överblock, blockpekare |
-| 0.2 | Trädnoder: nyckel 17 byte (objekt, sort, position) i stället för `u64`; löv får `vkind` och värden i datablock (steg 7a) |
-| 0.3 | Filer: huvudpost, inod och stycken ovanpå trädet (steg 7b) |
-| 0.4 | Kataloger: hinkar `(dir, 3, hash)`, förälder `(dir, 4, 0)`, `name_policy` i huvudposten, rotkatalogen skapas med filsystemet (steg 7c) |
+# DFS disk format v0
+
+Status: **draft, not frozen** (format version 0.4). Describes exact what `dfs/src/format/`
+encodes and decodes today. Code and this document are changed in the same commit, and the tests in
+`dfs/tests/format.rs` lock every field position against the tables below. The design and rationales
+are stated in [DFS.md](DFS.md), the cryptography in [CRYPTO.md](CRYPTO.md).
+
+Why a dedicated document: invariant D3 in [SECURITY\_MODEL.md](SECURITY_MODEL.md) requires an open
+format that `dfs-recovery` and others can read without Toren OS. DFS.md explains *why*, this
+document states *exact how* bytes are laid out, and becomes the frozen specification for v1.
+
+**What exists in v0.4:** label, superblock, block pointer, the order for creating, mounting
+and committing, tree nodes with values in the leaf or in data blocks, files, directories, and rules for
+free space, with fields for encryption, compression and key generations from the start. **Not
+yet:** contents of key slots, encryption. What does not exist is explicitly marked as reserved.
+
+## General
+
+* Everything is **little-endian**. Positions and sizes in bytes unless stated otherwise.
+* Block size **4096 bytes** (stored in the label as log2 = 12). Block numbers are counted from the start
+of the device.
+* **Reserved fields must be zero** when written and are checked when read. A reserved
+field that is not zero is rejected (`ReservedNotZero`), so that a later version can give the field a
+meaning without older code misunderstanding it.
+* **Canonical encoding:** every accepted structure re-encodes to the exact same bytes (tested with
+randomized inputs). There are thus never two different byte sequences for the same value.
+* **Version rule during development:** major version 0 promises no compatibility. Every change of
+the format increments the minor version, and the code reads only its exact own version. From v1 the
+feature flags below apply instead.
+* **Checksums** are SHA-384 (RustCrypto `sha2`). They protect against corruption, not against attackers:
+whoever can write to the disk can recompute them. Authentication (MAC, AEAD) comes with encryption.
+
+## Device layout
+
+|Region|Blocks|Size|
+|-|-|-|
+|Label A|0|1 block|
+|Key slots A|1 to 16|16 blocks (64 KiB)|
+|Superblock ring A|17 to 48|32 slots of 1 block each|
+|Data region|49 to N − 50|remainder|
+|Superblock ring B|N − 49 to N − 18|32 slots|
+|Key slots B|N − 17 to N − 2|16 blocks|
+|Label B|N − 1|1 block|
+
+N = size of the device in blocks. Minimum device: 2 × 49 + 64 = **162 blocks** (648 KiB). The layout is a
+deterministic function of N. The label still stores all positions, and the reader requires that they
+match the calculated layout (`GeometryMismatch`), so that a changed layout is never misinterpreted.
+
+The copies reside at opposite ends of the device, so that a damaged region at the beginning (e.g. an overwritten
+partition table) or end does not destroy both.
+
+**Key slots:** reserved region, written as zeroes in v0. The format is defined when encryption is
+built and is then protected by an incompat feature flag.
+
+## Label
+
+The static description of the device. Written when the pool is created and not modified during normal transactions.
+One block, both copies identical except for the `copy` field.
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|8|`magic`|`"DFS-LABL"`|
+|8|2|`format\_major`|0|
+|10|2|`format\_minor`|1|
+|12|1|`block\_size\_log2`|12|
+|13|1|`copy`|0 = A (block 0), 1 = B (block N − 1). Must match where the label was read|
+|14|2|reserved|0|
+|16|16|`pool\_uuid`|The pool's UUID|
+|32|16|`device\_uuid`|The device's UUID|
+|48|8|`device\_blocks`|N, at least 162|
+|56|8|`keyslots\_a`|1|
+|64|8|`ring\_a`|17|
+|72|8|`data\_start`|49|
+|80|8|`data\_blocks`|N − 98|
+|88|8|`ring\_b`|N − 49|
+|96|8|`keyslots\_b`|N − 17|
+|104|4|`keyslot\_blocks`|16|
+|108|4|`ring\_slots`|32|
+|112|3936|reserved|0|
+|4048|48|`checksum`|SHA-384 over bytes 0 to 4047|
+
+Read order: magic value, checksum, version, remaining fields. No field is used before the checksum
+matches. UUIDs are not generated by the library but provided by whoever creates the pool, from a
+cryptographic random source.
+
+## Superblock
+
+The root of a committed transaction (txg). The superblock for `txg` is written to slot `txg mod 32` in
+**both** rings. At mount all 64 slots are read, and the valid superblock with the highest txg
+wins. The slot shall be written after data and metadata for the transaction are flushed (DFS.md,
+write order), so every superblock present on disk points to a complete tree.
+
+A slot with only zeroes is **empty** (never written). Everything else must be a valid superblock,
+otherwise the slot is counted as damaged.
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|8|`magic`|`"DFS-UBER"`|
+|8|2|`format\_major`|0|
+|10|2|`format\_minor`|1|
+|12|4|reserved|0|
+|16|16|`pool\_uuid`|Same as in the label (checked at mount)|
+|32|8|`txg`|≥ 1, and `txg mod 32` = slot's index (`WrongSlot`)|
+|40|8|`features\_compat`|See feature flags|
+|48|8|`features\_ro\_compat`|See feature flags|
+|56|8|`features\_incompat`|See feature flags|
+|64|128|`root`|Block pointer to the pool's root tree, or 128 zeroes (no tree yet). Root's `birth\_txg` ≤ `txg`|
+|192|1|`mac\_alg`|0 = none. 1 reserved for HMAC-SHA-384|
+|193|3|reserved|0|
+|196|4|`mac\_key\_gen`|0 when `mac\_alg` = 0|
+|200|48|`mac`|0 when `mac\_alg` = 0|
+|248|3800|reserved|0|
+|4048|48|`checksum`|SHA-384 over bytes 0 to 4047|
+
+No timestamp: it would sit unencrypted and reveal when the pool was used. If time is needed (e.g. to
+select an older transaction on recovery) it is placed in the encrypted tree.
+
+The encoder checks the same rules as the decoder before writing, so the code never writes a
+superblock that it itself would reject.
+
+## Create, mount and commit
+
+The order is part of the format: another implementation writing DFS must follow it for the
+guarantees after power loss to hold. `flush` means that everything written before is durable.
+
+**Create a pool:**
+
+1. Write zeroes in both labels → flush. Now no pool exists on the device.
+2. Write zeroes in both rings → flush. Old superblocks are gone before any label exists.
+3. Write label A and B, and commit transaction 1 (below) with empty root.
+
+If interrupted, mounting yields the old pool untouched (interruption before step 1's flush), no pool, or
+the new pool, never an older transaction from the old pool. Without step 1, a partially
+zeroed ring could expose an older superblock from the old pool, whose blocks may have been reused
+(found by the test `power\_cut\_during\_create\_over\_old\_pool`).
+
+**Commit transaction `txg`:** all blocks pointed to by the root are written → flush → write
+the superblock to slot `txg mod 32` in ring A and ring B → flush. Only thereafter is the transaction
+committed. If any write fails, nothing more may be written until the pool is remounted.
+
+**Mount:** read both labels. One valid is used; if both are valid they must be equal. The size
+in the label must be the device's size. Read all 64 ring slots, skip empty, damaged and
+those with a different `pool\_uuid`, and select the valid superblock with the highest `txg`.
+
+**Conflicting superblocks (DFS-005).** If two valid superblocks exist with the same `txg` but different contents,
+neither is selected, regardless of the order in which they were read: the checksum only shows that both were written
+intentionally, not which one is right. The transaction is skipped as if it were damaged, and
+mounting takes the highest unambiguous one. The number is still counted as seen, so the next transaction gets a
+higher one and never replaces either. That is safe, since blocks are reused only once the ring
+can no longer return a transaction that uses them (Free space). This can occur after
+a write error between ring A and B followed by a remount that did not see the number, or on a
+manipulated disk. Inspecting both trees would not help when both are intact.
+
+**Rewind (DFS-004).** If the selected superblock's tree is damaged, mounting falls back to
+the latest older superblock in the ring whose tree is intact. The mount mode is recalculated for the target
+before anything is changed: unknown `incompat` features in the target return an error and no rewind, and the mode
+becomes the strictest of the target's and the newest unambiguous superblock's. If newer code wrote the pool
+with features that this code can only read, a rewind must thus not make the pool
+writable: the next commit would otherwise replace that code's transactions. Repairing damaged
+copies on read is a write and is done only when the pool may be written (DFS-006).
+
+**Unknown `incompat` features (DFS-004).** A superblock that is valid in everything except that it
+uses `incompat` features that the code does not recognize was written by newer code. It is counted as
+seen (the number is never reused) but never used. If it is the newest unambiguous superblock,
+the pool is not mounted at all. If it is older, the pool is mounted read-only: its tree cannot be
+followed, so it cannot be known which blocks it uses, and a write could destroy them.
+Previously such a superblock was counted as damaged, and mounting could select an older one and
+then write a transaction with the same number as the newer code.
+
+## Tree node
+
+A B-tree with a 17-byte key (object, kind, position) and values that reside either
+directly in the leaf (at most 1,024 bytes) or in dedicated data blocks (at most 131,072 bytes). Each node is one
+block (4,096 bytes)
+pointed to by a block pointer with `type` 1 (tree node), `level` = the node's level and **two copies**.
+The node has no checksum of its own: the pointer's `cksum` covers the entire block (Merkle tree).
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|8|`magic`|`"DFS-NODE"`|
+|8|1|`level`|Same as in the pointer. 0 = leaf, at most 16|
+|9|1|`kind`|0 = leaf (only when `level` = 0), 1 = internal node (only when `level` > 0)|
+|10|2|`count`|Number of entries, at least 1|
+|12|4|reserved|0|
+|16|…|entries|See below, tightly packed, keys strictly ascending|
+|…|…|remainder|0|
+
+**Key** (17 bytes): `obj` (8, LE), `kind` (1), `off` (8, LE). Keys are compared field by field in
+that order, so everything belonging to an object lies adjacent to one another. The tree does not interpret
+the fields; files and directories define their kinds on top.
+
+**Leaf:** `key` (17), `vkind` (1), `len` (2), `value` (`len` bytes).
+
+|`vkind`|Meaning|`len`|
+|-|-|-|
+|0|The value resides here|at most 1,024|
+|1|Block pointer to data block (128 bytes)|exact 128|
+|others|Invalid||
+
+**Pointer to data block** (`vkind` 1): `type` 2 (data), `level` 0, `lsize` = `psize` between 1 and
+131,072, no compression or encryption (does not exist yet), and each copy on device 0 **entirely
+within the data region**. Data has one copy (`addr1` empty); a second copy is allowed in the format.
+The value occupies `ceil(psize / 4096)` contiguous blocks; the remainder of the last block is zeroes and
+is not covered by the checksum, which applies to `psize` bytes. A leaf with a pointer that violates the rules
+counts as a damaged node, even if its checksum matches.
+
+Data blocks are written at commit, before the leaf pointing to them, and a value modified many
+times in a transaction is written once. A replaced or removed value's blocks are freed in that
+transaction (with the delay below). At mount the pointers are checked and the blocks are counted
+as used, but the contents are not read (that would be reading the entire disk); they are verified on
+read and on scrubbing, which counts a data block without an intact copy as unreadable.
+
+**Internal node:** `key` (17), block pointer (128). At most 28 entries. `key` is a lower bound for the keys
+in the child's subtree; a key is looked up in the last child whose `key` is less than or equal to it.
+The child's pointer must have `type` 1 and `level` = the node's level − 1.
+
+**Pointer to a tree node (DFS-009)**, in addition to the block pointer's general rules: `type` 1, `lsize` =
+`psize` = 4,096, no compression or encryption (does not exist yet), `level` at most 16, and both
+copies on device 0 **within the data region**. A pointer violating that is rejected before anything is read
+or repaired, and the node is counted as damaged. Otherwise a manipulated root pointer could make the read
+compute checksum over more bytes than the block has, or make the repair write a tree node over
+the label or superblock ring.
+
+A modified node is always written to new blocks (copy-on-write), once per transaction. The second
+copy is allocated from a dedicated cursor in the middle of the data region, so that the copies end up far apart.
+On read the first copy matching the checksum is used, and a damaged copy is repaired by
+writing the intact one back.
+
+**Scrubbing (DFS-010).** Normal reads and mounting read only until one copy matches,
+so a damaged backup copy is not noticed there. Scrubbing reads both copies of every node in the most recently
+committed tree, reports damaged copies and repairs them when the pool may be written. It runs when
+the system chooses, not at every mount: it costs two block reads per node.
+A repair counts as done only once it is durable (DFS-012): scrubbing flushes the device
+before reporting, and if the flush fails it returns an error without anything counting as repaired.
+Repairs on normal reads similarly count only after the next flush (commit,
+scrubbing or mount).
+
+**Mounting with damaged tree:** if the tree for the latest superblock cannot be read completely
+(any node damaged in both copies or with an invalid pointer), the latest older
+superblock whose tree is intact is used. A subtree shared by multiple transactions is evaluated once, and
+if damaged it is damaged in all trees using it (DFS-008). That a block has already been seen
+does not mean the subtree beneath it is intact. Only nodes that have been read and accepted count as
+used blocks; an invalid or unreadable pointer never does, not even when the same pointer exists
+in multiple superblocks (DFS-011). The next
+transaction gets a number higher than all those seen, so that the damaged superblock is never selected
+again. That is safe thanks to the delay below.
+
+## Files
+
+The filesystem resides in the tree. Each file is an **object** with a 64-bit number, and its entries
+have keys `(obj, kind, position)`:
+
+|Key|Value|Storage|
+|-|-|-|
+|`(0, 0, 0)`|Super entry (32 bytes, below)|In the leaf|
+|`(obj, 1, 0)`|Inode (64 bytes, below)|In the leaf|
+|`(obj, 2, pos)`|The file's chunk starting at byte `pos`|In the leaf if at most 1,024 bytes, otherwise in data blocks|
+|`(dir, 3, hash)`|The directory's entries whose names have hash `hash` (see "Directories")|In the leaf|
+|`(dir, 4, 0)`|The directory's parent|In the leaf|
+
+Object 0 is the filesystem's own, object 1 is the root directory (created with the filesystem), and new
+objects receive numbers from 2 and up. A number is never reused.
+
+**Super entry:**
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|8|`magic`|`"DFS-FSYS"`|
+|8|2|`version`|1|
+|10|1|`name\_policy`|0 = names compared byte for byte (see "Directories")|
+|11|5|reserved|0|
+|16|8|`next\_obj`|Next free object number, at least 2|
+|24|8|reserved|0|
+
+**Inode:**
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|1|`version`|1|
+|1|1|`type`|1 = file, 2 = directory|
+|2|1|`chunk\_log2`|Chunk size, 12–17 (4 KiB–128 KiB)|
+|3|1|`flags`|0|
+|4|4|`nlink`|Number of directory links|
+|8|8|`size`|Size in bytes, at most 2^62|
+|16|8|`mtime`|Last modification of contents (ns)|
+|24|8|`ctime`|Last modification of inode (ns)|
+|32|8|`btime`|When the object was created (ns)|
+|40|24|reserved|0|
+
+**Chunks:** the file's contents are split into chunks of `2^chunk\_log2` bytes, and `pos` is the chunk's
+first byte (a multiple of the chunk size). A chunk is stored without trailing zeroes and must
+not be longer than the chunk size. A missing chunk, and bytes after a chunk's stored
+length, are read as zeroes (holes). A chunk containing only zeroes is not stored. Chunks past
+`size` do not exist: truncation removes them and shortens the chunk that `size` lands in the middle of.
+
+Chunk size is a trade-off, like `recordsize` in ZFS. A write modifies whole chunks, so 4
+KiB in the middle of a 128 KiB chunk rewrites 128 KiB. Measured with random 4 KiB writes
+in a 16 MiB file: 31x with 128 KiB chunks and 4.8x with 4 KiB chunks; sequential write
+with 128 KiB chunks: 1.03x. Files with small random writes (databases, VM images) shall
+therefore receive small chunks.
+
+## Directories
+
+A directory is an object with inode type 2. Its `size` is 0, `chunk\_log2` 17 and `nlink` 1 (a
+directory has exact one name; `.` and `..` are not stored). A file's `nlink` is the number of directory entries
+pointing to it. The root directory (object 1) has `nlink` 1 without any entry pointing to it.
+
+**Name** (name policy 0): 1–255 bytes, not `.` or `..`, and neither `/` nor NUL. The name is
+bytes, not interpreted text: no character encoding, normalization or case folding, and two names
+are equal only if all bytes are equal (like on Linux). A later policy (e.g. for case-insensitive
+directories) gets a new value in the super entry's `name\_policy`; a reader that does not recognize the value
+does not mount the filesystem.
+
+**Entries:** the name's hash is the first 8 bytes (LE) of SHA-384 over the name. All names in directory
+`dir` with the same hash reside in a **bucket** under key `(dir, 3, hash)`. A bucket is a sequence of
+entries, sorted strictly ascending by name (bytewise, without duplicates), with no gaps:
+
+|Size|Field|Rule|
+|-|-|-|
+|1|`name\_len`|1–255|
+|`name\_len`|`name`|Follows the name rules and has the bucket's hash|
+|8|`obj`|LE, at least 2|
+|1|`type`|1 = file, 2 = directory; same as the object's inode|
+
+A bucket is never empty (it is removed with its last entry) and fits in a leaf value (1,024 bytes):
+at least three names of 255 bytes. A name that does not fit in its bucket is rejected (`BucketFull`); with a 64-bit
+hash that requires multiple names with the same hash, which in practice happens only if someone searches
+for collisions. Lookup happens by key, so lookup costs one tree search regardless of the directory's
+size, and listing iterates through keys `(dir, 3, \*)` in hash order (not name order).
+
+**Parent:** `(dir, 4, 0)` is the parent directory's object number (8 bytes, LE). The root is its own
+parent. `..` is looked up here, and moving a directory checks via the parent chain that the target
+does not lie in the directory's own subtree.
+
+**Rules checked by the reader:** a bucket violating the table, an entry whose type does not
+match the inode or that points to an object with `nlink` 0, and a missing inode return the error
+`InvalidDirent` and modify nothing. A parent chain longer than 2^16 steps returns `InvalidInode`.
+
+**Changes are all or nothing:** every directory operation (create, link, remove, rename)
+checks names, types, emptiness and bucket sizes before anything is changed, and the change becomes
+durable only with the transaction (like everything else). Renaming over an existing name
+replaces it, like `rename(2)`: file over file, or directory over empty directory.
+
+## Free space
+
+Format v0 stores **no** map of free space. A block in the data region is occupied if it
+is reachable from any valid superblock in the rings for the pool, otherwise free. The allocator is built
+this way at mount. It can never become inconsistent with the trees, but costs one walk of the trees;
+persistent space maps may arrive as a feature flag when pools become large.
+
+Rules that a writing implementation must follow:
+
+* A block freed in transaction `T` (the first whose tree does not point to it) may be overwritten
+or discarded (TRIM) only once transaction `T + 32` is committed. Then no superblock remains
+in the ring that can point to it, so mounting can always fall back to an older
+transaction if the latest is damaged.
+* A block discarded with TRIM may not be allocated until the discard is done.
+
+## Feature flags
+
+Three bitsets, like in ext4:
+
+|Class|Unknown bit means|
+|-|-|
+|`compat`|Ignored. Older code can read and write|
+|`ro\_compat`|The pool may be mounted read-only only|
+|`incompat`|The pool may not be mounted (`UnsupportedFeatures`)|
+
+Format v0.2 defines **no** features. Encryption, compression and new pointer types are added
+as bits when built.
+
+## Block pointer
+
+128 bytes. States where a block resides (one or two copies), how large it is and how it is
+checked. The checksums in parent pointers form a Merkle tree. 128 zeroes is an **empty
+pointer**.
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|16|`addr0`|First copy (see address below). Never empty|
+|16|16|`addr1`|Second copy, or empty. **Required for metadata** (`type` 1). Must not overlap `addr0` on the same device (see below)|
+|32|4|`lsize`|Logical size in bytes, 1 to 1 MiB|
+|36|4|`psize`|Stored size in bytes, 1 to `lsize`. Without compression = `lsize`|
+|40|8|`birth\_txg`|The transaction in which the block was written, ≥ 1|
+|48|4|`key\_gen`|Generation of the volume key. 0 when unencrypted|
+|52|1|`enc\_alg`|0 = none. Reserved: 1 AES-256-GCM-SIV, 2 AES-256-GCM, 3 XChaCha20-Poly1305|
+|53|1|`comp\_alg`|0 = none. Reserved: 1 LZ4, 2 zstd|
+|54|1|`cksum\_alg`|1 = SHA-384, first 128 bits. 0 is disallowed|
+|55|1|`type`|1 = tree node (metadata), 2 = file data|
+|56|1|`level`|Level in the tree, 0 = leaf. File data always has 0|
+|57|1|`flags`|None defined, 0|
+|58|2|reserved|0|
+|60|12|`nonce`|96-bit counter within the transaction. 0 when unencrypted|
+|72|24|`salt`|The transaction's 192-bit salt. 0 when unencrypted|
+|96|16|`cksum`|Checksum over the block's stored bytes (`psize` bytes), always|
+|112|16|`tag`|AEAD tag. 0 when unencrypted|
+
+**Address** (16 bytes):
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|4|`device`|Index of the device in the pool|
+|4|4|reserved|0|
+|8|8|`block`|Block number. 0 = empty address (block 0 is always the label), and then `device` must also be 0|
+
+The address is interpreted via the pool's **indirection table** (DFS.md: shrinking and relocation). In v0 the table
+is empty and the address is the physical location. A copy occupies `ceil(psize / 4096)` blocks. Bytes after
+`psize` in the last block are written as zero and are not included in the checksum.
+
+**Intervals of copies (DFS-001, frozen rule).** Each copy occupies the interval
+`\[block, block + ceil(psize / 4096))`. The end is calculated with checked arithmetic: if
+`block + ceil(psize / 4096)` does not fit in u64, the pointer is invalid. If `addr0` and `addr1` reside on
+the same `device`, the intervals must not overlap, not even by one block (100–103 and 102–105 is
+invalid, 100–103 and 104–107 is valid). On different devices the same block number is allowed. A
+reader seeing overlapping copies rejects the pointer instead of reading it, since two
+"copies" sharing blocks provide no redundancy.
+
+**`cksum` and `tag` are distinct fields.** The checksum is computed over the stored (possibly encrypted)
+bytes, so scrubbing and repair from the other copy work without keys. The tag authenticates
+the contents when encryption exists. Unencrypted, the tag is zero and the checksum is the only protection.
+
+**The salt resides in each pointer** (24 bytes), not in a per-transaction salt table. That answers the
+open question in DFS.md: simplest and most robust, no extra structure that can be lost, and the pointer
+still fits in 128 bytes.
+
+## Building for the kernel (`no\_std`)
+
+`dfs` builds without `std` (`--no-default-features`). The kernel's target `x86\_64-unknown-none` lacks
+floating-point registers (soft-float), and `sha2` otherwise selects SIMD variants that cannot compile
+there. Add `--cfg sha2\_backend="soft"` to `RUSTFLAGS`, as CI does. DFS shall according to
+the microkernel's design run in user mode, where SIMD exists, so this applies only to the check build.
+
+## Changes
+
+|Version|Change|
+|-|-|
+|0.1|First draft: label, superblock, block pointer|
+|0.2|Tree nodes: 17-byte key (object, kind, position) instead of `u64`; leaves get `vkind` and values in data blocks (step 7a)|
+|0.3|Files: super entry, inode and chunks on top of the tree (step 7b)|
+|0.4|Directories: buckets `(dir, 3, hash)`, parent `(dir, 4, 0)`, `name\_policy` in super entry, root directory created with the filesystem (step 7c)|
+
+
+
