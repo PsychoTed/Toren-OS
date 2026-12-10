@@ -1,175 +1,175 @@
-# ABI: gränssnittet mellan kärna och användarläge
+# ABI: the interface between kernel and user mode
 
-Status: utkast. Första versionen (ABI v0) byggs i v0.4. Det finns inget stabilitetslöfte före 1.0,
-men varje ändring är medveten, versionerad och står i CHANGELOG.md.
+Status: draft. The first version (ABI v0) is built in v0.4. There is no stability promise before 1.0,
+but every change is intentional, versioned and documented in CHANGELOG.md.
 
-## Principer
+## Principles
 
-1. **Språkneutralt.** Ett program i C, Zig, Go eller assembler ska kunna anropa kärnan utan att känna
-   till Rust. **Rusts interna ABI och typer (`&str`, `Option`, enum med data, `Vec`) används aldrig i
-   gränssnittet.** Allt är heltal med fast storlek, pekare + längd, och strukturer med uttrycklig
-   layout (little-endian, uttrycklig utfyllnad, som `#[repr(C)]` med fasta fält).
-2. **Handtag, inte sökvägar.** Systemanrop tar capability-handtag (`u32`, index i processens tabell).
-3. **Versionerat.** `abi_version()` returnerar (major, minor). Ett systemanrops nummer får aldrig byta
-   betydelse. Ändrat beteende = nytt nummer, det gamla finns kvar eller tas bort i en ny major.
-4. **Felkoder, inte text.** Kärnan returnerar numeriska felkoder och strukturerade händelser.
-   Översättning till språk sker i användarläge (DESIGN.md, i18n).
-5. **Få systemanrop.** Det mesta går via IPC till tjänster. Kärnan har bara det som rör minne,
-   trådar, capabilities, IPC, avbrott och tid.
+1. **Language-neutral.** A program in C, Zig, Go or assembly must be able to call the kernel without knowing
+   Rust. **Rust's internal ABI and types (`&str`, `Option`, enums with data, `Vec`) are never used in
+   the interface.** Everything is fixed-size integers, pointer + length, and structs with explicit
+   layout (little-endian, explicit padding, like `#[repr(C)]` with fixed fields).
+2. **Handles, not paths.** Syscalls take capability handles (`u32`, index into the process's table).
+3. **Versioned.** `abi_version()` returns (major, minor). A syscall's number may never change
+   meaning. Changed behavior = new number, the old one remains or is removed in a new major.
+4. **Error codes, not text.** The kernel returns numeric error codes and structured events.
+   Translation into language happens in user mode (DESIGN.md, i18n).
+5. **Few syscalls.** Most things go via IPC to services. The kernel has only what concerns memory,
+   threads, capabilities, IPC, interrupts and time.
 
-## Anropskonvention
+## Calling convention
 
 | | x86_64 | aarch64 |
 |---|---|---|
-| Instruktion | `syscall` | `svc #0` |
-| Anropsnummer | `rax` | `x8` |
-| Argument 1–6 | `rdi, rsi, rdx, r10, r8, r9` | `x0`–`x5` |
-| Status (0 = ok, annars felkod) | `rax` | `x0` |
-| Returvärde | `rdx` | `x1` |
+| Instruction | `syscall` | `svc #0` |
+| Call number | `rax` | `x8` |
+| Arguments 1–6 | `rdi, rsi, rdx, r10, r8, r9` | `x0`–`x5` |
+| Status (0 = ok, otherwise error code) | `rax` | `x0` |
+| Return value | `rdx` | `x1` |
 
-Status och värde returneras separat, så att ett giltigt värde aldrig kan förväxlas med ett fel.
-Strängar är UTF-8 som (pekare, längd), aldrig nollterminerade.
+Status and value are returned separately, so that a valid value can never be confused with an error.
+Strings are UTF-8 as (pointer, length), never null-terminated.
 
-Ett okänt anropsnummer ger `NOT_SUPPORTED`. På x86_64 skriver processorn över `rcx` och `r11`
-(`syscall`); alla andra register än `rax` och `rdx` är oförändrade efter anropet. Flaggorna IOPL, NT,
-RF och VM kan aldrig sättas av ett program.
+An unknown call number returns `NOT_SUPPORTED`. On x86_64 the processor overwrites `rcx` and `r11`
+(`syscall`); all registers other than `rax` and `rdx` are unchanged after the call. The flags IOPL, NT,
+RF and VM can never be set by a program.
 
-### Start och fel (x86_64, sedan 0.4)
+### Startup and faults (x86_64, since 0.4)
 
-- Programmet startar i 64-bitarsläge på sin ingång med `rsp` = stackens topp (`0x7FFF_FFF0_0000`,
-  16 KiB), alla andra register 0 och avbrott på. Startblocket (nedan) kommer senare.
-- Flyttal och SIMD (x87, SSE, AVX) finns inte än: de ger #NM eller #UD och avslutar processen.
-- Ett undantag i programmet avslutar processen och ger händelsen `USER_FAULT`. Ett systemanrop vars
-  returadress inte ligger i användarhalvan avslutar också processen.
+- The program starts in 64-bit mode at its entry point with `rsp` = top of the stack (`0x7FFF_FFF0_0000`,
+  16 KiB), all other registers 0 and interrupts enabled. The startup block (below) comes later.
+- Floating-point and SIMD (x87, SSE, AVX) do not exist yet: they raise #NM or #UD and terminate the process.
+- An exception in the program terminates the process and emits the event `USER_FAULT`. A syscall whose
+  return address does not lie in the user half also terminates the process.
 
-## Felkoder (stabila nummer)
+## Error codes (stable numbers)
 
-| Kod | Namn | Betydelse |
+| Code | Name | Meaning |
 |---|---|---|
 | 0 | `OK` | |
-| 1 | `INVALID_HANDLE` | Handtaget finns inte i processens tabell |
-| 2 | `CAP_DENIED` | Handtaget saknar rättigheten |
-| 3 | `CAP_REVOKED` | Capabilityn har återkallats |
-| 4 | `NO_MEMORY` | Minnesbudgeten räcker inte |
-| 5 | `INVALID_ARGUMENT` | Felaktigt argument (adress, längd, flagga) |
-| 6 | `WOULD_BLOCK` | Skulle blockera och anropet var icke-blockerande |
-| 7 | `TIMED_OUT` | Tidsgränsen gick ut |
-| 8 | `PEER_DEAD` | Andra sidan i IPC finns inte längre |
-| 9 | `NOT_SUPPORTED` | Finns inte i den här ABI-versionen eller på den här hårdvaran |
-| 10 | `WX_VIOLATION` | Begärd mappning skulle bryta W^X |
+| 1 | `INVALID_HANDLE` | The handle does not exist in the process's table |
+| 2 | `CAP_DENIED` | The handle lacks the permission |
+| 3 | `CAP_REVOKED` | The capability has been revoked |
+| 4 | `NO_MEMORY` | The memory budget is insufficient |
+| 5 | `INVALID_ARGUMENT` | Invalid argument (address, length, flag) |
+| 6 | `WOULD_BLOCK` | Would block and the call was non-blocking |
+| 7 | `TIMED_OUT` | The timeout expired |
+| 8 | `PEER_DEAD` | The other side in IPC no longer exists |
+| 9 | `NOT_SUPPORTED` | Does not exist in this ABI version or on this hardware |
+| 10 | `WX_VIOLATION` | Requested mapping would violate W^X |
 
-Nya koder läggs till i slutet. Nummer återanvänds aldrig.
+New codes are added at the end. Numbers are never reused.
 
-## Strukturerade händelser från kärnan
+## Structured events from the kernel
 
-Kärnan skriver händelser, inte meningar. Format:
+The kernel writes events, not sentences. Format:
 
 ```
-u32 event_id     t.ex. MEMORY_ALLOCATION_FAILED
+u32 event_id     e.g. MEMORY_ALLOCATION_FAILED
 u16 severity     debug, info, warning, error, fatal
 u16 field_count
-u64 timestamp_ns sedan start
-u32 pid          0 = kärnan själv
-fält: (u16 nyckel-id, u8 typ, värde) × field_count
+u64 timestamp_ns since boot
+u32 pid          0 = the kernel itself
+fields: (u16 key-id, u8 type, value) × field_count
 ```
 
-Exempel: `MEMORY_ALLOCATION_FAILED requested=4096 available=1024 pid=1042`. Skalet eller en loggtjänst
-översätter till "Minnesallokeringen misslyckades." på användarens språk. Händelse-ID:n är stabila och
-översätts aldrig. Panikskärmen och tidig boot är undantag: där skriver kärnan själv en minimal text,
-eftersom inga tjänster finns.
+Example: `MEMORY_ALLOCATION_FAILED requested=4096 available=1024 pid=1042`. The shell or a logging service
+translates to "Memory allocation failed." in the user's language. Event IDs are stable and
+never translated. The panic screen and early boot are exceptions: there the kernel itself writes minimal text,
+since no services exist.
 
-### Händelse-ID:n (stabila nummer, sedan 0.3)
+### Event IDs (stable numbers, since 0.3)
 
-Definieras i `kernel/src/event.rs`. Samma regler som felkoderna: nya läggs till i slutet, nummer och
-namn ändras aldrig och återanvänds aldrig.
+Defined in `kernel/src/event.rs`. Same rules as the error codes: new ones are added at the end, numbers and
+names are never changed and never reused.
 
-| ID | Namn | Allvar | Fält |
+| ID | Name | Severity | Fields |
 |---|---|---|---|
 | 1 | `BOOT_COMPLETE` | info | `version`, `mem_free_kib` |
-| 2 | `CPU_EXCEPTION` | fatal | `vector`, `rip`, vid sidfel även `address`, `reason` |
+| 2 | `CPU_EXCEPTION` | fatal | `vector`, `rip`, on page fault also `address`, `reason` |
 | 3 | `KERNEL_PANIC` | fatal | `file`, `line` |
-| 4 | `MEMORY_ALLOCATION_FAILED` | error | `requested`, `available` (byte) |
+| 4 | `MEMORY_ALLOCATION_FAILED` | error | `requested`, `available` (bytes) |
 | 5 | `SELFTEST_FINISHED` | info/error | `passed`, `total` |
 | 6 | `WX_AUDIT_FAILED` | error | `violations` |
 | 7 | `SETTING_CHANGED` | info | `setting`, `value` |
-| 8 | `MEMORY_RECLAIMED` | info, warning (med 0) om en kärna inte hann lämna bootladdarens minne eller parkerades | `reclaimed_kib` |
-| 9 | `SMP_STARTED` | info, warning om färre kärnor startade än som fanns | `cpus`, `expected` |
-| 10 | `USER_FAULT` | warning | `pid`, `vector`, `rip`, vid sidfel även `address`, `reason` (sedan 0.4) |
+| 8 | `MEMORY_RECLAIMED` | info, warning (with 0) if a core did not leave bootloader memory in time or was parked | `reclaimed_kib` |
+| 9 | `SMP_STARTED` | info, warning if fewer cores started than existed | `cpus`, `expected` |
+| 10 | `USER_FAULT` | warning | `pid`, `vector`, `rip`, on page fault also `address`, `reason` (since 0.4) |
 
-Fältnycklar (`u16`): 1 `version`, 2 `mem_free_kib`, 3 `boot_ms` (reserverad), 4 `vector`, 5 `rip`,
+Field keys (`u16`): 1 `version`, 2 `mem_free_kib`, 3 `boot_ms` (reserved), 4 `vector`, 5 `rip`,
 6 `address`, 7 `reason`, 8 `requested`, 9 `available`, 10 `passed`, 11 `total`, 12 `violations`,
 13 `setting`, 14 `value`, 15 `file`, 16 `line`, 17 `reclaimed_kib`, 18 `cpus`, 19 `expected`,
 20 `pid`.
 
-`reason` för sidfel: `stack_guard`, `heap_guard`, `null`, `not_mapped`, `exec_nx`, `write_readonly`,
-`user_access` (kärnan läste eller skrev användarminne, SMAP), `user_exec` (kärnan körde
-användarminne, SMEP), `other`.
+`reason` for page faults: `stack_guard`, `heap_guard`, `null`, `not_mapped`, `exec_nx`, `write_readonly`,
+`user_access` (kernel read or wrote user memory, SMAP), `user_exec` (kernel executed
+user memory, SMEP), `other`.
 
-I 0.3 finns händelserna bara inne i kärnan: en ringbuffert med de senaste 32, som skalet visar med
-`log` (översatt beskrivning + oöversatta fält) och `log --json`. Den binära formen ovan används när
-händelser går över gränsen till användarläge (0.4 och 0.5). JSON-formen:
+In 0.3 events exist only inside the kernel: a ring buffer with the latest 32, which the shell displays with
+`log` (translated description + untranslated fields) and `log --json`. The binary form above is used when
+events cross the boundary to user mode (0.4 and 0.5). JSON form:
 
 ```json
 {"id":2,"event":"CPU_EXCEPTION","severity":"fatal","time_ms":20,"pid":0,
  "fields":{"vector":14,"rip":"0xffffffff8000a1b2","address":"0x10","reason":"null"}}
 ```
 
-Adresser är strängar i hex, eftersom JSON-tal över 2^53 tappar precision i många språk.
+Addresses are strings in hex, since JSON numbers above 2^53 lose precision in many languages.
 
-## Systemanrop i ABI v0 (v0.4)
+## Syscalls in ABI v0 (v0.4)
 
-Status: 0–8 finns sedan 0.4 steg 3 (ABI 0.1). Felaktiga pekare och argument ger alltid en felkod,
-aldrig ett fel i kärnan.
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1). Invalid pointers and arguments always return an error code,
+never a fault in the kernel.
 
-| Nr | Namn | Argument → värde |
+| No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, i dag 0.1 |
-| 1 | `exit` | `code` (32 bitar). Avslutar processen och alla dess trådar. Returnerar aldrig |
-| 2 | `yield` | Lämna CPU:n |
-| 3 | `debug_write` | `ptr`, `len` (högst 4096, UTF-8) → antal byte. `NO_MEMORY` om kärnan inte kan allokera bufferten. Tillfälligt: tas bort när konsolen blir en tjänst |
-| 4 | `mem_map` | `addr`, `len` (sidjusterade, högst 16 MiB), `flags` (bit 0 skrivbart, bit 1 körbart) → antal sidor. Nollställt minne. Skrivbart + körbart ger `WX_VIOLATION`; bara körbart ger `NOT_SUPPORTED` i 0.4. Allt eller inget. Högst 64 MiB per process (`NO_MEMORY`). `NO_MEMORY` också vid minnesbrist, även när en sidtabell inte kan skapas (DOS-034). Kvoten, mappningen och en eventuell återställning sker som en enhet per adressrymd: samtidiga anrop går aldrig tillsammans över gränsen, och ett misslyckat anrop tar bara bort sina egna sidor (DOS-031) |
-| 5 | `mem_unmap` | `addr`, `len` (sidjusterade) → antal borttagna sidor |
-| 6 | `thread_create` | `entry`, `stack` (16-justerad), `arg` (blir `rdi`) → tråd-id. Högst 16 trådar per process; `NO_MEMORY` också när kärnan saknar minne för tråden |
-| 7 | `clock_get` | → monoton tid i nanosekunder sedan start (TSC) |
-| 8 | `thread_exit` | Avslutar den anropande tråden; var den den sista slutar processen med kod 0 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.1 |
+| 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
+| 2 | `yield` | Yield the CPU |
+| 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
+| 4 | `mem_map` | `addr`, `len` (page-aligned, at most 16 MiB), `flags` (bit 0 writable, bit 1 executable) → page count. Zeroed memory. Writable + executable returns `WX_VIOLATION`; executable-only returns `NOT_SUPPORTED` in 0.4. All or nothing. At most 64 MiB per process (`NO_MEMORY`). `NO_MEMORY` also on memory exhaustion, including when a page table cannot be created (DOS-034). Quota, mapping and any rollback happen as one unit per address space: concurrent calls never exceed the limit together, and a failed call removes only its own pages (DOS-031) |
+| 5 | `mem_unmap` | `addr`, `len` (page-aligned) → removed page count |
+| 6 | `thread_create` | `entry`, `stack` (16-aligned), `arg` (becomes `rdi`) → thread id. At most 16 threads per process; `NO_MEMORY` also when the kernel lacks memory for the thread |
+| 7 | `clock_get` | → monotonic time in nanoseconds since boot (TSC) |
+| 8 | `thread_exit` | Terminates the calling thread; if it was the last one, the process exits with code 0 |
 
-v0.5 lägger till `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, `ipc_call`, `ipc_recv`,
+v0.5 adds `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, `ipc_call`, `ipc_recv`,
 `ipc_reply`, `notify_signal`, `notify_wait`.
 
-## Processstart
+## Process startup
 
-En ny process får ett startblock (på en känd adress, beskriven av ett register vid start) med:
-ABI-version, argument (UTF-8), och en tabell över de capabilities föräldern gett den (namn → handtag).
-Ingen global miljö, inga ärvda rättigheter utöver dem.
+A new process receives a startup block (at a known address, described by a register at startup) containing:
+ABI version, arguments (UTF-8), and a table of the capabilities the parent gave it (name → handle).
+No global environment, no inherited permissions beyond those.
 
-## Förberett för personligheter (ADR-0017)
+## Prepared for personalities (ADR-0017)
 
-Krav som ABI:t ska uppfylla från början, så att Linux-personligheten och egna program kan byggas utan
-att kärnan görs om. Beteendet och säkerhetskontraktet är låsta, inte implementationen. Detaljer och
-tidpunkter i [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md):
+Requirements that the ABI shall satisfy from the start, so that the Linux personality and native programs can be built without
+redesigning the kernel. Behavior and security contract are locked, not the implementation. Details and
+timelines in [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md):
 
-1. **Personlighet per process**, bestämd när processen skapas (0 = eget ABI, 1 reserverad för Linux).
-   Den ändrar aldrig processens capabilities.
-2. **Uppanrop** till en hanterare i processen vid fel och reflekterade anrop, med säkerhetskontrakt:
-   validerad kontext vid återgång (aldrig högre privilegier), egen uppanropsstack, tak för nästling,
-   avbrutna anrop med uttrycklig status, begränsad kö per tråd. Utan hanterare avslutas processen som
-   i dag.
-3. **Vänteprimitiv på användaradress** med vänta-på-flera, nycklar i delat minne och absolut tidsgräns.
-4. **Tidssida** (skrivskyddad, TSC-parametrar under sekvensräknare, adress i startblocket).
-   `clock_get` finns kvar som reserv.
-5. **Minnesobjekt** som kan delas och klonas med kopiering-vid-skrivning.
-6. **Trådtillstånd:** FS/GS-bas per tråd via systemanrop (FSGSBASE avstängt tills DOS-029 är löst),
-   XSAVE-område av rätt storlek, reserverad GDT-plats för 32-bitars användarkod.
-7. **Ett väntanrop** för notifieringar, köer och vänteord.
+1. **Per-process personality**, determined when the process is created (0 = native ABI, 1 reserved for Linux).
+   It never alters the process's capabilities.
+2. **Upcalls** to a handler in the process on faults and reflected calls, with security contract:
+   validated context on return (never higher privileges), dedicated upcall stack, nesting ceiling,
+   interrupted calls with explicit status, bounded per-thread queue. Without a handler, the process terminates as
+   today.
+3. **Wait primitive on user address** with wait-on-multiple, keys in shared memory and absolute deadline.
+4. **Time page** (read-only, TSC parameters under sequence counter, address in startup block).
+   `clock_get` remains as fallback.
+5. **Memory objects** that can be shared and cloned with copy-on-write.
+6. **Thread state:** per-thread FS/GS base via syscalls (FSGSBASE disabled until DOS-029 is resolved),
+   XSAVE area of the right size, reserved GDT slot for 32-bit user code.
+7. **One wait call** for notifications, queues and wait words.
 
-Snabbvägar i kärnan för Linux-anrop läggs bara till efter mätningar med prestandasviten (ADR-0017,
-krav 9).
+Fast paths in the kernel for Linux calls are added only after measurements with the performance suite (ADR-0017,
+requirement 9).
 
-## Öppna frågor
+## Open questions
 
-- Ska program anropa kärnan direkt eller alltid via ett litet bibliotek (`libdisruption`)? Förslag:
-  ABI:t är kontraktet, biblioteket är bekvämlighet.
-- Fältnycklarnas registry ligger i dag i `event.rs`. När översättningen flyttar till användarläge
-  (0.5) behövs en fil som både kärna och översättning läser.
-- Hur visas ABI-versionen för Linux-lagret, som har sitt eget ABI (se COMPATIBILITY.md)? Personligheten
-  (ADR-0017) har sin egen tabell, så `abi_version` gäller bara det egna ABI:t.
+- Should programs call the kernel directly or always via a small library (`libdisruption`)? Proposal:
+  the ABI is the contract, the library is convenience.
+- The field keys registry currently resides in `event.rs`. When translation moves to user mode
+  (0.5), a file is needed that both kernel and translation read.
+- How is the ABI version shown for the Linux layer, which has its own ABI (see COMPATIBILITY.md)? The personality
+  (ADR-0017) has its own table, so `abi_version` applies only to the native ABI.
