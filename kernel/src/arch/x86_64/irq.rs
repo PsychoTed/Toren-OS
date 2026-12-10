@@ -75,11 +75,32 @@ pub fn install() {
 }
 
 extern "C" fn dispatch(vector: u64, cs: u64) {
-    use super::smp::{self, count_irq};
     if cs & 3 == 3 {
         super::user::count_user_irq();
     }
-    match vector as u8 {
+    dispatch_acknowledged(vector as u8);
+    // Efter EOI, så att nästa timeravbrott kan komma i den tråd vi byter till.
+    if vector as u8 == VEC_TIMER {
+        #[cfg(feature = "hypervisor")]
+        let deferred = GUEST_IRQ_POLL.load(core::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "hypervisor"))]
+        let deferred = false;
+        if !deferred {
+            crate::sched::on_timer();
+        }
+    }
+    // Avbrottet kom i användarläge: har processen avslutats av en annan
+    // tråd slutar den här tråden här (på sin kärnstack, efter EOI).
+    if cs & 3 == 3 {
+        crate::process::check_killed();
+    }
+}
+
+
+/// Hantera ett redan kvitterat avbrott och avsluta det hos APIC.
+pub(super) fn dispatch_acknowledged(vector: u8) {
+    use super::smp::{self, count_irq};
+    match vector {
         VEC_TIMER => {
             apic::sample_timer_latency();
             count_irq(smp::IRQ_TIMER);
@@ -108,13 +129,20 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
         _ => {}
     }
     apic::eoi();
-    // Efter EOI, så att nästa timeravbrott kan komma i den tråd vi byter till.
-    if vector as u8 == VEC_TIMER {
-        crate::sched::on_timer();
-    }
-    // Avbrottet kom i användarläge: har processen avslutats av en annan
-    // tråd slutar den här tråden här (på sin kärnstack, efter EOI).
-    if cs & 3 == 3 {
-        crate::process::check_killed();
-    }
+}
+
+
+#[cfg(feature = "hypervisor")]
+static GUEST_IRQ_POLL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "hypervisor")]
+pub(super) fn poll_virtual_guest_irq() {
+    use core::sync::atomic::Ordering;
+
+    GUEST_IRQ_POLL.store(true, Ordering::Relaxed);
+    // SAFETY: det interna provet kör på enda aktiva kärnan. SVM har
+    // återställt värden, och vi lämnar tillbaka kontrollen med avbrott av.
+    // Avbrottshanteraren kvitterar avbrottet utan att byta tråd här.
+    unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack, preserves_flags)) };
+    GUEST_IRQ_POLL.store(false, Ordering::Relaxed);
 }

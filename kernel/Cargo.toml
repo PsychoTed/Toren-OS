@@ -10,9 +10,17 @@ name = "kernel"
 test = false
 bench = false
 
+[features]
+hypervisor = ["dep:x86_vcpu", "dep:x86_vlapic"]
+
 [dependencies]
 linked_list_allocator = { version = "0.10", default-features = false }
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_20", "unicode-basic-latin", "unicode-latin-1-supplement", "unicode-specials"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true }
+
+x86_vlapic = { version = "=0.5.4", optional = true }
 
 [profile.dev]
 panic = "abort"

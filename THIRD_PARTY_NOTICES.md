@@ -18,3 +18,11 @@ xorriso (GPL-3.0), the Rust toolchain (MIT OR Apache-2.0), proptest (MIT OR Apac
 The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). Full
 license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).
 
+
+## x86_vcpu (valfritt prototypberoende)
+
+Version 0.7.1, Apache-2.0. Källa: https://crates.io/crates/x86_vcpu/0.7.1.
+Upstream-commit: `d64451917eb513f3737f7366637cd1e8504b0f84`.
+SHA-256 för det publicerade arkivet: `afb2c147b67bf5ad46522480d38b45d84977b47b835a692e8635801d9c7e94e3`.
+Licenstexten finns i `kernel/third_party/x86_vcpu/LICENSE`. Manifestet väljer
+`x86_64` utan dess standardfunktioner och aktiverar `instructions`.
