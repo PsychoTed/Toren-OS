@@ -5,3 +5,4 @@
 - Add a standalone SDL2 window demo for Linux and generated headless event-sequence tests.
 - Share button focus between keyboard and pointer input in the Linux demo.
 - Drive GUI redraws from backend events and resume after buffer release or reconnection.
+- Model early buffer release, scope surface events to their connection, and exercise redraw scheduling with generated event sequences.

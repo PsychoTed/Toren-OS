@@ -72,7 +72,7 @@ fn handle(
             ..
         } => {
             surface.set_visible(false);
-            demo.surface_event(toren_gui::Event::Hidden);
+            demo.surface_event(surface.generation(), toren_gui::Event::Hidden);
         }
         Event::Window {
             win_event: WindowEvent::FocusLost,
@@ -152,7 +152,7 @@ fn redraw(
     started: Instant,
 ) -> io::Result<bool> {
     if let Some(event) = surface.draw_next() {
-        demo.surface_event(event);
+        demo.surface_event(surface.generation(), event);
     }
     let Some(frame) = demo.draw_scheduled(surface).map_err(gui_error)? else {
         return Ok(false);
@@ -175,14 +175,20 @@ fn redraw(
             canvas.present();
             let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             if let Some(event) = surface.present(frame, elapsed).map_err(gui_error)? {
-                demo.surface_event(event);
+                demo.surface_event(surface.generation(), event);
             }
         }
         Err(_) => {
-            demo.surface_event(surface.discard(frame).map_err(gui_error)?);
+            demo.surface_event(
+                surface.generation(),
+                surface.discard(frame).map_err(gui_error)?,
+            );
         }
     }
-    demo.surface_event(surface.release(frame).map_err(gui_error)?);
+    demo.surface_event(
+        surface.generation(),
+        surface.release(frame).map_err(gui_error)?,
+    );
     uploaded.map_err(host_error)?;
     Ok(true)
 }

@@ -9,12 +9,12 @@ mod ui;
 
 pub use ui::{Action, Demo, Key, Locale, Message, SemanticNode, SemanticWindow, Theme};
 
-/// Opaque, surface-local identifier for one buffer submission.
+/// Opaque, process-unique identifier for one buffer submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameId(u64);
 
 impl FrameId {
-    /// Backends must allocate a fresh identifier for each submission.
+    /// Client backends must allocate a fresh ID that survives surface replacement.
     pub const fn new(id: u64) -> Self {
         Self(id)
     }
@@ -25,9 +25,15 @@ pub enum Error {
     InvalidSize,
     InvalidFrame,
     OutOfMemory,
-    /// Wait for a release notification before asking for another buffer.
-    WouldBlockOnRelease,
+    WouldBlock(WakeOn),
     PeerDead,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WakeOn {
+    SurfaceRelease,
+    /// A client-budget notification, potentially caused by another surface.
+    ClientBudget,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,6 +86,8 @@ pub struct Frame<'a> {
 pub enum Event {
     /// A replacement surface is ready after peer loss.
     Connected,
+    /// The backend emits an initial request when a connection is established
+    /// and another when a hidden surface becomes visible, without a prior commit.
     DrawNext,
     Hidden,
     Presented {
@@ -88,6 +96,7 @@ pub enum Event {
     },
     Discarded(FrameId),
     Released(FrameId),
+    ClientBudgetAvailable,
     PeerDead,
 }
 

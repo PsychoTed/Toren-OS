@@ -1,20 +1,33 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use proptest::prelude::*;
-use toren_gui::{Action, Demo, Error, Event, Key, Locale, Size, Theme, headless::Headless};
+use toren_gui::{Action, Demo, Event, FrameId, Key, Locale, Size, Theme, headless::Headless};
+
+const SIZE: Size = Size {
+    width: 192,
+    height: 80,
+};
+
+struct Submission {
+    id: FrameId,
+    outcome: bool,
+    released: bool,
+}
 
 proptest! {
     #[test]
-    fn focus_and_outstanding_frames_survive_event_sequences(
-        steps in prop::collection::vec(0_u8..10, 1..96),
+    fn scheduled_frames_survive_event_sequences(
+        steps in prop::collection::vec((0_u8..13, any::<usize>()), 1..96),
     ) {
         let mut demo = Demo::new(Locale::English, Theme::default());
-        let mut surface = Headless::new(Size { width: 192, height: 80 }).unwrap();
-        let mut held = Vec::new();
-        let mut issued = Vec::new();
+        let mut surface = Headless::new(SIZE).unwrap();
+        let mut pending: Vec<Submission> = Vec::new();
         let mut focused = 0;
         let mut visible = true;
-        for step in steps {
+        let mut credit = false;
+        let mut last_pixels = Vec::new();
+        for (step, pick) in steps {
+            let generation = surface.generation();
             match step {
                 0 | 1 => {
                     let key = if step == 0 { Key::Tab } else { Key::ShiftTab };
@@ -23,55 +36,93 @@ proptest! {
                 }
                 2 | 3 => {
                     let key = if step == 2 { Key::Enter } else { Key::Space };
-                    let expected = [Action::Accept, Action::Cancel][focused];
-                    prop_assert_eq!(demo.key(key), Some(expected));
+                    prop_assert_eq!(demo.key(key), Some([Action::Accept, Action::Cancel][focused]));
                 }
                 4 => {
-                    visible = !visible;
-                    surface.set_visible(visible);
+                    visible = false;
+                    credit = false;
+                    surface.set_visible(false);
+                    demo.surface_event(generation, Event::Hidden);
                 }
-                5 if visible => {
-                    demo.invalidate();
-                    if held.len() == 2 {
-                        prop_assert_eq!(demo.draw(&mut surface), Err(Error::WouldBlockOnRelease));
-                    } else {
-                        let id = demo.draw(&mut surface).unwrap().unwrap();
-                        prop_assert!(!issued.contains(&id));
-                        issued.push(id);
-                        held.push(id);
-                        prop_assert_eq!(surface.present(id, 0), Ok(None));
-                        prop_assert_eq!(surface.pixels(id), Err(Error::InvalidFrame));
-                    }
-                }
-                6 | 7 if !held.is_empty() => {
-                    let id = held.remove(0);
-                    if step == 6 && visible {
-                        surface.signal_acquire(id).unwrap();
-                        prop_assert_eq!(
-                            surface.present(id, 1),
-                            Ok(Some(Event::Presented { id, monotonic_ns: 1 }))
-                        );
-                    } else {
-                        prop_assert_eq!(surface.discard(id), Ok(Event::Discarded(id)));
-                    }
-                    prop_assert_eq!(surface.release(id), Ok(Event::Released(id)));
-                    prop_assert_eq!(surface.release(id), Err(Error::InvalidFrame));
-                }
-                8 => {
-                    prop_assert_eq!(surface.disconnect(), Ok(Event::PeerDead));
-                    surface.reconnect().unwrap();
-                    for id in held.drain(..) {
-                        prop_assert_eq!(surface.pixels(id), Err(Error::InvalidFrame));
-                    }
+                5 => {
                     visible = true;
-                    demo.invalidate();
+                    credit = true;
+                    surface.set_visible(true);
+                    demo.surface_event(generation, surface.draw_next().unwrap());
+                }
+                6 if visible => {
+                    credit = true;
+                    demo.surface_event(generation, surface.draw_next().unwrap());
+                }
+                7..=9 if !pending.is_empty() => {
+                    let index = pick % pending.len();
+                    let frame = &mut pending[index];
+                    if step == 7 && !frame.released {
+                        demo.surface_event(generation, surface.release(frame.id).unwrap());
+                        frame.released = true;
+                    } else if step == 8 && !frame.outcome && visible {
+                        let outcome = surface.present(frame.id, 0).unwrap().unwrap();
+                        demo.surface_event(generation, outcome);
+                        frame.outcome = true;
+                    } else if step == 9 && !frame.outcome {
+                        demo.surface_event(generation, surface.discard(frame.id).unwrap());
+                        frame.outcome = true;
+                    }
+                    if frame.outcome && frame.released {
+                        pending.swap_remove(index);
+                    }
+                }
+                10 => {
+                    demo.surface_event(generation, surface.disconnect().unwrap());
+                    let connected = surface.reconnect().unwrap();
+                    demo.surface_event(surface.generation(), connected);
+                    pending.clear();
+                    last_pixels.clear();
+                    visible = true;
+                    credit = false;
+                }
+                11 | 12 if generation > 0 => {
+                    let stale = if step == 11 { Event::Hidden } else { Event::DrawNext };
+                    demo.surface_event(generation - 1, stale);
                 }
                 _ => {}
             }
-            prop_assert_eq!(surface.draw_next(), visible.then_some(Event::DrawNext));
+            if let Some(id) = demo.draw_scheduled(&mut surface).unwrap() {
+                prop_assert!(visible && credit);
+                prop_assert!(!pending.iter().any(|frame| frame.id == id));
+                credit = false;
+                surface.signal_acquire(id).unwrap();
+                last_pixels = surface.pixels(id).unwrap().to_vec();
+                pending.push(Submission { id, outcome: false, released: false });
+            }
             let buttons = demo.semantic_tree().buttons;
             prop_assert!(buttons[focused].focused);
             prop_assert!(!buttons[focused ^ 1].focused);
         }
+
+        surface.set_visible(true);
+        let generation = surface.generation();
+        for frame in pending {
+            if !frame.outcome {
+                demo.surface_event(generation, surface.present(frame.id, 0).unwrap().unwrap());
+            }
+            if !frame.released {
+                demo.surface_event(generation, surface.release(frame.id).unwrap());
+            }
+        }
+        demo.surface_event(generation, surface.draw_next().unwrap());
+        if let Some(id) = demo.draw_scheduled(&mut surface).unwrap() {
+            surface.signal_acquire(id).unwrap();
+            last_pixels = surface.pixels(id).unwrap().to_vec();
+        }
+        let mut reference = Demo::new(Locale::English, Theme::default());
+        let mut reference_surface = Headless::new(SIZE).unwrap();
+        if focused == 1 {
+            reference.key(Key::Tab);
+        }
+        let id = reference.draw(&mut reference_surface).unwrap().unwrap();
+        reference_surface.signal_acquire(id).unwrap();
+        prop_assert_eq!(last_pixels.as_slice(), reference_surface.pixels(id).unwrap());
+        prop_assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
     }
 }

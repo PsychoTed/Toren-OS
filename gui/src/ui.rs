@@ -2,7 +2,7 @@
 
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 
-use crate::{Damage, Error, Event, Frame, FrameId, Surface};
+use crate::{Damage, Error, Event, Frame, FrameId, Surface, WakeOn};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Locale {
@@ -94,7 +94,8 @@ pub struct Demo {
     dirty: bool,
     connected: bool,
     draw_requested: bool,
-    waiting_for_release: bool,
+    waiting: Option<WakeOn>,
+    generation: u64,
     latest_submission: Option<FrameId>,
 }
 
@@ -131,7 +132,8 @@ impl Demo {
             dirty: true,
             connected: true,
             draw_requested: false,
-            waiting_for_release: false,
+            waiting: None,
+            generation: 0,
             latest_submission: None,
         }
     }
@@ -189,19 +191,32 @@ impl Demo {
     }
 
     /// Handle an event from the current surface connection.
-    /// The backend must drain old connection events before delivering Connected.
-    pub fn surface_event(&mut self, event: Event) {
-        match event {
-            Event::Connected if !self.connected => {
+    /// Tag events at their source endpoint. Generation zero is the first
+    /// connection. The replacement connection uses a strictly higher generation.
+    pub fn surface_event(&mut self, generation: u64, event: Event) {
+        if event == Event::Connected {
+            if generation > self.generation {
+                self.lose_surface();
+                self.generation = generation;
                 self.connected = true;
-                self.invalidate();
             }
+            return;
+        }
+        if generation != self.generation || !self.connected {
+            return;
+        }
+        match event {
             Event::DrawNext if self.connected => self.draw_requested = true,
             Event::Hidden => {
                 self.draw_requested = false;
                 self.cancel_pointer();
             }
-            Event::Released(_) => self.waiting_for_release = false,
+            Event::Released(_) if self.waiting == Some(WakeOn::SurfaceRelease) => {
+                self.waiting = None
+            }
+            Event::ClientBudgetAvailable if self.waiting == Some(WakeOn::ClientBudget) => {
+                self.waiting = None
+            }
             Event::Discarded(id) if self.latest_submission == Some(id) => {
                 self.latest_submission = None;
                 self.invalidate();
@@ -209,21 +224,23 @@ impl Demo {
             Event::Presented { id, .. } if self.latest_submission == Some(id) => {
                 self.latest_submission = None;
             }
-            Event::PeerDead => {
-                self.connected = false;
-                self.draw_requested = false;
-                self.waiting_for_release = false;
-                self.latest_submission = None;
-                self.cancel_pointer();
-                self.invalidate();
-            }
+            Event::PeerDead => self.lose_surface(),
             _ => {}
         }
     }
 
+    fn lose_surface(&mut self) {
+        self.connected = false;
+        self.draw_requested = false;
+        self.waiting = None;
+        self.latest_submission = None;
+        self.cancel_pointer();
+        self.invalidate();
+    }
+
     /// Drive drawing from backend events. Busy or disconnected surfaces stay idle.
     pub fn draw_scheduled(&mut self, surface: &mut impl Surface) -> Result<Option<FrameId>, Error> {
-        if !self.draw_requested || self.waiting_for_release {
+        if !self.draw_requested || self.waiting.is_some() {
             return Ok(None);
         }
 
@@ -233,12 +250,12 @@ impl Demo {
                 self.latest_submission = Some(id);
                 Ok(Some(id))
             }
-            Err(Error::WouldBlockOnRelease) => {
-                self.waiting_for_release = true;
+            Err(Error::WouldBlock(wake)) => {
+                self.waiting = Some(wake);
                 Ok(None)
             }
             Err(Error::PeerDead) => {
-                self.surface_event(Event::PeerDead);
+                self.lose_surface();
                 Ok(None)
             }
             result => result,

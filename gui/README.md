@@ -21,15 +21,21 @@ the other buffer. When both buffers are held, the client waits for a release.
 The headless surface models one client and one surface. Its two buffers are
 allocated at creation and no submitted buffer can be reused before release or
 peer loss. Present and discard are exclusive terminal outcomes for a submission.
-Release is a separate event. The headless driver controls when these events arrive.
-Frame identifiers stay distinct across reconnection within the same surface.
+Release is a separate event. The headless driver can copy a ready frame,
+release its buffer, then report the outcome after the buffer has been reused.
+The client backend allocates frame IDs that are unique for the process
+lifetime and tags events at their source with a connection generation.
+
 The Linux demo and the scheduled headless tests use `Demo::surface_event`
-and `Demo::draw_scheduled`. After a draw request, buffer pressure pauses
-submission until a release notification. Input can still update focus, and
-the next submission draws the latest state. An older frame's discard does
-not invalidate a newer submission. Peer loss clears old draw requests and
-pending clicks. A replacement connection needs a fresh draw request before
-the application redraws.
+and `Demo::draw_scheduled`. The backend sends an initial draw request when
+a connection is established and when a hidden surface becomes visible.
+Each request can produce one submission. If the surface is waiting for a
+buffer, a release can wake it. A client-wide budget wait requires a budget
+notification. Input can continue updating focus in either case.
+
+Peer loss clears old draw requests and pending clicks. An older frame's
+discard leaves a newer submission intact. Events from earlier connection
+generations cannot alter the replacement surface.
 
 ## Linux window demo
 
@@ -43,14 +49,16 @@ SDL_VIDEODRIVER=offscreen cargo test --locked --manifest-path gui/linux/Cargo.to
 
 Tab and Shift+Tab move focus. Enter or Space prints the focused button's
 action to the terminal. Clicking a button moves focus to it and activates it
-when the left button is released inside it. The demo uses the same UI and buffer lifecycle as
-the headless tests, copying committed pixels into an SDL texture before
-releasing the buffer. Its presentation timestamp records the return from
+when the left button is released inside it. The demo uses the same UI and
+scheduler as the headless tests. Its SDL adapter copies committed pixels into
+a texture, presents, and releases synchronously. The headless backend covers
+pressure, delayed releases, discarded frames and peer recovery. Exercising
+those asynchronous cases through the Linux window adapter remains open. Its presentation timestamp records the return from
 SDL's present call. SDL does not provide a scanout timestamp here.
 Minimizing suppresses drawing until the window is restored.
 
-The headless suite also generates sequences of keyboard and surface events,
-including buffer pressure and peer recovery. The Toren IPC backend and
+The headless suite generates keyboard and surface events through the scheduler
+and checks the resulting pixels against a fresh render with the same focus. The Toren IPC backend and
 fuzzing of its wire format depend on the user-mode IPC interface.
 
 The `gui` GitHub Actions workflow runs the host tests, the SDL offscreen
