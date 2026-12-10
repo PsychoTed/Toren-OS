@@ -9,7 +9,7 @@ use sdl2::{
     pixels::PixelFormatEnum,
     render::{Texture, WindowCanvas},
 };
-use toren_gui::{Action, Demo, Key, Locale, Message, Size, Theme, headless::Headless};
+use toren_gui::{Action, Demo, FrameId, Key, Locale, Message, Size, Theme, headless::Headless};
 
 const WIDTH: u32 = 192;
 const HEIGHT: u32 = 80;
@@ -158,17 +158,10 @@ fn redraw(
         return Ok(false);
     };
     surface.signal_acquire(frame).map_err(gui_error)?;
-    let pixels = surface.pixels(frame).map_err(gui_error)?;
-    let uploaded = upload_frame(canvas, texture, pixels);
-    match uploaded {
-        Ok(()) => {
-            canvas.present();
-            let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            if let Some(event) = surface.present(frame, elapsed).map_err(gui_error)? {
-                demo.surface_event(surface.generation(), event);
-            }
-        }
-        Err(_) => {
+    let outcome = present_frame(surface, frame, canvas, texture, started, |_| Ok(()));
+    match &outcome {
+        Ok(Some(event)) => demo.surface_event(surface.generation(), *event),
+        Ok(None) | Err(_) => {
             demo.surface_event(
                 surface.generation(),
                 surface.discard(frame).map_err(gui_error)?,
@@ -179,8 +172,28 @@ fn redraw(
         surface.generation(),
         surface.release(frame).map_err(gui_error)?,
     );
-    uploaded.map_err(host_error)?;
-    Ok(true)
+    outcome.map(|event| event.is_some())
+}
+
+fn present_frame(
+    surface: &mut Headless,
+    frame: FrameId,
+    canvas: &mut WindowCanvas,
+    texture: &mut Texture<'_>,
+    started: Instant,
+    before_present: impl FnOnce(&mut WindowCanvas) -> io::Result<()>,
+) -> io::Result<Option<toren_gui::Event>> {
+    if surface.draw_next().is_none() {
+        return surface.present(frame, 0).map_err(gui_error);
+    }
+    let Ok(pixels) = surface.pixels(frame) else {
+        return surface.present(frame, 0).map_err(gui_error);
+    };
+    upload_frame(canvas, texture, pixels).map_err(host_error)?;
+    before_present(canvas)?;
+    canvas.present();
+    let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    surface.present(frame, elapsed).map_err(gui_error)
 }
 
 fn upload_frame(
@@ -243,29 +256,31 @@ mod tests {
         }
 
         fn present(&mut self, frame: toren_gui::FrameId) -> Option<toren_gui::Event> {
-            if self.surface.draw_next().is_none() {
-                return self.surface.present(frame, 0).unwrap();
-            }
-            let Ok(pixels) = self.surface.pixels(frame) else {
-                return self.surface.present(frame, 0).unwrap();
-            };
             let canvas = self.canvas.as_mut().unwrap();
             let creator = canvas.texture_creator();
             let mut texture = creator
                 .create_texture_streaming(PixelFormatEnum::RGBA32, WIDTH, HEIGHT)
                 .unwrap();
-            upload_frame(canvas, &mut texture, pixels).unwrap();
-            // The SDL back buffer is undefined after present, so inspect it before the swap.
-            self.displayed = Some(
-                canvas
-                    .read_pixels(None, PixelFormatEnum::RGBA32)
-                    .unwrap()
-                    .as_chunks::<4>()
-                    .0
-                    .to_vec(),
-            );
-            canvas.present();
-            self.surface.present(frame, 0).unwrap()
+            present_frame(
+                &mut self.surface,
+                frame,
+                canvas,
+                &mut texture,
+                Instant::now(),
+                |canvas| {
+                    // SDL invalidates the back buffer after present.
+                    self.displayed = Some(
+                        canvas
+                            .read_pixels(None, PixelFormatEnum::RGBA32)
+                            .map_err(host_error)?
+                            .as_chunks::<4>()
+                            .0
+                            .to_vec(),
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap()
         }
 
         fn displayed(&self) -> Option<&[[u8; 4]]> {

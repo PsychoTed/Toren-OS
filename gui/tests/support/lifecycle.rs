@@ -70,6 +70,8 @@ pub fn run(driver: &mut impl Driver) {
     assert_eq!(demo.draw_scheduled(driver.surface()), Ok(None));
     deliver(driver, &mut demo, release);
     let replacement = submit(driver, &mut demo);
+    // The replacement reuses the client slot. The copied first frame can still
+    // be displayed because the replacement has been submitted but not presented.
     let outcome = driver.present(first).unwrap();
     deliver(driver, &mut demo, outcome);
     assert_eq!(driver.displayed(), Some(first_focus.as_slice()));
