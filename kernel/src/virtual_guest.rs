@@ -28,13 +28,16 @@ fn program(format: X86NestedPagingFormat) -> [u8; 9] {
 
 // x87: ladda 1, vänta tillräckligt länge för ett värdavbrott och
 // lämna sedan tillbaka samma kontrollvärde som det korta provet.
-const LONG_PROGRAM: [u8; 21] = [
-    0xd9, 0xe8,                         // fld1
-    0x66, 0xb9, 0x00, 0x00, 0x00, 0x08, // mov ecx, 0x08000000
-    0x66, 0x49, 0x75, 0xfc,             // dec ecx; jnz tillbaka
-    0x66, 0xb8, 0x4e, 0x52, 0x4f, 0x54, // mov eax, GUEST_RESULT
-    0x0f, 0x01, 0xc1,                   // vmcall
-];
+fn long_program(format: X86NestedPagingFormat) -> [u8; 21] {
+    let mut image = [0; 21];
+    image[..12].copy_from_slice(&[
+        0xd9, 0xe8,                         // fld1
+        0x66, 0xb9, 0x00, 0x00, 0x00, 0x08, // mov ecx, 0x08000000
+        0x66, 0x49, 0x75, 0xfc,             // dec ecx; jnz tillbaka
+    ]);
+    image[12..].copy_from_slice(&program(format));
+    image
+}
 
 fn table_flags(format: X86NestedPagingFormat, leaf: bool) -> u64 {
     match (format, leaf) {

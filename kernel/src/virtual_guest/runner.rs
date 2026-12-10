@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
-use super::{GUEST_RESULT, GuestMemory, LONG_PROGRAM, frame, phys_to_virt};
+use super::{GUEST_RESULT, GuestMemory, frame, long_program, phys_to_virt};
 use x86_vcpu::{
     X86GuestPhysAddr, X86HostOps, X86HostPhysAddr, X86HostVirtAddr, X86NestedPagingConfig,
     X86NestedPagingFormat, X86PerCpuState, X86Vcpu, X86VcpuError, X86VcpuResult,
@@ -18,11 +18,15 @@ struct Host;
 static APIC_FRAME: AtomicU64 = AtomicU64::new(0);
 static DEFER_HOST_IRQ: AtomicBool = AtomicBool::new(false);
 static HOST_IRQ: AtomicU16 = AtomicU16::new(256);
+static HOST_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn finish_host_irq() {
     DEFER_HOST_IRQ.store(false, Ordering::Relaxed);
     if let Ok(vector) = u8::try_from(HOST_IRQ.swap(256, Ordering::Relaxed)) {
         crate::arch::virtual_guest_host_irq(vector);
+    }
+    if HOST_IRQ_PENDING.swap(false, Ordering::Relaxed) {
+        crate::arch::virtual_guest_poll_host_irq();
     }
 }
 
@@ -113,7 +117,13 @@ impl X86HostOps for Host {
     }
 
     fn service_pending_host_interrupt() {
-        crate::arch::virtual_guest_poll_host_irq();
+        if DEFER_HOST_IRQ.load(Ordering::Relaxed) {
+            // SVM leaves the IRQ pending. Keep interrupts disabled until the
+            // wrapper has restored the host registers, then let APIC deliver it.
+            HOST_IRQ_PENDING.store(true, Ordering::Relaxed);
+        } else {
+            crate::arch::virtual_guest_poll_host_irq();
+        }
     }
 
     fn dispatch_acknowledged_host_interrupt(vector: u8) {
@@ -168,9 +178,6 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
     }
 
     if extended {
-        if format != X86NestedPagingFormat::Ept {
-            return check_stage("extended_requires_vmx", Err(X86VcpuError::Unsupported));
-        }
         let features = core::arch::x86_64::__cpuid(1).edx;
         const LEGACY_FPU: u32 = (1 << 0) | (1 << 24) | (1 << 25);
         if features & LEGACY_FPU != LEGACY_FPU {
@@ -218,7 +225,7 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
     let memory = check_stage(
         "guest_memory_alloc",
         if let Some(probe) = probe { GuestMemory::with_program(format, probe.program()) }
-        else if extended { GuestMemory::with_program(format, &LONG_PROGRAM) }
+        else if extended { GuestMemory::with_program(format, &long_program(format)) }
         else { GuestMemory::new(format) }.ok_or(X86VcpuError::NoMemory),
     )?;
     if !memory.check() {
