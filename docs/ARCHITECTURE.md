@@ -58,17 +58,17 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 
 |Area|Decision|Details|
 |-|-|-|
-|Kernel model|Microkernel. Drivers, filesystem, network, graphics in user mode. **No loadable modules in ring 0**|[ADR-0003](adr/0003-mikrokarna.md)|
+|Kernel model|Microkernel. Drivers, filesystem, network, graphics in user mode. **No loadable modules in ring 0**|[ADR-0003](adr/0003-microkernel.md)|
 |Authorization|Capabilities, no global paths, no root. The kernel holds permissions and revocation, services hold richer policy|[CAPABILITIES.md](CAPABILITIES.md)|
 |ABI|Versioned, language-neutral, not Rust's internal ABI|[ABI.md](ABI.md)|
 |Memory|Pools with properties (also cost, bandwidth, DMA addressability, per-device visibility), buddy + slab, W^X without exception in the kernel|[MEMORY.md](MEMORY.md)|
 |Filesystem|Own CoW filesystem (DFS) as a separate library, tested on Linux before integration. Open format, `dfs-recovery`|[DFS.md](DFS.md)|
 |Disk encryption|Per-block AEAD with per-transaction derived keys. AES-256-GCM-SIV is evaluated against AES-256-GCM|[CRYPTO.md](CRYPTO.md), [DFS.md](DFS.md)|
-|Signatures|**SLH-DSA-SHA2-256s + ML-DSA-87**, both must verify, for root, boot and updates (stateless, LMS was rejected)|[CRYPTO.md](CRYPTO.md), [ADR-0009](adr/0009-kvantsaker-kryptografi.md)|
+|Signatures|**SLH-DSA-SHA2-256s + ML-DSA-87**, both must verify, for root, boot and updates (stateless, LMS was rejected)|[CRYPTO.md](CRYPTO.md), [ADR-0009](adr/0009-post-quantum-cryptography.md)|
 |Crypto agility|Requirement. Algorithm ID and version in every format|[CRYPTO.md](CRYPTO.md)|
 |System volume|Read-only, Merkle-verified, A/B with automatic rollback|[BOOT.md](BOOT.md)|
 |Ownership|User, Administrator, System Owner|[IDENTITY.md](IDENTITY.md)|
-|License|MIT OR Apache-2.0|[ADR-0008](adr/0008-licens.md)|
+|License|MIT OR Apache-2.0|[ADR-0008](adr/0008-license.md)|
 
 ## The microkernel in brief
 
@@ -126,7 +126,7 @@ The lock is held *across* the thread switch and released by the thread taking ov
 `on\_cpu` until then, so no other core can select it or free its stack before registers are
 saved. `reap` double-checks against all cores' current and previous thread. Per-CPU queues come
 when a single lock becomes a bottleneck.
-* **Real-time (goal,** [**ADR-0018**](adr/0018-realtid-och-ljud.md)**):** the scheduler lacks priorities today,
+* **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** the scheduler lacks priorities today,
 but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,
 later reservation per period) and priority inheritance in 0.5, and high-resolution one-shot timers, affinity
 and locked memory in 0.6. No work with interrupts disabled or under the scheduler's lock may have

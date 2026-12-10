@@ -45,8 +45,8 @@ not when the code "works on my machine".
 
 |Investigation|Before|Questions|
 |-|-|-|
-|**GPU strategy** ([ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md))|0.12|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform|
-|**Audio** ([ADR-0018](adr/0018-realtid-och-ljud.md))|0.14|Ableton Live and plugins in current Wine, the ASIO interface and its license, reusable UAC2 and MIDI drivers, clock domains with multiple sound cards|
+|**GPU strategy** ([ADR-0017](adr/0017-personalities-and-abi-preparations.md))|0.12|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform|
+|**Audio** ([ADR-0018](adr/0018-realtime-and-audio.md))|0.14|Ableton Live and plugins in current Wine, the ASIO interface and its license, reusable UAC2 and MIDI drivers, clock domains with multiple sound cards|
 
 ## Open questions
 

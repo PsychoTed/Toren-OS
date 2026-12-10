@@ -1,6 +1,6 @@
 # ADR-0007: W^X without exception in the kernel, double mapping for JIT
 
-- **Status:** Superseded by [ADR-0015](0015-fysisk-wx.md)
+- **Status:** Superseded by [ADR-0015](0015-physical-wx.md)
 - **Type:** Security policy
 - **Date:** 2026-12-08 (v0.2)
 

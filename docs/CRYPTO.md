@@ -2,7 +2,7 @@
 
 Status: decision and design, nothing implemented. The disk format that uses this is stated in [DFS.md](DFS.md),
 the boot chain in [BOOT.md](BOOT.md). The decision on algorithms has its own ADR:
-[ADR-0009](adr/0009-kvantsaker-kryptografi.md).
+[ADR-0009](adr/0009-post-quantum-cryptography.md).
 
 ## Status December 2026 (fact check)
 

@@ -146,7 +146,7 @@ No global environment, no inherited permissions beyond those.
 
 Requirements that the ABI shall satisfy from the start, so that the Linux personality and native programs can be built without
 redesigning the kernel. Behavior and security contract are locked, not the implementation. Details and
-timelines in [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md):
+timelines in [ADR-0017](adr/0017-personalities-and-abi-preparations.md):
 
 1. **Per-process personality**, determined when the process is created (0 = native ABI, 1 reserved for Linux).
    It never alters the process's capabilities.
