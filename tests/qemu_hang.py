@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Vid tidsgräns: hämta varje processorkärnas register från QEMU:s monitor
-och visa var kärnan står (RIP och funktion), så att en hängning i CI går att
-förstå utan omkörning.
+"""At a timeout: fetch every CPU core's registers from the QEMU monitor and
+show where the kernel is (RIP and function), so a hang in CI can be
+understood without a re-run.
 
-Användning: qemu_hang.py <monitor-socket> <seriell-logg> <kärnans-ELF>
-Kärnan är KASLR-förskjuten; testläget skriver adressen till `exception`
-(`TEST: kaslr exception=0x...`), och skillnaden mot ELF-filens symbol ger
-förskjutningen.
+Usage: qemu_hang.py <monitor-socket> <serial-log> <kernel-ELF>
+The kernel is KASLR-shifted; test mode prints the address of `exception`
+(`TEST: kaslr exception=0x...`), and the difference to the ELF file's symbol
+gives the shift.
 """
 import re
 import socket
@@ -16,9 +16,9 @@ import time
 
 
 def monitor(path, cmd, cpus_wanted=None, limit=15):
-    """Skicka `cmd` och läs svaret. Med alla kärnor snurrande i TCG på få
-    värdkärnor kan monitorn svara långsamt (den behöver QEMU:s globala lås),
-    så vänta upp till `limit` s, eller tills sista kärnans register kommit."""
+    """Send `cmd` and read the reply. With all cores spinning in TCG on few
+    host cores the monitor can answer slowly (it needs QEMU's global lock),
+    so wait up to `limit` s, or until the last core's registers arrived."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(1)
     s.connect(path)
@@ -69,7 +69,7 @@ def main():
         print(f"cpu{c.group(1)} rip={r:#x} rflags={fl.group(1) if fl else '?'} hlt={hlt.group(1) if hlt else '?'} {where}")
         printed += 1
     if printed == 0:
-        print(f"inga register från monitorn (kärnor: {cpus}, {len(regs)} byte svar): {regs[-300:]!r}")
+        print(f"no registers from the monitor (cores: {cpus}, {len(regs)} bytes of reply): {regs[-300:]!r}")
 
 
 if __name__ == "__main__":

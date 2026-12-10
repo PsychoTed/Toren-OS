@@ -1,13 +1,12 @@
-### DFS: filer (steg 7b)
-- **Format v0.3:** filer ovanpå trädet. Huvudpost `(0, 0, 0)` med nästa objektnummer, inod
-  `(obj, 1, 0)` (typ, styckstorlek, länkar, storlek, tider) och innehåll i stycken
-  `(obj, 2, pos)`. Beskrivet i DFS_FORMAT.md "Filer".
-- `dfs::fs::Fs`: skapa fil, läsa, skriva, korta av, ta bort objekt, `stat`. Styckstorlek per fil
-  4–128 KiB (standard 128 KiB), som `recordsize` i ZFS. Hål och stycken med bara nollor lagras
-  inte, små stycken ligger i lövet. Tiden sätts av anroparen (`set_time`), ingen klocka i
-  biblioteket.
-- `Tree::range_keys`: nycklar i ett intervall utan att läsa datablock (borttagning och avkortning
-  läser inte filens data).
-- Tester i `tests/fs.rs` (modell, strömavbrott vid varje anrop, manipulerade inoder, byte-layout)
-  och fuzzmålet `fs_ops`. Skrivförstärkning för en fil på 16 MiB: sekventiellt 1,03x, slumpade
-  4 KiB-skrivningar 31x med 128 KiB-stycken och 4,8x med 4 KiB-stycken.
+### TFS: files (step 7b)
+- **Format v0.3:** files on top of the tree. Header entry `(0, 0, 0)` with the next object number,
+  inode `(obj, 1, 0)` (type, chunk size, links, size, times) and contents in chunks `(obj, 2, pos)`.
+  Described in TFS_FORMAT.md "Files".
+- `tfs::fs::Fs`: create file, read, write, truncate, remove object, `stat`. Chunk size per file
+  4–128 KiB (default 128 KiB), like `recordsize` in ZFS. Holes and all-zero chunks are not stored,
+  small chunks live in the leaf. The time is set by the caller (`set_time`), no clock in the library.
+- `Tree::range_keys`: keys in a range without reading data blocks (removal and truncation don't read
+  the file's data).
+- Tests in `tests/fs.rs` (model, power loss at every call, tampered inodes, byte layout) and the fuzz
+  target `fs_ops`. Write amplification for a 16 MiB file: sequential 1.03x, random 4 KiB writes 31x
+  with 128 KiB chunks and 4.8x with 4 KiB chunks.

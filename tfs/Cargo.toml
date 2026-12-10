@@ -1,0 +1,28 @@
+[package]
+name = "tfs"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"
+description = "TFS: Toren File System, separate library (no_std + alloc, std mode for Linux)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["std"]
+# std-läge: felsökning och tester på Linux. Kärnan i biblioteket kräver bara alloc.
+std = []
+
+[dependencies]
+# SHA-384 för checksummor (CRYPTO.md: SHA-384/512 för allt säkerhetskritiskt).
+sha2 = { version = "0.11.3", default-features = false }
+
+[dev-dependencies]
+# Slumpade egenskapstester på stabil Rust (slumpade fält, slumpade byte, bitflippar).
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[profile.test]
+opt-level = 1
+
+[lints.rust]
+# `cargo fuzz` bygger med `--cfg fuzzing` (tfs/fuzz). Bara fuzzkrokar hänger på den.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

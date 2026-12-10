@@ -167,7 +167,7 @@ requirement 9).
 
 ## Open questions
 
-- Should programs call the kernel directly or always via a small library (`libdisruption`)? Proposal:
+- Should programs call the kernel directly or always via a small library (`libtoren`)? Proposal:
   the ABI is the contract, the library is convenience.
 - The field keys registry currently resides in `event.rs`. When translation moves to user mode
   (0.5), a file is needed that both kernel and translation read.
