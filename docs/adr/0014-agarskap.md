@@ -1,21 +1,21 @@
-# ADR-0014: User, Administrator och System Owner
+# ADR-0014: User, Administrator and System Owner
 
-- **Status:** Beslutad
-- **Typ:** Grundprincip
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Core principle
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-Utan root måste någon ändå äga förtroenderoten. Annars blir projektet själv den nya makthavaren.
+Without root, someone must still own the root of trust. Otherwise the project itself becomes the new ruler.
 
-## Beslut
+## Decision
 
-Tre nivåer (IDENTITY.md). System Owner äger nycklar och policy, kan installera eget bygge och stänga av verifiering (synligt). Ägande ger inga körrättigheter: program får aldrig ägarens makt för att ägaren är inloggad.
+Three levels (IDENTITY.md). System Owner owns keys and policy, can install own builds and turn off verification (visibly). Ownership grants no execution rights: programs never get the owner's power just because the owner is logged in.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Root (allsmäktigt konto), tillverkarkontroll (låst som iOS).
+Root (omnipotent account), vendor control (locked down like iOS).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Säker väg och ägardialoger måste byggas. Svårare att bevisa ägarskap utan TPM.
+Trusted path and owner dialogs must be built. Harder to prove ownership without TPM.
