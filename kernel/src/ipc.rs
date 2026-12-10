@@ -707,9 +707,12 @@ pub fn test_notify() -> bool {
         for round in 1..=ROUNDS {
             let mut got = 0;
             while got != all {
-                match wait(&t, rcv, after_ms(2000), &never) {
-                    Ok(b) => got |= b,
-                    Err(_) => break,
+                // A signal must wake the waiter, not just be found when
+                // the deadline ends the wait.
+                let d = after_ms(1000);
+                match wait(&t, rcv, d, &never) {
+                    Ok(b) if crate::time::ticks() < d.until => got |= b,
+                    _ => break,
                 }
             }
             rounds_ok &= got == all;
@@ -727,7 +730,7 @@ pub fn test_notify() -> bool {
         let Ok(t2) = Table::new() else { return false };
         let Some(n2) = Notification::create() else { return false };
         let Ok(r2) = t2.insert_root(Object::Notification(n2), RECEIVE, 0) else { return false };
-        check("no_senders", wait(&t2, r2, Deadline::from_ns(u64::MAX), &never) == Err(code::PEER_DEAD));
+        check("no_senders", wait(&t2, r2, after_ms(2000), &never) == Err(code::PEER_DEAD));
     }
     check("leaks", (cap::live_nodes(), live_notifications()) == base);
     ok & crate::sched::wait_threads(threads, 3000)
