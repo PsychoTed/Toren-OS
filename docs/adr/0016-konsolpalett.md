@@ -1,42 +1,42 @@
-# ADR-0016: Konsolens färgschema är fastställt
+# ADR-0016: The console's color scheme is fixed
 
-- **Status:** Beslutad
-- **Typ:** Implementation
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Implementation
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-Konsolen har haft samma mörka färgschema sedan v0.1. Systemets ägare vill behålla det som
-standard. Utan ett nedskrivet beslut är risken att schemat ändras i förbigående, till exempel när
-konsolen flyttar till användarläge (0.5) eller när GUI:t får teman (0.12).
+The console has had the same dark color scheme since v0.1. The system's owner wants to keep it as
+default. Without a written decision, there is a risk that the scheme is changed in passing, for example when
+the console moves to user mode (0.5) or when the GUI gets themes (0.12).
 
-## Beslut
+## Decision
 
-Standardpaletten för konsolen är:
+The default palette for the console is:
 
-| Roll | RGB | ANSI (serieport) | Används till |
+| Role | RGB | ANSI (serial port) | Used for |
 |---|---|---|---|
-| Bakgrund | `#10141C` | – | Hela skärmen |
-| Normal | `#C8CCD4` | `0` | Vanlig text |
-| Ljus | `#FFFFFF` | `1;97` | Rubriker, versionsnummer, markör |
-| Dämpad | `#6B7280` | `90` | Förklaringar, tips |
-| Grön | `#5FD38D` | `92` | Prompten, OK |
-| Cyan | `#56C8E8` | `96` | Logotyp, kommandonamn |
-| Gul | `#F2C14E` | `93` | Mottot, varningar |
-| Röd | `#FF6B6B` | `91` | Fel, kärnpanik |
+| Background | `#10141C` | – | Entire screen |
+| Normal | `#C8CCD4` | `0` | Regular text |
+| Bright | `#FFFFFF` | `1;97` | Headings, version number, cursor |
+| Dim | `#6B7280` | `90` | Explanations, hints |
+| Green | `#5FD38D` | `92` | The prompt, OK |
+| Cyan | `#56C8E8` | `96` | Logo, command names |
+| Yellow | `#F2C14E` | `93` | The motto, warnings |
+| Red | `#FF6B6B` | `91` | Errors, kernel panic |
 
-Källan är `kernel/src/console.rs` (`Color::rgb`, `Color::ansi`, `BACKGROUND`). Värdena ändras bara
-genom en ny ADR som ersätter den här. Används samma roller i senare konsoler eller terminaler i
-användarläge och i GUI:ts standardtema, så ska de ha samma värden.
+The source is `kernel/src/console.rs` (`Color::rgb`, `Color::ansi`, `BACKGROUND`). The values are changed only
+through a new ADR that supersedes this one. If the same roles are used in later consoles or terminals in
+user mode and in the GUI's default theme, they shall have the same values.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-- Fri palett som justeras efter behov: valdes bort, eftersom det leder till omärkliga ändringar.
-- Tema som kan väljas redan nu: för tidigt. Teman hör till GUI-arbetet ([GUI.md](../GUI.md)). Det
-  här schemat blir då standardtemat, inte ett alternativ bland andra.
+- Free palette adjusted as needed: rejected, since it leads to imperceptible changes.
+- Theme selectable already now: too early. Themes belong to the GUI work ([GUI.md](../GUI.md)). This
+  scheme then becomes the default theme, not one option among others.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-- Kontrasten är inte provad mot WCAG. Dämpad text (`#6B7280` mot `#10141C`) är den svagaste och
-  kan behöva en ny ADR om den visar sig svårläst.
-- ANSI-koderna på serieporten följer terminalens egen palett, så färgerna där är närmevärden.
+- Contrast is not tested against WCAG. Dim text (`#6B7280` against `#10141C`) is the weakest and
+  may need a new ADR if it proves hard to read.
+- The ANSI codes on the serial port follow the terminal's own palette, so the colors there are approximations.
