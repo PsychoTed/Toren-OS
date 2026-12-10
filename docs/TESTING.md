@@ -1,456 +1,456 @@
-# Testning och verifiering
+# Testing and verification
 
-Testning är en egen del av arkitekturen, inte något som läggs till senare. AI gör det billigt att
-skriva kod, men inte att lita på den. Att generera 100 000 rader kärnkod är en sak, att kunna lita på
-dem en annan, särskilt när säkerhet är projektets huvudsyfte.
+Testing is a separate part of the architecture, not something added later. AI makes it cheap to
+write code, but not to trust it. Generating 100,000 lines of kernel code is one thing, being able to trust
+them is another, especially when security is the main purpose of the project.
 
-Regel: en milstolpe i [ROADMAP.md](ROADMAP.md) är klar när dess tester finns och går igenom.
+Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist and pass.
 
-## Läget (0.3, under arbete)
+## Status (0.3, in progress)
 
-- `selftest` i skalet testar minne, heap, JIT, W^X (virtuell och fysisk) och timer.
-- `crash wx|hhdm|nx|null|stack|ud` visar att skydden stoppar fel.
-- **`make test`** kör allt automatiskt i QEMU, utan grafik. Se nästa avsnitt.
-- GitHub Actions kör `make test` vid varje push och pull request (`.github/workflows/test.yml`).
-  Loggarna och den testade ISO:n sparas som artefakter (ISO:n i 30 dagar), så en ny version kan
-  provas utan att bygga själv: Actions → körningen → Artifacts.
+- `selftest` in the shell tests memory, heap, JIT, W^X (virtual and physical) and timer.
+- `crash wx|hhdm|nx|null|stack|ud` shows that the protections stop faults.
+- **`make test`** runs everything automatically in QEMU, without graphics. See the next section.
+- GitHub Actions runs `make test` on every push and pull request (`.github/workflows/test.yml`).
+  The logs and the tested ISO are saved as artifacts (the ISO for 30 days), so a new version can
+  be tried without building it yourself: Actions → the run → Artifacts.
 
-## Automatiska QEMU-tester (`make test`)
+## Automated QEMU tests (`make test`)
 
-Samma kärna som vanligt, ingen separat testkärna: bootraden `test=<fall>` startar testläget
-(`kernel/src/test.rs`) i stället för skalet. Testerna själva finns i `kernel/src/selftest.rs` och
-delas med skalets `selftest`, så det som testas automatiskt är exakt det som går att köra för hand.
+Same kernel as usual, no separate test kernel: the boot line `test=<case>` starts test mode
+(`kernel/src/test.rs`) instead of the shell. The tests themselves reside in `kernel/src/selftest.rs` and
+are shared with the shell's `selftest`, so what is tested automatically is exact what can be run manually.
 
-- Kärnan skriver maskinläsbara rader som börjar med `TEST: ` på serieporten och avslutar QEMU via
-  enheten `isa-debug-exit` (port 0xF4): QEMU-kod **33 = godkänt, 35 = underkänt**. Tidsgräns, panik,
-  trippelfel och omstart räknas också som underkänt. Ett okänt testfall är underkänt, inte överhoppat.
-- `test=json` kör alla kommandon med `--json` och `tests/check_json.py` kräver att var och en ger
-  exakt ett giltigt JSON-objekt, och att händelseloggen innehåller `BOOT_COMPLETE`.
-- `test=parked` (fallet `parked-bios-smp20`, 20 kärnor): självtesterna plus kontroll att exakt 16
-  kärnor startat, att resten parkerats, att **inget** av bootladdarens minne återtagits och att
-  varningarna `SMP_STARTED` och `MEMORY_RECLAIMED` loggats (DOS-015). Tar ca 10 s och körs varje gång.
-- `test=selftest` kör alla självtester (48 st., inklusive användarläge: ett program som gör
-  systemanrop och kontrollerar att registren bevaras, ett som bara snurrar och måste avbrytas av
-  timern i ring 3, tio program som gör fel (privilegierade instruktioner, I/O-port, `int 0x20`,
-  kärnminne, skrivning till egen kod, körning på stacken, ogiltig instruktion, SSE och x87) och ska
-  avslutas med exakt rätt undantag medan kärnan fortsätter, ett systemanrop på användarhalvans sista
-  byte (icke-kanonisk returadress), systemanrop med giltiga och felaktiga pekare (kärnminne, omappat,
-  0, överflöd, för långt, in på omappad sida, ogiltig UTF-8), `mem_map`/`mem_unmap` (W^X,
-  allt-eller-inget), trådar och att `exit` avslutar alla trådar, två program per kärna samtidigt, samtidiga `thread_exit` i fyra trådar per process på flera kärnor
-  (processen ska alltid få avslutsstatus; DOS-030), programavbilder och
-  ingångspunkter som ska avvisas innan något allokeras (extrema storlekar, adressöverflöd, delvis,
-  helt och direkt angränsande segment, stacken och skyddssidan, ingångspunkt i omappat minne, i
-  NX-segment, i kärnhalvan, icke-kanonisk; DOS-027, DOS-028), att FSGSBASE är av på varje kärna
-  (CR4 läst på kärnan själv, och `rdgsbase` i ring 3 ger #UD på varje kärna; DOS-029), och egna IST-stackar för
-  dubbelfel, NMI och maskinkontroll på varje kärna (DOS-025); vidare JIT-blockens ägarskap och `map_phys`
-  med felinjektion (DOS-016, DOS-017), `mem_map` på alla kärnor samtidigt (kvoten håller, exakt en
-  vinnare för samma intervall, en misslyckad mappning tar aldrig bort en annan tråds sida; DOS-031),
-  att heapen växer igen efter ett injicerat fel mitt i en tillväxt (DOS-032), och att `debug_write`
-  och trådskapande ger fel i stället för att kärnan stannar när en injicerad allokering
-  misslyckas (DOS-033), att `mem_map` ger `NO_MEMORY` när en sidtabell inte kan skapas (DOS-034), sidtabeller på alla kärnor samtidigt, CPU-uppgifterna, händelseloggen, JSON-skrivarens
-  escaping, kärnindex och JIT-gränser, slab-cacharna, återtagningen av bootladdarens minne, lås som släpps i annan ordning,
-  ägda fysiska block, sömnens tidskontrakt, kärnstackarna och kärntrådarna).
-  Stacktestet fyller alla platser, återanvänder en plats 200 gånger och simulerar ett sidfel mitt i
-  en allokering (se MEMORY.md, Kärnstackar). Testet för
-  trådar kräver tidsdelning: en tråd som snurrar utan att lämna CPU:n får inte stoppa testet.
-- **Läckkontroll:** före och efter självtestet jämförs slab-objekt, heapens använda byte (utanför
-  slab-sidorna), antal trådar och antal stackar. Minsta skillnad ger underkänt. Kontrollerat att en
-  avsiktligt läckt `Box<u64>` (8 byte) fälls.
-- **Händelsekontroll:** om någon händelse med allvarlighet `warning` eller högre har loggats under
-  uppstart och självtest blir det underkänt. Undantag: `USER_FAULT` från programmen som gör fel med
-  flit, men exakt lika många som självtestet framkallat. Körs för **BIOS och UEFI** (OVMF), och med `-cpu max` (alla
-  skydd) och `-cpu qemu64` (utan SMEP, SMAP, UMIP och RDRAND). Raden `TEST: cpu` visar vilka skydd
-  som faktiskt var på.
-- `test=crash:<typ>` framkallar ett fel. Godkänt bara om undantagshanteraren fångar **exakt** det
-  förväntade felet (rätt vektor eller rätt förklaring, t.ex. skrivning till skrivskyddad sida för
-  `wx` och `hhdm`, skyddssida för `stack`). Alla typer på BIOS, `wx` även på UEFI. Loggen visar
-  också händelsen `CPU_EXCEPTION` som undantagshanteraren lade i loggen.
-- Tre fall visar att kärnan själv upptäcker programmeringsfel och stoppar (`panic::bug`) i stället
-  för att fortsätta med trasigt tillstånd: `yield_locked` (trådbyte med ett lås hållet),
-  `double_free` (samma sida frigjord två gånger) och `bad_order` (block frigjort med fel storlek).
-  Godkänt bara om paniken gäller exakt det förväntade felet. `switch_state` (DOS-019) gör samma sak
-  för kontextbytets avbrottsläge som rörs med avbrott påslagna.
-- `panic_smp` (DOS-021, BIOS med 4 kärnor och UEFI med 2): en tråd på kärna 1 tar konsolens lås och
-  räknar för evigt, sedan panik på kärna 0. Godkänt bara om alla andra kärnor bekräftat att de
-  stoppats av panik-NMI:t och räknaren står still efteråt. `tlb_timeout` (DOS-024): kärna 1 stänger av
-  avbrotten och svarar aldrig, kärna 0 avmappar en sida. Godkänt bara om shootdownen ger upp med
-  `tlb_shootdown_timeout`, masken är exakt kärna 1, och kärnan stoppas (sidan frigörs aldrig).
-  Alla krasch- och panikfall skriver också `TEST: panic_stop stopped=N expected=M`.
-- `smap` och `smep` (BIOS, `-cpu max`): en kärntråd i en adressrymd med en användarsida läser
-  respektive anropar den. Godkänt bara om sidfelet har förklaringen `user_access` respektive
-  `user_exec`.
-- `test=ap_alloc_fail` (fallet `ap-alloc-fail`, 4 kärnor, DOS-023): felinjektion när första AP:ns
-  IST-stack ska allokeras. Godkänt om just den kärnan parkerats, de andra startat med index utan hål,
-  inget index registrerats utan kärna, och stacken lämnats tillbaka. Varje testkörning kontrollerar
-  dessutom antalet kärnstackar efter uppstarten (`boot_stacks`: 3 för BSP + 2 per AP).
-- `test=boot_map_fail` (fallen `boot-map-fail` och `boot-map-fail-uefi`, DOS-018): felinjektion när
-  sidtabellerna byggs. Godkänt bara om uppstarten stoppas med `boot_map_failed` (område, adress och
-  fel i paniken) innan CR3 byts, i stället för ett obegripligt sidfel senare.
-- **Kompileringskontroller** (`tests/compile_fail.sh`, först i `make test`): kod som ska vara omöjlig
-  att skriva läggs i en kopia av kärnan och måste ge exakt den förväntade felkoden i just den
-  modulen. Ett första kontrollfall med tillåten användning måste kompilera. Fall: förfalska, läsa
-  fälten i, kopiera eller skicka ett `JitBlock` (DOS-016); dela det mellan trådar eller skriva i det
-  genom en delad referens eller medan en annan referens lever (DOS-026); läsa, återställa eller nollställa
-  kontextbytets avbrottsläge utan `unsafe`, skapa eller kopiera det, eller använda de gamla säkra
-  funktionerna (DOS-019); lägga till godtyckligt minne som ledigt eller återta bootladdarens minne
-  utan `unsafe` (DOS-022). Tar några sekunder.
-- `make check-arm` ingår.
-- Testskriptet är `tests/run.sh`. Loggar: `build/test/<fall>.log` (seriekonsolen) och `build/test/<fall>.qemu.log` (QEMU:s
-  återställningar och gästfel). Slutar QEMU utan testresultat (tidsgräns, trippelfel = QEMU-kod 0)
-  skrivs slutet av båda direkt i utdata, så att ett fel i CI går att läsa utan artefakterna. Vid
-  tidsgräns hämtar `tests/qemu_hang.py` dessutom, 30 s innan QEMU stoppas, varje kärnas register från
-  QEMU:s monitor och skriver RIP och funktion (med inlinade anropare) per kärna; KASLR-förskjutningen
-  kommer från raden `TEST: kaslr exception=...` som testläget skriver först (DOS-035). Fallet `ap-alloc-fail` loggar
-  också varje avbrott (`-d int`) och visar undantagskedjan före ett trippelfel. `TEST_FILTER=crash make test`
-  kör bara vissa fall. Fallen körs parallellt (`TEST_JOBS`). Varje självtest skriver sin tid
-  (`TEST: selftest <id> pass ms=<tid>`), så att det syns vilka tester som gör ett fall långsamt.
+- The kernel writes machine-readable lines starting with `TEST: ` on the serial port and exits QEMU via
+  the `isa-debug-exit` device (port 0xF4): QEMU code **33 = pass, 35 = fail**. Timeout, panic,
+  triple fault and reboot also count as fail. An unknown test case is a fail, not skipped.
+- `test=json` runs all commands with `--json` and `tests/check_json.py` requires that each gives
+  exactly one valid JSON object, and that the event log contains `BOOT_COMPLETE`.
+- `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
+  cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
+  the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
+- `test=selftest` runs all self-tests (48 total, including user mode: a program that makes
+  syscalls and checks that registers are preserved, one that just spins and must be preempted by
+  the timer in ring 3, ten programs that fault (privileged instructions, I/O port, `int 0x20`,
+  kernel memory, writing to own code, executing on the stack, invalid instruction, SSE and x87) and must
+  terminate with the exact right exception while the kernel continues, a syscall on the last byte of the user half
+  (non-canonical return address), syscalls with valid and invalid pointers (kernel memory, unmapped,
+  0, overflow, too long, into unmapped page, invalid UTF-8), `mem_map`/`mem_unmap` (W^X,
+  all-or-nothing), threads and that `exit` terminates all threads, two programs per core simultaneously, concurrent `thread_exit` in four threads per process on multiple cores
+  (the process must always receive an exit status; DOS-030), program images and
+  entry points that must be rejected before anything is allocated (extreme sizes, address overflow, partial,
+  full and directly adjacent segments, the stack and guard page, entry point in unmapped memory, in
+  NX segment, in the kernel half, non-canonical; DOS-027, DOS-028), that FSGSBASE is off on each core
+  (CR4 read on the core itself, and `rdgsbase` in ring 3 raises #UD on each core; DOS-029), and dedicated IST stacks for
+  double fault, NMI and machine check on each core (DOS-025); further JIT block ownership and `map_phys`
+  with fault injection (DOS-016, DOS-017), `mem_map` on all cores simultaneously (the quota holds, exact one
+  winner for the same range, a failed mapping never removes another thread's page; DOS-031),
+  that the heap grows again after an injected fault mid-growth (DOS-032), and that `debug_write`
+  and thread creation return errors instead of halting the kernel when an injected allocation
+  fails (DOS-033), that `mem_map` returns `NO_MEMORY` when a page table cannot be created (DOS-034), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
+  escaping, core index and JIT limits, the slab caches, reclamation of bootloader memory, locks released out of order,
+  owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).
+  The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation
+  (see MEMORY.md, Kernel stacks). The test for
+  threads requires time slicing: a thread that spins without yielding the CPU must not stall the test.
+- **Leak check:** before and after the self-test, slab objects, heap used bytes (outside
+  the slab pages), thread count and stack count are compared. The slightest difference fails. Verified that an
+  intentionally leaked `Box<u64>` (8 bytes) fails.
+- **Event check:** if any event with severity `warning` or higher was logged during
+  boot and self-test, it fails. Exception: `USER_FAULT` from the programs that fault intentionally,
+  but exact the same number as the self-test provoked. Runs for **BIOS and UEFI** (OVMF), and with `-cpu max` (all
+  protections) and `-cpu qemu64` (without SMEP, SMAP, UMIP and RDRAND). The line `TEST: cpu` shows which protections
+  were actually on.
+- `test=crash:<type>` provokes a fault. Passes only if the exception handler catches **exact** the
+  expected fault (right vector or right explanation, e.g. write to read-only page for
+  `wx` and `hhdm`, guard page for `stack`). All types on BIOS, `wx` also on UEFI. The log also shows
+  the `CPU_EXCEPTION` event that the exception handler placed in the log.
+- Three cases show that the kernel itself detects programming errors and halts (`panic::bug`) instead
+  of continuing with broken state: `yield_locked` (thread switch with a lock held),
+  `double_free` (same page freed twice) and `bad_order` (block freed with wrong size).
+  Passes only if the panic concerns exact the expected error. `switch_state` (DOS-019) does the same
+  for the context switch's interrupt state touched with interrupts enabled.
+- `panic_smp` (DOS-021, BIOS with 4 cores and UEFI with 2): a thread on core 1 takes the console's lock and
+  counts forever, then panic on core 0. Passes only if all other cores have confirmed they were
+  stopped by the panic NMI and the counter stands still afterward. `tlb_timeout` (DOS-024): core 1 disables
+  interrupts and never responds, core 0 unmaps a page. Passes only if the shootdown gives up with
+  `tlb_shootdown_timeout`, the mask is exact core 1, and the kernel halts (the page is never freed).
+  All crash and panic cases also write `TEST: panic_stop stopped=N expected=M`.
+- `smap` and `smep` (BIOS, `-cpu max`): a kernel thread in an address space with a user page reads
+  and calls it respectively. Passes only if the page fault has the explanation `user_access` and
+  `user_exec` respectively.
+- `test=ap_alloc_fail` (the case `ap-alloc-fail`, 4 cores, DOS-023): fault injection when the first AP's
+  IST stack is to be allocated. Passes if that specific core was parked, the others started with indices without gaps,
+  no index was registered without a core, and the stack was returned. Every test run also checks
+  the number of kernel stacks after boot (`boot_stacks`: 3 for BSP + 2 per AP).
+- `test=boot_map_fail` (the cases `boot-map-fail` and `boot-map-fail-uefi`, DOS-018): fault injection when
+  the page tables are built. Passes only if boot halts with `boot_map_failed` (region, address and
+  error in the panic) before CR3 is switched, instead of an incomprehensible page fault later.
+- **Compile checks** (`tests/compile_fail.sh`, first in `make test`): code that must be impossible
+  to write is placed in a copy of the kernel and must give exact the expected error code in that specific
+  module. A first control case with allowed usage must compile. Cases: forge, read
+  the fields of, copy or send a `JitBlock` (DOS-016); share it between threads or write to it
+  through a shared reference or while another reference is alive (DOS-026); read, restore or reset
+  the context switch's interrupt state without `unsafe`, create or copy it, or use the old safe
+  functions (DOS-019); add arbitrary memory as free or reclaim bootloader memory
+  without `unsafe` (DOS-022). Takes a few seconds.
+- `make check-arm` is included.
+- The test script is `tests/run.sh`. Logs: `build/test/<case>.log` (serial console) and `build/test/<case>.qemu.log` (QEMU's
+  resets and guest errors). If QEMU exits without a test result (timeout, triple fault = QEMU code 0)
+  the end of both is written directly in the output, so that a failure in CI can be read without the artifacts. On
+  timeout, `tests/qemu_hang.py` also fetches, 30 s before QEMU is stopped, each core's registers from
+  QEMU's monitor and prints RIP and function (with inlined callers) per core; the KASLR offset
+  comes from the line `TEST: kaslr exception=...` that test mode writes first (DOS-035). The case `ap-alloc-fail` also logs
+  every interrupt (`-d int`) and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
+  runs only certain cases. Cases run in parallel (`TEST_JOBS`). Each self-test prints its duration
+  (`TEST: selftest <id> pass ms=<time>`), so it is visible which tests make a case slow.
 
-- **Flera kärnor:** varje fall har ett antal kärnor (`-smp`). Självtester körs med 4, 2 och 1 kärna,
-  `stress-bios` kör `test=stress` (trådar på alla kärnor i 3 s, delat lås, allokeringar) med 4.
-  Självtestet `spawn_smp` skapar och avslutar trådar från alla kärnor samtidigt och kontrollerar att
-  ingen stack frigjorts medan en kärna stod på den, `tlb_shootdown` att en annan kärna glömmer en
-  gammal mappning.
+- **Multiple cores:** each case has a core count (`-smp`). Self-tests run with 4, 2 and 1 core,
+  `stress-bios` runs `test=stress` (threads on all cores for 3 s, shared lock, allocations) with 4.
+  The self-test `spawn_smp` creates and exits threads from all cores simultaneously and checks that
+  no stack was freed while a core stood on it, `tlb_shootdown` that another core forgets an
+  old mapping.
 
-Begränsningar: ingen KVM i testerna (TCG). Tangentbord och skärm testas inte (bara att kärnan
-startar till den punkt där skalet annars tar över). Tider under TCG är brusiga: avbrottsfördröjningen
-mäts och visas, men används inte som gräns.
+Limitations: no KVM in the tests (TCG). Keyboard and screen are not tested (only that the kernel
+boots to the point where the shell otherwise takes over). Timings under TCG are noisy: interrupt latency
+is measured and displayed, but not used as a limit.
 
-## Resursbudget
+## Resource budget
 
-`tests/budget.txt` innehåller för varje mätvärde förra versionens värde, en **mjuk** och en **hård**
-gräns (beslut 2026-12-09). Över den mjuka: varning (i CI som `::warning`) och krav på motivering av
-tillväxten i CHANGELOG. Över den hårda: underkänt. Den hårda höjs bara med ett medvetet
-arkitekturbeslut. Utan gräns (`-`) mäts och visas värdet bara.
+`tests/budget.txt` contains for each metric the previous version's value, a **soft** and a **hard**
+limit (decision 2026-12-09). Above the soft: warning (in CI as `::warning`) and requirement for justification of
+the growth in CHANGELOG. Above the hard: fail. The hard is raised only with a deliberate
+architectural decision. Without limit (`-`) the value is only measured and displayed.
 
-**Princip:** budgeten får aldrig motivera att säkerhetskontroller, minnesvalidering, korrekt
-synkronisering eller nödvändig felhantering tas bort, eller att systemets prestanda offras (John,
-2026-12-09: maximal hastighet är lika viktig som säkerheten). Den ska motverka onödig komplexitet, inte
-nödvändig funktionalitet. En liten binär är inte automatiskt en effektiv kärna (statiska tabeller
-kan flyttas till heapen utan att minnet minskar), därför mäts RAM lika noga som binären.
+**Principle:** the budget must never justify removing security checks, memory validation, proper
+synchronization or necessary error handling, or sacrificing system performance (John,
+2026-12-09: maximum speed is just as important as security). It shall counter unnecessary complexity, not
+necessary functionality. A small binary is not automatically an efficient kernel (static tables
+can be moved to the heap without memory decreasing), therefore RAM is measured just as carefully as the binary.
 
-**Snabbhet och säkerhet före storlek (John, 2026-12-09).** Kärnan bantas aldrig på bekostnad av
-snabbhet eller säkerhet för att hålla målet: ingen `opt-level = "z"` och ingen kod som blir
-långsammare bara för att bli mindre. Budgeten är en snubbeltråd som tvingar fram en motivering, inte
-ett mål i sig. Att gå över den mjuka gränsen är godtagbart när tillväxten är motiverad i CHANGELOG.
-När den hårda gränsen nås föreslås en dokumenterad revidering av budgeten i stället för att koden
-krymps. Första gången: 0.4 steg 3 nådde 256 KiB, och John beslutade mjuk 300, hård 384 KiB.
+**Speed and security before size (John, 2026-12-09).** The kernel is never slimmed down at the expense of
+speed or security to meet the target: no `opt-level = "z"` and no code that becomes
+slower just to become smaller. The budget is a tripwire forcing a justification, not
+a goal in itself. Exceeding the soft limit is acceptable when the growth is justified in CHANGELOG.
+When the hard limit is reached, a documented revision of the budget is proposed instead of shrinking the
+code. First time: 0.4 step 3 reached 256 KiB, and John decided soft 300, hard 384 KiB.
 
-| Mätvärde | Vad | Gränser i 0.3 |
+| Metric | What | Limits in 0.3 |
 |---|---|---|
-| `kernel_kib` | Kärnans avbild i minnet (ELF-segmenten, sidavrundade). Inte filstorleken, som innehåller felsökningsinfo. 0.2.1: 336 KiB | mjuk 300, hård 384 (0.3: 230/256) |
-| `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Samma per sektion: kod, konstanter, initierad data, nollställd data | mäts |
-| `ram_used_kib` | Fysiskt minne som kärnan tagit från allokatorn i vila efter uppstart (heap, sidtabeller, stackar), 512 MiB RAM, en kärna. 0.2.1: 1 244 KiB | hård 1 370 |
-| `heap_kib` | Heapens storlek i vila (ingår i `ram_used_kib`) | mäts |
-| `ram_per_cpu_kib` | Extra RAM per kärna: (4 kärnor − 1 kärna) / 3 | mäts |
-| `ram_per_thread_b` | RAM per kärntråd, med 16 sovande trådar | mäts |
-| `irq_latency` | Tid från att timern löser ut till att hanteraren körs (medel, största) | bara information |
+| `kernel_kib` | The kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB | soft 300, hard 384 (0.3: 230/256) |
+| `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Same per section: code, constants, initialized data, zeroed data | measured |
+| `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | hard 1,370 |
+| `heap_kib` | The heap's size at rest (included in `ram_used_kib`) | measured |
+| `ram_per_cpu_kib` | Extra RAM per core: (4 cores − 1 core) / 3 | measured |
+| `ram_per_thread_b` | RAM per kernel thread, with 16 sleeping threads | measured |
+| `irq_latency` | Time from when the timer fires until the handler runs (average, maximum) | informational only |
 
-Värdet efter självtestet loggas också (`when=after_selftest`). Där syns att heapen växer till drygt
-3 MiB under testet och inte lämnar tillbaka minnet: heapen krymper aldrig i dag. Det är känt och
-tas med slab-cacharna.
+The value after the self-test is also logged (`when=after_selftest`). There it is visible that the heap grows to just over
+3 MiB during the test and does not return the memory: the heap never shrinks today. That is known and
+is addressed with the slab caches.
 
-## Mätvärdeshistorik
+## Metric history
 
-Budgeten säger om ett värde är för stort i dag. Historiken visar hur det har vuxit över tid, så att
-långsam tillväxt syns innan den når en gräns. Den ligger i `tests/metrics.tsv`, en rad per PR eller
-version, och är incheckad (CI-artefakter försvinner efter 30 dagar).
+The budget states whether a value is too large today. The history shows how it has grown over time, so that
+slow growth is visible before reaching a limit. It resides in `tests/metrics.tsv`, one row per PR or
+version, and is checked in (CI artifacts expire after 30 days).
 
-- `make test` mäter (`tests/measure.sh`, samma mätning som budgeten) och sparar i
+- `make test` measures (`tests/measure.sh`, same measurement as the budget) and saves to
   `build/test/metrics.txt`.
-- `make metrics-add LABEL="PR #15"` lägger till mätningen som en ny rad. Det görs i varje PR som
-  ändrar kärnan, i samma commit som ändringen. Kolumnen `commit` är den commit som mättes, med `+`
-  om kärnan hade ändringar som checkades in i samma PR.
-- `make metrics` visar utvecklingen per mått: värde, skillnad mot förra raden, en stapel och total
-  förändring. `make metrics KEYS="text_kib bss_kib"` väljer mått.
-- CI jämför mätningen med sista raden (`tests/metrics.py check`). Skiljer sig storleken ges en
-  `::notice` som påminnelse. Det underkänner inte: en PR som bara ändrar dokument behöver ingen rad.
-  RAM jämförs inte där, eftersom det varierar några KiB mellan körningar.
+- `make metrics-add LABEL="PR #15"` appends the measurement as a new row. This is done in every PR that
+  modifies the kernel, in the same commit as the modification. The column `commit` is the commit measured, with `+`
+  if the kernel had changes checked into the same PR.
+- `make metrics` displays the progression per metric: value, difference from the previous row, a bar and total
+  change. `make metrics KEYS="text_kib bss_kib"` selects metrics.
+- CI compares the measurement with the last row (`tests/metrics.py check`). If the size differs, a
+  `::notice` is issued as a reminder. It does not fail: a PR changing only docs needs no row.
+  RAM is not compared there, since it varies by a few KiB between runs.
 
-Raderna före 0.3 steg 6 är återskapade i efterhand: varje merge-commit byggd och testad med sina egna
-tester och mätt med dagens `tests/measure.sh`. Före PR #7 fanns inga tester, så för 0.2.1 finns
-bara storlekarna.
+The rows before 0.3 step 6 are reconstructed retroactively: each merge commit built and tested with its own
+tests and measured with today's `tests/measure.sh`. Before PR #7 there were no tests, so for 0.2.1
+only the sizes exist.
 
-## Testområden
+## Test areas
 
-| Område | Vad som ska verifieras | Från version |
+| Area | What shall be verified | From version |
 |---|---|---|
-| Boot | BIOS och UEFI startar till skalet | 0.3 |
-| Minnesallokering | Inga överlappande allokeringar, allt frigjort minne går att få tillbaka, nollställning (K3) | 0.3 |
-| Kärnans minnesskydd | W^X-granskning av alla sidtabeller (K1), skyddssidor, SMEP/SMAP där de finns | 0.3 |
-| Minnesisolering | En process kan inte läsa en annan process minne (I6) | 0.4 |
-| Systemanrop | Slumpade och felaktiga argument ger felkod, aldrig kärnkrasch (I8) | 0.4 |
-| Capabilities | Otillåtna operationer nekas (I1), ingen rättighetsökning (I2, I3), återkallelse når alla ättlingar (I5) | 0.5 |
-| IPC | Felaktiga meddelanden kan inte krascha kärnan eller tjänsten | 0.5 |
-| Drivrutiner | En drivrutinskrasch isoleras och drivrutinen kan startas om. DMA utanför tilldelat område stoppas av IOMMU (I7) | 0.6 |
-| Filsystem | Avbrutna skrivningar ger senast bekräftade tillstånd. Manipulerade block upptäcks (D1). Nonce-regeln (D2) | DFS-biblioteket |
-| Återställning | `dfs-recovery` läser testavbilder från alla tidigare formatversioner (D3) | DFS-biblioteket |
-| Uppdateringar | Korrupta, felsignerade och äldre versioner nekas. A/B går tillbaka efter misslyckad start | 0.9 |
+| Boot | BIOS and UEFI boot to the shell | 0.3 |
+| Memory allocation | No overlapping allocations, all freed memory can be recovered, zeroing (K3) | 0.3 |
+| Kernel memory protection | W^X audit of all page tables (K1), guard pages, SMEP/SMAP where present | 0.3 |
+| Memory isolation | A process cannot read another process's memory (I6) | 0.4 |
+| Syscalls | Random and invalid arguments return error code, never kernel crash (I8) | 0.4 |
+| Capabilities | Unauthorized operations are denied (I1), no privilege escalation (I2, I3), revocation reaches all descendants (I5) | 0.5 |
+| IPC | Malformed messages cannot crash the kernel or service | 0.5 |
+| Drivers | A driver crash is isolated and the driver can be restarted. DMA outside assigned region is stopped by IOMMU (I7) | 0.6 |
+| Filesystem | Interrupted writes yield latest committed state. Tampered blocks are detected (D1). Nonce rule (D2) | The DFS library |
+| Recovery | `dfs-recovery` reads test images from all earlier format versions (D3) | The DFS library |
+| Updates | Corrupt, wrongly signed and older versions are denied. A/B rolls back after failed boot | 0.9 |
 
-**Säkerhetsmodellen testas, inte bara funktioner:** varje invariant i
-[SECURITY_MODEL.md](SECURITY_MODEL.md) ska ha minst ett test som försöker bryta den.
+**The security model is tested, not just features:** every invariant in
+[SECURITY_MODEL.md](SECURITY_MODEL.md) shall have at least one test that tries to break it.
 
 ## Fuzzing
 
-- Alla tolkare av data utifrån: ACPI-tabeller, systemanropsargument, IPC-meddelanden, DFS-strukturer,
-  uppdateringsmanifest, (senare) nätverkspaket och filformat i sökindexet.
-- `cargo-fuzz` för kod som kan köras på Linux (DFS, tolkare). Systemanropsfuzzing inne i QEMU från v0.4.
+- All parsers of external data: ACPI tables, syscall arguments, IPC messages, DFS structures,
+  update manifests, (later) network packets and file formats in the search index.
+- `cargo-fuzz` for code that can run on Linux (DFS, parsers). Syscall fuzzing inside QEMU from v0.4.
 
-## DFS-biblioteket (`dfs/`)
+## The DFS library (`dfs/`)
 
-Körs på värden, inte i QEMU: `cd dfs && cargo test`. CI-jobbet `dfs` (`.github/workflows/dfs.yml`)
-kör dessutom `cargo fmt --check`, `cargo clippy -D warnings`, slumptesterna med 4 096 fall per
-egenskap (`PROPTEST_CASES`) och bygger `no_std` för `x86_64-unknown-none` och `aarch64-unknown-none`.
-Jobbet är fristående från kärnans `qemu`-jobb.
-Granskningsfynd för DFS numreras DFS-001 och framåt (se CONTRIBUTING.md).
+Runs on the host, not in QEMU: `cd dfs && cargo test`. The CI job `dfs` (`.github/workflows/dfs.yml`)
+also runs `cargo fmt --check`, `cargo clippy -D warnings`, the randomized tests with 4,096 cases per
+property (`PROPTEST_CASES`) and builds `no_std` for `x86_64-unknown-none` and `aarch64-unknown-none`.
+The job is independent from the kernel's `qemu` job.
+Audit findings for DFS are numbered DFS-001 and onward (see CONTRIBUTING.md).
 
-Formatet (`dfs/tests/format.rs`, se [DFS_FORMAT.md](DFS_FORMAT.md)):
+The format (`dfs/tests/format.rs`, see [DFS_FORMAT.md](DFS_FORMAT.md)):
 
-- **Fältpositioner:** kodade byte jämförs med specifikationens tabeller, skrivna som siffror i testet.
-  En låst summa över en etikett med fasta värden fäller oavsiktliga formatändringar.
-- **Korruption:** varje enskild bitflipp (32 768 st.) i en etikett och i ett överblock upptäcks.
-- **Reserverade fält:** varje reserverad byte som inte är noll avvisas, med rätt position.
-- **Regler:** metadatapekare utan andra kopia, okända algoritmer, kryptofält satta utan kryptering,
-  fel storlekar, överblock på fel plats i ringen, okända incompat-funktioner, rot från en senare
-  transaktion. Kodaren vägrar skriva ett överblock som avkodaren skulle avvisa.
-- **Slumpade indata** (proptest): slumpade byte och slumpade ändringar *bakom en korrekt checksumma*
-  får aldrig ge panik, och allt som godtas kodas om till exakt samma byte.
+- **Field positions:** encoded bytes are compared with the specification's tables, written as numbers in the test.
+  A locked sum over a label with fixed values catches accidental format changes.
+- **Corruption:** every single bit flip (32,768 of them) in a label and in a superblock is detected.
+- **Reserved fields:** every reserved byte that is not zero is rejected, with the right position.
+- **Rules:** metadata pointers without a second copy, unknown algorithms, crypto fields set without encryption,
+  wrong sizes, superblocks at the wrong slot in the ring, unknown incompat features, root from a later
+  transaction. The encoder refuses to write a superblock that the decoder would reject.
+- **Randomized inputs** (proptest): randomized bytes and randomized modifications *behind a valid checksum*
+  must never panic, and everything accepted re-encodes to the exact same bytes.
 
-**Fuzzning** (`dfs/fuzz/`, cargo-fuzz och libFuzzer, kräver nightly). Ett eget paket med egen
-låsfil, så att biblioteket självt bara behöver stabil Rust. Sju mål:
+**Fuzzing** (`dfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
+lockfile, so that the library itself only needs stable Rust. Seven targets:
 
-- `format_roundtrip`: etikett, överblock och blockpekare. Checksumman räknas om före avkodningen.
-  Allt som godtas måste koda tillbaka till exakt samma byte.
-- `node_decode`: trädnodens avkodare, samma krav (kroken `tree::fuzz_node_roundtrip` finns bara
-  med `--cfg fuzzing`, som cargo-fuzz sätter).
-- `tree_ops`: godtyckliga operationer mot en `BTreeMap` på en liten enhet, så att utrymmet tar
-  slut. Efter ett fel ger ommontering exakt senast bekräftade transaktion.
-- `mount_damaged`: en riktig pool skadas (bitflippar, överskrivna och kopierade block), monteras
-  och används. Monteras den måste innehållet vara en bekräftad transaktion.
-- `forged_tree`: ett träd av godtyckliga noder där alla checksummor stämmer, som på en avsiktligt
-  skriven disk. Nycklar i fel ordning mellan noder, delade barn, olika djup. Inget får ge panik.
-- `fs_ops`: filoperationer mot en modell (se "Filer" nedan).
-- `dir_ops`: katalogoperationer med godtyckliga namn och sökvägar (se "Kataloger" nedan).
+- `format_roundtrip`: label, superblock and block pointer. The checksum is recomputed before decoding.
+  Everything accepted must re-encode back to the exact same bytes.
+- `node_decode`: the tree node decoder, same requirement (the hook `tree::fuzz_node_roundtrip` exists only
+  with `--cfg fuzzing`, which cargo-fuzz sets).
+- `tree_ops`: arbitrary operations against a `BTreeMap` on a small device, so that space runs
+  out. After an error, remounting gives exact the latest committed transaction.
+- `mount_damaged`: a real pool is damaged (bit flips, overwritten and copied blocks), mounted
+  and used. If mounted, the content must be a committed transaction.
+- `forged_tree`: a tree of arbitrary nodes where all checksums match, as on a deliberately
+  written disk. Keys in wrong order between nodes, shared children, varying depth. Nothing may panic.
+- `fs_ops`: file operations against a model (see "Files" below).
+- `dir_ops`: directory operations with arbitrary names and paths (see "Directories" below).
 
-Kör lokalt: `cd dfs/fuzz && cargo +nightly fuzz run <mål> -- -max_total_time=600`. CI-jobbet
-`fuzz` kör först de sparade regressionsindata (`dfs/fuzz/regressions/<mål>/`) och sedan 60
-sekunder per mål. Ett fynd sparas som artefakt och läggs, när det är rättat, i `regressions/`
-tillsammans med ett vanligt test. Första körningen (4 minuter per mål, cirka 22 miljoner körningar)
-hittade DFS-007. Proptest körs på stabil Rust i varje CI-körning.
+Run locally: `cd dfs/fuzz && cargo +nightly fuzz run <target> -- -max_total_time=600`. The CI job
+`fuzz` first runs the saved regression inputs (`dfs/fuzz/regressions/<target>/`) and then 60
+seconds per target. A finding is saved as an artifact and, once fixed, placed in `regressions/`
+together with a regular test. The first run (4 minutes per target, roughly 22 million runs)
+found DFS-007. Proptest runs on stable Rust in every CI run.
 
-## DFS: simulering av strömavbrott
+## DFS: simulation of power losses
 
-DFS-biblioteket testas på Linux mot simulerade diskar (`dfs/src/dev/sim.rs`), som följer det
-svaga diskkontraktet i `dfs/src/dev/mod.rs`: en skrivning är beständig först efter en lyckad
-flush, skrivningar mellan två flush kan nå disken i vilken ordning som helst, och ett block kan
-bli halvskrivet sektor för sektor (512 byte).
+The DFS library is tested on Linux against simulated disks (`dfs/src/dev/sim.rs`), which follow the
+weak disk contract in `dfs/src/dev/mod.rs`: a write is durable only after a successful
+flush, writes between two flushes can reach the disk in any order, and a block can
+be half-written sector by sector (512 bytes).
 
-- **`CrashDevice`** har en skrivcache. `cut_power_after(n)` klipper strömmen vid anrop nummer
-  `n` (det anropet kan ändå ha nått disken), och `crash_image` ger ett av de tillstånd disken får
-  lämna efter sig: allt flushat finns kvar, varje block som skrivits sedan dess har någon av sina
-  versioner, och med rivna skrivningar blandas ungefär vart fjärde sådant block sektor för sektor.
-  Avbilden kan bli en ny `CrashDevice`, så att avbrott *under återhämtning* också kan testas.
-  Ett kastat block (discard/TRIM) får nollor, behåller sitt gamla innehåll eller får
-  pseudoslumpat skräp (`DiscardMode` Zeroes/Keep/Random). Standard är `Any`, där varje block
-  får ett av de tre för sig, så att inget test kan luta sig mot nollor efter TRIM (DFS-002).
-- **`FaultDevice`** ger läsfel, skrivfel och tyst korruption (bitflippar vid läsning). Ett skrivfel
-  är antingen odelbart (`fail_writes`: inget i anropet skrivs) eller delvis (`fail_writes_partial`:
-  blocken före det trasiga skrivs, sedan kommer `IoError::Medium`, DFS-003).
-- **`CountingDevice`** räknar läsningar, skrivningar, flush och TRIM. Skrivförstärkningen anges i
-  tusendelar (heltal, så att budgeten blir exakt på alla maskiner) och får en budget när det finns
-  ett filsystem att mäta (DFS.md).
-- Slumpen kommer från ett frö (`SimRng`, inte kryptografisk), så varje fel går att återskapa.
-  Även skräpet efter discard kommer från ett frö (`set_discard_seed`). Tester som slumpar skriver
-  ut fröet i felmeddelandet; proptest skriver ut sina indata (fröet ingår) vid fel.
+- **`CrashDevice`** has a write cache. `cut_power_after(n)` cuts power at call number
+  `n` (that call may still have reached the disk), and `crash_image` returns one of the states the disk may
+  leave behind: everything flushed remains, every block written since then has one of its
+  versions, and with torn writes roughly every fourth such block is mixed sector by sector.
+  The image can become a new `CrashDevice`, so that interruptions *during recovery* can also be tested.
+  A discarded block (discard/TRIM) gets zeroes, keeps its old content or gets
+  pseudorandom garbage (`DiscardMode` Zeroes/Keep/Random). Default is `Any`, where each block
+  gets one of the three independently, so that no test can rely on zeroes after TRIM (DFS-002).
+- **`FaultDevice`** produces read errors, write errors and silent corruption (bit flips on read). A write error
+  is either indivisible (`fail_writes`: nothing in the call is written) or partial (`fail_writes_partial`:
+  the blocks before the failing one are written, then comes `IoError::Medium`, DFS-003).
+- **`CountingDevice`** counts reads, writes, flushes and TRIMs. Write amplification is stated in
+  thousandths (integer, so that the budget is exact on all machines) and gets a budget when there is
+  a filesystem to measure (DFS.md).
+- Randomness comes from a seed (`SimRng`, non-cryptographic), so every failure can be reproduced.
+  Even the garbage after discard comes from a seed (`set_discard_seed`). Tests that randomize print
+  the seed in the error message; proptest prints its inputs (the seed is included) on failure.
 
-Simulatorn testas själv mot en oberoende modell (`dfs/tests/dev.rs`): slumpade arbetslaster med
-avbrott vid slumpade punkter får bara ge tillåtna block (sektor för sektor med rivna skrivningar),
-och testerna kräver också att varje tillåten version och rivna block faktiskt *förekommer*. En för
-snäll simulator skulle annars låta filsystemets tester gå igenom utan att bevisa något.
+The simulator itself is tested against an independent model (`dfs/tests/dev.rs`): randomized workloads with
+interruptions at randomized points must yield only allowed blocks (sector by sector with torn writes),
+and the tests also require that every allowed version and torn blocks actually *occur*. A too-lenient
+simulator would otherwise let the filesystem's tests pass without proving anything.
 
-**Poolen** (`dfs/tests/pool.rs`, se DFS_FORMAT.md "Skapa, montera och bekräfta"):
+**The pool** (`dfs/tests/pool.rs`, see DFS_FORMAT.md "Create, mount and commit"):
 
-- `power_cut_at_every_point`: arbetslasten skapar poolen och bekräftar 40 transaktioner (ringen
-  slår runt). Strömmen klipps vid **varje** anrop (212 punkter), och för varje punkt monteras
-  fem avbilder, tre med rivna block. Kravet: en bekräftad pool går alltid att montera, txg är den
-  senast bekräftade eller den som pågick, roten pekar på data som stämmer med sin checksumma, och
-  poolen går att fortsätta skriva i och montera igen.
-- `power_cut_during_recovery`: nytt avbrott när poolen används efter ett avbrott.
-- `power_cut_during_create_over_old_pool`: `create` över en gammal pool med *samma* UUID. Ett
-  avbrott får bara ge den gamla poolen orörd, ingen pool eller den nya. Testet hittade att en
-  delvis nollställd ring annars kan visa en äldre transaktion; därför nollställs etiketterna först.
-- Felinjektion: ring A och etikett A oläsbara, tyst korruption i en kopia, båda etiketterna borta,
-  överblock från en annan pool, skrivfel mitt i en bekräftelse (poolen vägrar sedan skriva tills
-  den monterats om), okänd ro_compat-funktion (bara läsning), fel enhetsstorlek.
-- En bekräftelse kostar exakt två block och två flush (mäts med `CountingDevice`).
+- `power_cut_at_every_point`: the workload creates the pool and commits 40 transactions (the ring
+  wraps around). Power is cut at **every** call (212 points), and for each point five images are
+  mounted, three with torn blocks. Requirement: a committed pool can always be mounted, txg is the
+  latest committed or the one in progress, the root points to data matching its checksum, and
+  the pool can continue to be written to and mounted again.
+- `power_cut_during_recovery`: another interruption when the pool is used after an interruption.
+- `power_cut_during_create_over_old_pool`: `create` over an old pool with the *same* UUID. An
+  interruption must yield only the old pool untouched, no pool or the new one. The test found that a
+  partially zeroed ring can otherwise show an older transaction; therefore the labels are zeroed first.
+- Fault injection: ring A and label A unreadable, silent corruption in one copy, both labels gone,
+  superblock from another pool, write error in the middle of a commit (the pool then refuses to write until
+  remounted), unknown ro_compat feature (read-only), wrong device size.
+- A commit costs exact two blocks and two flushes (measured with `CountingDevice`).
 
-Testerna är kontrollerade med avsiktliga fel: utan första flush i bekräftelsen, eller utan
-nollställningen av etiketterna, fäller de.
+The tests are verified with intentional bugs: without the first flush in the commit, or without
+zeroing the labels, they fail.
 
-**Utrymmesallokeringen** (`dfs/tests/space.rs`): slumpade allokeringar, frigöringar (även av
-pekare från disken), bekräftelser och TRIM jämförs efter varje steg med en modell med ett
-tillstånd per block: exakt samma lediga områden, aldrig överlappande allokeringar, frigjorda block
-tillbaka exakt efter 32 bekräftade transaktioner, block i TRIM-kön aldrig allokerbara. Dessutom
-dubbelfrigöring, fel ordning, ombyggnad vid montering och att allokeringar i följd ligger i följd.
-Kontrollerat med avsiktliga fel (för kort fördröjning, ingen sammanslagning): testerna fäller.
+**Space allocation** (`dfs/tests/space.rs`): randomized allocations, frees (including of
+pointers from disk), commits and TRIMs are compared after each step with a model having a
+per-block state: exact same free regions, never overlapping allocations, freed blocks
+back exact after 32 committed transactions, blocks in the TRIM queue never allocatable. Also
+double free, wrong order, rebuild on mount and that consecutive allocations lie consecutively.
+Verified with intentional bugs (too short delay, no coalescing): the tests fail.
 
-**Montering, återgång och skrivrätt** (DFS-004–006, `dfs/tests/pool.rs` och `tree.rs`):
-återgång räknar om monteringsläget och ger aldrig mer skrivrätt än det nyaste överblocket;
-överblock med okända incompat-funktioner stoppar monteringen (nyast) eller ger skrivskydd
-(äldre); två giltiga, olika överblock för samma txg väljs aldrig, i någon läsordning, och
-scenariot återskapas utan handskrivna överblock (tillfälligt läsfel + skrivfel mellan ringarna);
-en skrivskyddad pool får inga skrivningar alls (räknas med `CountingDevice`), inte heller från
-lagning vid läsning; ett skrivfel i trädets noder gör poolen trasig så att nästa försök inte
-skriver något. Kontrollerat med avsiktliga fel: att ta bort var och en av åtgärderna fäller
-minst två tester (skrivrättskontrollen i `Tree::commit` och den i `Pool::device_mut` täcker
-varandra; båda borta fäller).
+**Mounting, rewind and write access** (DFS-004–006, `dfs/tests/pool.rs` and `tree.rs`):
+rewind recalculates the mount mode and never grants more write access than the newest superblock;
+superblocks with unknown incompat features halt mounting (newest) or grant read-only
+(older); two valid, different superblocks for the same txg are never chosen, in any read order, and
+the scenario is reproduced without hand-written superblocks (temporary read error + write error between rings);
+a read-only pool receives no writes at all (counted with `CountingDevice`), not even from
+repair on read; a write error in the tree's nodes renders the pool failed so that the next attempt writes
+nothing. Verified with intentional bugs: removing each of the measures fails
+at least two tests (the write access check in `Tree::commit` and the one in `Pool::device_mut` cover
+each other; both gone fails).
 
-**Återgång och pekare** (DFS-008, DFS-009, `dfs/tests/tree.rs`): tre transaktioner delar en inre
-nod vars barn är trasigt, och monteringen måste gå förbi alla tre; en rotpekare med `psize` större
-än ett block avvisas före läsning (gav panik); en rotpekare vars första kopia pekar in i
-överblocksringen ger noll skrivningar vid montering och lämnar ringen orörd (lagningen skrev
-tidigare över den). Skrubbning (DFS-010): bara reservkopian trasig hittas och lagas (Johns
-variant av lagningstestet), rapporteras utan skrivning på en skrivskyddad pool, och en nod utan
-hel kopia stoppar inte resten. Kontrollerat med avsiktliga fel: den gamla "redan besökt"-regeln,
-en borttagen pekarkontroll och skrubbning som slutar vid första hela kopian fäller testen.
-Uppföljning (DFS-011, DFS-012): samma ogiltiga rotpekare i två överblock får inte stoppa
-monteringen (cacheträffen lade in blocket bland de nåbara); Johns strömavbrottstest för
-skrubbning kräver att lagningen finns i det som garanterat överlever ett avbrott
-(`durable_image`) när den rapporterats, och en flush som misslyckas ger fel och noll lagade.
+**Rewind and pointers** (DFS-008, DFS-009, `dfs/tests/tree.rs`): three transactions share an inner
+node whose child is damaged, and mounting must bypass all three; a root pointer with `psize` larger
+than one block is rejected before read (caused panic); a root pointer whose first copy points into
+the superblock ring causes zero writes on mount and leaves the ring untouched (repair previously
+overwrote it). Scrubbing (DFS-010): only backup copy damaged is found and repaired (John's
+variant of the repair test), reported without write on a read-only pool, and a node without an
+intact copy does not stop the rest. Verified with intentional bugs: the old "already visited" rule,
+a removed pointer check and scrubbing stopping at the first intact copy fail the tests.
+Follow-up (DFS-011, DFS-012): the same invalid root pointer in two superblocks must not halt
+mounting (the cache hit added the block among the reachable); John's power-loss test for
+scrubbing requires that the repair exists in what is guaranteed to survive a cut
+(`durable_image`) once reported, and a flush that fails returns an error and zero repaired.
 
-**B-trädet** (`dfs/tests/tree.rs`):
+**The B-tree** (`dfs/tests/tree.rs`):
 
-- Slumpade inläggningar, borttagningar, uppslag, bekräftelser och ommonteringar jämförs med en
-  `BTreeMap` (ommontering utan bekräftelse tappar ändringarna, som i modellen). Max 64 fall per
-  körning, eftersom varje fall är en hel arbetslast.
-- `many_keys_deep_tree`: över 4 000 nycklar i flera nivåer, ommontering, allt borttaget och allt
-  utrymme tillbaka efter fördröjningen.
-- `power_cut_at_every_point`: 45 transaktioner med TRIM påslaget, strömavbrott vid **varje**
-  anrop, tre avbilder per punkt (två med rivna block). Innehållet måste vara exakt den bekräftade
-  eller den pågående transaktionens, och trädet ska gå att fortsätta. Arbetslasten är så lång att
-  TRIM faktiskt sker (kontrolleras).
-- `repair_and_rewind`: en trasig kopia lagas vid läsning. Båda kopiorna av den nyaste roten
-  trasiga: monteringen går tillbaka en transaktion, och nästa får ett högre nummer.
-- `every_ring_txg_survives_trim`: efter 45 transaktioner med TRIM (discard i läget `Any`, tre
-  frön) går **varje** transaktion som ringen har att montera med exakt sin modell. Fångar en för
-  kort fördröjning, vilket avbrottstestet inte gör (det kräver bara senaste eller pågående
-  transaktion). Kontrollerat: `DEFER_TXGS` 29 eller lägre fäller; 30 räcker i praktiken eftersom
-  TRIM-kön skjuter återanvändningen en transaktion till. Vi har 32 (ringens storlek), alltså två
-  transaktioners marginal.
-- `write_error_during_commit_keeps_old_or_new`: skrivfel (delvis, DFS-003) på varje block i tur
-  och ordning under en bekräftelse. Efter ommontering finns förra eller nya transaktionen, hel.
-- `write_amplification_budget`: skrivförstärkning med 1, 10, 100 och 1 000 ändringar per
-  transaktion mot en budget (uppmätt värde avrundat uppåt). Kravet att 1 000 per transaktion ger
-  minst tio gånger lägre förstärkning än 1 per transaktion visar att batchningen fungerar.
-  Budgeten får aldrig motivera att kopior eller checksummor tas bort. I steg 7a höjdes
-  budgeten för 100 och 1 000 ändringar (108x och 25x) efter beslut, eftersom nyckeln växte från 8
-  till 17 byte.
+- Randomized insertions, removals, lookups, commits and remounts are compared with a
+  `BTreeMap` (remount without commit drops the changes, as in the model). Max 64 cases per
+  run, since each case is an entire workload.
+- `many_keys_deep_tree`: over 4,000 keys across multiple levels, remount, everything removed and all
+  space returned after the delay.
+- `power_cut_at_every_point`: 45 transactions with TRIM enabled, power cut at **every**
+  call, three images per point (two with torn blocks). Content must be exact the committed
+  or in-progress transaction's, and the tree must be able to continue. The workload is long enough that
+  TRIM actually occurs (verified).
+- `repair_and_rewind`: a damaged copy is repaired on read. Both copies of the newest root
+  damaged: mounting rewinds one transaction, and the next gets a higher number.
+- `every_ring_txg_survives_trim`: after 45 transactions with TRIM (discard in mode `Any`, three
+  seeds), **every** transaction the ring holds can be mounted with exact its model. Catches a too-short
+  delay, which the power-cut test does not (it only requires latest or in-progress
+  transaction). Verified: `DEFER_TXGS` 29 or lower fails; 30 suffices in practice because the
+  TRIM queue delays reuse by one more transaction. We have 32 (the ring's size), thus two
+  transactions of margin.
+- `write_error_during_commit_keeps_old_or_new`: write error (partial, DFS-003) on each block in turn
+  during a commit. After remount, the previous or new transaction exists, intact.
+- `write_amplification_budget`: write amplification with 1, 10, 100 and 1,000 changes per
+  transaction against a budget (measured value rounded up). The requirement that 1,000 per transaction gives
+  at least ten times lower amplification than 1 per transaction shows that batching works.
+  The budget must never justify removing copies or checksums. In step 7a, the
+  budget for 100 and 1,000 changes was raised (108x and 25x) by decision, since the key grew from 8
+  to 17 bytes.
 
-Kontrollerat med avsiktliga fel: gamla noder som aldrig frigörs (utrymmet kommer inte tillbaka,
-budgeten sprängs), och TRIM direkt i stället för efter fördröjningen (avbrottstestet visar att en
-tidigare transaktion förstörts). Testerna hittade också ett eget fel under arbetet: efter en
-återgång fick nästa transaktion fel nummer.
+Verified with intentional bugs: old nodes never freed (space does not come back,
+budget blown), and TRIM immediately instead of after the delay (the power-cut test shows that an
+earlier transaction was destroyed). The tests also found a bug of their own during the work: after a
+rewind, the next transaction got the wrong number.
 
-Kvar: miljontals slumpade operationer, fulla diskar och korrupta block i träd, när träd och
-allokering finns.
+Remaining: millions of randomized operations, full disks and corrupt blocks in trees, once trees and
+allocation exist.
 
-**Datavärden och nycklar** (steg 7a, `dfs/tests/data.rs`):
+**Data values and keys** (step 7a, `dfs/tests/data.rs`):
 
-- `data_values_roundtrip`, `data_value_limits`: storlekar runt blockgränserna upp till 128 KiB,
-  före och efter bekräftelse och ommontering; tomt och för stort avvisas.
-- `leaf_layout_matches_spec`: lövets byte-positioner (nyckel, `vkind`, längd, datapekare,
-  nollutfyllnad) låses mot DFS_FORMAT.md.
-- `data_written_once_per_txg`: tio ändringar av samma värde i en transaktion ger en skrivning,
-  räknat i block.
-- `replaced_data_blocks_are_freed_and_mount_agrees`: efter varje transaktion räknar allokatorn
-  som byggs vid montering exakt samma block som använda som den levande; allt utrymme kommer
-  tillbaka när allt tagits bort.
-- `keys_order_by_object_kind_offset`, `range_matches_model`: nyckelordning och
-  intervallsökning (med gräns, över flera nivåer, hela objekt) mot en modell.
-- `corrupt_data_block_is_detected_on_read_and_scrub`: ett trasigt datablock märks inte vid
-  monteringen men ger fel vid läsning och räknas av skrubbningen; övriga värden går att läsa.
-- `data_pointer_outside_data_region_makes_leaf_corrupt`: ett löv med giltig checksumma men en
-  datapekare in i ringen räknas som trasigt; monteringen går tillbaka utan att skriva.
-- `data_matches_model` (proptest): blandade värden, intervall, bekräftelser och ommonteringar.
-- `power_cut_at_every_point_with_data`: strömavbrott vid varje anrop med datavärden och TRIM;
-  efter montering är innehållet den bekräftade eller pågående transaktionen, och nya skrivningar
-  förstör inget som används.
-- `write_amplification_for_data`: värden om 128 KiB (som fildata) med 1, 8 och 64 per
-  transaktion: 1,18x, 1,03x och 1,005x (december 2026), med budget.
+- `data_values_roundtrip`, `data_value_limits`: sizes around block boundaries up to 128 KiB,
+  before and after commit and remount; empty and too large are rejected.
+- `leaf_layout_matches_spec`: the leaf's byte positions (key, `vkind`, length, data pointer,
+  zero padding) are locked against DFS_FORMAT.md.
+- `data_written_once_per_txg`: ten modifications of the same value in one transaction produce one write,
+  counted in blocks.
+- `replaced_data_blocks_are_freed_and_mount_agrees`: after each transaction, the allocator
+  built at mount counts exact the same blocks as used as the live one; all space comes
+  back once everything is removed.
+- `keys_order_by_object_kind_offset`, `range_matches_model`: key ordering and
+  range search (with limit, across multiple levels, whole objects) against a model.
+- `corrupt_data_block_is_detected_on_read_and_scrub`: a damaged data block is not noticed at
+  mount, but returns an error on read and is counted by scrubbing; other values can be read.
+- `data_pointer_outside_data_region_makes_leaf_corrupt`: a leaf with valid checksum but a
+  data pointer into the ring counts as damaged; mounting rewinds without writing.
+- `data_matches_model` (proptest): mixed values, ranges, commits and remounts.
+- `power_cut_at_every_point_with_data`: power cut at every call with data values and TRIM;
+  after mount, content is the committed or in-progress transaction, and new writes
+  destroy nothing in use.
+- `write_amplification_for_data`: values of 128 KiB (like file data) with 1, 8 and 64 per
+  transaction: 1.18x, 1.03x and 1.005x (December 2026), with budget.
 
-Kontrollerat med avsiktliga fel: monteringen räknar inte datablocken som använda, ersatta
-datablock frigörs inte, ingen kontroll av datapekare i lövet, intervallsökningen hoppar över
-första barnet och skrubbningen hoppar över data. Varje fel fäller minst ett test.
-Fuzzmålen `tree_ops` (värden i lövet och i datablock, intervall), `forged_tree` (löv med
-godtyckliga datapekare) och `mount_damaged` (skadade datablock: fel tillåtet bara för
-datavärden, aldrig fel innehåll) täcker detsamma.
+Verified with intentional bugs: mounting does not count data blocks as used, replaced
+data blocks are not freed, no check of data pointers in the leaf, range search skips the
+first child and scrubbing skips data. Every bug fails at least one test.
+The fuzz targets `tree_ops` (values in leaf and in data blocks, ranges), `forged_tree` (leaves with
+arbitrary data pointers) and `mount_damaged` (damaged data blocks: error allowed only for
+data values, never wrong content) cover the same.
 
-**Filer** (steg 7b, `dfs/tests/fs.rs`):
+**Files** (step 7b, `dfs/tests/fs.rs`):
 
-- `files_match_model` (proptest, max 64 fall): skapa, skriva, korta av, läsa, ta bort,
-  bekräfta och montera om, med alla styckstorlekar (4–128 KiB), mot en modell.
-- `create_write_read_reopen`, `reads_past_end_and_partial`, `errors`: grundfall, läsning vid och
-  efter slutet, gränsen 2^62 och ogiltiga styckstorlekar.
-- `sparse_files_and_zero_chunks`: en skrivning vid 1 TiB lagrar ett stycke; hål läses som nollor;
-  avslutande nollor lagras inte och ett stycke med bara nollor tas bort.
+- `files_match_model` (proptest, max 64 cases): create, write, truncate, read, remove,
+  commit and remount, with all chunk sizes (4–128 KiB), against a model.
+- `create_write_read_reopen`, `reads_past_end_and_partial`, `errors`: basic cases, reading at and
+  past the end, the 2^62 limit and invalid chunk sizes.
+- `sparse_files_and_zero_chunks`: a write at 1 TiB stores one chunk; holes read as zeroes;
+  trailing zeroes are not stored and a chunk with only zeroes is removed.
 - `small_chunks_inline_large_in_data_blocks`, `truncate_shrink_then_grow_gives_zeros`,
-  `remove_object_frees_everything` (borttagning läser inte datat och allt utrymme kommer
-  tillbaka).
-- `invalid_inode_and_chunk_are_errors`, `inode_layout_matches_spec`: manipulerade inoder, för
-  långa stycken och en trasig huvudpost ger fel; inodens byte-positioner låses mot
+  `remove_object_frees_everything` (removal does not read the data and all space comes
+  back).
+- `invalid_inode_and_chunk_are_errors`, `inode_layout_matches_spec`: tampered inodes, too-long
+  chunks and a damaged super-record return errors; the inode's byte positions are locked against
   DFS_FORMAT.md.
-- `power_cut_at_every_point_with_files`: strömavbrott vid varje anrop under skrivningar,
-  avkortning och borttagning med TRIM.
-- `write_amplification_for_files`: fil på 16 MiB, sekventiellt 1,03x; slumpade 4 KiB-skrivningar
-  31x med 128 KiB-stycken och 4,8x med 4 KiB-stycken (december 2026), med budget och kravet att
-  små stycken ger minst fyra gånger lägre förstärkning vid slumpade skrivningar.
+- `power_cut_at_every_point_with_files`: power cut at every call during writes,
+  truncation and removal with TRIM.
+- `write_amplification_for_files`: 16 MiB file, sequential 1.03x; random 4 KiB writes
+  31x with 128 KiB chunks and 4.8x with 4 KiB chunks (December 2026), with budget and the requirement that
+  small chunks give at least four times lower amplification on random writes.
 
-Kontrollerat med avsiktliga fel: avkortning som lämnar kvar slutet av ett stycke eller tar bort
-hela stycket, en snabbväg som tappar slutet av ett stycke, borttagning som lämnar datat,
-huvudposten som aldrig skrivs och ingen kontroll av styckets längd. Varje fel fäller minst ett
-test. Fuzzmålet `fs_ops` gör samma operationer på en liten enhet så att utrymmet tar slut.
+Verified with intentional bugs: truncation that leaves the end of a chunk behind or removes the
+entire chunk, a fast path that drops the end of a chunk, removal that leaves the data,
+super-record never written and no check of chunk length. Every bug fails at least one
+test. The fuzz target `fs_ops` performs the same operations on a small device so that space runs out.
 
-**Kataloger** (steg 7c, `dfs/tests/dirs.rs`):
+**Directories** (step 7c, `dfs/tests/dirs.rs`):
 
-- `dirs_match_model` (proptest): skapa filer och kataloger, länka, ta bort, byta namn (även över
-  befintliga namn och mellan kataloger), skriva, bekräfta och montera om, mot en modell av
-  trädet. En operation som modellen säger ska misslyckas ska ge fel och inte ändra något; efter
-  varje operation jämförs hela trädet, varje fils `nlink` och varje katalogs förälder.
+- `dirs_match_model` (proptest): create files and directories, link, remove, rename (including over
+  existing names and between directories), write, commit and remount, against a model of
+  the tree. An operation the model says should fail must return an error and change nothing; after
+  each operation, the entire tree, each file's `nlink` and each directory's parent are compared.
 - `root_exists_and_survives_reopen`, `mkdir_create_lookup_resolve`, `name_rules`,
-  `hard_links_and_unlink`, `rmdir_rules`, `rename_rules`: grundfall och felfall, bland annat att
-  en katalog inte kan flyttas in i sitt eget delträd och att ett namn för en fil med flera namn
-  inte tar bort filen.
-- `dirent_layout_matches_spec`, `forged_entries_are_errors`: hinkens byte-positioner låses mot
-  DFS_FORMAT.md; förfalskade hinkar (fel hash, fel ordning, fel typ, objekt utan inod eller med
-  `nlink` 0) ger `InvalidDirent` och ingen panik, och en föräldracykel stoppas.
-  `unknown_name_policy_is_refused`: en okänd namnpolicy monteras inte. Enhetstestet `bucket_with_collisions` prövar
-  hinkar med flera namn med en konstant hash.
-- `power_cut_at_every_point_with_dirs`: strömavbrott vid varje anrop medan kataloger skapas,
-  flyttas och tas bort, med TRIM. Efter montering är hela trädet exakt den bekräftade eller den
-  pågående transaktionens; ett avbrott medan filsystemet skapas ger ett tomt filsystem eller inget.
+  `hard_links_and_unlink`, `rmdir_rules`, `rename_rules`: basic and error cases, including that
+  a directory cannot be moved into its own subtree and that removing one name for a file with multiple names
+  does not remove the file.
+- `dirent_layout_matches_spec`, `forged_entries_are_errors`: the bucket's byte positions are locked against
+  DFS_FORMAT.md; forged buckets (wrong hash, wrong order, wrong type, object without inode or with
+  `nlink` 0) return `InvalidDirent` and no panic, and a parent cycle is stopped.
+  `unknown_name_policy_is_refused`: an unknown name policy is not mounted. The unit test `bucket_with_collisions` tests
+  buckets with multiple names having a constant hash.
+- `power_cut_at_every_point_with_dirs`: power cut at every call while directories are created,
+  moved and removed, with TRIM. After mount, the entire tree is exact the committed or
+  in-progress transaction's; an interruption while the filesystem is created yields an empty filesystem or none.
 
-Kontrollerat med avsiktliga fel: ingen kontroll av flytt in i eget delträd, `rmdir` och
-`rename` över en katalog som inte är tom, ingen korskontroll av postens typ mot inoden, `nlink`
-som inte räknas ned eller upp, en ersatt fil vars `nlink` inte räknas ned, och föräldraposten som
-inte uppdateras vid flytt. Varje fel fäller minst ett test. Fuzzmålet `dir_ops` kontrollerar
-efter varje operation att trädet är konsistent (varje katalog nås en gång, föräldrar och `nlink`
-stämmer), att en avvisad operation inte ändrat något och att ommontering efter slut på utrymme ger
-senast bekräftade transaktion.
+Verified with intentional bugs: no check of moving into own subtree, `rmdir` and
+`rename` over a non-empty directory, no cross-check of entry type against inode, `nlink`
+not decremented or incremented, a replaced file whose `nlink` is not decremented, and parent entry
+not updated on move. Every bug fails at least one test. The fuzz target `dir_ops` checks
+after each operation that the tree is consistent (each directory reached once, parents and `nlink`
+match), that a rejected operation changed nothing and that remounting after running out of space yields
+the latest committed transaction.
 
-## Unsafe-granskning (K5)
+## Unsafe audit (K5)
 
-- Varje modul som innehåller `unsafe` listas i `docs/UNSAFE.md` (skapas i v0.3) med motivering.
-- Alla andra moduler har `#![forbid(unsafe_code)]`.
-- Varje `unsafe`-block har en `// SAFETY:`-kommentar som säger vilken förutsättning som gäller.
-- Miri för de delar som går att köra på värden.
+- Every module containing `unsafe` is listed in `docs/UNSAFE.md` (created in v0.3) with justification.
+- All other modules have `#![forbid(unsafe_code)]`.
+- Every `unsafe` block has a `// SAFETY:` comment stating which precondition holds.
+- Miri for the parts that can run on the host.
 
-## Leveranskedja
+## Supply chain
 
-- Få beroenden. Varje nytt beroende motiveras.
-- `cargo audit` (kända sårbarheter) och `cargo vet` (granskade beroenden).
-- **Reproducerbara byggen:** samma källkod ska ge bit-identisk kärnbild, så att vem som helst kan
-  kontrollera att en signerad version kommer från den publicerade koden.
-- Limine hämtas från en fast version med kontrollerad hash.
+- Few dependencies. Every new dependency is justified.
+- `cargo audit` (known vulnerabilities) and `cargo vet` (audited dependencies).
+- **Reproducible builds:** the same source code shall produce a bit-identical kernel image, so that anyone can
+  verify that a signed version comes from the published code.
+- Limine is fetched from a pinned version with a verified hash.
 
-## Öppna frågor
+## Open questions
 
-- Formell verifiering (TLA+ eller Lean) av capability-trädet innan v0.5?
+- Formal verification (TLA+ or Lean) of the capability tree before v0.5?
