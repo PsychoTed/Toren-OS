@@ -1,6 +1,6 @@
 # Cryptography
 
-Status: decision and design, nothing implemented. The disk format that uses this is stated in [DFS.md](DFS.md),
+Status: decision and design, nothing implemented. The disk format that uses this is stated in [TFS.md](TFS.md),
 the boot chain in [BOOT.md](BOOT.md). The decision on algorithms has its own ADR:
 [ADR-0009](adr/0009-post-quantum-cryptography.md).
 
@@ -38,7 +38,7 @@ openly where there are reasons. \[8]\[9]
 
 |Purpose|CNSA 2.0|Our choice|Deviation?|
 |-|-|-|-|
-|Symmetric encryption|AES-256|AES-256-GCM-SIV or AES-256-GCM (see DFS.md), XChaCha20-Poly1305 without AES hardware|No (ChaCha only as fallback)|
+|Symmetric encryption|AES-256|AES-256-GCM-SIV or AES-256-GCM (see TFS.md), XChaCha20-Poly1305 without AES hardware|No (ChaCha only as fallback)|
 |Hash|SHA-384/512|SHA-384/512 for everything security-critical. BLAKE3 only for non-security-critical checksums|No|
 |Key exchange|ML-KEM-1024|ML-KEM-1024 + X25519 in own protocols. TLS: X25519MLKEM768 as floor, SecP384r1MLKEM1024 where possible (RFC 10024) \[10]|Hybrid, see below|
 |Signatures|ML-DSA-87. LMS/XMSS for firmware and software|**SLH-DSA-SHA2-256s + ML-DSA-87** (both must verify)|Yes: SLH-DSA is not approved in CNSA 2.0, see next section|
@@ -69,7 +69,7 @@ ML-DSA-87 protects against a bug in the SLH-DSA implementation and is CNSA-appro
 is used for root key, boot components and updates, so there is a single signature format to
 audit. Total signature size approximately 34 KB per signed object.
 
-## Key hierarchy (shared across DESIGN, DFS and BOOT)
+## Key hierarchy (shared across DESIGN, TFS and BOOT)
 
 ```
  Password ──Argon2id──► KEK\_pass ────┐
@@ -89,7 +89,7 @@ Argon2id is needed for it, HKDF suffices.
 * Volume keys are random and have **generations** (`key\_gen`) for key rotation.
 * Each user has their own master key. The system's own configuration lies under System Owner
 (see [IDENTITY.md](IDENTITY.md)).
-* The key packages and their format are openly documented, so that `dfs-recovery` can read them (principle 1).
+* The key packages and their format are openly documented, so that `tfs-recovery` can read them (principle 1).
 * At installation, the user must save the recovery key and confirm it before anything is encrypted.
 
 ### Key slots and portability
@@ -98,7 +98,7 @@ Each wrapped copy of the master key resides in a **key slot**. Slots are indepen
 each other, and any one of them suffices.
 
 * **The recovery key (256 bits, 24 words) is hardware-independent and always exists.** It works on
-any computer and in `dfs-recovery`, without TPM, without Secure Boot and without Toren OS.
+any computer and in `tfs-recovery`, without TPM, without Secure Boot and without Toren OS.
 * **TPM + PIN is a convenience, never the only way in.** Nothing needed to unlock or
 verify the disk may be bound to the first computer's TPM, so that the disk can be moved.
 * A portable key (key file on USB or FIDO2 `hmac-secret`) can become an additional slot later.
@@ -112,7 +112,7 @@ crypto (ML-KEM) is needed only where someone must be able to encrypt without hav
 
 **Not decided, not built and no security guarantee.** The idea (John, 2026-12-09): the user shall
 control not only *who* may read data (capabilities), but also *when* the data is cryptographically
-accessible at all. Three concepts to investigate ahead of DFS integration:
+accessible at all. Three concepts to investigate ahead of TFS integration:
 
 |Concept|What happens|Precedent|
 |-|-|-|
@@ -126,7 +126,7 @@ Requirements if the concept is built:
 If the master key (or any other key wrapping the domain's key) remains in RAM, locking
 is pointless: whoever reads RAM simply unwraps the domain key again. The master key must therefore not remain
 in RAM after login, or lockable domains must be wrapped by a key that is itself zeroed.
-* Locking shall be a sequence in user mode (session service, key service, DFS), not logic in the kernel.
+* Locking shall be a sequence in user mode (session service, key service, TFS), not logic in the kernel.
 The kernel contributes freezing of processes and revocation of capabilities (microkernel, ADR-0003).
 * Zeroing must survive the compiler (`zeroize`) and include copies, e.g. expanded
 AES round keys. This shall be tested, not assumed.
@@ -160,7 +160,7 @@ the security level, 256 bits suffice).
 ciphertext 1,568 bytes. SLH-DSA-256s signature 29,792 bytes. Fields for signatures are sized for
 at least 64 KiB.
 * **Multiple signatures per object** (list), so that a transition can be done with overlap.
-* **Key rotation and re-encryption in the background** (DFS `key\_gen`).
+* **Key rotation and re-encryption in the background** (TFS `key\_gen`).
 * **Revocation:** an update of the crypto policy (see below) can forbid an algorithm or key.
 The system then refuses to trust anything signed solely with it.
 * **Inventory: `crypto status`** (and `--json`) lists every algorithm and key used for disk,

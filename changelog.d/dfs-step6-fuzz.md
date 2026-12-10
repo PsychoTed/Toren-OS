@@ -1,5 +1,5 @@
-### DFS: fuzzing (step 6)
-- `dfs/fuzz/`: five cargo-fuzz targets (format, tree node, operations against a model, damaged images,
+### TFS: fuzzing (step 6)
+- `tfs/fuzz/`: five cargo-fuzz targets (format, tree node, operations against a model, damaged images,
   tampered trees with valid checksums). Own package with its own lock file; the library still only
   needs stable Rust. Described in TESTING.md.
 - CI job `fuzz`: saved regression inputs and 60 seconds per target (nightly pinned to a date,
@@ -8,4 +8,4 @@
   `attempt to add with overflow` in the node decoder (panic in debug builds, wraparound in release).
   Now `checked_add`, and the node counts as broken. Regression test in `tests/tree.rs` (writes such a
   node with valid checksums and requires a fallback without panic) and inputs in
-  `dfs/fuzz/regressions/node_decode/`.
+  `tfs/fuzz/regressions/node_decode/`.

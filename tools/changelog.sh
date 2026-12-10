@@ -46,7 +46,7 @@ check() {
         n=$((n + 1))
         name=$(basename "$f")
         if ! [[ "$name" =~ ^[a-z0-9][a-z0-9.-]*\.md$ ]]; then
-            echo "$f: the file name must be lower case letters, digits, dots and hyphens (e.g. dfs-step6-fuzz.md)" >&2
+            echo "$f: the file name must be lower case letters, digits, dots and hyphens (e.g. tfs-step6-fuzz.md)" >&2
             bad=1
         fi
         first=$(head -n 1 "$f")

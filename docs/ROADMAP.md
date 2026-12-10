@@ -22,8 +22,8 @@ not when the code "works on my machine".
 |0.4|User mode (ring 3), own address spaces per process, minimal syscalls, ABI v0 ([ABI.md](ABI.md))|next|
 |0.5|Capability system, IPC and process isolation ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). The shell and translations move out of the kernel. `cap list`. **Requirement: per-process capability budget** (CAPABILITIES.md). **Real-time (ADR-0018):** scheduling classes (time-sharing + real-time with fixed priority as capability, with ceiling limit), priority inheritance in wait primitives and IPC, latency measurements with worst case and jitter||
 |0.6|User-mode drivers, shared memory as capability, IOMMU (QEMU `intel-iommu`). Rhai in user mode with resource limits. **Real-time (ADR-0018):** high-resolution one-shot timers (ClockEvent), thread and interrupt affinity, locked memory without page faults||
-|0.7|virtio-blk in user mode, basic persistent storage (read DFS images created on Linux)||
-|0.8|Integration of the separately developed and tested DFS: read/write, snapshots, encryption, key hierarchy, recovery key at installation||
+|0.7|virtio-blk in user mode, basic persistent storage (read TFS images created on Linux)||
+|0.8|Integration of the separately developed and tested TFS: read/write, snapshots, encryption, key hierarchy, recovery key at installation||
 |0.9|Verified boot, signed updates, A/B with installed/confirmed/minimum version, anti-rollback, signed crypto policy, recovery mode ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md))||
 |0.10|Basic networking (virtio-net, TCP/IP in user mode, TLS with hybrid PQ)||
 |0.11|aarch64 in QEMU `virt`, then Raspberry Pi 5||
@@ -36,8 +36,8 @@ not when the code "works on my machine".
 
 |Track|Content|Requirement before use in the kernel track|
 |-|-|-|
-|**The DFS library**|Separate crate (`no\_std` + `alloc`, with `std` mode for Linux). The format according to [DFS.md](DFS.md) with authentication tags, key generations, nonces and transactions **from the first writable version**|Fuzzing, simulated power losses, millions of random operations on Linux|
-|**dfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.8 is released. No encrypted user data without working recovery|
+|**The TFS library**|Separate crate (`no\_std` + `alloc`, with `std` mode for Linux). The format according to [TFS.md](TFS.md) with authentication tags, key generations, nonces and transactions **from the first writable version**|Fuzzing, simulated power losses, millions of random operations on Linux|
+|**tfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.8 is released. No encrypted user data without working recovery|
 |**Crypto format and signing tools**|Key packages, manifest format, `dsign` tool ([CRYPTO.md](CRYPTO.md))|Test vectors, audited libraries|
 |**aarch64 skeleton**|`make check-arm` in every test run so the architecture layer does not rot|Runs automatically|
 
@@ -50,7 +50,7 @@ not when the code "works on my machine".
 
 ## Open questions
 
-* Should 0.7 have a simple temporary format, or read DFS images directly? The proposal above is the
+* Should 0.7 have a simple temporary format, or read TFS images directly? The proposal above is the
 latter, to avoid writing a filesystem that will be thrown away.
 * When is SMP needed? It is listed in 0.3 but can be moved if it delays the test infrastructure.
 

@@ -47,7 +47,7 @@ Linux environment (e.g. a dedicated root directory containing only what the prog
 * What the layer must handle, and which is hard: the process model and `fork()` (we only have `spawn`,
 see MEMORY.md), file permissions and UID/GID, signals, `/proc`, `/dev`, sockets, `ioctl`, `mmap` with
 W^X (programs requiring RWX need a visible capability, see MEMORY.md), futex, threads, and
-case-sensitive filenames (hence volumes with Linux policy, see DFS.md).
+case-sensitive filenames (hence volumes with Linux policy, see TFS.md).
 
 ### Milestones
 

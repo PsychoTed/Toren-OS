@@ -42,8 +42,8 @@ the preconditions stand alongside them.
 |ID|Invariant|
 |-|-|
 |D1|User data at rest is encrypted with authenticated encryption. Tampered blocks are detected on read.|
-|D2|A (key, nonce) pair never encrypts two different plaintexts, even after restoring snapshots, cloning or restoring the entire disk image. See [DFS.md](DFS.md).|
-|D3|With the recovery key, data can be read without Toren OS (`dfs-recovery`, open format).|
+|D2|A (key, nonce) pair never encrypts two different plaintexts, even after restoring snapshots, cloning or restoring the entire disk image. See [TFS.md](TFS.md).|
+|D3|With the recovery key, data can be read without Toren OS (`tfs-recovery`, open format).|
 |D4|Snapshots can be deleted only via a capability that ordinary programs never get.|
 
 ## Promises and their preconditions

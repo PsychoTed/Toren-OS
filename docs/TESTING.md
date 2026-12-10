@@ -182,8 +182,8 @@ only the sizes exist.
 | Capabilities | Unauthorized operations are denied (I1), no privilege escalation (I2, I3), revocation reaches all descendants (I5) | 0.5 |
 | IPC | Malformed messages cannot crash the kernel or service | 0.5 |
 | Drivers | A driver crash is isolated and the driver can be restarted. DMA outside assigned region is stopped by IOMMU (I7) | 0.6 |
-| Filesystem | Interrupted writes yield latest committed state. Tampered blocks are detected (D1). Nonce rule (D2) | The DFS library |
-| Recovery | `dfs-recovery` reads test images from all earlier format versions (D3) | The DFS library |
+| Filesystem | Interrupted writes yield latest committed state. Tampered blocks are detected (D1). Nonce rule (D2) | The TFS library |
+| Recovery | `tfs-recovery` reads test images from all earlier format versions (D3) | The TFS library |
 | Updates | Corrupt, wrongly signed and older versions are denied. A/B rolls back after failed boot | 0.9 |
 
 **The security model is tested, not just features:** every invariant in
@@ -191,19 +191,20 @@ only the sizes exist.
 
 ## Fuzzing
 
-- All parsers of external data: ACPI tables, syscall arguments, IPC messages, DFS structures,
+- All parsers of external data: ACPI tables, syscall arguments, IPC messages, TFS structures,
   update manifests, (later) network packets and file formats in the search index.
-- `cargo-fuzz` for code that can run on Linux (DFS, parsers). Syscall fuzzing inside QEMU from v0.4.
+- `cargo-fuzz` for code that can run on Linux (TFS, parsers). Syscall fuzzing inside QEMU from v0.4.
 
-## The DFS library (`dfs/`)
+## The TFS library (`tfs/`)
 
-Runs on the host, not in QEMU: `cd dfs && cargo test`. The CI job `dfs` (`.github/workflows/dfs.yml`)
+Runs on the host, not in QEMU: `cd tfs && cargo test`. The CI job `tfs` (`.github/workflows/tfs.yml`)
 also runs `cargo fmt --check`, `cargo clippy -D warnings`, the randomized tests with 4,096 cases per
 property (`PROPTEST_CASES`) and builds `no_std` for `x86_64-unknown-none` and `aarch64-unknown-none`.
 The job is independent from the kernel's `qemu` job.
-Audit findings for DFS are numbered DFS-001 and onward (see CONTRIBUTING.md).
+Audit findings for TFS were numbered DFS-001–012 before the rename and continue from TFS-013 (see
+CONTRIBUTING.md).
 
-The format (`dfs/tests/format.rs`, see [DFS_FORMAT.md](DFS_FORMAT.md)):
+The format (`tfs/tests/format.rs`, see [TFS_FORMAT.md](TFS_FORMAT.md)):
 
 - **Field positions:** encoded bytes are compared with the specification's tables, written as numbers in the test.
   A locked sum over a label with fixed values catches accidental format changes.
@@ -215,7 +216,7 @@ The format (`dfs/tests/format.rs`, see [DFS_FORMAT.md](DFS_FORMAT.md)):
 - **Randomized inputs** (proptest): randomized bytes and randomized modifications *behind a valid checksum*
   must never panic, and everything accepted re-encodes to the exact same bytes.
 
-**Fuzzing** (`dfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
+**Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
 lockfile, so that the library itself only needs stable Rust. Seven targets:
 
 - `format_roundtrip`: label, superblock and block pointer. The checksum is recomputed before decoding.
@@ -231,16 +232,16 @@ lockfile, so that the library itself only needs stable Rust. Seven targets:
 - `fs_ops`: file operations against a model (see "Files" below).
 - `dir_ops`: directory operations with arbitrary names and paths (see "Directories" below).
 
-Run locally: `cd dfs/fuzz && cargo +nightly fuzz run <target> -- -max_total_time=600`. The CI job
-`fuzz` first runs the saved regression inputs (`dfs/fuzz/regressions/<target>/`) and then 60
+Run locally: `cd tfs/fuzz && cargo +nightly fuzz run <target> -- -max_total_time=600`. The CI job
+`fuzz` first runs the saved regression inputs (`tfs/fuzz/regressions/<target>/`) and then 60
 seconds per target. A finding is saved as an artifact and, once fixed, placed in `regressions/`
 together with a regular test. The first run (4 minutes per target, roughly 22 million runs)
 found DFS-007. Proptest runs on stable Rust in every CI run.
 
-## DFS: simulation of power losses
+## TFS: simulation of power losses
 
-The DFS library is tested on Linux against simulated disks (`dfs/src/dev/sim.rs`), which follow the
-weak disk contract in `dfs/src/dev/mod.rs`: a write is durable only after a successful
+The TFS library is tested on Linux against simulated disks (`tfs/src/dev/sim.rs`), which follow the
+weak disk contract in `tfs/src/dev/mod.rs`: a write is durable only after a successful
 flush, writes between two flushes can reach the disk in any order, and a block can
 be half-written sector by sector (512 bytes).
 
@@ -257,17 +258,17 @@ be half-written sector by sector (512 bytes).
   the blocks before the failing one are written, then comes `IoError::Medium`, DFS-003).
 - **`CountingDevice`** counts reads, writes, flushes and TRIMs. Write amplification is stated in
   thousandths (integer, so that the budget is exact on all machines) and gets a budget when there is
-  a filesystem to measure (DFS.md).
+  a filesystem to measure (TFS.md).
 - Randomness comes from a seed (`SimRng`, non-cryptographic), so every failure can be reproduced.
   Even the garbage after discard comes from a seed (`set_discard_seed`). Tests that randomize print
   the seed in the error message; proptest prints its inputs (the seed is included) on failure.
 
-The simulator itself is tested against an independent model (`dfs/tests/dev.rs`): randomized workloads with
+The simulator itself is tested against an independent model (`tfs/tests/dev.rs`): randomized workloads with
 interruptions at randomized points must yield only allowed blocks (sector by sector with torn writes),
 and the tests also require that every allowed version and torn blocks actually *occur*. A too-lenient
 simulator would otherwise let the filesystem's tests pass without proving anything.
 
-**The pool** (`dfs/tests/pool.rs`, see DFS_FORMAT.md "Create, mount and commit"):
+**The pool** (`tfs/tests/pool.rs`, see TFS_FORMAT.md "Create, mount and commit"):
 
 - `power_cut_at_every_point`: the workload creates the pool and commits 40 transactions (the ring
   wraps around). Power is cut at **every** call (212 points), and for each point five images are
@@ -286,14 +287,14 @@ simulator would otherwise let the filesystem's tests pass without proving anythi
 The tests are verified with intentional bugs: without the first flush in the commit, or without
 zeroing the labels, they fail.
 
-**Space allocation** (`dfs/tests/space.rs`): randomized allocations, frees (including of
+**Space allocation** (`tfs/tests/space.rs`): randomized allocations, frees (including of
 pointers from disk), commits and TRIMs are compared after each step with a model having a
 per-block state: exact same free regions, never overlapping allocations, freed blocks
 back exact after 32 committed transactions, blocks in the TRIM queue never allocatable. Also
 double free, wrong order, rebuild on mount and that consecutive allocations lie consecutively.
 Verified with intentional bugs (too short delay, no coalescing): the tests fail.
 
-**Mounting, rewind and write access** (DFS-004–006, `dfs/tests/pool.rs` and `tree.rs`):
+**Mounting, rewind and write access** (DFS-004–006, `tfs/tests/pool.rs` and `tree.rs`):
 rewind recalculates the mount mode and never grants more write access than the newest superblock;
 superblocks with unknown incompat features halt mounting (newest) or grant read-only
 (older); two valid, different superblocks for the same txg are never chosen, in any read order, and
@@ -304,7 +305,7 @@ nothing. Verified with intentional bugs: removing each of the measures fails
 at least two tests (the write access check in `Tree::commit` and the one in `Pool::device_mut` cover
 each other; both gone fails).
 
-**Rewind and pointers** (DFS-008, DFS-009, `dfs/tests/tree.rs`): three transactions share an inner
+**Rewind and pointers** (DFS-008, DFS-009, `tfs/tests/tree.rs`): three transactions share an inner
 node whose child is damaged, and mounting must bypass all three; a root pointer with `psize` larger
 than one block is rejected before read (caused panic); a root pointer whose first copy points into
 the superblock ring causes zero writes on mount and leaves the ring untouched (repair previously
@@ -317,7 +318,7 @@ mounting (the cache hit added the block among the reachable); John's power-loss 
 scrubbing requires that the repair exists in what is guaranteed to survive a cut
 (`durable_image`) once reported, and a flush that fails returns an error and zero repaired.
 
-**The B-tree** (`dfs/tests/tree.rs`):
+**The B-tree** (`tfs/tests/tree.rs`):
 
 - Randomized insertions, removals, lookups, commits and remounts are compared with a
   `BTreeMap` (remount without commit drops the changes, as in the model). Max 64 cases per
@@ -353,12 +354,12 @@ rewind, the next transaction got the wrong number.
 Remaining: millions of randomized operations, full disks and corrupt blocks in trees, once trees and
 allocation exist.
 
-**Data values and keys** (step 7a, `dfs/tests/data.rs`):
+**Data values and keys** (step 7a, `tfs/tests/data.rs`):
 
 - `data_values_roundtrip`, `data_value_limits`: sizes around block boundaries up to 128 KiB,
   before and after commit and remount; empty and too large are rejected.
 - `leaf_layout_matches_spec`: the leaf's byte positions (key, `vkind`, length, data pointer,
-  zero padding) are locked against DFS_FORMAT.md.
+  zero padding) are locked against TFS_FORMAT.md.
 - `data_written_once_per_txg`: ten modifications of the same value in one transaction produce one write,
   counted in blocks.
 - `replaced_data_blocks_are_freed_and_mount_agrees`: after each transaction, the allocator
@@ -384,7 +385,7 @@ The fuzz targets `tree_ops` (values in leaf and in data blocks, ranges), `forged
 arbitrary data pointers) and `mount_damaged` (damaged data blocks: error allowed only for
 data values, never wrong content) cover the same.
 
-**Files** (step 7b, `dfs/tests/fs.rs`):
+**Files** (step 7b, `tfs/tests/fs.rs`):
 
 - `files_match_model` (proptest, max 64 cases): create, write, truncate, read, remove,
   commit and remount, with all chunk sizes (4–128 KiB), against a model.
@@ -397,7 +398,7 @@ data values, never wrong content) cover the same.
   back).
 - `invalid_inode_and_chunk_are_errors`, `inode_layout_matches_spec`: tampered inodes, too-long
   chunks and a damaged super-record return errors; the inode's byte positions are locked against
-  DFS_FORMAT.md.
+  TFS_FORMAT.md.
 - `power_cut_at_every_point_with_files`: power cut at every call during writes,
   truncation and removal with TRIM.
 - `write_amplification_for_files`: 16 MiB file, sequential 1.03x; random 4 KiB writes
@@ -409,7 +410,7 @@ entire chunk, a fast path that drops the end of a chunk, removal that leaves the
 super-record never written and no check of chunk length. Every bug fails at least one
 test. The fuzz target `fs_ops` performs the same operations on a small device so that space runs out.
 
-**Directories** (step 7c, `dfs/tests/dirs.rs`):
+**Directories** (step 7c, `tfs/tests/dirs.rs`):
 
 - `dirs_match_model` (proptest): create files and directories, link, remove, rename (including over
   existing names and between directories), write, commit and remount, against a model of
@@ -420,7 +421,7 @@ test. The fuzz target `fs_ops` performs the same operations on a small device so
   a directory cannot be moved into its own subtree and that removing one name for a file with multiple names
   does not remove the file.
 - `dirent_layout_matches_spec`, `forged_entries_are_errors`: the bucket's byte positions are locked against
-  DFS_FORMAT.md; forged buckets (wrong hash, wrong order, wrong type, object without inode or with
+  TFS_FORMAT.md; forged buckets (wrong hash, wrong order, wrong type, object without inode or with
   `nlink` 0) return `InvalidDirent` and no panic, and a parent cycle is stopped.
   `unknown_name_policy_is_refused`: an unknown name policy is not mounted. The unit test `bucket_with_collisions` tests
   buckets with multiple names having a constant hash.

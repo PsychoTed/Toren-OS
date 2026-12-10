@@ -1,4 +1,4 @@
-### DFS: keys and data values in the tree (step 7a)
+### TFS: keys and data values in the tree (step 7a)
 - **Format v0.2:** the tree key is 17 bytes (object, kind, position) instead of `u64`, so files and
   directories can keep everything belonging to one object next to each other. A leaf gets a byte that
   says whether the value is in the leaf (at most 1,024 bytes) or in its own data blocks (at most

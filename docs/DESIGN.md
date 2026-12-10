@@ -62,10 +62,10 @@ be restricted (IOMMU). See [SECURITY\_MODEL.md](SECURITY_MODEL.md).
 ### Storage
 
 * Copy-on-write with snapshots, pools and volumes instead of fixed partitions, authenticated
-encryption. Own filesystem (DFS) which is **developed as a separate library and tested on Linux** before
-it enters the system. See [DFS.md](DFS.md).
+encryption. Own filesystem (TFS) which is **developed as a separate library and tested on Linux** before
+it enters the system. See [TFS.md](TFS.md).
 * **Recovery shall be independent of Toren OS:** the format and key hierarchy are documented
-openly, and `dfs-recovery` shall be able to read a volume on Linux, Windows and macOS with
+openly, and `tfs-recovery` shall be able to read a volume on Linux, Windows and macOS with
 the recovery key.
 
 ### Encryption and keys
@@ -126,7 +126,7 @@ case, compare case-insensitively with Unicode's default rules (language-independ
 i/İ does not produce different results on different machines), normalize to NFC. Volumes for
 Linux compatibility and development may be case-sensitive. The volume stores which
 Unicode version and which rules it uses, so that a system update never changes which
-existing filenames count as the same. See [DFS.md](DFS.md).
+existing filenames count as the same. See [TFS.md](TFS.md).
 
 ## Architectures
 
