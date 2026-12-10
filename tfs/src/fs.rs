@@ -421,6 +421,10 @@ const POOL_META_KEY: Key = Key::new(0, 0, 0);
 const POOL_META_MAGIC: [u8; 8] = *b"TFS-VOLS";
 const POOL_META_VERSION: u16 = 1;
 const POOL_META_SIZE: usize = 32;
+/// Kind in the pool's tree: a volume's space entry `(vol, 0, 0)`.
+pub const KIND_VOL_SPACE: u8 = 0;
+const VOL_SPACE_VERSION: u8 = 1;
+const VOL_SPACE_SIZE: usize = 32;
 /// Kind in the pool's tree: a volume's record `(vol, 1, 0)`.
 pub const KIND_VOL_RECORD: u8 = 1;
 /// Kind in the pool's tree: a volume's subtree `(vol, 2, 0)`.
@@ -463,6 +467,44 @@ fn vol_record_key(v: VolId) -> Key {
 
 fn vol_root_key(v: VolId) -> Key {
     Key::new(v.0, KIND_VOL_ROOT, 0)
+}
+
+fn vol_space_key(v: VolId) -> Key {
+    Key::new(v.0, KIND_VOL_SPACE, 0)
+}
+
+/// A volume's space: blocks on disk held by it and its snapshots, its quota and its
+/// reservation (both in blocks, 0 = none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolumeSpace {
+    /// Blocks on disk (node copies included) that the volume and its snapshots hold, as of
+    /// the next commit.
+    pub used: u64,
+    /// Most blocks the volume and its snapshots may hold (0 = no limit).
+    pub quota: u64,
+    /// Blocks set aside for the volume that no other volume may take (0 = none).
+    pub reservation: u64,
+}
+
+fn encode_vol_space(sp: &VolumeSpace) -> [u8; VOL_SPACE_SIZE] {
+    let mut b = [0u8; VOL_SPACE_SIZE];
+    b[0] = VOL_SPACE_VERSION;
+    b[8..16].copy_from_slice(&sp.used.to_le_bytes());
+    b[16..24].copy_from_slice(&sp.quota.to_le_bytes());
+    b[24..32].copy_from_slice(&sp.reservation.to_le_bytes());
+    b
+}
+
+fn decode_vol_space(b: &[u8]) -> Option<VolumeSpace> {
+    if b.len() != VOL_SPACE_SIZE || b[0] != VOL_SPACE_VERSION || b[1..8].iter().any(|&x| x != 0) {
+        return None;
+    }
+    let f = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8 bytes"));
+    Some(VolumeSpace {
+        used: f(8),
+        quota: f(16),
+        reservation: f(24),
+    })
 }
 
 fn snap_record_key(v: VolId, sid: u64) -> Key {
@@ -652,6 +694,10 @@ impl<D: BlockDevice> Fs<D> {
             vol_record_key(id),
             &encode_vol_record(name, &uuid, &salt, NAME_POLICY_BYTES),
         )?;
+        self.tree.insert(
+            vol_space_key(id),
+            &encode_vol_space(&VolumeSpace::default()),
+        )?;
         self.tree.insert(POOL_META_KEY, &encode_pool_meta(next))?;
         self.next_vol = next;
         self.vols.insert(
@@ -681,6 +727,7 @@ impl<D: BlockDevice> Fs<D> {
             self.tree.remove(snap_record_key(vol, s))?;
         }
         self.tree.remove(vol_record_key(vol))?;
+        self.tree.remove(vol_space_key(vol))?;
         self.vols.retain(|_, st| st.vol != vol);
         Ok(())
     }
@@ -1035,7 +1082,64 @@ impl<D: BlockDevice> Fs<D> {
                 st.meta_dirty = false;
             }
         }
+        // Space entries last: they lie in the pool's own tree, so writing them changes no
+        // volume's space.
+        for (owner, (written, freed)) in self.tree.pending_space() {
+            let vol = VolId(owner);
+            if owner == 0 || owner >= SNAPSHOT_HANDLE_BASE {
+                continue;
+            }
+            // A removed volume's blocks are freed with it; it has no entry to update.
+            let Some(raw) = self.tree.get(vol_space_key(vol))? else {
+                continue;
+            };
+            let mut sp = decode_vol_space(&raw).ok_or(FsError::InvalidVolume { vol })?;
+            sp.used = sp
+                .used
+                .checked_add(written)
+                .and_then(|u| u.checked_sub(freed))
+                .ok_or(FsError::InvalidVolume { vol })?;
+            self.tree
+                .insert(vol_space_key(vol), &encode_vol_space(&sp))?;
+        }
         Ok(self.tree.commit()?)
+    }
+
+    /// `vol`'s space (see [`VolumeSpace`]): the committed count plus what the next commit
+    /// writes and frees for it.
+    pub fn volume_space(&mut self, vol: VolId) -> Result<VolumeSpace, FsError> {
+        self.check_volume(vol)?;
+        let raw = self
+            .tree
+            .get(vol_space_key(vol))?
+            .ok_or(FsError::InvalidVolume { vol })?;
+        let mut sp = decode_vol_space(&raw).ok_or(FsError::InvalidVolume { vol })?;
+        let (written, freed) = self
+            .tree
+            .pending_space()
+            .get(&vol.0)
+            .copied()
+            .unwrap_or_default();
+        sp.used = sp
+            .used
+            .checked_add(written)
+            .and_then(|u| u.checked_sub(freed))
+            .ok_or(FsError::InvalidVolume { vol })?;
+        Ok(sp)
+    }
+
+    /// Blocks on disk that `vol` and its snapshots hold, counted by reading every node (each
+    /// shared block once). Equals [`volume_space`](Self::volume_space)`.used` after a commit;
+    /// for checks and recovery.
+    pub fn count_volume_space(&mut self, vol: VolId) -> Result<u64, FsError> {
+        self.check_volume(vol)?;
+        let mut keys = vec![vol_root_key(vol)];
+        keys.extend(
+            self.snapshot_ids(vol)?
+                .into_iter()
+                .map(|s| snap_root_key(vol, s)),
+        );
+        Ok(self.tree.subtrees_space(&keys)?)
     }
 
     /// A volume's subtree (for diagnostics, tests and recovery). Changes through it bypass every
