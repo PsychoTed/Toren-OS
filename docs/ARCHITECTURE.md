@@ -3,9 +3,12 @@
 Status: target state, revised 2026-12-08 (rev. 3, after external review). DESIGN.md states *why*,
 this states *how* at a high level, and the detail documents below state the rest.
 
-**Current state (v0.3, 0.4 in progress: per-process address spaces exist, ring 3 not yet):** the kernel has its own memory management with W^X, KASLR and guard pages, interrupts,
-kernel threads and multiple cores (SMP), and is tested automatically in QEMU. However, everything still runs in ring 0, there are no processes and no user mode. The protections make the kernel
-more robust against its own bugs, but **there is no boundary between programs yet**. Everything regarding
+**Current state (v0.4):** the kernel has its own memory management with W^X, KASLR and guard pages, interrupts,
+kernel threads and multiple cores (SMP), and is tested automatically in QEMU. Programs run in user mode
+(ring 3) in their own address spaces with a minimal syscall ABI (ABI 0.2), and a fault in a program
+ends only that program. But the shell and the services still run in the kernel, and there are no
+capabilities or IPC yet: **a program can do little, but nothing yet limits what the kernel gives it
+beyond the fixed checks in each syscall**. Everything regarding
 capabilities, user-mode drivers, encryption and verified boot below is plan.
 
 ## Document map

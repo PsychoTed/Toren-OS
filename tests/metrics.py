@@ -55,9 +55,11 @@ def fragment_files():
 
 
 def fragment_order(row):
-    # By date, then by PR number in the label ("PR #60"), then by label.
+    # By date, then by PR number in the label ("PR #60"), then by label. A
+    # label without a PR number (a release, "v0.4") comes after the PRs of
+    # its date: it measures what they merged.
     m = re.search(r"#(\d+)", row["label"])
-    return (row["date"], int(m.group(1)) if m else 0, row["label"])
+    return (row["date"], int(m.group(1)) if m else float("inf"), row["label"])
 
 
 def read_history():
