@@ -1,32 +1,33 @@
-# Säkerhet
+# Security
 
 ## Status
 
-Disruption OS är ett experimentellt hobbyprojekt i tidigt skede (0.x). **Det ger i dag inga
-säkerhetsgarantier.** Allt kör i ring 0 och det finns ingen isolering mellan program. Använd det inte
-för något som behöver skyddas.
+Disruption OS is an experimental hobby project in an early stage (0.x). **It provides no
+security guarantees today.** Everything runs in ring 0 and there is no isolation between programs. Do not use it
+for anything that needs to be protected.
 
-Vilka garantier systemet *ska* ge, och deras gränser, står i
-[docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md). Hotbilden står i
-[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+Which guarantees the system *shall* provide, and their boundaries, are stated in
+[docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md). The threat model is stated in
+[docs/THREAT\_MODEL.md](docs/THREAT_MODEL.md).
 
-## Versioner som får säkerhetsrättelser
+## Versions receiving security fixes
 
-| Version | Stöd |
-|---|---|
-| 0.x | Bara senaste versionen, i mån av tid |
+|Version|Support|
+|-|-|
+|0.x|Latest version only, best effort|
 
-## Rapportera en sårbarhet
+## Reporting a vulnerability
 
-Projektet har ännu inget publikt repo. När det finns kommer sårbarheter att rapporteras privat via
-repots funktion för säkerhetsrapporter (t.ex. GitHub Security Advisories), inte som öppna ärenden.
-Den här filen uppdateras då med exakt väg.
+The project does not have a public repo yet. Once it does, vulnerabilities will be reported privately via
+the repo's security reporting feature (e.g. GitHub Security Advisories), not as open issues.
+This file will then be updated with the exact path.
 
-Ta gärna med: vilken version, hur felet återskapas (helst i QEMU), och vilken invariant i
-SECURITY_MODEL.md som bryts.
+Please include: which version, how the bug is reproduced (preferably in QEMU), and which invariant in
+SECURITY\_MODEL.md is broken.
 
-## Vad vi lovar
+## What we promise
 
-- Att svara och bekräfta så snart vi kan (det är ett hobbyprojekt, så det kan ta dagar).
-- Att rätta, dokumentera i CHANGELOG.md och nämna den som rapporterade (om hen vill).
-- Ingen säkerhetsmarknadsföring: problem beskrivs som de är.
+* To respond and acknowledge as soon as we can (it is a hobby project, so it may take days).
+* To fix, document in CHANGELOG.md and credit the reporter (if they wish).
+* No security marketing: issues are described as they are.
+
