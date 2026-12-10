@@ -99,7 +99,8 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
   resets and guest errors). If QEMU exits without a test result (timeout, triple fault = QEMU code 0)
   the end of both is written directly in the output, so that a failure in CI can be read without the artifacts. On
   timeout, `tests/qemu_hang.py` also fetches, 30 s before QEMU is stopped, each core's registers from
-  QEMU's monitor and prints RIP and function (with inlined callers) per core; the KASLR offset
+  QEMU's monitor and prints RIP and function (with inlined callers) per core (saved as
+  `build/test/<case>.hang`, uploaded with the logs in CI); the KASLR offset
   comes from the line `TEST: kaslr exception=...` that test mode writes first (DOS-035). The case `ap-alloc-fail` also logs
   every interrupt (`-d int`) and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
   runs only certain cases. Cases run in parallel (`TEST_JOBS`). Each self-test prints its duration
