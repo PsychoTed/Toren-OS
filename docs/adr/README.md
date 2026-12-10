@@ -52,3 +52,5 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0018](0018-realtid-och-ljud.md) | Real-time and professional low-latency audio as architectural goal | Architecture | Decided |
 | [0019](0019-gui-i-anvandarlage.md) | Graphical user interface entirely in user mode: compositor, surface contract and toolkit | Architecture | Decided, supplemented by [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) |
 | [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) | The surface contract: ownership, buffer lifecycle, compositor budget and recovery | Architecture | Decided |
+| [0021](0021-hypervisor-prototype.md) | Optional hypervisor feature in the kernel, prototyped with x86_vcpu | Architecture | Decided (prototype scope) |
+| [0022](0022-driver-strategy.md) | Driver strategy: Linux drivers in an isolated VM first, compatibility runtime later | Architecture | Decided (direction) |
