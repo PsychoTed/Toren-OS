@@ -1,138 +1,139 @@
-# Design: varför Disruption OS ser ut som det gör
+# Design: why Toren OS looks the way it does
 
-Det här dokumentet beskriver **varför**. Hur det byggs står i [ARCHITECTURE.md](ARCHITECTURE.md)
-och detaljdokumenten. Ordningen står i [ROADMAP.md](ROADMAP.md). Enskilda beslut med alternativ och
-nackdelar finns i [adr/](adr/).
+This document describes **why**. How it is built is stated in [ARCHITECTURE.md](ARCHITECTURE.md)
+and the detail documents. The order is stated in [ROADMAP.md](ROADMAP.md). Individual decisions with alternatives and
+drawbacks exist in [adr/](adr/).
 
-Disruption OS försöker inte vara ett nytt Linux eller Windows. Det är ett försök att svara på frågan:
-hur skulle ett operativsystem se ut om man började från noll i dag, med dagens kunskap om säkerhet,
-hårdvara och användarens rättigheter, utan fyrtio års bakåtkompatibilitet som styr kärnan?
+Toren OS is not trying to be a new Linux or Windows. It is an attempt to answer the question:
+what would an operating system look like if you started from scratch today, with today's knowledge of security,
+hardware and the user's rights, without forty years of backwards compatibility governing the kernel?
 
-Det finns inget slutdatum och inget löfte om version 1.0. Varje fungerande milstolpe är en
-prestation i sig.
+There is no end date and no promise of version 1.0. Every working milestone is an
+achievement in itself.
 
-## Principer (projektets konstitution)
+## Principles (the project's constitution)
 
-Varje arkitekturbeslut ska kunna motiveras utifrån en eller flera av dessa. Ett förslag som bryter mot
-en princip kräver en ADR som förklarar varför.
+Every architectural decision shall be justifiable from one or more of these. A proposal that violates
+a principle requires an ADR explaining why.
 
-1. **Din data är din.** Användaren håller nyckeln, inte tillverkaren och inte systemet. Data ska gå att
-   läsa även om Disruption OS slutar utvecklas (öppet dokumenterat format, fristående
-   återställningsverktyg). Det finns inga bakdörrar och ingen nyckeldeposition, och inget skydd
-   försvagas för att det skulle kunna missbrukas. Systemet byggs för användarens rätt till privatliv.
-2. **Alltid återställbart, så långt det går.** Systemet ska kunna rullas tillbaka till ett känt läge.
-   Gränserna för det löftet står uttryckligen i [SECURITY_MODEL.md](SECURITY_MODEL.md).
-3. **Minsta möjliga privilegium.** Ingen kod får mer åtkomst än den uttryckligen fått, och inget
-   program får mer bara för att användaren som startade det har mer.
-4. **Liten kärna.** Det som inte måste ligga i ring 0 ska inte göra det. Inga laddbara moduler i ring 0.
-5. **Användaren har kontrollen.** Systemet arbetar på användarens uppdrag, inte tillverkarens. Ägaren
-   kan byta signeringsnycklar, välja uppdateringskällor och installera egna systembyggen.
-6. **Transparens som standard.** Systemet ska kunna förklara vad det gör, varför och på vems begäran:
-   vilka rättigheter ett program har (`cap list`), vilka skydd som är aktiva (`security`), vilken
-   kryptografi som används (`crypto status`).
-7. **Fel isoleras, de sprids inte.** En komponent som slutar fungera ska påverka så liten del av
-   systemet som möjligt. Kraschar ljudet förlorar du ljudet, inte datorn eller dokumentet.
+1. **Your data is yours.** The user holds the key, not the vendor and not the system. Data shall be
+readable even if Torenn OS ceases development (openly documented format, standalone
+recovery tools). There are no backdoors and no key escrow, and no protection is
+weakened because it could be abused. The system is built for the user's right to privacy.
+2. **Always recoverable, as far as possible.** The system shall be able to roll back to a known state.
+The boundaries of that promise are stated explicitly in [SECURITY\_MODEL.md](SECURITY_MODEL.md).
+3. **Least privilege.** No code receives more access than it has explicitly been granted, and no
+program receives more simply because the user who started it has more.
+4. **Small kernel.** What does not have to reside in ring 0 shall not do so. No loadable modules in ring 0.
+5. **The user is in control.** The system works on the user's behalf, not the vendor's. The owner
+can change signing keys, choose update sources and install own system builds.
+6. **Transparency by default.** The system shall be able to explain what it is doing, why and on whose request:
+what permissions a program has (`cap list`), which protections are active (`security`), which
+cryptography is used (`crypto status`).
+7. **Faults are isolated, they do not spread.** A component that stops working shall affect as small a part of
+the system as possible. If audio crashes, you lose audio, not the computer or the document.
 
-Och en arbetsregel som följer av dem: **verifiera fundamentet innan nästa funktion byggs ovanpå.**
-Rust ger ett försprång, inte ett bevis. Se [TESTING.md](TESTING.md).
+And a working rule that follows from them: **verify the foundation before the next feature is built on top.**
+Rust gives a head start, not a proof. See [TESTING.md](TESTING.md).
 
-## Huvudidéerna i korthet
+## The main ideas in brief
 
-### Capabilities i stället för root
+### Capabilities instead of root
 
-- Processer får **ingenting** som standard. All åtkomst (filer, nätverk, enheter, andra processer) ges
-  som capabilities: oförfalskbara handtag som kärnan håller reda på. Systemanrop tar handtag, inte
-  sökvägar. Detaljer: [CAPABILITIES.md](CAPABILITIES.md).
-- Frågan är inte "vad får den här användaren göra?" utan "vad behöver just den här processen för sin
-  uppgift?". En bildredigerare får den bild du öppnar, inte hela hemkatalogen.
-- **Filväljaren är behörigheten** (powerbox): att välja en fil i systemets dialog *är* att ge
-  programmet rätt till den.
-- **Ingen allsmäktig root**, men tydligt ägarskap: *User*, *Administrator* (tillfälliga, specifika
-  capabilities) och *System Owner* (äger förtroenderoten och säkerhetspolicyn). Ägande och
-  körrättigheter är två olika saker. Se [IDENTITY.md](IDENTITY.md). `whoami` = `root` i 0.x är en
-  platshållare.
+* Processes receive **nothing** by default. All access (files, network, devices, other processes) is given
+as capabilities: unforgeable handles that the kernel keeps track of. Syscalls take handles, not
+paths. Details: [CAPABILITIES.md](CAPABILITIES.md).
+* The question is not "what is this user allowed to do?" but "what does this specific process need for its
+task?". An image editor gets the image you open, not the entire home directory.
+* **The file picker is the permission** (powerbox): selecting a file in the system's dialog *is* granting
+the program permission to it.
+* **No omnipotent root**, but clear ownership: *User*, *Administrator* (temporary, specific
+capabilities) and *System Owner* (owns the root of trust and security policy). Ownership and
+execution rights are two different things. See [IDENTITY.md](IDENTITY.md). `whoami` = `root` in 0.x is a
+placeholder.
 
-### Mikrokärna och isolerade drivrutiner
+### Microkernel and isolated drivers
 
-- Kärnan sköter bara minne, schemaläggning, IPC, capabilities och avbrottsroutning. Drivrutiner,
-  filsystem, nätverk och grafik kör i användarläge.
-- Användarläge gör inte i sig en drivrutin säker: DMA, MMIO, avbrott och delat minne måste också
-  begränsas (IOMMU). Se [SECURITY_MODEL.md](SECURITY_MODEL.md).
+* The kernel handles only memory, scheduling, IPC, capabilities and interrupt routing. Drivers,
+filesystem, network and graphics run in user mode.
+* User mode does not in itself make a driver safe: DMA, MMIO, interrupts and shared memory must also
+be restricted (IOMMU). See [SECURITY\_MODEL.md](SECURITY_MODEL.md).
 
-### Lagring
+### Storage
 
-- Copy-on-write med ögonblicksbilder, pooler och volymer i stället för fasta partitioner, autentiserad
-  kryptering. Eget filsystem (DFS) som **utvecklas som ett separat bibliotek och testas på Linux** innan
-  det kommer in i systemet. Se [DFS.md](DFS.md).
-- **Återställning ska vara oberoende av Disruption OS:** formatet och nyckelhierarkin dokumenteras
-  öppet, och `dfs-recovery` ska kunna läsa en volym på Linux, Windows och macOS med
-  återställningsnyckeln.
+* Copy-on-write with snapshots, pools and volumes instead of fixed partitions, authenticated
+encryption. Own filesystem (DFS) which is **developed as a separate library and tested on Linux** before
+it enters the system. See [DFS.md](DFS.md).
+* **Recovery shall be independent of Toren OS:** the format and key hierarchy are documented
+openly, and `dfs-recovery` shall be able to read a volume on Linux, Windows and macOS with
+the recovery key.
 
-### Kryptering och nycklar
+### Encryption and keys
 
-- **En nyckelhierarki:** en slumpad huvudnyckel skyddas av två oberoende inpackningar, en från
-  lösenordet (Argon2id) och en från återställningsnyckeln (24 ord). Huvudnyckeln packar in
-  volymnycklarna. Byta lösenord = packa om en nyckel, inte kryptera om disken. Se [CRYPTO.md](CRYPTO.md).
-- Vid installation måste användaren spara återställningsnyckeln (papper eller USB) och bekräfta den
-  innan något krypteras. En förlorad nyckel är förlorad data, och det sägs rakt ut.
-- Kvantsäker kryptografi från första signaturen, och krypto-agilitet som krav. CNSA 2.0 är referens,
-  inte dogm.
+* **One key hierarchy:** a random master key is protected by two independent wrappings, one from
+the password (Argon2id) and one from the recovery key (24 words). The master key wraps
+the volume keys. Changing password = re-wrapping a key, not re-encrypting the disk. See [CRYPTO.md](CRYPTO.md).
+* At installation, the user must save the recovery key (paper or USB) and confirm it
+before anything is encrypted. A lost key is lost data, and that is stated plainly.
+* Quantum-safe cryptography from the first signature, and crypto agility as a requirement. CNSA 2.0 is a reference,
+not dogma.
 
-### Skal och skript
+### Shell and scripts
 
-- **Skalets kommandospråk** (`ls`, `dir`, `copy`, `mem`) och **skriptspråket** är två olika saker.
-- Skriptspråk: **Rhai** (Rust, sandlådat: skript kan bara det värdprogrammet exponerar). Reserv: Lua.
-  Inte Python (stort, svårt att sandlåda, kräver mycket av OS:et).
-- **Rhai kör aldrig i ring 0.** Skript kör som egna processer med egna capabilities och resursgränser:
-  max tid, max minne, max rekursion, och fil- och nätverksåtkomst bara via uttryckliga capabilities.
-- **Strukturerad utdata tidigt:** kommandon får `--json` (och `--raw` där det passar) så att skript och
-  framtida grafiska verktyg aldrig behöver tolka text som är skriven för människor.
+* **The shell's command language** (`ls`, `dir`, `copy`, `mem`) and **the scripting language** are two different things.
+* Scripting language: **Rhai** (Rust, sandboxed: scripts can only do what the host program exposes). Fallback: Lua.
+Not Python (large, hard to sandbox, requires a lot from the OS).
+* **Rhai never runs in ring 0.** Scripts run as dedicated processes with their own capabilities and resource limits:
+max time, max memory, max recursion, and file and network access only via explicit capabilities.
+* **Structured output early:** commands get `--json` (and `--raw` where appropriate) so that scripts and
+future graphical tools never need to parse text written for humans.
 
-### Program och kompatibilitet
+### Programs and compatibility
 
-- Linux-kompatibilitet är ett **separat delsystem** bredvid det egna API:et, inte något som styr kärnan.
-  Linuxprogram får inga särskilda privilegier. Första målet: ett litet statiskt länkat Linuxprogram
-  som kör utan att veta om att det kör på Disruption OS. Wine långt senare.
-  Se [COMPATIBILITY.md](COMPATIBILITY.md).
-- Emulatorer (öppen källkod) körs sandlådade och kopplas till filtyper.
+* Linux compatibility is a **separate subsystem** alongside the native API, not something governing the kernel.
+Linux programs receive no special privileges. First goal: a small statically linked Linux program
+that runs without knowing it is running on Toren OS. Wine much later.
+See [COMPATIBILITY.md](COMPATIBILITY.md).
+* Open-source emulators run sandboxed and are associated with file types.
 
-## Språk och region (i18n)
+## Language and region (i18n)
 
-Bestämt i 0.1.1 och justerat efter granskningen i december 2026:
+Decided in 0.1.1 and adjusted after the December 2026 review:
 
-- **Ingen hårdkodad text.** Allt användaren ser går via meddelande-ID. I dag ligger tabellen i
-  `kernel/src/i18n.rs`, eftersom skalet fortfarande kör i kärnan.
-- **Kärnan ska på sikt bara skicka strukturerade händelser och felkoder**, inte färdig text:
-  `MEMORY_ALLOCATION_FAILED requested=4096 available=1024 pid=1042`. Översättningen görs i
-  användarläge (skalet, en systemtjänst eller det grafiska gränssnittet). När skalet flyttar ut ur
-  kärnan (v0.5) flyttar översättningstabellerna med. **Fluent hamnar i användarläge, aldrig i
-  kärnan.** Kärnan behåller bara en minimal uppsättning texter för panikskärm och tidig boot, då inga
-  tjänster finns. Händelsekoderna definieras i [ABI.md](ABI.md).
-- **Engelska är källspråk och reservspråk.** Svenska är en översättning bland andra.
-- **Översätts aldrig:** kommandonamn, flaggor, filnamn, felkoder, händelse-ID:n och tekniska namn
-  (t.ex. `#PF Page fault`). Skript ska fungera likadant oavsett språk och aldrig tolka översatt
-  utskrift (därför `--json`).
-- **Fyra separata inställningar:** språk, tangentbordslayout, tidszon och format (datum, tal). I dag
-  sätts språk och tangentbord på bootraden (`lang=sv keymap=se`). Senare skriver installationen en
-  konfigurationsfil.
-- **Datum** i ISO 8601 (`2026-12-08 18:49:00`) tills formatinställningar finns.
-- **Plural och grammatik** sköts av Fluent i användarläge.
-- **UTF-8 överallt.** Konsolen ritar i dag ASCII + Latin-1. Kyrilliska och grekiska är enkelt.
-  Kinesiska, japanska och koreanska kräver dubbelbreda tecken. Arabiska och hebreiska hör hemma i ett
-  grafiskt gränssnitt med en riktig textformare (t.ex. rustybuzz).
-- **Filnamn är en egenskap hos volymen**, inte en global regel. Standard för hemvolymen: bevara
-  skiftläge, jämför skiftlägesokänsligt med Unicodes standardregler (språkoberoende, så turkiskans
-  i/İ inte ger olika resultat på olika maskiner), normalisera till NFC. Volymer för
-  Linux-kompatibilitet och utveckling kan vara skiftlägeskänsliga. Volymen lagrar vilken
-  Unicode-version och vilka regler den använder, så att en systemuppdatering aldrig ändrar vilka
-  befintliga filnamn som räknas som samma. Se [DFS.md](DFS.md).
+* **No hardcoded text.** Everything the user sees goes via message ID. Today the table resides in
+`kernel/src/i18n.rs`, since the shell still runs in the kernel.
+* **The kernel shall eventually emit only structured events and error codes**, not finished text:
+`MEMORY\_ALLOCATION\_FAILED requested=4096 available=1024 pid=1042`. Translation is done in
+user mode (the shell, a system service or the graphical interface). When the shell moves out of
+the kernel (v0.5), the translation tables move with it. **Fluent ends up in user mode, never in
+the kernel.** The kernel retains only a minimal set of texts for panic screen and early boot, when no
+services exist. Event codes are defined in [ABI.md](ABI.md).
+* **English is the source language and fallback language.** Swedish is one translation among others.
+* **Never translated:** command names, flags, filenames, error codes, event IDs and technical names
+(e.g. `#PF Page fault`). Scripts shall work the same regardless of language and never parse translated
+output (hence `--json`).
+* **Four separate settings:** language, keyboard layout, time zone and format (date, numbers). Today
+language and keyboard are set on the boot line (`lang=sv keymap=se`). Later the installer writes a
+configuration file.
+* **Date** in ISO 8601 (`2026-12-08 18:49:00`) until format settings exist.
+* **Plurals and grammar** are handled by Fluent in user mode.
+* **UTF-8 everywhere.** The console today draws ASCII + Latin-1. Cyrillic and Greek are straightforward.
+Chinese, Japanese and Korean require double-width characters. Arabic and Hebrew belong in a
+graphical interface with a proper text shaper (e.g. rustybuzz).
+* **Filenames are a property of the volume**, not a global rule. Default for the home volume: preserve
+case, compare case-insensitively with Unicode's default rules (language-independent, so Turkish's
+i/İ does not produce different results on different machines), normalize to NFC. Volumes for
+Linux compatibility and development may be case-sensitive. The volume stores which
+Unicode version and which rules it uses, so that a system update never changes which
+existing filenames count as the same. See [DFS.md](DFS.md).
 
-## Arkitekturer
+## Architectures
 
-- x86_64 i QEMU är huvudplattformen tills mikrokärnan är stabil. aarch64 hålls kompilerbar hela tiden
-  (`make check-arm` ingår i testerna), sedan QEMU `virt`, sedan Raspberry Pi 5.
-- Allt CPU-specifikt bakom `kernel/src/arch/`. Ny arkitektur = ny mapp med samma funktioner.
+* x86\_64 in QEMU is the main platform until the microkernel is stable. aarch64 is kept compilable at all times
+(`make check-arm` is included in the tests), then QEMU `virt`, then Raspberry Pi 5.
+* Everything CPU-specific behind `kernel/src/arch/`. New architecture = new folder with the same functions.
 
-## Färdplan
+## Roadmap
 
-Det finns en enda färdplan: [ROADMAP.md](ROADMAP.md).
+There is a single roadmap: [ROADMAP.md](ROADMAP.md).
+
