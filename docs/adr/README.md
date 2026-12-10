@@ -52,3 +52,5 @@ behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
 | [0018](0018-realtid-och-ljud.md) | Realtid och professionellt låglatensljud som arkitekturmål | Arkitektur | Beslutad |
 | [0019](0019-gui-i-anvandarlage.md) | Grafiskt gränssnitt helt i användarläge: kompositör, ytkontrakt och verktygslåda | Arkitektur | Beslutad, kompletterad av [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) |
 | [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) | Ytkontraktet: ägarskap, buffertars livscykel, kompositörens budget och återhämtning | Arkitektur | Beslutad |
+| [0021](0021-hypervisor-prototype.md) | Optional hypervisor feature in the kernel, prototyped with x86_vcpu (English) | Arkitektur | Beslutad (prototyp) |
+| [0022](0022-driver-strategy.md) | Driver strategy: Linux drivers in an isolated VM first, compatibility runtime later (English) | Arkitektur | Beslutad (riktning) |

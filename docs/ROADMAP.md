@@ -40,12 +40,14 @@ not when the code "works on my machine".
 |**dfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.8 is released. No encrypted user data without working recovery|
 |**Crypto format and signing tools**|Key packages, manifest format, `dsign` tool ([CRYPTO.md](CRYPTO.md))|Test vectors, audited libraries|
 |**aarch64 skeleton**|`make check-arm` in every test run so the architecture layer does not rot|Runs automatically|
+|**Hypervisor prototype** ([ADR-0021](adr/0021-hypervisor-prototype.md))|Optional `hypervisor` feature (off by default) with x86_vcpu: minimal guest, host timer and FPU isolation, no leaks. Proven on Intel hardware; AMD and full XSAVE open|Runs on real hardware (CI cannot run nested VMX), code reviewed, `THIRD_PARTY_NOTICES.md` complete before merge|
 
 ## Investigations before a milestone
 
 |Investigation|Before|Questions|
 |-|-|-|
-|**GPU strategy** ([ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md))|0.12|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform|
+|**GPU strategy** ([ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md))|0.12|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform. Fixed already: the system owns the primary display ([ADR-0022](adr/0022-driver-strategy.md))|
+|**Driver VM** ([ADR-0022](adr/0022-driver-strategy.md))|after 0.6 (IOMMU) and 0.10|VMM for a Linux guest, service protocol, first passthrough device (a separate PCIe NIC) on hardware with VT-d/AMD-Vi. Not a release requirement until proven on real hardware|
 |**Audio** ([ADR-0018](adr/0018-realtid-och-ljud.md))|0.14|Ableton Live and plugins in current Wine, the ASIO interface and its license, reusable UAC2 and MIDI drivers, clock domains with multiple sound cards|
 
 ## Open questions
