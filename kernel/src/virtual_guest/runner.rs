@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
-use super::{GUEST_RESULT, GuestMemory, frame, long_program, phys_to_virt};
+use super::{GUEST_RESULT, GuestMemory, frame, long_program, phys_to_virt, program};
 use x86_vcpu::{
     X86GuestPhysAddr, X86HostOps, X86HostPhysAddr, X86HostVirtAddr, X86NestedPagingConfig,
     X86NestedPagingFormat, X86PerCpuState, X86Vcpu, X86VcpuError, X86VcpuResult,
@@ -163,9 +163,6 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
     }
     crate::test::line(format_args!("virtual_guest format={format:?}"));
     if restrictions {
-        if format != X86NestedPagingFormat::Ept {
-            return check_stage("restrictions_requires_vmx", Err(X86VcpuError::Unsupported));
-        }
         let features = core::arch::x86_64::__cpuid(1).ecx;
         if features & ((1 << 26) | (1 << 28)) != ((1 << 26) | (1 << 28)) {
             return check_stage("restrictions_requires_host_avx", Err(X86VcpuError::Unsupported));
@@ -224,7 +221,7 @@ fn memory_usage() -> (u64, u64, u64) {
 fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
     let memory = check_stage(
         "guest_memory_alloc",
-        if let Some(probe) = probe { GuestMemory::with_program(format, probe.program()) }
+        if let Some(probe) = probe { GuestMemory::with_program(format, &probe.program(format)) }
         else if extended { GuestMemory::with_program(format, &long_program(format)) }
         else { GuestMemory::new(format) }.ok_or(X86VcpuError::NoMemory),
     )?;
@@ -432,17 +429,23 @@ impl Probe {
         }
     }
 
-    fn program(self) -> &'static [u8] {
-        match self {
+    fn program(self, format: X86NestedPagingFormat) -> [u8; 17] {
+        let mut image = [0xf4; 17];
+        let prefix: &[u8] = match self {
             // CPUID(1), then send its ECX result back with the test hypercall.
-            Self::Cpuid => &[0x66, 0xb8, 1, 0, 0, 0, 0x0f, 0xa2, 0x66, 0xb8, 0x4e, 0x52, 0x4f, 0x54, 0x0f, 0x01, 0xc1],
+            Self::Cpuid => &[0x66, 0xb8, 1, 0, 0, 0, 0x0f, 0xa2],
             // MOV EAX, CR4; OR EAX, OSXSAVE; MOV CR4, EAX.
-            Self::Cr4 => &[0x0f, 0x20, 0xe0, 0x66, 0x0d, 0, 0, 4, 0, 0x0f, 0x22, 0xe0, 0xf4],
+            Self::Cr4 => &[0x0f, 0x20, 0xe0, 0x66, 0x0d, 0, 0, 4, 0, 0x0f, 0x22, 0xe0],
             // XSETBV with ECX=0 and EDX:EAX=7.
-            Self::Xsetbv => &[0x66, 0x31, 0xc9, 0x66, 0x31, 0xd2, 0x66, 0xb8, 7, 0, 0, 0, 0x0f, 0x01, 0xd1, 0xf4],
+            Self::Xsetbv => &[0x66, 0x31, 0xc9, 0x66, 0x31, 0xd2, 0x66, 0xb8, 7, 0, 0, 0, 0x0f, 0x01, 0xd1],
             // VXORPS YMM0,YMM0,YMM0.
-            Self::Avx => &[0xc5, 0xfc, 0x57, 0xc0, 0xf4],
+            Self::Avx => &[0xc5, 0xfc, 0x57, 0xc0],
+        };
+        image[..prefix.len()].copy_from_slice(prefix);
+        if matches!(self, Self::Cpuid) {
+            image[prefix.len()..].copy_from_slice(&program(format));
         }
+        image
     }
 }
 

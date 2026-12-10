@@ -7,7 +7,6 @@ use core::{
 
 use bit_field::BitField;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
-use x86::controlregs::Xcr0;
 use x86_64::registers::{
     control::{Cr0Flags, Cr4Flags, EferFlags},
     rflags::RFlags,
@@ -54,6 +53,7 @@ const CR4_UMIP: u64 = 1 << 11;
 const CR4_LA57: u64 = 1 << 12;
 const CR4_FSGSBASE: u64 = 1 << 16;
 const CR4_PCIDE: u64 = 1 << 17;
+const CR4_OSXSAVE: u64 = 1 << 18;
 const CR4_SMEP: u64 = 1 << 20;
 const CR4_SMAP: u64 = 1 << 21;
 const CR4_PKE: u64 = 1 << 22;
@@ -63,6 +63,7 @@ const SVM_UNSUPPORTED_GUEST_CR4: u64 = CR4_UMIP
     | CR4_LA57
     | CR4_FSGSBASE
     | CR4_PCIDE
+    | CR4_OSXSAVE
     | CR4_SMEP
     | CR4_SMAP
     | CR4_PKE
@@ -314,6 +315,8 @@ pub struct SvmVcpu<H: X86HostOps> {
 impl<H: X86HostOps> SvmVcpu<H> {
     fn create(vm_id: usize, vcpu_id: usize) -> X86VcpuResult<Self> {
         let load_save_states = VmLoadSaveStates::<H>::new()?;
+        let mut xstate = XState::new();
+        xstate.restrict_guest_to_legacy();
         let vcpu = Self {
             world_switch: SvmWorldSwitchFrame::new(load_save_states.phys_addr()),
             launched: false,
@@ -329,7 +332,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
             reinjection_event: None,
             guest_gif: true,
             vlapic: EmulatedLocalApic::<H>::new(vm_id, vcpu_id),
-            xstate: XState::new(),
+            xstate,
         };
         info!("[HV] created SvmVcpu(vmcb: {:#x})", vcpu.vmcb.phys_addr());
         Ok(vcpu)
@@ -713,6 +716,9 @@ impl<H: X86HostOps> SvmVcpu<H> {
         // SVM CR-write exits encode the source GPR in EXITINFO1[3:0].
         let reg_idx = exit_info.exit_info_1.get_bits(0..4) as u8;
         let value = self.gpr_for_cr_access(reg_idx)?;
+        if cr_idx == 4 && value & CR4_OSXSAVE != 0 {
+            return Err(X86VcpuError::ExtendedStateDenied);
+        }
         self.set_cr(cr_idx, value)?;
         self.advance_rip(3)
     }
@@ -867,7 +873,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 const INITIAL_APIC_ID_MASK: u32 = 0xff << 24;
                 let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
                 // Do not expose nested hardware virtualization to the guest.
-                res.ecx &= !FEATURE_VMX;
+                res.ecx &= !(FEATURE_VMX | crate::xstate::EXTENDED_CPUID_1_ECX);
                 res.ecx &= !FEATURE_PCID;
                 res.ecx |= FEATURE_X2APIC;
                 res.ecx &= !FEATURE_TSC_DEADLINE;
@@ -884,47 +890,17 @@ impl<H: X86HostOps> SvmVcpu<H> {
                 ecx: regs_clone.rcx as u32,
                 edx: 0,
             },
-            LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION => {
-                let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                if regs_clone.rcx == 0 {
-                    // EBX feature flags.
-                    const FEATURE_FSGSBASE: u32 = 1 << 0;
-                    const FEATURE_SMEP: u32 = 1 << 7;
-                    const FEATURE_SMAP: u32 = 1 << 20;
-                    // ECX feature flags.
-                    const FEATURE_UMIP: u32 = 1 << 2;
-                    const FEATURE_PKU: u32 = 1 << 3;
-                    const FEATURE_OSPKE: u32 = 1 << 4;
-                    const FEATURE_WAITPKG: u32 = 1 << 5;
-                    const FEATURE_CET_SS: u32 = 1 << 7;
-                    const FEATURE_LA57: u32 = 1 << 16;
-                    const FEATURE_PKS: u32 = 1 << 31;
-                    // EDX feature flags.
-                    const FEATURE_IBT: u32 = 1 << 20;
-
-                    res.ebx &= !(FEATURE_FSGSBASE | FEATURE_SMEP | FEATURE_SMAP);
-                    res.ecx &= !(FEATURE_UMIP
-                        | FEATURE_PKU
-                        | FEATURE_OSPKE
-                        | FEATURE_WAITPKG
-                        | FEATURE_CET_SS
-                        | FEATURE_LA57
-                        | FEATURE_PKS);
-                    res.edx &= !FEATURE_IBT;
-                }
-                res
-            }
-            LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION => {
-                self.load_guest_xstate();
-                let res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                self.load_host_xstate();
-                res
-            }
+            LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION
+            | LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION => CpuIdResult {
+                eax: 0, ebx: 0, ecx: 0, edx: 0,
+            },
             LEAF_EXTENDED_FEATURE_INFO => {
                 const FEATURE_SVM: u32 = 1 << 2;
                 let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
                 // Hide SVM support from the guest until nested SVM is implemented.
-                res.ecx &= !FEATURE_SVM;
+                // XOP and FMA4 also use AVX register state.
+                const XOP_FMA4: u32 = (1 << 11) | (1 << 16);
+                res.ecx &= !(FEATURE_SVM | XOP_FMA4);
                 res
             }
             LEAF_SVM_FEATURES => CpuIdResult {
@@ -971,50 +947,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
     }
 
     fn handle_xsetbv(&mut self) -> X86VcpuResult {
-        const XCR_XCR0: u64 = 0;
-        const VM_EXIT_INSTR_LEN_XSETBV: u8 = 3;
-
-        let index = self.world_switch.guest_regs.rcx.get_bits(0..32);
-        let value = self.world_switch.guest_regs.rdx.get_bits(0..32) << 32
-            | self.world_switch.guest_regs.rax.get_bits(0..32);
-
-        if index == XCR_XCR0 {
-            Xcr0::from_bits(value)
-                .and_then(|x| {
-                    if !x.contains(Xcr0::XCR0_FPU_MMX_STATE) {
-                        return None;
-                    }
-                    if x.contains(Xcr0::XCR0_AVX_STATE) && !x.contains(Xcr0::XCR0_SSE_STATE) {
-                        return None;
-                    }
-                    if x.contains(Xcr0::XCR0_BNDCSR_STATE) ^ x.contains(Xcr0::XCR0_BNDREG_STATE) {
-                        return None;
-                    }
-
-                    let avx512_state = x.contains(Xcr0::XCR0_OPMASK_STATE)
-                        || x.contains(Xcr0::XCR0_ZMM_HI256_STATE)
-                        || x.contains(Xcr0::XCR0_HI16_ZMM_STATE);
-                    let avx512_state_complete = x.contains(Xcr0::XCR0_OPMASK_STATE)
-                        && x.contains(Xcr0::XCR0_ZMM_HI256_STATE)
-                        && x.contains(Xcr0::XCR0_HI16_ZMM_STATE);
-                    if avx512_state
-                        && (!avx512_state_complete
-                            || !x.contains(Xcr0::XCR0_AVX_STATE)
-                            || !x.contains(Xcr0::XCR0_SSE_STATE))
-                    {
-                        return None;
-                    }
-
-                    Some(x)
-                })
-                .ok_or(x86_err_type!(InvalidInput))
-                .and_then(|x| {
-                    self.xstate.guest_xcr0 = x.bits();
-                    self.advance_rip(VM_EXIT_INSTR_LEN_XSETBV)
-                })
-        } else {
-            x86_err!(Unsupported, "only xcr0 is supported")
-        }
+        Err(X86VcpuError::ExtendedStateDenied)
     }
 
     fn svm_io_exit_info(
@@ -2043,6 +1976,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
                     self.advance_rip(2)?;
                     X86VmExit::PreemptionTimer
                 }
+                SvmExitCode::EXCP(vector) => X86VmExit::GuestException { vector },
                 SvmExitCode::SHUTDOWN => X86VmExit::SystemDown,
                 _ => {
                     warn!("SVM unsupported VM-exit: {exit_info:#x?}");

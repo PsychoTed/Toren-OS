@@ -4,6 +4,11 @@ use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use crate::msr::Msr;
 
+/// Leaf 1 ECX features that need extended register state (FMA, XSAVE,
+/// OSXSAVE, AVX, F16C).
+pub(crate) const EXTENDED_CPUID_1_ECX: u32 =
+    (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+
 /// Extended processor state switched between host and guest.
 #[derive(Debug)]
 pub struct XState {

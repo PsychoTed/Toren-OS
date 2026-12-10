@@ -1740,8 +1740,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 const INITIAL_APIC_ID_MASK: u32 = 0xff << 24;
                 let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
                 // Extended register state is disabled for this backend.
-                const EXTENDED_STATE: u32 = (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
-                res.ecx &= !(FEATURE_VMX | EXTENDED_STATE);
+                res.ecx &= !(FEATURE_VMX | crate::xstate::EXTENDED_CPUID_1_ECX);
                 res.ecx |= FEATURE_X2APIC;
                 res.ecx &= !FEATURE_TSC_DEADLINE;
                 res.ecx |= FEATURE_HYPERVISOR;

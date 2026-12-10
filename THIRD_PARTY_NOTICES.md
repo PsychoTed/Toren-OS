@@ -31,6 +31,6 @@ Prototypgrenen har också en lokal VMX-rättning. Den lämnar EPT:s
 accessed/dirty-bitar avstängda, väljer en INVEPT-variant som processorn
 stöder och läser instruktionens felstatus direkt.
 
-På integrationsgrenen spärrar VMX även utökat registertillstånd för
-testgäster. CPUID döljer funktionerna, VMCS fångar skrivningar som skulle
-aktivera OSXSAVE, och XSETBV godtas inte. Spärren gäller Intel-prototypen.
+På integrationsgrenen spärrar VMX och SVM utökat registertillstånd för
+testgäster. CPUID döljer funktionerna, båda vägarna fångar skrivningar
+som skulle aktivera OSXSAVE, och XSETBV godtas inte.
