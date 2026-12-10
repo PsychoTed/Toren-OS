@@ -1,312 +1,313 @@
-# ADR-0019: Grafiskt gränssnitt helt i användarläge: kompositör, ytkontrakt och verktygslåda
+# ADR-0019: Graphical user interface entirely in user mode: compositor, surface contract and toolkit
 
-- **Status:** Beslutad. Kompletterad av [ADR-0020](0020-ytkontraktets-livscykel-och-aterhamtning.md), som ska läsas tillsammans med den här
-- **Typ:** Arkitektur
-- **Datum:** 2026-12-09
+* **Status:** Decided. Supplemented by [ADR-0020](0020-ytkontraktets-livscykel-och-aterhamtning.md), which shall be read together with this one
+* **Type:** Architecture
+* **Date:** 2026-12-09
 
-## Sammanhang
+## Context
 
-Grafiskt gränssnitt ligger i 0.12 i färdplanen, och [GUI.md](../GUI.md) beskriver designriktningen för
-skrivbordet men lämnar medvetet öppet var gränserna går (avsnitt 9: kompositör, rendering,
-fönsterprotokoll och processgränser). Systemets ägare vill att en extern AI (t.ex. GPT) ska kunna hjälpa
-till att skriva GUI-koden. Det fungerar bara om gränserna är låsta **innan** någon skriver en rad, annars
-byggs något som måste göras om när IPC, capabilities och delat minne finns på riktigt.
+Graphical user interface lies in 0.12 in the roadmap, and [GUI.md](../GUI.md) describes the design direction for
+the desktop but deliberately leaves open where the boundaries go (section 9: compositor, rendering,
+window protocol and process boundaries). The system's owner wants an external AI (e.g. GPT) to be able to help
+write the GUI code. That works only if the boundaries are locked **before** anyone writes a line, otherwise
+something is built that must be redone when IPC, capabilities and shared memory exist for real.
 
-Två saker ska avgöras: om något av GUI:t ska ligga i kärnan, och vilket kontrakt som gäller mellan
-program och den process som äger skärmen.
+Two things shall be decided: whether any of the GUI shall reside in the kernel, and which contract applies between
+programs and the process that owns the screen.
 
-Läget i dag (december 2026, kontrollerat mot källorna):
+The situation today (December 2026, checked against the sources):
 
-- **Wayland** är ett protokoll, inte en server: varje kompositör implementerar det själv. En yta
-  (`wl_surface`) har dubbelbuffrat tillstånd (buffert, skadade områden m.m.) som tillämpas atomiskt vid
-  `commit`. Bufferten ägs av programmet, och kompositören säger till när den inte längre används
-  (`wl_buffer.release`). Explicit synkronisering (`linux-drm-syncobj-v1`, i *staging*) ersätter den
-  implicita: programmet anger när GPU:n är klar med bufferten (acquire) och kompositören när den inte
-  längre behöver den (release). Skärminspelning har standardiserats som `ext-image-copy-capture-v1`
-  (också staging), men protokollet har ingen egen åtkomstkontroll; vem som får använda det avgör varje
-  kompositör.
-- **Fuchsia Flatland** (Scenic) är ett 2D-gränssnitt med rektangulära lager. Programmet samlar ändringar
-  och gör dem gällande atomiskt med `Present()`, med väntehändelser som måste vara signalerade innan
-  innehållet visas. Kompositören skickar `OnNextFrameBegin` (dags att rita nästa bild) och
-  `OnFramePresented` (med tidsåterkoppling). Bilder allokeras via `Allocator` och överförs utan
-  kopiering. Varje session körs på egen dispatcher så att en klient inte påverkar andras inlämningar,
-  och lager kan gå direkt till skärmens hårdvaruplan eller renderas med Vulkan.
-- **Redox Orbital** är display-server, fönsterhanterare och kompositör i en enda process. Program
-  använder biblioteket `orbclient`. Rendering sker med CPU (firmware-framebuffer via `vesad`, LLVMpipe,
-  VirtIO 2D i virtuella maskiner); GPU-acceleration saknas. Orbital fick ändå ett GTK3-gränssnitt och
-  bråkdelsskalning under 2026, och SDL, winit, softbuffer, Slint, Iced och egui fungerar. Lärdomen: en
-  enkel CPU-väg räcker långt, och det som avgör nyttan är vilka befintliga bibliotek som kan portas.
-- **Erfarenheter från äldre system:** i X11 kan varje klient läsa all inmatning och alla pixlar.
-  Windows NT 4.0 flyttade fönster- och grafikhanteringen (win32k) in i kärnan av prestandaskäl, och den
-  delen har sedan varit en av Windows mest utnyttjade attackytor.
+* **Wayland** is a protocol, not a server: each compositor implements it itself. A surface
+(`wl\_surface`) has double-buffered state (buffer, damaged regions etc.) that is applied atomically at
+`commit`. The buffer is owned by the program, and the compositor notifies when it is no longer used
+(`wl\_buffer.release`). Explicit synchronization (`linux-drm-syncobj-v1`, in *staging*) replaces the
+implicit one: the program specifies when the GPU is done with the buffer (acquire) and the compositor when it
+no longer needs it (release). Screen capture has been standardized as `ext-image-copy-capture-v1`
+(also staging), but the protocol has no access control of its own; who may use it is decided by each
+compositor.
+* **Fuchsia Flatland** (Scenic) is a 2D interface with rectangular layers. The program collects changes
+and commits them atomically with `Present()`, with wait events that must be signaled before
+the content is shown. The compositor sends `OnNextFrameBegin` (time to draw next frame) and
+`OnFramePresented` (with timing feedback). Images are allocated via `Allocator` and transferred without
+copying. Each session runs on its own dispatcher so that one client does not affect others' submissions,
+and layers can go directly to the display's hardware planes or be rendered with Vulkan.
+* **Redox Orbital** is display server, window manager and compositor in a single process. Programs
+use the library `orbclient`. Rendering is done with CPU (firmware framebuffer via `vesad`, LLVMpipe,
+VirtIO 2D in virtual machines); GPU acceleration is missing. Orbital still got a GTK3 interface and
+fractional scaling during 2026, and SDL, winit, softbuffer, Slint, Iced and egui work. The lesson: a
+simple CPU path goes a long way, and what determines usefulness is which existing libraries can be ported.
+* **Experiences from older systems:** in X11 every client can read all input and all pixels.
+Windows NT 4.0 moved window and graphics management (win32k) into the kernel for performance reasons, and that
+part has since been one of Windows' most exploited attack surfaces.
 
-## Beslut
+## Decision
 
-### 1. Inget GUI i kärnan
+### 1\. No GUI in the kernel
 
-All grafik, fönsterhantering, textrendering och inmatningstolkning ligger i användarläge. Kärnan
-tillhandahåller bara de generella mekanismer som står under "Krav på kärnan" nedan, och inget av dem är
-specifikt för grafik.
+All graphics, window management, text rendering and input interpretation reside in user mode. The kernel
+provides only the general mechanisms listed under "Requirements on the kernel" below, and none of them is
+specific to graphics.
 
-Kärnans framebufferkonsol finns kvar för tidig start och panik. När skärmen lämnats över till
-användarläge ritar kärnan där bara vid panik, när systemet ändå stannar.
+The kernel's framebuffer console remains for early boot and panic. Once the screen has been handed over to
+user mode, the kernel draws there only on panic, when the system is halting anyway.
 
-### 2. Komponenter
+### 2\. Components
 
 ```
- program (verktygslådan)    skrivbord/panel (program)    systemdialoger
+ program (the toolkit)      desktop/panel (programs)    system dialogs
          │                          │                          │
-         └──── ytor + buffertar (delat minne), via IPC ────────┘
+         └──── surfaces + buffers (shared memory), via IPC ────┘
                                     │
-                              kompositör  ◄── inmatning (drivrutin, delad kö)
+                              compositor  ◄── input (driver, shared queue)
                                     │
-                     visningsdrivrutin (framebuffer, senare GPU)
+                     display driver (framebuffer, later GPU)
                                     │
-                                 hårdvara
+                                 hardware
 ```
 
-| Komponent | Ansvar | Capabilities den behöver |
-|---|---|---|
-| **Visningsdrivrutin** | Ställer in skärmläge, visar färdiga bilder, signalerar vblank | Framebuffer/MMIO, senare GPU och DMA via IOMMU |
-| **Kompositör** (en process) | Äger skärmen och all inmatning. Tar emot ytor från program, sätter ihop bilden, levererar inmatning till ytan med fokus, ritar betrodda systemytor | Visnings-capability, inmatnings-capability. Inga filer, inget nätverk |
-| **Verktygslåda** (bibliotek) | Länkas in i varje program. Layout, widgets, text och rendering i programmets egen buffert | Inga egna; programmets |
-| **Skrivbord, panel, startmeny, widgets** (GUI.md avsnitt 2) | Vanliga program | Bara det de uttryckligen fått, t.ex. en fönsterlista |
+|Component|Responsibility|Capabilities it needs|
+|-|-|-|
+|**Display driver**|Sets display mode, displays finished frames, signals vblank|Framebuffer/MMIO, later GPU and DMA via IOMMU|
+|**Compositor** (one process)|Owns the screen and all input. Receives surfaces from programs, composites the image, delivers input to the focused surface, draws trusted system surfaces|Display capability, input capability. No files, no network|
+|**Toolkit** (library)|Linked into each program. Layout, widgets, text and rendering in the program's own buffer|None of its own; the program's|
+|**Desktop, panel, start menu, widgets** (GUI.md section 2)|Regular programs|Only what they have explicitly been granted, e.g. a window list|
 
-Fönsterhanteringens *policy* (placering, arbetsytor, viewports i GUI.md avsnitt 5) ligger i kompositören
-från början, som i Orbital och Wayland-kompositörer, men styrs av deklarativ konfiguration (GUI.md
-avsnitt 7), inte av kod som laddas in i kompositören. En egen fönsterhanterarprocess vid sidan av
-kompositören (X11-modellen) väljs inte nu.
+The window management *policy* (placement, workspaces, viewports in GUI.md section 5) resides in the compositor
+from the beginning, as in Orbital and Wayland compositors, but is governed by declarative configuration (GUI.md
+section 7), not by code loaded into the compositor. A separate window manager process alongside
+the compositor (the X11 model) is not chosen now.
 
-### 3. Kontraktet mellan program och kompositör
+### 3\. The contract between program and compositor
 
-Kontraktet låses här på **begreppsnivå**. Den binära formen skrivs i det IDL som väljs för IPC
-([IPC.md](../IPC.md), öppen fråga) när IPC finns. Allt nedan är krav på designen, inget av det är byggt.
+The contract is locked here at **conceptual level**. The binary form is written in the IDL chosen for IPC
+([IPC.md](../IPC.md), open question) when IPC exists. Everything below is design requirements, none of it is built.
 
-**Ytor och roller**
+**Surfaces and roles**
 
-- En **yta** är en capability: ett handtag till en ändpunkt hos kompositören med en bricka
-  ([CAPABILITIES.md](../CAPABILITIES.md)). Program skapar ytor via en anslutning som de fått av den som
-  startade dem; det finns ingen global namnrymd att leta upp kompositören i.
-- En yta får en **roll** en gång: fönster, popup eller underyta (del av en annan yta, t.ex. en video).
-  Rollen kan inte bytas.
-- Kompositören bestämmer storlek, position och stapling. Programmet kan föreslå, aldrig tvinga, och kan
-  inte placera sig över en annan app eller över betrodda systemytor.
+* A **surface** is a capability: a handle to an endpoint at the compositor with a badge
+([CAPABILITIES.md](../CAPABILITIES.md)). Programs create surfaces via a connection they received from whoever
+started them; there is no global namespace to look up the compositor in.
+* A surface gets a **role** once: window, popup or subsurface (part of another surface, e.g. a video).
+The role cannot be changed.
+* The compositor decides size, position and stacking. The program can suggest, never force, and cannot
+place itself above another app or above trusted system surfaces.
 
-**Buffertar och överlämning (nollkopiering)**
+**Buffers and handover (zero-copy)**
 
-- En buffert är ett **minnesobjekt** (ADR-0017 krav 5) som programmet allokerar ur **sin egen
-  minnesbudget** och delar med kompositören **med bara läsrätt**. Kompositören skriver aldrig i
-  programmets buffert, och programmet ser aldrig något av kompositörens minne.
-- Bufferten beskrivs av storlek, radlängd (stride) och pixelformat i meddelandet, inte i bufferten.
-  Kompositören kontrollerar att beskrivningen ryms i minnesobjektet innan den används. Första formatet
-  är 32 bitar per pixel, sRGB med förmultiplicerad alfa; fler format förhandlas senare.
-- Ett delat buffertobjekt **kan inte krympas** medan kompositören har det mappat. Kompositören får aldrig
-  råka ut för sidfel för att programmet ändrat sitt minne (det kända `wl_shm`-problemet, där ett program
-  som krymper sin fil kan få kompositören att krascha).
-- Programmet skriver aldrig i en buffert efter att ha lämnat över den, förrän kompositören släppt den.
-  **Ett program som bryter mot det får bara trasiga bilder i sitt eget fönster.** Kompositören behandlar
-  pixlar som otillförlitliga bytes, tolkar dem aldrig och får aldrig krascha eller hänga av dem.
+* A buffer is a **memory object** (ADR-0017 requirement 5) that the program allocates out of **its own
+memory budget** and shares with the compositor **read-only**. The compositor never writes into
+the program's buffer, and the program never sees any of the compositor's memory.
+* The buffer is described by size, row length (stride) and pixel format in the message, not in the buffer.
+The compositor checks that the description fits within the memory object before it is used. First format
+is 32 bits per pixel, sRGB with premultiplied alpha; more formats are negotiated later.
+* A shared buffer object **cannot be shrunk** while the compositor has it mapped. The compositor must never
+suffer page faults because the program changed its memory (the known `wl\_shm` problem, where a program
+shrinking its file can make the compositor crash).
+* The program never writes into a buffer after handing it over, until the compositor has released it.
+**A program that violates that only gets broken frames in its own window.** The compositor treats
+pixels as untrusted bytes, never interprets them and must never crash or hang from them.
 
-**Tillstånd, commit och synkronisering**
+**State, commit and synchronization**
 
-- Ytans tillstånd (buffert, skadade områden, skala, underytors placering) är dubbelbuffrat och blir
-  gällande **atomiskt vid commit**, som i Wayland och Flatland. Underytor kan commit:as tillsammans med
-  sin förälder, så att en bild aldrig visas halvfärdig.
-- **Skadade områden** (damage) anges i buffertkoordinater, så att kompositören bara behöver läsa och
-  rita om det som ändrats.
-- **Explicit synkronisering från början.** Varje commit kan bära en acquire-punkt (programmet eller
-  GPU:n är klar med bufferten) och får en release-punkt (kompositören är klar med den). Punkterna är
-  vänteobjekt enligt ADR-0017 krav 3 och 7, så att ett program kan vänta på release, inmatning och sina
-  andra händelser i ett och samma anrop. Ingen implicit synkronisering byggs, eftersom den är svår att
-  ta bort när GPU:er kommer in (Linuxvärlden går mot explicit synkronisering).
-- **Mottryck:** varje yta har ett fast tak för obehandlade commits (förslag: 2). Över taket får
-  programmet `WOULD_BLOCK`. Kompositören buffrar aldrig obegränsat (IPC.md).
+* The surface's state (buffer, damaged regions, scale, subsurface placement) is double-buffered and takes
+effect **atomically at commit**, as in Wayland and Flatland. Subsurfaces can be committed together with
+their parent, so that a frame is never displayed half-finished.
+* **Damaged regions** (damage) are specified in buffer coordinates, so that the compositor only needs to read and
+redraw what changed.
+* **Explicit synchronization from the start.** Each commit can carry an acquire point (the program or
+GPU is done with the buffer) and receives a release point (the compositor is done with it). The points are
+wait objects according to ADR-0017 requirements 3 and 7, so that a program can wait on release, input and its
+other events in one and the same call. No implicit synchronization is built, since it is hard to
+remove when GPUs enter (the Linux world is moving toward explicit synchronization).
+* **Backpressure:** each surface has a fixed ceiling for unprocessed commits (proposal: 2). Above the ceiling
+the program gets `WOULD\_BLOCK`. The compositor never buffers unboundedly (IPC.md).
 
-**Bildtakt**
+**Frame pacing**
 
-- Kompositören skickar **"rita nästa bild"** till ytor som syns och **"visad"** med monoton tidsstämpel
-  (samma tid som tidssidan, ADR-0017 krav 4) och om bilder tappats. Ett program ritar inte i otakt, och
-  en yta som inte syns får inga signaler, så att dolda program inte drar ström.
-- Ett program som inte vill rita (t.ex. en editor i vila) ska använda 0 % CPU.
+* The compositor sends **"draw next frame"** to visible surfaces and **"presented"** with monotonic timestamp
+(same time as the time page, ADR-0017 requirement 4) and whether frames were dropped. A program does not draw out of sync, and
+a surface that is not visible receives no signals, so that hidden programs do not draw power.
+* A program that does not want to draw (e.g. an idle editor) shall use 0% CPU.
 
-**Inmatning**
+**Input**
 
-- Kompositören är **den enda** som tar emot rå inmatning. Den levererar händelser till ytan med fokus,
-  i ytans koordinater, och till ingen annan.
-- Ett program kan **inte ta fokus själv**. Det kan be om aktivering med ett engångsbevis som det fått i
-  samband med en användarhandling (som Waylands `xdg-activation`), och kompositören avgör.
-- Att låsa eller fånga pekaren (spel, fjärrskrivbord) kräver en synlig handling från användaren och
-  syns medan det pågår. Escape-vägen ut ur ett lås ägs av kompositören och kan inte stängas av.
-- **Ingen inmatning kan injiceras** i ett annat program. Automatisering och hjälpmedel (skärmläsare,
-  fjärrstyrning) kräver en egen capability som användaren ger och som syns medan den används.
-- Globala kortkommandon registreras hos kompositören och ger en händelse, aldrig tangenttryckningarna
-  (GUI.md avsnitt 8).
+* The compositor is **the only one** that receives raw input. It delivers events to the focused surface,
+in the surface's coordinates, and to nobody else.
+* A program **cannot take focus itself**. It can request activation with a one-time token it received in
+connection with a user action (like Wayland's `xdg-activation`), and the compositor decides.
+* Locking or confining the pointer (games, remote desktop) requires a visible action from the user and
+is visible while active. The escape path out of a lock is owned by the compositor and cannot be disabled.
+* **No input can be injected** into another program. Automation and assistive technologies (screen readers,
+remote control) require an own capability that the user grants and that is visible while used.
+* Global shortcuts are registered with the compositor and deliver an event, never the keystrokes
+(GUI.md section 8).
 
-**Pixlar, urklipp och dra-och-släpp**
+**Pixels, clipboard and drag-and-drop**
 
-- **Inget program kan läsa ett annat programs pixlar.** Skärmdump, skärminspelning och skärmdelning
-  kräver en uttrycklig capability som användaren ger i kompositörens egen dialog, gäller en vald källa
-  (ett fönster eller en skärm), syns medan den används och kan återkallas. Användarens egen skärmdump
-  (t.ex. PrtScn) tas av kompositören, och användaren väljer var den sparas.
-- Urklipp och dra-och-släpp förmedlas av kompositören som en **engångs-capability** till mottagaren,
-  bara vid en användarhandling (klistra in, släppa). Ingen fri läsning i bakgrunden.
-- Titlar och ikoner för fönsterlistor lämnas bara ut till program som har en capability för det.
+* **No program can read another program's pixels.** Screenshot, screen recording and screen sharing
+require an explicit capability that the user grants in the compositor's own dialog, applies to a chosen source
+(one window or one screen), is visible while used and can be revoked. The user's own screenshot
+(e.g. PrtScn) is taken by the compositor, and the user chooses where it is saved.
+* Clipboard and drag-and-drop are mediated by the compositor as a **one-time capability** to the recipient,
+only on a user action (paste, drop). No free reading in the background.
+* Titles and icons for window lists are handed out only to programs that have a capability for it.
 
-**Betrodda systemytor**
+**Trusted system surfaces**
 
-- Lösenord, capability-förfrågningar (powerbox) och återställningsdialoger ritas av kompositören eller
-  en betrodd systemprocess, i ett lager som vanliga program inte kan täcka. Kompositören reserverar en
-  synlig markering för dem som vanliga program inte kan rita, så att en falsk dialog går att känna igen
-  (GUI.md avsnitt 7).
+* Passwords, capability requests (powerbox) and recovery dialogs are drawn by the compositor or
+a trusted system process, in a layer that regular programs cannot cover. The compositor reserves a
+visible marker for them that regular programs cannot draw, so that a fake dialog can be recognized
+(GUI.md section 7).
 
-**Fel och återhämtning**
+**Faults and recovery**
 
-- Ett program som dör: kompositören tar bort dess ytor och släpper dess buffertar. Inget annat påverkas.
-- Kompositören som dör: program får `PEER_DEAD` (IPC.md), en övervakare startar om den, och program som
-  stöder det återansluter och ritar om. En krasch i kompositören får aldrig låsa systemet, och användaren
-  ska alltid ha en väg tillbaka (t.ex. en textkonsol).
-- Kompositörens meddelandetolk är säkerhetskritisk och ska fuzzas (TESTING.md).
+* A program that dies: the compositor removes its surfaces and releases its buffers. Nothing else is affected.
+* The compositor dying: programs receive `PEER\_DEAD` (IPC.md), a supervisor restarts it, and programs that
+support it reconnect and redraw. A crash in the compositor must never lock up the system, and the user
+shall always have a way back (e.g. a text console).
+* The compositor's message parser is security-critical and shall be fuzzed (TESTING.md).
 
-**Skalning och skärmar**
+**Scaling and displays**
 
-- Kompositören talar om föredragen skala per yta (även bråkdelar, t.ex. 1,25), och programmet ritar i
-  rätt upplösning i stället för att kompositören skalar om. Flera skärmar med olika skala hanteras av
-  kompositören (GUI.md avsnitt 5).
+* The compositor communicates preferred scale per surface (including fractional, e.g. 1.25), and the program draws at
+the right resolution instead of the compositor scaling. Multiple displays with different scale are handled by
+the compositor (GUI.md section 5).
 
-### 4. Krav på kärnan (byggs inte nu, får inte omöjliggöras)
+### 4\. Requirements on the kernel (not built now, must not be made impossible)
 
-Inget av detta är grafikspecifikt, och det mesta finns redan som krav i andra dokument. Tabellen säger
-vad GUI:t förutsätter, så att 0.5 och 0.6 inte byggs på ett sätt som stänger dörren. Färdplanen ändras
-inte av den här ADR:en.
+None of this is graphics-specific, and most of it already exists as requirements in other documents. The table states
+what the GUI presupposes, so that 0.5 and 0.6 are not built in a way that closes the door. The roadmap is not changed
+by this ADR.
 
-| # | Krav | Innebörd | Finns redan i | När (enligt färdplanen) |
-|---|---|---|---|---|
-| G1 | **Delade minnesobjekt med rättighet per mappning** | Samma objekt mappat läs-skriv hos programmet och bara läs hos kompositören. Storleken låst medan det delas (inga sidfel hos mottagaren). Räknas mot ägarens budget | ADR-0017 krav 5, RT7 i ADR-0018 | 0.6 |
-| G2 | **IPC med capability-överföring och notifieringar** | Anrop/svar för små förfrågningar, notifiering för "rita nästa bild" och release | IPC.md, CAPABILITIES.md | 0.5 |
-| G3 | **Ett väntanrop för allt** | Ett program väntar på inmatning, release, timer och IPC samtidigt | ADR-0017 krav 3 och 7 | 0.5 |
-| G4 | **Skärmen som capability** | Framebuffer och senare GPU-enhet som capability som bara visningsdrivrutinen och kompositören får. Kärnans konsol släpper skärmen vid överlämningen | ROADMAP 0.6 (drivrutiner i användarläge), HARDWARE_PORTABILITY.md | 0.6 |
-| G5 | **Inmatning i användarläge** | Tangentbord och mus från drivrutiner till en enda mottagare via delad kö. Dagens PS/2-ringar i kärnan flyttar ut med drivrutinerna | ROADMAP 0.5–0.6 | 0.5–0.6 |
-| G6 | **Tid och bildtakt** | Monoton tid utan systemanrop, engångstimrar med hög upplösning. Vblank är en notifiering från visningsdrivrutinen, inte från kärnan | ADR-0017 krav 4, RT4 | 0.5–0.6 |
-| G7 | **Förutsägbar latens** | Kompositören och inmatningsvägen kan få hög prioritet via de capabilities som ADR-0018 inför, med prioritetsarv vid IPC. GUI:t ska fungera utan realtidsklass, och ljudets realtidstrådar ska inte störas av kompositören | ADR-0018 RT1, RT2 | 0.5 |
-| G8 | **Budget** | Grafikminne räknas mot det program som allokerar det, inte mot kompositören, så att ett program inte kan tömma kompositörens minne genom att skapa ytor. Kompositören har tak för antal ytor per klient | CAPABILITIES.md (budget per process) | 0.5 |
+|#|Requirement|Meaning|Already exists in|When (according to the roadmap)|
+|-|-|-|-|-|
+|G1|**Shared memory objects with permission per mapping**|Same object mapped read-write at the program and read-only at the compositor. Size locked while shared (no page faults at the recipient). Counted against the owner's budget|ADR-0017 requirement 5, RT7 in ADR-0018|0.6|
+|G2|**IPC with capability transfer and notifications**|Call/reply for small requests, notification for "draw next frame" and release|IPC.md, CAPABILITIES.md|0.5|
+|G3|**One wait call for everything**|A program waits on input, release, timer and IPC simultaneously|ADR-0017 requirements 3 and 7|0.5|
+|G4|**The display as capability**|Framebuffer and later GPU device as capability that only the display driver and compositor receive. The kernel's console releases the display at handover|ROADMAP 0.6 (user-mode drivers), HARDWARE\_PORTABILITY.md|0.6|
+|G5|**Input in user mode**|Keyboard and mouse from drivers to a single recipient via shared queue. Today's PS/2 rings in the kernel move out with the drivers|ROADMAP 0.5–0.6|0.5–0.6|
+|G6|**Time and frame pacing**|Monotonic time without syscalls, high-resolution one-shot timers. Vblank is a notification from the display driver, not from the kernel|ADR-0017 requirement 4, RT4|0.5–0.6|
+|G7|**Predictable latency**|The compositor and input path can get high priority via the capabilities that ADR-0018 introduces, with priority inheritance on IPC. The GUI shall work without real-time class, and audio's real-time threads shall not be disturbed by the compositor|ADR-0018 RT1, RT2|0.5|
+|G8|**Budget**|Graphics memory is counted against the program that allocates it, not against the compositor, so that a program cannot exhaust the compositor's memory by creating surfaces. The compositor has a ceiling for number of surfaces per client|CAPABILITIES.md (budget per process)|0.5|
 
-**GPU-strategin avgörs inte här.** Den utreds separat före 0.12 (ADR-0017). Kontraktet ovan är skrivet
-så att det fungerar både med buffertar som ritats av CPU:n och med GPU-buffertar, vilket är skälet till
-att synkroniseringen är explicit från början.
+**The GPU strategy is not decided here.** It is investigated separately before 0.12 (ADR-0017). The contract above is written
+so that it works both with buffers drawn by the CPU and with GPU buffers, which is the reason
+why synchronization is explicit from the start.
 
-### 5. Verktygslådan
+### 5\. The toolkit
 
-- **Eget crate**, utvecklat och testat på Linux innan det kopplas in i systemet, på samma sätt som DFS
-  (ADR-0010). Namnet bestäms i första PR:en.
-- **Kärnan i biblioteket är `no_std` + `alloc`** och har ingen plattformskod. Plattformen nås via ett
-  abstrakt gränssnitt (en trait för ytor): få en buffert att rita i, lämna över den med skadade områden,
-  ta emot händelser och "rita nästa bild". Gränssnittet speglar kontraktet i avsnitt 3, så att
-  Disruption-backenden blir en tunn översättning.
-- **Tre backends:** headless (för tester, ritar i minnet), Linux-fönster (för utveckling) och Disruption
-  (när IPC och delat minne finns). Bara backends får använda `std`.
-- **CPU-rendering först.** Det fungerar i QEMU utan GPU och räcker, som Orbital visar, långt. GPU-vägen
-  läggs till efter GPU-utredningen utan att API:t för program ändras.
-- **Tema:** ADR-0016:s palett är standardtemat, och widgets refererar till roller (bakgrund, normal,
-  ljus, dämpad, grön, cyan, gul, röd), aldrig till färgvärden. Tema, layout och beteende hålls åtskilda
-  (GUI.md avsnitt 3).
-- **Text:** ingen hårdkodad text. Allt användaren ser kommer via meddelande-ID (ADR-0006, DESIGN.md
-  i18n). Verktygslådans egna texter (t.ex. "Avbryt") har engelska och svenska från början.
-- **Tillgänglighet från start:** varje widget har ett semantiskt träd (roll, namn, tillstånd) som en
-  hjälpmedelstjänst kan läsa via capability, och allt ska gå att använda med tangentbordet. Att lägga
-  till det i efterhand är dyrt.
-- **Determinism:** samma indata och samma storlek ger exakt samma pixlar, så att bildjämförelser i
-  tester (golden images) fungerar.
+* **Own crate**, developed and tested on Linux before being connected into the system, in the same way as DFS
+(ADR-0010). The name is decided in the first PR.
+* **The core of the library is `no\_std` + `alloc`** and has no platform code. The platform is reached via an
+abstract interface (a trait for surfaces): get a buffer to draw into, hand it over with damaged regions,
+receive events and "draw next frame". The interface mirrors the contract in section 3, so that
+the Toren backend becomes a thin translation.
+* **Three backends:** headless (for tests, draws in memory), Linux window (for development) and Toren
+(when IPC and shared memory exist). Only backends may use `std`.
+* **CPU rendering first.** It works in QEMU without GPU and goes, as Orbital shows, a long way. The GPU path
+is added after the GPU investigation without changing the API for programs.
+* **Theme:** ADR-0016's palette is the default theme, and widgets reference roles (background, normal,
+bright, dim, green, cyan, yellow, red), never color values. Theme, layout and behavior are kept separate
+(GUI.md section 3).
+* **Text:** no hardcoded text. Everything the user sees comes via message ID (ADR-0006, DESIGN.md
+i18n). The toolkit's own texts (e.g. "Cancel") have English and Swedish from the start.
+* **Accessibility from start:** each widget has a semantic tree (role, name, state) that an
+assistive service can read via capability, and everything shall be usable with the keyboard. Adding
+that afterwards is expensive.
+* **Determinism:** same input and same size produce exact same pixels, so that image comparisons in
+tests (golden images) work.
 
-### 6. Regler för externa bidragsgivare och AI (t.ex. GPT)
+### 6\. Rules for external contributors and AI (e.g. GPT)
 
-Gäller allt GUI-arbete. Den som skickar in koden ansvarar för den, oavsett vem eller vad som skrev den
+Applies to all GUI work. Whoever submits the code is responsible for it, regardless of who or what wrote it
 (CONTRIBUTING.md).
 
-1. **Läs först:** den här ADR:en, [GUI.md](../GUI.md), [CONTRIBUTING.md](../../CONTRIBUTING.md) och
-   ADR-0016. Kontraktet i avsnitt 3 ändras bara genom en ny ADR.
-2. **Ingen kod mot påhittade API:er.** Disruptions IPC och systemanrop för grafik finns inte än. Koden
-   skrivs mot trait-gränssnittet i verktygslådan, inte mot gissade systemanrop.
-3. **`no_std` + `alloc`** i verktygslådans kärna. `std` bara i backends.
-4. **`unsafe` är förbjudet** i verktygslådans kärna (`#![forbid(unsafe_code)]`). I backends bara där det
-   krävs, med en `// SAFETY:`-kommentar per block och listat i `docs/UNSAFE.md` när den listan finns.
-   `unsafe` för prestanda (t.ex. SIMD) kräver en mätning som visar vinsten och en egen granskning.
-5. **Inga panik på indata.** Felaktig storlek, okända händelser och slut på minne ger fel (`Result`),
-   aldrig panik eller krasch.
-6. **Licenser:** ingen GPL-, LGPL- eller AGPL-kod, varken kopierad eller som beroende. MPL bara som
-   inspiration. MIT, Apache-2.0, BSD, zlib och ISC är tillåtna **efter att licensen verifierats för den
-   komponent, fil och version som används**, med notis i THIRD_PARTY_NOTICES.md (samma policy som
-   ADR-0017). Typsnitt under SIL OFL får följa med som separata datafiler efter samma kontroll.
-7. **Nya beroenden motiveras** (CONTRIBUTING.md regel 5). Färre är bättre: verktygslådan länkas in i
-   varje program.
-8. **Tester krävs:** enhetstester per widget, bildjämförelse i headless-backenden, fuzzning av
-   händelsesekvenser och layoutindata. Tester luckras aldrig upp för att få grön CI.
-9. **Inga hårdkodade färger eller texter** (avsnitt 5).
-10. **Resurser:** ingen busy-loop, ingen omritning utan skada eller "rita nästa bild", minnesanvändning
-    mäts. Ett program i vila använder 0 % CPU.
-11. **Små PR:er**, dokumentation i samma commit som koden och ett fragment i `changelog.d/`.
-    Kommentarer och dokumentation på svenska, identifierare på engelska.
-12. **Granskningsfynd** för GUI-koden (verktygslåda, kompositör, visningsdrivrutin) numreras **GUI-NNN**
-    och redovisas per ID, som DOS-NNN och DFS-NNN.
+1. **Read first:** this ADR, [GUI.md](../GUI.md), [CONTRIBUTING.md](../../CONTRIBUTING.md) and
+ADR-0016. The contract in section 3 is changed only through a new ADR.
+2. **No code against invented APIs.** Toren's IPC and syscalls for graphics do not exist yet. Code
+is written against the trait interface in the toolkit, not against guessed syscalls.
+3. **`no\_std` + `alloc`** in the toolkit's core. `std` only in backends.
+4. **`unsafe` is forbidden** in the toolkit's core (`#!\[forbid(unsafe\_code)]`). In backends only where
+required, with a `// SAFETY:` comment per block and listed in `docs/UNSAFE.md` when that list exists.
+`unsafe` for performance (e.g. SIMD) requires a measurement showing the gain and an own review.
+5. **No panics on input.** Invalid size, unknown events and out of memory return errors (`Result`),
+never panic or crash.
+6. **Licenses:** no GPL, LGPL or AGPL code, neither copied nor as dependency. MPL only as
+inspiration. MIT, Apache-2.0, BSD, zlib and ISC are permitted **after the license has been verified for the
+component, file and version used**, with notice in THIRD\_PARTY\_NOTICES.md (same policy as
+ADR-0017). Fonts under SIL OFL may be included as separate data files after the same check.
+7. **New dependencies are justified** (CONTRIBUTING.md rule 5). Fewer is better: the toolkit is linked into
+every program.
+8. **Tests are required:** unit tests per widget, image comparison in the headless backend, fuzzing of
+event sequences and layout input. Tests are never weakened to get green CI.
+9. **No hardcoded colors or texts** (section 5).
+10. **Resources:** no busy-loop, no redraw without damage or "draw next frame", memory usage
+is measured. An idle program uses 0% CPU.
+11. **Small PRs**, documentation in the same commit as the code and a fragment in `changelog.d/`.
+Comments and documentation in Swedish, identifiers in English.
+12. **Audit findings** for the GUI code (toolkit, compositor, display driver) are numbered **GUI-NNN**
+and reported per ID, like DOS-NNN and DFS-NNN.
 
-### 7. Ordning
+### 7\. Order
 
-Färdplanen ändras inte. Inom den gäller:
+The roadmap is not changed. Within it, the following applies:
 
-1. Den här ADR:en (före all GUI-kod).
-2. Verktygslådan kan byggas nu, parallellt och fristående på Linux, som DFS.
-3. Protokollet mellan program och kompositör skrivs i IDL när IPC finns (0.5).
-4. Kompositör och visningsdrivrutin på framebuffern i QEMU när delat minne och drivrutiner i
-   användarläge finns (0.6 och framåt).
-5. Grundläggande GUI enligt färdplanen (0.12), efter GPU-utredningen.
+1. This ADR (before all GUI code).
+2. The toolkit can be built now, in parallel and standalone on Linux, like DFS.
+3. The protocol between program and compositor is written in IDL when IPC exists (0.5).
+4. Compositor and display driver on the framebuffer in QEMU when shared memory and drivers in
+user mode exist (0.6 and onward).
+5. Basic GUI according to the roadmap (0.12), after the GPU investigation.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-- **Grafik eller fönsterhantering i kärnan** (som win32k i Windows NT): snabbare på 1990-talets
-  hårdvara, men en enorm attackyta i ring 0. Bryter mot ADR-0003. Nollkopiering via delat minne ger
-  det mesta av prestandan utan risken.
-- **X11-modellen** (en server där alla klienter ser all inmatning och kan läsa alla pixlar): oförenlig
-  med capability-modellen och integritetskraven i GUI.md avsnitt 8.
-- **Wayland som eget protokoll:** beprövad modell som vi lånar begrepp från (yta, commit, release,
-  explicit synk), men protokollet bygger på Unix-fildeskriptorer och Linux-specifika buffertar
-  (`wl_shm`, dmabuf), och viktiga delar som skärminspelning saknar åtkomstkontroll i protokollet. En
-  **Wayland-brygga** för Linuxprogram under Linux-personligheten (ADR-0017) är möjlig senare, som
-  översättning till vårt kontrakt. Den beslutas inte här.
-- **Scengraf per program, som Flatland:** kraftfullare (nästlade vyer, lager direkt till hårdvaruplan),
-  men större och mer att specificera innan något fungerar. Vi börjar med ytor och underytor. En scengraf
-  kan läggas till senare genom en ny ADR utan att buffertkontraktet ändras.
-- **Porta Orbital:** visar att en enkel CPU-väg fungerar, men Orbital saknar den åtkomstkontroll vi
-  kräver. Används som inspiration; licensen verifieras om kod någonsin återanvänds.
-- **Vänta med kontraktet till 0.12:** då skrivs verktygslådan mot ett påhittat gränssnitt och får byggas
-  om. Det var hela skälet till att skriva den här ADR:en nu.
+* **Graphics or window management in the kernel** (like win32k in Windows NT): faster on 1990s
+hardware, but an enormous attack surface in ring 0. Violates ADR-0003. Zero-copy via shared memory gives
+most of the performance without the risk.
+* **The X11 model** (a server where all clients see all input and can read all pixels): incompatible
+with the capability model and the privacy requirements in GUI.md section 8.
+* **Wayland as native protocol:** proven model from which we borrow concepts (surface, commit, release,
+explicit sync), but the protocol relies on Unix file descriptors and Linux-specific buffers
+(`wl\_shm`, dmabuf), and important parts like screen recording lack access control in the protocol. A
+**Wayland bridge** for Linux programs under the Linux personality (ADR-0017) is possible later, as
+translation to our contract. It is not decided here.
+* **Scene graph per program, like Flatland:** more powerful (nested views, layers directly to hardware planes),
+but larger and more to specify before anything works. We start with surfaces and subsurfaces. A scene graph
+can be added later through a new ADR without changing the buffer contract.
+* **Porting Orbital:** shows that a simple CPU path works, but Orbital lacks the access control we
+require. Used as inspiration; license is verified if code is ever reused.
+* **Waiting with the contract until 0.12:** then the toolkit is written against an invented interface and must be
+rebuilt. That was the whole reason for writing this ADR now.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-- **Kompositören blir en del av den betrodda kärnan för GUI:t**: den ser all inmatning och alla pixlar.
-  Den måste hållas liten, ha minimala capabilities (inga filer, inget nätverk) och fuzzas.
-- CPU-rendering är långsam vid hög upplösning tills GPU-vägen finns.
-- Buffertar per yta kostar minne (minst två per fönster för dubbelbuffring). Det räknas mot programmets
-  budget, vilket är avsiktligt men gör att GUI-program syns tydligt i minnesmätningarna.
-- Varje befintligt GUI-bibliotek (SDL, winit, Slint, egui och andra) behöver en egen backend för att
-  fungera, och Linuxprogram behöver en Wayland-brygga. Orbital visar att det är där nyttan avgörs.
-- Säkerhetskraven (inget fokus utan användarhandling, ingen injicerad inmatning, skärminspelning bara
-  med capability) gör vissa program svårare att porta, t.ex. fjärrstyrning och automatiseringsverktyg.
-  Det är avsiktligt.
+* **The compositor becomes part of the trusted computing base for the GUI**: it sees all input and all pixels.
+It must be kept small, have minimal capabilities (no files, no network) and be fuzzed.
+* CPU rendering is slow at high resolution until the GPU path exists.
+* Buffers per surface cost memory (at least two per window for double buffering). That is counted against the program's
+budget, which is intentional but makes GUI programs show up clearly in the memory measurements.
+* Every existing GUI library (SDL, winit, Slint, egui and others) needs its own backend to
+work, and Linux programs need a Wayland bridge. Orbital shows that that is where usefulness is decided.
+* The security requirements (no focus without user action, no injected input, screen recording only
+with capability) make certain programs harder to port, e.g. remote control and automation tools.
+That is intentional.
 
-## Öppna frågor
+## Open questions
 
-- IDL för protokollet (samma fråga som i IPC.md).
-- Färghantering, HDR och fler pixelformat.
-- Bibliotek för textformning och rendering av Unicode (licens och storlek).
-- Hur Wayland-bryggan och XWayland-motsvarigheten ska se ut.
-- Protokoll för hjälpmedel (semantiska träd mellan program och hjälpmedelstjänst).
-- Flera GPU:er och skärmar på olika GPU:er (hör till GPU-utredningen).
+* IDL for the protocol (same question as in IPC.md).
+* Color management, HDR and more pixel formats.
+* Library for Unicode text shaping and rendering (license and size).
+* What the Wayland bridge and the XWayland equivalent shall look like.
+* Protocol for assistive technologies (semantic trees between program and assistive service).
+* Multiple GPUs and displays on different GPUs (belongs to the GPU investigation).
 
-## Källor (hämtade 2026-12-09)
+## Sources (retrieved 2026-12-09)
 
-- Wayland-protokollen: [wayland.app/protocols/wayland](https://wayland.app/protocols/wayland),
-  [linux-drm-syncobj-v1](https://wayland.app/protocols/linux-drm-syncobj-v1),
-  [ext-image-copy-capture-v1](https://wayland.app/protocols/ext-image-copy-capture-v1)
-- Fuchsia Flatland: [översikt](https://fuchsia.googlesource.com/fuchsia/+/main/docs/concepts/ui/scenic/flatland/index.md),
-  [tidslinje](https://fuchsia.googlesource.com/fuchsia/+/main/docs/concepts/ui/scenic/flatland/timeline.md)
-- Redox: [Graphics and Windowing](https://doc.redox-os.org/book/ch04-09-graphics-windowing.html),
-  [Phoronix, juli 2026](https://phoronix.com/news/Redox-OS-June-2026)
+* Wayland protocols: [wayland.app/protocols/wayland](https://wayland.app/protocols/wayland),
+[linux-drm-syncobj-v1](https://wayland.app/protocols/linux-drm-syncobj-v1),
+[ext-image-copy-capture-v1](https://wayland.app/protocols/ext-image-copy-capture-v1)
+* Fuchsia Flatland: [overview](https://fuchsia.googlesource.com/fuchsia/+/main/docs/concepts/ui/scenic/flatland/index.md),
+[timeline](https://fuchsia.googlesource.com/fuchsia/+/main/docs/concepts/ui/scenic/flatland/timeline.md)
+* Redox: [Graphics and Windowing](https://doc.redox-os.org/book/ch04-09-graphics-windowing.html),
+[Phoronix, July 2026](https://phoronix.com/news/Redox-OS-June-2026)
+

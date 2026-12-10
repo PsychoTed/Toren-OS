@@ -1,114 +1,115 @@
-# ADR-0018: Realtid och professionellt låglatensljud som arkitekturmål
+# ADR-0018: Real-time and professional low-latency audio as architectural goal
 
-- **Status:** Beslutad
-- **Typ:** Arkitektur
-- **Datum:** 2026-12-09
+* **Status:** Decided
+* **Type:** Architecture
+* **Date:** 2026-12-09
 
-## Sammanhang
+## Context
 
-Systemets ägare vill på sikt kunna köra professionell musikproduktion, till exempel Ableton Live med
-Windows-plugins via Wine, med låg och förutsägbar latens. Ljudsystemet ska inte byggas nu, men kärnan
-som byggs i 0.4–0.6 får inte göra det omöjligt.
+The system's owner wants in the long term to be able to run professional music production, for example Ableton Live with
+Windows plugins via Wine, with low and predictable latency. The audio system shall not be built now, but the kernel
+built in 0.4–0.6 must not make it impossible.
 
-Ljud ställer andra krav än spel. Vid 48 kHz finns så här lite tid per buffertperiod:
+Audio sets different requirements than games. At 48 kHz there is this little time per buffer period:
 
-| Buffert | Tid per period |
-|---|---|
-| 32 samples | 0,67 ms |
-| 64 samples | 1,33 ms |
-| 128 samples | 2,67 ms |
-| 256 samples | 5,33 ms |
+|Buffer|Time per period|
+|-|-|
+|32 samples|0.67 ms|
+|64 samples|1.33 ms|
+|128 samples|2.67 ms|
+|256 samples|5.33 ms|
 
-Det räcker att ljudtråden blockeras en enda gång längre än perioden för att det ska höras. Därför är
-**värsta fallet** det som räknas, inte medelvärdet.
+It is enough for the audio thread to be blocked a single time longer than the period for it to be audible. Therefore
+**worst case** is what counts, not the average.
 
-Läget i dag (december 2026):
+The situation today (December 2026):
 
-- **WineASIO** finns sedan länge och översätter Windows ASIO till JACK (och därmed PipeWire). Biblioteket
-  är LGPL-2.1 och inställningsgränssnittet GPL-2.0+. Ljudvägen går då genom flera lager: ASIO, WineASIO,
-  JACK eller PipeWire och ALSA.
-- **Problemen med Ableton Live 12 i Wine är inte bara ljud.** Wines buggdatabas har bland annat frysningar
-  med Max for Live och äldre projekt (bugg 56537) och allvarliga grafikfel (bugg 57260). Licensaktivering
-  och kopieringsskyddade plugins är andra kända hinder.
-- **USB Audio Class 2** stöds av inbyggda klassdrivrutiner i Windows (sedan Windows 10 1703), macOS och
-  Linux. Många externa ljudkort fungerar därför utan tillverkarens drivrutin, vilket gör UAC2 till en
-  realistisk startpunkt, till skillnad från GPU:er (ADR-0017).
+* **WineASIO** has existed for a long time and translates Windows ASIO to JACK (and thereby PipeWire). The library
+is LGPL-2.1 and the configuration interface GPL-2.0+. The audio path then goes through multiple layers: ASIO, WineASIO,
+JACK or PipeWire and ALSA.
+* **The problems with Ableton Live 12 in Wine are not only audio.** Wine's bug database has among other things freezes
+with Max for Live and older projects (bug 56537) and severe graphics bugs (bug 57260). License activation
+and copy-protected plugins are other known obstacles.
+* **USB Audio Class 2** is supported by built-in class drivers in Windows (since Windows 10 1703), macOS and
+Linux. Many external audio interfaces therefore work without the manufacturer's driver, which makes UAC2 a
+realistic starting point, unlike GPUs (ADR-0017).
 
-## Beslut
+## Decision
 
-**Professionellt låglatensljud är ett långsiktigt arkitekturmål**, oberoende av Wine och Ableton. Vi
-bygger inte ett ljudsystem för Ableton, utan ett ljudsystem som är tillräckligt bra för att kunna köra
+**Professional low-latency audio is a long-term architectural goal**, independent of Wine and Ableton. We
+do not build an audio system for Ableton, but an audio system good enough to be able to run
 Ableton.
 
-### Krav på kärnan (byggs inte nu, får inte omöjliggöras)
+### Requirements on the kernel (not built now, must not be made impossible)
 
-| # | Krav | Innebörd | När |
-|---|---|---|---|
-| RT1 | **Schemaläggningsklasser** | Minst tidsdelning och realtid med fast prioritet. Senare en reservationsklass (budget per period, som `SCHED_DEADLINE`). **Realtidsklass är en capability:** ingen process kan ge sig själv realtidsprioritet. En realtidstråd har alltid en övre gräns för hur stor del av en kärna den får ta (t.ex. 95 % per period), så att en felaktig ljudtråd inte kan låsa systemet | 0.5 |
-| RT2 | **Prioritetsarv** | Vänteprimitivet i ADR-0017 (krav 3) får en låsvariant med ägare (som Linux `FUTEX_LOCK_PI`), och IPC-anrop ärver anroparens prioritet (planerat i [IPC.md](../IPC.md)). En lågprioriterad tråd som håller ett lås får aldrig blockera en ljudtråd på obestämd tid | 0.5 |
-| RT3 | **Låst minne** | En realtidstråd ska kunna köra utan sidfel: minne kan begäras förallokerat och låst (som `mlock`), utan kopiering-vid-skrivning, komprimering eller utsidning. Låst minne räknas mot processens minnesbudget och kräver en capability | 0.6 (med minnesobjekten, ADR-0017 krav 5) |
-| RT4 | **Högupplösta timers och deadlines** | Engångstimrar med absolut tidpunkt i nanosekunder (TSC-deadline eller LAPIC i engångsläge, ARM Generic Timer), via uppdelningen ClockSource/ClockEvent i [HARDWARE_PORTABILITY.md](../HARDWARE_PORTABILITY.md). Dagens 10 ms-upplösning i `sleep_ms` duger inte för ljud och får inte bli en del av ABI:t | 0.6 |
-| RT5 | **Affinitet** | Trådar kan bindas till kärnor, avbrott kan styras till kärnor (avbrott som capability med önskad affinitet, HARDWARE_PORTABILITY.md), och en kärna ska senare kunna reserveras för realtidsarbete utan andra trådar eller periodisk timer | 0.6 |
-| RT6 | **Begränsad tid med avbrott avstängda** | Inget arbete i kärnan med avbrotten avstängda eller under schemaläggarens lås får ha obegränsad längd. Långa operationer (TLB-shootdown, städning av trådar, W^X-granskning) ska mätas och vid behov göras avbrytbara | Mäts från 0.5 |
-| RT7 | **Delade buffertar utan kopiering** | Ljudbuffertar är minnesobjekt som delas mellan program, brygga, ljudtjänst och drivrutin, med DMA via IOMMU. En notifiering per period, inget systemanrop per sample | 0.6 (delat minne, IOMMU) |
-| RT8 | **Energi får inte förstöra latensen** | En realtidstråd ska kunna begära en övre gräns för väcktid ur viloläge och frekvensbyte (som Linux PM QoS). Kopplas till punkt 12 i HARDWARE_PORTABILITY.md | När viloläge och frekvens byggs |
+|#|Requirement|Meaning|When|
+|-|-|-|-|
+|RT1|**Scheduling classes**|At least time-sharing and real-time with fixed priority. Later a reservation class (budget per period, like `SCHED\_DEADLINE`). **Real-time class is a capability:** no process can grant itself real-time priority. A real-time thread always has an upper limit on how large a share of a core it may take (e.g. 95% per period), so that a faulty audio thread cannot lock up the system|0.5|
+|RT2|**Priority inheritance**|The wait primitive in ADR-0017 (requirement 3) gets a lock variant with owner (like Linux `FUTEX\_LOCK\_PI`), and IPC calls inherit the caller's priority (planned in [IPC.md](../IPC.md)). A low-priority thread holding a lock must never block an audio thread indefinitely|0.5|
+|RT3|**Locked memory**|A real-time thread shall be able to run without page faults: memory can be requested pre-allocated and locked (like `mlock`), without copy-on-write, compression or paging out. Locked memory counts against the process's memory budget and requires a capability|0.6 (with the memory objects, ADR-0017 requirement 5)|
+|RT4|**High-resolution timers and deadlines**|One-shot timers with absolute timestamp in nanoseconds (TSC-deadline or LAPIC in one-shot mode, ARM Generic Timer), via the split ClockSource/ClockEvent in [HARDWARE\_PORTABILITY.md](../HARDWARE_PORTABILITY.md). Today's 10 ms resolution in `sleep\_ms` is not good enough for audio and must not become part of the ABI|0.6|
+|RT5|**Affinity**|Threads can be bound to cores, interrupts can be steered to cores (interrupts as capability with desired affinity, HARDWARE\_PORTABILITY.md), and a core shall later be reservable for real-time work without other threads or periodic timer|0.6|
+|RT6|**Bounded time with interrupts disabled**|No work in the kernel with interrupts disabled or under the scheduler's lock may have unbounded length. Long operations (TLB shootdown, cleanup of threads, W^X audit) shall be measured and if necessary made preemptible|Measured from 0.5|
+|RT7|**Shared buffers without copying**|Audio buffers are memory objects shared between program, bridge, audio service and driver, with DMA via IOMMU. One notification per period, no syscall per sample|0.6 (shared memory, IOMMU)|
+|RT8|**Power must not ruin latency**|A real-time thread shall be able to request an upper limit on wake-up time from idle state and frequency change (like Linux PM QoS). Linked to point 12 in HARDWARE\_PORTABILITY.md|When idle state and frequency are built|
 
-### Mätning: värsta fall, inte medelvärde
+### Measurement: worst case, not average
 
-Prestandasviten i ADR-0017 (krav 9) utökas. För schemaläggningslatens (tid från väckning till körning),
-avbrottslatens och timerprecision mäts **medel, p99, p99,9, största observerade värde och jitter**, och
-ett ljudliknande test räknar **missade deadlines**: en realtidstråd med period 1,33 ms (64 samples vid
-48 kHz) och 0,67 ms (32 samples) under belastning på övriga kärnor. QEMU ger bara trender. Siffror som
-lovas gäller riktig hårdvara.
+The performance suite in ADR-0017 (requirement 9) is extended. For scheduling latency (time from wake-up to execution),
+interrupt latency and timer precision, **mean, p99, p99.9, maximum observed value and jitter** are measured, and
+an audio-like test counts **missed deadlines**: a real-time thread with period 1.33 ms (64 samples at
+48 kHz) and 0.67 ms (32 samples) under load on the remaining cores. QEMU only gives trends. Numbers that
+are promised apply to real hardware.
 
-### Ljudstacken (senare, i användarläge)
+### The audio stack (later, in user mode)
 
 ```
-Ableton Live (Wine)          egna ljudprogram        Linuxprogram (JACK/PipeWire-API)
+Ableton Live (Wine)          native audio programs    Linux programs (JACK/PipeWire API)
         │                           │                           │
-Disruption ASIO-brygga        eget ljud-API             kompatibilitetslager
-        └──────────── delade ljudbuffertar (minnesobjekt) ──────┘
+Toren ASIO bridge        native audio API          compatibility layer
+        └──────────── shared audio buffers (memory objects) ────┘
                                     │
-                       Disruption Audio Service
+                       Toren Audio Service
                                     │
-                   ljuddrivrutin (USB Audio Class 2, senare fler)
+                   audio driver (USB Audio Class 2, later more)
                                     │
-                                 hårdvara
+                                 hardware
 ```
 
-- **Disruption ASIO-brygga:** en Windows-DLL i Wine som pratar direkt med ljudtjänsten via delade
-  buffertar, i stället för ASIO → JACK → PipeWire → ALSA. Egen kod under vår licens. WineASIO får köras
-  som fristående alternativ (LGPL, enligt licenspolicyn i ADR-0017) men kopieras inte in.
-- **Exklusiv åtkomst:** ett program kan få en capability till egna kanaler utan mixning eller omsampling,
-  utan att få hela ljudkortet.
-- **En klockdomän:** ljudtjänsten följer hårdvarans klocka, så att onödiga omsamplingar och buffertar
-  mellan klockdomäner undviks.
-- **MIDI:** USB MIDI med så få mellanled som möjligt, med tidsstämplar i samma monotona tid som
-  tidssidan (ADR-0017 krav 4).
-- **Säkerhetsmodellen gäller oförändrad:** direktkontakt med ljudtjänsten betyder inte obegränsad
-  hårdvaruåtkomst.
+* **Toren ASIO bridge:** a Windows DLL in Wine that talks directly to the audio service via shared
+buffers, instead of ASIO → JACK → PipeWire → ALSA. Own code under our license. WineASIO may be run
+as a standalone alternative (LGPL, according to the license policy in ADR-0017) but is not copied in.
+* **Exclusive access:** a program can get a capability to its own channels without mixing or resampling,
+without getting the entire audio interface.
+* **One clock domain:** the audio service follows the hardware's clock, so that unnecessary resamplings and buffers
+between clock domains are avoided.
+* **MIDI:** USB MIDI with as few intermediate steps as possible, with timestamps in the same monotonic time as
+the time page (ADR-0017 requirement 4).
+* **The security model applies unchanged:** direct contact with the audio service does not mean unlimited
+hardware access.
 
-### Utredning före ljudmilstolpen
+### Investigation before the audio milestone
 
-Separat, som GPU-utredningen i ADR-0017: hur Ableton Live 12 och vanliga plugins faktiskt fungerar i
-aktuell Wine, vad ASIO-gränssnittet kräver och vilken licens som gäller för det (Steinbergs ASIO SDK har
-egna villkor, WineASIO undviker SDK:n), vilka UAC2- och MIDI-drivrutiner med tillåtande licens som kan
-återanvändas, och hur klockdomäner hanteras med flera ljudkort.
+Separately, like the GPU investigation in ADR-0017: how Ableton Live 12 and common plugins actually work in
+current Wine, what the ASIO interface requires and which license applies to it (Steinberg's ASIO SDK has
+its own terms, WineASIO avoids the SDK), which UAC2 and MIDI drivers with permissive license can be
+reused, and how clock domains are handled with multiple audio interfaces.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-- **Lägga ljudsystemet i kärnan** för lägsta latens: bryter mot mikrokärneprincipen (ADR-0003). Kraven
-  ovan syftar till att en ljudtjänst i användarläge ska kunna hålla deadlines ändå.
-- **Bara WineASIO + PipeWire-kompatibilitet:** fungerar som mellansteg, men behåller alla lager som
-  Linux har. Vi bygger operativsystemet och kan korta vägen.
-- **Vänta med kraven tills ljudet byggs:** schemaläggaren, vänteprimitivet och timerdesignen byggs i
-  0.5–0.6. Att lägga till prioritetsarv och realtidsklasser i efterhand är dyrt.
+* **Putting the audio system in the kernel** for lowest latency: violates the microkernel principle (ADR-0003). The requirements
+above aim for an audio service in user mode to be able to meet deadlines anyway.
+* **Only WineASIO + PipeWire compatibility:** works as an intermediate step, but keeps all layers that
+Linux has. We build the operating system and can shorten the path.
+* **Waiting with the requirements until audio is built:** the scheduler, the wait primitive and the timer design are built in
+0.5–0.6. Adding priority inheritance and real-time classes afterwards is expensive.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-- Schemaläggaren blir mer komplex i 0.5 (klasser, prioritetsarv). Alla krav har nytta även utan ljud:
-  gränssnitt, nätverk och drivrutiner vill också ha förutsägbar latens.
-- Realtid som capability betyder att en användare måste ge rättigheten uttryckligen. Det är avsiktligt.
-- RT6 kan kräva att befintlig kod (shootdown, städning) görs om när mätningarna visar långa fönster.
-- Ableton i Wine kan ändå stoppas av sådant vi inte styr (grafik, licensaktivering, kopieringsskydd).
-  Målet är ett ljudsystem som inte är flaskhalsen.
+* The scheduler becomes more complex in 0.5 (classes, priority inheritance). All requirements have utility even without audio:
+user interfaces, networking and drivers also want predictable latency.
+* Real-time as capability means that a user must grant the right explicitly. That is intentional.
+* RT6 may require existing code (shootdown, cleanup) to be redone when measurements show long windows.
+* Ableton in Wine can still be stopped by things we do not control (graphics, license activation, copy protection).
+The goal is an audio system that is not the bottleneck.
+
