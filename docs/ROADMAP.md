@@ -1,55 +1,56 @@
-# Färdplan
+# Roadmap
 
-Den enda färdplanen. DESIGN.md och ARCHITECTURE.md hänvisar hit. Ordningen är reviderad efter den
-externa granskningen i december 2026: säkerhetsfundament och tester före funktioner, och filsystemet
-utvecklas separat.
+The single roadmap. DESIGN.md and ARCHITECTURE.md refer here. The order is revised after the
+external review in December 2026: security foundations and tests before features, and the filesystem
+is developed separately.
 
-**Dokumentationen räcker för nu (2026-12-08).** Två externa granskningar har inte hittat några
-fundamentala arkitekturproblem. Fokus går tillbaka till koden. Öppna frågor i dokumenten tas när
-respektive milstolpe börjar, inte i förväg.
+**The documentation is sufficient for now (2026-12-08).** Two external reviews have not found any
+fundamental architectural issues. Focus returns to the code. Open questions in the documents are addressed when
+the respective milestone begins, not in advance.
 
-Regel: en milstolpe är klar när dess tester finns och går igenom i QEMU (se [TESTING.md](TESTING.md)),
-inte när koden "fungerar på min maskin".
+Rule: a milestone is complete when its tests exist and pass in QEMU (see [TESTING.md](TESTING.md)),
+not when the code "works on my machine".
 
-## Kärnspåret
+## Kernel track
 
-| Version | Innehåll | Status |
-|---|---|---|
-| 0.1 | Boot (BIOS + UEFI via Limine), textkonsol, tangentbord, skal, felskärm | ✅ |
-| 0.1.1 | Flerspråkigt gränssnitt (en, sv), språk och tangentbord som separata inställningar | ✅ |
-| 0.2 | Buddy-allokator, egna sidtabeller, W^X, KASLR, skyddssidor, heap, JIT-minne, APIC-avbrott och timer. Se [MEMORY.md](MEMORY.md) | ✅ |
-| 0.3 | **Automatiska QEMU-tester** (BIOS + UEFI, `selftest` med utfall via `isa-debug-exit`), kärntrådar och enkel schemaläggare, flera kärnor (SMP), återta bootladdarens minne, slab-cachar, strukturerade händelsekoder och `--json` i skalet, resursbudget i testerna (kärnans storlek och RAM i vila mäts och jämförs med förra versionen) | ✅ |
-| 0.4 | Användarläge (ring 3), egna adressrymder per process, minimala systemanrop, ABI v0 ([ABI.md](ABI.md)) | nästa |
-| 0.5 | Capability-system, IPC och processisolering ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Skalet och översättningarna flyttar ut ur kärnan. `cap list`. **Krav: capability-budget per process** (CAPABILITIES.md). **Realtid (ADR-0018):** schemaläggningsklasser (tidsdelning + realtid med fast prioritet som capability, med takgräns), prioritetsarv i vänteprimitiv och IPC, latensmätningar med värsta fall och jitter | |
-| 0.6 | Drivrutiner i användarläge, delat minne som capability, IOMMU (QEMU `intel-iommu`). Rhai i användarläge med resursgränser. **Realtid (ADR-0018):** högupplösta engångstimrar (ClockEvent), tråd- och avbrottsaffinitet, låst minne utan sidfel | |
-| 0.7 | virtio-blk i användarläge, grundläggande persistent lagring (läsa DFS-avbilder skapade på Linux) | |
-| 0.8 | Integration av det separat utvecklade och testade DFS: läs/skriv, ögonblicksbilder, kryptering, nyckelhierarki, återställningsnyckel vid installation | |
-| 0.9 | Verifierad boot, signerade uppdateringar, A/B med installerad/bekräftad/lägsta version, anti-rollback, signerad kryptopolicy, återställningsläge ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md)) | |
-| 0.10 | Grundläggande nätverk (virtio-net, TCP/IP i användarläge, TLS med hybrid PQ) | |
-| 0.11 | aarch64 i QEMU `virt`, sedan Raspberry Pi 5 | |
-| 0.12 | Grundläggande grafiskt gränssnitt (virtio-gpu, sedan V3D på Pi 5). Designriktning: [GUI.md](GUI.md) | |
-| 0.13 | USB i användarläge (xHCI, HID) som grund för ljud och indata | |
-| 0.14 | Ljud (ADR-0018): Disruption Audio Service, USB Audio Class 2, USB MIDI, exklusiv kanalåtkomst, delade buffertar. Krav: missade deadlines mäts med 64 samples vid 48 kHz på riktig hårdvara | |
-| senare | Linux-kompatibilitet (börja med ett statiskt länkat program), avancerad grafik, emulatorer, Wine, ASIO-brygga för Wine (ADR-0018) | |
+|Version|Content|Status|
+|-|-|-|
+|0.1|Boot (BIOS + UEFI via Limine), text console, keyboard, shell, fault screen|✅|
+|0.1.1|Multilingual interface (en, sv), language and keyboard as separate settings|✅|
+|0.2|Buddy allocator, own page tables, W^X, KASLR, guard pages, heap, JIT memory, APIC interrupts and timer. See [MEMORY.md](MEMORY.md)|✅|
+|0.3|**Automated QEMU tests** (BIOS + UEFI, `selftest` with outcome via `isa-debug-exit`), kernel threads and simple scheduler, multiple cores (SMP), reclaim bootloader memory, slab caches, structured event codes and `--json` in the shell, resource budget in the tests (kernel size and idle RAM are measured and compared with the previous version)|✅|
+|0.4|User mode (ring 3), own address spaces per process, minimal syscalls, ABI v0 ([ABI.md](ABI.md))|next|
+|0.5|Capability system, IPC and process isolation ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). The shell and translations move out of the kernel. `cap list`. **Requirement: per-process capability budget** (CAPABILITIES.md). **Real-time (ADR-0018):** scheduling classes (time-sharing + real-time with fixed priority as capability, with ceiling limit), priority inheritance in wait primitives and IPC, latency measurements with worst case and jitter||
+|0.6|User-mode drivers, shared memory as capability, IOMMU (QEMU `intel-iommu`). Rhai in user mode with resource limits. **Real-time (ADR-0018):** high-resolution one-shot timers (ClockEvent), thread and interrupt affinity, locked memory without page faults||
+|0.7|virtio-blk in user mode, basic persistent storage (read DFS images created on Linux)||
+|0.8|Integration of the separately developed and tested DFS: read/write, snapshots, encryption, key hierarchy, recovery key at installation||
+|0.9|Verified boot, signed updates, A/B with installed/confirmed/minimum version, anti-rollback, signed crypto policy, recovery mode ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md))||
+|0.10|Basic networking (virtio-net, TCP/IP in user mode, TLS with hybrid PQ)||
+|0.11|aarch64 in QEMU `virt`, then Raspberry Pi 5||
+|0.12|Basic graphical interface (virtio-gpu, then V3D on Pi 5). Design direction: [GUI.md](GUI.md)||
+|0.13|USB in user mode (xHCI, HID) as foundation for audio and input||
+|0.14|Audio (ADR-0018): Toren Audio Service, USB Audio Class 2, USB MIDI, exclusive channel access, shared buffers. Requirement: missed deadlines are measured with 64 samples at 48 kHz on real hardware||
+|later|Linux compatibility (start with a statically linked program), advanced graphics, emulators, Wine, ASIO bridge for Wine (ADR-0018)||
 
-## Parallella spår (utanför kärnan, kan göras när som helst)
+## Parallel tracks (outside the kernel, can be done at any time)
 
-| Spår | Innehåll | Krav innan det används i kärnspåret |
-|---|---|---|
-| **DFS-biblioteket** | Eget crate (`no_std` + `alloc`, med `std`-läge för Linux). Formatet enligt [DFS.md](DFS.md) med autentiseringstaggar, nyckelgenerationer, nonces och transaktioner **från första skrivbara versionen** | Fuzzing, simulerade strömavbrott, miljontals slumpade operationer på Linux |
-| **dfs-recovery** | Fristående verktyg för Linux, Windows och macOS som läser en volym med återställningsnyckeln | Klart och testat innan 0.8 släpps. Ingen krypterad användardata utan fungerande återställning |
-| **Kryptoformat och signeringsverktyg** | Nyckelpaket, manifestformat, `dsign`-verktyg ([CRYPTO.md](CRYPTO.md)) | Testvektorer, granskade bibliotek |
-| **aarch64-stommen** | `make check-arm` i varje testkörning så att arkitekturlagret inte ruttnar | Körs automatiskt |
+|Track|Content|Requirement before use in the kernel track|
+|-|-|-|
+|**The DFS library**|Separate crate (`no\_std` + `alloc`, with `std` mode for Linux). The format according to [DFS.md](DFS.md) with authentication tags, key generations, nonces and transactions **from the first writable version**|Fuzzing, simulated power losses, millions of random operations on Linux|
+|**dfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.8 is released. No encrypted user data without working recovery|
+|**Crypto format and signing tools**|Key packages, manifest format, `dsign` tool ([CRYPTO.md](CRYPTO.md))|Test vectors, audited libraries|
+|**aarch64 skeleton**|`make check-arm` in every test run so the architecture layer does not rot|Runs automatically|
 
-## Utredningar före en milstolpe
+## Investigations before a milestone
 
-| Utredning | Före | Frågor |
-|---|---|---|
-| **GPU-strategin** ([ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md)) | 0.12 | Egna drivrutiner, portade drivrutiner (LinuxKPI-liknande), Magma, Linuxbaserad drivrutinsdomän, virtio-gpu som första plattform |
-| **Ljud** ([ADR-0018](adr/0018-realtid-och-ljud.md)) | 0.14 | Ableton Live och plugins i aktuell Wine, ASIO-gränssnittet och dess licens, återanvändbara UAC2- och MIDI-drivrutiner, klockdomäner med flera ljudkort |
+|Investigation|Before|Questions|
+|-|-|-|
+|**GPU strategy** ([ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md))|0.12|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform|
+|**Audio** ([ADR-0018](adr/0018-realtid-och-ljud.md))|0.14|Ableton Live and plugins in current Wine, the ASIO interface and its license, reusable UAC2 and MIDI drivers, clock domains with multiple sound cards|
 
-## Öppna frågor
+## Open questions
 
-- Ska 0.7 ha ett enkelt tillfälligt format, eller direkt läsa DFS-avbilder? Förslaget ovan är det
-  senare, för att slippa skriva ett filsystem som ska slängas.
-- När behövs SMP? Det står i 0.3 men kan flyttas om det försenar testinfrastrukturen.
+* Should 0.7 have a simple temporary format, or read DFS images directly? The proposal above is the
+latter, to avoid writing a filesystem that will be thrown away.
+* When is SMP needed? It is listed in 0.3 but can be moved if it delays the test infrastructure.
+
