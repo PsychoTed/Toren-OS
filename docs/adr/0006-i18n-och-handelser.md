@@ -1,21 +1,21 @@
-# ADR-0006: Meddelande-ID:n, strukturerade händelser och översättning i användarläge
+# ADR-0006: Message IDs, structured events and translation in user mode
 
-- **Status:** Beslutad
-- **Typ:** Arkitektur
-- **Datum:** 2026-12-08 (v0.1.1, justerad)
+- **Status:** Decided
+- **Type:** Architecture
+- **Date:** 2026-12-08 (v0.1.1, adjusted)
 
-## Sammanhang
+## Context
 
-All text ska kunna översättas. Men en kärna som kan pluralformer och grammatik för hundratals språk strider mot liten kärna.
+All text shall be translatable. But a kernel that knows plural forms and grammar for hundreds of languages conflicts with a small kernel.
 
-## Beslut
+## Decision
 
-Ingen hårdkodad text. Kärnan skickar på sikt bara händelse-ID och felkoder (ABI.md). Översättning sker i användarläge, Fluent aldrig i kärnan. Minimal panik- och tidig boot-text får finnas i kärnan. Kommandon har `--json`. I dag ligger tabellen i kärnan eftersom skalet gör det. Den flyttar ut i v0.5.
+No hardcoded text. In the long run, the kernel sends only event IDs and error codes (ABI.md). Translation happens in user mode, Fluent never in the kernel. Minimal panic and early boot text may exist in the kernel. Commands have `--json`. Today the table resides in the kernel because the shell does. It moves out in v0.5.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Fluent i kärnan (ursprunglig plan), bara engelska.
+Fluent in the kernel (original plan), English only.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Händelsekoder måste definieras och hållas stabila. Översättningstjänst behövs innan skalet flyttar ut.
+Event codes must be defined and kept stable. A translation service is needed before the shell moves out.

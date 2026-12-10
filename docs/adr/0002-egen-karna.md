@@ -1,21 +1,21 @@
-# ADR-0002: Egen kärna, inte Linux
+# ADR-0002: Own kernel, not Linux
 
-- **Status:** Beslutad
-- **Typ:** Arkitektur
-- **Datum:** 2026-12-08 (v0.1)
+- **Status:** Decided
+- **Type:** Architecture
+- **Date:** 2026-12-08 (v0.1)
 
-## Sammanhang
+## Context
 
-Målet är att pröva hur ett OS ser ut utan fyrtio års bagage. På Linux ärvs root, globala sökvägar, laddbara moduler och en monolitisk kärna.
+The goal is to test what an OS looks like without forty years of baggage. On Linux, root, global paths, loadable modules and a monolithic kernel are inherited.
 
-## Beslut
+## Decision
 
-Egen kärna från grunden. Linux-program stöds senare via ett kompatibilitetslager (COMPATIBILITY.md).
+Own kernel from scratch. Linux programs are supported later via a compatibility layer (COMPATIBILITY.md).
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Linux med hårdare sandlåda (snabbare till användbart system, men ärver arkitekturen), Redox OS som bas (bra förebild, men ett annat projekts beslut), seL4 som bas (verifierad, men C och egen byggmiljö).
+Linux with a stricter sandbox (faster to a usable system, but inherits the architecture), Redox OS as base (good role model, but another project's decisions), seL4 as base (verified, but C and own build environment).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Enormt mycket arbete för drivrutiner och program. Inget löfte om ett komplett skrivbordssystem.
+An enormous amount of work for drivers and programs. No promise of a complete desktop system.

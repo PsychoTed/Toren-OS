@@ -1,21 +1,21 @@
-# ADR-0013: Filnamnspolicy per volym
+# ADR-0013: Filename policy per volume
 
-- **Status:** Beslutad
-- **Typ:** Arkitektur
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Architecture
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-Skiftlägesokänsliga filnamn passar vanliga användare men bryter Linuxprogram, Git och byggsystem.
+Case-insensitive filenames suit regular users, but break Linux programs, Git and build systems.
 
-## Beslut
+## Decision
 
-Policyn (skiftläge, normalisering, Unicode-version) är en egenskap hos volymen och lagras i den. Hemvolym: bevara skiftläge, jämför okänsligt, NFC. Linuxvolym: byte-exakt. Se DFS.md.
+The policy (case, normalization, Unicode version) is a property of the volume and is stored in it. Home volume: preserve case, compare insensitively, NFC. Linux volume: byte-exact. See DFS.md.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-En global regel för hela systemet (ursprunglig plan i DESIGN.md).
+One global rule for the entire system (original plan in DESIGN.md).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Program måste klara båda sorternas volymer. Uppgradering av Unicode-version kräver kollisionskontroll.
+Programs must handle both kinds of volumes. Upgrading the Unicode version requires collision checking.

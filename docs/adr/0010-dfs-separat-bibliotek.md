@@ -1,21 +1,21 @@
-# ADR-0010: Eget filsystem, utvecklat som separat bibliotek
+# ADR-0010: Own filesystem, developed as a separate library
 
-- **Status:** Beslutad
-- **Typ:** Arkitektur
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Architecture
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-Inget befintligt filsystem passar licens, språk och krav (DFS.md). Ett eget CoW-filsystem med kryptering är ett enormt projekt i sig.
+No existing filesystem fits the license, language and requirements (DFS.md). An own CoW filesystem with encryption is an enormous project in itself.
 
-## Beslut
+## Decision
 
-DFS utvecklas som eget crate och testas på Linux (strömavbrott, fuzzing, miljontals operationer) innan integration i v0.8. Formatet har autentiseringstaggar, nyckelgenerationer, salt/nonce och transaktioner från första skrivbara versionen. `dfs-recovery` och öppen formatbeskrivning är krav innan krypterad användardata skapas.
+DFS is developed as a separate crate and tested on Linux (power outages, fuzzing, millions of operations) before integration in v0.8. The format has authentication tags, key generations, salt/nonce and transactions from the first writable version. `dfs-recovery` and an open format specification are requirements before encrypted user data is created.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-DFS direkt i kärnspåret i v0.7 (rev. 2), porta ZFS, använda RedoxFS rakt av.
+DFS directly in the kernel track in v0.7 (rev. 2), porting ZFS, using RedoxFS straight away.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Två kodbaser att underhålla. Integration senare än i rev. 2.
+Two codebases to maintain. Integration later than in rev. 2.

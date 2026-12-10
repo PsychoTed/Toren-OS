@@ -1,21 +1,21 @@
-# ADR-0012: En gemensam nyckelhierarki
+# ADR-0012: One unified key hierarchy
 
-- **Status:** Beslutad
-- **Typ:** Säkerhetspolicy
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Security policy
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-DESIGN.md och ARCHITECTURE.md beskrev två olika konstruktioner (nyckel härledd ur lösenord + återställningsnyckel, respektive inpackad huvudnyckel).
+DESIGN.md and ARCHITECTURE.md described two different constructions (key derived from password + recovery key, respectively wrapped master key).
 
-## Beslut
+## Decision
 
-Slumpad huvudnyckel, inpackad var för sig av Argon2id(lösenord) och HKDF(återställningsnyckel), valfritt TPM + PIN. Huvudnyckeln packar in slumpade volymnycklar med generationer. Se CRYPTO.md.
+Random master key, wrapped separately by Argon2id(password) and HKDF(recovery key), optionally TPM + PIN. The master key wraps random volume keys with generations. See CRYPTO.md.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Nyckel härledd direkt ur lösenordet (byte av lösenord kräver omkryptering).
+Key derived directly from the password (changing password requires re-encryption).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Nyckelpaketen måste skyddas och dokumenteras öppet. Förlorat lösenord och förlorad återställningsnyckel = förlorad data.
+The key packages must be protected and documented openly. Lost password and lost recovery key = lost data.

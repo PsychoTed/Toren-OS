@@ -1,21 +1,21 @@
-# ADR-0004: Capability-baserad säkerhet
+# ADR-0004: Capability-based security
 
-- **Status:** Beslutad
-- **Typ:** Säkerhetspolicy
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Security policy
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-Användarbaserade rättigheter (Unix, Windows) ger varje program allt användaren kan. Ett kapat program når då allt.
+User-based permissions (Unix, Windows) give every program everything the user can do. A hijacked program then reaches everything.
 
-## Beslut
+## Decision
 
-Processer får ingenting som standard. Åtkomst ges som oförfalskbara handtag. Systemanrop tar handtag, inte sökvägar. Kärnan håller rättigheter, delegering och återkallelse. Tjänster håller rikare policy (omfattning, giltighetstid). Se CAPABILITIES.md.
+Processes get nothing by default. Access is granted as unforgeable handles. Syscalls take handles, not paths. The kernel holds permissions, delegation and revocation. Services hold richer policy (scope, validity period). See CAPABILITIES.md.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Unix-rättigheter + MAC (SELinux/AppArmor): påbyggt och svårbegripligt. Behörighetslistor per app (Android): grovkornigt.
+Unix permissions + MAC (SELinux/AppArmor): bolted-on and hard to understand. Permission lists per app (Android): coarse-grained.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Allt måste designas om kring handtag, även Linux-lagret. Återkallelse kan inte göra läst data oläst.
+Everything must be redesigned around handles, even the Linux layer. Revocation cannot make read data unread.
