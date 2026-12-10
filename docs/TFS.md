@@ -281,6 +281,13 @@ format v0: the entire salt resides in the pointer (see [TFS\_FORMAT.md](TFS_FORM
 * Mirroring/RAID: when mirroring and parity arrive, mirroring only at first? (Proposal: yes. RAID5/6 is where
 btrfs has had the most trouble.)
 * Is the format frozen to v1 when TFS is integrated (v0.8) or later?
+* **TFS-013 (open, John 2026-12-10): write amplification from volumes.** Since format v0.7 every
+commit also rewrites the pool tree's leaf that points to a changed volume (two copies, 8 KiB per
+transaction; 1.03x → 1.04x sequential, 4.8x → 4.9x for random 4 KiB writes). The budget was
+raised to land volumes, but the extra flash wear should be removed if possible. Ideas to measure:
+volume root pointers directly in the superblock's reserved area (it is written every commit
+anyway; room for about 29 pointers), and fewer, larger transactions. Decide before the format is
+frozen.
 
 ## Sources
 

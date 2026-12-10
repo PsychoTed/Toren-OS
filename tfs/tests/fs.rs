@@ -13,6 +13,19 @@ use tfs::tree::{Key, MAX_VALUE};
 const POOL: [u8; 16] = [0x77; 16];
 const DEV: [u8; 16] = [0x88; 16];
 
+/// The volume every test uses: the first one created in the pool.
+const V: VolId = VolId(1);
+/// The volume's name-hash salt (tests only; a real one is random).
+const SALT: [u8; SALT_SIZE] = [0x5a; SALT_SIZE];
+
+/// A pool with one volume (number 1), committed.
+fn mkfs<D: BlockDevice>(dev: D, trim: bool) -> Result<Fs<D>, FsError> {
+    let mut fs = Fs::create(dev, POOL, DEV, trim)?;
+    assert_eq!(fs.create_volume(b"vol", [9; 16], SALT)?, V);
+    fs.commit()?;
+    Ok(fs)
+}
+
 /// Modell: objekt → innehåll.
 type Model = BTreeMap<u64, Vec<u8>>;
 
@@ -29,8 +42,12 @@ fn model_write(f: &mut Vec<u8>, pos: usize, data: &[u8]) {
 }
 
 fn assert_file<D: BlockDevice>(fs: &mut Fs<D>, obj: u64, want: &[u8]) {
-    assert_eq!(fs.stat(obj).unwrap().size, want.len() as u64, "obj {obj}");
-    let got = fs.read(obj, 0, want.len() + 10).unwrap();
+    assert_eq!(
+        fs.stat(V, obj).unwrap().size,
+        want.len() as u64,
+        "obj {obj}"
+    );
+    let got = fs.read(V, obj, 0, want.len() + 10).unwrap();
     assert!(got == want, "obj {obj}: innehållet skiljer sig");
 }
 
@@ -42,7 +59,7 @@ fn assert_same<D: BlockDevice>(fs: &mut Fs<D>, m: &Model) {
 
 /// Lagrade stycken för ett objekt: (position, längd).
 fn chunks<D: BlockDevice>(fs: &mut Fs<D>, obj: u64) -> Vec<(u64, usize)> {
-    fs.tree()
+    fs.volume_tree(V)
         .range(
             Key::new(obj, KIND_DATA, 0),
             Key::new(obj, KIND_DATA, u64::MAX),
@@ -58,22 +75,22 @@ fn chunks<D: BlockDevice>(fs: &mut Fs<D>, obj: u64) -> Vec<(u64, usize)> {
 
 #[test]
 fn create_write_read_reopen() {
-    let mut fs = Fs::create(MemDevice::new(4096), POOL, DEV, false).unwrap();
+    let mut fs = mkfs(MemDevice::new(4096), false).unwrap();
     fs.set_time(1_000);
-    let a = fs.create_file(None).unwrap();
-    let b = fs.create_file(Some(12)).unwrap();
+    let a = fs.create_file(V, None).unwrap();
+    let b = fs.create_file(V, Some(12)).unwrap();
     assert_eq!((a, b), (FIRST_OBJ, FIRST_OBJ + 1));
     let da = bytes(1, 300_000);
     let db = bytes(2, 9_000);
     fs.set_time(2_000);
-    fs.write(a, 0, &da).unwrap();
-    fs.write(b, 0, &db).unwrap();
+    fs.write(V, a, 0, &da).unwrap();
+    fs.write(V, b, 0, &db).unwrap();
     assert_file(&mut fs, a, &da);
     fs.commit().unwrap();
     let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
     assert_file(&mut fs, a, &da);
     assert_file(&mut fs, b, &db);
-    let ino = fs.stat(a).unwrap();
+    let ino = fs.stat(V, a).unwrap();
     assert_eq!(
         (
             ino.kind,
@@ -85,75 +102,75 @@ fn create_write_read_reopen() {
         (ObjKind::File, DEFAULT_CHUNK_LOG2, 0, 1_000, 2_000)
     );
     // Objektnumren fortsätter efter ommonteringen.
-    assert_eq!(fs.create_file(None).unwrap(), FIRST_OBJ + 2);
+    assert_eq!(fs.create_file(V, None).unwrap(), FIRST_OBJ + 2);
 }
 
 #[test]
 fn reads_past_end_and_partial() {
-    let mut fs = Fs::create(MemDevice::new(1024), POOL, DEV, false).unwrap();
-    let f = fs.create_file(Some(12)).unwrap();
+    let mut fs = mkfs(MemDevice::new(1024), false).unwrap();
+    let f = fs.create_file(V, Some(12)).unwrap();
     let d = bytes(3, 10_000);
-    fs.write(f, 0, &d).unwrap();
-    assert_eq!(fs.read(f, 10_000, 5).unwrap(), Vec::<u8>::new());
-    assert_eq!(fs.read(f, u64::MAX, 5).unwrap(), Vec::<u8>::new());
-    assert_eq!(fs.read(f, 9_998, 100).unwrap(), d[9_998..]);
-    assert_eq!(fs.read(f, 4_090, 20).unwrap(), d[4_090..4_110]);
-    assert_eq!(fs.read(f, 0, 0).unwrap(), Vec::<u8>::new());
+    fs.write(V, f, 0, &d).unwrap();
+    assert_eq!(fs.read(V, f, 10_000, 5).unwrap(), Vec::<u8>::new());
+    assert_eq!(fs.read(V, f, u64::MAX, 5).unwrap(), Vec::<u8>::new());
+    assert_eq!(fs.read(V, f, 9_998, 100).unwrap(), d[9_998..]);
+    assert_eq!(fs.read(V, f, 4_090, 20).unwrap(), d[4_090..4_110]);
+    assert_eq!(fs.read(V, f, 0, 0).unwrap(), Vec::<u8>::new());
 }
 
 #[test]
 fn errors() {
-    let mut fs = Fs::create(MemDevice::new(1024), POOL, DEV, false).unwrap();
-    assert_eq!(fs.stat(99), Err(FsError::NotFound { obj: 99 }));
-    assert_eq!(fs.create_file(Some(11)), Err(FsError::InvalidChunkSize));
-    assert_eq!(fs.create_file(Some(18)), Err(FsError::InvalidChunkSize));
-    let f = fs.create_file(None).unwrap();
+    let mut fs = mkfs(MemDevice::new(1024), false).unwrap();
+    assert_eq!(fs.stat(V, 99), Err(FsError::NotFound { obj: 99 }));
+    assert_eq!(fs.create_file(V, Some(11)), Err(FsError::InvalidChunkSize));
+    assert_eq!(fs.create_file(V, Some(18)), Err(FsError::InvalidChunkSize));
+    let f = fs.create_file(V, None).unwrap();
     assert_eq!(
-        fs.write(f, MAX_FILE_SIZE - 1, &[1, 2]),
+        fs.write(V, f, MAX_FILE_SIZE - 1, &[1, 2]),
         Err(FsError::FileTooLarge)
     );
-    assert_eq!(fs.write(f, u64::MAX, &[1]), Err(FsError::FileTooLarge));
+    assert_eq!(fs.write(V, f, u64::MAX, &[1]), Err(FsError::FileTooLarge));
     assert_eq!(
-        fs.truncate(f, MAX_FILE_SIZE + 1),
+        fs.truncate(V, f, MAX_FILE_SIZE + 1),
         Err(FsError::FileTooLarge)
     );
     // Precis vid gränsen går det.
-    fs.write(f, MAX_FILE_SIZE - 1, &[7]).unwrap();
-    assert_eq!(fs.stat(f).unwrap().size, MAX_FILE_SIZE);
-    assert_eq!(fs.read(f, MAX_FILE_SIZE - 1, 10).unwrap(), vec![7]);
+    fs.write(V, f, MAX_FILE_SIZE - 1, &[7]).unwrap();
+    assert_eq!(fs.stat(V, f).unwrap().size, MAX_FILE_SIZE);
+    assert_eq!(fs.read(V, f, MAX_FILE_SIZE - 1, 10).unwrap(), vec![7]);
 }
 
 /// En skrivning långt bort ger ett hål: bara det skrivna stycket lagras, resten läses som nollor.
 /// Ett stycke som blir bara nollor tas bort, och avslutande nollor lagras inte.
 #[test]
 fn sparse_files_and_zero_chunks() {
-    let mut fs = Fs::create(MemDevice::new(1024), POOL, DEV, false).unwrap();
-    let f = fs.create_file(None).unwrap();
+    let mut fs = mkfs(MemDevice::new(1024), false).unwrap();
+    let f = fs.create_file(V, None).unwrap();
     let far = 1u64 << 40;
-    fs.write(f, far, b"hej").unwrap();
-    assert_eq!(fs.stat(f).unwrap().size, far + 3);
+    fs.write(V, f, far, b"hej").unwrap();
+    assert_eq!(fs.stat(V, f).unwrap().size, far + 3);
     assert_eq!(chunks(&mut fs, f), vec![(far, 3)]);
-    assert_eq!(fs.read(f, far - 2, 10).unwrap(), b"\0\0hej");
-    assert_eq!(fs.read(f, 12345, 4).unwrap(), vec![0; 4]);
+    assert_eq!(fs.read(V, f, far - 2, 10).unwrap(), b"\0\0hej");
+    assert_eq!(fs.read(V, f, 12345, 4).unwrap(), vec![0; 4]);
     // Nollor efter data lagras inte.
-    fs.write(f, 0, &[5, 0, 0, 0]).unwrap();
+    fs.write(V, f, 0, &[5, 0, 0, 0]).unwrap();
     assert_eq!(chunks(&mut fs, f)[0], (0, 1));
     // Ett stycke som skrivs över med nollor försvinner.
-    fs.write(f, far, &[0, 0, 0]).unwrap();
+    fs.write(V, f, far, &[0, 0, 0]).unwrap();
     assert_eq!(chunks(&mut fs, f), vec![(0, 1)]);
-    assert_eq!(fs.stat(f).unwrap().size, far + 3);
+    assert_eq!(fs.stat(V, f).unwrap().size, far + 3);
 }
 
 /// Små stycken ligger i lövet, stora i datablock, och båda läses likadant.
 #[test]
 fn small_chunks_inline_large_in_data_blocks() {
-    let mut fs = Fs::create(MemDevice::new(1024), POOL, DEV, false).unwrap();
-    let f = fs.create_file(None).unwrap();
-    fs.write(f, 0, &bytes(4, MAX_VALUE)).unwrap();
+    let mut fs = mkfs(MemDevice::new(1024), false).unwrap();
+    let f = fs.create_file(V, None).unwrap();
+    fs.write(V, f, 0, &bytes(4, MAX_VALUE)).unwrap();
     fs.commit().unwrap();
     let before = fs.tree().stats().data_written;
     assert_eq!(before, 0, "ett litet stycke ska ligga i lövet");
-    fs.write(f, MAX_VALUE as u64, &[1]).unwrap();
+    fs.write(V, f, MAX_VALUE as u64, &[1]).unwrap();
     fs.commit().unwrap();
     assert_eq!(fs.tree().stats().data_written, 1);
     let mut want = bytes(4, MAX_VALUE);
@@ -163,12 +180,12 @@ fn small_chunks_inline_large_in_data_blocks() {
 
 #[test]
 fn truncate_shrink_then_grow_gives_zeros() {
-    let mut fs = Fs::create(MemDevice::new(2048), POOL, DEV, false).unwrap();
+    let mut fs = mkfs(MemDevice::new(2048), false).unwrap();
     for log2 in [12u8, 14, 17] {
-        let f = fs.create_file(Some(log2)).unwrap();
+        let f = fs.create_file(V, Some(log2)).unwrap();
         let d = bytes(log2 as u64, 400_000);
-        fs.write(f, 0, &d).unwrap();
-        fs.truncate(f, 150_001).unwrap();
+        fs.write(V, f, 0, &d).unwrap();
+        fs.truncate(V, f, 150_001).unwrap();
         let mut want = d[..150_001].to_vec();
         assert_file(&mut fs, f, &want);
         // Inga stycken efter den nya storleken.
@@ -177,10 +194,10 @@ fn truncate_shrink_then_grow_gives_zeros() {
             assert!(pos + len as u64 <= 150_001, "log2 {log2}: stycke vid {pos}");
             assert_eq!(pos % cs, 0);
         }
-        fs.truncate(f, 300_000).unwrap();
+        fs.truncate(V, f, 300_000).unwrap();
         want.resize(300_000, 0);
         assert_file(&mut fs, f, &want);
-        fs.truncate(f, 0).unwrap();
+        fs.truncate(V, f, 0).unwrap();
         assert_eq!(chunks(&mut fs, f), vec![]);
         assert_file(&mut fs, f, &[]);
     }
@@ -191,20 +208,20 @@ fn truncate_shrink_then_grow_gives_zeros() {
 #[test]
 fn remove_object_frees_everything() {
     let dev = CountingDevice::new(MemDevice::new(4096));
-    let mut fs = Fs::create(dev, POOL, DEV, false).unwrap();
+    let mut fs = mkfs(dev, false).unwrap();
     let empty = fs.tree().space().free_blocks() + fs.tree().space().pending_blocks();
-    let f = fs.create_file(None).unwrap();
-    fs.write(f, 0, &bytes(5, 2_000_000)).unwrap();
+    let f = fs.create_file(V, None).unwrap();
+    fs.write(V, f, 0, &bytes(5, 2_000_000)).unwrap();
     fs.commit().unwrap();
     let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
     fs.tree().pool().device_mut().unwrap().reset_stats();
-    fs.remove_object(f).unwrap();
+    fs.remove_object(V, f).unwrap();
     let read = fs.tree().pool().device_ref().stats().blocks_read;
     assert!(
         read < 40,
         "borttagningen läste {read} block (datat är 489 block)"
     );
-    assert_eq!(fs.stat(f), Err(FsError::NotFound { obj: f }));
+    assert_eq!(fs.stat(V, f), Err(FsError::NotFound { obj: f }));
     assert_eq!(chunks(&mut fs, f), vec![]);
     for _ in 0..=tfs::space::DEFER_TXGS {
         fs.commit().unwrap();
@@ -217,9 +234,9 @@ fn remove_object_frees_everything() {
 /// En manipulerad inod (giltig checksumma, fel innehåll) ger fel, aldrig panik.
 #[test]
 fn invalid_inode_and_chunk_are_errors() {
-    let mut fs = Fs::create(MemDevice::new(1024), POOL, DEV, false).unwrap();
-    let f = fs.create_file(Some(12)).unwrap();
-    let good = fs.stat(f).unwrap().encode();
+    let mut fs = mkfs(MemDevice::new(1024), false).unwrap();
+    let f = fs.create_file(V, Some(12)).unwrap();
+    let good = fs.stat(V, f).unwrap().encode();
     let mut bad = Vec::new();
     for (i, v) in [(0, 9u8), (1, 7), (2, 11), (2, 18), (3, 1), (40, 1), (63, 1)] {
         let mut b = good;
@@ -231,30 +248,36 @@ fn invalid_inode_and_chunk_are_errors() {
     bad.push(big.to_vec());
     bad.push(good[..63].to_vec());
     for b in bad {
-        fs.tree().insert(Key::new(f, KIND_INODE, 0), &b).unwrap();
-        assert_eq!(fs.stat(f), Err(FsError::InvalidInode { obj: f }), "{b:?}");
-        assert_eq!(fs.read(f, 0, 1), Err(FsError::InvalidInode { obj: f }));
+        fs.volume_tree(V)
+            .insert(Key::new(f, KIND_INODE, 0), &b)
+            .unwrap();
+        assert_eq!(
+            fs.stat(V, f),
+            Err(FsError::InvalidInode { obj: f }),
+            "{b:?}"
+        );
+        assert_eq!(fs.read(V, f, 0, 1), Err(FsError::InvalidInode { obj: f }));
     }
-    fs.tree().insert(Key::new(f, KIND_INODE, 0), &good).unwrap();
-    fs.truncate(f, 10_000).unwrap();
+    fs.volume_tree(V)
+        .insert(Key::new(f, KIND_INODE, 0), &good)
+        .unwrap();
+    fs.truncate(V, f, 10_000).unwrap();
     // Ett stycke längre än styckstorleken (4 KiB).
-    fs.tree()
+    fs.volume_tree(V)
         .insert_data(Key::new(f, KIND_DATA, 0), &[1; 5000])
         .unwrap();
     assert_eq!(
-        fs.read(f, 0, 10),
+        fs.read(V, f, 0, 10),
         Err(FsError::InvalidChunk { obj: f, pos: 0 })
     );
     // Trasig huvudpost: monteringen vägrar.
     fs.commit().unwrap();
-    fs.tree()
+    fs.volume_tree(V)
         .insert(Key::new(META_OBJ, KIND_META, 0), b"nej")
         .unwrap();
     fs.tree().commit().unwrap();
-    assert_eq!(
-        Fs::open(fs.into_device(), false).err(),
-        Some(FsError::InvalidMeta)
-    );
+    let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
+    assert_eq!(fs.stat(V, ROOT_OBJ), Err(FsError::InvalidVolume { vol: V }));
 }
 
 /// Inodens byte-positioner låses mot TFS_FORMAT.md "Filer".
@@ -335,30 +358,30 @@ proptest! {
     /// Filer med olika styckstorlekar mot en modell, med bekräftelser och ommonteringar.
     #[test]
     fn files_match_model(ops in arb_ops(), trim in any::<bool>()) {
-        let mut fs = Fs::create(MemDevice::new(16_384), POOL, DEV, trim).unwrap();
+        let mut fs = mkfs(MemDevice::new(16_384), trim).unwrap();
         let mut m = Model::new();
         let mut committed = Model::new();
         let pick = |m: &Model, i: usize| m.keys().nth(i % m.len().max(1)).copied();
         for op in ops {
             match op {
                 Op::Create { log2 } => {
-                    let f = fs.create_file(Some(log2)).unwrap();
+                    let f = fs.create_file(V, Some(log2)).unwrap();
                     m.insert(f, Vec::new());
                 }
                 Op::Write { file, pos, len, seed } => {
                     let Some(f) = pick(&m, file) else { continue };
                     let d = bytes(seed, len as usize);
-                    fs.write(f, pos as u64, &d).unwrap();
+                    fs.write(V, f, pos as u64, &d).unwrap();
                     model_write(m.get_mut(&f).unwrap(), pos as usize, &d);
                 }
                 Op::Truncate { file, size } => {
                     let Some(f) = pick(&m, file) else { continue };
-                    fs.truncate(f, size as u64).unwrap();
+                    fs.truncate(V, f, size as u64).unwrap();
                     m.get_mut(&f).unwrap().resize(size as usize, 0);
                 }
                 Op::Read { file, pos, len } => {
                     let Some(f) = pick(&m, file) else { continue };
-                    let got = fs.read(f, pos as u64, len as usize).unwrap();
+                    let got = fs.read(V, f, pos as u64, len as usize).unwrap();
                     let c = &m[&f];
                     let s = (pos as usize).min(c.len());
                     let e = (pos as usize + len as usize).min(c.len());
@@ -366,9 +389,9 @@ proptest! {
                 }
                 Op::Remove { file } => {
                     let Some(f) = pick(&m, file) else { continue };
-                    fs.remove_object(f).unwrap();
+                    fs.remove_object(V, f).unwrap();
                     m.remove(&f);
-                    prop_assert_eq!(fs.stat(f), Err(FsError::NotFound { obj: f }));
+                    prop_assert_eq!(fs.stat(V, f), Err(FsError::NotFound { obj: f }));
                 }
                 Op::Commit => {
                     fs.commit().unwrap();
@@ -391,7 +414,7 @@ proptest! {
 
 fn crash_workload(dev: &mut CrashDevice) -> (BTreeMap<u64, Model>, u64, bool) {
     let mut snaps = BTreeMap::new();
-    let mut fs = match Fs::create(&mut *dev, POOL, DEV, true) {
+    let mut fs = match mkfs(&mut *dev, true) {
         Ok(f) => f,
         Err(_) => return (snaps, 0, false),
     };
@@ -402,26 +425,26 @@ fn crash_workload(dev: &mut CrashDevice) -> (BTreeMap<u64, Model>, u64, bool) {
     'outer: for round in 0..30u64 {
         for _ in 0..3 {
             let r = match rng.below(6) {
-                0 if m.len() < 4 => fs.create_file(Some(12 + rng.below(6) as u8)).map(|f| {
+                0 if m.len() < 4 => fs.create_file(V, Some(12 + rng.below(6) as u8)).map(|f| {
                     m.insert(f, Vec::new());
                 }),
                 1 if !m.is_empty() => {
                     let f = *m.keys().nth(rng.below(m.len() as u64) as usize).unwrap();
                     let size = rng.below(200_000) as usize;
                     m.get_mut(&f).unwrap().resize(size, 0);
-                    fs.truncate(f, size as u64)
+                    fs.truncate(V, f, size as u64)
                 }
                 2 if m.len() > 2 => {
                     let f = *m.keys().next().unwrap();
                     m.remove(&f);
-                    fs.remove_object(f)
+                    fs.remove_object(V, f)
                 }
                 _ if !m.is_empty() => {
                     let f = *m.keys().nth(rng.below(m.len() as u64) as usize).unwrap();
                     let pos = rng.below(150_000) as usize;
                     let d = bytes(round * 31 + rng.below(1000), rng.below(40_000) as usize);
                     model_write(m.get_mut(&f).unwrap(), pos, &d);
-                    fs.write(f, pos as u64, &d)
+                    fs.write(V, f, pos as u64, &d)
                 }
                 _ => Ok(()),
             };
@@ -455,6 +478,14 @@ fn power_cut_at_every_point_with_files() {
         let img = dev.crash_image(&mut rng, cut % 2 == 0);
         match Fs::open(img, true) {
             Ok((mut fs, _)) => {
+                if !created {
+                    // Cut while the pool and its volume were being created: either no volume
+                    // yet, or an empty one.
+                    if !fs.volumes().unwrap().is_empty() {
+                        assert_same(&mut fs, &Model::new());
+                    }
+                    continue;
+                }
                 let txg = fs.tree().pool().txg();
                 assert!(
                     txg == acked || txg == acked + 1,
@@ -462,8 +493,8 @@ fn power_cut_at_every_point_with_files() {
                 );
                 let want = snaps[&txg].clone();
                 assert_same(&mut fs, &want);
-                let f = fs.create_file(None).unwrap();
-                fs.write(f, 0, b"efter").unwrap();
+                let f = fs.create_file(V, None).unwrap();
+                fs.write(V, f, 0, b"efter").unwrap();
                 fs.commit().unwrap();
                 let (mut fs, _) = Fs::open(fs.into_device(), true).unwrap();
                 assert_same(&mut fs, &want);
@@ -491,11 +522,11 @@ fn write_amplification_for_files() {
         ("slumpat 4 KiB, 4 KiB-stycken", 12, true),
     ] {
         let dev = CountingDevice::new(MemDevice::new(65_536));
-        let mut fs = Fs::create(dev, POOL, DEV, true).unwrap();
-        let f = fs.create_file(Some(log2)).unwrap();
+        let mut fs = mkfs(dev, true).unwrap();
+        let f = fs.create_file(V, Some(log2)).unwrap();
         let size = 16u64 << 20;
         for (i, pos) in (0..size).step_by(1 << 20).enumerate() {
-            fs.write(f, pos, &bytes(i as u64, 1 << 20)).unwrap();
+            fs.write(V, f, pos, &bytes(i as u64, 1 << 20)).unwrap();
             fs.commit().unwrap();
         }
         fs.tree().pool().device_mut().unwrap().reset_stats();
@@ -506,14 +537,15 @@ fn write_amplification_for_files() {
             for t in 0..64u64 {
                 for i in 0..16u64 {
                     let pos = rng.below(size / 4096) * 4096;
-                    fs.write(f, pos, &bytes(t * 100 + i, 4096)).unwrap();
+                    fs.write(V, f, pos, &bytes(t * 100 + i, 4096)).unwrap();
                     user += 4096;
                 }
                 fs.commit().unwrap();
             }
         } else {
             for (i, pos) in (0..size).step_by(1 << 20).enumerate() {
-                fs.write(f, pos, &bytes(1000 + i as u64, 1 << 20)).unwrap();
+                fs.write(V, f, pos, &bytes(1000 + i as u64, 1 << 20))
+                    .unwrap();
                 user += 1 << 20;
                 fs.commit().unwrap();
             }
@@ -538,5 +570,8 @@ fn write_amplification_for_files() {
     assert!(results[2] * 4 < results[1]);
 }
 
-/// Budget i tusendelar (uppmätt december 2026, avrundat uppåt).
-const FILE_BUDGET: [u64; 3] = [1_040, 31_200, 4_800];
+/// Budget i tusendelar (uppmätt december 2026, avrundat uppåt). Raised in step 8b (John's
+/// decision, 2026-12-10) from 1 040 / 31 200 / 4 800: with volumes every commit also rewrites the
+/// pool tree's leaf that holds the volume's subtree pointer (two copies, 8 KiB per transaction).
+/// Measured 1 041 / 31 283 / 4 896. Removing that cost is open as TFS-013 (TFS.md).
+const FILE_BUDGET: [u64; 3] = [1_050, 31_400, 5_000];
