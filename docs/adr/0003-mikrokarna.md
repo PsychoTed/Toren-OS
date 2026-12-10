@@ -1,21 +1,21 @@
-# ADR-0003: Mikrokärna och inga laddbara moduler i ring 0
+# ADR-0003: Microkernel and no loadable modules in ring 0
 
-- **Status:** Beslutad
-- **Typ:** Arkitektur
-- **Datum:** 2026-12-08
+- **Status:** Decided
+- **Type:** Architecture
+- **Date:** 2026-12-08
 
-## Sammanhang
+## Context
 
-De flesta verkliga kärnintrång och krascher (BYOVD, CrowdStrike 2024) kommer från drivrutiner och tredjepartskod i ring 0.
+Most real kernel intrusions and crashes (BYOVD, CrowdStrike 2024) come from drivers and third-party code in ring 0.
 
-## Beslut
+## Decision
 
-Kärnan innehåller bara minne, schemaläggning, IPC, capabilities, avbrottsroutning och tid. Drivrutiner, filsystem, nätverk och grafik kör i användarläge med MMIO-, avbrotts- och IOMMU-begränsade DMA-capabilities. **Inga laddbara moduler i ring 0, aldrig.**
+The kernel contains only memory, scheduling, IPC, capabilities, interrupt routing and time. Drivers, filesystems, networking and graphics run in user mode with MMIO, interrupt and IOMMU-restricted DMA capabilities. **No loadable modules in ring 0, never.**
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Monolitisk kärna (enklare och snabbare, men en bugg i en drivrutin äger maskinen), hybrid som Windows/macOS.
+Monolithic kernel (simpler and faster, but a bug in a driver owns the machine), hybrid like Windows/macOS.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Fler kontextbyten, mer komplex drivrutinsdesign, grafik blir svårast. Utan IOMMU är drivrutinsisoleringen svagare.
+More context switches, more complex driver design, graphics will be hardest. Without IOMMU, driver isolation is weaker.
