@@ -6,3 +6,4 @@
 - Share button focus between keyboard and pointer input in the Linux demo.
 - Drive GUI redraws from backend events and resume after buffer release or reconnection.
 - Model early buffer release, scope surface events to their connection, and exercise redraw scheduling with generated event sequences.
+- Run a shared frame lifecycle scenario through SDL and headless presentation, and check the last presented image in generated tests.

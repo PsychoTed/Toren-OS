@@ -159,17 +159,7 @@ fn redraw(
     };
     surface.signal_acquire(frame).map_err(gui_error)?;
     let pixels = surface.pixels(frame).map_err(gui_error)?;
-    let width = WIDTH as usize;
-    let uploaded = texture
-        .with_lock(None, |bytes, pitch| {
-            for (row, pixels) in bytes
-                .chunks_exact_mut(pitch)
-                .zip(pixels.chunks_exact(width))
-            {
-                row[..width * 4].copy_from_slice(pixels.as_flattened());
-            }
-        })
-        .and_then(|()| canvas.copy(texture, None, None));
+    let uploaded = upload_frame(canvas, texture, pixels);
     match uploaded {
         Ok(()) => {
             canvas.present();
@@ -193,6 +183,24 @@ fn redraw(
     Ok(true)
 }
 
+fn upload_frame(
+    canvas: &mut WindowCanvas,
+    texture: &mut Texture<'_>,
+    pixels: &[[u8; 4]],
+) -> Result<(), String> {
+    let width = WIDTH as usize;
+    texture
+        .with_lock(None, |bytes, pitch| {
+            for (row, pixels) in bytes
+                .chunks_exact_mut(pitch)
+                .zip(pixels.chunks_exact(width))
+            {
+                row[..width * 4].copy_from_slice(pixels.as_flattened());
+            }
+        })
+        .and_then(|()| canvas.copy(texture, None, None))
+}
+
 fn host_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -202,8 +210,79 @@ fn gui_error(error: toren_gui::Error) -> io::Error {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/lifecycle.rs"]
+mod lifecycle;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    struct SdlDriver<'a> {
+        video: &'a sdl2::VideoSubsystem,
+        canvas: Option<WindowCanvas>,
+        surface: Headless,
+        displayed: Option<Vec<[u8; 4]>>,
+    }
+
+    impl SdlDriver<'_> {
+        fn create_canvas(&self) -> WindowCanvas {
+            self.video
+                .window("Toren lifecycle test", WIDTH, HEIGHT)
+                .build()
+                .unwrap()
+                .into_canvas()
+                .software()
+                .build()
+                .unwrap()
+        }
+    }
+
+    impl lifecycle::Driver for SdlDriver<'_> {
+        fn surface(&mut self) -> &mut Headless {
+            &mut self.surface
+        }
+
+        fn present(&mut self, frame: toren_gui::FrameId) -> Option<toren_gui::Event> {
+            if self.surface.draw_next().is_none() {
+                return self.surface.present(frame, 0).unwrap();
+            }
+            let Ok(pixels) = self.surface.pixels(frame) else {
+                return self.surface.present(frame, 0).unwrap();
+            };
+            let canvas = self.canvas.as_mut().unwrap();
+            let creator = canvas.texture_creator();
+            let mut texture = creator
+                .create_texture_streaming(PixelFormatEnum::RGBA32, WIDTH, HEIGHT)
+                .unwrap();
+            upload_frame(canvas, &mut texture, pixels).unwrap();
+            // The SDL back buffer is undefined after present, so inspect it before the swap.
+            self.displayed = Some(
+                canvas
+                    .read_pixels(None, PixelFormatEnum::RGBA32)
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .to_vec(),
+            );
+            canvas.present();
+            self.surface.present(frame, 0).unwrap()
+        }
+
+        fn displayed(&self) -> Option<&[[u8; 4]]> {
+            self.displayed.as_deref()
+        }
+
+        fn disconnect(&mut self) -> toren_gui::Event {
+            self.canvas = None;
+            self.displayed = None;
+            self.surface.disconnect().unwrap()
+        }
+
+        fn reconnect(&mut self) -> toren_gui::Event {
+            self.canvas = Some(self.create_canvas());
+            self.surface.reconnect().unwrap()
+        }
+    }
 
     #[test]
     fn window_renders_focus_and_resumes_after_hiding() -> io::Result<()> {
@@ -356,6 +435,14 @@ mod tests {
             &mut surface
         )?);
         assert_eq!(actions, [Action::Cancel, Action::Accept]);
+        let mut driver = SdlDriver {
+            video: &video,
+            canvas: None,
+            surface: Headless::new(lifecycle::SIZE).map_err(gui_error)?,
+            displayed: None,
+        };
+        driver.canvas = Some(driver.create_canvas());
+        lifecycle::run(&mut driver);
         Ok(())
     }
 }

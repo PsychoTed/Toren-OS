@@ -51,14 +51,16 @@ Tab and Shift+Tab move focus. Enter or Space prints the focused button's
 action to the terminal. Clicking a button moves focus to it and activates it
 when the left button is released inside it. The demo uses the same UI and
 scheduler as the headless tests. Its SDL adapter copies committed pixels into
-a texture, presents, and releases synchronously. The headless backend covers
-pressure, delayed releases, discarded frames and peer recovery. Exercising
-those asynchronous cases through the Linux window adapter remains open. Its presentation timestamp records the return from
+a texture, presents, and releases synchronously in the interactive demo.
+The shared lifecycle scenario drives the same staging buffers and scheduler
+through both headless and SDL presentation. It holds and discards frames,
+forces buffer pressure, and recreates the SDL renderer on simulated peer
+loss. SDL tests read back the back buffer immediately before presentation. Its presentation timestamp records the return from
 SDL's present call. SDL does not provide a scanout timestamp here.
 Minimizing suppresses drawing until the window is restored.
 
 The headless suite generates keyboard and surface events through the scheduler
-and checks the resulting pixels against a fresh render with the same focus. The Toren IPC backend and
+and compares the last presented pixels with a fresh render of the final focus. The Toren IPC backend and
 fuzzing of its wire format depend on the user-mode IPC interface.
 
 The `gui` GitHub Actions workflow runs the host tests, the SDL offscreen
