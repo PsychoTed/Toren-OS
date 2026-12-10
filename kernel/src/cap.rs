@@ -346,7 +346,19 @@ fn reserve() -> bool {
             Err(None) => return false,
             Err(Some(_)) => (),
         }
-        let Ok(mut chunk) = crate::mm::try_box(Chunk { nodes: [FREE_NODE; CHUNK_NODES], used: 0 }) else { return false };
+        // Built in place: a chunk is several KiB, too much for the kernel
+        // stack (and a copy).
+        // SAFETY: every node and `used` are written.
+        let chunk = unsafe {
+            crate::mm::try_box_init(|p: *mut Chunk| {
+                let nodes = core::ptr::addr_of_mut!((*p).nodes).cast::<Node>();
+                for i in 0..CHUNK_NODES {
+                    nodes.add(i).write(FREE_NODE);
+                }
+                core::ptr::addr_of_mut!((*p).used).write(0);
+            })
+        };
+        let Some(mut chunk) = chunk else { return false };
         let spare = {
             let mut a = ARENA.lock();
             match a.free_slot() {
@@ -383,6 +395,7 @@ struct Entry {
 }
 
 const EMPTY: Entry = Entry { used: false, slot_gen: 0, node: NONE, node_gen: 0 };
+const EMPTY_TABLE: Mutex<[Entry; TABLE_SLOTS]> = Mutex::new([EMPTY; TABLE_SLOTS]);
 
 /// A process's capability table.
 pub struct Table {
@@ -411,7 +424,9 @@ fn split(h: u32) -> (usize, u16) {
 impl Table {
     /// A new, empty table, or `NoMemory`.
     pub fn new() -> Result<Table, CapError> {
-        let entries = crate::mm::try_box(Mutex::new([EMPTY; TABLE_SLOTS])).map_err(|_| CapError::NoMemory)?;
+        // Built in place (3 KiB: too much for the kernel stack).
+        // SAFETY: the whole mutex is written.
+        let entries = unsafe { crate::mm::try_box_init(|p: *mut Mutex<[Entry; TABLE_SLOTS]>| p.write(EMPTY_TABLE)) }.ok_or(CapError::NoMemory)?;
         let budget = TryArc::new(Budget::new()).map_err(|_| CapError::NoMemory)?;
         Ok(Table { entries, budget })
     }
@@ -635,8 +650,9 @@ fn revoke_below(i: u32, g: u32) -> usize {
         a.node_mut(i).revoking += 1;
     }
     let mut total = 0;
+    // One buffer for all batches (moving it would double the stack use).
+    let mut freed: [Option<Freed>; REVOKE_BATCH] = [const { None }; REVOKE_BATCH];
     loop {
-        let mut freed: [Option<Freed>; REVOKE_BATCH] = [const { None }; REVOKE_BATCH];
         let mut n = 0;
         let done = {
             let mut a = ARENA.lock();
@@ -671,7 +687,9 @@ fn revoke_below(i: u32, g: u32) -> usize {
         };
         total += n;
         // Objects, budgets and empty chunks are released outside the lock.
-        drop(freed);
+        for f in freed.iter_mut() {
+            drop(f.take());
+        }
         if done {
             return total;
         }
