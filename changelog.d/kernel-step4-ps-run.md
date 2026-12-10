@@ -14,3 +14,6 @@
   `ticker` is listed by `sched::processes` with name, personality and one thread while it runs).
   `test=json` runs `run hello --json` and `tests/check_json.py` checks its exit code and output
   (checked: a wrong code fails).
+- **Size:** kernel 316 KiB (step 4 A: 304), over the soft limit of 300 (hard 384): the `run` and
+  `ps` code, the two programs, the new messages in both languages and the self-test. Nothing was
+  removed to fit.
