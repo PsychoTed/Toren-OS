@@ -8,7 +8,7 @@ use sdl2::{
     pixels::PixelFormatEnum,
     render::{Texture, WindowCanvas},
 };
-use toren_gui::{Demo, Key, Locale, Message, Size, Theme, headless::Headless};
+use toren_gui::{Action, Demo, Key, Locale, Message, Size, Theme, headless::Headless};
 
 const WIDTH: u32 = 192;
 const HEIGHT: u32 = 80;
@@ -46,15 +46,26 @@ fn main() -> io::Result<()> {
     let started = Instant::now();
     loop {
         redraw(&mut demo, &mut surface, &mut canvas, &mut texture, started)?;
-        if !handle(events.wait_event(), &mut demo, &mut surface) {
+        if !handle(events.wait_event(), &mut demo, &mut surface, |action| {
+            println!("{action:?}");
+        }) {
             return Ok(());
         }
     }
 }
 
-fn handle(event: Event, demo: &mut Demo, surface: &mut Headless) -> bool {
+fn handle(
+    event: Event,
+    demo: &mut Demo,
+    surface: &mut Headless,
+    mut on_action: impl FnMut(Action),
+) -> bool {
     match event {
-        Event::Quit { .. } => return false,
+        Event::Quit { .. }
+        | Event::Window {
+            win_event: WindowEvent::Close,
+            ..
+        } => return false,
         Event::Window {
             win_event: WindowEvent::Hidden | WindowEvent::Minimized,
             ..
@@ -79,7 +90,7 @@ fn handle(event: Event, demo: &mut Demo, surface: &mut Headless) -> bool {
             if let Some(key) = translate_key(code, keymod)
                 && let Some(action) = demo.key(key)
             {
-                println!("{action:?}");
+                on_action(action);
             }
         }
         _ => {}
@@ -178,6 +189,32 @@ mod tests {
         })
         .map_err(gui_error)?;
         let started = Instant::now();
+        let event_queue = sdl.event().map_err(host_error)?;
+        let mut events = sdl.event_pump().map_err(host_error)?;
+        let mut actions = Vec::new();
+        let key = |code, modifiers, repeat| Event::KeyDown {
+            timestamp: 0,
+            window_id,
+            keycode: Some(code),
+            scancode: None,
+            keymod: modifiers,
+            repeat,
+        };
+        let window_event = |win_event| Event::Window {
+            timestamp: 0,
+            window_id,
+            win_event,
+        };
+        let mut dispatch = |event, demo: &mut Demo, surface: &mut Headless| -> io::Result<bool> {
+            // Drain native window events before enqueueing the controlled test input.
+            events.poll_iter().for_each(drop);
+            event_queue.push_event(event).map_err(host_error)?;
+            let mut running = true;
+            for queued in events.poll_iter() {
+                running &= handle(queued, demo, surface, |action| actions.push(action));
+            }
+            Ok(running)
+        };
 
         assert!(redraw(
             &mut demo,
@@ -191,30 +228,27 @@ mod tests {
             .read_pixels(None, PixelFormatEnum::RGBA32)
             .map_err(host_error)?;
         assert!(demo.semantic_tree().buttons[0].focused);
-        assert!(handle(
-            Event::KeyDown {
-                timestamp: 0,
-                window_id,
-                keycode: Some(Keycode::Tab),
-                scancode: None,
-                keymod: Mod::LSHIFTMOD,
-                repeat: false,
-            },
+        assert!(dispatch(
+            key(Keycode::Tab, Mod::LSHIFTMOD, false),
             &mut demo,
             &mut surface
-        ));
+        )?);
         assert!(demo.semantic_tree().buttons[1].focused);
-
-        let window_event = |win_event| Event::Window {
-            timestamp: 0,
-            window_id,
-            win_event,
-        };
-        assert!(handle(
+        assert!(dispatch(
+            key(Keycode::Return, Mod::NOMOD, false),
+            &mut demo,
+            &mut surface
+        )?);
+        assert!(dispatch(
+            key(Keycode::Space, Mod::NOMOD, true),
+            &mut demo,
+            &mut surface
+        )?);
+        assert!(dispatch(
             window_event(WindowEvent::Minimized),
             &mut demo,
             &mut surface
-        ));
+        )?);
         assert!(!redraw(
             &mut demo,
             &mut surface,
@@ -222,11 +256,11 @@ mod tests {
             &mut texture,
             started
         )?);
-        assert!(handle(
+        assert!(dispatch(
             window_event(WindowEvent::Restored),
             &mut demo,
             &mut surface
-        ));
+        )?);
         assert!(redraw(
             &mut demo,
             &mut surface,
@@ -246,6 +280,12 @@ mod tests {
             .read_pixels(None, PixelFormatEnum::RGBA32)
             .map_err(host_error)?;
         assert_ne!(focused_pixels, initial_pixels);
+        assert!(!dispatch(
+            window_event(WindowEvent::Close),
+            &mut demo,
+            &mut surface
+        )?);
+        assert_eq!(actions, [Action::Cancel]);
         Ok(())
     }
 }
