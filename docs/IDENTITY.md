@@ -1,46 +1,46 @@
-# Identitet och ägarskap
+# Identity and ownership
 
-Status: design. Hur rättigheter ges står i [CAPABILITIES.md](CAPABILITIES.md). Beslut:
+Status: design. How permissions are granted is stated in [CAPABILITIES.md](CAPABILITIES.md). Decision:
 [ADR-0014](adr/0014-agarskap.md).
 
-## Tre nivåer i stället för root
+## Three levels instead of root
 
-| Nivå | Vad | Hur |
+| Level | What | How |
 |---|---|---|
-| **User** | Vanlig användare och dagligt arbete | Egen huvudnyckel, egna volymer, program får bara de capabilities användaren ger dem |
-| **Administrator** | Tillfälliga, specifika administrativa åtgärder (installera program, lägga till användare, ändra nätverk) | Ges som tidsbegränsade capabilities för en viss åtgärd, efter bekräftelse via den **säkra vägen** |
-| **System Owner** | Äger systemets förtroenderot och säkerhetspolicy: signeringsnycklar, uppdateringskällor, egna systembyggen, om verifierad boot är på | Inte ett konto man loggar in som. En ägaridentitet som bekräftas via säker systemdialog eller återställningsläget |
+| **User** | Regular user and daily work | Own master key, own volumes, programs receive only the capabilities the user grants them |
+| **Administrator** | Temporary, specific administrative actions (install programs, add users, change network) | Granted as time-limited capabilities for a specific action, after confirmation via the **trusted path** |
+| **System Owner** | Owns the system's root of trust and security policy: signing keys, update sources, own system builds, whether verified boot is on | Not an account you log in as. An owner identity confirmed via secure system dialog or recovery mode |
 
-**Ägande och körrättigheter är två olika saker.** Att ägaren är inloggad ger inga program ägarens makt.
-Ett vanligt program kan aldrig få System Owner-capabilities, bara *be* om en åtgärd som ägaren
-bekräftar via den säkra vägen.
+**Ownership and execution permissions are two different things.** That the owner is logged in gives no programs the owner's power.
+A regular program can never receive System Owner capabilities, only *request* an action that the owner
+confirms via the trusted path.
 
-Princip 5 kräver att ägaren verkligen äger: hen kan byta nycklar, installera eget bygge och stänga av
-verifiering (se [BOOT.md](BOOT.md)). Annars har vi bara ersatt root med en annan makthavare, t.ex.
-projektet självt.
+Principle 5 requires that the owner truly owns: they can change keys, install their own build and disable
+verification (see [BOOT.md](BOOT.md)). Otherwise we have only replaced root with another authority, e.g.
+the project itself.
 
-## Säker väg
+## Trusted path
 
-En tangentkombination som bara systemet kan fånga (som Ctrl+Alt+Del i Windows NT). Lösenords- och
-bekräftelsedialoger för Administrator och System Owner visas bara där, så att ett program inte kan visa
-en falsk dialog.
+A key combination that only the system can intercept (like Ctrl+Alt+Del in Windows NT). Password and
+confirmation dialogs for Administrator and System Owner are shown only there, so that a program cannot display
+a fake dialog.
 
-## Identiteter
+## Identities
 
-| Objekt | Identitet | Kommentar |
+| Object | Identity | Comment |
 |---|---|---|
-| Installation | Lokalt genererad slumpad identitet | **Skickas aldrig automatiskt till externa tjänster.** Får inte bli ett spårningsverktyg |
-| Användare | Internt, permanent ID (slumpat) | Användarnamnet är bara en etikett och kan bytas utan att rättigheter byggs om |
-| Program | Paketidentitet + verifierad utgivare (utgivarens publika nyckel) | Behörigheter följer med uppdateringar från samma utgivare. En annan utgivare med samma programnamn ärver ingenting |
-| Process | Temporärt process-ID | Återanvänds inte under en körning |
-| Volym | Permanent volym-UUID | Ingår i krypteringens AAD (se DFS.md) |
-| Systemtjänst | Definierad tjänsteidentitet, del av den signerade systemvolymen | |
-| Enhet | Hårdvaruidentitet + lokal tilldelning | Hårdvaru-ID:n (serienummer) visas inte för program utan capability |
-| Capability | Oförfalskbart handtag i kärnan | Se CAPABILITIES.md |
+| Installation | Locally generated random identity | **Never sent automatically to external services.** Must not become a tracking tool |
+| User | Internal, permanent ID (random) | The username is only a label and can be changed without rebuilding permissions |
+| Program | Package identity + verified publisher (the publisher's public key) | Permissions carry over across updates from the same publisher. Another publisher with the same program name inherits nothing |
+| Process | Temporary process ID | Not reused during a run |
+| Volume | Permanent volume UUID | Included in the encryption's AAD (see DFS.md) |
+| System service | Defined service identity, part of the signed system volume | |
+| Device | Hardware identity + local assignment | Hardware IDs (serial numbers) are not shown to programs without capability |
+| Capability | Unforgeable handle in the kernel | See CAPABILITIES.md |
 
-## Öppna frågor
+## Open questions
 
-- Hur bevisar man att man är System Owner på en maskin utan TPM (Pi 5)? Förslag: ägarlösenord +
-  återställningsnyckel som reserv.
-- Flera ägare (familjedator)? Förslag: en ägare, flera administratörer.
-- Ska användar-ID:n vara globalt unika (för att flytta en hemvolym mellan maskiner)?
+- How does one prove one is System Owner on a machine without TPM (Pi 5)? Proposal: owner password +
+  recovery key as fallback.
+- Multiple owners (family computer)? Proposal: one owner, multiple administrators.
+- Should user IDs be globally unique (for moving a home volume between machines)?
