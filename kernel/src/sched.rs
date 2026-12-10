@@ -59,6 +59,9 @@ pub enum State {
     Ready,
     /// Sover tills timern räknat till det här ticket.
     Sleeping(u64),
+    /// Waits for `wake` (IPC), at most until this tick (`u64::MAX` =
+    /// no limit).
+    Blocked(u64),
     /// Klar, väntar på att städas bort.
     Dead,
 }
@@ -69,6 +72,7 @@ impl State {
             State::Running => "running",
             State::Ready => "ready",
             State::Sleeping(_) => "sleeping",
+            State::Blocked(_) => "blocked",
             State::Dead => "dead",
         }
     }
@@ -116,6 +120,9 @@ struct Thread {
     user_start: Option<(u64, u64, u64)>,
     /// FS and GS base in user mode (ADR-0017 requirement 6). 0 for a new thread.
     tls: (u64, u64),
+    /// A `wake` came while the thread was not blocked: its next `block`
+    /// returns at once (no lost wake-up).
+    wake_pending: bool,
 }
 
 impl Thread {
@@ -136,6 +143,7 @@ impl Thread {
             process: None,
             user_start: None,
             tls: (0, 0),
+            wake_pending: false,
         }
     }
 }
@@ -507,6 +515,69 @@ pub fn sleep_ms(ms: u64) {
     yield_now();
 }
 
+/// The current thread's id (0 before the scheduler runs).
+pub fn current_id() -> u64 {
+    if !started() {
+        return 0;
+    }
+    with(|s, c| s.at(c[arch::cpu_index()].current).id)
+}
+
+/// Block the current thread until `wake` or the timer tick `until`
+/// (`u64::MAX` = no limit). Returns at once if a `wake` came since the last
+/// `block`. Callers re-check their condition afterwards: a return is a hint,
+/// not a promise (a wake meant for an earlier wait can end this one). Not
+/// with a lock held.
+pub fn block(until: u64) {
+    sync::assert_may_schedule();
+    if !started() {
+        return;
+    }
+    sync::without_interrupts(|| {
+        lock();
+        let (s, c) = data();
+        let t = s.at(c[arch::cpu_index()].current);
+        if t.wake_pending || crate::time::ticks() >= until {
+            t.wake_pending = false;
+            unlock();
+            return;
+        }
+        t.state = State::Blocked(until);
+        schedule_locked();
+    });
+}
+
+/// Make thread `id` runnable if it is blocked, otherwise make its next
+/// `block` return at once. Unknown or ended threads are ignored. Safe with
+/// interrupts off; not with the scheduler lock held.
+pub fn wake(id: u64) {
+    with(|s, _| {
+        if let Some(t) = s.live_mut().iter_mut().flatten().find(|t| t.id == id && t.state != State::Dead) {
+            wake_thread(t);
+        }
+    });
+}
+
+/// `wake` for every thread of `process` (it is ending: threads blocked in
+/// the kernel must notice).
+pub fn wake_process(process: &crate::process::Process) {
+    with(|s, _| {
+        for t in s.live_mut().iter_mut().flatten() {
+            if t.state != State::Dead && t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process)) {
+                wake_thread(t);
+            }
+        }
+    });
+}
+
+fn wake_thread(t: &mut Thread) {
+    if let State::Blocked(_) = t.state {
+        t.state = State::Ready;
+    } else {
+        t.wake_pending = true;
+    }
+}
+
 /// Vänta en stund (högst två timertick) och låt andra trådar köra under
 /// tiden. Används av skalet när det väntar på tangenter: då räknas väntan
 /// som tomgång, inte som skalets CPU-tid. (Senare: väck tråden direkt från
@@ -535,7 +606,7 @@ pub fn on_timer() {
     let now = crate::time::ticks();
     s.at(cur).ticks += 1;
     for t in s.live_mut().iter_mut().flatten() {
-        if let State::Sleeping(until) = t.state
+        if let State::Sleeping(until) | State::Blocked(until) = t.state
             && now >= until
         {
             t.state = State::Ready;

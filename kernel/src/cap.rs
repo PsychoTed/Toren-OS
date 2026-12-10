@@ -79,10 +79,14 @@ pub enum Kind {
     Endpoint = 1,
 }
 
-/// An IPC endpoint. 0.5 step 1 only creates them; the IPC operations come
-/// in step 2.
+/// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities
+/// that may receive and send on it, so the other side learns `PEER_DEAD`
+/// when the last one goes.
 pub struct Endpoint {
     pub id: u64,
+    receivers: AtomicUsize,
+    senders: AtomicUsize,
+    pub(crate) queue: Mutex<crate::ipc::Queue>,
 }
 
 static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
@@ -91,7 +95,44 @@ static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
 impl Endpoint {
     pub fn new() -> Endpoint {
         LIVE_ENDPOINTS.fetch_add(1, Ordering::Relaxed);
-        Endpoint { id: NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed) }
+        Endpoint {
+            id: NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed),
+            receivers: AtomicUsize::new(0),
+            senders: AtomicUsize::new(0),
+            queue: Mutex::new(crate::ipc::Queue::new()),
+        }
+    }
+
+    /// Capabilities with `RECEIVE` that exist (also in messages in flight).
+    pub fn receivers(&self) -> usize {
+        self.receivers.load(Ordering::Acquire)
+    }
+
+    /// Capabilities with `SEND` that exist.
+    pub fn senders(&self) -> usize {
+        self.senders.load(Ordering::Acquire)
+    }
+
+    /// A node with `rights` to this endpoint was created (under the arena
+    /// lock, so it is counted before anyone can free it).
+    fn holder_added(&self, rights: u32) {
+        if rights & rights::RECEIVE != 0 {
+            self.receivers.fetch_add(1, Ordering::AcqRel);
+        }
+        if rights & rights::SEND != 0 {
+            self.senders.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// A node with `rights` was freed (outside every lock). The side that
+    /// lost its last peer is told (`crate::ipc`).
+    fn holder_gone(&self, rights: u32) {
+        if rights & rights::RECEIVE != 0 && self.receivers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::ipc::receivers_gone(self);
+        }
+        if rights & rights::SEND != 0 && self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::ipc::senders_gone(self);
+        }
     }
 }
 
@@ -246,6 +287,9 @@ impl Arena {
     }
 
     fn insert(&mut self, i: u32, node: Node) {
+        if let Some(Object::Endpoint(e)) = &node.object {
+            e.holder_added(node.rights);
+        }
         let generation = self.node_mut(i).generation;
         *self.node_mut(i) = Node { generation, ..node };
         self.chunks[i as usize / CHUNK_NODES].as_mut().expect("cap: chunk").used += 1;
@@ -293,6 +337,7 @@ impl Arena {
         let n = self.node_mut(i);
         let object = n.object.take();
         let charged = n.charged.take();
+        let rights = n.rights;
         // Generations only grow; `RETIRED` (reached after 2^32 - 1 uses)
         // keeps the node out of use for good.
         n.generation += 1;
@@ -317,14 +362,15 @@ impl Arena {
                 give_back = self.chunks[ci].take();
             }
         }
-        Freed { _object: object, charged, _chunk: give_back }
+        Freed { object, rights, charged, _chunk: give_back }
     }
 }
 
 /// Dropped outside the arena lock: the object (its last reference may free
 /// it), the refund and an empty chunk.
 struct Freed {
-    _object: Option<Object>,
+    object: Option<Object>,
+    rights: u32,
     charged: Option<TryArc<Budget>>,
     _chunk: Option<Box<Chunk>>,
 }
@@ -333,6 +379,9 @@ impl Drop for Freed {
     fn drop(&mut self) {
         if let Some(b) = self.charged.take() {
             b.refund();
+        }
+        if let Some(Object::Endpoint(e)) = &self.object {
+            e.holder_gone(self.rights);
         }
     }
 }
@@ -429,7 +478,7 @@ impl Table {
     fn entry(entries: &[Entry; TABLE_SLOTS], h: u32) -> Result<Entry, CapError> {
         let (i, g) = split(h);
         match entries.get(i) {
-            Some(e) if i != 0 && e.used && e.slot_gen == g => Ok(*e),
+            Some(e) if i != 0 && e.used && e.node != NONE && e.slot_gen == g => Ok(*e),
             _ => Err(CapError::InvalidHandle),
         }
     }
@@ -566,6 +615,65 @@ impl Table {
         Ok(())
     }
 
+    /// Take free entries for capabilities that will arrive (IPC), so that
+    /// receiving cannot fail for want of a table slot after a message was
+    /// taken. Reserved entries are not handles; unused ones are given back
+    /// when the `Reservation` is dropped.
+    pub fn reserve(&self, n: usize) -> Result<Reservation<'_>, CapError> {
+        let mut entries = self.entries.lock();
+        let mut slots = [0usize; MAX_TRANSFER];
+        let mut got = 0;
+        for i in 1..TABLE_SLOTS {
+            if got == n.min(MAX_TRANSFER) {
+                break;
+            }
+            if !entries[i].used {
+                entries[i].used = true;
+                entries[i].node = NONE;
+                slots[got] = i;
+                got += 1;
+            }
+        }
+        let r = Reservation { table: self, slots, n: got };
+        if got < n.min(MAX_TRANSFER) {
+            drop(entries);
+            return Err(CapError::NoMemory);
+        }
+        Ok(r)
+    }
+
+    /// Take the capabilities `handles` out of the table for a message
+    /// (a move: the entries go away, the nodes stay). All or nothing: each
+    /// must exist, be live and be `TRANSFERABLE` (I4), and no handle may be
+    /// given twice.
+    pub fn detach(&self, handles: &[u32]) -> Result<[Option<Detached>; MAX_TRANSFER], CapError> {
+        if handles.len() > MAX_TRANSFER {
+            return Err(CapError::InvalidArgument);
+        }
+        let mut out: [Option<Detached>; MAX_TRANSFER] = [const { None }; MAX_TRANSFER];
+        let mut entries = self.entries.lock();
+        {
+            let a = ARENA.lock();
+            for (k, &h) in handles.iter().enumerate() {
+                if handles[..k].contains(&h) {
+                    return Err(CapError::InvalidArgument);
+                }
+                let e = Self::entry(&entries, h)?;
+                let n = a.get(e.node, e.node_gen).ok_or(CapError::Revoked)?;
+                if n.flags & flags::TRANSFERABLE == 0 {
+                    return Err(CapError::Denied);
+                }
+            }
+        }
+        for (k, &h) in handles.iter().enumerate() {
+            let (i, _) = split(h);
+            let e = entries[i];
+            out[k] = Some(Detached { node: e.node, node_gen: e.node_gen });
+            entries[i] = Entry { slot_gen: e.slot_gen.wrapping_add(1), ..EMPTY };
+        }
+        Ok(out)
+    }
+
     /// Close every handle (the process is ending).
     pub fn close_all(&self) {
         for i in 1..TABLE_SLOTS {
@@ -585,6 +693,66 @@ impl Table {
 impl Drop for Table {
     fn drop(&mut self) {
         self.close_all();
+    }
+}
+
+/// Capabilities in one IPC message, at most.
+pub const MAX_TRANSFER: usize = 4;
+
+/// A capability taken out of a table, on its way in a message. Its node
+/// stays in the tree (revocation still reaches it: it then arrives revoked).
+/// Dropped undelivered, it is closed like a handle.
+pub struct Detached {
+    node: u32,
+    node_gen: u32,
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        drop(close_node(self.node, self.node_gen));
+    }
+}
+
+/// Table entries set aside by `Table::reserve`.
+pub struct Reservation<'a> {
+    table: &'a Table,
+    slots: [usize; MAX_TRANSFER],
+    n: usize,
+}
+
+impl Reservation<'_> {
+    /// Put the arriving capabilities into the reserved entries, in order;
+    /// returns their handles (0 where none arrived). The reservation must
+    /// have room for all of them.
+    pub fn attach(mut self, caps: [Option<Detached>; MAX_TRANSFER]) -> ([u32; MAX_TRANSFER], usize) {
+        let mut out = [0u32; MAX_TRANSFER];
+        let mut count = 0;
+        let mut entries = self.table.entries.lock();
+        for d in caps.into_iter().flatten() {
+            assert!(count < self.n, "cap: reservation too small");
+            let i = self.slots[count];
+            let e = &mut entries[i];
+            e.node = d.node;
+            e.node_gen = d.node_gen;
+            // The node now belongs to this entry.
+            core::mem::forget(d);
+            out[count] = handle(i, e.slot_gen);
+            count += 1;
+        }
+        // Used entries are no longer reserved.
+        self.slots.copy_within(count.., 0);
+        self.n -= count;
+        drop(entries);
+        (out, count)
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.table.entries.lock();
+        for &i in &self.slots[..self.n] {
+            entries[i] = Entry { slot_gen: entries[i].slot_gen.wrapping_add(1), ..EMPTY };
+        }
     }
 }
 

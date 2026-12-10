@@ -116,6 +116,8 @@ pub struct Process {
     /// The process's capabilities (0.5, ADR-0023). Closed when the last
     /// thread ends, not when the last `Arc` goes (the shell may hold one).
     caps: crate::cap::Table,
+    /// Calls this process received and has not answered (IPC).
+    ipc: crate::ipc::Pending,
 }
 
 /// Högst så många trådar per process.
@@ -137,6 +139,10 @@ impl Process {
 
     pub fn caps(&self) -> &crate::cap::Table {
         &self.caps
+    }
+
+    pub fn ipc(&self) -> &crate::ipc::Pending {
+        &self.ipc
     }
 
     pub fn space(&self) -> &Arc<AddressSpace> {
@@ -182,6 +188,8 @@ impl Process {
                 self.finish(ExitStatus::Exited(0));
                 // No thread is left to use them. Before the count reaches
                 // 0, so whoever waits for the process sees them gone.
+                // Callers waiting for this process's replies get PEER_DEAD.
+                self.ipc.fail_all();
                 self.caps.close_all();
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
@@ -198,7 +206,10 @@ impl Process {
     /// trådar ser statusen och avslutas vid nästa systemanrop eller avbrott
     /// i användarläge (`check_killed`).
     fn finish(&self, s: ExitStatus) {
-        let _ = self.status.compare_exchange(0, s.encode(), Ordering::AcqRel, Ordering::Acquire);
+        if self.status.compare_exchange(0, s.encode(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            // Threads blocked in the kernel (IPC) must notice and leave.
+            crate::sched::wake_process(self);
+        }
     }
 }
 
@@ -306,6 +317,20 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// användarkod är aldrig skrivbar i användarrymden (W^X; HHDM-aliaset är
 /// bara kärnans, se docs/MEMORY.md). Vid fel släpps allt som hunnit skapas.
 pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
+    spawn_with(name, personality, segments, entry, cpu, &|_| Ok(0))
+}
+
+/// Like `spawn`, but `init` runs on the new process before its first thread
+/// starts (e.g. to give it capabilities) and returns the first thread's
+/// argument (`rdi`).
+pub fn spawn_with(
+    name: &'static str,
+    personality: Personality,
+    segments: &[Segment],
+    entry: u64,
+    cpu: Option<usize>,
+    init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
+) -> Result<Arc<Process>, SpawnError> {
     check_image(segments, entry)?;
     let space = AddressSpace::new().map_err(SpawnError::Map)?;
     for s in segments {
@@ -333,8 +358,9 @@ pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment],
     }
     let caps = crate::cap::Table::new().map_err(|_| SpawnError::NoMemory)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), caps });
-    crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, 0), start).map_err(SpawnError::Thread)?;
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), caps, ipc: crate::ipc::Pending::new() });
+    let arg = init(&p)?;
+    crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }
 

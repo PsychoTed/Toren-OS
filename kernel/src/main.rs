@@ -24,6 +24,7 @@ mod cpu;
 mod event;
 mod fs;
 mod i18n;
+mod ipc;
 mod json;
 mod limine;
 mod mm;
