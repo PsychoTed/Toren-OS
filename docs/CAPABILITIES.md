@@ -1,6 +1,6 @@
 # Capabilities
 
-Status: design, not implemented (planned for v0.5). Invariants I1–I5 and I9 in
+Status: design, not implemented (planned for v0.5; implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)). Invariants I1–I5 and I9 in
 [SECURITY_MODEL.md](SECURITY_MODEL.md) are the requirements. Binary representation is stated in [ABI.md](ABI.md).
 
 ## What a capability is
