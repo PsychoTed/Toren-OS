@@ -217,7 +217,7 @@ The format (`tfs/tests/format.rs`, see [TFS_FORMAT.md](TFS_FORMAT.md)):
   must never panic, and everything accepted re-encodes to the exact same bytes.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
-lockfile, so that the library itself only needs stable Rust. Seven targets:
+lockfile, so that the library itself only needs stable Rust. Eight targets:
 
 - `format_roundtrip`: label, superblock and block pointer. The checksum is recomputed before decoding.
   Everything accepted must re-encode back to the exact same bytes.
@@ -229,6 +229,8 @@ lockfile, so that the library itself only needs stable Rust. Seven targets:
   and used. If mounted, the content must be a committed transaction.
 - `forged_tree`: a tree of arbitrary nodes where all checksums match, as on a deliberately
   written disk. Keys in wrong order between nodes, shared children, varying depth. Nothing may panic.
+- `subtree_ops`: operations on the pool's tree and several subtrees against a model (see
+  "Subtrees" below).
 - `fs_ops`: file operations against a model (see "Files" below).
 - `dir_ops`: directory operations with arbitrary names and paths (see "Directories" below).
 
@@ -409,6 +411,30 @@ Verified with intentional bugs: truncation that leaves the end of a chunk behind
 entire chunk, a fast path that drops the end of a chunk, removal that leaves the data,
 super-record never written and no check of chunk length. Every bug fails at least one
 test. The fuzz target `fs_ops` performs the same operations on a small device so that space runs out.
+
+**Subtrees** (step 8a, `tfs/tests/subtree.rs`):
+
+- `subtrees_match_model` (proptest): create and remove subtrees, insert (inline and in data
+  blocks) and remove in the pool's tree and three subtrees, commit and remount, against a model.
+  A refused operation (`NoSubtree`, `KeyExists`) changes nothing. At the end everything is removed,
+  and once the TRIM delay has passed the pool has exactly as many free blocks as an empty pool,
+  so removing a subtree frees every block it had.
+- `subtree_operations_and_errors`, `subtree_layout_matches_spec`: the API and its errors
+  (`IsSubtree` for plain-value operations on a subtree key); the leaf entry (`vkind` 2) and
+  `type` 3 in the subtree's pointers are locked against TFS_FORMAT.md.
+- `root_with_subtree_type_is_rejected`, `nested_subtree_is_rejected`,
+  `subtree_child_with_tree_type_is_rejected`: forged trees with matching checksums (a root of
+  `type` 3, a subtree pointing at a leaf that holds a subtree, a subtree child of `type` 1) are
+  damaged and mounting falls back.
+- `subtree_nodes_are_walked_and_scrubbed`: a damaged subtree node makes the tree damaged at
+  mount, and scrubbing repairs a damaged copy of a subtree node.
+- `power_cut_at_every_point_with_subtrees`: power cut at every call while subtrees are created,
+  filled and removed, with TRIM.
+
+Verified with intentional bugs: mounting does not walk subtrees, removing a subtree does not
+free its nodes or its data blocks, subtree values allowed inside subtrees, no type check of the
+root or of a subtree's child pointers, scrubbing skips subtrees, and plain-value insert or remove
+replacing a subtree. Every bug fails at least one test.
 
 **Directories** (step 7c, `tfs/tests/dirs.rs`):
 

@@ -68,22 +68,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tfs"
-version = "0.0.1"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "tfs-fuzz"
-version = "0.0.0"
-dependencies = [
- "arbitrary",
- "tfs",
- "libfuzzer-sys",
-]
-
-[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -195,6 +179,22 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tfs"
+version = "0.0.1"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "tfs-fuzz"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "libfuzzer-sys",
+ "tfs",
 ]
 
 [[package]]

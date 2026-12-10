@@ -16,7 +16,9 @@ fuzz_target!(|data: &[u8]| {
     b[..rest.len()].copy_from_slice(rest);
     // Magiskt värde och nivå sätts, så att fuzzern inte behöver hitta dem.
     b[0..8].copy_from_slice(b"TFS-NODE");
-    let level = level % 18;
+    // High bit: decode as a subtree node (format v0.6), which may not hold subtree values.
+    let subtree = level & 0x80 != 0;
+    let level = (level & 0x7f) % 18;
     b[8] = level;
-    tfs::tree::fuzz_node_roundtrip(&b, level);
+    tfs::tree::fuzz_node_roundtrip(&b, level, subtree);
 });

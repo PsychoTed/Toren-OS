@@ -1,6 +1,6 @@
 # TFS disk format v0
 
-Status: **draft, not frozen** (format version 0.5). Describes exact what `tfs/src/format/`
+Status: **draft, not frozen** (format version 0.6). Describes exact what `tfs/src/format/`
 encodes and decodes today. Code and this document are changed in the same commit, and the tests in
 `tfs/tests/format.rs` lock every field position against the tables below. The design and rationales
 are stated in [TFS.md](TFS.md), the cryptography in [CRYPTO.md](CRYPTO.md).
@@ -9,8 +9,8 @@ Why a dedicated document: invariant D3 in [SECURITY\_MODEL.md](SECURITY_MODEL.md
 format that `tfs-recovery` and others can read without Toren OS. TFS.md explains *why*, this
 document states *exact how* bytes are laid out, and becomes the frozen specification for v1.
 
-**What exists in v0.5:** label, superblock, block pointer, the order for creating, mounting
-and committing, tree nodes with values in the leaf or in data blocks, files, directories, and rules for
+**What exists in v0.6:** label, superblock, block pointer, the order for creating, mounting
+and committing, tree nodes with values in the leaf or in data blocks, subtrees, files, directories, and rules for
 free space, with fields for encryption, compression and key generations from the start. **Not
 yet:** contents of key slots, encryption. What does not exist is explicitly marked as reserved.
 
@@ -195,6 +195,7 @@ the fields; files and directories define their kinds on top.
 |-|-|-|
 |0|The value resides here|at most 1,024|
 |1|Block pointer to data block (128 bytes)|exact 128|
+|2|Block pointer to the root of a subtree (128 bytes, or 128 zeroes for an empty subtree). Only in the pool's tree (nodes with `type` 1), see "Subtrees"|exact 128|
 |others|Invalid||
 
 **Pointer to data block** (`vkind` 1): `type` 2 (data), `level` 0, `lsize` = `psize` between 1 and
@@ -244,6 +245,31 @@ used blocks; an invalid or unreadable pointer never does, not even when the same
 in multiple superblocks (DFS-011). The next
 transaction gets a number higher than all those seen, so that the damaged superblock is never selected
 again. That is safe thanks to the delay below.
+
+## Subtrees
+
+The pool's tree (the one the superblock points to) can hold **subtrees**: B-trees of their own
+whose root pointer is a leaf value with `vkind` 2. Volumes and snapshots are built on them. A
+subtree has the same node format, key and values as the pool's tree, with these differences:
+
+* Its nodes are pointed to with `type` 3 (subtree node) instead of 1. In a subtree, every
+  internal node's child pointers have `type` 3; in the pool's tree, `type` 1. The superblock's
+  root pointer must have `type` 1, otherwise the tree counts as damaged.
+* A subtree leaf may not hold `vkind` 2: trees nest exactly one level. A node read through a
+  `type` 3 pointer with such an entry is damaged. This bounds the depth that mounting has to
+  follow on a manipulated disk.
+* Subtree nodes are critical metadata: two copies, like `type` 1.
+* An empty subtree is a `vkind` 2 value with 128 zeroes.
+
+Mounting walks every subtree like the rest of the tree: its nodes and data blocks count as used,
+and a damaged subtree node makes the whole tree damaged (fall back to an older superblock).
+Scrubbing reads both copies of subtree nodes too. A modified subtree is written at commit before
+the leaf holding its root pointer, in the same transaction as everything else, so a transaction
+changes the pool's tree and all subtrees atomically.
+
+Removing a subtree frees all its blocks in that transaction (with the delay under "Free space").
+The implementation finds them by reading every node of the subtree once; data blocks are not
+read.
 
 ## Files
 
@@ -386,7 +412,7 @@ pointer**.
 |52|1|`enc\_alg`|0 = none. Reserved: 1 AES-256-GCM-SIV, 2 AES-256-GCM, 3 XChaCha20-Poly1305|
 |53|1|`comp\_alg`|0 = none. Reserved: 1 LZ4, 2 zstd|
 |54|1|`cksum\_alg`|1 = SHA-384, first 128 bits. 0 is disallowed|
-|55|1|`type`|1 = tree node (metadata), 2 = file data|
+|55|1|`type`|1 = tree node (metadata), 2 = file data, 3 = subtree node (metadata)|
 |56|1|`level`|Level in the tree, 0 = leaf. File data always has 0|
 |57|1|`flags`|None defined, 0|
 |58|2|reserved|0|
@@ -439,6 +465,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.3|Files: super entry, inode and chunks on top of the tree (step 7b)|
 |0.4|Directories: buckets `(dir, 3, hash)`, parent `(dir, 4, 0)`, `name\_policy` in super entry, root directory created with the filesystem (step 7c)|
 |0.5|Renamed DFS → TFS (Toren File System): magic values `DFS-LABL`, `DFS-UBER`, `DFS-NODE`, `DFS-FSYS` became `TFS-LABL`, `TFS-UBER`, `TFS-NODE`, `TFS-FSYS`; no other change|
+|0.6|Subtrees: leaf `vkind` 2 (root pointer of a subtree), block pointer `type` 3 (subtree node), one level of nesting (step 8a)|
 
 
 
