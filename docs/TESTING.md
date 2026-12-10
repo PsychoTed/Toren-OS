@@ -153,13 +153,17 @@ is addressed with the slab caches.
 ## Metric history
 
 The budget states whether a value is too large today. The history shows how it has grown over time, so that
-slow growth is visible before reaching a limit. It resides in `tests/metrics.tsv`, one row per PR or
-version, and is checked in (CI artifacts expire after 30 days).
+slow growth is visible before reaching a limit. It resides in `tests/metrics.tsv` plus one file per PR in
+`tests/metrics.d/`, one row per PR or version, and is checked in (CI artifacts expire after 30 days).
+A file per PR means two open PRs never conflict over the last line of the history (like `changelog.d/`).
 
 - `make test` measures (`tests/measure.sh`, same measurement as the budget) and saves to
   `build/test/metrics.txt`.
-- `make metrics-add LABEL="PR #15"` appends the measurement as a new row. This is done in every PR that
-  modifies the kernel, in the same commit as the modification. The column `commit` is the commit measured, with `+`
+- `make metrics-add LABEL="PR #15"` writes the measurement as the PR's row in `tests/metrics.d/pr-15.tsv`
+  (running it again replaces the row). This is done in every PR that modifies the kernel, in the same
+  commit as the modification. The history is `tests/metrics.tsv` followed by these files, sorted by
+  date and PR number. At a release, `python3 -I tests/metrics.py collect` moves them into
+  `tests/metrics.tsv`. The column `commit` is the commit measured, with `+`
   if the kernel had changes checked into the same PR.
 - `make metrics` displays the progression per metric: value, difference from the previous row, a bar and total
   change. `make metrics KEYS="text_kib bss_kib"` selects metrics.
