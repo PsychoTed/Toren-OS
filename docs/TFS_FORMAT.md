@@ -1,6 +1,6 @@
 # TFS disk format v0
 
-Status: **draft, not frozen** (format version 0.6). Describes exact what `tfs/src/format/`
+Status: **draft, not frozen** (format version 0.7). Describes exact what `tfs/src/format/`
 encodes and decodes today. Code and this document are changed in the same commit, and the tests in
 `tfs/tests/format.rs` lock every field position against the tables below. The design and rationales
 are stated in [TFS.md](TFS.md), the cryptography in [CRYPTO.md](CRYPTO.md).
@@ -10,7 +10,7 @@ format that `tfs-recovery` and others can read without Toren OS. TFS.md explains
 document states *exact how* bytes are laid out, and becomes the frozen specification for v1.
 
 **What exists in v0.6:** label, superblock, block pointer, the order for creating, mounting
-and committing, tree nodes with values in the leaf or in data blocks, subtrees, files, directories, and rules for
+and committing, tree nodes with values in the leaf or in data blocks, subtrees, volumes, files, directories, and rules for
 free space, with fields for encryption, compression and key generations from the start. **Not
 yet:** contents of key slots, encryption. What does not exist is explicitly marked as reserved.
 
@@ -271,10 +271,57 @@ Removing a subtree frees all its blocks in that transaction (with the delay unde
 The implementation finds them by reading every node of the subtree once; data blocks are not
 read.
 
+## Volumes
+
+The pool's tree holds the volume table; each volume is a file system in a subtree of its own.
+
+|Key in the pool's tree|Value|
+|-|-|
+|`(0, 0, 0)`|Pool super entry (32 bytes, below)|
+|`(vol, 1, 0)`|Volume record (64 bytes + name, below)|
+|`(vol, 2, 0)`|The volume's subtree (`vkind` 2): its file system, see "Files"|
+
+Volume numbers start at 1 and are never reused. A record without its subtree, or the reverse, is
+a damaged volume (`InvalidVolume`); other volumes are unaffected.
+
+**Pool super entry:**
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|8|`magic`|`"TFS-VOLS"`|
+|8|2|`version`|1|
+|10|6|reserved|0|
+|16|8|`next\_vol`|Next free volume number, at least 1|
+|24|8|reserved|0|
+
+**Volume record:**
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|1|`version`|1|
+|1|1|`name\_policy`|0 = names compared byte for byte (see "Directories")|
+|2|1|`name\_len`|1–255, and the record is exactly `64 + name\_len` bytes|
+|3|5|reserved|0|
+|8|16|`uuid`|The volume's UUID|
+|24|32|`salt`|Secret name-hash salt, random when the volume is created|
+|56|8|reserved|0|
+|64|`name\_len`|`name`|The volume's name, same rules as a file name, unique in the pool|
+
+The salt is stored in plain text while encryption does not exist; with encryption it will be
+derived from the volume key instead, so it is as secret as the volume's contents.
+
+Creating a volume writes its record, its subtree (super entry, root directory and its parent)
+and the pool super entry in one transaction. Removing a volume removes the record and the
+subtree; all its blocks are freed in that transaction (see "Subtrees"). Every commit rewrites the
+pool tree's leaf that points to a changed volume (two copies), which costs 8 KiB per
+transaction; the file budgets in TESTING.md include it. Removing that cost is open as TFS-013
+(TFS.md "Open questions").
+
 ## Files
 
-The filesystem resides in the tree. Each file is an **object** with a 64-bit number, and its entries
-have keys `(obj, kind, position)`:
+A file system resides in a volume's subtree (see "Volumes"); the keys below are keys in that
+subtree. Each file is an **object** with a 64-bit number, and its entries have keys
+`(obj, kind, position)`:
 
 |Key|Value|Storage|
 |-|-|-|
@@ -284,8 +331,9 @@ have keys `(obj, kind, position)`:
 |`(dir, 3, hash)`|The directory's entries whose names have hash `hash` (see "Directories")|In the leaf|
 |`(dir, 4, 0)`|The directory's parent|In the leaf|
 
-Object 0 is the filesystem's own, object 1 is the root directory (created with the filesystem), and new
-objects receive numbers from 2 and up. A number is never reused.
+Object 0 is the filesystem's own, object 1 is the root directory (created with the volume), and new
+objects receive numbers from 2 and up. A number is never reused within the volume; every volume
+has its own numbers.
 
 **Super entry:**
 
@@ -293,8 +341,7 @@ objects receive numbers from 2 and up. A number is never reused.
 |-|-|-|-|
 |0|8|`magic`|`"TFS-FSYS"`|
 |8|2|`version`|1|
-|10|1|`name\_policy`|0 = names compared byte for byte (see "Directories")|
-|11|5|reserved|0|
+|10|6|reserved|0 (was `name\_policy` before v0.7; it is in the volume record now)|
 |16|8|`next\_obj`|Next free object number, at least 2|
 |24|8|reserved|0|
 
@@ -321,8 +368,8 @@ length, are read as zeroes (holes). A chunk containing only zeroes is not stored
 
 Chunk size is a trade-off, like `recordsize` in ZFS. A write modifies whole chunks, so 4
 KiB in the middle of a 128 KiB chunk rewrites 128 KiB. Measured with random 4 KiB writes
-in a 16 MiB file: 31x with 128 KiB chunks and 4.8x with 4 KiB chunks; sequential write
-with 128 KiB chunks: 1.03x. Files with small random writes (databases, VM images) shall
+in a 16 MiB file: 31x with 128 KiB chunks and 4.9x with 4 KiB chunks; sequential write
+with 128 KiB chunks: 1.04x (inside a volume, see "Volumes"). Files with small random writes (databases, VM images) shall
 therefore receive small chunks.
 
 ## Directories
@@ -334,10 +381,13 @@ pointing to it. The root directory (object 1) has `nlink` 1 without any entry po
 **Name** (name policy 0): 1–255 bytes, not `.` or `..`, and neither `/` nor NUL. The name is
 bytes, not interpreted text: no character encoding, normalization or case folding, and two names
 are equal only if all bytes are equal (like on Linux). A later policy (e.g. for case-insensitive
-directories) gets a new value in the super entry's `name\_policy`; a reader that does not recognize the value
-does not mount the filesystem.
+directories) gets a new value in the volume record's `name\_policy`; a reader that does not recognize the value
+does not open the volume.
 
-**Entries:** the name's hash is the first 8 bytes (LE) of SHA-384 over the name. All names in directory
+**Entries:** the name's hash is the first 8 bytes (LE) of SHA-384 over the volume's secret
+`salt` (32 bytes, from the volume record) followed by the name. The salt is random per volume,
+so nobody without the salt can search for colliding names to block a name in a shared directory
+(`BucketFull` below). All names in directory
 `dir` with the same hash reside in a **bucket** under key `(dir, 3, hash)`. A bucket is a sequence of
 entries, sorted strictly ascending by name (bytewise, without duplicates), with no gaps:
 
@@ -466,6 +516,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.4|Directories: buckets `(dir, 3, hash)`, parent `(dir, 4, 0)`, `name\_policy` in super entry, root directory created with the filesystem (step 7c)|
 |0.5|Renamed DFS → TFS (Toren File System): magic values `DFS-LABL`, `DFS-UBER`, `DFS-NODE`, `DFS-FSYS` became `TFS-LABL`, `TFS-UBER`, `TFS-NODE`, `TFS-FSYS`; no other change|
 |0.6|Subtrees: leaf `vkind` 2 (root pointer of a subtree), block pointer `type` 3 (subtree node), one level of nesting (step 8a)|
+|0.7|Volumes: pool super entry `TFS-VOLS`, volume records `(vol, 1, 0)` with name policy and secret name-hash salt, each file system in the subtree `(vol, 2, 0)`; byte 10 of the file system super entry is reserved; dirent hash over salt + name (step 8b)|
 
 
 

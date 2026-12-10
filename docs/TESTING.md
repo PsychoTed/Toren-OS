@@ -408,8 +408,8 @@ data values, never wrong content) cover the same.
   TFS_FORMAT.md.
 - `power_cut_at_every_point_with_files`: power cut at every call during writes,
   truncation and removal with TRIM.
-- `write_amplification_for_files`: 16 MiB file, sequential 1.03x; random 4 KiB writes
-  31x with 128 KiB chunks and 4.8x with 4 KiB chunks (December 2026), with budget and the requirement that
+- `write_amplification_for_files`: 16 MiB file in a volume, sequential 1.04x; random 4 KiB writes
+  31x with 128 KiB chunks and 4.9x with 4 KiB chunks (December 2026), with budget and the requirement that
   small chunks give at least four times lower amplification on random writes.
 
 Verified with intentional bugs: truncation that leaves the end of a chunk behind or removes the
@@ -440,6 +440,29 @@ Verified with intentional bugs: mounting does not walk subtrees, removing a subt
 free its nodes or its data blocks, subtree values allowed inside subtrees, no type check of the
 root or of a subtree's child pointers, scrubbing skips subtrees, and plain-value insert or remove
 replacing a subtree. Every bug fails at least one test.
+
+**Volumes** (step 8b, `tfs/tests/volumes.rs`; the file and directory tests run in a volume):
+
+- `volumes_match_model` (proptest): create and remove volumes, write files in them, commit and
+  remount, against a model; at the end every volume is removed and the pool must have exactly as
+  many free blocks as an empty pool.
+- `create_list_remove_volumes`, `volumes_are_isolated`: names unique and checked, numbers never
+  reused (also after a remount), object numbers and names per volume, removing one volume leaves
+  the others intact.
+- `salt_is_per_volume`, `volume_layout_matches_spec`: the same name lies under different keys in
+  volumes with different salts; the pool super entry and the record are locked against
+  TFS_FORMAT.md.
+- `forged_volume_metadata_is_refused`: damaged records (version, policy, reserved bytes, length,
+  name), a record without its subtree, and a damaged pool super entry give errors, never a panic.
+- `removing_a_volume_frees_everything`, `volume_subtree_is_not_a_plain_value`.
+- `power_cut_at_every_point_with_volumes`: power cut at every call while volumes are created,
+  filled and removed, with TRIM.
+
+Verified with intentional bugs: hash without the salt, removing a volume without its subtree, no
+uniqueness check, the next volume number not stored, reserved record bytes not checked, and a
+removed volume's state kept in memory. Every bug fails at least one test. The file budget was
+raised in this step (John's decision): every commit also rewrites the pool tree's leaf that
+points to the volume, 8 KiB per transaction.
 
 **Directories** (step 7c, `tfs/tests/dirs.rs`):
 
