@@ -262,6 +262,11 @@ impl Allocator {
         q
     }
 
+    /// The region the allocator hands out blocks from.
+    pub fn region(&self) -> Region {
+        self.region
+    }
+
     /// Antal lediga, allokerbara block.
     pub fn free_blocks(&self) -> u64 {
         self.free_blocks

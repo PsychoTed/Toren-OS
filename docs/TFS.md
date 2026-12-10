@@ -41,6 +41,18 @@ power loss are together a project on the order of magnitude of an own kernel. Th
 in block addresses from the start.
 * Each volume has its own key, its own snapshots and its own settings, including
 **filename policy**.
+* **Quota counts the volume and its snapshots** (John, 2026-12-10): it caps how much of the disk a
+volume can take, old snapshots included; the volume's space entry keeps the count exact per
+transaction. The sum of quotas may exceed the pool (overbooking, as in ZFS); a **reservation** is
+what guarantees a volume its space. The pool keeps a **reserve** (1/32 of the data region, at least
+64 blocks) that only removals may use, because a copy-on-write removal writes new nodes before the
+old ones are freed and freed blocks wait 32 transactions: without it a full pool could not even
+delete.
+* **Snapshot policy** (John, 2026-12-10; policy layer above the format, not built yet): no fixed
+number of snapshots in the format. Default retention 24 hourly, 7 daily and 4 weekly; when space
+is tight the oldest automatic snapshots are removed first. The user can change all of it.
+Restoring single files from an older snapshot is a later step (today: read through a snapshot
+handle, or roll back to the latest).
 
 ## Filename policy per volume
 
