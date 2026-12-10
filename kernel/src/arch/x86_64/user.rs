@@ -53,8 +53,8 @@ const SYSCALL_MARK: u64 = 0x100;
 
 global_asm!(
     ".section .text",
-    ".global disruption_syscall_entry",
-    "disruption_syscall_entry:",
+    ".global toren_syscall_entry",
+    "toren_syscall_entry:",
     "swapgs",
     "mov gs:[{user_rsp}], rsp",
     "mov rsp, gs:[{kernel_rsp}]",
@@ -89,8 +89,8 @@ global_asm!(
     "",
     // Första hoppet till användarläge. rdi = ingång, rsi = stack, rdx =
     // argument (blir rdi i programmet).
-    ".global disruption_enter_user",
-    "disruption_enter_user:",
+    ".global toren_enter_user",
+    "toren_enter_user:",
     "cli",
     "push {user_ds}",
     "push rsi",
@@ -115,8 +115,8 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    fn disruption_syscall_entry();
-    fn disruption_enter_user(entry: u64, stack: u64, arg: u64) -> !;
+    fn toren_syscall_entry();
+    fn toren_enter_user(entry: u64, stack: u64, arg: u64) -> !;
 }
 
 /// Systemanropen på den här kärnan: MSR:erna för `syscall`, och användarens
@@ -126,11 +126,11 @@ pub fn init_cpu() {
     // 64-bitarsläge CS = bas + 16 och SS = bas + 8, med RPL 3.
     let sysret_base = (USER_DS & !3) as u64 - 8;
     wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
-    wrmsr(LSTAR, disruption_syscall_entry as *const () as u64);
+    wrmsr(LSTAR, toren_syscall_entry as *const () as u64);
     // Inga 32-bitarsprogram (GDT:n saknar 32-bitars användarkod); en
     // `syscall` därifrån kan inte förekomma. Ingång 0 vore SMEP-fel i ring 0,
     // så samma ingång, där en icke-kanonisk retur ändå stoppas.
-    wrmsr(CSTAR, disruption_syscall_entry as *const () as u64);
+    wrmsr(CSTAR, toren_syscall_entry as *const () as u64);
     wrmsr(SFMASK, SYSCALL_MASK);
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(EFER, rdmsr(EFER) | 1); // SCE: syscall/sysret på
@@ -205,7 +205,7 @@ fn disable_fpu() {
 /// Schemaläggaren måste ha satt trådens kärnstack (`gdt::set_kernel_stack`).
 pub unsafe fn enter(entry: u64, stack: u64, arg: u64) -> ! {
     // SAFETY: enligt kontraktet ovan.
-    unsafe { disruption_enter_user(entry, stack, arg) }
+    unsafe { toren_enter_user(entry, stack, arg) }
 }
 
 /// Sätt kärnstacken som systemanrop och avbrott i användarläge använder på

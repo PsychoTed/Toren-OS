@@ -36,7 +36,9 @@ A PR fixing findings specifies them in the title or description and accounts for
 ## Language
 
 * Code, identifiers, command names and the system's own files: English.
-* Code comments and documentation in `docs/`: Swedish today. English translations are welcome.
+* User interface, documentation and new code comments: English. English is the default language;
+Swedish is an optional locale (`lang=sv`). Older code comments are still partly Swedish and are
+translated over time; translations are welcome.
 
 ## License for Contributions
 

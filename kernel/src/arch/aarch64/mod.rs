@@ -109,7 +109,7 @@ pub mod user {
     /// # Safety
     /// Samma kontrakt som på x86_64.
     pub unsafe fn enter(_entry: u64, _stack: u64, _arg: u64) -> ! {
-        unimplemented!("aarch64-användarläge")
+        unimplemented!("aarch64 user mode")
     }
     pub fn user_irqs() -> u64 {
         0
@@ -191,7 +191,7 @@ pub mod paging {
     use crate::mm::{MapError, MapFlags};
 
     pub fn init() {
-        unimplemented!("aarch64-sidtabeller")
+        unimplemented!("aarch64 page tables")
     }
     pub fn map(_virt: u64, _phys: u64, _size: u64, _flags: MapFlags) -> Result<(), MapError> {
         unimplemented!()

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Automatiska QEMU-tester för Disruption OS. Körs med `make test`.
+# Automated QEMU tests for Toren OS. Run with `make test`.
 #
-# Varje testfall bootar samma kärna som `make` bygger, med `test=<fall>` på
-# bootraden (se kernel/src/test.rs). Kärnan avslutar QEMU via isa-debug-exit:
-# kod 33 = godkänt, 35 = underkänt. Allt annat (tidsgräns, trippelfel,
-# omstart) är också underkänt. Loggarna hamnar i build/test/<fall>.log.
+# Each test case boots the same kernel that `make` builds, with `test=<case>`
+# on the boot line (see kernel/src/test.rs). The kernel exits QEMU through
+# isa-debug-exit: code 33 = pass, 35 = fail. Anything else (timeout, triple
+# fault, reboot) is also a failure. Logs end up in build/test/<case>.log.
 #
-# Efteråt kontrolleras resursbudgeten i tests/budget.txt.
+# Afterwards the resource budget in tests/budget.txt is checked.
 #
-# Miljövariabler: OVMF (UEFI-firmware), TEST_TIMEOUT (sekunder per fall),
-# TEST_JOBS (antal QEMU parallellt), TEST_FILTER (kör bara fall vars namn
-# innehåller texten).
+# Environment: OVMF (UEFI firmware), TEST_TIMEOUT (seconds per case),
+# TEST_JOBS (QEMU instances in parallel), TEST_FILTER (only run cases whose
+# name contains the text).
 
 set -u
 cd "$(dirname "$0")/.."
@@ -24,16 +24,16 @@ ISO_ROOT=build/iso_root
 OUT=build/test
 BUDGET=tests/budget.txt
 
-[ -d "$ISO_ROOT" ] || { echo "Saknar $ISO_ROOT: kör 'make iso' först." >&2; exit 2; }
-[ -f "$OVMF" ] || { echo "Saknar UEFI-firmware $OVMF (sätt OVMF=...)." >&2; exit 2; }
+[ -d "$ISO_ROOT" ] || { echo "Missing $ISO_ROOT: run 'make iso' first." >&2; exit 2; }
+[ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 
-# Fall: namn  firmware  cpu  kärnor  bootradens test-värde
-# -cpu max: alla skydd (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: utan dem.
-# Kärnor (-smp): 4 för det mesta, 1 för att en kärna fortfarande fungerar,
-# 20 för fler kärnor än MAX_CPUS (16): parkering och att bootladdarens
-# minne då inte återtas (DOS-015).
+# Cases: name  firmware  cpu  cores  test value on the boot line
+# -cpu max: all protections (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: none.
+# Cores (-smp): 4 for most, 1 to check that a single core still works,
+# 20 for more cores than MAX_CPUS (16): parking, and that bootloader
+# memory is then not reclaimed (DOS-015).
 CASES="
 selftest-bios        bios max    4 selftest
 selftest-bios-smp1   bios max    1 selftest
@@ -64,12 +64,12 @@ boot-map-fail-uefi   uefi max    1 boot_map_fail
 ap-alloc-fail        bios max    4 ap_alloc_fail
 "
 
-# Bygg en ISO per test-värde (bara limine.conf skiljer).
+# Build one ISO per test value (only limine.conf differs).
 make_iso() {
     local value=$1 dir="$OUT/iso-${1//:/-}"
     [ -f "$dir.iso" ] && return
     cp -r "$ISO_ROOT" "$dir"
-    printf 'timeout: 0\n\n/Disruption OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=%s\n' \
+    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=%s\n' \
         "$value" > "$dir/boot/limine/limine.conf"
     xorriso -as mkisofs -R -r -J \
         -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -84,10 +84,10 @@ run_case() {
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
-    # `ap-alloc-fail` har gett sporadiska trippelfel i CI innan kärnan skrivit
-    # något (DOS-035): logga också varje avbrott och undantag (`int`), så att
-    # slutet av QEMU-loggen visar undantagskedjan före trippelfelet. Bara här:
-    # loggen är stor och gör körningen långsammare.
+    # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
+    # printed anything (DOS-035): also log every interrupt and exception
+    # (`int`), so the end of the QEMU log shows the exception chain before the
+    # triple fault. Only here: the log is large and slows the run down.
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
@@ -96,7 +96,7 @@ run_case() {
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>&1 &
     local qpid=$!
-    # Strax före tidsgränsen: var står varje kärna? (DOS-035)
+    # Shortly before the timeout: where is each core? (DOS-035)
     (
         sleep $((TIMEOUT - 30))
         if kill -0 "$qpid" 2>/dev/null; then
@@ -111,15 +111,15 @@ run_case() {
     local secs=$((SECONDS - start)) verdict
     case $rc in
         33) verdict=OK ;;
-        35) verdict="UNDERKÄNT" ;;
-        124) verdict="TIDSGRÄNS (${TIMEOUT} s)" ;;
-        *) verdict="UNDERKÄNT (QEMU-kod $rc)" ;;
+        35) verdict="FAIL" ;;
+        124) verdict="TIMEOUT (${TIMEOUT} s)" ;;
+        *) verdict="FAIL (QEMU code $rc)" ;;
     esac
     echo "$name|$verdict|$secs" > "$OUT/$name.result"
 }
 
 selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==5 && index($1, f)')
-[ -n "$selected" ] || { echo "Inga fall matchar '$FILTER'." >&2; exit 2; }
+[ -n "$selected" ] || { echo "No cases match '$FILTER'." >&2; exit 2; }
 
 echo "$selected" | awk '{print $5}' | sort -u | while read -r v; do make_iso "$v"; done
 
@@ -129,31 +129,31 @@ echo "$selected" | xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
 
 fail=0
 echo
-echo "Testfall:"
+echo "Test cases:"
 while read -r name _; do
     IFS='|' read -r n verdict secs < "$OUT/$name.result"
     printf '  %-24s %-28s %3s s\n' "$n" "$verdict" "$secs"
     if [ "$verdict" != OK ]; then
         fail=1
         { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
-        # Ingen testrad alls (t.ex. trippelfel: QEMU-kod 0 med -no-reboot):
-        # visa slutet av seriekonsolen och QEMU:s egen logg (återställningar
-        # med registerdump, gästfel), så att felet går att förstå direkt i
-        # CI-loggen. Artefakterna går inte alltid att hämta.
-        # Ett oväntat undantag i kärnan: visa registren (`exception_regs`).
+        # No test line at all (e.g. triple fault: QEMU code 0 with -no-reboot):
+        # show the end of the serial console and QEMU's own log (resets with
+        # register dump, guest errors), so the failure can be understood
+        # straight from the CI log. Artifacts can't always be downloaded.
+        # An unexpected exception in the kernel: show the registers (`exception_regs`).
         grep -a '^TEST: exception_regs' "$OUT/$name.log" | sed 's/^/      /'
         case $verdict in
-            OK|UNDERKÄNT) ;;
+            OK|FAIL) ;;
             *)
-                echo "      -- seriekonsol (sista 40 rader) --"
+                echo "      -- serial console (last 40 lines) --"
                 tail -n 40 "$OUT/$name.log" 2>/dev/null | sed 's/^/      /'
                 if [ -s "$OUT/$name.hang" ]; then
-                    echo "      -- kärnorna vid tidsgränsen (RIP, funktion) --"
+                    echo "      -- cores at the timeout (RIP, function) --"
                     sed 's/^/      /' "$OUT/$name.hang"
                 fi
-                echo "      -- QEMU -d cpu_reset,guest_errors (sista 80 rader) --"
+                echo "      -- QEMU -d cpu_reset,guest_errors (last 80 lines) --"
                 tail -n 80 "$OUT/$name.qemu.log" 2>/dev/null | sed 's/^/      /'
-                # Med `int`: undantagskedjan (t.ex. "check_exception old: 0xe new 0xd").
+                # With `int`: the exception chain (e.g. "check_exception old: 0xe new 0xd").
                 grep -a -n 'check_exception\|Triple fault' "$OUT/$name.qemu.log" 2>/dev/null | tail -n 20 | sed 's/^/      /'
                 ;;
         esac
@@ -163,13 +163,13 @@ done <<< "$selected"
 # ---- JSON ----
 if [ -f "$OUT/json-bios.log" ]; then
     echo
-    echo "JSON-utdata (--json):"
+    echo "JSON output (--json):"
     python3 -I tests/check_json.py "$OUT/json-bios.log" || fail=1
 fi
 
-# ---- Resursbudget ----
-# Mätningen (tests/measure.sh) sparas i $OUT/metrics.txt, som
-# tests/metrics.sh lägger till i historiken.
+# ---- Resource budget ----
+# The measurement (tests/measure.sh) is saved in $OUT/metrics.txt, which
+# tests/metrics.py adds to the history.
 tests/measure.sh "$KERNEL" "$OUT" > "$OUT/metrics.txt"
 m() { awk -v k="$1" '$1==k && $2!="-" { print $2 }' "$OUT/metrics.txt"; }
 kernel_kib=$(m kernel_kib)
@@ -185,27 +185,27 @@ lat_avg=$(m irq_latency_avg)
 lat_max=$(m irq_latency_max)
 
 echo
-echo "Resurser (jämfört med förra versionen, se $BUDGET):"
-# tests/budget.txt: namn förra mjuk hård. "-" = ingen gräns (bara mätning).
-# Över mjuk gräns: varning, kräver motivering. Över hård: underkänt.
+echo "Resources (compared with the previous version, see $BUDGET):"
+# tests/budget.txt: name previous soft hard. "-" = no limit (measurement only).
+# Over the soft limit: warning, needs a justification. Over the hard limit: fail.
 check_budget() {
     local key=$1 value=$2 unit=$3 prev soft hard
     read -r prev soft hard < <(awk -v k="$key" '$1==k { print $2, $3, $4 }' "$BUDGET")
     if [ -z "$value" ]; then
-        printf '  %-18s %10s\n' "$key" "ej mätt"
+        printf '  %-18s %10s\n' "$key" "not measured"
         return
     fi
     local status=OK limits=""
-    [ -n "$soft" ] && [ "$soft" != - ] && limits="mjuk $soft"
-    [ -n "$hard" ] && [ "$hard" != - ] && limits="$limits${limits:+, }hård $hard"
+    [ -n "$soft" ] && [ "$soft" != - ] && limits="soft $soft"
+    [ -n "$hard" ] && [ "$hard" != - ] && limits="$limits${limits:+, }hard $hard"
     if [ -n "$hard" ] && [ "$hard" != - ] && [ "$value" -gt "$hard" ]; then
-        status="ÖVER HÅRD GRÄNS"; fail=1
+        status="OVER HARD LIMIT"; fail=1
     elif [ -n "$soft" ] && [ "$soft" != - ] && [ "$value" -gt "$soft" ]; then
-        status="VARNING: över mjuk gräns, motivera i CHANGELOG"
-        [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning title=Resursbudget::$key=$value $unit över mjuk gräns $soft"
+        status="WARNING: over soft limit, justify in the changelog"
+        [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning title=Resource budget::$key=$value $unit over soft limit $soft"
     fi
     local cmp=""
-    if [ -n "$prev" ] && [ "$prev" != - ]; then cmp=$(printf '(förra: %s, %+d)' "$prev" $((value - prev))); fi
+    if [ -n "$prev" ] && [ "$prev" != - ]; then cmp=$(printf '(previous: %s, %+d)' "$prev" $((value - prev))); fi
     printf '  %-18s %7s %-5s %-22s %-22s %s\n' "$key" "$value" "$unit" "$cmp" "${limits:+[$limits]}" "$status"
 }
 check_budget kernel_kib "$kernel_kib" KiB
@@ -217,11 +217,11 @@ check_budget ram_used_kib "$ram_kib" KiB
 check_budget heap_kib "$heap_kib" KiB
 check_budget ram_per_cpu_kib "$ram_per_cpu_kib" KiB
 check_budget ram_per_thread_b "$per_thread_bytes" B
-# Bara information, ingen gräns: TCG (QEMU utan KVM) ger brusiga tider.
+# Information only, no limit: TCG (QEMU without KVM) gives noisy timings.
 if [ -n "$lat_avg" ]; then
-    printf '  %-18s %7s µs (medel), %s µs (största), bara information\n' "irq_latency" "$lat_avg" "$lat_max"
+    printf '  %-18s %7s µs (mean), %s µs (max), information only\n' "irq_latency" "$lat_avg" "$lat_max"
 fi
 
 echo
-if [ $fail -eq 0 ]; then echo "Alla tester godkända."; else echo "Tester underkända. Loggar: $OUT/"; fi
+if [ $fail -eq 0 ]; then echo "All tests passed."; else echo "Tests failed. Logs: $OUT/"; fi
 exit $fail

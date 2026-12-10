@@ -136,7 +136,7 @@ pub fn init() {
     // Hoppa över första sidan i platsen (skyddssida) och slumpa startpunkten.
     let base = slot_base(SLOT_HEAP) + PAGE_SIZE + super::random_pages(1 << 24) * PAGE_SIZE;
     let end = base + INITIAL_SIZE;
-    assert!(map_range(base, end), "kunde inte skapa heap");
+    assert!(map_range(base, end), "could not create heap");
     let mut heap = Heap::empty();
     unsafe { heap.init(base as *mut u8, INITIAL_SIZE as usize) };
     *HEAP.0.lock() = Some(State { heap, slab: super::slab::Cache::new(), base, end });

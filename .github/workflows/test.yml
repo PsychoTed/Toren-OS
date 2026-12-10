@@ -1,6 +1,6 @@
-# Automatiska tester vid varje push och pull request (docs/TESTING.md).
-# Kör `make test`: bygger kärnan och ISO:n, kontrollerar aarch64-stommen och
-# bootar testfallen i QEMU (BIOS + UEFI). Utan KVM (TCG), samma som lokalt.
+# Automated tests on every push and pull request (docs/TESTING.md).
+# Runs `make test`: builds the kernel and the ISO, checks the aarch64 skeleton
+# and boots the test cases in QEMU (BIOS + UEFI). Without KVM (TCG), as locally.
 name: test
 
 on:
@@ -16,25 +16,25 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
-      - name: Verktyg
+      - name: Tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso
-      - name: Rust (enligt rust-toolchain.toml)
+      - name: Rust (per rust-toolchain.toml)
         run: rustup show
       - name: make test
         run: make test
-      - name: Mätvärdeshistorik
+      - name: Metrics history
         run: python3 -I tests/metrics.py check
-      - name: Spara ISO
+      - name: Save ISO
         uses: actions/upload-artifact@v6
         with:
-          name: disruption-os-iso-${{ github.sha }}
-          path: build/disruption-x86_64.iso
+          name: toren-os-iso-${{ github.sha }}
+          path: build/toren-x86_64.iso
           retention-days: 30
-      - name: Spara loggar
+      - name: Save logs
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: testloggar
+          name: test-logs
           path: build/test/*.log

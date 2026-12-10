@@ -391,7 +391,7 @@ fn addr(s: &u8) -> u64 {
 
 /// Bygg kärnans egna sidtabeller och byt till dem.
 pub fn init() {
-    let exe = limine::EXECUTABLE_ADDRESS.response().expect("kärnans adress saknas");
+    let exe = limine::EXECUTABLE_ADDRESS.response().expect("kernel address missing");
     let hhdm = mm::hhdm_offset();
 
     // NX-biten måste vara på innan vi laddar tabeller som använder den.
@@ -433,7 +433,7 @@ pub fn init() {
     //    "Reserverat" (oftast enhetsregister och PCI-fönster) mappas INTE här:
     //    enhetsminne får inte mappas cachebart, och det behövs sällan. Det som
     //    behövs mappas vid behov med rätt cacheläge via `mm::map_phys`.
-    let map = limine::MEMMAP.response().expect("minneskarta saknas");
+    let map = limine::MEMMAP.response().expect("memory map missing");
     for e in map.entries().filter(|e| e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED) {
         let start = align_down(e.base, PAGE_SIZE);
         let end = align_up(e.base + e.length, PAGE_SIZE);

@@ -238,7 +238,7 @@ pub fn random_pages(max_pages: u64) -> u64 {
 
 /// Hela uppstarten av minneshanteringen. Körs en gång, tidigt.
 pub fn init() {
-    let hhdm = crate::limine::HHDM.response().expect("HHDM saknas").offset;
+    let hhdm = crate::limine::HHDM.response().expect("HHDM missing").offset;
     HHDM_OFFSET.store(hhdm, Ordering::Relaxed);
 
     frame::init();

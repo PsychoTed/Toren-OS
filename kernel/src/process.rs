@@ -118,7 +118,7 @@ impl Process {
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
             // hellre än att räkna runt.
-            let next = n.checked_sub(1).expect("process: trådräknaren redan 0");
+            let next = n.checked_sub(1).expect("process: thread counter already 0");
             match self.threads.compare_exchange(n, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return n == 1,
                 Err(now) => n = now,

@@ -12,7 +12,7 @@ pub struct File {
 pub static FILES: &[File] = &[
     File {
         name: "readme.txt",
-        data: "Welcome to Disruption OS!\n\
+        data: "Welcome to Toren OS!\n\
                \n\
                This is a kernel written from scratch in Rust.\n\
                No Linux under the hood, no DOS, just your code.\n\

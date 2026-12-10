@@ -38,7 +38,7 @@ impl<R> Request<R> {
         // Att läsa ett svar efter återtagningen vore att använda frigjort
         // minne. Det är alltid en bugg, så stoppa direkt i stället för att
         // läsa skräp. Använd kopiorna (`memmap()`, `bootloader()`, ...).
-        assert!(!RECLAIMED.load(Ordering::Relaxed), "Limine-svar läst efter att bootladdarens minne återtagits");
+        assert!(!RECLAIMED.load(Ordering::Relaxed), "Limine response read after bootloader memory was reclaimed");
         let p = unsafe { core::ptr::read_volatile(self.response.get()) };
         unsafe { p.as_ref() }
     }
