@@ -1,9 +1,9 @@
-### Arbetsflöde: ändringsloggen som fragment (changelog.d/)
-- "Ej släppt" i `CHANGELOG.md` krockade vid nästan varje sammanslagning när kärnan och DFS hade PR:er
-  öppna samtidigt. Nu lägger varje PR sin post som en egen fil i `changelog.d/` (regler i
-  `changelog.d/README.md`), och `tools/changelog.sh release VER` samlar in dem vid en release.
-- `CONTRIBUTING.md` regel 0: ändringsloggen ändras via ett fragment i samma commit som koden.
-- CI (`.github/workflows/changelog.yml`): kontrollerar fragmentens format och kräver ett nytt
-  fragment i PR:er som ändrar `kernel/` eller `dfs/` (undantag med etiketten `ingen-changelog`).
-  `make changelog-check`, `make changelog-preview` och `make changelog-release VERSION=...` lokalt.
-- Befintliga poster under "Ej släppt" ligger kvar där och följer med vid nästa release.
+### Workflow: the changelog as fragments (changelog.d/)
+- "Unreleased" in `CHANGELOG.md` conflicted on almost every merge when the kernel and DFS had PRs
+  open at the same time. Now each PR puts its entry in a file of its own in `changelog.d/` (rules in
+  `changelog.d/README.md`), and `tools/changelog.sh release VER` collects them at a release.
+- `CONTRIBUTING.md` rule 0: the changelog changes through a fragment in the same commit as the code.
+- CI (`.github/workflows/changelog.yml`): checks the fragments' format and requires a new fragment in
+  PRs that change `kernel/` or `dfs/` (exception with the label `no-changelog`).
+  `make changelog-check`, `make changelog-preview` and `make changelog-release VERSION=...` locally.
+- Existing entries under "Unreleased" stay there and go along at the next release.

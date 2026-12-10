@@ -1,21 +1,21 @@
-# Disruption OS – bygg och kör
+# Toren OS – build and run
 #
-#   make          bygger en startbar ISO (BIOS + UEFI)
-#   make run      kör i QEMU med fönster (BIOS)
-#   make run-uefi kör i QEMU med UEFI-firmware (OVMF)
-#   make run-serial  kör utan fönster, terminalen blir systemets konsol
-#   make check-arm   kontrollerar att kärnan kompilerar för aarch64
-#   make test        automatiska tester i QEMU (BIOS + UEFI), se docs/TESTING.md
-#   make metrics     visar resursmåttens utveckling (tests/metrics.tsv)
-#   make metrics-add LABEL="PR #15"  lägger till senaste `make test`-mätningen
-#   make changelog-check    kontrollerar ändringsloggens fragment (changelog.d/)
-#   make changelog-preview  visar "Unreleased" med fragmenten insamlade
-#   make changelog-release VERSION=0.4  samlar in fragmenten i CHANGELOG.md
+#   make          builds a bootable ISO (BIOS + UEFI)
+#   make run      runs in QEMU with a window (BIOS)
+#   make run-uefi runs in QEMU with UEFI firmware (OVMF)
+#   make run-serial  runs without a window, the terminal becomes the system console
+#   make check-arm   checks that the kernel compiles for aarch64
+#   make test        automated tests in QEMU (BIOS + UEFI), see docs/TESTING.md
+#   make metrics     shows resource metrics over time (tests/metrics.tsv)
+#   make metrics-add LABEL="PR #15"  adds the latest `make test` measurement
+#   make changelog-check    checks the changelog fragments (changelog.d/)
+#   make changelog-preview  shows "Unreleased" with the fragments collected
+#   make changelog-release VERSION=0.4  collects the fragments into CHANGELOG.md
 
 ARCH       ?= x86_64
 TARGET     := $(ARCH)-unknown-none
 KERNEL     := kernel/target/$(TARGET)/release/kernel
-ISO        := build/disruption-$(ARCH).iso
+ISO        := build/toren-$(ARCH).iso
 LIMINE_DIR ?= vendor/limine
 LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
@@ -45,7 +45,7 @@ iso: kernel $(LIMINE_DIR)
 	   -hfsplus -apm-block-size 2048 \
 	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
 	   --protective-msdos-label build/iso_root -o $(ISO) 2>/dev/null
-	@echo "Klart: $(ISO)"
+	@echo "Done: $(ISO)"
 
 run: iso
 	qemu-system-x86_64 $(QEMU_FLAGS) -serial stdio
@@ -59,7 +59,7 @@ run-serial: iso
 check-arm:
 	cd kernel && cargo build --release --target aarch64-unknown-none
 
-# Testerna bygger om ISO:n och kontrollerar att aarch64-stommen kompilerar.
+# The tests rebuild the ISO and check that the aarch64 skeleton compiles.
 test: iso check-arm
 	tests/compile_fail.sh
 	OVMF=$(OVMF) tests/run.sh
@@ -68,7 +68,7 @@ metrics:
 	python3 -I tests/metrics.py trend $(KEYS)
 
 metrics-add:
-	@test -n "$(LABEL)" || { echo 'Ange LABEL, t.ex. make metrics-add LABEL="PR #15"'; exit 2; }
+	@test -n "$(LABEL)" || { echo 'Set LABEL, e.g. make metrics-add LABEL="PR #15"'; exit 2; }
 	python3 -I tests/metrics.py add "$(LABEL)"
 
 changelog-check:
@@ -78,7 +78,7 @@ changelog-preview:
 	tools/changelog.sh preview
 
 changelog-release:
-	@test -n "$(VERSION)" || { echo 'Ange VERSION, t.ex. make changelog-release VERSION=0.4'; exit 2; }
+	@test -n "$(VERSION)" || { echo 'Set VERSION, e.g. make changelog-release VERSION=0.4'; exit 2; }
 	tools/changelog.sh release "$(VERSION)" $(DATE)
 
 clean:

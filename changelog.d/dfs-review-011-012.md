@@ -1,11 +1,12 @@
-### DFS: granskningsfynd DFS-011 och DFS-012
-- **DFS-011 (uppföljning av DFS-009):** när samma ogiltiga pekare fanns i flera överblock
-  avvisades den första gången, men vid cacheträffen lades dess block ändå in bland de nåbara
-  blocken. Låg blocket utanför dataområdet stoppade allokatorn monteringen, trots att ett äldre
-  helt träd hittats. Nu sparas om noden lästs och godkänts, och bara då räknas blocken.
-- **DFS-012 (uppföljning av DFS-010):** skrubbningen räknade en kopia som lagad när skrivningen
-  lyckats, utan flush. Ett avbrott direkt efter rapporten kunde lämna reservkopian trasig (Johns
-  test med `CrashDevice`). Nu räknas en lagning först efter en lyckad flush: skrubbningen flushar
-  innan den rapporterar och ger fel om flushen misslyckas, monteringen flushar sina lagningar,
-  och lagningar vid vanliga läsningar räknas efter nästa bekräftelse. `TreeStats::repaired`
-  betyder därmed beständigt lagade kopior.
+### DFS: review findings DFS-011 and DFS-012
+- **DFS-011 (follow-up to DFS-009):** when the same invalid pointer was in several uberblocks it was
+  rejected the first time, but on the cache hit its blocks were still added to the reachable blocks.
+  If the block was outside the data area the allocator stopped the mount, even though an older whole
+  tree had been found. Now it is recorded whether the node was read and accepted, and only then are
+  its blocks counted.
+- **DFS-012 (follow-up to DFS-010):** the scrub counted a copy as repaired when the write succeeded,
+  without a flush. A power loss right after the report could leave the spare copy broken (John's test
+  with `CrashDevice`). Now a repair counts only after a successful flush: the scrub flushes before it
+  reports and returns an error if the flush fails, the mount flushes its repairs, and repairs during
+  ordinary reads count after the next commit. `TreeStats::repaired` thus means durably repaired
+  copies.

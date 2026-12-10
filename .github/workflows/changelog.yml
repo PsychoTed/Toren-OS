@@ -1,6 +1,6 @@
-# Ändringsloggens fragment (changelog.d/README.md): formatkontroll, och i
-# PR:er krav på ett nytt fragment när kernel/ eller dfs/ ändras. Etiketten
-# `ingen-changelog` stänger av kravet (inte formatkontrollen).
+# Changelog fragments (changelog.d/README.md): format check, and in PRs a
+# new fragment is required when kernel/ or dfs/ changes. The label
+# `no-changelog` turns the requirement off (not the format check).
 name: changelog
 
 on:
@@ -21,8 +21,8 @@ jobs:
           fetch-depth: 0
       - name: Format
         run: tools/changelog.sh check
-      - name: Fragment krävs för kernel/ och dfs/
-        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ingen-changelog')
+      - name: Fragment required for kernel/ and dfs/
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog')
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
@@ -31,10 +31,10 @@ jobs:
           code=$(git diff --name-only "$base" "$HEAD" -- kernel/ dfs/)
           added=$(git diff --name-only --diff-filter=AM "$base" "$HEAD" -- 'changelog.d/*.md' | grep -v '^changelog.d/README.md$' || true)
           if git diff "$base" "$HEAD" -- CHANGELOG.md | grep -q '^+## \[Unreleased\]\|^+### '; then
-            echo "::warning file=CHANGELOG.md::Nya poster ska ligga i changelog.d/ (se changelog.d/README.md), inte under Unreleased."
+            echo "::warning file=CHANGELOG.md::New entries belong in changelog.d/ (see changelog.d/README.md), not under Unreleased."
           fi
           if [ -n "$code" ] && [ -z "$added" ]; then
-            echo "::error::PR:en ändrar kernel/ eller dfs/ men lägger inte till eller ändrar något fragment i changelog.d/ (se changelog.d/README.md). Etiketten ingen-changelog stänger av kravet."
+            echo "::error::The PR changes kernel/ or dfs/ but adds or changes no fragment in changelog.d/ (see changelog.d/README.md). The label no-changelog turns the requirement off."
             exit 1
           fi
-          echo "ok: ${added:-inget fragment behövs}"
+          echo "ok: ${added:-no fragment needed}"

@@ -56,7 +56,7 @@ pub enum StackError {
 
 /// En kärnstack. Ägs av exakt en ägare och går inte att kopiera. Lämnas
 /// tillbaka med `free` (som tar ägarskapet) eller görs permanent med `leak`.
-#[must_use = "en stack som tappas utan free läcker sin plats"]
+#[must_use = "a stack dropped without free leaks its slot"]
 pub struct KernelStack {
     slot: u16,
     pages: u16,

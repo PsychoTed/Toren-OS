@@ -1,33 +1,33 @@
 #!/usr/bin/env bash
-# Mäter kärnans resurser efter en testkörning. Används av tests/run.sh
-# (budgeten) och tests/metrics.sh (historiken), så att båda mäter likadant.
+# Measures the kernel's resources after a test run. Used by tests/run.sh
+# (the budget) and tests/metrics.py (the history), so both measure the same.
 #
-#   tests/measure.sh <kärn-ELF> <loggkatalog>
+#   tests/measure.sh <kernel-ELF> <log-directory>
 #
-# Skriver en rad per mått: "namn värde", med "-" för det som inte mättes.
-# Enheter: *_kib i KiB, ram_per_thread_b i byte, irq_latency_* i µs.
+# Prints one line per metric: "name value", with "-" for what was not measured.
+# Units: *_kib in KiB, ram_per_thread_b in bytes, irq_latency_* in µs.
 set -u
 KERNEL=$1
 LOGS=$2
 
-# Kärnans storlek: summan av ELF-filens laddade segment (sidavrundade), dvs.
-# det minne kärnans avbild tar, inte filstorleken (som innehåller felsökningsinfo).
+# Kernel size: the sum of the ELF file's loaded segments (page-rounded), i.e.
+# the memory the kernel image takes, not the file size (which has debug info).
 kernel_kib=0
 while read -r memsz; do
     kernel_kib=$((kernel_kib + (memsz + 4095) / 4096 * 4))
 done < <(readelf -lW "$KERNEL" | awk '$1=="LOAD" { print $6 }')
-# Storlek per sektion (KiB, avrundat uppåt): visar om tillväxten är kod,
-# konstanter eller statiska tabeller.
+# Size per section (KiB, rounded up): shows whether growth is code,
+# constants or static tables.
 section_kib() {
     size -A "$KERNEL" | awk -v s="$1" '$1==s { printf "%d", ($2 + 1023) / 1024 }'
 }
 
-field() { # field <logg> <rad-prefix> <nyckel>
+field() { # field <log> <line-prefix> <key>
     [ -f "$1" ] && grep -a "^TEST: $2" "$1" | sed -n "s/.* $3=\([0-9]*\).*/\1/p" | head -1
 }
-# RAM i vila mäts med en kärna (samma grund som tidigare versioner). Per
-# kärna = skillnaden mot fyra kärnor, delat med tre. Före 0.3 steg 5 fanns
-# inget enkärnigt fall; selftest-bios körde då med en kärna (MEASURE_LEGACY=1).
+# Idle RAM is measured with one core (same basis as earlier versions). Per
+# core = the difference to four cores, divided by three. Before 0.3 step 5
+# there was no single-core case; selftest-bios then ran on one core (MEASURE_LEGACY=1).
 one="$LOGS/selftest-bios-smp1.log"
 [ "${MEASURE_LEGACY:-0}" = 1 ] && one="$LOGS/selftest-bios.log"
 ram_kib=$(field "$one" "resources when=idle" ram_used_kib)

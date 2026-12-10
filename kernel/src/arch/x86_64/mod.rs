@@ -33,7 +33,7 @@ pub fn init() {
 /// APIC, timer och avbrott från tangentbord och seriell port.
 pub fn init_late(acpi: &crate::acpi::Info) {
     let ist = core::array::from_fn(|_| {
-        crate::mm::stack::alloc(smp::IST_PAGES).expect("ingen IST-stack (dubbelfel, NMI, maskinkontroll)").leak()
+        crate::mm::stack::alloc(smp::IST_PAGES).expect("no IST stack (double fault, NMI, machine check)").leak()
     });
     gdt::set_ist_bsp(ist);
     idt::use_ist();

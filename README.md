@@ -37,9 +37,10 @@ verified by an audit of all page tables (`security`, `selftest`). See ADR-0015
 
 * Boots via **Limine 11** (BIOS + UEFI) on x86\_64
 * Graphical text console (1280x800 in QEMU) with the Noto Sans Mono font, åäö work
-* **Multilingual**: English and Swedish (`lang en` / `lang sv`). Language and keyboard layout
-are separate settings and are set on the boot line in `limine.conf` (`lang=sv keymap=se`).
-The boot menu has a Swedish and an English option. See `docs/DESIGN.md`.
+* **Multilingual**: English by default, Swedish as an optional locale (`lang en` / `lang sv`).
+Language and keyboard layout are separate settings and are set on the boot line in `limine.conf`
+(`lang=sv keymap=se`). The boot menu starts English by default and has a Swedish option
+("Toren OS (svenska)"). See `docs/DESIGN.md`.
 * PS/2 keyboard with Swedish and US layout (`keymap se` / `keymap us`)
 * Serial console (COM1) mirrors everything, and accepts input: `make run-serial`
 * Fault screen for CPU exceptions instead of silent reboot (`crash` tests it)

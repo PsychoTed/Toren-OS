@@ -1,9 +1,9 @@
-"""Kontrollerar utdata från testfallet test=json (tests/run.sh).
+"""Checks the output of the test case test=json (tests/run.sh).
 
-Plockar ut texten mellan raderna "TEST: json-begin <kommando>" och
-"TEST: json-end <kommando>" i seriella loggen och kräver att den är exakt
-ett giltigt JSON-objekt. Skriver ett fel per kommando och avslutar med 1 om
-något är fel.
+Extracts the text between the lines "TEST: json-begin <command>" and
+"TEST: json-end <command>" in the serial log and requires it to be exactly
+one valid JSON object. Prints one error per command and exits with 1 if
+anything is wrong.
 """
 
 import json
@@ -18,29 +18,29 @@ def main(path):
     text = ANSI.sub("", text).replace("\r", "")
     blocks = re.findall(r"^TEST: json-begin (\S+)\n(.*?)^TEST: json-end \1$", text, re.S | re.M)
     if not blocks:
-        print("      inga JSON-block i loggen")
+        print("      no JSON blocks in the log")
         return 1
     bad = 0
     for cmd, body in blocks:
         try:
             value = json.loads(body)
             if not isinstance(value, dict):
-                raise ValueError("inte ett objekt")
+                raise ValueError("not an object")
         except ValueError as e:
             bad += 1
-            print(f"      {cmd} --json: ogiltig JSON: {e}")
+            print(f"      {cmd} --json: invalid JSON: {e}")
             print("        " + body.strip()[:200])
-    # Händelseloggen ska ha uppstarten med stabilt ID.
+    # The event log must contain boot completion with its stable ID.
     for cmd, body in blocks:
         if cmd == "log":
             try:
                 events = json.loads(body)["events"]
                 if not any(e["id"] == 1 and e["event"] == "BOOT_COMPLETE" for e in events):
                     bad += 1
-                    print("      log --json: BOOT_COMPLETE saknas")
+                    print("      log --json: BOOT_COMPLETE missing")
             except (ValueError, KeyError) as e:
                 pass
-    print(f"      {len(blocks) - bad}/{len(blocks)} kommandon gav giltig JSON")
+    print(f"      {len(blocks) - bad}/{len(blocks)} commands gave valid JSON")
     return 1 if bad else 0
 
 

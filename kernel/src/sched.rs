@@ -237,7 +237,7 @@ impl Sched {
     }
 
     fn at(&mut self, i: usize) -> &mut Thread {
-        self.slots[i].as_mut().expect("tråd saknas")
+        self.slots[i].as_mut().expect("thread missing")
     }
 
     /// Lägg in en tråd på en ledig plats. Ingen allokering.
@@ -262,10 +262,10 @@ pub fn init(main_stack_pages: u64) {
     main.stack_pages = main_stack_pages;
     with(|s, c| {
         s.slots = slots;
-        let (_, i) = s.insert(main).ok().expect("tom tabell");
+        let (_, i) = s.insert(main).ok().expect("empty table");
         c[arch::cpu_index()].current = i;
     });
-    spawn_inner("idle/0", Some(0), Some(0), || idle_loop()).expect("ingen plats för tomgångstråden");
+    spawn_inner("idle/0", Some(0), Some(0), || idle_loop()).expect("no slot for the idle thread");
     STARTED.store(true, Ordering::Release);
 }
 
@@ -446,7 +446,7 @@ pub fn exit() -> ! {
         s.at(cur).state = State::Dead;
         schedule_locked();
     });
-    unreachable!("död tråd kördes igen")
+    unreachable!("dead thread ran again")
 }
 
 /// Lämna CPU:n till nästa tråd som kan köra. Får inte anropas med ett lås

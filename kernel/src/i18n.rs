@@ -1,18 +1,19 @@
-//! Språkstöd (i18n).
+//! Language support (i18n).
 //!
-//! Regler:
-//! - Ingen text som användaren ser får hårdkodas i koden. Använd `t(Msg::...)`.
-//! - Engelska är källspråk och reservspråk. Andra språk är översättningar.
-//! - Kommandonamn, flaggor och filnamn översätts ALDRIG (skript ska fungera
-//!   oavsett språk). Bara meddelanden och hjälptexter översätts.
-//! - Makrot nedan kräver att varje meddelande har text för varje språk, så
-//!   kompilatorn stoppar bygget om en översättning saknas.
+//! Rules:
+//! - No user-visible text may be hard-coded. Use `t(Msg::...)`.
+//! - English is the source language, the default and the fallback. Swedish
+//!   (`lang=sv`) is an optional locale; other languages are translations.
+//! - Command names, flags and file names are NEVER translated (scripts must
+//!   work regardless of language). Only messages and help texts are.
+//! - The macro below requires a text for every language in every message, so
+//!   the build stops if a translation is missing.
 //!
-//! Nytt språk: lägg till en variant i `Lang`, ett fält i makrot och en text per
-//! meddelande. Kompilatorn visar exakt vilka som saknas.
+//! New language: add a variant to `Lang`, a field to the macro and a text per
+//! message. The compiler lists exactly which ones are missing.
 //!
-//! Senare, när kärnan har en heap: byt till Fluent (projectfluent.org), som
-//! klarar plural och grammatik som skiljer mellan språk.
+//! The table lives in the kernel only while the shell does (ADR-0006); it moves
+//! to user mode with the shell in v0.5, where Fluent can handle plurals.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -32,8 +33,8 @@ impl Lang {
         }
     }
 
-    /// Språkets namn på språket självt (så man hittar sitt språk även om
-    /// gränssnittet råkar stå på ett språk man inte förstår).
+    /// The language's name in the language itself (so you can find your
+    /// language even if the interface is in one you don't understand).
     pub fn native_name(self) -> &'static str {
         match self {
             Lang::En => "English",
@@ -59,7 +60,7 @@ pub fn lang() -> Lang {
     }
 }
 
-/// Slå upp ett meddelande på det aktuella språket.
+/// Look up a message in the current language.
 pub fn t(msg: Msg) -> &'static str {
     msg.text(lang())
 }
@@ -86,11 +87,11 @@ macro_rules! messages {
 messages! {
     // ---- Start ----
     Tagline { en: "Own kernel in Rust", sv: "Egen kärna i Rust" }
-    Motd { en: "Impossible is just a word that hasn't got a kernel yet.", sv: "Omöjligt är bara ett ord som ännu inte har fått en kärna." }
+    Motd { en: "Impossible is just another problem to be solved.", sv: "Omöjligt är bara ännu ett problem att lösa." }
     TypeHelp { en: "Type 'help' for commands.", sv: "Skriv 'help' för kommandon." }
     BaseRevUnsupported { en: "The bootloader does not support Limine protocol base revision 3", sv: "Bootladdaren stöder inte Limine-protokollets basrevision 3" }
 
-    // ---- Skalet ----
+    // ---- Shell ----
     HelpTitle { en: "Commands", sv: "Kommandon" }
     HelpAliases { en: "(DOS and Linux names both work)", sv: "(DOS- och Linux-namn fungerar båda)" }
     HelpFooter { en: "Tab completes, Up/Down browse history, Ctrl+C cancels the line.", sv: "Tab kompletterar, pil upp/ned bläddrar i historiken, Ctrl+C avbryter raden." }
@@ -100,7 +101,7 @@ messages! {
     ArgFile { en: "<file>", sv: "<fil>" }
     ArgText { en: "<text>", sv: "<text>" }
 
-    // ---- Hjälptexter ----
+    // ---- Help texts ----
     HelpHelp { en: "Show this list", sv: "Visar den här listan" }
     HelpClear { en: "Clear the screen (also Ctrl+L)", sv: "Rensar skärmen (även Ctrl+L)" }
     HelpEcho { en: "Print text", sv: "Skriver ut text" }
@@ -119,7 +120,7 @@ messages! {
     HelpShutdown { en: "Turn the computer off", sv: "Stänger av datorn" }
     HelpCrash { en: "Cause a fault on purpose (tests protection)", sv: "Orsakar ett fel med flit (testar skydden)" }
 
-    // ---- Filer ----
+    // ---- Files ----
     NoSuchFile { en: "No such file:", sv: "Filen finns inte:" }
     FilesWord { en: "file(s)", sv: "fil(er)" }
     BytesWord { en: "bytes", sv: "byte" }
@@ -158,7 +159,7 @@ messages! {
     NoRtc { en: "No real-time clock on this platform yet.", sv: "Ingen realtidsklocka på den här plattformen ännu." }
     WhoamiNote { en: "(there are no other users yet. You own everything here, as it should be.)", sv: "(det finns inga andra användare än. Du äger allt här, precis som det ska vara.)" }
 
-    // ---- Språk och tangentbord ----
+    // ---- Language and keyboard ----
     Language { en: "Language:", sv: "Språk:" }
     Keyboard { en: "Keyboard:", sv: "Tangentbord:" }
     TimeZone { en: "Time zone:", sv: "Tidszon:" }
@@ -169,13 +170,13 @@ messages! {
     KeymapSe { en: "Swedish", sv: "svenskt" }
     KeymapUs { en: "US English", sv: "amerikanskt" }
 
-    // ---- Avstängning m.m. ----
+    // ---- Shutdown etc. ----
     Rebooting { en: "Restarting...", sv: "Startar om..." }
     ShuttingDown { en: "Shutting down. Bye!", sv: "Stänger av. Hej då!" }
     CrashWarn { en: "You asked for it...", sv: "Du bad om det..." }
 
 
-    // ---- v0.2: minne, avbrott, säkerhet ----
+    // ---- v0.2: memory, interrupts, security ----
     Ok { en: "ok", sv: "ok" }
     Violated { en: "VIOLATED", sv: "BRUTET" }
     HelpUptime { en: "Show time since start", sv: "Visar tid sedan start" }
@@ -327,7 +328,7 @@ messages! {
     FaultUserAccess { en: "Cause: the kernel touched user memory directly (SMAP)", sv: "Orsak: kärnan rörde användarminne direkt (SMAP)" }
     FaultUserExec { en: "Cause: the kernel tried to run user memory (SMEP)", sv: "Orsak: kärnan försökte köra användarminne (SMEP)" }
 
-    // ---- Fel ----
+    // ---- Errors ----
     KernelPanic { en: "*** KERNEL PANIC ***", sv: "*** KÄRNPANIK ***" }
     CpuException { en: "*** CPU EXCEPTION", sv: "*** CPU-UNDANTAG" }
     ErrorCode { en: "error code", sv: "felkod" }

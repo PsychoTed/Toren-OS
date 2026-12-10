@@ -137,7 +137,7 @@ pub fn assert_may_schedule() {
 /// skydd". Att läsa och skriva CPU:ns räknare går bara via `unsafe`
 /// funktioner med uttryckliga villkor, så säker kod kan inte nollställa
 /// räknaren medan ett lås hålls (vilket skulle bryta DOS-005, -006 och -009).
-#[must_use = "läget måste återställas efter trådbytet"]
+#[must_use = "the state must be restored after the thread switch"]
 pub struct IrqSaved {
     depth: u32,
     was_on: bool,
