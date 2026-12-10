@@ -1,289 +1,292 @@
 # DFS: Disruption File System
 
-Status: design, bygget har börjat. Diskformatet v0 (utkast) är specificerat byte för byte i
-[DFS_FORMAT.md](DFS_FORMAT.md) och kodat i `dfs/` (etikett, överblock, blockpekare). Blockenheter och simulerade strömavbrott
-finns för testerna (TESTING.md). Resten av
-dokumentet är målbild. **DFS utvecklas som ett separat bibliotek** (eget crate, `no_std` + `alloc`, med ett
-`std`-läge) som testas på Linux långt innan det integreras i Disruption OS (v0.8 i
-[ROADMAP.md](ROADMAP.md)). Då kan miljontals operationer, korrupta block, fulla diskar och
-strömavbrott simuleras utan att samtidigt felsöka den egna kärnan, och DFS kan bli användbart som eget
-open source-projekt. Kryptografin står i [CRYPTO.md](CRYPTO.md).
+Status: design, building has started. The disk format v0 (draft) is specified byte for byte in
+[DFS\_FORMAT.md](DFS_FORMAT.md) and coded in `dfs/` (label, superblock, block pointer). Block devices and simulated power losses
+exist for the tests (TESTING.md). The rest of the
+document is target state. **DFS is developed as a separate library** (own crate, `no\_std` + `alloc`, with a
+`std` mode) that is tested on Linux long before it is integrated into Toren OS (v0.8 in
+[ROADMAP.md](ROADMAP.md)). Then millions of operations, corrupted blocks, full disks and
+power losses can be simulated without simultaneously debugging the kernel itself, and DFS can become useful as its own
+open-source project. Cryptography is stated in [CRYPTO.md](CRYPTO.md).
 
-## Varför eget filsystem
+## Why own filesystem
 
-| Filsystem | Licens | Styrkor | Varför inte rakt av |
-|---|---|---|---|
-| ZFS (OpenZFS) | CDDL | Mest beprövat: checksummor, snapshots, kryptering, send/receive | Enormt och skrivet i C för Unix-kärnor. Svårt att krympa poolen. Krypteringen visar volymnamn och storlekar okrypterat |
-| btrfs | GPL-2.0 | Subvolymer, snapshots | GPL kan inte kopieras in i MIT/Apache-kod. RAID5/6 avråds fortfarande [1] |
-| bcachefs | GPL-2.0 | Modern design, inbyggd kryptering | GPL. Plockades ur Linux 6.18, lever som extern modul [2] |
-| ReFS | Proprietär | Checksummor, block-kloning | Inte öppen källkod, ingen fullständig specifikation [3][4] |
-| APFS | Proprietär | Containers med delat utrymme | Stängd. Förebild för poolmodellen |
-| ext4 / XFS | GPL | Snabba, stabila | Inte CoW, inga snapshots |
-| RedoxFS | MIT, Rust | CoW, checksummor, kryptering, skrivet för en mikrokärna | Mindre beprövat, snapshots och pooler saknas. Studiematerial och möjlig kodkälla [5] |
+|Filesystem|License|Strengths|Why not directly|
+|-|-|-|-|
+|ZFS (OpenZFS)|CDDL|Most proven: checksums, snapshots, encryption, send/receive|Huge and written in C for Unix kernels. Hard to shrink the pool. Encryption reveals volume names and sizes unencrypted|
+|btrfs|GPL-2.0|Subvolumes, snapshots|GPL cannot be copied into MIT/Apache code. RAID5/6 is still discouraged \[1]|
+|bcachefs|GPL-2.0|Modern design, built-in encryption|GPL. Removed from Linux 6.18, lives as external module \[2]|
+|ReFS|Proprietary|Checksums, block cloning|Not open source, no complete specification \[3]\[4]|
+|APFS|Proprietary|Containers with shared space|Closed. Precedent for the pool model|
+|ext4 / XFS|GPL|Fast, stable|Not CoW, no snapshots|
+|RedoxFS|MIT, Rust|CoW, checksums, encryption, written for a microkernel|Less proven, snapshots and pools missing. Study material and possible code source \[5]|
 
-DFS lånar idéer (inte GPL-kod) från ZFS, bcachefs och APFS, och får låna kod från RedoxFS (MIT).
+DFS borrows ideas (not GPL code) from ZFS, bcachefs and APFS, and may borrow code from RedoxFS (MIT).
 
-**Ärligt om omfattningen:** CoW, pooler, snapshots, autentiserad kryptering, krypterad metadata,
-krympning, omkryptering, komprimering, avsiktslogg, asynkron I/O, send/receive och återhämtning efter
-strömavbrott är tillsammans ett projekt i storleksordningen av en egen kärna. Därför byggs det i steg
-(se nedan), och därför ligger formatet fast från första skrivbara versionen.
+**Honestly about the scope:** CoW, pools, snapshots, authenticated encryption, encrypted metadata,
+shrinking, re-encryption, compression, intent log, asynchronous I/O, send/receive and recovery after
+power loss are together a project on the order of magnitude of an own kernel. Therefore it is built in steps
+(see below), and therefore the format is fixed from the first writable version.
 
-## Pool och volymer i stället för partitioner
+## Pool and volumes instead of partitions
 
-- Disken har en partition (plus EFI/boot). Inuti finns en **pool**.
-- Poolen innehåller **volymer** (system, hem, program, användare X). De har kvot (max) och reservation
-  (min), ingen fast storlek. Ändra storlek = ändra en siffra.
-- Skapa och ta bort volymer är omedelbart.
-- Poolen kan växa och ska **kunna krympa och tömma en disk** (ZFS svaga punkt). Det kräver indirektion
-  i blockadresser från början.
-- Varje volym har egen nyckel, egna ögonblicksbilder och egna inställningar, däribland
-  **filnamnspolicy**.
+* The disk has one partition (plus EFI/boot). Inside is a **pool**.
+* The pool contains **volumes** (system, home, programs, user X). They have quota (max) and reservation
+(min), no fixed size. Resizing = changing a number.
+* Creating and deleting volumes is immediate.
+* The pool can grow and shall **be able to shrink and evacuate a disk** (ZFS's weak point). This requires indirection
+in block addresses from the start.
+* Each volume has its own key, its own snapshots and its own settings, including
+**filename policy**.
 
-## Filnamnspolicy per volym
+## Filename policy per volume
 
-Policyn är en egenskap hos volymen, satt när volymen skapas och lagrad i volymens metadata:
+The policy is a property of the volume, set when the volume is created and stored in the volume's metadata:
 
-| Volym | Standardpolicy |
-|---|---|
-| Hemvolym | Bevara skiftläge, jämför skiftlägesokänsligt (Unicode default case folding, språkoberoende), normalisera till NFC |
-| Linux-kompatibilitet | Skiftlägeskänslig, inga normaliseringar (byte-exakt, som Linux) |
-| Systemvolym | Bestämd av systemet (förslag: skiftlägeskänslig, NFC, bara giltig UTF-8) |
-| Utvecklingsvolym | Valbar när den skapas |
+|Volume|Default policy|
+|-|-|
+|Home volume|Preserve case, compare case-insensitively (Unicode default case folding, language-independent), normalize to NFC|
+|Linux compatibility|Case-sensitive, no normalizations (byte-exact, like Linux)|
+|System volume|Decided by the system (proposal: case-sensitive, NFC, valid UTF-8 only)|
+|Development volume|Selectable when created|
 
-Volymen lagrar **vilken Unicode-version och vilka regler** jämförelsen använder. En systemuppdatering
-med nyare Unicode får aldrig tyst ändra vilka befintliga namn som räknas som samma. Uppgradering av en
-volyms Unicode-version är en uttrycklig åtgärd som först kontrollerar att inga nya kollisioner uppstår.
+The volume stores **which Unicode version and which rules** the comparison uses. A system update
+with newer Unicode must never silently change which existing names count as the same. Upgrading a
+volume's Unicode version is an explicit action that first checks that no new collisions arise.
 
-## Krav på diskformatet från första skrivbara versionen
+## Requirements on the disk format from the first writable version
 
-Även när krypteringen är avstängd under utvecklingen (`alg = none`) ska formatet ha alla fält, så att
-filsystemet inte behöver byggas om när kryptering slås på.
+Even when encryption is disabled during development (`alg = none`), the format shall have all fields, so that
+the filesystem does not need to be rebuilt when encryption is turned on.
 
-**Superblock/överblock** (flera kopior i en ring, som ZFS uberblocks):
-formatversion, funktionsflaggor i tre klasser (kompatibla, skrivskyddat kompatibla, inkompatibla, som
-ext4), poolens UUID, senaste bekräftade transaktion (txg), pekare till rotträdet, checksumma.
+**Superblock** (multiple copies in a ring, like ZFS uberblocks):
+format version, feature flags in three classes (compatible, read-only compatible, incompatible, like
+ext4), the pool's UUID, latest committed transaction (txg), pointer to the root tree, checksum.
 
-**Autentisering av överblock och metadata: symmetrisk, inte signaturer.** DFS-metadata ändras hela
-tiden och skrivs bara av den som har nycklarna, så den autentiseras symmetriskt: AEAD-taggar i
-Merkle-trädet, AEAD-skyddade nyckelplatser och en MAC (HMAC-SHA-384) över överblocket med en nyckel ur
-nyckelhierarkin. Före upplåsning skyddar en checksumma (SHA-384) mot korruption. Ett asymmetriskt
-signerat överblock införs inte utan ett konkret motiverat behov:
+**Authentication of superblocks and metadata: symmetric, not signatures.** DFS metadata changes constantly
+and is written only by whoever holds the keys, so it is authenticated symmetrically: AEAD tags in
+the Merkle tree, AEAD-protected key slots and a MAC (HMAC-SHA-384) over the superblock with a key from
+the key hierarchy. Before unlocking, a checksum (SHA-384) protects against corruption. An asymmetrically
+signed superblock is not introduced without a concrete justified need:
 
-- En signatur vars publika nyckel ligger på samma disk bevisar ingenting, eftersom en angripare byter båda.
-- Förankras nyckeln i TPM kan disken inte flyttas till en annan dator.
-- Signering vid varje skrivning av överblocket kräver att den privata nyckeln finns tillgänglig hela
-  tiden, och SLH-DSA-256s är långsam att signera.
+* A signature whose public key resides on the same disk proves nothing, since an attacker replaces both.
+* If the key is anchored in TPM, the disk cannot be moved to another computer.
+* Signing on every write of the superblock requires the private key to be available all
+the time, and SLH-DSA-256s is slow to sign.
 
-SLH-DSA-SHA2-256s + ML-DSA-87 används för **signerade systemartefakter**: kärnbild, systemvolymens
-rothash, uppdateringar och kryptopolicy (BOOT.md, CRYPTO.md). Nyckelplatsområdet får ändå gott om
-plats (förslag: 64 KiB per kopia), så att fler platser och större PQ-objekt ryms utan nytt format.
+SLH-DSA-SHA2-256s + ML-DSA-87 is used for **signed system artifacts**: kernel image, the system volume's
+root hash, updates and crypto policy (BOOT.md, CRYPTO.md). The key slot area still receives plenty of
+room (proposal: 64 KiB per copy), so that more slots and larger PQ objects fit without a new format.
 
-**Blockpekare** (varje pekare till ett block):
+**Block pointer** (each pointer to a block):
 
-| Fält | Syfte |
-|---|---|
-| Fysisk adress (via indirektionstabell) | Möjliggör krympning och flytt |
-| Logisk och fysisk storlek | Komprimering |
-| `birth_txg` | Transaktion där blocket skrevs |
-| `alg_id` för kryptering, komprimering och checksumma | Krypto-agilitet |
-| `key_gen` | Vilken generation av volymnyckeln |
-| `salt` (192 bitar) | Färskt slumptal per transaktion, se nonce-regeln |
-| `nonce` (96 bitar) | Räknare inom transaktionen |
-| `tag` (128 bitar) | AEAD-tagg, eller checksumma när kryptering är av |
+|Field|Purpose|
+|-|-|
+|Physical address (via indirection table)|Enables shrinking and relocation|
+|Logical and physical size|Compression|
+|`birth\_txg`|Transaction in which the block was written|
+|`alg\_id` for encryption, compression and checksum|Crypto agility|
+|`key\_gen`|Which generation of the volume key|
+|`salt` (192 bits)|Fresh random number per transaction, see the nonce rule|
+|`nonce` (96 bits)|Counter within the transaction|
+|`tag` (128 bits)|AEAD tag, or checksum when encryption is off|
 
-Taggarna i föräldrapekarna bildar ett **Merkle-träd**: varje manipulation eller förväxling av block
-upptäcks vid läsning.
+The tags in parent pointers form a **Merkle tree**: every manipulation or swap of blocks
+is detected on read.
 
-**Transaktioner:** alla ändringar samlas i transaktionsgrupper (txg). En txg är bekräftad först när
-överblocket som pekar på den är skrivet och flushat. Skrivordning: data → metadata → flush →
-överblock → flush.
+**Transactions:** all changes are collected in transaction groups (txg). A txg is committed only once
+the superblock pointing to it is written and flushed. Write order: data → metadata → flush →
+superblock → flush.
 
-## Nonce-regeln (formell)
+## The nonce rule (formal)
 
-Invariant D2 i [SECURITY_MODEL.md](SECURITY_MODEL.md): *ett (nyckel, nonce)-par krypterar aldrig två
-olika klartexter.* Problemet granskningen pekade på är verkligt: en räknare som sparas på disken
-backar när en ögonblicksbild återställs, en volym klonas eller hela diskavbilden återställs från
-backup. Då återanvänds nonces, och med AES-GCM är det katastrofalt (autentiseringen kan förfalskas och
-klartext läcka).
+Invariant D2 in [SECURITY\_MODEL.md](SECURITY_MODEL.md): *a (key, nonce) pair never encrypts two
+different plaintexts.* The problem the review pointed out is real: a counter saved on disk
+goes backward when a snapshot is restored, a volume is cloned or the entire disk image is restored from
+backup. Then nonces are reused, and with AES-GCM that is catastrophic (authentication can be forged and
+plaintext can leak).
 
-**Konstruktion:**
+**Construction:**
 
-1. Varje gång en transaktionsgrupp öppnas dras ett nytt `salt` på 192 bitar från systemets
-   kryptografiska slumpgenerator. **Saltet läses aldrig från disk och härleds aldrig från något på disk.**
-2. Transaktionens undernyckel är `K_t = HKDF-SHA-384(volymnyckel[key_gen], salt, "DFS-block-v1" ‖ volym-UUID)`.
-3. Inom transaktionen är nonce en räknare i RAM som börjar på 0 och ökas för varje krypterat block.
-   Den sparas i blockpekaren men läses aldrig tillbaka för att välja nästa nonce.
-4. Associerad data (AAD) för varje block: volym-UUID, objekt-ID, logisk blockposition, `key_gen`,
-   `alg_id`, `birth_txg`. Ett block som flyttas till en annan plats eller volym går inte att avkryptera.
+1. Every time a transaction group is opened, a new `salt` of 192 bits is drawn from the system's
+cryptographic random number generator. **The salt is never read from disk and is never derived from anything on disk.**
+2. The transaction's subkey is `K\_t = HKDF-SHA-384(volume\_key\[key\_gen], salt, "DFS-block-v1" ‖ volume-UUID)`.
+3. Within the transaction, nonce is a counter in RAM starting at 0 and incremented for each encrypted block.
+It is saved in the block pointer but is never read back to choose the next nonce.
+4. Associated data (AAD) for each block: volume UUID, object ID, logical block position, `key\_gen`,
+`alg\_id`, `birth\_txg`. A block moved to another location or volume cannot be decrypted.
 
-**Varför det håller:** två krypteringar med samma (nyckel, nonce) kräver samma undernyckel, alltså samma
-salt. Salt dras färskt vid varje öppning av en transaktion, oavsett vad disken innehåller, så återställda
-ögonblicksbilder, kloner och återställda diskavbilder ger nya salt för alla nya skrivningar. Med 192
-bitars salt och högst 2^40 transaktioner under en volyms livstid är sannolikheten för en kollision
-ungefär 2^80 / 2^193 ≈ 2^-113. Inom en transaktion är räknaren unik per konstruktion.
+**Why it holds:** two encryptions with the same (key, nonce) require the same subkey, hence the same
+salt. Salt is drawn fresh at every opening of a transaction, regardless of what the disk contains, so restored
+snapshots, clones and restored disk images get new salts for all new writes. With 192-bit
+salt and at most 2^40 transactions during a volume's lifetime, the probability of a collision is
+roughly 2^80 / 2^193 ≈ 2^-113. Within a transaction, the counter is unique by construction.
 
-**Förutsättningar (skrivs ut, inte göms):**
+**Preconditions (stated explicitly, not hidden):**
 
-- Slumpgeneratorn måste vara bra: hårdvaru-RNG (RDRAND/RDSEED på x86, inbyggd RNG på Pi 5) blandad med
-  annan entropi. **Saknas tillräcklig entropi vägrar DFS skriva krypterat** hellre än att använda svaga
-  salt. v0.2:s TSC-reserv för KASLR räcker inte här.
-- **Virtuella maskiner:** återställs en VM från en ögonblicksbild av RAM kan slumpgeneratorns tillstånd
-  också vara kopierat. Slumpgeneratorn ska därför få ny entropi från hårdvaran vid varje ny txg, inte
-  bara vid start.
-- **Återspelning av hela disken:** en angripare som lägger tillbaka en gammal, äkta diskavbild får ett
-  äkta gammalt tillstånd. Det upptäcks inte av kryptering. Bara en räknare utanför disken (TPM NV-räknare)
-  kan upptäcka det, och den finns inte på Pi 5.
+* The random number generator must be good: hardware RNG (RDRAND/RDSEED on x86, built-in RNG on Pi 5) mixed with
+other entropy. **If sufficient entropy is lacking, DFS refuses to write encrypted** rather than using weak
+salts. v0.2's TSC fallback for KASLR is not enough here.
+* **Virtual machines:** if a VM is restored from a snapshot of RAM, the random number generator's state may
+also be copied. The random number generator shall therefore receive fresh entropy from hardware at every new txg, not
+only at boot.
+* **Full-disk replay:** an attacker who puts back an old, genuine disk image gets a
+genuine old state. That is not detected by encryption. Only a counter outside the disk (TPM NV counter)
+can detect that, and it does not exist on Pi 5.
 
-## AES-GCM eller AES-GCM-SIV
+## AES-GCM or AES-GCM-SIV
 
-| | AES-256-GCM | AES-256-GCM-SIV (RFC 8452) |
-|---|---|---|
-| Om nonce återanvänds | Katastrofalt: förfalskning möjlig, klartext kan läcka | Läcker bara att samma klartext skrevs två gånger med samma nonce |
-| Skrivning | Ett pass | Två pass över datan (långsammare skrivning, ska mätas) |
-| Läsning | Ett pass | Ett pass + kontroll |
-| Hårdvarustöd | AES-NI/ARMv8 Crypto + PCLMUL/PMULL | Samma |
-| Rust | `aes-gcm` (RustCrypto, aws-lc-rs) | `aes-gcm-siv` (RustCrypto) |
+||AES-256-GCM|AES-256-GCM-SIV (RFC 8452)|
+|-|-|-|
+|If nonce is reused|Catastrophic: forgery possible, plaintext can leak|Leaks only that the same plaintext was written twice with the same nonce|
+|Write|One pass|Two passes over the data (slower write, to be measured)|
+|Read|One pass|One pass + check|
+|Hardware support|AES-NI/ARMv8 Crypto + PCLMUL/PMULL|Same|
+|Rust|`aes-gcm` (RustCrypto, aws-lc-rs)|`aes-gcm-siv` (RustCrypto)|
 
-**Beslut (preliminärt):** nonce-regeln ovan är det som ger garantin, oavsett algoritm. GCM-SIV ger en
-extra säkerhetsmarginal om något i den kedjan går fel (bugg, dålig slump). Därför: **AES-256-GCM-SIV
-är förstahandsvalet**, under förutsättning att mätningar i DFS-prototypen visar att skrivprestandan är
-acceptabel på målhårdvaran (Pi 5 och en vanlig x86). Annars AES-256-GCM. Där AES-hårdvara saknas:
-XChaCha20-Poly1305 (192 bitars nonce). Valet ligger i `alg_id`, så det kan ändras utan nytt format.
+**Decision (preliminary):** the nonce rule above is what provides the guarantee, regardless of algorithm. GCM-SIV gives an
+extra safety margin if something in that chain goes wrong (bug, bad randomness). Therefore: **AES-256-GCM-SIV
+is the first choice**, provided that measurements in the DFS prototype show that write performance is
+acceptable on the target hardware (Pi 5 and a regular x86). Otherwise AES-256-GCM. Where AES hardware is missing:
+XChaCha20-Poly1305 (192-bit nonce). The choice resides in `alg\_id`, so it can be changed without a new format.
 
-## Övrig säkerhet
+## Other security
 
-- **Metadata krypteras också:** filnamn, storlekar, volymnamn.
-- **Nyckelhierarki:** se [CRYPTO.md](CRYPTO.md). Byta lösenord packar om en nyckel, inte disken.
-- **Nyckelbyte och omkryptering i bakgrunden:** ny `key_gen` används för alla nya skrivningar (CoW gör
-  det naturligt), ett bakgrundsjobb skriver om resten. Gamla generationer raderas först när inga block
-  använder dem.
-- **Krypto-radering:** att förstöra en volyms nycklar gör data oläsbar, **förutsatt att inga kopior av
-  nycklarna finns kvar** (gamla nyckelpaket, backuper, minnesdumpar).
-- **Ransomware:** ögonblicksbilder kan bara tas bort med en egen capability, med fördröjning (förslag:
-  7 dagar) och bekräftelse via säker väg (D4).
-- **Ögonblicksbilder är inte backup.** Inbyggd krypterad `send/receive` till extern disk eller annan maskin.
+* **Metadata is encrypted too:** filenames, sizes, volume names.
+* **Key hierarchy:** see [CRYPTO.md](CRYPTO.md). Changing password re-wraps a key, not the disk.
+* **Key rotation and re-encryption in the background:** new `key\_gen` is used for all new writes (CoW makes
+it natural), a background job rewrites the rest. Old generations are deleted only once no blocks
+use them.
+* **Crypto-erasure:** destroying a volume's keys renders data unreadable, **provided no copies of
+the keys remain** (old key packages, backups, memory dumps).
+* **Ransomware:** snapshots can be deleted only with a dedicated capability, with a delay (proposal:
+7 days) and confirmation via a secure path (D4).
+* **Snapshots are not backup.** Built-in encrypted `send/receive` to external disk or another machine.
 
-## Redundans
+## Redundancy
 
-**Grundprincip: kritisk metadata är alltid redundant.** Autentiserad kryptering och checksummor gör att
-DFS vägrar lämna ut ett block där en enda bit har ändrats (trasig sektor, bitröta). Det är rätt, men utan
-en extra kopia är blocket förlorat, och tappas ett metadatablock kan ett helt träd gå förlorat. Därför:
+**Core principle: critical metadata is always redundant.** Authenticated encryption and checksums make
+DFS refuse to hand out a block where even a single bit has changed (bad sector, bit rot). That is right, but without
+an extra copy the block is lost, and if a metadata block is lost an entire tree can be lost. Therefore:
 
-- Överblock, nyckelplatser och trädens metadata finns alltid i minst två kopior på skilda platser på
-  disken, oavsett andra inställningar (jämför ZFS ditto-block [7]).
-- Vid läsfel läses nästa kopia, och den trasiga lagas. Skrubbning gör samma sak för allt.
-- När ingen kopia finns ska felet ange vilken fil och vilket område som är skadat, så att filen kan
-  hämtas från en ögonblicksbild eller backup.
-- RAM-fel före krypteringen upptäcks inte: datan autentiseras som den ser ut i minnet.
+* Superblocks, key slots and tree metadata always exist in at least two copies in distinct locations on
+disk, regardless of other settings (compare ZFS ditto blocks \[7]).
+* On read error the next copy is read, and the broken one is repaired. Scrubbing does the same for everything.
+* When no copy exists, the error shall state which file and which region is damaged, so that the file can
+be retrieved from a snapshot or backup.
+* RAM errors before encryption are not detected: the data is authenticated as it looks in memory.
 
-**Framtida tillval** (inte i första versionen): extra kopior av data på samma disk, spegling till en
-annan disk, paritet (t.ex. Reed-Solomon). Kopior på samma disk skyddar inte mot att disken går sönder,
-och ingen av dem är backup.
+**Future options** (not in the first version): extra copies of data on the same disk, mirroring to
+another disk, parity (e.g. Reed-Solomon). Copies on the same disk do not protect against the disk failing,
+and none of them is backup.
 
-## Återställning utan Disruption OS
+## Recovery without Toren OS
 
-Princip 1 kräver att användaren kan läsa sin data även om projektet dör:
+Principle 1 requires that the user can read their data even if the project dies:
 
-- **Formatet och nyckelhierarkin dokumenteras öppet** (det här dokumentet blir en fullständig
-  formatspecifikation när formatet fryses för v1).
-- **`dfs-recovery`:** fristående program (Rust, `std`) för Linux, Windows och macOS. Läser en volym
-  (skrivskyddat) med återställningsnyckeln eller lösenordet och kopierar ut filer till en vanlig katalog.
-  Ska vara klart och testat **innan** någon krypterad användardata skapas (före v0.8).
-- Testvektorer i repot: små DFS-avbilder med känd nyckel och känt innehåll, som `dfs-recovery` måste
-  kunna läsa i varje version.
+* **The format and key hierarchy are openly documented** (this document becomes a complete
+format specification when the format is frozen for v1).
+* **`dfs-recovery`:** standalone program (Rust, `std`) for Linux, Windows and macOS. Reads a volume
+(read-only) with the recovery key or password and copies out files to a regular directory.
+Shall be finished and tested **before** any encrypted user data is created (before v0.8).
+* Test vectors in the repo: small DFS images with known key and known content, which `dfs-recovery` must
+be able to read in every version.
 
-## Slitage på flash och hårddiskar (avvägningar)
+## Wear on flash and hard drives (trade-offs)
 
-Mål: DFS ska fungera bra på både SSD/NVMe/SD-kort och vanliga hårddiskar, utan att slita ut flash i
-onödan. Ärligt om vad CoW kostar:
+Goal: DFS shall work well on both SSD/NVMe/SD cards and regular hard drives, without wearing out flash
+unnecessarily. Honestly about what CoW costs:
 
-- **Det vandrande trädet.** CoW skriver aldrig över ett block. Ändras ett block får det en ny plats,
-  så föräldern får en ny pekare och måste också skrivas om, hela vägen upp till roten. En ensam
-  ändring på 4 KiB i ett träd med fyra nivåer kan, om den bekräftas ensam, ge ett datablock plus fyra
-  metadatablock i två kopior: ungefär nio gånger så mycket skrivet som användaren skrev. Det är den
-  största risken för skrivförstärkning i en CoW-design.
-- **Motmedel:**
-  1. Transaktionsgrupper samlar många ändringar under några sekunder. Delade vägar i trädet skrivs
-     en gång per transaktion, inte en gång per ändring.
-  2. Avsiktsloggen (nedan) gör att `fsync` inte tvingar fram en hel transaktion.
-  3. Stora noder och sammanhängande utsträckningar (extents), justerade till blockstorleken.
-  4. **TRIM/discard** för block som inte längre används. Fördröjs tills inget giltigt överblock i
-     ringen pekar på dem, eftersom äldre transaktioner behövs för återställning efter avbrott.
-  5. Dubbla kopior av metadata (Redundans) fördubblar metadataskrivningarna. Det är en medveten
-     kostnad för att inte förlora hela träd på en trasig sektor.
-- **Mäts, lovas inte.** Testdisken räknar byte till enheten per byte användardata
-  (skrivförstärkning), och testerna har en budget för den, på samma sätt som kärnans storlek.
-  Uppmätt i B-trädet (december 2026), slumpade ändringar av 72 byte (nyckel + värde) i ett träd med
-  5 000 poster: **1 ändring per transaktion ≈ 455x, 10 ≈ 218x, 100 ≈ 108x, 1 000 ≈ 25x** (med
-  17 byte stora nycklar sedan steg 7a; med 8 byte var det 210x, 102x och 22x). Det är
-  värsta fallet: pyttesmå poster utspridda över hela trädet, varje ändrad nod 4 KiB i två kopior,
-  plus 8 KiB överblock per transaktion. Siffrorna visar varför transaktionsgrupper och
-  avsiktsloggen är avgörande, och att små slumpade skrivningar (databaser) ska gå till en fil där
-  CoW kan stängas av. Fildata i stora block får mycket lägre förstärkning: värden om 128 KiB i
-  egna datablock gav 1,18x med ett värde per transaktion och 1,005x med 64 (steg 7a).
-- **Jämförelse:** ext4 skriver metadata två gånger (journal och plats). F2FS är byggt för flash och
-  skriver minst vid små slumpade skrivningar, och DFS kommer inte att slå det där. För databaser och
-  VM-avbilder kan CoW stängas av per fil (nedan).
-- **Storleksordning:** en Samsung 990 Pro 1 TB är klassad för 600 TB skrivet (TBW) [8], ungefär
-  20 GB om dagen i 80 år. Slitaget är verkligt och ska hållas nere, men det är inte så att ett
-  CoW-filsystem slår ut en modern SSD i förtid vid vanlig användning. SD-kort tål betydligt mindre.
-- **Hårddiskar:** där är fragmentering problemet, inte slitage. CoW sprider ändrade block, och varje
-  hopp kostar en sökning (millisekunder). Allokatorn ska därför skriva varje transaktion
-  sekventiellt, hålla en fils block nära varandra och flytta ihop fragmenterade filer i bakgrunden.
-  Defragmentering skriver om data, så den görs bara på roterande enheter, aldrig på flash.
-  Enhetstypen (roterande eller flash) väljer allokeringspolicy och kan sättas för hand.
+* **The wandering tree.** CoW never overwrites a block. If a block is modified it gets a new location,
+so the parent gets a new pointer and must also be rewritten, all the way up to the root. A single
+4 KiB change in a four-level tree can, if committed alone, result in one data block plus four
+metadata blocks in two copies: roughly nine times as much written as the user wrote. That is the
+biggest risk of write amplification in a CoW design.
+* **Countermeasures:**
 
-## Hastighet
+  1. Transaction groups collect many changes over a few seconds. Shared paths in the tree are written
+once per transaction, not once per change.
+  2. The intent log (below) means `fsync` does not force an entire transaction.
+  3. Large nodes and contiguous extents, aligned to the block size.
+  4. **TRIM/discard** for blocks no longer in use. Delayed until no valid superblock in
+the ring points to them, since older transactions are needed for recovery after interruption.
+  5. Double copies of metadata (Redundancy) double metadata writes. That is a deliberate
+cost in order not to lose entire trees on a bad sector.
+* **Measured, not promised.** The test disk counts bytes to the device per byte of user data
+(write amplification), and the tests have a budget for it, in the same way as the kernel's size.
+Measured in the B-tree (December 2026), random changes of 72 bytes (key + value) in a tree with
+5,000 entries: **1 change per transaction ≈ 455x, 10 ≈ 218x, 100 ≈ 108x, 1,000 ≈ 25x** (with
+17-byte keys since step 7a; with 8 bytes it was 210x, 102x and 22x). That is the
+worst case: tiny entries scattered across the entire tree, each modified node 4 KiB in two copies,
+plus 8 KiB superblocks per transaction. The numbers show why transaction groups and
+the intent log are crucial, and that small random writes (databases) should go to a file where
+CoW can be disabled. File data in large blocks gets much lower amplification: 128 KiB values in
+dedicated data blocks gave 1.18x with one value per transaction and 1.005x with 64 (step 7a).
+* **Comparison:** ext4 writes metadata twice (journal and in-place). F2FS is built for flash and
+writes the least on small random writes, and DFS will not beat it there. For databases and
+VM images, CoW can be disabled per file (below).
+* **Order of magnitude:** a Samsung 990 Pro 1 TB is rated for 600 TB written (TBW) \[8], roughly
+20 GB a day for 80 years. Wear is real and shall be kept down, but it is not the case that a
+CoW filesystem wears out a modern SSD prematurely in normal use. SD cards endure considerably less.
+* **Hard drives:** there fragmentation is the problem, not wear. CoW scatters modified blocks, and every
+jump costs a seek (milliseconds). The allocator shall therefore write each transaction
+sequentially, keep a file's blocks close together and coalesce fragmented files in the background.
+Defragmentation rewrites data, so it is done only on rotational devices, never on flash.
+The device type (rotational or flash) selects the allocation policy and can be set manually.
 
-- CoW fragmenterar vid slumpvisa skrivningar (databaser, VM-avbilder): CoW kan stängas av per fil eller
-  volym (då gäller inte ögonblicksbilder för den filen fullt ut, och det ska synas).
-- **Avsiktslogg** (som ZFS ZIL) för snabb `fsync`. Loggen krypteras med samma nonce-regel.
-- **Komprimering** (LZ4 standard, zstd valbart) gör ofta skrivningar snabbare.
-- **Asynkron I/O** via delade köer (se [IPC.md](IPC.md)), byggt för NVMe:s många köer.
-- **Cache** (ARC-liknande), delad med program via minnes-capabilities.
+## Speed
 
-## Indexering
+* CoW fragments on random writes (databases, VM images): CoW can be disabled per file or
+volume (then snapshots do not apply fully to that file, and that shall be visible).
+* **Intent log** (like ZFS ZIL) for fast `fsync`. The log is encrypted with the same nonce rule.
+* **Compression** (LZ4 default, zstd optional) often makes writes faster.
+* **Asynchronous I/O** via shared queues (see [IPC.md](IPC.md)), built for NVMe's many queues.
+* **Cache** (ARC-like), shared with programs via memory capabilities.
 
-1. **Filsystemets uppslag** (sökväg → fil) går via B-träd och behöver inget extra index.
-2. **Sökindex** (innehåll, taggar) är en tjänst i användarläge:
-   - Filsystemet för en **ändringsjournal** så att indexeraren aldrig behöver skanna om.
-   - **Indexet för en krypterad volym lagras i samma volym**, annars läcker indexet.
-   - **Filtolkarna kör i sandlåda** med capability bara till filen de tolkar.
-   - Indexet ser bara det användaren gett det capability till.
+## Indexing
 
-## Annat
+1. **Filesystem lookup** (path → file) goes via B-trees and needs no extra index.
+2. **Search index** (content, tags) is a service in user mode:
 
-- **Strömavbrott:** filsystemet är efter omstart i den senast bekräftade transaktionen, *förutsatt* att
-  disken respekterar flush/FUA och skrivordningen. Testas med simulerade avbrott (se
-  [TESTING.md](TESTING.md)).
-- **Skrubbning:** läs och verifiera allt periodiskt, laga från en redundant kopia om det finns.
-- **TRIM** på krypterad disk visar vilka block som är lediga. Accepterat läckage, dokumenterat.
-- **SD-kort på Pi 5** är långsamt och slits. Rekommendera NVMe.
+   * The filesystem maintains a **change journal** so that the indexer never needs to rescan.
+   * **The index for an encrypted volume is stored in the same volume**, otherwise the index leaks.
+   * **File parsers run sandboxed** with capability only to the file they parse.
+   * The index sees only what the user has given it capability to.
 
-## Byggordning för DFS-biblioteket
+## Other
 
-1. Format v0 med alla fält ovan, `alg = none`, CoW, transaktioner, checksummor. Simulering av
-   strömavbrott från första dagen.
-2. Volymer, kvoter, ögonblicksbilder.
-3. Kryptering (nonce-regeln, nyckelhierarki), `dfs-recovery`.
-4. Komprimering, avsiktslogg, ändringsjournal.
-5. Send/receive, krympning av pool, omkryptering i bakgrunden.
+* **Power loss:** the filesystem is after reboot in the latest committed transaction, *provided* that
+the disk respects flush/FUA and the write order. Tested with simulated interruptions (see
+[TESTING.md](TESTING.md)).
+* **Scrubbing:** read and verify everything periodically, repair from a redundant copy if available.
+* **TRIM** on encrypted disk reveals which blocks are free. Accepted leakage, documented.
+* **SD cards on Pi 5** are slow and wear out. Recommend NVMe.
 
-## Öppna frågor
+## Build order for the DFS library
 
-- ~~Ska blockpekaren bära hela saltet eller en referens till en salttabell per txg?~~ Besvarad i
-  format v0: hela saltet ligger i pekaren (se [DFS_FORMAT.md](DFS_FORMAT.md)).
-- Spegling/RAID: när spegling och paritet kommer, bara spegling först? (Förslag: ja. RAID5/6 är där
-  btrfs har haft mest problem.)
-- Fryses formatet till v1 när DFS integreras (v0.8) eller senare?
+1. Format v0 with all fields above, `alg = none`, CoW, transactions, checksums. Simulation of
+power loss from day one.
+2. Volumes, quotas, snapshots.
+3. Encryption (nonce rule, key hierarchy), `dfs-recovery`.
+4. Compression, intent log, change journal.
+5. Send/receive, pool shrinking, re-encryption in the background.
 
-## Källor
+## Open questions
+
+* ~~Should the block pointer carry the entire salt or a reference to a per-txg salt table?~~ Answered in
+format v0: the entire salt resides in the pointer (see [DFS\_FORMAT.md](DFS_FORMAT.md)).
+* Mirroring/RAID: when mirroring and parity arrive, mirroring only at first? (Proposal: yes. RAID5/6 is where
+btrfs has had the most trouble.)
+* Is the format frozen to v1 when DFS is integrated (v0.8) or later?
+
+## Sources
 
 1. btrfs status, https://btrfs.readthedocs.io/en/latest/Status.html
-2. The Register om bcachefs som DKMS (sep 2025), https://www.theregister.com/2025/09/25/bcachefs_dkms_modules/ , https://linuxiac.com/linux-kernel-6-18-to-ship-without-bcachefs/
+2. The Register on bcachefs as DKMS (Sep 2025), https://www.theregister.com/2025/09/25/bcachefs\_dkms\_modules/ , https://linuxiac.com/linux-kernel-6-18-to-ship-without-bcachefs/
 3. Wikipedia, ReFS, https://en.wikipedia.org/wiki/ReFS
-4. Microsoft, "Announcing ReFS Boot for Windows Server Insiders" (feb 2026), https://techcommunity.microsoft.com/blog/WindowsServerNewsandBestPractices/announcing-refs-boot-for-windows-server-insiders/4496592
+4. Microsoft, "Announcing ReFS Boot for Windows Server Insiders" (Feb 2026), https://techcommunity.microsoft.com/blog/WindowsServerNewsandBestPractices/announcing-refs-boot-for-windows-server-insiders/4496592
 5. RedoxFS, https://docs.rs/crate/redoxfs/latest
 6. RFC 8452, AES-GCM-SIV, https://www.rfc-editor.org/rfc/rfc8452
-7. OpenZFS, `zfsprops(7)`, `copies` och `redundant_metadata`, https://man.freebsd.org/zfsprops
-8. Samsung, 990 PRO datablad (TBW per kapacitet), https://download.semiconductor.samsung.com/resources/data-sheet/Samsung_NVMe_SSD_990_PRO_Datasheet_Rev.1.0_10129514072296.pdf
+7. OpenZFS, `zfsprops(7)`, `copies` and `redundant\_metadata`, https://man.freebsd.org/zfsprops
+8. Samsung, 990 PRO datasheet (TBW per capacity), https://download.semiconductor.samsung.com/resources/data-sheet/Samsung\_NVMe\_SSD\_990\_PRO\_Datasheet\_Rev.1.0\_10129514072296.pdf
+
