@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tfs::dev::MemDevice;
-use tfs::fs::{Fs, FsError, ObjKind, ROOT_OBJ};
+use tfs::fs::{Fs, FsError, ObjKind, ROOT_OBJ, SALT_SIZE, VolId};
 
 #[derive(Debug, Arbitrary)]
 enum Name {
@@ -52,6 +52,19 @@ struct Input {
 
 const POOL: [u8; 16] = [7; 16];
 const DEV: [u8; 16] = [8; 16];
+
+/// The volume every test uses: the first one created in the pool.
+const V: VolId = VolId(1);
+/// The volume's name-hash salt (tests only; a real one is random).
+const SALT: [u8; SALT_SIZE] = [0x5a; SALT_SIZE];
+
+/// A pool with one volume (number 1), committed.
+fn mkfs(dev: MemDevice, trim: bool) -> Result<Fs<MemDevice>, FsError> {
+    let mut fs = Fs::create(dev, POOL, DEV, trim)?;
+    assert_eq!(fs.create_volume(b"vol", [9; 16], SALT)?, V);
+    fs.commit()?;
+    Ok(fs)
+}
 const BLOCKS: u64 = 384;
 
 /// Sökväg → (objekt, katalog?, nlink, storlek).
@@ -62,17 +75,17 @@ fn walk(fs: &mut Fs<MemDevice>) -> Snap {
     let mut snap = Snap::new();
     let mut links: BTreeMap<u64, u32> = BTreeMap::new();
     let mut seen_dirs = vec![ROOT_OBJ];
-    assert_eq!(fs.parent(ROOT_OBJ).expect("parent"), ROOT_OBJ);
+    assert_eq!(fs.parent(V, ROOT_OBJ).expect("parent"), ROOT_OBJ);
     let mut stack = vec![(Vec::new(), ROOT_OBJ)];
     while let Some((path, dir)) = stack.pop() {
-        let entries = fs.read_dir(dir).expect("read_dir");
+        let entries = fs.read_dir(V, dir).expect("read_dir");
         for e in entries {
             let found = fs
-                .lookup(dir, &e.name)
+                .lookup(V, dir, &e.name)
                 .expect("lookup")
                 .expect("listad post saknas");
             assert_eq!((found.obj, found.kind), (e.obj, e.kind));
-            let ino = fs.stat(e.obj).expect("stat");
+            let ino = fs.stat(V, e.obj).expect("stat");
             assert_eq!(ino.kind, e.kind);
             let mut p = path.clone();
             p.push(b'/');
@@ -86,7 +99,7 @@ fn walk(fs: &mut Fs<MemDevice>) -> Snap {
                     );
                     seen_dirs.push(e.obj);
                     assert_eq!(ino.nlink, 1);
-                    assert_eq!(fs.parent(e.obj).expect("parent"), dir);
+                    assert_eq!(fs.parent(V, e.obj).expect("parent"), dir);
                     stack.push((p.clone(), e.obj));
                 }
                 ObjKind::File => *links.entry(e.obj).or_default() += 1,
@@ -95,7 +108,7 @@ fn walk(fs: &mut Fs<MemDevice>) -> Snap {
         }
     }
     for (f, n) in links {
-        assert_eq!(fs.stat(f).expect("stat").nlink, n, "nlink för {f}");
+        assert_eq!(fs.stat(V, f).expect("stat").nlink, n, "nlink för {f}");
     }
     snap
 }
@@ -105,7 +118,7 @@ fn pick(v: &[u64], i: u8) -> u64 {
 }
 
 fuzz_target!(|input: Input| {
-    let mut fs = Fs::create(MemDevice::new(BLOCKS), POOL, DEV, input.trim).expect("create");
+    let mut fs = mkfs(MemDevice::new(BLOCKS), input.trim).expect("create");
     let mut committed = walk(&mut fs);
     let mut snap = committed.clone();
     for op in input.ops.iter().take(150) {
@@ -114,31 +127,33 @@ fuzz_target!(|input: Input| {
             .collect();
         let files: Vec<u64> = snap.values().filter(|v| !v.1).map(|v| v.0).collect();
         let r: Result<(), FsError> = match op {
-            Op::Mkdir(d, n) => fs.mkdir(pick(&dirs, *d), &n.bytes()).map(|_| ()),
-            Op::Create(d, n) => fs.create_at(pick(&dirs, *d), &n.bytes(), None).map(|_| ()),
+            Op::Mkdir(d, n) => fs.mkdir(V, pick(&dirs, *d), &n.bytes()).map(|_| ()),
+            Op::Create(d, n) => fs
+                .create_at(V, pick(&dirs, *d), &n.bytes(), None)
+                .map(|_| ()),
             Op::Link(d, n, f) => {
                 if files.is_empty() {
                     continue;
                 }
-                fs.link(pick(&dirs, *d), &n.bytes(), pick(&files, *f))
+                fs.link(V, pick(&dirs, *d), &n.bytes(), pick(&files, *f))
             }
-            Op::Unlink(d, n) => fs.unlink(pick(&dirs, *d), &n.bytes()),
-            Op::Rmdir(d, n) => fs.rmdir(pick(&dirs, *d), &n.bytes()),
+            Op::Unlink(d, n) => fs.unlink(V, pick(&dirs, *d), &n.bytes()),
+            Op::Rmdir(d, n) => fs.rmdir(V, pick(&dirs, *d), &n.bytes()),
             Op::Rename(a, b, c, e) => {
-                fs.rename(pick(&dirs, *a), &b.bytes(), pick(&dirs, *c), &e.bytes())
+                fs.rename(V, pick(&dirs, *a), &b.bytes(), pick(&dirs, *c), &e.bytes())
             }
             Op::Write(f, len) => {
                 if files.is_empty() {
                     continue;
                 }
                 let f = pick(&files, *f);
-                let size = fs.stat(f).expect("stat").size;
-                fs.write(f, size, &vec![0x5a; *len as usize % 9000 + 1])
+                let size = fs.stat(V, f).expect("stat").size;
+                fs.write(V, f, size, &vec![0x5a; *len as usize % 9000 + 1])
             }
             Op::Resolve(path) => {
-                let r = fs.resolve(path);
+                let r = fs.resolve(V, path);
                 if let Ok(obj) = r {
-                    fs.stat(obj).expect("resolve gav ett objekt utan inod");
+                    fs.stat(V, obj).expect("resolve gav ett objekt utan inod");
                 }
                 continue;
             }

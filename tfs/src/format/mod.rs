@@ -36,7 +36,7 @@ pub const BLOCK_SIZE_LOG2: u8 = 12;
 /// Formatets huvudversion. 0 = under utveckling, ingen kompatibilitet utlovas.
 pub const FORMAT_MAJOR: u16 = 0;
 /// Formatets underversion. Ökas vid varje ändring av formatet medan huvudversionen är 0.
-pub const FORMAT_MINOR: u16 = 6;
+pub const FORMAT_MINOR: u16 = 7;
 
 /// Storlek på en SHA-384-summa i byte.
 pub const SHA384_LEN: usize = 48;

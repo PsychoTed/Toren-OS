@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use tfs::dev::MemDevice;
-use tfs::fs::{Fs, FsError};
+use tfs::fs::{Fs, FsError, SALT_SIZE, VolId};
 
 #[derive(Debug, Arbitrary)]
 enum Op {
@@ -48,6 +48,19 @@ struct Input {
 
 const POOL: [u8; 16] = [7; 16];
 const DEV: [u8; 16] = [8; 16];
+
+/// The volume every test uses: the first one created in the pool.
+const V: VolId = VolId(1);
+/// The volume's name-hash salt (tests only; a real one is random).
+const SALT: [u8; SALT_SIZE] = [0x5a; SALT_SIZE];
+
+/// A pool with one volume (number 1), committed.
+fn mkfs(dev: MemDevice, trim: bool) -> Result<Fs<MemDevice>, FsError> {
+    let mut fs = Fs::create(dev, POOL, DEV, trim)?;
+    assert_eq!(fs.create_volume(b"vol", [9; 16], SALT)?, V);
+    fs.commit()?;
+    Ok(fs)
+}
 const BLOCKS: u64 = 512;
 /// Positioner inom 1 MiB: flera stycken även med 128 KiB.
 const SPAN: u32 = 1 << 20;
@@ -56,8 +69,8 @@ type Model = BTreeMap<u64, Vec<u8>>;
 
 fn same(fs: &mut Fs<MemDevice>, m: &Model) {
     for (&f, want) in m {
-        assert_eq!(fs.stat(f).expect("stat").size, want.len() as u64);
-        let got = fs.read(f, 0, want.len()).expect("read");
+        assert_eq!(fs.stat(V, f).expect("stat").size, want.len() as u64);
+        let got = fs.read(V, f, 0, want.len()).expect("read");
         assert!(got == *want, "fil {f} skiljer sig från modellen");
     }
 }
@@ -67,12 +80,12 @@ fn pick(m: &Model, i: u8) -> Option<u64> {
 }
 
 fuzz_target!(|input: Input| {
-    let mut fs = Fs::create(MemDevice::new(BLOCKS), POOL, DEV, input.trim).expect("create");
+    let mut fs = mkfs(MemDevice::new(BLOCKS), input.trim).expect("create");
     let mut m = Model::new();
     let mut committed = m.clone();
     for op in input.ops.iter().take(200) {
         let r: Result<(), FsError> = match *op {
-            Op::Create { log2 } => fs.create_file(Some(12 + log2 % 6)).map(|f| {
+            Op::Create { log2 } => fs.create_file(V, Some(12 + log2 % 6)).map(|f| {
                 m.insert(f, Vec::new());
             }),
             Op::Write {
@@ -90,18 +103,18 @@ fuzz_target!(|input: Input| {
                     c.resize(end, 0);
                 }
                 c[pos as usize..end].copy_from_slice(&d);
-                fs.write(f, pos as u64, &d)
+                fs.write(V, f, pos as u64, &d)
             }
             Op::Truncate { file, size } => {
                 let Some(f) = pick(&m, file) else { continue };
                 let size = size % SPAN;
                 m.get_mut(&f).unwrap().resize(size as usize, 0);
-                fs.truncate(f, size as u64)
+                fs.truncate(V, f, size as u64)
             }
             Op::Read { file, pos, len } => {
                 let Some(f) = pick(&m, file) else { continue };
                 let (pos, len) = (pos % SPAN, len % SPAN);
-                let got = fs.read(f, pos as u64, len as usize).expect("read");
+                let got = fs.read(V, f, pos as u64, len as usize).expect("read");
                 let c = &m[&f];
                 let s = (pos as usize).min(c.len());
                 let e = (pos as usize + len as usize).min(c.len());
@@ -111,7 +124,7 @@ fuzz_target!(|input: Input| {
             Op::Remove { file } => {
                 let Some(f) = pick(&m, file) else { continue };
                 m.remove(&f);
-                fs.remove_object(f)
+                fs.remove_object(V, f)
             }
             Op::Commit => fs.commit().map(|_| committed = m.clone()),
             Op::Reopen => {

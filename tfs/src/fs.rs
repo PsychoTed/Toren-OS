@@ -19,22 +19,27 @@
 //! metadata och bra sekventiell skrivning, men en liten skrivning mitt i ett stort stycke skriver
 //! om hela stycket. Filer med många små slumpade skrivningar (databaser) bör få små stycken.
 //!
-//! **Kataloger:** en post per namn, i en hink med nyckeln `(dir, 3, hash(namn))`. Hashen är de
-//! första 8 byte av SHA-384 över namnet: att hitta två namn med samma hash kräver i praktiken
-//! 2^64 försök även för den som väljer namnen, så hinkar med fler än en post förekommer i stort
-//! sett aldrig, men formatet klarar dem (så många som ryms i ett lövvärde). Namn jämförs
-//! byte för byte (namnpolicy 0, som Linux); andra policyer per volym kommer med volymerna.
+//! **Kataloger:** en post per namn, i en hink med nyckeln `(dir, 3, hash(namn))`. The hash is
+//! the first 8 bytes of SHA-384 over the volume's secret salt followed by the name, so nobody
+//! without the salt can search for colliding names; buckets with more than one entry hardly ever
+//! occur, but the format handles them (as many as fit in a leaf value). Names are compared byte
+//! for byte (name policy 0, like Linux), and the policy is a property of the volume.
+//!
+//! **Volumes (step 8b):** the pool's tree holds the volume table (`(0, 0, 0)` pool super entry,
+//! `(vol, 1, 0)` record, `(vol, 2, 0)` subtree), and each volume's file system lies in its
+//! subtree with the keys above. Every operation names its volume ([`VolId`]).
 //!
 //! Inga tider hämtas från någon klocka: anroparen sätter tiden med [`Fs::set_time`], så att
 //! biblioteket fungerar likadant i kärnan, på Linux och i tester.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::dev::BlockDevice;
 use crate::format::{Uuid, sha384};
-use crate::tree::{Key, MAX_DATA, MAX_VALUE, Tree, TreeError, TreeOpenReport};
+use crate::tree::{Key, MAX_DATA, MAX_VALUE, Subtree, Tree, TreeError, TreeOpenReport};
 
 /// Objektnummer för filsystemets egen metadata.
 pub const META_OBJ: u64 = 0;
@@ -147,6 +152,15 @@ pub enum FsError {
     InvalidDirent {
         /// Katalogens objektnummer.
         dir: u64,
+    },
+    /// No volume with that number.
+    NoSuchVolume,
+    /// A volume with that name already exists.
+    VolumeExists,
+    /// A volume's record or super entry violates the format, or its subtree is missing.
+    InvalidVolume {
+        /// The volume.
+        vol: VolId,
     },
 }
 
@@ -263,9 +277,17 @@ fn parent_key(dir: u64) -> Key {
     Key::new(dir, KIND_PARENT, 0)
 }
 
-/// Namnets hash: de första 8 byte (LE) av SHA-384 över namnet.
-pub fn name_hash(name: &[u8]) -> u64 {
-    let h = sha384(name);
+/// Size of a volume's secret name-hash salt.
+pub const SALT_SIZE: usize = 32;
+
+/// A name's hash in a volume: the first 8 bytes (LE) of SHA-384 over the volume's secret salt
+/// followed by the name. Without the salt, nobody can search for names that collide in a
+/// shared directory (which would block a name with `BucketFull`).
+pub fn name_hash(salt: &[u8; SALT_SIZE], name: &[u8]) -> u64 {
+    let mut buf = Vec::with_capacity(SALT_SIZE + name.len());
+    buf.extend_from_slice(salt);
+    buf.extend_from_slice(name);
+    let h = sha384(&buf);
     u64::from_le_bytes(h[0..8].try_into().expect("8 byte"))
 }
 
@@ -307,13 +329,13 @@ fn encode_bucket(entries: &[DirEntry]) -> Vec<u8> {
 }
 
 /// Avkodar och validerar en hink med nyckeln `hash`. `None` om den bryter mot formatet.
-fn decode_bucket(b: &[u8], hash: u64) -> Option<Vec<DirEntry>> {
-    decode_bucket_with(b, hash, name_hash)
+fn decode_bucket(b: &[u8], hash: u64, salt: &[u8; SALT_SIZE]) -> Option<Vec<DirEntry>> {
+    decode_bucket_with(b, hash, &|n| name_hash(salt, n))
 }
 
 /// Som [`decode_bucket`] med en valfri hashfunktion (enhetstesterna använder en konstant hash
 /// för att pröva hinkar med flera poster, som riktiga namn i praktiken aldrig ger).
-fn decode_bucket_with(b: &[u8], hash: u64, hasher: fn(&[u8]) -> u64) -> Option<Vec<DirEntry>> {
+fn decode_bucket_with(b: &[u8], hash: u64, hasher: &dyn Fn(&[u8]) -> u64) -> Option<Vec<DirEntry>> {
     let mut out: Vec<DirEntry> = Vec::new();
     let mut i = 0;
     while i < b.len() {
@@ -349,7 +371,6 @@ fn encode_meta(next_obj: u64) -> [u8; META_SIZE] {
     let mut b = [0u8; META_SIZE];
     b[0..8].copy_from_slice(&META_MAGIC);
     b[8..10].copy_from_slice(&META_VERSION.to_le_bytes());
-    b[10] = NAME_POLICY_BYTES;
     b[16..24].copy_from_slice(&next_obj.to_le_bytes());
     b
 }
@@ -358,8 +379,7 @@ fn decode_meta(b: &[u8]) -> Option<u64> {
     if b.len() != META_SIZE
         || b[0..8] != META_MAGIC
         || b[8..10] != META_VERSION.to_le_bytes()
-        || b[10] != NAME_POLICY_BYTES
-        || b[11..16].iter().any(|&x| x != 0)
+        || b[10..16].iter().any(|&x| x != 0)
         || b[24..].iter().any(|&x| x != 0)
     {
         return None;
@@ -368,54 +388,282 @@ fn decode_meta(b: &[u8]) -> Option<u64> {
     (next >= FIRST_OBJ).then_some(next)
 }
 
-/// Ett filsystem i en pool. Äger trädet.
+/// A volume's number in the pool, from 1. Numbers are never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VolId(pub u64);
+
+/// A volume as listed by [`Fs::volumes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeInfo {
+    /// The volume's number.
+    pub id: VolId,
+    /// The volume's name (same rules as file names).
+    pub name: Vec<u8>,
+    /// The volume's UUID.
+    pub uuid: Uuid,
+    /// Name policy (only [`NAME_POLICY_BYTES`] exists).
+    pub name_policy: u8,
+}
+
+const POOL_META_KEY: Key = Key::new(0, 0, 0);
+const POOL_META_MAGIC: [u8; 8] = *b"TFS-VOLS";
+const POOL_META_VERSION: u16 = 1;
+const POOL_META_SIZE: usize = 32;
+/// Kind in the pool's tree: a volume's record `(vol, 1, 0)`.
+pub const KIND_VOL_RECORD: u8 = 1;
+/// Kind in the pool's tree: a volume's subtree `(vol, 2, 0)`.
+pub const KIND_VOL_ROOT: u8 = 2;
+const VOL_RECORD_VERSION: u8 = 1;
+const VOL_RECORD_HDR: usize = 64;
+
+fn encode_pool_meta(next_vol: u64) -> [u8; POOL_META_SIZE] {
+    let mut b = [0u8; POOL_META_SIZE];
+    b[0..8].copy_from_slice(&POOL_META_MAGIC);
+    b[8..10].copy_from_slice(&POOL_META_VERSION.to_le_bytes());
+    b[16..24].copy_from_slice(&next_vol.to_le_bytes());
+    b
+}
+
+fn decode_pool_meta(b: &[u8]) -> Option<u64> {
+    if b.len() != POOL_META_SIZE
+        || b[0..8] != POOL_META_MAGIC
+        || b[8..10] != POOL_META_VERSION.to_le_bytes()
+        || b[10..16].iter().any(|&x| x != 0)
+        || b[24..].iter().any(|&x| x != 0)
+    {
+        return None;
+    }
+    let next = u64::from_le_bytes(b[16..24].try_into().ok()?);
+    (next >= 1).then_some(next)
+}
+
+fn vol_record_key(v: VolId) -> Key {
+    Key::new(v.0, KIND_VOL_RECORD, 0)
+}
+
+fn vol_root_key(v: VolId) -> Key {
+    Key::new(v.0, KIND_VOL_ROOT, 0)
+}
+
+/// A volume's record: version, name policy, name length, UUID, salt, name.
+fn encode_vol_record(name: &[u8], uuid: &Uuid, salt: &[u8; SALT_SIZE], policy: u8) -> Vec<u8> {
+    let mut b = vec![0u8; VOL_RECORD_HDR];
+    b[0] = VOL_RECORD_VERSION;
+    b[1] = policy;
+    b[2] = name.len() as u8;
+    b[8..24].copy_from_slice(uuid);
+    b[24..56].copy_from_slice(salt);
+    b.extend_from_slice(name);
+    b
+}
+
+/// Decodes and validates a volume record: (name, UUID, salt, policy).
+fn decode_vol_record(b: &[u8]) -> Option<(Vec<u8>, Uuid, [u8; SALT_SIZE], u8)> {
+    if b.len() < VOL_RECORD_HDR
+        || b[0] != VOL_RECORD_VERSION
+        || b[1] != NAME_POLICY_BYTES
+        || b[3..8].iter().any(|&x| x != 0)
+        || b[56..64].iter().any(|&x| x != 0)
+        || b.len() != VOL_RECORD_HDR + b[2] as usize
+    {
+        return None;
+    }
+    let name = &b[VOL_RECORD_HDR..];
+    check_name(name).ok()?;
+    Some((
+        name.to_vec(),
+        b[8..24].try_into().ok()?,
+        b[24..56].try_into().ok()?,
+        b[1],
+    ))
+}
+
+/// What an open volume needs in memory.
+#[derive(Debug)]
+struct VolState {
+    /// Key of the volume's subtree in the pool's tree.
+    root: Key,
+    next_obj: u64,
+    meta_dirty: bool,
+    salt: [u8; SALT_SIZE],
+}
+
+/// A pool with volumes, each a file system in its own subtree. Owns the tree.
+///
+/// Every file and directory operation names its volume; a volume's objects, names and
+/// object numbers are separate from every other volume's.
 #[derive(Debug)]
 pub struct Fs<D> {
     tree: Tree<D>,
-    next_obj: u64,
-    meta_dirty: bool,
+    next_vol: u64,
+    vols: BTreeMap<VolId, VolState>,
     now_ns: u64,
 }
 
 impl<D: BlockDevice> Fs<D> {
-    /// Skapar en pool med ett tomt filsystem och bekräftar det.
+    /// Creates a pool with no volumes and commits it.
     pub fn create(dev: D, pool_uuid: Uuid, device_uuid: Uuid, trim: bool) -> Result<Self, FsError> {
         let mut tree = Tree::create(dev, pool_uuid, device_uuid, trim)?;
-        tree.insert(META_KEY, &encode_meta(FIRST_OBJ))?;
-        let root = Inode {
-            kind: ObjKind::Dir,
-            chunk_log2: DEFAULT_CHUNK_LOG2,
-            nlink: 1,
-            size: 0,
-            mtime_ns: 0,
-            ctime_ns: 0,
-            btime_ns: 0,
-        };
-        tree.insert(inode_key(ROOT_OBJ), &root.encode())?;
-        tree.insert(parent_key(ROOT_OBJ), &ROOT_OBJ.to_le_bytes())?;
+        tree.insert(POOL_META_KEY, &encode_pool_meta(1))?;
         tree.commit()?;
         Ok(Self {
             tree,
-            next_obj: FIRST_OBJ,
-            meta_dirty: false,
+            next_vol: 1,
+            vols: BTreeMap::new(),
             now_ns: 0,
         })
     }
 
-    /// Monterar ett filsystem (se [`Tree::open`]).
+    /// Mounts a pool (see [`Tree::open`]). Volumes are read when first used.
     pub fn open(dev: D, trim: bool) -> Result<(Self, TreeOpenReport), FsError> {
         let (mut tree, report) = Tree::open(dev, trim)?;
-        let raw = tree.get(META_KEY)?.ok_or(FsError::InvalidMeta)?;
-        let next_obj = decode_meta(&raw).ok_or(FsError::InvalidMeta)?;
+        let raw = tree.get(POOL_META_KEY)?.ok_or(FsError::InvalidMeta)?;
+        let next_vol = decode_pool_meta(&raw).ok_or(FsError::InvalidMeta)?;
         Ok((
             Self {
                 tree,
-                next_obj,
-                meta_dirty: false,
+                next_vol,
+                vols: BTreeMap::new(),
                 now_ns: 0,
             },
             report,
         ))
+    }
+
+    /// Creates a volume with an empty file system (a root directory). `salt` is the volume's
+    /// secret name-hash salt and must come from a cryptographically secure random source; it
+    /// is stored in the volume's record. Durable with the next [`commit`](Self::commit).
+    pub fn create_volume(
+        &mut self,
+        name: &[u8],
+        uuid: Uuid,
+        salt: [u8; SALT_SIZE],
+    ) -> Result<VolId, FsError> {
+        check_name(name)?;
+        if self.volume_by_name(name)?.is_some() {
+            return Err(FsError::VolumeExists);
+        }
+        let id = VolId(self.next_vol);
+        let next = self
+            .next_vol
+            .checked_add(1)
+            .ok_or(FsError::NoObjectNumbers)?;
+        let root = vol_root_key(id);
+        let ino = Inode {
+            kind: ObjKind::Dir,
+            chunk_log2: DEFAULT_CHUNK_LOG2,
+            nlink: 1,
+            size: 0,
+            mtime_ns: self.now_ns,
+            ctime_ns: self.now_ns,
+            btime_ns: self.now_ns,
+        };
+        self.tree.create_subtree(root)?;
+        let mut t = self.tree.sub(root);
+        t.insert(META_KEY, &encode_meta(FIRST_OBJ))?;
+        t.insert(inode_key(ROOT_OBJ), &ino.encode())?;
+        t.insert(parent_key(ROOT_OBJ), &ROOT_OBJ.to_le_bytes())?;
+        self.tree.insert(
+            vol_record_key(id),
+            &encode_vol_record(name, &uuid, &salt, NAME_POLICY_BYTES),
+        )?;
+        self.tree.insert(POOL_META_KEY, &encode_pool_meta(next))?;
+        self.next_vol = next;
+        self.vols.insert(
+            id,
+            VolState {
+                root,
+                next_obj: FIRST_OBJ,
+                meta_dirty: false,
+                salt,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Removes a volume and everything in it. Its blocks are freed at the next commit (see
+    /// [`Tree::remove_subtree`]). The number is never reused.
+    pub fn remove_volume(&mut self, vol: VolId) -> Result<(), FsError> {
+        if self.tree.get(vol_record_key(vol))?.is_none() {
+            return Err(FsError::NoSuchVolume);
+        }
+        self.tree.remove_subtree(vol_root_key(vol))?;
+        self.tree.remove(vol_record_key(vol))?;
+        self.vols.remove(&vol);
+        Ok(())
+    }
+
+    /// Every volume, in number order. Reads every volume record (volumes are few).
+    pub fn volumes(&mut self) -> Result<Vec<VolumeInfo>, FsError> {
+        let mut out = Vec::new();
+        let keys = self
+            .tree
+            .range_keys(Key::new(1, 0, 0), Key::MAX, usize::MAX)?;
+        for k in keys {
+            if k.kind != KIND_VOL_RECORD {
+                continue;
+            }
+            let id = VolId(k.obj);
+            let raw = self
+                .tree
+                .get(k)?
+                .ok_or(FsError::InvalidVolume { vol: id })?;
+            let (name, uuid, _, name_policy) =
+                decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol: id })?;
+            out.push(VolumeInfo {
+                id,
+                name,
+                uuid,
+                name_policy,
+            });
+        }
+        Ok(out)
+    }
+
+    /// The volume named `name`, if any.
+    pub fn volume_by_name(&mut self, name: &[u8]) -> Result<Option<VolId>, FsError> {
+        Ok(self
+            .volumes()?
+            .into_iter()
+            .find(|v| v.name == name)
+            .map(|v| v.id))
+    }
+
+    /// The file system of `vol` for one operation. Reads the volume's record and super entry
+    /// the first time.
+    fn view(&mut self, vol: VolId) -> Result<View<'_, D>, FsError> {
+        if !self.vols.contains_key(&vol) {
+            let raw = self
+                .tree
+                .get(vol_record_key(vol))?
+                .ok_or(FsError::NoSuchVolume)?;
+            let (_, _, salt, _) = decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol })?;
+            let root = vol_root_key(vol);
+            let meta = match self.tree.sub(root).get(META_KEY) {
+                Ok(m) => m,
+                // A record without its subtree is a damaged volume, not a missing one.
+                Err(TreeError::NoSubtree) => None,
+                Err(e) => return Err(e.into()),
+            };
+            let next_obj = meta
+                .as_deref()
+                .and_then(decode_meta)
+                .ok_or(FsError::InvalidVolume { vol })?;
+            self.vols.insert(
+                vol,
+                VolState {
+                    root,
+                    next_obj,
+                    meta_dirty: false,
+                    salt,
+                },
+            );
+        }
+        Ok(View {
+            tree: &mut self.tree,
+            st: self.vols.get_mut(&vol).expect("inserted above"),
+            now_ns: self.now_ns,
+        })
     }
 
     /// Sätter tiden (ns) som skrivs i inoder vid följande ändringar.
@@ -426,12 +674,149 @@ impl<D: BlockDevice> Fs<D> {
     /// Skapar en tom fil med styckstorlek `2^chunk_log2` (standard 128 KiB). Returnerar
     /// objektnumret. Filen har inget namn (`nlink` 0): ge den ett med [`link`](Self::link),
     /// eller skapa den med [`create_at`](Self::create_at).
-    pub fn create_file(&mut self, chunk_log2: Option<u8>) -> Result<u64, FsError> {
+    pub fn create_file(&mut self, vol: VolId, chunk_log2: Option<u8>) -> Result<u64, FsError> {
+        self.view(vol)?.create_file(chunk_log2)
+    }
+    /// Inoden för `obj`.
+    pub fn stat(&mut self, vol: VolId, obj: u64) -> Result<Inode, FsError> {
+        self.view(vol)?.stat(obj)
+    }
+    /// Läser högst `len` byte från `pos`. Kortare vid filens slut; tomt efter den. Hål läses som
+    /// nollor.
+    pub fn read(&mut self, vol: VolId, obj: u64, pos: u64, len: usize) -> Result<Vec<u8>, FsError> {
+        self.view(vol)?.read(obj, pos, len)
+    }
+    /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
+    pub fn write(&mut self, vol: VolId, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
+        self.view(vol)?.write(obj, pos, data)
+    }
+    /// Ändrar filens storlek. Krymper den tas allt efter den nya storleken bort (och kommer inte
+    /// tillbaka om filen växer igen); växer den blir det nya ett hål.
+    pub fn truncate(&mut self, vol: VolId, obj: u64, size: u64) -> Result<(), FsError> {
+        self.view(vol)?.truncate(obj, size)
+    }
+    /// Tar bort ett objekt utan namn (`nlink` 0, t.ex. en fil från [`create_file`]) helt: inod
+    /// och innehåll. Datablocken frigörs vid bekräftelsen. Objekt med namn tas bort via
+    /// [`unlink`](Self::unlink) och [`rmdir`](Self::rmdir).
+    ///
+    /// [`create_file`]: Self::create_file
+    pub fn remove_object(&mut self, vol: VolId, obj: u64) -> Result<(), FsError> {
+        self.view(vol)?.remove_object(obj)
+    }
+    /// Posten för `name` i `dir`, eller `None`. Posten kontrolleras mot objektets inod.
+    pub fn lookup(
+        &mut self,
+        vol: VolId,
+        dir: u64,
+        name: &[u8],
+    ) -> Result<Option<DirEntry>, FsError> {
+        self.view(vol)?.lookup(dir, name)
+    }
+    /// Skapar en tom fil med namnet `name` i `dir`. Returnerar objektnumret.
+    pub fn create_at(
+        &mut self,
+        vol: VolId,
+        dir: u64,
+        name: &[u8],
+        chunk_log2: Option<u8>,
+    ) -> Result<u64, FsError> {
+        self.view(vol)?.create_at(dir, name, chunk_log2)
+    }
+    /// Skapar en tom katalog med namnet `name` i `dir`. Returnerar objektnumret.
+    pub fn mkdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<u64, FsError> {
+        self.view(vol)?.mkdir(dir, name)
+    }
+    /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
+    pub fn link(&mut self, vol: VolId, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
+        self.view(vol)?.link(dir, name, file)
+    }
+    /// Tar bort namnet `name` (en fil) ur `dir`. Filen tas bort när dess sista namn försvinner.
+    pub fn unlink(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<(), FsError> {
+        self.view(vol)?.unlink(dir, name)
+    }
+    /// Tar bort den tomma katalogen `name` ur `dir`.
+    pub fn rmdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<(), FsError> {
+        self.view(vol)?.rmdir(dir, name)
+    }
+    /// Katalogens förälder (roten är sin egen).
+    pub fn parent(&mut self, vol: VolId, dir: u64) -> Result<u64, FsError> {
+        self.view(vol)?.parent(dir)
+    }
+    /// Byter namn på (och flyttar) `from` i `from_dir` till `to` i `to_dir`, som `rename(2)`:
+    /// finns `to` ersätts det (en fil av en fil, en tom katalog av en katalog). Allt kontrolleras
+    /// innan något ändras, så ett fel lämnar allt orört.
+    pub fn rename(
+        &mut self,
+        vol: VolId,
+        from_dir: u64,
+        from: &[u8],
+        to_dir: u64,
+        to: &[u8],
+    ) -> Result<(), FsError> {
+        self.view(vol)?.rename(from_dir, from, to_dir, to)
+    }
+    /// Alla poster i `dir`, i hashordning (stabil mellan anrop så länge katalogen inte ändras).
+    pub fn read_dir(&mut self, vol: VolId, dir: u64) -> Result<Vec<DirEntry>, FsError> {
+        self.view(vol)?.read_dir(dir)
+    }
+    /// Objektet för en absolut sökväg (`/a/b`). Tomma delar och `.` hoppas över, `..` går till
+    /// föräldern.
+    pub fn resolve(&mut self, vol: VolId, path: &[u8]) -> Result<u64, FsError> {
+        self.view(vol)?.resolve(path)
+    }
+
+    /// Bekräftar transaktionen (se [`Tree::commit`]).
+    pub fn commit(&mut self) -> Result<u64, FsError> {
+        for st in self.vols.values_mut() {
+            if st.meta_dirty {
+                self.tree
+                    .sub(st.root)
+                    .insert(META_KEY, &encode_meta(st.next_obj))?;
+                st.meta_dirty = false;
+            }
+        }
+        Ok(self.tree.commit()?)
+    }
+
+    /// A volume's subtree (for diagnostics, tests and recovery). Changes through it bypass every
+    /// file system rule.
+    pub fn volume_tree(&mut self, vol: VolId) -> Subtree<'_, D> {
+        self.tree.sub(vol_root_key(vol))
+    }
+
+    /// Trädet (för diagnostik och tester).
+    pub fn tree(&mut self) -> &mut Tree<D> {
+        &mut self.tree
+    }
+
+    /// Avmonterar och lämnar tillbaka enheten. Ändringar efter senaste `commit` försvinner.
+    pub fn into_device(self) -> D {
+        self.tree.into_device()
+    }
+}
+
+/// One volume's file system, borrowed from [`Fs`] for one operation.
+struct View<'a, D> {
+    tree: &'a mut Tree<D>,
+    st: &'a mut VolState,
+    now_ns: u64,
+}
+
+impl<D: BlockDevice> View<'_, D> {
+    /// The volume's subtree.
+    fn t(&mut self) -> Subtree<'_, D> {
+        self.tree.sub(self.st.root)
+    }
+
+    /// Skapar en tom fil med styckstorlek `2^chunk_log2` (standard 128 KiB). Returnerar
+    /// objektnumret. Filen har inget namn (`nlink` 0): ge den ett med [`link`](Self::link),
+    /// eller skapa den med [`create_at`](Self::create_at).
+    fn create_file(&mut self, chunk_log2: Option<u8>) -> Result<u64, FsError> {
         let chunk_log2 = chunk_log2.unwrap_or(DEFAULT_CHUNK_LOG2);
         if !(MIN_CHUNK_LOG2..=MAX_CHUNK_LOG2).contains(&chunk_log2) {
             return Err(FsError::InvalidChunkSize);
         }
-        let obj = self.next_obj;
+        let obj = self.st.next_obj;
         let next = obj.checked_add(1).ok_or(FsError::NoObjectNumbers)?;
         let ino = Inode {
             kind: ObjKind::File,
@@ -442,16 +827,16 @@ impl<D: BlockDevice> Fs<D> {
             ctime_ns: self.now_ns,
             btime_ns: self.now_ns,
         };
-        self.tree.insert(inode_key(obj), &ino.encode())?;
-        self.next_obj = next;
-        self.meta_dirty = true;
+        self.t().insert(inode_key(obj), &ino.encode())?;
+        self.st.next_obj = next;
+        self.st.meta_dirty = true;
         Ok(obj)
     }
 
     /// Inoden för `obj`.
-    pub fn stat(&mut self, obj: u64) -> Result<Inode, FsError> {
+    fn stat(&mut self, obj: u64) -> Result<Inode, FsError> {
         let raw = self
-            .tree
+            .t()
             .get(inode_key(obj))?
             .ok_or(FsError::NotFound { obj })?;
         Inode::decode(&raw).ok_or(FsError::InvalidInode { obj })
@@ -466,13 +851,13 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     fn put_inode(&mut self, obj: u64, ino: &Inode) -> Result<(), FsError> {
-        self.tree.insert(inode_key(obj), &ino.encode())?;
+        self.t().insert(inode_key(obj), &ino.encode())?;
         Ok(())
     }
 
     /// Styckets lagrade byte (utan avslutande nollor), tomt om stycket saknas.
     fn read_chunk(&mut self, obj: u64, ino: &Inode, pos: u64) -> Result<Vec<u8>, FsError> {
-        let v = self.tree.get(chunk_key(obj, pos))?.unwrap_or_default();
+        let v = self.t().get(chunk_key(obj, pos))?.unwrap_or_default();
         if v.len() as u64 > ino.chunk() {
             return Err(FsError::InvalidChunk { obj, pos });
         }
@@ -486,18 +871,18 @@ impl<D: BlockDevice> Fs<D> {
         v.truncate(end);
         let k = chunk_key(obj, pos);
         if v.is_empty() {
-            self.tree.remove(k)?;
+            self.t().remove(k)?;
         } else if v.len() <= MAX_VALUE {
-            self.tree.insert(k, &v)?;
+            self.t().insert(k, &v)?;
         } else {
-            self.tree.insert_data(k, &v)?;
+            self.t().insert_data(k, &v)?;
         }
         Ok(())
     }
 
     /// Läser högst `len` byte från `pos`. Kortare vid filens slut; tomt efter den. Hål läses som
     /// nollor.
-    pub fn read(&mut self, obj: u64, pos: u64, len: usize) -> Result<Vec<u8>, FsError> {
+    fn read(&mut self, obj: u64, pos: u64, len: usize) -> Result<Vec<u8>, FsError> {
         let ino = self.file(obj)?;
         if pos >= ino.size {
             return Ok(Vec::new());
@@ -522,7 +907,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
-    pub fn write(&mut self, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
+    fn write(&mut self, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
         let mut ino = self.file(obj)?;
         let end = pos
             .checked_add(data.len() as u64)
@@ -555,7 +940,7 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Ändrar filens storlek. Krymper den tas allt efter den nya storleken bort (och kommer inte
     /// tillbaka om filen växer igen); växer den blir det nya ett hål.
-    pub fn truncate(&mut self, obj: u64, size: u64) -> Result<(), FsError> {
+    fn truncate(&mut self, obj: u64, size: u64) -> Result<(), FsError> {
         let mut ino = self.file(obj)?;
         if size > MAX_FILE_SIZE {
             return Err(FsError::FileTooLarge);
@@ -584,7 +969,7 @@ impl<D: BlockDevice> Fs<D> {
     /// [`unlink`](Self::unlink) och [`rmdir`](Self::rmdir).
     ///
     /// [`create_file`]: Self::create_file
-    pub fn remove_object(&mut self, obj: u64) -> Result<(), FsError> {
+    fn remove_object(&mut self, obj: u64) -> Result<(), FsError> {
         let ino = self.stat(obj)?;
         if ino.nlink != 0 {
             return Err(FsError::StillLinked { obj });
@@ -599,12 +984,12 @@ impl<D: BlockDevice> Fs<D> {
     /// Tar bort alla nycklar i `[lo, hi]` utan att läsa datablocken.
     fn remove_keys(&mut self, lo: Key, hi: Key) -> Result<(), FsError> {
         loop {
-            let keys = self.tree.range_keys(lo, hi, 256)?;
+            let keys = self.t().range_keys(lo, hi, 256)?;
             if keys.is_empty() {
                 return Ok(());
             }
             for k in keys {
-                self.tree.remove(k)?;
+                self.t().remove(k)?;
             }
         }
     }
@@ -620,19 +1005,12 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     fn bucket(&mut self, dir: u64, hash: u64) -> Result<Vec<DirEntry>, FsError> {
-        match self.tree.get(dirent_key(dir, hash))? {
+        match self.t().get(dirent_key(dir, hash))? {
             None => Ok(Vec::new()),
-            Some(raw) => decode_bucket(&raw, hash).ok_or(FsError::InvalidDirent { dir }),
+            Some(raw) => {
+                decode_bucket(&raw, hash, &self.st.salt).ok_or(FsError::InvalidDirent { dir })
+            }
         }
-    }
-
-    /// Kontrollerar att en hink ryms i ett lövvärde. Anropas innan något ändras.
-    fn check_bucket(entries: &[DirEntry]) -> Result<(), FsError> {
-        let len: usize = entries.iter().map(|e| e.name.len() + 10).sum();
-        if len > MAX_VALUE {
-            return Err(FsError::BucketFull);
-        }
-        Ok(())
     }
 
     fn put_bucket(
@@ -643,10 +1021,10 @@ impl<D: BlockDevice> Fs<D> {
     ) -> Result<(), FsError> {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         if entries.is_empty() {
-            self.tree.remove(dirent_key(dir, hash))?;
+            self.t().remove(dirent_key(dir, hash))?;
         } else {
-            Self::check_bucket(&entries)?;
-            self.tree
+            check_bucket(&entries)?;
+            self.t()
                 .insert(dirent_key(dir, hash), &encode_bucket(&entries))?;
         }
         Ok(())
@@ -661,11 +1039,11 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Posten för `name` i `dir`, eller `None`. Posten kontrolleras mot objektets inod.
-    pub fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<DirEntry>, FsError> {
+    fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<DirEntry>, FsError> {
         check_name(name)?;
         self.dir(dir)?;
         let e = self
-            .bucket(dir, name_hash(name))?
+            .bucket(dir, name_hash(&self.st.salt, name))?
             .into_iter()
             .find(|e| e.name == name);
         if let Some(e) = &e {
@@ -683,7 +1061,7 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Lägger till en post. Kräver att namnet inte finns.
     fn add_entry(&mut self, dir: u64, e: DirEntry) -> Result<(), FsError> {
-        let hash = name_hash(&e.name);
+        let hash = name_hash(&self.st.salt, &e.name);
         let mut b = self.bucket(dir, hash)?;
         if b.iter().any(|x| x.name == e.name) {
             return Err(FsError::Exists);
@@ -693,9 +1071,9 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     fn new_obj(&mut self) -> Result<u64, FsError> {
-        let obj = self.next_obj;
-        self.next_obj = obj.checked_add(1).ok_or(FsError::NoObjectNumbers)?;
-        self.meta_dirty = true;
+        let obj = self.st.next_obj;
+        self.st.next_obj = obj.checked_add(1).ok_or(FsError::NoObjectNumbers)?;
+        self.st.meta_dirty = true;
         Ok(obj)
     }
 
@@ -704,22 +1082,17 @@ impl<D: BlockDevice> Fs<D> {
         if self.lookup(dir, name)?.is_some() {
             return Err(FsError::Exists);
         }
-        let mut b = self.bucket(dir, name_hash(name))?;
+        let mut b = self.bucket(dir, name_hash(&self.st.salt, name))?;
         b.push(DirEntry {
             name: name.to_vec(),
             obj: FIRST_OBJ,
             kind: ObjKind::File,
         });
-        Self::check_bucket(&b)
+        check_bucket(&b)
     }
 
     /// Skapar en tom fil med namnet `name` i `dir`. Returnerar objektnumret.
-    pub fn create_at(
-        &mut self,
-        dir: u64,
-        name: &[u8],
-        chunk_log2: Option<u8>,
-    ) -> Result<u64, FsError> {
+    fn create_at(&mut self, dir: u64, name: &[u8], chunk_log2: Option<u8>) -> Result<u64, FsError> {
         self.check_new_name(dir, name)?;
         let obj = self.create_file(chunk_log2)?;
         let mut ino = self.stat(obj)?;
@@ -738,7 +1111,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Skapar en tom katalog med namnet `name` i `dir`. Returnerar objektnumret.
-    pub fn mkdir(&mut self, dir: u64, name: &[u8]) -> Result<u64, FsError> {
+    fn mkdir(&mut self, dir: u64, name: &[u8]) -> Result<u64, FsError> {
         self.check_new_name(dir, name)?;
         let obj = self.new_obj()?;
         let ino = Inode {
@@ -751,7 +1124,7 @@ impl<D: BlockDevice> Fs<D> {
             btime_ns: self.now_ns,
         };
         self.put_inode(obj, &ino)?;
-        self.tree.insert(parent_key(obj), &dir.to_le_bytes())?;
+        self.t().insert(parent_key(obj), &dir.to_le_bytes())?;
         self.add_entry(
             dir,
             DirEntry {
@@ -765,7 +1138,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
-    pub fn link(&mut self, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
+    fn link(&mut self, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
         let mut ino = self.stat(file)?;
         if ino.kind == ObjKind::Dir {
             return Err(FsError::IsADirectory { obj: file });
@@ -787,7 +1160,7 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Tar bort posten (utan kontroller) och returnerar den.
     fn take_entry(&mut self, dir: u64, name: &[u8]) -> Result<DirEntry, FsError> {
-        let hash = name_hash(name);
+        let hash = name_hash(&self.st.salt, name);
         let mut b = self.bucket(dir, hash)?;
         let i = b
             .iter()
@@ -812,13 +1185,13 @@ impl<D: BlockDevice> Fs<D> {
 
     fn is_empty_dir(&mut self, dir: u64) -> Result<bool, FsError> {
         Ok(self
-            .tree
+            .t()
             .range_keys(dirent_key(dir, 0), dirent_key(dir, u64::MAX), 1)?
             .is_empty())
     }
 
     /// Tar bort namnet `name` (en fil) ur `dir`. Filen tas bort när dess sista namn försvinner.
-    pub fn unlink(&mut self, dir: u64, name: &[u8]) -> Result<(), FsError> {
+    fn unlink(&mut self, dir: u64, name: &[u8]) -> Result<(), FsError> {
         let e = self.lookup(dir, name)?.ok_or(FsError::NoSuchName)?;
         if e.kind == ObjKind::Dir {
             return Err(FsError::IsADirectory { obj: e.obj });
@@ -829,7 +1202,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Tar bort den tomma katalogen `name` ur `dir`.
-    pub fn rmdir(&mut self, dir: u64, name: &[u8]) -> Result<(), FsError> {
+    fn rmdir(&mut self, dir: u64, name: &[u8]) -> Result<(), FsError> {
         let e = self.lookup(dir, name)?.ok_or(FsError::NoSuchName)?;
         if e.kind != ObjKind::Dir {
             return Err(FsError::NotADirectory { obj: e.obj });
@@ -843,10 +1216,10 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Katalogens förälder (roten är sin egen).
-    pub fn parent(&mut self, dir: u64) -> Result<u64, FsError> {
+    fn parent(&mut self, dir: u64) -> Result<u64, FsError> {
         self.dir(dir)?;
         let raw = self
-            .tree
+            .t()
             .get(parent_key(dir))?
             .ok_or(FsError::InvalidInode { obj: dir })?;
         let p: [u8; 8] = raw
@@ -874,7 +1247,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Byter namn på (och flyttar) `from` i `from_dir` till `to` i `to_dir`, som `rename(2)`:
     /// finns `to` ersätts det (en fil av en fil, en tom katalog av en katalog). Allt kontrolleras
     /// innan något ändras, så ett fel lämnar allt orört.
-    pub fn rename(
+    fn rename(
         &mut self,
         from_dir: u64,
         from: &[u8],
@@ -906,7 +1279,7 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         // Ryms den nya posten i sin hink (efter att det som försvinner ur den tagits bort)?
-        let (hf, ht) = (name_hash(from), name_hash(to));
+        let (hf, ht) = (name_hash(&self.st.salt, from), name_hash(&self.st.salt, to));
         let mut b = self.bucket(to_dir, ht)?;
         b.retain(|e| e.name != to && !(from_dir == to_dir && hf == ht && e.name == from));
         b.push(DirEntry {
@@ -914,7 +1287,7 @@ impl<D: BlockDevice> Fs<D> {
             obj: src.obj,
             kind: src.kind,
         });
-        Self::check_bucket(&b)?;
+        check_bucket(&b)?;
 
         // Ändringarna.
         if let Some(v) = victim {
@@ -934,7 +1307,7 @@ impl<D: BlockDevice> Fs<D> {
             },
         )?;
         if src.kind == ObjKind::Dir && from_dir != to_dir {
-            self.tree
+            self.t()
                 .insert(parent_key(src.obj), &to_dir.to_le_bytes())?;
         }
         let mut ino = self.stat(src.obj)?;
@@ -948,21 +1321,23 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Alla poster i `dir`, i hashordning (stabil mellan anrop så länge katalogen inte ändras).
-    pub fn read_dir(&mut self, dir: u64) -> Result<Vec<DirEntry>, FsError> {
+    fn read_dir(&mut self, dir: u64) -> Result<Vec<DirEntry>, FsError> {
         self.dir(dir)?;
         let mut out = Vec::new();
-        for (k, raw) in
-            self.tree
-                .range(dirent_key(dir, 0), dirent_key(dir, u64::MAX), usize::MAX)?
+        for (k, raw) in self
+            .t()
+            .range(dirent_key(dir, 0), dirent_key(dir, u64::MAX), usize::MAX)?
         {
-            out.extend(decode_bucket(&raw, k.off).ok_or(FsError::InvalidDirent { dir })?);
+            out.extend(
+                decode_bucket(&raw, k.off, &self.st.salt).ok_or(FsError::InvalidDirent { dir })?,
+            );
         }
         Ok(out)
     }
 
     /// Objektet för en absolut sökväg (`/a/b`). Tomma delar och `.` hoppas över, `..` går till
     /// föräldern.
-    pub fn resolve(&mut self, path: &[u8]) -> Result<u64, FsError> {
+    fn resolve(&mut self, path: &[u8]) -> Result<u64, FsError> {
         if path.first() != Some(&b'/') {
             return Err(FsError::InvalidName);
         }
@@ -978,25 +1353,15 @@ impl<D: BlockDevice> Fs<D> {
         }
         Ok(cur)
     }
+}
 
-    /// Bekräftar transaktionen (se [`Tree::commit`]).
-    pub fn commit(&mut self) -> Result<u64, FsError> {
-        if self.meta_dirty {
-            self.tree.insert(META_KEY, &encode_meta(self.next_obj))?;
-            self.meta_dirty = false;
-        }
-        Ok(self.tree.commit()?)
+/// Kontrollerar att en hink ryms i ett lövvärde. Anropas innan något ändras.
+fn check_bucket(entries: &[DirEntry]) -> Result<(), FsError> {
+    let len: usize = entries.iter().map(|e| e.name.len() + 10).sum();
+    if len > MAX_VALUE {
+        return Err(FsError::BucketFull);
     }
-
-    /// Trädet (för diagnostik och tester).
-    pub fn tree(&mut self) -> &mut Tree<D> {
-        &mut self.tree
-    }
-
-    /// Avmonterar och lämnar tillbaka enheten. Ändringar efter senaste `commit` försvinner.
-    pub fn into_device(self) -> D {
-        self.tree.into_device()
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1025,15 +1390,21 @@ mod tests {
         ];
         let b = encode_bucket(&v);
         assert_eq!(b.len(), (1 + 1 + 9) + (1 + 2 + 9) + (1 + 255 + 9));
-        assert_eq!(decode_bucket_with(&b, 7, same_hash), Some(v.clone()));
-        assert_eq!(decode_bucket_with(&b, 8, same_hash), None, "fel hash");
+        assert_eq!(decode_bucket_with(&b, 7, &same_hash), Some(v.clone()));
+        assert_eq!(decode_bucket_with(&b, 8, &same_hash), None, "fel hash");
         // Fel ordning, dubbletter, tom hink och avhuggen post avvisas.
         let rev: Vec<_> = v.iter().rev().cloned().collect();
-        assert_eq!(decode_bucket_with(&encode_bucket(&rev), 7, same_hash), None);
+        assert_eq!(
+            decode_bucket_with(&encode_bucket(&rev), 7, &same_hash),
+            None
+        );
         let dup = vec![v[0].clone(), v[0].clone()];
-        assert_eq!(decode_bucket_with(&encode_bucket(&dup), 7, same_hash), None);
-        assert_eq!(decode_bucket_with(&[], 7, same_hash), None);
-        assert_eq!(decode_bucket_with(&b[..b.len() - 1], 7, same_hash), None);
+        assert_eq!(
+            decode_bucket_with(&encode_bucket(&dup), 7, &same_hash),
+            None
+        );
+        assert_eq!(decode_bucket_with(&[], 7, &same_hash), None);
+        assert_eq!(decode_bucket_with(&b[..b.len() - 1], 7, &same_hash), None);
         // Ogiltig typ, objekt 0/1 och ogiltigt namn.
         for (i, x) in [(10, 9u8), (2, 0)] {
             let mut c = b.clone();
@@ -1041,18 +1412,15 @@ mod tests {
             if i == 2 {
                 c[3..10].fill(0);
             }
-            assert_eq!(decode_bucket_with(&c, 7, same_hash), None, "byte {i}");
+            assert_eq!(decode_bucket_with(&c, 7, &same_hash), None, "byte {i}");
         }
         let slash = encode_bucket(&[e(b"a/b", 2, ObjKind::File)]);
-        assert_eq!(decode_bucket_with(&slash, 7, same_hash), None);
+        assert_eq!(decode_bucket_with(&slash, 7, &same_hash), None);
         // Fyra namn om 255 byte ryms inte i ett lövvärde (1 024 byte); tre gör det.
         let big: Vec<_> = (0..4u8)
             .map(|i| e(&[b'a' + i; 255], 2, ObjKind::File))
             .collect();
-        assert_eq!(Fs::<crate::dev::MemDevice>::check_bucket(&big[..3]), Ok(()));
-        assert_eq!(
-            Fs::<crate::dev::MemDevice>::check_bucket(&big),
-            Err(FsError::BucketFull)
-        );
+        assert_eq!(check_bucket(&big[..3]), Ok(()));
+        assert_eq!(check_bucket(&big), Err(FsError::BucketFull));
     }
 }

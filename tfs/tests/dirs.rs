@@ -13,13 +13,26 @@ use tfs::tree::Key;
 const POOL: [u8; 16] = [0x99; 16];
 const DEV: [u8; 16] = [0xAA; 16];
 
+/// The volume every test uses: the first one created in the pool.
+const V: VolId = VolId(1);
+/// The volume's name-hash salt (tests only; a real one is random).
+const SALT: [u8; SALT_SIZE] = [0x5a; SALT_SIZE];
+
+/// A pool with one volume (number 1), committed.
+fn mkfs<D: BlockDevice>(dev: D, trim: bool) -> Result<Fs<D>, FsError> {
+    let mut fs = Fs::create(dev, POOL, DEV, trim)?;
+    assert_eq!(fs.create_volume(b"vol", [9; 16], SALT)?, V);
+    fs.commit()?;
+    Ok(fs)
+}
+
 fn new_fs() -> Fs<MemDevice> {
-    Fs::create(MemDevice::new(4096), POOL, DEV, false).unwrap()
+    mkfs(MemDevice::new(4096), false).unwrap()
 }
 
 fn names<D: BlockDevice>(fs: &mut Fs<D>, dir: u64) -> Vec<Vec<u8>> {
     let mut v: Vec<_> = fs
-        .read_dir(dir)
+        .read_dir(V, dir)
         .unwrap()
         .into_iter()
         .map(|e| e.name)
@@ -33,41 +46,41 @@ fn names<D: BlockDevice>(fs: &mut Fs<D>, dir: u64) -> Vec<Vec<u8>> {
 #[test]
 fn root_exists_and_survives_reopen() {
     let mut fs = new_fs();
-    assert_eq!(fs.resolve(b"/").unwrap(), ROOT_OBJ);
-    let ino = fs.stat(ROOT_OBJ).unwrap();
+    assert_eq!(fs.resolve(V, b"/").unwrap(), ROOT_OBJ);
+    let ino = fs.stat(V, ROOT_OBJ).unwrap();
     assert_eq!((ino.kind, ino.nlink), (ObjKind::Dir, 1));
-    assert_eq!(fs.parent(ROOT_OBJ).unwrap(), ROOT_OBJ);
-    assert_eq!(fs.read_dir(ROOT_OBJ).unwrap(), vec![]);
+    assert_eq!(fs.parent(V, ROOT_OBJ).unwrap(), ROOT_OBJ);
+    assert_eq!(fs.read_dir(V, ROOT_OBJ).unwrap(), vec![]);
     let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
-    assert_eq!(fs.resolve(b"/..").unwrap(), ROOT_OBJ);
+    assert_eq!(fs.resolve(V, b"/..").unwrap(), ROOT_OBJ);
 }
 
 #[test]
 fn mkdir_create_lookup_resolve() {
     let mut fs = new_fs();
     fs.set_time(5);
-    let a = fs.mkdir(ROOT_OBJ, b"a").unwrap();
-    let b = fs.mkdir(a, b"b").unwrap();
-    let f = fs.create_at(b, b"fil.txt", None).unwrap();
-    fs.write(f, 0, b"hej").unwrap();
+    let a = fs.mkdir(V, ROOT_OBJ, b"a").unwrap();
+    let b = fs.mkdir(V, a, b"b").unwrap();
+    let f = fs.create_at(V, b, b"fil.txt", None).unwrap();
+    fs.write(V, f, 0, b"hej").unwrap();
     fs.commit().unwrap();
     let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
-    assert_eq!(fs.resolve(b"/a/b/fil.txt").unwrap(), f);
-    assert_eq!(fs.resolve(b"//a/./b/../b/fil.txt").unwrap(), f);
-    assert_eq!(fs.resolve(b"/a/b/..").unwrap(), a);
-    assert_eq!(fs.resolve(b"/a/x"), Err(FsError::NoSuchName));
-    assert_eq!(fs.resolve(b"a"), Err(FsError::InvalidName));
+    assert_eq!(fs.resolve(V, b"/a/b/fil.txt").unwrap(), f);
+    assert_eq!(fs.resolve(V, b"//a/./b/../b/fil.txt").unwrap(), f);
+    assert_eq!(fs.resolve(V, b"/a/b/..").unwrap(), a);
+    assert_eq!(fs.resolve(V, b"/a/x"), Err(FsError::NoSuchName));
+    assert_eq!(fs.resolve(V, b"a"), Err(FsError::InvalidName));
     assert_eq!(
-        fs.resolve(b"/a/b/fil.txt/x"),
+        fs.resolve(V, b"/a/b/fil.txt/x"),
         Err(FsError::NotADirectory { obj: f })
     );
-    let e = fs.lookup(b, b"fil.txt").unwrap().unwrap();
+    let e = fs.lookup(V, b, b"fil.txt").unwrap().unwrap();
     assert_eq!((e.obj, e.kind), (f, ObjKind::File));
-    assert_eq!(fs.lookup(b, b"nej").unwrap(), None);
-    assert_eq!(fs.parent(b).unwrap(), a);
-    assert_eq!(fs.stat(f).unwrap().nlink, 1);
-    assert_eq!(fs.read(f, 0, 10).unwrap(), b"hej");
-    assert_eq!(fs.stat(a).unwrap().mtime_ns, 5);
+    assert_eq!(fs.lookup(V, b, b"nej").unwrap(), None);
+    assert_eq!(fs.parent(V, b).unwrap(), a);
+    assert_eq!(fs.stat(V, f).unwrap().nlink, 1);
+    assert_eq!(fs.read(V, f, 0, 10).unwrap(), b"hej");
+    assert_eq!(fs.stat(V, a).unwrap().mtime_ns, 5);
     assert_eq!(names(&mut fs, ROOT_OBJ), vec![b"a".to_vec()]);
 }
 
@@ -83,50 +96,53 @@ fn name_rules() {
         &[b'x'; MAX_NAME + 1],
     ] {
         assert_eq!(
-            fs.mkdir(ROOT_OBJ, bad),
+            fs.mkdir(V, ROOT_OBJ, bad),
             Err(FsError::InvalidName),
             "{bad:?}"
         );
-        assert_eq!(fs.create_at(ROOT_OBJ, bad, None), Err(FsError::InvalidName));
+        assert_eq!(
+            fs.create_at(V, ROOT_OBJ, bad, None),
+            Err(FsError::InvalidName)
+        );
     }
     // Godtyckliga byte utom / och NUL, upp till 255, och skiftläge spelar roll.
     let odd = [0xffu8, 0xfe, b' ', b'\n', 0x80];
-    fs.mkdir(ROOT_OBJ, &odd).unwrap();
-    fs.mkdir(ROOT_OBJ, &[b'x'; MAX_NAME]).unwrap();
-    fs.mkdir(ROOT_OBJ, b"A").unwrap();
-    fs.mkdir(ROOT_OBJ, b"a").unwrap();
-    assert_eq!(fs.mkdir(ROOT_OBJ, b"a"), Err(FsError::Exists));
-    assert_eq!(fs.create_at(ROOT_OBJ, b"a", None), Err(FsError::Exists));
+    fs.mkdir(V, ROOT_OBJ, &odd).unwrap();
+    fs.mkdir(V, ROOT_OBJ, &[b'x'; MAX_NAME]).unwrap();
+    fs.mkdir(V, ROOT_OBJ, b"A").unwrap();
+    fs.mkdir(V, ROOT_OBJ, b"a").unwrap();
+    assert_eq!(fs.mkdir(V, ROOT_OBJ, b"a"), Err(FsError::Exists));
+    assert_eq!(fs.create_at(V, ROOT_OBJ, b"a", None), Err(FsError::Exists));
     assert_eq!(names(&mut fs, ROOT_OBJ).len(), 4);
 }
 
 #[test]
 fn hard_links_and_unlink() {
     let mut fs = new_fs();
-    let d = fs.mkdir(ROOT_OBJ, b"d").unwrap();
-    let f = fs.create_at(ROOT_OBJ, b"f", None).unwrap();
-    fs.write(f, 0, &[7; 300_000]).unwrap();
-    fs.link(d, b"g", f).unwrap();
-    assert_eq!(fs.stat(f).unwrap().nlink, 2);
+    let d = fs.mkdir(V, ROOT_OBJ, b"d").unwrap();
+    let f = fs.create_at(V, ROOT_OBJ, b"f", None).unwrap();
+    fs.write(V, f, 0, &[7; 300_000]).unwrap();
+    fs.link(V, d, b"g", f).unwrap();
+    assert_eq!(fs.stat(V, f).unwrap().nlink, 2);
     assert_eq!(
-        fs.link(ROOT_OBJ, b"x", d),
+        fs.link(V, ROOT_OBJ, b"x", d),
         Err(FsError::IsADirectory { obj: d })
     );
-    assert_eq!(fs.link(ROOT_OBJ, b"d", f), Err(FsError::Exists));
-    fs.unlink(ROOT_OBJ, b"f").unwrap();
-    assert_eq!(fs.stat(f).unwrap().nlink, 1);
-    assert_eq!(fs.read(f, 0, 3).unwrap(), vec![7; 3]);
-    assert_eq!(fs.unlink(ROOT_OBJ, b"f"), Err(FsError::NoSuchName));
+    assert_eq!(fs.link(V, ROOT_OBJ, b"d", f), Err(FsError::Exists));
+    fs.unlink(V, ROOT_OBJ, b"f").unwrap();
+    assert_eq!(fs.stat(V, f).unwrap().nlink, 1);
+    assert_eq!(fs.read(V, f, 0, 3).unwrap(), vec![7; 3]);
+    assert_eq!(fs.unlink(V, ROOT_OBJ, b"f"), Err(FsError::NoSuchName));
     assert_eq!(
-        fs.unlink(ROOT_OBJ, b"d"),
+        fs.unlink(V, ROOT_OBJ, b"d"),
         Err(FsError::IsADirectory { obj: d })
     );
-    assert_eq!(fs.remove_object(f), Err(FsError::StillLinked { obj: f }));
-    fs.unlink(d, b"g").unwrap();
-    assert_eq!(fs.stat(f), Err(FsError::NotFound { obj: f }));
+    assert_eq!(fs.remove_object(V, f), Err(FsError::StillLinked { obj: f }));
+    fs.unlink(V, d, b"g").unwrap();
+    assert_eq!(fs.stat(V, f), Err(FsError::NotFound { obj: f }));
     // Innehållet är borta och utrymmet kommer tillbaka.
     let keys = fs
-        .tree()
+        .volume_tree(V)
         .range_keys(Key::new(f, 0, 0), Key::new(f, u8::MAX, u64::MAX), 10)
         .unwrap();
     assert!(keys.is_empty());
@@ -135,56 +151,59 @@ fn hard_links_and_unlink() {
 #[test]
 fn rmdir_rules() {
     let mut fs = new_fs();
-    let a = fs.mkdir(ROOT_OBJ, b"a").unwrap();
-    let f = fs.create_at(a, b"f", None).unwrap();
-    assert_eq!(fs.rmdir(ROOT_OBJ, b"a"), Err(FsError::NotEmpty { obj: a }));
-    assert_eq!(fs.rmdir(a, b"f"), Err(FsError::NotADirectory { obj: f }));
-    assert_eq!(fs.rmdir(ROOT_OBJ, b"x"), Err(FsError::NoSuchName));
-    fs.unlink(a, b"f").unwrap();
-    fs.rmdir(ROOT_OBJ, b"a").unwrap();
-    assert_eq!(fs.stat(a), Err(FsError::NotFound { obj: a }));
-    assert_eq!(fs.read_dir(ROOT_OBJ).unwrap(), vec![]);
-    assert_eq!(fs.mkdir(f, b"x"), Err(FsError::NotFound { obj: f }));
+    let a = fs.mkdir(V, ROOT_OBJ, b"a").unwrap();
+    let f = fs.create_at(V, a, b"f", None).unwrap();
+    assert_eq!(
+        fs.rmdir(V, ROOT_OBJ, b"a"),
+        Err(FsError::NotEmpty { obj: a })
+    );
+    assert_eq!(fs.rmdir(V, a, b"f"), Err(FsError::NotADirectory { obj: f }));
+    assert_eq!(fs.rmdir(V, ROOT_OBJ, b"x"), Err(FsError::NoSuchName));
+    fs.unlink(V, a, b"f").unwrap();
+    fs.rmdir(V, ROOT_OBJ, b"a").unwrap();
+    assert_eq!(fs.stat(V, a), Err(FsError::NotFound { obj: a }));
+    assert_eq!(fs.read_dir(V, ROOT_OBJ).unwrap(), vec![]);
+    assert_eq!(fs.mkdir(V, f, b"x"), Err(FsError::NotFound { obj: f }));
 }
 
 #[test]
 fn rename_rules() {
     let mut fs = new_fs();
-    let a = fs.mkdir(ROOT_OBJ, b"a").unwrap();
-    let b = fs.mkdir(a, b"b").unwrap();
-    let c = fs.mkdir(ROOT_OBJ, b"c").unwrap();
-    let f = fs.create_at(ROOT_OBJ, b"f", None).unwrap();
-    let g = fs.create_at(ROOT_OBJ, b"g", None).unwrap();
-    fs.write(f, 0, b"F").unwrap();
-    fs.write(g, 0, b"G").unwrap();
+    let a = fs.mkdir(V, ROOT_OBJ, b"a").unwrap();
+    let b = fs.mkdir(V, a, b"b").unwrap();
+    let c = fs.mkdir(V, ROOT_OBJ, b"c").unwrap();
+    let f = fs.create_at(V, ROOT_OBJ, b"f", None).unwrap();
+    let g = fs.create_at(V, ROOT_OBJ, b"g", None).unwrap();
+    fs.write(V, f, 0, b"F").unwrap();
+    fs.write(V, g, 0, b"G").unwrap();
     // In i sig själv eller sitt delträd.
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"a", a, b"x"),
+        fs.rename(V, ROOT_OBJ, b"a", a, b"x"),
         Err(FsError::InvalidRename)
     );
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"a", b, b"x"),
+        fs.rename(V, ROOT_OBJ, b"a", b, b"x"),
         Err(FsError::InvalidRename)
     );
     // Fel typer och icke-tom katalog.
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"f", ROOT_OBJ, b"a"),
+        fs.rename(V, ROOT_OBJ, b"f", ROOT_OBJ, b"a"),
         Err(FsError::IsADirectory { obj: a })
     );
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"c", ROOT_OBJ, b"f"),
+        fs.rename(V, ROOT_OBJ, b"c", ROOT_OBJ, b"f"),
         Err(FsError::NotADirectory { obj: f })
     );
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"c", ROOT_OBJ, b"a"),
+        fs.rename(V, ROOT_OBJ, b"c", ROOT_OBJ, b"a"),
         Err(FsError::NotEmpty { obj: a })
     );
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"x", ROOT_OBJ, b"y"),
+        fs.rename(V, ROOT_OBJ, b"x", ROOT_OBJ, b"y"),
         Err(FsError::NoSuchName)
     );
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"f", ROOT_OBJ, b".."),
+        fs.rename(V, ROOT_OBJ, b"f", ROOT_OBJ, b".."),
         Err(FsError::InvalidName)
     );
     // Inget av det ovan ändrade något.
@@ -193,39 +212,39 @@ fn rename_rules() {
         vec![b"a".to_vec(), b"c".to_vec(), b"f".to_vec(), b"g".to_vec()]
     );
     // Till sig själv: ingenting.
-    fs.rename(ROOT_OBJ, b"f", ROOT_OBJ, b"f").unwrap();
+    fs.rename(V, ROOT_OBJ, b"f", ROOT_OBJ, b"f").unwrap();
     // Ersätt en fil: g försvinner helt.
-    fs.rename(ROOT_OBJ, b"f", ROOT_OBJ, b"g").unwrap();
-    assert_eq!(fs.resolve(b"/g").unwrap(), f);
-    assert_eq!(fs.stat(g), Err(FsError::NotFound { obj: g }));
+    fs.rename(V, ROOT_OBJ, b"f", ROOT_OBJ, b"g").unwrap();
+    assert_eq!(fs.resolve(V, b"/g").unwrap(), f);
+    assert_eq!(fs.stat(V, g), Err(FsError::NotFound { obj: g }));
     // Två namn på samma fil: ingenting händer.
-    fs.link(ROOT_OBJ, b"h", f).unwrap();
-    fs.rename(ROOT_OBJ, b"g", ROOT_OBJ, b"h").unwrap();
-    assert_eq!(fs.stat(f).unwrap().nlink, 2);
-    assert!(fs.lookup(ROOT_OBJ, b"g").unwrap().is_some());
+    fs.link(V, ROOT_OBJ, b"h", f).unwrap();
+    fs.rename(V, ROOT_OBJ, b"g", ROOT_OBJ, b"h").unwrap();
+    assert_eq!(fs.stat(V, f).unwrap().nlink, 2);
+    assert!(fs.lookup(V, ROOT_OBJ, b"g").unwrap().is_some());
     // Flytta en katalog: föräldern följer med.
-    fs.rename(a, b"b", c, b"b2").unwrap();
-    assert_eq!(fs.parent(b).unwrap(), c);
-    assert_eq!(fs.resolve(b"/c/b2/..").unwrap(), c);
+    fs.rename(V, a, b"b", c, b"b2").unwrap();
+    assert_eq!(fs.parent(V, b).unwrap(), c);
+    assert_eq!(fs.resolve(V, b"/c/b2/..").unwrap(), c);
     // Ersätt en tom katalog.
-    let e = fs.mkdir(ROOT_OBJ, b"e").unwrap();
-    fs.rename(ROOT_OBJ, b"c", ROOT_OBJ, b"e").unwrap();
-    assert_eq!(fs.stat(e), Err(FsError::NotFound { obj: e }));
-    assert_eq!(fs.resolve(b"/e/b2").unwrap(), b);
+    let e = fs.mkdir(V, ROOT_OBJ, b"e").unwrap();
+    fs.rename(V, ROOT_OBJ, b"c", ROOT_OBJ, b"e").unwrap();
+    assert_eq!(fs.stat(V, e), Err(FsError::NotFound { obj: e }));
+    assert_eq!(fs.resolve(V, b"/e/b2").unwrap(), b);
     fs.commit().unwrap();
     let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
-    assert_eq!(fs.resolve(b"/e/b2").unwrap(), b);
-    assert_eq!(fs.read(f, 0, 9).unwrap(), b"F");
+    assert_eq!(fs.resolve(V, b"/e/b2").unwrap(), b);
+    assert_eq!(fs.read(V, f, 0, 9).unwrap(), b"F");
 }
 
 /// Hinkens byte-positioner låses mot TFS_FORMAT.md "Kataloger".
 #[test]
 fn dirent_layout_matches_spec() {
     let mut fs = new_fs();
-    let f = fs.create_at(ROOT_OBJ, b"abc", None).unwrap();
-    let h = name_hash(b"abc");
+    let f = fs.create_at(V, ROOT_OBJ, b"abc", None).unwrap();
+    let h = name_hash(&SALT, b"abc");
     let raw = fs
-        .tree()
+        .volume_tree(V)
         .get(Key::new(ROOT_OBJ, KIND_DIRENT, h))
         .unwrap()
         .unwrap();
@@ -234,10 +253,11 @@ fn dirent_layout_matches_spec() {
     want.extend_from_slice(&f.to_le_bytes());
     want.push(1);
     assert_eq!(raw, want);
-    let sha = tfs::format::sha384(b"abc");
+    // Hash = SHA-384 over the volume's salt followed by the name.
+    let sha = tfs::format::sha384(&[&SALT[..], b"abc"].concat());
     assert_eq!(h, u64::from_le_bytes(sha[..8].try_into().unwrap()));
     let p = fs
-        .tree()
+        .volume_tree(V)
         .get(Key::new(ROOT_OBJ, KIND_PARENT, 0))
         .unwrap()
         .unwrap();
@@ -249,15 +269,15 @@ fn dirent_layout_matches_spec() {
 #[test]
 fn forged_entries_are_errors() {
     let mut fs = new_fs();
-    let a = fs.mkdir(ROOT_OBJ, b"a").unwrap();
-    let f = fs.create_at(ROOT_OBJ, b"f", None).unwrap();
-    let hf = name_hash(b"f");
+    let a = fs.mkdir(V, ROOT_OBJ, b"a").unwrap();
+    let f = fs.create_at(V, ROOT_OBJ, b"f", None).unwrap();
+    let hf = name_hash(&SALT, b"f");
     let key = Key::new(ROOT_OBJ, KIND_DIRENT, hf);
-    let good = fs.tree().get(key).unwrap().unwrap();
+    let good = fs.volume_tree(V).get(key).unwrap().unwrap();
     let forge = |fs: &mut Fs<MemDevice>, v: Vec<u8>| {
-        fs.tree().insert(key, &v).unwrap();
+        fs.volume_tree(V).insert(key, &v).unwrap();
         assert_eq!(
-            fs.lookup(ROOT_OBJ, b"f"),
+            fs.lookup(V, ROOT_OBJ, b"f"),
             Err(FsError::InvalidDirent { dir: ROOT_OBJ }),
             "{v:?}"
         );
@@ -273,7 +293,7 @@ fn forged_entries_are_errors() {
     *v.last_mut().unwrap() = 3;
     forge(&mut fs, v);
     // En post som pekar på ett objekt utan namn (`nlink` 0).
-    let orphan = fs.create_file(None).unwrap();
+    let orphan = fs.create_file(V, None).unwrap();
     let mut v = good.clone();
     v[2..10].copy_from_slice(&orphan.to_le_bytes());
     forge(&mut fs, v);
@@ -281,41 +301,59 @@ fn forged_entries_are_errors() {
     let mut v = good.clone();
     v[1] = b'g';
     forge(&mut fs, v);
-    assert!(fs.read_dir(ROOT_OBJ).is_err());
-    fs.tree().insert(key, &good).unwrap();
-    assert_eq!(fs.lookup(ROOT_OBJ, b"f").unwrap().unwrap().obj, f);
+    assert!(fs.read_dir(V, ROOT_OBJ).is_err());
+    fs.volume_tree(V).insert(key, &good).unwrap();
+    assert_eq!(fs.lookup(V, ROOT_OBJ, b"f").unwrap().unwrap().obj, f);
     // En cykel bland föräldrarna (a → a) stoppas.
-    fs.tree()
+    fs.volume_tree(V)
         .insert(Key::new(a, KIND_PARENT, 0), &a.to_le_bytes())
         .unwrap();
-    let b = fs.mkdir(a, b"b").unwrap();
+    let b = fs.mkdir(V, a, b"b").unwrap();
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"f", b, b"f"),
+        fs.rename(V, ROOT_OBJ, b"f", b, b"f"),
         Ok(()),
         "en fil kontrolleras inte mot cykler"
     );
-    let c = fs.mkdir(ROOT_OBJ, b"c").unwrap();
+    let c = fs.mkdir(V, ROOT_OBJ, b"c").unwrap();
     assert_eq!(
-        fs.rename(ROOT_OBJ, b"c", b, b"c"),
+        fs.rename(V, ROOT_OBJ, b"c", b, b"c"),
         Err(FsError::InvalidInode { obj: a })
     );
-    assert_eq!(fs.parent(c).unwrap(), ROOT_OBJ);
+    assert_eq!(fs.parent(V, c).unwrap(), ROOT_OBJ);
 }
 
-/// Huvudpostens `name_policy` (byte 10) är 0; en okänd policy monteras inte.
+/// The name policy is in the volume's record (byte 1, only 0 exists), and byte 10 of the file
+/// system's super entry is reserved (format v0.7). Either one changed makes the volume invalid.
 #[test]
 fn unknown_name_policy_is_refused() {
-    let mut fs = new_fs();
-    fs.commit().unwrap();
-    let mut meta = fs.tree().get(Key::new(0, 0, 0)).unwrap().unwrap();
-    assert_eq!(meta[10], 0);
-    meta[10] = 1;
-    fs.tree().insert(Key::new(0, 0, 0), &meta).unwrap();
-    fs.tree().commit().unwrap();
-    assert_eq!(
-        Fs::open(fs.into_device(), false).err(),
-        Some(FsError::InvalidMeta)
-    );
+    for (record, at) in [(true, 1usize), (false, 10)] {
+        let mut fs = new_fs();
+        fs.commit().unwrap();
+        let k = if record {
+            Key::new(V.0, KIND_VOL_RECORD, 0)
+        } else {
+            Key::new(0, 0, 0)
+        };
+        let mut raw = if record {
+            fs.tree().get(k).unwrap().unwrap()
+        } else {
+            fs.volume_tree(V).get(k).unwrap().unwrap()
+        };
+        assert_eq!(raw[at], 0);
+        raw[at] = 1;
+        if record {
+            fs.tree().insert(k, &raw).unwrap();
+        } else {
+            fs.volume_tree(V).insert(k, &raw).unwrap();
+        }
+        fs.tree().commit().unwrap();
+        let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
+        assert_eq!(
+            fs.stat(V, ROOT_OBJ),
+            Err(FsError::InvalidVolume { vol: V }),
+            "record {record}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- modell
@@ -377,7 +415,7 @@ fn assert_same<D: BlockDevice>(fs: &mut Fs<D>, m: &Model) {
         match node {
             Node::Dir(want) => {
                 let mut got: Vec<_> = fs
-                    .read_dir(obj)
+                    .read_dir(V, obj)
                     .unwrap()
                     .into_iter()
                     .map(|e| (e.name, e.obj))
@@ -386,17 +424,17 @@ fn assert_same<D: BlockDevice>(fs: &mut Fs<D>, m: &Model) {
                 let want: Vec<_> = want.iter().map(|(n, o)| (n.clone(), *o)).collect();
                 assert_eq!(got, want, "katalog {obj}");
                 for (name, child) in &want {
-                    let e = fs.lookup(obj, name).unwrap().unwrap();
+                    let e = fs.lookup(V, obj, name).unwrap().unwrap();
                     assert_eq!(e.obj, *child);
                     if matches!(m.nodes[child], Node::Dir(_)) {
-                        assert_eq!(fs.parent(*child).unwrap(), obj);
+                        assert_eq!(fs.parent(V, *child).unwrap(), obj);
                     }
                 }
             }
             Node::File(want) => {
-                let ino = fs.stat(obj).unwrap();
+                let ino = fs.stat(V, obj).unwrap();
                 assert_eq!(ino.nlink as usize, m.links(obj), "nlink för {obj}");
-                assert_eq!(&fs.read(obj, 0, want.len() + 1).unwrap(), want);
+                assert_eq!(&fs.read(V, obj, 0, want.len() + 1).unwrap(), want);
             }
         }
     }
@@ -555,20 +593,23 @@ fn model_apply(m: &mut Model, op: &Op, new_obj: u64) -> Option<()> {
 fn fs_apply<D: BlockDevice>(fs: &mut Fs<D>, m: &Model, op: &Op) -> Result<(), FsError> {
     let pick = |v: Vec<u64>, i: usize| v[i % v.len()];
     match *op {
-        Op::Mkdir(d, n) => fs.mkdir(pick(m.dirs(), d), NAMES[n as usize]).map(|_| ()),
+        Op::Mkdir(d, n) => fs
+            .mkdir(V, pick(m.dirs(), d), NAMES[n as usize])
+            .map(|_| ()),
         Op::Create(d, n) => fs
-            .create_at(pick(m.dirs(), d), NAMES[n as usize], Some(12))
+            .create_at(V, pick(m.dirs(), d), NAMES[n as usize], Some(12))
             .map(|_| ()),
         Op::Link(d, n, f) => {
             let files = m.files();
             if files.is_empty() {
                 return Err(FsError::NoSuchName);
             }
-            fs.link(pick(m.dirs(), d), NAMES[n as usize], pick(files, f))
+            fs.link(V, pick(m.dirs(), d), NAMES[n as usize], pick(files, f))
         }
-        Op::Unlink(d, n) => fs.unlink(pick(m.dirs(), d), NAMES[n as usize]),
-        Op::Rmdir(d, n) => fs.rmdir(pick(m.dirs(), d), NAMES[n as usize]),
+        Op::Unlink(d, n) => fs.unlink(V, pick(m.dirs(), d), NAMES[n as usize]),
+        Op::Rmdir(d, n) => fs.rmdir(V, pick(m.dirs(), d), NAMES[n as usize]),
         Op::Rename(fd, fnm, td, tnm) => fs.rename(
+            V,
             pick(m.dirs(), fd),
             NAMES[fnm as usize],
             pick(m.dirs(), td),
@@ -580,8 +621,8 @@ fn fs_apply<D: BlockDevice>(fs: &mut Fs<D>, m: &Model, op: &Op) -> Result<(), Fs
                 return Err(FsError::NoSuchName);
             }
             let file = pick(files, f);
-            let size = fs.stat(file)?.size;
-            fs.write(file, size, &[x])
+            let size = fs.stat(V, file)?.size;
+            fs.write(V, file, size, &[x])
         }
         Op::Commit | Op::Reopen => Ok(()),
     }
@@ -592,7 +633,7 @@ proptest! {
     /// misslyckas ska ge fel och lämna allt orört; en som ska lyckas ska ge samma resultat.
     #[test]
     fn dirs_match_model(ops in arb_ops()) {
-        let mut fs = Fs::create(MemDevice::new(8192), POOL, DEV, false).unwrap();
+        let mut fs = mkfs(MemDevice::new(8192), false).unwrap();
         let mut m = Model::new();
         let mut committed = m.clone();
         let mut next = FIRST_OBJ;
@@ -608,8 +649,8 @@ proptest! {
                     m = committed.clone();
                     // Objektnummer från okommitterade ändringar återanvänds.
                     // Provet förbrukar självt ett nummer.
-                    let probe = fs.create_file(None).unwrap();
-                    fs.remove_object(probe).unwrap();
+                    let probe = fs.create_file(V, None).unwrap();
+                    fs.remove_object(V, probe).unwrap();
                     next = probe + 1;
                     continue;
                 }
@@ -640,7 +681,7 @@ fn snapshot<D: BlockDevice>(fs: &mut Fs<D>) -> Snap {
     let mut out = Snap::new();
     let mut stack = vec![(b"".to_vec(), ROOT_OBJ)];
     while let Some((path, dir)) = stack.pop() {
-        for e in fs.read_dir(dir).unwrap() {
+        for e in fs.read_dir(V, dir).unwrap() {
             let mut p = path.clone();
             p.push(b'/');
             p.extend_from_slice(&e.name);
@@ -650,8 +691,8 @@ fn snapshot<D: BlockDevice>(fs: &mut Fs<D>) -> Snap {
                     stack.push((p, e.obj));
                 }
                 ObjKind::File => {
-                    let size = fs.stat(e.obj).unwrap().size as usize;
-                    out.insert(p, Some(fs.read(e.obj, 0, size).unwrap()));
+                    let size = fs.stat(V, e.obj).unwrap().size as usize;
+                    out.insert(p, Some(fs.read(V, e.obj, 0, size).unwrap()));
                 }
             }
         }
@@ -661,7 +702,7 @@ fn snapshot<D: BlockDevice>(fs: &mut Fs<D>) -> Snap {
 
 fn crash_workload(dev: &mut CrashDevice) -> (BTreeMap<u64, Snap>, u64, bool) {
     let mut snaps = BTreeMap::new();
-    let mut fs = match Fs::create(&mut *dev, POOL, DEV, true) {
+    let mut fs = match mkfs(&mut *dev, true) {
         Ok(f) => f,
         Err(_) => return (snaps, 0, false),
     };
@@ -672,7 +713,7 @@ fn crash_workload(dev: &mut CrashDevice) -> (BTreeMap<u64, Snap>, u64, bool) {
         let r: Result<(), FsError> = (|| {
             let dirs: Vec<u64> = {
                 let mut v = vec![ROOT_OBJ];
-                for e in fs.read_dir(ROOT_OBJ)? {
+                for e in fs.read_dir(V, ROOT_OBJ)? {
                     if e.kind == ObjKind::Dir {
                         v.push(e.obj);
                     }
@@ -683,21 +724,26 @@ fn crash_workload(dev: &mut CrashDevice) -> (BTreeMap<u64, Snap>, u64, bool) {
             let name = [b'a' + rng.below(5) as u8];
             match rng.below(5) {
                 0 => {
-                    let _ = fs.mkdir(ROOT_OBJ, &name);
+                    let _ = fs.mkdir(V, ROOT_OBJ, &name);
                 }
                 1 | 2 => {
-                    if let Ok(f) = fs.create_at(d, &name, None) {
-                        fs.write(f, 0, &vec![round as u8 + 1; 1 + rng.below(9000) as usize])?;
+                    if let Ok(f) = fs.create_at(V, d, &name, None) {
+                        fs.write(
+                            V,
+                            f,
+                            0,
+                            &vec![round as u8 + 1; 1 + rng.below(9000) as usize],
+                        )?;
                     }
                 }
                 3 => {
                     let to = [b'a' + rng.below(5) as u8];
                     let t = dirs[rng.below(dirs.len() as u64) as usize];
-                    let _ = fs.rename(d, &name, t, &to);
+                    let _ = fs.rename(V, d, &name, t, &to);
                 }
                 _ => {
-                    if fs.unlink(d, &name).is_err() {
-                        let _ = fs.rmdir(d, &name);
+                    if fs.unlink(V, d, &name).is_err() {
+                        let _ = fs.rmdir(V, d, &name);
                     }
                 }
             }
@@ -738,12 +784,16 @@ fn power_cut_at_every_point_with_dirs() {
                         "avbrott vid {cut}: txg {txg}, bekräftad {acked}"
                     );
                     assert_eq!(snapshot(&mut fs), snaps[&txg], "avbrott vid {cut}");
+                } else if fs.volumes().unwrap().is_empty() {
+                    // Cut after the pool was committed but before the volume was: a pool
+                    // without volumes. Nothing more to check.
+                    continue;
                 } else {
                     // Avbrott i Fs::create efter att dess transaktion nått disken: ett
                     // tomt filsystem med rotkatalog, aldrig något halvt.
                     assert_eq!(snapshot(&mut fs), Snap::new(), "avbrott vid {cut}");
                 }
-                fs.mkdir(ROOT_OBJ, b"efter").unwrap();
+                fs.mkdir(V, ROOT_OBJ, b"efter").unwrap();
                 fs.commit().unwrap();
             }
             Err(e) => assert!(!created, "avbrott vid {cut}: {e}"),
