@@ -112,6 +112,13 @@ impl X86HostOps for Host {
     }
 }
 
+fn check_stage<T>(stage: &str, result: X86VcpuResult<T>) -> X86VcpuResult<T> {
+    if let Err(error) = &result {
+        crate::test::line(format_args!("virtual_guest stage={stage} fail error={error:?}"));
+    }
+    result
+}
+
 pub(crate) fn run_selftest() -> X86VcpuResult {
     if crate::arch::smp::online_count() != 1 {
         return Err(X86VcpuError::Unsupported);
@@ -128,9 +135,14 @@ pub(crate) fn run_selftest() -> X86VcpuResult {
     crate::test::line(format_args!("virtual_guest format={format:?}"));
 
     let before = frame::stats().1;
-    for _ in 0..4 {
+    for attempt in 1..=4 {
+        crate::test::line(format_args!("virtual_guest attempt={attempt}"));
         crate::sync::without_interrupts(|| run_once(format))?;
-        if frame::stats().1 != before {
+        let after = frame::stats().1;
+        if after != before {
+            crate::test::line(format_args!(
+                "virtual_guest stage=frame_accounting fail before={before} after={after}"
+            ));
             return Err(X86VcpuError::BadState);
         }
     }
@@ -144,12 +156,18 @@ pub(crate) fn run_selftest() -> X86VcpuResult {
 }
 
 fn run_once(format: X86NestedPagingFormat) -> X86VcpuResult {
-    let memory = GuestMemory::new(format).ok_or(X86VcpuError::NoMemory)?;
+    let memory = check_stage(
+        "guest_memory_alloc",
+        GuestMemory::new(format).ok_or(X86VcpuError::NoMemory),
+    )?;
     if !memory.check() {
-        return Err(X86VcpuError::BadState);
+        return check_stage("guest_memory_check", Err(X86VcpuError::BadState));
     }
-    let root = memory.tables[0].as_ref().ok_or(X86VcpuError::BadState)?.phys();
-    let mut cpu = X86PerCpuState::<Host>::new(0)?;
+    let root = check_stage(
+        "nested_table_root",
+        memory.tables[0].as_ref().ok_or(X86VcpuError::BadState),
+    )?.phys();
+    let mut cpu = check_stage("cpu_state_new", X86PerCpuState::<Host>::new(0))?;
 
     // Biblioteket ändrar CR4 under initiering och CR2 under gästväxling.
     // SAFETY: kärntest på enda aktiva processorn, med lokala avbrott av.
@@ -157,7 +175,7 @@ fn run_once(format: X86NestedPagingFormat) -> X86VcpuResult {
     unsafe {
         core::arch::asm!("mov {}, cr2", "mov {}, cr4", out(reg) cr2, out(reg) cr4, options(nostack, preserves_flags));
     }
-    let result = if let Err(error) = cpu.hardware_enable() {
+    let result = if let Err(error) = check_stage("hardware_enable", cpu.hardware_enable()) {
         Err(error)
     } else {
         let result = run_guest(root);
@@ -173,7 +191,7 @@ fn run_once(format: X86NestedPagingFormat) -> X86VcpuResult {
 }
 
 fn run_guest(root: u64) -> X86VcpuResult {
-    let apic = frame::alloc().ok_or(X86VcpuError::NoMemory)?;
+    let apic = check_stage("apic_alloc", frame::alloc().ok_or(X86VcpuError::NoMemory))?;
     APIC_FRAME.store(apic.into_raw(), Ordering::Relaxed);
     let guest = X86Vcpu::<Host>::new_with_config(0, 0, Default::default());
     let unused = APIC_FRAME.swap(0, Ordering::Relaxed);
@@ -181,22 +199,27 @@ fn run_guest(root: u64) -> X86VcpuResult {
         // SAFETY: vLAPIC tog aldrig sidan. Den ägs fortfarande av testet.
         unsafe { frame::free_raw(unused, 0) };
     }
-    let mut guest = guest?;
-    guest.set_entry(X86GuestPhysAddr::from_usize(0))?;
-    guest.set_nested_page_table(X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root as usize), 4, 48, 0))?;
+    let mut guest = check_stage("vcpu_new", guest)?;
+    check_stage("vcpu_entry", guest.set_entry(X86GuestPhysAddr::from_usize(0)))?;
+    check_stage("vcpu_nested_table", guest.set_nested_page_table(
+        X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root as usize), 4, 48, 0),
+    ))?;
     // Det fasta testprogrammet behöver varken avkodning eller en gästenhet.
-    guest.setup(X86VcpuSetupConfig::default())?;
-    guest.bind()?;
+    check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig::default()))?;
+    check_stage("vcpu_bind", guest.bind())?;
     let result = (|| {
         for _ in 0..16 {
-            match guest.run()? {
+            match check_stage("vcpu_run", guest.run())? {
                 X86VmExit::Hypercall { nr: GUEST_RESULT, .. } => return Ok(()),
                 X86VmExit::Nothing | X86VmExit::PreemptionTimer => {}
-                _ => return Err(X86VcpuError::InvalidData),
+                exit => {
+                    crate::test::line(format_args!("virtual_guest stage=guest_exit fail exit={exit:?}"));
+                    return Err(X86VcpuError::InvalidData);
+                }
             }
         }
-        Err(X86VcpuError::BadState)
+        check_stage("exit_limit", Err(X86VcpuError::BadState))
     })();
-    guest.unbind()?;
+    check_stage("vcpu_unbind", guest.unbind())?;
     result
 }
