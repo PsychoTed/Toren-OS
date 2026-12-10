@@ -9,6 +9,20 @@ commands are available with both DOS and Linux names.
 
 ## What is included
 
+**New in 0.4** (details in [CHANGELOG.md](CHANGELOG.md), [docs/ABI.md](docs/ABI.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+
+* **User mode (ring 3)**: programs run in their own address spaces with ABI 0.2 (10 syscalls:
+`exit`, `yield`, `debug_write`, `mem_map`/`mem_unmap`, threads, `clock_get`, per-thread FS/GS base).
+A fault in a program ends that program, never the kernel
+* **Hardening for the boundary**: per-CPU TSS with IST stacks (double fault, NMI, machine check),
+SMEP/SMAP, FSGSBASE off, W^X for user memory, user pointers copied only under the address space's lock
+* **Prepared for Linux compatibility** (ADR-0017): a personality per process (only native runs now)
+and a reserved GDT slot for 32-bit code
+* **`run`** starts a built-in program (`hello`, `ticker`) as a process, and **`ps`** lists processes
+* `make test`: 27 cases and 51 self-tests; the CI timeout at 20 cores was a real cost (one TLB
+shootdown per page when freeing a stack), now halved
+* The kernel is 316 KiB (soft limit 300, hard 384; the growth is explained in the changelog)
+
 **New in 0.3** (details in [CHANGELOG.md](CHANGELOG.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 
 * **Multiple cores (SMP)**, up to 16, with kernel threads and a shared scheduler. Cores beyond 16
@@ -154,15 +168,19 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[adr/](docs/adr/)|Decisions with alternatives and drawbacks|
 |[CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD\_PARTY\_NOTICES](THIRD_PARTY_NOTICES.md)||
 
-## Honest limitations in 0.3
+## Honest limitations in 0.4
 
 * At most 16 cores. On machines with more, the rest are parked, and then bootloader memory is not reclaimed.
 * One shared run queue and one lock for the scheduler: good enough for now, not for many cores.
-* No storage: the "files" are baked into the kernel.
-* Everything runs in ring 0, there are no processes or user mode. The protections make the kernel
-more robust against its own bugs and attacks harder, but there is no boundary between programs yet.
-The capability model ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) is still a plan, and
-the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not apply yet.
+* No storage: the "files" and the programs `run` can start are baked into the kernel.
+* Programs run in user mode, but the shell and all services still run in the kernel, and there are no
+capabilities or IPC yet. The capability model ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) is still
+a plan, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not apply yet.
+* No floating point or SIMD in programs (disabled until it is saved per thread), no sleep or wait
+syscall (a waiting program spins with `yield`), and memory only at fixed addresses.
+* No PCID: every switch between address spaces flushes the TLB, and shootdowns go to all cores.
+* The triple fault seen a few times in CI in the `ap-alloc-fail` case is not explained yet (logging is
+in place).
 * Tests run in QEMU without KVM: timings are noisy, and real hardware has not been tried yet.
 * KASLR falls back to TSC if the CPU lacks RDRAND, which is weak randomness.
 * aarch64 compiles but does not boot.

@@ -30,12 +30,13 @@
 # 0.4 step 3 (decided by John 2026-12-09): the kernel reached 256 KiB with
 # ring 3 and ABI v0; revised to soft 300, hard 384 KiB. Speed and safety come
 # before size; every increase is still justified in the changelog.
-kernel_kib           216    300    384
-text_kib             106    -      -
-rodata_kib           61     -      -
-data_kib             12     -      -
-bss_kib              16     -      -
-ram_used_kib         1264   -      1370
+# 0.4 (released 2026-12-10): kernel 316 / RAM 1304, "prev" below is 0.4.
+kernel_kib           316    300    384
+text_kib             181    -      -
+rodata_kib           72     -      -
+data_kib             15     -      -
+bss_kib              17     -      -
+ram_used_kib         1304   -      1370
 heap_kib             1024   -      -
-ram_per_cpu_kib      32     -      -
+ram_per_cpu_kib      65     -      -
 ram_per_thread_b     16896  -      -
