@@ -222,7 +222,7 @@ The format (`tfs/tests/format.rs`, see [TFS_FORMAT.md](TFS_FORMAT.md)):
   must never panic, and everything accepted re-encodes to the exact same bytes.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
-lockfile, so that the library itself only needs stable Rust. Eight targets:
+lockfile, so that the library itself only needs stable Rust. Nine targets:
 
 - `format_roundtrip`: label, superblock and block pointer. The checksum is recomputed before decoding.
   Everything accepted must re-encode back to the exact same bytes.
@@ -238,6 +238,8 @@ lockfile, so that the library itself only needs stable Rust. Eight targets:
   "Subtrees" below).
 - `fs_ops`: file operations against a model (see "Files" below).
 - `dir_ops`: directory operations with arbitrary names and paths (see "Directories" below).
+- `snapshot_ops`: writes, snapshots, snapshot removal and rollbacks against a model (see
+  "Snapshots" below).
 
 Run locally: `cd tfs/fuzz && cargo +nightly fuzz run <target> -- -max_total_time=600`. The CI job
 `fuzz` first runs the saved regression inputs (`tfs/fuzz/regressions/<target>/`) and then 60
@@ -463,6 +465,36 @@ uniqueness check, the next volume number not stored, reserved record bytes not c
 removed volume's state kept in memory. Every bug fails at least one test. The file budget was
 raised in this step (John's decision): every commit also rewrites the pool tree's leaf that
 points to the volume, 8 KiB per transaction.
+
+**Snapshots** (step 8c, `tfs/tests/snapshots.rs`):
+
+- `snapshots_match_model` (proptest): write and remove files, make, remove and roll back to
+  snapshots, commit, remount and *settle* (commit past the free delay, remount, and require the
+  free space rebuilt from what is reachable to equal the allocator's: nothing leaked, nothing in
+  use freed), against a model; after every operation the volume and every snapshot are compared,
+  and a second volume must stay intact. At the end the volume is removed, with or without first
+  removing its snapshots one by one (middle first), and the pool must have exactly as many free
+  blocks as before the volume existed.
+- `snapshot_list_remove_rollback`, `snapshot_handles_are_read_only`: names, numbers, listing,
+  rollback (object numbering included), read-only handles that refuse every change and close
+  with their snapshot or volume.
+- `snapshot_layout_matches_spec`, `forged_snapshot_record_is_refused`: the record is locked
+  against TFS_FORMAT.md and the clone shares the volume's root; damaged records give errors.
+- `shared_blocks_are_freed_once`: a volume rewritten many times after a snapshot leaves the
+  snapshot readable (also after a remount), and removing both gives back every block.
+- `clone_and_rollback_rules`: the tree-level rules (no clone without a source or over a used
+  key, no rollback to an uncommitted clone or one newer than the volume keeps).
+- `power_cut_at_every_point_with_snapshots`: power cut at every call while a volume is written,
+  snapshotted, rolled back and its snapshots removed, with TRIM; the volume and every snapshot
+  are exactly the committed or in-flight transaction's, and a settle check passes afterwards.
+
+Verified with intentional bugs (17): a change freeing shared nodes or data blocks, freeing walks
+that do not stop at the limit (nodes or data), snapshot removal that frees blocks the next tree
+holds or fails to free its own, volume removal without de-duplication, rollback that does not
+free, keep txg not set at commit, at mount or after a removal, read-only handles that write,
+rollback keeping stale volume state, removal of a snapshot with the wrong previous limit,
+handles that survive their snapshot or volume, and rollback to a clone newer than the volume
+keeps. Every bug fails at least one test.
 
 **Directories** (step 7c, `tfs/tests/dirs.rs`):
 
