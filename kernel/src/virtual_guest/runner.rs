@@ -167,7 +167,7 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
         if features & ((1 << 26) | (1 << 28)) != ((1 << 26) | (1 << 28)) {
             return check_stage("restrictions_requires_host_avx", Err(X86VcpuError::Unsupported));
         }
-        for probe in [Probe::Cpuid, Probe::Cr4, Probe::Xsetbv, Probe::Avx] {
+        for probe in [Probe::Cpuid, Probe::Cr4, Probe::Xsetbv, Probe::XsetbvExit, Probe::Avx] {
             check_stage(probe.name(), crate::sync::without_interrupts(|| run_once(format, false, Some(probe))))?;
             crate::test::line(format_args!("virtual_guest stage={} pass", probe.name()));
         }
@@ -287,7 +287,13 @@ fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
     check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig::default()))?;
     check_stage("vcpu_bind", guest.bind())?;
     let result = if let Some(probe) = probe {
-        run_probe(&mut guest, probe)
+        // Keep cleanup on the normal unbind path if fixture setup fails.
+        (|| {
+            if matches!(probe, Probe::XsetbvExit) {
+                check_stage("xsetbv_fixture", guest.enable_xsetbv_probe())?;
+            }
+            run_probe(&mut guest, probe)
+        })()
     } else if extended {
         run_extended(&mut guest)
     } else {
@@ -416,6 +422,7 @@ enum Probe {
     Cpuid,
     Cr4,
     Xsetbv,
+    XsetbvExit,
     Avx,
 }
 
@@ -425,25 +432,34 @@ impl Probe {
             Self::Cpuid => "guest_cpuid",
             Self::Cr4 => "guest_cr4_osxsave",
             Self::Xsetbv => "guest_xsetbv",
+            Self::XsetbvExit => "guest_xsetbv_exit",
             Self::Avx => "guest_avx",
         }
     }
 
-    fn program(self, format: X86NestedPagingFormat) -> [u8; 17] {
-        let mut image = [0xf4; 17];
+    fn program(self, format: X86NestedPagingFormat) -> [u8; 33] {
+        let mut image = [0xf4; 33];
         let prefix: &[u8] = match self {
             // CPUID(1), then send its ECX result back with the test hypercall.
             Self::Cpuid => &[0x66, 0xb8, 1, 0, 0, 0, 0x0f, 0xa2],
             // MOV EAX, CR4; OR EAX, OSXSAVE; MOV CR4, EAX.
             Self::Cr4 => &[0x0f, 0x20, 0xe0, 0x66, 0x0d, 0, 0, 4, 0, 0x0f, 0x22, 0xe0],
             // XSETBV with ECX=0 and EDX:EAX=7.
-            Self::Xsetbv => &[0x66, 0x31, 0xc9, 0x66, 0x31, 0xd2, 0x66, 0xb8, 7, 0, 0, 0, 0x0f, 0x01, 0xd1],
+            Self::Xsetbv | Self::XsetbvExit => &[0x66, 0x31, 0xc9, 0x66, 0x31, 0xd2, 0x66, 0xb8, 7, 0, 0, 0, 0x0f, 0x01, 0xd1],
             // VXORPS YMM0,YMM0,YMM0.
             Self::Avx => &[0xc5, 0xfc, 0x57, 0xc0],
         };
         image[..prefix.len()].copy_from_slice(prefix);
-        if matches!(self, Self::Cpuid) {
-            image[prefix.len()..].copy_from_slice(&program(format));
+        let mut next = prefix.len();
+        if matches!(self, Self::XsetbvExit) {
+            // XGETBV(0), then put the low/high words in EDI/ESI.
+            let readback = [0x0f, 0x01, 0xd0, 0x66, 0x89, 0xc7, 0x66, 0x89, 0xd6];
+            image[next..next + readback.len()].copy_from_slice(&readback);
+            next += readback.len();
+        }
+        if matches!(self, Self::Cpuid | Self::XsetbvExit) {
+            let completion = program(format);
+            image[next..next + completion.len()].copy_from_slice(&completion);
         }
         image
     }
@@ -451,10 +467,17 @@ impl Probe {
 
 fn run_probe(guest: &mut X86Vcpu<Host>, probe: Probe) -> X86VcpuResult {
     const CPUID_EXT: u64 = (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+    let mut xsetbv_denied = false;
     for _ in 0..16 {
         let exit = probe_run_with_host_marker(guest)?;
         match (&probe, exit) {
             (Probe::Cpuid, Ok(X86VmExit::Hypercall { nr: GUEST_RESULT, args })) if args[3] & CPUID_EXT == 0 => return Ok(()),
+            (Probe::XsetbvExit, Err(X86VcpuError::ExtendedStateDenied)) if !xsetbv_denied => {
+                guest.resume_xsetbv_probe()?;
+                xsetbv_denied = true;
+            }
+            (Probe::XsetbvExit, Ok(X86VmExit::Hypercall { nr: GUEST_RESULT, args }))
+                if xsetbv_denied && args[0] == 3 && args[1] == 0 => return Ok(()),
             (Probe::Cr4 | Probe::Xsetbv, Err(X86VcpuError::ExtendedStateDenied)) => return Ok(()),
             (Probe::Xsetbv | Probe::Avx, Ok(X86VmExit::GuestException { vector: 6 })) => return Ok(()),
             (_, Ok(X86VmExit::Nothing | X86VmExit::PreemptionTimer)) => {}

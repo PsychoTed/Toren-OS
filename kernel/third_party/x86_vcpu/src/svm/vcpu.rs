@@ -1987,6 +1987,23 @@ impl<H: X86HostOps> SvmVcpu<H> {
         }
     }
 
+    #[cfg(feature = "toren-test-probes")]
+    pub(crate) fn enable_xsetbv_probe(&mut self) -> X86VcpuResult {
+        // This is the internal fixture only; guest CR4 writes stay trapped.
+        let state = &mut unsafe { self.vmcb.as_vmcb() }.state;
+        state.cr4.set(state.cr4.get() | CR4_OSXSAVE);
+        self.xstate.guest_xcr0 = 0b11;
+        Ok(())
+    }
+
+    #[cfg(feature = "toren-test-probes")]
+    pub(crate) fn resume_xsetbv_probe(&mut self) -> X86VcpuResult {
+        if !matches!(self.exit_info()?.exit_code, Ok(SvmExitCode::XSETBV)) {
+            return Err(X86VcpuError::BadState);
+        }
+        self.advance_rip(3)
+    }
+
     pub fn bind(&mut self) -> X86VcpuResult {
         self.bind_to_current_processor()
     }

@@ -212,6 +212,18 @@ impl<H: X86HostOps> X86Vcpu<H> {
         dispatch_vcpu!(self, run)
     }
 
+    /// Enable the internal XSETBV test with only x87 and SSE selected.
+    #[cfg(feature = "toren-test-probes")]
+    pub fn enable_xsetbv_probe(&mut self) -> X86VcpuResult {
+        dispatch_vcpu!(self, enable_xsetbv_probe)
+    }
+
+    /// Resume the internal test after a verified XSETBV exit.
+    #[cfg(feature = "toren-test-probes")]
+    pub fn resume_xsetbv_probe(&mut self) -> X86VcpuResult {
+        dispatch_vcpu!(self, resume_xsetbv_probe)
+    }
+
     /// Bind this vCPU to the current host CPU.
     ///
     /// # Errors

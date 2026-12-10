@@ -2164,6 +2164,24 @@ impl<H: X86HostOps> VmxVcpu<H> {
         }
     }
 
+    #[cfg(feature = "toren-test-probes")]
+    pub(crate) fn enable_xsetbv_probe(&mut self) -> X86VcpuResult {
+        let osxsave = Cr4Flags::OSXSAVE.bits() as usize;
+        VmcsGuestNW::CR4.write(VmcsGuestNW::CR4.read()? | osxsave)?;
+        VmcsControlNW::CR4_READ_SHADOW.write(VmcsControlNW::CR4_READ_SHADOW.read()? | osxsave)?;
+        self.xstate.guest_xcr0 = 0b11;
+        Ok(())
+    }
+
+    #[cfg(feature = "toren-test-probes")]
+    pub(crate) fn resume_xsetbv_probe(&mut self) -> X86VcpuResult {
+        let exit = self.exit_info()?;
+        if exit.entry_failure || exit.exit_reason != VmxExitReason::XSETBV {
+            return Err(X86VcpuError::BadState);
+        }
+        self.advance_rip(3)
+    }
+
     pub fn bind(&mut self) -> X86VcpuResult {
         self.bind_to_current_processor()
     }
