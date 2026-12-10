@@ -5,7 +5,7 @@ Version 0.2 has its own memory management (W^X, KASLR, guard pages, heap) and in
 It boots in QEMU (BIOS and UEFI) into a text terminal with a shell whose
 commands are available with both DOS and Linux names.
 
-!\[Screenshot](docs/screenshot.png)
+![Toren OS console](docs/screenshot.png)
 
 ## What is included
 
