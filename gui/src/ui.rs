@@ -90,6 +90,7 @@ pub struct Demo {
     locale: Locale,
     theme: Theme,
     focus: usize,
+    pressed: Option<usize>,
     dirty: bool,
 }
 
@@ -98,12 +99,31 @@ const BUTTONS: [(Action, Message); 2] = [
     (Action::Cancel, Message::Cancel),
 ];
 
+const BUTTON_TOP: usize = 40;
+const BUTTON_HEIGHT: usize = 28;
+const BUTTON_WIDTH: usize = 76;
+
+fn button_left(index: usize) -> usize {
+    12 + index * 84
+}
+
+fn button_at(x: usize, y: usize) -> Option<usize> {
+    if !(BUTTON_TOP..BUTTON_TOP + BUTTON_HEIGHT).contains(&y) {
+        return None;
+    }
+    (0..BUTTONS.len()).find(|&index| {
+        let left = button_left(index);
+        (left..left + BUTTON_WIDTH).contains(&x)
+    })
+}
+
 impl Demo {
     pub fn new(locale: Locale, theme: Theme) -> Self {
         Self {
             locale,
             theme,
             focus: 0,
+            pressed: None,
             dirty: true,
         }
     }
@@ -120,6 +140,7 @@ impl Demo {
     }
 
     pub fn key(&mut self, key: Key) -> Option<Action> {
+        self.cancel_pointer();
         match key {
             Key::Tab | Key::ShiftTab => {
                 // In a two-button cycle either direction reaches the other button.
@@ -128,6 +149,30 @@ impl Demo {
                 None
             }
             Key::Enter | Key::Space => Some(BUTTONS[self.focus].0),
+        }
+    }
+
+    /// Set keyboard focus and begin a click on the button under the pointer.
+    pub fn pointer_down(&mut self, x: usize, y: usize) {
+        self.cancel_pointer();
+        if let Some(index) = button_at(x, y) {
+            self.focus = index;
+            self.pressed = Some(index);
+            self.invalidate();
+        }
+    }
+
+    /// Activate only if the release lands inside the button where the press began.
+    pub fn pointer_up(&mut self, x: usize, y: usize) -> Option<Action> {
+        let index = self.pressed?;
+        self.cancel_pointer();
+        (button_at(x, y) == Some(index)).then_some(BUTTONS[index].0)
+    }
+
+    /// Clear a pending click when the window loses pointer input.
+    pub fn cancel_pointer(&mut self) {
+        if self.pressed.take().is_some() {
+            self.invalidate();
         }
     }
 
@@ -174,19 +219,21 @@ impl Demo {
             self.theme.bright,
         );
         for (i, (_, name)) in BUTTONS.iter().enumerate() {
-            let x = 12 + i * 84;
-            let [r, g, b] = if i == self.focus {
+            let x = button_left(i);
+            let [r, g, b] = if self.pressed == Some(i) {
+                self.theme.bright
+            } else if i == self.focus {
                 self.theme.cyan
             } else {
                 self.theme.dim
             };
-            for y in 40..68 {
-                let row = &mut frame.pixels[y * stride + x..y * stride + x + 76];
-                if y == 40 || y == 67 {
+            for y in BUTTON_TOP..BUTTON_TOP + BUTTON_HEIGHT {
+                let row = &mut frame.pixels[y * stride + x..y * stride + x + BUTTON_WIDTH];
+                if y == BUTTON_TOP || y == BUTTON_TOP + BUTTON_HEIGHT - 1 {
                     row.fill([r, g, b, 255]);
                 } else {
                     row[0] = [r, g, b, 255];
-                    row[75] = [r, g, b, 255];
+                    row[BUTTON_WIDTH - 1] = [r, g, b, 255];
                 }
             }
             text(

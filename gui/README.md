@@ -36,7 +36,8 @@ SDL_VIDEODRIVER=offscreen cargo test --locked --manifest-path gui/linux/Cargo.to
 ```
 
 Tab and Shift+Tab move focus. Enter or Space prints the focused button's
-action to the terminal. The demo uses the same UI and buffer lifecycle as
+action to the terminal. Clicking a button moves focus to it and activates it
+when the left button is released inside it. The demo uses the same UI and buffer lifecycle as
 the headless tests, copying committed pixels into an SDL texture before
 releasing the buffer. Its presentation timestamp records the return from
 SDL's present call. SDL does not provide a scanout timestamp here.

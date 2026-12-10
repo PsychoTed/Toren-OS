@@ -3,3 +3,4 @@
 - Add the standalone `toren-gui` crate with CPU rendering, keyboard focus, a semantic tree and localized button labels.
 - Exercise the surface contract with explicit presentation, discard, delayed release, buffer pressure and peer recovery.
 - Add a standalone SDL2 window demo for Linux and generated headless event-sequence tests.
+- Share button focus between keyboard and pointer input in the Linux demo.

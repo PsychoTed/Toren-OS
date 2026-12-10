@@ -5,6 +5,7 @@ use std::{io, time::Instant};
 use sdl2::{
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod},
+    mouse::MouseButton,
     pixels::PixelFormatEnum,
     render::{Texture, WindowCanvas},
 };
@@ -69,7 +70,40 @@ fn handle(
         Event::Window {
             win_event: WindowEvent::Hidden | WindowEvent::Minimized,
             ..
-        } => surface.set_visible(false),
+        } => {
+            surface.set_visible(false);
+            demo.cancel_pointer();
+        }
+        Event::Window {
+            win_event: WindowEvent::FocusLost,
+            ..
+        } => demo.cancel_pointer(),
+        Event::MouseButtonDown {
+            mouse_btn: MouseButton::Left,
+            x,
+            y,
+            ..
+        } if surface.draw_next().is_some() => {
+            if let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) {
+                demo.pointer_down(x, y);
+            } else {
+                demo.cancel_pointer();
+            }
+        }
+        Event::MouseButtonUp {
+            mouse_btn: MouseButton::Left,
+            x,
+            y,
+            ..
+        } => {
+            if let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y)) {
+                if let Some(action) = demo.pointer_up(x, y) {
+                    on_action(action);
+                }
+            } else {
+                demo.cancel_pointer();
+            }
+        }
         Event::Window {
             win_event: WindowEvent::Shown | WindowEvent::Restored,
             ..
@@ -280,12 +314,41 @@ mod tests {
             .read_pixels(None, PixelFormatEnum::RGBA32)
             .map_err(host_error)?;
         assert_ne!(focused_pixels, initial_pixels);
+        let mouse_down = Event::MouseButtonDown {
+            timestamp: 0,
+            window_id,
+            which: 0,
+            mouse_btn: MouseButton::Left,
+            clicks: 1,
+            x: 20,
+            y: 50,
+        };
+        let mouse_up = Event::MouseButtonUp {
+            timestamp: 0,
+            window_id,
+            which: 0,
+            mouse_btn: MouseButton::Left,
+            clicks: 1,
+            x: 20,
+            y: 50,
+        };
+        assert!(dispatch(mouse_down.clone(), &mut demo, &mut surface)?);
+        assert!(demo.semantic_tree().buttons[0].focused);
+        assert!(dispatch(
+            window_event(WindowEvent::FocusLost),
+            &mut demo,
+            &mut surface
+        )?);
+        assert!(dispatch(mouse_up.clone(), &mut demo, &mut surface)?);
+        assert!(dispatch(mouse_down, &mut demo, &mut surface)?);
+        assert!(dispatch(mouse_up, &mut demo, &mut surface)?);
+
         assert!(!dispatch(
             window_event(WindowEvent::Close),
             &mut demo,
             &mut surface
         )?);
-        assert_eq!(actions, [Action::Cancel]);
+        assert_eq!(actions, [Action::Cancel, Action::Accept]);
         Ok(())
     }
 }

@@ -145,3 +145,28 @@ fn default_frame_has_stable_pixels() {
         });
     assert_eq!(digest, 6_608_440_453_541_068_928);
 }
+
+#[test]
+fn pointer_activation_requires_a_matching_press_and_release() {
+    let mut demo = Demo::new(Locale::English, Theme::default());
+    assert_eq!(demo.pointer_up(12, 40), None);
+    demo.pointer_down(88, 40); // First pixel past the Accept button.
+    assert_eq!(demo.pointer_up(12, 40), None);
+
+    demo.pointer_down(96, 40);
+    assert!(demo.semantic_tree().buttons[1].focused);
+    assert_eq!(demo.pointer_up(12, 40), None);
+    assert_eq!(demo.pointer_up(96, 40), None);
+
+    demo.pointer_down(96, 40);
+    assert_eq!(demo.pointer_up(171, 67), Some(Action::Cancel));
+    demo.pointer_down(12, 40);
+    assert!(demo.semantic_tree().buttons[0].focused);
+    demo.cancel_pointer();
+    assert_eq!(demo.pointer_up(12, 40), None);
+
+    demo.pointer_down(12, 40);
+    assert_eq!(demo.key(Key::Tab), None);
+    assert_eq!(demo.pointer_up(12, 40), None);
+    assert_eq!(demo.key(Key::Enter), Some(Action::Cancel));
+}
