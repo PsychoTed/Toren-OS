@@ -1,78 +1,79 @@
-# Kompatibilitet: Linux, Windows, emulatorer
+# Compatibility: Linux, Windows, emulators
 
-Status: långsiktig plan. Kompatibilitet är ett **separat delsystem** ovanpå det egna API:et. Kärnan
-styrs bara av ABI-kraven i [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md), som egna
-program också behöver.
+Status: long-term plan. Compatibility is a **separate subsystem** on top of the native API. The kernel
+is governed only by the ABI requirements in [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md), which native
+programs also need.
 
-Tre lager (ADR-0017): (1) minimal kärna med capabilities, mappning och IPC, (2) egna program via mlibc
-och ett eget Rust `std`-target ovanpå systemanrop och IPC, där omkompilering är det normala, och (3)
-oförändrade Linuxprogram via en Linux-personlighet.
+Three layers (ADR-0017): (1) minimal kernel with capabilities, mapping and IPC, (2) native programs via mlibc
+and a dedicated Rust `std` target on top of syscalls and IPC, where recompilation is the norm, and (3)
+unmodified Linux programs via a Linux personality.
 
 ```
 ┌──────────────────────────────────────────┐
-│               Program                    │
+│               Programs                   │
 ├─────────────────────┬────────────────────┤
-│ Egna program        │ Linuxprogram       │
-│ Disruption API      │ Linux ABI-lager    │
+│ Native programs     │ Linux programs     │
+│ Toren API      │ Linux ABI layer    │
 ├─────────────────────┴────────────────────┤
-│           Systemtjänster                 │
+│           System services                │
 ├──────────────────────────────────────────┤
-│   Capability-baserad mikrokärna          │
+│   Capability-based microkernel           │
 ├──────────────────────────────────────────┤
-│               Hårdvara                   │
+│               Hardware                   │
 └──────────────────────────────────────────┘
 ```
 
-## Linux-lagret
+## The Linux layer
 
-- Översätter Linux-systemanrop till egna anrop och IPC. **Personlighet per process:** kärnan väljer
-  tabell efter processens personlighet och hanterar bara några heta anrop själv (vänta/väcka, minne,
-  trådar, avslut). Resten reflekteras till en Linux-runtime **i programmets egen process** (som
-  Fuchsias Starnix), och delade tjänster används bara för tillstånd som flera processer delar (pid:ar,
-  `/proc`, `fork`, Unix-sockets). Ett IPC-hopp per anrop riskerar att bli dyrt (gVisor, som gör så,
-  mätte 2–3× dyrare systemanrop 2019; en illustration, inte en förutsägelse för oss). Den förfiningen
-  kommer från utredningen bakom ADR-0017. Vilka anrop som får snabbväg i kärnan avgörs av mätningar.
-- **Behovsstyrd:** lagret ingår som standard men är inaktivt i vila. Ingen Linux-runtime eller
-  kompatibilitetstjänst körs förrän det första Linuxprogrammet startar, och resurserna kan frigöras när
-  det sista avslutas (ADR-0017, krav 8).
-- Linux-konstanter och structar tas från crate:n `linux-raw-sys` (Apache-2.0/MIT), aldrig från
-  GPL-kod. Statiskt länkade musl-program är det första testmålet.
-- **Licenser** (ADR-0017): BSD/MIT/Apache-kod får tas in, med licensen verifierad per komponent och
-  version. MPL/CDDL bara som inspiration. Ingen GPL-kod i vår kodbas, men fristående GPL-program,
-  verktyg och drivrutins-VM:ar får köras. Tillåtande testsviter (t.ex. gVisors syscall-tester)
-  återanvänds.
-- **Linuxprogram får inga särskilda privilegier** bara för att de förväntar sig en traditionell
-  Linuxmiljö. De får capabilities som alla andra program, och lagret visar dem som en vanlig
-  Linuxmiljö (t.ex. en egen rotkatalog som bara innehåller det programmet fått).
-- Det lagret måste hantera, och som är svårt: processmodellen och `fork()` (vi har bara `spawn`,
-  se MEMORY.md), filrättigheter och UID/GID, signaler, `/proc`, `/dev`, sockets, `ioctl`, `mmap` med
-  W^X (program som kräver RWX behöver en synlig capability, se MEMORY.md), futex, trådar, och
-  skiftlägeskänsliga filnamn (därför volymer med Linuxpolicy, se DFS.md).
+* Translates Linux syscalls to native calls and IPC. **Per-process personality:** the kernel selects
+a table based on the process's personality and handles only a few hot calls itself (wait/wake, memory,
+threads, exit). The rest are reflected to a Linux runtime **in the program's own process** (like
+Fuchsia's Starnix), and shared services are used only for state shared by multiple processes (PIDs,
+`/proc`, `fork`, Unix sockets). One IPC hop per call risks becoming expensive (gVisor, which does this,
+measured 2–3× more expensive syscalls in 2019; an illustration, not a prediction for us). That refinement
+comes from the investigation behind ADR-0017. Which calls get a fast path in the kernel is decided by measurements.
+* **On-demand:** the layer is included by default but inactive when idle. No Linux runtime or
+compatibility service runs until the first Linux program starts, and resources can be freed when
+the last one exits (ADR-0017, requirement 8).
+* Linux constants and structs are taken from the crate `linux-raw-sys` (Apache-2.0/MIT), never from
+GPL code. Statically linked musl programs are the first test target.
+* **Licenses** (ADR-0017): BSD/MIT/Apache code may be brought in, with the license verified per component and
+version. MPL/CDDL only as inspiration. No GPL code in our codebase, but standalone GPL programs,
+tools and driver VMs may be run. Permissive test suites (e.g. gVisor's syscall tests)
+are reused.
+* **Linux programs receive no special privileges** just because they expect a traditional
+Linux environment. They receive capabilities like all other programs, and the layer presents them as a normal
+Linux environment (e.g. a dedicated root directory containing only what the program has been given).
+* What the layer must handle, and which is hard: the process model and `fork()` (we only have `spawn`,
+see MEMORY.md), file permissions and UID/GID, signals, `/proc`, `/dev`, sockets, `ioctl`, `mmap` with
+W^X (programs requiring RWX need a visible capability, see MEMORY.md), futex, threads, and
+case-sensitive filenames (hence volumes with Linux policy, see DFS.md).
 
-### Milstolpar
+### Milestones
 
-1. Ett litet **statiskt länkat** Linuxprogram (t.ex. en "hello world" byggd med musl) kör utan att veta
-   att det kör på Disruption OS.
-2. BusyBox (statisk) med skal och filverktyg.
-3. Dynamiskt länkade program (ld.so, glibc).
-4. Program med trådar och nätverk.
-5. Grafiska program (Wayland-protokollet mot vårt fönstersystem). Långt bort.
+1. A small **statically linked** Linux program (e.g. a "hello world" built with musl) runs without knowing
+that it is running on Toren OS.
+2. BusyBox (static) with shell and file tools.
+3. Dynamically linked programs (ld.so, glibc).
+4. Programs with threads and networking.
+5. Graphical programs (the Wayland protocol against our window system). Far off.
 
-Inte webbläsare, Steam eller grafik först.
+Not web browsers, Steam or graphics first.
 
 ## Windows (Wine)
 
-Wine körs ovanpå Linux-lagret när det är moget. Vi behöver inte besegra Windows på tisdag.
+Wine runs on top of the Linux layer once it is mature. We do not need to defeat Windows on Tuesday.
 
-## Emulatorer
+## Emulators
 
-- Emulatorer med öppen källkod körs sandlådade och kopplas till filtyper, så att en `.rom` öppnas i rätt
-  emulator.
-- De får capability till ROM-filen, skärm, ljud och handkontroll, inget annat.
-- JIT-emulatorer fungerar under W^X via dubbelmappning (se MEMORY.md).
+* Open-source emulators run sandboxed and are associated with file types, so that a `.rom` opens in the right
+emulator.
+* They receive capability to the ROM file, display, audio and controller, nothing else.
+* JIT emulators work under W^X via double mapping (see MEMORY.md).
 
-## Öppna frågor
+## Open questions
 
-- ~~Ska Linux-lagret ligga i en egen tjänst eller som ett bibliotek i varje program?~~ Besvarad i
-  ADR-0017: runtime i processen på den heta vägen, delade tjänster för gemensamt tillstånd.
-- Vilken Linux-ABI-version siktar vi på (kärnversion som `uname` rapporterar)?
+* ~~Should the Linux layer reside in a dedicated service or as a library in each program?~~ Answered in
+ADR-0017: runtime in the process on the hot path, shared services for shared state.
+* Which Linux ABI version are we targeting (kernel version that `uname` reports)?
+
