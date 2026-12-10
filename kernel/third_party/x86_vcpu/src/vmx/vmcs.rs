@@ -694,11 +694,32 @@ pub fn set_control(
 }
 
 pub fn set_ept_pointer(pml4_paddr: X86HostPhysAddr) -> X86VcpuResult {
-    use super::instructions::{InvEptType, invept};
+    use super::instructions::invept;
+    let capabilities = Msr::IA32_VMX_EPT_VPID_CAP.read();
     let eptp = super::structs::EPTPointer::from_table_phys(pml4_paddr).bits();
+    let (kind, descriptor) = ept_invalidation(capabilities, eptp)?;
     VmcsControl64::EPTP.write(eptp)?;
-    unsafe { invept(InvEptType::SingleContext, eptp).map_err(as_axerr)? };
-    Ok(())
+    unsafe { invept(kind, descriptor).map_err(as_axerr) }
+}
+
+fn ept_invalidation(
+    capabilities: u64,
+    eptp: u64,
+) -> X86VcpuResult<(super::instructions::InvEptType, u64)> {
+    use super::instructions::InvEptType;
+    const REQUIRED: u64 = (1 << 6) | (1 << 14) | (1 << 20);
+    const SINGLE_CONTEXT: u64 = 1 << 25;
+    const ALL_CONTEXTS: u64 = 1 << 26;
+    if capabilities & REQUIRED != REQUIRED {
+        return Err(crate::X86VcpuError::Unsupported);
+    }
+    if capabilities & SINGLE_CONTEXT != 0 {
+        Ok((InvEptType::SingleContext, eptp))
+    } else if capabilities & ALL_CONTEXTS != 0 {
+        Ok((InvEptType::Global, 0))
+    } else {
+        Err(crate::X86VcpuError::Unsupported)
+    }
 }
 
 pub fn instruction_error() -> VmxInstructionError {
@@ -905,5 +926,25 @@ mod tests {
                 valid: false,
             }
         );
+    }
+}
+
+
+#[cfg(test)]
+mod ept_invalidation_tests {
+    use super::*;
+
+    #[test]
+    fn works_without_accessed_dirty_support() {
+        let eptp = super::super::structs::EPTPointer::from_table_phys(X86HostPhysAddr::from_usize(0x1000)).bits();
+        let caps = (1 << 6) | (1 << 14) | (1 << 20);
+        let (kind, descriptor) = ept_invalidation(caps | (1 << 25), eptp).unwrap();
+        assert!(matches!(kind, super::super::instructions::InvEptType::SingleContext));
+        assert_eq!(descriptor, 0x101e);
+
+        let (kind, descriptor) = ept_invalidation(caps | (1 << 26), eptp).unwrap();
+        assert!(matches!(kind, super::super::instructions::InvEptType::Global));
+        assert_eq!(descriptor, 0);
+        assert!(matches!(ept_invalidation(caps, eptp), Err(crate::X86VcpuError::Unsupported)));
     }
 }
