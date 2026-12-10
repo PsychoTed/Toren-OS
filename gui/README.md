@@ -52,3 +52,8 @@ Minimizing suppresses drawing until the window is restored.
 The headless suite also generates sequences of keyboard and surface events,
 including buffer pressure and peer recovery. The Toren IPC backend and
 fuzzing of its wire format depend on the user-mode IPC interface.
+
+The `gui` GitHub Actions workflow runs the host tests, the SDL offscreen
+window test, formatting and lint checks, and freestanding builds for x86-64
+and AArch64. For a desktop smoke test, open the demo, use Tab and Enter,
+click a button, minimize and restore the window, and close it.
