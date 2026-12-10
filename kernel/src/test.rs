@@ -45,6 +45,12 @@ const CASE_CRASH: u8 = 5;
 /// Utanför krascherna (som räknas uppåt från `CASE_CRASH`).
 const CASE_BOOT_MAP: u8 = 255;
 const CASE_AP_ALLOC: u8 = 254;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_CPU_CHECK: u8 = 253;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_MEMORY_CHECK: u8 = 252;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_GUEST: u8 = 251;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
@@ -67,6 +73,12 @@ pub fn set(value: &str) {
         "parked" => CASE_PARKED,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_cpu_check" => CASE_VIRTUAL_CPU_CHECK,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_memory_check" => CASE_VIRTUAL_MEMORY_CHECK,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_guest" => CASE_VIRTUAL_GUEST,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -99,12 +111,40 @@ fn crash_case() -> Option<Crash> {
     if c >= CASE_CRASH && c != CASE_BOOT_MAP && c != CASE_AP_ALLOC { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
 }
 
+/// Kontrollera att processorn visar de funktioner som den första testgästen
+/// behöver. Kontrollen läser CPU-information och startar ingen gäst.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+fn virtual_cpu_check() -> ! {
+    use x86_vcpu::{X86NestedPagingFormat, initialize_hardware_support, selected_nested_paging_format};
+
+    let result = initialize_hardware_support().and_then(|()| selected_nested_paging_format());
+    let ok = matches!(result, Ok(X86NestedPagingFormat::Ept | X86NestedPagingFormat::Npt));
+    line(format_args!("virtual_cpu_check {} format={result:?}", if ok { "pass" } else { "fail" }));
+    exit(ok)
+}
+
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
 pub fn run() -> ! {
     // KASLR-förskjutningen, för att tolka adresser i CI (tests/qemu_hang.py
     // vid tidsgräns): jämför med `nm`.
     #[cfg(target_arch = "x86_64")]
     line(format_args!("kaslr exception={:#x}", crate::panic::exception as *const () as usize));
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_CPU_CHECK {
+        virtual_cpu_check();
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_MEMORY_CHECK {
+        let ok = crate::virtual_guest::memory_selftest();
+        line(format_args!("virtual_memory_check {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_GUEST {
+        let result = crate::virtual_guest::run_selftest();
+        line(format_args!("virtual_guest {} detail={result:?}", if result.is_ok() { "pass" } else { "fail" }));
+        exit(result.is_ok());
+    }
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
     line(format_args!(

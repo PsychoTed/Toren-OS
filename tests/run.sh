@@ -19,13 +19,17 @@ OVMF=${OVMF:-/usr/share/ovmf/OVMF.fd}
 TIMEOUT=${TEST_TIMEOUT:-180}
 JOBS=${TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}
 FILTER=${TEST_FILTER:-}
+VIRTUAL_GUEST=${TEST_VIRTUAL_GUEST:-0}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
 OUT=build/test
 BUDGET=tests/budget.txt
+if [ "$VIRTUAL_GUEST" = 1 ]; then
+    OUT=build/test-virtual-guest
+fi
 
 [ -d "$ISO_ROOT" ] || { echo "Saknar $ISO_ROOT: kör 'make iso' först." >&2; exit 2; }
-[ -f "$OVMF" ] || { echo "Saknar UEFI-firmware $OVMF (sätt OVMF=...)." >&2; exit 2; }
+[ "$VIRTUAL_GUEST" = 1 ] || [ -f "$OVMF" ] || { echo "Saknar UEFI-firmware $OVMF (sätt OVMF=...)." >&2; exit 2; }
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 
@@ -64,6 +68,11 @@ boot-map-fail-uefi   uefi max    1 boot_map_fail
 ap-alloc-fail        bios max    4 ap_alloc_fail
 "
 
+if [ "$VIRTUAL_GUEST" = 1 ]; then
+    CASES="virtual-guest bios host 1 virtual_guest"
+    FILTER=
+fi
+
 # Bygg en ISO per test-värde (bara limine.conf skiljer).
 make_iso() {
     local value=$1 dir="$OUT/iso-${1//:/-}"
@@ -80,7 +89,8 @@ make_iso() {
 
 run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 iso="$OUT/iso-${5//:/-}.iso"
-    local fwflag=()
+    local fwflag=() accelerator=()
+    [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
@@ -90,11 +100,11 @@ run_case() {
     # loggen är stor och gör körningen långsammare.
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
-    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
+    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 "${accelerator[@]}" -cpu "$cpu" -m 512M -smp "$smp" \
         -cdrom "$iso" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
-        -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>&1 &
+        -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
     # Strax före tidsgränsen: var står varje kärna? (DOS-035)
     (
@@ -124,7 +134,7 @@ selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==5 && index($1, f)')
 echo "$selected" | awk '{print $5}' | sort -u | while read -r v; do make_iso "$v"; done
 
 export -f run_case
-export OUT TIMEOUT OVMF KERNEL
+export OUT TIMEOUT OVMF KERNEL VIRTUAL_GUEST
 echo "$selected" | xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
 
 fail=0
@@ -151,6 +161,9 @@ while read -r name _; do
                     echo "      -- kärnorna vid tidsgränsen (RIP, funktion) --"
                     sed 's/^/      /' "$OUT/$name.hang"
                 fi
+                if [ -s "$OUT/$name.stderr" ]; then
+                    sed 's/^/      /' "$OUT/$name.stderr"
+                fi
                 echo "      -- QEMU -d cpu_reset,guest_errors (sista 80 rader) --"
                 tail -n 80 "$OUT/$name.qemu.log" 2>/dev/null | sed 's/^/      /'
                 # Med `int`: undantagskedjan (t.ex. "check_exception old: 0xe new 0xd").
@@ -159,6 +172,11 @@ while read -r name _; do
         esac
     fi
 done <<< "$selected"
+
+# Prototypen mäts separat från standardkärnans resursbudget.
+if [ "$VIRTUAL_GUEST" = 1 ]; then
+    exit "$fail"
+fi
 
 # ---- JSON ----
 if [ -f "$OUT/json-bios.log" ]; then
