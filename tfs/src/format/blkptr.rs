@@ -103,12 +103,15 @@ pub enum ObjectType {
     TreeNode = 1,
     /// Fildata.
     Data = 2,
+    /// Node in a subtree: a B-tree whose root pointer is a value in the pool's tree (format
+    /// v0.6). Critical metadata like `TreeNode`: always two copies.
+    SubtreeNode = 3,
 }
 
 impl ObjectType {
     /// Om blocktypen är metadata som enligt TFS.md alltid ska finnas i minst två kopior.
     pub fn requires_redundancy(self) -> bool {
-        matches!(self, Self::TreeNode)
+        matches!(self, Self::TreeNode | Self::SubtreeNode)
     }
 }
 
@@ -212,6 +215,7 @@ impl BlockPtr {
         let obj_type = match get_u8(b, OFF_TYPE) {
             1 => ObjectType::TreeNode,
             2 => ObjectType::Data,
+            3 => ObjectType::SubtreeNode,
             _ => return Err(FormatError::InvalidField { field: "type" }),
         };
 
