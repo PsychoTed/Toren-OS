@@ -41,7 +41,7 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0007](0007-wx-policy.md) | W^X without exception in the kernel, double mapping for JIT | Security policy | Superseded by [0015](0015-physical-wx.md) |
 | [0008](0008-license.md) | License: MIT OR Apache-2.0 | Core principle | Decided |
 | [0009](0009-post-quantum-cryptography.md) | Quantum-safe cryptography and crypto-agility | Algorithm choice | Decided |
-| [0010](0010-dfs-separate-library.md) | Own filesystem, developed as a separate library | Architecture | Decided |
+| [0010](0010-tfs-separate-library.md) | Own filesystem, developed as a separate library | Architecture | Decided |
 | [0011](0011-rhai-user-mode.md) | Rhai as scripting language, never in ring 0 | Technology choice | Decided |
 | [0012](0012-key-hierarchy.md) | One unified key hierarchy | Security policy | Decided |
 | [0013](0013-filenames-per-volume.md) | Filename policy per volume | Architecture | Decided |

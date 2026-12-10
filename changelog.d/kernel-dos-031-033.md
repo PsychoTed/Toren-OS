@@ -1,26 +1,27 @@
-### Granskningsfynd DOS-031–033
-- **DOS-031:** `mem_map` läste kvoten (64 MiB) före mappningen och tog rymdens lås en gång per sida.
-  Två samtidiga anrop kunde båda klara kvoten och tillsammans gå över den, och en återställning
-  efter fel avmappade med `unmap` på adresserna, vilket kunde ta bort en sida som en annan tråd
-  hunnit mappa där. Nu `AddressSpace::map_new`: sidorna allokeras och nollställs före låset, och
-  kvoten, alla mappningar och återställningen görs under ett grepp om låset; återställningen tar
-  exakt de sidor anropet mappade. Felkoderna är oförändrade.
-- **DOS-032:** en misslyckad tillväxt av heapen lämnade de sidor som hann mappas kvar, så nästa
-  försök krockade (`AlreadyMapped`) och heapen kunde aldrig växa igen. Nu är tillväxten allt eller
-  inget: de mappade sidorna tas bort (med shootdown) och lämnas tillbaka.
-- **DOS-033:** `debug_write` allokerade bufferten med `vec!`, som stoppar kärnan vid minnesbrist.
-  Nu fallibelt, med `NO_MEMORY`. Genomgången av övriga systemanrop hittade samma sak i
-  `thread_create`: trådens closure lades i `Box::new` (två gånger). Nu `mm::try_box` och
-  `SpawnError::NoMemory`, och closuren allokeras före stacken så att ett fel inte tar en stackplats.
-  `mem_map` (DOS-031) allokerar redan fallibelt; övriga anrop allokerar inte.
-- **Test (47 självtester med `pinned_fairness`):** `map_new` (intervall, kvot, krock mitt i: egna sidor bort, den andras
-  kvar), `map_new_smp` (20 omgångar där minst 4 trådar på olika kärnor mappar samtidigt mot en kvot
-  som räcker till exakt tre, och samma intervall från alla där exakt en vinner; sedan en tråd vars
-  `map_new` alltid misslyckas på sista sidan mot en tråd som gör `unmap` + `map` på samma adress),
-  `heap_grow_fault` (felinjektion efter 2 sidor: slutet oförändrat, sidorna omappade och tillbaka,
-  nästa försök växer), `spawn_oom` och `debug_write_oom` (injicerat allokeringsfel ger fel, inte
-  stopp, och nästa försök lyckas). Kontrollerat mot den gamla koden: `map_new_smp` underkänns med
-  4 kärnor (kvoten: 4 vinnare, 64 sidor mot gränsen 56; återställningen: den andra trådens sida
-  försvann), `heap_grow_fault` underkänns, och `debug_write_oom` stoppar kärnan (panik i `alloc`).
-- **Felinjektion i heapen** för självtester: `fail_next_grow_after` och `fail_next_alloc(storlek,
-  kärna)`. Av som standard; kostar en atomisk läsning per allokering.
+### Review findings DOS-031–033
+- **DOS-031:** `mem_map` read the quota (64 MiB) before mapping and took the address space lock once
+  per page. Two concurrent calls could both pass the quota and together exceed it, and a rollback after
+  an error unmapped with `unmap` on the addresses, which could remove a page that another thread had
+  just mapped there. Now `AddressSpace::map_new`: the pages are allocated and zeroed before the lock,
+  and the quota, all mappings and the rollback happen under one hold of the lock; the rollback removes
+  exactly the pages the call mapped. The error codes are unchanged.
+- **DOS-032:** a failed heap growth left the pages that had been mapped in place, so the next attempt
+  collided (`AlreadyMapped`) and the heap could never grow again. Now growth is all or nothing: the
+  mapped pages are removed (with a shootdown) and given back.
+- **DOS-033:** `debug_write` allocated its buffer with `vec!`, which halts the kernel when memory runs
+  out. Now fallible, with `NO_MEMORY`. Reviewing the other system calls found the same in
+  `thread_create`: the thread's closure was put in `Box::new` (twice). Now `mm::try_box` and
+  `SpawnError::NoMemory`, and the closure is allocated before the stack so a failure doesn't take a
+  stack slot. `mem_map` (DOS-031) already allocates fallibly; the other calls don't allocate.
+- **Tests (47 self-tests with `pinned_fairness`):** `map_new` (range, quota, collision in the middle:
+  own pages removed, the other's kept), `map_new_smp` (20 rounds where at least 4 threads on different
+  cores map at the same time against a quota that fits exactly three, and the same range from all where
+  exactly one wins; then a thread whose `map_new` always fails on the last page against a thread doing
+  `unmap` + `map` on the same address), `heap_grow_fault` (fault injection after 2 pages: end
+  unchanged, pages unmapped and given back, the next attempt grows), `spawn_oom` and `debug_write_oom`
+  (an injected allocation failure gives an error, not a halt, and the next attempt succeeds). Checked
+  against the old code: `map_new_smp` fails with 4 cores (quota: 4 winners, 64 pages against the limit
+  56; rollback: the other thread's page disappeared), `heap_grow_fault` fails, and `debug_write_oom`
+  halts the kernel (panic in `alloc`).
+- **Fault injection in the heap** for self-tests: `fail_next_grow_after` and `fail_next_alloc(size,
+  cpu)`. Off by default; costs one atomic load per allocation.

@@ -2,7 +2,7 @@
 name = "kernel"
 version = "0.3.0"
 edition = "2024"
-description = "Disruption OS kernel"
+description = "Toren OS kernel"
 license = "MIT OR Apache-2.0"
 
 [[bin]]

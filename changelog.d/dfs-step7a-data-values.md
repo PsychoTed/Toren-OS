@@ -1,18 +1,18 @@
-### DFS: nycklar och datavärden i trädet (steg 7a)
-- **Format v0.2:** trädets nyckel är 17 byte (objekt, sort, position) i stället för `u64`, så att
-  filer och kataloger kan lägga allt som hör till ett objekt intill varandra. Ett löv får en byte
-  som säger om värdet ligger i lövet (högst 1 024 byte) eller i egna datablock (högst 128 KiB,
-  en kopia), via en blockpekare. Underversionen ökas till 2; v0.1-pooler går inte att läsa
-  (huvudversion 0 lovar ingen kompatibilitet).
-- `Tree::insert_data`: datavärden hålls i minnet och skrivs vid bekräftelsen, före lövet, en
-  gång per transaktion. Ersatta och borttagna värdens block frigörs med fördröjningen. Vid
-  montering räknas datablocken som använda utan att läsas; de verifieras vid läsning och
-  skrubbning (`ScrubReport::data`). Pekare till datablock kontrolleras när lövet läses.
-- `Tree::range` (intervallsökning som bara läser berörda delträd), `Key`, `Prev` (tidigare
-  värde), `TreeStats::data_written` och `TreeError::InvalidDataPointer`.
-- Tester i `tests/data.rs` (modell, strömavbrott vid varje anrop, skadade och manipulerade
-  datablock, byte-layout) och fuzzmålen utökade med datavärden och intervall. Skrivförstärkning
-  för data om 128 KiB: 1,18x med ett värde per transaktion, 1,005x med 64.
-- Skrivförstärkningsbudgeten i `tests/tree.rs` höjs för 100 och 1 000 ändringar per transaktion
-  (107 000 → 108 000 och 23 000 → 25 000 tusendelar) efter beslut: den större nyckeln ger 84 i
-  stället för 74 byte per testpost i lövet. Uppmätt 107,6x och 24,6x (tidigare 102x och 22x).
+### TFS: keys and data values in the tree (step 7a)
+- **Format v0.2:** the tree key is 17 bytes (object, kind, position) instead of `u64`, so files and
+  directories can keep everything belonging to one object next to each other. A leaf gets a byte that
+  says whether the value is in the leaf (at most 1,024 bytes) or in its own data blocks (at most
+  128 KiB, one copy), through a block pointer. The minor version goes to 2; v0.1 pools cannot be read
+  (major version 0 promises no compatibility).
+- `Tree::insert_data`: data values are kept in memory and written at commit, before the leaf, once per
+  transaction. Blocks of replaced and removed values are freed with the delay. At mount the data
+  blocks are counted as used without being read; they are verified on read and scrub
+  (`ScrubReport::data`). Pointers to data blocks are checked when the leaf is read.
+- `Tree::range` (range query that only reads the affected subtrees), `Key`, `Prev` (previous value),
+  `TreeStats::data_written` and `TreeError::InvalidDataPointer`.
+- Tests in `tests/data.rs` (model, power loss at every call, damaged and tampered data blocks, byte
+  layout) and the fuzz targets extended with data values and ranges. Write amplification for 128 KiB
+  data: 1.18x with one value per transaction, 1.005x with 64.
+- The write amplification budget in `tests/tree.rs` is raised for 100 and 1,000 changes per
+  transaction (107,000 → 108,000 and 23,000 → 25,000 thousandths) by decision: the larger key gives 84
+  instead of 74 bytes per test entry in the leaf. Measured 107.6x and 24.6x (previously 102x and 22x).

@@ -111,8 +111,8 @@ fn test_heap() -> bool {
     let sum_ok = v.iter().sum::<u64>() == 300_000 * 299_999 / 2;
     let (size_after, _) = crate::mm::heap::stats();
     drop(v);
-    let s = alloc::format!("{}-{}", "hej", 42);
-    let mut text = String::from("Disruption");
+    let s = alloc::format!("{}-{}", "hi", 42);
+    let mut text = String::from("Toren");
     text.push_str(" OS");
     // Nollställning vid free: läs (med flit) minnet efter att det frigjorts.
     // De första 16 byten används av allokatorn själv för sin fria lista.
@@ -120,7 +120,7 @@ fn test_heap() -> bool {
     let raw = Box::into_raw(b) as *const u8;
     unsafe { drop(Box::from_raw(raw as *mut [u8; 64])) };
     let wiped = (16..64).all(|i| unsafe { core::ptr::read_volatile(raw.add(i)) } == 0);
-    sum_ok && size_after > size_before && s == "hej-42" && text == "Disruption OS" && wiped
+    sum_ok && size_after > size_before && s == "hi-42" && text == "Toren OS" && wiped
 }
 
 fn test_jit() -> bool {

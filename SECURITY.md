@@ -2,7 +2,7 @@
 
 ## Status
 
-Disruption OS is an experimental hobby project in an early stage (0.x). **It provides no
+Toren OS is an experimental hobby project in an early stage (0.x). **It provides no
 security guarantees today.** Everything runs in ring 0 and there is no isolation between programs. Do not use it
 for anything that needs to be protected.
 

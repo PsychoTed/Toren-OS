@@ -1,19 +1,20 @@
-### Dokumentation: ADR-0019 och ADR-0020, grafiskt gränssnitt i användarläge
-- Nytt beslut ([ADR-0019](docs/adr/0019-gui-in-user-mode.md)): inget GUI i kärnan. En kompositör
-  (egen process) äger skärmen och all inmatning, program ritar med en verktygslåda i egna buffertar som
-  delas utan kopiering, och skrivbordet är vanliga program.
-- Kontraktet mellan program och kompositör låst på begreppsnivå: ytor som capabilities, buffertar ur
-  programmets egen minnesbudget med bara läsrätt för kompositören, atomisk commit, explicit
-  synkronisering, mottryck, fokus bara via användarhandling, ingen injicerad inmatning, skärminspelning
-  bara via capability. Krav på kärnan (G1–G8) hänvisar till befintliga krav i ADR-0017 och ADR-0018.
-- Regler för externa bidragsgivare och AI. Granskningsfynd för GUI numreras GUI-NNN (CONTRIBUTING.md).
-  Färdplanen och GPU-strategin är oförändrade.
-- Preciseringar efter extern granskning ([ADR-0020](docs/adr/0020-surface-contract-lifecycle-and-recovery.md),
-  kompletterar ADR-0019): klienten äger pixelvärdena, kompositören geometri, stapling och betrodda
-  överlägg (även vid direkt scanout); ingen vanlig Rust-referens till delat minne; `presented`,
-  `discarded` och `release` åtskilda, med `release` i alla fall och en bildloop som aldrig väntar på en
-  klient; budget per klient för kompositörens resurser; `WOULD_BLOCK` anger väckande händelse;
-  övervakaren och visningsdrivrutinen tar tillbaka skärm och inmatning (QEMU-acceptanstest med
-  pekarlås); "nollkopiering" preciserat; första verktygslåde-PR:en är en vertikal skiva med en
-  testbackend som fördröjer release, kasserar bilder och simulerar att motparten försvinner.
-- `docs/adr/README.md`: regel för ADR:er som kompletterar utan att ersätta.
+### Documentation: ADR-0019 and ADR-0020, graphical interface in user mode
+- New decision ([ADR-0019](docs/adr/0019-gui-in-user-mode.md)): no GUI in the kernel. A compositor
+  (a process of its own) owns the screen and all input, programs draw with a toolkit into their own
+  buffers that are shared without copying, and the desktop consists of ordinary programs.
+- The contract between programs and the compositor locked at the concept level: surfaces as
+  capabilities, buffers from the program's own memory budget with read-only access for the compositor,
+  atomic commit, explicit synchronization, back pressure, focus only through user action, no injected
+  input, screen recording only through a capability. Kernel requirements (G1–G8) refer to existing
+  requirements in ADR-0017 and ADR-0018.
+- Rules for external contributors and AI. Review findings for the GUI are numbered GUI-NNN
+  (CONTRIBUTING.md). The roadmap and the GPU strategy are unchanged.
+- Clarifications after external review ([ADR-0020](docs/adr/0020-surface-contract-lifecycle-and-recovery.md),
+  complements ADR-0019): the client owns the pixel values, the compositor geometry, stacking and trusted
+  overlays (also with direct scanout); no ordinary Rust reference to shared memory; `presented`,
+  `discarded` and `release` kept apart, with `release` in every case and a frame loop that never waits
+  for a client; a per-client budget for the compositor's resources; `WOULD_BLOCK` names the waking
+  event; the supervisor and the display driver take back the screen and input (QEMU acceptance test
+  with pointer lock); "zero copy" defined precisely; the first toolkit PR is a vertical slice with a
+  test backend that delays release, discards frames and simulates the other side disappearing.
+- `docs/adr/README.md`: rule for ADRs that complement without superseding.

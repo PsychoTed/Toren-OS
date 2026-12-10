@@ -1,16 +1,15 @@
-### DFS: granskningsfynd DFS-008–010
-- **DFS-008:** vid montering markerades en nod som besökt innan barnen verifierats. Ett äldre
-  träd som delade en nod med ett trasigt barn räknades därför som helt, och monteringen kunde
-  välja det. Nu sparas resultatet för varje delträd (per pekare) skilt från listan över nåbara
-  block, och ett trasigt delat delträd är trasigt i alla träd.
-- **DFS-009:** pekare till trädnoder kontrolleras innan något läses eller lagas: typ, ett helt
-  block, ingen komprimering eller kryptering, nivå, och båda kopiorna inom dataområdet. En
-  manipulerad rotpekare kunde tidigare ge panik (`psize` större än ett block) eller få lagningen
-  att skriva en trädnod över överblocksringen. Nytt fel `TreeError::InvalidNodePointer`.
-- **DFS-010:** en trasig reservkopia upptäcktes aldrig när den första kopian var hel. Nytt
-  `Tree::scrub()`: läser båda kopiorna av varje nod, rapporterar (`ScrubReport`) och lagar när
-  poolen får skrivas. Vanliga läsningar och monteringen läser fortfarande bara tills en kopia
-  stämmer, för att inte dubbla läsningarna. Ny räknare `TreeStats::bad_copies`.
-- Johns fynd om skrivning till skrivskyddad pool täcktes redan av DFS-006 (#36), inklusive
-  lagning under montering; testet `read_only_tree_never_writes` kräver noll skrivningar.
-
+### TFS: review findings DFS-008–010
+- **DFS-008:** at mount, a node was marked as visited before its children had been verified. An older
+  tree that shared a node with a broken child was therefore counted as whole, and the mount could
+  choose it. Now the result for each subtree (per pointer) is stored separately from the list of
+  reachable blocks, and a broken shared subtree is broken in every tree.
+- **DFS-009:** pointers to tree nodes are checked before anything is read or repaired: type, one whole
+  block, no compression or encryption, level, and both copies inside the data area. A tampered root
+  pointer could previously cause a panic (`psize` larger than a block) or make the repair write a tree
+  node over the uberblock ring. New error `TreeError::InvalidNodePointer`.
+- **DFS-010:** a broken spare copy was never detected when the first copy was whole. New
+  `Tree::scrub()`: reads both copies of every node, reports (`ScrubReport`) and repairs when the pool
+  may be written. Ordinary reads and the mount still read only until a copy matches, so as not to
+  double the reads. New counter `TreeStats::bad_copies`.
+- John's finding about writes to a read-only pool was already covered by DFS-006 (#36), including
+  repair during mount; the test `read_only_tree_never_writes` requires zero writes.

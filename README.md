@@ -37,9 +37,10 @@ verified by an audit of all page tables (`security`, `selftest`). See ADR-0015
 
 * Boots via **Limine 11** (BIOS + UEFI) on x86\_64
 * Graphical text console (1280x800 in QEMU) with the Noto Sans Mono font, åäö work
-* **Multilingual**: English and Swedish (`lang en` / `lang sv`). Language and keyboard layout
-are separate settings and are set on the boot line in `limine.conf` (`lang=sv keymap=se`).
-The boot menu has a Swedish and an English option. See `docs/DESIGN.md`.
+* **Multilingual**: English by default, Swedish as an optional locale (`lang en` / `lang sv`).
+Language and keyboard layout are separate settings and are set on the boot line in `limine.conf`
+(`lang=sv keymap=se`). The boot menu starts English by default and has a Swedish option
+("Toren OS (svenska)"). See `docs/DESIGN.md`.
 * PS/2 keyboard with Swedish and US layout (`keymap se` / `keymap us`)
 * Serial console (COM1) mirrors everything, and accepts input: `make run-serial`
 * Fault screen for CPU exceptions instead of silent reboot (`crash` tests it)
@@ -144,7 +145,7 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[SECURITY\_MODEL](docs/SECURITY_MODEL.md), [THREAT\_MODEL](docs/THREAT_MODEL.md)|Guarantees, boundaries and threat model|
 |[CAPABILITIES](docs/CAPABILITIES.md), [IPC](docs/IPC.md), [ABI](docs/ABI.md)|Capabilities, communication, interface to the kernel|
 |[MEMORY](docs/MEMORY.md)|Memory and interrupts: built in 0.2 and target state|
-|[DFS](docs/DFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md)|Filesystem, cryptography, boot chain|
+|[TFS](docs/TFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md)|Filesystem, cryptography, boot chain|
 |[IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md)|Ownership, Linux/Wine/emulators|
 |[GUI](docs/GUI.md)|Desktop environment (concept)|
 |[HARDWARE\_PORTABILITY](docs/HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in|

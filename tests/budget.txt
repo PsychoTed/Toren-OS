@@ -1,34 +1,35 @@
-# Resursbudget för de automatiska testerna (tests/run.sh).
+# Resource budget for the automated tests (tests/run.sh).
 #
-# namn               förra   mjuk   hård    (enhet: se tests/run.sh)
+# name               prev    soft   hard    (unit: see tests/run.sh)
 #
-# förra  värdet för förra versionen (uppdateras vid varje release), "-" om
-#        det inte mättes då.
-# mjuk   över den: varning i CI och krav på motivering av tillväxten i
-#        CHANGELOG.md. "-" = ingen.
-# hård   över den: testet underkänns. Höjs bara med ett medvetet beslut,
-#        dokumenterat i CHANGELOG.md. "-" = ingen (bara mätning).
+# prev   the value for the previous version (updated at every release), "-"
+#        if it was not measured then.
+# soft   above it: warning in CI and the growth must be justified in the
+#        changelog. "-" = none.
+# hard   above it: the test fails. Raised only by a deliberate decision,
+#        documented in the changelog. "-" = none (measurement only).
 #
-# kernel_kib         kärnans avbild i minnet (ELF-segmenten, sidavrundade)
-# text/rodata/data/bss_kib  samma per sektion, så tillväxt syns där den sker
-# ram_used_kib       fysiskt minne kärnan tagit i vila efter uppstart (heap,
-#                    sidtabeller, stackar), 512 MiB RAM, en kärna
-# heap_kib           heapens storlek i vila (en del av ram_used_kib)
-# ram_per_cpu_kib    extra RAM per processorkärna (4 kärnor mot 1, delat med 3)
-# ram_per_thread_b   RAM per kärntråd (16 sovande trådar), byte
+# kernel_kib         the kernel image in memory (ELF segments, page-rounded)
+# text/rodata/data/bss_kib  the same per section, so growth shows where it is
+# ram_used_kib       physical memory the kernel has taken at idle after boot
+#                    (heap, page tables, stacks), 512 MiB RAM, one core
+# heap_kib           heap size at idle (part of ram_used_kib)
+# ram_per_cpu_kib    extra RAM per CPU core (4 cores vs 1, divided by 3)
+# ram_per_thread_b   RAM per kernel thread (16 sleeping threads), bytes
 #
-# Princip (beslut 2026-12-09): budgeten får aldrig motivera borttagning av
-# säkerhetskontroller, minnesvalidering, korrekt synkronisering eller
-# nödvändig felhantering, eller att systemets prestanda offras. Den ska motverka onödig komplexitet, inte nödvändig
-# funktionalitet. Ingen höjning bara för att få CI grön.
+# Principle (decided 2026-12-09): the budget may never justify removing
+# security checks, memory validation, correct synchronization or necessary
+# error handling, or sacrificing system performance. It is meant to counter
+# needless complexity, not necessary functionality. No raise just to make CI
+# green.
 #
-# Historik: 0.2.1 kernel 336 / RAM 1244. 0.3 steg 3: konsolen till heapen
-# (364 -> 188 KiB), hård gräns 210. 0.3 steg 5 (SMP, beslut av John):
-# mjuk 230, hård 256 KiB för hela 0.3, ny prövning vid nästa större fas.
-# 0.3 (släppt 2026-12-09): kernel 216 / RAM 1264, "förra" nedan är 0.3.
-# 0.4 steg 3 (beslut av John 2026-12-09): kärnan nådde 256 KiB med ring 3
-# och ABI v0; reviderad till mjuk 300, hård 384 KiB. Snabbhet och säkerhet
-# går före storlek; varje ökning motiveras fortfarande i CHANGELOG.
+# History: 0.2.1 kernel 336 / RAM 1244. 0.3 step 3: console moved to the heap
+# (364 -> 188 KiB), hard limit 210. 0.3 step 5 (SMP, decided by John):
+# soft 230, hard 256 KiB for all of 0.3, reviewed again at the next major phase.
+# 0.3 (released 2026-12-09): kernel 216 / RAM 1264, "prev" below is 0.3.
+# 0.4 step 3 (decided by John 2026-12-09): the kernel reached 256 KiB with
+# ring 3 and ABI v0; revised to soft 300, hard 384 KiB. Speed and safety come
+# before size; every increase is still justified in the changelog.
 kernel_kib           216    300    384
 text_kib             106    -      -
 rodata_kib           61     -      -

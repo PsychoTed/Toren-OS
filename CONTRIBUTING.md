@@ -28,15 +28,18 @@ New messages need English text. Swedish and other languages are welcome to be ad
 ## Audit Findings
 
 Findings from audits are numbered per codebase, so it is clear where they belong: **DOS-NNN** for
-the kernel and the rest of the system, **DFS-NNN** for the DFS library (`dfs/`) and **GUI-NNN** for the
+the kernel and the rest of the system, **TFS-NNN** for the TFS library (`tfs/`) and **GUI-NNN** for the
 graphical user interface (toolkit, compositor, display driver; see
-[ADR-0019](docs/adr/0019-gui-in-user-mode.md)). Numbers are never reused.
+[ADR-0019](docs/adr/0019-gui-in-user-mode.md)). Numbers are never reused. TFS was called DFS before
+the rename to Toren OS: findings DFS-001–012 keep their IDs, and new TFS findings continue from TFS-013.
 A PR fixing findings specifies them in the title or description and accounts for each ID separately.
 
 ## Language
 
 * Code, identifiers, command names and the system's own files: English.
-* Code comments and documentation in `docs/`: Swedish today. English translations are welcome.
+* User interface, documentation and new code comments: English. English is the default language;
+Swedish is an optional locale (`lang=sv`). Older code comments are still partly Swedish and are
+translated over time; translations are welcome.
 
 ## License for Contributions
 

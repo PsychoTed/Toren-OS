@@ -20,12 +20,12 @@ const CODE: u64 = 0x40_0000;
 
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
-    ".section .rodata.disruption_usertest,\"a\"",
+    ".section .rodata.toren_usertest,\"a\"",
     // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
     // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.1,
     // och avslutar med 42 (1 vid fel).
-    ".global disruption_ut_exit42_start",
-    "disruption_ut_exit42_start:",
+    ".global toren_ut_exit42_start",
+    "toren_ut_exit42_start:",
     "movabs rbx, 0x1111222233334444",
     "movabs r12, 0x5555666677778888",
     "movabs r15, 0x9999aaaabbbbcccc",
@@ -71,11 +71,11 @@ core::arch::global_asm!(
     "mov eax, 1",
     "syscall",
     "ud2",
-    ".global disruption_ut_exit42_end",
-    "disruption_ut_exit42_end:",
+    ".global toren_ut_exit42_end",
+    "toren_ut_exit42_end:",
     // spin: räknar ner länge utan systemanrop (timern måste avbryta i ring 3).
-    ".global disruption_ut_spin_start",
-    "disruption_ut_spin_start:",
+    ".global toren_ut_spin_start",
+    "toren_ut_spin_start:",
     "mov ecx, 40000000",
     "2: dec ecx",
     "jnz 2b",
@@ -83,35 +83,35 @@ core::arch::global_asm!(
     "mov eax, 1",
     "syscall",
     "ud2",
-    ".global disruption_ut_spin_end",
-    "disruption_ut_spin_end:",
+    ".global toren_ut_spin_end",
+    "toren_ut_spin_end:",
     // Fel som ska avsluta programmet, inte kärnan.
-    ".global disruption_ut_hlt", "disruption_ut_hlt: hlt",
-    ".global disruption_ut_cli", "disruption_ut_cli: cli",
-    ".global disruption_ut_in", "disruption_ut_in: in al, 0x60",
-    ".global disruption_ut_int", "disruption_ut_int: int 0x20",
-    ".global disruption_ut_ud", "disruption_ut_ud: ud2",
-    ".global disruption_ut_kread",
-    "disruption_ut_kread: movabs rax, 0xffffffff80000000",
+    ".global toren_ut_hlt", "toren_ut_hlt: hlt",
+    ".global toren_ut_cli", "toren_ut_cli: cli",
+    ".global toren_ut_in", "toren_ut_in: in al, 0x60",
+    ".global toren_ut_int", "toren_ut_int: int 0x20",
+    ".global toren_ut_ud", "toren_ut_ud: ud2",
+    ".global toren_ut_kread",
+    "toren_ut_kread: movabs rax, 0xffffffff80000000",
     "mov rax, [rax]",
-    ".global disruption_ut_wcode",
-    "disruption_ut_wcode: lea rax, [rip]",
+    ".global toren_ut_wcode",
+    "toren_ut_wcode: lea rax, [rip]",
     "mov byte ptr [rax], 0",
     // Skriv `ud2` på stacken och hoppa dit: stacken är inte körbar (NX).
-    ".global disruption_ut_xstack",
-    "disruption_ut_xstack: sub rsp, 16",
+    ".global toren_ut_xstack",
+    "toren_ut_xstack: sub rsp, 16",
     "mov word ptr [rsp], 0x0b0f",
     "jmp rsp",
-    ".global disruption_ut_sse", "disruption_ut_sse: xorps xmm0, xmm0",
-    ".global disruption_ut_x87", "disruption_ut_x87: fninit",
-    ".global disruption_ut_end",
-    "disruption_ut_end:",
+    ".global toren_ut_sse", "toren_ut_sse: xorps xmm0, xmm0",
+    ".global toren_ut_x87", "toren_ut_x87: fninit",
+    ".global toren_ut_end",
+    "toren_ut_end:",
     // threxit: tre trådar och huvudtråden väntar på samma flagga och gör
     // sedan `thread_exit` samtidigt (DOS-030). Stackar på 0x2000_0000
     // (16 sidor), flaggan på 0x3000_0000. Processen ska alltid sluta med
     // `Exited(0)`. Misslyckas en förberedelse: exit(1).
-    ".global disruption_ut_threxit_start",
-    "disruption_ut_threxit_start:",
+    ".global toren_ut_threxit_start",
+    "toren_ut_threxit_start:",
     "mov eax, 4", "mov edi, 0x20000000", "mov esi, 65536", "mov edx, 1", "syscall", "test rax, rax", "jnz 3f",
     "mov eax, 4", "mov edi, 0x30000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 3f",
     "mov r12d, 0x20004000",
@@ -134,23 +134,23 @@ core::arch::global_asm!(
     "jne 4b",
     "mov eax, 8", "syscall",
     "ud2",
-    ".global disruption_ut_threxit_end",
-    "disruption_ut_threxit_end:",
+    ".global toren_ut_threxit_end",
+    "toren_ut_threxit_end:",
     // rdgsbase: ska ge #UD (CR4.FSGSBASE av, DOS-029). Lyckas den avslutas
     // programmet med 0 och testet underkänns.
-    ".global disruption_ut_rdgsbase_start",
-    "disruption_ut_rdgsbase_start:",
+    ".global toren_ut_rdgsbase_start",
+    "toren_ut_rdgsbase_start:",
     "rdgsbase rax",
     "xor edi, edi",
     "mov eax, 1",
     "syscall",
     "ud2",
-    ".global disruption_ut_rdgsbase_end",
-    "disruption_ut_rdgsbase_end:",
+    ".global toren_ut_rdgsbase_end",
+    "toren_ut_rdgsbase_end:",
     // io: debug_write med giltig och ogiltiga pekare, clock_get. Exit 42
     // om alla svar är rätt, annars numret på första felet (10 + n).
-    ".global disruption_ut_io_start",
-    "disruption_ut_io_start:",
+    ".global toren_ut_io_start",
+    "toren_ut_io_start:",
     "mov r15d, 11",
     "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 6", "syscall",
     "test rax, rax", "jnz 7f", "cmp rdx, 6", "jne 7f",
@@ -180,12 +180,12 @@ core::arch::global_asm!(
     "ud2",
     "8: .ascii \"hello\\n\"",
     "9: .byte 0xC3, 0x28",
-    ".global disruption_ut_io_end",
-    "disruption_ut_io_end:",
+    ".global toren_ut_io_end",
+    "toren_ut_io_end:",
     // mem: mem_map/mem_unmap, trådar och att `exit` avslutar alla trådar.
     // Exit 42 om allt stämmer, annars 20 + steg.
-    ".global disruption_ut_mem_start",
-    "disruption_ut_mem_start:",
+    ".global toren_ut_mem_start",
+    "toren_ut_mem_start:",
     "mov r15d, 21",
     // 1: två skrivbara sidor på 0x1000_0000.
     "mov eax, 4", "mov edi, 0x10000000", "mov esi, 8192", "mov edx, 1", "syscall",
@@ -231,13 +231,13 @@ core::arch::global_asm!(
     // Trådens kod: skriv 0x55 till [rdi] och avsluta tråden.
     "5:", "mov qword ptr [rdi], 0x55", "mov eax, 8", "syscall", "ud2",
     "6:", "jmp 6b",
-    ".global disruption_ut_mem_end",
-    "disruption_ut_mem_end:",
+    ".global toren_ut_mem_end",
+    "toren_ut_mem_end:",
     // dwoom: `debug_write` av 3001 byte (nollor från en ny sida) när kärnan
     // inte kan allokera bufferten ska ge NO_MEMORY (4), inte stoppa kärnan,
     // och samma anrop ska lyckas när minnet räcker igen (DOS-033).
-    ".global disruption_ut_dwoom_start",
-    "disruption_ut_dwoom_start:",
+    ".global toren_ut_dwoom_start",
+    "toren_ut_dwoom_start:",
     "mov r15d, 1",
     "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
     "inc r15d",
@@ -247,15 +247,15 @@ core::arch::global_asm!(
     "mov r15d, 42",
     "7:",
     "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
-    ".global disruption_ut_dwoom_end",
-    "disruption_ut_dwoom_end:",
+    ".global toren_ut_dwoom_end",
+    "toren_ut_dwoom_end:",
     // tblom: `mem_map` när en mellanliggande sidtabell inte kan skapas ska ge
     // NO_MEMORY (4), inte INVALID_ARGUMENT (DOS-034). Programmet sätter
     // [0x1000_0000] = 1 och väntar på 2 (felet är då injicerat), mappar på
     // 0x40_0000_0000 (256 GiB: nya mellantabeller), och sedan igen när
     // felet är borta.
-    ".global disruption_ut_tblom_start",
-    "disruption_ut_tblom_start:",
+    ".global toren_ut_tblom_start",
+    "toren_ut_tblom_start:",
     "mov r15d, 1",
     "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
     "mov qword ptr [0x10000000], 1",
@@ -275,40 +275,40 @@ core::arch::global_asm!(
     "mov r15d, 42",
     "7:",
     "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
-    ".global disruption_ut_tblom_end",
-    "disruption_ut_tblom_end:",
+    ".global toren_ut_tblom_end",
+    "toren_ut_tblom_end:",
     ".section .text",
 );
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    static disruption_ut_exit42_start: u8;
-    static disruption_ut_exit42_end: u8;
-    static disruption_ut_spin_start: u8;
-    static disruption_ut_spin_end: u8;
-    static disruption_ut_hlt: u8;
-    static disruption_ut_cli: u8;
-    static disruption_ut_in: u8;
-    static disruption_ut_int: u8;
-    static disruption_ut_ud: u8;
-    static disruption_ut_kread: u8;
-    static disruption_ut_wcode: u8;
-    static disruption_ut_xstack: u8;
-    static disruption_ut_sse: u8;
-    static disruption_ut_x87: u8;
-    static disruption_ut_end: u8;
-    static disruption_ut_threxit_start: u8;
-    static disruption_ut_threxit_end: u8;
-    static disruption_ut_rdgsbase_start: u8;
-    static disruption_ut_rdgsbase_end: u8;
-    static disruption_ut_io_start: u8;
-    static disruption_ut_io_end: u8;
-    static disruption_ut_mem_start: u8;
-    static disruption_ut_mem_end: u8;
-    static disruption_ut_dwoom_start: u8;
-    static disruption_ut_dwoom_end: u8;
-    static disruption_ut_tblom_start: u8;
-    static disruption_ut_tblom_end: u8;
+    static toren_ut_exit42_start: u8;
+    static toren_ut_exit42_end: u8;
+    static toren_ut_spin_start: u8;
+    static toren_ut_spin_end: u8;
+    static toren_ut_hlt: u8;
+    static toren_ut_cli: u8;
+    static toren_ut_in: u8;
+    static toren_ut_int: u8;
+    static toren_ut_ud: u8;
+    static toren_ut_kread: u8;
+    static toren_ut_wcode: u8;
+    static toren_ut_xstack: u8;
+    static toren_ut_sse: u8;
+    static toren_ut_x87: u8;
+    static toren_ut_end: u8;
+    static toren_ut_threxit_start: u8;
+    static toren_ut_threxit_end: u8;
+    static toren_ut_rdgsbase_start: u8;
+    static toren_ut_rdgsbase_end: u8;
+    static toren_ut_io_start: u8;
+    static toren_ut_io_end: u8;
+    static toren_ut_mem_start: u8;
+    static toren_ut_mem_end: u8;
+    static toren_ut_dwoom_start: u8;
+    static toren_ut_dwoom_end: u8;
+    static toren_ut_tblom_start: u8;
+    static toren_ut_tblom_end: u8;
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
@@ -335,7 +335,7 @@ pub fn test_user_mode() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_exit42_start, &disruption_ut_exit42_end) };
+    let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
     let ok = run_wait("user-exit42", code, None) == Some(ExitStatus::Exited(42));
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
@@ -347,7 +347,7 @@ pub fn test_user_preempt() -> bool {
     let threads = crate::sched::list().len();
     let before = crate::arch::user::user_irqs();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_spin_start, &disruption_ut_spin_end) };
+    let code = unsafe { bytes(&toren_ut_spin_start, &toren_ut_spin_end) };
     let ok = run_wait("user-spin", code, None) == Some(ExitStatus::Exited(7));
     ok & (crate::arch::user::user_irqs() > before) & crate::sched::wait_threads(threads, 3000)
 }
@@ -366,17 +366,17 @@ pub fn test_user_faults() -> bool {
     // SAFETY: symboler från global_asm ovan (varje fel slutar vid nästa).
     let cases: [(&'static str, &'static u8, &'static u8, u8); 10] = unsafe {
         [
-            ("user-hlt", &disruption_ut_hlt, &disruption_ut_cli, 13),
-            ("user-cli", &disruption_ut_cli, &disruption_ut_in, 13),
-            ("user-in", &disruption_ut_in, &disruption_ut_int, 13),
-            ("user-int", &disruption_ut_int, &disruption_ut_ud, 13),
-            ("user-ud", &disruption_ut_ud, &disruption_ut_kread, 6),
-            ("user-kread", &disruption_ut_kread, &disruption_ut_wcode, 14),
-            ("user-wcode", &disruption_ut_wcode, &disruption_ut_xstack, 14),
-            ("user-xstack", &disruption_ut_xstack, &disruption_ut_sse, 14),
+            ("user-hlt", &toren_ut_hlt, &toren_ut_cli, 13),
+            ("user-cli", &toren_ut_cli, &toren_ut_in, 13),
+            ("user-in", &toren_ut_in, &toren_ut_int, 13),
+            ("user-int", &toren_ut_int, &toren_ut_ud, 13),
+            ("user-ud", &toren_ut_ud, &toren_ut_kread, 6),
+            ("user-kread", &toren_ut_kread, &toren_ut_wcode, 14),
+            ("user-wcode", &toren_ut_wcode, &toren_ut_xstack, 14),
+            ("user-xstack", &toren_ut_xstack, &toren_ut_sse, 14),
             // Flyttal/SIMD är av tills tillståndet sparas per tråd.
-            ("user-sse", &disruption_ut_sse, &disruption_ut_x87, 6),
-            ("user-x87", &disruption_ut_x87, &disruption_ut_end, 7),
+            ("user-sse", &toren_ut_sse, &toren_ut_x87, 6),
+            ("user-x87", &toren_ut_x87, &toren_ut_end, 7),
         ]
     };
     let mut ok = true;
@@ -415,7 +415,7 @@ pub fn test_user_io() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_io_start, &disruption_ut_io_end) };
+    let code = unsafe { bytes(&toren_ut_io_start, &toren_ut_io_end) };
     let mut got = None;
     let text = crate::syscall::capture_debug_write(|| got = run_wait("user-io", code, None));
     if got != Some(ExitStatus::Exited(42)) {
@@ -468,7 +468,7 @@ pub fn test_user_mem() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_mem_start, &disruption_ut_mem_end) };
+    let code = unsafe { bytes(&toren_ut_mem_start, &toren_ut_mem_end) };
     let got = run_wait("user-mem", code, None);
     if got != Some(ExitStatus::Exited(42)) {
         crate::test::line(format_args!("user_mem got={:?}", got));
@@ -483,7 +483,7 @@ pub fn test_user_smp() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_exit42_start, &disruption_ut_exit42_end) };
+    let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
     let cpus = crate::arch::smp::online_count();
     let mut procs = alloc::vec::Vec::new();
     for i in 0..2 * cpus {
@@ -634,7 +634,7 @@ pub fn test_fsgsbase() -> bool {
         ok = false;
     }
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_rdgsbase_start, &disruption_ut_rdgsbase_end) };
+    let code = unsafe { bytes(&toren_ut_rdgsbase_start, &toren_ut_rdgsbase_end) };
     for (cpu, _) in crate::arch::smp::cpus() {
         EXPECTED_FAULTS.fetch_add(1, Ordering::Relaxed);
         let got = run("user-rdgsbase", code, Some(cpu)).and_then(|p| p.wait(10_000));
@@ -656,7 +656,7 @@ pub fn test_thread_exit_race() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_threxit_start, &disruption_ut_threxit_end) };
+    let code = unsafe { bytes(&toren_ut_threxit_start, &toren_ut_threxit_end) };
     let cpus = crate::arch::smp::online_count();
     let mut ok = true;
     for round in 0..16 {
@@ -696,7 +696,7 @@ pub fn test_debug_write_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_dwoom_start, &disruption_ut_dwoom_end) };
+    let code = unsafe { bytes(&toren_ut_dwoom_start, &toren_ut_dwoom_end) };
     let mut got = None;
     let text = crate::syscall::capture_debug_write(|| {
         crate::mm::heap::fail_next_alloc(3001, None);
@@ -719,7 +719,7 @@ pub fn test_mem_map_table_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_tblom_start, &disruption_ut_tblom_end) };
+    let code = unsafe { bytes(&toren_ut_tblom_start, &toren_ut_tblom_end) };
     let Some(p) = run("user-tblom", code, None) else { return false };
     let flag = 0x1000_0000u64;
     let deadline = crate::time::ticks() + 5 * crate::time::HZ;

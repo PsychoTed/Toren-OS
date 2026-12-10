@@ -10,7 +10,7 @@ use crate::{OS_NAME, OS_VERSION, cprint, fs, limine, print, println};
 
 const LINE_MAX: usize = 200;
 const HISTORY: usize = 16;
-const PROMPT: &str = "disruption:/> ";
+const PROMPT: &str = "toren:/> ";
 
 enum Usage {
     None,

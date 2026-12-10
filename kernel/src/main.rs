@@ -1,4 +1,4 @@
-//! Disruption OS – kärnans startpunkt.
+//! Toren OS – kernel entry point.
 //!
 //! SPDX-License-Identifier: MIT OR Apache-2.0
 //!
@@ -40,7 +40,7 @@ mod usertest;
 use console::Color;
 use i18n::{Msg, t};
 
-pub const OS_NAME: &str = "Disruption OS";
+pub const OS_NAME: &str = "Toren OS";
 pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Kärnstackens storlek (sidor à 4 KiB).
@@ -60,7 +60,7 @@ extern "C" fn kmain() -> ! {
 
     mm::init();
     console::enable_grid();
-    let top = mm::stack::alloc(KERNEL_STACK_PAGES).expect("ingen stack för kärnan").leak();
+    let top = mm::stack::alloc(KERNEL_STACK_PAGES).expect("no stack for the kernel").leak();
     arch::switch_stack(top, kmain2)
 }
 
@@ -82,10 +82,10 @@ extern "C" fn kmain2() -> ! {
     shell::run()
 }
 
-/// Läser inställningar från kärnans kommandorad, t.ex. `lang=sv keymap=se`.
-/// `test=<fall>` startar testläget (se `test.rs`).
-/// Standard när inget anges: engelska och amerikanskt tangentbord.
-/// (Senare: en konfigurationsfil som installationsprogrammet skriver.)
+/// Reads settings from the kernel command line, e.g. `lang=sv keymap=se`.
+/// `test=<case>` starts test mode (see `test.rs`).
+/// Default when nothing is given: English and US keyboard layout.
+/// (Later: a configuration file written by the installer.)
 fn apply_boot_settings() {
     let Some(resp) = limine::CMDLINE.response() else { return };
     for opt in resp.cmdline().split_whitespace() {
@@ -126,11 +126,10 @@ fn boot_events(cpus: usize) {
 }
 
 fn banner() {
-    cprint!(Color::Cyan, "  ___  _                 _   _\n");
-    cprint!(Color::Cyan, " |   \\(_)____ _ _  _ _ __| |_(_)___ _ _\n");
-    cprint!(Color::Cyan, " | |) | (_-< '_| || | '_ \\  _| / _ \\ ' \\\n");
-    cprint!(Color::Cyan, " |___/|_/__/_|  \\_,_| .__/\\__|_\\___/_||_|\n");
-    cprint!(Color::Cyan, "                    |_|");
+    cprint!(Color::Cyan, "  _____\n");
+    cprint!(Color::Cyan, " |_   _|__ _ _ ___ _ _\n");
+    cprint!(Color::Cyan, "   | |/ _ \\ '_/ -_) ' \\\n");
+    cprint!(Color::Cyan, "   |_|\\___/_| \\___|_||_|");
     cprint!(Color::Bright, "  OS {}\n\n", OS_VERSION);
     let mut buf = [0u8; 48];
     cprint!(Color::Dim, "{} · {} · {}\n", t(Msg::Tagline), arch::NAME, arch::cpu_model(&mut buf));
