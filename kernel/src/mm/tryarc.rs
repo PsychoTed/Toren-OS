@@ -34,6 +34,23 @@ impl<T> TryArc<T> {
         }
     }
 
+    /// Like `new`, but the value is built in place (see
+    /// `mm::try_box_init`). `None` if the heap is out of memory.
+    ///
+    /// # Safety
+    /// `init` must initialise every field of the `T` behind the pointer.
+    pub unsafe fn new_init(init: impl FnOnce(*mut T)) -> Option<TryArc<T>> {
+        // SAFETY: the count is written here and the value by `init` (the
+        // caller's promise), so the whole `Inner` is initialised.
+        let b = unsafe {
+            super::try_box_init(|p: *mut Inner<T>| {
+                core::ptr::addr_of_mut!((*p).count).write(AtomicUsize::new(1));
+                init(core::ptr::addr_of_mut!((*p).value));
+            })
+        }?;
+        Some(TryArc { ptr: NonNull::from(alloc::boxed::Box::leak(b)) })
+    }
+
     fn inner(&self) -> &Inner<T> {
         // SAFETY: the allocation lives as long as any `TryArc` to it, and
         // `self` is one.

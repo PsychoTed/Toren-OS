@@ -77,6 +77,7 @@ pub mod flags {
 #[repr(u16)]
 pub enum Kind {
     Endpoint = 1,
+    Notification = 2,
 }
 
 /// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities
@@ -92,15 +93,25 @@ pub struct Endpoint {
 static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
 static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
 
+/// An empty queue, copied into a new endpoint (from `.rodata`, not built
+/// on the stack: it is a few KiB).
+const EMPTY_QUEUE: Mutex<crate::ipc::Queue> = Mutex::new(crate::ipc::Queue::new());
+
 impl Endpoint {
-    pub fn new() -> Endpoint {
+    /// A new endpoint on the heap, built in place. `None` if the heap is
+    /// out of memory.
+    pub fn create() -> Option<TryArc<Endpoint>> {
+        // SAFETY: all four fields are written.
+        let e = unsafe {
+            TryArc::new_init(|p: *mut Endpoint| {
+                core::ptr::addr_of_mut!((*p).id).write(NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed));
+                core::ptr::addr_of_mut!((*p).receivers).write(AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).senders).write(AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).queue).write(EMPTY_QUEUE);
+            })
+        }?;
         LIVE_ENDPOINTS.fetch_add(1, Ordering::Relaxed);
-        Endpoint {
-            id: NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed),
-            receivers: AtomicUsize::new(0),
-            senders: AtomicUsize::new(0),
-            queue: Mutex::new(crate::ipc::Queue::new()),
-        }
+        Some(e)
     }
 
     /// Capabilities with `RECEIVE` that exist (also in messages in flight).
@@ -150,12 +161,14 @@ pub fn live_endpoints() -> usize {
 #[derive(Clone)]
 pub enum Object {
     Endpoint(TryArc<Endpoint>),
+    Notification(TryArc<crate::ipc::Notification>),
 }
 
 impl Object {
     pub fn kind(&self) -> Kind {
         match self {
             Object::Endpoint(_) => Kind::Endpoint,
+            Object::Notification(_) => Kind::Notification,
         }
     }
 }
@@ -287,8 +300,10 @@ impl Arena {
     }
 
     fn insert(&mut self, i: u32, node: Node) {
-        if let Some(Object::Endpoint(e)) = &node.object {
-            e.holder_added(node.rights);
+        match &node.object {
+            Some(Object::Endpoint(e)) => e.holder_added(node.rights),
+            Some(Object::Notification(n)) => n.holder_added(node.rights),
+            None => {}
         }
         let generation = self.node_mut(i).generation;
         *self.node_mut(i) = Node { generation, ..node };
@@ -380,8 +395,10 @@ impl Drop for Freed {
         if let Some(b) = self.charged.take() {
             b.refund();
         }
-        if let Some(Object::Endpoint(e)) = &self.object {
-            e.holder_gone(self.rights);
+        match &self.object {
+            Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
+            Some(Object::Notification(n)) => n.holder_gone(self.rights),
+            None => {}
         }
     }
 }
@@ -395,7 +412,19 @@ fn reserve() -> bool {
             Err(None) => return false,
             Err(Some(_)) => (),
         }
-        let Ok(mut chunk) = crate::mm::try_box(Chunk { nodes: [FREE_NODE; CHUNK_NODES], used: 0 }) else { return false };
+        // Built in place: a chunk is several KiB, too much for the kernel
+        // stack (and a copy).
+        // SAFETY: every node and `used` are written.
+        let chunk = unsafe {
+            crate::mm::try_box_init(|p: *mut Chunk| {
+                let nodes = core::ptr::addr_of_mut!((*p).nodes).cast::<Node>();
+                for i in 0..CHUNK_NODES {
+                    nodes.add(i).write(FREE_NODE);
+                }
+                core::ptr::addr_of_mut!((*p).used).write(0);
+            })
+        };
+        let Some(mut chunk) = chunk else { return false };
         let spare = {
             let mut a = ARENA.lock();
             match a.free_slot() {
@@ -432,6 +461,7 @@ struct Entry {
 }
 
 const EMPTY: Entry = Entry { used: false, slot_gen: 0, node: NONE, node_gen: 0 };
+const EMPTY_TABLE: Mutex<[Entry; TABLE_SLOTS]> = Mutex::new([EMPTY; TABLE_SLOTS]);
 
 /// A process's capability table.
 pub struct Table {
@@ -460,7 +490,9 @@ fn split(h: u32) -> (usize, u16) {
 impl Table {
     /// A new, empty table, or `NoMemory`.
     pub fn new() -> Result<Table, CapError> {
-        let entries = crate::mm::try_box(Mutex::new([EMPTY; TABLE_SLOTS])).map_err(|_| CapError::NoMemory)?;
+        // Built in place (3 KiB: too much for the kernel stack).
+        // SAFETY: the whole mutex is written.
+        let entries = unsafe { crate::mm::try_box_init(|p: *mut Mutex<[Entry; TABLE_SLOTS]>| p.write(EMPTY_TABLE)) }.ok_or(CapError::NoMemory)?;
         let budget = TryArc::new(Budget::new()).map_err(|_| CapError::NoMemory)?;
         Ok(Table { entries, budget })
     }
@@ -803,8 +835,9 @@ fn revoke_below(i: u32, g: u32) -> usize {
         a.node_mut(i).revoking += 1;
     }
     let mut total = 0;
+    // One buffer for all batches (moving it would double the stack use).
+    let mut freed: [Option<Freed>; REVOKE_BATCH] = [const { None }; REVOKE_BATCH];
     loop {
-        let mut freed: [Option<Freed>; REVOKE_BATCH] = [const { None }; REVOKE_BATCH];
         let mut n = 0;
         let done = {
             let mut a = ARENA.lock();
@@ -839,7 +872,9 @@ fn revoke_below(i: u32, g: u32) -> usize {
         };
         total += n;
         // Objects, budgets and empty chunks are released outside the lock.
-        drop(freed);
+        for f in freed.iter_mut() {
+            drop(f.take());
+        }
         if done {
             return total;
         }
@@ -861,13 +896,14 @@ pub fn chunks() -> usize {
 // ---- Self-tests ----
 
 fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
-    let e = TryArc::new(Endpoint::new()).map_err(|_| CapError::NoMemory)?;
+    let e = Endpoint::create().ok_or(()).map_err(|_| CapError::NoMemory)?;
     t.insert_root(Object::Endpoint(e), r, f)
 }
 
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
+        Object::Notification(_) => None,
     }
 }
 

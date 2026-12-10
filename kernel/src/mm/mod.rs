@@ -233,6 +233,28 @@ pub fn try_box<T>(value: T) -> Result<alloc::boxed::Box<T>, T> {
     }
 }
 
+/// Like `try_box`, but the value is built where it will live: `init` gets
+/// the uninitialised allocation. For large values (kilobytes), which would
+/// otherwise be built on the small kernel stack and copied. `None` if the
+/// heap is out of memory.
+///
+/// # Safety
+/// `init` must initialise every field of the `T` behind the pointer (and
+/// read nothing from it first).
+pub unsafe fn try_box_init<T>(init: impl FnOnce(*mut T)) -> Option<alloc::boxed::Box<T>> {
+    let layout = core::alloc::Layout::new::<T>();
+    assert!(layout.size() != 0, "try_box_init: zero-sized type");
+    // SAFETY: the size is not 0.
+    let p = unsafe { alloc::alloc::alloc(layout) }.cast::<T>();
+    if p.is_null() {
+        return None;
+    }
+    init(p);
+    // SAFETY: allocated with the global allocator and `Layout::new::<T>()`
+    // as `Box` does, and fully initialised by `init` (the caller's promise).
+    Some(unsafe { alloc::boxed::Box::from_raw(p) })
+}
+
 pub fn random_pages(max_pages: u64) -> u64 {
     arch::random_u64() % max_pages.max(1)
 }
