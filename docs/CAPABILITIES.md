@@ -1,121 +1,121 @@
 # Capabilities
 
-Status: design, inte implementerat (planerat till v0.5). Invarianterna I1–I5 och I9 i
-[SECURITY_MODEL.md](SECURITY_MODEL.md) är kraven. Binär representation står i [ABI.md](ABI.md).
+Status: design, not implemented (planned for v0.5). Invariants I1–I5 and I9 in
+[SECURITY_MODEL.md](SECURITY_MODEL.md) are the requirements. Binary representation is stated in [ABI.md](ABI.md).
 
-## Vad en capability är
+## What a capability is
 
-En capability är ett oförfalskbart handtag till ett objekt, med en uppsättning rättigheter. Processen
-ser bara ett litet heltal (ett index i sin egen capability-tabell, som en fildeskriptor). Själva
-posten ligger i kärnan och kan inte läsas eller ändras av processen.
+A capability is an unforgeable handle to an object, with a set of permissions. The process
+sees only a small integer (an index into its own capability table, like a file descriptor). The entry
+itself resides in the kernel and cannot be read or modified by the process.
 
-Objekt kan vara: minnesområde, adressrymd, tråd, IPC-ändpunkt, avbrott, MMIO-område, DMA-område,
-tidtagare, och objekt som tjänster i användarläge tillhandahåller (fil, katalog, volym, nätverksuttag,
-fönster). För de sista är capabilityn ett handtag till en IPC-ändpunkt hos tjänsten plus en *bricka*
-(badge) som tjänsten använder för att veta vilket av sina objekt det gäller.
+Objects can be: memory region, address space, thread, IPC endpoint, interrupt, MMIO region, DMA region,
+timer, and objects provided by user-mode services (file, directory, volume, network socket,
+window). For the latter, the capability is a handle to an IPC endpoint at the service plus a *badge*
+that the service uses to know which of its objects it refers to.
 
-## Vad kärnan håller och vad tjänsterna håller
+## What the kernel holds and what the services hold
 
-Granskningen föreslog att varje capability ska bära objekt, operation, giltighetstid, delegering,
-omfattning, återkallelse, ursprung och resursgräns. Alla de egenskaperna ska finnas för användaren,
-men **inte allt ska ligga i kärnan**, för då växer kärnan (princip 4). Uppdelning:
+The audit suggested that every capability should carry object, operation, validity duration, delegation,
+scope, revocation, origin and resource limit. All those properties shall exist for the user,
+but **not everything should reside in the kernel**, because then the kernel grows (principle 4). Split:
 
-| Egenskap | Var den bor | Hur |
+| Property | Where it lives | How |
 |---|---|---|
-| Objekt | Kärnan | Pekare till kärnobjekt eller ändpunkt + bricka |
-| Operationer (rättigheter) | Kärnan | Bitmask: read, write, execute, map, grant, revoke, ... Kan bara krympa vid delegering (I3) |
-| Delegering | Kärnan | Flagga `transferable`. Utan den kan capabilityn inte skickas vidare (I4) |
-| Engångs | Kärnan | Flagga `once`: förbrukas vid första användning. Billigt att stödja |
-| Återkallelse | Kärnan | Härledningsträd (se nedan) |
-| Ursprung | Kärnan | Vem som skapade posten (process-ID + tjänsteidentitet), för `cap list` och logg |
-| Omfattning (fil, katalog, volym) | Tjänsten | Filsystemtjänsten vet vad brickan pekar på |
-| Giltighetstid (session, 30 s) | Tjänsten / powerbox | Tjänsten återkallar när tiden gått ut. Ingen timer per capability i kärnan |
-| Resursgräns (minne, bandbredd, lagring) | Egna budgetobjekt | Minnesbudget och CPU-budget är egna capabilities som kärnan räknar mot. Lagringskvot hålls av DFS |
+| Object | The kernel | Pointer to kernel object or endpoint + badge |
+| Operations (permissions) | The kernel | Bitmask: read, write, execute, map, grant, revoke, ... Can only shrink on delegation (I3) |
+| Delegation | The kernel | Flag `transferable`. Without it the capability cannot be passed on (I4) |
+| One-shot | The kernel | Flag `once`: consumed on first use. Cheap to support |
+| Revocation | The kernel | Derivation tree (see below) |
+| Origin | The kernel | Who created the entry (process ID + service identity), for `cap list` and log |
+| Scope (file, directory, volume) | The service | The filesystem service knows what the badge points to |
+| Validity duration (session, 30 s) | The service / powerbox | The service revokes when time has expired. No timer per capability in the kernel |
+| Resource limit (memory, bandwidth, storage) | Dedicated budget objects | Memory budget and CPU budget are dedicated capabilities that the kernel accounts against. Storage quota is held by DFS |
 
-## Livscykel
+## Lifecycle
 
-1. **Skapa:** kärnan skapar capabilities till kärnobjekt när objektet skapas. En tjänst skapar
-   capabilities till sina egna objekt genom att prägla brickor på sin ändpunkt.
-2. **Härleda (minska):** en process kan skapa en kopia med färre rättigheter, t.ex. läs-bara från
-   läs-skriv. Kopian blir ett barn i härledningsträdet.
-3. **Överlåta:** skickas i ett IPC-meddelande (se [IPC.md](IPC.md)). Kräver `transferable` och
-   rättigheten `grant`.
-4. **Använda:** varje systemanrop slår upp handtaget i processens tabell och kontrollerar
-   rättigheterna innan något görs (I1).
-5. **Återkalla:** den som har rättigheten `revoke` på en capability kan återkalla alla dess
-   ättlingar. När anropet returnerar fungerar inga av dem (I5).
-6. **Stänga:** processen släpper sitt handtag. När processen dör släpps alla.
+1. **Create:** the kernel creates capabilities to kernel objects when the object is created. A service creates
+   capabilities to its own objects by minting badges on its endpoint.
+2. **Derive (diminish):** a process can create a copy with fewer permissions, e.g. read-only from
+   read-write. The copy becomes a child in the derivation tree.
+3. **Transfer:** sent in an IPC message (see [IPC.md](IPC.md)). Requires `transferable` and
+   the permission `grant`.
+4. **Use:** every syscall looks up the handle in the process's table and checks
+   permissions before anything is done (I1).
+5. **Revoke:** whoever holds the `revoke` permission on a capability can revoke all its
+   descendants. When the call returns, none of them work (I5).
+6. **Close:** the process releases its handle. When the process dies, all are released.
 
-## Återkallelse
+## Revocation
 
-- Varje härledning och överlåtelse registreras i ett **härledningsträd** (som seL4:s CDT). Att
-  återkalla en nod gör alla noder under den ogiltiga.
-- **Capabilities i transit:** en capability som ligger i ett ännu inte levererat IPC-meddelande är en
-  nod i trädet. Återkallas den levereras den som ett ogiltigt handtag, och mottagaren får felkoden
-  `CAP_REVOKED` när den används.
-- **Delat minne:** återkallas en minnes-capability tas mappningen bort i alla adressrymder och TLB:n
-  töms på alla kärnor (TLB shootdown) innan återkallelsen returnerar.
-- **DMA:** återkallas en DMA-capability tas IOMMU-mappningen bort och IOTLB töms innan återkallelsen
-  returnerar. När en drivrutin kraschar räcker återkallelsen inte: enheten tystas också, och utan
-  IOMMU sätts buffertarna i karantän (se [HARDWARE_PORTABILITY.md](HARDWARE_PORTABILITY.md), "När en
-  drivrutin kraschar").
+- Every derivation and transfer is recorded in a **derivation tree** (like seL4's CDT).
+  Revoking a node invalidates all nodes below it.
+- **Capabilities in transit:** a capability sitting in an as-yet undelivered IPC message is a
+  node in the tree. If revoked, it is delivered as an invalid handle, and the recipient receives the error code
+  `CAP_REVOKED` when it is used.
+- **Shared memory:** if a memory capability is revoked, the mapping is removed in all address spaces and the TLB
+  is flushed on all cores (TLB shootdown) before the revocation returns.
+- **DMA:** if a DMA capability is revoked, the IOMMU mapping is removed and the IOTLB is flushed before the revocation
+  returns. When a driver crashes, revocation is not enough: the device is also silenced, and without
+  IOMMU the buffers are quarantined (see [HARDWARE_PORTABILITY.md](HARDWARE_PORTABILITY.md), "When a
+  driver crashes").
 
-### Gränsen för återkallelse
+### The limit of revocation
 
-**Återkallelse kan inte göra läst data oläst.** Har ett program läst en fil, eller kopierat innehållet
-till sitt eget minne, finns kopian kvar efter att capabilityn återkallats. Återkallelse stoppar
-*framtida* åtkomst, inget annat. Det här ska stå i gränssnittet där användaren drar tillbaka en
-rättighet, så att ingen tror något annat.
+**Revocation cannot make read data unread.** If a program has read a file, or copied the contents
+into its own memory, the copy remains after the capability has been revoked. Revocation stops
+*future* access, nothing else. This shall be stated in the interface where the user withdraws a
+permission, so that no one believes otherwise.
 
-## Transparens: `cap list`
+## Transparency: `cap list`
 
-Användaren ska kunna se vilka rättigheter ett program har *nu*, inte bara vilka det en gång bad om:
+The user shall be able to see what permissions a program has *now*, not only what it once asked for:
 
 ```
 $ cap list --process 1042
-PROCESS: ImageEditor   PID: 1042   UTGIVARE: (verifierad paketidentitet)
+PROCESS: ImageEditor   PID: 1042   PUBLISHER: (verified package identity)
 
-RESURS          ÅTKOMST   GILTIGHET       URSPRUNG
+RESOURCE        ACCESS    VALIDITY        ORIGIN
 ---------------------------------------------------------
-image.png       read      session         filväljare
-output.png      write     en operation    filväljare
-display         render    session         fönstertjänst
+image.png       read      session         file picker
+output.png      write     one operation   file picker
+display         render    session         window service
 audio           -         -               -
 network         -         -               -
 camera          -         -               -
 microphone      -         -               -
 ```
 
-Samma information finns som `cap list --json` och i det framtida grafiska gränssnittet.
+The same information is available as `cap list --json` and in the future graphical interface.
 
-## Behörigheter som överlever omstart
+## Permissions that survive reboot
 
-Capabilities i kärnan lever bara så länge processen lever. Att ett program "får behålla" åtkomst till
-en mapp mellan körningar sparas av powerbox-tjänsten, kopplat till programmets **paketidentitet +
-verifierade utgivare** (se [IDENTITY.md](IDENTITY.md)), så att ett annat program med samma namn inte
-kan ärva dem.
+Capabilities in the kernel live only as long as the process lives. That a program "gets to keep" access to
+a folder between runs is saved by the powerbox service, linked to the program's **package identity +
+verified publisher** (see [IDENTITY.md](IDENTITY.md)), so that another program with the same name cannot
+inherit them.
 
-## Krav före v0.5: skydd mot resursmissbruk
+## Requirements before v0.5: protection against resource abuse
 
-Härledningsträdet kostar kärnminne för varje capability, och en process som skapar enorma mängder
-härledda capabilities skulle kunna äta kärnans minne eller göra återkallelse mycket dyr. Därför är
-följande **krav innan capability-systemet implementeras**, inte öppna frågor:
+The derivation tree costs kernel memory for every capability, and a process creating huge amounts of
+derived capabilities could consume the kernel's memory or make revocation very expensive. Therefore the
+following are **requirements before the capability system is implemented**, not open questions:
 
-1. **Budget per process:** varje capability-post och varje nod i härledningsträdet dras från en
-   budget som processen fått (en del av dess minnesbudget, se MEMORY.md). Tom budget ger `NO_MEMORY`,
-   aldrig att kärnans gemensamma minne tar slut.
-2. **Den som skapar betalar:** en härledd capability som ges till någon annan belastar den som
-   härledde den, så att en process inte kan fylla en annan process budget.
-3. **Gräns för trädets djup** (förslag: 64 nivåer), så att en kedja inte kan göras godtyckligt lång.
-4. **Avbrytbar återkallelse:** återkallelse av ett stort träd görs i steg som kan avbrytas och
-   återupptas (som i seL4), så att den inte låser kärnan. I5 gäller fortfarande: anropet returnerar
-   först när alla ättlingar är ogiltiga.
-5. **Test:** en process som försöker skapa så många capabilities som möjligt ska stoppas av sin budget
-   utan att andra processer påverkas (TESTING.md).
+1. **Per-process budget:** every capability entry and every node in the derivation tree is deducted from a
+   budget given to the process (a part of its memory budget, see MEMORY.md). Empty budget returns `NO_MEMORY`,
+   never exhausting the kernel's shared memory.
+2. **Creator pays:** a derived capability given to someone else is charged to the one who
+   derived it, so that one process cannot fill another process's budget.
+3. **Limit on tree depth** (proposal: 64 levels), so that a chain cannot be made arbitrarily long.
+4. **Preemptible revocation:** revocation of a large tree is done in steps that can be interrupted and
+   resumed (as in seL4), so that it does not lock the kernel. I5 still holds: the call returns
+   only once all descendants are invalid.
+5. **Test:** a process attempting to create as many capabilities as possible shall be stopped by its budget
+   without other processes being affected (TESTING.md).
 
-## Öppna frågor
+## Open questions
 
-- Ska `once` ingå i v0.5 eller vänta?
-- Hur visas capabilities som en tjänst håller *för* ett program (t.ex. filsystemets öppna filer)? Kräver
-  ett gemensamt introspektionsprotokoll för tjänster.
-- Formell modell (TLA+/Lean) av trädet och I3–I5 innan implementation?
+- Should `once` be included in v0.5 or wait?
+- How are capabilities that a service holds *for* a program (e.g. the filesystem's open files) displayed? Requires
+  a common introspection protocol for services.
+- Formal model (TLA+/Lean) of the tree and I3–I5 before implementation?
