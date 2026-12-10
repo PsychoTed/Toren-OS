@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use toren_gui::headless::Headless;
+use toren_gui::{Action, Damage, Demo, Error, Event, Key, Locale, Message, Size, Surface, Theme};
+
+const SIZE: Size = Size {
+    width: 192,
+    height: 80,
+};
+const FULL: Damage = Damage {
+    x: 0,
+    y: 0,
+    size: SIZE,
+};
+
+#[test]
+fn keyboard_tracks_focus_and_activates_both_buttons() {
+    let mut demo = Demo::new(Locale::Swedish, Theme::default());
+    let nodes = demo.semantic_tree();
+    assert_eq!(nodes.name, Message::WindowTitle);
+    assert_eq!(nodes.buttons[0].name.text(Locale::Swedish), "Bekräfta");
+    assert_eq!(nodes.buttons[1].name.text(Locale::English), "Cancel");
+    assert!(nodes.buttons[0].focused);
+    assert_eq!(demo.key(Key::Enter), Some(Action::Accept));
+    assert_eq!(demo.key(Key::Tab), None);
+    assert!(demo.semantic_tree().buttons[1].focused);
+    assert_eq!(demo.key(Key::Space), Some(Action::Cancel));
+    assert_eq!(demo.key(Key::ShiftTab), None);
+    assert!(demo.semantic_tree().buttons[0].focused);
+}
+
+#[test]
+fn delayed_release_blocks_only_until_a_buffer_is_available() {
+    let mut surface = Headless::new(SIZE).unwrap();
+    let mut demo = Demo::new(Locale::English, Theme::default());
+    assert_eq!(surface.draw_next(), Some(Event::DrawNext));
+    let first = demo.draw(&mut surface).unwrap().unwrap();
+    assert_eq!(demo.draw(&mut surface), Ok(None));
+    assert_eq!(surface.present(first, 10), Ok(None));
+    assert_eq!(surface.pixels(first), Err(Error::InvalidFrame));
+
+    demo.key(Key::Tab);
+    let second = demo.draw(&mut surface).unwrap().unwrap();
+    surface.signal_acquire(second).unwrap();
+    assert_eq!(
+        surface.present(second, 20),
+        Ok(Some(Event::Presented {
+            id: second,
+            monotonic_ns: 20
+        }))
+    );
+    assert_eq!(surface.present(second, 21), Err(Error::InvalidFrame));
+
+    demo.key(Key::Tab);
+    assert_eq!(demo.draw(&mut surface), Err(Error::WouldBlockOnRelease));
+    assert_eq!(surface.discard(first), Ok(Event::Discarded(first)));
+    assert_eq!(surface.pixels(first), Err(Error::InvalidFrame));
+    assert_eq!(demo.draw(&mut surface), Err(Error::WouldBlockOnRelease));
+    assert_eq!(surface.release(first), Ok(Event::Released(first)));
+    assert_eq!(surface.release(first), Err(Error::InvalidFrame));
+    let third = demo.draw(&mut surface).unwrap().unwrap();
+    assert_ne!(third, first);
+    assert_eq!(surface.release(second), Ok(Event::Released(second)));
+}
+
+#[test]
+fn hidden_surface_and_peer_loss_do_not_reuse_stale_ids() {
+    let mut surface = Headless::new(SIZE).unwrap();
+    let first = surface.acquire().unwrap().id;
+    surface.commit(first, FULL).unwrap();
+    surface.signal_acquire(first).unwrap();
+    surface.set_visible(false);
+    assert_eq!(surface.draw_next(), None);
+    assert_eq!(surface.present(first, 10), Ok(None));
+    assert_eq!(surface.disconnect(), Ok(Event::PeerDead));
+    assert!(matches!(surface.acquire(), Err(Error::PeerDead)));
+    surface.reconnect().unwrap();
+    assert_eq!(surface.draw_next(), Some(Event::DrawNext));
+    let second = surface.acquire().unwrap().id;
+    assert_ne!(first, second);
+    assert_eq!(surface.signal_acquire(first), Err(Error::InvalidFrame));
+    surface.commit(second, FULL).unwrap();
+    surface.signal_acquire(second).unwrap();
+    assert_eq!(
+        surface.present(second, 11),
+        Ok(Some(Event::Presented {
+            id: second,
+            monotonic_ns: 11
+        }))
+    );
+}
+
+#[test]
+fn rejects_bad_sizes_and_out_of_bounds_damage() {
+    assert!(matches!(
+        Headless::new(Size {
+            width: 0,
+            height: 1
+        }),
+        Err(Error::InvalidSize)
+    ));
+    assert!(matches!(
+        Headless::new(Size {
+            width: usize::MAX,
+            height: 2
+        }),
+        Err(Error::InvalidSize)
+    ));
+    let mut surface = Headless::new(Size {
+        width: 1,
+        height: 1,
+    })
+    .unwrap();
+    let mut demo = Demo::new(Locale::English, Theme::default());
+    for _ in 0..3 {
+        assert_eq!(demo.draw(&mut surface), Err(Error::InvalidSize));
+    }
+    let id = surface.acquire().unwrap().id;
+    assert_eq!(
+        surface.commit(
+            id,
+            Damage {
+                x: usize::MAX,
+                ..FULL
+            }
+        ),
+        Err(Error::InvalidSize)
+    );
+    surface.cancel(id).unwrap();
+}
+
+#[test]
+fn default_frame_has_stable_pixels() {
+    let mut surface = Headless::new(SIZE).unwrap();
+    let mut demo = Demo::new(Locale::Swedish, Theme::default());
+    let id = demo.draw(&mut surface).unwrap().unwrap();
+    surface.signal_acquire(id).unwrap();
+    let digest = surface
+        .pixels(id)
+        .unwrap()
+        .iter()
+        .flatten()
+        .fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+        });
+    assert_eq!(digest, 6_608_440_453_541_068_928);
+}

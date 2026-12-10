@@ -2,3 +2,5 @@
 /build
 /vendor
 /tfs/target
+
+/gui/target
