@@ -1,21 +1,21 @@
-# ADR-0009: Kvantsäker kryptografi och krypto-agilitet
+# ADR-0009: Quantum-safe cryptography and crypto-agility
 
-- **Status:** Beslutad
-- **Typ:** Algoritmval
-- **Datum:** 2026-12-08 (rev. 3)
+- **Status:** Decided
+- **Type:** Algorithm choice
+- **Date:** 2026-12-08 (rev. 3)
 
-## Sammanhang
+## Context
 
-NIST fasar ut RSA/ECC 2030–2035. NSA (2 dec 2026) varnar för okända svagheter i vissa system i bruk. De nya gitteralgoritmerna är unga.
+NIST phases out RSA/ECC 2030–2035. NSA (Dec 2, 2026) warns of unknown weaknesses in certain systems in use. The new lattice algorithms are young.
 
-## Beslut
+## Decision
 
-Signaturer överallt: SLH-DSA-SHA2-256s + ML-DSA-87 (båda måste stämma). Nyckelutväxling: ML-KEM-1024 + X25519. Disk: AES-256 AEAD. SHA-384/512. Krypto-agilitet är krav. CNSA 2.0 är referens, inte dogm. Se CRYPTO.md.
+Signatures everywhere: SLH-DSA-SHA2-256s + ML-DSA-87 (both must match). Key exchange: ML-KEM-1024 + X25519. Disk: AES-256 AEAD. SHA-384/512. Crypto-agility is a requirement. CNSA 2.0 is a reference, not dogma. See CRYPTO.md.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-LMS för boot (rev. 2; CNSA-godkänt men tillståndsbaserat, för stor driftsrisk utan HSM), bara ML-DSA (en familj), bara klassisk krypto.
+LMS for boot (rev. 2; CNSA-approved but stateful, too large an operational risk without HSM), only ML-DSA (one family), only classical crypto.
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Stora signaturer (cirka 34 KB). Avvikelse från CNSA 2.0 (SLH-DSA är inte godkänd där). Långsam signering, vilket inte spelar någon roll för sällsynta signaturer.
+Large signatures (approx. 34 KB). Deviation from CNSA 2.0 (SLH-DSA is not approved there). Slow signing, which does not matter for infrequent signatures.
