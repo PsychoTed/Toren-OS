@@ -145,9 +145,13 @@ pub fn start(program: &'static Program) -> Result<Arc<Process>, SpawnError> {
 /// Self-test: every built-in program starts as its own process, is listed
 /// by `sched::processes` with its name, the native personality and one
 /// thread while it runs, writes exactly its expected output and exits with
-/// 0. Unknown names are not found.
+/// 0. Unknown names are not found. Like the other user-mode tests it waits
+/// until the threads are reaped and every page is back, so nothing it
+/// started is still being freed when the next test measures memory.
 pub fn test_programs() -> bool {
     use process::ExitStatus;
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
     let expected: [(&str, &[u8]); 2] = [
         ("hello", b"Hello from user mode (ring 3).\n"),
         ("ticker", b"tick 1\ntick 2\ntick 3\ntick 4\ntick 5\n"),
@@ -169,5 +173,5 @@ pub fn test_programs() -> bool {
         });
         ok &= status == Some(ExitStatus::Exited(0)) && out == want && (name != "ticker" || listed);
     }
-    ok
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
