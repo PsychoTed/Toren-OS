@@ -1,4 +1,4 @@
-### DFS: review findings DFS-008–010
+### TFS: review findings DFS-008–010
 - **DFS-008:** at mount, a node was marked as visited before its children had been verified. An older
   tree that shared a node with a broken child was therefore counted as whole, and the mount could
   choose it. Now the result for each subtree (per pointer) is stored separately from the list of

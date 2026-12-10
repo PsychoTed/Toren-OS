@@ -112,7 +112,7 @@ That is intentional: that version had a security flaw.
 
 - A separate, read-only and verified recovery image (dedicated slot on disk or USB).
 - Can: roll back to a snapshot, switch back A/B, unlock with the recovery key,
-  run `dfs-recovery`, change owner keys (requires owner confirmation).
+  run `tfs-recovery`, change owner keys (requires owner confirmation).
 - Cannot: repair firmware.
 
 ## Open questions

@@ -1,4 +1,4 @@
-### DFS: review findings DFS-011 and DFS-012
+### TFS: review findings DFS-011 and DFS-012
 - **DFS-011 (follow-up to DFS-009):** when the same invalid pointer was in several uberblocks it was
   rejected the first time, but on the cache hit its blocks were still added to the reachable blocks.
   If the block was outside the data area the allocator stopped the mount, even though an older whole

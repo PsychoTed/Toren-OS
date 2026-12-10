@@ -1,0 +1,68 @@
+[package]
+name = "tfs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+arbitrary = { version = "1.4", features = ["derive"] }
+
+[dependencies.tfs]
+path = ".."
+
+# Fristående från tfs/: egen målkatalog och låsfil, och den byggs bara med nightly (cargo fuzz).
+[workspace]
+
+[[bin]]
+name = "format_roundtrip"
+path = "fuzz_targets/format_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mount_damaged"
+path = "fuzz_targets/mount_damaged.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_ops"
+path = "fuzz_targets/tree_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "node_decode"
+path = "fuzz_targets/node_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "forged_tree"
+path = "fuzz_targets/forged_tree.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fs_ops"
+path = "fuzz_targets/fs_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dir_ops"
+path = "fuzz_targets/dir_ops.rs"
+test = false
+doc = false
+bench = false

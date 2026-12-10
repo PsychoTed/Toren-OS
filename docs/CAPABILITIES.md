@@ -30,7 +30,7 @@ but **not everything should reside in the kernel**, because then the kernel grow
 | Origin | The kernel | Who created the entry (process ID + service identity), for `cap list` and log |
 | Scope (file, directory, volume) | The service | The filesystem service knows what the badge points to |
 | Validity duration (session, 30 s) | The service / powerbox | The service revokes when time has expired. No timer per capability in the kernel |
-| Resource limit (memory, bandwidth, storage) | Dedicated budget objects | Memory budget and CPU budget are dedicated capabilities that the kernel accounts against. Storage quota is held by DFS |
+| Resource limit (memory, bandwidth, storage) | Dedicated budget objects | Memory budget and CPU budget are dedicated capabilities that the kernel accounts against. Storage quota is held by TFS |
 
 ## Lifecycle
 

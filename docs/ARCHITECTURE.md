@@ -20,8 +20,8 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 |[IPC.md](IPC.md)|Communication between processes and services|
 |[ABI.md](ABI.md)|Interface between kernel and user mode, versioning, error codes|
 |[MEMORY.md](MEMORY.md)|Memory management: built in 0.2 and target state|
-|[DFS.md](DFS.md)|Filesystem: pools, volumes, disk format, nonces, recovery|
-|[DFS\_FORMAT.md](DFS_FORMAT.md)|DFS disk format byte for byte (v0, draft)|
+|[TFS.md](TFS.md)|Filesystem: pools, volumes, disk format, nonces, recovery|
+|[TFS\_FORMAT.md](TFS_FORMAT.md)|TFS disk format byte for byte (v0, draft)|
 |[CRYPTO.md](CRYPTO.md)|Algorithms, key hierarchy, crypto agility, quantum safety|
 |[BOOT.md](BOOT.md)|Boot chain, verified boot, updates, recovery mode|
 |[IDENTITY.md](IDENTITY.md)|Identities, ownership (User, Administrator, System Owner)|
@@ -39,7 +39,7 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 │   native programs (Toren API) │ Linux programs (layer) │
 ├──────────────────────────────────────────────────────────┤
 │ System services in user mode                             │
-│   filesystem (DFS) · network · window · search index ·   │
+│   filesystem (TFS) · network · window · search index ·   │
 │   translation (Fluent) · powerbox · update               │
 ├──────────────────────────────────────────────────────────┤
 │ Drivers in user mode (MMIO, interrupts, DMA via IOMMU    │
@@ -62,8 +62,8 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 |Authorization|Capabilities, no global paths, no root. The kernel holds permissions and revocation, services hold richer policy|[CAPABILITIES.md](CAPABILITIES.md)|
 |ABI|Versioned, language-neutral, not Rust's internal ABI|[ABI.md](ABI.md)|
 |Memory|Pools with properties (also cost, bandwidth, DMA addressability, per-device visibility), buddy + slab, W^X without exception in the kernel|[MEMORY.md](MEMORY.md)|
-|Filesystem|Own CoW filesystem (DFS) as a separate library, tested on Linux before integration. Open format, `dfs-recovery`|[DFS.md](DFS.md)|
-|Disk encryption|Per-block AEAD with per-transaction derived keys. AES-256-GCM-SIV is evaluated against AES-256-GCM|[CRYPTO.md](CRYPTO.md), [DFS.md](DFS.md)|
+|Filesystem|Own CoW filesystem (TFS) as a separate library, tested on Linux before integration. Open format, `tfs-recovery`|[TFS.md](TFS.md)|
+|Disk encryption|Per-block AEAD with per-transaction derived keys. AES-256-GCM-SIV is evaluated against AES-256-GCM|[CRYPTO.md](CRYPTO.md), [TFS.md](TFS.md)|
 |Signatures|**SLH-DSA-SHA2-256s + ML-DSA-87**, both must verify, for root, boot and updates (stateless, LMS was rejected)|[CRYPTO.md](CRYPTO.md), [ADR-0009](adr/0009-post-quantum-cryptography.md)|
 |Crypto agility|Requirement. Algorithm ID and version in every format|[CRYPTO.md](CRYPTO.md)|
 |System volume|Read-only, Merkle-verified, A/B with automatic rollback|[BOOT.md](BOOT.md)|
