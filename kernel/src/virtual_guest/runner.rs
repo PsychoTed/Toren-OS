@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{GUEST_RESULT, GuestMemory, frame, phys_to_virt};
+use super::{GUEST_RESULT, GuestMemory, LONG_PROGRAM, frame, phys_to_virt};
 use x86_vcpu::{
     X86GuestPhysAddr, X86HostOps, X86HostPhysAddr, X86HostVirtAddr, X86NestedPagingConfig,
     X86NestedPagingFormat, X86PerCpuState, X86Vcpu, X86VcpuError, X86VcpuResult,
@@ -119,7 +119,7 @@ fn check_stage<T>(stage: &str, result: X86VcpuResult<T>) -> X86VcpuResult<T> {
     result
 }
 
-pub(crate) fn run_selftest() -> X86VcpuResult {
+pub(crate) fn run_selftest(extended: bool) -> X86VcpuResult {
     if crate::arch::smp::online_count() != 1 {
         return Err(X86VcpuError::Unsupported);
     }
@@ -130,18 +130,41 @@ pub(crate) fn run_selftest() -> X86VcpuResult {
         X86NestedPagingFormat::Npt => crate::arch::virtual_guest_npt_supported(),
     };
     if !supported {
-        return Err(X86VcpuError::Unsupported);
+        let stage = match format {
+            X86NestedPagingFormat::Ept => "vmx_firmware",
+            X86NestedPagingFormat::Npt => "svm_npt_or_asid",
+        };
+        return check_stage(stage, Err(X86VcpuError::Unsupported));
     }
     crate::test::line(format_args!("virtual_guest format={format:?}"));
 
-    let before = frame::stats().1;
+    if extended {
+        if format != X86NestedPagingFormat::Ept {
+            return check_stage("extended_requires_vmx", Err(X86VcpuError::Unsupported));
+        }
+        let features = core::arch::x86_64::__cpuid(1).edx;
+        const LEGACY_FPU: u32 = (1 << 0) | (1 << 24) | (1 << 25);
+        if features & LEGACY_FPU != LEGACY_FPU {
+            return check_stage("extended_requires_fxsave", Err(X86VcpuError::Unsupported));
+        }
+        // Starta tomgångstråden och värm allokatorn före jämförelsen.
+        crate::sched::sleep_ms(20);
+        run_once(format, true)?;
+        crate::sched::reap();
+    }
+    let before = memory_usage();
     for attempt in 1..=4 {
         crate::test::line(format_args!("virtual_guest attempt={attempt}"));
-        crate::sync::without_interrupts(|| run_once(format))?;
-        let after = frame::stats().1;
-        if after != before {
+        if extended {
+            run_once(format, true)?;
+            crate::sched::reap();
+        } else {
+            crate::sync::without_interrupts(|| run_once(format, false))?;
+        }
+        let after = memory_usage();
+        if after.0 != before.0 || (extended && after != before) {
             crate::test::line(format_args!(
-                "virtual_guest stage=frame_accounting fail before={before} after={after}"
+                "virtual_guest stage=memory_accounting fail before={before:?} after={after:?}"
             ));
             return Err(X86VcpuError::BadState);
         }
@@ -155,10 +178,18 @@ pub(crate) fn run_selftest() -> X86VcpuResult {
     Ok(())
 }
 
-fn run_once(format: X86NestedPagingFormat) -> X86VcpuResult {
+fn memory_usage() -> (u64, u64, u64) {
+    let (_, bytes) = crate::mm::heap::stats();
+    let slabs = crate::mm::heap::slab_stats();
+    let pages: u64 = slabs.iter().map(|class| class.slabs).sum();
+    (frame::stats().1, bytes - pages * crate::mm::PAGE_SIZE, slabs.iter().map(|class| class.in_use).sum())
+}
+
+fn run_once(format: X86NestedPagingFormat, extended: bool) -> X86VcpuResult {
     let memory = check_stage(
         "guest_memory_alloc",
-        GuestMemory::new(format).ok_or(X86VcpuError::NoMemory),
+        if extended { GuestMemory::with_program(format, &LONG_PROGRAM) }
+        else { GuestMemory::new(format) }.ok_or(X86VcpuError::NoMemory),
     )?;
     if !memory.check() {
         return check_stage("guest_memory_check", Err(X86VcpuError::BadState));
@@ -169,28 +200,42 @@ fn run_once(format: X86NestedPagingFormat) -> X86VcpuResult {
     )?.phys();
     let mut cpu = check_stage("cpu_state_new", X86PerCpuState::<Host>::new(0))?;
 
-    // Biblioteket ändrar CR4 under initiering och CR2 under gästväxling.
-    // SAFETY: kärntest på enda aktiva processorn, med lokala avbrott av.
-    let (cr2, cr4): (u64, u64);
-    unsafe {
-        core::arch::asm!("mov {}, cr2", "mov {}, cr4", out(reg) cr2, out(reg) cr4, options(nostack, preserves_flags));
-    }
-    let result = if let Err(error) = check_stage("hardware_enable", cpu.hardware_enable()) {
-        Err(error)
-    } else {
-        let result = run_guest(root);
+    let saved = crate::sync::without_interrupts(|| {
+        // SAFETY: testet kör på enda aktiva kärnan med avbrott av.
+        let (cr0, cr2, cr4): (u64, u64, u64);
+        unsafe {
+            core::arch::asm!("mov {}, cr0", "mov {}, cr2", "mov {}, cr4",
+                out(reg) cr0, out(reg) cr2, out(reg) cr4, options(nostack, preserves_flags));
+            if extended {
+                // Tillåt FXSAVE och x87 för detta interna prov.
+                core::arch::asm!("mov cr0, {}", "mov cr4, {}",
+                    in(reg) cr0 & !0xc_u64, in(reg) cr4 | (1 << 9), options(nostack, preserves_flags));
+            }
+        }
+        let result = check_stage("hardware_enable", cpu.hardware_enable());
+        ((cr0, cr2, cr4), result)
+    });
+    let ((cr0, cr2, cr4), enabled) = saved;
+    let result = if enabled.is_ok() {
+        let result = run_guest(root, extended);
         // run_guest har redan förstört vCPU:n, även vid fel.
-        cpu.hardware_disable().expect("kunde inte stänga den virtuella processorn");
+        crate::sync::without_interrupts(|| cpu.hardware_disable())
+            .expect("kunde inte stänga den virtuella processorn");
         result
+    } else {
+        enabled
     };
-    // SAFETY: inga aktiva VMCS eller gäster efter hardware_disable.
-    unsafe {
-        core::arch::asm!("mov cr2, {}", "mov cr4, {}", in(reg) cr2, in(reg) cr4, options(nostack, preserves_flags));
-    }
+    crate::sync::without_interrupts(|| {
+        // SAFETY: gästen är stängd och värdens ursprungliga värden återställs.
+        unsafe {
+            core::arch::asm!("mov cr2, {}", "mov cr4, {}", "mov cr0, {}",
+                in(reg) cr2, in(reg) cr4, in(reg) cr0, options(nostack, preserves_flags));
+        }
+    });
     result
 }
 
-fn run_guest(root: u64) -> X86VcpuResult {
+fn run_guest(root: u64, extended: bool) -> X86VcpuResult {
     let apic = check_stage("apic_alloc", frame::alloc().ok_or(X86VcpuError::NoMemory))?;
     APIC_FRAME.store(apic.into_raw(), Ordering::Relaxed);
     let guest = X86Vcpu::<Host>::new_with_config(0, 0, Default::default());
@@ -207,19 +252,125 @@ fn run_guest(root: u64) -> X86VcpuResult {
     // Det fasta testprogrammet behöver varken avkodning eller en gästenhet.
     check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig::default()))?;
     check_stage("vcpu_bind", guest.bind())?;
-    let result = (|| {
-        for _ in 0..16 {
-            match check_stage("vcpu_run", guest.run())? {
-                X86VmExit::Hypercall { nr: GUEST_RESULT, .. } => return Ok(()),
-                X86VmExit::Nothing | X86VmExit::PreemptionTimer => {}
-                exit => {
-                    crate::test::line(format_args!("virtual_guest stage=guest_exit fail exit={exit:?}"));
-                    return Err(X86VcpuError::InvalidData);
+    let result = if extended {
+        run_extended(&mut guest)
+    } else {
+        (|| {
+            for _ in 0..16 {
+                match check_stage("vcpu_run", guest.run())? {
+                    X86VmExit::Hypercall { nr: GUEST_RESULT, .. } => return Ok(()),
+                    X86VmExit::Nothing | X86VmExit::PreemptionTimer => {}
+                    exit => return unexpected_exit(exit),
                 }
             }
-        }
-        check_stage("exit_limit", Err(X86VcpuError::BadState))
-    })();
+            check_stage("exit_limit", Err(X86VcpuError::BadState))
+        })()
+    };
     check_stage("vcpu_unbind", guest.unbind())?;
     result
+}
+
+
+fn unexpected_exit(exit: X86VmExit) -> X86VcpuResult {
+    crate::test::line(format_args!("virtual_guest stage=guest_exit fail exit={exit:?}"));
+    Err(X86VcpuError::InvalidData)
+}
+
+#[repr(C, align(16))]
+struct LegacyFpu([u8; 512]);
+
+impl LegacyFpu {
+    fn initial() -> Self {
+        let mut state = Self([0; 512]);
+        state.0[..2].copy_from_slice(&0x037f_u16.to_le_bytes());
+        state.0[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
+        state
+    }
+
+    fn st0_matches(&self, significand: u64, exponent: u16) -> bool {
+        self.0[4].count_ones() == 1
+            && self.0[32..40] == significand.to_le_bytes()
+            && self.0[40..42] == exponent.to_le_bytes()
+    }
+}
+
+fn run_extended(guest: &mut X86Vcpu<Host>) -> X86VcpuResult {
+    use core::sync::atomic::AtomicBool;
+
+    static WORKER_DONE: AtomicBool = AtomicBool::new(false);
+    let mut guest_fpu = LegacyFpu::initial();
+    let mut observed_irq = false;
+    let deadline = crate::arch::monotonic_ns().saturating_add(5_000_000_000);
+    for _ in 0..4096 {
+        let (exit, irq, host_ok) = crate::sync::without_interrupts(|| {
+            let ticks = crate::time::ticks();
+            let mut original = LegacyFpu::initial();
+            let mut marker = LegacyFpu::initial();
+            let mut actual = LegacyFpu::initial();
+            // SAFETY: värdens original sparas före ändringar. Bilderna har
+            // rätt storlek och justering och sparas tillbaka före trådbyte.
+            unsafe {
+                core::arch::asm!(
+                    "fxsave64 [{original}]", "fninit", "fldz",
+                    "fxsave64 [{marker}]", "fxrstor64 [{guest}]",
+                    original = in(reg) original.0.as_mut_ptr(),
+                    marker = in(reg) marker.0.as_mut_ptr(),
+                    guest = in(reg) guest_fpu.0.as_ptr(),
+                    options(nostack, preserves_flags)
+                );
+            }
+            let original_cr2 = crate::arch::read_fault_address();
+            let exit = guest.run();
+            unsafe {
+                core::arch::asm!(
+                    "fxsave64 [{guest}]", "fxrstor64 [{marker}]",
+                    "fxsave64 [{actual}]", "fxrstor64 [{original}]", "mov cr2, {cr2}",
+                    guest = in(reg) guest_fpu.0.as_mut_ptr(),
+                    marker = in(reg) marker.0.as_ptr(),
+                    actual = in(reg) actual.0.as_mut_ptr(),
+                    original = in(reg) original.0.as_ptr(),
+                    cr2 = in(reg) original_cr2,
+                    options(nostack, preserves_flags)
+                );
+            }
+            (exit, crate::time::ticks() != ticks, actual.st0_matches(0, 0))
+        });
+        if !host_ok {
+            return check_stage("host_x87", Err(X86VcpuError::BadState));
+        }
+        match check_stage("vcpu_run", exit)? {
+            X86VmExit::Hypercall { nr: GUEST_RESULT, .. } => {
+                if !observed_irq {
+                    return check_stage("timer_during_guest", Err(X86VcpuError::TimerUnavailable));
+                }
+                if !guest_fpu.st0_matches(1 << 63, 0x3fff) {
+                    return check_stage("guest_x87", Err(X86VcpuError::BadState));
+                }
+                crate::test::line(format_args!("virtual_guest timer_during_guest pass; worker pass; x87 pass"));
+                return Ok(());
+            }
+            X86VmExit::Nothing | X86VmExit::PreemptionTimer => {}
+            other => return unexpected_exit(other),
+        }
+        if irq && !observed_irq && guest_fpu.st0_matches(1 << 63, 0x3fff) {
+            let threads = crate::sched::list().len();
+            WORKER_DONE.store(false, Ordering::Relaxed);
+            crate::sched::spawn_on(0, "guest-test-worker", || WORKER_DONE.store(true, Ordering::Relaxed))
+                .map_err(|_| X86VcpuError::NoMemory)?;
+            while !WORKER_DONE.load(Ordering::Relaxed) {
+                if crate::arch::monotonic_ns() >= deadline {
+                    return check_stage("host_worker", Err(X86VcpuError::TimerUnavailable));
+                }
+                crate::sched::yield_now();
+            }
+            if !crate::sched::wait_threads(threads, 1000) {
+                return check_stage("worker_cleanup", Err(X86VcpuError::BadState));
+            }
+            observed_irq = true;
+        }
+        if crate::arch::monotonic_ns() >= deadline {
+            break;
+        }
+    }
+    check_stage("extended_exit_limit", Err(X86VcpuError::BadState))
 }

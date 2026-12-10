@@ -26,6 +26,16 @@ fn program(format: X86NestedPagingFormat) -> [u8; 9] {
     [0x66, 0xb8, a, b, c, d, 0x0f, 0x01, call]
 }
 
+// x87: ladda 1, vänta tillräckligt länge för ett värdavbrott och
+// lämna sedan tillbaka samma kontrollvärde som det korta provet.
+const LONG_PROGRAM: [u8; 21] = [
+    0xd9, 0xe8,                         // fld1
+    0x66, 0xb9, 0x00, 0x00, 0x00, 0x08, // mov ecx, 0x08000000
+    0x66, 0x49, 0x75, 0xfc,             // dec ecx; jnz tillbaka
+    0x66, 0xb8, 0x4e, 0x52, 0x4f, 0x54, // mov eax, GUEST_RESULT
+    0x0f, 0x01, 0xc1,                   // vmcall
+];
+
 fn table_flags(format: X86NestedPagingFormat, leaf: bool) -> u64 {
     match (format, leaf) {
         (X86NestedPagingFormat::Ept, true) => READ | EXECUTE | WRITE_BACK,
@@ -44,12 +54,18 @@ struct GuestMemory {
 
 impl GuestMemory {
     fn new(format: X86NestedPagingFormat) -> Option<Self> {
+        Self::with_program(format, &program(format))
+    }
+
+    fn with_program(format: X86NestedPagingFormat, program: &[u8]) -> Option<Self> {
+        if program.len() > PAGE_SIZE as usize {
+            return None;
+        }
         let mut memory = Self { tables: [const { None }; TABLE_LEVELS], code: None, format };
         for table in &mut memory.tables {
             *table = Some(frame::alloc()?);
         }
         let code = frame::alloc()?;
-        let program = program(format);
         // SAFETY: allokatorn gav oss en egen sida. Programmet ryms på sidan.
         unsafe {
             core::ptr::copy_nonoverlapping(

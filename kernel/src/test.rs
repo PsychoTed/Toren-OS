@@ -51,6 +51,8 @@ const CASE_VIRTUAL_CPU_CHECK: u8 = 253;
 const CASE_VIRTUAL_MEMORY_CHECK: u8 = 252;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_GUEST: u8 = 251;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_GUEST_EXTENDED: u8 = 250;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
@@ -79,6 +81,8 @@ pub fn set(value: &str) {
         "virtual_memory_check" => CASE_VIRTUAL_MEMORY_CHECK,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         "virtual_guest" => CASE_VIRTUAL_GUEST,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_guest_extended" => CASE_VIRTUAL_GUEST_EXTENDED,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -140,8 +144,9 @@ pub fn run() -> ! {
         exit(ok);
     }
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-    if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_GUEST {
-        let result = crate::virtual_guest::run_selftest();
+    if matches!(CASE.load(Ordering::Relaxed), CASE_VIRTUAL_GUEST | CASE_VIRTUAL_GUEST_EXTENDED) {
+        let extended = CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_GUEST_EXTENDED;
+        let result = crate::virtual_guest::run_selftest(extended);
         line(format_args!("virtual_guest {} detail={result:?}", if result.is_ok() { "pass" } else { "fail" }));
         exit(result.is_ok());
     }
