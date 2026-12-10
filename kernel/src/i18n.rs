@@ -184,7 +184,18 @@ messages! {
     HelpPools { en: "Show memory pools", sv: "Visar minnespooler" }
     HelpSecurity { en: "Show which protections are active", sv: "Visar vilka skydd som är aktiva" }
     HelpAcpi { en: "List ACPI tables (hardware description)", sv: "Listar ACPI-tabeller (maskinens beskrivning)" }
-    HelpPs { en: "List kernel threads", sv: "Listar kärntrådar" }
+    HelpPs { en: "List processes and threads", sv: "Listar processer och trådar" }
+    HelpRun { en: "Start a built-in program in user mode", sv: "Startar ett inbyggt program i användarläge" }
+    ArgProgram { en: "<program>", sv: "<program>" }
+    RunStarted { en: "Started process", sv: "Startade process" }
+    RunUnknown { en: "Unknown program", sv: "Okänt program" }
+    RunFailed { en: "Could not start the program", sv: "Kunde inte starta programmet" }
+    RunPrograms { en: "Programs", sv: "Program" }
+    ProgHello { en: "Writes one line and exits", sv: "Skriver en rad och avslutar" }
+    ProgTicker { en: "Writes a line once per second for 5 s", sv: "Skriver en rad per sekund i 5 s" }
+    PsProcesses { en: "processes", sv: "processer" }
+    PsThreadCount { en: "THREADS", sv: "TRÅDAR" }
+    PsMemory { en: "MEMORY", sv: "MINNE" }
     PsName { en: "NAME", sv: "NAMN" }
     PsState { en: "STATE", sv: "LÄGE" }
     PsCpu { en: "CPU (s)", sv: "CPU (s)" }
@@ -207,6 +218,7 @@ messages! {
     TestDebugWriteOom { en: "User mode: debug_write without memory gives NO_MEMORY", sv: "Användarläge: debug_write utan minne ger NO_MEMORY" }
     TestMemMapTableOom { en: "User mode: mem_map without memory for page tables gives NO_MEMORY", sv: "Användarläge: mem_map utan minne för sidtabeller ger NO_MEMORY" }
     TestUserTls { en: "User mode: FS/GS base per thread, checked values", sv: "Användarläge: FS/GS-bas per tråd, kontrollerade värden" }
+    TestPrograms { en: "Programs: run starts a process, ps lists it, exact output", sv: "Program: run startar en process, ps listar den, exakt utdata" }
     TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }

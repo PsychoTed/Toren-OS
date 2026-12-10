@@ -105,6 +105,8 @@ pub fn current_personality() -> Option<Personality> {
 
 pub struct Process {
     pub id: u64,
+    /// The name it was started with (the first thread's name).
+    name: &'static str,
     personality: Personality,
     space: Arc<AddressSpace>,
     status: AtomicU64,
@@ -124,6 +126,10 @@ impl Process {
     /// The personality the process was created with (never changes).
     pub fn personality(&self) -> Personality {
         self.personality
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
     }
 
     pub fn space(&self) -> &Arc<AddressSpace> {
@@ -316,7 +322,7 @@ pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment],
         })?;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let p = Arc::new(Process { id, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1) });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1) });
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, 0), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }

@@ -715,6 +715,8 @@ pub fn wait_threads(threads: usize, ms: u64) -> bool {
 #[derive(Clone, Copy)]
 pub struct Info {
     pub id: u64,
+    /// The process the thread belongs to; 0 for a kernel thread.
+    pub pid: u64,
     pub name: &'static str,
     pub state: State,
     pub ticks: u64,
@@ -727,9 +729,27 @@ pub fn list() -> Vec<Info> {
     let mut out = Vec::with_capacity(MAX_THREADS);
     with(|s, _| {
         for t in s.live().iter().flatten() {
-            out.push(Info { id: t.id, name: t.name, state: t.state, ticks: t.ticks, stack_kib: t.stack_pages * 4, cpu: t.cpu });
+            out.push(Info { id: t.id, pid: t.process.as_ref().map_or(0, |p| p.id), name: t.name, state: t.state, ticks: t.ticks, stack_kib: t.stack_pages * 4, cpu: t.cpu });
         }
     });
+    out
+}
+
+/// The processes that have at least one live thread, sorted by id. The
+/// references are taken under the scheduler lock (no allocation there: room
+/// is reserved first, DOS-011) and deduplicated outside it; dropping the
+/// last one, if the process ends meanwhile, also happens outside it.
+pub fn processes() -> Vec<alloc::sync::Arc<crate::process::Process>> {
+    let mut out = Vec::with_capacity(MAX_THREADS);
+    with(|s, _| {
+        for t in s.live().iter().flatten() {
+            if let Some(p) = &t.process {
+                out.push(p.clone());
+            }
+        }
+    });
+    out.sort_by_key(|p| p.id);
+    out.dedup_by_key(|p| p.id);
     out
 }
 

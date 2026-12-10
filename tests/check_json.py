@@ -16,7 +16,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 def main(path):
     text = open(path, encoding="utf-8", errors="replace").read()
     text = ANSI.sub("", text).replace("\r", "")
-    blocks = re.findall(r"^TEST: json-begin (\S+)\n(.*?)^TEST: json-end \1$", text, re.S | re.M)
+    blocks = re.findall(r"^TEST: json-begin ([^\n]+)\n(.*?)^TEST: json-end \1$", text, re.S | re.M)
     if not blocks:
         print("      no JSON blocks in the log")
         return 1
@@ -39,6 +39,20 @@ def main(path):
                     bad += 1
                     print("      log --json: BOOT_COMPLETE missing")
             except (ValueError, KeyError) as e:
+                pass
+    # `run hello` starts a program in user mode and returns its result:
+    # exit code 0 and exactly the line the program writes.
+    for cmd, body in blocks:
+        if cmd == "run hello":
+            try:
+                r = json.loads(body)
+                want = {"ok": True, "program": "hello", "status": "exited", "code": 0,
+                        "output": "Hello from user mode (ring 3).\n"}
+                wrong = {k: r.get(k) for k, v in want.items() if r.get(k) != v}
+                if wrong or not isinstance(r.get("pid"), int):
+                    bad += 1
+                    print(f"      run hello --json: unexpected {wrong or r}")
+            except ValueError:
                 pass
     print(f"      {len(blocks) - bad}/{len(blocks)} commands gave valid JSON")
     return 1 if bad else 0

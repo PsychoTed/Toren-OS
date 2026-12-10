@@ -52,6 +52,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi, json: Some(json_acpi) },
     Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest, json: Some(json_selftest) },
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
+    Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
     Command { names: &["irq", "interrupts"], usage: Usage::None, help: Msg::HelpIrq, run: cmd_irq, json: Some(json_irq) },
     Command { names: &["stress"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpStress, run: cmd_stress, json: Some(json_stress) },
     Command { names: &["log", "dmesg"], usage: Usage::None, help: Msg::HelpLog, run: cmd_log, json: Some(json_log) },
@@ -1091,26 +1092,63 @@ fn json_selftest(_: &str) {
 
 // ---- Trådar ----
 
+/// Stable name of a personality (used in `--json` too; never translated).
+fn personality_code(p: crate::process::Personality) -> &'static str {
+    match p {
+        crate::process::Personality::Native => "native",
+        crate::process::Personality::Linux => "linux",
+    }
+}
+
 fn cmd_ps(_: &str) {
+    let procs = crate::sched::processes();
+    if !procs.is_empty() {
+        cprint!(Color::Dim, "{:>4}  {:<12} {:<7} {:>7} {:>9}\n", "PID", t(Msg::PsName), "ABI", t(Msg::PsThreadCount), t(Msg::PsMemory));
+        for p in &procs {
+            println!("{:>4}  {:<12} {:<7} {:>7} {:>5} KiB", p.id, p.name(), personality_code(p.personality()), p.threads(), p.space().pages() * 4);
+        }
+        println!();
+    }
     let threads = crate::sched::list();
-    cprint!(Color::Dim, "{:>4}  {:<12} {:<10} {:>4} {:>9} {:>7}\n", "ID", t(Msg::PsName), t(Msg::PsState), "CPU#", t(Msg::PsCpu), t(Msg::PsStack));
+    cprint!(Color::Dim, "{:>4} {:>4}  {:<12} {:<10} {:>4} {:>9} {:>7}\n", "ID", "PID", t(Msg::PsName), t(Msg::PsState), "CPU#", t(Msg::PsCpu), t(Msg::PsStack));
     for th in &threads {
         let ms = th.ticks * 1000 / crate::time::HZ;
         println!(
-            "{:>4}  {:<12} {:<10} {:>4} {:>6}.{:02} {:>3} KiB",
-            th.id, th.name, th.state.code(), th.cpu, ms / 1000, (ms % 1000) / 10, th.stack_kib
+            "{:>4} {:>4}  {:<12} {:<10} {:>4} {:>6}.{:02} {:>3} KiB",
+            th.id, th.pid, th.name, th.state.code(), th.cpu, ms / 1000, (ms % 1000) / 10, th.stack_kib
         );
     }
-    cprint!(Color::Dim, "{} {}, {} {}\n", threads.len(), t(Msg::PsThreads), crate::sched::switches(), t(Msg::PsSwitches));
+    cprint!(
+        Color::Dim,
+        "{} {}, {} {}, {} {}\n",
+        procs.len(),
+        t(Msg::PsProcesses),
+        threads.len(),
+        t(Msg::PsThreads),
+        crate::sched::switches(),
+        t(Msg::PsSwitches)
+    );
 }
 
 fn json_ps(_: &str) {
+    let procs = crate::sched::processes();
     let threads = crate::sched::list();
     crate::json::print(&mut |j| {
-        j.begin_obj().key("threads").begin_arr();
+        j.begin_obj().key("processes").begin_arr();
+        for p in &procs {
+            j.begin_obj()
+                .field_u64("pid", p.id)
+                .field_str("name", p.name())
+                .field_str("personality", personality_code(p.personality()))
+                .field_u64("threads", p.threads() as u64)
+                .field_u64("memory_kib", p.space().pages() * 4)
+                .end_obj();
+        }
+        j.end_arr().key("threads").begin_arr();
         for th in &threads {
             j.begin_obj()
                 .field_u64("id", th.id)
+                .field_u64("pid", th.pid)
                 .field_str("name", th.name)
                 .field_str("state", th.state.code())
                 .field_u64("cpu", th.cpu as u64)
@@ -1119,5 +1157,80 @@ fn json_ps(_: &str) {
                 .end_obj();
         }
         j.end_arr().field_u64("switches", crate::sched::switches()).end_obj();
+    });
+}
+
+// ---- Programs ----
+
+fn list_programs() {
+    cprint!(Color::Dim, "{}:\n", t(Msg::RunPrograms));
+    for p in crate::programs::PROGRAMS {
+        println!("  {:<10} {}", p.name, t(p.help));
+    }
+}
+
+/// `run <program>`: start a built-in program as a new process and return at
+/// once. Its output (`debug_write`) appears on the console as it runs; `ps`
+/// shows it while it lives.
+fn cmd_run(args: &str) {
+    if args.is_empty() {
+        println!("{} run {}", t(Msg::Usage), t(Msg::ArgProgram));
+        list_programs();
+        return;
+    }
+    let Some(program) = crate::programs::find(args) else {
+        cprint!(Color::Red, "{}: {}\n", t(Msg::RunUnknown), args);
+        list_programs();
+        return;
+    };
+    match crate::programs::start(program) {
+        Ok(p) => println!("{} {} ({})", t(Msg::RunStarted), p.id, program.name),
+        Err(e) => cprint!(Color::Red, "{}: {:?}\n", t(Msg::RunFailed), e),
+    }
+}
+
+/// How long `run --json` waits for the program to end.
+const RUN_JSON_WAIT_MS: u64 = 10_000;
+
+/// `run <program> --json`: start the program, wait for it to end (at most
+/// `RUN_JSON_WAIT_MS`) and return its status and its output as one object,
+/// so a script gets the result instead of text mixed into the console.
+fn json_run(args: &str) {
+    let Some(program) = crate::programs::find(args) else {
+        crate::json::print(&mut |j| {
+            j.begin_obj().field_bool("ok", false).field_str("error", "unknown_program").key("programs").begin_arr();
+            for p in crate::programs::PROGRAMS {
+                j.str(p.name);
+            }
+            j.end_arr().end_obj();
+        });
+        return;
+    };
+    let mut started = None;
+    let output = crate::syscall::capture_debug_write(|| {
+        started = Some(crate::programs::start(program).map(|p| {
+            let status = p.wait(RUN_JSON_WAIT_MS);
+            (p.id, status)
+        }));
+    });
+    let output = alloc::string::String::from_utf8_lossy(&output);
+    crate::json::print(&mut |j| {
+        j.begin_obj();
+        match &started {
+            Some(Ok((pid, status))) => {
+                j.field_bool("ok", true).field_u64("pid", *pid).field_str("program", program.name);
+                match status {
+                    None => j.field_str("status", "running"),
+                    Some(crate::process::ExitStatus::Exited(c)) => j.field_str("status", "exited").field_u64("code", *c as u64),
+                    Some(crate::process::ExitStatus::Faulted(v)) => j.field_str("status", "faulted").field_u64("vector", *v as u64),
+                    Some(crate::process::ExitStatus::BadReturnAddress) => j.field_str("status", "bad_return_address"),
+                };
+                j.field_str("output", &output);
+            }
+            _ => {
+                j.field_bool("ok", false).field_str("error", "spawn_failed");
+            }
+        }
+        j.end_obj();
     });
 }

@@ -48,7 +48,7 @@ const CASE_AP_ALLOC: u8 = 254;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
-    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "irq", "log",
+    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "run hello", "irq", "log",
 ];
 
 /// Utfall till `isa-debug-exit`. QEMU avslutas med koden `(värde << 1) | 1`,
