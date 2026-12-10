@@ -1,174 +1,178 @@
-# Disruption OS 0.2
+# Toren OS 0.2
 
-En egen operativsystemkärna i Rust, skriven från grunden. Ingen Linux under, ingen DOS.
-Version 0.2 har egen minneshantering (W^X, KASLR, skyddssidor, heap) och avbrott.
-Den bootar i QEMU (BIOS och UEFI) till en textterminal med ett skal vars
-kommandon finns med både DOS- och Linux-namn.
+An original operating system kernel in Rust, written from scratch. No Linux underneath, no DOS.
+Version 0.2 has its own memory management (W^X, KASLR, guard pages, heap) and interrupts.
+It boots in QEMU (BIOS and UEFI) into a text terminal with a shell whose
+commands are available with both DOS and Linux names.
 
-![Skärmdump](docs/screenshot.png)
+!\[Screenshot](docs/screenshot.png)
 
-## Vad som finns
+## What is included
 
-**Nytt i 0.3** (detaljer i [CHANGELOG.md](CHANGELOG.md) och [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
-- **Flera kärnor (SMP)**, upp till 16, med kärntrådar och en gemensam schemaläggare. Kärnor utöver 16
-  parkeras. Sidtabellerna, låsen och TLB-shootdowns är byggda för samtidig användning
-- **Automatiska tester**: `make test` bootar 18 fall i QEMU (BIOS och UEFI, 1–20 kärnor), med 26
-  självtester, framkallade krascher, läck- och händelsekontroll. Körs i CI vid varje push
-- **Resursbudget och mätvärdeshistorik**: kärnans storlek (mjuk gräns 230 KiB, hård 256 KiB), RAM i
-  vila, per kärna och per tråd mäts i varje testkörning. `make metrics` visar utvecklingen
-- Kärnan krympte från 336 till 216 KiB (konsolen flyttade till heapen), och bootladdarens minne
-  återtas (ca 3 MiB i QEMU)
-- Slab-cachar för små objekt, strukturerade händelsekoder (`log`) och `--json` på 14 kommandon
-- Nya kommandon: `ps`, `irq`, `stress`, `log`, `cpu` med kärnor och topologi
+**New in 0.3** (details in [CHANGELOG.md](CHANGELOG.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 
-**Nytt i 0.2** (detaljer i [docs/MEMORY.md](docs/MEMORY.md)):
-- Buddy-allokator för fysiskt minne, egna sidtabeller, heap i kärnan (`Box`, `Vec`, `String`)
-- **W^X** i hela kärnan, både per mappning och per fysisk sida (inga skrivbara alias till kärnkoden),
-  kontrollerat av en granskning av alla sidtabeller (`security`, `selftest`). Se ADR-0015
-- **KASLR**: kärnan hamnar på en ny slumpad adress vid varje start
-- Skyddssidor under stackar och före heapen, nollställning av minne, SMEP/SMAP/UMIP där CPU:n har dem
-- JIT-minne via dubbelmappning, så att emulatorer och JIT-motorer fungerar trots W^X
-- Avbrott: APIC-timer (100 Hz), tangentbord och seriell port. Processorn sover när inget händer
-- Nya kommandon: `security`, `selftest`, `pools`, `acpi`, `uptime`, `sleep`, `crash wx|hhdm|nx|null|stack`
+* **Multiple cores (SMP)**, up to 16, with kernel threads and a shared scheduler. Cores beyond 16
+are parked. Page tables, locks and TLB shootdowns are built for concurrent use
+* **Automated tests**: `make test` boots 18 cases in QEMU (BIOS and UEFI, 1–20 cores), with 26
+self-tests, induced crashes, leak and event checks. Runs in CI on every push
+* **Resource budget and metric history**: kernel size (soft limit 230 KiB, hard 256 KiB), idle
+RAM, per core and per thread are measured in every test run. `make metrics` shows progression
+* The kernel shrank from 336 to 216 KiB (the console moved to the heap), and bootloader memory
+is reclaimed (approx. 3 MiB in QEMU)
+* Slab caches for small objects, structured event codes (`log`) and `--json` on 14 commands
+* New commands: `ps`, `irq`, `stress`, `log`, `cpu` with cores and topology
 
-**Från tidigare:**
-- Bootar via **Limine 11** (BIOS + UEFI) på x86_64
-- Grafisk textkonsol (1280x800 i QEMU) med typsnittet Noto Sans Mono, åäö fungerar
-- **Flerspråkigt**: engelska och svenska (`lang en` / `lang sv`). Språk och tangentbordslayout
-  är separata inställningar och sätts på bootraden i `limine.conf` (`lang=sv keymap=se`).
-  Bootmenyn har ett svenskt och ett engelskt alternativ. Se `docs/DESIGN.md`.
-- PS/2-tangentbord med svensk och amerikansk layout (`keymap se` / `keymap us`)
-- Seriell konsol (COM1) speglar allt, och går att skriva i: `make run-serial`
-- Felskärm för CPU-undantag i stället för tyst omstart (`crash` testar den)
-- Skal med radredigering, historik (pil upp/ned), Tab-komplettering, Ctrl+C, Ctrl+L
-- Arkitekturlager: allt CPU-specifikt bor i `kernel/src/arch/<arch>/`. aarch64 kompilerar redan (som stomme)
+**New in 0.2** (details in [docs/MEMORY.md](docs/MEMORY.md)):
 
-## Kommandon
+* Buddy allocator for physical memory, own page tables, heap in the kernel (`Box`, `Vec`, `String`)
+* **W^X** across the entire kernel, both per mapping and per physical page (no writable aliases to kernel code),
+verified by an audit of all page tables (`security`, `selftest`). See ADR-0015
+* **KASLR**: the kernel lands at a new randomized address on every boot
+* Guard pages below stacks and before the heap, zeroing of memory, SMEP/SMAP/UMIP where the CPU has them
+* JIT memory via double mapping, so emulators and JIT engines work despite W^X
+* Interrupts: APIC timer (100 Hz), keyboard and serial port. The CPU sleeps when nothing happens
+* New commands: `security`, `selftest`, `pools`, `acpi`, `uptime`, `sleep`, `crash wx|hhdm|nx|null|stack`
 
-| DOS | Linux | Gör |
-|---|---|---|
-| `help`, `?` | `man` | listar kommandon |
-| `cls` | `clear` | rensar skärmen |
-| `dir` | `ls` | listar filer (inbyggt, skrivskyddat minnesfilsystem) |
-| `type` | `cat` | visar en fil |
-| `ver` | `uname [-a]` | version, bootladdare, skärm |
-| `mem` | `free [-v]` | minneskarta från bootladdaren |
-| `time`, `date` | `date` | datum och tid från RTC (UTC) |
-| | `cpu`, `lscpu` | processormodell, kärnor (hårdvaru-id, kapacitet, cache, vad som kör) |
-| `echo` | `echo` | skriver text |
-| | `whoami`, `history` | |
-| `keyb` | `keymap`, `loadkeys` `[se\|us]` | tangentbordslayout |
-| | `lang [en\|sv]` | språk i gränssnittet |
-| | `locale` | visar språk, tangentbord, tidszon |
-| `reboot` | `reboot` | startar om |
-| `shutdown` | `poweroff`, `halt` | stänger av |
-| | `uptime`, `sleep <s>` | tid sedan start, vänta |
-| | `security`, `sec` | vilka skydd som är aktiva (W^X, KASLR, SMEP ...) |
-| | `selftest` | testar minne, heap, JIT, W^X, timer, händelser och JSON |
-| | `ps`, `tasklist` | kärntrådar, tillstånd, CPU-tid och kärna |
-| | `irq`, `interrupts` | avbrott per kärna (timer, tangentbord, seriell port, TLB-shootdown) |
-| | `stress [s]` | stresstestar trådar på alla kärnor (delat lås, allokeringar) |
-| | `log`, `dmesg` | händelseloggen (strukturerade händelser med stabila ID:n) |
-| | `--json` | efter `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `irq`, `log`: maskinläsbar utdata |
-| | `pools` | minnespooler |
-| | `acpi` | maskinens ACPI-tabeller |
-| | `crash [ud\|wx\|hhdm\|nx\|null\|stack\|yield_locked\|double_free\|bad_order]` | orsakar ett fel med flit, för att se att skydden stoppar det |
+**From earlier:**
 
-Kommandonamn är skiftlägesokänsliga, som i DOS.
+* Boots via **Limine 11** (BIOS + UEFI) on x86\_64
+* Graphical text console (1280x800 in QEMU) with the Noto Sans Mono font, åäö work
+* **Multilingual**: English and Swedish (`lang en` / `lang sv`). Language and keyboard layout
+are separate settings and are set on the boot line in `limine.conf` (`lang=sv keymap=se`).
+The boot menu has a Swedish and an English option. See `docs/DESIGN.md`.
+* PS/2 keyboard with Swedish and US layout (`keymap se` / `keymap us`)
+* Serial console (COM1) mirrors everything, and accepts input: `make run-serial`
+* Fault screen for CPU exceptions instead of silent reboot (`crash` tests it)
+* Shell with line editing, history (up/down arrows), Tab completion, Ctrl+C, Ctrl+L
+* Architecture layer: everything CPU-specific lives in `kernel/src/arch/<arch>/`. aarch64 already compiles (as a skeleton)
 
-## Bygga och köra
+## Commands
 
-Kräver Linux (eller WSL2 på Windows, eller macOS med Homebrew-motsvarigheterna).
+|DOS|Linux|Does|
+|-|-|-|
+|`help`, `?`|`man`|lists commands|
+|`cls`|`clear`|clears the screen|
+|`dir`|`ls`|lists files (built-in, read-only memory filesystem)|
+|`type`|`cat`|displays a file|
+|`ver`|`uname \[-a]`|version, bootloader, screen|
+|`mem`|`free \[-v]`|memory map from the bootloader|
+|`time`, `date`|`date`|date and time from RTC (UTC)|
+||`cpu`, `lscpu`|processor model, cores (hardware id, capacity, cache, what is running)|
+|`echo`|`echo`|prints text|
+||`whoami`, `history`||
+|`keyb`|`keymap`, `loadkeys` `\[se\|us]`|keyboard layout|
+||`lang \[en\|sv]`|interface language|
+||`locale`|shows language, keyboard, time zone|
+|`reboot`|`reboot`|reboots|
+|`shutdown`|`poweroff`, `halt`|shuts down|
+||`uptime`, `sleep <s>`|time since boot, wait|
+||`security`, `sec`|which protections are active (W^X, KASLR, SMEP ...)|
+||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON|
+||`ps`, `tasklist`|kernel threads, state, CPU time and core|
+||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown)|
+||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
+||`log`, `dmesg`|the event log (structured events with stable IDs)|
+||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `irq`, `log`: machine-readable output|
+||`pools`|memory pools|
+||`acpi`|the machine's ACPI tables|
+||`crash \[ud\|wx\|hhdm\|nx\|null\|stack\|yield\_locked\|double\_free\|bad\_order]`|causes a fault intentionally, to see that the protections stop it|
+
+Command names are case-insensitive, as in DOS.
+
+## Building and running
+
+Requires Linux (or WSL2 on Windows, or macOS with the Homebrew equivalents).
 
 ```sh
-# 1. Rust (stabil, ingen nightly behövs)
+# 1. Rust (stable, no nightly needed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustup target add x86_64-unknown-none aarch64-unknown-none
+rustup target add x86\_64-unknown-none aarch64-unknown-none
 
-# 2. Verktyg (Debian/Ubuntu)
+# 2. Tools (Debian/Ubuntu)
 sudo apt install qemu-system-x86 xorriso git make ovmf
 
-# 3. Bygg och kör
-make run          # QEMU-fönster, BIOS-boot
-make run-uefi     # QEMU-fönster, UEFI-boot (OVMF)
-make run-serial   # ingen grafik: din terminal blir systemets konsol (Ctrl+A X avslutar)
-make check-arm    # kontrollerar att kärnan kompilerar för aarch64
-make test         # automatiska tester i QEMU, BIOS + UEFI (docs/TESTING.md)
+# 3. Build and run
+make run          # QEMU window, BIOS boot
+make run-uefi     # QEMU window, UEFI boot (OVMF)
+make run-serial   # no graphics: your terminal becomes the system console (Ctrl+A X exits)
+make check-arm    # checks that the kernel compiles for aarch64
+make test         # automated tests in QEMU, BIOS + UEFI (docs/TESTING.md)
 ```
 
-`make` hämtar Limines färdiga binärer (gren `v11.x-binary`) till `vendor/limine` första gången.
-ISO-filen hamnar i `build/disruption-x86_64.iso` och kan också startas i VirtualBox/VMware
-eller skrivas till ett USB-minne (BIOS/UEFI-boot på riktig PC är dock inte testat än).
+`make` fetches Limine's prebuilt binaries (branch `v11.x-binary`) to `vendor/limine` the first time.
+The ISO file ends up in `build/toren-x86\_64.iso` and can also be booted in VirtualBox/VMware
+or written to a USB drive (BIOS/UEFI boot on real PC is not tested yet, however).
 
-## Struktur
+## Structure
 
 ```
-Makefile, limine.conf        bygg-ISO och boot-konfiguration
+Makefile, limine.conf        build ISO and boot configuration
 kernel/
-  build.rs                   väljer länkskript per arkitektur
-  linker-x86_64.ld           kärnan ligger på 0xffffffff80000000
+  build.rs                   selects linker script per architecture
+  linker-x86\_64.ld           the kernel resides at 0xffffffff80000000
   linker-aarch64.ld
-  src/main.rs                startpunkt (kmain) och välkomstbanner
-  src/limine.rs              egen implementation av Limine-protokollet
-  src/console.rs             textkonsol på bildbuffert + seriell spegling
-  src/shell.rs               skalet och alla kommandon
-  src/i18n.rs                alla texter, per språk
-  src/fs.rs                  inbyggda filer (platshållare)
-  src/panic.rs               kärnpanik och CPU-undantag
-  src/sync.rs                spinnlås
-  src/mm/                    minne: frame (buddy), heap, stack, jit, pool
-  src/acpi.rs                ACPI-tabeller (MADT, IOMMU-detektering)
-  src/time.rs                uptime och sleep
-  src/arch/mod.rs            arkitekturgränssnittet
-  src/arch/x86_64/           sidtabeller, GDT/TSS, IDT, APIC, avbrott, PS/2, seriell port, RTC
-  src/arch/aarch64/          stomme
-docs/                        all dokumentation, se nedan
+  src/main.rs                entry point (kmain) and welcome banner
+  src/limine.rs              own implementation of the Limine protocol
+  src/console.rs             text console on framebuffer + serial mirroring
+  src/shell.rs               the shell and all commands
+  src/i18n.rs                all texts, per language
+  src/fs.rs                  built-in files (placeholder)
+  src/panic.rs               kernel panic and CPU exceptions
+  src/sync.rs                spinlocks
+  src/mm/                    memory: frame (buddy), heap, stack, jit, pool
+  src/acpi.rs                ACPI tables (MADT, IOMMU detection)
+  src/time.rs                uptime and sleep
+  src/arch/mod.rs            the architecture interface
+  src/arch/x86\_64/           page tables, GDT/TSS, IDT, APIC, interrupts, PS/2, serial port, RTC
+  src/arch/aarch64/          skeleton
+docs/                        all documentation, see below
 ```
 
-## Dokumentation
+## Documentation
 
-Dokumentationen räcker för nu: fokus är tillbaka på koden. Öppna frågor i dokumenten tas när
-respektive milstolpe börjar.
+Documentation is sufficient for now: focus is back on the code. Open questions in the documents are addressed when
+the respective milestone begins.
 
-Börja med [docs/DESIGN.md](docs/DESIGN.md) (varför) och [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-(hur, med karta över alla dokument). Färdplanen finns bara i [docs/ROADMAP.md](docs/ROADMAP.md).
+Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+(how, with a map of all documents). The roadmap exists only in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-| Dokument | Innehåll |
-|---|---|
-| [DESIGN](docs/DESIGN.md) | Principer 1–7 och varför |
-| [ARCHITECTURE](docs/ARCHITECTURE.md) | Översikt och dokumentkarta |
-| [ROADMAP](docs/ROADMAP.md) | Färdplan |
-| [SECURITY_MODEL](docs/SECURITY_MODEL.md), [THREAT_MODEL](docs/THREAT_MODEL.md) | Garantier, gränser och hotbild |
-| [CAPABILITIES](docs/CAPABILITIES.md), [IPC](docs/IPC.md), [ABI](docs/ABI.md) | Rättigheter, kommunikation, gränssnitt mot kärnan |
-| [MEMORY](docs/MEMORY.md) | Minne och avbrott: byggt i 0.2 och målbild |
-| [DFS](docs/DFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md) | Filsystem, kryptografi, bootkedja |
-| [IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md) | Ägarskap, Linux/Wine/emulatorer |
-| [GUI](docs/GUI.md) | Skrivbordsmiljö (koncept) |
-| [HARDWARE_PORTABILITY](docs/HARDWARE_PORTABILITY.md) | Antaganden om hårdvara som koden inte får bygga in |
-| [TESTING](docs/TESTING.md) | Verifiering |
-| [adr/](docs/adr/) | Beslut med alternativ och nackdelar |
-| [CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) | |
+|Document|Contents|
+|-|-|
+|[DESIGN](docs/DESIGN.md)|Principles 1–7 and why|
+|[ARCHITECTURE](docs/ARCHITECTURE.md)|Overview and document map|
+|[ROADMAP](docs/ROADMAP.md)|Roadmap|
+|[SECURITY\_MODEL](docs/SECURITY_MODEL.md), [THREAT\_MODEL](docs/THREAT_MODEL.md)|Guarantees, boundaries and threat model|
+|[CAPABILITIES](docs/CAPABILITIES.md), [IPC](docs/IPC.md), [ABI](docs/ABI.md)|Capabilities, communication, interface to the kernel|
+|[MEMORY](docs/MEMORY.md)|Memory and interrupts: built in 0.2 and target state|
+|[DFS](docs/DFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md)|Filesystem, cryptography, boot chain|
+|[IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md)|Ownership, Linux/Wine/emulators|
+|[GUI](docs/GUI.md)|Desktop environment (concept)|
+|[HARDWARE\_PORTABILITY](docs/HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in|
+|[TESTING](docs/TESTING.md)|Verification|
+|[adr/](docs/adr/)|Decisions with alternatives and drawbacks|
+|[CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD\_PARTY\_NOTICES](THIRD_PARTY_NOTICES.md)||
 
-## Ärliga begränsningar i 0.3
+## Honest limitations in 0.3
 
-- Högst 16 kärnor. På maskiner med fler parkeras resten, och då återtas inte bootladdarens minne.
-- En gemensam körkö och ett lås för schemaläggaren: bra nog nu, inte för många kärnor.
-- Ingen lagring: "filerna" är inbakade i kärnan.
-- Allt kör i ring 0, det finns inga processer eller användarläge. Skydden gör kärnan
-  robustare mot sina egna buggar och angrepp svårare, men det finns ingen gräns mellan program än.
-  Capability-modellen ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) är fortfarande en plan, och
-  garantierna i [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) gäller inte än.
-- Testerna kör i QEMU utan KVM: tider är brusiga, och verklig hårdvara är inte provad än.
-- KASLR faller tillbaka på TSC om CPU:n saknar RDRAND, vilket är svag slump.
-- aarch64 kompilerar men bootar inte.
+* At most 16 cores. On machines with more, the rest are parked, and then bootloader memory is not reclaimed.
+* One shared run queue and one lock for the scheduler: good enough for now, not for many cores.
+* No storage: the "files" are baked into the kernel.
+* Everything runs in ring 0, there are no processes or user mode. The protections make the kernel
+more robust against its own bugs and attacks harder, but there is no boundary between programs yet.
+The capability model ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) is still a plan, and
+the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not apply yet.
+* Tests run in QEMU without KVM: timings are noisy, and real hardware has not been tried yet.
+* KASLR falls back to TSC if the CPU lacks RDRAND, which is weak randomness.
+* aarch64 compiles but does not boot.
 
-## Licens
+## License
 
-Dubbellicens: du väljer själv **MIT** ([LICENSE-MIT](LICENSE-MIT)) eller **Apache 2.0**
-([LICENSE-APACHE](LICENSE-APACHE)). Det är samma upplägg som Rust själv använder.
+Dual license: you choose **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache 2.0**
+([LICENSE-APACHE](LICENSE-APACHE)). This is the same setup Rust itself uses.
 Sharing is caring.
 
-Om inget annat sägs uttryckligen licensieras bidrag till projektet under samma två
-licenser, utan ytterligare villkor.
+Unless explicitly stated otherwise, contributions to the project are licensed under the same two
+licenses, without additional terms.
 
-Tredjepartskod och licenser: se [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Third-party code and licenses: see [THIRD\_PARTY\_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
