@@ -1,21 +1,21 @@
-# ADR-0001: Rust (stabil, no_std) som språk för kärnan
+# ADR-0001: Rust (stable, no_std) as language for the kernel
 
-- **Status:** Beslutad
-- **Typ:** Teknikval
-- **Datum:** 2026-12-08 (v0.1)
+- **Status:** Decided
+- **Type:** Technology choice
+- **Date:** 2026-12-08 (v0.1)
 
-## Sammanhang
+## Context
 
-Kärnan måste skrivas i ett språk utan körtidsmiljö. Minnesfel är den största klassen av säkerhetsbuggar i C/C++-system.
+The kernel must be written in a language without a runtime environment. Memory errors are the largest class of security bugs in C/C++ systems.
 
-## Beslut
+## Decision
 
-Rust, stabil kanal (ingen nightly), `no_std`. Egen implementation av Limine-protokollet eftersom `limine`-craten kräver nightly.
+Rust, stable channel (no nightly), `no_std`. Own implementation of the Limine protocol since the `limine` crate requires nightly.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-C (beprövat men minnesosäkert), C++ (samma), Zig (yngre, mindre ekosystem), Rust nightly (instabilt).
+C (proven but memory-unsafe), C++ (same), Zig (younger, smaller ecosystem), Rust nightly (unstable).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-`unsafe` behövs ändå i kärnan och måste granskas (K5). Vissa crates går inte att använda utan nightly. Rust är ett försprång, inte ett bevis.
+`unsafe` is still needed in the kernel and must be audited (K5). Certain crates cannot be used without nightly. Rust is a head start, not a proof.
