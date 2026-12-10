@@ -1,76 +1,77 @@
-# Säkerhetsmodell: garantier och deras gränser
+# Security model: guarantees and their limits
 
-Det här dokumentet handlar inte om *vilka tekniker* vi använder, utan om *vilka garantier* systemet ska
-ge. Varje invariant har ett ID. Varje implementation måste uppfylla dem, och varje invariant ska ha
-automatiska tester (se [TESTING.md](TESTING.md)). Hotbilden står i [THREAT_MODEL.md](THREAT_MODEL.md).
+This document is not about *which techniques* we use, but about *which guarantees* the system shall
+give. Every invariant has an ID. Every implementation must satisfy them, and every invariant shall have
+automated tests (see [TESTING.md](TESTING.md)). The threat model is stated in [THREAT\_MODEL.md](THREAT_MODEL.md).
 
-**Status v0.2:** ingen av invarianterna I1–I9 gäller ännu, eftersom allt kör i ring 0. Bara
-kärnans egna minnesskydd (K-invarianterna) gäller delvis.
+**Status v0.2:** none of the invariants I1–I9 apply yet, since everything runs in ring 0. Only
+the kernel's own memory protections (the K-invariants) apply partially.
 
-## Ingen säkerhetsmarknadsföring
+## No security marketing
 
-Disruption OS lovar inte mer än det kan hålla. Varje påstående i dokumentationen ska ange sina
-förutsättningar. Formuleringar som "kan inte", "alltid" och "på riktigt" används bara när
-förutsättningarna står bredvid.
+Toren OS does not promise more than it can keep. Every claim in the documentation shall state its
+preconditions. Formulations such as "cannot", "always" and "truly" are used only when
+the preconditions stand alongside them.
 
-## Invarianter för capabilities och processer
+## Invariants for capabilities and processes
 
-| ID | Invariant |
-|---|---|
-| I1 | En process får aldrig åtkomst till ett objekt utan en giltig capability till objektet. |
-| I2 | En process kan inte utöka sina egna rättigheter. Det enda sättet att få nya är att någon som har dem ger dem. |
-| I3 | Delegering ger aldrig mottagaren större rättigheter än avsändaren har (bara lika eller färre). |
-| I4 | En capability som markerats som ej överlåtbar kan inte överlåtas, varken direkt eller via en mellanhand. |
-| I5 | När en capability återkallas förlorar alla capabilities som härletts ur den sin verkan, innan återkallelseanropet returnerar. |
-| I6 | En process kan inte läsa eller skriva en annan process minne utan en uttrycklig capability till delat minne. |
-| I7 | En drivrutin kan inte läsa eller skriva minne utanför sina tilldelade områden, varken via CPU:n eller via DMA (förutsätter IOMMU, se nedan). |
-| I8 | Felaktiga systemanrop och IPC-meddelanden kan inte krascha kärnan. De ger en felkod. |
-| I9 | Inget program får mer rättigheter bara för att användaren som startade det har dem (ingen omgivande behörighet). |
+|ID|Invariant|
+|-|-|
+|I1|A process never gains access to an object without a valid capability to the object.|
+|I2|A process cannot expand its own permissions. The only way to gain new ones is for someone who has them to grant them.|
+|I3|Delegation never gives the recipient greater permissions than the sender has (only equal or fewer).|
+|I4|A capability marked as non-transferable cannot be transferred, neither directly nor via an intermediary.|
+|I5|When a capability is revoked, all capabilities derived from it lose their effect before the revoke call returns.|
+|I6|A process cannot read or write another process's memory without an explicit capability to shared memory.|
+|I7|A driver cannot read or write memory outside its assigned regions, neither via the CPU nor via DMA (presupposes IOMMU, see below).|
+|I8|Malformed syscalls and IPC messages cannot crash the kernel. They return an error code.|
+|I9|No program gets more permissions simply because the user who started it has them (no ambient authority).|
 
-## Invarianter för kärnan
+## Invariants for the kernel
 
-| ID | Invariant | Status v0.2 |
-|---|---|---|
-| K1 | Ingen sida är samtidigt skrivbar och körbar i kärnans adressrymd (virtuell W^X), och ingen körbar fysisk sida i kärnan är skrivbar via något alias, t.ex. HHDM (fysisk W^X, ADR-0015). | ✅ kontrolleras av `audit()` och `selftest` (fysisk W^X sedan rättelsen efter 0.2) |
-| K2 | Inga laddbara moduler i ring 0. All kod i ring 0 är del av den signerade kärnbilden. | ✅ (det finns ingen modulladdare) |
-| K3 | Minne nollställs innan det lämnas ut till en ny ägare. | ✅ för sidor och heap |
-| K4 | Kärnan läser eller kör aldrig användarminne av misstag (SMEP/SMAP på x86, PAN/PXN på ARM). | delvis: på om CPU:n stöder det |
-| K5 | `unsafe` finns bara i moduler som är listade och granskade (se TESTING.md). | plan |
+|ID|Invariant|Status v0.2|
+|-|-|-|
+|K1|No page is simultaneously writable and executable in the kernel's address space (virtual W^X), and no executable physical page in the kernel is writable via any alias, e.g. HHDM (physical W^X, ADR-0015).|✅ checked by `audit()` and `selftest` (physical W^X since the fix after 0.2)|
+|K2|No loadable modules in ring 0. All code in ring 0 is part of the signed kernel image.|✅ (there is no module loader)|
+|K3|Memory is zeroed before being handed out to a new owner.|✅ for pages and heap|
+|K4|The kernel never reads or executes user memory by mistake (SMEP/SMAP on x86, PAN/PXN on ARM).|partially: on if the CPU supports it|
+|K5|`unsafe` exists only in modules that are listed and audited (see TESTING.md).|plan|
 
-## Invarianter för data
+## Invariants for data
 
-| ID | Invariant |
-|---|---|
-| D1 | Användardata i vila är krypterad med autentiserad kryptering. Manipulerade block upptäcks vid läsning. |
-| D2 | Ett (nyckel, nonce)-par krypterar aldrig två olika klartexter, även efter återställning av ögonblicksbilder, kloning eller återställning av hela diskavbilden. Se [DFS.md](DFS.md). |
-| D3 | Med återställningsnyckeln kan data läsas utan Disruption OS (`dfs-recovery`, öppet format). |
-| D4 | Ögonblicksbilder kan bara tas bort via en capability som vanliga program aldrig får. |
+|ID|Invariant|
+|-|-|
+|D1|User data at rest is encrypted with authenticated encryption. Tampered blocks are detected on read.|
+|D2|A (key, nonce) pair never encrypts two different plaintexts, even after restoring snapshots, cloning or restoring the entire disk image. See [DFS.md](DFS.md).|
+|D3|With the recovery key, data can be read without Toren OS (`dfs-recovery`, open format).|
+|D4|Snapshots can be deleted only via a capability that ordinary programs never get.|
 
-## Löften och deras förutsättningar
+## Promises and their preconditions
 
-Den första versionen av arkitekturdokumenten var för kategorisk på flera ställen. Här är rättelserna.
+The first version of the architecture documents was too categorical in several places. Here are the corrections.
 
-| Tidigare formulering | Vad som faktiskt gäller | Förutsättningar och undantag |
-|---|---|---|
-| "Intrång överlever inte omstart" | Skadlig kod kan inte ligga kvar i **systemvolymen** efter omstart, eftersom den verifieras. | Skadlig kod kan finnas kvar i skrivbar användardata, konfiguration, autostart-inställningar eller i firmware. |
-| "Man kan alltid rulla tillbaka" | Man kan rulla tillbaka till en ögonblicksbild som finns kvar och är intakt. | Förutsätter att disken fungerar, att ögonblicksbilderna inte raderats av någon med rätt att radera dem, och att angriparen inte haft System Owner-rättigheter. Ögonblicksbilder är inte backup. |
-| "CoW ger alltid ett konsistent tillstånd" | Efter ett strömavbrott är filsystemet i ett tidigare bekräftat tillstånd. | Förutsätter korrekt skrivordning, att `flush`/FUA respekteras av disken, och fungerande hårdvara. Diskar som ljuger om flush kan förstöra vilket filsystem som helst. |
-| "En kapad firmware ger fel TPM-mätning" | Ändringar i de delar som mäts *efter* mätkedjans rot ger fel mätning. | Om roten för mätningen (t.ex. firmwarens tidigaste del eller Boot Guard) är komprometterad kan mätningarna förfalskas. |
-| "Att förstöra volymnyckeln raderar volymen på riktigt" | Data blir oläsbar för den som saknar en kopia av nyckeln. | Förutsätter att inga kopior av nyckeln finns kvar: inte i gamla nyckelpaket, backuper, minnesdumpar eller hos en angripare som redan läst den. |
-| "Kraschar en drivrutin lever maskinen vidare" | Kärnan och orelaterade program lever vidare. | Den funktion drivrutinen gav kan vara borta. Kraschar diskdrivrutinen kan osparad data gå förlorad. |
-| "Din data är din även efter intrång" | Integritet och tillgänglighet kan återställas från ögonblicksbilder. | **Sekretess kan inte återställas.** Kod som kör som användaren medan volymen är upplåst kan läsa det användaren kan läsa. Capabilities och separat låsta volymer begränsar hur mycket. |
-| "Drivrutiner kan inte äga maskinen" | En drivrutin i användarläge kan inte komma åt minne utanför sina capabilities (I7). | Gäller bara fullt ut med IOMMU. Pi 5 har begränsat IOMMU-stöd. Hårdvarubuggar i själva enheten är utanför modellen. |
+|Earlier formulation|What actually applies|Preconditions and exceptions|
+|-|-|-|
+|"Intrusions do not survive reboot"|Malicious code cannot remain in the **system volume** after reboot, since it is verified.|Malicious code can remain in writable user data, configuration, autostart settings or in firmware.|
+|"You can always roll back"|You can roll back to a snapshot that remains and is intact.|Presupposes that the disk works, that the snapshots have not been deleted by someone with permission to delete them, and that the attacker has not had System Owner permissions. Snapshots are not backup.|
+|"CoW always gives a consistent state"|After a power loss, the filesystem is in an earlier committed state.|Presupposes correct write order, that `flush`/FUA is respected by the disk, and working hardware. Disks that lie about flush can destroy any filesystem.|
+|"Hijacked firmware gives wrong TPM measurement"|Changes in the parts measured *after* the root of the measurement chain give a wrong measurement.|If the root of measurement (e.g. the earliest part of firmware or Boot Guard) is compromised, measurements can be forged.|
+|"Destroying the volume key truly erases the volume"|Data becomes unreadable to anyone lacking a copy of the key.|Presupposes that no copies of the key remain: not in old key packages, backups, memory dumps or with an attacker who has already read it.|
+|"If a driver crashes, the machine lives on"|The kernel and unrelated programs live on.|The function the driver provided may be gone. If the disk driver crashes, unsaved data may be lost.|
+|"Your data is yours even after intrusion"|Integrity and availability can be restored from snapshots.|**Confidentiality cannot be restored.** Code running as the user while the volume is unlocked can read what the user can read. Capabilities and separately locked volumes limit how much.|
+|"Drivers cannot own the machine"|A user-mode driver cannot access memory outside its capabilities (I7).|Applies fully only with IOMMU. Pi 5 has limited IOMMU support. Hardware bugs in the device itself are outside the model.|
 
-## Vad modellen inte omfattar
+## What the model does not cover
 
-- Sidokanaler i CPU:n (Spectre m.fl.). Kända motåtgärder används, men ingen garanti ges.
-- Fysiska labbangrepp (kylning av minne, avlyssning av bussar, felinjicering).
-- Firmware och stängd firmware i enheter.
-- Användare som frivilligt ger bort sin återställningsnyckel eller godkänner skadliga program.
+* Side channels in the CPU (Spectre, etc.). Known mitigations are used, but no guarantee is given.
+* Physical lab attacks (cooling of memory, bus sniffing, fault injection).
+* Firmware and closed firmware in devices.
+* Users who voluntarily give away their recovery key or approve malicious programs.
 
-## Öppna frågor
+## Open questions
 
-- Hur formaliseras I5 (återkallelse) när en capability finns i ett IPC-meddelande som ännu inte
-  levererats? Förslag i [CAPABILITIES.md](CAPABILITIES.md).
-- Ska invarianterna modelleras formellt (TLA+ eller Lean) för capability-systemet? Värt att prova i
-  liten skala när 0.5 designas.
+* How is I5 (revocation) formalized when a capability resides in an IPC message that has not yet
+been delivered? Proposal in [CAPABILITIES.md](CAPABILITIES.md).
+* Should the invariants be modeled formally (TLA+ or Lean) for the capability system? Worth trying on a
+small scale when 0.5 is designed.
+
