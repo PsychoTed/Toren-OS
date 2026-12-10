@@ -6,8 +6,8 @@
 #   make run-serial  runs without a window, the terminal becomes the system console
 #   make check-arm   checks that the kernel compiles for aarch64
 #   make test        automated tests in QEMU (BIOS + UEFI), see docs/TESTING.md
-#   make metrics     shows resource metrics over time (tests/metrics.tsv)
-#   make metrics-add LABEL="PR #15"  adds the latest `make test` measurement
+#   make metrics     shows resource metrics over time (tests/metrics.tsv + tests/metrics.d/)
+#   make metrics-add LABEL="PR #15"  adds the latest `make test` measurement (tests/metrics.d/pr-15.tsv)
 #   make changelog-check    checks the changelog fragments (changelog.d/)
 #   make changelog-preview  shows "Unreleased" with the fragments collected
 #   make changelog-release VERSION=0.4  collects the fragments into CHANGELOG.md

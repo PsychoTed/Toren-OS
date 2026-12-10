@@ -107,7 +107,8 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
   resets and guest errors). If QEMU exits without a test result (timeout, triple fault = QEMU code 0)
   the end of both is written directly in the output, so that a failure in CI can be read without the artifacts. On
   timeout, `tests/qemu_hang.py` also fetches, 30 s before QEMU is stopped, each core's registers from
-  QEMU's monitor and prints RIP and function (with inlined callers) per core; the KASLR offset
+  QEMU's monitor and prints RIP and function (with inlined callers) per core (saved as
+  `build/test/<case>.hang`, uploaded with the logs in CI); the KASLR offset
   comes from the line `TEST: kaslr exception=...` that test mode writes first (DOS-035). The case `ap-alloc-fail` also logs
   every interrupt (`-d int`) and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
   runs only certain cases. Cases run in parallel (`TEST_JOBS`). Each self-test prints its duration
@@ -160,13 +161,17 @@ is addressed with the slab caches.
 ## Metric history
 
 The budget states whether a value is too large today. The history shows how it has grown over time, so that
-slow growth is visible before reaching a limit. It resides in `tests/metrics.tsv`, one row per PR or
-version, and is checked in (CI artifacts expire after 30 days).
+slow growth is visible before reaching a limit. It resides in `tests/metrics.tsv` plus one file per PR in
+`tests/metrics.d/`, one row per PR or version, and is checked in (CI artifacts expire after 30 days).
+A file per PR means two open PRs never conflict over the last line of the history (like `changelog.d/`).
 
 - `make test` measures (`tests/measure.sh`, same measurement as the budget) and saves to
   `build/test/metrics.txt`.
-- `make metrics-add LABEL="PR #15"` appends the measurement as a new row. This is done in every PR that
-  modifies the kernel, in the same commit as the modification. The column `commit` is the commit measured, with `+`
+- `make metrics-add LABEL="PR #15"` writes the measurement as the PR's row in `tests/metrics.d/pr-15.tsv`
+  (running it again replaces the row). This is done in every PR that modifies the kernel, in the same
+  commit as the modification. The history is `tests/metrics.tsv` followed by these files, sorted by
+  date and PR number. At a release, `python3 -I tests/metrics.py collect` moves them into
+  `tests/metrics.tsv`. The column `commit` is the commit measured, with `+`
   if the kernel had changes checked into the same PR.
 - `make metrics` displays the progression per metric: value, difference from the previous row, a bar and total
   change. `make metrics KEYS="text_kib bss_kib"` selects metrics.
@@ -225,7 +230,7 @@ The format (`tfs/tests/format.rs`, see [TFS_FORMAT.md](TFS_FORMAT.md)):
   must never panic, and everything accepted re-encodes to the exact same bytes.
 
 **Fuzzing** (`tfs/fuzz/`, cargo-fuzz and libFuzzer, requires nightly). A separate package with its own
-lockfile, so that the library itself only needs stable Rust. Seven targets:
+lockfile, so that the library itself only needs stable Rust. Eight targets:
 
 - `format_roundtrip`: label, superblock and block pointer. The checksum is recomputed before decoding.
   Everything accepted must re-encode back to the exact same bytes.
@@ -237,6 +242,8 @@ lockfile, so that the library itself only needs stable Rust. Seven targets:
   and used. If mounted, the content must be a committed transaction.
 - `forged_tree`: a tree of arbitrary nodes where all checksums match, as on a deliberately
   written disk. Keys in wrong order between nodes, shared children, varying depth. Nothing may panic.
+- `subtree_ops`: operations on the pool's tree and several subtrees against a model (see
+  "Subtrees" below).
 - `fs_ops`: file operations against a model (see "Files" below).
 - `dir_ops`: directory operations with arbitrary names and paths (see "Directories" below).
 
@@ -409,14 +416,61 @@ data values, never wrong content) cover the same.
   TFS_FORMAT.md.
 - `power_cut_at_every_point_with_files`: power cut at every call during writes,
   truncation and removal with TRIM.
-- `write_amplification_for_files`: 16 MiB file, sequential 1.03x; random 4 KiB writes
-  31x with 128 KiB chunks and 4.8x with 4 KiB chunks (December 2026), with budget and the requirement that
+- `write_amplification_for_files`: 16 MiB file in a volume, sequential 1.04x; random 4 KiB writes
+  31x with 128 KiB chunks and 4.9x with 4 KiB chunks (December 2026), with budget and the requirement that
   small chunks give at least four times lower amplification on random writes.
 
 Verified with intentional bugs: truncation that leaves the end of a chunk behind or removes the
 entire chunk, a fast path that drops the end of a chunk, removal that leaves the data,
 super-record never written and no check of chunk length. Every bug fails at least one
 test. The fuzz target `fs_ops` performs the same operations on a small device so that space runs out.
+
+**Subtrees** (step 8a, `tfs/tests/subtree.rs`):
+
+- `subtrees_match_model` (proptest): create and remove subtrees, insert (inline and in data
+  blocks) and remove in the pool's tree and three subtrees, commit and remount, against a model.
+  A refused operation (`NoSubtree`, `KeyExists`) changes nothing. At the end everything is removed,
+  and once the TRIM delay has passed the pool has exactly as many free blocks as an empty pool,
+  so removing a subtree frees every block it had.
+- `subtree_operations_and_errors`, `subtree_layout_matches_spec`: the API and its errors
+  (`IsSubtree` for plain-value operations on a subtree key); the leaf entry (`vkind` 2) and
+  `type` 3 in the subtree's pointers are locked against TFS_FORMAT.md.
+- `root_with_subtree_type_is_rejected`, `nested_subtree_is_rejected`,
+  `subtree_child_with_tree_type_is_rejected`: forged trees with matching checksums (a root of
+  `type` 3, a subtree pointing at a leaf that holds a subtree, a subtree child of `type` 1) are
+  damaged and mounting falls back.
+- `subtree_nodes_are_walked_and_scrubbed`: a damaged subtree node makes the tree damaged at
+  mount, and scrubbing repairs a damaged copy of a subtree node.
+- `power_cut_at_every_point_with_subtrees`: power cut at every call while subtrees are created,
+  filled and removed, with TRIM.
+
+Verified with intentional bugs: mounting does not walk subtrees, removing a subtree does not
+free its nodes or its data blocks, subtree values allowed inside subtrees, no type check of the
+root or of a subtree's child pointers, scrubbing skips subtrees, and plain-value insert or remove
+replacing a subtree. Every bug fails at least one test.
+
+**Volumes** (step 8b, `tfs/tests/volumes.rs`; the file and directory tests run in a volume):
+
+- `volumes_match_model` (proptest): create and remove volumes, write files in them, commit and
+  remount, against a model; at the end every volume is removed and the pool must have exactly as
+  many free blocks as an empty pool.
+- `create_list_remove_volumes`, `volumes_are_isolated`: names unique and checked, numbers never
+  reused (also after a remount), object numbers and names per volume, removing one volume leaves
+  the others intact.
+- `salt_is_per_volume`, `volume_layout_matches_spec`: the same name lies under different keys in
+  volumes with different salts; the pool super entry and the record are locked against
+  TFS_FORMAT.md.
+- `forged_volume_metadata_is_refused`: damaged records (version, policy, reserved bytes, length,
+  name), a record without its subtree, and a damaged pool super entry give errors, never a panic.
+- `removing_a_volume_frees_everything`, `volume_subtree_is_not_a_plain_value`.
+- `power_cut_at_every_point_with_volumes`: power cut at every call while volumes are created,
+  filled and removed, with TRIM.
+
+Verified with intentional bugs: hash without the salt, removing a volume without its subtree, no
+uniqueness check, the next volume number not stored, reserved record bytes not checked, and a
+removed volume's state kept in memory. Every bug fails at least one test. The file budget was
+raised in this step (John's decision): every commit also rewrites the pool tree's leaf that
+points to the volume, 8 KiB per transaction.
 
 **Directories** (step 7c, `tfs/tests/dirs.rs`):
 

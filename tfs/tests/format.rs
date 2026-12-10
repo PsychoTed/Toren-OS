@@ -159,7 +159,7 @@ fn label_golden() {
     assert_eq!(hex(&sha384(&b)[..16]), GOLDEN_LABEL);
 }
 
-const GOLDEN_LABEL: &str = "8f975db38e90e6f5db3a654b201bd65c";
+const GOLDEN_LABEL: &str = "cbb509f573484206196f46ef324f09b1";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -434,7 +434,7 @@ fn blkptr_rejects_unknown_algorithms_and_reserved() {
             },
         ),
         (55, 0, FormatError::InvalidField { field: "type" }),
-        (55, 3, FormatError::InvalidField { field: "type" }),
+        (55, 4, FormatError::InvalidField { field: "type" }),
         (57, 1, FormatError::ReservedNotZero { offset: 57 }),
     ];
     for (off, val, err) in cases {

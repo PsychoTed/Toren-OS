@@ -37,4 +37,6 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: test-logs
-          path: build/test/*.log
+          path: |
+            build/test/*.log
+            build/test/*.hang
