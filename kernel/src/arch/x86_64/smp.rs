@@ -157,36 +157,40 @@ pub fn start_aps() -> usize {
             park(info);
             continue;
         };
-        // IST-stackarna (dubbelfel, NMI, maskinkontroll). Felinjektion för
-        // testfallet `ap-alloc-fail`: första AP:ns andra IST-stack, så att
-        // en redan allokerad också måste lämnas tillbaka.
-        let mut ist = alloc::vec::Vec::with_capacity(gdt::IST_COUNT);
-        for k in 0..gdt::IST_COUNT {
+        // IST stacks (double fault, NMI, machine check). Held in a fixed
+        // array, not a Vec: start_aps must not allocate from the heap for
+        // bookkeeping, since that allocation had no failure path (DOS-036).
+        // Fault injection for the `ap-alloc-fail` case: the first AP's second
+        // IST stack, so that one already allocated must be given back too.
+        let mut ist: [Option<crate::mm::stack::KernelStack>; gdt::IST_COUNT] = [const { None }; gdt::IST_COUNT];
+        let mut complete = true;
+        for (k, slot) in ist.iter_mut().enumerate() {
             let r = if crate::test::ap_alloc_fault() && next == 1 && k == 1 && PARKED.load(Ordering::Relaxed) == 0 {
                 Err(crate::mm::stack::StackError::OutOfMemory)
             } else {
                 crate::mm::stack::alloc(IST_PAGES)
             };
             match r {
-                Ok(s) => ist.push(s),
-                Err(_) => break,
+                Ok(s) => *slot = Some(s),
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
             }
         }
-        if ist.len() < gdt::IST_COUNT
-            || crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err()
-        {
-            // Registreringen kan bara misslyckas vid fel index eller dubbel
-            // registrering, och index delas ut här i ordning. Lämna tillbaka
-            // allt och parkera.
+        if !complete || crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err() {
+            // Registration can only fail on a wrong index or a double
+            // registration, and indices are handed out here in order. Give
+            // everything back and park the CPU.
             crate::mm::stack::free(stack);
-            for s in ist {
+            for s in ist.into_iter().flatten() {
                 crate::mm::stack::free(s);
             }
             park(info);
             continue;
         }
         AP_ARGS[next].stack.store(stack.leak(), Ordering::Relaxed);
-        for (slot, s) in AP_ARGS[next].ist.iter().zip(ist) {
+        for (slot, s) in AP_ARGS[next].ist.iter().zip(ist.into_iter().flatten()) {
             slot.store(s.leak(), Ordering::Relaxed);
         }
         // extra_argument är vårt att använda enligt protokollet. Kärnan läser
