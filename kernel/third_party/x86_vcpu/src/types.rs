@@ -44,6 +44,8 @@ pub enum X86VcpuError {
     ResourceBusy,
     /// The host timer service required by an emulated device is unavailable.
     TimerUnavailable,
+    /// Guest requested a change to disabled extended register state.
+    ExtendedStateDenied,
 }
 
 impl From<x86_vlapic::X86VlapicError> for X86VcpuError {
@@ -411,6 +413,8 @@ pub enum X86VmExit {
         /// Vector that may require IOAPIC EOI propagation.
         vector: Option<u8>,
     },
+    /// An intercepted CPU exception from the guest.
+    GuestException { vector: u8 },
     /// The guest halted.
     Halt,
     /// The guest requested system power-off.

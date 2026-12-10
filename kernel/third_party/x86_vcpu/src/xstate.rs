@@ -41,6 +41,12 @@ impl XState {
         }
     }
 
+    pub(crate) fn restrict_guest_to_legacy(&mut self) {
+        // Keep x87/SSE from the supported host mask. No AVX or supervisor state.
+        self.guest_xcr0 &= 0b11;
+        self.guest_xss = 0;
+    }
+
     pub fn switch_to_guest(&mut self) {
         unsafe {
             if self.xsave_available {

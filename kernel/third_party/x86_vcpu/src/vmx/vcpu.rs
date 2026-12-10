@@ -23,7 +23,7 @@ use bit_field::BitField;
 use raw_cpuid::CpuId;
 use x86::{
     bits64::vmx,
-    controlregs::{Xcr0, cr2, cr2_write},
+    controlregs::{cr2, cr2_write},
     dtables::{self, DescriptorTablePointer},
     segmentation::SegmentSelector,
 };
@@ -269,6 +269,8 @@ impl<H: X86HostOps> VmxVcpu<H> {
     /// Create a new [`VmxVcpu`].
     pub fn new(vm_id: usize, vcpu_id: usize) -> X86VcpuResult<Self> {
         let vmcs_revision_id = super::read_vmcs_revision_id();
+        let mut xstate = XState::new();
+        xstate.restrict_guest_to_legacy();
         let vcpu = Self {
             guest_regs: GeneralRegisters::default(),
             host_stack_top: 0,
@@ -288,7 +290,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
             guest_cr2: 0,
             guest_syscall_msrs: VmxSyscallMsrState::default(),
             guest_memory_regions: Vec::new(),
-            xstate: XState::new(),
+            xstate,
             #[cfg(feature = "tracing")]
             guest_regs_exiting: GeneralRegisters::default(),
         };
@@ -412,16 +414,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         // debug!("VM exit: {:#x?}", exit_info);
 
         match self.builtin_vmexit_handler(&exit_info) {
-            Some(result) => match result {
-                Ok(()) => Ok(None),
-                Err(err) => {
-                    panic!(
-                        "VmxVcpu failed to handle a VM-exit that should be handled by itself: \
-                         {:?}, error {:?}, vcpu: {:#x?}",
-                        exit_info.exit_reason, err, self
-                    );
-                }
-            },
+            Some(result) => result.map(|()| None),
             None => Ok(Some(exit_info)),
         }
     }
@@ -580,6 +573,9 @@ impl<H: X86HostOps> VmxVcpu<H> {
         }
         self.bind_to_current_processor()?;
         self.setup_msr_bitmap()?;
+        if Msr::IA32_VMX_CR4_FIXED0.read() & Cr4Flags::OSXSAVE.bits() != 0 {
+            return Err(X86VcpuError::Unsupported);
+        }
         self.setup_vmcs_guest(entry)?;
         self.setup_vmcs_control(nested_page_table_root, true, config)?;
         self.unbind_from_current_processor()?;
@@ -739,12 +735,6 @@ impl<H: X86HostOps> VmxVcpu<H> {
         {
             val |= CpuCtrl2::ENABLE_INVPCID;
         }
-        if let Some(features) = raw_cpuid.get_extended_state_info()
-            && features.has_xsaves_xrstors()
-            && secondary_control_bits_allowed(CpuCtrl2::ENABLE_XSAVES_XRSTORS.bits())
-        {
-            val |= CpuCtrl2::ENABLE_XSAVES_XRSTORS;
-        }
         vmcs::set_control(
             VmcsControl32::SECONDARY_PROCBASED_EXEC_CONTROLS,
             Msr::IA32_VMX_PROCBASED_CTLS2,
@@ -799,7 +789,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         VmcsControl32::CR3_TARGET_COUNT.write(0)?;
 
         // Pass through guest exceptions. Linux uses #UD (`ud2`) for BUG/WARN handling.
-        let exception_bitmap: u32 = 0;
+        let exception_bitmap: u32 = 1 << 6; // Intercept #UD for the VMM.
 
         self.setup_io_bitmap(config)?;
 
@@ -869,10 +859,11 @@ impl<H: X86HostOps> VmxVcpu<H> {
                     // Retrieve/validate restrictions on CR4
                     let must0 = Msr::IA32_VMX_CR4_FIXED1.read();
                     let must1 = Msr::IA32_VMX_CR4_FIXED0.read();
-                    let val = val | Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS.bits();
+                    let osxsave = Cr4Flags::OSXSAVE.bits();
+                    let val = (val & !osxsave) | Cr4Flags::VIRTUAL_MACHINE_EXTENSIONS.bits();
                     VmcsGuestNW::CR4.write(((val & must0) | must1) as _)?;
                     VmcsControlNW::CR4_READ_SHADOW.write(val as _)?;
-                    VmcsControlNW::CR4_GUEST_HOST_MASK.write((must1 | !must0) as _)?;
+                    VmcsControlNW::CR4_GUEST_HOST_MASK.write((must1 | !must0 | osxsave) as _)?;
                 }
                 _ => unreachable!(),
             };
@@ -1043,8 +1034,8 @@ impl<H: X86HostOps> VmxVcpu<H> {
         const AMD64_DE_CFG: u32 = 0xc001_1029;
         // Following vm-exits are handled here:
         // - interrupt window: turn off interrupt window;
-        // - xsetbv: set guest xcr;
-        // - cr access: just panic;
+        // - xsetbv: reject changes to the disabled extended state;
+        // - cr access: emulate supported control register writes;
         match exit_info.exit_reason {
             VmxExitReason::INTERRUPT_WINDOW => Some(self.handle_interrupt_window()),
             VmxExitReason::XSETBV => Some(self.handle_xsetbv()),
@@ -1702,6 +1693,9 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 } else {
                     self.guest_regs.get_reg_of_index(reg)
                 };
+                if cr == 4 && val & Cr4Flags::OSXSAVE.bits() != 0 {
+                    return Err(X86VcpuError::ExtendedStateDenied);
+                }
                 if cr == 0 || cr == 4 {
                     self.advance_rip(VM_EXIT_INSTR_LEN_MV_TO_CR)?;
                     // TODO: check for #GP reasons
@@ -1716,10 +1710,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
             _ => {}
         };
 
-        panic!(
-            "Guest's access to cr not allowed: {:#x?}, {:#x?}",
-            self, cr_access_info
-        );
+        Err(X86VcpuError::Unsupported)
     }
 
     fn handle_cpuid(&mut self) -> X86VcpuResult {
@@ -1748,7 +1739,9 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 const MAX_LOGICAL_PROCESSORS_MASK: u32 = 0xff << 16;
                 const INITIAL_APIC_ID_MASK: u32 = 0xff << 24;
                 let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                res.ecx &= !FEATURE_VMX;
+                // Extended register state is disabled for this backend.
+                const EXTENDED_STATE: u32 = (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
+                res.ecx &= !(FEATURE_VMX | EXTENDED_STATE);
                 res.ecx |= FEATURE_X2APIC;
                 res.ecx &= !FEATURE_TSC_DEADLINE;
                 res.ecx |= FEATURE_HYPERVISOR;
@@ -1765,24 +1758,10 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 edx: 0,
             },
             // See SDM Table 3-8. Information Returned by CPUID Instruction (Contd.)
-            LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION => {
-                let mut res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                if regs_clone.rcx == 0 {
-                    // Bit 05: WAITPKG.
-                    res.ecx.set_bit(5, false); // clear waitpkg
-                    // Bit 16: LA57. Supports 57-bit linear addresses and five-level paging if 1.
-                    res.ecx.set_bit(16, false); // clear LA57
-                }
-
-                res
-            }
-            LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION => {
-                self.load_guest_xstate();
-                let res = cpuid!(regs_clone.rax, regs_clone.rcx);
-                self.load_host_xstate();
-
-                res
-            }
+            LEAF_STRUCTURED_EXTENDED_FEATURE_FLAGS_ENUMERATION
+            | LEAF_PROCESSOR_EXTENDED_STATE_ENUMERATION => CpuIdResult {
+                eax: 0, ebx: 0, ecx: 0, edx: 0,
+            },
             LEAF_HYPERVISOR_INFO => CpuIdResult {
                 eax: LEAF_HYPERVISOR_FEATURE,
                 ebx: vendor_regs[0],
@@ -1828,53 +1807,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
     }
 
     fn handle_xsetbv(&mut self) -> X86VcpuResult {
-        const XCR_XCR0: u64 = 0;
-        const VM_EXIT_INSTR_LEN_XSETBV: u8 = 3;
-
-        let index = self.guest_regs.rcx.get_bits(0..32);
-        let value = self.guest_regs.rdx.get_bits(0..32) << 32 | self.guest_regs.rax.get_bits(0..32);
-
-        // TODO: get host-supported xcr0 mask by cpuid and reject any guest-xsetbv violating that
-        if index == XCR_XCR0 {
-            Xcr0::from_bits(value)
-                .and_then(|x| {
-                    if !x.contains(Xcr0::XCR0_FPU_MMX_STATE) {
-                        return None;
-                    }
-
-                    if x.contains(Xcr0::XCR0_AVX_STATE) && !x.contains(Xcr0::XCR0_SSE_STATE) {
-                        return None;
-                    }
-
-                    if x.contains(Xcr0::XCR0_BNDCSR_STATE) ^ x.contains(Xcr0::XCR0_BNDREG_STATE) {
-                        return None;
-                    }
-
-                    let avx512_state = x.contains(Xcr0::XCR0_OPMASK_STATE)
-                        || x.contains(Xcr0::XCR0_ZMM_HI256_STATE)
-                        || x.contains(Xcr0::XCR0_HI16_ZMM_STATE);
-                    let avx512_state_complete = x.contains(Xcr0::XCR0_OPMASK_STATE)
-                        && x.contains(Xcr0::XCR0_ZMM_HI256_STATE)
-                        && x.contains(Xcr0::XCR0_HI16_ZMM_STATE);
-                    if avx512_state
-                        && (!avx512_state_complete
-                            || !x.contains(Xcr0::XCR0_AVX_STATE)
-                            || !x.contains(Xcr0::XCR0_SSE_STATE))
-                    {
-                        return None;
-                    }
-
-                    Some(x)
-                })
-                .ok_or(x86_err_type!(InvalidInput))
-                .and_then(|x| {
-                    self.xstate.guest_xcr0 = x.bits();
-                    self.advance_rip(VM_EXIT_INSTR_LEN_XSETBV)
-                })
-        } else {
-            // xcr0 only
-            x86_err!(Unsupported, "only xcr0 is supported")
-        }
+        Err(X86VcpuError::ExtendedStateDenied)
     }
 
     fn load_guest_xstate(&mut self) {
@@ -2130,6 +2063,13 @@ impl<H: X86HostOps> VmxVcpu<H> {
                 }
             } else {
                 match exit_info.exit_reason {
+                    VmxExitReason::EXCEPTION_NMI => {
+                        let info = vmcs::interrupt_exit_info()?;
+                        if !info.valid || info.int_type != VmxInterruptionType::HardException {
+                            return Err(X86VcpuError::InvalidData);
+                        }
+                        X86VmExit::GuestException { vector: info.vector }
+                    }
                     VmxExitReason::VMCALL => {
                         self.advance_rip(exit_info.exit_instruction_length as _)?;
                         X86VmExit::Hypercall {
