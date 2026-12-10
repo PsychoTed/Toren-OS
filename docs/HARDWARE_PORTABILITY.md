@@ -1,197 +1,197 @@
-# Hårdvaruportabilitet och arkitektoniska begränsningar
+# Hardware portability and architectural constraints
 
-Status: riktlinje, 2026-12-09. Det här är **ingen kravlista över funktioner** utan en lista över
-antaganden som framtida kod **inte får bygga in**. Det mesta här ska inte byggas på länge. Poängen är
-att gränssnitten som byggs nu inte stänger dörren, så att stöd för NUMA, IOMMU, heterogena kärnor eller
-ARM senare kan läggas till utan omskrivningar. Det kostar inga byte i kärnan.
+Status: guideline, 2026-12-09. This is **not a requirements list of features** but a list of
+assumptions that future code **must not bake in**. Most of this will not be built for a long time. The point is
+that the interfaces built now do not close the door, so that support for NUMA, IOMMU, heterogeneous cores or
+ARM can be added later without rewrites. It costs zero bytes in the kernel.
 
-Färdplanen ([ROADMAP.md](ROADMAP.md)) är oförändrad. Kolumnen "När" nedan anger var i den ett område
-hör hemma, inte nya steg.
+The roadmap ([ROADMAP.md](ROADMAP.md)) is unchanged. The column "When" below states where in it an area
+belongs, not new steps.
 
-## Mikrokärnan ändrar var lagren ligger
+## The microkernel changes where the layers reside
 
-Från 0.6 kör drivrutiner i användarläge ([ARCHITECTURE.md](ARCHITECTURE.md), [CAPABILITIES.md](CAPABILITIES.md)).
-Det påverkar alla lager nedan:
+From 0.6, drivers run in user mode ([ARCHITECTURE.md](ARCHITECTURE.md), [CAPABILITIES.md](CAPABILITIES.md)).
+This affects all layers below:
 
-- **Kärnan** delar ut resurser som capabilities och håller isoleringen: minne, DMA-områden, avbrott och
-  MMIO-områden, IOMMU-domäner, och ägarskapet för dem.
-- **Drivrutinens körtidsbibliotek** (i användarläge) gör det bekväma: cacheunderhåll, barriärer,
-  kölogik, val av avbrottsaffinitet.
-- **Hårdvarubeskrivningen** (vad som finns, var och hur det hänger ihop) normaliseras en gång, och varken
-  schemaläggare, minnesallokator eller drivrutiner tolkar ACPI- eller Device Tree-tabeller själva.
+- **The kernel** hands out resources as capabilities and maintains isolation: memory, DMA regions, interrupts and
+  MMIO regions, IOMMU domains, and ownership of them.
+- **The driver's runtime library** (in user mode) does the convenient parts: cache maintenance, barriers,
+  queue logic, selection of interrupt affinity.
+- **The hardware description** (what exists, where and how it connects) is normalized once, and neither
+  scheduler, memory allocator nor drivers parse ACPI or Device Tree tables themselves.
 
-## Antaganden som inte får byggas in
+## Assumptions that must not be baked in
 
-| # | Antagande som inte får byggas in | Läget i dag | Riktning för gränssnittet | När |
+| # | Assumption that must not be baked in | Status today | Direction for the interface | When |
 |---|---|---|---|---|
-| 1 | Alla kärnor är lika snabba och har samma cache | `CpuInfo` med kapacitet 1024 och okänd topologi (`None`) | Se [ARCHITECTURE.md](ARCHITECTURE.md), "Kärnor: identitet, topologi och plan" | Topologi efter stabil SMP, viktad schemaläggning senare |
-| 2 | Allt RAM kostar lika mycket att nå | En buddy-allokator, `frame::alloc_block(order)` | `alloc_pages(order, policy)` med policy `Any`, `Local`, `PreferredNode(id)`, `StrictNode(id)` | Gränssnittet tidigt, flera noder vid behov |
-| 3 | En NUMA-nod är en processorsockel | Ingen NUMA | Noder kommer från SRAT (ACPI) eller Device Tree och kan vara flera per sockel | Med 2 |
-| 4 | Alla enheter har koherent DMA | Ingen DMA | DMA-gränssnitt med riktning och ägare, cacheunderhåll i körtidsbiblioteket | Före första DMA-drivrutinen (0.6–0.7) |
-| 5 | Fysisk adress = DMA-adress | Ingen DMA | Tre adresstyper som inte får blandas ihop: virtuell, fysisk, DMA-adress (IOVA) | Före första DMA-drivrutinen |
-| 6 | Alla externa avbrott går till CPU 0 | Tangentbord och COM1 går till BSP via IOAPIC | Generiskt avbrottslager med allokering, affinitet, maskering; MSI/MSI-X | Affinitet tidigt, MSI-X med PCIe |
-| 7 | Alla kärnor måste ha periodiska timeravbrott | LAPIC-timer 100 Hz på varje kärna, BSP räknar tiden | Uppdelning ClockSource / ClockEvent / schemaläggare; tickless senare | Uppdelningen relativt tidigt, tickless senare |
-| 8 | TSC är synkron mellan kärnor för att den är invariant | TSC används bara till slumpfrö | Klockkällan kontrolleras per kärna innan den litas på | Med 7 |
-| 9 | All hårdvaruinformation kommer från ACPI | ACPI (MADT, DMAR/IVRS) läses direkt i `acpi.rs` | Normaliserad hårdvarubeskrivning från ACPI, Device Tree och CPUID | Stegvis, senast med aarch64 (0.11) |
-| 10 | x86_64 betyder UEFI | BIOS och UEFI testas båda (Limine) | Inget i kärnan får kräva UEFI-tjänster | Gäller redan |
-| 11 | Alla processorer har x86:s minnesmodell | Princip i [ARCHITECTURE.md](ARCHITECTURE.md), "Minnesmodellen" | Synkronisering enligt Rusts minnesmodell | Gäller redan |
-| 12 | Schemaläggaren vet hur en kärna sover eller byter frekvens | `sti; hlt` i tomgång | Separat mekanism för viloläge och frekvens; högsta frekvens är inte alltid högsta prestanda | Betydligt senare |
+| 1 | All cores are equally fast and have the same cache | `CpuInfo` with capacity 1024 and unknown topology (`None`) | See [ARCHITECTURE.md](ARCHITECTURE.md), "Cores: identity, topology and plan" | Topology after stable SMP, weighted scheduling later |
+| 2 | All RAM costs the same to reach | One buddy allocator, `frame::alloc_block(order)` | `alloc_pages(order, policy)` with policy `Any`, `Local`, `PreferredNode(id)`, `StrictNode(id)` | Interface early, multiple nodes when needed |
+| 3 | One NUMA node is one processor socket | No NUMA | Nodes come from SRAT (ACPI) or Device Tree and can be several per socket | With 2 |
+| 4 | All devices have coherent DMA | No DMA | DMA interface with direction and owner, cache maintenance in the runtime library | Before first DMA driver (0.6–0.7) |
+| 5 | Physical address = DMA address | No DMA | Three address types that must not be confused: virtual, physical, DMA address (IOVA) | Before first DMA driver |
+| 6 | All external interrupts go to CPU 0 | Keyboard and COM1 go to BSP via IOAPIC | Generic interrupt layer with allocation, affinity, masking; MSI/MSI-X | Affinity early, MSI-X with PCIe |
+| 7 | All cores must have periodic timer interrupts | LAPIC timer 100 Hz on each core, BSP counts time | Separation ClockSource / ClockEvent / scheduler; tickless later | Separation relatively early, tickless later |
+| 8 | TSC is synchronous between cores because it is invariant | TSC is used only for random seed | Clock source is checked per core before being trusted | With 7 |
+| 9 | All hardware information comes from ACPI | ACPI (MADT, DMAR/IVRS) is read directly in `acpi.rs` | Normalized hardware description from ACPI, Device Tree and CPUID | Step by step, at latest with aarch64 (0.11) |
+| 10 | x86_64 means UEFI | BIOS and UEFI are both tested (Limine) | Nothing in the kernel may require UEFI services | Applies already |
+| 11 | All processors have x86's memory model | Principle in [ARCHITECTURE.md](ARCHITECTURE.md), "The memory model" | Synchronization according to Rust's memory model | Applies already |
+| 12 | The scheduler knows how a core sleeps or changes frequency | `sti; hlt` in idle | Separate mechanism for sleep state and frequency; highest frequency is not always highest performance | Considerably later |
 
-## 1–3. Minne och NUMA
+## 1–3. Memory and NUMA
 
-En enda buddy-allokator räcker tills en verklig maskin behöver mer. Men den som allokerar ska säga
-**vad den vill ha**, inte **var det ligger**:
+A single buddy allocator suffices until a real machine needs more. But the caller allocating shall state
+**what it wants**, not **where it resides**:
 
 ```text
 alloc_pages(order, policy)
 policy: Any | Local | PreferredNode(id) | StrictNode(id)
 ```
 
-I dag finns bara nod 0 och policyn är alltid `Any`. Lokalitet, avstånd och prestanda läses senare ur
-ACPI SRAT, SLIT och eventuellt HMAT, eller ur Device Tree. Det här är ett specialfall av
-minnespoolerna med egenskaper i [MEMORY.md](MEMORY.md) ("Minnespooler med egenskaper"), där NUMA-nod
-och åtkomstkostnad redan finns med.
+Today only node 0 exists and the policy is always `Any`. Locality, distance and performance are read later from
+ACPI SRAT, SLIT and possibly HMAT, or from Device Tree. This is a special case of
+the memory pools with properties in [MEMORY.md](MEMORY.md) ("Memory pools with properties"), where NUMA node
+and access cost are already included.
 
-## 4–5. DMA, cachekoherens och adresser
+## 4–5. DMA, cache coherence and addresses
 
-Fel här ger **tyst datakorruption**, därför ska gränssnittet finnas före den första DMA-drivrutinen.
+Errors here cause **silent data corruption**, therefore the interface shall exist before the first DMA driver.
 
-| Adress | Används av |
+| Address | Used by |
 |---|---|
-| Virtuell adress | CPU:n och kod (kärna eller process) |
-| Fysisk adress | RAM och minnesallokatorn |
-| DMA-adress (IOVA) | Enheten, via IOMMU om den finns |
+| Virtual address | The CPU and code (kernel or process) |
+| Physical address | RAM and the memory allocator |
+| DMA address (IOVA) | The device, via IOMMU if present |
 
-De kan ha samma siffervärde (utan IOMMU, på x86 med koherent DMA), men koden får aldrig utgå från det.
-En drivrutin får alltid en DMA-adress ur DMA-gränssnittet och skickar aldrig en fysisk adress till en
-enhet.
+They may have the same numerical value (without IOMMU, on x86 with coherent DMA), but code must never assume so.
+A driver always obtains a DMA address from the DMA interface and never sends a physical address to a
+device.
 
-Ansvaret delas:
+Responsibility is divided:
 
-| Del | Var | Ansvar |
+| Part | Where | Responsibility |
 |---|---|---|
-| Ägarskap och livslängd | kärnan | En ägande capability per buffert, livscykeln i [MEMORY.md](MEMORY.md) ("DMA-buffertar: ägande och livscykel") |
-| IOMMU-mappning | kärnan | Bufferten mappas bara i drivrutinens domän, med minsta rättighet |
-| Allokering | kärnan | Hela sidor ur en pool med rätt DMA-adresserbarhet, nollställda |
-| Cacheunderhåll | körtidsbiblioteket | Efter riktning (till enheten, från enheten, båda) och enhetens koherens. Ingen enskild instruktion (t.ex. ARM:s `DC CIVAC`) är rätt i alla lägen |
-| Minnesbarriärer | körtidsbiblioteket | Även koherent DMA behöver barriärer, t.ex. mellan att skriva en deskriptor och att signalera enheten |
-| Ägarbyte CPU ↔ enhet | körtidsbiblioteket | `till_enhet` och `från_enhet` markerar vem som äger bufferten just nu; CPU:n rör den inte medan enheten äger den |
+| Ownership and lifetime | the kernel | One owning capability per buffer, the lifecycle in [MEMORY.md](MEMORY.md) ("DMA buffers: ownership and lifecycle") |
+| IOMMU mapping | the kernel | The buffer is mapped only in the driver's domain, with least privilege |
+| Allocation | the kernel | Whole pages from a pool with the right DMA addressability, zeroed |
+| Cache maintenance | the runtime library | According to direction (to device, from device, both) and the device's coherence. No single instruction (e.g. ARM's `DC CIVAC`) is right in all modes |
+| Memory barriers | the runtime library | Even coherent DMA needs barriers, e.g. between writing a descriptor and signaling the device |
+| Ownership transfer CPU ↔ device | the runtime library | `to_device` and `from_device` mark who owns the buffer right now; the CPU does not touch it while the device owns it |
 
-Drivrutinen behöver aldrig veta vilka cacheinstruktioner processorn har.
+The driver never needs to know which cache instructions the processor has.
 
 ## IOMMU
 
-IOMMU (Intel VT-d, AMD-Vi, ARM SMMU) är det som hindrar en enhet från att gå förbi W^X, skyddssidorna
-och minnesägarskapet. Utan den kan en PCIe-enhet läsa och skriva allt minne. Den byggs i 0.6 (QEMU
-`intel-iommu`), men DMA-gränssnittet ska kunna använda den från början, och utan IOMMU ska det synas i
-`security` (se [MEMORY.md](MEMORY.md)).
+IOMMU (Intel VT-d, AMD-Vi, ARM SMMU) is what prevents a device from bypassing W^X, guard pages
+and memory ownership. Without it, a PCIe device can read and write all memory. It is built in 0.6 (QEMU
+`intel-iommu`), but the DMA interface shall be able to use it from the start, and without IOMMU it shall be visible in
+`security` (see [MEMORY.md](MEMORY.md)).
 
-### När en drivrutin kraschar
+### When a driver crashes
 
-Det räcker **inte** att avsluta drivrutinsprocessen: enheten kan ha DMA och avbrott i gång mot buffertar
-som drivrutinen ägde, och de buffertarna får inte hamna hos någon annan medan enheten fortfarande kan nå
-dem. Kärnan gör därför, i den här ordningen:
+It is **not** enough to terminate the driver process: the device may have DMA and interrupts in flight against buffers
+that the driver owned, and those buffers must not end up with anyone else while the device can still reach
+them. The kernel therefore does, in this order:
 
-1. **Återkalla** alla drivrutinens capabilities (MMIO, avbrott, DMA-områden, IOMMU-domän) i
-   härledningsträdet ([CAPABILITIES.md](CAPABILITIES.md), "Återkallelse"). Inga nya åtkomster därefter.
-2. **Tysta enheten:** stäng av bussmaster-biten i PCI-konfigurationen och maskera enhetens avbrott
-   (MSI/MSI-X och INTx). Gör en funktionsåterställning (FLR) där enheten stöder den.
-3. **Stäng IOMMU-domänen:** låt den blockera all åtkomst, ta bort mappningarna och töm IOTLB (och
-   enhetens egna översättningscacher vid ATS). **Vänta tills tömningen är bekräftad.**
-4. **Först nu** går buffertarna igenom nollställning och återlämning (steg 5–6 i livscykeln i
+1. **Revoke** all of the driver's capabilities (MMIO, interrupts, DMA regions, IOMMU domain) in
+   the derivation tree ([CAPABILITIES.md](CAPABILITIES.md), "Revocation"). No new accesses thereafter.
+2. **Silence the device:** clear the bus master bit in PCI configuration and mask the device's interrupts
+   (MSI/MSI-X and INTx). Perform a Function Level Reset (FLR) where the device supports it.
+3. **Close the IOMMU domain:** make it block all access, remove the mappings and flush the IOTLB (and
+   the device's own translation caches if ATS is used). **Wait until the flush is confirmed.**
+4. **Only now** do the buffers go through zeroing and return (steps 5–6 in the lifecycle in
    [MEMORY.md](MEMORY.md)).
 
-**Utan IOMMU** kan kärnan inte veta att enheten har slutat: steg 2 är det enda skyddet, och en enhet
-som inte respekterar bussmaster-biten eller saknar FLR kan fortsätta skriva. Buffertar som en kraschad
-DMA-kapabel drivrutin ägde sätts då i **karantän**: de lämnas aldrig ut till någon annan förrän enheten
-bevisligen återställts (FLR, eller omstart av maskinen). Hellre förlorat minne än minne som en enhet
-skriver i hos en ny ägare. Det syns i `security`.
+**Without IOMMU** the kernel cannot know that the device has stopped: step 2 is the only protection, and a device
+that does not respect the bus master bit or lacks FLR may continue writing. Buffers owned by a crashed
+DMA-capable driver are then placed in **quarantine**: they are never handed out to anyone else until the device
+has been provably reset (FLR, or reboot of the machine). Better lost memory than memory written to by a device
+under a new owner. This is visible in `security`.
 
-En ny instans av drivrutinen får en ny IOMMU-domän och nya buffertar, aldrig den kraschade instansens.
+A new instance of the driver gets a new IOMMU domain and new buffers, never the crashed instance's.
 
-IOMMU räcker inte ensamt för säker isolering eller vidarekoppling av enheter till gäster: avbrott
-(interrupt remapping), enhetsgrupper (enheter som inte kan skiljas åt) och PCIe-topologin spelar också
-roll.
+IOMMU alone is not sufficient for secure isolation or device passthrough to guests: interrupts
+(interrupt remapping), device groups (devices that cannot be separated) and PCIe topology also play a
+role.
 
-## 6. Avbrott och MSI-X
+## 6. Interrupts and MSI-X
 
 ```text
-Drivrutin
-  → generiskt avbrottslager: allokering, CPU-affinitet, maskering, hanterare
+Driver
+  → generic interrupt layer: allocation, CPU affinity, masking, handler
       → x86: APIC, IOAPIC, MSI/MSI-X
       → ARM: GIC, ITS
 ```
 
-Ett avbrott är en capability som kärnan delar ut. Drivrutinen anger önskad affinitet men vet inget om
-APIC- eller GIC-register. Att tangentbord och seriell port går till BSP i dag är en förenkling, inget
-krav. Avbrottsköer per kärna minskar låskonkurrensen i drivrutiner men tar inte bort all
-synkronisering.
+An interrupt is a capability that the kernel hands out. The driver specifies desired affinity but knows nothing about
+APIC or GIC registers. That keyboard and serial port go to BSP today is a simplification, not a
+requirement. Per-core interrupt queues reduce lock contention in drivers but do not remove all
+synchronization.
 
-## 7–8. Tid och tickless
+## 7–8. Time and tickless
 
-| Del | Ansvar |
+| Part | Responsibility |
 |---|---|
-| ClockSource | Läsa monoton tid (x86: TSC, HPET; ARM: Generic Counter) |
-| ClockEvent | Ge ett avbrott vid en viss tidpunkt (LAPIC-timer, TSC-deadline, ARM Generic Timer) |
-| Schemaläggare | Bestämma när nästa händelse behövs |
+| ClockSource | Read monotonic time (x86: TSC, HPET; ARM: Generic Counter) |
+| ClockEvent | Deliver an interrupt at a specific point in time (LAPIC timer, TSC-deadline, ARM Generic Timer) |
+| Scheduler | Decide when the next event is needed |
 
-Då kan klockkällan bytas utan att schemaläggaren skrivs om. **Invariant TSC** betyder att frekvensen
-är konstant, inte att alla kärnors räknare är synkrona: det måste kontrolleras (Linux gör det i
-`tsc_sync.c`, med `TSC_ADJUST` där det finns).
+Then the clock source can be swapped without rewriting the scheduler. **Invariant TSC** means the frequency
+is constant, not that all cores' counters are synchronous: that must be verified (Linux does it in
+`tsc_sync.c`, with `TSC_ADJUST` where available).
 
-**Tickless:** med 100 Hz och 16 kärnor blir det 1 600 timeravbrott per sekund även när inget händer.
-Tickless tomgång tar bort de flesta. Den fungerande SMP-timern ändras inte nu; stabiliteten går före,
-särskilt efter `sti; ret`-felet.
+**Tickless:** with 100 Hz and 16 cores there are 1,600 timer interrupts per second even when nothing happens.
+Tickless idle removes most of them. The working SMP timer is not changed now; stability comes first,
+especially after the `sti; ret` bug.
 
-## 9–10. Hårdvarubeskrivning
+## 9–10. Hardware description
 
 ```text
 ACPI      Device Tree      CPUID
    └─────────┼──────────────┘
              ▼
-     hårdvaruupptäckt
+     hardware discovery
              ▼
-   normaliserad beskrivning
+   normalized description
    ┌─────────┼──────────┐
-  CPU      minne     enheter
+  CPU      memory    devices
    ▼         ▼          ▼
-schemal.  allokator  drivrutiner
+sched.   allocator   drivers
 ```
 
-Schemaläggaren tolkar inte PPTT, allokatorn tolkar inte SRAT, och en drivrutin vet inte om dess
-MMIO-adress kom från ACPI eller Device Tree. Den får ett MMIO-område som capability.
+The scheduler does not parse PPTT, the allocator does not parse SRAT, and a driver does not know whether its
+MMIO address came from ACPI or Device Tree. It receives an MMIO region as a capability.
 
-**AML:** en del ACPI-funktioner (strömhantering, vissa enheter) kräver att AML-bytekod tolkas. Vi skriver
-ingen egen tolk. Behövs en utvärderas en etablerad: **uACPI** (MIT-licens) eller **ACPICA** (Intels
-BSD-variant eller GPLv2: vi skulle använda BSD-varianten, ingen GPL-kod tas in). En AML-tolk är stor
-och kör firmwarekod, så den hör hemma i en isolerad tjänst i användarläge, inte i kärnan. Den når
-hårdvaran bara via capabilities som kärnan delat ut (de I/O-portar, MMIO-områden och PCI-
-konfigurationsfönster som ACPI-tabellerna beskriver), så en bugg i tolken eller i firmwarens AML kan
-inte nå annat minne. Det håller också kärnan liten.
+**AML:** some ACPI features (power management, certain devices) require AML bytecode to be interpreted. We do not write
+our own interpreter. If one is needed, an established one is evaluated: **uACPI** (MIT license) or **ACPICA** (Intel's
+BSD variant or GPLv2: we would use the BSD variant, no GPL code is brought in). An AML interpreter is large
+and executes firmware code, so it belongs in an isolated service in user mode, not in the kernel. It accesses
+hardware only via capabilities handed out by the kernel (the I/O ports, MMIO regions and PCI
+configuration windows described by the ACPI tables), so a bug in the interpreter or in the firmware's AML cannot
+reach other memory. This also keeps the kernel small.
 
-## 11. Minnesmodellen
+## 11. The memory model
 
-Gäller redan och står i [ARCHITECTURE.md](ARCHITECTURE.md): gemensam kod förutsätter aldrig x86 TSO,
-och `unsafe` är ingen genväg runt synkroniseringen.
+Applies already and is stated in [ARCHITECTURE.md](ARCHITECTURE.md): common code never assumes x86 TSO,
+and `unsafe` is no shortcut around synchronization.
 
-## 12. Strömhantering
+## 12. Power management
 
-| Funktion | När |
+| Feature | When |
 |---|---|
-| Enkel tomgång (`hlt`, `wfi`) | finns (`sti; hlt`) |
-| Tickless tomgång | medel |
-| Frekvensreglering | senare |
-| Djupa C-tillstånd | senare |
-| Energimedveten schemaläggning | långsiktigt |
-| Viloläge och återupptagning | långsiktigt |
-| Ta kärnor i och ur drift under körning | långsiktigt |
+| Simple idle (`hlt`, `wfi`) | exists (`sti; hlt`) |
+| Tickless idle | medium |
+| Frequency scaling | later |
+| Deep C-states | later |
+| Energy-aware scheduling | long-term |
+| Hibernation and resume | long-term |
+| Hot-plugging cores at runtime | long-term |
 
-Schemaläggaren ska inte veta hur en kärna somnar eller byter frekvens. Det sköts av en separat
-mekanism som schemaläggaren frågar, och högsta frekvens är inte alltid snabbast (värme, delad budget
-mellan kärnor).
+The scheduler shall not know how a core goes to sleep or changes frequency. That is handled by a separate
+mechanism that the scheduler queries, and highest frequency is not always fastest (thermal, shared budget
+between cores).
 
-## Källor
+## Sources
 
 - uACPI, https://github.com/uACPI/uACPI
-- ACPICA-licens, https://intel.com/content/www/us/en/developer/articles/license/acpica-licensing.html
+- ACPICA license, https://intel.com/content/www/us/en/developer/articles/license/acpica-licensing.html
 - Linux `arch/x86/kernel/tsc_sync.c`, https://sources.debian.org/src/linux/6.1.8-1/arch/x86/kernel/tsc_sync.c
