@@ -1,57 +1,58 @@
-# Bidra till Disruption OS
+# Contributing to Toren OS
 
-Kul att du vill hjälpa till. Projektet är litet och experimentellt, så några regler gör stor skillnad.
+Glad you want to help out. The project is small and experimental, so a few rules make a big difference.
 
-## Grundregler
+## Core Rules
 
-0. **Kod och dokumentation ändras i samma commit.** Ändrar en commit hur något fungerar
-   (kommandon, minneslayout, säkerhetsskydd, format, gränssnitt) ska samma commit uppdatera
-   dokumentet som beskriver det, plus en post i ändringsloggen. Posten skrivs som ett **fragment**,
-   en egen fil i [`changelog.d/`](changelog.d/README.md), inte direkt under "Ej släppt" i
-   `CHANGELOG.md` (så krockar inte parallella PR:er). En granskare ska kunna
-   avvisa en ändring enbart för att dokumentationen inte följt med. Dokument som beskriver något
-   som inte är byggt än ska säga det uttryckligen ("plan", "målbild").
-1. **Läs principerna** i [docs/DESIGN.md](docs/DESIGN.md). Ett förslag som bryter mot en princip
-   behöver en ADR (se [docs/adr/](docs/adr/)).
-2. **Inga laddbara moduler i ring 0.** Inga undantag.
-3. **Tester först:** en ändring i kärnan ska ha tester som kör i QEMU (`make test`, från 0.3).
-   Säkerhetsrelevant kod ska ha ett test som försöker bryta motsvarande invariant i
-   [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md).
-4. **`unsafe`** bara i moduler som är listade i `docs/UNSAFE.md` (listan skapas i v0.3), och
-   varje block med en `// SAFETY:`-kommentar.
-5. **Inga nya beroenden** utan motivering. Inga GPL-beroenden (licensen är MIT OR Apache-2.0).
-6. **Ingen hårdkodad text** i användargränssnittet. Allt via meddelande-ID (se DESIGN.md, i18n).
-   Nya meddelanden behöver engelsk text. Svenska och andra språk får gärna läggas till.
-7. **Skriv kryptografi aldrig själv.** Använd granskade bibliotek (se [docs/CRYPTO.md](docs/CRYPTO.md)).
-8. **Ärliga påståenden** i dokumentationen: varje garanti anger sina förutsättningar.
+0. **Code and documentation change in the same commit.** If a commit changes how something works
+(commands, memory layout, security protections, formats, interfaces), the same commit must update
+the document describing it, plus an entry in the changelog. The entry is written as a **fragment**,
+a separate file in [`changelog.d/`](changelog.d/README.md), not directly under "Unreleased" in
+`CHANGELOG.md` (that way parallel PRs do not collide). A reviewer should be able to
+reject a change solely because the documentation did not follow. Documents describing something
+not yet built must state so explicitly ("plan", "target state").
+1. **Read the principles** in [docs/DESIGN.md](docs/DESIGN.md). A proposal that violates a principle
+needs an ADR (see [docs/adr/](docs/adr/)).
+2. **No loadable modules in ring 0.** No exceptions.
+3. **Tests first:** a change in the kernel must have tests running in QEMU (`make test`, from 0.3).
+Security-relevant code must have a test attempting to break the corresponding invariant in
+[docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md).
+4. **`unsafe`** only in modules listed in `docs/UNSAFE.md` (the list is created in v0.3), and
+each block with a `// SAFETY:` comment.
+5. **No new dependencies** without justification. No GPL dependencies (the license is MIT OR Apache-2.0).
+6. **No hardcoded text** in the user interface. Everything via message IDs (see DESIGN.md, i18n).
+New messages need English text. Swedish and other languages are welcome to be added.
+7. **Never write cryptography yourself.** Use audited libraries (see [docs/CRYPTO.md](docs/CRYPTO.md)).
+8. **Honest claims** in documentation: every guarantee states its preconditions.
 
-## Granskningsfynd
+## Audit Findings
 
-Fynd från granskningar numreras per kodbas, så att det syns var de hör hemma: **DOS-NNN** för
-kärnan och resten av systemet, **DFS-NNN** för DFS-biblioteket (`dfs/`) och **GUI-NNN** för det
-grafiska gränssnittet (verktygslåda, kompositör, visningsdrivrutin; se
-[ADR-0019](docs/adr/0019-gui-i-anvandarlage.md)). Numren återanvänds aldrig.
-En PR som rättar fynd anger dem i titeln eller beskrivningen och redovisar varje ID för sig.
+Findings from audits are numbered per codebase, so it is clear where they belong: **DOS-NNN** for
+the kernel and the rest of the system, **DFS-NNN** for the DFS library (`dfs/`) and **GUI-NNN** for the
+graphical user interface (toolkit, compositor, display driver; see
+[ADR-0019](docs/adr/0019-gui-i-anvandarlage.md)). Numbers are never reused.
+A PR fixing findings specifies them in the title or description and accounts for each ID separately.
 
-## Språk
+## Language
 
-- Kod, identifierare, kommandonamn och systemets egna filer: engelska.
-- Kodkommentarer och dokumentation i `docs/`: svenska i dag. Engelska översättningar välkomnas.
+* Code, identifiers, command names and the system's own files: English.
+* Code comments and documentation in `docs/`: Swedish today. English translations are welcome.
 
-## Licens för bidrag
+## License for Contributions
 
-Om inget annat sägs uttryckligen licensieras bidrag under MIT OR Apache-2.0, utan ytterligare villkor.
-Nya källfiler börjar med:
+Unless explicitly stated otherwise, contributions are licensed under MIT OR Apache-2.0, without additional terms.
+New source files start with:
 
 ```rust
 // SPDX-License-Identifier: MIT OR Apache-2.0
 ```
 
-## AI-genererad kod
+## AI-Generated Code
 
-Välkommet, men samma krav gäller: den som skickar in koden ansvarar för att den är förstådd, testad och
-granskad. Att koden är genererad är inget skäl att lita mer på den.
+Welcome, but the same requirements apply: whoever submits the code is responsible for it being understood, tested and
+reviewed. That the code is generated is no reason to trust it more.
 
-## Säkerhetsproblem
+## Security Issues
 
-Rapporteras privat, se [SECURITY.md](SECURITY.md).
+Reported privately, see [SECURITY.md](SECURITY.md).
+
