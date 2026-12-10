@@ -114,6 +114,8 @@ struct Thread {
     process: Option<alloc::sync::Arc<crate::process::Process>>,
     /// Var tråden börjar i användarläge: (ingång, stack, argument).
     user_start: Option<(u64, u64, u64)>,
+    /// FS and GS base in user mode (ADR-0017 requirement 6). 0 for a new thread.
+    tls: (u64, u64),
 }
 
 impl Thread {
@@ -133,6 +135,7 @@ impl Thread {
             space: None,
             process: None,
             user_start: None,
+            tls: (0, 0),
         }
     }
 }
@@ -345,6 +348,22 @@ pub fn current_user_start() -> Option<(u64, u64, u64)> {
         return None;
     }
     with(|s, c| s.at(c[arch::cpu_index()].current).user_start)
+}
+
+/// Set the current user thread's FS or GS base (`gs` = true for GS) and load
+/// it at once. The value must already be checked (user half). Under the
+/// scheduler lock, so no thread switch lands between the field and the
+/// register.
+pub fn set_current_tls(gs: bool, value: u64) {
+    with(|s, c| {
+        let t = s.at(c[arch::cpu_index()].current);
+        if gs {
+            t.tls.1 = value;
+        } else {
+            t.tls.0 = value;
+        }
+        arch::set_user_tls(t.tls.0, t.tls.1);
+    })
 }
 
 /// Processen som den nuvarande tråden tillhör.
@@ -562,6 +581,13 @@ fn schedule_locked() {
     // Stacken som avbrott och systemanrop i användarläge byter till.
     if let Some(st) = &s.at(next).stack {
         arch::set_kernel_stack(st.top());
+    }
+    // The user thread's personality and FS/GS base. A kernel thread uses
+    // neither, so they are left as they are.
+    if let Some(p) = &s.at(next).process {
+        crate::process::set_current_personality(me, p.personality());
+        let (fs, gs) = s.at(next).tls;
+        arch::set_user_tls(fs, gs);
     }
     let old = &mut s.at(cur).rsp as *mut u64;
     let new = s.at(next).rsp;

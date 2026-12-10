@@ -19,7 +19,7 @@
 //! RF och VM, och IF slås alltid på.
 
 use super::cpu::{rdmsr, wrmsr};
-use super::gdt::{KERNEL_CS, USER_CS, USER_DS};
+use super::gdt::{KERNEL_CS, USER_CS, USER_CS32, USER_DS};
 use super::idt::Frame;
 use super::smp::{PERCPU_KERNEL_RSP, PERCPU_USER_RSP};
 use core::arch::global_asm;
@@ -30,6 +30,7 @@ const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
 const CSTAR: u32 = 0xC000_0083;
 const SFMASK: u32 = 0xC000_0084;
+const FS_BASE: u32 = 0xC000_0100;
 const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 const RFLAGS_TF: u64 = 1 << 8;
@@ -124,15 +125,17 @@ unsafe extern "C" {
 pub fn init_cpu() {
     // STAR: kärnans CS (och SS = CS + 8) för `syscall`; för `sysret` i
     // 64-bitarsläge CS = bas + 16 och SS = bas + 8, med RPL 3.
-    let sysret_base = (USER_DS & !3) as u64 - 8;
+    let sysret_base = (USER_CS32 & !3) as u64;
+    const _: () = assert!(USER_DS == USER_CS32 + 8 && USER_CS == USER_CS32 + 16);
     wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
     wrmsr(LSTAR, toren_syscall_entry as *const () as u64);
-    // Inga 32-bitarsprogram (GDT:n saknar 32-bitars användarkod); en
+    // No 32-bit programs (the 32-bit user code slot is empty); a
     // `syscall` därifrån kan inte förekomma. Ingång 0 vore SMEP-fel i ring 0,
     // så samma ingång, där en icke-kanonisk retur ändå stoppas.
     wrmsr(CSTAR, toren_syscall_entry as *const () as u64);
     wrmsr(SFMASK, SYSCALL_MASK);
     wrmsr(KERNEL_GS_BASE, 0);
+    wrmsr(FS_BASE, 0);
     wrmsr(EFER, rdmsr(EFER) | 1); // SCE: syscall/sysret på
     disable_fpu();
     disable_fsgsbase();
@@ -206,6 +209,18 @@ fn disable_fpu() {
 pub unsafe fn enter(entry: u64, stack: u64, arg: u64) -> ! {
     // SAFETY: enligt kontraktet ovan.
     unsafe { toren_enter_user(entry, stack, arg) }
+}
+
+/// The thread's FS and GS base in user mode (ADR-0017 requirement 6), loaded
+/// by the scheduler before every switch to a user thread. The kernel runs
+/// with its own GS base, so the user's GS base sits in `KERNEL_GS_BASE`
+/// until `swapgs` on the way out swaps them. Both values were checked (in
+/// the user half) when they were set (`syscall::thread_set_base`), so the
+/// exception stub, which decides `swapgs` by the sign of the GS base, can
+/// never take a user base for the kernel's (DOS-029).
+pub fn set_user_tls(fs: u64, gs: u64) {
+    wrmsr(FS_BASE, fs);
+    wrmsr(KERNEL_GS_BASE, gs);
 }
 
 /// Sätt kärnstacken som systemanrop och avbrott i användarläge använder på

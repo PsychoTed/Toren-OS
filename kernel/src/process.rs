@@ -57,8 +57,55 @@ impl ExitStatus {
     }
 }
 
+/// Which ABI the process's syscalls follow (ADR-0017 requirement 1). Set
+/// when the process is created and never changed. The personality never
+/// changes which capabilities the process has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Personality {
+    /// The native ABI (docs/ABI.md).
+    Native = 0,
+    /// Reserved for Linux. 0.4 has no Linux table: every syscall returns
+    /// `NOT_SUPPORTED`, never a native call.
+    Linux = 1,
+}
+
+impl Personality {
+    /// From a number (e.g. from a program file or a command). An unknown
+    /// value gives `NotSupported`, and no process is created.
+    pub fn from_raw(raw: u32) -> Result<Personality, SpawnError> {
+        match raw {
+            0 => Ok(Personality::Native),
+            1 => Ok(Personality::Linux),
+            _ => Err(SpawnError::NotSupported),
+        }
+    }
+}
+
+/// The personality of the thread running on each CPU, set by the scheduler
+/// before every switch to a user thread (`set_current_personality`), so the
+/// syscall path needs no scheduler lock. Kernel threads make no syscalls, so
+/// the value is left as it is while a kernel thread runs.
+static CURRENT_PERSONALITY: [core::sync::atomic::AtomicU8; crate::sync::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU8::new(Personality::Native as u8) }; crate::sync::MAX_CPUS];
+
+/// The scheduler, under its lock: CPU `cpu` is about to run a thread of a
+/// process with personality `p`.
+pub fn set_current_personality(cpu: usize, p: Personality) {
+    if let Some(slot) = CURRENT_PERSONALITY.get(cpu) {
+        slot.store(p as u8, Ordering::Relaxed);
+    }
+}
+
+/// The personality of the user thread making a syscall on this CPU.
+pub fn current_personality() -> Option<Personality> {
+    let raw = CURRENT_PERSONALITY.get(crate::arch::cpu_index())?.load(Ordering::Relaxed);
+    Personality::from_raw(raw as u32).ok()
+}
+
 pub struct Process {
     pub id: u64,
+    personality: Personality,
     space: Arc<AddressSpace>,
     status: AtomicU64,
     /// Trådar som inte avslutats än. Processen är slut när status är satt
@@ -74,6 +121,11 @@ pub const MAX_PAGES_PER_PROCESS: u64 = 16 * 1024;
 pub const MAX_MAP_PAGES: u64 = 4096;
 
 impl Process {
+    /// The personality the process was created with (never changes).
+    pub fn personality(&self) -> Personality {
+        self.personality
+    }
+
     pub fn space(&self) -> &Arc<AddressSpace> {
         &self.space
     }
@@ -162,6 +214,8 @@ pub enum SpawnError {
     TooLarge,
     /// Ingångspunkten ligger inte i ett körbart segment (DOS-028).
     BadEntry,
+    /// Unknown personality (ADR-0017 requirement 1).
+    NotSupported,
     Thread(crate::sched::SpawnError),
 }
 
@@ -235,7 +289,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// innan något allokeras. Sidorna fylls via HHDM innan de mappas, så
 /// användarkod är aldrig skrivbar i användarrymden (W^X; HHDM-aliaset är
 /// bara kärnans, se docs/MEMORY.md). Vid fel släpps allt som hunnit skapas.
-pub fn spawn(name: &'static str, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
+pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
     check_image(segments, entry)?;
     let space = AddressSpace::new().map_err(SpawnError::Map)?;
     for s in segments {
@@ -262,7 +316,7 @@ pub fn spawn(name: &'static str, segments: &[Segment], entry: u64, cpu: Option<u
         })?;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let p = Arc::new(Process { id, space, status: AtomicU64::new(0), threads: AtomicU32::new(1) });
+    let p = Arc::new(Process { id, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1) });
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, 0), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }

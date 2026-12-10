@@ -52,6 +52,11 @@ pub fn set_kernel_stack(top: u64) {
     user::set_kernel_stack(top)
 }
 
+/// The user thread's FS/GS base (see `user::set_user_tls`).
+pub fn set_user_tls(fs: u64, gs: u64) {
+    user::set_user_tls(fs, gs)
+}
+
 /// Monoton tid i nanosekunder sedan start (TSC; 0 innan den mätts).
 pub fn monotonic_ns() -> u64 {
     apic::monotonic_ns()

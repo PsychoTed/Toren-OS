@@ -22,7 +22,7 @@ const CODE: u64 = 0x40_0000;
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
     // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
-    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.1,
+    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.2,
     // och avslutar med 42 (1 vid fel).
     ".global toren_ut_exit42_start",
     "toren_ut_exit42_start:",
@@ -44,7 +44,7 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 1",
+    "cmp rdx, 2",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",
@@ -104,6 +104,10 @@ core::arch::global_asm!(
     "jmp rsp",
     ".global toren_ut_sse", "toren_ut_sse: xorps xmm0, xmm0",
     ".global toren_ut_x87", "toren_ut_x87: fninit",
+    // The slot for 32-bit user code (0x18) is reserved but empty
+    // (ADR-0017 requirement 6): the selector raises #GP.
+    ".global toren_ut_cs32", "toren_ut_cs32: mov ax, 0x1b",
+    "mov ds, ax",
     ".global toren_ut_end",
     "toren_ut_end:",
     // threxit: tre trådar och huvudtråden väntar på samma flagga och gör
@@ -218,9 +222,13 @@ core::arch::global_asm!(
     "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20003ff1", "mov edx, 0x20000000", "syscall", "cmp rax, 5", "jne 7f",
     "inc r15d",
     "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20004000", "mov edx, 0x20000000", "syscall", "test rax, rax", "jnz 7f",
-    "mov r13d, 2000",
+    // Wait for the thread at most 10 s (the clock, not a number of `yield`s:
+    // a `yield` can return at once, and how many fit depends on the host's
+    // load).
+    "mov eax, 7", "syscall", "mov r14, rdx", "movabs rax, 10000000000", "add r14, rax",
     "2:", "cmp qword ptr [0x20000000], 0x55", "je 3f",
-    "mov eax, 2", "syscall", "dec r13d", "jnz 2b", "jmp 7f",
+    "mov eax, 2", "syscall",
+    "mov eax, 7", "syscall", "cmp rdx, r14", "jb 2b", "jmp 7f",
     "3:",
     "inc r15d",
     // En tråd som snurrar för evigt; `exit` måste avsluta den också.
@@ -277,6 +285,86 @@ core::arch::global_asm!(
     "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
     ".global toren_ut_tblom_end",
     "toren_ut_tblom_end:",
+    // tls: FS and GS base per thread via `thread_set_base` (ADR-0017
+    // requirement 6). Pages at 0x1000_0000 (A = 0x1111), 0x1000_1000
+    // (B = 0x2222) and 0x1000_2000 (flag), thread stack at 0x2000_0000. Main
+    // thread: FS = A, GS = B, invalid values are refused and change nothing,
+    // a new thread starts with both bases 0 and sets its own FS = B, and both
+    // threads' bases survive switches and interrupts. All correct: exit(42),
+    // otherwise exit(step).
+    ".global toren_ut_tls_start",
+    "toren_ut_tls_start:",
+    "mov r15d, 1",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 12288", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 4", "mov edi, 0x20000000", "mov esi, 16384", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov qword ptr [0x10000000], 0x1111",
+    "mov qword ptr [0x10001000], 0x2222",
+    "inc r15d",
+    "mov eax, 9", "xor edi, edi", "mov esi, 0x10000000", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 9", "mov edi, 1", "mov esi, 0x10001000", "syscall", "test rax, rax", "jnz 7f",
+    "cmp qword ptr fs:[0], 0x1111", "jne 7f",
+    "cmp qword ptr gs:[0], 0x2222", "jne 7f",
+    "inc r15d",
+    "mov eax, 9", "mov edi, 2", "xor esi, esi", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 9", "mov edi, 1", "movabs rsi, 0x800000000000", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 9", "mov edi, 1", "movabs rsi, 0xffffffff80000000", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 9", "xor edi, edi", "mov rsi, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "cmp qword ptr fs:[0], 0x1111", "jne 7f",
+    "cmp qword ptr gs:[0], 0x2222", "jne 7f",
+    "inc r15d",
+    "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20004000", "xor edx, edx", "syscall", "test rax, rax", "jnz 7f",
+    "inc r15d",
+    // At most 10 s (the clock, not a number of rounds).
+    "mov eax, 7", "syscall", "mov r14, rdx", "movabs rax, 10000000000", "add r14, rax",
+    "2:",
+    "cmp qword ptr fs:[0], 0x1111", "jne 7f",
+    "cmp qword ptr gs:[0], 0x2222", "jne 7f",
+    "mov rax, [0x10002000]", "cmp rax, 0x55", "je 3f", "test rax, rax", "jnz 7f",
+    "mov ecx, 2000", "4: dec ecx", "jnz 4b",
+    "mov eax, 2", "syscall",
+    "mov eax, 7", "syscall", "cmp rdx, r14", "jb 2b",
+    "jmp 7f",
+    "3:", "mov r15d, 42",
+    "7:", "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    // The thread: bases are 0 (absolute addresses work), sets FS = B.
+    "5:",
+    "cmp qword ptr fs:[0x10000000], 0x1111", "jne 6f",
+    "cmp qword ptr gs:[0x10001000], 0x2222", "jne 6f",
+    "mov eax, 9", "xor edi, edi", "mov esi, 0x10001000", "syscall", "test rax, rax", "jnz 6f",
+    "mov r13d, 200",
+    "8:", "cmp qword ptr fs:[0], 0x2222", "jne 6f",
+    "mov ecx, 2000", "4: dec ecx", "jnz 4b",
+    "mov eax, 2", "syscall", "dec r13d", "jnz 8b",
+    "mov qword ptr [0x10002000], 0x55",
+    "mov eax, 8", "syscall", "ud2",
+    "6:", "mov qword ptr [0x10002000], 0xBAD", "mov eax, 8", "syscall", "ud2",
+    ".global toren_ut_tls_end",
+    "toren_ut_tls_end:",
+    // gsfault: an exception in ring 3 with a user GS base set. The stub must
+    // choose `swapgs` (the base is in the user half, DOS-029) and terminate
+    // the program with Faulted(6); a wrong base in the kernel would be a
+    // kernel fault.
+    ".global toren_ut_gsfault_start",
+    "toren_ut_gsfault_start:",
+    "mov eax, 9", "mov edi, 1", "mov esi, 0x10000000", "syscall", "test rax, rax", "jnz 7f",
+    "ud2",
+    "7:", "mov edi, 1", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_gsfault_end",
+    "toren_ut_gsfault_end:",
+    // linux: a process with the Linux personality (reserved in 0.4). Every
+    // syscall, even the native `exit`, must return NOT_SUPPORTED (9). All
+    // correct: `ud2` -> Faulted(6). A native call that runs: exit(42) or
+    // `hlt` -> Faulted(13).
+    ".global toren_ut_linux_start",
+    "toren_ut_linux_start:",
+    "mov eax, 1", "mov edi, 42", "syscall", "cmp rax, 9", "jne 7f",
+    "xor eax, eax", "syscall", "cmp rax, 9", "jne 7f",
+    "mov eax, 9", "xor edi, edi", "xor esi, esi", "syscall", "cmp rax, 9", "jne 7f",
+    "mov eax, 2", "syscall", "cmp rax, 9", "jne 7f",
+    "ud2",
+    "7:", "hlt",
+    ".global toren_ut_linux_end",
+    "toren_ut_linux_end:",
     ".section .text",
 );
 
@@ -296,6 +384,7 @@ unsafe extern "C" {
     static toren_ut_xstack: u8;
     static toren_ut_sse: u8;
     static toren_ut_x87: u8;
+    static toren_ut_cs32: u8;
     static toren_ut_end: u8;
     static toren_ut_threxit_start: u8;
     static toren_ut_threxit_end: u8;
@@ -309,6 +398,12 @@ unsafe extern "C" {
     static toren_ut_dwoom_end: u8;
     static toren_ut_tblom_start: u8;
     static toren_ut_tblom_end: u8;
+    static toren_ut_tls_start: u8;
+    static toren_ut_tls_end: u8;
+    static toren_ut_gsfault_start: u8;
+    static toren_ut_gsfault_end: u8;
+    static toren_ut_linux_start: u8;
+    static toren_ut_linux_end: u8;
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
@@ -321,7 +416,7 @@ fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {
 
 fn run(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<alloc::sync::Arc<process::Process>> {
     let seg = Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
-    process::spawn(name, &[seg], CODE, cpu).ok()
+    process::spawn(name, process::Personality::Native, &[seg], CODE, cpu).ok()
 }
 
 fn run_wait(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<ExitStatus> {
@@ -334,7 +429,7 @@ fn run_wait(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<ExitS
 pub fn test_user_mode() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
     let ok = run_wait("user-exit42", code, None) == Some(ExitStatus::Exited(42));
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
@@ -346,7 +441,7 @@ pub fn test_user_mode() -> bool {
 pub fn test_user_preempt() -> bool {
     let threads = crate::sched::list().len();
     let before = crate::arch::user::user_irqs();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_spin_start, &toren_ut_spin_end) };
     let ok = run_wait("user-spin", code, None) == Some(ExitStatus::Exited(7));
     ok & (crate::arch::user::user_irqs() > before) & crate::sched::wait_threads(threads, 3000)
@@ -364,7 +459,7 @@ pub fn test_user_faults() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan (varje fel slutar vid nästa).
-    let cases: [(&'static str, &'static u8, &'static u8, u8); 10] = unsafe {
+    let cases: [(&'static str, &'static u8, &'static u8, u8); 11] = unsafe {
         [
             ("user-hlt", &toren_ut_hlt, &toren_ut_cli, 13),
             ("user-cli", &toren_ut_cli, &toren_ut_in, 13),
@@ -376,7 +471,8 @@ pub fn test_user_faults() -> bool {
             ("user-xstack", &toren_ut_xstack, &toren_ut_sse, 14),
             // Flyttal/SIMD är av tills tillståndet sparas per tråd.
             ("user-sse", &toren_ut_sse, &toren_ut_x87, 6),
-            ("user-x87", &toren_ut_x87, &toren_ut_end, 7),
+            ("user-x87", &toren_ut_x87, &toren_ut_cs32, 7),
+            ("user-cs32", &toren_ut_cs32, &toren_ut_end, 13),
         ]
     };
     let mut ok = true;
@@ -395,7 +491,7 @@ pub fn test_user_faults() -> bool {
     page[PAGE_SIZE as usize - 2..].copy_from_slice(&[0x0F, 0x05]);
     let last = crate::arch::paging::USER_END - PAGE_SIZE;
     let seg = Segment { vaddr: last, bytes: &page, pages: 1, flags: MapFlags::RX };
-    let got = process::spawn("user-noncanon", &[seg], last, None).ok().and_then(|p| p.wait(10_000));
+    let got = process::spawn("user-noncanon", process::Personality::Native, &[seg], last, None).ok().and_then(|p| p.wait(10_000));
     if got != Some(ExitStatus::BadReturnAddress) {
         crate::test::line(format_args!("user_fault noncanonical got={:?}", got));
         ok = false;
@@ -414,7 +510,7 @@ pub fn test_user_faults() -> bool {
 pub fn test_user_io() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_io_start, &toren_ut_io_end) };
     let mut got = None;
     let text = crate::syscall::capture_debug_write(|| got = run_wait("user-io", code, None));
@@ -467,7 +563,7 @@ fn copy_checks() -> bool {
 pub fn test_user_mem() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_mem_start, &toren_ut_mem_end) };
     let got = run_wait("user-mem", code, None);
     if got != Some(ExitStatus::Exited(42)) {
@@ -482,7 +578,7 @@ pub fn test_user_mem() -> bool {
 pub fn test_user_smp() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
     let cpus = crate::arch::smp::online_count();
     let mut procs = alloc::vec::Vec::new();
@@ -585,7 +681,7 @@ pub fn test_user_image() -> bool {
         (&[rx(CODE, 1)], 0xFFFF_FFFF_8000_0000),
     ];
     for (segs, entry) in bad {
-        if process::spawn("user-bad-image", segs, entry, None).is_ok() {
+        if process::spawn("user-bad-image", process::Personality::Native, segs, entry, None).is_ok() {
             crate::test::line(format_args!("user_image spawn accepted entry={:#x}", entry));
             ok = false;
         }
@@ -633,7 +729,7 @@ pub fn test_fsgsbase() -> bool {
         crate::test::line(format_args!("fsgsbase cpus={:#x} checked={:#x} on={:#x}", want, checked, on));
         ok = false;
     }
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_rdgsbase_start, &toren_ut_rdgsbase_end) };
     for (cpu, _) in crate::arch::smp::cpus() {
         EXPECTED_FAULTS.fetch_add(1, Ordering::Relaxed);
@@ -655,7 +751,7 @@ pub fn test_fsgsbase() -> bool {
 pub fn test_thread_exit_race() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_threxit_start, &toren_ut_threxit_end) };
     let cpus = crate::arch::smp::online_count();
     let mut ok = true;
@@ -695,7 +791,7 @@ pub fn test_thread_exit_race() -> bool {
 pub fn test_debug_write_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_dwoom_start, &toren_ut_dwoom_end) };
     let mut got = None;
     let text = crate::syscall::capture_debug_write(|| {
@@ -718,7 +814,7 @@ pub fn test_debug_write_oom() -> bool {
 pub fn test_mem_map_table_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
+    // SAFETY: symbols from the global_asm above.
     let code = unsafe { bytes(&toren_ut_tblom_start, &toren_ut_tblom_end) };
     let Some(p) = run("user-tblom", code, None) else { return false };
     let flag = 0x1000_0000u64;
@@ -741,6 +837,91 @@ pub fn test_mem_map_table_oom() -> bool {
     }
     drop(p);
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// FS and GS base per thread (ADR-0017 requirement 6, syscall 9
+/// `thread_set_base`): set and read via `fs:`/`gs:`, invalid values (kernel
+/// half, non-canonical, unknown register) are refused without changing
+/// anything, a new thread starts at 0, the bases follow the thread through
+/// switches and interrupts, and an exception with the user's GS base set is
+/// handled correctly (DOS-029). Once pinned to each CPU (main thread) and
+/// once unpinned.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_tls() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_tls_start, &toren_ut_tls_end) };
+    let cpus = crate::arch::smp::online_count();
+    let mut ok = true;
+    for cpu in (0..cpus.min(8)).map(Some).chain([None]) {
+        let got = run_wait("user-tls", code, cpu);
+        if got != Some(ExitStatus::Exited(42)) {
+            crate::test::line(format_args!("user_tls cpu={:?} got={:?}", cpu, got));
+            ok = false;
+        }
+        ok &= crate::sched::wait_threads(threads, 3000);
+    }
+    // An exception with the user's GS base set (once: every `USER_FAULT`
+    // is counted by test mode and lands in the 32-entry event log).
+    // SAFETY: symbols from the global_asm above.
+    let gsfault = unsafe { bytes(&toren_ut_gsfault_start, &toren_ut_gsfault_end) };
+    EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let got = run_wait("user-gsfault", gsfault, None);
+    if got != Some(ExitStatus::Faulted(6)) {
+        crate::test::line(format_args!("user_tls gsfault got={:?}", got));
+        ok = false;
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// Personality per process (ADR-0017 requirement 1): a process with the
+/// reserved Linux personality gets `NOT_SUPPORTED` on every call, even the
+/// native `exit`, while native programs on the same CPUs work at the same
+/// time (the personality follows the thread, not the CPU). An unknown
+/// personality creates no process.
+#[cfg(target_arch = "x86_64")]
+pub fn test_personality() -> bool {
+    use process::Personality;
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let mut ok = matches!(Personality::from_raw(0), Ok(Personality::Native)) && matches!(Personality::from_raw(1), Ok(Personality::Linux));
+    ok &= matches!(Personality::from_raw(2), Err(process::SpawnError::NotSupported));
+    ok &= matches!(Personality::from_raw(u32::MAX), Err(process::SpawnError::NotSupported));
+    // SAFETY: symbols from the global_asm above.
+    let linux = unsafe { bytes(&toren_ut_linux_start, &toren_ut_linux_end) };
+    let native = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
+    // The Linux programs can only end with an exception, and each one is a
+    // `USER_FAULT` in a 32-entry log: Linux programs on at most two CPUs,
+    // native programs on all (up to 8).
+    let cpus = crate::arch::smp::online_count().min(8);
+    for _ in 0..2 {
+        let mut procs = alloc::vec::Vec::new();
+        for cpu in 0..cpus {
+            if cpu < 2 {
+                let seg = Segment { vaddr: CODE, bytes: linux, pages: 1, flags: MapFlags::RX };
+                EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                match process::spawn("user-linux", Personality::Linux, &[seg], CODE, Some(cpu)) {
+                    Ok(p) => procs.push((p, ExitStatus::Faulted(6))),
+                    Err(_) => return false,
+                }
+            }
+            match run("user-exit42", native, Some(cpu)) {
+                Some(p) => procs.push((p, ExitStatus::Exited(42))),
+                None => return false,
+            }
+        }
+        for (p, want) in &procs {
+            let got = p.wait(10_000);
+            if got != Some(*want) {
+                crate::test::line(format_args!("personality {:?} got={:?} want={:?}", p.personality(), got, want));
+                ok = false;
+            }
+        }
+        drop(procs);
+        ok &= crate::sched::wait_threads(threads, 5000);
+    }
+    ok & (crate::selftest::kept_frames() == kept)
 }
 
 /// Varje kärna har tre egna IST-stackar (dubbelfel, NMI, maskinkontroll),
@@ -812,5 +993,13 @@ pub fn test_debug_write_oom() -> bool {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_mem_map_table_oom() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_tls() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_personality() -> bool {
     true
 }

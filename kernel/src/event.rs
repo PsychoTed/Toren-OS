@@ -212,9 +212,32 @@ static LOG: Mutex<Log> = Mutex::new(Log { events: [None; CAPACITY], next: 0 });
 /// fel mitt i en annan händelse). Räknas så att förlusten syns.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Number of events per id since boot: all, and those with severity warning
+/// or higher. Unlike the log (the latest `CAPACITY`), nothing is evicted, so
+/// test mode can check that no unexpected warnings occurred however many
+/// events the self-test produces.
+const COUNTED_IDS: usize = 64;
+static COUNT_ALL: [AtomicU64; COUNTED_IDS] = [const { AtomicU64::new(0) }; COUNTED_IDS];
+static COUNT_SEVERE: [AtomicU64; COUNTED_IDS] = [const { AtomicU64::new(0) }; COUNTED_IDS];
+
+fn counter_index(id: EventId) -> usize {
+    (id.number() as usize).min(COUNTED_IDS - 1)
+}
+
+/// (all, warning or higher) for `id` since boot.
+pub fn count(id: EventId) -> (u64, u64) {
+    let i = counter_index(id);
+    (COUNT_ALL[i].load(Ordering::Relaxed), COUNT_SEVERE[i].load(Ordering::Relaxed))
+}
+
 /// Lägg en händelse i loggen. Väntar aldrig på låset, så det går att anropa
 /// från avbrott och undantag.
 pub fn emit(ev: Event) {
+    let i = counter_index(ev.id);
+    COUNT_ALL[i].fetch_add(1, Ordering::Relaxed);
+    if ev.severity as u16 >= Severity::Warning as u16 {
+        COUNT_SEVERE[i].fetch_add(1, Ordering::Relaxed);
+    }
     // Med flera kärnor kan låset vara upptaget en kort stund av en annan
     // kärna: försök ett tag innan händelsen räknas som förlorad. Aldrig
     // obegränsat, eftersom felet kan ha inträffat medan den här kärnan

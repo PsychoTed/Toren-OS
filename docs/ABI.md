@@ -118,12 +118,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.1 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.2 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -132,6 +132,7 @@ never a fault in the kernel.
 | 6 | `thread_create` | `entry`, `stack` (16-aligned), `arg` (becomes `rdi`) → thread id. At most 16 threads per process; `NO_MEMORY` also when the kernel lacks memory for the thread |
 | 7 | `clock_get` | → monotonic time in nanoseconds since boot (TSC) |
 | 8 | `thread_exit` | Terminates the calling thread; if it was the last one, the process exits with code 0 |
+| 9 | `thread_set_base` | `which` (0 = FS, 1 = GS), `value` (in the user half, 0 is fine) → 0. The calling thread's base for `fs:`/`gs:` addressing (TLS). Another `which` or a value in the kernel half returns `INVALID_ARGUMENT` and changes nothing. A new thread starts at 0. The FSGSBASE instructions are off (DOS-029), so this is the only way (ADR-0017 requirement 6) |
 
 v0.5 adds `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, `ipc_call`, `ipc_recv`,
 `ipc_reply`, `notify_signal`, `notify_wait`.
@@ -149,7 +150,8 @@ redesigning the kernel. Behavior and security contract are locked, not the imple
 timelines in [ADR-0017](adr/0017-personalities-and-abi-preparations.md):
 
 1. **Per-process personality**, determined when the process is created (0 = native ABI, 1 reserved for Linux).
-   It never alters the process's capabilities.
+   It never alters the process's capabilities. *Exists since 0.4:* anything but 0 gets `NOT_SUPPORTED`
+   on every call (there is no Linux table yet), and an unknown number creates no process.
 2. **Upcalls** to a handler in the process on faults and reflected calls, with security contract:
    validated context on return (never higher privileges), dedicated upcall stack, nesting ceiling,
    interrupted calls with explicit status, bounded per-thread queue. Without a handler, the process terminates as
@@ -159,7 +161,8 @@ timelines in [ADR-0017](adr/0017-personalities-and-abi-preparations.md):
    `clock_get` remains as fallback.
 5. **Memory objects** that can be shared and cloned with copy-on-write.
 6. **Thread state:** per-thread FS/GS base via syscalls (FSGSBASE disabled until DOS-029 is resolved),
-   XSAVE area of the right size, reserved GDT slot for 32-bit user code.
+   XSAVE area of the right size, reserved GDT slot for 32-bit user code. *Exists since 0.4:*
+   `thread_set_base` (no. 9) and the GDT slot (0x18, empty); XSAVE comes with floating point in user mode.
 7. **One wait call** for notifications, queues and wait words.
 
 Fast paths in the kernel for Linux calls are added only after measurements with the performance suite (ADR-0017,
