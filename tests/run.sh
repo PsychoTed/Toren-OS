@@ -69,7 +69,7 @@ ap-alloc-fail        bios max    4 ap_alloc_fail
 "
 
 if [ "$VIRTUAL_GUEST" = 1 ]; then
-    CASES="virtual-guest bios host 1 virtual_guest"
+    CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest}"
     FILTER=
 fi
 

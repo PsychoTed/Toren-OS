@@ -23,7 +23,7 @@ OVMF       ?= /usr/share/ovmf/OVMF.fd
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all kernel iso run run-uefi run-serial check-arm test metrics metrics-add \
-        changelog-check changelog-preview changelog-release test-virtual-guest clean
+        changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended clean
 
 all: iso
 
@@ -49,11 +49,12 @@ iso: kernel $(LIMINE_DIR)
 	@echo "Klart: $(ISO)"
 
 # Det interna gästprovet kräver nästlad virtualisering i KVM.
-test-virtual-guest:
+test-virtual-guest-extended: GUEST_CASE := virtual_guest_extended
+test-virtual-guest test-virtual-guest-extended:
 	@test -r /dev/kvm && test -w /dev/kvm || { echo "Gästprovet behöver åtkomst till /dev/kvm." >&2; exit 2; }
 	@command -v qemu-system-x86_64 >/dev/null || { echo "Gästprovet behöver qemu-system-x86_64." >&2; exit 2; }
 	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor
-	TEST_VIRTUAL_GUEST=1 bash tests/run.sh
+	TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(or $(GUEST_CASE),virtual_guest) bash tests/run.sh
 
 run: iso
 	qemu-system-x86_64 $(QEMU_FLAGS) -serial stdio
