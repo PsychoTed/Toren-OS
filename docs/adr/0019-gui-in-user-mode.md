@@ -1,6 +1,6 @@
 # ADR-0019: Graphical user interface entirely in user mode: compositor, surface contract and toolkit
 
-* **Status:** Decided. Supplemented by [ADR-0020](0020-ytkontraktets-livscykel-och-aterhamtning.md), which shall be read together with this one
+* **Status:** Decided. Supplemented by [ADR-0020](0020-surface-contract-lifecycle-and-recovery.md), which shall be read together with this one
 * **Type:** Architecture
 * **Date:** 2026-12-09
 

@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADR)
 
-Every decision: why it was made, which alternatives existed and which drawbacks we accepted. Template: [0000-mall.md](0000-mall.md).
+Every decision: why it was made, which alternatives existed and which drawbacks we accepted. Template: [0000-template.md](0000-template.md).
 
 ## Rules
 
@@ -32,25 +32,25 @@ treats the choice of scripting language as equally sacred as the user's right of
 
 | ADR | Decision | Type | Status |
 |---|---|---|---|
-| [0001](0001-rust-stabil.md) | Rust (stable, no_std) as language for the kernel | Technology choice | Decided |
-| [0002](0002-egen-karna.md) | Own kernel, not Linux | Architecture | Decided |
-| [0003](0003-mikrokarna.md) | Microkernel and no loadable modules in ring 0 | Architecture | Decided |
+| [0001](0001-stable-rust.md) | Rust (stable, no_std) as language for the kernel | Technology choice | Decided |
+| [0002](0002-own-kernel.md) | Own kernel, not Linux | Architecture | Decided |
+| [0003](0003-microkernel.md) | Microkernel and no loadable modules in ring 0 | Architecture | Decided |
 | [0004](0004-capabilities.md) | Capability-based security | Security policy | Decided |
 | [0005](0005-limine.md) | Limine as bootloader (for the time being) | Implementation | Decided |
-| [0006](0006-i18n-och-handelser.md) | Message IDs, structured events and translation in user mode | Architecture | Decided |
-| [0007](0007-wx-policy.md) | W^X without exception in the kernel, double mapping for JIT | Security policy | Superseded by [0015](0015-fysisk-wx.md) |
-| [0008](0008-licens.md) | License: MIT OR Apache-2.0 | Core principle | Decided |
-| [0009](0009-kvantsaker-kryptografi.md) | Quantum-safe cryptography and crypto-agility | Algorithm choice | Decided |
-| [0010](0010-dfs-separat-bibliotek.md) | Own filesystem, developed as a separate library | Architecture | Decided |
-| [0011](0011-rhai-anvandarlage.md) | Rhai as scripting language, never in ring 0 | Technology choice | Decided |
-| [0012](0012-nyckelhierarki.md) | One unified key hierarchy | Security policy | Decided |
-| [0013](0013-filnamn-per-volym.md) | Filename policy per volume | Architecture | Decided |
-| [0014](0014-agarskap.md) | User, Administrator and System Owner | Core principle | Decided |
-| [0015](0015-fysisk-wx.md) | Physical W^X in the kernel, controlled JIT exceptions only in user mode | Security policy | Decided |
-| [0016](0016-konsolpalett.md) | The console's color scheme is fixed | Implementation | Decided |
-| [0017](0017-personligheter-och-abi-forberedelser.md) | Layer model for programs, Linux as personality in the process, ten requirements on ABI and compatibility | Architecture | Decided |
-| [0018](0018-realtid-och-ljud.md) | Real-time and professional low-latency audio as architectural goal | Architecture | Decided |
-| [0019](0019-gui-i-anvandarlage.md) | Graphical user interface entirely in user mode: compositor, surface contract and toolkit | Architecture | Decided, supplemented by [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) |
-| [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) | The surface contract: ownership, buffer lifecycle, compositor budget and recovery | Architecture | Decided |
+| [0006](0006-i18n-and-events.md) | Message IDs, structured events and translation in user mode | Architecture | Decided |
+| [0007](0007-wx-policy.md) | W^X without exception in the kernel, double mapping for JIT | Security policy | Superseded by [0015](0015-physical-wx.md) |
+| [0008](0008-license.md) | License: MIT OR Apache-2.0 | Core principle | Decided |
+| [0009](0009-post-quantum-cryptography.md) | Quantum-safe cryptography and crypto-agility | Algorithm choice | Decided |
+| [0010](0010-dfs-separate-library.md) | Own filesystem, developed as a separate library | Architecture | Decided |
+| [0011](0011-rhai-user-mode.md) | Rhai as scripting language, never in ring 0 | Technology choice | Decided |
+| [0012](0012-key-hierarchy.md) | One unified key hierarchy | Security policy | Decided |
+| [0013](0013-filenames-per-volume.md) | Filename policy per volume | Architecture | Decided |
+| [0014](0014-ownership.md) | User, Administrator and System Owner | Core principle | Decided |
+| [0015](0015-physical-wx.md) | Physical W^X in the kernel, controlled JIT exceptions only in user mode | Security policy | Decided |
+| [0016](0016-console-palette.md) | The console's color scheme is fixed | Implementation | Decided |
+| [0017](0017-personalities-and-abi-preparations.md) | Layer model for programs, Linux as personality in the process, ten requirements on ABI and compatibility | Architecture | Decided |
+| [0018](0018-realtime-and-audio.md) | Real-time and professional low-latency audio as architectural goal | Architecture | Decided |
+| [0019](0019-gui-in-user-mode.md) | Graphical user interface entirely in user mode: compositor, surface contract and toolkit | Architecture | Decided, supplemented by [0020](0020-surface-contract-lifecycle-and-recovery.md) |
+| [0020](0020-surface-contract-lifecycle-and-recovery.md) | The surface contract: ownership, buffer lifecycle, compositor budget and recovery | Architecture | Decided |
 | [0021](0021-hypervisor-prototype.md) | Optional hypervisor feature in the kernel, prototyped with x86_vcpu | Architecture | Decided (prototype scope) |
 | [0022](0022-driver-strategy.md) | Driver strategy: Linux drivers in an isolated VM first, compatibility runtime later | Architecture | Decided (direction) |

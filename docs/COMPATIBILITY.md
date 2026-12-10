@@ -1,7 +1,7 @@
 # Compatibility: Linux, Windows, emulators
 
 Status: long-term plan. Compatibility is a **separate subsystem** on top of the native API. The kernel
-is governed only by the ABI requirements in [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md), which native
+is governed only by the ABI requirements in [ADR-0017](adr/0017-personalities-and-abi-preparations.md), which native
 programs also need.
 
 Three layers (ADR-0017): (1) minimal kernel with capabilities, mapping and IPC, (2) native programs via mlibc

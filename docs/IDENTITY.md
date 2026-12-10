@@ -1,7 +1,7 @@
 # Identity and ownership
 
 Status: design. How permissions are granted is stated in [CAPABILITIES.md](CAPABILITIES.md). Decision:
-[ADR-0014](adr/0014-agarskap.md).
+[ADR-0014](adr/0014-ownership.md).
 
 ## Three levels instead of root
 

@@ -30,7 +30,7 @@ New messages need English text. Swedish and other languages are welcome to be ad
 Findings from audits are numbered per codebase, so it is clear where they belong: **DOS-NNN** for
 the kernel and the rest of the system, **DFS-NNN** for the DFS library (`dfs/`) and **GUI-NNN** for the
 graphical user interface (toolkit, compositor, display driver; see
-[ADR-0019](docs/adr/0019-gui-i-anvandarlage.md)). Numbers are never reused.
+[ADR-0019](docs/adr/0019-gui-in-user-mode.md)). Numbers are never reused.
 A PR fixing findings specifies them in the title or description and accounts for each ID separately.
 
 ## Language

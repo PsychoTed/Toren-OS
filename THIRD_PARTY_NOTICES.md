@@ -1,8 +1,6 @@
 # Third-party code and licenses
 
-utan att ändra på något, kan du göra en rak översättning till engelska.. tolka inte ord/benämningar annorlunda.
-
-Lämna gärna översättningen som en nerladdningsbar fil OS is licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE). The following
+Disruption OS is licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE). The following
 third-party components are used:
 
 |Component|Version|License|How it is used|

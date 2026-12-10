@@ -9,7 +9,7 @@
 #   make metrics     visar resursmåttens utveckling (tests/metrics.tsv)
 #   make metrics-add LABEL="PR #15"  lägger till senaste `make test`-mätningen
 #   make changelog-check    kontrollerar ändringsloggens fragment (changelog.d/)
-#   make changelog-preview  visar "Ej släppt" med fragmenten insamlade
+#   make changelog-preview  visar "Unreleased" med fragmenten insamlade
 #   make changelog-release VERSION=0.4  samlar in fragmenten i CHANGELOG.md
 
 ARCH       ?= x86_64

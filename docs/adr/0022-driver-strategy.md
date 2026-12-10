@@ -13,7 +13,7 @@ promises (microkernel, capabilities, the user owns their data, trusted UI) must 
 cannot review.
 
 The project already says that drivers run in user mode with IOMMU-limited DMA
-([ADR-0003](0003-mikrokarna.md), [ARCHITECTURE.md](../ARCHITECTURE.md),
+([ADR-0003](0003-microkernel.md), [ARCHITECTURE.md](../ARCHITECTURE.md),
 [HARDWARE_PORTABILITY.md](../HARDWARE_PORTABILITY.md), invariant I7 in
 [SECURITY_MODEL.md](../SECURITY_MODEL.md)). It does not say where the drivers come from. This ADR
 answers that, as decided by the project owner on 2026-12-10. A research note (driver compatibility and
@@ -90,8 +90,8 @@ driver is a **justified exception**, decided case by case, for example:
 ### 5. The display stays with the system
 
 - **The system keeps the screen:** the firmware framebuffer (Limine/GOP) with CPU rendering, as today.
-  The compositor that owns the screen and the trusted UI of [ADR-0019](0019-gui-i-anvandarlage.md) and
-  [ADR-0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) stay trusted because no untrusted guest
+  The compositor that owns the screen and the trusted UI of [ADR-0019](0019-gui-in-user-mode.md) and
+  [ADR-0020](0020-surface-contract-lifecycle-and-recovery.md) stay trusted because no untrusted guest
   can draw on, read or hide the screen.
 - The same GPU cannot be owned by both the system and a guest. **GPU passthrough to a guest comes
   later**, or with a second GPU, and requires revisiting the trusted-dialog guarantees before it is
@@ -115,7 +115,7 @@ driver is a **justified exception**, decided case by case, for example:
 
 ### 7. Licences
 
-The existing policy ([ADR-0017](0017-personligheter-och-abi-forberedelser.md),
+The existing policy ([ADR-0017](0017-personalities-and-abi-preparations.md),
 [COMPATIBILITY.md](../COMPATIBILITY.md)) applies:
 
 - **Linux** (GPL-2.0): no Linux code in our codebase. Running Linux as a separate guest, unmodified or
@@ -129,7 +129,7 @@ The existing policy ([ADR-0017](0017-personligheter-och-abi-forberedelser.md),
 
 ### 8. Relation to ADR-0017
 
-Linux **application** compatibility ([ADR-0017](0017-personligheter-och-abi-forberedelser.md): Linux
+Linux **application** compatibility ([ADR-0017](0017-personalities-and-abi-preparations.md): Linux
 personality, in-process translation of the user-space ABI) and Linux **driver** compatibility (this
 ADR: in-kernel Linux interfaces and hardware access) are separate problems. They may share native
 primitives (shared memory, waiting, the hypervisor) but are designed and decided separately. A Linux

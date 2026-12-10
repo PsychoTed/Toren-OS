@@ -2,7 +2,7 @@
 
 * **Status:** Decided
 * **Type:** Architecture
-* **Supplements:** [ADR-0019](0019-gui-i-anvandarlage.md) (does not supersede it)
+* **Supplements:** [ADR-0019](0019-gui-in-user-mode.md) (does not supersede it)
 * **Date:** 2026-12-09
 
 ## Context

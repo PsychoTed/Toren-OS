@@ -7,7 +7,7 @@
 ## Context
 
 [ADR-0022](0022-driver-strategy.md) makes an isolated Linux VM the first way to use existing hardware
-drivers, and [ADR-0017](0017-personligheter-och-abi-forberedelser.md) keeps a Linux VM as the fallback
+drivers, and [ADR-0017](0017-personalities-and-abi-preparations.md) keeps a Linux VM as the fallback
 for application compatibility. Both need the kernel to run hardware-virtualized guests. Before any of
 that is designed in detail we need evidence that a guest can run on our kernel without breaking the
 things the kernel already promises: the timer and scheduler keep working, CPU state does not leak
@@ -28,13 +28,13 @@ reviewed by an external reviewer (Codex) and checked against the source in this 
 
 - The kernel gets a cargo feature `hypervisor`. **It is off by default** and the default kernel image
   contains none of the hypervisor code. The feature is selected at build time; it is not a loadable
-  module, so [ADR-0003](0003-mikrokarna.md) (no loadable modules in ring 0) is unaffected.
+  module, so [ADR-0003](0003-microkernel.md) (no loadable modules in ring 0) is unaffected.
 - `x86_vcpu` **0.7.1** (Apache-2.0) is an optional dependency, enabled only by the feature, together
   with `x86_vlapic` 0.5.4 (Apache-2.0), which `x86_vcpu` uses for the guest's local APIC.
 - `x86_vcpu` is vendored in `kernel/third_party/x86_vcpu/`, pinned to the published crate (upstream
   commit `d64451917eb513f3737f7366637cd1e8504b0f84`, SHA-256 of the published archive recorded in
   `THIRD_PARTY_NOTICES.md`). The manifest is patched to build on stable Rust
-  ([ADR-0001](0001-rust-stabil.md)). Local fixes are kept as separate, documented changes so that the
+  ([ADR-0001](0001-stable-rust.md)). Local fixes are kept as separate, documented changes so that the
   diff against upstream stays reviewable (see section 4).
 - The crate is adopted **as a component behind our own interfaces**, not as a framework: the kernel
   supplies memory, address translation, timers and host-interrupt handling through the crate's host
@@ -137,7 +137,7 @@ Linux Mint, QEMU + KVM with `kvm_intel nested=Y`.
   trimming). Until then the code stays on its branch.
 - **Where the VMM lives.** This ADR covers the vCPU core in the kernel. Device models, virtio back ends
   and guest lifecycle for a Linux guest belong in user mode by default (microkernel,
-  [ADR-0003](0003-mikrokarna.md)); the exact split is a later ADR.
+  [ADR-0003](0003-microkernel.md)); the exact split is a later ADR.
 - aarch64 (EL2) virtualization for the Pi 5 track is not covered.
 
 ## Sources (fetched 2026-12-10)

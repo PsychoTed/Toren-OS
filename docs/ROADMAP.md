@@ -46,9 +46,9 @@ not when the code "works on my machine".
 
 |Investigation|Before|Questions|
 |-|-|-|
-|**GPU strategy** ([ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md))|0.12|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform. Fixed already: the system owns the primary display ([ADR-0022](adr/0022-driver-strategy.md))|
+|**GPU strategy** ([ADR-0017](adr/0017-personalities-and-abi-preparations.md))|0.12|Own drivers, ported drivers (LinuxKPI-like), Magma, Linux-based driver domain, virtio-gpu as first platform. Fixed already: the system owns the primary display ([ADR-0022](adr/0022-driver-strategy.md))|
 |**Driver VM** ([ADR-0022](adr/0022-driver-strategy.md))|after 0.6 (IOMMU) and 0.10|VMM for a Linux guest, service protocol, first passthrough device (a separate PCIe NIC) on hardware with VT-d/AMD-Vi. Not a release requirement until proven on real hardware|
-|**Audio** ([ADR-0018](adr/0018-realtid-och-ljud.md))|0.14|Ableton Live and plugins in current Wine, the ASIO interface and its license, reusable UAC2 and MIDI drivers, clock domains with multiple sound cards|
+|**Audio** ([ADR-0018](adr/0018-realtime-and-audio.md))|0.14|Ableton Live and plugins in current Wine, the ASIO interface and its license, reusable UAC2 and MIDI drivers, clock domains with multiple sound cards|
 
 ## Open questions
 

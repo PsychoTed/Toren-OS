@@ -2,12 +2,12 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # Ändringsloggens fragment (changelog.d/). Varje PR lägger sin post i en egen
-# fil i stället för att redigera "Ej släppt" i CHANGELOG.md, så att parallella
+# fil i stället för att redigera "Unreleased" i CHANGELOG.md, så att parallella
 # PR:er inte krockar. Vid en release samlas fragmenten in i CHANGELOG.md och
 # tas bort. Format och regler: changelog.d/README.md.
 #
 #   tools/changelog.sh check               kontrollerar fragmentens format
-#   tools/changelog.sh preview             visar "Ej släppt" som den skulle se ut
+#   tools/changelog.sh preview             visar "Unreleased" som den skulle se ut
 #   tools/changelog.sh release VER [DATUM] samlar in fragmenten under ## [VER]
 #                                          och tar bort dem (git rm)
 #
@@ -46,7 +46,7 @@ check() {
         n=$((n + 1))
         name=$(basename "$f")
         if ! [[ "$name" =~ ^[a-z0-9][a-z0-9.-]*\.md$ ]]; then
-            echo "$f: filnamnet ska vara gemener, siffror, punkt och bindestreck (t.ex. dfs-steg6-fuzz.md)" >&2
+            echo "$f: filnamnet ska vara gemener, siffror, punkt och bindestreck (t.ex. dfs-step6-fuzz.md)" >&2
             bad=1
         fi
         first=$(head -n 1 "$f")
@@ -86,11 +86,11 @@ collect() {
 }
 
 preview() {
-    echo "## [Ej släppt]"
+    echo "## [Unreleased]"
     echo
     collect
-    # Det som redan står under "Ej släppt" i CHANGELOG.md (från före fragmenten).
-    awk '/^## \[Ej släppt\]/ { on = 1; next } on && /^## \[/ { exit } on' "$LOG" | sed '/./,$!d'
+    # Det som redan står under "Unreleased" i CHANGELOG.md (från före fragmenten).
+    awk '/^## \[Unreleased\]/ { on = 1; next } on && /^## \[/ { exit } on' "$LOG" | sed '/./,$!d'
 }
 
 release() {
@@ -101,14 +101,14 @@ release() {
         echo "$LOG har redan en sektion ## [$ver]" >&2
         exit 1
     fi
-    grep -q '^## \[Ej släppt\]' "$LOG" || { echo "$LOG saknar ## [Ej släppt]" >&2; exit 1; }
+    grep -q '^## \[Unreleased\]' "$LOG" || { echo "$LOG saknar ## [Unreleased]" >&2; exit 1; }
     check >/dev/null
     tmp=$(mktemp)
     collect > "$tmp"
-    # Ny tom "Ej släppt", sedan versionen med fragmenten följda av det som
-    # redan stod under "Ej släppt".
+    # Ny tom "Unreleased", sedan versionen med fragmenten följda av det som
+    # redan stod under "Unreleased".
     awk -v ver="$ver" -v date="$date" -v frag="$tmp" '
-        /^## \[Ej släppt\]/ && !done {
+        /^## \[Unreleased\]/ && !done {
             print; print ""
             print "## [" ver "] – " date; print ""
             while ((getline line < frag) > 0) print line
