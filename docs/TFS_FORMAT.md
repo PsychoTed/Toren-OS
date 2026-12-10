@@ -1,6 +1,6 @@
 # TFS disk format v0
 
-Status: **draft, not frozen** (format version 0.7). Describes exact what `tfs/src/format/`
+Status: **draft, not frozen** (format version 0.8). Describes exact what `tfs/src/format/`
 encodes and decodes today. Code and this document are changed in the same commit, and the tests in
 `tfs/tests/format.rs` lock every field position against the tables below. The design and rationales
 are stated in [TFS.md](TFS.md), the cryptography in [CRYPTO.md](CRYPTO.md).
@@ -280,6 +280,8 @@ The pool's tree holds the volume table; each volume is a file system in a subtre
 |`(0, 0, 0)`|Pool super entry (32 bytes, below)|
 |`(vol, 1, 0)`|Volume record (64 bytes + name, below)|
 |`(vol, 2, 0)`|The volume's subtree (`vkind` 2): its file system, see "Files"|
+|`(vol, 3, sid)`|Snapshot record (32 bytes + name, see "Snapshots")|
+|`(vol, 4, sid)`|Snapshot subtree (`vkind` 2): the file system as of snapshot `sid`|
 
 Volume numbers start at 1 and are never reused. A record without its subtree, or the reverse, is
 a damaged volume (`InvalidVolume`); other volumes are unaffected.
@@ -311,11 +313,47 @@ The salt is stored in plain text while encryption does not exist; with encryptio
 derived from the volume key instead, so it is as secret as the volume's contents.
 
 Creating a volume writes its record, its subtree (super entry, root directory and its parent)
-and the pool super entry in one transaction. Removing a volume removes the record and the
-subtree; all its blocks are freed in that transaction (see "Subtrees"). Every commit rewrites the
+and the pool super entry in one transaction. Removing a volume removes the record, the
+subtree and its snapshots; all their blocks are freed in that transaction (see "Subtrees" and
+"Snapshots"). Every commit rewrites the
 pool tree's leaf that points to a changed volume (two copies), which costs 8 KiB per
 transaction; the file budgets in TESTING.md include it. Removing that cost is open as TFS-013
 (TFS.md "Open questions").
+
+## Snapshots
+
+A snapshot is a read-only clone of a volume's subtree: its value at `(vol, 4, sid)` is a copy of
+the volume's root pointer as committed in transaction `sid`, so the snapshot shares every node
+and data block with the volume until the volume changes. `sid` is the txg of the transaction that
+made it; the snapshot and its record are written in that transaction.
+
+**Snapshot record:**
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|1|`version`|1|
+|1|1|`name\_len`|1–255, and the record is exactly `32 + name\_len` bytes|
+|2|6|reserved|0|
+|8|8|`created\_ns`|Creation time (ns, set by the caller)|
+|16|16|reserved|0|
+|32|`name\_len`|`name`|Same rules as a file name, unique among the volume's snapshots|
+
+**Freeing rule.** Nothing on disk says which blocks are shared; it follows from birth txgs. Let
+`K` be the newest snapshot of a volume (the largest `sid`, or the root's birth txg if that is
+larger, which only a forged pool has). A change in the volume frees a block it replaces only if
+the block's `birth\_txg > K`; older blocks belong to a snapshot. A snapshot is never changed. A
+node is written after its children, so nothing under a node is newer than the node; walks for
+freeing therefore skip every node born at or before their limit.
+
+* **Removing snapshot S**, with `P` the previous snapshot's keep txg (0 if none) and `N` the next
+  snapshot (or the volume itself): the blocks freed are those of S born after `P` that N does not
+  also hold. This reads the nodes of S and N born after `P`.
+* **Rollback** to the newest snapshot S: the blocks of the volume born after S are freed and the
+  volume's root becomes S's. S stays. Only the newest snapshot can be the target.
+* **Removing a volume** frees every block of the volume and its snapshots, each once.
+
+Mounting walks snapshot subtrees like any subtree; a shared node is read once. Scrubbing reads
+each shared block once.
 
 ## Files
 
@@ -517,6 +555,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.5|Renamed DFS → TFS (Toren File System): magic values `DFS-LABL`, `DFS-UBER`, `DFS-NODE`, `DFS-FSYS` became `TFS-LABL`, `TFS-UBER`, `TFS-NODE`, `TFS-FSYS`; no other change|
 |0.6|Subtrees: leaf `vkind` 2 (root pointer of a subtree), block pointer `type` 3 (subtree node), one level of nesting (step 8a)|
 |0.7|Volumes: pool super entry `TFS-VOLS`, volume records `(vol, 1, 0)` with name policy and secret name-hash salt, each file system in the subtree `(vol, 2, 0)`; byte 10 of the file system super entry is reserved; dirent hash over salt + name (step 8b)|
+|0.8|Snapshots: records `(vol, 3, sid)` and clones `(vol, 4, sid)` that share the volume's blocks; freeing by birth txg (step 8c)|
 
 
 

@@ -29,6 +29,12 @@
 //! `(vol, 1, 0)` record, `(vol, 2, 0)` subtree), and each volume's file system lies in its
 //! subtree with the keys above. Every operation names its volume ([`VolId`]).
 //!
+//! **Snapshots (step 8c):** a snapshot is a read-only clone of a volume's subtree as committed
+//! (`(vol, 3, sid)` record, `(vol, 4, sid)` subtree; `sid` is the txg that made it). It shares
+//! every block with the volume until the volume changes; a change frees a replaced block only
+//! if it is newer than the volume's latest snapshot. Removing a snapshot frees what only it
+//! held; a rollback returns the volume to its latest snapshot.
+//!
 //! Inga tider hämtas från någon klocka: anroparen sätter tiden med [`Fs::set_time`], så att
 //! biblioteket fungerar likadant i kärnan, på Linux och i tester.
 
@@ -157,6 +163,12 @@ pub enum FsError {
     NoSuchVolume,
     /// A volume with that name already exists.
     VolumeExists,
+    /// No such snapshot (or snapshot handle), or the volume has none.
+    NoSuchSnapshot,
+    /// The volume already has a snapshot with that name.
+    SnapshotExists,
+    /// A change through a snapshot handle: snapshots are read only.
+    ReadOnly,
     /// A volume's record or super entry violates the format, or its subtree is missing.
     InvalidVolume {
         /// The volume.
@@ -415,6 +427,14 @@ pub const KIND_VOL_RECORD: u8 = 1;
 pub const KIND_VOL_ROOT: u8 = 2;
 const VOL_RECORD_VERSION: u8 = 1;
 const VOL_RECORD_HDR: usize = 64;
+/// Kind in the pool's tree: a snapshot's record `(vol, 3, sid)`.
+pub const KIND_SNAP_RECORD: u8 = 3;
+/// Kind in the pool's tree: a snapshot's subtree `(vol, 4, sid)`.
+pub const KIND_SNAP_ROOT: u8 = 4;
+const SNAP_RECORD_VERSION: u8 = 1;
+const SNAP_RECORD_HDR: usize = 32;
+/// Handles from [`Fs::open_snapshot`] are numbered from here; volume numbers stay below.
+pub const SNAPSHOT_HANDLE_BASE: u64 = 1 << 63;
 
 fn encode_pool_meta(next_vol: u64) -> [u8; POOL_META_SIZE] {
     let mut b = [0u8; POOL_META_SIZE];
@@ -443,6 +463,50 @@ fn vol_record_key(v: VolId) -> Key {
 
 fn vol_root_key(v: VolId) -> Key {
     Key::new(v.0, KIND_VOL_ROOT, 0)
+}
+
+fn snap_record_key(v: VolId, sid: u64) -> Key {
+    Key::new(v.0, KIND_SNAP_RECORD, sid)
+}
+
+fn snap_root_key(v: VolId, sid: u64) -> Key {
+    Key::new(v.0, KIND_SNAP_ROOT, sid)
+}
+
+/// A snapshot's record: version, name length, creation time, name.
+fn encode_snap_record(name: &[u8], created_ns: u64) -> Vec<u8> {
+    let mut b = vec![0u8; SNAP_RECORD_HDR];
+    b[0] = SNAP_RECORD_VERSION;
+    b[1] = name.len() as u8;
+    b[8..16].copy_from_slice(&created_ns.to_le_bytes());
+    b.extend_from_slice(name);
+    b
+}
+
+/// Decodes and validates a snapshot record: (name, creation time).
+fn decode_snap_record(b: &[u8]) -> Option<(Vec<u8>, u64)> {
+    if b.len() < SNAP_RECORD_HDR
+        || b[0] != SNAP_RECORD_VERSION
+        || b[2..8].iter().any(|&x| x != 0)
+        || b[16..32].iter().any(|&x| x != 0)
+        || b.len() != SNAP_RECORD_HDR + b[1] as usize
+    {
+        return None;
+    }
+    let name = &b[SNAP_RECORD_HDR..];
+    check_name(name).ok()?;
+    Some((name.to_vec(), u64::from_le_bytes(b[8..16].try_into().ok()?)))
+}
+
+/// A snapshot as listed by [`Fs::snapshots`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// The snapshot's number: the txg that made it.
+    pub id: u64,
+    /// The snapshot's name (same rules as file names, unique within the volume).
+    pub name: Vec<u8>,
+    /// Time ([`Fs::set_time`]) when it was made.
+    pub created_ns: u64,
 }
 
 /// A volume's record: version, name policy, name length, UUID, salt, name.
@@ -486,6 +550,9 @@ struct VolState {
     next_obj: u64,
     meta_dirty: bool,
     salt: [u8; SALT_SIZE],
+    /// The volume, and for a snapshot handle the snapshot (read only).
+    vol: VolId,
+    snap: Option<u64>,
 }
 
 /// A pool with volumes, each a file system in its own subtree. Owns the tree.
@@ -498,6 +565,7 @@ pub struct Fs<D> {
     next_vol: u64,
     vols: BTreeMap<VolId, VolState>,
     now_ns: u64,
+    next_handle: u64,
 }
 
 impl<D: BlockDevice> Fs<D> {
@@ -511,6 +579,7 @@ impl<D: BlockDevice> Fs<D> {
             next_vol: 1,
             vols: BTreeMap::new(),
             now_ns: 0,
+            next_handle: SNAPSHOT_HANDLE_BASE,
         })
     }
 
@@ -519,15 +588,31 @@ impl<D: BlockDevice> Fs<D> {
         let (mut tree, report) = Tree::open(dev, trim)?;
         let raw = tree.get(POOL_META_KEY)?.ok_or(FsError::InvalidMeta)?;
         let next_vol = decode_pool_meta(&raw).ok_or(FsError::InvalidMeta)?;
-        Ok((
-            Self {
-                tree,
-                next_vol,
-                vols: BTreeMap::new(),
-                now_ns: 0,
-            },
-            report,
-        ))
+        if next_vol > SNAPSHOT_HANDLE_BASE {
+            return Err(FsError::InvalidMeta);
+        }
+        let mut fs = Self {
+            tree,
+            next_vol,
+            vols: BTreeMap::new(),
+            now_ns: 0,
+            next_handle: SNAPSHOT_HANDLE_BASE,
+        };
+        // Which blocks each volume shares with its snapshots is not stored: it follows from
+        // the snapshots that exist.
+        let keys = fs
+            .tree
+            .range_keys(Key::new(1, 0, 0), Key::MAX, usize::MAX)?;
+        let mut vols = Vec::new();
+        for k in keys {
+            if k.kind == KIND_VOL_ROOT {
+                vols.push(VolId(k.obj));
+            }
+        }
+        for v in vols {
+            fs.update_keep(v)?;
+        }
+        Ok((fs, report))
     }
 
     /// Creates a volume with an empty file system (a root directory). `salt` is the volume's
@@ -544,10 +629,10 @@ impl<D: BlockDevice> Fs<D> {
             return Err(FsError::VolumeExists);
         }
         let id = VolId(self.next_vol);
-        let next = self
-            .next_vol
-            .checked_add(1)
-            .ok_or(FsError::NoObjectNumbers)?;
+        if self.next_vol >= SNAPSHOT_HANDLE_BASE {
+            return Err(FsError::NoObjectNumbers);
+        }
+        let next = self.next_vol + 1;
         let root = vol_root_key(id);
         let ino = Inode {
             kind: ObjKind::Dir,
@@ -576,21 +661,207 @@ impl<D: BlockDevice> Fs<D> {
                 next_obj: FIRST_OBJ,
                 meta_dirty: false,
                 salt,
+                vol: id,
+                snap: None,
             },
         );
         Ok(id)
     }
 
-    /// Removes a volume and everything in it. Its blocks are freed at the next commit (see
-    /// [`Tree::remove_subtree`]). The number is never reused.
+    /// Removes a volume, its snapshots and everything in them. Their blocks are freed at the
+    /// next commit (see [`Tree::remove_subtrees`]). The number is never reused, and every
+    /// snapshot handle of the volume is closed.
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), FsError> {
-        if self.tree.get(vol_record_key(vol))?.is_none() {
+        self.check_volume(vol)?;
+        let sids = self.snapshot_ids(vol)?;
+        let mut roots = vec![vol_root_key(vol)];
+        roots.extend(sids.iter().map(|&s| snap_root_key(vol, s)));
+        self.tree.remove_subtrees(&roots)?;
+        for &s in &sids {
+            self.tree.remove(snap_record_key(vol, s))?;
+        }
+        self.tree.remove(vol_record_key(vol))?;
+        self.vols.retain(|_, st| st.vol != vol);
+        Ok(())
+    }
+
+    /// Error `NoSuchVolume` unless `vol` is a volume (not a snapshot handle).
+    fn check_volume(&mut self, vol: VolId) -> Result<(), FsError> {
+        if vol.0 >= SNAPSHOT_HANDLE_BASE || self.tree.get(vol_record_key(vol))?.is_none() {
             return Err(FsError::NoSuchVolume);
         }
-        self.tree.remove_subtree(vol_root_key(vol))?;
-        self.tree.remove(vol_record_key(vol))?;
+        Ok(())
+    }
+
+    /// The numbers of `vol`'s snapshots (their subtrees), oldest first.
+    fn snapshot_ids(&mut self, vol: VolId) -> Result<Vec<u64>, FsError> {
+        let keys = self.tree.range_keys(
+            snap_root_key(vol, 0),
+            snap_root_key(vol, u64::MAX),
+            usize::MAX,
+        )?;
+        Ok(keys.into_iter().map(|k| k.off).collect())
+    }
+
+    /// Sets what `vol` shares with its snapshots (see [`Tree::set_keep`]): everything born up
+    /// to its latest snapshot. A snapshot keeps all its blocks. A root newer than the
+    /// snapshot's number (only in a forged pool) raises the keep txg rather than let a change
+    /// free a block the snapshot uses.
+    fn update_keep(&mut self, vol: VolId) -> Result<(), FsError> {
+        let mut latest = 0;
+        for sid in self.snapshot_ids(vol)? {
+            let k = snap_root_key(vol, sid);
+            let keep = self.tree.subtree_birth(k)?.unwrap_or(0).max(sid);
+            self.tree.set_keep(k, keep);
+            latest = latest.max(keep);
+        }
+        self.tree.set_keep(vol_root_key(vol), latest);
+        Ok(())
+    }
+
+    /// Makes a snapshot of `vol` named `name` and **commits**: the snapshot holds the volume
+    /// as of this commit, pending changes included. Returns its number (the commit's txg).
+    pub fn snapshot(&mut self, vol: VolId, name: &[u8]) -> Result<u64, FsError> {
+        check_name(name)?;
+        self.check_volume(vol)?;
+        if self.snapshots(vol)?.iter().any(|s| s.name == name) {
+            return Err(FsError::SnapshotExists);
+        }
+        let sid = self.tree.next_txg();
+        self.tree.insert(
+            snap_record_key(vol, sid),
+            &encode_snap_record(name, self.now_ns),
+        )?;
+        self.tree
+            .clone_subtree(vol_root_key(vol), snap_root_key(vol, sid))?;
+        let txg = self.commit()?;
+        debug_assert_eq!(txg, sid);
+        Ok(sid)
+    }
+
+    /// `vol`'s snapshots, oldest first.
+    pub fn snapshots(&mut self, vol: VolId) -> Result<Vec<SnapshotInfo>, FsError> {
+        self.check_volume(vol)?;
+        let mut out = Vec::new();
+        for sid in self.snapshot_ids(vol)? {
+            let raw = self
+                .tree
+                .get(snap_record_key(vol, sid))?
+                .ok_or(FsError::InvalidVolume { vol })?;
+            let (name, created_ns) =
+                decode_snap_record(&raw).ok_or(FsError::InvalidVolume { vol })?;
+            out.push(SnapshotInfo {
+                id: sid,
+                name,
+                created_ns,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Removes snapshot `sid` of `vol`. The blocks only it held are freed at the next commit;
+    /// finding them reads the nodes of the snapshot and of the next newer one (or the volume)
+    /// that are newer than the previous snapshot. Its handles are closed.
+    pub fn remove_snapshot(&mut self, vol: VolId, sid: u64) -> Result<(), FsError> {
+        self.check_volume(vol)?;
+        let sids = self.snapshot_ids(vol)?;
+        let i = sids
+            .iter()
+            .position(|&s| s == sid)
+            .ok_or(FsError::NoSuchSnapshot)?;
+        let prev = if i > 0 {
+            self.tree.keep(snap_root_key(vol, sids[i - 1]))
+        } else {
+            0
+        };
+        let next = match sids.get(i + 1) {
+            Some(&n) => snap_root_key(vol, n),
+            None => vol_root_key(vol),
+        };
+        self.tree
+            .remove_clone(snap_root_key(vol, sid), prev, next)?;
+        self.tree.remove(snap_record_key(vol, sid))?;
+        self.vols
+            .retain(|_, st| st.snap != Some(sid) || st.vol != vol);
+        self.update_keep(vol)
+    }
+
+    /// Returns `vol` to its latest snapshot: every change since then, committed or not, is
+    /// dropped, and the blocks only those changes used are freed at the next commit. The
+    /// snapshot stays. Error `NoSuchSnapshot` if the volume has none.
+    pub fn rollback(&mut self, vol: VolId) -> Result<(), FsError> {
+        self.check_volume(vol)?;
+        let sid = *self
+            .snapshot_ids(vol)?
+            .last()
+            .ok_or(FsError::NoSuchSnapshot)?;
+        self.tree
+            .rollback_subtree(vol_root_key(vol), snap_root_key(vol, sid))?;
+        // The volume's super entry is the snapshot's now; read it again when next used.
         self.vols.remove(&vol);
         Ok(())
+    }
+
+    /// Opens snapshot `sid` of `vol` for reading. The handle works with every read operation
+    /// (`stat`, `read`, `lookup`, `read_dir`, `parent`, `resolve`); changes fail with
+    /// `ReadOnly`. It stays valid until [`close_snapshot`](Self::close_snapshot) or until the
+    /// snapshot or volume is removed.
+    pub fn open_snapshot(&mut self, vol: VolId, sid: u64) -> Result<VolId, FsError> {
+        self.check_volume(vol)?;
+        if !self.tree.has_subtree(snap_root_key(vol, sid))? {
+            return Err(FsError::NoSuchSnapshot);
+        }
+        let h = VolId(self.next_handle);
+        self.next_handle = self
+            .next_handle
+            .checked_add(1)
+            .ok_or(FsError::NoObjectNumbers)?;
+        let st = self.load_state(vol, snap_root_key(vol, sid), Some(sid))?;
+        self.vols.insert(h, st);
+        Ok(h)
+    }
+
+    /// Closes a handle from [`open_snapshot`](Self::open_snapshot).
+    pub fn close_snapshot(&mut self, h: VolId) -> Result<(), FsError> {
+        match self.vols.get(&h) {
+            Some(st) if st.snap.is_some() => {
+                self.vols.remove(&h);
+                Ok(())
+            }
+            _ => Err(FsError::NoSuchSnapshot),
+        }
+    }
+
+    /// Reads a volume's salt and the super entry of the subtree at `root`.
+    fn load_state(
+        &mut self,
+        vol: VolId,
+        root: Key,
+        snap: Option<u64>,
+    ) -> Result<VolState, FsError> {
+        let raw = self
+            .tree
+            .get(vol_record_key(vol))?
+            .ok_or(FsError::NoSuchVolume)?;
+        let (_, _, salt, _) = decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol })?;
+        let meta = match self.tree.sub(root).get(META_KEY) {
+            Ok(m) => m,
+            // A record without its subtree is a damaged volume, not a missing one.
+            Err(TreeError::NoSubtree) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let next_obj = meta
+            .as_deref()
+            .and_then(decode_meta)
+            .ok_or(FsError::InvalidVolume { vol })?;
+        Ok(VolState {
+            root,
+            next_obj,
+            meta_dirty: false,
+            salt,
+            vol,
+            snap,
+        })
     }
 
     /// Every volume, in number order. Reads every volume record (volumes are few).
@@ -633,37 +904,26 @@ impl<D: BlockDevice> Fs<D> {
     /// the first time.
     fn view(&mut self, vol: VolId) -> Result<View<'_, D>, FsError> {
         if !self.vols.contains_key(&vol) {
-            let raw = self
-                .tree
-                .get(vol_record_key(vol))?
-                .ok_or(FsError::NoSuchVolume)?;
-            let (_, _, salt, _) = decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol })?;
-            let root = vol_root_key(vol);
-            let meta = match self.tree.sub(root).get(META_KEY) {
-                Ok(m) => m,
-                // A record without its subtree is a damaged volume, not a missing one.
-                Err(TreeError::NoSubtree) => None,
-                Err(e) => return Err(e.into()),
-            };
-            let next_obj = meta
-                .as_deref()
-                .and_then(decode_meta)
-                .ok_or(FsError::InvalidVolume { vol })?;
-            self.vols.insert(
-                vol,
-                VolState {
-                    root,
-                    next_obj,
-                    meta_dirty: false,
-                    salt,
-                },
-            );
+            if vol.0 >= SNAPSHOT_HANDLE_BASE {
+                return Err(FsError::NoSuchVolume);
+            }
+            let st = self.load_state(vol, vol_root_key(vol), None)?;
+            self.vols.insert(vol, st);
         }
         Ok(View {
             tree: &mut self.tree,
             st: self.vols.get_mut(&vol).expect("inserted above"),
             now_ns: self.now_ns,
         })
+    }
+
+    /// [`view`](Self::view) for a change: error `ReadOnly` for a snapshot handle.
+    fn view_mut(&mut self, vol: VolId) -> Result<View<'_, D>, FsError> {
+        let v = self.view(vol)?;
+        if v.st.snap.is_some() {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(v)
     }
 
     /// Sätter tiden (ns) som skrivs i inoder vid följande ändringar.
@@ -675,7 +935,7 @@ impl<D: BlockDevice> Fs<D> {
     /// objektnumret. Filen har inget namn (`nlink` 0): ge den ett med [`link`](Self::link),
     /// eller skapa den med [`create_at`](Self::create_at).
     pub fn create_file(&mut self, vol: VolId, chunk_log2: Option<u8>) -> Result<u64, FsError> {
-        self.view(vol)?.create_file(chunk_log2)
+        self.view_mut(vol)?.create_file(chunk_log2)
     }
     /// Inoden för `obj`.
     pub fn stat(&mut self, vol: VolId, obj: u64) -> Result<Inode, FsError> {
@@ -688,12 +948,12 @@ impl<D: BlockDevice> Fs<D> {
     }
     /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
     pub fn write(&mut self, vol: VolId, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
-        self.view(vol)?.write(obj, pos, data)
+        self.view_mut(vol)?.write(obj, pos, data)
     }
     /// Ändrar filens storlek. Krymper den tas allt efter den nya storleken bort (och kommer inte
     /// tillbaka om filen växer igen); växer den blir det nya ett hål.
     pub fn truncate(&mut self, vol: VolId, obj: u64, size: u64) -> Result<(), FsError> {
-        self.view(vol)?.truncate(obj, size)
+        self.view_mut(vol)?.truncate(obj, size)
     }
     /// Tar bort ett objekt utan namn (`nlink` 0, t.ex. en fil från [`create_file`]) helt: inod
     /// och innehåll. Datablocken frigörs vid bekräftelsen. Objekt med namn tas bort via
@@ -701,7 +961,7 @@ impl<D: BlockDevice> Fs<D> {
     ///
     /// [`create_file`]: Self::create_file
     pub fn remove_object(&mut self, vol: VolId, obj: u64) -> Result<(), FsError> {
-        self.view(vol)?.remove_object(obj)
+        self.view_mut(vol)?.remove_object(obj)
     }
     /// Posten för `name` i `dir`, eller `None`. Posten kontrolleras mot objektets inod.
     pub fn lookup(
@@ -720,23 +980,23 @@ impl<D: BlockDevice> Fs<D> {
         name: &[u8],
         chunk_log2: Option<u8>,
     ) -> Result<u64, FsError> {
-        self.view(vol)?.create_at(dir, name, chunk_log2)
+        self.view_mut(vol)?.create_at(dir, name, chunk_log2)
     }
     /// Skapar en tom katalog med namnet `name` i `dir`. Returnerar objektnumret.
     pub fn mkdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<u64, FsError> {
-        self.view(vol)?.mkdir(dir, name)
+        self.view_mut(vol)?.mkdir(dir, name)
     }
     /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
     pub fn link(&mut self, vol: VolId, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
-        self.view(vol)?.link(dir, name, file)
+        self.view_mut(vol)?.link(dir, name, file)
     }
     /// Tar bort namnet `name` (en fil) ur `dir`. Filen tas bort när dess sista namn försvinner.
     pub fn unlink(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<(), FsError> {
-        self.view(vol)?.unlink(dir, name)
+        self.view_mut(vol)?.unlink(dir, name)
     }
     /// Tar bort den tomma katalogen `name` ur `dir`.
     pub fn rmdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<(), FsError> {
-        self.view(vol)?.rmdir(dir, name)
+        self.view_mut(vol)?.rmdir(dir, name)
     }
     /// Katalogens förälder (roten är sin egen).
     pub fn parent(&mut self, vol: VolId, dir: u64) -> Result<u64, FsError> {
@@ -753,7 +1013,7 @@ impl<D: BlockDevice> Fs<D> {
         to_dir: u64,
         to: &[u8],
     ) -> Result<(), FsError> {
-        self.view(vol)?.rename(from_dir, from, to_dir, to)
+        self.view_mut(vol)?.rename(from_dir, from, to_dir, to)
     }
     /// Alla poster i `dir`, i hashordning (stabil mellan anrop så länge katalogen inte ändras).
     pub fn read_dir(&mut self, vol: VolId, dir: u64) -> Result<Vec<DirEntry>, FsError> {

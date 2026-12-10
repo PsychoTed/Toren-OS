@@ -27,7 +27,7 @@
 //! tas bort, och en rot med ett enda barn ersätts av barnet.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -168,6 +168,9 @@ pub enum TreeError {
     NoSubtree,
     /// [`Tree::create_subtree`]: the key already exists.
     KeyExists,
+    /// [`Tree::rollback_subtree`]: the source has changes that are not committed, or blocks
+    /// newer than the destination keeps, so it is not a clone the destination may take over.
+    NotAClone,
 }
 
 impl From<PoolError> for TreeError {
@@ -701,6 +704,9 @@ struct Ctx<'a, D> {
     dev: &'a mut D,
     to_free: &'a mut Vec<BlockPtr>,
     stats: &'a mut Reads,
+    /// Blocks born at or before this txg may be shared with a clone (see [`Tree::set_keep`]):
+    /// a change that replaces one does not free it. 0 in the pool's own tree.
+    keep: u64,
 }
 
 impl<D: BlockDevice> Ctx<'_, D> {
@@ -709,7 +715,9 @@ impl<D: BlockDevice> Ctx<'_, D> {
         if let Child::Clean(p) = c {
             let p = *p;
             let node = load(self.dev, &p, self.stats)?;
-            self.to_free.push(p);
+            if p.birth_txg > self.keep {
+                self.to_free.push(p);
+            }
             *c = Child::Dirty(Box::new(node));
         }
         match c {
@@ -788,6 +796,38 @@ impl<D: BlockDevice> Ctx<'_, D> {
             Ok(matches!(v, Val::Tree(_)))
         })?;
         Ok(r == Some(true))
+    }
+
+    /// Every block of the subtree at `k` born after `after` (see [`collect_blocks`]). Error
+    /// `NoSubtree` if `k` holds none.
+    fn subtree_blocks(
+        &mut self,
+        top: &Child,
+        k: Key,
+        after: u64,
+    ) -> Result<Vec<BlockPtr>, TreeError> {
+        let mut out = Vec::new();
+        get_in(
+            &mut *self.dev,
+            top,
+            k,
+            &mut *self.stats,
+            |dev, stats, v| match v {
+                Val::Tree(Some(t)) => collect_blocks(dev, stats, t, after, &mut out),
+                Val::Tree(None) => Ok(()),
+                _ => Err(TreeError::NoSubtree),
+            },
+        )?
+        .ok_or(TreeError::NoSubtree)?;
+        Ok(out)
+    }
+
+    /// Takes the subtree at `k` out of the pool's tree without freeing any of its blocks.
+    fn detach(&mut self, root: &mut Option<Child>, k: Key) -> Result<(), TreeError> {
+        match self.remove_root(root, k, true)? {
+            Some(Val::Tree(_)) => Ok(()),
+            _ => Err(TreeError::NoSubtree),
+        }
     }
 
     /// The root slot of the subtree at `k`, making the path to it writable. The caller has
@@ -892,15 +932,20 @@ impl<D: BlockDevice> Ctx<'_, D> {
 
 /// Collects every block of a subtree (nodes and data) so that it can be freed. Clean nodes are
 /// read; dirty ones are in memory, and the blocks they replaced are already queued.
+///
+/// Blocks born at or before `after` are left out, and so is everything under such a node: a
+/// node is written after its children, so nothing under it is newer (copy-on-write).
 fn collect_blocks<D: BlockDevice>(
     dev: &mut D,
     stats: &mut Reads,
     c: &Child,
+    after: u64,
     out: &mut Vec<BlockPtr>,
 ) -> Result<(), TreeError> {
     let loaded;
     let node: &Node = match c {
         Child::Dirty(n) => n,
+        Child::Clean(p) if p.birth_txg <= after => return Ok(()),
         Child::Clean(p) => {
             loaded = load(dev, p, stats)?;
             out.push(*p);
@@ -910,14 +955,14 @@ fn collect_blocks<D: BlockDevice>(
     match &node.entries {
         Entries::Interior(e) => {
             for (_, child) in e {
-                collect_blocks(dev, stats, child, out)?;
+                collect_blocks(dev, stats, child, after, out)?;
             }
         }
         Entries::Leaf(e) => {
             for (_, v) in e {
                 match v {
-                    Val::Data(Data::Clean(p)) => out.push(*p),
-                    Val::Tree(Some(t)) => collect_blocks(dev, stats, t, out)?,
+                    Val::Data(Data::Clean(p)) if p.birth_txg > after => out.push(*p),
+                    Val::Tree(Some(t)) => collect_blocks(dev, stats, t, after, out)?,
                     _ => {}
                 }
             }
@@ -926,10 +971,13 @@ fn collect_blocks<D: BlockDevice>(
     Ok(())
 }
 
-/// Frigör (vid bekräftelsen) datablocken för ett värde som ersatts eller tagits bort.
-fn retire(to_free: &mut Vec<BlockPtr>, old: Option<Val>) -> Option<Prev> {
+/// Frigör (vid bekräftelsen) datablocken för ett värde som ersatts eller tagits bort, unless
+/// they are born at or before `keep` (shared with a clone).
+fn retire(to_free: &mut Vec<BlockPtr>, keep: u64, old: Option<Val>) -> Option<Prev> {
     let old = old?;
-    if let Some(p) = old.freed() {
+    if let Some(p) = old.freed()
+        && p.birth_txg > keep
+    {
         to_free.push(p);
     }
     Some(old.prev())
@@ -1055,6 +1103,11 @@ pub struct Tree<D> {
     root: Option<Child>,
     to_free: Vec<BlockPtr>,
     stats: Reads,
+    /// Per subtree: blocks born at or before this txg may be shared with a clone and are not
+    /// freed when a change replaces them (see [`set_keep`](Self::set_keep)).
+    keep: BTreeMap<Key, u64>,
+    /// Clones to make at the next commit: (source, destination).
+    clones: Vec<(Key, Key)>,
 }
 
 impl<D: BlockDevice> Tree<D> {
@@ -1073,6 +1126,8 @@ impl<D: BlockDevice> Tree<D> {
             space,
             root: None,
             to_free: Vec::new(),
+            keep: BTreeMap::new(),
+            clones: Vec::new(),
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
@@ -1153,6 +1208,8 @@ impl<D: BlockDevice> Tree<D> {
             root,
             to_free: Vec::new(),
             stats,
+            keep: BTreeMap::new(),
+            clones: Vec::new(),
         };
         Ok((
             tree,
@@ -1230,33 +1287,170 @@ impl<D: BlockDevice> Tree<D> {
         }
     }
 
-    /// Removes the subtree at `k` and frees all its blocks at commit. Reads every node of the
-    /// subtree to find them (cost: one read per node, data blocks are not read). Nothing changes
-    /// if a read fails.
+    /// Removes the subtree at `k` and frees its blocks at commit, except those it may share
+    /// with a clone (born at or before its [`keep`](Self::set_keep) txg). Reads every node of
+    /// the subtree it frees to find them (cost: one read per node, data blocks are not read).
+    /// Nothing changes if a read fails.
     pub fn remove_subtree(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
         let k = k.into();
+        let keep = self.keep.get(&k).copied().unwrap_or(0);
         self.with_root(None, |ctx, root| {
-            let Some(top) = root.as_mut() else {
-                return Err(TreeError::NoSubtree);
-            };
-            if !ctx.is_subtree(top, k)? {
-                return Err(TreeError::NoSubtree);
-            }
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
             // Collect first: a read error then leaves everything as it was.
+            let blocks = ctx.subtree_blocks(top, k, keep)?;
+            ctx.detach(root, k)?;
+            ctx.to_free.extend(blocks);
+            Ok(())
+        })?;
+        self.keep.remove(&k);
+        Ok(())
+    }
+
+    /// Removes the subtrees at `keys`, which may share blocks with each other (clones), and
+    /// frees every block any of them holds, once. Nothing changes if a read fails or a key
+    /// holds no subtree.
+    pub fn remove_subtrees(&mut self, keys: &[Key]) -> Result<(), TreeError> {
+        self.with_root(None, |ctx, root| {
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
             let mut blocks = Vec::new();
-            get_in(&mut *ctx.dev, top, k, &mut *ctx.stats, |dev, stats, v| {
-                if let Val::Tree(Some(t)) = v {
-                    collect_blocks(dev, stats, t, &mut blocks)?;
-                }
-                Ok(())
-            })?;
-            match ctx.remove_root(root, k, true)? {
-                Some(Val::Tree(_)) => {}
-                _ => unreachable!("checked above"),
+            for &k in keys {
+                blocks.extend(ctx.subtree_blocks(top, k, 0)?);
+            }
+            let mut seen = BTreeSet::new();
+            blocks.retain(|p| seen.insert(p.addr0.block));
+            for &k in keys {
+                ctx.detach(root, k)?;
             }
             ctx.to_free.extend(blocks);
             Ok(())
+        })?;
+        for k in keys {
+            self.keep.remove(k);
+        }
+        Ok(())
+    }
+
+    /// Sets the txg at or before which blocks of the subtree at `k` may be shared with a clone
+    /// (0: none are). A change in the subtree then frees a block it replaces only if the block
+    /// is newer. [`clone_subtree`](Self::clone_subtree) sets it for both trees; the owner of
+    /// the clones sets it again after a mount and when a clone is removed.
+    pub fn set_keep(&mut self, k: impl Into<Key>, txg: u64) {
+        let k = k.into();
+        if txg == 0 {
+            self.keep.remove(&k);
+        } else {
+            self.keep.insert(k, txg);
+        }
+    }
+
+    /// The keep txg of the subtree at `k` (see [`set_keep`](Self::set_keep)).
+    pub fn keep(&self, k: impl Into<Key>) -> u64 {
+        self.keep.get(&k.into()).copied().unwrap_or(0)
+    }
+
+    /// The txg the next commit will have.
+    pub fn next_txg(&self) -> u64 {
+        self.pool.next_txg()
+    }
+
+    /// Birth txg of the root node of the subtree at `k` (`None` for an empty subtree or one
+    /// whose root has uncommitted changes).
+    pub fn subtree_birth(&mut self, k: impl Into<Key>) -> Result<Option<u64>, TreeError> {
+        self.with_root_ref(Some(k.into()), |_, _, r| {
+            Ok(match r {
+                Some(Child::Clean(p)) => Some(p.birth_txg),
+                _ => None,
+            })
         })
+    }
+
+    /// At the next commit, makes `dst` a clone of the subtree at `src` as committed then: the
+    /// same root, so every block is shared until one of them changes. Both trees then keep
+    /// (see [`set_keep`](Self::set_keep)) everything born up to that txg. Error `NoSubtree` if
+    /// `src` holds no subtree, `KeyExists` if `dst` is in use.
+    pub fn clone_subtree(
+        &mut self,
+        src: impl Into<Key>,
+        dst: impl Into<Key>,
+    ) -> Result<(), TreeError> {
+        let (src, dst) = (src.into(), dst.into());
+        if !self.has_subtree(src)? {
+            return Err(TreeError::NoSubtree);
+        }
+        let taken = self.clones.iter().any(|c| c.1 == dst || c.1 == src);
+        if taken
+            || self.with_root_ref(None, |dev, stats, r| match r {
+                None => Ok(false),
+                Some(c) => Ok(get_in(dev, c, dst, stats, |_, _, _| Ok(()))?.is_some()),
+            })?
+        {
+            return Err(TreeError::KeyExists);
+        }
+        self.clones.push((src, dst));
+        Ok(())
+    }
+
+    /// Replaces the subtree at `dst` with the committed subtree at `src` (a clone of an earlier
+    /// state of `dst`, see [`clone_subtree`](Self::clone_subtree)). Changes in `dst` since then,
+    /// committed or not, are dropped, and the blocks only they used (born after `dst`'s keep
+    /// txg) are freed at commit. Error `NotAClone` if `src` has uncommitted changes or blocks
+    /// newer than `dst` keeps: taking them over would let a later change in `dst` free a block
+    /// `src` still uses.
+    pub fn rollback_subtree(
+        &mut self,
+        dst: impl Into<Key>,
+        src: impl Into<Key>,
+    ) -> Result<(), TreeError> {
+        let (dst, src) = (dst.into(), src.into());
+        let keep = self.keep.get(&dst).copied().unwrap_or(0);
+        self.with_root(None, |ctx, root| {
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
+            let src_root = get_in(
+                &mut *ctx.dev,
+                top,
+                src,
+                &mut *ctx.stats,
+                |_, _, v| match v {
+                    Val::Tree(None) => Ok(None),
+                    Val::Tree(Some(Child::Clean(p))) if p.birth_txg <= keep => Ok(Some(*p)),
+                    Val::Tree(Some(_)) => Err(TreeError::NotAClone),
+                    _ => Err(TreeError::NoSubtree),
+                },
+            )?
+            .ok_or(TreeError::NoSubtree)?;
+            let blocks = ctx.subtree_blocks(top, dst, keep)?;
+            *ctx.subtree_slot(top, dst)? = src_root.map(Child::Clean);
+            ctx.to_free.extend(blocks);
+            Ok(())
+        })
+    }
+
+    /// Removes the clone at `k` and frees, at commit, the blocks only it uses: those born after
+    /// `after` (the txg up to which an older clone shares them) that `next` (the next newer
+    /// clone, or the tree that was cloned) does not also hold. Reads every node of both trees
+    /// born after `after`. Nothing changes if a read fails.
+    pub fn remove_clone(
+        &mut self,
+        k: impl Into<Key>,
+        after: u64,
+        next: impl Into<Key>,
+    ) -> Result<(), TreeError> {
+        let (k, next) = (k.into(), next.into());
+        self.with_root(None, |ctx, root| {
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
+            let mut blocks = ctx.subtree_blocks(top, k, after)?;
+            let shared: BTreeSet<u64> = ctx
+                .subtree_blocks(top, next, after)?
+                .iter()
+                .map(|p| p.addr0.block)
+                .collect();
+            blocks.retain(|p| !shared.contains(&p.addr0.block));
+            ctx.detach(root, k)?;
+            ctx.to_free.extend(blocks);
+            Ok(())
+        })?;
+        self.keep.remove(&k);
+        Ok(())
     }
 
     /// The subtree at `k`, with the same operations as the pool's tree. Every operation fails
@@ -1297,14 +1491,14 @@ impl<D: BlockDevice> Tree<D> {
     fn put(&mut self, sub: Option<Key>, k: Key, v: Val) -> Result<Option<Prev>, TreeError> {
         self.with_root(sub, |ctx, root| {
             let old = ctx.put_root(root, k, v)?;
-            Ok(retire(ctx.to_free, old))
+            Ok(retire(ctx.to_free, ctx.keep, old))
         })
     }
 
     fn remove_at(&mut self, sub: Option<Key>, k: Key) -> Result<Option<Prev>, TreeError> {
         self.with_root(sub, |ctx, root| {
             let old = ctx.remove_root(root, k, false)?;
-            Ok(retire(ctx.to_free, old))
+            Ok(retire(ctx.to_free, ctx.keep, old))
         })
     }
 
@@ -1390,10 +1584,12 @@ impl<D: BlockDevice> Tree<D> {
         sub: Option<Key>,
         f: impl FnOnce(&mut Ctx<'_, D>, &mut Option<Child>) -> Result<T, TreeError>,
     ) -> Result<T, TreeError> {
+        let keep = sub.and_then(|k| self.keep.get(&k).copied()).unwrap_or(0);
         let mut ctx = Ctx {
             dev: self.pool.device_unchecked(),
             to_free: &mut self.to_free,
             stats: &mut self.stats,
+            keep: 0,
         };
         match sub {
             None => f(&mut ctx, &mut self.root),
@@ -1405,6 +1601,8 @@ impl<D: BlockDevice> Tree<D> {
                     return Err(TreeError::NoSubtree);
                 }
                 let slot = ctx.subtree_slot(top, sk)?;
+                // The pool's own nodes on the path are never shared; the subtree's may be.
+                ctx.keep = keep;
                 f(&mut ctx, slot)
             }
         }
@@ -1434,6 +1632,33 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     fn commit_inner(&mut self, txg: u64) -> Result<u64, TreeError> {
+        // Clones first: the source subtree is written, and the destination gets its root.
+        let clones = core::mem::take(&mut self.clones);
+        for &(src, dst) in &clones {
+            let dev = self.pool.device_mut()?;
+            let mut ctx = Ctx {
+                dev,
+                to_free: &mut self.to_free,
+                stats: &mut self.stats,
+                keep: 0,
+            };
+            let top = self.root.as_mut().ok_or(TreeError::NoSubtree)?;
+            if !ctx.is_subtree(top, src)? {
+                return Err(TreeError::NoSubtree);
+            }
+            let ptr = match ctx.subtree_slot(top, src)? {
+                None => None,
+                Some(c) => Some(write_child(
+                    &mut *ctx.dev,
+                    &mut self.space,
+                    c,
+                    txg,
+                    &mut *ctx.stats,
+                    ObjectType::SubtreeNode,
+                )?),
+            };
+            ctx.put_root(&mut self.root, dst, Val::Tree(ptr.map(Child::Clean)))?;
+        }
         let root_ptr = match &mut self.root {
             None => None,
             Some(c) => Some(write_child(
@@ -1454,6 +1679,12 @@ impl<D: BlockDevice> Tree<D> {
         }
         let committed = self.pool.commit(root_ptr)?;
         debug_assert_eq!(committed, txg);
+        for (src, dst) in clones {
+            for k in [src, dst] {
+                let keep = self.keep.entry(k).or_insert(0);
+                *keep = (*keep).max(txg);
+            }
+        }
         // Bekräftelsen flushar efter alla tidigare skrivningar, också lagningar (DFS-012).
         self.stats.stats.repaired += core::mem::take(&mut self.stats.unflushed);
         self.space.txg_committed(txg)?;
@@ -1485,6 +1716,7 @@ impl<D: BlockDevice> Tree<D> {
                 &root,
                 &mut self.stats,
                 &mut report,
+                &mut BTreeSet::new(),
             );
             self.stats.check_all = false;
             r?;
@@ -1603,12 +1835,17 @@ fn dummy_ptr() -> BlockPtr {
     }
 }
 
+/// `seen` holds the blocks already checked: a node or data block shared by clones is read once.
 fn scrub_in<D: BlockDevice>(
     dev: &mut D,
     p: &BlockPtr,
     stats: &mut Reads,
     report: &mut ScrubReport,
+    seen: &mut BTreeSet<u64>,
 ) -> Result<(), TreeError> {
+    if !seen.insert(p.addr0.block) {
+        return Ok(());
+    }
     report.nodes += 1;
     let node = match load(dev, p, stats) {
         Ok(n) => n,
@@ -1622,16 +1859,18 @@ fn scrub_in<D: BlockDevice>(
         Entries::Interior(e) => {
             for (_, c) in e {
                 if let Child::Clean(cp) = c {
-                    scrub_in(dev, cp, stats, report)?;
+                    scrub_in(dev, cp, stats, report, seen)?;
                 }
             }
         }
         Entries::Leaf(e) => {
             for (_, v) in e {
                 if let Val::Tree(Some(Child::Clean(sp))) = v {
-                    scrub_in(dev, sp, stats, report)?;
+                    scrub_in(dev, sp, stats, report, seen)?;
                 }
-                if let Val::Data(Data::Clean(dp)) = v {
+                if let Val::Data(Data::Clean(dp)) = v
+                    && seen.insert(dp.addr0.block)
+                {
                     report.data += 1;
                     match read_data(dev, dp, stats) {
                         Ok(_) => {}

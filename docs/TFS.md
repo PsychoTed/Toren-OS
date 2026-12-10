@@ -288,6 +288,10 @@ raised to land volumes, but the extra flash wear should be removed if possible. 
 volume root pointers directly in the superblock's reserved area (it is written every commit
 anyway; room for about 29 pointers), and fewer, larger transactions. Decide before the format is
 frozen.
+* Snapshot removal cost (format v0.8): removing a snapshot reads every node of it and of the next
+newer tree that is newer than the previous snapshot, because nothing on disk records which blocks a
+snapshot alone holds. ZFS keeps per-snapshot dead lists for this. Measure with large volumes before
+deciding whether a dead list (a format change) is worth it.
 
 ## Sources
 

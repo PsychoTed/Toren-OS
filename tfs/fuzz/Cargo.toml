@@ -73,3 +73,10 @@ path = "fuzz_targets/subtree_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "snapshot_ops"
+path = "fuzz_targets/snapshot_ops.rs"
+test = false
+doc = false
+bench = false
