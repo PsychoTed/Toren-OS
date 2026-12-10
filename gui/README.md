@@ -1,6 +1,6 @@
 # Toren GUI toolkit
 
-This crate is the first headless slice of ADR-0019 and ADR-0020. It draws one
+This crate is the first toolkit slice of ADR-0019 and ADR-0020. It draws one
 window with two buttons, tracks keyboard focus and exposes the window and its
 buttons as a semantic tree. Labels use message IDs with English and Swedish text.
 The core is `no_std` with `alloc`, uses CPU rendering, and forbids unsafe code.
@@ -25,5 +25,23 @@ Release is a separate event. The headless driver controls when these events arri
 Frame identifiers stay distinct across reconnection within the same surface.
 After reconnection the application invalidates the window to request a redraw.
 
-The Linux window backend, event fuzzing and Toren IPC backend are still planned.
-The snapshot example runs on Linux and exercises the headless backend.
+## Linux window demo
+
+Install the SDL2 development package (`libsdl2-dev` on Debian or Mint), then run:
+
+```sh
+cargo run --locked --manifest-path gui/linux/Cargo.toml
+cargo run --locked --manifest-path gui/linux/Cargo.toml -- --sv
+SDL_VIDEODRIVER=offscreen cargo test --locked --manifest-path gui/linux/Cargo.toml
+```
+
+Tab and Shift+Tab move focus. Enter or Space prints the focused button's
+action to the terminal. The demo uses the same UI and buffer lifecycle as
+the headless tests, copying committed pixels into an SDL texture before
+releasing the buffer. Its presentation timestamp records the return from
+SDL's present call. SDL does not provide a scanout timestamp here.
+Minimizing suppresses drawing until the window is restored.
+
+The headless suite also generates sequences of keyboard and surface events,
+including buffer pressure and peer recovery. The Toren IPC backend and
+fuzzing of its wire format depend on the user-mode IPC interface.

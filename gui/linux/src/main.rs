@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use std::{io, time::Instant};
+
+use sdl2::{
+    event::{Event, WindowEvent},
+    keyboard::{Keycode, Mod},
+    pixels::PixelFormatEnum,
+    render::{Texture, WindowCanvas},
+};
+use toren_gui::{Demo, Key, Locale, Message, Size, Theme, headless::Headless};
+
+const WIDTH: u32 = 192;
+const HEIGHT: u32 = 80;
+
+fn main() -> io::Result<()> {
+    let locale = match std::env::args().nth(1).as_deref() {
+        None => Locale::English,
+        Some("--sv") => Locale::Swedish,
+        Some(_) => return Err(host_error("usage: toren-gui-linux [--sv]")),
+    };
+    let sdl = sdl2::init().map_err(host_error)?;
+    let video = sdl.video().map_err(host_error)?;
+    let window = video
+        .window(Message::WindowTitle.text(locale), WIDTH, HEIGHT)
+        .position_centered()
+        .build()
+        .map_err(host_error)?;
+    let mut canvas = window
+        .into_canvas()
+        .software()
+        .build()
+        .map_err(host_error)?;
+    let creator = canvas.texture_creator();
+    let mut texture = creator
+        .create_texture_streaming(PixelFormatEnum::RGBA32, WIDTH, HEIGHT)
+        .map_err(host_error)?;
+
+    let mut demo = Demo::new(locale, Theme::default());
+    let mut surface = Headless::new(Size {
+        width: WIDTH as usize,
+        height: HEIGHT as usize,
+    })
+    .map_err(gui_error)?;
+    let mut events = sdl.event_pump().map_err(host_error)?;
+    let started = Instant::now();
+    loop {
+        redraw(&mut demo, &mut surface, &mut canvas, &mut texture, started)?;
+        if !handle(events.wait_event(), &mut demo, &mut surface) {
+            return Ok(());
+        }
+    }
+}
+
+fn handle(event: Event, demo: &mut Demo, surface: &mut Headless) -> bool {
+    match event {
+        Event::Quit { .. } => return false,
+        Event::Window {
+            win_event: WindowEvent::Hidden | WindowEvent::Minimized,
+            ..
+        } => surface.set_visible(false),
+        Event::Window {
+            win_event: WindowEvent::Shown | WindowEvent::Restored,
+            ..
+        } => {
+            surface.set_visible(true);
+            demo.invalidate();
+        }
+        Event::Window {
+            win_event: WindowEvent::Exposed,
+            ..
+        } => demo.invalidate(),
+        Event::KeyDown {
+            keycode: Some(code),
+            keymod,
+            repeat: false,
+            ..
+        } => {
+            if let Some(key) = translate_key(code, keymod)
+                && let Some(action) = demo.key(key)
+            {
+                println!("{action:?}");
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn translate_key(code: Keycode, modifiers: Mod) -> Option<Key> {
+    match code {
+        Keycode::Tab if modifiers.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) => {
+            Some(Key::ShiftTab)
+        }
+        Keycode::Tab => Some(Key::Tab),
+        Keycode::Return | Keycode::KpEnter => Some(Key::Enter),
+        Keycode::Space => Some(Key::Space),
+        _ => None,
+    }
+}
+
+fn redraw(
+    demo: &mut Demo,
+    surface: &mut Headless,
+    canvas: &mut WindowCanvas,
+    texture: &mut Texture<'_>,
+    started: Instant,
+) -> io::Result<bool> {
+    if surface.draw_next().is_none() {
+        return Ok(false);
+    }
+    let Some(frame) = demo.draw(surface).map_err(gui_error)? else {
+        return Ok(false);
+    };
+    surface.signal_acquire(frame).map_err(gui_error)?;
+    let pixels = surface.pixels(frame).map_err(gui_error)?;
+    let width = WIDTH as usize;
+    let uploaded = texture
+        .with_lock(None, |bytes, pitch| {
+            for (row, pixels) in bytes
+                .chunks_exact_mut(pitch)
+                .zip(pixels.chunks_exact(width))
+            {
+                row[..width * 4].copy_from_slice(pixels.as_flattened());
+            }
+        })
+        .and_then(|()| canvas.copy(texture, None, None));
+    match uploaded {
+        Ok(()) => {
+            canvas.present();
+            let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            surface.present(frame, elapsed).map_err(gui_error)?;
+        }
+        Err(_) => {
+            surface.discard(frame).map_err(gui_error)?;
+            demo.invalidate();
+        }
+    }
+    surface.release(frame).map_err(gui_error)?;
+    uploaded.map_err(host_error)?;
+    Ok(true)
+}
+
+fn host_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+fn gui_error(error: toren_gui::Error) -> io::Error {
+    io::Error::other(format!("{error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_renders_focus_and_resumes_after_hiding() -> io::Result<()> {
+        let sdl = sdl2::init().map_err(host_error)?;
+        let video = sdl.video().map_err(host_error)?;
+        let window = video
+            .window("Toren GUI test", WIDTH, HEIGHT)
+            .build()
+            .map_err(host_error)?;
+        let window_id = window.id();
+        let mut canvas = window
+            .into_canvas()
+            .software()
+            .build()
+            .map_err(host_error)?;
+        let creator = canvas.texture_creator();
+        let mut texture = creator
+            .create_texture_streaming(PixelFormatEnum::RGBA32, WIDTH, HEIGHT)
+            .map_err(host_error)?;
+        let mut demo = Demo::new(Locale::English, Theme::default());
+        let mut surface = Headless::new(Size {
+            width: WIDTH as usize,
+            height: HEIGHT as usize,
+        })
+        .map_err(gui_error)?;
+        let started = Instant::now();
+
+        assert!(redraw(
+            &mut demo,
+            &mut surface,
+            &mut canvas,
+            &mut texture,
+            started
+        )?);
+        canvas.copy(&texture, None, None).map_err(host_error)?;
+        let initial_pixels = canvas
+            .read_pixels(None, PixelFormatEnum::RGBA32)
+            .map_err(host_error)?;
+        assert!(demo.semantic_tree().buttons[0].focused);
+        assert!(handle(
+            Event::KeyDown {
+                timestamp: 0,
+                window_id,
+                keycode: Some(Keycode::Tab),
+                scancode: None,
+                keymod: Mod::LSHIFTMOD,
+                repeat: false,
+            },
+            &mut demo,
+            &mut surface
+        ));
+        assert!(demo.semantic_tree().buttons[1].focused);
+
+        let window_event = |win_event| Event::Window {
+            timestamp: 0,
+            window_id,
+            win_event,
+        };
+        assert!(handle(
+            window_event(WindowEvent::Minimized),
+            &mut demo,
+            &mut surface
+        ));
+        assert!(!redraw(
+            &mut demo,
+            &mut surface,
+            &mut canvas,
+            &mut texture,
+            started
+        )?);
+        assert!(handle(
+            window_event(WindowEvent::Restored),
+            &mut demo,
+            &mut surface
+        ));
+        assert!(redraw(
+            &mut demo,
+            &mut surface,
+            &mut canvas,
+            &mut texture,
+            started
+        )?);
+        assert!(!redraw(
+            &mut demo,
+            &mut surface,
+            &mut canvas,
+            &mut texture,
+            started
+        )?);
+        canvas.copy(&texture, None, None).map_err(host_error)?;
+        let focused_pixels = canvas
+            .read_pixels(None, PixelFormatEnum::RGBA32)
+            .map_err(host_error)?;
+        assert_ne!(focused_pixels, initial_pixels);
+        Ok(())
+    }
+}
