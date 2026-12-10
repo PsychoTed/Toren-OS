@@ -1,413 +1,413 @@
-# Minneshantering och avbrott
+# Memory management and interrupts
 
-Första delen beskriver vad som faktiskt är byggt i v0.2. Andra delen ("Målbild") beskriver vart vi ska. Gränssnittet för pooler ska inte låsas förrän målbilden är genomtänkt.
+The first part describes what is actually built in v0.2. The second part ("Target state") describes where we are going. The interface for pools shall not be locked down until the target state is thought through.
 
-## Uppstart
+## Boot
 
-1. Limine laddar kärnan på en **slumpad adress** (KASLR). Kärnan är byggd som relokerbar
-   (static PIE) och `limine.conf` har `kaslr: yes`. Utan båda delarna blir det ingen KASLR.
-2. Egen GDT och TSS (Limines ligger i minne som ska kunna återtas).
-3. **Buddy-allokatorn** byggs från Limines minneskarta: block om 4 KiB till 4 MiB, en byte
-   metadata per sida, lediga listor lagras i de lediga sidorna själva. Block lämnas ut som ägda
-   `PhysicalBlock` och kontrolleras när de frigörs (se Fysiska block nedan).
-4. **Egna sidtabeller** byggs och laddas. Kärnan mappas sektion för sektion:
-   kod = läs + kör, konstanter = bara läs, data = läs + skriv, aldrig kör.
-   Allt RAM speglas (HHDM) som läs + skriv, aldrig kör, med 2 MiB-sidor där det går.
-   Bildbufferten mappas write-combining (via PAT). Reserverade områden (enhetsregister,
-   PCI-fönster) mappas inte i förväg, utan vid behov och okachat (`mm::map_phys`, se nedan).
-   **Alla mappningar här är obligatoriska (DOS-018):** misslyckas en (slut på minne för en
-   sidtabell, en sida redan mappad till en annan fysisk adress) stoppas uppstarten med
-   `boot_map_failed`, område, adress och fel, **innan** CR3 byts. Den enda tillåtna överlappningen
-   är två poster i minneskartan som delar en kantsida, och då bara om sidan redan pekar på samma
-   fysiska adress. Före bytet kontrolleras dessutom varje sida i kärnans sektioner mot de nya
-   tabellerna: rätt fysisk adress och exakt rätt rättigheter. Testfall `boot-map-fail` (BIOS och
-   UEFI) med felinjektion.
-5. Kärnan byter till en **egen stack med skyddssida** och fortsätter där.
-6. Heap, sedan konsolens rutnät på heapen, ACPI (MADT), APIC, timer på 100 Hz, tangentbord och
-   seriell port via avbrott.
-7. **Bootladdarens minne återtas** (0.3, `mm::reclaim_bootloader`): det kärnan behöver från Limine
-   (minneskarta, bootladdarens namn, kärnans adress) kopieras till heapen, och sedan lämnas Limines
-   sidtabeller, minneskarta och startstack till buddy-allokatorn. I QEMU med 512 MiB är det ca 2,5 MiB
-   (BIOS). Efter det stoppar `limine::Request::response` varje läsning av ett Limine-svar med en
-   panik, eftersom minnet kan ha delats ut till annat: en sådan läsning är alltid en bugg.
-   Ordningen är viktig: andra processorkärnor som startas via Limine väntar i bootladdarens minne,
-   så SMP måste starta dem före återtagningen.
+1. Limine loads the kernel at a **randomized address** (KASLR). The kernel is built as relocatable
+   (static PIE) and `limine.conf` has `kaslr: yes`. Without both parts there is no KASLR.
+2. Own GDT and TSS (Limine's reside in memory that shall be reclaimable).
+3. **The buddy allocator** is built from Limine's memory map: blocks of 4 KiB to 4 MiB, one byte
+   of metadata per page, free lists stored in the free pages themselves. Blocks are handed out as owned
+   `PhysicalBlock` and checked when freed (see Physical blocks below).
+4. **Own page tables** are built and loaded. The kernel is mapped section by section:
+   code = read + execute, constants = read-only, data = read + write, never execute.
+   All RAM is mirrored (HHDM) as read + write, never execute, with 2 MiB pages where possible.
+   The framebuffer is mapped write-combining (via PAT). Reserved regions (device registers,
+   PCI windows) are not mapped in advance, but on demand and uncached (`mm::map_phys`, see below).
+   **All mappings here are mandatory (DOS-018):** if one fails (out of memory for a
+   page table, a page already mapped to another physical address) boot halts with
+   `boot_map_failed`, region, address and error, **before** CR3 is switched. The only allowed overlap
+   is two entries in the memory map sharing an edge page, and then only if the page already points to the same
+   physical address. Before the switch, every page in the kernel's sections is also checked against the new
+   tables: right physical address and exact right permissions. Test case `boot-map-fail` (BIOS and
+   UEFI) with fault injection.
+5. The kernel switches to an **own stack with guard page** and continues there.
+6. Heap, then the console's grid on the heap, ACPI (MADT), APIC, timer at 100 Hz, keyboard and
+   serial port via interrupts.
+7. **Bootloader memory is reclaimed** (0.3, `mm::reclaim_bootloader`): what the kernel needs from Limine
+   (memory map, bootloader name, kernel address) is copied to the heap, and then Limine's
+   page tables, memory map and boot stack are handed to the buddy allocator. In QEMU with 512 MiB that is approx. 2.5 MiB
+   (BIOS). After that, `limine::Request::response` halts every read of a Limine response with a
+   panic, since the memory may have been handed out to something else: such a read is always a bug.
+   The order matters: other processor cores started via Limine wait in the bootloader's memory,
+   so SMP must start them before reclamation.
 
-## Enhetsregister och fasta fysiska områden: `map_phys` (DOS-017)
+## Device registers and fixed physical regions: `map_phys` (DOS-017)
 
-`mm::map_phys(phys, len, flags)` mappar ett fysiskt område i HHDM (ACPI-tabeller, LAPIC, I/O APIC)
-och returnerar `Result`:
+`mm::map_phys(phys, len, flags)` maps a physical region in HHDM (ACPI tables, LAPIC, I/O APIC)
+and returns `Result`:
 
-- **Befintliga mappningar kontrolleras.** En sida som redan är mappad godtas bara om den pekar på
-  samma fysiska sida, har **exakt** det begärda cacheläget, inte är körbar och har minst de begärda
-  rättigheterna. Ett okachat enhetsregister får alltså aldrig en cachebar mappning och tvärtom
-  (`Conflict`). En skrivbar mappning godtas när bara läsning begärts, eftersom RAM i HHDM alltid är
-  läs + skriv. Cacheläget avkodas ur PAT-indexet; index som kärnan aldrig använder godtas inte.
-- **Allt eller inget.** Hela området kontrolleras innan något ändras. Misslyckas sedan en mappning
-  tas de sidor som just det anropet mappat bort igen (med TLB-shootdown), och befintliga sidor rörs
-  inte. Ett eget lås (`MAP_PHYS`, före sidtabellerna i låsordningen) gör att inget annat ändrar
-  fönstret under tiden.
-- Körbart och användarläge vägras (`InvalidFlags`), liksom tomma områden, överströmning och
-  områden utanför HHDM-fönstret (`InvalidRange`).
-- Anroparna hanterar felet: en ACPI-tabell som inte kan mappas hoppas över, LAPIC och I/O APIC
-  stoppar uppstarten med tydligt besked (utan dem finns ingen timer).
-- Självtest `map_phys`: ny okachad mappning, samma igen, cachebar mot okachad (vägras),
-  konflikt mitt i ett område (inget mappas), felinjektion vid andra nya sidan (det anropet mappat
-  tas bort, befintlig sida orörd), RAM mot okachat, ogiltiga anrop.
+- **Existing mappings are checked.** A page already mapped is accepted only if it points to the
+  same physical page, has **exactly** the requested cache mode, is not executable and has at least the requested
+  permissions. An uncached device register thus never receives a cacheable mapping and vice versa
+  (`Conflict`). A writable mapping is accepted when only reading was requested, since RAM in HHDM is always
+  read + write. The cache mode is decoded from the PAT index; indices the kernel never uses are not accepted.
+- **All or nothing.** The entire region is checked before anything is changed. If a mapping then fails,
+  the pages that that specific call had mapped are unmapped again (with TLB shootdown), and existing pages are not
+  touched. A dedicated lock (`MAP_PHYS`, before page tables in lock order) ensures nothing else modifies
+  the window in the meantime.
+- Executable and user mode are rejected (`InvalidFlags`), as are empty regions, overflow and
+  regions outside the HHDM window (`InvalidRange`).
+- Callers handle the error: an ACPI table that cannot be mapped is skipped, LAPIC and I/O APIC
+  halt boot with a clear message (without them there is no timer).
+- Self-test `map_phys`: new uncached mapping, same again, cacheable against uncached (rejected),
+  conflict in the middle of a region (nothing mapped), fault injection at second new page (what that call mapped
+  is removed, existing page untouched), RAM against uncached, invalid calls.
 
-## Heap och slab-cachar (0.3)
+## Heap and slab caches (0.3)
 
-- **Heapen** (`mm::heap`) har en slumpad start i en egen del av adressrymden, en skyddssida före,
-  växer i steg om 256 KiB och nollställer allt som frigörs. Stora allokeringar (över 1 KiB) använder
-  `linked_list_allocator`. En tillväxt är allt eller inget (DOS-032): misslyckas en sida avmappas de
-  som hann mappas (med TLB-shootdown) och lämnas tillbaka, så heapens slut och de mappade sidorna
-  alltid stämmer och nästa försök kan lyckas när minnet räcker igen.
-- **Allokeringsfel i systemanrop (DOS-033).** Ett systemanrop får inte stoppa kärnan för att heapen
-  är full: allt som systemanrop allokerar görs fallibelt (`try_reserve`, `mm::try_box`) och blir
-  `NO_MEMORY`. `vec!`, `Box::new` och liknande, som avbryter vid minnesbrist, används bara där ett
-  fel ändå vore fatalt (uppstarten).
-- **Slab-cachar** (`mm::slab`) för allokeringar upp till 1 KiB, i sju storleksklasser (16 till 1024
-  byte). Varje slab är en sida om 4 KiB med ett litet huvud först och lika stora objekt efter, justerade
-  till sin storlek. Allokering och frigöring tar konstant tid. Slab-sidorna lånas från heapen, så de
-  får heapens slumpade placering och skyddssida. En helt tom slab lämnas tillbaka till heapen, utom en
-  reserv per klass. Objekt nollställs när de frigörs. `mem -v` visar klasserna.
-- En uppsättning cachar för hela systemet, skyddad av heapens lås. Per CPU kommer med SMP.
-- **Känd begränsning:** heapen lämnar aldrig tillbaka sidor till buddy-allokatorn. Självtestet
-  allokerar 2,4 MB i en `Vec`, och heapen stannar på ca 3,3 MiB efteråt. Slab-cacharna ändrar inte
-  det, eftersom det är en stor allokering. Lösningen är att stora allokeringar (t.ex. 64 KiB och mer)
-  mappas direkt med egna sidor och avmappas när de frigörs. Det görs när processer och minnestryck
-  kommer, inte i 0.3.
+- **The heap** (`mm::heap`) has a randomized start in its own part of the address space, a guard page before it,
+  grows in steps of 256 KiB and zeroes everything freed. Large allocations (over 1 KiB) use
+  `linked_list_allocator`. Growth is all or nothing (DOS-032): if a page fails, those that
+  managed to be mapped are unmapped (with TLB shootdown) and returned, so the heap's end and the mapped pages
+  always match and the next attempt can succeed when memory suffices again.
+- **Allocation failure in syscalls (DOS-033).** A syscall must not halt the kernel because the heap
+  is full: everything syscalls allocate is done fallibly (`try_reserve`, `mm::try_box`) and becomes
+  `NO_MEMORY`. `vec!`, `Box::new` and similar, which abort on out of memory, are used only where an
+  error would be fatal anyway (boot).
+- **Slab caches** (`mm::slab`) for allocations up to 1 KiB, in seven size classes (16 to 1024
+  bytes). Each slab is a 4 KiB page with a small header first and equal-sized objects after, aligned
+  to their size. Allocation and freeing take constant time. Slab pages are borrowed from the heap, so they
+  get the heap's randomized placement and guard page. A completely empty slab is returned to the heap, except one
+  reserve per class. Objects are zeroed when freed. `mem -v` displays the classes.
+- One set of caches for the entire system, protected by the heap's lock. Per-CPU comes with SMP.
+- **Known limitation:** the heap never returns pages to the buddy allocator. The self-test
+  allocates 2.4 MB in a `Vec`, and the heap stays at approx. 3.3 MiB afterward. The slab caches do not change
+  that, since it is a large allocation. The solution is that large allocations (e.g. 64 KiB and more)
+  are mapped directly with their own pages and unmapped when freed. That is done when processes and memory pressure
+  arrive, not in 0.3.
 
-## Fysiska block: ägarskap och kontroll (0.3, DOS-008)
+## Physical blocks: ownership and checking (0.3, DOS-008)
 
-- `frame::alloc_block(order)` ger ett `PhysicalBlock` (adress + storlek) som inte går att kopiera, och
-  `free_block` tar det som värde. Fel storlek eller dubbel frigöring går inte att skriva med det.
-- Där en mappning eller sidtabell äger sidan görs övergången uttrycklig: `into_raw()` lämnar ifrån
-  sig ägarskapet och `unsafe fn free_raw(phys, order)` tar tillbaka det.
-- **Kontroll vid frigöring:** metadatabyten per sida säger om sidan är början på ett allokerat block
-  (och dess storlek), inne i ett allokerat block, ledig, eller inte hanterad alls. `free_raw` kräver
-  början på ett allokerat block med exakt den storleken. Annars stoppas kärnan (`panic::bug`,
-  `frame_double_free` eller `frame_invalid`) innan de fria listorna rörs. Ingen extra metadata, men
-  varje sida i ett block skrivs när det delas ut och frigörs (högst 1024 byte för ett block om 4 MiB).
-- Det allokatorn inte kan se: att någon annan fortfarande använder en sida som frigörs korrekt.
-  Därför är `free_raw` unsafe.
-- Testas av `crash:double_free` och `crash:bad_order` (ska stoppas) och självtestet `frame_ownership`.
-- **Bootladdarens minne (DOS-022):** det finns ingen funktion som lägger till ett godtyckligt område
-  som ledigt (`add_free` är borttagen). Vid start märks varje sida som minneskartan kallar
-  bootladdarens återvinningsbara minne `RECLAIMABLE`, och `frame::reclaim_bootloader` lägger till
-  exakt de sidorna, en gång. Kärnans avbild, allokatorns metadata och reserverat minne är
-  `UNMANAGED` och kan aldrig hamna i de fria listorna. Funktionen (och `mm::reclaim_bootloader`) är
-  `unsafe`: den som anropar lovar att ingen längre använder bootladdarens minne. Självtest `reclaim`
-  (kärnans kod är `Unmanaged`, ett andra återtagande ger 0, märkningen stämmer även med parkerade
-  kärnor) och kompileringskontroller.
-- `heap` lämnar aldrig tillbaka sidor, och kärnhalvans sidtabeller frigörs aldrig: de behåller sina
-  sidor via `into_raw`. `paging::translate` läser kärnhalvans tabeller utan lås och förutsätter just
-  det (DOS-014). Användarhalvans tabeller frigörs däremot (0.4), och nås därför bara med lås, se
-  Adressrymder nedan. JIT-allokeringen rullar tillbaka halvfärdiga block i stället för att läcka dem.
+- `frame::alloc_block(order)` returns a `PhysicalBlock` (address + size) that cannot be copied, and
+  `free_block` takes it by value. Wrong size or double free cannot be written with it.
+- Where a mapping or page table owns the page, the transition is made explicit: `into_raw()` relinquishes
+  ownership and `unsafe fn free_raw(phys, order)` takes it back.
+- **Check on free:** the metadata byte per page states whether the page is the start of an allocated block
+  (and its size), inside an allocated block, free, or not managed at all. `free_raw` requires
+  the start of an allocated block with that exact size. Otherwise the kernel halts (`panic::bug`,
+  `frame_double_free` or `frame_invalid`) before the free lists are touched. No extra metadata, but
+  every page in a block is written when handed out and freed (at most 1024 bytes for a 4 MiB block).
+- What the allocator cannot see: that someone else is still using a page that is freed properly.
+  Therefore `free_raw` is unsafe.
+- Tested by `crash:double_free` and `crash:bad_order` (must halt) and the self-test `frame_ownership`.
+- **Bootloader memory (DOS-022):** there is no function that adds an arbitrary region
+  as free (`add_free` is removed). At boot, every page that the memory map calls
+  bootloader reclaimable memory is marked `RECLAIMABLE`, and `frame::reclaim_bootloader` adds
+  exactly those pages, once. The kernel's image, the allocator's metadata and reserved memory are
+  `UNMANAGED` and can never end up in the free lists. The function (and `mm::reclaim_bootloader`) is
+  `unsafe`: the caller promises that no one is using bootloader memory anymore. Self-test `reclaim`
+  (the kernel's code is `Unmanaged`, a second reclamation yields 0, marking holds even with parked
+  cores) and compile checks.
+- `heap` never returns pages, and the kernel half's page tables are never freed: they retain their
+  pages via `into_raw`. `paging::translate` reads the kernel half's tables without a lock and presupposes precisely
+  that (DOS-014). The user half's tables are freed, however (0.4), and are therefore accessed only with a lock, see
+  Address spaces below. JIT allocation rolls back half-finished blocks instead of leaking them.
 
-## Adressrymder per process (0.4)
+## Per-process address spaces (0.4)
 
-Varje process får en egen **användarhalva** (PML4-posterna 0–255, adresserna under
-`0x0000_8000_0000_0000`). **Kärnhalvan** (posterna 256–511) är gemensam: varje ny rymd kopierar
-kärnans PML4-poster en gång, och tabellerna under dem delas.
+Each process gets its own **user half** (PML4 entries 0–255, addresses below
+`0x0000_8000_0000_0000`). **The kernel half** (entries 256–511) is shared: each new space copies
+the kernel's PML4 entries once, and the tables beneath them are shared.
 
-- **Fryst kärnhalva.** Direkt efter att heapen startat skapas alla PML4-poster i kärnhalvan som
-  kärnan någonsin behöver (heap, stackar, båda JIT-vyerna, HHDM för allt RAM och de första 4 GiB),
-  och sedan skapas inga nya (`freeze_kernel_half`). Kopian i varje rymd blir alltså aldrig
-  inaktuell. En mappning som skulle behöva en ny post vägras (`KernelSlotMissing`). Kostar 2 sidor
-  (8 KiB) RAM i QEMU: JIT-vyernas tabeller skapades tidigare först vid första JIT-blocket.
-  Begränsning: enhetsregister ovanför 4 GiB och utanför RAM (t.ex. 64-bitars PCI-fönster) kan inte
-  mappas med `map_phys` förrän det behövs, och då som ett medvetet tillägg i frysningen.
-- **Egna tabeller per rymd** (`arch::paging::UserTables`), som äger sina sidor, sina tabeller och
-  sin rot, och lämnar tillbaka allt när rymden försvinner. Kärnans `map`, `unmap` och `translate`
-  vägrar eller svarar inte för användarhalvan.
-- **Lås och livslängd (ersätter antagandet i DOS-014 för användarhalvan).** Användarhalvans tabeller
-  nås bara via `mm::addrspace::AddressSpace`, med ett lås per rymd (`translate`, `map`, `unmap`), och
-  frigörs bara i `Drop` när sista `Arc` släppts. Ingen läsare kan alltså följa en pekare till en
-  tabell som frigörs samtidigt.
-- **Ingen kärna har roten laddad när den frigörs.** Schemaläggaren byter CR3 när en tråd i en annan
-  rymd tar över, markerar den nya rymden som aktiv på kärnan **före** bytet och den gamla som lämnad
-  **efter**. `Drop` stoppar kärnan (`address_space_active`) om någon kärna fortfarande är markerad.
-  Utan PCID tömmer CR3-bytet alla icke-globala TLB-poster och sidtabellscacher, så en kärna som
-  lämnat rymden har inget kvar av den. Med PCID (senare) måste det kompletteras med en tömning av
-  rymdens PCID innan tabellerna frigörs.
-- **`unmap` i en rymd:** posten tas bort under låset, sedan TLB-shootdown, och först därefter lämnas
-  sidan tillbaka. Shootdownen går till alla kärnor tills vidare; att bara skicka till kärnorna i
-  rymdens `active`-mask är en optimering för senare.
-- **W^X och adressgränser:** en sida är aldrig både skrivbar och körbar (`WriteAndExecute`), och bara
-  adresser i `0x1_0000..0x0000_8000_0000_0000` godtas (de första 64 KiB, som Linux `mmap_min_addr`,
-  är aldrig mappade). Användarsidor är aldrig globala.
-- **Fysisk W^X och användarkod (beslut):** en körbar användarsida är skrivbar för *kärnan* via HHDM,
-  som allt RAM. Det bryter inte policyn: fysisk W^X utan undantag gäller kärnans egen kod, och
-  programmet självt kan aldrig skriva i sin kod via något alias (JIT är det kontrollerade undantaget
-  med capability). Att också ta bort HHDM-aliaset för användarkod är möjligt senare (som för kärnans
-  avbild) men kräver att 2 MiB-sidor i HHDM delas upp.
-- Självtest `address_space` (fryst kärnhalva, W^X, adressgränser, uppslag med lås, `unmap`, allt
-  tillbaka efter `Drop`) och `address_space_smp` (trådar i samma rymd på varje kärna laddar rymdens
-  rot och ser kärnhalvan, rymden är inaktiv överallt när de städats bort, allt minne tillbaka).
+- **Frozen kernel half.** Immediately after the heap starts, all PML4 entries in the kernel half that
+  the kernel will ever need (heap, stacks, both JIT views, HHDM for all RAM and the first 4 GiB) are created,
+  and thereafter no new ones are created (`freeze_kernel_half`). The copy in each space thus never becomes
+  stale. A mapping that would need a new entry is rejected (`KernelSlotMissing`). Costs 2 pages
+  (8 KiB) of RAM in QEMU: the JIT views' tables were previously created only at the first JIT block.
+  Limitation: device registers above 4 GiB and outside RAM (e.g. 64-bit PCI windows) cannot be
+  mapped with `map_phys` until needed, and then as an intentional addition in the freeze.
+- **Own tables per space** (`arch::paging::UserTables`), owning their pages, their tables and
+  their root, and returning everything when the space disappears. The kernel's `map`, `unmap` and `translate`
+  reject or do not respond for the user half.
+- **Lock and lifetime (replaces the assumption in DOS-014 for the user half).** The user half's tables
+  are accessed only via `mm::addrspace::AddressSpace`, with a per-space lock (`translate`, `map`, `unmap`), and
+  are freed only in `Drop` when the last `Arc` has been dropped. No reader can thus follow a pointer to a
+  table being freed concurrently.
+- **No core has the root loaded when it is freed.** The scheduler switches CR3 when a thread in another
+  space takes over, marks the new space active on the core **before** the switch and the old one left
+  **after**. `Drop` halts the kernel (`address_space_active`) if any core is still marked.
+  Without PCID, the CR3 switch flushes all non-global TLB entries and page table caches, so a core that has
+  left the space has nothing left of it. With PCID (later) that must be supplemented with a flush of
+  the space's PCID before the tables are freed.
+- **`unmap` in a space:** the entry is removed under the lock, then TLB shootdown, and only after that is
+  the page returned. The shootdown goes to all cores for now; sending only to the cores in
+  the space's `active` mask is an optimization for later.
+- **W^X and address limits:** a page is never both writable and executable (`WriteAndExecute`), and only
+  addresses in `0x1_0000..0x0000_8000_0000_0000` are accepted (the first 64 KiB, like Linux `mmap_min_addr`,
+  are never mapped). User pages are never global.
+- **Physical W^X and user code (decision):** an executable user page is writable to *the kernel* via HHDM,
+  like all RAM. That does not violate the policy: physical W^X without exception applies to the kernel's own code, and
+  the program itself can never write to its code via any alias (JIT is the controlled exception
+  with capability). Removing the HHDM alias for user code as well is possible later (as for the kernel's
+  image) but requires splitting 2 MiB pages in HHDM.
+- Self-test `address_space` (frozen kernel half, W^X, address limits, lookup with lock, `unmap`, everything
+  returned after `Drop`) and `address_space_smp` (threads in the same space on each core load the space's
+  root and see the kernel half, the space is inactive everywhere once they are cleaned up, all memory returned).
 
-## Kärnstackar (0.3)
+## Kernel stacks (0.3)
 
-`mm::stack` delar ut kärnstackar (trådar, kärnans huvudstack, IST-stackarna för dubbelfel, NMI och
-maskinkontroll).
+`mm::stack` hands out kernel stacks (threads, the kernel's main stack, the IST stacks for double fault, NMI and
+machine check).
 
-- **Platser med fast gräns:** högst 128 stackar samtidigt, högst 32 sidor (128 KiB) per stack. Varje
-  stack har en egen plats om 256 KiB i ett område på 32 MiB med slumpad start. Stacken ligger överst
-  i sin plats och resten av platsen under den är alltid omappad, så skyddsområdet under en stack är
-  minst 128 KiB.
-- **Återanvändning:** en frigjord plats markeras ledig i en bitkarta och delas ut igen, lägsta lediga
-  först. Sidorna avmappas innan platsen markeras ledig.
-- **Fel i stället för panik:** `alloc` returnerar `Result`. Kapaciteten kontrolleras innan något
-  ändras (`Full`), fel storlek vägras (`BadSize`), och misslyckas en sidallokering eller mappning
-  halvvägs rullas de mappade sidorna tillbaka (`OutOfMemory`). Tillståndet är då detsamma som före
-  anropet. `sched::spawn` skickar felet vidare till den som anropar.
-- **Ägarskap i typen:** `alloc` ger ett `KernelStack` som inte går att kopiera eller klona, och
-  `free` tar det som värde. Dubbel frigöring och frigöring av en godtycklig adress går alltså inte
-  att skriva. Stackar som ska finnas kvar (huvudstacken, IST) görs permanenta med `leak`.
-- **Det typen inte vet:** vilken stack en CPU står på. Schemaläggaren lämnar en tråds stack till
-  `free` först när tråden är död och inte är den som kör (`sched::reap`). Med SMP kompletteras det med
-  en kontroll av att ingen kärna kör tråden (steg 5).
-- Låsordning: stackarnas lås tas före sidtabellerna och sidallokatorn, aldrig tvärtom.
-- Självtestet `stacks` fyller alla platser och försöker en gång till, skapar och frigör 200 gånger
-  (samma plats, alla sidor tillbaka), simulerar ett fel på tredje sidan, och kontrollerar storleks-
-  gränserna och skyddsområdet.
+- **Slots with fixed limit:** at most 128 stacks simultaneously, at most 32 pages (128 KiB) per stack. Each
+  stack has its own 256 KiB slot in a 32 MiB region with randomized start. The stack sits at the top
+  of its slot and the rest of the slot below it is always unmapped, so the guard region below a stack is
+  at least 128 KiB.
+- **Reuse:** a freed slot is marked free in a bitmap and handed out again, lowest free
+  first. Pages are unmapped before the slot is marked free.
+- **Errors instead of panic:** `alloc` returns `Result`. Capacity is checked before anything
+  is changed (`Full`), wrong size is rejected (`BadSize`), and if a page allocation or mapping fails
+  mid-way the mapped pages are rolled back (`OutOfMemory`). State is then the same as before
+  the call. `sched::spawn` forwards the error to the caller.
+- **Ownership in the type:** `alloc` returns a `KernelStack` that cannot be copied or cloned, and
+  `free` takes it by value. Double free and freeing an arbitrary address thus cannot
+  be written. Stacks that shall remain (main stack, IST) are made permanent with `leak`.
+- **What the type does not know:** which stack a CPU is on. The scheduler hands a thread's stack to
+  `free` only once the thread is dead and not the one running (`sched::reap`). With SMP this is supplemented with
+  a check that no core is running the thread (step 5).
+- Lock order: the stacks' lock is taken before page tables and page allocator, never the reverse.
+- The self-test `stacks` fills all slots and tries once more, creates and frees 200 times
+  (same slot, all pages returned), simulates a fault on the third page, and checks the size
+  limits and guard region.
 
-## Per kärna (0.3, SMP)
+## Per core (0.3, SMP)
 
-Varje extra kärna kostar ca 66 KiB RAM (mätt, `ram_per_cpu_kib`; 0.3: ca 36 KiB): startstack 16 KiB
-(blir kärnans tomgångstråd), tre IST-stackar à 16 KiB (dubbelfel, NMI och maskinkontroll, sedan 0.4
-steg 2, DOS-025), egen GDT och TSS på heapen och en post i den statiska per-CPU-tabellen. NMI och #MC
-får egna stackar för att de kan komma var som helst, även i systemanropets första och sista
-instruktioner när `rsp` fortfarande är användarens. Stackarna görs permanenta (`KernelStack::leak`), eftersom kärnan aldrig stängs av.
-En kärntråd kostar ca 16,5 KiB (`ram_per_thread_b`): 16 KiB stack plus trådens closure. Trådtabellen
-(128 platser) allokeras en gång vid start.
+Each extra core costs approx. 66 KiB RAM (measured, `ram_per_cpu_kib`; 0.3: approx. 36 KiB): boot stack 16 KiB
+(becomes the core's idle thread), three IST stacks of 16 KiB each (double fault, NMI and machine check, since 0.4
+step 2, DOS-025), own GDT and TSS on the heap and an entry in the static per-CPU table. NMI and #MC
+get dedicated stacks because they can arrive anywhere, even in the syscall's first and last
+instructions when `rsp` is still the user's. The stacks are made permanent (`KernelStack::leak`), since the kernel never shuts down.
+A kernel thread costs approx. 16.5 KiB (`ram_per_thread_b`): 16 KiB stack plus the thread's closure. The thread table
+(128 slots) is allocated once at boot.
 
-## Konsolens minne
+## Console memory
 
-Fram till 0.3 var konsolens teckenrutnät en statisk tabell för 240x100 tecken, 8 byte per tecken:
-188 KiB i kärnans avbild oavsett skärm. Nu allokeras rutnätet på heapen i exakt skärmens storlek, med
-tecken och färg packade i 4 byte (1280x800 i QEMU: 158x36 tecken = 22 KiB). Kärnans avbild krympte
-från 364 till 188 KiB.
+Up to 0.3, the console's character grid was a static table for 240x100 characters, 8 bytes per character:
+188 KiB in the kernel's image regardless of display. Now the grid is allocated on the heap in the exact size of the display, with
+character and color packed into 4 bytes (1280x800 in QEMU: 158x36 characters = 22 KiB). The kernel's image shrank
+from 364 to 188 KiB.
 
-## Säkerhet i minnet
+## Security in memory
 
-| Skydd | Läge | Kontrolleras av |
+| Protection | Status | Checked by |
 |---|---|---|
-| Virtuell W^X: ingen mappning både skrivbar och körbar | `map()` vägrar, och `audit()` går igenom alla tabeller | `selftest`, `security`, `crash wx` |
-| Fysisk W^X: ingen körbar fysisk sida skrivbar via något alias | kärnans avbild speglas bara läsbart i HHDM, och `audit()` jämför alla skrivbara mappningar mot alla körbara fysiska sidor | `selftest`, `security`, `crash hhdm` |
-| NX på all data, heap och stack | på | `crash nx` |
-| WP: skrivskydd gäller även kärnan | på | `crash wx` |
-| SMEP, SMAP, UMIP | på om CPU:n har dem (`-cpu max` i QEMU). Kärnan rör aldrig användarminne direkt | `security`, `crash smap`, `crash smep` |
-| Program i användarläge kan inte stoppa kärnan | undantag i ring 3 avslutar processen (`USER_FAULT`); grindarna i IDT:n har DPL 0; ingen I/O-bitmapp | `selftest` (user_faults) |
-| KASLR för kärnan, slumpad start för heap, stackar och JIT | på (RDRAND om det finns, annars TSC, som är svagt) | `security` |
-| Skyddssidor under varje stack (minst 128 KiB omappat) och före heapen | på. Stackspill ger dubbelfel på en egen IST-stack med tydligt besked | `crash stack` |
-| Första 4 KiB (och hela nedre halvan) omappad | på | `crash null` |
-| Nollställning: sidor när de lämnas ut, heap och slab-objekt när de frigörs | på | `selftest` |
-| Inga läsningar av bootladdarens minne efter återtagningen | `Request::response` ger panik | `selftest` (reclaim) |
+| Virtual W^X: no mapping both writable and executable | `map()` rejects, and `audit()` walks all tables | `selftest`, `security`, `crash wx` |
+| Physical W^X: no executable physical page writable via any alias | the kernel's image is mirrored read-only in HHDM, and `audit()` compares all writable mappings against all executable physical pages | `selftest`, `security`, `crash hhdm` |
+| NX on all data, heap and stack | on | `crash nx` |
+| WP: write protection applies to the kernel too | on | `crash wx` |
+| SMEP, SMAP, UMIP | on if the CPU has them (`-cpu max` in QEMU). The kernel never touches user memory directly | `security`, `crash smap`, `crash smep` |
+| User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
+| KASLR for the kernel, randomized start for heap, stacks and JIT | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
+| Guard pages below every stack (at least 128 KiB unmapped) and before the heap | on. Stack overflow causes double fault on a dedicated IST stack with clear message | `crash stack` |
+| First 4 KiB (and entire lower half) unmapped | on | `crash null` |
+| Zeroing: pages when handed out, heap and slab objects when freed | on | `selftest` |
+| No reads of bootloader memory after reclamation | `Request::response` panics | `selftest` (reclaim) |
 
-## Tre nivåer av W^X (ADR-0015)
+## Three levels of W^X (ADR-0015)
 
-| Nivå | Definition | Gäller |
+| Level | Definition | Applies |
 |---|---|---|
-| Virtuell W^X | Ingen enskild mappning är både skrivbar och körbar. | Överallt. |
-| Fysisk W^X | Ingen fysisk sida är körbar via en adress och skrivbar via en annan. | Kärnan, utan undantag. |
-| Kontrollerat JIT-undantag | Samma fysiska sida har en skrivbar och en körbar vy. | Bara program med JIT-capability i användarläge. |
+| Virtual W^X | No single mapping is both writable and executable. | Everywhere. |
+| Physical W^X | No physical page is executable via one address and writable via another. | The kernel, without exception. |
+| Controlled JIT exception | The same physical page has a writable and an executable view. | Only programs with JIT capability in user mode. |
 
-**Rättelse:** v0.2 hade bara virtuell W^X. Kärnkoden mappades läs + kör, men allt RAM, även kärnans
-egen avbild, speglades läs + skriv via HHDM. Alla 14 kodsidor var alltså skrivbara via sitt
-HHDM-alias, och `crash hhdm` kunde skriva i kärnkoden utan att något stoppade det. Felet hittades
-efter en extern granskning. Nu speglas kärnans avbild bara läsbart, och `security` visar både den
-virtuella och den fysiska granskningen. Kärnans JIT-test frigör sitt minne direkt, så vid normal
-körning är antalet JIT-alias 0.
+**Correction:** v0.2 had only virtual W^X. Kernel code was mapped read + execute, but all RAM, even the kernel's
+own image, was mirrored read + write via HHDM. All 14 code pages were thus writable via their
+HHDM alias, and `crash hhdm` could write into kernel code without anything stopping it. The bug was found
+after an external review. Now the kernel's image is mirrored read-only, and `security` displays both the
+virtual and physical audits. The kernel's JIT test frees its memory immediately, so during normal
+execution the number of JIT aliases is 0.
 
-## W^X och kompatibilitet (JIT, emulatorer, Wine)
+## W^X and compatibility (JIT, emulators, Wine)
 
-John lät mig välja policy, med villkoret att den inte ger djupa kompatibilitetsproblem senare.
-Så här ser den ut:
+John let me choose policy, on the condition that it does not cause deep compatibility issues later.
+Here is how it looks:
 
-1. **I kärnan: fysisk W^X utan undantag.** Ingen kärnkod behöver vara skrivbar, varken på sin egen adress
-   eller via något alias.
-2. **JIT (emulatorer, JavaScript, WebAssembly, .NET, Javas HotSpot): dubbelmappning.** Samma fysiska
-   minne mappas två gånger: en skrivbar vy och en körbar vy, på olika adresser. Det finns redan
-   (`mm::jit`) och testas av `selftest`, som skriver maskinkod via den ena vyn och kör den via den
-   andra. .NET (sedan version 7) använder dubbelmappning som standard. Det andra W^X-kompatibla
-   sättet, att växla en sida mellan skrivbar och körbar (som Firefox gör), är också tillåtet, eftersom
-   sidan aldrig är både och samtidigt. Stora JIT-motorer klarar redan det ena eller andra, eftersom
-   macOS på Apple Silicon (MAP_JIT) och OpenBSD kräver det. Att få skapa JIT-minne blir en
-   capability, som på macOS där en app behöver ett tillstånd för MAP_JIT.
-   Gränser (DOS-013): ett block är 1 till 16384 sidor (64 MiB), alla block ligger inom de första
-   256 GiB av JIT-platserna, beräkningarna är kontrollerade mot överströmning, och ett försök som
-   misslyckas mappar inget och lämnar tillbaka sitt adressutrymme om inget annat block tagits efter.
-   Självtest `jit_limits`.
-   **Ägarskap (DOS-016):** `JitBlock` har privata fält och skapas bara av `jit::alloc`, så säker kod
-   kan inte förfalska ett block med godtycklig adress eller längd och få `write` eller frigöringen att
-   röra annat minne. Blocket går inte att kopiera eller klona, är varken `Send` eller `Sync`, och
-   frigörs när det släpps (`Drop`). Den körbara vyn tas bort först, och varje sida glöms av alla
-   kärnors TLB:er (`unmap` väntar på bekräftelse) innan den lämnas tillbaka: ingen kärna kan hämta
-   instruktioner ur en sida som delats ut igen. Kod som fortfarande kör i blocket får sidfel; att
-   anropa koden är `unsafe` och den som gör det lovar att blocket lever under anropet. Självtest
-   `jit_ownership`, kompileringskontroller i `tests/compile_fail.sh`.
-   **Samtidighet (DOS-026):** `write` tar `&mut self`, så två skrivningar i samma block kan aldrig
-   överlappa: det följer av lånereglerna och gäller även om blocket en dag skulle bli `Sync`. Att
-   köra kod i blocket medan samma intervall skrivs om går bara via `rx_ptr` och ett `unsafe`-anrop,
-   och den som anropar lovar att ingen kärna kör i intervallet som skrivs (som för all
-   självmodifierande kod). Kompileringskontroller: blocket är inte `Sync`, och `write` går inte att
-   anropa genom en delad referens eller medan en annan referens lever.
-3. **Äldre program som kräver riktigt RWX-minne** (vissa Windows-program via Wine, gamla JIT:ar som
-   anropar `mprotect(RWX)`): en uttrycklig capability per program, ungefär som OpenBSD:s `wxallowed`
-   och macOS tillstånd för osignerat körbart minne. Den syns för användaren och ges aldrig som
-   standard. Program som redan fungerar på härdade Linux-system (PaX MPROTECT, SELinux som nekar
-   `execmem`) och OpenBSD fungerar utan den.
-4. **ARM:** efter att kod skrivits måste instruktionscachen synkas (`arch::sync_icache`). Det är på
-   plats i gränssnittet och görs när aarch64-porten kommer.
+1. **In the kernel: physical W^X without exception.** No kernel code needs to be writable, neither at its own address
+   nor via any alias.
+2. **JIT (emulators, JavaScript, WebAssembly, .NET, Java's HotSpot): double mapping.** The same physical
+   memory is mapped twice: one writable view and one executable view, at different addresses. This already exists
+   (`mm::jit`) and is tested by `selftest`, which writes machine code via one view and executes it via the
+   other. .NET (since version 7) uses double mapping by default. The other W^X-compatible
+   way, toggling a page between writable and executable (as Firefox does), is also allowed, since
+   the page is never both at the same time. Major JIT engines already support one or the other, because
+   macOS on Apple Silicon (MAP_JIT) and OpenBSD require it. Being allowed to create JIT memory becomes a
+   capability, like on macOS where an app needs an entitlement for MAP_JIT.
+   Limits (DOS-013): a block is 1 to 16384 pages (64 MiB), all blocks lie within the first
+   256 GiB of JIT slots, calculations are checked against overflow, and an attempt that
+   fails maps nothing and returns its address space if no other block was taken afterward.
+   Self-test `jit_limits`.
+   **Ownership (DOS-016):** `JitBlock` has private fields and is created only by `jit::alloc`, so safe code
+   cannot forge a block with arbitrary address or length and make `write` or freeing
+   touch other memory. The block cannot be copied or cloned, is neither `Send` nor `Sync`, and
+   is freed when dropped (`Drop`). The executable view is removed first, and every page is forgotten by all
+   cores' TLBs (`unmap` waits for confirmation) before being returned: no core can fetch
+   instructions from a page that has been handed out again. Code still running in the block gets a page fault;
+   calling the code is `unsafe` and the caller promises that the block lives during the call. Self-test
+   `jit_ownership`, compile checks in `tests/compile_fail.sh`.
+   **Concurrency (DOS-026):** `write` takes `&mut self`, so two writes in the same block can never
+   overlap: that follows from the borrowing rules and holds even if the block should one day become `Sync`.
+   Executing code in the block while the same interval is rewritten is possible only via `rx_ptr` and an `unsafe` call,
+   and the caller promises that no core is executing in the interval being written (as for all
+   self-modifying code). Compile checks: the block is not `Sync`, and `write` cannot be
+   called through a shared reference or while another reference is alive.
+3. **Older programs requiring true RWX memory** (certain Windows programs via Wine, old JITs that
+   call `mprotect(RWX)`): an explicit per-program capability, roughly like OpenBSD's `wxallowed`
+   and macOS's entitlement for unsigned executable memory. It is visible to the user and is never granted by
+   default. Programs that already work on hardened Linux systems (PaX MPROTECT, SELinux denying
+   `execmem`) and OpenBSD work without it.
+4. **ARM:** after code has been written, the instruction cache must be synced (`arch::sync_icache`). This is in
+   place in the interface and is implemented when the aarch64 port arrives.
 
-Slutsats: W^X stänger ingen dörr. Det värsta fallet (äldre RWX-program) får en synlig undantagsväg
-per program i stället för att hela systemet blir svagare.
+Conclusion: W^X closes no doors. The worst case (older RWX programs) gets a visible exception path
+per program instead of the entire system becoming weaker.
 
-## Minnespooler
+## Memory pools
 
-`pools` visar systemminnet och bildbufferten med egenskaper (cpu-synligt, enhetslokalt,
-sammanhängande, write-combining). Bara systempoolen har en allokator än. Grafikdrivrutiner lägger
-till VRAM-pooler senare, och program kommer att fråga efter egenskaper, inte efter hårdvara.
+`pools` displays system memory and the framebuffer with properties (cpu-visible, device-local,
+contiguous, write-combining). Only the system pool has an allocator yet. Graphics drivers add
+VRAM pools later, and programs will ask for properties, not for hardware.
 
-## Inte byggt än (medvetet)
+## Not built yet (intentionally)
 
-- **IOMMU:** `security` visar om maskinen har en (ACPI-tabellerna DMAR/IVRS). Den används först när
-  drivrutiner flyttar ut till användarläge (v0.6). QEMU: `-device intel-iommu`.
-- **Minneskryptering (AMD SME/SEV, Intel TME):** `security` visar om CPU:n stöder det. SME kräver att
-  firmware slagit på det och en C-bit i varje sidtabellspost. TME slås på i firmware och är då
-  osynligt för OS:et.
-- **Komprimerat minne (zram-liknande)** i stället för swap: kommer med processer och minnestryck.
-  Ingen swap till disk alls som standard (läcker data och sliter SD-kort).
-- **Slab-cachar per CPU** och **flera kärnor** (resten av 0.3).
-- **Pekarautentisering och minnestaggning** (ARM PAC/MTE) finns inte i Pi 5:s Cortex-A76.
+- **IOMMU:** `security` displays whether the machine has one (ACPI tables DMAR/IVRS). It is used only when
+  drivers move out to user mode (v0.6). QEMU: `-device intel-iommu`.
+- **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
+  firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
+  invisible to the OS.
+- **Compressed memory (zram-like)** instead of swap: arrives with processes and memory pressure.
+  No swap to disk at all by default (leaks data and wears out SD cards).
+- **Per-CPU slab caches** and **multiple cores** (rest of 0.3).
+- **Pointer authentication and memory tagging** (ARM PAC/MTE) do not exist in Pi 5's Cortex-A76.
 
-## Avbrott
+## Interrupts
 
-- Gamla 8259-PIC:en flyttas undan och stängs av. Local APIC och I/O APIC tar över.
-- Timern kalibreras mot PIT och tickar 100 gånger per sekund (`uptime`, `sleep`).
-- Tangentbord och seriell port ger avbrott. Avbrottshanteraren lägger bara bytes i en låsfri
-  ringbuffert, den skriver aldrig till skärmen och allokerar aldrig minne.
-- När skalet väntar på en tangent sover processorn (`hlt`). I v0.1 snurrade den på 100 %.
-  Uppmätt i QEMU: ungefär 1 % av en kärna när systemet står still.
+- The old 8259 PIC is remapped away and disabled. Local APIC and I/O APIC take over.
+- The timer is calibrated against PIT and ticks 100 times per second (`uptime`, `sleep`).
+- Keyboard and serial port generate interrupts. The interrupt handler only puts bytes into a lock-free
+  ring buffer, it never writes to the screen and never allocates memory.
+- When the shell waits for a key, the processor sleeps (`hlt`). In v0.1 it spun at 100%.
+  Measured in QEMU: roughly 1% of one core when the system is idle.
 
 ---
 
-# Målbild
+# Target state
 
-## Hur hårdvaran ser ut
+## What the hardware looks like
 
-| Hårdvara | Minnesmodell |
+| Hardware | Memory model |
 |---|---|
-| Stationär PC med grafikkort | RAM + separat VRAM över PCIe. CPU når VRAM via ett fönster (BAR), kopiering med DMA |
-| Integrerad grafik (Intel, AMD APU) | Delat systemminne |
-| Raspberry Pi 5 | Delat LPDDR4X mellan CPU och VideoCore VII. Linux reserverar ett sammanhängande område (CMA) för bildskärm och kamera |
+| Desktop PC with graphics card | RAM + separate VRAM over PCIe. CPU reaches VRAM via a window (BAR), copying with DMA |
+| Integrated graphics (Intel, AMD APU) | Shared system memory |
+| Raspberry Pi 5 | Shared LPDDR4X between CPU and VideoCore VII. Linux reserves a contiguous region (CMA) for display and camera |
 | Apple Silicon | Unified memory |
-| Flerprocessorsystem | NUMA: minne närmare vissa kärnor |
-| Framtida acceleratorer (NPU m.fl.) | Potentiellt flera specialiserade pooler |
+| Multi-processor systems | NUMA: memory closer to certain cores |
+| Future accelerators (NPU, etc.) | Potentially multiple specialized pools |
 
-## Minnespooler med egenskaper
+## Memory pools with properties
 
-Program och drivrutiner frågar efter **egenskaper**, aldrig efter hårdvarutyp. Samma idé som Vulkans
-memory heaps/types. I v0.2 har `Pool` fälten `kind`, `base`, `size`, `flags`. Målbilden är bredare, och
-**gränssnittet ska kunna beskriva allt nedan även om bara en del används till en början**:
+Programs and drivers ask for **properties**, never for hardware type. Same idea as Vulkan's
+memory heaps/types. In v0.2 `Pool` has the fields `kind`, `base`, `size`, `flags`. The target state is broader, and
+**the interface shall be able to describe everything below even if only part is used initially**:
 
-| Egenskap | Exempel |
+| Property | Example |
 |---|---|
-| Storlek, fritt | |
-| Synlighet per enhet | CPU, GPU, NPU, en viss PCIe-enhet: vilka kan läsa/skriva området, och via vilken väg |
-| Enhetslokal | VRAM är lokalt för GPU:n |
-| Sammanhängande | Krävs av enheter utan IOMMU (t.ex. delar av Pi 5:s bildskärm) |
-| Koherent | Behöver cachen tömmas manuellt eller inte |
-| Cachebar / write-combining | Bildbuffertar är write-combining |
-| DMA-adresserbarhet | Vilket adressintervall en enhet kan nå (vissa enheter bara 32 bitar) |
-| Åtkomstkostnad | Relativ latens från en viss CPU/enhet (NUMA-avstånd, PCIe) |
-| Bandbredd | Ungefärlig, för att välja rätt pool för stora buffertar |
-| NUMA-nod | |
+| Size, free | |
+| Visibility per device | CPU, GPU, NPU, a specific PCIe device: which can read/write the region, and via which path |
+| Device-local | VRAM is local to the GPU |
+| Contiguous | Required by devices without IOMMU (e.g. parts of Pi 5's display) |
+| Coherent | Does the cache need to be flushed manually or not |
+| Cacheable / write-combining | Framebuffers are write-combining |
+| DMA addressability | Which address range a device can reach (some devices only 32 bits) |
+| Access cost | Relative latency from a specific CPU/device (NUMA distance, PCIe) |
+| Bandwidth | Approximate, for choosing the right pool for large buffers |
+| NUMA node | |
 
-Förfrågan blir t.ex. "CPU-skrivbar, GPU-läsbar, helst enhetslokal, under 4 GiB för DMA". Allokeraren
-väljer pool. Öppen fråga: hur uttrycks "helst" (krav kontra önskemål) i ABI:t.
+The request becomes e.g. "CPU-writable, GPU-readable, preferably device-local, under 4 GiB for DMA". The allocator
+chooses pool. Open question: how is "preferably" (requirement vs. preference) expressed in the ABI.
 
-## Effektivitet
+## Efficiency
 
-- **Allokerare:** buddy för sidor och slab-cachar för små objekt (finns), per CPU med SMP.
-- **Nollkopiering:** delat minne mellan processer är en capability. Bildbuffert, filcache och
-  nätverkspaket lämnas vidare utan kopiering. Det är det som gör IPC i en mikrokärna snabb nog
-  (se [IPC.md](IPC.md)).
-- **Stora sidor** (2 MiB, finns för HHDM) för kärnan och stora buffertar.
-- **Ingen `fork()` i eget API**, `spawn()` i stället. `fork` tvingar fram överbokning och OOM-killer.
-  Linux-lagret emulerar `fork` (se [COMPATIBILITY.md](COMPATIBILITY.md)).
-- **Strikt minnesbokföring som standard** via minnesbudget-capabilities: ett program som fått minne har
-  fått det på riktigt. Nackdel: lite mer reserverat än använt. Undantag kan behövas för Linux-lagret.
-- **Komprimerat minne** i stället för swap till disk.
-- **Signal om minnestryck** så att program kan släppa cachar innan något måste stoppas.
+- **Allocators:** buddy for pages and slab caches for small objects (exists), per CPU with SMP.
+- **Zero-copy:** shared memory between processes is a capability. Framebuffer, file cache and
+  network packets are passed along without copying. That is what makes IPC in a microkernel fast enough
+  (see [IPC.md](IPC.md)).
+- **Large pages** (2 MiB, exists for HHDM) for the kernel and large buffers.
+- **No `fork()` in native API**, `spawn()` instead. `fork` forces overcommit and OOM killer.
+  The Linux layer emulates `fork` (see [COMPATIBILITY.md](COMPATIBILITY.md)).
+- **Strict memory accounting by default** via memory budget capabilities: a program granted memory has
+  received it for real. Trade-off: slightly more reserved than used. Exceptions may be needed for the Linux layer.
+- **Compressed memory** instead of swap to disk.
+- **Memory pressure signal** so that programs can release caches before anything must be stopped.
 
-## Säkerhet (målbild utöver det som finns)
+## Security (target state beyond what exists)
 
-- ASLR för processer, skyddssidor runt trådstackar i användarläge.
-- CET skuggstack på x86 där den finns. ARM: PAN/PXN. Cortex-A76 (Pi 5) saknar PAC, BTI och MTE.
-- `unsafe` bara i listade och granskade moduler (K5 i SECURITY_MODEL.md). Rust tar bort den största
-  buggklassen (ungefär 70 % av allvarliga säkerhetsbuggar i Chromium är minnesfel [1]) men är inget
-  bevis.
+- ASLR for processes, guard pages around user-mode thread stacks.
+- CET shadow stack on x86 where available. ARM: PAN/PXN. Cortex-A76 (Pi 5) lacks PAC, BTI and MTE.
+- `unsafe` only in listed and audited modules (K5 in SECURITY_MODEL.md). Rust eliminates the largest
+  bug class (roughly 70% of serious security bugs in Chromium are memory errors [1]) but is not a
+  proof.
 
-## DMA-buffertar: ägande och livscykel (inför drivrutiner i användarläge)
+## DMA buffers: ownership and lifecycle (ahead of user-mode drivers)
 
-Plan, inte byggt. Gäller från drivrutiner i användarläge och IOMMU (se ROADMAP). Återkallelse av
-DMA-capabilities står i [CAPABILITIES.md](CAPABILITIES.md). Det här avsnittet beskriver bufferten själv.
+Plan, not built. Applies from user-mode drivers and IOMMU (see ROADMAP). Revocation of
+DMA capabilities is stated in [CAPABILITIES.md](CAPABILITIES.md). This section describes the buffer itself.
 
-**Ägande:** en DMA-buffert är ett minnesobjekt med exakt en ägande capability. Ägaren är drivrutinen
-som fick den. Bufferten mappas bara in i den drivrutinens IOMMU-domän, aldrig i en annan enhets domän
-utan en uttrycklig capability. Kärnans eget minne och sidor med nycklar mappas aldrig in i någon
-enhetsdomän.
+**Ownership:** a DMA buffer is a memory object with exactly one owning capability. The owner is the driver
+that received it. The buffer is mapped only into that driver's IOMMU domain, never into another device's domain
+without an explicit capability. The kernel's own memory and pages with keys are never mapped into any
+device domain.
 
-**Livscykel:**
+**Lifecycle:**
 
-| Steg | Vad som gäller |
+| Step | What applies |
 |---|---|
-| 1. Allokering | Hela sidor ur en pool med rätt DMA-adresserbarhet. Nollställda (K3) |
-| 2. Mappning | In i drivrutinens IOMMU-domän, bara buffertens egna sidor, med minsta rättighet (bara läs eller bara skriv om det räcker) |
-| 3. Användning | Enheten läser eller skriver via sin I/O-adress. Drivrutinen och eventuellt ett program delar bufferten via capabilities |
-| 4. Avmappning | Mappningen tas bort i IOMMU och IOTLB (och enhetens egna översättningscacher vid ATS) töms. **Kärnan väntar tills tömningen är bekräftad** |
-| 5. Nollställning | Bufferten nollställs om den kan ha innehållit klartext |
-| 6. Återlämning | Först nu får sidorna återanvändas eller lämnas ut till någon annan |
+| 1. Allocation | Whole pages from a pool with the right DMA addressability. Zeroed (K3) |
+| 2. Mapping | Into the driver's IOMMU domain, only the buffer's own pages, with least privilege (read-only or write-only if sufficient) |
+| 3. Use | The device reads or writes via its I/O address. The driver and possibly a program share the buffer via capabilities |
+| 4. Unmapping | The mapping is removed in IOMMU and IOTLB (and the device's own translation caches if ATS is used) is flushed. **The kernel waits until the flush is confirmed** |
+| 5. Zeroing | The buffer is zeroed if it may have contained plaintext |
+| 6. Return | Only now may the pages be reused or handed out to anyone else |
 
-**Regler:**
+**Rules:**
 
-- **Ingen återanvändning före bekräftad avmappning.** Fördröjd tömning av IOTLB (som Linux "lazy"-läge)
-  är inte tillåten för sidor som byter ägare, eftersom enheten under tiden kan nå minne som redan har en
-  ny ägare. Thunderclap (NDSS 2019) visade att just sådana luckor och delade sidor räckte för att läsa
-  data trots IOMMU [2].
-- **Inga delade sidor:** en buffert upptar hela sidor. En enhet som får åtkomst till en sida ser allt
-  på den, så annan data får inte ligga på samma sida.
-- **Kraschad drivrutin:** enheten kan fortfarande ha I/O i gång. Kärnan stänger av enhetens
-  bussmasterfunktion eller låter IOMMU-domänen blockera all åtkomst innan buffertarna går igenom steg 4–6.
-- **Klartext:** buffertar som innehållit dekrypterad data (t.ex. filinnehåll eller bildbuffertar)
-  nollställs innan de återanvänds eller exponeras. Det gäller även när en krypteringsdomän låses (CRYPTO.md).
-- **Utan IOMMU** (eller med begränsad IOMMU, som på Pi 5) gäller inga av dessa garantier mot enheten
-  själv. Det ska synas i `security`.
+- **No reuse before confirmed unmapping.** Delayed flushing of IOTLB (like Linux's "lazy" mode)
+  is not allowed for pages changing owner, since the device in the meantime can access memory that already has a
+  new owner. Thunderclap (NDSS 2019) showed that precisely such gaps and shared pages sufficed to read
+  data despite IOMMU [2].
+- **No shared pages:** a buffer occupies whole pages. A device granted access to a page sees everything
+  on it, so other data must not reside on the same page.
+- **Crashed driver:** the device may still have I/O in flight. The kernel disables the device's
+  bus master function or makes the IOMMU domain block all access before the buffers go through steps 4–6.
+- **Plaintext:** buffers that contained decrypted data (e.g. file contents or framebuffers)
+  are zeroed before being reused or exposed. This also applies when an encryption domain is locked (CRYPTO.md).
+- **Without IOMMU** (or with limited IOMMU, as on Pi 5) none of these guarantees apply against the device
+  itself. This shall be visible in `security`.
 
-## Källor
+## Sources
 
 1. Chromium, Memory safety, https://www.chromium.org/Home/chromium-security/memory-safety/
-2. Markettos m.fl., "Thunderclap: Exploring Vulnerabilities in Operating System IOMMU Protection via DMA
+2. Markettos et al., "Thunderclap: Exploring Vulnerabilities in Operating System IOMMU Protection via DMA
    from Untrustworthy Peripherals", NDSS 2019, https://www.ndss-symposium.org/ndss-paper/thunderclap/
 
-## Användarpekare i systemanrop (0.4 steg 3, beslut)
+## User pointers in syscalls (0.4 step 3, decision)
 
-Kärnan läser och skriver programmets minne bara genom `AddressSpace::copy_from_user` och
-`copy_to_user`: intervallet kontrolleras (inom `USER_MIN..USER_END`, ingen överflödning, högst
-64 KiB), varje sida slås upp **under rymdens lås** och måste vara användarsida (och skrivbar vid
-skrivning), och sedan kopieras via HHDM medan låset hålls. Saknas en sida kopieras ingenting.
+The kernel reads and writes the program's memory only through `AddressSpace::copy_from_user` and
+`copy_to_user`: the range is checked (within `USER_MIN..USER_END`, no overflow, at most
+64 KiB), each page is looked up **under the space's lock** and must be a user page (and writable on
+write), and then copied via HHDM while the lock is held. If a page is missing nothing is copied.
 
-Därför används **inte** `stac`/`clac` (som planerat i färdplanen): SMAP är på hela tiden och kärnan
-rör aldrig en användaradress direkt, så det finns inget fönster där en felaktig pekare kan läsas,
-och inget sidfel i kärnan att fånga upp. Låset hindrar en annan tråd i processen från att avmappa
-(och frigöra) en sida mitt i kopieringen. Kostnaden är en sidtabellsuppslagning per sida, och att
-`mem_map`/`mem_unmap` i samma process väntar under kopieringen; båda är små för de korta buffertar
-systemanropen har i 0.4. Samma lås gör `mem_map` till en enhet (DOS-031, `AddressSpace::map_new`):
-sidorna allokeras och nollställs före låset, och sedan görs kvotkontrollen, alla mappningar och en
-eventuell återställning under **ett** grepp om låset. Två samtidiga anrop kan därför inte båda klara
-kvoten, och återställningen tar bara bort de sidor som anropet själv mappade. Räknaren `pages` ökas
-under låset och minskas först efter shootdown vid avmappning, så den är aldrig lägre än det verkliga
-värdet medan låset hålls (kvoten kan vara för sträng ett ögonblick, aldrig för generös). Behövs stora kopior eller sidor som läses in vid behov (swap, CoW) senare
-blir det `stac`/`clac` med felhantering, som ett medvetet beslut.
+Therefore `stac`/`clac` is **not** used (as planned in the roadmap): SMAP is on at all times and the kernel
+never touches a user address directly, so there is no window where a bad pointer can be read,
+and no page fault in the kernel to catch. The lock prevents another thread in the process from unmapping
+(and freeing) a page mid-copy. The cost is one page table lookup per page, and that
+`mem_map`/`mem_unmap` in the same process waits during the copy; both are small for the short buffers
+syscalls have in 0.4. The same lock makes `mem_map` atomic (DOS-031, `AddressSpace::map_new`):
+the pages are allocated and zeroed before the lock, and then the quota check, all mappings and any
+rollback are done under **one** hold of the lock. Two concurrent calls can therefore not both pass
+the quota, and rollback removes only the pages that the call itself mapped. The counter `pages` is incremented
+under the lock and decremented only after shootdown on unmapping, so it is never lower than the true
+value while the lock is held (the quota can be too strict for a moment, never too generous). If large copies or demand-paged pages (swap, CoW) are needed later,
+it becomes `stac`/`clac` with fault handling, as a deliberate decision.
