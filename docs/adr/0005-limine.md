@@ -1,21 +1,21 @@
-# ADR-0005: Limine som bootladdare (tills vidare)
+# ADR-0005: Limine as bootloader (for now)
 
-- **Status:** Beslutad
-- **Typ:** Implementation
-- **Datum:** 2026-12-08 (v0.1)
+- **Status:** Decided
+- **Type:** Implementation
+- **Date:** 2026-12-08 (v0.1)
 
-## Sammanhang
+## Context
 
-Kärnan behöver starta från både BIOS och UEFI utan att vi skriver en egen bootladdare först.
+The kernel needs to boot from both BIOS and UEFI without us writing our own bootloader first.
 
-## Beslut
+## Decision
 
-Limine 11 (gren v11.x-binary), BSD-2-Clause, med KASLR och hashverifiering av kärnan.
+Limine 11 (branch v11.x-binary), BSD-2-Clause, with KASLR and hash verification of the kernel.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-GRUB (GPL, stort), egen UEFI-laddare (mer arbete nu), bootloader-craten (bara x86).
+GRUB (GPL, large), own UEFI loader (more work now), the bootloader crate (x86 only).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-Limine verifierar hash, inte signaturer. För verifierad boot (v0.9) måste Limine signeras med ägarens nyckel, eller ersättas av en egen minimal laddare (öppen fråga i BOOT.md).
+Limine verifies hashes, not signatures. For verified boot (v0.9), Limine must be signed with the owner's key, or replaced by an own minimal loader (open question in BOOT.md).
