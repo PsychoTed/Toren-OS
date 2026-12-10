@@ -182,7 +182,7 @@ fn caps(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CAP_CLOSE => t.close(handle_arg(args[0])?).map(|()| 0),
         SYS_CAP_INFO => t.info(handle_arg(args[0])?).map(|i| u64::from(i.rights) | u64::from(i.flags) << 32 | (i.kind as u64) << 40),
         _ => {
-            let e = crate::mm::tryarc::TryArc::new(Endpoint::new()).map_err(|_| crate::cap::CapError::NoMemory)?;
+            let e = Endpoint::create().ok_or(()).map_err(|_| crate::cap::CapError::NoMemory)?;
             let all = rights::SEND | rights::RECEIVE | rights::GRANT | rights::REVOKE;
             t.insert_root(Object::Endpoint(e), all, flags::TRANSFERABLE).map(u64::from)
         }

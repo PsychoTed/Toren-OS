@@ -92,15 +92,25 @@ pub struct Endpoint {
 static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
 static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
 
+/// An empty queue, copied into a new endpoint (from `.rodata`, not built
+/// on the stack: it is a few KiB).
+const EMPTY_QUEUE: Mutex<crate::ipc::Queue> = Mutex::new(crate::ipc::Queue::new());
+
 impl Endpoint {
-    pub fn new() -> Endpoint {
+    /// A new endpoint on the heap, built in place. `None` if the heap is
+    /// out of memory.
+    pub fn create() -> Option<TryArc<Endpoint>> {
+        // SAFETY: all four fields are written.
+        let e = unsafe {
+            TryArc::new_init(|p: *mut Endpoint| {
+                core::ptr::addr_of_mut!((*p).id).write(NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed));
+                core::ptr::addr_of_mut!((*p).receivers).write(AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).senders).write(AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).queue).write(EMPTY_QUEUE);
+            })
+        }?;
         LIVE_ENDPOINTS.fetch_add(1, Ordering::Relaxed);
-        Endpoint {
-            id: NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed),
-            receivers: AtomicUsize::new(0),
-            senders: AtomicUsize::new(0),
-            queue: Mutex::new(crate::ipc::Queue::new()),
-        }
+        Some(e)
     }
 
     /// Capabilities with `RECEIVE` that exist (also in messages in flight).
@@ -879,7 +889,7 @@ pub fn chunks() -> usize {
 // ---- Self-tests ----
 
 fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
-    let e = TryArc::new(Endpoint::new()).map_err(|_| CapError::NoMemory)?;
+    let e = Endpoint::create().ok_or(()).map_err(|_| CapError::NoMemory)?;
     t.insert_root(Object::Endpoint(e), r, f)
 }
 

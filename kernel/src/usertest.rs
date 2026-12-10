@@ -613,14 +613,13 @@ unsafe extern "C" {
 #[cfg(target_arch = "x86_64")]
 pub fn test_user_ipc() -> bool {
     use crate::cap::{Endpoint, Object, rights};
-    use crate::mm::tryarc::TryArc;
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     let base = (crate::cap::live_nodes(), crate::cap::live_endpoints());
     let mut got = (None, None);
     let blocked;
     {
-        let Ok(ep) = TryArc::new(Endpoint::new()) else { return false };
+        let Some(ep) = Endpoint::create() else { return false };
         let seg = |code: &'static [u8]| Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
         let give = |r: u32| {
             let ep = ep.clone();

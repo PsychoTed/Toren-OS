@@ -546,7 +546,7 @@ pub fn test_ipc() -> bool {
         let (Ok(ts), Ok(tc)) = (Table::new(), Table::new()) else { return false };
         let (Ok(ts), Ok(tc)) = (TryArc::new(ts), TryArc::new(tc)) else { return false };
         let Ok(pending) = TryArc::new(Pending::new()) else { return false };
-        let Ok(ep) = TryArc::new(Endpoint::new()) else { return false };
+        let Some(ep) = Endpoint::create() else { return false };
         let Ok(e) = ts.insert_root(Object::Endpoint(ep), SEND | RECEIVE | GRANT | REVOKE, TRANSFERABLE) else { return false };
         let give = |r: u32, f: u32| ts.derive(e, r, f).ok().and_then(|h| hand_over(&ts, h, &tc));
         let (Some(c), Some(c_nogrant)) = (give(SEND | GRANT | REVOKE, TRANSFERABLE), give(SEND, TRANSFERABLE)) else { return false };
