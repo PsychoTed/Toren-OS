@@ -1,54 +1,54 @@
-# Arkitekturbeslut (ADR)
+# Architecture Decision Records (ADR)
 
-Varje beslut: varför det togs, vilka alternativ som fanns och vilka nackdelar vi accepterade. Mall: [0000-mall.md](0000-mall.md).
+Every decision: why it was made, which alternatives existed and which drawbacks we accepted. Template: [0000-mall.md](0000-mall.md).
 
-## Regler
+## Rules
 
-- **Beslutade ADR:er är historiska dokument och ändras inte.** Ett nytt beslut som ändrar ett gammalt
-  får en ny ADR med fältet "Ersätter: ADR-XXXX", och den gamla får bara statusen
-  "Ersatt av ADR-YYYY" (och en länk). Så kan man följa hela resonemanget, t.ex.
-  ADR-0009 → ADR-0042 (ny signaturkombination) → ADR-0078 (utfasning), utan att gräva i Git-historiken.
-- **Preciseringar utan ändring i sak** får också en ny ADR, med fältet "Kompletterar: ADR-XXXX". Den
-  gamla får då bara en hänvisning i statusraden ("Kompletterad av ADR-YYYY"), så att ingen läser den
-  utan preciseringarna.
-- Rättelser av stavfel och trasiga länkar är tillåtna. Ändringar i sak är det inte.
-- **ADR-0001–0014 är utgångsläget**, fastställt 2026-12-08 när den första dokumentationen sattes upp.
-  Några av dem reviderades under den dagen (t.ex. ADR-0009, där LMS byttes mot SLH-DSA). Från och med
-  nu gäller reglerna ovan.
+- **Decided ADRs are historical documents and are not modified.** A new decision that changes an old one
+  gets a new ADR with the field "Replaces: ADR-XXXX", and the old one gets only the status
+  "Superseded by ADR-YYYY" (and a link). That way one can follow the entire reasoning, e.g.
+  ADR-0009 → ADR-0042 (new signature combination) → ADR-0078 (phase-out), without digging in the Git history.
+- **Clarifications without change in substance** also get a new ADR, with the field "Supplements: ADR-XXXX". The
+  old one then gets only a reference in the status line ("Supplemented by ADR-YYYY"), so nobody reads it
+  without the clarifications.
+- Corrections of typos and broken links are permitted. Changes in substance are not.
+- **ADR-0001–0014 are the baseline**, established 2026-12-08 when the initial documentation was set up.
+  Some of them were revised during that day (e.g. ADR-0009, where LMS was replaced by SLH-DSA). From now
+  on the rules above apply.
 
-## Typ: hur bindande ett beslut är
+## Type: how binding a decision is
 
-Alla beslut är inte lika fundamentala. Typen säger hur dyrt det är att ändra beslutet, så att ingen
-behandlar valet av skriptspråk som lika heligt som användarens äganderätt.
+Not all decisions are equally fundamental. The type states how expensive it is to change the decision, so nobody
+treats the choice of scripting language as equally sacred as the user's right of ownership.
 
-| Typ | Exempel | Karaktär |
+| Type | Example | Character |
 |---|---|---|
-| Grundprincip | Användaren äger sin data, licens | Mycket svår att ändra |
-| Arkitektur | Mikrokärna | Dyr att ändra |
-| Säkerhetspolicy | Capability-baserad åtkomst | Central för systemet |
-| Teknikval | Rhai | Relativt utbytbar |
-| Implementation | Limine | Utbytbar |
-| Algoritmval | SLH-DSA | Avsiktligt utbytbar (krypto-agilitet) |
+| Core principle | The user owns their data, license | Very hard to change |
+| Architecture | Microkernel | Expensive to change |
+| Security policy | Capability-based access | Central to the system |
+| Technology choice | Rhai | Relatively replaceable |
+| Implementation | Limine | Replaceable |
+| Algorithm choice | SLH-DSA | Intentionally replaceable (crypto-agility) |
 
-| ADR | Beslut | Typ | Status |
+| ADR | Decision | Type | Status |
 |---|---|---|---|
-| [0001](0001-rust-stabil.md) | Rust (stabil, no_std) som språk för kärnan | Teknikval | Beslutad |
-| [0002](0002-egen-karna.md) | Egen kärna, inte Linux | Arkitektur | Beslutad |
-| [0003](0003-mikrokarna.md) | Mikrokärna och inga laddbara moduler i ring 0 | Arkitektur | Beslutad |
-| [0004](0004-capabilities.md) | Capability-baserad säkerhet | Säkerhetspolicy | Beslutad |
-| [0005](0005-limine.md) | Limine som bootladdare (tills vidare) | Implementation | Beslutad |
-| [0006](0006-i18n-och-handelser.md) | Meddelande-ID:n, strukturerade händelser och översättning i användarläge | Arkitektur | Beslutad |
-| [0007](0007-wx-policy.md) | W^X utan undantag i kärnan, dubbelmappning för JIT | Säkerhetspolicy | Ersatt av [0015](0015-fysisk-wx.md) |
-| [0008](0008-licens.md) | Licens: MIT OR Apache-2.0 | Grundprincip | Beslutad |
-| [0009](0009-kvantsaker-kryptografi.md) | Kvantsäker kryptografi och krypto-agilitet | Algoritmval | Beslutad |
-| [0010](0010-dfs-separat-bibliotek.md) | Eget filsystem, utvecklat som separat bibliotek | Arkitektur | Beslutad |
-| [0011](0011-rhai-anvandarlage.md) | Rhai som skriptspråk, aldrig i ring 0 | Teknikval | Beslutad |
-| [0012](0012-nyckelhierarki.md) | En gemensam nyckelhierarki | Säkerhetspolicy | Beslutad |
-| [0013](0013-filnamn-per-volym.md) | Filnamnspolicy per volym | Arkitektur | Beslutad |
-| [0014](0014-agarskap.md) | User, Administrator och System Owner | Grundprincip | Beslutad |
-| [0015](0015-fysisk-wx.md) | Fysisk W^X i kärnan, kontrollerade JIT-undantag bara i användarläge | Säkerhetspolicy | Beslutad |
-| [0016](0016-konsolpalett.md) | Konsolens färgschema är fastställt | Implementation | Beslutad |
-| [0017](0017-personligheter-och-abi-forberedelser.md) | Lagermodell för program, Linux som personlighet i processen, tio krav på ABI och kompatibilitet | Arkitektur | Beslutad |
-| [0018](0018-realtid-och-ljud.md) | Realtid och professionellt låglatensljud som arkitekturmål | Arkitektur | Beslutad |
-| [0019](0019-gui-i-anvandarlage.md) | Grafiskt gränssnitt helt i användarläge: kompositör, ytkontrakt och verktygslåda | Arkitektur | Beslutad, kompletterad av [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) |
-| [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) | Ytkontraktet: ägarskap, buffertars livscykel, kompositörens budget och återhämtning | Arkitektur | Beslutad |
+| [0001](0001-rust-stabil.md) | Rust (stable, no_std) as language for the kernel | Technology choice | Decided |
+| [0002](0002-egen-karna.md) | Own kernel, not Linux | Architecture | Decided |
+| [0003](0003-mikrokarna.md) | Microkernel and no loadable modules in ring 0 | Architecture | Decided |
+| [0004](0004-capabilities.md) | Capability-based security | Security policy | Decided |
+| [0005](0005-limine.md) | Limine as bootloader (for the time being) | Implementation | Decided |
+| [0006](0006-i18n-och-handelser.md) | Message IDs, structured events and translation in user mode | Architecture | Decided |
+| [0007](0007-wx-policy.md) | W^X without exception in the kernel, double mapping for JIT | Security policy | Superseded by [0015](0015-fysisk-wx.md) |
+| [0008](0008-licens.md) | License: MIT OR Apache-2.0 | Core principle | Decided |
+| [0009](0009-kvantsaker-kryptografi.md) | Quantum-safe cryptography and crypto-agility | Algorithm choice | Decided |
+| [0010](0010-dfs-separat-bibliotek.md) | Own filesystem, developed as a separate library | Architecture | Decided |
+| [0011](0011-rhai-anvandarlage.md) | Rhai as scripting language, never in ring 0 | Technology choice | Decided |
+| [0012](0012-nyckelhierarki.md) | One unified key hierarchy | Security policy | Decided |
+| [0013](0013-filnamn-per-volym.md) | Filename policy per volume | Architecture | Decided |
+| [0014](0014-agarskap.md) | User, Administrator and System Owner | Core principle | Decided |
+| [0015](0015-fysisk-wx.md) | Physical W^X in the kernel, controlled JIT exceptions only in user mode | Security policy | Decided |
+| [0016](0016-konsolpalett.md) | The console's color scheme is fixed | Implementation | Decided |
+| [0017](0017-personligheter-och-abi-forberedelser.md) | Layer model for programs, Linux as personality in the process, ten requirements on ABI and compatibility | Architecture | Decided |
+| [0018](0018-realtid-och-ljud.md) | Real-time and professional low-latency audio as architectural goal | Architecture | Decided |
+| [0019](0019-gui-i-anvandarlage.md) | Graphical user interface entirely in user mode: compositor, surface contract and toolkit | Architecture | Decided, supplemented by [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) |
+| [0020](0020-ytkontraktets-livscykel-och-aterhamtning.md) | The surface contract: ownership, buffer lifecycle, compositor budget and recovery | Architecture | Decided |
