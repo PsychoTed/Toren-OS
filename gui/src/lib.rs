@@ -78,8 +78,14 @@ pub struct Frame<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
+    /// A replacement surface is ready after peer loss.
+    Connected,
     DrawNext,
-    Presented { id: FrameId, monotonic_ns: u64 },
+    Hidden,
+    Presented {
+        id: FrameId,
+        monotonic_ns: u64,
+    },
     Discarded(FrameId),
     Released(FrameId),
     PeerDead,

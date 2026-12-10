@@ -23,7 +23,13 @@ allocated at creation and no submitted buffer can be reused before release or
 peer loss. Present and discard are exclusive terminal outcomes for a submission.
 Release is a separate event. The headless driver controls when these events arrive.
 Frame identifiers stay distinct across reconnection within the same surface.
-After reconnection the application invalidates the window to request a redraw.
+The Linux demo and the scheduled headless tests use `Demo::surface_event`
+and `Demo::draw_scheduled`. After a draw request, buffer pressure pauses
+submission until a release notification. Input can still update focus, and
+the next submission draws the latest state. An older frame's discard does
+not invalidate a newer submission. Peer loss clears old draw requests and
+pending clicks. A replacement connection needs a fresh draw request before
+the application redraws.
 
 ## Linux window demo
 

@@ -170,3 +170,69 @@ fn pointer_activation_requires_a_matching_press_and_release() {
     assert_eq!(demo.pointer_up(12, 40), None);
     assert_eq!(demo.key(Key::Enter), Some(Action::Cancel));
 }
+
+#[test]
+fn scheduled_draw_waits_for_release_and_uses_latest_focus() {
+    let mut surface = Headless::new(SIZE).unwrap();
+    let mut demo = Demo::new(Locale::English, Theme::default());
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+    demo.surface_event(surface.draw_next().unwrap());
+    let first = demo.draw_scheduled(&mut surface).unwrap().unwrap();
+    demo.key(Key::Tab);
+    demo.surface_event(surface.draw_next().unwrap());
+    let second = demo.draw_scheduled(&mut surface).unwrap().unwrap();
+
+    demo.key(Key::Tab);
+    demo.surface_event(surface.draw_next().unwrap());
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+    demo.key(Key::Tab);
+    demo.surface_event(surface.discard(first).unwrap());
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+
+    let release = surface.release(first).unwrap();
+    // The slot is free internally, but the client must wait for the notification.
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+    demo.surface_event(release);
+    let latest = demo.draw_scheduled(&mut surface).unwrap().unwrap();
+    surface.signal_acquire(latest).unwrap();
+    let pixels = surface.pixels(latest).unwrap();
+    assert_eq!(pixels[40 * SIZE.width + 96], [0x56, 0xc8, 0xe8, 255]);
+    assert!(demo.semantic_tree().buttons[1].focused);
+
+    demo.surface_event(surface.discard(second).unwrap());
+    demo.surface_event(surface.release(second).unwrap());
+    demo.surface_event(surface.draw_next().unwrap());
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+    demo.surface_event(surface.discard(latest).unwrap());
+    demo.surface_event(surface.release(latest).unwrap());
+    assert!(demo.draw_scheduled(&mut surface).unwrap().is_some());
+}
+
+#[test]
+fn scheduled_draw_recovers_after_peer_loss_and_waits_until_visible() {
+    let mut surface = Headless::new(SIZE).unwrap();
+    let mut demo = Demo::new(Locale::English, Theme::default());
+    demo.surface_event(surface.draw_next().unwrap());
+    let old = demo.draw_scheduled(&mut surface).unwrap().unwrap();
+    demo.surface_event(surface.disconnect().unwrap());
+    demo.key(Key::Tab);
+    demo.surface_event(Event::DrawNext);
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+
+    demo.surface_event(surface.reconnect().unwrap());
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+    demo.surface_event(surface.draw_next().unwrap());
+    surface.set_visible(false);
+    demo.surface_event(Event::Hidden);
+    assert_eq!(demo.draw_scheduled(&mut surface), Ok(None));
+    surface.set_visible(true);
+    demo.surface_event(surface.draw_next().unwrap());
+    let new = demo.draw_scheduled(&mut surface).unwrap().unwrap();
+    assert_ne!(old, new);
+    assert_eq!(surface.pixels(old), Err(Error::InvalidFrame));
+    surface.signal_acquire(new).unwrap();
+    assert_eq!(
+        surface.pixels(new).unwrap()[40 * SIZE.width + 96],
+        [0x56, 0xc8, 0xe8, 255]
+    );
+}

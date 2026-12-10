@@ -143,13 +143,13 @@ impl Headless {
         Ok(Event::PeerDead)
     }
 
-    pub fn reconnect(&mut self) -> Result<(), Error> {
+    pub fn reconnect(&mut self) -> Result<Event, Error> {
         if self.connected {
             return Err(Error::InvalidFrame);
         }
         self.connected = true;
         self.visible = true;
-        Ok(())
+        Ok(Event::Connected)
     }
 }
 

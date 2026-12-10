@@ -2,7 +2,7 @@
 
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 
-use crate::{Damage, Error, Frame, FrameId, Surface};
+use crate::{Damage, Error, Event, Frame, FrameId, Surface};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Locale {
@@ -92,6 +92,10 @@ pub struct Demo {
     focus: usize,
     pressed: Option<usize>,
     dirty: bool,
+    connected: bool,
+    draw_requested: bool,
+    waiting_for_release: bool,
+    latest_submission: Option<FrameId>,
 }
 
 const BUTTONS: [(Action, Message); 2] = [
@@ -125,6 +129,10 @@ impl Demo {
             focus: 0,
             pressed: None,
             dirty: true,
+            connected: true,
+            draw_requested: false,
+            waiting_for_release: false,
+            latest_submission: None,
         }
     }
 
@@ -178,6 +186,63 @@ impl Demo {
 
     pub fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    /// Handle an event from the current surface connection.
+    /// The backend must drain old connection events before delivering Connected.
+    pub fn surface_event(&mut self, event: Event) {
+        match event {
+            Event::Connected if !self.connected => {
+                self.connected = true;
+                self.invalidate();
+            }
+            Event::DrawNext if self.connected => self.draw_requested = true,
+            Event::Hidden => {
+                self.draw_requested = false;
+                self.cancel_pointer();
+            }
+            Event::Released(_) => self.waiting_for_release = false,
+            Event::Discarded(id) if self.latest_submission == Some(id) => {
+                self.latest_submission = None;
+                self.invalidate();
+            }
+            Event::Presented { id, .. } if self.latest_submission == Some(id) => {
+                self.latest_submission = None;
+            }
+            Event::PeerDead => {
+                self.connected = false;
+                self.draw_requested = false;
+                self.waiting_for_release = false;
+                self.latest_submission = None;
+                self.cancel_pointer();
+                self.invalidate();
+            }
+            _ => {}
+        }
+    }
+
+    /// Drive drawing from backend events. Busy or disconnected surfaces stay idle.
+    pub fn draw_scheduled(&mut self, surface: &mut impl Surface) -> Result<Option<FrameId>, Error> {
+        if !self.draw_requested || self.waiting_for_release {
+            return Ok(None);
+        }
+
+        match self.draw(surface) {
+            Ok(Some(id)) => {
+                self.draw_requested = false;
+                self.latest_submission = Some(id);
+                Ok(Some(id))
+            }
+            Err(Error::WouldBlockOnRelease) => {
+                self.waiting_for_release = true;
+                Ok(None)
+            }
+            Err(Error::PeerDead) => {
+                self.surface_event(Event::PeerDead);
+                Ok(None)
+            }
+            result => result,
+        }
     }
 
     /// Submit only on damage, and keep damage pending on a failed submission.
