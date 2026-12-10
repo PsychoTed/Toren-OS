@@ -69,11 +69,12 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`uptime`, `sleep <s>`|time since boot, wait|
 ||`security`, `sec`|which protections are active (W^X, KASLR, SMEP ...)|
 ||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON|
-||`ps`, `tasklist`|kernel threads, state, CPU time and core|
+||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
+||`run \[program]`, `start`|starts a built-in user-mode program (`hello`, `ticker`) as a new process|
 ||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown)|
 ||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
 ||`log`, `dmesg`|the event log (structured events with stable IDs)|
-||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `irq`, `log`: machine-readable output|
+||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `run`, `irq`, `log`: machine-readable output (`run --json` waits for the program and returns its exit status and output)|
 ||`pools`|memory pools|
 ||`acpi`|the machine's ACPI tables|
 ||`crash \[ud\|wx\|hhdm\|nx\|null\|stack\|yield\_locked\|double\_free\|bad\_order]`|causes a fault intentionally, to see that the protections stop it|

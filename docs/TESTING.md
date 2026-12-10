@@ -25,11 +25,12 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
   the `isa-debug-exit` device (port 0xF4): QEMU code **33 = pass, 35 = fail**. Timeout, panic,
   triple fault and reboot also count as fail. An unknown test case is a fail, not skipped.
 - `test=json` runs all commands with `--json` and `tests/check_json.py` requires that each gives
-  exactly one valid JSON object, and that the event log contains `BOOT_COMPLETE`.
+  exactly one valid JSON object, that the event log contains `BOOT_COMPLETE`, and that `run hello`
+  started a process that exited with 0 and wrote exactly its line.
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `test=selftest` runs all self-tests (50 total, including user mode: a program that makes
+- `test=selftest` runs all self-tests (51 total, including user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
   kernel memory, writing to own code, executing on the stack, invalid instruction, SSE, x87 and the
@@ -52,7 +53,8 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
   thread via `thread_set_base` (set and read via `fs:`/`gs:`, invalid values refused, a new thread starts
   at 0, the bases survive switches and interrupts, an exception with a user GS base set; ADR-0017
   requirement 6), personality per process (a Linux-personality process gets `NOT_SUPPORTED` on every
-  call while native programs on the same CPUs work; ADR-0017 requirement 1), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
+  call while native programs on the same CPUs work; ADR-0017 requirement 1), the built-in programs for
+  `run` (each is listed as a process while it runs, writes exactly its output and exits with 0), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
   escaping, core index and JIT limits, the slab caches, reclamation of bootloader memory, locks released out of order,
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation

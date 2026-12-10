@@ -28,6 +28,7 @@ mod limine;
 mod mm;
 mod panic;
 mod process;
+mod programs;
 mod sched;
 mod selftest;
 mod shell;
