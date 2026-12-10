@@ -1,80 +1,80 @@
-# Disruption OS – GUI och skrivbordsmiljö
+# Toren OS – GUI and desktop environment
 
-**Status:** Koncept / framtida designriktning. Inte ett implementationsbeslut eller en del av den aktuella kärnans färdplan.
+**Status:** Concept / future design direction. Not an implementation decision or part of the current kernel roadmap.
 
-## 1. Grundfilosofi
+## 1\. Core philosophy
 
-Skrivbordet är en konfiguration, inte en påtvingad arbetsmodell. Användaren ska kunna forma sin arbetsmiljö utan att behöva byta operativsystem eller skrivbordsmiljö.
+The desktop is a configuration, not an imposed work model. The user shall be able to shape their work environment without having to switch operating systems or desktop environments.
 
-- Bevara användbara etablerade koncept, men gör dem valfria.
-- Ingen funktion ska utformas på ett visst sätt enbart för att andra operativsystem alltid gjort så. Förändring för förändringens egen skull är inte heller ett mål.
-- GUI:t ska minska behovet av att skriva kommandon, inte ersätta terminalen eller kräva att användaren lär sig ett nytt kommandospråk.
-- Visuell navigering ska vara snabb, logisk och hierarkisk, utan onödiga kedjor av dialoger och underfönster.
-- Ett fungerande standardskrivbord ska finnas från början. Anpassning är en möjlighet, inte ett krav.
+* Preserve useful established concepts, but make them optional.
+* No feature shall be designed a certain way solely because other operating systems have always done so. Change for the sake of change is not a goal either.
+* The GUI shall reduce the need to type commands, not replace the terminal or require the user to learn a new command language.
+* Visual navigation shall be fast, logical and hierarchical, without unnecessary chains of dialogs and subwindows.
+* A working default desktop shall exist from the start. Customization is a possibility, not a requirement.
 
-## 2. Modulärt skrivbord
+## 2\. Modular desktop
 
-Samma skrivbordsmiljö ska kunna representera en traditionell ikonbaserad arbetsyta, en projektorienterad miljö, en produktionsstation eller en helt avskalad yta.
+The same desktop environment shall be able to represent a traditional icon-based workspace, a project-oriented environment, a production station or a completely stripped-down surface.
 
-| Komponent | Funktion |
-|---|---|
-| Application Navigator | Visuellt programträd med kategorier och snabb navigering. Startmenyns funktion bevaras. |
-| Taskbar | Aktiva program och fönster. |
-| Quick Launch | Genvägar till program, dokument och systemfunktioner. |
-| Desktop Surface | Ikoner, mappar och genvägar på skrivbordet. |
-| Workspace Manager | Arbetsytor och deras presentation. |
-| Command Palette | Alternativ snabb ingång till program, resurser och handlingar. |
-| Notification Center | Notifikationer och systemhändelser. |
-| System Monitor | Resursanvändning och säkerhetsstatus. |
-| Widget Surface | Dynamiskt innehåll och interaktiva komponenter. |
-| Project Navigator | Projektorienterad navigering bland resurser. |
+|Component|Function|
+|-|-|
+|Application Navigator|Visual application tree with categories and fast navigation. The start menu's function is preserved.|
+|Taskbar|Active programs and windows.|
+|Quick Launch|Shortcuts to programs, documents and system functions.|
+|Desktop Surface|Icons, folders and shortcuts on the desktop.|
+|Workspace Manager|Workspaces and their presentation.|
+|Command Palette|Alternative quick entry to programs, resources and actions.|
+|Notification Center|Notifications and system events.|
+|System Monitor|Resource usage and security status.|
+|Widget Surface|Dynamic content and interactive components.|
+|Project Navigator|Project-oriented navigation among resources.|
 
-Komponenterna ska så långt det är praktiskt möjligt kunna placeras, kombineras, döljas och visas oberoende av varandra. Startknappen behöver exempelvis inte vara en del av aktivitetsfältet. Snabbikoner ska kunna användas även utan ett traditionellt aktivitetsfält.
+The components shall, as far as practically possible, be placeable, combinable, hideable and showable independently of each other. For example, the start button does not need to be part of the taskbar. Quick icons shall be usable even without a traditional taskbar.
 
-### Startmenyn
+### Start menu
 
-Startmenyn är inte den obligatoriska huvudingången till systemet, men dess funktion är viktig. Ett visuellt, logiskt uppdelat träd ska göra det möjligt att hitta program och funktioner utan att känna till deras namn eller skriva kommandon.
+The start menu is not the mandatory main entry to the system, but its function is important. A visual, logically divided tree shall make it possible to find programs and functions without knowing their names or typing commands.
 
-En sökfunktion eller command palette är ett komplement, inte ett krav för navigering. Användaren ska kunna välja en klassisk startknapp, en fristående navigator eller andra presentationer av samma underliggande funktion.
+A search function or command palette is a complement, not a requirement for navigation. The user shall be able to choose a classic start button, a standalone navigator or other presentations of the same underlying function.
 
-## 3. Theme, Layout och Behaviour
+## 3\. Theme, Layout and Behaviour
 
-Dessa tre egenskaper hålls åtskilda:
+These three properties are kept separate:
 
-| Egenskap | Bestämmer |
-|---|---|
-| Theme | Färger, typografi, ikoner, dekorationer och visuellt uttryck. |
-| Layout | Komponenternas placering, storlek och synlighet. |
-| Behaviour | Interaktion, automatisk döljning, navigering och fönsterbeteende. |
+|Property|Determines|
+|-|-|
+|Theme|Colors, typography, icons, decorations and visual expression.|
+|Layout|Component placement, size and visibility.|
+|Behaviour|Interaction, auto-hiding, navigation and window behavior.|
 
-Att byta tema ska inte förändra arbetsmodellen. Att ändra layout ska inte kräva ett nytt tema. En användare ska kunna kombinera traditionella och moderna lösningar efter behov.
+Changing theme shall not alter the work model. Changing layout shall not require a new theme. A user shall be able to combine traditional and modern solutions as needed.
 
-Färdiga profiler kan kombinera dessa egenskaper, men ska inte begränsa fortsatt anpassning.
+Ready-made profiles may combine these properties, but shall not restrict further customization.
 
-## 4. Självständiga arbetsytor
+## 4\. Independent workspaces
 
-En arbetsyta (workspace) är mer än en samling öppna fönster. Den kan ha egna komponenter, egen layout, eget tema och egna beteenden.
+A workspace is more than a collection of open windows. It can have its own components, own layout, own theme and own behaviors.
 
-Exempel:
+Example:
 
-| Egenskap | Privat | Utveckling | Musikproduktion | Produktionsstation |
-|---|---|---|---|---|
-| Skrivbordsikoner | Många | Valfritt | Nej | Nej |
-| Startknapp | Ja | Ja | Valfritt | Valfritt |
-| Aktivitetsfält | Nederkant | Vänsterkant | Automatiskt dolt | Nej |
-| Projektpanel | Nej | Ja | Ja | Valfritt |
-| Systemövervakning | Valfritt | Ja | Valfritt | Ja |
-| Dynamiskt innehåll | Valfritt | Valfritt | Ja | Ja |
+|Property|Personal|Development|Music production|Production station|
+|-|-|-|-|-|
+|Desktop icons|Many|Optional|No|No|
+|Start button|Yes|Yes|Optional|Optional|
+|Taskbar|Bottom edge|Left edge|Auto-hidden|No|
+|Project panel|No|Yes|Yes|Optional|
+|System monitor|Optional|Yes|Optional|Yes|
+|Dynamic content|Optional|Optional|Yes|Yes|
 
-Tabellen är ett exempel, inte en uppsättning obligatoriska profiler.
+The table is an example, not a set of mandatory profiles.
 
-Komponenter ska kunna vara globala eller lokala för en arbetsyta. Användaren kan exempelvis behålla samma startknapp och aktivitetsfält vid byte mellan ett traditionellt skrivbord och en produktionsyta, eller välja helt olika uppsättningar.
+Components shall be able to be global or local to a workspace. For example, the user can keep the same start button and taskbar when switching between a traditional desktop and a production surface, or choose completely different sets.
 
-Arbetsytor bör kunna bevara sin konfiguration och sitt tillstånd mellan sessioner. Återställning av programmens interna tillstånd beror på vad respektive program stödjer.
+Workspaces should be able to preserve their configuration and state between sessions. Restoration of programs' internal state depends on what each program supports.
 
-## 5. Fysiska skärmar och virtuella skrivbord
+## 5\. Physical displays and virtual desktops
 
-En fysisk skärm är inte samma sak som ett skrivbord. Inspirerat av äldre Linuxmiljöers virtuella skrivbord ska presentationen av arbetsytor vara oberoende av antalet fysiska skärmar.
+A physical display is not the same thing as a desktop. Inspired by older Linux environments' virtual desktops, the presentation of workspaces shall be independent of the number of physical displays.
 
 ```text
 Physical Display(s)
@@ -83,80 +83,81 @@ Physical Display(s)
         |
      Workspace(s)
         |
-Windows & Desktop Components
+Windows \& Desktop Components
 ```
 
-En viewport är en presentationsyta för en arbetsyta. Modellen är konceptuell och anger inte ett färdigt compositor-API.
+A viewport is a presentation surface for a workspace. The model is conceptual and does not specify a finished compositor API.
 
-Följande presentationsformer ska kunna övervägas:
+The following presentation forms shall be considered:
 
-- **Traditional:** En arbetsyta per fysisk skärm.
-- **Split:** Flera självständiga arbetsytor sida vid sida på samma skärm.
-- **Grid:** Flera arbetsytor i ett rutnät.
-- **Extended:** En arbetsyta över flera fysiska skärmar.
-- **Dynamic:** Flytta, förstora, förminska och omplacera arbetsytor.
-- **Overview:** Överblick över flera arbetsytor, med levande innehåll där resurserna tillåter det.
+* **Traditional:** One workspace per physical display.
+* **Split:** Multiple independent workspaces side by side on the same display.
+* **Grid:** Multiple workspaces in a grid.
+* **Extended:** One workspace across multiple physical displays.
+* **Dynamic:** Move, enlarge, shrink and reposition workspaces.
+* **Overview:** Overview of multiple workspaces, with live content where resources allow.
 
-Exempel med tre skärmar och fem arbetsytor:
+Example with three displays and five workspaces:
 
 ```text
 +----------------+ +----------------+ +----------------+
-| Dokumentation  | |                | | Musikspelare   |
-|----------------| |   Utveckling   | |----------------|
-| Systemmonitor  | |                | | QEMU / test    |
+| Documentation  | |                | | Music player   |
+|----------------| |  Development   | |----------------|
+| System monitor | |                | | QEMU / test    |
 +----------------+ +----------------+ +----------------+
 ```
 
-QEMU-arbetsytan ska exempelvis kunna expandera till hela högra skärmen utan att musikarbetsytan förstörs. En hel arbetsyta ska kunna flyttas mellan skärmar utan att användaren behöver flytta varje fönster individuellt.
+For example, the QEMU workspace shall be able to expand to the entire right display without destroying the music workspace. An entire workspace shall be movable between displays without the user having to move each window individually.
 
-Skärmkonfigurationer bör kunna sparas och återställas, exempelvis vid dockning och frånkoppling av en bärbar dator.
+Display configurations should be saveable and restorable, for example when docking and undocking a laptop.
 
-## 6. Skrivbordet som arbetsverktyg
+## 6\. The desktop as a work tool
 
-Skrivbordet behöver inte vara en passiv bakgrund för programfönster. Det kan även vara en aktiv del av arbetet.
+The desktop does not need to be a passive background for program windows. It can also be an active part of the work.
 
-En produktionsstation kan exempelvis visa körschema, maskinstatus, arbetsinstruktioner och statistik direkt på arbetsytan. En musikarbetsyta kan visa projektresurser och ljudrelaterade verktyg. En annan arbetsyta kan samtidigt ha tusen traditionella ikoner.
+For example, a production station can display run schedules, machine status, work instructions and statistics directly on the workspace. A music workspace can display project resources and audio-related tools. Another workspace can simultaneously have a thousand traditional icons.
 
-Det ska vara samma operativsystem och samma skrivbordsmiljö, inte separata produkter.
+It shall be the same operating system and the same desktop environment, not separate products.
 
-## 7. Konfiguration och återställning
+## 7\. Configuration and recovery
 
-Deklarativa, versionshanterade konfigurationer föredras framför att varje layout kräver egen programkod. Detta är en föreslagen designriktning.
+Declarative, version-controlled configurations are preferred over every layout requiring its own program code. This is a proposed design direction.
 
-Konfigurationer bör kunna sparas, exporteras, importeras och delas. Ett tema eller en layout ska inte behöva exekvera godtycklig kod för att fungera.
+Configurations should be saveable, exportable, importable and shareable. A theme or layout shall not need to execute arbitrary code to function.
 
-Det ska alltid finnas en tillgänglig återställningsväg till en fungerande standardlayout, även om användaren har dolt alla navigeringskomponenter. Systemkritiska säkerhetsdialoger får inte kunna döljas eller förfalskas genom vanlig skrivbordskonfiguration.
+There shall always be an accessible recovery path to a working default layout, even if the user has hidden all navigation components. System-critical security dialogs must not be hideable or forgeable through ordinary desktop configuration.
 
-## 8. Säkerhet och resursanvändning
+## 8\. Security and resource usage
 
-GUI:t ska följa Disruption OS befintliga principer om capabilities, minsta privilegium, isolering och liten kärna.
+The GUI shall follow Toren OS's existing principles of capabilities, least privilege, isolation and small kernel.
 
-- Grafiska komponenter och widgets får inte automatiskt ärva användarens eller skrivbordets samtliga rättigheter.
-- Åtkomst till filer, nätverk, enheter och systemtjänster ska följa capability-modellen.
-- Presentation och systemfunktioner ska hållas åtskilda så att olika visuella komponenter kan använda samma kontrollerade gränssnitt.
-- Fel i en komponent bör så långt möjligt isoleras från övriga arbetsytor.
-- Effekter, animationer och levande förhandsvisningar ska vara valfria och anpassas efter tillgängliga resurser.
-- **Inmatning:** inget program eller widget får läsa tangentbord, mus eller annan inmatning globalt. Inmatning levereras bara till det fönster som har fokus. Globala kortkommandon registreras via systemet och ger bara en händelse, aldrig tangenttryckningarna i sig (skydd mot keyloggers, som i X11 där alla program kan läsa all inmatning).
-- **Urklipp:** att läsa urklippet kräver en capability. Ett program får normalt bara det användaren klistrar in i det, när hen gör det, inte fri läsning i bakgrunden.
-- **Skärminnehåll:** bara compositorn får läsa andra fönsters pixlar (för Overview, levande förhandsvisningar och liknande). Program och widgets får det aldrig som standard. Skärminspelning och skärmdelning kräver en uttrycklig capability som användaren ger via systemets egen dialog och som syns medan den används.
+* Graphical components and widgets must not automatically inherit all permissions of the user or desktop.
+* Access to files, network, devices and system services shall follow the capability model.
+* Presentation and system functions shall be kept separate so that different visual components can use the same controlled interface.
+* Faults in one component should as far as possible be isolated from other workspaces.
+* Effects, animations and live previews shall be optional and adapted to available resources.
+* **Input:** no program or widget may read keyboard, mouse or other input globally. Input is delivered only to the window that has focus. Global shortcuts are registered via the system and emit only an event, never the keystrokes themselves (protection against keyloggers, as in X11 where all programs can read all input).
+* **Clipboard:** reading the clipboard requires a capability. A program normally receives only what the user pastes into it, when they do so, not free reading in the background.
+* **Screen content:** only the compositor may read other windows' pixels (for Overview, live previews and the like). Programs and widgets never get this by default. Screen recording and screen sharing require an explicit capability that the user grants via the system's own dialog and that is visible while in use.
 
-## 9. Öppna frågor
+## 9\. Open questions
 
-Följande är ännu inte beslutade och ska utredas först när grafikutvecklingen blir aktuell:
+The following are not yet decided and shall be investigated only when graphics development becomes relevant:
 
-- Compositor, rendering, fönsterprotokoll och komponenternas processgränser: processgränserna och
-  kontraktet mellan program och kompositör är beslutade i
-  [ADR-0019](adr/0019-gui-i-anvandarlage.md), preciserat i [ADR-0020](adr/0020-ytkontraktets-livscykel-och-aterhamtning.md). Protokollets binära form och GPU-strategin är fortfarande öppna.
-- Hur inmatningsfokus, skalning, DPI och upplösning hanteras när flera arbetsytor visas samtidigt eller flyttas mellan skärmar.
-- Hur arbetsytor som sträcker sig över flera skärmar representeras och om samma arbetsyta kan visas på flera platser samtidigt.
-- Säker hantering av externa widgets, importerade konfigurationer och betrodda systemdialoger.
-- Tillgänglighet, tangentbordsnavigering och återställningsväg.
-- Vilket standardskrivbord som ger bäst balans mellan begriplighet och flexibilitet.
+* Compositor, rendering, window protocol and component process boundaries: the process boundaries and
+contract between program and compositor are decided in
+[ADR-0019](adr/0019-gui-i-anvandarlage.md), specified in [ADR-0020](adr/0020-ytkontraktets-livscykel-och-aterhamtning.md). The protocol's binary form and GPU strategy are still open.
+* How input focus, scaling, DPI and resolution are handled when multiple workspaces are displayed simultaneously or moved between displays.
+* How workspaces spanning multiple displays are represented and whether the same workspace can be displayed in multiple places simultaneously.
+* Secure handling of external widgets, imported configurations and trusted system dialogs.
+* Accessibility, keyboard navigation and recovery path.
+* Which default desktop gives the best balance between comprehensibility and flexibility.
 
-## 10. Avgränsning
+## 10\. Scope
 
-Detta dokument bevarar designidéerna för framtiden. Det ändrar inte kärnans nuvarande utvecklingsordning. Inga specifika grafikbibliotek, compositorer, drivrutiner eller GUI-API:er väljs här.
+This document preserves the design ideas for the future. It does not change the kernel's current development order. No specific graphics libraries, compositors, drivers or GUI APIs are chosen here.
 
-När GUI-utvecklingen blir aktuell bör den börja med minsta fungerande grafiska miljö och verifieras stegvis. Flexibiliteten ska växa ur en fungerande grund, inte kräva att alla ovanstående funktioner implementeras samtidigt.
+When graphics development becomes relevant, it should start with the smallest working graphical environment and be verified step by step. Flexibility shall grow out of a working foundation, not require all the above features to be implemented simultaneously.
 
-**Användarens arbetsmiljö, inte utvecklarens föreställning om användarens arbetsmiljö.**
+**The user's work environment, not the developer's notion of the user's work environment.**
+
