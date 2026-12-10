@@ -24,9 +24,12 @@ zeroed memory is never a capability. Compatible with ABI.md ("`u32`, index into 
 later ADR if needed). Every entry, and every node of the derivation tree, is charged to a
 per-process capability budget; an empty budget gives `NO_MEMORY` and never touches the kernel's
 shared memory beyond what the budget covers. **Creator pays:** a derived capability is charged to
-the process that derived it, also after it has been transferred. The nodes live in one fixed-size
-kernel arena (no heap allocation per capability), sized as max processes × budget, so the worst case
-is known at build time.
+the process that derived it, also after it has been transferred. The nodes live in one kernel
+arena of fixed-size chunks (64 nodes each). A chunk is allocated outside every lock when no node is
+free, up to a fixed maximum (128 chunks), and given back when it is empty, so the arena only holds
+memory while capabilities exist and the worst case is still known at build time. A node's generation
+only grows; a chunk slot remembers one past the highest generation it handed out, so a stale handle
+never matches a node in a later chunk.
 
 **Rights.** A `u32` bitmask, the same bits for every object type, unused bits must be zero
 (`INVALID_ARGUMENT` otherwise): read 0, write 1, execute 2, map 3, grant 4 (may be transferred in
@@ -67,7 +70,8 @@ plain tables in the docs until a service needs more.
 
 **Locking.** Per-process table lock, one arena lock for the tree; order: address space → table →
 arena (documented next to the existing lock order in ARCHITECTURE.md). No allocation under any of
-them.
+them: chunks are allocated before the locks are taken, and freed objects, refunds and empty chunks
+are dropped after they are released.
 
 **Order of work (small PRs):** 1 tables, handles, rights, derivation, revocation, budget and the
 syscalls `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, with the resource-abuse test;
@@ -89,8 +93,9 @@ syscalls `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, with the resource-
 
 * 256 capabilities per process is small for a future desktop application; raising it is a
   const and an arena size, decided when a real service needs it.
-* The arena costs kernel memory up front (counted in the resource budget and shown in the
-  changelog when it lands).
+* The arena grows with use instead of costing memory up front; its maximum (128 chunks of 64
+  nodes) bounds the kernel memory all processes together can pin through capabilities. Allocating
+  a chunk can fail, which gives `NO_MEMORY` like an empty budget.
 * Revocation of a large tree is slower than a recursive walk because of the batches; it stays
   bounded and never blocks other CPUs for long.
 * Until the shell and services move out (later in 0.5), the kernel's `run` acts as the parent that
