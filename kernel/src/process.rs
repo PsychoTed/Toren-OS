@@ -191,6 +191,8 @@ impl Process {
                 // Callers waiting for this process's replies get PEER_DEAD.
                 self.ipc.fail_all();
                 self.caps.close_all();
+                // The screen goes back to the console if it was ours.
+                crate::display::process_gone(self.id);
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
             // hellre än att räkna runt.

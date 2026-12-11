@@ -478,18 +478,21 @@ impl Table {
                 return Err(CapError::NoMemory);
             }
             if !self.budget.charge() {
+                release_spare();
                 return Err(CapError::NoMemory);
             }
             let mut a = ARENA.lock();
             let Some(n) = a.get(e.node, e.node_gen) else {
                 drop(a);
                 self.budget.refund();
+                release_spare();
                 return Err(CapError::Revoked);
             };
             let (parent, depth) = (n.parent, n.depth);
             if revoking_above(&a, e.node) {
                 drop(a);
                 self.budget.refund();
+                release_spare();
                 return Err(CapError::Revoked);
             }
             let Ok(i) = a.free_slot() else {
@@ -518,6 +521,28 @@ pub fn mapping_node_alive(m: MappingNode) -> bool {
 /// was revoked already.
 pub fn close_mapping_node(m: MappingNode) {
     drop(close_node(m.node, m.generation));
+}
+
+/// Give back chunks that `reserve` allocated but nobody used (the insert
+/// after it failed: no table entry, budget exhausted, revoked parent).
+/// Without this an empty chunk stayed for good, since chunks are otherwise
+/// freed only when their last node is (DOS-040). A chunk whose nodes are
+/// retired is kept, as in `free_leaf`. Dropped outside the lock.
+fn release_spare() {
+    loop {
+        let chunk = {
+            let mut a = ARENA.lock();
+            let found = (0..MAX_CHUNKS).find_map(|ci| {
+                let c = a.chunks[ci].as_ref()?;
+                let top = c.nodes.iter().map(|n| n.generation).max().unwrap_or(0);
+                (c.used == 0 && top < RETIRED - 1).then_some((ci, top))
+            });
+            let Some((ci, top)) = found else { return };
+            a.gen_base[ci] = top + 1;
+            a.chunks[ci].take()
+        };
+        drop(chunk);
+    }
 }
 
 /// Make sure the arena has a free node, allocating a chunk outside the lock
@@ -690,6 +715,14 @@ impl Table {
     }
 
     fn try_insert_node(&self, node: Node, parent: Option<(u32, u32)>) -> Result<u32, Retry> {
+        let r = self.try_insert_node_once(node, parent);
+        if matches!(r, Err(Retry::Fail(_))) {
+            release_spare();
+        }
+        r
+    }
+
+    fn try_insert_node_once(&self, node: Node, parent: Option<(u32, u32)>) -> Result<u32, Retry> {
         if !reserve() {
             return Err(Retry::Fail(CapError::NoMemory));
         }
@@ -774,6 +807,13 @@ impl Table {
     /// may be kept or dropped but never added, `ONCE` may be added but never
     /// dropped (both only ever restrict).
     pub fn derive(&self, h: u32, new_rights: u32, new_flags: u32) -> Result<u32, CapError> {
+        self.derive_into(h, new_rights, new_flags, self)
+    }
+
+    /// `derive`, with the child's handle in `dest` (charged to `dest`). The
+    /// kernel hands a process a child of a capability it keeps, so it can
+    /// revoke what it gave (the screen, `display`).
+    pub fn derive_into(&self, h: u32, new_rights: u32, new_flags: u32, dest: &Table) -> Result<u32, CapError> {
         if new_rights & !rights::ALL != 0 || new_flags & !flags::ALL != 0 {
             return Err(CapError::InvalidArgument);
         }
@@ -791,7 +831,7 @@ impl Table {
             return Err(CapError::NoMemory);
         }
         let node = Node { object: Some(object), rights: new_rights, flags: new_flags, depth: info.depth + 1, ..FREE_NODE };
-        self.insert_node(node, Some((e.node, e.node_gen)))
+        dest.insert_node(node, Some((e.node, e.node_gen)))
     }
 
     /// Free every descendant of `h` (not `h` itself). Requires `REVOKE`.
@@ -1194,6 +1234,12 @@ pub fn test_caps() -> bool {
         }
         check("budget_full", made == BUDGET && endpoint_root(&t, SEND, 0) == Err(CapError::NoMemory));
         check("budget_other", endpoint_root(&t2, SEND, 0).is_ok() && t2.budget_used() == 1);
+        // DOS-040: with every chunk full, a refused insert makes `reserve`
+        // allocate a chunk; it must not stay behind empty.
+        while live_nodes() % CHUNK_NODES != 0 && endpoint_root(&t2, SEND, 0).is_ok() {}
+        let full = chunks();
+        check("spare_full", live_nodes() == full * CHUNK_NODES);
+        check("spare_refused", endpoint_root(&t, SEND, 0) == Err(CapError::NoMemory) && chunks() == full);
         // Generations: a stale entry never matches a reused node, also after
         // its chunk was given back and a new one took the slot.
         let (node, old_gen) = {

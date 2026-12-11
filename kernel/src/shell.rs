@@ -54,6 +54,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
     Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
     Command { names: &["pair"], usage: Usage::Arg(Msg::ArgPair), help: Msg::HelpPair, run: cmd_pair, json: None },
+    Command { names: &["display"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpDisplay, run: cmd_display, json: None },
     Command { names: &["cap"], usage: Usage::Lit("list [pid]"), help: Msg::HelpCap, run: cmd_cap, json: Some(json_cap) },
     Command { names: &["irq", "interrupts"], usage: Usage::None, help: Msg::HelpIrq, run: cmd_irq, json: Some(json_irq) },
     Command { names: &["stress"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpStress, run: cmd_stress, json: Some(json_stress) },
@@ -1393,6 +1394,22 @@ fn cmd_run(args: &str) {
         return;
     };
     match crate::programs::start_any(program, rest) {
+        Ok(p) => println!("{} {} ({})", t(Msg::RunStarted), p.id, program.name()),
+        Err(e) => run_failed(&e),
+    }
+}
+
+/// `display <program> [args]`: start a program from a boot module with the
+/// screen (`display` in its startup block). The console stops drawing
+/// until the program ends; the shell keeps reading the keyboard.
+fn cmd_display(args: &str) {
+    let (name, rest) = program_and_args(args);
+    let Some(program) = crate::programs::find_any(name).filter(|_| !name.is_empty()) else {
+        println!("{} display {}", t(Msg::Usage), t(Msg::ArgProgram));
+        list_programs();
+        return;
+    };
+    match crate::programs::start_display(program, rest) {
         Ok(p) => println!("{} {} ({})", t(Msg::RunStarted), p.id, program.name()),
         Err(e) => run_failed(&e),
     }

@@ -96,6 +96,57 @@ struct Screen {
     pitch: usize,
     bytes_pp: usize,
     shifts: (u8, u8, u8),
+    sizes: (u8, u8, u8),
+}
+
+/// The screen as the console found it (for `display`, which hands it to a
+/// program).
+#[derive(Clone, Copy)]
+pub struct ScreenInfo {
+    /// Kernel (HHDM) address of the first pixel.
+    pub addr: *mut u8,
+    pub width: usize,
+    pub height: usize,
+    pub pitch: usize,
+    pub bpp: usize,
+    /// Red, green, blue: (shift, size) in bits.
+    pub shifts: (u8, u8, u8),
+    pub sizes: (u8, u8, u8),
+}
+
+/// While a program owns the screen (`display`) the console draws nothing:
+/// its text still goes to the grid and the serial port, and is drawn again
+/// on `resume`. A panic draws regardless (`panic`).
+static PAUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The screen, if there is one the console draws on.
+pub fn screen() -> Option<ScreenInfo> {
+    let c = CONSOLE.lock();
+    c.screen.as_ref().map(|s| ScreenInfo { addr: s.addr, width: s.width, height: s.height, pitch: s.pitch, bpp: s.bytes_pp * 8, shifts: s.shifts, sizes: s.sizes })
+}
+
+/// Stop drawing on the screen (a program owns it now).
+pub fn pause() {
+    PAUSED.store(true, core::sync::atomic::Ordering::Release);
+}
+
+/// Draw on the screen again, starting with everything in the grid.
+pub fn resume() {
+    let mut c = CONSOLE.lock();
+    PAUSED.store(false, core::sync::atomic::Ordering::Release);
+    c.redraw();
+}
+
+/// Draw again without taking the lock or redrawing (the panic path: the
+/// system stops, the message must be seen).
+pub fn unpause_for_panic() {
+    PAUSED.store(false, core::sync::atomic::Ordering::Release);
+}
+
+/// Is the console paused (self-tests)?
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn paused() -> bool {
+    PAUSED.load(core::sync::atomic::Ordering::Acquire)
 }
 
 pub struct Console {
@@ -137,6 +188,7 @@ pub fn init(fb: Option<&Framebuffer>) {
             pitch: fb.pitch as usize,
             bytes_pp: fb.bpp as usize / 8,
             shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+            sizes: (fb.red_mask_size, fb.green_mask_size, fb.blue_mask_size),
         });
         c.cols = ((fb.width as usize - 2 * MARGIN) / c.cell_w).min(MAX_COLS);
         c.rows = ((fb.height as usize - 2 * MARGIN) / c.cell_h).min(MAX_ROWS);
@@ -185,6 +237,9 @@ impl Console {
 
     fn put_pixel(&self, x: usize, y: usize, rgb: u32) {
         let Some(s) = &self.screen else { return };
+        if PAUSED.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if x >= s.width || y >= s.height {
             return;
         }
@@ -247,6 +302,19 @@ impl Console {
         } else {
             self.draw_cell(self.cx, self.cy);
         }
+    }
+
+    /// Draw the whole screen from the grid (after a program owned it).
+    fn redraw(&mut self) {
+        self.fill_screen(BACKGROUND);
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                if self.cell(col, row) != BLANK {
+                    self.draw_cell(col, row);
+                }
+            }
+        }
+        self.draw_cursor(true);
     }
 
     pub fn clear(&mut self) {

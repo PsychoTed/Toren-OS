@@ -187,6 +187,8 @@ pub enum StartError {
     NoMemory,
     /// `pair` with a built-in program (they do not read a startup block).
     NotModule,
+    /// `display`: no screen, or another program owns it.
+    Display(crate::display::ClaimError),
 }
 
 /// The startup block's magic, "TSB1" little-endian.
@@ -229,6 +231,9 @@ pub struct Grant<'a> {
     pub name: &'a str,
     pub object: Object,
     pub rights: u32,
+    /// Derive the program's capability from this kernel-held one instead
+    /// of giving it a root, so the kernel can revoke it (`display`).
+    pub under: Option<(&'a crate::cap::Table, u32)>,
 }
 
 /// Start the ELF program in `module` with `args` (UTF-8, shown in its
@@ -260,7 +265,14 @@ fn start_image(name: &'static str, file: &[u8], args: &str, grants: &[Grant]) ->
     let init = |p: &Process| {
         let mut names = names.clone();
         for (slot, g) in names.iter_mut().zip(grants) {
-            slot.1 = p.caps().insert_root(g.object.clone(), g.rights, 0).map_err(|_| SpawnError::NoMemory)?;
+            slot.1 = match g.under {
+                Some((table, h)) => table.derive_into(h, g.rights, 0, p.caps()),
+                None => p.caps().insert_root(g.object.clone(), g.rights, 0),
+            }
+            .map_err(|_| SpawnError::NoMemory)?;
+            if g.under.is_some() && g.name == DISPLAY_CAP {
+                crate::display::bind(p.id);
+            }
         }
         let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
         process::map_startup(p, &block)
@@ -290,10 +302,32 @@ pub fn start_pair(service: &str, server: Target, client: Target) -> Result<(Arc<
     let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
     let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     holder.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
-    let srv = start_module(s, "", &[Grant { name: service, object: Object::Endpoint(ep.clone()), rights: rights::RECEIVE }])?;
-    let cli = start_module(c, "", &[Grant { name: service, object: Object::Endpoint(ep), rights: rights::SEND | rights::GRANT }]);
+    let srv = start_module(s, "", &[Grant { name: service, object: Object::Endpoint(ep.clone()), rights: rights::RECEIVE, under: None }])?;
+    let cli = start_module(c, "", &[Grant { name: service, object: Object::Endpoint(ep), rights: rights::SEND | rights::GRANT, under: None }]);
     drop(holder);
     Ok((srv, cli?))
+}
+
+/// The name of the screen capability in a startup block.
+pub const DISPLAY_CAP: &str = "display";
+
+/// Start `target` (a module) with `args` and the screen (`display`): the
+/// console pauses until the program ends.
+pub fn start_display(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
+    let Target::Module(m) = target else { return Err(StartError::NotModule) };
+    let (table, root) = crate::display::claim().map_err(StartError::Display)?;
+    let obj = match table.object(root, 0) {
+        Ok(o) => o,
+        Err(_) => {
+            crate::display::abandon();
+            return Err(StartError::NoMemory);
+        }
+    };
+    let r = start_module(m, args, &[Grant { name: DISPLAY_CAP, object: obj, rights: crate::display::GRANT_RIGHTS, under: Some((table, root)) }]);
+    if r.is_err() {
+        crate::display::abandon();
+    }
+    r
 }
 
 /// Self-test: every built-in program starts as its own process, is listed

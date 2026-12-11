@@ -84,6 +84,15 @@ impl Drop for Record {
     }
 }
 
+/// Give the record list's memory back once it is empty: objects can live
+/// as long as the system (the screen), and should not keep heap for
+/// mappings that are gone.
+fn release_if_empty(records: &mut Vec<Record>) {
+    if records.is_empty() {
+        *records = Vec::new();
+    }
+}
+
 /// Why `map_through` was refused. Nothing is mapped when it fails, and the
 /// mapping's node is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +122,11 @@ pub struct MemObject {
     sorted: Vec<u64>,
     /// The creator's charge (`AddressSpace::object_pages`).
     charge: Arc<AtomicU64>,
+    /// Device memory (the screen): the pages are not RAM the object owns,
+    /// nobody is charged, nothing is freed.
+    device: bool,
+    /// How mappings cache the pages (write-combining for the screen).
+    cache: super::CacheMode,
     /// The mappings, to cut them when their node is revoked. Never locked
     /// together with a space's locks or the capability arena.
     records: Mutex<Vec<Record>>,
@@ -165,14 +179,39 @@ impl MemObject {
         sorted.extend_from_slice(&frames);
         sorted.sort_unstable();
         LIVE.fetch_add(1, Ordering::Relaxed);
-        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: charge.clone(), records: Mutex::new(Vec::new()) };
+        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: charge.clone(), device: false, cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) };
         // On failure the object is dropped, which frees the pages and the
         // charge and counts it out of `LIVE` again.
         TryArc::new(obj).map_err(|_| CreateError::NoMemory)
     }
 
+    /// An object over device memory: `pages` pages from `phys` (page-
+    /// aligned), mapped with `cache`. Never freed, charged to nobody. Used
+    /// once, for the screen (`display`). `None` without kernel memory.
+    pub fn device(phys: u64, pages: u64, cache: super::CacheMode) -> Option<TryArc<MemObject>> {
+        if phys % super::PAGE_SIZE != 0 || pages == 0 {
+            return None;
+        }
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(pages as usize).ok()?;
+        let mut sorted = Vec::new();
+        sorted.try_reserve_exact(pages as usize).ok()?;
+        frames.extend((0..pages).map(|i| phys + i * super::PAGE_SIZE));
+        sorted.extend_from_slice(&frames);
+        // Boot time, once: an allocation failure here stops the boot anyway.
+        let charge = Arc::new(AtomicU64::new(0));
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge, device: true, cache, records: Mutex::new(Vec::new()) };
+        TryArc::new(obj).ok()
+    }
+
     pub fn pages(&self) -> u64 {
         self.frames.len() as u64
+    }
+
+    /// How mappings of the object cache its pages.
+    pub fn cache(&self) -> super::CacheMode {
+        self.cache
     }
 
     /// The physical page `i` of the object.
@@ -234,7 +273,9 @@ impl MemObject {
     fn take_record(&self, node: MappingNode) -> Option<Record> {
         let mut records = self.records.lock();
         let k = records.iter().position(|r| r.node == node)?;
-        Some(records.swap_remove(k))
+        let r = records.swap_remove(k);
+        release_if_empty(&mut records);
+        Some(r)
     }
 
     /// The capability node of a mapping was freed (`cap::Freed`). If it was
@@ -268,7 +309,9 @@ impl MemObject {
             let rec = {
                 let mut records = self.records.lock();
                 let Some(k) = records.iter().position(|r| core::ptr::eq(r.space.as_ptr(), space)) else { return };
-                records.swap_remove(k)
+                let r = records.swap_remove(k);
+                release_if_empty(&mut records);
+                r
             };
             // Without the record the node's `node_gone` does nothing.
             crate::cap::close_mapping_node(rec.node);
@@ -284,6 +327,11 @@ impl MemObject {
 
 impl Drop for MemObject {
     fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+        if self.device {
+            // Not RAM of ours: nothing to free or charge back.
+            return;
+        }
         // Only when nothing maps the pages any more: every mapping holds a
         // reference, and drops it only after the TLB shootdown.
         for &p in &self.frames {
@@ -292,7 +340,6 @@ impl Drop for MemObject {
             unsafe { frame::free_raw(p, 0) };
         }
         self.charge.fetch_sub(self.frames.len() as u64, Ordering::AcqRel);
-        LIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
