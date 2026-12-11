@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.8 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.9 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -201,6 +201,23 @@ Pages the process already unmapped or replaced are left alone; if nothing was le
 notification and no event. A process that unmaps part of a mapping and maps the same object at an
 overlapping address again may see both mappings cut when either one is revoked (never fewer pages
 than its rights require).
+
+**The screen** (ABI 0.9; ADR-0019: the compositor is a user program). The framebuffer the console
+draws on is a memory object over device memory, mapped write-combining. The kernel keeps its root
+capability. The shell command `display <program> [args]` starts a program from a boot module with a
+capability named `display` in its startup block: `READ`, `WRITE` and `MAP`, not transferable, derived
+from the kernel's root. One program owns the screen at a time (a second `display` is refused). While
+it does, the console draws nothing (its text still goes to the serial port and is drawn again
+later); the shell keeps the keyboard. When the program ends, the kernel revokes everything below its
+root: the program's mappings are cut like any revoked writable mapping, and the console redraws the
+screen. A kernel panic draws over the program regardless.
+
+| No. | Name | Arguments → value |
+|---|---|---|
+| 23 | `display_info` | `handle` (the screen, needs `READ`), `buf`, `len` (at least 24, else `INVALID_ARGUMENT`) → 24, the bytes written: `width` u32, `height` u32, `pitch` u32 (bytes per row), `bpp` u8 (24 or 32), then shift and size in bits of red, green and blue (u8 each), 5 bytes 0. Any other object, a memory object included: `CAP_DENIED` |
+
+The program maps the screen with `mem_map_object(display, addr, MAP_WRITE, 0, 0)`; the page count
+covers `pitch × height` bytes. Pixel `(x, y)` is at `addr + y × pitch + x × bpp / 8`.
 
 ## Process startup
 

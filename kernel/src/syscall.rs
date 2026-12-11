@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 8;
+pub const ABI_MINOR: u64 = 9;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -49,6 +49,7 @@ pub const SYS_NOTIFY_SIGNAL: u64 = 19;
 pub const SYS_NOTIFY_WAIT: u64 = 20;
 pub const SYS_MEM_CREATE: u64 = 21;
 pub const SYS_MEM_MAP_OBJECT: u64 = 22;
+pub const SYS_DISPLAY_INFO: u64 = 23;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -97,6 +98,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_NOTIFY_CREATE..=SYS_NOTIFY_WAIT => notify(nr, args),
         SYS_MEM_CREATE => mem_create(args[0]),
         SYS_MEM_MAP_OBJECT => mem_map_object(args[0], args[1], args[2], args[3], args[4]),
+        SYS_DISPLAY_INFO => display_info(args[0], args[1], args[2]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -457,6 +459,31 @@ fn mem_map_object(handle: u64, addr: u64, flags: u64, notify: u64, bits: u64) ->
         Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => (NO_MEMORY, 0),
         Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => (CAP_REVOKED, 0),
         Err(MapThroughError::Map(MapObjectError::BadRange | MapObjectError::Overlap)) => (INVALID_ARGUMENT, 0),
+    }
+}
+
+/// `display_info(handle, buf, len)`: the screen's geometry and pixel
+/// format (24 bytes, `display::DisplayInfo::encode`) into `buf`; `len` must
+/// be at least 24. `handle` must be the screen (`display` in the startup
+/// block) with `READ`; another memory object or kind: `CAP_DENIED`.
+/// Value: bytes written.
+fn display_info(handle: u64, buf: u64, len: u64) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    use crate::display::INFO_SIZE;
+    if len < INFO_SIZE as u64 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let Ok(h) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    match p.caps().object(h, rights::READ) {
+        Ok(Object::Memory(m)) if crate::display::is_display(&m) => {}
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(e) => return (crate::ipc::cap_code(e), 0),
+    }
+    let Some(info) = crate::display::info() else { return (CAP_DENIED, 0) };
+    match p.space().copy_to_user(buf, &info.encode()) {
+        Ok(()) => (OK, INFO_SIZE as u64),
+        Err(_) => (INVALID_ARGUMENT, 0),
     }
 }
 

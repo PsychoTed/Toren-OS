@@ -331,7 +331,7 @@ impl AddressSpace {
         if virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
             return Err(MapObjectError::BadRange);
         }
-        let flags = if writable { MapFlags::RW } else { MapFlags::READ };
+        let flags = MapFlags { cache: obj.cache(), ..if writable { MapFlags::RW } else { MapFlags::READ } };
         let mut t = self.tables.lock();
         let mut shared = self.shared.lock();
         let known = shared.iter().position(|(o, _)| TryArc::ptr_eq(o, obj));

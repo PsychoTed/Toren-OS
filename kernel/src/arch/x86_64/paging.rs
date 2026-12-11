@@ -710,10 +710,19 @@ impl UserTables {
     /// (lämnas tillbaka av `unmap` eller `Drop`). Vägrar W+X, adresser
     /// utanför användarhalvan och okänt cacheläge.
     pub fn map(&mut self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
+        if flags.cache != CacheMode::WriteBack {
+            return Err(MapError::InvalidRange);
+        }
+        self.map_cached(virt, phys, flags)
+    }
+
+    /// `map` with any cache mode: only for memory objects (`map_borrowed`),
+    /// whose cache mode the kernel chose (write-combining for the screen).
+    fn map_cached(&mut self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
         if flags.write && flags.exec {
             return Err(MapError::WriteAndExecute);
         }
-        if virt >= USER_END || virt % PAGE_SIZE != 0 || flags.cache != CacheMode::WriteBack {
+        if virt >= USER_END || virt % PAGE_SIZE != 0 {
             return Err(MapError::InvalidRange);
         }
         // `&mut self`: anroparen har rymdens lås, så `next` kan skapa
@@ -728,7 +737,7 @@ impl UserTables {
     /// Like `map`, but the page stays owned by its memory object: the entry
     /// is marked borrowed, and neither `unmap`'s caller nor `Drop` frees it.
     pub fn map_borrowed(&mut self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
-        self.map(virt, phys, flags)?;
+        self.map_cached(virt, phys, flags)?;
         let leaf = self.leaf(virt).expect("paging: leaf just mapped");
         // A present entry: changed with fetch_or (the CPU may set A/D bits
         // at the same time, DOS-014). No core can use the page before this

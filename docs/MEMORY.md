@@ -160,6 +160,12 @@ the kernel's PML4 entries once, and the tables beneath them are shared.
   revocation finds the record and waits for the lock. When a space lets go of an object it forgets its
   records (`MemObject::forget`), also in `Drop`. Object records are never locked together with a
   space's locks or the capability arena. Self-test `mem_revoke`; `elftest` checks it end to end.
+- **The screen as a memory object (ABI 0.9, `display.rs`):** `MemObject::device` covers the
+  framebuffer's physical pages (not owned, never freed, charged to nobody) with cache mode
+  write-combining. User mappings are write-back only (`UserTables::map`); only memory objects map with
+  the cache mode the kernel chose for them (`map_borrowed` → `map_cached`). The kernel keeps the root
+  capability in its own table and gives a program a child (`Table::derive_into`), so it can revoke the
+  screen when the program ends (`display::process_gone` from `Process::leave`). Self-test `display`.
 - Self-test `address_space` (frozen kernel half, W^X, address limits, lookup with lock, `unmap`, everything
   returned after `Drop`) and `address_space_smp` (threads in the same space on each core load the space's
   root and see the kernel half, the space is inactive everywhere once they are cleaned up, all memory returned).

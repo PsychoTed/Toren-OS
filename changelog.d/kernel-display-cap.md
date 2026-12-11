@@ -1,0 +1,7 @@
+### The screen as a capability (ABI 0.9)
+- The framebuffer is a memory object over device memory, mapped write-combining (`MemObject::device`). User mappings stay write-back only; only memory objects get the cache mode the kernel chose for them.
+- New shell command `display <program> [args]`: starts a boot-module program with a capability named `display` (READ, WRITE, MAP, not transferable, derived from a root the kernel keeps). One owner at a time. The console pauses while the program owns the screen and redraws when it ends; the kernel then revokes the capability and cuts the mapping. A panic draws regardless.
+- New syscall `display_info` (23): width, height, pitch, bpp and the RGB shifts/sizes (24 bytes). `Table::derive_into` derives a capability into another table.
+- DOS-040: when an insert into the capability arena was refused (no table entry, budget used up, revoked parent), the chunk that `reserve` had just allocated stayed behind empty for good. Such chunks are now given back (`release_spare`). The `caps` self-test checks this.
+- Object record lists free their memory once empty, so the long-lived screen object keeps no heap for mappings that are gone.
+- New self-test `display` (66 in total): a write-combining mapping of the real pixels, one owner, the console comes back, and `elftest` draws on the screen end to end. `user_caps` checks that `display_info` on an endpoint gives `CAP_DENIED`.

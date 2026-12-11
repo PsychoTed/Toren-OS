@@ -164,6 +164,9 @@ fn take_console(all_stopped: bool) -> bool {
         // SAFETY: inga andra kärnor kör (bekräftat ovan) och den här kärnan
         // kommer aldrig tillbaka till koden som höll låset.
         unsafe { CONSOLE.force_unlock() };
+        // A program may own the screen (`display`): the message is drawn
+        // over it.
+        crate::console::unpause_for_panic();
     }
     all_stopped
 }

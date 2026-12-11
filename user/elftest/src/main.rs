@@ -27,6 +27,7 @@ const SYS_NOTIFY_SIGNAL: u64 = 19;
 const SYS_NOTIFY_WAIT: u64 = 20;
 const SYS_MEM_CREATE: u64 = 21;
 const SYS_MEM_MAP_OBJECT: u64 = 22;
+const SYS_DISPLAY_INFO: u64 = 23;
 const SYS_MEM_UNMAP: u64 = 5;
 const SYS_CAP_DERIVE: u64 = 10;
 const SYS_CAP_REVOKE: u64 = 11;
@@ -150,7 +151,8 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
         fail(8, b"rodata");
     }
 
-    // A capability named "test" makes this a server or a client.
+    // A capability named "test" makes this a server or a client; one named
+    // "display" makes it draw on the screen.
     let mut test = None;
     for i in 0..caps {
         let e = &block[32 + i * 32..64 + i * 32];
@@ -158,6 +160,9 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
         let len = name.iter().position(|&b| b == 0).unwrap_or(24);
         if &name[..len] == b"test" && e[24 + 4..32] == [0; 4] {
             test = Some(u64::from(u32_at(e, 24)));
+        }
+        if &name[..len] == b"display" && e[24 + 4..32] == [0; 4] {
+            display(u64::from(u32_at(e, 24)));
         }
     }
     let Some(h) = test else {
@@ -178,6 +183,51 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     } else {
         fail(11, b"rights")
     }
+}
+
+/// Where the screen is mapped.
+const SCREEN: u64 = 0x2000_0000;
+
+/// Started by `display`: read the screen's format, map it writable, fill a
+/// 32x32 square with green and read it back. The capability cannot be
+/// passed on.
+fn display(h: u64) -> ! {
+    let mut info = [0u8; 24];
+    if syscall(SYS_DISPLAY_INFO, h, info.as_mut_ptr() as u64, 8).0 == 0 {
+        fail(50, b"display info short buffer");
+    }
+    let (st, n) = syscall(SYS_DISPLAY_INFO, h, info.as_mut_ptr() as u64, 24);
+    let (w, hgt, pitch, bpp) = (u32_at(&info, 0) as u64, u32_at(&info, 4) as u64, u32_at(&info, 8) as u64, info[12] as u64);
+    if st != 0 || n != 24 || w < 32 || hgt < 32 || bpp != 32 || pitch < w * 4 || info[19..] != [0; 5] {
+        fail(51, b"display info");
+    }
+    if syscall(SYS_CAP_DERIVE, h, RIGHT_READ | RIGHT_MAP, 1).0 != CAP_DENIED {
+        fail(52, b"display transferable");
+    }
+    // Another memory object is not the screen.
+    let (st, mem) = syscall(SYS_MEM_CREATE, 1, 0, 0);
+    if st != 0 || syscall(SYS_DISPLAY_INFO, mem, info.as_mut_ptr() as u64, 24).0 != CAP_DENIED {
+        fail(55, b"display info on memory");
+    }
+    let (st, pages) = syscall(SYS_MEM_MAP_OBJECT, h, SCREEN, MAP_WRITE);
+    if st != 0 || pages * 4096 < pitch * hgt {
+        fail(53, b"display map");
+    }
+    let green = (0xffu32 >> (8 - u32::from(info[16].min(8)))) << info[15];
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            // SAFETY: inside the mapping (32 <= width, height; pitch >= 4 * width).
+            unsafe { core::ptr::write_volatile((SCREEN + y * pitch + x * 4) as *mut u32, green) };
+        }
+    }
+    for y in 0..32u64 {
+        // SAFETY: as above.
+        if unsafe { core::ptr::read_volatile((SCREEN + y * pitch + 31 * 4) as *const u32) } != green {
+            fail(54, b"display readback");
+        }
+    }
+    write(b"elftest: display OK\n");
+    exit(0)
 }
 
 /// Answer `ping n` with `n + 1`; signal bit 1 on a notification that comes
