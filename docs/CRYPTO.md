@@ -87,6 +87,8 @@ The password and recovery key protect separate encrypted copies of it.
 * 24 words BIP-39 style = 256 bits of entropy + checksum. Since entropy is already full, no
 Argon2id is needed for it, HKDF suffices.
 * Volume keys are random and have **generations** (`key\_gen`) for key rotation.
+TFS keeps them in a key table sealed with a key derived from the master key, next to the key slots
+outside the tree (TFS.md "Key slots", format in TFS\_FORMAT.md "Key area").
 * Each user has their own master key. The system's own configuration lies under System Owner
 (see [IDENTITY.md](IDENTITY.md)).
 * The key packages and their format are openly documented, so that `tfs-recovery` can read them (principle 1).

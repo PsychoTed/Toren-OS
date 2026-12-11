@@ -19,6 +19,7 @@ pub mod crypto;
 pub mod dev;
 pub mod format;
 pub mod fs;
+pub mod keys;
 pub mod pool;
 pub mod space;
 pub mod tree;

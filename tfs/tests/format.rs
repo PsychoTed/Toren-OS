@@ -159,7 +159,7 @@ fn label_golden() {
     assert_eq!(hex(&sha384(&b)[..16]), GOLDEN_LABEL);
 }
 
-const GOLDEN_LABEL: &str = "6853117bb41eea0dc23b0cdd521dcc1f";
+const GOLDEN_LABEL: &str = "00d428cd4b4d6308bff5e501c4aa6f54";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()

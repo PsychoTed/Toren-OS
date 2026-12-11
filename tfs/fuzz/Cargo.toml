@@ -80,3 +80,10 @@ path = "fuzz_targets/snapshot_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "key_area"
+path = "fuzz_targets/key_area.rs"
+test = false
+doc = false
+bench = false

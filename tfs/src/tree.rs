@@ -38,6 +38,7 @@ use crate::format::{
     BLKPTR_SIZE, BLOCK_SIZE, BlockAddr, BlockPtr, ChecksumAlg, CompressionAlg, EncryptionAlg,
     Features, FormatError, INCOMPAT_ENCRYPTION, ObjectType, Region, Uuid,
 };
+use crate::keys::{self, Argon2Params, KeysError, Keystore, Secret};
 use crate::pool::{OpenReport, Pool, PoolError};
 use crate::space::{AllocError, Allocator, Reachable};
 
@@ -175,10 +176,18 @@ pub enum TreeError {
     /// Encryption error (see [`CryptError`]). [`CryptError::Auth`]: a block with a correct
     /// checksum failed authentication (wrong key, or forged).
     Crypt(CryptError),
-    /// The pool is encrypted: open it with [`Tree::open_encrypted`].
+    /// The pool is encrypted: open it with [`Tree::open_sealed`] or [`Tree::open_encrypted`].
     Locked,
+    /// Key area error (see [`KeysError`]). [`KeysError::WrongSecret`]: no slot opened.
+    Keys(KeysError),
     /// [`Tree::open_encrypted`]: no transaction in the pool is encrypted.
     NotEncrypted,
+}
+
+impl From<KeysError> for TreeError {
+    fn from(e: KeysError) -> Self {
+        Self::Keys(e)
+    }
 }
 
 impl From<CryptError> for TreeError {
@@ -290,6 +299,14 @@ struct Node {
 enum Entries {
     Leaf(Vec<(Key, Val)>),
     Interior(Vec<(Key, Child)>),
+}
+
+/// Where an encrypted mount gets its keys.
+enum KeySource<'a> {
+    /// The caller's key ring ([`Tree::open_encrypted`]).
+    Ring(KeyRing),
+    /// A secret for the key area ([`Tree::open_sealed`]).
+    Secret(Secret<'a>),
 }
 
 /// Ett värde i ett löv.
@@ -1268,6 +1285,8 @@ pub struct Tree<D> {
     clones: Vec<(Key, Key)>,
     /// See [`changes`](Self::changes).
     changes: u64,
+    /// The unlocked key area of a pool opened with a secret ([`Tree::open_sealed`]).
+    keystore: Option<Keystore>,
 }
 
 impl<D: BlockDevice> Tree<D> {
@@ -1300,6 +1319,26 @@ impl<D: BlockDevice> Tree<D> {
         Self::create_inner(dev, pool_uuid, device_uuid, trim, Some(crypt))
     }
 
+    /// Creates an encrypted pool whose keys live in key slots (format v0.13): writes `keystore`
+    /// (made with [`Keystore::create`]) to the key area first, then the pool, sealed with the
+    /// keystore's pool key. Reopen with [`open_sealed`](Self::open_sealed).
+    pub fn create_sealed(
+        mut dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        trim: bool,
+        mut keystore: Keystore,
+        mut entropy: Box<dyn Entropy + Send>,
+    ) -> Result<Self, TreeError> {
+        let g = crate::format::Geometry::new(dev.block_count())
+            .map_err(|e| TreeError::Pool(PoolError::Format(e)))?;
+        keys::write_area(&mut dev, &g, &mut keystore, &mut *entropy)?;
+        let ring = keystore.key_ring()?;
+        let mut t = Self::create_encrypted(dev, pool_uuid, device_uuid, trim, ring, entropy)?;
+        t.keystore = Some(keystore);
+        Ok(t)
+    }
+
     fn create_inner(
         dev: D,
         pool_uuid: Uuid,
@@ -1326,6 +1365,7 @@ impl<D: BlockDevice> Tree<D> {
             keep: BTreeMap::new(),
             clones: Vec::new(),
             changes: 0,
+            keystore: None,
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
@@ -1346,6 +1386,19 @@ impl<D: BlockDevice> Tree<D> {
         Self::open_inner(dev, trim, None)
     }
 
+    /// Mounts a pool made with [`create_sealed`](Self::create_sealed): reads the key area,
+    /// opens a slot with `secret`, and mounts like [`open_encrypted`](Self::open_encrypted) with
+    /// the key table's keys. A wrong secret gives [`KeysError::WrongSecret`] before any tree
+    /// block is read.
+    pub fn open_sealed(
+        dev: D,
+        trim: bool,
+        secret: Secret<'_>,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), TreeError> {
+        Self::open_inner(dev, trim, Some((KeySource::Secret(secret), entropy)))
+    }
+
     /// Mounts an encrypted pool, like [`open`](Self::open). `keys` must hold every key
     /// generation the pool's blocks use. Only encrypted transactions are considered: a newer
     /// unencrypted one (which only a forger could have written) counts as damaged, and a pool
@@ -1359,15 +1412,34 @@ impl<D: BlockDevice> Tree<D> {
         entropy: Box<dyn Entropy + Send>,
     ) -> Result<(Self, TreeOpenReport), TreeError> {
         // The pool UUID is needed for the subkeys; read it from the label after Pool::open.
-        Self::open_inner(dev, trim, Some((keys, entropy)))
+        Self::open_inner(dev, trim, Some((KeySource::Ring(keys), entropy)))
     }
 
     fn open_inner(
         dev: D,
         trim: bool,
-        keys: Option<(KeyRing, Box<dyn Entropy + Send>)>,
+        keys: Option<(KeySource<'_>, Box<dyn Entropy + Send>)>,
     ) -> Result<(Self, TreeOpenReport), TreeError> {
         let (mut pool, pool_report) = Pool::open(dev)?;
+        let g = pool.label().geometry;
+        let pool_uuid = pool.label().pool_uuid;
+        // A pool with key slots is encrypted whatever its superblocks say: they carry no MAC yet
+        // (TFS.md, "Encryption"), so a cleared feature bit must not make it look unencrypted.
+        if keys.is_none() && keys::area_present(pool.device_unchecked(), &g)? {
+            return Err(TreeError::Locked);
+        }
+        let mut keystore = None;
+        let keys = match keys {
+            None => None,
+            Some((KeySource::Ring(r), e)) => Some((r, e)),
+            Some((KeySource::Secret(secret), e)) => {
+                let ks =
+                    keys::read_area(pool.device_unchecked(), &g, &pool_uuid)?.unlock(secret)?;
+                let ring = ks.key_ring()?;
+                keystore = Some(ks);
+                Some((ring, e))
+            }
+        };
         let encrypted =
             |u: &crate::format::Uberblock| u.features.incompat & INCOMPAT_ENCRYPTION != 0;
         let want = keys.is_some();
@@ -1378,7 +1450,6 @@ impl<D: BlockDevice> Tree<D> {
         if want && !pool.ring().iter().any(encrypted) {
             return Err(TreeError::NotEncrypted);
         }
-        let pool_uuid = pool.label().pool_uuid;
         let crypt = keys.map(|(k, e)| Crypt::new(k, e, pool_uuid));
         // Lagning vid läsning bara om det nyaste överblocket får skrivas, och för varje träd
         // bara om dess eget överblock också får det (samma regel som Pool::rewind, DFS-004).
@@ -1455,6 +1526,7 @@ impl<D: BlockDevice> Tree<D> {
             keep: BTreeMap::new(),
             clones: Vec::new(),
             changes: 0,
+            keystore,
         };
         Ok((
             tree,
@@ -1469,6 +1541,60 @@ impl<D: BlockDevice> Tree<D> {
     /// owners. Keys cannot be removed or replaced through it.
     pub fn keys_mut(&mut self) -> Option<&mut KeyRing> {
         self.stats.crypt.as_mut().map(|c| c.ring_mut())
+    }
+
+    /// The unlocked key area of a pool opened with [`open_sealed`](Self::open_sealed) or made
+    /// with [`create_sealed`](Self::create_sealed): to list slots.
+    pub fn keystore(&self) -> Option<&Keystore> {
+        self.keystore.as_ref()
+    }
+
+    /// Adds a key slot (see [`Keystore::add_slot`]) and writes the key area. Returns the slot.
+    pub fn add_slot(
+        &mut self,
+        secret: Secret<'_>,
+        params: Option<Argon2Params>,
+    ) -> Result<usize, TreeError> {
+        self.change_keys(|ks, e| ks.add_slot(secret, params, e))
+    }
+
+    /// Empties key slot `index` (see [`Keystore::remove_slot`]) and writes the key area. Old
+    /// copies of the area (disk images, flash cells not yet erased) still open with it.
+    pub fn remove_slot(&mut self, index: usize) -> Result<(), TreeError> {
+        self.change_keys(|ks, _| ks.remove_slot(index))
+    }
+
+    /// Gives subtrees owned by `owner` a new random key: writes the key area with the new
+    /// generation, then makes it the owner's key for new blocks. Returns the generation.
+    pub fn new_key_gen(&mut self, owner: u64) -> Result<u32, TreeError> {
+        let key_gen = self.change_keys(|ks, e| ks.new_key(Some(owner), e))?;
+        let key = self
+            .keystore
+            .as_ref()
+            .ok_or(TreeError::Locked)?
+            .key(key_gen)
+            .ok_or(KeysError::Corrupt { field: "table" })?;
+        let ring = self.keys_mut().ok_or(TreeError::Locked)?;
+        ring.insert(key_gen, key)?;
+        ring.assign(owner, key_gen)?;
+        Ok(key_gen)
+    }
+
+    /// Runs `f` on the key store and writes the key area. Nothing is written when `f` fails; if
+    /// the write fails, the change stays in memory and is written with the next one (a new
+    /// generation is never used before a write succeeded, since the caller gets the error).
+    fn change_keys<T>(
+        &mut self,
+        f: impl FnOnce(&mut Keystore, &mut dyn Entropy) -> Result<T, KeysError>,
+    ) -> Result<T, TreeError> {
+        self.pool.check_writable()?;
+        let g = self.pool.label().geometry;
+        let (Some(ks), Some(crypt)) = (self.keystore.as_mut(), self.stats.crypt.as_mut()) else {
+            return Err(TreeError::Locked);
+        };
+        let v = f(ks, crypt.entropy_mut())?;
+        keys::write_area(self.pool.device_mut()?, &g, ks, crypt.entropy_mut())?;
+        Ok(v)
     }
 
     /// Whether the pool is encrypted.

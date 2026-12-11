@@ -603,6 +603,36 @@ subtree root in a plain leaf follows its parent, and that a reader without keys 
 pointer below the root. Every parent is verified by a full checksum or a tag first, so only a bug in
 the writer could break them; they stay as guards.
 
+**Key slots** (format v0.13, `tfs/tests/keys.rs`, fuzz target `key_area`):
+
+- Recovery key, password and key file each open a sealed pool; a wrong secret, or a secret of
+  another kind with the right bytes, gives `WrongSecret`; without a secret the pool is `Locked`,
+  also when every superblock has been rewritten without the encryption bit.
+- The recovery slot always stays (the last one cannot be removed); slots run out at 8; Argon2id
+  parameters below the floor or above the ceiling are refused; a failing entropy source changes
+  nothing. A removed slot stops opening, and an image taken before still opens with it (the
+  documented limit).
+- Forgery with a fixed checksum: every slot field (kind, parameters, salt, nonce, wrapped key, tag,
+  index) and every header field the table binds (sequence, next generation, nonce, table bytes) makes
+  the unlock fail; every field checked without a key (version, copy, reserved bytes, counts, slot
+  kinds, a pool without a recovery slot) is rejected and the other copy used. A property test changes
+  any byte of copy A and fixes its checksum: the pool either opens from copy B with the same keys or
+  does not open.
+- Copies: one damaged copy, or a torn write (new A with old B, and the other way round), opens with
+  the newest keys; both damaged gives `Corrupt`, both gone `NoKeyArea`. Key generations persist, the
+  owner writes with its newest one, and a full table (937 generations) round-trips. A golden sum
+  locks the layout and the key derivations.
+
+Verified with 17 intentional bugs (slot index, slot head, sequence or next generation left out of
+the associated data, the pool UUID left out of the slot key, copy check, newest-copy choice,
+last-recovery rule, memory and pass floors, next-generation check, slot-kind filter, owner
+assignment at unlock and for a new generation, missing-recovery check, slot reserved bytes, and
+the key-area check at mount); all fail a test. The checks on the decrypted table (generations,
+flags, a pool key present) cannot be reached from outside: the table authenticates under the master
+key first, so only a bug in the writer could break them; they stay as guards. Not tested yet: an
+interruption between the two copy writes on the crash simulator (the torn-write cases cover the
+states it leaves).
+
 **Block checksums** (format v0.11): known BLAKE3 and SHA-384 vectors, both `cksum\_alg` values
 encode and decode, an unencrypted BLAKE3 block keeps bits 128-255 in `tag` and both halves count
 (`tests/format.rs`, and a pointer with a wrong second half makes the mount rewind in `tests/tree.rs`),
