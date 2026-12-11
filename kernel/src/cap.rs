@@ -32,6 +32,7 @@
 
 use crate::sync::Mutex;
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use crate::mm::tryarc::TryArc;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -63,6 +64,21 @@ pub mod rights {
     pub const ALL: u32 = (1 << 8) - 1;
 }
 
+/// Stable names of the rights, in bit order (`cap list`; never translated).
+pub const RIGHT_NAMES: [(u32, &str); 8] = [
+    (rights::READ, "read"),
+    (rights::WRITE, "write"),
+    (rights::EXECUTE, "execute"),
+    (rights::MAP, "map"),
+    (rights::GRANT, "grant"),
+    (rights::REVOKE, "revoke"),
+    (rights::SEND, "send"),
+    (rights::RECEIVE, "receive"),
+];
+
+/// Stable names of the flags, in bit order.
+pub const FLAG_NAMES: [(u32, &str); 2] = [(flags::TRANSFERABLE, "transferable"), (flags::ONCE, "once")];
+
 /// Flags (ADR-0023). Unused bits must be zero.
 pub mod flags {
     /// May be transferred to another process (I4).
@@ -78,6 +94,16 @@ pub mod flags {
 pub enum Kind {
     Endpoint = 1,
     Notification = 2,
+}
+
+impl Kind {
+    /// Stable name (`cap list`, `--json`; never translated).
+    pub fn code(self) -> &'static str {
+        match self {
+            Kind::Endpoint => "endpoint",
+            Kind::Notification => "notification",
+        }
+    }
 }
 
 /// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities
@@ -172,6 +198,15 @@ impl Object {
             Object::Notification(_) => Kind::Notification,
         }
     }
+
+    /// The object's number, unique per kind for as long as the kernel runs
+    /// (for `cap list`; never an address, which would leak the KASLR layout).
+    pub fn id(&self) -> u64 {
+        match self {
+            Object::Endpoint(e) => e.id,
+            Object::Notification(n) => n.id,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -198,7 +233,6 @@ impl Budget {
         Budget { used: AtomicU32::new(0) }
     }
 
-    #[cfg(feature = "selftest")]
     pub fn used(&self) -> u32 {
         self.used.load(Ordering::Acquire)
     }
@@ -236,6 +270,9 @@ struct Node {
     next_sibling: u32,
     prev_sibling: u32,
     charged: Option<TryArc<Budget>>,
+    /// Process that created this capability (made the object or derived
+    /// it), 0 = the kernel. Kept when it is transferred (`cap list`).
+    origin: u64,
 }
 
 const FREE_NODE: Node = Node {
@@ -250,6 +287,7 @@ const FREE_NODE: Node = Node {
     next_sibling: NONE,
     prev_sibling: NONE,
     charged: None,
+    origin: 0,
 };
 
 struct Chunk {
@@ -470,6 +508,27 @@ pub struct Table {
     /// On the heap, so a `Process` stays small.
     entries: Box<Mutex<[Entry; TABLE_SLOTS]>>,
     budget: TryArc<Budget>,
+    /// The process this table belongs to (0 = the kernel), recorded as the
+    /// origin of the capabilities it creates.
+    owner: u64,
+}
+
+/// One entry of `Table::list` (`cap list`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Listed {
+    pub handle: u32,
+    /// `None`: revoked (the handle stays until the process closes it).
+    pub cap: Option<ListedCap>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ListedCap {
+    pub kind: Kind,
+    pub object: u64,
+    pub rights: u32,
+    pub flags: u32,
+    pub depth: u8,
+    pub origin: u64,
 }
 
 /// What `info` reports.
@@ -490,17 +549,22 @@ fn split(h: u32) -> (usize, u16) {
 }
 
 impl Table {
-    /// A new, empty table, or `NoMemory`.
+    /// A new, empty table owned by the kernel, or `NoMemory`.
+    #[cfg(feature = "selftest")]
     pub fn new() -> Result<Table, CapError> {
+        Self::with_owner(0)
+    }
+
+    /// A new, empty table for process `owner`, or `NoMemory`.
+    pub fn with_owner(owner: u64) -> Result<Table, CapError> {
         // Built in place (3 KiB: too much for the kernel stack).
         // SAFETY: the whole mutex is written.
         let entries = unsafe { crate::mm::try_box_init(|p: *mut Mutex<[Entry; TABLE_SLOTS]>| p.write(EMPTY_TABLE)) }.ok_or(CapError::NoMemory)?;
         let budget = TryArc::new(Budget::new()).map_err(|_| CapError::NoMemory)?;
-        Ok(Table { entries, budget })
+        Ok(Table { entries, budget, owner })
     }
 
     /// Nodes this process has created that still exist.
-    #[cfg(feature = "selftest")]
     pub fn budget_used(&self) -> u32 {
         self.budget.used()
     }
@@ -537,6 +601,7 @@ impl Table {
     /// it, charging this table's budget.
     fn insert_node(&self, mut node: Node, parent: Option<(u32, u32)>) -> Result<u32, CapError> {
         node.charged = Some(self.budget.clone());
+        node.origin = self.owner;
         loop {
             match self.try_insert_node(node, parent) {
                 // Another CPU took the free node `reserve` made: make another.
@@ -595,6 +660,28 @@ impl Table {
         }
         let object = n.object.clone().expect("cap: live node without object");
         Ok((e, Info { kind: object.kind(), rights: n.rights, flags: n.flags, depth: n.depth }, object))
+    }
+
+    /// Every handle in the table, in handle order (`cap list`). The list is
+    /// allocated before any lock is taken (no allocation under the table or
+    /// arena lock); `NoMemory` if that fails.
+    pub fn list(&self) -> Result<Vec<Listed>, CapError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(TABLE_SLOTS).map_err(|_| CapError::NoMemory)?;
+        let entries = self.entries.lock();
+        let a = ARENA.lock();
+        for (i, e) in entries.iter().enumerate() {
+            if i == 0 || !e.used || e.node == NONE {
+                // Free, or reserved for a transfer that has not arrived.
+                continue;
+            }
+            let cap = a.get(e.node, e.node_gen).map(|n| {
+                let object = n.object.as_ref().expect("cap: live node without object");
+                ListedCap { kind: object.kind(), object: object.id(), rights: n.rights, flags: n.flags, depth: n.depth, origin: n.origin }
+            });
+            out.push(Listed { handle: handle(i, e.slot_gen), cap });
+        }
+        Ok(out)
     }
 
     pub fn info(&self, h: u32) -> Result<Info, CapError> {
@@ -1062,6 +1149,52 @@ pub fn test_caps() -> bool {
 
 /// Derivation from several CPUs while the root is revoked over and over:
 /// no lost or doubled node (counts and budgets add up), no deadlock.
+/// `cap list` (0.5 step 4): what `Table::list` reports is exactly the table:
+/// kind, object number, rights, flags, depth and origin, also after a
+/// transfer (origin kept), a revocation (shown as revoked) and for a
+/// reservation in progress (not shown).
+#[cfg(feature = "selftest")]
+pub fn test_cap_list() -> bool {
+    let mut ok = true;
+    {
+        let (Ok(a), Ok(b)) = (Table::with_owner(42), Table::with_owner(7)) else { return false };
+        let (Some(e), Some(n)) = (Endpoint::create(), crate::ipc::Notification::create()) else { return false };
+        let (eid, nid) = (e.id, n.id);
+        let all = rights::SEND | rights::RECEIVE | rights::GRANT | rights::REVOKE;
+        let Ok(root) = a.insert_root(Object::Endpoint(e), all, flags::TRANSFERABLE) else { return false };
+        let Ok(child) = a.derive(root, rights::SEND, flags::TRANSFERABLE) else { return false };
+        let Ok(note) = b.insert_root(Object::Notification(n), rights::SEND, 0) else { return false };
+        let cap = |kind, object, rights, flags, depth, origin| Some(ListedCap { kind, object, rights, flags, depth, origin });
+        ok &= a.list() == Ok(alloc::vec![
+            Listed { handle: root, cap: cap(Kind::Endpoint, eid, all, flags::TRANSFERABLE, 0, 42) },
+            Listed { handle: child, cap: cap(Kind::Endpoint, eid, rights::SEND, flags::TRANSFERABLE, 1, 42) },
+        ]);
+        ok &= b.list() == Ok(alloc::vec![Listed { handle: note, cap: cap(Kind::Notification, nid, rights::SEND, 0, 0, 7) }]);
+        // A reservation in progress is not a capability yet.
+        let Ok(slots) = b.reserve(1) else { return false };
+        ok &= b.list().map(|l| l.len()) == Ok(1);
+        // Moved to `b`: the origin stays the process that derived it.
+        let Ok(caps) = a.detach(&[child]) else { return false };
+        let (handles, moved) = slots.attach(caps);
+        ok &= moved == 1;
+        let listed_b = b.list();
+        ok &= listed_b.as_ref().map(|l| l.len()) == Ok(2);
+        ok &= listed_b.as_ref().ok().and_then(|l| l.iter().find(|x| x.handle == handles[0]).copied())
+            == Some(Listed { handle: handles[0], cap: cap(Kind::Endpoint, eid, rights::SEND, flags::TRANSFERABLE, 1, 42) });
+        ok &= a.list().map(|l| l.len()) == Ok(1);
+        // Revoked: still listed (the handle exists until closed), as revoked.
+        ok &= a.revoke(root) == Ok(1);
+        ok &= b.list().ok().and_then(|l| l.iter().find(|x| x.handle == handles[0]).copied()) == Some(Listed { handle: handles[0], cap: None });
+        ok &= b.close(handles[0]).is_ok() && b.list().map(|l| l.len()) == Ok(1);
+        // Object numbers are small counters, never addresses (KASLR).
+        ok &= eid < 1 << 32 && nid < 1 << 32;
+        a.close_all();
+        b.close_all();
+        ok &= a.list() == Ok(alloc::vec![]) && b.list() == Ok(alloc::vec![]);
+    }
+    ok
+}
+
 #[cfg(feature = "selftest")]
 pub fn test_caps_smp() -> bool {
     use alloc::vec::Vec;

@@ -187,6 +187,19 @@ messages! {
     HelpPs { en: "List processes and threads", sv: "Listar processer och trådar" }
     HelpRun { en: "Start a built-in program in user mode", sv: "Startar ett inbyggt program i användarläge" }
     ArgProgram { en: "<program>", sv: "<program>" }
+    HelpCap { en: "Capabilities each process holds now (rights, origin)", sv: "Capabilities som varje process har just nu (rättigheter, ursprung)" }
+    CapNoProcess { en: "No such process:", sv: "Ingen sådan process:" }
+    CapNone { en: "(no capabilities)", sv: "(inga capabilities)" }
+    CapRevoked { en: "revoked", sv: "återkallad" }
+    CapBudget { en: "created, of", sv: "skapade, av" }
+    CapKind { en: "KIND", sv: "SORT" }
+    CapObject { en: "OBJECT", sv: "OBJEKT" }
+    CapRights { en: "RIGHTS", sv: "RÄTTIGHETER" }
+    CapFlags { en: "FLAGS", sv: "FLAGGOR" }
+    CapDepth { en: "DEPTH", sv: "DJUP" }
+    CapOrigin { en: "ORIGIN", sv: "URSPRUNG" }
+    CapKernel { en: "kernel", sv: "kärnan" }
+    CapListNoMemory { en: "Out of memory for the list", sv: "Slut på minne för listan" }
     RunStarted { en: "Started process", sv: "Startade process" }
     RunUnknown { en: "Unknown program", sv: "Okänt program" }
     RunFailed { en: "Could not start the program", sv: "Kunde inte starta programmet" }
@@ -247,6 +260,7 @@ messages! {
     TestFsgsbase { en: "FSGSBASE off on all cores", sv: "FSGSBASE av på alla kärnor" }
     TestCaps { en: "Capabilities: rights only shrink, revocation reaches all descendants, budget, no leaks", sv: "Capabilities: rättigheter krymper bara, återkallning når alla ättlingar, budget, inga läckor" }
     TestCapsSmp { en: "Capabilities: derive and revoke on several cores at once", sv: "Capabilities: härled och återkalla på flera kärnor samtidigt" }
+    TestCapList { en: "cap list: kind, rights, flags, depth, origin; transfer, revocation", sv: "cap list: sort, rättigheter, flaggor, djup, ursprung; överföring, återkallelse" }
     TestUserCaps { en: "User mode: capability syscalls, misuse refused, cleaned up at exit", sv: "Användarläge: capability-anrop, missbruk nekas, städas vid avslut" }
     TestIpc { en: "IPC: call, receive, reply, capability transfer, timeouts, PEER_DEAD", sv: "IPC: anrop, mottagning, svar, överföring av capabilities, tidsgränser, PEER_DEAD" }
     TestUserIpc { en: "User mode: a client and a server talk over an endpoint", sv: "Användarläge: en klient och en server pratar via en endpoint" }
