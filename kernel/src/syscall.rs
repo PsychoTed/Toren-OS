@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 6;
+pub const ABI_MINOR: u64 = 7;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -47,6 +47,8 @@ pub const SYS_IPC_REPLY: u64 = 17;
 pub const SYS_NOTIFY_CREATE: u64 = 18;
 pub const SYS_NOTIFY_SIGNAL: u64 = 19;
 pub const SYS_NOTIFY_WAIT: u64 = 20;
+pub const SYS_MEM_CREATE: u64 = 21;
+pub const SYS_MEM_MAP_OBJECT: u64 = 22;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -93,6 +95,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CAP_DERIVE..=SYS_ENDPOINT_CREATE => caps(nr, args),
         SYS_IPC_CALL..=SYS_IPC_REPLY => ipc(nr, args),
         SYS_NOTIFY_CREATE..=SYS_NOTIFY_WAIT => notify(nr, args),
+        SYS_MEM_CREATE => mem_create(args[0]),
+        SYS_MEM_MAP_OBJECT => mem_map_object(args[0], args[1], args[2]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -372,6 +376,60 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
         // Också när en mellanliggande sidtabell inte kan skapas (DOS-034).
         Err(MapNewError::Quota | MapNewError::NoMemory | MapNewError::Map(crate::mm::MapError::OutOfMemory)) => (NO_MEMORY, 0),
         Err(MapNewError::BadRange | MapNewError::Map(_)) => (INVALID_ARGUMENT, 0),
+    }
+}
+
+/// `mem_create(pages)`: a new memory object of `pages` zeroed pages (at
+/// most `memobj::MAX_OBJECT_PAGES`), charged to the caller's quota for as
+/// long as it exists. Value: a handle with READ, WRITE, MAP and REVOKE,
+/// transferable.
+fn mem_create(pages: u64) -> (u64, u64) {
+    use crate::cap::{Object, flags, rights};
+    use crate::mm::memobj::{CreateError, MemObject};
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let (used, charge) = p.space().object_charge();
+    let obj = match MemObject::create(pages, charge, used, crate::process::MAX_PAGES_PER_PROCESS) {
+        Ok(o) => o,
+        Err(CreateError::BadSize) => return (INVALID_ARGUMENT, 0),
+        Err(CreateError::Quota | CreateError::NoMemory) => return (NO_MEMORY, 0),
+    };
+    let all = rights::READ | rights::WRITE | rights::MAP | rights::REVOKE;
+    match p.caps().insert_root(Object::Memory(obj), all, flags::TRANSFERABLE) {
+        Ok(h) => (OK, u64::from(h)),
+        Err(e) => (crate::ipc::cap_code(e), 0),
+    }
+}
+
+/// `mem_map_object(handle, addr, flags)`: map the whole object from `addr`.
+/// Needs MAP and READ, and WRITE for `MAP_WRITE`. Executable mappings of
+/// shared memory are refused (`NOT_SUPPORTED`; W^X across processes needs
+/// its own rules). Value: page count.
+fn mem_map_object(handle: u64, addr: u64, flags: u64) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    use crate::mm::addrspace::MapObjectError;
+    if flags & !(MAP_WRITE | MAP_EXEC) != 0 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    if flags & MAP_WRITE != 0 && flags & MAP_EXEC != 0 {
+        return (WX_VIOLATION, 0);
+    }
+    if flags & MAP_EXEC != 0 {
+        return (NOT_SUPPORTED, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let Ok(h) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    let writable = flags & MAP_WRITE != 0;
+    let need = rights::MAP | rights::READ | if writable { rights::WRITE } else { 0 };
+    let obj = match p.caps().object(h, need) {
+        Ok(Object::Memory(m)) => m,
+        // Another kind of object: the right to map it does not exist.
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(e) => return (crate::ipc::cap_code(e), 0),
+    };
+    match p.space().map_object(&obj, addr, writable, crate::process::MAX_PAGES_PER_PROCESS) {
+        Ok(n) => (OK, n),
+        Err(MapObjectError::NoMemory) => (NO_MEMORY, 0),
+        Err(MapObjectError::BadRange | MapObjectError::Overlap) => (INVALID_ARGUMENT, 0),
     }
 }
 

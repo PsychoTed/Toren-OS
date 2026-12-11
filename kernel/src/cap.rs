@@ -94,6 +94,7 @@ pub mod flags {
 pub enum Kind {
     Endpoint = 1,
     Notification = 2,
+    Memory = 3,
 }
 
 impl Kind {
@@ -102,6 +103,7 @@ impl Kind {
         match self {
             Kind::Endpoint => "endpoint",
             Kind::Notification => "notification",
+            Kind::Memory => "memory",
         }
     }
 }
@@ -189,6 +191,7 @@ pub fn live_endpoints() -> usize {
 pub enum Object {
     Endpoint(TryArc<Endpoint>),
     Notification(TryArc<crate::ipc::Notification>),
+    Memory(TryArc<crate::mm::memobj::MemObject>),
 }
 
 impl Object {
@@ -196,6 +199,7 @@ impl Object {
         match self {
             Object::Endpoint(_) => Kind::Endpoint,
             Object::Notification(_) => Kind::Notification,
+            Object::Memory(_) => Kind::Memory,
         }
     }
 
@@ -205,6 +209,7 @@ impl Object {
         match self {
             Object::Endpoint(e) => e.id,
             Object::Notification(n) => n.id,
+            Object::Memory(m) => m.id,
         }
     }
 }
@@ -343,7 +348,7 @@ impl Arena {
         match &node.object {
             Some(Object::Endpoint(e)) => e.holder_added(node.rights),
             Some(Object::Notification(n)) => n.holder_added(node.rights),
-            None => {}
+            Some(Object::Memory(_)) | None => {}
         }
         let generation = self.node_mut(i).generation;
         *self.node_mut(i) = Node { generation, ..node };
@@ -438,7 +443,7 @@ impl Drop for Freed {
         match &self.object {
             Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
             Some(Object::Notification(n)) => n.holder_gone(self.rights),
-            None => {}
+            Some(Object::Memory(_)) | None => {}
         }
     }
 }
@@ -998,7 +1003,7 @@ fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
-        Object::Notification(_) => None,
+        Object::Notification(_) | Object::Memory(_) => None,
     }
 }
 

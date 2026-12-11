@@ -56,6 +56,10 @@ const PCD: u64 = 1 << 4;
 const PS: u64 = 1 << 7;
 const G: u64 = 1 << 8;
 const NX: u64 = 1 << 63;
+/// Software bit (ignored by the hardware) in a user-half leaf: the page is
+/// borrowed from a memory object (`mm::memobj`), not owned by the tables, so
+/// `unmap` reports it and `Drop` never frees it.
+const BORROWED: u64 = 1 << 9;
 const ADDR: u64 = 0x000f_ffff_ffff_f000;
 const HUGE: u64 = 2 * 1024 * 1024;
 
@@ -716,6 +720,34 @@ impl UserTables {
         r
     }
 
+    /// Like `map`, but the page stays owned by its memory object: the entry
+    /// is marked borrowed, and neither `unmap`'s caller nor `Drop` frees it.
+    pub fn map_borrowed(&mut self, virt: u64, phys: u64, flags: MapFlags) -> Result<(), MapError> {
+        self.map(virt, phys, flags)?;
+        let leaf = self.leaf(virt).expect("paging: leaf just mapped");
+        // A present entry: changed with fetch_or (the CPU may set A/D bits
+        // at the same time, DOS-014). No core can use the page before this
+        // call returns and the caller releases the space's lock.
+        leaf.fetch_or(BORROWED, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// The leaf entry for `virt`, if every table on the way exists.
+    fn leaf(&self, virt: u64) -> Option<&'static AtomicU64> {
+        if virt >= USER_END {
+            return None;
+        }
+        let mut t = self.root;
+        for level in (1..=3).rev() {
+            let e = entry(t, index(virt, level));
+            if e & P == 0 || e & PS != 0 {
+                return None;
+            }
+            t = e & ADDR;
+        }
+        Some(&entries(t)[index(virt, 0)])
+    }
+
     /// Table pages this half owns, the root included (DOS-038).
     pub fn table_pages(&self) -> u64 {
         self.tables
@@ -741,23 +773,13 @@ impl UserTables {
         needed
     }
 
-    /// Ta bort en mappning och returnera den fysiska sidan (som anroparen nu
-    /// äger igen). Ingen TLB-tömning här: anroparen gör en shootdown innan
-    /// sidan används till något annat.
-    pub fn unmap(&mut self, virt: u64) -> Option<u64> {
-        if virt >= USER_END {
-            return None;
-        }
-        let mut t = self.root;
-        for level in (1..=3).rev() {
-            let e = entry(t, index(virt, level));
-            if e & P == 0 || e & PS != 0 {
-                return None;
-            }
-            t = e & ADDR;
-        }
-        let old = entries(t)[index(virt, 0)].swap(0, Ordering::AcqRel);
-        (old & P != 0).then_some(old & ADDR)
+    /// Remove a mapping and return the physical page and whether it was
+    /// borrowed (`map_borrowed`). An owned page belongs to the caller again;
+    /// a borrowed one stays its memory object's. No TLB flush here: the
+    /// caller does a shootdown before the page is used for anything else.
+    pub fn unmap(&mut self, virt: u64) -> Option<(u64, bool)> {
+        let old = self.leaf(virt)?.swap(0, Ordering::AcqRel);
+        (old & P != 0).then_some((old & ADDR, old & BORROWED != 0))
     }
 
     /// Slå upp en adress i användarhalvan: (fysisk adress, post).
@@ -781,10 +803,12 @@ impl Drop for UserTables {
                 }
                 if level > 0 {
                     free_table(v & ADDR, level - 1);
-                } else {
+                } else if v & BORROWED == 0 {
                     // SAFETY: lövet lämnades till tabellerna med into_raw i `map`.
                     unsafe { frame::free_raw(v & ADDR, 0) };
                 }
+                // A borrowed page is its memory object's: the address space
+                // drops its reference to the object after these tables.
             }
             // SAFETY: tabellen skapades av `next` med into_raw.
             unsafe { frame::free_raw(t, 0) };

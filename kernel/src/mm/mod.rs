@@ -29,6 +29,7 @@ pub mod heap;
 // interface (the linker drops it while nothing calls it).
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub mod jit;
+pub mod memobj;
 pub mod pool;
 pub mod slab;
 pub mod stack;

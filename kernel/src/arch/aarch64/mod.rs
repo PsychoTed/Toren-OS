@@ -251,7 +251,10 @@ pub mod paging {
         pub fn map(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
             Err(MapError::OutOfMemory)
         }
-        pub fn unmap(&mut self, _virt: u64) -> Option<u64> {
+        pub fn map_borrowed(&mut self, _virt: u64, _phys: u64, _flags: MapFlags) -> Result<(), MapError> {
+            Err(MapError::OutOfMemory)
+        }
+        pub fn unmap(&mut self, _virt: u64) -> Option<(u64, bool)> {
             None
         }
         pub fn table_pages(&self) -> u64 {

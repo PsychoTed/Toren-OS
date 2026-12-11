@@ -142,6 +142,12 @@ the kernel's PML4 entries once, and the tables beneath them are shared.
   the program itself can never write to its code via any alias (JIT is the controlled exception
   with capability). Removing the HHDM alias for user code as well is possible later (as for the kernel's
   image) but requires splitting 2 MiB pages in HHDM.
+- **Memory objects (0.5, `mm/memobj.rs`):** pages that several spaces map. The object owns them; a
+  space maps them as *borrowed* (software bit 9 in the leaf entry), so neither `unmap_range` nor the
+  tables' `Drop` frees them. Instead the space keeps a reference to each object it maps (with a count
+  of its pages there) and lets go only after the TLB shootdown that removed its last page, so the
+  object's pages are freed after every core has forgotten them. Lock order `tables` → `shared` →
+  `mm::frame`. Self-test `mem_objects`; `elftest` shares a buffer between two processes.
 - Self-test `address_space` (frozen kernel half, W^X, address limits, lookup with lock, `unmap`, everything
   returned after `Drop`) and `address_space_smp` (threads in the same space on each core load the space's
   root and see the kernel half, the space is inactive everywhere once they are cleaned up, all memory returned).

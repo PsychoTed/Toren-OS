@@ -35,6 +35,8 @@
 //! aldrig AC (`stac`).
 
 use super::frame::{self, PhysicalBlock};
+use super::memobj::MemObject;
+use super::tryarc::TryArc;
 use super::{MapError, MapFlags, PAGE_SIZE};
 use crate::arch::paging::{USER_END, UserTables};
 use crate::sync::Mutex;
@@ -87,13 +89,46 @@ pub struct AddressSpace {
     /// aldrig lägre än det verkliga: kvoten i `map_new` kan bara vara för
     /// sträng ett ögonblick, aldrig för generös (DOS-031).
     pages: AtomicU64,
+    /// Pages of the memory objects this space's process created and that
+    /// still exist (`mm::memobj`): counted in its quota, also while another
+    /// process holds them. Shared with the objects, which subtract
+    /// themselves when they go.
+    object_pages: Arc<AtomicU64>,
+    /// The memory objects mapped here, with how many of their pages are
+    /// mapped. Holds them alive until their last page here is unmapped (and
+    /// shot down). Locked only with `tables` held (order `tables` →
+    /// `shared`). Dropped after `tables`, so the borrowed entries are gone
+    /// first.
+    shared: Mutex<alloc::vec::Vec<(TryArc<MemObject>, u64)>>,
+}
+
+/// At most this many different memory objects mapped in one space.
+pub const MAX_SHARED_OBJECTS: usize = 16;
+
+/// Why `map_object` was refused. Nothing is mapped when it returns an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapObjectError {
+    /// Unaligned address, outside `USER_MIN..USER_END` or overflow.
+    BadRange,
+    /// The page tables needed would exceed the quota, or the space already
+    /// maps `MAX_SHARED_OBJECTS` objects, or no kernel memory.
+    NoMemory,
+    /// A page in the range was already mapped.
+    Overlap,
 }
 
 impl AddressSpace {
     pub fn new() -> Result<Arc<AddressSpace>, MapError> {
         let tables = UserTables::new()?;
         let root = tables.root();
-        Ok(Arc::new(AddressSpace { tables: Mutex::new(tables), root, active: AtomicU64::new(0), pages: AtomicU64::new(0) }))
+        Ok(Arc::new(AddressSpace {
+            tables: Mutex::new(tables),
+            root,
+            active: AtomicU64::new(0),
+            pages: AtomicU64::new(0),
+            object_pages: Arc::new(AtomicU64::new(0)),
+            shared: Mutex::new(alloc::vec::Vec::new()),
+        }))
     }
 
     /// Mappa en ägd sida på `virt`. Rymden äger sidan efteråt. Vid fel får
@@ -150,7 +185,11 @@ impl AddressSpace {
             let mut t = self.tables.lock();
             // The page tables the call creates count too (DOS-038): exactly
             // the missing ones, worked out under the same lock.
-            let after = self.pages.load(Ordering::Relaxed).saturating_add(pages).saturating_add(t.table_pages()).saturating_add(t.tables_needed(virt, pages));
+            let after = self.pages.load(Ordering::Relaxed)
+                .saturating_add(self.object_pages.load(Ordering::Acquire))
+                .saturating_add(pages)
+                .saturating_add(t.table_pages())
+                .saturating_add(t.tables_needed(virt, pages));
             if after > limit {
                 drop(t);
                 frames.for_each(frame::free_block);
@@ -177,7 +216,8 @@ impl AddressSpace {
                 // Exakt de sidor det här anropet mappade, under samma lås:
                 // sidan som krockade tillhör någon annan och rörs inte.
                 for i in 0..mapped {
-                    if let Some(phys) = t.unmap(virt + i * PAGE_SIZE) {
+                    // Pages this call mapped: owned, never borrowed.
+                    if let Some((phys, _)) = t.unmap(virt + i * PAGE_SIZE) {
                         undo.push(phys);
                     }
                 }
@@ -211,6 +251,11 @@ impl AddressSpace {
     /// batches of `UNMAP_BATCH`: each batch is removed under the lock, then
     /// **one** TLB shootdown covers it, then its pages are freed. Before,
     /// every page cost its own shootdown, a round trip to every core.
+    ///
+    /// A page borrowed from a memory object is not freed: the space's count
+    /// of that object's pages goes down, and when it reaches 0 the space
+    /// lets go of the object, after the shootdown (the object may free its
+    /// pages then).
     pub fn unmap_range(&self, virt: u64, pages: u64) -> u64 {
         const UNMAP_BATCH: u64 = 64;
         let mut removed = 0;
@@ -220,16 +265,34 @@ impl AddressSpace {
             let start = virt + done * PAGE_SIZE;
             let mut phys = [0u64; UNMAP_BATCH as usize];
             let mut count = 0;
+            let mut borrowed = 0;
+            // Objects whose last page here went in this batch: let go of
+            // them only after the shootdown.
+            let mut released: [Option<TryArc<MemObject>>; MAX_SHARED_OBJECTS] = [const { None }; MAX_SHARED_OBJECTS];
             {
                 let mut t = self.tables.lock();
+                let mut shared = self.shared.lock();
                 for i in 0..n {
-                    if let Some(p) = t.unmap(start + i * PAGE_SIZE) {
-                        phys[count] = p;
-                        count += 1;
+                    match t.unmap(start + i * PAGE_SIZE) {
+                        Some((p, false)) => {
+                            phys[count] = p;
+                            count += 1;
+                        }
+                        Some((p, true)) => {
+                            borrowed += 1;
+                            let k = shared.iter().position(|(o, _)| o.contains(p)).expect("addrspace: borrowed page of no mapped object");
+                            shared[k].1 -= 1;
+                            if shared[k].1 == 0 {
+                                let (o, _) = shared.swap_remove(k);
+                                let slot = released.iter_mut().find(|r| r.is_none()).expect("addrspace: more objects than slots");
+                                *slot = Some(o);
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
-            if count > 0 {
+            if count + borrowed > 0 {
                 crate::arch::smp::tlb_shootdown(start, n);
                 self.pages.fetch_sub(count as u64, Ordering::Relaxed);
                 for &p in &phys[..count] {
@@ -239,10 +302,78 @@ impl AddressSpace {
                     unsafe { frame::free_raw(p, 0) };
                 }
             }
-            removed += count as u64;
+            drop(released);
+            removed += (count + borrowed) as u64;
             done += n;
         }
         removed
+    }
+
+    /// Map all of memory object `obj` from `virt` (page-aligned), writable
+    /// or read-only, never executable. All or nothing. Its pages do not
+    /// count in this space's pages (the creator pays for them); the page
+    /// tables the call creates do, checked against `limit` like `map_new`.
+    /// Returns the number of pages.
+    pub fn map_object(&self, obj: &TryArc<MemObject>, virt: u64, writable: bool, limit: u64) -> Result<u64, MapObjectError> {
+        let pages = obj.pages();
+        let end = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)).ok_or(MapObjectError::BadRange)?;
+        if virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
+            return Err(MapObjectError::BadRange);
+        }
+        let flags = if writable { MapFlags::RW } else { MapFlags::READ };
+        let mut t = self.tables.lock();
+        let mut shared = self.shared.lock();
+        let known = shared.iter().position(|(o, _)| TryArc::ptr_eq(o, obj));
+        if known.is_none() && (shared.len() == MAX_SHARED_OBJECTS || shared.try_reserve(1).is_err()) {
+            return Err(MapObjectError::NoMemory);
+        }
+        let after = self.pages.load(Ordering::Relaxed)
+            .saturating_add(self.object_pages.load(Ordering::Acquire))
+            .saturating_add(t.table_pages())
+            .saturating_add(t.tables_needed(virt, pages));
+        if after > limit {
+            return Err(MapObjectError::NoMemory);
+        }
+        let mut mapped = 0;
+        let mut err = None;
+        while mapped < pages {
+            match t.map_borrowed(virt + mapped * PAGE_SIZE, obj.frame(mapped), flags) {
+                Ok(()) => mapped += 1,
+                Err(MapError::AlreadyMapped) => {
+                    err = Some(MapObjectError::Overlap);
+                    break;
+                }
+                Err(_) => {
+                    err = Some(MapObjectError::NoMemory);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = err {
+            for i in 0..mapped {
+                let _ = t.unmap(virt + i * PAGE_SIZE);
+            }
+            drop(shared);
+            drop(t);
+            if mapped > 0 {
+                // Nothing to free (the pages are the object's), but no core
+                // may keep them in its TLB.
+                crate::arch::smp::tlb_shootdown(virt, mapped);
+            }
+            return Err(e);
+        }
+        match known {
+            Some(k) => shared[k].1 += pages,
+            None => shared.push((obj.clone(), pages)),
+        }
+        Ok(pages)
+    }
+
+    /// The charge for memory objects this space's process creates (see
+    /// `mm::memobj`): (its other pages now, the shared counter).
+    pub fn object_charge(&self) -> (u64, &Arc<AtomicU64>) {
+        let used = self.pages.load(Ordering::Relaxed).saturating_add(self.tables.lock().table_pages());
+        (used, &self.object_pages)
     }
 
     /// Page-table pages this space owns, the root included (DOS-038).
