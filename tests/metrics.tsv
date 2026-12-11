@@ -1,7 +1,7 @@
 # Kernel resource metrics per PR or version (see tests/metrics.py and docs/TESTING.md).
 # commit: measured on that commit; "+" = with kernel changes committed in the same PR.
 # Rows before 0.3 step 6 are reconstructed: each merge commit built and tested afterwards.
-date	label	commit	kernel_kib	text_kib	rodata_kib	data_kib	bss_kib	ram_used_kib	heap_kib	ram_per_cpu_kib	ram_per_thread_b
+date	label	commit	kernel_kib	text_kib	rodata_kib	data_kib	bss_kib	ram_used_kib	heap_kib	ram_per_cpu_kib	ram_per_thread_b	kernel_selftest_kib
 2026-12-08	v0.2.1	9c4a6cd	336	61	53	193	9	-	-	-	-
 2026-12-09	PR #7	e1ab533	344	64	56	195	9	1252	1024	-	-
 2026-12-09	PR #8	94efe4d	364	80	56	195	14	1248	1024	-	-

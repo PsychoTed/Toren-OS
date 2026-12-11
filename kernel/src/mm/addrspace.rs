@@ -201,6 +201,7 @@ impl AddressSpace {
 
     /// Ta bort mappningen på `virt` och lämna tillbaka sidan, efter att alla
     /// kärnor glömt den. `false` om inget var mappat.
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub fn unmap(&self, virt: u64) -> bool {
         self.unmap_range(virt & !(PAGE_SIZE - 1), 1) == 1
     }
@@ -250,6 +251,7 @@ impl AddressSpace {
     }
 
     /// Slå upp `virt` under låset: (fysisk adress, egenskaper).
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub fn translate(&self, virt: u64) -> Option<(u64, MapFlags)> {
         let t = self.tables.lock();
         let (phys, e) = t.translate(virt)?;
@@ -325,6 +327,7 @@ impl AddressSpace {
     }
 
     /// Kärnor som har rymden laddad just nu (bitmask).
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     pub fn active_cpus(&self) -> u64 {
         self.active.load(Ordering::Acquire)
     }

@@ -93,6 +93,7 @@ fn inject_grow_fault() -> bool {
 }
 
 /// Låt nästa tillväxt misslyckas efter `pages` mappade sidor (självtest).
+#[cfg(feature = "selftest")]
 pub fn fail_next_grow_after(pages: u64) {
     GROW_FAULT_AFTER.store(pages, core::sync::atomic::Ordering::Relaxed);
 }
@@ -107,6 +108,7 @@ static FAIL_CPU: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 /// Låt nästa allokering av `size` byte misslyckas, en gång (självtest).
 /// `cpu`: bara på den kärnan (för storlekar som annan kod också använder;
 /// testet måste då köra bundet till kärnan). 0 = stäng av.
+#[cfg(feature = "selftest")]
 pub fn fail_next_alloc(size: usize, cpu: Option<usize>) {
     use core::sync::atomic::Ordering;
     FAIL_CPU.store(cpu.map_or(u64::MAX, |c| c as u64), Ordering::SeqCst);
@@ -128,6 +130,7 @@ fn inject_alloc_fault(size: usize) -> bool {
 }
 
 /// Heapens slut (första omappade sidan efter heapen), för självtestet.
+#[cfg(feature = "selftest")]
 pub fn end() -> u64 {
     HEAP.0.lock().as_ref().map_or(0, |st| st.end)
 }

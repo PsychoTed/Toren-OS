@@ -82,7 +82,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 |`shutdown`|`poweroff`, `halt`|shuts down|
 ||`uptime`, `sleep <s>`|time since boot, wait|
 ||`security`, `sec`|which protections are active (W^X, KASLR, SMEP ...)|
-||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON|
+||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON (only in a self-test build: `make run-selftest`)|
 ||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
 ||`run \[program]`, `start`|starts a built-in user-mode program (`hello`, `ticker`) as a new process|
 ||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown)|

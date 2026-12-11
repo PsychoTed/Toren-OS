@@ -254,6 +254,7 @@ pub fn max_phys() -> u64 {
 
 /// Vad allokatorn vet om en fysisk sida (för självtest och felsökning).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub enum PageState {
     Free,
     Allocated,
@@ -263,6 +264,7 @@ pub enum PageState {
     Unmanaged,
 }
 
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub fn page_state(phys: u64) -> PageState {
     let b = BUDDY.lock();
     let pfn = phys / PAGE_SIZE;

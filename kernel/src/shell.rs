@@ -825,6 +825,10 @@ fn cmd_acpi(_: &str) {
 }
 
 fn cmd_selftest(_: &str) {
+    if !crate::selftest::BUILT_IN {
+        cprint!(Color::Yellow, "{}\n", t(Msg::SelftestNotBuilt));
+        return;
+    }
     let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
         label(t(test.name), 56);
         if ok {
@@ -1133,7 +1137,8 @@ fn json_selftest(_: &str) {
         let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
             j.begin_obj().field_str("id", test.id).field_bool("ok", ok).end_obj();
         });
-        j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64).end_obj();
+        j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64);
+        j.field_bool("built_in", crate::selftest::BUILT_IN).end_obj();
     });
 }
 

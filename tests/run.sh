@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Automated QEMU tests for Toren OS. Run with `make test`.
 #
-# Each test case boots the same kernel that `make` builds, with `test=<case>`
-# on the boot line (see kernel/src/test.rs). The kernel exits QEMU through
+# Each test case boots one of two kernels with `test=<case>` on the boot line
+# (see kernel/src/test.rs): `selftest`, built with the cargo feature
+# `selftest` (`make iso-selftest`), runs every case; `release`, the kernel that
+# `make` puts on the ISO, is booted and checked by the `release-*` cases. Each
+# case checks that it ran on the kernel it names, and that the self-test kernel
+# has exactly the number of self-tests in tests/selftests.txt
+# (docs/TESTING.md, "Two kernels"). The kernel exits QEMU through
 # isa-debug-exit: code 33 = pass, 35 = fail. Anything else (timeout, triple
 # fault, reboot) is also a failure. Logs end up in build/test/<case>.log.
 #
@@ -20,55 +25,71 @@ TIMEOUT=${TEST_TIMEOUT:-180}
 JOBS=${TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}
 FILTER=${TEST_FILTER:-}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
+KERNEL_SELFTEST=kernel/target/selftest/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
+ISO_ROOT_SELFTEST=build/iso_root_selftest
+SELFTESTS=$(awk '!/^#/ && NF { print $1; exit }' tests/selftests.txt)
 OUT=build/test
 BUDGET=tests/budget.txt
 
 [ -d "$ISO_ROOT" ] || { echo "Missing $ISO_ROOT: run 'make iso' first." >&2; exit 2; }
+[ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
+[ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
 [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 
-# Cases: name  firmware  cpu  cores  test value on the boot line
+# Cases: name  firmware  cpu  cores  test value on the boot line  kernel
 # -cpu max: all protections (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: none.
 # Cores (-smp): 4 for most, 1 to check that a single core still works,
 # 20 for more cores than MAX_CPUS (16): parking, and that bootloader
 # memory is then not reclaimed (DOS-015).
+# Kernel: `selftest` (self-tests built in) or `release` (the shipped one).
+# The release cases boot the shipped kernel with the same checks minus the
+# self-tests; its idle RAM and per-thread cost are what the budget measures.
 CASES="
-selftest-bios        bios max    4 selftest
-selftest-bios-smp1   bios max    1 selftest
-selftest-uefi        uefi max    4 selftest
-selftest-bios-qemu64 bios qemu64 1 selftest
-selftest-uefi-qemu64 uefi qemu64 2 selftest
-stress-bios          bios max    4 stress
-json-bios            bios max    4 json
-crash-ud             bios max    2 crash:ud
-crash-wx             bios max    2 crash:wx
-crash-hhdm           bios max    1 crash:hhdm
-crash-nx             bios max    1 crash:nx
-crash-null           bios max    1 crash:null
-crash-stack          bios max    2 crash:stack
-crash-yield-locked   bios max    2 crash:yield_locked
-crash-double-free    bios max    2 crash:double_free
-crash-bad-order      bios max    1 crash:bad_order
-crash-switch-state   bios max    2 crash:switch_state
-crash-panic-smp      bios max    4 crash:panic_smp
-crash-panic-smp-uefi uefi max    2 crash:panic_smp
-crash-tlb-timeout    bios max    2 crash:tlb_timeout
-crash-smap           bios max    1 crash:smap
-crash-smep           bios max    1 crash:smep
-crash-wx-uefi        uefi max    4 crash:wx
-parked-bios-smp20    bios max   20 parked
-boot-map-fail        bios max    1 boot_map_fail
-boot-map-fail-uefi   uefi max    1 boot_map_fail
-ap-alloc-fail        bios max    4 ap_alloc_fail
+selftest-bios            bios max     4 selftest        selftest
+selftest-bios-smp1       bios max     1 selftest        selftest
+selftest-uefi            uefi max     4 selftest        selftest
+selftest-bios-qemu64     bios qemu64  1 selftest        selftest
+selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
+stress-bios              bios max     4 stress          selftest
+json-bios                bios max     4 json            selftest
+crash-ud                 bios max     2 crash:ud        selftest
+crash-wx                 bios max     2 crash:wx        selftest
+crash-hhdm               bios max     1 crash:hhdm      selftest
+crash-nx                 bios max     1 crash:nx        selftest
+crash-null               bios max     1 crash:null      selftest
+crash-stack              bios max     2 crash:stack     selftest
+crash-yield-locked       bios max     2 crash:yield_locked selftest
+crash-double-free        bios max     2 crash:double_free selftest
+crash-bad-order          bios max     1 crash:bad_order selftest
+crash-switch-state       bios max     2 crash:switch_state selftest
+crash-panic-smp          bios max     4 crash:panic_smp selftest
+crash-panic-smp-uefi     uefi max     2 crash:panic_smp selftest
+crash-tlb-timeout        bios max     2 crash:tlb_timeout selftest
+crash-smap               bios max     1 crash:smap      selftest
+crash-smep               bios max     1 crash:smep      selftest
+crash-wx-uefi            uefi max     4 crash:wx        selftest
+parked-bios-smp20        bios max    20 parked          selftest
+boot-map-fail            bios max     1 boot_map_fail   selftest
+boot-map-fail-uefi       uefi max     1 boot_map_fail   selftest
+ap-alloc-fail            bios max     4 ap_alloc_fail   selftest
+release-boot-bios-smp1   bios max     1 boot            release
+release-boot-bios        bios max     4 boot            release
+release-boot-uefi        uefi max     4 boot            release
+release-boot-qemu64      bios qemu64  1 boot            release
+release-json-bios        bios max     4 json            release
+release-crash-wx         bios max     2 crash:wx        release
+release-panic-smp        bios max     4 crash:panic_smp release
 "
 
-# Build one ISO per test value (only limine.conf differs).
+# Build one ISO per kernel and test value (only limine.conf differs).
 make_iso() {
-    local value=$1 dir="$OUT/iso-${1//:/-}"
+    local value=$1 kernel=$2 dir="$OUT/iso-$2-${1//:/-}" root=$ISO_ROOT
+    [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
-    cp -r "$ISO_ROOT" "$dir"
+    cp -r "$root" "$dir"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=%s\n' \
         "$value" > "$dir/boot/limine/limine.conf"
     xorriso -as mkisofs -R -r -J \
@@ -79,7 +100,8 @@ make_iso() {
 }
 
 run_case() {
-    local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 iso="$OUT/iso-${5//:/-}.iso"
+    local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
+    [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=()
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
@@ -100,7 +122,7 @@ run_case() {
     (
         sleep $((TIMEOUT - 30))
         if kill -0 "$qpid" 2>/dev/null; then
-            python3 -I tests/qemu_hang.py "$OUT/$name.mon" "$OUT/$name.log" "$KERNEL" > "$OUT/$name.hang" 2>&1
+            python3 -I tests/qemu_hang.py "$OUT/$name.mon" "$OUT/$name.log" "$elf" > "$OUT/$name.hang" 2>&1
         fi
     ) &
     local wpid=$!
@@ -115,16 +137,26 @@ run_case() {
         124) verdict="TIMEOUT (${TIMEOUT} s)" ;;
         *) verdict="FAIL (QEMU code $rc)" ;;
     esac
+    # The right kernel, and (self-test kernel) every self-test in it: a
+    # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
+    if [ "$verdict" = OK ]; then
+        local build want_built=0 want_tests=0
+        [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
+        build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
+        if [ "$build" != "TEST: build selftest=$want_built tests=$want_tests" ]; then
+            verdict="FAIL (kernel: '${build#TEST: }', expected selftest=$want_built tests=$want_tests)"
+        fi
+    fi
     echo "$name|$verdict|$secs" > "$OUT/$name.result"
 }
 
-selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==5 && index($1, f)')
+selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==6 && index($1, f)')
 [ -n "$selected" ] || { echo "No cases match '$FILTER'." >&2; exit 2; }
 
-echo "$selected" | awk '{print $5}' | sort -u | while read -r v; do make_iso "$v"; done
+echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
 export -f run_case
-export OUT TIMEOUT OVMF KERNEL
+export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS
 echo "$selected" | xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
 
 fail=0
@@ -161,16 +193,18 @@ while read -r name _; do
 done <<< "$selected"
 
 # ---- JSON ----
-if [ -f "$OUT/json-bios.log" ]; then
-    echo
-    echo "JSON output (--json):"
-    python3 -I tests/check_json.py "$OUT/json-bios.log" || fail=1
-fi
+for log in json-bios release-json-bios; do
+    if [ -f "$OUT/$log.log" ]; then
+        echo
+        echo "JSON output (--json), $log:"
+        python3 -I tests/check_json.py "$OUT/$log.log" || fail=1
+    fi
+done
 
 # ---- Resource budget ----
 # The measurement (tests/measure.sh) is saved in $OUT/metrics.txt, which
 # tests/metrics.py adds to the history.
-tests/measure.sh "$KERNEL" "$OUT" > "$OUT/metrics.txt"
+tests/measure.sh "$KERNEL" "$KERNEL_SELFTEST" "$OUT" > "$OUT/metrics.txt"
 m() { awk -v k="$1" '$1==k && $2!="-" { print $2 }' "$OUT/metrics.txt"; }
 kernel_kib=$(m kernel_kib)
 text_kib=$(m text_kib)
@@ -181,6 +215,7 @@ ram_kib=$(m ram_used_kib)
 heap_kib=$(m heap_kib)
 ram_per_cpu_kib=$(m ram_per_cpu_kib)
 per_thread_bytes=$(m ram_per_thread_b)
+kernel_selftest_kib=$(m kernel_selftest_kib)
 lat_avg=$(m irq_latency_avg)
 lat_max=$(m irq_latency_max)
 
@@ -217,6 +252,8 @@ check_budget ram_used_kib "$ram_kib" KiB
 check_budget heap_kib "$heap_kib" KiB
 check_budget ram_per_cpu_kib "$ram_per_cpu_kib" KiB
 check_budget ram_per_thread_b "$per_thread_bytes" B
+# Information only: the self-test kernel (never shipped, see "Two kernels").
+[ -n "$kernel_selftest_kib" ] && printf '  %-18s %7s KiB   self-test kernel, information only\n' "kernel_selftest" "$kernel_selftest_kib"
 # Information only, no limit: TCG (QEMU without KVM) gives noisy timings.
 if [ -n "$lat_avg" ]; then
     printf '  %-18s %7s µs (mean), %s µs (max), information only\n' "irq_latency" "$lat_avg" "$lat_max"

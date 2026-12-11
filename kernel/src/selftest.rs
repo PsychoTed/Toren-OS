@@ -14,6 +14,17 @@ pub struct Test {
     pub run: fn() -> bool,
 }
 
+/// Whether this kernel has the self-tests built in (cargo feature
+/// `selftest`). The release kernel does not; `make test` runs them all on a
+/// kernel that has them and boot-checks the release kernel separately.
+pub const BUILT_IN: bool = cfg!(feature = "selftest");
+
+/// Without the feature there are no self-tests: the test functions are not
+/// compiled in at all.
+#[cfg(not(feature = "selftest"))]
+pub const TESTS: &[Test] = &[];
+
+#[cfg(feature = "selftest")]
 pub const TESTS: &[Test] = &[
     Test { id: "frames", name: Msg::TestFrames, run: test_frames },
     Test { id: "heap", name: Msg::TestHeap, run: test_heap },
@@ -94,10 +105,12 @@ pub fn run_all(report: &mut dyn FnMut(&Test, bool)) -> (usize, usize) {
     (passed, TESTS.len())
 }
 
+#[cfg(feature = "selftest")]
 fn test_audit() -> bool {
     arch::paging::audit().ok()
 }
 
+#[cfg(feature = "selftest")]
 fn test_frames() -> bool {
     use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
     let (_, free_before) = frame::stats();
@@ -113,6 +126,7 @@ fn test_frames() -> bool {
     zeroed && zeroed_again && free_before == free_after
 }
 
+#[cfg(feature = "selftest")]
 fn test_heap() -> bool {
     use alloc::boxed::Box;
     use alloc::string::String;
@@ -134,6 +148,7 @@ fn test_heap() -> bool {
     sum_ok && size_after > size_before && s == "hi-42" && text == "Toren OS" && wiped
 }
 
+#[cfg(feature = "selftest")]
 fn test_jit() -> bool {
     let Some(mut block) = crate::mm::jit::alloc(1) else { return false };
     // x86_64: mov eax, 42 ; ret
@@ -154,6 +169,7 @@ fn test_jit() -> bool {
 }
 
 /// Kärnkodens fysiska sidor får inte vara skrivbara via HHDM (fysisk W^X).
+#[cfg(feature = "selftest")]
 fn test_hhdm_readonly() -> bool {
     let code = test_hhdm_readonly as *const () as u64;
     let Some((phys, _)) = arch::paging::translate(code) else { return false };
@@ -163,6 +179,7 @@ fn test_hhdm_readonly() -> bool {
 
 /// Granskningen ska upptäcka en avsiktlig dubbelmappning, och den ska vara
 /// borta när JIT-blocket frigjorts.
+#[cfg(feature = "selftest")]
 fn test_alias_detection() -> bool {
     let Some(block) = crate::mm::jit::alloc(1) else { return false };
     let during = arch::paging::audit();
@@ -171,6 +188,7 @@ fn test_alias_detection() -> bool {
     during.jit_aliases > 0 && during.physical_wx == 0 && after.jit_aliases == 0 && after.ok()
 }
 
+#[cfg(feature = "selftest")]
 fn test_refuse() -> bool {
     use crate::mm::{MapError, MapFlags, frame, slot_base};
     let Some(p) = frame::alloc() else { return false };
@@ -181,8 +199,10 @@ fn test_refuse() -> bool {
 }
 
 static TEST_DATA: crate::sync::Mutex<u32> = crate::sync::Mutex::new(7);
+#[cfg(feature = "selftest")]
 static TEST_CONST: [u8; 4] = *b"W^X!";
 
+#[cfg(feature = "selftest")]
 fn test_sections() -> bool {
     let code = test_sections as *const () as u64;
     let rodata = TEST_CONST.as_ptr() as u64;
@@ -192,6 +212,7 @@ fn test_sections() -> bool {
         && arch::paging::page_rights(data) == Some((true, false))
 }
 
+#[cfg(feature = "selftest")]
 fn test_guard() -> bool {
     let heap_guard = crate::mm::heap::base() - crate::mm::PAGE_SIZE;
     let stack_guard = crate::mm::stack::first_guard();
@@ -206,6 +227,7 @@ fn test_guard() -> bool {
 /// tillbaka), fel storlek vägras, och skyddsområdet under en stack är omappat.
 /// Dubbel frigöring och frigöring av godtyckliga adresser kan inte skrivas
 /// alls (`KernelStack` går inte att kopiera och `free` tar det som värde).
+#[cfg(feature = "selftest")]
 fn test_stacks() -> bool {
     use crate::mm::stack::{self, MAX_STACKS, StackError};
     use alloc::vec::Vec;
@@ -269,6 +291,7 @@ fn test_stacks() -> bool {
 /// Nästlade lås som släpps i annan ordning än de togs: avbrotten är
 /// avstängda tills det sista släpps (DOS-006). Att `Guard` inte kan flyttas
 /// till en annan tråd kontrolleras vid kompilering (sync.rs, DOS-005).
+#[cfg(feature = "selftest")]
 fn test_irq_nesting() -> bool {
     use crate::sync::{Mutex, irq_depth};
     static A: Mutex<u8> = Mutex::new(0);
@@ -294,6 +317,7 @@ fn test_irq_nesting() -> bool {
 /// till och från en rå adress (för mappningar) fungerar, och alla sidor kommer
 /// tillbaka. Att dubbel frigöring och fel storlek stoppas visas av
 /// testfallen `crash:double_free` och `crash:bad_order` (de stoppar kärnan).
+#[cfg(feature = "selftest")]
 fn test_frame_ownership() -> bool {
     use crate::mm::frame;
     let (_, free0) = frame::stats();
@@ -313,6 +337,7 @@ fn test_frame_ownership() -> bool {
 /// finare klocka. Därför kontrolleras beräkningen: även om ett tick kommer
 /// direkt efter anropet ska tidsgränsen ligga minst `ms` bort (den gamla
 /// beräkningen fälls här för 10 ms). Sedan en verklig sömn per värde.
+#[cfg(feature = "selftest")]
 fn test_sleep() -> bool {
     let ms_per_tick = 1000 / crate::time::HZ;
     let mut ok = true;
@@ -336,6 +361,7 @@ fn test_sleep() -> bool {
 
 /// Kärnindex för per-CPU-tillstånd (DOS-012): den här kärnans index är
 /// giltigt, sista platsen godtas och första utanför vägras (ingen modulo).
+#[cfg(feature = "selftest")]
 fn test_cpu_index() -> bool {
     use crate::sync::{MAX_CPUS, check_cpu_index};
     check_cpu_index(arch::cpu_index()).is_ok()
@@ -348,6 +374,7 @@ fn test_cpu_index() -> bool {
 /// sitt eget index och ett unikt hårdvaru-id, topologin är okänd (`None`, inte
 /// 0) och kapaciteten 1024. En andra registrering och ett index utanför
 /// tabellen vägras, och den befintliga posten är oförändrad.
+#[cfg(feature = "selftest")]
 fn test_cpu_info() -> bool {
     use crate::cpu::{self, CAPACITY_DEFAULT, CpuInfo, RegisterError};
     let mut ids = alloc::vec::Vec::new();
@@ -380,6 +407,7 @@ fn test_cpu_info() -> bool {
 /// och ett vägrat försök tar inget adressutrymme. (Att ett försök som
 /// misslyckas på minnesbrist lämnar tillbaka sitt utrymme testas inte: det
 /// går inte att framkalla utan felinjektion i sidallokatorn.)
+#[cfg(feature = "selftest")]
 fn test_jit_limits() -> bool {
     use crate::mm::{PAGE_SIZE, jit};
     let sizes = jit::span(0).is_none()
@@ -423,6 +451,7 @@ fn test_jit_limits() -> bool {
 /// testas vid kompilering (`tests/compile_fail.sh`). Här: att släppa blocket
 /// lämnar tillbaka exakt dess sidor, tar bort båda vyerna och lämnar inga
 /// alias kvar.
+#[cfg(feature = "selftest")]
 fn test_jit_ownership() -> bool {
     use crate::mm::{PAGE_SIZE, frame, jit};
     // Ett block kan behöva nya sidtabeller (blocken läggs efter varandra från
@@ -452,6 +481,7 @@ fn test_jit_ownership() -> bool {
 /// `map_phys` (DOS-017): fel returneras, befintliga mappningar kontrolleras
 /// (cacheläge exakt, rättigheter, fysisk adress), och ett misslyckat anrop
 /// lämnar inget halvfärdigt efter sig (felinjektion).
+#[cfg(feature = "selftest")]
 fn test_map_phys() -> bool {
     use crate::mm::{self, MapError, MapFlags, PAGE_SIZE, frame, hhdm_offset, map_phys};
     // Ett fysiskt område långt utanför RAM i QEMU (256 GiB), som bara mappas,
@@ -499,6 +529,7 @@ fn test_map_phys() -> bool {
 /// Adressrymder (0.4): kärnhalvan är fryst, användarhalvan har egna tabeller
 /// som bara nås med lås, W^X och adressgränser gäller, `unmap` lämnar
 /// tillbaka sidan, och när rymden släpps kommer varje sida och tabell tillbaka.
+#[cfg(feature = "selftest")]
 fn test_address_space() -> bool {
     use crate::mm::addrspace::{AddressSpace, USER_MIN};
     use crate::mm::{MapError, MapFlags, PAGE_SIZE, frame, slot_base};
@@ -555,6 +586,7 @@ fn test_address_space() -> bool {
 /// Adressrymder på flera kärnor: trådar i samma rymd på varje kärna laddar
 /// rymdens rot, ser kärnhalvan, syns i `active` medan de kör, och när de
 /// städats bort är rymden inaktiv överallt och allt minne tillbaka.
+#[cfg(feature = "selftest")]
 fn test_address_space_smp() -> bool {
     use crate::mm::addrspace::AddressSpace;
     use crate::mm::{MapFlags, frame};
@@ -616,6 +648,7 @@ fn test_address_space_smp() -> bool {
 /// `map_new` (DOS-031), en tråd: ogiltiga intervall, kvoten, och att en
 /// krock mitt i intervallet tar bort exakt de sidor anropet hann mappa och
 /// lämnar den andras sida orörd.
+#[cfg(feature = "selftest")]
 fn test_map_new() -> bool {
     use crate::mm::addrspace::{AddressSpace, MapNewError, USER_MIN};
     use crate::mm::{MapError, MapFlags, PAGE_SIZE, frame};
@@ -664,6 +697,7 @@ fn test_map_new() -> bool {
 
 /// `mem_unmap` of many pages (DOS-037): every page goes, the pages come
 /// back, and it takes one TLB shootdown per batch of 64, not one per page.
+#[cfg(feature = "selftest")]
 fn test_unmap_batch() -> bool {
     use crate::mm::addrspace::AddressSpace;
     use crate::mm::{MapFlags, PAGE_SIZE};
@@ -691,6 +725,7 @@ fn test_unmap_batch() -> bool {
 /// Page tables count against the quota (DOS-038): single pages 1 GiB
 /// apart need two new tables each, so a sparse process cannot hold more
 /// memory than its quota through tables.
+#[cfg(feature = "selftest")]
 fn test_table_quota() -> bool {
     use crate::mm::addrspace::{AddressSpace, MapNewError};
     use crate::mm::MapFlags;
@@ -734,6 +769,7 @@ fn test_table_quota() -> bool {
 ///    trådens sida får aldrig försvinna eller bytas ut.
 /// Med den gamla ordningen (kvot läst före mappningen, en sida i taget,
 /// återställning med `unmap` efteråt) går både 1 och 3 sönder.
+#[cfg(feature = "selftest")]
 fn test_map_new_smp() -> bool {
     use crate::mm::addrspace::AddressSpace;
     use crate::mm::{MapFlags, PAGE_SIZE, frame};
@@ -868,6 +904,7 @@ fn test_map_new_smp() -> bool {
 /// Heapen kan växa igen efter ett tillfälligt fel mitt i en tillväxt
 /// (DOS-032): sidorna som hann mappas tas bort och lämnas tillbaka, slutet
 /// är oförändrat, och nästa försök lyckas.
+#[cfg(feature = "selftest")]
 fn test_heap_grow_fault() -> bool {
     use crate::mm::{PAGE_SIZE, heap};
     use core::alloc::Layout;
@@ -906,6 +943,7 @@ fn test_heap_grow_fault() -> bool {
 /// stack eller trådplats tas, och nästa försök lyckas. Körs i en tråd bunden
 /// till en kärna, eftersom felet injiceras för en storlek (16 byte) som
 /// annan kod också använder, men bara på den kärnan.
+#[cfg(feature = "selftest")]
 fn test_spawn_oom() -> bool {
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static DROPS: AtomicU64 = AtomicU64::new(0);
@@ -965,11 +1003,13 @@ fn test_spawn_oom() -> bool {
 /// kärnans tabeller lämnar aldrig tillbaka sidor, så de kan växa under ett
 /// test utan att något läckt; summan ändras bara om sidor försvinner någon
 /// annanstans (eller kommer tillbaka från en rymd).
+#[cfg(feature = "selftest")]
 pub(crate) fn kept_frames() -> u64 {
     let (_, free) = crate::mm::frame::stats();
     free + crate::mm::heap::stats().0 / crate::mm::PAGE_SIZE + arch::paging::stats().0
 }
 
+#[cfg(feature = "selftest")]
 fn test_timer() -> bool {
     let t0 = crate::time::ticks();
     crate::time::sleep_ms(50);
@@ -991,6 +1031,7 @@ fn test_timer() -> bool {
 /// Uppställning: först en bunden tråd per kärna som sover en stund (så den
 /// hamnar tidigt i tabellen), sedan lika många obundna snurrande trådar som
 /// kärnor. När de bundna vaknar ska alla ha kört inom 2 s.
+#[cfg(feature = "selftest")]
 fn test_pinned_fairness() -> bool {
     use crate::sched;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1030,6 +1071,7 @@ fn test_pinned_fairness() -> bool {
     ok & sched::wait_threads(threads, 5000)
 }
 
+#[cfg(feature = "selftest")]
 fn test_threads() -> bool {
     use crate::sched;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1152,6 +1194,7 @@ pub fn stress(ms: u64) -> StressResult {
     StressResult { ok, threads, cpus_used, ops }
 }
 
+#[cfg(feature = "selftest")]
 fn test_smp() -> bool {
     stress(300).ok
 }
@@ -1162,6 +1205,7 @@ fn test_smp() -> bool {
 /// sett sitt eget kärnindex (unikt per kärna, DOS-012), och ingen stack får
 /// ha frigjorts medan en kärna stod på den. Kontrollen för det sista
 /// (`sched::reap`) måste också svara ja för en tråd som kör.
+#[cfg(feature = "selftest")]
 fn test_spawn_smp() -> bool {
     use crate::sched;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1233,6 +1277,7 @@ fn test_spawn_smp() -> bool {
 /// TLB). Sidan mappas om till en annan fysisk sida på den här kärnan. Läser
 /// tråden sedan det nya innehållet har kärna 1 glömt den gamla mappningen.
 /// Med en kärna finns inget att testa (godkänt).
+#[cfg(feature = "selftest")]
 fn test_tlb() -> bool {
     use crate::mm::{MapFlags, frame, phys_to_virt, slot_base};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1292,6 +1337,7 @@ fn test_tlb() -> bool {
 /// grannens egen sida, aldrig något annat. Under tiden kör huvudtråden W^X-
 /// granskningen gång på gång, som ska vara ren varje gång. Granskningen med
 /// en buffert på 1 (görs om tills den räcker) ska ge samma svar som vanligt.
+#[cfg(feature = "selftest")]
 fn test_paging_smp() -> bool {
     use crate::mm::{MapFlags, PAGE_SIZE, frame, slot_base};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1398,6 +1444,7 @@ fn test_paging_smp() -> bool {
 
 /// Slab-cacharna: många små objekt i en klass får egna, justerade adresser,
 /// kommer nollställda, och när alla frigjorts finns högst en reservslab kvar.
+#[cfg(feature = "selftest")]
 fn test_slab() -> bool {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
@@ -1429,6 +1476,7 @@ fn test_slab() -> bool {
 
 /// Bootladdarens minne är återtaget: Limines svar är spärrade, kopiorna finns,
 /// och de återtagna sidorna räknas som systemets minne.
+#[cfg(feature = "selftest")]
 fn test_reclaim() -> bool {
     use crate::limine::{self, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
     let map = limine::memmap();
@@ -1468,6 +1516,7 @@ fn test_reclaim() -> bool {
 }
 
 /// En händelse hamnar i loggen med rätt ID och fält, och uppstarten loggades.
+#[cfg(feature = "selftest")]
 fn test_events() -> bool {
     use crate::event::{self, Event, EventId, Key, Severity, Value};
     // The counter, not the log: with many CPUs the boot event has been
@@ -1486,6 +1535,7 @@ fn test_events() -> bool {
 }
 
 /// JSON-skrivaren: struktur, kommatecken och escaping enligt RFC 8259.
+#[cfg(feature = "selftest")]
 fn test_json() -> bool {
     use alloc::string::String;
     let mut out = String::new();

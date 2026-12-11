@@ -128,6 +128,7 @@ pub fn set_kernel_stack(cpu: usize, top: u64) {
 }
 
 /// IST-stackarnas toppar för kärnan `cpu` (för självtestet).
+#[cfg(feature = "selftest")]
 pub fn ist_tops(cpu: usize) -> Option<[u64; IST_COUNT]> {
     let tss = TSS_OF[cpu].load(Ordering::Acquire) as *const Tss;
     if tss.is_null() {

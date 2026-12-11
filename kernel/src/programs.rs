@@ -148,6 +148,7 @@ pub fn start(program: &'static Program) -> Result<Arc<Process>, SpawnError> {
 /// 0. Unknown names are not found. Like the other user-mode tests it waits
 /// until the threads are reaped and every page is back, so nothing it
 /// started is still being freed when the next test measures memory.
+#[cfg(feature = "selftest")]
 pub fn test_programs() -> bool {
     use process::ExitStatus;
     let threads = crate::sched::list().len();

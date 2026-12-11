@@ -747,12 +747,14 @@ pub fn reap() {
 }
 
 /// Se `STACK_VIOLATIONS`.
+#[cfg(feature = "selftest")]
 pub fn stack_violations() -> u64 {
     STACK_VIOLATIONS.load(Ordering::Relaxed)
 }
 
 /// Står den nuvarande tråden på en stack som någon kärna kör? (Självtest:
 /// kontrollen i `reap` ska svara ja för den egna tråden.)
+#[cfg(feature = "selftest")]
 pub fn current_is_in_use() -> bool {
     with(|_, c| {
         let me = c[arch::cpu_index()].current;

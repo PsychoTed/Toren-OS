@@ -387,6 +387,7 @@ impl Stall {
 /// precis vid tidsgränsen men inte ett steg före. Med riktig klocka provas
 /// bara riktningen som en fördröjning inte kan göra falsk: står läget still
 /// längre än tidsgränsen blir det stopp.
+#[cfg(feature = "selftest")]
 pub fn stall_check() -> bool {
     const LIMIT: u64 = 100;
     let mut s = Stall { limit: LIMIT, seen: (0, 0b10), changed_at: 0, calls: None };
@@ -448,6 +449,7 @@ pub const SHOOTDOWN_TIMEOUT_MS: u64 = 2000;
 /// Shootdowns started since boot (all cores), for tests (DOS-037).
 static SHOOTDOWNS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+#[cfg(feature = "selftest")]
 pub fn shootdowns() -> u64 {
     SHOOTDOWNS.load(core::sync::atomic::Ordering::Relaxed)
 }

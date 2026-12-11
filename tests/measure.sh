@@ -2,20 +2,32 @@
 # Measures the kernel's resources after a test run. Used by tests/run.sh
 # (the budget) and tests/metrics.py (the history), so both measure the same.
 #
-#   tests/measure.sh <kernel-ELF> <log-directory>
+#   tests/measure.sh <release-kernel-ELF> <selftest-kernel-ELF> <log-directory>
+#
+# Everything in the budget is measured on the release kernel, the one that
+# ships: its image, and its idle RAM from the `release-boot-*` cases. The
+# self-test kernel's size is information only (kernel_selftest_kib), and the
+# IRQ latency comes from the self-test run (it needs the load).
 #
 # Prints one line per metric: "name value", with "-" for what was not measured.
 # Units: *_kib in KiB, ram_per_thread_b in bytes, irq_latency_* in µs.
 set -u
 KERNEL=$1
-LOGS=$2
+KERNEL_SELFTEST=$2
+LOGS=$3
 
 # Kernel size: the sum of the ELF file's loaded segments (page-rounded), i.e.
 # the memory the kernel image takes, not the file size (which has debug info).
-kernel_kib=0
-while read -r memsz; do
-    kernel_kib=$((kernel_kib + (memsz + 4095) / 4096 * 4))
-done < <(readelf -lW "$KERNEL" | awk '$1=="LOAD" { print $6 }')
+image_kib() {
+    local kib=0 memsz
+    while read -r memsz; do
+        kib=$((kib + (memsz + 4095) / 4096 * 4))
+    done < <(readelf -lW "$1" | awk '$1=="LOAD" { print $6 }')
+    echo "$kib"
+}
+kernel_kib=$(image_kib "$KERNEL")
+kernel_selftest_kib=""
+[ -f "$KERNEL_SELFTEST" ] && kernel_selftest_kib=$(image_kib "$KERNEL_SELFTEST")
 # Size per section (KiB, rounded up): shows whether growth is code,
 # constants or static tables.
 section_kib() {
@@ -28,12 +40,13 @@ field() { # field <log> <line-prefix> <key>
 # Idle RAM is measured with one core (same basis as earlier versions). Per
 # core = the difference to four cores, divided by three. Before 0.3 step 5
 # there was no single-core case; selftest-bios then ran on one core (MEASURE_LEGACY=1).
-one="$LOGS/selftest-bios-smp1.log"
+one="$LOGS/release-boot-bios-smp1.log"
+four="$LOGS/release-boot-bios.log"
 [ "${MEASURE_LEGACY:-0}" = 1 ] && one="$LOGS/selftest-bios.log"
 ram_kib=$(field "$one" "resources when=idle" ram_used_kib)
 ram_per_cpu_kib=""
 if [ "${MEASURE_LEGACY:-0}" != 1 ]; then
-    ram4_kib=$(field "$LOGS/selftest-bios.log" "resources when=idle" ram_used_kib)
+    ram4_kib=$(field "$four" "resources when=idle" ram_used_kib)
     [ -n "$ram_kib" ] && [ -n "$ram4_kib" ] && ram_per_cpu_kib=$(( (ram4_kib - ram_kib) / 3 ))
 fi
 
@@ -46,6 +59,7 @@ out bss_kib "$(section_kib .bss)"
 out ram_used_kib "$ram_kib"
 out heap_kib "$(field "$one" "resources when=idle" heap_kib)"
 out ram_per_cpu_kib "$ram_per_cpu_kib"
-out ram_per_thread_b "$(field "$LOGS/selftest-bios.log" "per_thread" ram_bytes)"
+out ram_per_thread_b "$(field "$four" "per_thread" ram_bytes)"
 out irq_latency_avg "$(field "$LOGS/selftest-bios.log" "irq_latency_us" avg)"
 out irq_latency_max "$(field "$LOGS/selftest-bios.log" "irq_latency_us" max)"
+out kernel_selftest_kib "$kernel_selftest_kib"

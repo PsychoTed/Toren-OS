@@ -26,10 +26,15 @@ HISTORY = os.path.join(ROOT, "tests", "metrics.tsv")
 FRAGMENTS = os.path.join(ROOT, "tests", "metrics.d")
 MEASURED = os.path.join(ROOT, "build", "test", "metrics.txt")
 COLUMNS = ["date", "label", "commit", "kernel_kib", "text_kib", "rodata_kib", "data_kib",
-           "bss_kib", "ram_used_kib", "heap_kib", "ram_per_cpu_kib", "ram_per_thread_b"]
+           "bss_kib", "ram_used_kib", "heap_kib", "ram_per_cpu_kib", "ram_per_thread_b",
+           "kernel_selftest_kib"]
+# Rows written before a column was added have one cell less: the new column
+# is "-" (not measured) for them. kernel_selftest_kib: since the self-tests
+# became the cargo feature `selftest`; kernel_kib is the release kernel from then on.
+ADDED_LAST = 1
 METRICS = COLUMNS[3:]
 # Metrics that must be exactly equal for the same code (RAM varies a few KiB between runs).
-EXACT = ["kernel_kib", "text_kib", "rodata_kib", "data_kib", "bss_kib"]
+EXACT = ["kernel_kib", "text_kib", "rodata_kib", "data_kib", "bss_kib", "kernel_selftest_kib"]
 DEFAULT_TREND = ["kernel_kib", "ram_used_kib", "ram_per_cpu_kib", "ram_per_thread_b"]
 
 
@@ -41,9 +46,11 @@ def read_rows(path):
                 continue
             cells = line.rstrip("\n").split("\t")
             if cells[0] == "date":
-                if cells != COLUMNS:
+                if cells != COLUMNS[:len(cells)] or len(cells) < len(COLUMNS) - ADDED_LAST:
                     sys.exit(f"{path}: wrong columns: {cells}")
                 continue
+            if len(cells) == len(COLUMNS) - ADDED_LAST:
+                cells += ["-"] * ADDED_LAST
             if len(cells) != len(COLUMNS):
                 sys.exit(f"{path}: row with {len(cells)} columns, expected {len(COLUMNS)}: {line!r}")
             rows.append(dict(zip(COLUMNS, cells)))
