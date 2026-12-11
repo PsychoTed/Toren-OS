@@ -115,6 +115,8 @@ pub enum MapObjectError {
     NoMemory,
     /// A page in the range was already mapped.
     Overlap,
+    /// The mapping's capability was revoked meanwhile (`alive` said no).
+    Revoked,
 }
 
 impl AddressSpace {
@@ -278,6 +280,9 @@ impl AddressSpace {
                             phys[count] = p;
                             count += 1;
                         }
+                        // A revoked read-only page: the zero page belongs to
+                        // no object and is never freed.
+                        Some((p, true)) if p == super::memobj::zero_page() => borrowed += 1,
                         Some((p, true)) => {
                             borrowed += 1;
                             let k = shared.iter().position(|(o, _)| o.contains(p)).expect("addrspace: borrowed page of no mapped object");
@@ -302,7 +307,9 @@ impl AddressSpace {
                     unsafe { frame::free_raw(p, 0) };
                 }
             }
-            drop(released);
+            for o in released.iter_mut().filter_map(Option::take) {
+                o.forget(self);
+            }
             removed += (count + borrowed) as u64;
             done += n;
         }
@@ -314,7 +321,11 @@ impl AddressSpace {
     /// count in this space's pages (the creator pays for them); the page
     /// tables the call creates do, checked against `limit` like `map_new`.
     /// Returns the number of pages.
-    pub fn map_object(&self, obj: &TryArc<MemObject>, virt: u64, writable: bool, limit: u64) -> Result<u64, MapObjectError> {
+    ///
+    /// `alive` is asked under the lock once everything is mapped: `false`
+    /// (the capability was revoked) undoes the mapping (`Revoked`). A
+    /// revocation after that waits for the lock and finds the mapping.
+    pub fn map_object(&self, obj: &TryArc<MemObject>, virt: u64, writable: bool, limit: u64, alive: &dyn Fn() -> bool) -> Result<u64, MapObjectError> {
         let pages = obj.pages();
         let end = pages.checked_mul(PAGE_SIZE).and_then(|len| virt.checked_add(len)).ok_or(MapObjectError::BadRange)?;
         if virt % PAGE_SIZE != 0 || virt < USER_MIN || end > USER_END {
@@ -349,6 +360,9 @@ impl AddressSpace {
                 }
             }
         }
+        if err.is_none() && !alive() {
+            err = Some(MapObjectError::Revoked);
+        }
         if let Some(e) = err {
             for i in 0..mapped {
                 let _ = t.unmap(virt + i * PAGE_SIZE);
@@ -367,6 +381,59 @@ impl AddressSpace {
             None => shared.push((obj.clone(), pages)),
         }
         Ok(pages)
+    }
+
+    /// Cut this space's mapping of `obj` at `virt` (its capability was
+    /// revoked, `MemObject::node_gone`): every page there that is still
+    /// that page of the object is unmapped if `writable`, else pointed at
+    /// the zero page (read-only, so a reader sees zeros and never faults).
+    /// Pages unmapped or replaced since are left alone. In batches with one
+    /// shootdown each, like `unmap_range`. Returns the pages cut.
+    pub fn revoke_object(&self, obj: &MemObject, virt: u64, writable: bool) -> u64 {
+        const BATCH: u64 = 64;
+        let zero = super::memobj::zero_page();
+        let pages = obj.pages();
+        let mut cut = 0;
+        let mut done = 0;
+        while done < pages {
+            let n = (pages - done).min(BATCH);
+            let start = virt + done * PAGE_SIZE;
+            let mut here = 0;
+            let mut released = None;
+            {
+                let mut t = self.tables.lock();
+                let mut shared = self.shared.lock();
+                let Some(k) = shared.iter().position(|(o, _)| core::ptr::eq(&**o, obj)) else { break };
+                for i in 0..n {
+                    let v = start + i * PAGE_SIZE;
+                    let ours = t.translate(v).is_some_and(|(p, e)| crate::arch::paging::borrowed(e) && p == obj.frame(done + i));
+                    if !ours {
+                        continue;
+                    }
+                    let gone = if writable { t.unmap(v).is_some() } else { t.swap_borrowed_readonly(v, zero).is_some() };
+                    if gone {
+                        here += 1;
+                    }
+                }
+                shared[k].1 -= here;
+                if shared[k].1 == 0 {
+                    released = Some(shared.swap_remove(k).0);
+                }
+            }
+            if here > 0 {
+                crate::arch::smp::tlb_shootdown(start, n);
+            }
+            cut += here;
+            done += n;
+            if let Some(o) = released {
+                // Nothing of it is left here (other mappings of the same
+                // object in this space included).
+                o.forget(self);
+                drop(o);
+                break;
+            }
+        }
+        cut
     }
 
     /// The charge for memory objects this space's process creates (see
@@ -487,5 +554,10 @@ impl Drop for AddressSpace {
             crate::panic::bug(crate::panic::Bug::AddressSpaceActive);
         }
         // `UserTables::drop` lämnar tillbaka sidor, tabeller och rot.
+        // The objects still mapped forget this space (their records would
+        // otherwise keep capability nodes until the object goes).
+        for (o, _) in self.shared.lock().iter() {
+            o.forget(self);
+        }
     }
 }

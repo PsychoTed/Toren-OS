@@ -593,6 +593,13 @@ impl Notification {
         }
     }
 
+    /// The kernel signals (a revoked memory mapping, `mm::memobj`): OR
+    /// `bits` in and wake the waiters, as `notify_signal` does.
+    pub(crate) fn raise(&self, bits: u64) {
+        self.word.fetch_or(bits, Ordering::AcqRel);
+        self.waiters.lock().wake_all();
+    }
+
     pub(crate) fn holder_gone(&self, r: u32) {
         if r & rights::SEND != 0 && self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Waiters learn that no signal can come.

@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.7 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.8 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -176,15 +176,31 @@ processes, as a capability:
 | No. | Name | Arguments → value |
 |---|---|---|
 | 21 | `mem_create` | `pages` (1 to 4096, else `INVALID_ARGUMENT`) → handle with `READ`, `WRITE`, `MAP` and `REVOKE`, `TRANSFERABLE`. Zeroed pages, allocated now and never resized. They count against the creator's quota (64 MiB with its own pages and page tables, `NO_MEMORY`) for as long as the object exists, also after the capability has been passed on (creator pays) |
-| 22 | `mem_map_object` | `handle` (needs `MAP` and `READ`, and `WRITE` for a writable mapping), `addr` (page-aligned), `flags` (bit 0 writable; bit 1 executable gives `NOT_SUPPORTED`, both bits `WX_VIOLATION`) → page count. Maps the whole object, all or nothing. A page already mapped in the range: `INVALID_ARGUMENT`. The object's pages do not count in the mapper's quota; the page tables the call creates do. At most 16 different objects mapped in one process (`NO_MEMORY`). Another kind of object: `CAP_DENIED` |
+| 22 | `mem_map_object` | `handle` (needs `MAP` and `READ`, and `WRITE` for a writable mapping), `addr` (page-aligned), `flags` (bit 0 writable; bit 1 executable gives `NOT_SUPPORTED`, both bits `WX_VIOLATION`), `notify` (a notification handle with `SEND`, or 0), `bits` (raised in `notify` when the mapping is revoked; must be 0 exactly when `notify` is 0, else `INVALID_ARGUMENT`) → page count. Maps the whole object, all or nothing. A page already mapped in the range: `INVALID_ARGUMENT`. The object's pages do not count in the mapper's quota; the page tables the call creates do. At most 16 different objects mapped in one process (`NO_MEMORY`). Another kind of object: `CAP_DENIED`. Revoked while the call runs: `CAP_REVOKED`, nothing mapped. At most 64 mappings of one object at a time (`NO_MEMORY`) |
 
 `mem_unmap` (5) removes mapped object pages like any others, also part of a mapping. The pages
 belong to the object: they are freed when the last capability is closed **and** the last mapping is
 gone, never while a process can still reach them. Rights are per mapping: derive a capability with
 `READ` and `MAP` only, and the receiver can map the object read-only and never writable. Closing a
-capability does not remove mappings made with it. What happens to mappings when a capability is
-**revoked** is decided (read-only mappings switch to a zero page, writable ones are removed, and the
-holder is notified) and comes in the next step; today `cap_revoke` only stops new mappings.
+capability does not remove mappings made with it.
+
+**Revocation** (ABI 0.8). A mapping counts as a capability derived *beside* the handle it was made
+with (from the same parent). So `cap_revoke` on a capability **above** that handle cuts the mapping
+before the call returns; revoking or closing the handle itself, or anything below it, does not. A
+mapping made with a root capability (one that `mem_create` returned, also after it was passed on)
+cannot be revoked. A cut mapping:
+
+- **read-only:** every page now shows a shared page of zeros, read-only. Reading never faults, the
+  data is simply gone; `mem_unmap` removes the pages as usual.
+- **writable:** the pages are unmapped; touching them is a page fault like any unmapped address.
+- the mapping's notification (if `notify` was given) gets `bits`, and the kernel logs a
+  `MEMORY_REVOKED` event (fields `pid`, `object`, `pages`, `reason` `read_zeroed` or
+  `write_unmapped`), so both the process and the system know what happened.
+
+Pages the process already unmapped or replaced are left alone; if nothing was left to cut, there is no
+notification and no event. A process that unmaps part of a mapping and maps the same object at an
+overlapping address again may see both mappings cut when either one is revoked (never fewer pages
+than its rights require).
 
 ## Process startup
 

@@ -312,6 +312,11 @@ pub fn mapping(virt: u64) -> Option<(u64, MapFlags)> {
     Some((phys, decode(e)))
 }
 
+/// Is the leaf entry `e` a page borrowed from a memory object?
+pub fn borrowed(e: u64) -> bool {
+    e & BORROWED != 0
+}
+
 /// Egenskaperna i en lövpost (se `mapping`).
 pub fn decode(e: u64) -> MapFlags {
     let pat = if e & PS != 0 { 1 << 12 } else { PS };
@@ -730,6 +735,32 @@ impl UserTables {
         // call returns and the caller releases the space's lock.
         leaf.fetch_or(BORROWED, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Point the present, borrowed leaf at `virt` to `phys` instead,
+    /// read-only and not executable, in one atomic store: a thread reading
+    /// the page sees the old page or the new one, never a hole (no page
+    /// fault). Returns the old physical page, or `None` (nothing changed)
+    /// if the entry is not a present borrowed page. The caller shoots the
+    /// old translation down.
+    pub fn swap_borrowed_readonly(&mut self, virt: u64, phys: u64) -> Option<u64> {
+        let leaf = self.leaf(virt)?;
+        let old = leaf.load(Ordering::Acquire);
+        if old & P == 0 || old & BORROWED == 0 {
+            return None;
+        }
+        // Write-back cache (no PWT/PCD/PAT), user, present, no write, NX.
+        let new = (phys & ADDR) | P | U | NX | BORROWED;
+        // The CPU may set A/D bits meanwhile (DOS-014): retry until the
+        // exchange sees the entry as loaded.
+        let mut cur = old;
+        loop {
+            match leaf.compare_exchange(cur, new, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(cur & ADDR),
+                Err(now) if now & P != 0 && now & ADDR == old & ADDR => cur = now,
+                Err(_) => return None,
+            }
+        }
     }
 
     /// The leaf entry for `virt`, if every table on the way exists.

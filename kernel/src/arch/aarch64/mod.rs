@@ -239,6 +239,9 @@ pub mod paging {
     pub fn decode(_e: u64) -> MapFlags {
         MapFlags::READ
     }
+    pub fn borrowed(_e: u64) -> bool {
+        false
+    }
     /// Stomme: TTBR0_EL1 per process när porten görs.
     pub struct UserTables;
     impl UserTables {
@@ -255,6 +258,9 @@ pub mod paging {
             Err(MapError::OutOfMemory)
         }
         pub fn unmap(&mut self, _virt: u64) -> Option<(u64, bool)> {
+            None
+        }
+        pub fn swap_borrowed_readonly(&mut self, _virt: u64, _phys: u64) -> Option<u64> {
             None
         }
         pub fn table_pages(&self) -> u64 {

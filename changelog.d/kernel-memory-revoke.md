@@ -1,0 +1,6 @@
+### Shared memory: revocation of mappings (ABI 0.8)
+- Revoking a capability above the one a memory object was mapped with now cuts the mapping before `cap_revoke` returns (John's decision): read-only pages are switched in one atomic store to a shared page of zeros (readers never fault), writable pages are unmapped. Revoking or closing the handle itself or anything below it leaves the mapping alone; mappings made with a root capability cannot be revoked.
+- `mem_map_object` (22) takes a notification handle and bits as arguments 4 and 5: the bits are raised when the mapping is cut, and the kernel logs the new `MEMORY_REVOKED` event (11; keys `object` 21 and `pages` 22) so the system knows too. A mapping revoked while it is being made returns `CAP_REVOKED` with nothing mapped. At most 64 mappings per object.
+- Each mapping is a hidden capability node beside the handle used, charged to the mapper's table; the object keeps a record per mapping and forgets it when the space lets go of the object.
+- New self-test `mem_revoke` (65 in total); `user/elftest` checks revocation end to end (the server's read-only mapping shows zeros and gets its notification, the client's own mapping is kept).
+- Release kernel 308 KiB: over the old soft limit of 300 KiB, under the soft limit of 400 KiB that PR #98 sets (John's decision 2026-12-11).

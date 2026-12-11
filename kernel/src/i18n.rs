@@ -241,6 +241,7 @@ messages! {
     TestElfLoad { en: "ELF loader: boot module runs, damaged files refused, pair over IPC", sv: "ELF-laddare: bootmodul körs, skadade filer avvisas, par över IPC" }
     TestIpcDemo { en: "IPC demo: libtoren server and client run as a pair", sv: "IPC-demo: libtoren-server och -klient körs som par" }
     TestMemObjects { en: "Memory objects: shared between spaces, rights per mapping, quota, freed last", sv: "Minnesobjekt: delas mellan rymder, rättigheter per mappning, kvot, frigörs sist" }
+    TestMemRevoke { en: "Memory revocation: readers see zeros, writers lose the pages, notification and event", sv: "Återkallat minne: läsare ser nollor, skrivare förlorar sidorna, notifiering och händelse" }
     TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }
@@ -290,6 +291,7 @@ messages! {
     EvSelftestFinished { en: "Self-test finished", sv: "Självtestet är klart" }
     EvWxAuditFailed { en: "W^X audit found violations", sv: "W^X-granskningen hittade överträdelser" }
     EvSmpStarted { en: "Processor cores started", sv: "Processorkärnor startade" }
+    EvMemoryRevoked { en: "Shared memory was revoked: a mapping was zeroed or removed", sv: "Delat minne återkallades: en mappning nollades eller togs bort" }
     EvUserFault { en: "A program was stopped after a CPU exception", sv: "Ett program stoppades efter ett processorundantag" }
     EvMemoryReclaimed { en: "Bootloader memory reclaimed", sv: "Bootladdarens minne återtaget" }
     EvSettingChanged { en: "Setting changed", sv: "Inställningen ändrades" }

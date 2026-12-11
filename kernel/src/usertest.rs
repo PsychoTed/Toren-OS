@@ -49,7 +49,7 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 7",
+    "cmp rdx, 8",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",
@@ -467,7 +467,7 @@ core::arch::global_asm!(
     "mov eax, 19", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 5", "jne 7f",
     "mov eax, 20", "mov rdi, r12", "xor esi, esi", "syscall", "cmp rax, 2", "jne 7f",
     "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
-    "mov eax, 22", "mov rdi, r12", "mov esi, 0x10000000", "xor edx, edx", "syscall", "cmp rax, 2", "jne 7f",
+    "mov eax, 22", "mov rdi, r12", "mov esi, 0x10000000", "xor edx, edx", "xor r10d, r10d", "xor r8d, r8d", "syscall", "cmp rax, 2", "jne 7f",
     "mov eax, 23", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
     // 37: endpoints until NO_MEMORY: exactly 254 more (budget 255).
     "xor r14d, r14d",
