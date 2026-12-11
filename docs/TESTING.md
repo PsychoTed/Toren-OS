@@ -644,6 +644,18 @@ Verified with 6 intentional bugs (no generation per volume, the system rule, the
 decode, the system flag not stored, the encryption-off flag ignored at mount, the encrypted-pool
 guard at mount); all fail a test.
 
+**Password change and a new master key** (`tfs/tests/keys.rs`, `tfs/tests/sealed_fs.rs`): a
+replaced password slot keeps its index, the old password and the old recovery key stop opening and
+the new ones open; the last recovery slot refuses a key file, an empty slot and missing parameters
+are refused. After `rotate_master` only the new recovery key opens the pool, old and new data read
+back, the pool and the volume write with new generations, an old key area put into the new image
+cannot open the new blocks (`MissingKey`), an old slot planted in the new area cannot open the new
+table (`TableAuth`), and the image taken before still opens with the old secret (the documented
+limit). A volume with encryption off stays unencrypted after the change. A failing entropy source,
+at the start or half way, changes nothing. Verified with 9 intentional bugs (last-recovery rule on
+replace, slots kept, no new generations, the same master key, plain owners lost, the key ring not
+updated, no undo on failure, and two in the earlier slot code); all fail a test.
+
 **Recovery words and passphrases** (`tfs/tests/words.rs`): the five 256-bit BIP-39 test vectors
 (Trezor's list) both ways; the word list's SHA-256 matches the one published with BIP-39, and it is
 sorted and unique in four letters; four letters, any case and any whitespace read back, while three

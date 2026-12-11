@@ -161,6 +161,14 @@ impl KeyRing {
         self.owners.insert(owner, 0);
     }
 
+    /// The owners marked plain.
+    pub(crate) fn plain_owners(&self) -> impl Iterator<Item = u64> + '_ {
+        self.owners
+            .iter()
+            .filter(|(_, g)| **g == 0)
+            .map(|(o, _)| *o)
+    }
+
     /// The generation new blocks get: the pool key for the pool's own tree (`None`), else the
     /// owner's assigned key; 0 (unencrypted) for an owner marked plain.
     pub fn write_gen(&self, owner: Option<u64>) -> Result<u32, CryptError> {
