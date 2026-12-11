@@ -43,9 +43,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::crypto::Entropy;
 use crate::dev::BlockDevice;
 use crate::format::{BLOCK_SIZE, Uuid, sha384};
+use crate::keys::{Keystore, Secret};
 use crate::tree::{Key, MAX_DATA, MAX_VALUE, Subtree, Tree, TreeError, TreeOpenReport};
+use alloc::boxed::Box;
 
 /// Objektnummer för filsystemets egen metadata.
 pub const META_OBJ: u64 = 0;
@@ -184,6 +187,11 @@ pub enum FsError {
     /// a read error), so the transaction is aborted: commits and changes fail until the pool
     /// is mounted again, and the pending transaction is lost (TFS-014).
     Aborted,
+    /// [`VolumeOptions::system`] with [`VolumeOptions::encryption_off`]: the system volume is
+    /// always encrypted (John, 2026-12-11).
+    SystemVolumeUnencrypted,
+    /// [`VolumeOptions::encryption_off`] in a pool that is not encrypted.
+    PoolNotEncrypted,
     /// A volume's record or super entry violates the format, or its subtree is missing.
     InvalidVolume {
         /// The volume.
@@ -430,7 +438,26 @@ pub struct VolumeInfo {
     pub uuid: Uuid,
     /// Name policy (only [`NAME_POLICY_BYTES`] exists).
     pub name_policy: u8,
+    /// The system volume (never unencrypted).
+    pub system: bool,
+    /// Written unencrypted in an encrypted pool (format v0.12-v0.14).
+    pub encryption_off: bool,
 }
+
+/// Choices made when a volume is created; they cannot change later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VolumeOptions {
+    /// The system volume: it can never have encryption off.
+    pub system: bool,
+    /// Write the volume unencrypted in an encrypted pool (cache, scratch). No confidentiality
+    /// for its names and contents; integrity stays (TFS.md "Encryption off per volume").
+    pub encryption_off: bool,
+}
+
+/// Volume record flag: the system volume.
+const VOL_FLAG_SYSTEM: u8 = 1;
+/// Volume record flag: encryption off.
+const VOL_FLAG_PLAIN: u8 = 2;
 
 const POOL_META_KEY: Key = Key::new(0, 0, 0);
 const POOL_META_MAGIC: [u8; 8] = *b"TFS-VOLS";
@@ -569,23 +596,41 @@ pub struct SnapshotInfo {
 }
 
 /// A volume's record: version, name policy, name length, UUID, salt, name.
-fn encode_vol_record(name: &[u8], uuid: &Uuid, salt: &[u8; SALT_SIZE], policy: u8) -> Vec<u8> {
+fn encode_vol_record(
+    name: &[u8],
+    uuid: &Uuid,
+    salt: &[u8; SALT_SIZE],
+    policy: u8,
+    flags: u8,
+) -> Vec<u8> {
     let mut b = vec![0u8; VOL_RECORD_HDR];
     b[0] = VOL_RECORD_VERSION;
     b[1] = policy;
     b[2] = name.len() as u8;
+    b[3] = flags;
     b[8..24].copy_from_slice(uuid);
     b[24..56].copy_from_slice(salt);
     b.extend_from_slice(name);
     b
 }
 
-/// Decodes and validates a volume record: (name, UUID, salt, policy).
-fn decode_vol_record(b: &[u8]) -> Option<(Vec<u8>, Uuid, [u8; SALT_SIZE], u8)> {
+/// A decoded volume record.
+struct VolRecord {
+    name: Vec<u8>,
+    uuid: Uuid,
+    salt: [u8; SALT_SIZE],
+    policy: u8,
+    flags: u8,
+}
+
+/// Decodes and validates a volume record. The system volume never has encryption off.
+fn decode_vol_record(b: &[u8]) -> Option<VolRecord> {
     if b.len() < VOL_RECORD_HDR
         || b[0] != VOL_RECORD_VERSION
         || b[1] != NAME_POLICY_BYTES
-        || b[3..8].iter().any(|&x| x != 0)
+        || b[3] & !(VOL_FLAG_SYSTEM | VOL_FLAG_PLAIN) != 0
+        || b[3] == VOL_FLAG_SYSTEM | VOL_FLAG_PLAIN
+        || b[4..8].iter().any(|&x| x != 0)
         || b[56..64].iter().any(|&x| x != 0)
         || b.len() != VOL_RECORD_HDR + b[2] as usize
     {
@@ -593,12 +638,13 @@ fn decode_vol_record(b: &[u8]) -> Option<(Vec<u8>, Uuid, [u8; SALT_SIZE], u8)> {
     }
     let name = &b[VOL_RECORD_HDR..];
     check_name(name).ok()?;
-    Some((
-        name.to_vec(),
-        b[8..24].try_into().ok()?,
-        b[24..56].try_into().ok()?,
-        b[1],
-    ))
+    Some(VolRecord {
+        name: name.to_vec(),
+        uuid: b[8..24].try_into().ok()?,
+        salt: b[24..56].try_into().ok()?,
+        policy: b[1],
+        flags: b[3],
+    })
 }
 
 /// What an open volume needs in memory.
@@ -632,7 +678,24 @@ pub struct Fs<D> {
 impl<D: BlockDevice> Fs<D> {
     /// Creates a pool with no volumes and commits it.
     pub fn create(dev: D, pool_uuid: Uuid, device_uuid: Uuid, trim: bool) -> Result<Self, FsError> {
-        let mut tree = Tree::create(dev, pool_uuid, device_uuid, trim)?;
+        Self::init(Tree::create(dev, pool_uuid, device_uuid, trim)?)
+    }
+
+    /// Creates an encrypted pool with key slots (see [`Tree::create_sealed`]) and no volumes,
+    /// and commits it. Each volume gets its own key generation when it is created.
+    pub fn create_sealed(
+        dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        trim: bool,
+        keystore: Keystore,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<Self, FsError> {
+        let tree = Tree::create_sealed(dev, pool_uuid, device_uuid, trim, keystore, entropy)?;
+        Self::init(tree)
+    }
+
+    fn init(mut tree: Tree<D>) -> Result<Self, FsError> {
         tree.insert(POOL_META_KEY, &encode_pool_meta(1))?;
         tree.commit()?;
         Ok(Self {
@@ -647,7 +710,22 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Mounts a pool (see [`Tree::open`]). Volumes are read when first used.
     pub fn open(dev: D, trim: bool) -> Result<(Self, TreeOpenReport), FsError> {
-        let (mut tree, report) = Tree::open(dev, trim)?;
+        let (tree, report) = Tree::open(dev, trim)?;
+        Self::mount(tree, report)
+    }
+
+    /// Mounts an encrypted pool with `secret` (see [`Tree::open_sealed`]).
+    pub fn open_sealed(
+        dev: D,
+        trim: bool,
+        secret: Secret<'_>,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), FsError> {
+        let (tree, report) = Tree::open_sealed(dev, trim, secret, entropy)?;
+        Self::mount(tree, report)
+    }
+
+    fn mount(mut tree: Tree<D>, report: TreeOpenReport) -> Result<(Self, TreeOpenReport), FsError> {
         let raw = tree.get(POOL_META_KEY)?.ok_or(FsError::InvalidMeta)?;
         let next_vol = decode_pool_meta(&raw).ok_or(FsError::InvalidMeta)?;
         if next_vol > SNAPSHOT_HANDLE_BASE {
@@ -674,6 +752,21 @@ impl<D: BlockDevice> Fs<D> {
         }
         for v in vols {
             fs.update_keep(v)?;
+            // A volume with encryption off keeps writing unencrypted; the others write with
+            // their newest key generation, which the key table already assigned.
+            if fs.tree.is_encrypted() {
+                let raw = fs
+                    .tree
+                    .get(vol_record_key(v))?
+                    .ok_or(FsError::InvalidVolume { vol: v })?;
+                let r = decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol: v })?;
+                if r.flags & VOL_FLAG_PLAIN != 0 {
+                    fs.tree
+                        .keys_mut()
+                        .ok_or(FsError::InvalidMeta)?
+                        .assign_plain(v.0);
+                }
+            }
         }
         Ok((fs, report))
     }
@@ -687,7 +780,20 @@ impl<D: BlockDevice> Fs<D> {
         uuid: Uuid,
         salt: [u8; SALT_SIZE],
     ) -> Result<VolId, FsError> {
-        self.atomic(|fs| fs.create_volume_inner(name, uuid, salt))
+        self.create_volume_with(name, uuid, salt, VolumeOptions::default())
+    }
+
+    /// Like [`create_volume`](Self::create_volume), with `opts`. In a pool with key slots an
+    /// encrypted volume gets a new key generation of its own, written to the key area at once;
+    /// one with encryption off writes unencrypted. The system volume is always encrypted.
+    pub fn create_volume_with(
+        &mut self,
+        name: &[u8],
+        uuid: Uuid,
+        salt: [u8; SALT_SIZE],
+        opts: VolumeOptions,
+    ) -> Result<VolId, FsError> {
+        self.atomic(|fs| fs.create_volume_inner(name, uuid, salt, opts))
     }
 
     fn create_volume_inner(
@@ -695,8 +801,12 @@ impl<D: BlockDevice> Fs<D> {
         name: &[u8],
         uuid: Uuid,
         salt: [u8; SALT_SIZE],
+        opts: VolumeOptions,
     ) -> Result<VolId, FsError> {
         check_name(name)?;
+        if opts.system && opts.encryption_off {
+            return Err(FsError::SystemVolumeUnencrypted);
+        }
         if self.volume_by_name(name)?.is_some() {
             return Err(FsError::VolumeExists);
         }
@@ -715,6 +825,14 @@ impl<D: BlockDevice> Fs<D> {
             ctime_ns: self.now_ns,
             btime_ns: self.now_ns,
         };
+        if opts.encryption_off {
+            self.tree
+                .keys_mut()
+                .ok_or(FsError::PoolNotEncrypted)?
+                .assign_plain(id.0);
+        } else if self.tree.keystore().is_some() {
+            self.tree.new_key_gen(id.0)?;
+        }
         self.tree.create_subtree(root)?;
         let mut t = self.tree.sub(root);
         t.insert(META_KEY, &encode_meta(FIRST_OBJ))?;
@@ -722,7 +840,14 @@ impl<D: BlockDevice> Fs<D> {
         t.insert(parent_key(ROOT_OBJ), &ROOT_OBJ.to_le_bytes())?;
         self.tree.insert(
             vol_record_key(id),
-            &encode_vol_record(name, &uuid, &salt, NAME_POLICY_BYTES),
+            &encode_vol_record(
+                name,
+                &uuid,
+                &salt,
+                NAME_POLICY_BYTES,
+                (opts.system as u8 * VOL_FLAG_SYSTEM)
+                    | (opts.encryption_off as u8 * VOL_FLAG_PLAIN),
+            ),
         )?;
         self.tree.insert(
             vol_space_key(id),
@@ -936,7 +1061,9 @@ impl<D: BlockDevice> Fs<D> {
             .tree
             .get(vol_record_key(vol))?
             .ok_or(FsError::NoSuchVolume)?;
-        let (_, _, salt, _) = decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol })?;
+        let salt = decode_vol_record(&raw)
+            .ok_or(FsError::InvalidVolume { vol })?
+            .salt;
         let meta = match self.tree.sub(root).get(META_KEY) {
             Ok(m) => m,
             // A record without its subtree is a damaged volume, not a missing one.
@@ -972,13 +1099,14 @@ impl<D: BlockDevice> Fs<D> {
                 .tree
                 .get(k)?
                 .ok_or(FsError::InvalidVolume { vol: id })?;
-            let (name, uuid, _, name_policy) =
-                decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol: id })?;
+            let r = decode_vol_record(&raw).ok_or(FsError::InvalidVolume { vol: id })?;
             out.push(VolumeInfo {
                 id,
-                name,
-                uuid,
-                name_policy,
+                name: r.name,
+                uuid: r.uuid,
+                name_policy: r.policy,
+                system: r.flags & VOL_FLAG_SYSTEM != 0,
+                encryption_off: r.flags & VOL_FLAG_PLAIN != 0,
             });
         }
         Ok(out)
@@ -1969,6 +2097,22 @@ mod tests {
 
     fn same_hash(_: &[u8]) -> u64 {
         7
+    }
+
+    /// Volume record flags (format v0.14): system and encryption off each decode, together
+    /// they are refused (the system volume is always encrypted), and unknown bits are refused.
+    #[test]
+    fn volume_record_flags() {
+        let rec = |flags| encode_vol_record(b"v", &[1; 16], &[2; SALT_SIZE], 0, flags);
+        for f in [0, VOL_FLAG_SYSTEM, VOL_FLAG_PLAIN] {
+            assert_eq!(decode_vol_record(&rec(f)).map(|r| r.flags), Some(f));
+        }
+        for f in [VOL_FLAG_SYSTEM | VOL_FLAG_PLAIN, 4, 0x80] {
+            assert!(decode_vol_record(&rec(f)).is_none(), "flags {f}");
+        }
+        let mut b = rec(0);
+        b[4] = 1;
+        assert!(decode_vol_record(&b).is_none(), "reserved");
     }
 
     fn e(name: &[u8], obj: u64, kind: ObjKind) -> DirEntry {

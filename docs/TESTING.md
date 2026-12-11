@@ -633,6 +633,17 @@ key first, so only a bug in the writer could break them; they stay as guards. No
 interruption between the two copy writes on the crash simulator (the torn-write cases cover the
 states it leaves).
 
+**The file system on key slots** (format v0.14, `tfs/tests/sealed_fs.rs`, unit test
+`volume_record_flags`): a system, a normal and an encryption-off volume each read back after a
+remount with the recovery key; the two encrypted volumes have generations of their own, different
+from the pool key, and keep them; only the encryption-off volume's contents are readable on the
+disk, also for writes after a remount; snapshots of both kinds read back and a scrub finds nothing.
+The system volume with encryption off is refused before anything is written; encryption off in an
+unencrypted pool is refused; the pool is `Locked` without a secret and refuses a wrong password.
+Verified with 6 intentional bugs (no generation per volume, the system rule, the flag check at
+decode, the system flag not stored, the encryption-off flag ignored at mount, the encrypted-pool
+guard at mount); all fail a test.
+
 **Block checksums** (format v0.11): known BLAKE3 and SHA-384 vectors, both `cksum\_alg` values
 encode and decode, an unencrypted BLAKE3 block keeps bits 128-255 in `tag` and both halves count
 (`tests/format.rs`, and a pointer with a wrong second half makes the mount rewind in `tests/tree.rs`),
