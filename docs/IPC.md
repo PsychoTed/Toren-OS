@@ -1,57 +1,70 @@
-# IPC: kommunikation mellan processer och tjänster
+# IPC: communication between processes and services
 
-Status: design, inte implementerat (planerat till v0.5). I en mikrokärna är IPC det som avgör om
-systemet blir snabbt eller segt, så formen ska bestämmas innan den första tjänsten skrivs.
+Status: synchronous endpoints (0.5 step 2) and notifications (0.5 step 3) implemented (syscalls 15–20 in [ABI.md](ABI.md), `kernel/src/ipc.rs`); shared memory follows (implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)). In a microkernel, IPC is what determines whether
+the system is fast or sluggish, so the form shall be decided before the first service is written.
 
-## Tre mekanismer
+## Three mechanisms
 
-| Mekanism | Till vad | Hur |
+| Mechanism | For what | How |
 |---|---|---|
-| **Anrop/svar** (synkron) | Små förfrågningar: "öppna", "läs metadata", "ändra storlek" | `call(ändpunkt, meddelande)` blockerar tills tjänsten svarar. Kort meddelande (förslag: upp till 4 KiB) + upp till 4 capabilities |
-| **Notifiering** (asynkron) | "Något har hänt": avbrott, data finns, timer | Ett bitfält per notifieringsobjekt. Skickaren blockerar aldrig. Bär inga data |
-| **Delade köer** (asynkron, bulk) | Disk-I/O, nätverkspaket, bildbuffertar | Ringbuffertar i delat minne (som io_uring/virtio). Kärnan är inte inblandad per meddelande, bara vid väckning via notifiering |
+| **Call/reply** (synchronous) | Small requests: "open", "read metadata", "resize" | `call(endpoint, message)` blocks until the service replies. Short message (proposal: up to 4 KiB) + up to 4 capabilities |
+| **Notification** (asynchronous) | "Something happened": interrupt, data available, timer | One bitfield per notification object. The sender never blocks. Carries no data |
+| **Shared queues** (asynchronous, bulk) | Disk I/O, network packets, framebuffers | Ring buffers in shared memory (like io_uring/virtio). The kernel is not involved per message, only on wakeup via notification |
 
-Regeln: kärnan kopierar bara korta meddelanden. Stora data går alltid via delat minne som
-capability (nollkopiering, se [MEMORY.md](MEMORY.md)).
+The rule: the kernel copies only short messages. Large data always goes via shared memory as a
+capability (zero-copy, see [MEMORY.md](MEMORY.md)).
 
-## Meddelandeformat
+## Message format
 
 ```
-Header (16 byte, little-endian):
-  u32 len        total längd på data
-  u16 protocol   vilket protokoll (filsystem, nätverk, ...)
-  u16 version    protokollversion
-  u32 op         operation inom protokollet
+Header (16 bytes, little-endian):
+  u32 len        total length of data
+  u16 protocol   which protocol (filesystem, network, ...)
+  u16 version    protocol version
+  u32 op         operation within the protocol
   u32 flags
-Data: len byte
-Capabilities: 0–4 handtag (överförs av kärnan, se CAPABILITIES.md)
+Data: len bytes
+Capabilities: 0–4 handles (transferred by the kernel, see CAPABILITIES.md)
 ```
 
-Protokoll beskrivs i ett språkneutralt gränssnittsspråk (IDL), inte som Rust-typer, så att program i
-andra språk kan prata med tjänsterna (se [ABI.md](ABI.md)). Val av IDL är en öppen fråga.
+Protocols are described in a language-neutral interface language (IDL), not as Rust types, so that programs in
+other languages can talk to the services (see [ABI.md](ABI.md)). Choice of IDL is an open question.
 
-## Fel och isolering (princip 7)
+## Errors and isolation (principle 7)
 
-- **Felaktiga meddelanden** (fel längd, okänd op, ogiltiga handtag) ger felkod, aldrig krasch i kärnan
-  (I8) och ska inte heller krascha tjänsten. Varje tjänsts meddelandetolk fuzzas (se
+- **Malformed messages** (wrong length, unknown op, invalid handles) return an error code, never a crash in the kernel
+  (I8) and shall not crash the service either. Each service's message parser is fuzzed (see
   [TESTING.md](TESTING.md)).
-- **Tjänsten dör:** alla väntande anrop returnerar `PEER_DEAD`. En övervakare (supervisor) kan starta
-  om tjänsten. Klienter måste kunna återansluta.
-- **Klienten dör mitt i ett anrop:** svaret kastas, capabilities i det släpps.
-- **Tidsgränser:** `call` kan ha en tidsgräns, så att en hängd tjänst inte låser klienten för evigt.
-- **Ingen obegränsad buffring i kärnan.** En skickare som skickar snabbare än mottagaren läser
-  blockeras eller får `WOULD_BLOCK`. Annars kan en process fylla kärnans minne.
+- **The service dies:** all pending calls return `PEER_DEAD`. A supervisor can restart
+  the service. Clients must be able to reconnect.
+- **The client dies mid-call:** the reply is discarded, capabilities in it are released.
+- **Timeouts:** `call` can have a timeout, so that a hung service does not lock the client forever.
+- **No unbounded buffering in the kernel.** A sender sending faster than the receiver reads
+  blocks or receives `WOULD_BLOCK`. Otherwise a process can fill the kernel's memory.
 
-## Prestanda
+## Performance
 
-- Snabb väg för anrop/svar: byte direkt till mottagarens tråd utan att gå via schemaläggaren
-  (som seL4/L4). Mål att mäta i v0.5: anrop + svar under några mikrosekunder i QEMU, och under 1 µs på
-  riktig hårdvara.
-- Prioritetsarv vid anrop, så att en lågprioriterad tjänst inte blockerar en högprioriterad klient.
+- Fast path for call/reply: switch directly to the receiver's thread without going via the scheduler
+  (like seL4/L4). Target to measure in v0.5: call + reply under a few microseconds in QEMU, and under 1 µs on
+  real hardware.
+- Priority inheritance on call, so that a low-priority service does not block a high-priority client.
 
-## Öppna frågor
+**Measured (0.5 step 5).** `make test` (case `selftest-bios`, 4 cores) runs 1000 calls of 8 bytes between
+two user processes (`usertest::ipc_roundtrip_us`, the client times 5 batches of 200 with `clock_get`) and
+prints the round trip (call, receive, reply and return, two address-space switches) as the mean of all
+calls and the mean of the fastest batch. The fastest batch filters out some of the time the host takes the
+virtual CPUs away: `make test` runs many QEMU instances at once, which inflates the numbers. In QEMU
+**TCG** (no KVM, as in CI), fastest batch: **~60–160 µs on one core, ~0.2–1 ms across two** (the low end
+when few instances run in parallel). That is far from the target above: there is
+no fast path yet (every call goes through the scheduler's round robin), and TCG itself is much slower than
+hardware, so these numbers say little about real hardware. A measurement under KVM and on the test
+machine comes with the fast path. Only the mean is measured; worst case and jitter (ADR-0018) need per-call
+timestamps and come with the real-time work. Before DOS-039 a call across cores took a whole timer tick
+(10 ms): that is what this measurement found first.
 
-- IDL: eget minimalt format, Cap'n Proto-schema, eller något WIT-liknande (WebAssembly Component Model)?
-- Ska meddelandegränsen vara 4 KiB eller mindre (bara register) för den snabba vägen?
-- Hur namnges tjänster vid start? Förslag: ingen global namnrymd, init ger varje process de
-  ändpunkter den ska ha.
+## Open questions
+
+- IDL: own minimal format, Cap'n Proto schema, or something WIT-like (WebAssembly Component Model)?
+- Should the message limit be 4 KiB or smaller (registers only) for the fast path?
+- How are services named at startup? Proposal: no global namespace, init gives each process the
+  endpoints it should have.

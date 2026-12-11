@@ -83,6 +83,17 @@ pub fn send_ipi_all_but_self(vector: u8) {
     lapic_write(LAPIC_ICR_LOW, (0b11 << 18) | (1 << 14) | vector as u32);
 }
 
+/// Send interrupt `vector` to the core with Local APIC ID `apic_id` (fixed
+/// delivery, physical destination). Waits for an earlier IPI to be
+/// delivered first, as `send_ipi_all_but_self` does.
+pub fn send_ipi(apic_id: u32, vector: u8) {
+    while lapic_read(LAPIC_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+    lapic_write(LAPIC_ICR_HIGH, apic_id << 24);
+    lapic_write(LAPIC_ICR_LOW, (1 << 14) | vector as u32);
+}
+
 /// Skicka ett NMI till kärnan med Local APIC-ID `apic_id` (panik: stoppa
 /// övriga kärnor). Ett NMI kommer fram även med avbrott avstängda. Väntar
 /// en begränsad tid på att ett tidigare IPI levererats, och tar inga lås.
@@ -227,7 +238,7 @@ pub fn init(info: &acpi::Info) {
 
     let phys = rdmsr(0x1B) & 0x000f_ffff_ffff_f000;
     // Utan LAPIC finns ingen timer och inga avbrott: stoppa med tydligt besked.
-    let lapic = mm::map_phys(phys, 4096, MapFlags::MMIO).expect("LAPIC kan inte mappas okachat");
+    let lapic = mm::map_phys(phys, 4096, MapFlags::MMIO).expect("LAPIC cannot be mapped uncached");
     LAPIC.store(lapic as u64, Ordering::Relaxed);
     lapic_write(LAPIC_TPR, 0);
     lapic_write(LAPIC_SVR, 0x100 | VEC_SPURIOUS as u32);
@@ -241,7 +252,7 @@ pub fn init(info: &acpi::Info) {
 
     // Externa avbrott via I/O APIC till den här processorn.
     if info.ioapic_addr != 0 {
-        let ioapic = mm::map_phys(info.ioapic_addr, 4096, MapFlags::MMIO).expect("I/O APIC kan inte mappas okachat");
+        let ioapic = mm::map_phys(info.ioapic_addr, 4096, MapFlags::MMIO).expect("I/O APIC cannot be mapped uncached");
         IOAPIC.store(ioapic as u64, Ordering::Relaxed);
         let me = lapic_read(LAPIC_ID) >> 24;
         route(info, 1, VEC_KEYBOARD, me);

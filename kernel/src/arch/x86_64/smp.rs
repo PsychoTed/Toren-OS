@@ -22,12 +22,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub const MAX_CPUS: usize = crate::sync::MAX_CPUS;
 
 /// Räknare för avbrott per kärna (`irq`).
-pub const IRQ_KINDS: [&str; 5] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious"];
+pub const IRQ_KINDS: [&str; 6] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious", "resched_ipi"];
 pub const IRQ_TIMER: usize = 0;
 pub const IRQ_KEYBOARD: usize = 1;
 pub const IRQ_COM1: usize = 2;
 pub const IRQ_TLB: usize = 3;
 pub const IRQ_SPURIOUS: usize = 4;
+pub const IRQ_RESCHED: usize = 5;
 
 #[repr(C)]
 pub struct PerCpu {
@@ -121,6 +122,18 @@ pub fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire) as usize
 }
 
+/// Make core `cpu` reschedule now instead of at its next timer tick (a
+/// thread it may run became ready while it was idle). Not for this core,
+/// and only for a core that is online. Takes no lock.
+pub fn kick(cpu: usize) {
+    if cpu == cpu_index() || !PERCPU.get(cpu).is_some_and(|p| p.online.load(Ordering::Acquire)) {
+        return;
+    }
+    if let Some(info) = crate::cpu::info(cpu) {
+        apic::send_ipi(info.hw_id as u32, super::irq::VEC_RESCHED);
+    }
+}
+
 /// Kärnor som är igång: (index, avbrott per slag i `IRQ_KINDS`). Identitet
 /// och topologi finns i `crate::cpu::info`.
 pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
@@ -157,36 +170,40 @@ pub fn start_aps() -> usize {
             park(info);
             continue;
         };
-        // IST-stackarna (dubbelfel, NMI, maskinkontroll). Felinjektion för
-        // testfallet `ap-alloc-fail`: första AP:ns andra IST-stack, så att
-        // en redan allokerad också måste lämnas tillbaka.
-        let mut ist = alloc::vec::Vec::with_capacity(gdt::IST_COUNT);
-        for k in 0..gdt::IST_COUNT {
+        // IST stacks (double fault, NMI, machine check). Held in a fixed
+        // array, not a Vec: start_aps must not allocate from the heap for
+        // bookkeeping, since that allocation had no failure path (DOS-036).
+        // Fault injection for the `ap-alloc-fail` case: the first AP's second
+        // IST stack, so that one already allocated must be given back too.
+        let mut ist: [Option<crate::mm::stack::KernelStack>; gdt::IST_COUNT] = [const { None }; gdt::IST_COUNT];
+        let mut complete = true;
+        for (k, slot) in ist.iter_mut().enumerate() {
             let r = if crate::test::ap_alloc_fault() && next == 1 && k == 1 && PARKED.load(Ordering::Relaxed) == 0 {
                 Err(crate::mm::stack::StackError::OutOfMemory)
             } else {
                 crate::mm::stack::alloc(IST_PAGES)
             };
             match r {
-                Ok(s) => ist.push(s),
-                Err(_) => break,
+                Ok(s) => *slot = Some(s),
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
             }
         }
-        if ist.len() < gdt::IST_COUNT
-            || crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err()
-        {
-            // Registreringen kan bara misslyckas vid fel index eller dubbel
-            // registrering, och index delas ut här i ordning. Lämna tillbaka
-            // allt och parkera.
+        if !complete || crate::cpu::register(crate::cpu::CpuInfo::new(next as u32, info.lapic_id as u64)).is_err() {
+            // Registration can only fail on a wrong index or a double
+            // registration, and indices are handed out here in order. Give
+            // everything back and park the CPU.
             crate::mm::stack::free(stack);
-            for s in ist {
+            for s in ist.into_iter().flatten() {
                 crate::mm::stack::free(s);
             }
             park(info);
             continue;
         }
         AP_ARGS[next].stack.store(stack.leak(), Ordering::Relaxed);
-        for (slot, s) in AP_ARGS[next].ist.iter().zip(ist) {
+        for (slot, s) in AP_ARGS[next].ist.iter().zip(ist.into_iter().flatten()) {
             slot.store(s.leak(), Ordering::Relaxed);
         }
         // extra_argument är vårt att använda enligt protokollet. Kärnan läser
@@ -383,6 +400,7 @@ impl Stall {
 /// precis vid tidsgränsen men inte ett steg före. Med riktig klocka provas
 /// bara riktningen som en fördröjning inte kan göra falsk: står läget still
 /// längre än tidsgränsen blir det stopp.
+#[cfg(feature = "selftest")]
 pub fn stall_check() -> bool {
     const LIMIT: u64 = 100;
     let mut s = Stall { limit: LIMIT, seen: (0, 0b10), changed_at: 0, calls: None };
@@ -441,7 +459,16 @@ pub const SHOOTDOWN_TIMEOUT_MS: u64 = 2000;
 /// aldrig frigöra en sida som någon kärna fortfarande kan nå. Felvägen tar
 /// inga lås (se `panic`), eftersom kärnan som inte svarar kan hålla vilket
 /// lås som helst.
+/// Shootdowns started since boot (all cores), for tests (DOS-037).
+static SHOOTDOWNS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "selftest")]
+pub fn shootdowns() -> u64 {
+    SHOOTDOWNS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn tlb_shootdown(start: u64, pages: u64) {
+    SHOOTDOWNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let _irq = crate::sync::IrqGuard::new();
     let me = cpu_index();
     for i in 0..pages {

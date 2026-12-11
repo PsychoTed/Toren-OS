@@ -33,7 +33,7 @@ pub fn init() {
 /// APIC, timer och avbrott från tangentbord och seriell port.
 pub fn init_late(acpi: &crate::acpi::Info) {
     let ist = core::array::from_fn(|_| {
-        crate::mm::stack::alloc(smp::IST_PAGES).expect("ingen IST-stack (dubbelfel, NMI, maskinkontroll)").leak()
+        crate::mm::stack::alloc(smp::IST_PAGES).expect("no IST stack (double fault, NMI, machine check)").leak()
     });
     gdt::set_ist_bsp(ist);
     idt::use_ist();
@@ -50,6 +50,11 @@ pub fn init_late(acpi: &crate::acpi::Info) {
 #[inline]
 pub fn set_kernel_stack(top: u64) {
     user::set_kernel_stack(top)
+}
+
+/// The user thread's FS/GS base (see `user::set_user_tls`).
+pub fn set_user_tls(fs: u64, gs: u64) {
+    user::set_user_tls(fs, gs)
 }
 
 /// Monoton tid i nanosekunder sedan start (TSC; 0 innan den mätts).
@@ -314,7 +319,7 @@ pub(crate) fn virtual_guest_npt_supported() -> bool {
         return false;
     }
     let features = __cpuid(SVM_FEATURES);
-    // Biblioteket använder gäst-ASID 1 och tömmer TLB:n per ASID.
+    // The library uses guest ASID 1 and flushes the TLB by ASID.
     let required = NESTED_PAGING | FLUSH_BY_ASID;
     features.ebx > 1 && features.edx & required == required
 }

@@ -1,6 +1,6 @@
 # Capabilities
 
-Status: design, not implemented (planned for v0.5). Invariants I1–I5 and I9 in
+Status: 0.5 steps 1–4 implemented (tables, rights, derivation, revocation, budget, syscalls 10–14 in [ABI.md](ABI.md); `kernel/src/cap.rs`; transfer over IPC and notifications in [IPC.md](IPC.md); `cap list` in the shell) (implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)). Invariants I1–I5 and I9 in
 [SECURITY_MODEL.md](SECURITY_MODEL.md) are the requirements. Binary representation is stated in [ABI.md](ABI.md).
 
 ## What a capability is
@@ -27,10 +27,10 @@ but **not everything should reside in the kernel**, because then the kernel grow
 | Delegation | The kernel | Flag `transferable`. Without it the capability cannot be passed on (I4) |
 | One-shot | The kernel | Flag `once`: consumed on first use. Cheap to support |
 | Revocation | The kernel | Derivation tree (see below) |
-| Origin | The kernel | Who created the entry (process ID + service identity), for `cap list` and log |
+| Origin | The kernel | Who created the entry (process ID today; service identity when services exist), for `cap list` and log |
 | Scope (file, directory, volume) | The service | The filesystem service knows what the badge points to |
 | Validity duration (session, 30 s) | The service / powerbox | The service revokes when time has expired. No timer per capability in the kernel |
-| Resource limit (memory, bandwidth, storage) | Dedicated budget objects | Memory budget and CPU budget are dedicated capabilities that the kernel accounts against. Storage quota is held by DFS |
+| Resource limit (memory, bandwidth, storage) | Dedicated budget objects | Memory budget and CPU budget are dedicated capabilities that the kernel accounts against. Storage quota is held by TFS |
 
 ## Lifecycle
 
@@ -87,6 +87,25 @@ microphone      -         -               -
 ```
 
 The same information is available as `cap list --json` and in the future graphical interface.
+
+**Today (0.5, the kernel's own view).** The example above needs the services (file picker, window service)
+and package identities that come later. What the kernel knows already is shown by `cap list [pid]`: per
+process the budget used, and per handle the object kind and number, rights, flags, derivation depth and
+origin (the process that created or derived it, kept when it is transferred; `kernel` for 0). A revoked
+handle is listed as revoked until the process closes it. Illustration (no built-in program holds
+capabilities yet, so today the list is empty outside the self-tests):
+
+```
+$ cap list
+PID 3  ipc-demo  2 created, of 255
+  HANDLE     KIND          OBJECT  RIGHTS                 FLAGS              DEPTH  ORIGIN
+  0x1        endpoint           4  grant,revoke,send,receive transferable    0  PID 3
+  0x10002    revoked
+```
+
+Object numbers are counters per kind, never kernel addresses (they would reveal the KASLR layout).
+`cap list --json` gives the same per process (`pid`, `name`, `budget_used`, `budget_max`, `caps` with
+`handle`, `revoked`, `kind`, `object`, `rights`, `flags`, `depth`, `origin_pid`).
 
 ## Permissions that survive reboot
 

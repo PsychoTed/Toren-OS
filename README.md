@@ -5,9 +5,23 @@ Version 0.2 has its own memory management (W^X, KASLR, guard pages, heap) and in
 It boots in QEMU (BIOS and UEFI) into a text terminal with a shell whose
 commands are available with both DOS and Linux names.
 
-!\[Screenshot](docs/screenshot.png)
+![Toren OS console](docs/screenshot.png)
 
 ## What is included
+
+**New in 0.4** (details in [CHANGELOG.md](CHANGELOG.md), [docs/ABI.md](docs/ABI.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+
+* **User mode (ring 3)**: programs run in their own address spaces with ABI 0.2 (10 syscalls:
+`exit`, `yield`, `debug_write`, `mem_map`/`mem_unmap`, threads, `clock_get`, per-thread FS/GS base).
+A fault in a program ends that program, never the kernel
+* **Hardening for the boundary**: per-CPU TSS with IST stacks (double fault, NMI, machine check),
+SMEP/SMAP, FSGSBASE off, W^X for user memory, user pointers copied only under the address space's lock
+* **Prepared for Linux compatibility** (ADR-0017): a personality per process (only native runs now)
+and a reserved GDT slot for 32-bit code
+* **`run`** starts a built-in program (`hello`, `ticker`) as a process, and **`ps`** lists processes
+* `make test`: 27 cases and 51 self-tests; the CI timeout at 20 cores was a real cost (one TLB
+shootdown per page when freeing a stack), now halved
+* The kernel is 316 KiB (soft limit 300, hard 384; the growth is explained in the changelog)
 
 **New in 0.3** (details in [CHANGELOG.md](CHANGELOG.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 
@@ -37,9 +51,10 @@ verified by an audit of all page tables (`security`, `selftest`). See ADR-0015
 
 * Boots via **Limine 11** (BIOS + UEFI) on x86\_64
 * Graphical text console (1280x800 in QEMU) with the Noto Sans Mono font, åäö work
-* **Multilingual**: English and Swedish (`lang en` / `lang sv`). Language and keyboard layout
-are separate settings and are set on the boot line in `limine.conf` (`lang=sv keymap=se`).
-The boot menu has a Swedish and an English option. See `docs/DESIGN.md`.
+* **Multilingual**: English by default, Swedish as an optional locale (`lang en` / `lang sv`).
+Language and keyboard layout are separate settings and are set on the boot line in `limine.conf`
+(`lang=sv keymap=se`). The boot menu starts English by default and has a Swedish option
+("Toren OS (svenska)"). See `docs/DESIGN.md`.
 * PS/2 keyboard with Swedish and US layout (`keymap se` / `keymap us`)
 * Serial console (COM1) mirrors everything, and accepts input: `make run-serial`
 * Fault screen for CPU exceptions instead of silent reboot (`crash` tests it)
@@ -67,12 +82,14 @@ The boot menu has a Swedish and an English option. See `docs/DESIGN.md`.
 |`shutdown`|`poweroff`, `halt`|shuts down|
 ||`uptime`, `sleep <s>`|time since boot, wait|
 ||`security`, `sec`|which protections are active (W^X, KASLR, SMEP ...)|
-||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON|
-||`ps`, `tasklist`|kernel threads, state, CPU time and core|
-||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown)|
+||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON (only in a self-test build: `make run-selftest`)|
+||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
+||`run \[program]`, `start`|starts a built-in user-mode program (`hello`, `ticker`) as a new process|
+||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|
+||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown, reschedule IPI)|
 ||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
 ||`log`, `dmesg`|the event log (structured events with stable IDs)|
-||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `irq`, `log`: machine-readable output|
+||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `run`, `irq`, `log`: machine-readable output (`run --json` waits for the program and returns its exit status and output)|
 ||`pools`|memory pools|
 ||`acpi`|the machine's ACPI tables|
 ||`crash \[ud\|wx\|hhdm\|nx\|null\|stack\|yield\_locked\|double\_free\|bad\_order]`|causes a fault intentionally, to see that the protections stop it|
@@ -144,7 +161,7 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[SECURITY\_MODEL](docs/SECURITY_MODEL.md), [THREAT\_MODEL](docs/THREAT_MODEL.md)|Guarantees, boundaries and threat model|
 |[CAPABILITIES](docs/CAPABILITIES.md), [IPC](docs/IPC.md), [ABI](docs/ABI.md)|Capabilities, communication, interface to the kernel|
 |[MEMORY](docs/MEMORY.md)|Memory and interrupts: built in 0.2 and target state|
-|[DFS](docs/DFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md)|Filesystem, cryptography, boot chain|
+|[TFS](docs/TFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md)|Filesystem, cryptography, boot chain|
 |[IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md)|Ownership, Linux/Wine/emulators|
 |[GUI](docs/GUI.md)|Desktop environment (concept)|
 |[HARDWARE\_PORTABILITY](docs/HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in|
@@ -152,15 +169,19 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[adr/](docs/adr/)|Decisions with alternatives and drawbacks|
 |[CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD\_PARTY\_NOTICES](THIRD_PARTY_NOTICES.md)||
 
-## Honest limitations in 0.3
+## Honest limitations in 0.4
 
 * At most 16 cores. On machines with more, the rest are parked, and then bootloader memory is not reclaimed.
 * One shared run queue and one lock for the scheduler: good enough for now, not for many cores.
-* No storage: the "files" are baked into the kernel.
-* Everything runs in ring 0, there are no processes or user mode. The protections make the kernel
-more robust against its own bugs and attacks harder, but there is no boundary between programs yet.
-The capability model ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) is still a plan, and
-the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not apply yet.
+* No storage: the "files" and the programs `run` can start are baked into the kernel.
+* Programs run in user mode, but the shell and all services still run in the kernel, and there are no
+capabilities or IPC yet. The capability model ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) is still
+a plan, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not apply yet.
+* No floating point or SIMD in programs (disabled until it is saved per thread), no sleep or wait
+syscall (a waiting program spins with `yield`), and memory only at fixed addresses.
+* No PCID: every switch between address spaces flushes the TLB, and shootdowns go to all cores.
+* The triple fault seen a few times in CI in the `ap-alloc-fail` case is not explained yet (logging is
+in place).
 * Tests run in QEMU without KVM: timings are noisy, and real hardware has not been tried yet.
 * KASLR falls back to TSC if the CPU lacks RDRAND, which is weak randomness.
 * aarch64 compiles but does not boot.

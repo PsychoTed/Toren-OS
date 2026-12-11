@@ -1,7 +1,7 @@
 # Identity and ownership
 
 Status: design. How permissions are granted is stated in [CAPABILITIES.md](CAPABILITIES.md). Decision:
-[ADR-0014](adr/0014-agarskap.md).
+[ADR-0014](adr/0014-ownership.md).
 
 ## Three levels instead of root
 
@@ -33,7 +33,7 @@ a fake dialog.
 | User | Internal, permanent ID (random) | The username is only a label and can be changed without rebuilding permissions |
 | Program | Package identity + verified publisher (the publisher's public key) | Permissions carry over across updates from the same publisher. Another publisher with the same program name inherits nothing |
 | Process | Temporary process ID | Not reused during a run |
-| Volume | Permanent volume UUID | Included in the encryption's AAD (see DFS.md) |
+| Volume | Permanent volume UUID | Included in the encryption's AAD (see TFS.md) |
 | System service | Defined service identity, part of the signed system volume | |
 | Device | Hardware identity + local assignment | Hardware IDs (serial numbers) are not shown to programs without capability |
 | Capability | Unforgeable handle in the kernel | See CAPABILITIES.md |

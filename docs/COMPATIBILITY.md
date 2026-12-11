@@ -1,7 +1,7 @@
 # Compatibility: Linux, Windows, emulators
 
 Status: long-term plan. Compatibility is a **separate subsystem** on top of the native API. The kernel
-is governed only by the ABI requirements in [ADR-0017](adr/0017-personligheter-och-abi-forberedelser.md), which native
+is governed only by the ABI requirements in [ADR-0017](adr/0017-personalities-and-abi-preparations.md), which native
 programs also need.
 
 Three layers (ADR-0017): (1) minimal kernel with capabilities, mapping and IPC, (2) native programs via mlibc
@@ -47,7 +47,7 @@ Linux environment (e.g. a dedicated root directory containing only what the prog
 * What the layer must handle, and which is hard: the process model and `fork()` (we only have `spawn`,
 see MEMORY.md), file permissions and UID/GID, signals, `/proc`, `/dev`, sockets, `ioctl`, `mmap` with
 W^X (programs requiring RWX need a visible capability, see MEMORY.md), futex, threads, and
-case-sensitive filenames (hence volumes with Linux policy, see DFS.md).
+case-sensitive filenames (hence volumes with Linux policy, see TFS.md).
 
 ### Milestones
 

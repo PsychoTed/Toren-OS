@@ -1,18 +1,19 @@
-//! Språkstöd (i18n).
+//! Language support (i18n).
 //!
-//! Regler:
-//! - Ingen text som användaren ser får hårdkodas i koden. Använd `t(Msg::...)`.
-//! - Engelska är källspråk och reservspråk. Andra språk är översättningar.
-//! - Kommandonamn, flaggor och filnamn översätts ALDRIG (skript ska fungera
-//!   oavsett språk). Bara meddelanden och hjälptexter översätts.
-//! - Makrot nedan kräver att varje meddelande har text för varje språk, så
-//!   kompilatorn stoppar bygget om en översättning saknas.
+//! Rules:
+//! - No user-visible text may be hard-coded. Use `t(Msg::...)`.
+//! - English is the source language, the default and the fallback. Swedish
+//!   (`lang=sv`) is an optional locale; other languages are translations.
+//! - Command names, flags and file names are NEVER translated (scripts must
+//!   work regardless of language). Only messages and help texts are.
+//! - The macro below requires a text for every language in every message, so
+//!   the build stops if a translation is missing.
 //!
-//! Nytt språk: lägg till en variant i `Lang`, ett fält i makrot och en text per
-//! meddelande. Kompilatorn visar exakt vilka som saknas.
+//! New language: add a variant to `Lang`, a field to the macro and a text per
+//! message. The compiler lists exactly which ones are missing.
 //!
-//! Senare, när kärnan har en heap: byt till Fluent (projectfluent.org), som
-//! klarar plural och grammatik som skiljer mellan språk.
+//! The table lives in the kernel only while the shell does (ADR-0006); it moves
+//! to user mode with the shell in v0.5, where Fluent can handle plurals.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -32,8 +33,8 @@ impl Lang {
         }
     }
 
-    /// Språkets namn på språket självt (så man hittar sitt språk även om
-    /// gränssnittet råkar stå på ett språk man inte förstår).
+    /// The language's name in the language itself (so you can find your
+    /// language even if the interface is in one you don't understand).
     pub fn native_name(self) -> &'static str {
         match self {
             Lang::En => "English",
@@ -59,7 +60,7 @@ pub fn lang() -> Lang {
     }
 }
 
-/// Slå upp ett meddelande på det aktuella språket.
+/// Look up a message in the current language.
 pub fn t(msg: Msg) -> &'static str {
     msg.text(lang())
 }
@@ -86,11 +87,11 @@ macro_rules! messages {
 messages! {
     // ---- Start ----
     Tagline { en: "Own kernel in Rust", sv: "Egen kärna i Rust" }
-    Motd { en: "Impossible is just a word that hasn't got a kernel yet.", sv: "Omöjligt är bara ett ord som ännu inte har fått en kärna." }
+    Motd { en: "Impossible is just another problem to be solved.", sv: "Omöjligt är bara ännu ett problem att lösa." }
     TypeHelp { en: "Type 'help' for commands.", sv: "Skriv 'help' för kommandon." }
     BaseRevUnsupported { en: "The bootloader does not support Limine protocol base revision 3", sv: "Bootladdaren stöder inte Limine-protokollets basrevision 3" }
 
-    // ---- Skalet ----
+    // ---- Shell ----
     HelpTitle { en: "Commands", sv: "Kommandon" }
     HelpAliases { en: "(DOS and Linux names both work)", sv: "(DOS- och Linux-namn fungerar båda)" }
     HelpFooter { en: "Tab completes, Up/Down browse history, Ctrl+C cancels the line.", sv: "Tab kompletterar, pil upp/ned bläddrar i historiken, Ctrl+C avbryter raden." }
@@ -100,7 +101,7 @@ messages! {
     ArgFile { en: "<file>", sv: "<fil>" }
     ArgText { en: "<text>", sv: "<text>" }
 
-    // ---- Hjälptexter ----
+    // ---- Help texts ----
     HelpHelp { en: "Show this list", sv: "Visar den här listan" }
     HelpClear { en: "Clear the screen (also Ctrl+L)", sv: "Rensar skärmen (även Ctrl+L)" }
     HelpEcho { en: "Print text", sv: "Skriver ut text" }
@@ -119,7 +120,7 @@ messages! {
     HelpShutdown { en: "Turn the computer off", sv: "Stänger av datorn" }
     HelpCrash { en: "Cause a fault on purpose (tests protection)", sv: "Orsakar ett fel med flit (testar skydden)" }
 
-    // ---- Filer ----
+    // ---- Files ----
     NoSuchFile { en: "No such file:", sv: "Filen finns inte:" }
     FilesWord { en: "file(s)", sv: "fil(er)" }
     BytesWord { en: "bytes", sv: "byte" }
@@ -158,7 +159,7 @@ messages! {
     NoRtc { en: "No real-time clock on this platform yet.", sv: "Ingen realtidsklocka på den här plattformen ännu." }
     WhoamiNote { en: "(there are no other users yet. You own everything here, as it should be.)", sv: "(det finns inga andra användare än. Du äger allt här, precis som det ska vara.)" }
 
-    // ---- Språk och tangentbord ----
+    // ---- Language and keyboard ----
     Language { en: "Language:", sv: "Språk:" }
     Keyboard { en: "Keyboard:", sv: "Tangentbord:" }
     TimeZone { en: "Time zone:", sv: "Tidszon:" }
@@ -169,13 +170,13 @@ messages! {
     KeymapSe { en: "Swedish", sv: "svenskt" }
     KeymapUs { en: "US English", sv: "amerikanskt" }
 
-    // ---- Avstängning m.m. ----
+    // ---- Shutdown etc. ----
     Rebooting { en: "Restarting...", sv: "Startar om..." }
     ShuttingDown { en: "Shutting down. Bye!", sv: "Stänger av. Hej då!" }
     CrashWarn { en: "You asked for it...", sv: "Du bad om det..." }
 
 
-    // ---- v0.2: minne, avbrott, säkerhet ----
+    // ---- v0.2: memory, interrupts, security ----
     Ok { en: "ok", sv: "ok" }
     Violated { en: "VIOLATED", sv: "BRUTET" }
     HelpUptime { en: "Show time since start", sv: "Visar tid sedan start" }
@@ -183,7 +184,31 @@ messages! {
     HelpPools { en: "Show memory pools", sv: "Visar minnespooler" }
     HelpSecurity { en: "Show which protections are active", sv: "Visar vilka skydd som är aktiva" }
     HelpAcpi { en: "List ACPI tables (hardware description)", sv: "Listar ACPI-tabeller (maskinens beskrivning)" }
-    HelpPs { en: "List kernel threads", sv: "Listar kärntrådar" }
+    HelpPs { en: "List processes and threads", sv: "Listar processer och trådar" }
+    HelpRun { en: "Start a built-in program in user mode", sv: "Startar ett inbyggt program i användarläge" }
+    ArgProgram { en: "<program>", sv: "<program>" }
+    HelpCap { en: "Capabilities each process holds now (rights, origin)", sv: "Capabilities som varje process har just nu (rättigheter, ursprung)" }
+    CapNoProcess { en: "No such process:", sv: "Ingen sådan process:" }
+    CapNone { en: "(no capabilities)", sv: "(inga capabilities)" }
+    CapRevoked { en: "revoked", sv: "återkallad" }
+    CapBudget { en: "created, of", sv: "skapade, av" }
+    CapKind { en: "KIND", sv: "SORT" }
+    CapObject { en: "OBJECT", sv: "OBJEKT" }
+    CapRights { en: "RIGHTS", sv: "RÄTTIGHETER" }
+    CapFlags { en: "FLAGS", sv: "FLAGGOR" }
+    CapDepth { en: "DEPTH", sv: "DJUP" }
+    CapOrigin { en: "ORIGIN", sv: "URSPRUNG" }
+    CapKernel { en: "kernel", sv: "kärnan" }
+    CapListNoMemory { en: "Out of memory for the list", sv: "Slut på minne för listan" }
+    RunStarted { en: "Started process", sv: "Startade process" }
+    RunUnknown { en: "Unknown program", sv: "Okänt program" }
+    RunFailed { en: "Could not start the program", sv: "Kunde inte starta programmet" }
+    RunPrograms { en: "Programs", sv: "Program" }
+    ProgHello { en: "Writes one line and exits", sv: "Skriver en rad och avslutar" }
+    ProgTicker { en: "Writes a line once per second for 5 s", sv: "Skriver en rad per sekund i 5 s" }
+    PsProcesses { en: "processes", sv: "processer" }
+    PsThreadCount { en: "THREADS", sv: "TRÅDAR" }
+    PsMemory { en: "MEMORY", sv: "MINNE" }
     PsName { en: "NAME", sv: "NAMN" }
     PsState { en: "STATE", sv: "LÄGE" }
     PsCpu { en: "CPU (s)", sv: "CPU (s)" }
@@ -205,6 +230,9 @@ messages! {
     TestSpawnOom { en: "Creating a thread without memory gives an error, not a stop", sv: "Att skapa en tråd utan minne ger fel, inte stopp" }
     TestDebugWriteOom { en: "User mode: debug_write without memory gives NO_MEMORY", sv: "Användarläge: debug_write utan minne ger NO_MEMORY" }
     TestMemMapTableOom { en: "User mode: mem_map without memory for page tables gives NO_MEMORY", sv: "Användarläge: mem_map utan minne för sidtabeller ger NO_MEMORY" }
+    TestUserTls { en: "User mode: FS/GS base per thread, checked values", sv: "Användarläge: FS/GS-bas per tråd, kontrollerade värden" }
+    TestPrograms { en: "Programs: run starts a process, ps lists it, exact output", sv: "Program: run startar en process, ps listar den, exakt utdata" }
+    TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }
     TestStacks { en: "Stacks: limit, reuse, rollback, guard area", sv: "Stackar: gräns, återanvändning, återställning, skyddsområde" }
@@ -230,6 +258,16 @@ messages! {
     TestUserSmp { en: "User mode: programs on all cores at once", sv: "Användarläge: program på alla kärnor samtidigt" }
     TestUserImage { en: "User mode: program image and entry point checked before allocation", sv: "Användarläge: programavbild och ingångspunkt kontrolleras före allokering" }
     TestFsgsbase { en: "FSGSBASE off on all cores", sv: "FSGSBASE av på alla kärnor" }
+    TestCaps { en: "Capabilities: rights only shrink, revocation reaches all descendants, budget, no leaks", sv: "Capabilities: rättigheter krymper bara, återkallning når alla ättlingar, budget, inga läckor" }
+    TestCapsSmp { en: "Capabilities: derive and revoke on several cores at once", sv: "Capabilities: härled och återkalla på flera kärnor samtidigt" }
+    TestCapList { en: "cap list: kind, rights, flags, depth, origin; transfer, revocation", sv: "cap list: sort, rättigheter, flaggor, djup, ursprung; överföring, återkallelse" }
+    TestWakeIpi { en: "A thread woken on an idle core runs at once (reschedule IPI), not at the next tick", sv: "En tråd som väcks på en ledig kärna kör direkt (IPI), inte vid nästa tick" }
+    TestUserCaps { en: "User mode: capability syscalls, misuse refused, cleaned up at exit", sv: "Användarläge: capability-anrop, missbruk nekas, städas vid avslut" }
+    TestIpc { en: "IPC: call, receive, reply, capability transfer, timeouts, PEER_DEAD", sv: "IPC: anrop, mottagning, svar, överföring av capabilities, tidsgränser, PEER_DEAD" }
+    TestUserIpc { en: "User mode: a client and a server talk over an endpoint", sv: "Användarläge: en klient och en server pratar via en endpoint" }
+    TestNotify { en: "Notifications: signals merge, are never lost across cores, PEER_DEAD", sv: "Notifieringar: signaler slås ihop, försvinner aldrig mellan kärnor, PEER_DEAD" }
+    TestUnmapBatch { en: "mem_unmap: one TLB shootdown per batch, not per page", sv: "mem_unmap: en TLB-shootdown per omgång, inte per sida" }
+    TestTableQuota { en: "Page tables count against the process memory quota", sv: "Sidtabeller räknas mot processens minneskvot" }
     TestThreadExitRace { en: "User mode: simultaneous thread exits always give an exit status", sv: "Användarläge: samtidiga trådavslut ger alltid avslutsstatus" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }
@@ -315,6 +353,7 @@ messages! {
     Pass { en: "OK", sv: "OK" }
     Fail { en: "FAILED", sv: "MISSLYCKADES" }
     TestSummary { en: "tests passed", sv: "tester godkända" }
+    SelftestNotBuilt { en: "This kernel has no self-tests built in (a release build). They run in every test build: make test, or build with --features selftest.", sv: "Den här kärnan har inga självtester inbyggda (en release-byggnad). De körs i varje testbygge: make test, eller bygg med --features selftest." }
 
     FaultAlias { en: "(write through the HHDM alias of kernel code: physical W^X)", sv: "(skrivning via HHDM-aliaset till kärnkoden: fysisk W^X)" }
     FaultGuardStack { en: "Cause: stack guard page hit (stack overflow)", sv: "Orsak: stackens skyddssida (stackspill)" }
@@ -327,7 +366,7 @@ messages! {
     FaultUserAccess { en: "Cause: the kernel touched user memory directly (SMAP)", sv: "Orsak: kärnan rörde användarminne direkt (SMAP)" }
     FaultUserExec { en: "Cause: the kernel tried to run user memory (SMEP)", sv: "Orsak: kärnan försökte köra användarminne (SMEP)" }
 
-    // ---- Fel ----
+    // ---- Errors ----
     KernelPanic { en: "*** KERNEL PANIC ***", sv: "*** KÄRNPANIK ***" }
     CpuException { en: "*** CPU EXCEPTION", sv: "*** CPU-UNDANTAG" }
     ErrorCode { en: "error code", sv: "felkod" }

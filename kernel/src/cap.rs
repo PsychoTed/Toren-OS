@@ -1,0 +1,1251 @@
+//! Capabilities (0.5 step 1, ADR-0023, docs/CAPABILITIES.md).
+//!
+//! A process reaches kernel objects only through handles in its own table
+//! (I1). A handle is a `u32`: bits 0-15 index the table, bits 16-31 are the
+//! slot's generation, bumped on every close, so a stale handle never reaches
+//! another capability. Handle 0 is never valid.
+//!
+//! Each table entry refers to a node in the **derivation tree**, kept in one
+//! kernel arena. A node holds the object, the rights, the flags, its depth
+//! and its place in the tree (parent, first child, siblings). Deriving makes
+//! a child with equal or fewer rights (I2, I3). Revoking a node frees all its
+//! descendants (I5): their holders' table entries still point at the freed
+//! node with its old generation, so using them gives `CAP_REVOKED`. Closing
+//! a node frees only that node; its children move up to its parent.
+//!
+//! **Budget (creator pays).** Every node is charged to the process that
+//! created it, also when it is held by someone else, and a process can have
+//! at most `BUDGET` nodes at a time. The arena grows in chunks of
+//! `CHUNK_NODES` nodes, allocated outside the lock, up to `MAX_CHUNKS`, and an
+//! empty chunk is given back. No allocation happens under a lock.
+//!
+//! **Generations.** A node's generation only grows. When an empty chunk is
+//! given back, the arena remembers one past the highest generation it held
+//! for that chunk slot, and a new chunk in the slot starts there, so a stale
+//! table entry never matches a later node. A node whose generation would
+//! wrap is retired for good (it stays counted as used, so its chunk is never
+//! given back).
+//!
+//! **Lock order:** a process's table → the arena. Revocation releases the
+//! arena lock every `REVOKE_BATCH` nodes; the node being revoked is marked
+//! first, so nothing can be derived below it while the walk runs.
+
+use crate::sync::Mutex;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use crate::mm::tryarc::TryArc;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// Entries per process table, index 0 unused (handle 0 is never valid).
+pub const TABLE_SLOTS: usize = 256;
+/// Nodes a process may have created at the same time.
+pub const BUDGET: u32 = 255;
+/// Deepest allowed derivation chain (requirement 3 in CAPABILITIES.md).
+pub const MAX_DEPTH: u8 = 64;
+const CHUNK_NODES: usize = 64;
+const MAX_CHUNKS: usize = 128;
+const REVOKE_BATCH: usize = 64;
+const NONE: u32 = u32::MAX;
+/// Generation of a node that may never be used again.
+const RETIRED: u32 = u32::MAX;
+
+/// Rights (ADR-0023). Unused bits must be zero. The numbers are ABI; the
+/// memory rights get their objects in a later step.
+#[allow(dead_code)]
+pub mod rights {
+    pub const READ: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const EXECUTE: u32 = 1 << 2;
+    pub const MAP: u32 = 1 << 3;
+    pub const GRANT: u32 = 1 << 4;
+    pub const REVOKE: u32 = 1 << 5;
+    pub const SEND: u32 = 1 << 6;
+    pub const RECEIVE: u32 = 1 << 7;
+    pub const ALL: u32 = (1 << 8) - 1;
+}
+
+/// Stable names of the rights, in bit order (`cap list`; never translated).
+pub const RIGHT_NAMES: [(u32, &str); 8] = [
+    (rights::READ, "read"),
+    (rights::WRITE, "write"),
+    (rights::EXECUTE, "execute"),
+    (rights::MAP, "map"),
+    (rights::GRANT, "grant"),
+    (rights::REVOKE, "revoke"),
+    (rights::SEND, "send"),
+    (rights::RECEIVE, "receive"),
+];
+
+/// Stable names of the flags, in bit order.
+pub const FLAG_NAMES: [(u32, &str); 2] = [(flags::TRANSFERABLE, "transferable"), (flags::ONCE, "once")];
+
+/// Flags (ADR-0023). Unused bits must be zero.
+pub mod flags {
+    /// May be transferred to another process (I4).
+    pub const TRANSFERABLE: u32 = 1 << 0;
+    /// Consumed by its first successful use (from 0.5 step 2, IPC).
+    pub const ONCE: u32 = 1 << 1;
+    pub const ALL: u32 = (1 << 2) - 1;
+}
+
+/// Object kinds, stable numbers (reported by `cap_info`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u16)]
+pub enum Kind {
+    Endpoint = 1,
+    Notification = 2,
+}
+
+impl Kind {
+    /// Stable name (`cap list`, `--json`; never translated).
+    pub fn code(self) -> &'static str {
+        match self {
+            Kind::Endpoint => "endpoint",
+            Kind::Notification => "notification",
+        }
+    }
+}
+
+/// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities
+/// that may receive and send on it, so the other side learns `PEER_DEAD`
+/// when the last one goes.
+pub struct Endpoint {
+    pub id: u64,
+    receivers: AtomicUsize,
+    senders: AtomicUsize,
+    pub(crate) queue: Mutex<crate::ipc::Queue>,
+}
+
+static NEXT_ENDPOINT: AtomicU64 = AtomicU64::new(1);
+static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
+
+/// An empty queue, copied into a new endpoint (from `.rodata`, not built
+/// on the stack: it is a few KiB).
+const EMPTY_QUEUE: Mutex<crate::ipc::Queue> = Mutex::new(crate::ipc::Queue::new());
+
+impl Endpoint {
+    /// A new endpoint on the heap, built in place. `None` if the heap is
+    /// out of memory.
+    pub fn create() -> Option<TryArc<Endpoint>> {
+        // SAFETY: all four fields are written.
+        let e = unsafe {
+            TryArc::new_init(|p: *mut Endpoint| {
+                core::ptr::addr_of_mut!((*p).id).write(NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed));
+                core::ptr::addr_of_mut!((*p).receivers).write(AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).senders).write(AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).queue).write(EMPTY_QUEUE);
+            })
+        }?;
+        LIVE_ENDPOINTS.fetch_add(1, Ordering::Relaxed);
+        Some(e)
+    }
+
+    /// Capabilities with `RECEIVE` that exist (also in messages in flight).
+    pub fn receivers(&self) -> usize {
+        self.receivers.load(Ordering::Acquire)
+    }
+
+    /// Capabilities with `SEND` that exist.
+    pub fn senders(&self) -> usize {
+        self.senders.load(Ordering::Acquire)
+    }
+
+    /// A node with `rights` to this endpoint was created (under the arena
+    /// lock, so it is counted before anyone can free it).
+    fn holder_added(&self, rights: u32) {
+        if rights & rights::RECEIVE != 0 {
+            self.receivers.fetch_add(1, Ordering::AcqRel);
+        }
+        if rights & rights::SEND != 0 {
+            self.senders.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// A node with `rights` was freed (outside every lock). The side that
+    /// lost its last peer is told (`crate::ipc`).
+    fn holder_gone(&self, rights: u32) {
+        if rights & rights::RECEIVE != 0 && self.receivers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::ipc::receivers_gone(self);
+        }
+        if rights & rights::SEND != 0 && self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::ipc::senders_gone(self);
+        }
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        LIVE_ENDPOINTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Endpoints that exist right now (for leak checks).
+#[cfg(feature = "selftest")]
+pub fn live_endpoints() -> usize {
+    LIVE_ENDPOINTS.load(Ordering::Relaxed)
+}
+
+#[derive(Clone)]
+pub enum Object {
+    Endpoint(TryArc<Endpoint>),
+    Notification(TryArc<crate::ipc::Notification>),
+}
+
+impl Object {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Object::Endpoint(_) => Kind::Endpoint,
+            Object::Notification(_) => Kind::Notification,
+        }
+    }
+
+    /// The object's number, unique per kind for as long as the kernel runs
+    /// (for `cap list`; never an address, which would leak the KASLR layout).
+    pub fn id(&self) -> u64 {
+        match self {
+            Object::Endpoint(e) => e.id,
+            Object::Notification(n) => n.id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CapError {
+    /// No such handle in the table (or a stale one).
+    InvalidHandle,
+    /// The handle lacks the right, or derivation would add rights.
+    Denied,
+    /// The capability was revoked.
+    Revoked,
+    /// Budget, table or depth limit reached, or no kernel memory.
+    NoMemory,
+    /// Unknown rights or flag bits.
+    InvalidArgument,
+}
+
+/// What a process is charged with (creator pays).
+pub struct Budget {
+    used: AtomicU32,
+}
+
+impl Budget {
+    pub const fn new() -> Budget {
+        Budget { used: AtomicU32::new(0) }
+    }
+
+    pub fn used(&self) -> u32 {
+        self.used.load(Ordering::Acquire)
+    }
+
+    fn charge(&self) -> bool {
+        let mut u = self.used.load(Ordering::Acquire);
+        while u < BUDGET {
+            match self.used.compare_exchange_weak(u, u + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) => u = now,
+            }
+        }
+        false
+    }
+
+    fn refund(&self) {
+        self.used.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// ---- The arena ----
+
+struct Node {
+    /// `None` = free.
+    object: Option<Object>,
+    rights: u32,
+    flags: u32,
+    depth: u8,
+    /// Bumped on every free: a table entry with an older generation is revoked.
+    generation: u32,
+    /// Revocations walking below this node right now.
+    revoking: u16,
+    parent: u32,
+    first_child: u32,
+    next_sibling: u32,
+    prev_sibling: u32,
+    charged: Option<TryArc<Budget>>,
+    /// Process that created this capability (made the object or derived
+    /// it), 0 = the kernel. Kept when it is transferred (`cap list`).
+    origin: u64,
+}
+
+const FREE_NODE: Node = Node {
+    object: None,
+    rights: 0,
+    flags: 0,
+    depth: 0,
+    generation: 0,
+    revoking: 0,
+    parent: NONE,
+    first_child: NONE,
+    next_sibling: NONE,
+    prev_sibling: NONE,
+    charged: None,
+    origin: 0,
+};
+
+struct Chunk {
+    nodes: [Node; CHUNK_NODES],
+    /// Live and retired nodes.
+    used: usize,
+}
+
+struct Arena {
+    chunks: [Option<Box<Chunk>>; MAX_CHUNKS],
+    /// First generation for a new chunk in each slot (see "Generations").
+    gen_base: [u32; MAX_CHUNKS],
+    /// Nodes in use, all chunks.
+    live: usize,
+}
+
+static ARENA: Mutex<Arena> = Mutex::new(Arena { chunks: [const { None }; MAX_CHUNKS], gen_base: [0; MAX_CHUNKS], live: 0 });
+
+impl Arena {
+    fn node(&self, i: u32) -> Option<&Node> {
+        let c = self.chunks.get(i as usize / CHUNK_NODES)?.as_ref()?;
+        Some(&c.nodes[i as usize % CHUNK_NODES])
+    }
+
+    fn node_mut(&mut self, i: u32) -> &mut Node {
+        // Only called with indices of live nodes (in an existing chunk).
+        &mut self.chunks[i as usize / CHUNK_NODES].as_mut().expect("cap: node in a missing chunk").nodes[i as usize % CHUNK_NODES]
+    }
+
+    /// The node behind a table entry, if it still exists with that generation.
+    fn get(&self, i: u32, generation: u32) -> Option<&Node> {
+        self.node(i).filter(|n| n.object.is_some() && n.generation == generation)
+    }
+
+    /// A free slot in an existing chunk, or the index of an empty chunk slot
+    /// (`Err`) that a new chunk could fill.
+    fn free_slot(&self) -> Result<u32, Option<usize>> {
+        let mut empty = None;
+        for (ci, c) in self.chunks.iter().enumerate() {
+            match c {
+                Some(c) if c.used < CHUNK_NODES => {
+                    let si = c.nodes.iter().position(|n| n.object.is_none() && n.generation != RETIRED).expect("cap: chunk count wrong");
+                    return Ok((ci * CHUNK_NODES + si) as u32);
+                }
+                None if empty.is_none() => empty = Some(ci),
+                _ => {}
+            }
+        }
+        Err(empty)
+    }
+
+    fn insert(&mut self, i: u32, node: Node) {
+        match &node.object {
+            Some(Object::Endpoint(e)) => e.holder_added(node.rights),
+            Some(Object::Notification(n)) => n.holder_added(node.rights),
+            None => {}
+        }
+        let generation = self.node_mut(i).generation;
+        *self.node_mut(i) = Node { generation, ..node };
+        self.chunks[i as usize / CHUNK_NODES].as_mut().expect("cap: chunk").used += 1;
+        self.live += 1;
+    }
+
+    fn link_child(&mut self, parent: u32, child: u32) {
+        let first = self.node_mut(parent).first_child;
+        {
+            let c = self.node_mut(child);
+            c.parent = parent;
+            c.next_sibling = first;
+            c.prev_sibling = NONE;
+        }
+        if first != NONE {
+            self.node_mut(first).prev_sibling = child;
+        }
+        self.node_mut(parent).first_child = child;
+    }
+
+    fn unlink(&mut self, i: u32) {
+        let (parent, prev, next) = {
+            let n = self.node_mut(i);
+            (n.parent, n.prev_sibling, n.next_sibling)
+        };
+        if prev != NONE {
+            self.node_mut(prev).next_sibling = next;
+        } else if parent != NONE {
+            self.node_mut(parent).first_child = next;
+        }
+        if next != NONE {
+            self.node_mut(next).prev_sibling = prev;
+        }
+        let n = self.node_mut(i);
+        n.parent = NONE;
+        n.prev_sibling = NONE;
+        n.next_sibling = NONE;
+    }
+
+    /// Free a node that has no children. Returns what must be dropped
+    /// outside the lock (the object, the budget, maybe an empty chunk).
+    fn free_leaf(&mut self, i: u32) -> Freed {
+        debug_assert!(self.node_mut(i).first_child == NONE);
+        self.unlink(i);
+        let n = self.node_mut(i);
+        let object = n.object.take();
+        let charged = n.charged.take();
+        let rights = n.rights;
+        // Generations only grow; `RETIRED` (reached after 2^32 - 1 uses)
+        // keeps the node out of use for good.
+        n.generation += 1;
+        let retired = n.generation == RETIRED;
+        n.rights = 0;
+        n.flags = 0;
+        n.revoking = 0;
+        self.live -= 1;
+        let ci = i as usize / CHUNK_NODES;
+        let chunk = self.chunks[ci].as_mut().expect("cap: chunk");
+        if !retired {
+            chunk.used -= 1;
+        }
+        // Give an empty chunk back (dropped outside the lock), so the arena
+        // only holds memory while capabilities exist. The next chunk in this
+        // slot starts above every generation this one handed out.
+        let mut give_back = None;
+        if chunk.used == 0 {
+            let top = chunk.nodes.iter().map(|n| n.generation).max().unwrap_or(0);
+            if top < RETIRED - 1 {
+                self.gen_base[ci] = top + 1;
+                give_back = self.chunks[ci].take();
+            }
+        }
+        Freed { object, rights, charged, _chunk: give_back }
+    }
+}
+
+/// Dropped outside the arena lock: the object (its last reference may free
+/// it), the refund and an empty chunk.
+struct Freed {
+    object: Option<Object>,
+    rights: u32,
+    charged: Option<TryArc<Budget>>,
+    _chunk: Option<Box<Chunk>>,
+}
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        if let Some(b) = self.charged.take() {
+            b.refund();
+        }
+        match &self.object {
+            Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
+            Some(Object::Notification(n)) => n.holder_gone(self.rights),
+            None => {}
+        }
+    }
+}
+
+/// Make sure the arena has a free node, allocating a chunk outside the lock
+/// if needed. `false` = no memory or the arena is at its maximum.
+fn reserve() -> bool {
+    loop {
+        match ARENA.lock().free_slot() {
+            Ok(_) => return true,
+            Err(None) => return false,
+            Err(Some(_)) => (),
+        }
+        // Built in place: a chunk is several KiB, too much for the kernel
+        // stack (and a copy).
+        // SAFETY: every node and `used` are written.
+        let chunk = unsafe {
+            crate::mm::try_box_init(|p: *mut Chunk| {
+                let nodes = core::ptr::addr_of_mut!((*p).nodes).cast::<Node>();
+                for i in 0..CHUNK_NODES {
+                    nodes.add(i).write(FREE_NODE);
+                }
+                core::ptr::addr_of_mut!((*p).used).write(0);
+            })
+        };
+        let Some(mut chunk) = chunk else { return false };
+        let spare = {
+            let mut a = ARENA.lock();
+            match a.free_slot() {
+                Ok(_) => Some(chunk),
+                Err(None) => Some(chunk),
+                Err(Some(ci)) => {
+                    for n in chunk.nodes.iter_mut() {
+                        n.generation = a.gen_base[ci];
+                    }
+                    a.chunks[ci] = Some(chunk);
+                    None
+                }
+            }
+        };
+        // Dropped outside the lock (another CPU installed one meanwhile).
+        drop(spare);
+    }
+}
+
+// ---- The table ----
+
+enum Retry {
+    Again(Node),
+    Fail(CapError),
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    used: bool,
+    /// Generation of the slot (high half of the handle).
+    slot_gen: u16,
+    node: u32,
+    node_gen: u32,
+}
+
+const EMPTY: Entry = Entry { used: false, slot_gen: 0, node: NONE, node_gen: 0 };
+const EMPTY_TABLE: Mutex<[Entry; TABLE_SLOTS]> = Mutex::new([EMPTY; TABLE_SLOTS]);
+
+/// A process's capability table.
+pub struct Table {
+    /// On the heap, so a `Process` stays small.
+    entries: Box<Mutex<[Entry; TABLE_SLOTS]>>,
+    budget: TryArc<Budget>,
+    /// The process this table belongs to (0 = the kernel), recorded as the
+    /// origin of the capabilities it creates.
+    owner: u64,
+}
+
+/// One entry of `Table::list` (`cap list`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Listed {
+    pub handle: u32,
+    /// `None`: revoked (the handle stays until the process closes it).
+    pub cap: Option<ListedCap>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ListedCap {
+    pub kind: Kind,
+    pub object: u64,
+    pub rights: u32,
+    pub flags: u32,
+    pub depth: u8,
+    pub origin: u64,
+}
+
+/// What `info` reports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Info {
+    pub kind: Kind,
+    pub rights: u32,
+    pub flags: u32,
+    pub depth: u8,
+}
+
+fn handle(index: usize, slot_gen: u16) -> u32 {
+    ((slot_gen as u32) << 16) | index as u32
+}
+
+fn split(h: u32) -> (usize, u16) {
+    ((h & 0xFFFF) as usize, (h >> 16) as u16)
+}
+
+impl Table {
+    /// A new, empty table owned by the kernel, or `NoMemory`.
+    #[cfg(feature = "selftest")]
+    pub fn new() -> Result<Table, CapError> {
+        Self::with_owner(0)
+    }
+
+    /// A new, empty table for process `owner`, or `NoMemory`.
+    pub fn with_owner(owner: u64) -> Result<Table, CapError> {
+        // Built in place (3 KiB: too much for the kernel stack).
+        // SAFETY: the whole mutex is written.
+        let entries = unsafe { crate::mm::try_box_init(|p: *mut Mutex<[Entry; TABLE_SLOTS]>| p.write(EMPTY_TABLE)) }.ok_or(CapError::NoMemory)?;
+        let budget = TryArc::new(Budget::new()).map_err(|_| CapError::NoMemory)?;
+        Ok(Table { entries, budget, owner })
+    }
+
+    /// Nodes this process has created that still exist.
+    pub fn budget_used(&self) -> u32 {
+        self.budget.used()
+    }
+
+    /// Handles in use (including revoked ones not yet closed).
+    #[cfg(feature = "selftest")]
+    pub fn handles(&self) -> usize {
+        self.entries.lock().iter().filter(|e| e.used).count()
+    }
+
+    fn entry(entries: &[Entry; TABLE_SLOTS], h: u32) -> Result<Entry, CapError> {
+        let (i, g) = split(h);
+        match entries.get(i) {
+            Some(e) if i != 0 && e.used && e.node != NONE && e.slot_gen == g => Ok(*e),
+            _ => Err(CapError::InvalidHandle),
+        }
+    }
+
+    fn free_index(entries: &[Entry; TABLE_SLOTS]) -> Option<usize> {
+        (1..TABLE_SLOTS).find(|&i| !entries[i].used)
+    }
+
+    /// Insert a new root capability to `object` (the kernel created the
+    /// object, e.g. `endpoint_create`).
+    pub fn insert_root(&self, object: Object, rights: u32, flags: u32) -> Result<u32, CapError> {
+        if rights & !rights::ALL != 0 || flags & !flags::ALL != 0 {
+            return Err(CapError::InvalidArgument);
+        }
+        let node = Node { object: Some(object), rights, flags, depth: 0, ..FREE_NODE };
+        self.insert_node(node, None)
+    }
+
+    /// Add `node` (as a child of `parent`, if given) and a table entry for
+    /// it, charging this table's budget.
+    fn insert_node(&self, mut node: Node, parent: Option<(u32, u32)>) -> Result<u32, CapError> {
+        node.charged = Some(self.budget.clone());
+        node.origin = self.owner;
+        loop {
+            match self.try_insert_node(node, parent) {
+                // Another CPU took the free node `reserve` made: make another.
+                Err(Retry::Again(n)) => node = n,
+                Err(Retry::Fail(e)) => return Err(e),
+                Ok(h) => return Ok(h),
+            }
+        }
+    }
+
+    fn try_insert_node(&self, node: Node, parent: Option<(u32, u32)>) -> Result<u32, Retry> {
+        if !reserve() {
+            return Err(Retry::Fail(CapError::NoMemory));
+        }
+        let mut entries = self.entries.lock();
+        let index = Self::free_index(&entries).ok_or(Retry::Fail(CapError::NoMemory))?;
+        if !self.budget.charge() {
+            return Err(Retry::Fail(CapError::NoMemory));
+        }
+        let mut a = ARENA.lock();
+        if let Some((p, pg)) = parent {
+            // The parent may have been revoked or closed since the caller
+            // looked; and nothing may be derived below a running revocation.
+            if a.get(p, pg).is_none() || revoking_above(&a, p) {
+                drop(a);
+                self.budget.refund();
+                return Err(Retry::Fail(CapError::Revoked));
+            }
+        }
+        let Ok(i) = a.free_slot() else {
+            drop(a);
+            self.budget.refund();
+            return Err(Retry::Again(node));
+        };
+        a.insert(i, node);
+        if let Some((p, _)) = parent {
+            a.link_child(p, i);
+        }
+        let node_gen = a.node_mut(i).generation;
+        drop(a);
+        let e = &mut entries[index];
+        e.used = true;
+        e.node = i;
+        e.node_gen = node_gen;
+        Ok(handle(index, e.slot_gen))
+    }
+
+    /// The live node behind `h`, with the needed rights.
+    fn lookup(&self, h: u32, need: u32) -> Result<(Entry, Info, Object), CapError> {
+        let entries = self.entries.lock();
+        let e = Self::entry(&entries, h)?;
+        let a = ARENA.lock();
+        let n = a.get(e.node, e.node_gen).ok_or(CapError::Revoked)?;
+        if n.rights & need != need {
+            return Err(CapError::Denied);
+        }
+        let object = n.object.clone().expect("cap: live node without object");
+        Ok((e, Info { kind: object.kind(), rights: n.rights, flags: n.flags, depth: n.depth }, object))
+    }
+
+    /// Every handle in the table, in handle order (`cap list`). The list is
+    /// allocated before any lock is taken (no allocation under the table or
+    /// arena lock); `NoMemory` if that fails.
+    pub fn list(&self) -> Result<Vec<Listed>, CapError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(TABLE_SLOTS).map_err(|_| CapError::NoMemory)?;
+        let entries = self.entries.lock();
+        let a = ARENA.lock();
+        for (i, e) in entries.iter().enumerate() {
+            if i == 0 || !e.used || e.node == NONE {
+                // Free, or reserved for a transfer that has not arrived.
+                continue;
+            }
+            let cap = a.get(e.node, e.node_gen).map(|n| {
+                let object = n.object.as_ref().expect("cap: live node without object");
+                ListedCap { kind: object.kind(), object: object.id(), rights: n.rights, flags: n.flags, depth: n.depth, origin: n.origin }
+            });
+            out.push(Listed { handle: handle(i, e.slot_gen), cap });
+        }
+        Ok(out)
+    }
+
+    pub fn info(&self, h: u32) -> Result<Info, CapError> {
+        self.lookup(h, 0).map(|(_, i, _)| i)
+    }
+
+    /// The object behind `h` if it has all of `need`.
+    pub fn object(&self, h: u32, need: u32) -> Result<Object, CapError> {
+        self.lookup(h, need).map(|(_, _, o)| o)
+    }
+
+    /// A child of `h` with `rights` (a subset) and `flags`: `TRANSFERABLE`
+    /// may be kept or dropped but never added, `ONCE` may be added but never
+    /// dropped (both only ever restrict).
+    pub fn derive(&self, h: u32, new_rights: u32, new_flags: u32) -> Result<u32, CapError> {
+        if new_rights & !rights::ALL != 0 || new_flags & !flags::ALL != 0 {
+            return Err(CapError::InvalidArgument);
+        }
+        let (e, info, object) = self.lookup(h, 0)?;
+        if new_rights & !info.rights != 0 {
+            return Err(CapError::Denied);
+        }
+        if new_flags & flags::TRANSFERABLE != 0 && info.flags & flags::TRANSFERABLE == 0 {
+            return Err(CapError::Denied);
+        }
+        if info.flags & flags::ONCE != 0 && new_flags & flags::ONCE == 0 {
+            return Err(CapError::Denied);
+        }
+        if info.depth + 1 >= MAX_DEPTH {
+            return Err(CapError::NoMemory);
+        }
+        let node = Node { object: Some(object), rights: new_rights, flags: new_flags, depth: info.depth + 1, ..FREE_NODE };
+        self.insert_node(node, Some((e.node, e.node_gen)))
+    }
+
+    /// Free every descendant of `h` (not `h` itself). Requires `REVOKE`.
+    /// Returns the number freed. When it returns, none of them works (I5).
+    pub fn revoke(&self, h: u32) -> Result<usize, CapError> {
+        let (e, _, _) = self.lookup(h, rights::REVOKE)?;
+        Ok(revoke_below(e.node, e.node_gen))
+    }
+
+    /// Release the handle. The node is freed (if it was not revoked); its
+    /// children move up to its parent.
+    pub fn close(&self, h: u32) -> Result<(), CapError> {
+        let mut entries = self.entries.lock();
+        let e = Self::entry(&entries, h)?;
+        let (i, _) = split(h);
+        let freed = close_node(e.node, e.node_gen);
+        let slot = &mut entries[i];
+        *slot = Entry { slot_gen: slot.slot_gen.wrapping_add(1), ..EMPTY };
+        drop(entries);
+        drop(freed);
+        Ok(())
+    }
+
+    /// Take free entries for capabilities that will arrive (IPC), so that
+    /// receiving cannot fail for want of a table slot after a message was
+    /// taken. Reserved entries are not handles; unused ones are given back
+    /// when the `Reservation` is dropped.
+    pub fn reserve(&self, n: usize) -> Result<Reservation<'_>, CapError> {
+        let mut entries = self.entries.lock();
+        let mut slots = [0usize; MAX_TRANSFER];
+        let mut got = 0;
+        for i in 1..TABLE_SLOTS {
+            if got == n.min(MAX_TRANSFER) {
+                break;
+            }
+            if !entries[i].used {
+                entries[i].used = true;
+                entries[i].node = NONE;
+                slots[got] = i;
+                got += 1;
+            }
+        }
+        let r = Reservation { table: self, slots, n: got };
+        if got < n.min(MAX_TRANSFER) {
+            drop(entries);
+            return Err(CapError::NoMemory);
+        }
+        Ok(r)
+    }
+
+    /// Take the capabilities `handles` out of the table for a message
+    /// (a move: the entries go away, the nodes stay). All or nothing: each
+    /// must exist, be live and be `TRANSFERABLE` (I4), and no handle may be
+    /// given twice.
+    pub fn detach(&self, handles: &[u32]) -> Result<[Option<Detached>; MAX_TRANSFER], CapError> {
+        if handles.len() > MAX_TRANSFER {
+            return Err(CapError::InvalidArgument);
+        }
+        let mut out: [Option<Detached>; MAX_TRANSFER] = [const { None }; MAX_TRANSFER];
+        let mut entries = self.entries.lock();
+        {
+            let a = ARENA.lock();
+            for (k, &h) in handles.iter().enumerate() {
+                if handles[..k].contains(&h) {
+                    return Err(CapError::InvalidArgument);
+                }
+                let e = Self::entry(&entries, h)?;
+                let n = a.get(e.node, e.node_gen).ok_or(CapError::Revoked)?;
+                if n.flags & flags::TRANSFERABLE == 0 {
+                    return Err(CapError::Denied);
+                }
+            }
+        }
+        for (k, &h) in handles.iter().enumerate() {
+            let (i, _) = split(h);
+            let e = entries[i];
+            out[k] = Some(Detached { node: e.node, node_gen: e.node_gen });
+            entries[i] = Entry { slot_gen: e.slot_gen.wrapping_add(1), ..EMPTY };
+        }
+        Ok(out)
+    }
+
+    /// Close every handle (the process is ending).
+    pub fn close_all(&self) {
+        for i in 1..TABLE_SLOTS {
+            let h = {
+                let entries = self.entries.lock();
+                let e = entries[i];
+                if !e.used {
+                    continue;
+                }
+                handle(i, e.slot_gen)
+            };
+            let _ = self.close(h);
+        }
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+/// Capabilities in one IPC message, at most.
+pub const MAX_TRANSFER: usize = 4;
+
+/// A capability taken out of a table, on its way in a message. Its node
+/// stays in the tree (revocation still reaches it: it then arrives revoked).
+/// Dropped undelivered, it is closed like a handle.
+pub struct Detached {
+    node: u32,
+    node_gen: u32,
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        drop(close_node(self.node, self.node_gen));
+    }
+}
+
+/// Table entries set aside by `Table::reserve`.
+pub struct Reservation<'a> {
+    table: &'a Table,
+    slots: [usize; MAX_TRANSFER],
+    n: usize,
+}
+
+impl Reservation<'_> {
+    /// Put the arriving capabilities into the reserved entries, in order;
+    /// returns their handles (0 where none arrived). The reservation must
+    /// have room for all of them.
+    pub fn attach(mut self, caps: [Option<Detached>; MAX_TRANSFER]) -> ([u32; MAX_TRANSFER], usize) {
+        let mut out = [0u32; MAX_TRANSFER];
+        let mut count = 0;
+        let mut entries = self.table.entries.lock();
+        for d in caps.into_iter().flatten() {
+            assert!(count < self.n, "cap: reservation too small");
+            let i = self.slots[count];
+            let e = &mut entries[i];
+            e.node = d.node;
+            e.node_gen = d.node_gen;
+            // The node now belongs to this entry.
+            core::mem::forget(d);
+            out[count] = handle(i, e.slot_gen);
+            count += 1;
+        }
+        // Used entries are no longer reserved.
+        self.slots.copy_within(count.., 0);
+        self.n -= count;
+        drop(entries);
+        (out, count)
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.table.entries.lock();
+        for &i in &self.slots[..self.n] {
+            entries[i] = Entry { slot_gen: entries[i].slot_gen.wrapping_add(1), ..EMPTY };
+        }
+    }
+}
+
+/// Is `i` or one of its ancestors being revoked?
+fn revoking_above(a: &Arena, mut i: u32) -> bool {
+    // At most MAX_DEPTH steps: depth only grows by one per derivation.
+    for _ in 0..=MAX_DEPTH as usize {
+        let Some(n) = a.node(i) else { return false };
+        if n.revoking > 0 {
+            return true;
+        }
+        if n.parent == NONE {
+            return false;
+        }
+        i = n.parent;
+    }
+    false
+}
+
+/// Free node `i` (if it still has generation `g`), moving its children up
+/// to its parent.
+fn close_node(i: u32, g: u32) -> Option<Freed> {
+    let mut a = ARENA.lock();
+    a.get(i, g)?;
+    let parent = a.node_mut(i).parent;
+    let mut c = a.node_mut(i).first_child;
+    a.node_mut(i).first_child = NONE;
+    while c != NONE {
+        let next = a.node_mut(c).next_sibling;
+        a.node_mut(c).parent = NONE;
+        a.node_mut(c).prev_sibling = NONE;
+        a.node_mut(c).next_sibling = NONE;
+        if parent != NONE {
+            a.link_child(parent, c);
+        }
+        c = next;
+    }
+    Some(a.free_leaf(i))
+}
+
+/// Free all descendants of node `i` (generation `g`), in batches.
+fn revoke_below(i: u32, g: u32) -> usize {
+    {
+        let mut a = ARENA.lock();
+        if a.get(i, g).is_none() {
+            return 0;
+        }
+        a.node_mut(i).revoking += 1;
+    }
+    let mut total = 0;
+    // One buffer for all batches (moving it would double the stack use).
+    let mut freed: [Option<Freed>; REVOKE_BATCH] = [const { None }; REVOKE_BATCH];
+    loop {
+        let mut n = 0;
+        let done = {
+            let mut a = ARENA.lock();
+            if a.get(i, g).is_none() {
+                // Closed meanwhile: its children moved up and are no longer
+                // below it. Nothing more to do.
+                true
+            } else {
+                while n < REVOKE_BATCH {
+                    let first = a.node_mut(i).first_child;
+                    if first == NONE {
+                        break;
+                    }
+                    // Down to a leaf (at most MAX_DEPTH steps), free it.
+                    let mut leaf = first;
+                    loop {
+                        let c = a.node_mut(leaf).first_child;
+                        if c == NONE {
+                            break;
+                        }
+                        leaf = c;
+                    }
+                    freed[n] = Some(a.free_leaf(leaf));
+                    n += 1;
+                }
+                let finished = a.node_mut(i).first_child == NONE;
+                if finished {
+                    a.node_mut(i).revoking -= 1;
+                }
+                finished
+            }
+        };
+        total += n;
+        // Objects, budgets and empty chunks are released outside the lock.
+        for f in freed.iter_mut() {
+            drop(f.take());
+        }
+        if done {
+            return total;
+        }
+        // Let interrupts and other CPUs in between batches.
+        core::hint::spin_loop();
+    }
+}
+
+/// Nodes in the arena right now (all processes).
+#[cfg(feature = "selftest")]
+pub fn live_nodes() -> usize {
+    ARENA.lock().live
+}
+
+/// Chunks allocated right now.
+#[cfg(feature = "selftest")]
+pub fn chunks() -> usize {
+    ARENA.lock().chunks.iter().filter(|c| c.is_some()).count()
+}
+
+// ---- Self-tests ----
+
+#[cfg(feature = "selftest")]
+fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
+    let e = Endpoint::create().ok_or(()).map_err(|_| CapError::NoMemory)?;
+    t.insert_root(Object::Endpoint(e), r, f)
+}
+
+#[cfg(feature = "selftest")]
+fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
+    match t.object(h, 0).ok()? {
+        Object::Endpoint(e) => Some(e.id),
+        Object::Notification(_) => None,
+    }
+}
+
+/// The rules of ADR-0023 from inside the kernel: rights only shrink, flags
+/// only restrict, unknown bits and stale handles are refused, revocation
+/// reaches every descendant and only those, close moves children up, the
+/// depth limit and the budget hold and one table's budget never limits
+/// another, and everything is given back (nodes, endpoints, chunks).
+#[cfg(feature = "selftest")]
+pub fn test_caps() -> bool {
+    use rights::*;
+    let base = (live_nodes(), live_endpoints(), chunks());
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::test::line(format_args!("caps fail={}", what));
+            ok = false;
+        }
+    };
+    {
+        let Ok(t) = Table::new() else { return false };
+        let all = SEND | RECEIVE | GRANT | REVOKE;
+        let Ok(e) = endpoint_root(&t, all, flags::TRANSFERABLE) else { return false };
+        // Rights and flags.
+        check("add_right", t.derive(e, SEND | READ, 0) == Err(CapError::Denied));
+        check("unknown_right", t.derive(e, 1 << 8, 0) == Err(CapError::InvalidArgument));
+        check("unknown_flag", t.derive(e, SEND, 1 << 2) == Err(CapError::InvalidArgument));
+        let c1 = t.derive(e, SEND, 0);
+        check("derive", c1.is_ok());
+        let c1 = c1.unwrap_or(0);
+        check("info", t.info(c1) == Ok(Info { kind: Kind::Endpoint, rights: SEND, flags: 0, depth: 1 }));
+        check("same_object", endpoint_id(&t, c1).is_some() && endpoint_id(&t, c1) == endpoint_id(&t, e));
+        check("add_transferable", t.derive(c1, SEND, flags::TRANSFERABLE) == Err(CapError::Denied));
+        let c2 = t.derive(c1, SEND, flags::ONCE).unwrap_or(0);
+        check("drop_once", t.derive(c2, SEND, 0) == Err(CapError::Denied));
+        check("object_rights", t.object(c1, RECEIVE).is_err());
+        // Handles.
+        check("handle_0", t.info(0) == Err(CapError::InvalidHandle));
+        check("handle_max", t.info(u32::MAX) == Err(CapError::InvalidHandle));
+        check("handle_gen", t.info(c1 ^ 0x1_0000) == Err(CapError::InvalidHandle));
+        // Revocation: needs REVOKE, frees the descendants only.
+        check("revoke_denied", t.revoke(c1) == Err(CapError::Denied));
+        check("revoke_count", t.revoke(e) == Ok(2));
+        check("revoked", t.info(c1) == Err(CapError::Revoked) && t.info(c2) == Err(CapError::Revoked));
+        check("revoked_derive", t.derive(c1, SEND, 0) == Err(CapError::Revoked));
+        check("root_alive", t.info(e).is_ok());
+        // A new node in the freed slot (same chunk) is not reachable through
+        // the stale entries.
+        let fresh = t.derive(e, SEND, 0).unwrap_or(0);
+        check("reuse_stale", t.info(fresh).is_ok() && t.info(c1) == Err(CapError::Revoked) && t.info(c2) == Err(CapError::Revoked));
+        let _ = t.close(fresh);
+        // Nothing can be derived below a node while it is being revoked
+        // (between batches the walk releases the lock).
+        {
+            let a = t.derive(e, SEND | REVOKE, 0).unwrap_or(0);
+            let b = t.derive(a, SEND, 0).unwrap_or(0);
+            let node = t.entries.lock()[split(a).0].node;
+            ARENA.lock().node_mut(node).revoking += 1;
+            check("revoking_below", t.derive(b, SEND, 0) == Err(CapError::Revoked) && t.derive(a, SEND, 0) == Err(CapError::Revoked));
+            check("revoking_beside", t.derive(e, SEND, 0).map(|h| t.close(h)) == Ok(Ok(())));
+            ARENA.lock().node_mut(node).revoking -= 1;
+            check("revoking_done", t.derive(b, SEND, 0).map(|h| t.close(h)) == Ok(Ok(())));
+            let _ = t.close(b);
+            let _ = t.close(a);
+        }
+        check("close_revoked", t.close(c1).is_ok() && t.close(c2).is_ok());
+        check("closed_stale", t.info(c1) == Err(CapError::InvalidHandle) && t.close(c1) == Err(CapError::InvalidHandle));
+        // Close moves the children up: they stay under e's revocation.
+        let a = t.derive(e, SEND | REVOKE, 0).unwrap_or(0);
+        let b = t.derive(a, SEND, 0).unwrap_or(0);
+        check("close_middle", t.close(a).is_ok() && t.info(b).is_ok());
+        check("reparented", t.revoke(e) == Ok(1) && t.info(b) == Err(CapError::Revoked));
+        let _ = t.close(b);
+        // Depth: MAX_DEPTH nodes in a chain, then NoMemory.
+        let mut h = e;
+        let mut n = 0;
+        while let Ok(c) = t.derive(h, all, 0) {
+            h = c;
+            n += 1;
+        }
+        check("depth", n == MAX_DEPTH as usize - 1 && t.derive(h, all, 0) == Err(CapError::NoMemory));
+        check("depth_revoke", t.revoke(e) == Ok(n));
+        // Close the (revoked) chain handles.
+        for i in 1..TABLE_SLOTS {
+            let g = t.entries.lock()[i];
+            if g.used && handle(i, g.slot_gen) != e {
+                let _ = t.close(handle(i, g.slot_gen));
+            }
+        }
+        check("chain_closed", t.handles() == 1 && t.budget_used() == 1);
+        // A wide tree, more than one revocation batch and one chunk.
+        let mut wide = 0;
+        for i in 0..200u32 {
+            let parent = if i % 3 == 0 { e } else { h };
+            match t.derive(parent, SEND | REVOKE, 0) {
+                Ok(c) => {
+                    h = c;
+                    wide += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        check("wide", wide == 200 && t.budget_used() == 201);
+        check("wide_revoke", t.revoke(e) == Ok(200) && t.budget_used() == 1);
+        // A second table: own budget, unaffected by a full first one.
+        let Ok(t2) = Table::new() else { return false };
+        for i in 1..TABLE_SLOTS {
+            let g = t.entries.lock()[i];
+            if g.used && handle(i, g.slot_gen) != e {
+                let _ = t.close(handle(i, g.slot_gen));
+            }
+        }
+        let mut made = 1;
+        while endpoint_root(&t, SEND, 0).is_ok() {
+            made += 1;
+        }
+        check("budget_full", made == BUDGET && endpoint_root(&t, SEND, 0) == Err(CapError::NoMemory));
+        check("budget_other", endpoint_root(&t2, SEND, 0).is_ok() && t2.budget_used() == 1);
+        // Generations: a stale entry never matches a reused node, also after
+        // its chunk was given back and a new one took the slot.
+        let (node, old_gen) = {
+            let x = t.entries.lock()[split(e).0];
+            (x.node, x.node_gen)
+        };
+        drop(t2);
+        drop(t);
+        check("chunks_back", chunks() == base.2);
+        let Ok(t3) = Table::new() else { return false };
+        let mut reused = false;
+        for _ in 0..BUDGET {
+            if endpoint_root(&t3, SEND, 0).is_err() {
+                break;
+            }
+            let a = ARENA.lock();
+            if let Some(n) = a.node(node)
+                && n.object.is_some()
+            {
+                reused = true;
+                check("stale_gen", n.generation > old_gen && a.get(node, old_gen).is_none());
+                break;
+            }
+        }
+        check("node_reused", reused);
+    }
+    check("leaks", (live_nodes(), live_endpoints(), chunks()) == base);
+    ok
+}
+
+/// Derivation from several CPUs while the root is revoked over and over:
+/// no lost or doubled node (counts and budgets add up), no deadlock.
+/// `cap list` (0.5 step 4): what `Table::list` reports is exactly the table:
+/// kind, object number, rights, flags, depth and origin, also after a
+/// transfer (origin kept), a revocation (shown as revoked) and for a
+/// reservation in progress (not shown).
+#[cfg(feature = "selftest")]
+pub fn test_cap_list() -> bool {
+    let mut ok = true;
+    {
+        let (Ok(a), Ok(b)) = (Table::with_owner(42), Table::with_owner(7)) else { return false };
+        let (Some(e), Some(n)) = (Endpoint::create(), crate::ipc::Notification::create()) else { return false };
+        let (eid, nid) = (e.id, n.id);
+        let all = rights::SEND | rights::RECEIVE | rights::GRANT | rights::REVOKE;
+        let Ok(root) = a.insert_root(Object::Endpoint(e), all, flags::TRANSFERABLE) else { return false };
+        let Ok(child) = a.derive(root, rights::SEND, flags::TRANSFERABLE) else { return false };
+        let Ok(note) = b.insert_root(Object::Notification(n), rights::SEND, 0) else { return false };
+        let cap = |kind, object, rights, flags, depth, origin| Some(ListedCap { kind, object, rights, flags, depth, origin });
+        ok &= a.list() == Ok(alloc::vec![
+            Listed { handle: root, cap: cap(Kind::Endpoint, eid, all, flags::TRANSFERABLE, 0, 42) },
+            Listed { handle: child, cap: cap(Kind::Endpoint, eid, rights::SEND, flags::TRANSFERABLE, 1, 42) },
+        ]);
+        ok &= b.list() == Ok(alloc::vec![Listed { handle: note, cap: cap(Kind::Notification, nid, rights::SEND, 0, 0, 7) }]);
+        // A reservation in progress is not a capability yet.
+        let Ok(slots) = b.reserve(1) else { return false };
+        ok &= b.list().map(|l| l.len()) == Ok(1);
+        // Moved to `b`: the origin stays the process that derived it.
+        let Ok(caps) = a.detach(&[child]) else { return false };
+        let (handles, moved) = slots.attach(caps);
+        ok &= moved == 1;
+        let listed_b = b.list();
+        ok &= listed_b.as_ref().map(|l| l.len()) == Ok(2);
+        ok &= listed_b.as_ref().ok().and_then(|l| l.iter().find(|x| x.handle == handles[0]).copied())
+            == Some(Listed { handle: handles[0], cap: cap(Kind::Endpoint, eid, rights::SEND, flags::TRANSFERABLE, 1, 42) });
+        ok &= a.list().map(|l| l.len()) == Ok(1);
+        // Revoked: still listed (the handle exists until closed), as revoked.
+        ok &= a.revoke(root) == Ok(1);
+        ok &= b.list().ok().and_then(|l| l.iter().find(|x| x.handle == handles[0]).copied()) == Some(Listed { handle: handles[0], cap: None });
+        ok &= b.close(handles[0]).is_ok() && b.list().map(|l| l.len()) == Ok(1);
+        // Object numbers are small counters, never addresses (KASLR).
+        ok &= eid < 1 << 32 && nid < 1 << 32;
+        a.close_all();
+        b.close_all();
+        ok &= a.list() == Ok(alloc::vec![]) && b.list() == Ok(alloc::vec![]);
+    }
+    ok
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_caps_smp() -> bool {
+    use alloc::vec::Vec;
+    use core::sync::atomic::AtomicBool;
+    let threads = crate::sched::list().len();
+    let base = (live_nodes(), live_endpoints());
+    let Ok(t) = Table::new() else { return false };
+    let Ok(t) = crate::mm::tryarc::TryArc::new(t) else { return false };
+    let Ok(e) = endpoint_root(&t, rights::SEND | rights::REVOKE, 0) else { return false };
+    static STOP: AtomicBool = AtomicBool::new(false);
+    STOP.store(false, Ordering::Release);
+    // At least two workers, also on one core (then preemption interleaves).
+    let online = crate::arch::smp::online_count().max(1);
+    let mut spawned = Vec::new();
+    for worker in 0..online.clamp(2, 8) {
+        let cpu = worker % online;
+        let t = t.clone();
+        // Each worker derives, derives below that, and closes, until told
+        // to stop; revoked handles are closed too.
+        let r = crate::sched::spawn_on(cpu, "caps-smp", move || {
+            while !STOP.load(Ordering::Acquire) {
+                if let Ok(c) = t.derive(e, rights::SEND | rights::REVOKE, 0) {
+                    let d = t.derive(c, rights::SEND, 0);
+                    if worker % 2 == 0 {
+                        let _ = t.close(c);
+                    }
+                    if let Ok(d) = d {
+                        let _ = t.close(d);
+                    }
+                    if worker % 2 == 1 {
+                        let _ = t.close(c);
+                    }
+                }
+                core::hint::spin_loop();
+            }
+        });
+        spawned.push(r.is_ok());
+    }
+    let mut revoked = 0;
+    let deadline = crate::sched::deadline_after_ms(300);
+    while crate::time::ticks() < deadline {
+        revoked += t.revoke(e).unwrap_or(0);
+        crate::sched::yield_now();
+    }
+    STOP.store(true, Ordering::Release);
+    let joined = crate::sched::wait_threads(threads, 5000);
+    let rest = t.revoke(e);
+    let good = joined && spawned.iter().all(|&s| s) && rest.is_ok() && t.budget_used() == 1 && t.handles() == 1;
+    if !good {
+        crate::test::line(format_args!("caps_smp joined={} rest={:?} used={} handles={} revoked={}", joined, rest, t.budget_used(), t.handles(), revoked));
+    }
+    drop(t);
+    good && (live_nodes(), live_endpoints()) == base
+}

@@ -57,13 +57,67 @@ impl ExitStatus {
     }
 }
 
+/// Which ABI the process's syscalls follow (ADR-0017 requirement 1). Set
+/// when the process is created and never changed. The personality never
+/// changes which capabilities the process has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Personality {
+    /// The native ABI (docs/ABI.md).
+    Native = 0,
+    /// Reserved for Linux. 0.4 has no Linux table: every syscall returns
+    /// `NOT_SUPPORTED`, never a native call.
+    Linux = 1,
+}
+
+impl Personality {
+    /// From a number (e.g. from a program file or a command). An unknown
+    /// value gives `NotSupported`, and no process is created.
+    pub fn from_raw(raw: u32) -> Result<Personality, SpawnError> {
+        match raw {
+            0 => Ok(Personality::Native),
+            1 => Ok(Personality::Linux),
+            _ => Err(SpawnError::NotSupported),
+        }
+    }
+}
+
+/// The personality of the thread running on each CPU, set by the scheduler
+/// before every switch to a user thread (`set_current_personality`), so the
+/// syscall path needs no scheduler lock. Kernel threads make no syscalls, so
+/// the value is left as it is while a kernel thread runs.
+static CURRENT_PERSONALITY: [core::sync::atomic::AtomicU8; crate::sync::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU8::new(Personality::Native as u8) }; crate::sync::MAX_CPUS];
+
+/// The scheduler, under its lock: CPU `cpu` is about to run a thread of a
+/// process with personality `p`.
+pub fn set_current_personality(cpu: usize, p: Personality) {
+    if let Some(slot) = CURRENT_PERSONALITY.get(cpu) {
+        slot.store(p as u8, Ordering::Relaxed);
+    }
+}
+
+/// The personality of the user thread making a syscall on this CPU.
+pub fn current_personality() -> Option<Personality> {
+    let raw = CURRENT_PERSONALITY.get(crate::arch::cpu_index())?.load(Ordering::Relaxed);
+    Personality::from_raw(raw as u32).ok()
+}
+
 pub struct Process {
     pub id: u64,
+    /// The name it was started with (the first thread's name).
+    name: &'static str,
+    personality: Personality,
     space: Arc<AddressSpace>,
     status: AtomicU64,
     /// Trådar som inte avslutats än. Processen är slut när status är satt
     /// och den här är 0.
     threads: AtomicU32,
+    /// The process's capabilities (0.5, ADR-0023). Closed when the last
+    /// thread ends, not when the last `Arc` goes (the shell may hold one).
+    caps: crate::cap::Table,
+    /// Calls this process received and has not answered (IPC).
+    ipc: crate::ipc::Pending,
 }
 
 /// Högst så många trådar per process.
@@ -74,6 +128,23 @@ pub const MAX_PAGES_PER_PROCESS: u64 = 16 * 1024;
 pub const MAX_MAP_PAGES: u64 = 4096;
 
 impl Process {
+    /// The personality the process was created with (never changes).
+    pub fn personality(&self) -> Personality {
+        self.personality
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn caps(&self) -> &crate::cap::Table {
+        &self.caps
+    }
+
+    pub fn ipc(&self) -> &crate::ipc::Pending {
+        &self.ipc
+    }
+
     pub fn space(&self) -> &Arc<AddressSpace> {
         &self.space
     }
@@ -115,10 +186,15 @@ impl Process {
             // nedräkningen nedan.
             if n == 1 {
                 self.finish(ExitStatus::Exited(0));
+                // No thread is left to use them. Before the count reaches
+                // 0, so whoever waits for the process sees them gone.
+                // Callers waiting for this process's replies get PEER_DEAD.
+                self.ipc.fail_all();
+                self.caps.close_all();
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
             // hellre än att räkna runt.
-            let next = n.checked_sub(1).expect("process: trådräknaren redan 0");
+            let next = n.checked_sub(1).expect("process: thread counter already 0");
             match self.threads.compare_exchange(n, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return n == 1,
                 Err(now) => n = now,
@@ -130,7 +206,10 @@ impl Process {
     /// trådar ser statusen och avslutas vid nästa systemanrop eller avbrott
     /// i användarläge (`check_killed`).
     fn finish(&self, s: ExitStatus) {
-        let _ = self.status.compare_exchange(0, s.encode(), Ordering::AcqRel, Ordering::Acquire);
+        if self.status.compare_exchange(0, s.encode(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            // Threads blocked in the kernel (IPC) must notice and leave.
+            crate::sched::wake_process(self);
+        }
     }
 }
 
@@ -162,6 +241,8 @@ pub enum SpawnError {
     TooLarge,
     /// Ingångspunkten ligger inte i ett körbart segment (DOS-028).
     BadEntry,
+    /// Unknown personality (ADR-0017 requirement 1).
+    NotSupported,
     Thread(crate::sched::SpawnError),
 }
 
@@ -235,7 +316,21 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// innan något allokeras. Sidorna fylls via HHDM innan de mappas, så
 /// användarkod är aldrig skrivbar i användarrymden (W^X; HHDM-aliaset är
 /// bara kärnans, se docs/MEMORY.md). Vid fel släpps allt som hunnit skapas.
-pub fn spawn(name: &'static str, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
+pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
+    spawn_with(name, personality, segments, entry, cpu, &|_| Ok(0))
+}
+
+/// Like `spawn`, but `init` runs on the new process before its first thread
+/// starts (e.g. to give it capabilities) and returns the first thread's
+/// argument (`rdi`).
+pub fn spawn_with(
+    name: &'static str,
+    personality: Personality,
+    segments: &[Segment],
+    entry: u64,
+    cpu: Option<usize>,
+    init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
+) -> Result<Arc<Process>, SpawnError> {
     check_image(segments, entry)?;
     let space = AddressSpace::new().map_err(SpawnError::Map)?;
     for s in segments {
@@ -262,8 +357,10 @@ pub fn spawn(name: &'static str, segments: &[Segment], entry: u64, cpu: Option<u
         })?;
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let p = Arc::new(Process { id, space, status: AtomicU64::new(0), threads: AtomicU32::new(1) });
-    crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, 0), start).map_err(SpawnError::Thread)?;
+    let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), caps, ipc: crate::ipc::Pending::new() });
+    let arg = init(&p)?;
+    crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
 }
 

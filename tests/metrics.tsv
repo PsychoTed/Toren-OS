@@ -1,7 +1,7 @@
-# Kärnans resursmått per PR eller version (se tests/metrics.py och docs/TESTING.md).
-# commit: mätt på den commiten; "+" = med ändringar i kärnan som checkades in i samma PR.
-# Rader före 0.3 steg 6 är återskapade: varje merge-commit byggd och testad i efterhand.
-datum	etikett	commit	kernel_kib	text_kib	rodata_kib	data_kib	bss_kib	ram_used_kib	heap_kib	ram_per_cpu_kib	ram_per_thread_b
+# Kernel resource metrics per PR or version (see tests/metrics.py and docs/TESTING.md).
+# commit: measured on that commit; "+" = with kernel changes committed in the same PR.
+# Rows before 0.3 step 6 are reconstructed: each merge commit built and tested afterwards.
+date	label	commit	kernel_kib	text_kib	rodata_kib	data_kib	bss_kib	ram_used_kib	heap_kib	ram_per_cpu_kib	ram_per_thread_b	kernel_selftest_kib
 2026-12-08	v0.2.1	9c4a6cd	336	61	53	193	9	-	-	-	-
 2026-12-09	PR #7	e1ab533	344	64	56	195	9	1252	1024	-	-
 2026-12-09	PR #8	94efe4d	364	80	56	195	14	1248	1024	-	-
@@ -25,3 +25,7 @@ datum	etikett	commit	kernel_kib	text_kib	rodata_kib	data_kib	bss_kib	ram_used_ki
 2026-12-09	PR #42	8e64ce3	288	164	69	14	16	1308	1024	64	16896
 2026-12-09	PR #46	a5bf81f+	292	167	69	14	16	1308	1024	65	16896
 2026-12-09	PR #49	13b319f+	292	168	69	14	16	1304	1024	66	16896
+2026-12-10	PR #58	9b91f1c+	296	169	69	15	16	1304	1024	66	16896
+2026-12-10	PR #60	b8c7a54+	304	171	70	15	17	1304	1024	65	16896
+2026-12-10	PR #63	b497c38+	316	181	72	15	17	1304	1024	66	16896
+2026-12-10	v0.4	907af75+	316	181	72	15	17	1304	1024	65	16896

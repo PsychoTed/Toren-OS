@@ -454,7 +454,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         VmcsGuestNW::RSP.read().unwrap()
     }
 
-    /// Translate guest virtual addr to linear addr    
+    /// Translate guest virtual addr to linear addr
     pub fn gla2gva(&self, guest_rip: X86GuestVirtAddr) -> X86GuestVirtAddr {
         let cpu_mode = self.get_cpu_mode();
         let seg_base = if cpu_mode == VmCpuMode::Mode64 {

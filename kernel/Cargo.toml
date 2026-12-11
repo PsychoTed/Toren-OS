@@ -1,8 +1,8 @@
 [package]
 name = "kernel"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "Disruption OS kernel"
+description = "Toren OS kernel"
 license = "MIT OR Apache-2.0"
 
 [[bin]]
@@ -11,6 +11,10 @@ test = false
 bench = false
 
 [features]
+# The self-tests (`selftest` in the shell, `test=selftest` on the boot line).
+# On in every test build (`make test`), off in the release kernel and the ISO
+# (`make`): see docs/TESTING.md, "Two kernels".
+selftest = []
 hypervisor = ["dep:x86_vcpu", "dep:x86_vlapic"]
 
 [dependencies]

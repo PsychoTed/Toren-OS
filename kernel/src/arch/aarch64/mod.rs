@@ -49,6 +49,8 @@ pub mod smp {
         1
     }
     pub fn ap_in_scheduler() {}
+    /// One core: nothing to wake.
+    pub fn kick(_cpu: usize) {}
     /// Stomme: en kärna, inget att stoppa.
     pub fn stop_other_cpus() -> (u32, u32) {
         (0, 0)
@@ -58,6 +60,9 @@ pub mod smp {
     }
     pub fn delay_ms(_ms: u64) {}
     pub fn tlb_shootdown(_start: u64, _pages: u64) {}
+    pub fn shootdowns() -> u64 {
+        0
+    }
     pub fn shootdown_timeout_mask() -> u64 {
         0
     }
@@ -70,9 +75,10 @@ pub mod smp {
     pub fn bootloader_memory_unused() -> bool {
         true
     }
-    pub const IRQ_KINDS: [&str; 5] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious"];
-    pub fn cpus() -> impl Iterator<Item = (usize, [u64; 5])> {
-        core::iter::once((0, [0; 5]))
+    pub const IRQ_KINDS: [&str; 6] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious", "resched_ipi"];
+    pub const IRQ_RESCHED: usize = 5;
+    pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
+        core::iter::once((0, [0; IRQ_KINDS.len()]))
     }
 }
 
@@ -103,13 +109,16 @@ pub fn monotonic_ns() -> u64 {
 /// Stomme: inget användarläge på aarch64 än.
 pub fn set_kernel_stack(_top: u64) {}
 
+/// Stub: the thread pointer (TPIDR_EL0) comes with the aarch64 port.
+pub fn set_user_tls(_fs: u64, _gs: u64) {}
+
 pub mod user {
     /// Stomme: användarläge (EL0) kommer med aarch64-porten.
     ///
     /// # Safety
     /// Samma kontrakt som på x86_64.
     pub unsafe fn enter(_entry: u64, _stack: u64, _arg: u64) -> ! {
-        unimplemented!("aarch64-användarläge")
+        unimplemented!("aarch64 user mode")
     }
     pub fn user_irqs() -> u64 {
         0
@@ -191,7 +200,7 @@ pub mod paging {
     use crate::mm::{MapError, MapFlags};
 
     pub fn init() {
-        unimplemented!("aarch64-sidtabeller")
+        unimplemented!("aarch64 page tables")
     }
     pub fn map(_virt: u64, _phys: u64, _size: u64, _flags: MapFlags) -> Result<(), MapError> {
         unimplemented!()
@@ -244,6 +253,12 @@ pub mod paging {
         }
         pub fn unmap(&mut self, _virt: u64) -> Option<u64> {
             None
+        }
+        pub fn table_pages(&self) -> u64 {
+            0
+        }
+        pub fn tables_needed(&self, _virt: u64, _pages: u64) -> u64 {
+            0
         }
         pub fn translate(&self, _virt: u64) -> Option<(u64, u64)> {
             None

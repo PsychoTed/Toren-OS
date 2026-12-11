@@ -10,7 +10,7 @@ use crate::{OS_NAME, OS_VERSION, cprint, fs, limine, print, println};
 
 const LINE_MAX: usize = 200;
 const HISTORY: usize = 16;
-const PROMPT: &str = "disruption:/> ";
+const PROMPT: &str = "toren:/> ";
 
 enum Usage {
     None,
@@ -52,6 +52,8 @@ static COMMANDS: &[Command] = &[
     Command { names: &["acpi"], usage: Usage::None, help: Msg::HelpAcpi, run: cmd_acpi, json: Some(json_acpi) },
     Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest, json: Some(json_selftest) },
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
+    Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
+    Command { names: &["cap"], usage: Usage::Lit("list [pid]"), help: Msg::HelpCap, run: cmd_cap, json: Some(json_cap) },
     Command { names: &["irq", "interrupts"], usage: Usage::None, help: Msg::HelpIrq, run: cmd_irq, json: Some(json_irq) },
     Command { names: &["stress"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpStress, run: cmd_stress, json: Some(json_stress) },
     Command { names: &["log", "dmesg"], usage: Usage::None, help: Msg::HelpLog, run: cmd_log, json: Some(json_log) },
@@ -143,16 +145,62 @@ fn replace_line(line: &mut Line, new: &Line) {
     print!("{}", line.as_str());
 }
 
+/// Characters of the prompt and the line being edited that are on screen,
+/// 0 when the shell is not waiting at the prompt. Output from a program that
+/// runs in the background (`debug_write`) erases them first and the shell
+/// draws them again afterwards, so program output and the prompt never end
+/// up mixed on one line.
+static SHOWN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Set when background output erased the prompt: draw it again.
+static REDRAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the last background output ended a line.
+static OUTPUT_ENDED_LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Called before a program's output is printed on the console: if the
+/// shell is at the prompt, erase the prompt and the line (redrawn by
+/// `read_line` when it next wakes). Cosmetic only: a race with typing can
+/// at worst leave a stray character on screen.
+pub fn before_program_output() {
+    use core::sync::atomic::Ordering;
+    let n = SHOWN.swap(0, Ordering::AcqRel);
+    if n > 0 {
+        erase(n);
+        REDRAW.store(true, Ordering::Release);
+    }
+}
+
+/// Called after a program's output is printed.
+pub fn after_program_output(text: &str) {
+    use core::sync::atomic::Ordering;
+    if !text.is_empty() {
+        OUTPUT_ENDED_LINE.store(text.ends_with('\n'), Ordering::Release);
+    }
+}
+
+fn shown(line: &Line) {
+    SHOWN.store(PROMPT.chars().count() + line.chars(), core::sync::atomic::Ordering::Release);
+}
+
 fn read_line() -> Line {
+    use core::sync::atomic::Ordering;
     let mut line = Line::EMPTY;
     let mut hist_pos = HIST.lock().count;
     loop {
+        if REDRAW.swap(false, Ordering::AcqRel) {
+            if !OUTPUT_ENDED_LINE.swap(true, Ordering::AcqRel) {
+                println!();
+            }
+            prompt();
+            print!("{}", line.as_str());
+        }
+        shown(&line);
         let Some(key) = arch::poll_input() else {
             crate::sched::wait(); // sov tills en tangent eller timern väcker oss (andra trådar kör under tiden)
             continue;
         };
         match key {
             Key::Enter => {
+                SHOWN.store(0, Ordering::Release);
                 println!();
                 return line;
             }
@@ -168,6 +216,7 @@ fn read_line() -> Line {
             }
             Key::Tab => complete(&mut line),
             Key::CtrlC => {
+                SHOWN.store(0, Ordering::Release);
                 cprint!(Color::Dim, "^C");
                 println!();
                 return Line::EMPTY;
@@ -777,6 +826,10 @@ fn cmd_acpi(_: &str) {
 }
 
 fn cmd_selftest(_: &str) {
+    if !crate::selftest::BUILT_IN {
+        cprint!(Color::Yellow, "{}\n", t(Msg::SelftestNotBuilt));
+        return;
+    }
     let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
         label(t(test.name), 56);
         if ok {
@@ -1085,32 +1138,70 @@ fn json_selftest(_: &str) {
         let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
             j.begin_obj().field_str("id", test.id).field_bool("ok", ok).end_obj();
         });
-        j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64).end_obj();
+        j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64);
+        j.field_bool("built_in", crate::selftest::BUILT_IN).end_obj();
     });
 }
 
 // ---- Trådar ----
 
+/// Stable name of a personality (used in `--json` too; never translated).
+fn personality_code(p: crate::process::Personality) -> &'static str {
+    match p {
+        crate::process::Personality::Native => "native",
+        crate::process::Personality::Linux => "linux",
+    }
+}
+
 fn cmd_ps(_: &str) {
+    let procs = crate::sched::processes();
+    if !procs.is_empty() {
+        cprint!(Color::Dim, "{:>4}  {:<12} {:<7} {:>7} {:>9}\n", "PID", t(Msg::PsName), "ABI", t(Msg::PsThreadCount), t(Msg::PsMemory));
+        for p in &procs {
+            println!("{:>4}  {:<12} {:<7} {:>7} {:>5} KiB", p.id, p.name(), personality_code(p.personality()), p.threads(), (p.space().pages() + p.space().table_pages()) * 4);
+        }
+        println!();
+    }
     let threads = crate::sched::list();
-    cprint!(Color::Dim, "{:>4}  {:<12} {:<10} {:>4} {:>9} {:>7}\n", "ID", t(Msg::PsName), t(Msg::PsState), "CPU#", t(Msg::PsCpu), t(Msg::PsStack));
+    cprint!(Color::Dim, "{:>4} {:>4}  {:<12} {:<10} {:>4} {:>9} {:>7}\n", "ID", "PID", t(Msg::PsName), t(Msg::PsState), "CPU#", t(Msg::PsCpu), t(Msg::PsStack));
     for th in &threads {
         let ms = th.ticks * 1000 / crate::time::HZ;
         println!(
-            "{:>4}  {:<12} {:<10} {:>4} {:>6}.{:02} {:>3} KiB",
-            th.id, th.name, th.state.code(), th.cpu, ms / 1000, (ms % 1000) / 10, th.stack_kib
+            "{:>4} {:>4}  {:<12} {:<10} {:>4} {:>6}.{:02} {:>3} KiB",
+            th.id, th.pid, th.name, th.state.code(), th.cpu, ms / 1000, (ms % 1000) / 10, th.stack_kib
         );
     }
-    cprint!(Color::Dim, "{} {}, {} {}\n", threads.len(), t(Msg::PsThreads), crate::sched::switches(), t(Msg::PsSwitches));
+    cprint!(
+        Color::Dim,
+        "{} {}, {} {}, {} {}\n",
+        procs.len(),
+        t(Msg::PsProcesses),
+        threads.len(),
+        t(Msg::PsThreads),
+        crate::sched::switches(),
+        t(Msg::PsSwitches)
+    );
 }
 
 fn json_ps(_: &str) {
+    let procs = crate::sched::processes();
     let threads = crate::sched::list();
     crate::json::print(&mut |j| {
-        j.begin_obj().key("threads").begin_arr();
+        j.begin_obj().key("processes").begin_arr();
+        for p in &procs {
+            j.begin_obj()
+                .field_u64("pid", p.id)
+                .field_str("name", p.name())
+                .field_str("personality", personality_code(p.personality()))
+                .field_u64("threads", p.threads() as u64)
+                .field_u64("memory_kib", (p.space().pages() + p.space().table_pages()) * 4)
+                .end_obj();
+        }
+        j.end_arr().key("threads").begin_arr();
         for th in &threads {
             j.begin_obj()
                 .field_u64("id", th.id)
+                .field_u64("pid", th.pid)
                 .field_str("name", th.name)
                 .field_str("state", th.state.code())
                 .field_u64("cpu", th.cpu as u64)
@@ -1119,5 +1210,220 @@ fn json_ps(_: &str) {
                 .end_obj();
         }
         j.end_arr().field_u64("switches", crate::sched::switches()).end_obj();
+    });
+}
+
+// ---- Capabilities ----
+
+/// `cap list [pid]`: the processes to show, or `Err` with a message.
+fn cap_processes(args: &str) -> Result<alloc::vec::Vec<alloc::sync::Arc<crate::process::Process>>, &'static str> {
+    let mut words = args.split_whitespace();
+    if words.next() != Some("list") {
+        return Err("usage");
+    }
+    let procs = crate::sched::processes();
+    match words.next() {
+        None => Ok(procs),
+        Some(w) => {
+            let pid: u64 = w.parse().map_err(|_| "usage")?;
+            if words.next().is_some() {
+                return Err("usage");
+            }
+            let one: alloc::vec::Vec<_> = procs.into_iter().filter(|p| p.id == pid).collect();
+            if one.is_empty() { Err("no_process") } else { Ok(one) }
+        }
+    }
+}
+
+/// Names of the set bits, comma-separated, or "-".
+fn bit_names(bits: u32, names: &[(u32, &'static str)]) -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    for &(b, n) in names {
+        if bits & b != 0 {
+            if !s.is_empty() {
+                s.push(',');
+            }
+            s.push_str(n);
+        }
+    }
+    if s.is_empty() {
+        s.push('-');
+    }
+    s
+}
+
+fn cmd_cap(args: &str) {
+    let procs = match cap_processes(args) {
+        Ok(p) => p,
+        Err("no_process") => {
+            cprint!(Color::Red, "{} {}\n", t(Msg::CapNoProcess), args.trim_start_matches("list").trim());
+            return;
+        }
+        Err(_) => {
+            println!("{} cap list [pid]", t(Msg::Usage));
+            return;
+        }
+    };
+    for p in &procs {
+        let table = p.caps();
+        cprint!(Color::Cyan, "PID {}  {}", p.id, p.name());
+        cprint!(Color::Dim, "  {} {} {}\n", table.budget_used(), t(Msg::CapBudget), crate::cap::BUDGET);
+        let Ok(list) = table.list() else {
+            cprint!(Color::Red, "{}\n", t(Msg::CapListNoMemory));
+            continue;
+        };
+        if list.is_empty() {
+            cprint!(Color::Dim, "  {}\n", t(Msg::CapNone));
+            continue;
+        }
+        cprint!(Color::Dim, "  {:<10} {:<13} {:>6}  {:<22} {:<18} {:>5}  {}\n", "HANDLE", t(Msg::CapKind), t(Msg::CapObject), t(Msg::CapRights), t(Msg::CapFlags), t(Msg::CapDepth), t(Msg::CapOrigin));
+        for l in &list {
+            match l.cap {
+                None => cprint!(Color::Yellow, "  {:<#10x} {}\n", l.handle, t(Msg::CapRevoked)),
+                Some(c) => {
+                    print!(
+                        "  {:<#10x} {:<13} {:>6}  {:<22} {:<18} {:>5}  ",
+                        l.handle,
+                        c.kind.code(),
+                        c.object,
+                        bit_names(c.rights, &crate::cap::RIGHT_NAMES),
+                        bit_names(c.flags, &crate::cap::FLAG_NAMES),
+                        c.depth
+                    );
+                    if c.origin == 0 { println!("{}", t(Msg::CapKernel)) } else { println!("PID {}", c.origin) }
+                }
+            }
+        }
+    }
+    if procs.is_empty() {
+        cprint!(Color::Dim, "{}\n", t(Msg::CapNone));
+    }
+}
+
+fn json_cap(args: &str) {
+    let procs = cap_processes(args);
+    crate::json::print(&mut |j| {
+        let procs = match &procs {
+            Ok(p) => p,
+            Err(e) => {
+                j.begin_obj().field_bool("ok", false).field_str("error", e).end_obj();
+                return;
+            }
+        };
+        j.begin_obj().field_bool("ok", true).key("processes").begin_arr();
+        for p in procs {
+            let table = p.caps();
+            j.begin_obj()
+                .field_u64("pid", p.id)
+                .field_str("name", p.name())
+                .field_u64("budget_used", table.budget_used() as u64)
+                .field_u64("budget_max", crate::cap::BUDGET as u64);
+            match table.list() {
+                Err(_) => {
+                    j.field_str("error", "no_memory");
+                }
+                Ok(list) => {
+                    j.key("caps").begin_arr();
+                    for l in &list {
+                        j.begin_obj().field_u64("handle", l.handle as u64).field_bool("revoked", l.cap.is_none());
+                        if let Some(c) = l.cap {
+                            j.field_str("kind", c.kind.code()).field_u64("object", c.object).key("rights").begin_arr();
+                            for (b, n) in crate::cap::RIGHT_NAMES {
+                                if c.rights & b != 0 {
+                                    j.str(n);
+                                }
+                            }
+                            j.end_arr().key("flags").begin_arr();
+                            for (b, n) in crate::cap::FLAG_NAMES {
+                                if c.flags & b != 0 {
+                                    j.str(n);
+                                }
+                            }
+                            // 0 = created by the kernel.
+                            j.end_arr().field_u64("depth", c.depth as u64).field_u64("origin_pid", c.origin);
+                        }
+                        j.end_obj();
+                    }
+                    j.end_arr();
+                }
+            }
+            j.end_obj();
+        }
+        j.end_arr().end_obj();
+    });
+}
+
+// ---- Programs ----
+
+fn list_programs() {
+    cprint!(Color::Dim, "{}:\n", t(Msg::RunPrograms));
+    for p in crate::programs::PROGRAMS {
+        println!("  {:<10} {}", p.name, t(p.help));
+    }
+}
+
+/// `run <program>`: start a built-in program as a new process and return at
+/// once. Its output (`debug_write`) appears on the console as it runs; `ps`
+/// shows it while it lives.
+fn cmd_run(args: &str) {
+    if args.is_empty() {
+        println!("{} run {}", t(Msg::Usage), t(Msg::ArgProgram));
+        list_programs();
+        return;
+    }
+    let Some(program) = crate::programs::find(args) else {
+        cprint!(Color::Red, "{}: {}\n", t(Msg::RunUnknown), args);
+        list_programs();
+        return;
+    };
+    match crate::programs::start(program) {
+        Ok(p) => println!("{} {} ({})", t(Msg::RunStarted), p.id, program.name),
+        Err(e) => cprint!(Color::Red, "{}: {:?}\n", t(Msg::RunFailed), e),
+    }
+}
+
+/// How long `run --json` waits for the program to end.
+const RUN_JSON_WAIT_MS: u64 = 10_000;
+
+/// `run <program> --json`: start the program, wait for it to end (at most
+/// `RUN_JSON_WAIT_MS`) and return its status and its output as one object,
+/// so a script gets the result instead of text mixed into the console.
+fn json_run(args: &str) {
+    let Some(program) = crate::programs::find(args) else {
+        crate::json::print(&mut |j| {
+            j.begin_obj().field_bool("ok", false).field_str("error", "unknown_program").key("programs").begin_arr();
+            for p in crate::programs::PROGRAMS {
+                j.str(p.name);
+            }
+            j.end_arr().end_obj();
+        });
+        return;
+    };
+    let mut started = None;
+    let output = crate::syscall::capture_debug_write(|| {
+        started = Some(crate::programs::start(program).map(|p| {
+            let status = p.wait(RUN_JSON_WAIT_MS);
+            (p.id, status)
+        }));
+    });
+    let output = alloc::string::String::from_utf8_lossy(&output);
+    crate::json::print(&mut |j| {
+        j.begin_obj();
+        match &started {
+            Some(Ok((pid, status))) => {
+                j.field_bool("ok", true).field_u64("pid", *pid).field_str("program", program.name);
+                match status {
+                    None => j.field_str("status", "running"),
+                    Some(crate::process::ExitStatus::Exited(c)) => j.field_str("status", "exited").field_u64("code", *c as u64),
+                    Some(crate::process::ExitStatus::Faulted(v)) => j.field_str("status", "faulted").field_u64("vector", *v as u64),
+                    Some(crate::process::ExitStatus::BadReturnAddress) => j.field_str("status", "bad_return_address"),
+                };
+                j.field_str("output", &output);
+            }
+            _ => {
+                j.field_bool("ok", false).field_str("error", "spawn_failed");
+            }
+        }
+        j.end_obj();
     });
 }

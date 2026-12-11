@@ -56,7 +56,7 @@ pub enum StackError {
 
 /// En kärnstack. Ägs av exakt en ägare och går inte att kopiera. Lämnas
 /// tillbaka med `free` (som tar ägarskapet) eller görs permanent med `leak`.
-#[must_use = "en stack som tappas utan free läcker sin plats"]
+#[must_use = "a stack dropped without free leaks its slot"]
 pub struct KernelStack {
     slot: u16,
     pages: u16,
@@ -114,6 +114,7 @@ fn slot_addr(slot: usize) -> u64 {
 static FAIL_AT: AtomicU64 = AtomicU64::new(0);
 
 /// Bara för självtest: låt den `n`:te sidan i nästa `alloc` misslyckas.
+#[cfg(feature = "selftest")]
 pub fn inject_failure_at(n: u64) {
     FAIL_AT.store(n, Ordering::SeqCst);
 }
@@ -207,11 +208,13 @@ pub fn is_guard(addr: u64) -> bool {
 }
 
 /// Sidan precis under en stack (för självtestet).
+#[cfg(feature = "selftest")]
 pub fn guard_of(stack: &KernelStack) -> u64 {
     stack.bottom() - PAGE_SIZE
 }
 
 /// Skyddssidan under den första platsen som används (för självtestet).
+#[cfg(feature = "selftest")]
 pub fn first_guard() -> Option<u64> {
     let _s = STACKS.lock();
     let slot = (0..MAX_STACKS).find(|&i| PAGES[i].load(Ordering::Relaxed) > 0)?;

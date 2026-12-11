@@ -1,0 +1,912 @@
+//! Synchronous IPC over endpoints (0.5 step 2, ADR-0023, docs/IPC.md).
+//!
+//! `call` sends a message and waits for the reply; `recv` takes the oldest
+//! waiting message; `reply` answers it. A message is at most `MAX_DATA`
+//! bytes and `MAX_TRANSFER` capabilities.
+//!
+//! **No kernel buffering beyond the caller.** A message lives in its
+//! caller's `Call` until a receiver takes it, and every caller is a blocked
+//! thread, so an endpoint never holds more than one message per thread:
+//! a fast sender can only block itself. The data is copied twice (caller →
+//! kernel buffer → receiver), each time only under one address space's own
+//! lock; a direct copy is decided by measurement later.
+//!
+//! **Capabilities move.** Sending a capability takes it out of the sender's
+//! table (`Table::detach`). A message that is never delivered closes them.
+//! A revoked capability still arrives, as a handle that answers
+//! `CAP_REVOKED`. Receiving needs `MAX_TRANSFER` free table entries, set
+//! aside before a message is taken, so delivery never fails half-way.
+//!
+//! **Peers.** When the last capability that can receive on an endpoint is
+//! gone, every waiting and later caller gets `PEER_DEAD`; when the last one
+//! that can send is gone, waiting receivers get it once the queue is empty.
+//! When a process ends, the calls it had received but not answered fail
+//! with `PEER_DEAD`. A caller that times out or dies abandons its call: a
+//! late reply gets `PEER_DEAD` and its capabilities are closed.
+//!
+//! **Lock order:** endpoint queue → call → scheduler. Messages and detached
+//! capabilities are dropped only after these locks are released (closing a
+//! capability can lock an endpoint).
+
+use crate::cap::{self, CapError, Detached, Endpoint, MAX_TRANSFER, Object, Table, rights};
+use crate::mm::tryarc::TryArc;
+use crate::sync::Mutex;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Largest message, in bytes.
+pub const MAX_DATA: usize = 4096;
+/// Calls a process may have received and not yet answered.
+pub const MAX_PENDING: usize = 16;
+/// Messages waiting on one endpoint: one per thread at most.
+const QUEUE: usize = crate::sched::MAX_THREADS;
+
+/// Status codes (docs/ABI.md).
+pub mod code {
+    pub use crate::syscall::{CAP_DENIED, CAP_REVOKED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, PEER_DEAD, TIMED_OUT, WOULD_BLOCK};
+}
+
+pub fn cap_code(e: CapError) -> u64 {
+    match e {
+        CapError::InvalidHandle => code::INVALID_HANDLE,
+        CapError::Denied => code::CAP_DENIED,
+        CapError::Revoked => code::CAP_REVOKED,
+        CapError::NoMemory => code::NO_MEMORY,
+        CapError::InvalidArgument => code::INVALID_ARGUMENT,
+    }
+}
+
+/// A message in the kernel.
+pub struct Message {
+    pub data: Vec<u8>,
+    pub caps: [Option<Detached>; MAX_TRANSFER],
+}
+
+impl Message {
+    pub fn new(data: Vec<u8>) -> Message {
+        Message { data, caps: [const { None }; MAX_TRANSFER] }
+    }
+}
+
+enum State {
+    /// Waiting in the endpoint's queue.
+    Queued(Message),
+    /// A receiver has it (the reply may be at most `Call::capacity`).
+    Taken,
+    Replied(Message),
+    Failed(u64),
+    /// The caller gave up (deadline or its process ended).
+    Abandoned,
+}
+
+/// One `call`, shared by the caller, the endpoint queue and the receiver.
+pub struct Call {
+    caller: u64,
+    capacity: u32,
+    state: Mutex<State>,
+}
+
+/// An endpoint's waiting calls and receivers (inside `cap::Endpoint`).
+pub struct Queue {
+    calls: [Option<TryArc<Call>>; QUEUE],
+    head: usize,
+    len: usize,
+    /// Threads blocked in `recv` (woken all at once; they re-check).
+    receivers: [u64; QUEUE],
+    waiting: usize,
+}
+
+impl Queue {
+    pub const fn new() -> Queue {
+        Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0 }
+    }
+
+    fn push(&mut self, c: TryArc<Call>) -> Result<(), TryArc<Call>> {
+        if self.len == QUEUE {
+            return Err(c);
+        }
+        self.calls[(self.head + self.len) % QUEUE] = Some(c);
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<TryArc<Call>> {
+        while self.len > 0 {
+            let c = self.calls[self.head].take();
+            self.head = (self.head + 1) % QUEUE;
+            self.len -= 1;
+            if c.is_some() {
+                return c;
+            }
+        }
+        None
+    }
+
+    /// Take `c` out of the queue if it is still there, closing the gap
+    /// (keeps the order, so given-up calls never use up the queue).
+    fn remove(&mut self, c: &TryArc<Call>) -> Option<TryArc<Call>> {
+        let k = (0..self.len).find(|&k| self.calls[(self.head + k) % QUEUE].as_ref().is_some_and(|x| core::ptr::eq(&**x, &**c)))?;
+        let out = self.calls[(self.head + k) % QUEUE].take();
+        for j in k..self.len - 1 {
+            self.calls[(self.head + j) % QUEUE] = self.calls[(self.head + j + 1) % QUEUE].take();
+        }
+        self.len -= 1;
+        out
+    }
+
+    fn add_receiver(&mut self, tid: u64) {
+        if !self.receivers[..self.waiting].contains(&tid) && self.waiting < QUEUE {
+            self.receivers[self.waiting] = tid;
+            self.waiting += 1;
+        }
+    }
+
+    fn remove_receiver(&mut self, tid: u64) {
+        if let Some(k) = self.receivers[..self.waiting].iter().position(|&t| t == tid) {
+            self.receivers.copy_within(k + 1..self.waiting, k);
+            self.waiting -= 1;
+        }
+    }
+
+    fn wake_receivers(&mut self) {
+        for &t in &self.receivers[..self.waiting] {
+            crate::sched::wake(t);
+        }
+        self.waiting = 0;
+    }
+}
+
+/// Fail every waiting call with `PEER_DEAD` (no receiver can exist again).
+pub fn receivers_gone(e: &Endpoint) {
+    loop {
+        let old = {
+            let mut q = e.queue.lock();
+            let Some(c) = q.pop() else { return };
+            let mut st = c.state.lock();
+            if !matches!(*st, State::Queued(_)) {
+                continue;
+            }
+            crate::sched::wake(c.caller);
+            core::mem::replace(&mut *st, State::Failed(code::PEER_DEAD))
+        };
+        // The message (and the capabilities in it) after the locks.
+        drop(old);
+    }
+}
+
+/// Wake waiting receivers: no sender is left (they get `PEER_DEAD` once the
+/// queue is empty).
+pub fn senders_gone(e: &Endpoint) {
+    e.queue.lock().wake_receivers();
+}
+
+/// Calls a process has received and not answered yet, by token.
+pub struct Pending {
+    calls: Mutex<[Option<(u64, TryArc<Call>)>; MAX_PENDING]>,
+}
+
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+impl Pending {
+    pub const fn new() -> Pending {
+        Pending { calls: Mutex::new([const { None }; MAX_PENDING]) }
+    }
+
+    fn has_room(&self) -> bool {
+        self.calls.lock().iter().any(|c| c.is_none())
+    }
+
+    fn put(&self, token: u64, c: TryArc<Call>) -> Result<(), TryArc<Call>> {
+        let mut calls = self.calls.lock();
+        match calls.iter_mut().find(|c| c.is_none()) {
+            Some(slot) => {
+                *slot = Some((token, c));
+                Ok(())
+            }
+            None => Err(c),
+        }
+    }
+
+    fn take(&self, token: u64) -> Option<TryArc<Call>> {
+        let mut calls = self.calls.lock();
+        let slot = calls.iter_mut().find(|c| c.as_ref().is_some_and(|(t, _)| *t == token))?;
+        slot.take().map(|(_, c)| c)
+    }
+
+    /// The process is ending: its callers get `PEER_DEAD`.
+    pub fn fail_all(&self) {
+        let calls = core::mem::replace(&mut *self.calls.lock(), [const { None }; MAX_PENDING]);
+        for (_, c) in calls.into_iter().flatten() {
+            fail(&c, code::PEER_DEAD);
+        }
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn len(&self) -> usize {
+        self.calls.lock().iter().filter(|c| c.is_some()).count()
+    }
+}
+
+/// Give up a received call without answering: its caller gets
+/// `PEER_DEAD`.
+pub fn abort(pending: &Pending, token: u64) {
+    if let Some(c) = pending.take(token) {
+        fail(&c, code::PEER_DEAD);
+    }
+}
+
+/// Fail a taken call (wakes its caller).
+fn fail(c: &Call, status: u64) {
+    let mut st = c.state.lock();
+    if let State::Taken = *st {
+        *st = State::Failed(status);
+        crate::sched::wake(c.caller);
+    }
+}
+
+fn endpoint(t: &Table, h: u32, need: u32) -> Result<(TryArc<Endpoint>, bool), u64> {
+    let info = t.info(h).map_err(cap_code)?;
+    match t.object(h, need).map_err(cap_code)? {
+        Object::Endpoint(e) => Ok((e, info.flags & cap::flags::ONCE != 0)),
+        // Not an endpoint: this capability does not allow IPC.
+        _ => Err(code::CAP_DENIED),
+    }
+}
+
+/// When a wait ends.
+#[derive(Clone, Copy)]
+pub struct Deadline {
+    /// Timer tick (`u64::MAX` = never).
+    until: u64,
+    /// 0 was given: do not wait at all.
+    now: bool,
+}
+
+impl Deadline {
+    /// From an absolute `clock_get` time in nanoseconds: 0 = do not wait,
+    /// `u64::MAX` = wait forever.
+    pub fn from_ns(ns: u64) -> Deadline {
+        if ns == u64::MAX {
+            return Deadline { until: u64::MAX, now: false };
+        }
+        if ns == 0 {
+            return Deadline { until: 0, now: true };
+        }
+        let left = ns.saturating_sub(crate::arch::monotonic_ns());
+        let tick_ns = 1_000_000_000 / crate::time::HZ;
+        // Rounded up plus one tick, like `sleep_ms`: never early.
+        Deadline { until: crate::time::ticks().saturating_add(left.div_ceil(tick_ns)).saturating_add(1), now: false }
+    }
+
+    fn passed(&self) -> bool {
+        self.now || crate::time::ticks() >= self.until
+    }
+}
+
+/// What `call` gives back.
+pub struct Reply {
+    pub data: Vec<u8>,
+    pub handles: [u32; MAX_TRANSFER],
+    pub count: usize,
+}
+
+/// Send `msg` (data and the capabilities `send`) on the endpoint `h` (needs
+/// `SEND`, and `GRANT` to carry capabilities) and wait for the reply, which
+/// may be at most `capacity` bytes. `killed` says the caller's process is
+/// ending.
+pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, deadline: Deadline, killed: &dyn Fn() -> bool) -> Result<Reply, u64> {
+    if data.len() > MAX_DATA || capacity > MAX_DATA || send.len() > MAX_TRANSFER {
+        return Err(code::INVALID_ARGUMENT);
+    }
+    let need = if send.is_empty() { rights::SEND } else { rights::SEND | rights::GRANT };
+    let (ep, once) = endpoint(t, h, need)?;
+    if ep.receivers() == 0 {
+        return Err(code::PEER_DEAD);
+    }
+    // Room for the reply's capabilities before anything moves.
+    let slots = t.reserve(MAX_TRANSFER).map_err(cap_code)?;
+    let call = TryArc::new(Call { caller: crate::sched::current_id(), capacity: capacity as u32, state: Mutex::new(State::Abandoned) })
+        .map_err(|_| code::NO_MEMORY)?;
+    let mut msg = Message::new(data);
+    msg.caps = t.detach(send).map_err(cap_code)?;
+    {
+        let mut q = ep.queue.lock();
+        // Checked under the queue lock: `receivers_gone` drains after the
+        // count reached 0, so a call queued here is always seen.
+        let refuse = if ep.receivers() == 0 {
+            Some(code::PEER_DEAD)
+        } else if deadline.now && q.waiting == 0 {
+            Some(code::WOULD_BLOCK)
+        } else {
+            None
+        };
+        if let Some(code) = refuse {
+            drop(q);
+            drop(msg);
+            return Err(code);
+        }
+        *call.state.lock() = State::Queued(msg);
+        if let Err(c) = q.push(call.clone()) {
+            let m = core::mem::replace(&mut *c.state.lock(), State::Abandoned);
+            drop(q);
+            drop(m);
+            return Err(code::NO_MEMORY);
+        }
+        q.wake_receivers();
+    }
+    // A receiver was waiting: "do not wait" applied to the hand-over only.
+    let deadline = if deadline.now { Deadline { until: u64::MAX, now: false } } else { deadline };
+    let reply = loop {
+        {
+            let mut st = call.state.lock();
+            match &*st {
+                State::Replied(_) => {
+                    let State::Replied(m) = core::mem::replace(&mut *st, State::Abandoned) else { unreachable!() };
+                    break m;
+                }
+                State::Failed(c) => return Err(*c),
+                _ => {}
+            }
+        }
+        if deadline.passed() || killed() {
+            break give_up(&ep, &call)?;
+        }
+        crate::sched::block(deadline.until);
+    };
+    let (handles, count) = slots.attach(reply.caps);
+    if once {
+        let _ = t.close(h);
+    }
+    Ok(Reply { data: reply.data, handles, count })
+}
+
+/// The caller stops waiting: out of the queue if it is still there, and
+/// marked abandoned so a late reply fails. A reply that already came wins.
+fn give_up(ep: &Endpoint, call: &TryArc<Call>) -> Result<Message, u64> {
+    let (removed, old) = {
+        let mut q = ep.queue.lock();
+        let removed = q.remove(call);
+        let old = core::mem::replace(&mut *call.state.lock(), State::Abandoned);
+        (removed, old)
+    };
+    drop(removed);
+    match old {
+        State::Replied(m) => Ok(m),
+        State::Failed(c) => Err(c),
+        // A queued message (and its capabilities) is dropped here, after
+        // the locks.
+        _ => Err(code::TIMED_OUT),
+    }
+}
+
+/// What `recv` gives back.
+pub struct Received {
+    pub token: u64,
+    pub data: Vec<u8>,
+    pub handles: [u32; MAX_TRANSFER],
+    pub count: usize,
+    /// The longest reply the caller accepts.
+    pub reply_capacity: u32,
+}
+
+/// Take the oldest message on endpoint `h` (needs `RECEIVE`), at most
+/// `capacity` bytes. A message that is too long fails its caller with
+/// `INVALID_ARGUMENT` and the next one is taken.
+pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Deadline, killed: &dyn Fn() -> bool) -> Result<Received, u64> {
+    if capacity > MAX_DATA {
+        return Err(code::INVALID_ARGUMENT);
+    }
+    let (ep, once) = endpoint(t, h, rights::RECEIVE)?;
+    if !pending.has_room() {
+        return Err(code::NO_MEMORY);
+    }
+    let slots = t.reserve(MAX_TRANSFER).map_err(cap_code)?;
+    let me = crate::sched::current_id();
+    // However `recv` ends, it is no longer waiting (a stale entry would
+    // make `call` with deadline 0 think a receiver is there).
+    struct Leave<'a>(&'a Endpoint, u64);
+    impl Drop for Leave<'_> {
+        fn drop(&mut self) {
+            self.0.queue.lock().remove_receiver(self.1);
+        }
+    }
+    let _leave = Leave(&ep, me);
+    let (c, msg) = loop {
+        let mut too_long: Option<Message> = None;
+        let mut waiting = false;
+        let got = {
+            let mut q = ep.queue.lock();
+            match q.pop() {
+                Some(c) => {
+                    let mut st = c.state.lock();
+                    if let State::Queued(m) = &*st {
+                        if m.data.len() > capacity {
+                            let State::Queued(m) = core::mem::replace(&mut *st, State::Failed(code::INVALID_ARGUMENT)) else { unreachable!() };
+                            too_long = Some(m);
+                            crate::sched::wake(c.caller);
+                            None
+                        } else {
+                            let State::Queued(m) = core::mem::replace(&mut *st, State::Taken) else { unreachable!() };
+                            drop(st);
+                            Some(Ok((c, m)))
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None if ep.senders() == 0 => Some(Err(code::PEER_DEAD)),
+                None if deadline.passed() || killed() => Some(Err(if deadline.now { code::WOULD_BLOCK } else { code::TIMED_OUT })),
+                None => {
+                    q.add_receiver(me);
+                    waiting = true;
+                    None
+                }
+            }
+        };
+        drop(too_long);
+        match got {
+            Some(Ok(x)) => break x,
+            Some(Err(e)) => return Err(e),
+            // A message was refused (or its caller had gone): look at the
+            // next one. Sleep only when registered as waiting, else no
+            // `call` would wake us.
+            None if !waiting => continue,
+            None => {}
+        }
+        crate::sched::block(deadline.until);
+    };
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let reply_capacity = c.capacity;
+    if let Err(c) = pending.put(token, c) {
+        // Only this process's other threads can fill `pending` between the
+        // check above and here: fail the call rather than lose it silently.
+        fail(&c, code::PEER_DEAD);
+        drop(msg);
+        return Err(code::NO_MEMORY);
+    }
+    let (handles, count) = slots.attach(msg.caps);
+    if once {
+        let _ = t.close(h);
+    }
+    Ok(Received { token, data: msg.data, handles, count, reply_capacity })
+}
+
+/// Answer the call `token` (received by this process) with `data` and the
+/// capabilities `send`. `PEER_DEAD` if the caller gave up; then nothing
+/// moved. A reply longer than the caller accepts gives `INVALID_ARGUMENT`
+/// and the call stays open.
+pub fn reply(t: &Table, pending: &Pending, token: u64, data: Vec<u8>, send: &[u32]) -> Result<(), u64> {
+    if data.len() > MAX_DATA || send.len() > MAX_TRANSFER {
+        return Err(code::INVALID_ARGUMENT);
+    }
+    let c = pending.take(token).ok_or(code::INVALID_ARGUMENT)?;
+    let open = matches!(*c.state.lock(), State::Taken);
+    if !open {
+        return Err(code::PEER_DEAD);
+    }
+    let back = |c: TryArc<Call>, e: u64| {
+        // Keep the call open for another try; if `pending` is full now
+        // (cannot happen: we just took its slot) the caller is failed.
+        if let Err(c) = pending.put(token, c) {
+            fail(&c, code::PEER_DEAD);
+        }
+        Err(e)
+    };
+    if data.len() > c.capacity as usize {
+        return back(c, code::INVALID_ARGUMENT);
+    }
+    let caps = match t.detach(send) {
+        Ok(caps) => caps,
+        Err(e) => return back(c, cap_code(e)),
+    };
+    let mut msg = Message::new(data);
+    msg.caps = caps;
+    let mut st = c.state.lock();
+    if let State::Taken = *st {
+        *st = State::Replied(msg);
+        crate::sched::wake(c.caller);
+        Ok(())
+    } else {
+        drop(st);
+        drop(msg);
+        Err(code::PEER_DEAD)
+    }
+}
+
+// ---- Notifications (0.5 step 3) ----
+
+/// A notification: one 64-bit word. `signal` ORs bits into it (needs
+/// `SEND`), `wait` takes and clears them (needs `RECEIVE`), blocking while
+/// it is 0. No data, no queue: signals before a wait are merged, never lost.
+pub struct Notification {
+    /// Unique number (`cap list`).
+    pub id: u64,
+    word: AtomicU64,
+    senders: core::sync::atomic::AtomicUsize,
+    waiters: Mutex<Waiters>,
+}
+
+static LIVE_NOTIFICATIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static NEXT_NOTIFICATION: AtomicU64 = AtomicU64::new(1);
+
+/// Notifications that exist right now (for leak checks).
+#[cfg(feature = "selftest")]
+pub fn live_notifications() -> usize {
+    LIVE_NOTIFICATIONS.load(Ordering::Relaxed)
+}
+
+/// Threads blocked on one object (woken all at once; they re-check).
+pub struct Waiters {
+    tids: [u64; QUEUE],
+    n: usize,
+}
+
+impl Waiters {
+    const fn new() -> Waiters {
+        Waiters { tids: [0; QUEUE], n: 0 }
+    }
+
+    fn add(&mut self, tid: u64) {
+        if !self.tids[..self.n].contains(&tid) && self.n < QUEUE {
+            self.tids[self.n] = tid;
+            self.n += 1;
+        }
+    }
+
+    fn remove(&mut self, tid: u64) {
+        if let Some(k) = self.tids[..self.n].iter().position(|&t| t == tid) {
+            self.tids.copy_within(k + 1..self.n, k);
+            self.n -= 1;
+        }
+    }
+
+    fn wake_all(&mut self) {
+        for &t in &self.tids[..self.n] {
+            crate::sched::wake(t);
+        }
+        self.n = 0;
+    }
+}
+
+const NO_WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
+
+impl Notification {
+    /// A new notification on the heap, built in place (the waiter list is
+    /// 1 KiB). `None` if the heap is out of memory.
+    pub fn create() -> Option<TryArc<Notification>> {
+        // SAFETY: all four fields are written.
+        let n = unsafe {
+            TryArc::new_init(|p: *mut Notification| {
+                core::ptr::addr_of_mut!((*p).id).write(NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed));
+                core::ptr::addr_of_mut!((*p).word).write(AtomicU64::new(0));
+                core::ptr::addr_of_mut!((*p).senders).write(core::sync::atomic::AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).waiters).write(NO_WAITERS);
+            })
+        }?;
+        LIVE_NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+        Some(n)
+    }
+
+    pub(crate) fn holder_added(&self, r: u32) {
+        if r & rights::SEND != 0 {
+            self.senders.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn holder_gone(&self, r: u32) {
+        if r & rights::SEND != 0 && self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Waiters learn that no signal can come.
+            self.waiters.lock().wake_all();
+        }
+    }
+}
+
+impl Drop for Notification {
+    fn drop(&mut self) {
+        LIVE_NOTIFICATIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn notification(t: &Table, h: u32, need: u32) -> Result<TryArc<Notification>, u64> {
+    match t.object(h, need).map_err(cap_code)? {
+        Object::Notification(n) => Ok(n),
+        _ => Err(code::CAP_DENIED),
+    }
+}
+
+/// OR `bits` (not 0) into the notification `h` (needs `SEND`) and wake
+/// whoever waits.
+pub fn signal(t: &Table, h: u32, bits: u64) -> Result<(), u64> {
+    if bits == 0 {
+        return Err(code::INVALID_ARGUMENT);
+    }
+    let n = notification(t, h, rights::SEND)?;
+    n.word.fetch_or(bits, Ordering::AcqRel);
+    // After the OR, under the lock a waiter registers under: a waiter that
+    // saw 0 is in the list by now, or will see the bits.
+    n.waiters.lock().wake_all();
+    Ok(())
+}
+
+/// Take and clear the bits of notification `h` (needs `RECEIVE`), waiting
+/// until some are set. `PEER_DEAD` when none are set and no capability that
+/// can signal exists.
+pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) -> Result<u64, u64> {
+    let n = notification(t, h, rights::RECEIVE)?;
+    let me = crate::sched::current_id();
+    let result = loop {
+        let bits = n.word.swap(0, Ordering::AcqRel);
+        if bits != 0 {
+            break Ok(bits);
+        }
+        {
+            let mut w = n.waiters.lock();
+            if n.word.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            if n.senders.load(Ordering::Acquire) == 0 {
+                break Err(code::PEER_DEAD);
+            }
+            if deadline.passed() || killed() {
+                break Err(if deadline.now { code::WOULD_BLOCK } else { code::TIMED_OUT });
+            }
+            w.add(me);
+        }
+        crate::sched::block(deadline.until);
+    };
+    n.waiters.lock().remove(me);
+    result
+}
+
+/// Wait for a notification and check that signals from several cores are
+/// never lost: each worker sets its own bit once per round and waits until
+/// the round is over; the waiter collects bits until it has all of them.
+#[cfg(feature = "selftest")]
+pub fn test_notify() -> bool {
+    use cap::flags::TRANSFERABLE;
+    use rights::*;
+    let threads = crate::sched::list().len();
+    let base = (cap::live_nodes(), live_notifications());
+    let never = || false;
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::test::line(format_args!("notify fail={}", what));
+            ok = false;
+        }
+    };
+    {
+        let Ok(t) = Table::new() else { return false };
+        let Ok(t) = TryArc::new(t) else { return false };
+        let Some(n) = Notification::create() else { return false };
+        let Ok(h) = t.insert_root(Object::Notification(n), SEND | RECEIVE | REVOKE, TRANSFERABLE) else { return false };
+        let (sig, rcv) = (t.derive(h, SEND, 0).unwrap_or(0), t.derive(h, RECEIVE, 0).unwrap_or(0));
+        check("kind", t.info(h).is_ok_and(|i| i.kind == cap::Kind::Notification));
+        check("zero_bits", signal(&t, sig, 0) == Err(code::INVALID_ARGUMENT));
+        check("signal_right", signal(&t, rcv, 1) == Err(code::CAP_DENIED));
+        check("wait_right", wait(&t, sig, Deadline::from_ns(0), &never) == Err(code::CAP_DENIED));
+        check("not_endpoint", call(&t, h, Vec::new(), &[], 0, Deadline::from_ns(0), &never).err() == Some(code::CAP_DENIED));
+        check("empty_now", wait(&t, rcv, Deadline::from_ns(0), &never) == Err(code::WOULD_BLOCK));
+        check("timeout", wait(&t, rcv, after_ms(20), &never) == Err(code::TIMED_OUT));
+        check("merged", signal(&t, sig, 1).is_ok() && signal(&t, sig, 4).is_ok() && wait(&t, rcv, Deadline::from_ns(0), &never) == Ok(5));
+        check("cleared", wait(&t, rcv, Deadline::from_ns(0), &never) == Err(code::WOULD_BLOCK));
+        // Signals from several cores, many rounds.
+        let online = crate::arch::smp::online_count().max(1);
+        let workers = online.clamp(2, 8);
+        let all = (1u64 << workers) - 1;
+        ROUND.store(0, Ordering::Release);
+        for w in 0..workers {
+            let t = t.clone();
+            let r = crate::sched::spawn_on(w % online, "notify-sig", move || {
+                for round in 1..=ROUNDS {
+                    while ROUND.load(Ordering::Acquire) < round - 1 {
+                        crate::sched::yield_now();
+                    }
+                    let _ = signal(&t, sig, 1 << w);
+                    while ROUND.load(Ordering::Acquire) < round {
+                        crate::sched::yield_now();
+                    }
+                }
+            });
+            check("spawn", r.is_ok());
+        }
+        let mut rounds_ok = true;
+        for round in 1..=ROUNDS {
+            let mut got = 0;
+            while got != all {
+                // A signal must wake the waiter, not just be found when
+                // the deadline ends the wait.
+                let d = after_ms(1000);
+                match wait(&t, rcv, d, &never) {
+                    Ok(b) if crate::time::ticks() < d.until => got |= b,
+                    _ => break,
+                }
+            }
+            rounds_ok &= got == all;
+            ROUND.store(round, Ordering::Release);
+            if !rounds_ok {
+                break;
+            }
+        }
+        ROUND.store(ROUNDS, Ordering::Release);
+        check("no_lost_signal", rounds_ok);
+        check("workers_done", crate::sched::wait_threads(threads, 5000));
+        // No sender left: a waiter gets PEER_DEAD.
+        let _ = t.close(sig);
+        let _ = t.revoke(h);
+        let Ok(t2) = Table::new() else { return false };
+        let Some(n2) = Notification::create() else { return false };
+        let Ok(r2) = t2.insert_root(Object::Notification(n2), RECEIVE, 0) else { return false };
+        check("no_senders", wait(&t2, r2, after_ms(2000), &never) == Err(code::PEER_DEAD));
+    }
+    check("leaks", (cap::live_nodes(), live_notifications()) == base);
+    ok & crate::sched::wait_threads(threads, 3000)
+}
+
+#[cfg(feature = "selftest")]
+const ROUNDS: u64 = 200;
+#[cfg(feature = "selftest")]
+static ROUND: AtomicU64 = AtomicU64::new(0);
+
+// ---- Self-tests ----
+
+/// Move capability `h` of table `from` into table `to` (as IPC would).
+#[cfg(feature = "selftest")]
+fn hand_over(from: &Table, h: u32, to: &Table) -> Option<u32> {
+    let slots = to.reserve(1).ok()?;
+    let caps = from.detach(&[h]).ok()?;
+    let (handles, n) = slots.attach(caps);
+    (n == 1).then_some(handles[0])
+}
+
+#[cfg(feature = "selftest")]
+fn after_ms(ms: u64) -> Deadline {
+    Deadline::from_ns(crate::arch::monotonic_ns() + ms * 1_000_000)
+}
+
+/// IPC between kernel threads with their own tables: errors for every
+/// misuse, echo, capability transfer (move, revoked in flight, without
+/// `GRANT`, not transferable), too long messages and replies, timeouts,
+/// abandoned calls, `PEER_DEAD` both ways, and nothing left behind.
+#[cfg(feature = "selftest")]
+pub fn test_ipc() -> bool {
+    use cap::flags::TRANSFERABLE;
+    use rights::*;
+    let threads = crate::sched::list().len();
+    let base = (cap::live_nodes(), cap::live_endpoints());
+    let never = || false;
+    let forever = Deadline::from_ns(u64::MAX);
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::test::line(format_args!("ipc fail={}", what));
+            ok = false;
+        }
+    };
+    {
+        let (Ok(ts), Ok(tc)) = (Table::new(), Table::new()) else { return false };
+        let (Ok(ts), Ok(tc)) = (TryArc::new(ts), TryArc::new(tc)) else { return false };
+        let Ok(pending) = TryArc::new(Pending::new()) else { return false };
+        let Some(ep) = Endpoint::create() else { return false };
+        let Ok(e) = ts.insert_root(Object::Endpoint(ep), SEND | RECEIVE | GRANT | REVOKE, TRANSFERABLE) else { return false };
+        let give = |r: u32, f: u32| ts.derive(e, r, f).ok().and_then(|h| hand_over(&ts, h, &tc));
+        let (Some(c), Some(c_nogrant)) = (give(SEND | GRANT | REVOKE, TRANSFERABLE), give(SEND, TRANSFERABLE)) else { return false };
+        // Without anyone waiting.
+        check("recv_now", recv(&ts, &pending, e, 64, Deadline::from_ns(0), &never).err() == Some(code::WOULD_BLOCK));
+        let t0 = crate::time::ticks();
+        check("recv_timeout", recv(&ts, &pending, e, 64, after_ms(30), &never).err() == Some(code::TIMED_OUT));
+        check("recv_waited", crate::time::ticks() - t0 >= 3);
+        check("call_now", call(&tc, c, Vec::new(), &[], 64, Deadline::from_ns(0), &never).err() == Some(code::WOULD_BLOCK));
+        check("call_rights", recv(&tc, &pending, c, 64, Deadline::from_ns(0), &never).err() == Some(code::CAP_DENIED));
+        check("bad_token", reply(&ts, &pending, 999_999, Vec::new(), &[]) == Err(code::INVALID_ARGUMENT));
+        check("too_big", call(&tc, c, alloc::vec![0; MAX_DATA + 1], &[], 64, forever, &never).err() == Some(code::INVALID_ARGUMENT));
+        // Capabilities the call may not carry stay where they were.
+        let own = tc.derive(c, SEND, 0).unwrap_or(0);
+        check("not_transferable", call(&tc, c, Vec::new(), &[own], 64, after_ms(10), &never).err() == Some(code::CAP_DENIED));
+        check("no_grant", call(&tc, c_nogrant, Vec::new(), &[c], 64, after_ms(10), &never).err() == Some(code::CAP_DENIED));
+        check("kept", tc.info(own).is_ok() && tc.info(c).is_ok());
+        let _ = tc.close(own);
+        // Echo server: every byte + 1; "big" asks for a 100-byte reply
+        // first (too long for the caller), then a fitting one.
+        let server = {
+            let (ts, pending) = (ts.clone(), pending.clone());
+            crate::sched::spawn("ipc-server", move || {
+                let never = || false;
+                while let Ok(m) = recv(&ts, &pending, e, 64, Deadline::from_ns(u64::MAX), &never) {
+                    if m.data == b"quit" {
+                        let _ = reply(&ts, &pending, m.token, Vec::new(), &[]);
+                        break;
+                    }
+                    if m.data == b"big" && reply(&ts, &pending, m.token, alloc::vec![1; 100], &[]) != Err(code::INVALID_ARGUMENT) {
+                        break;
+                    }
+                    // Capabilities go straight back.
+                    let back: Vec<u8> = m.data.iter().map(|b| b.wrapping_add(1)).collect();
+                    if reply(&ts, &pending, m.token, back, &m.handles[..m.count]).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        check("server", server.is_ok());
+        let mut echo = true;
+        for n in 0..200usize {
+            let data: Vec<u8> = (0..n % 64).map(|i| (i + n) as u8).collect();
+            match call(&tc, c, data.clone(), &[], 64, after_ms(2000), &never) {
+                Ok(r) => echo &= r.count == 0 && r.data.len() == data.len() && r.data.iter().zip(&data).all(|(a, b)| *a == b.wrapping_add(1)),
+                Err(_) => echo = false,
+            }
+        }
+        check("echo", echo);
+        check("long_request", call(&tc, c, alloc::vec![0; 65], &[], 64, after_ms(2000), &never).err() == Some(code::INVALID_ARGUMENT));
+        check("long_reply", call(&tc, c, b"big".to_vec(), &[], 64, after_ms(2000), &never).is_ok_and(|r| r.data == b"cjh"));
+        // A capability travels there and back; the sender's handle is gone.
+        let mine = tc.derive(c, SEND, TRANSFERABLE).unwrap_or(0);
+        let moved = call(&tc, c, b"x".to_vec(), &[mine], 64, after_ms(2000), &never);
+        check("moved_gone", tc.info(mine) == Err(CapError::InvalidHandle));
+        check("moved_back", moved.is_ok_and(|r| r.count == 1 && tc.info(r.handles[0]).is_ok_and(|i| i.rights == SEND) && tc.close(r.handles[0]).is_ok()));
+        check("quit", call(&tc, c, b"quit".to_vec(), &[], 64, after_ms(2000), &never).is_ok());
+        check("server_done", crate::sched::wait_threads(threads, 3000));
+        // Revoked in flight: arrives, but revoked.
+        let parent = tc.derive(c, SEND | REVOKE, TRANSFERABLE).unwrap_or(0);
+        let child = tc.derive(parent, SEND, TRANSFERABLE).unwrap_or(0);
+        let caller = spawn_caller(&tc, c, b"r", Some(child), None, 0);
+        let queued = (0..100).any(|_| {
+            crate::sched::sleep_ms(1);
+            tc.info(child) == Err(CapError::InvalidHandle)
+        });
+        check("in_flight", caller.is_ok() && queued && tc.revoke(parent) == Ok(1));
+        match recv(&ts, &pending, e, 64, after_ms(2000), &never) {
+            Ok(m) => {
+                check("arrived_revoked", m.count == 1 && ts.info(m.handles[0]) == Err(CapError::Revoked));
+                let _ = ts.close(m.handles[0]);
+                check("reply_ok", reply(&ts, &pending, m.token, Vec::new(), &[]).is_ok());
+            }
+            Err(_) => check("arrived", false),
+        }
+        let _ = tc.close(parent);
+        check("caller_done", crate::sched::wait_threads(threads, 3000));
+        // An abandoned call: the late reply gets PEER_DEAD.
+        let caller = spawn_caller(&tc, c, b"a", None, Some(30), code::TIMED_OUT);
+        match recv(&ts, &pending, e, 64, after_ms(2000), &never) {
+            Ok(m) => {
+                check("abandon_wait", caller.is_ok() && crate::sched::wait_threads(threads, 3000) && ABANDONED.load(Ordering::Acquire));
+                check("late_reply", reply(&ts, &pending, m.token, Vec::new(), &[]) == Err(code::PEER_DEAD));
+            }
+            Err(_) => check("abandon_recv", false),
+        }
+        // The receiving process ends with a call unanswered: PEER_DEAD.
+        let caller = spawn_caller(&tc, c, b"d", None, None, code::PEER_DEAD);
+        let got = recv(&ts, &pending, e, 64, after_ms(2000), &never).is_ok();
+        pending.fail_all();
+        check("receiver_died", caller.is_ok() && got && crate::sched::wait_threads(threads, 3000) && ABANDONED.load(Ordering::Acquire));
+        check("pending_empty", pending.len() == 0);
+        // No receiver left at all: waiting and new calls get PEER_DEAD.
+        let caller = spawn_caller(&tc, c, b"z", None, None, code::PEER_DEAD);
+        crate::sched::sleep_ms(20);
+        drop(ts);
+        check("no_receivers", caller.is_ok() && crate::sched::wait_threads(threads, 3000) && ABANDONED.load(Ordering::Acquire));
+        check("dead_now", call(&tc, c, Vec::new(), &[], 64, forever, &never).err() == Some(code::PEER_DEAD));
+    }
+    check("leaks", (cap::live_nodes(), cap::live_endpoints()) == base);
+    ok & crate::sched::wait_threads(threads, 3000)
+}
+
+/// Did the last `spawn_caller` thread get what it expected?
+#[cfg(feature = "selftest")]
+static ABANDONED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A kernel thread that makes one call on `c` (with `cap`, waiting `ms` or
+/// forever) and records whether the status was `expect` (0 = success).
+/// One closure type for every such thread keeps the test small.
+#[cfg(feature = "selftest")]
+fn spawn_caller(tc: &TryArc<Table>, c: u32, data: &'static [u8], cap: Option<u32>, ms: Option<u64>, expect: u64) -> Result<u64, crate::sched::SpawnError> {
+    let tc = tc.clone();
+    ABANDONED.store(false, Ordering::Release);
+    crate::sched::spawn("ipc-caller", move || {
+        let deadline = ms.map_or(Deadline::from_ns(u64::MAX), after_ms);
+        let caps = cap.as_slice();
+        let r = call(&tc, c, data.to_vec(), caps, 64, deadline, &|| false);
+        ABANDONED.store(r.err().unwrap_or(0) == expect, Ordering::Release);
+    })
+}

@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
-# Automatiska QEMU-tester för Disruption OS. Körs med `make test`.
+# Automated QEMU tests for Toren OS. Run with `make test`.
 #
-# Varje testfall bootar samma kärna som `make` bygger, med `test=<fall>` på
-# bootraden (se kernel/src/test.rs). Kärnan avslutar QEMU via isa-debug-exit:
-# kod 33 = godkänt, 35 = underkänt. Allt annat (tidsgräns, trippelfel,
-# omstart) är också underkänt. Loggarna hamnar i build/test/<fall>.log.
+# Each test case boots one of two kernels with `test=<case>` on the boot line
+# (see kernel/src/test.rs): `selftest`, built with the cargo feature
+# `selftest` (`make iso-selftest`), runs every case; `release`, the kernel that
+# `make` puts on the ISO, is booted and checked by the `release-*` cases. Each
+# case checks that it ran on the kernel it names, and that the self-test kernel
+# has exactly the number of self-tests in tests/selftests.txt
+# (docs/TESTING.md, "Two kernels"). The kernel exits QEMU through
+# isa-debug-exit: code 33 = pass, 35 = fail. Anything else (timeout, triple
+# fault, reboot) is also a failure. Logs end up in build/test/<case>.log.
 #
-# Efteråt kontrolleras resursbudgeten i tests/budget.txt.
+# Afterwards the resource budget in tests/budget.txt is checked.
 #
-# Miljövariabler: OVMF (UEFI-firmware), TEST_TIMEOUT (sekunder per fall),
-# TEST_JOBS (antal QEMU parallellt), TEST_FILTER (kör bara fall vars namn
-# innehåller texten).
+# Environment: OVMF (UEFI firmware), TEST_TIMEOUT (seconds per case),
+# TEST_JOBS (QEMU instances in parallel), TEST_FILTER (only run cases whose
+# name contains the text).
 
 set -u
 cd "$(dirname "$0")/.."
@@ -21,64 +26,84 @@ JOBS=${TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}
 FILTER=${TEST_FILTER:-}
 VIRTUAL_GUEST=${TEST_VIRTUAL_GUEST:-0}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
+KERNEL_SELFTEST=kernel/target/selftest/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
+ISO_ROOT_SELFTEST=build/iso_root_selftest
+SELFTESTS=$(awk '!/^#/ && NF { print $1; exit }' tests/selftests.txt)
 OUT=build/test
 BUDGET=tests/budget.txt
 if [ "$VIRTUAL_GUEST" = 1 ]; then
     OUT=build/test-virtual-guest
+    KERNEL=kernel/target/hypervisor/x86_64-unknown-none/release/kernel
+    ISO_ROOT=build/iso_root_hypervisor
 fi
 
-[ -d "$ISO_ROOT" ] || { echo "Saknar $ISO_ROOT: kör 'make iso' först." >&2; exit 2; }
-[ "$VIRTUAL_GUEST" = 1 ] || [ -f "$OVMF" ] || { echo "Saknar UEFI-firmware $OVMF (sätt OVMF=...)." >&2; exit 2; }
+[ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
+if [ "$VIRTUAL_GUEST" != 1 ]; then
+    [ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
+    [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
+    [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
+fi
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 
-# Fall: namn  firmware  cpu  kärnor  bootradens test-värde
-# -cpu max: alla skydd (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: utan dem.
-# Kärnor (-smp): 4 för det mesta, 1 för att en kärna fortfarande fungerar,
-# 20 för fler kärnor än MAX_CPUS (16): parkering och att bootladdarens
-# minne då inte återtas (DOS-015).
+# Cases: name  firmware  cpu  cores  test value on the boot line  kernel
+# -cpu max: all protections (SMEP, SMAP, UMIP, RDRAND). -cpu qemu64: none.
+# Cores (-smp): 4 for most, 1 to check that a single core still works,
+# 20 for more cores than MAX_CPUS (16): parking, and that bootloader
+# memory is then not reclaimed (DOS-015).
+# Kernel: `selftest` (self-tests built in) or `release` (the shipped one).
+# The release cases boot the shipped kernel with the same checks minus the
+# self-tests; its idle RAM and per-thread cost are what the budget measures.
 CASES="
-selftest-bios        bios max    4 selftest
-selftest-bios-smp1   bios max    1 selftest
-selftest-uefi        uefi max    4 selftest
-selftest-bios-qemu64 bios qemu64 1 selftest
-selftest-uefi-qemu64 uefi qemu64 2 selftest
-stress-bios          bios max    4 stress
-json-bios            bios max    4 json
-crash-ud             bios max    2 crash:ud
-crash-wx             bios max    2 crash:wx
-crash-hhdm           bios max    1 crash:hhdm
-crash-nx             bios max    1 crash:nx
-crash-null           bios max    1 crash:null
-crash-stack          bios max    2 crash:stack
-crash-yield-locked   bios max    2 crash:yield_locked
-crash-double-free    bios max    2 crash:double_free
-crash-bad-order      bios max    1 crash:bad_order
-crash-switch-state   bios max    2 crash:switch_state
-crash-panic-smp      bios max    4 crash:panic_smp
-crash-panic-smp-uefi uefi max    2 crash:panic_smp
-crash-tlb-timeout    bios max    2 crash:tlb_timeout
-crash-smap           bios max    1 crash:smap
-crash-smep           bios max    1 crash:smep
-crash-wx-uefi        uefi max    4 crash:wx
-parked-bios-smp20    bios max   20 parked
-boot-map-fail        bios max    1 boot_map_fail
-boot-map-fail-uefi   uefi max    1 boot_map_fail
-ap-alloc-fail        bios max    4 ap_alloc_fail
+selftest-bios            bios max     4 selftest        selftest
+selftest-bios-smp1       bios max     1 selftest        selftest
+selftest-uefi            uefi max     4 selftest        selftest
+selftest-bios-qemu64     bios qemu64  1 selftest        selftest
+selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
+stress-bios              bios max     4 stress          selftest
+json-bios                bios max     4 json            selftest
+crash-ud                 bios max     2 crash:ud        selftest
+crash-wx                 bios max     2 crash:wx        selftest
+crash-hhdm               bios max     1 crash:hhdm      selftest
+crash-nx                 bios max     1 crash:nx        selftest
+crash-null               bios max     1 crash:null      selftest
+crash-stack              bios max     2 crash:stack     selftest
+crash-yield-locked       bios max     2 crash:yield_locked selftest
+crash-double-free        bios max     2 crash:double_free selftest
+crash-bad-order          bios max     1 crash:bad_order selftest
+crash-switch-state       bios max     2 crash:switch_state selftest
+crash-panic-smp          bios max     4 crash:panic_smp selftest
+crash-panic-smp-uefi     uefi max     2 crash:panic_smp selftest
+crash-tlb-timeout        bios max     2 crash:tlb_timeout selftest
+crash-smap               bios max     1 crash:smap      selftest
+crash-smep               bios max     1 crash:smep      selftest
+crash-wx-uefi            uefi max     4 crash:wx        selftest
+parked-bios-smp20        bios max    20 parked          selftest
+boot-map-fail            bios max     1 boot_map_fail   selftest
+boot-map-fail-uefi       uefi max     1 boot_map_fail   selftest
+ap-alloc-fail            bios max     4 ap_alloc_fail   selftest
+release-boot-bios-smp1   bios max     1 boot            release
+release-boot-bios        bios max     4 boot            release
+release-boot-uefi        uefi max     4 boot            release
+release-boot-qemu64      bios qemu64  1 boot            release
+release-json-bios        bios max     4 json            release
+release-crash-wx         bios max     2 crash:wx        release
+release-panic-smp        bios max     4 crash:panic_smp release
 "
 
 if [ "$VIRTUAL_GUEST" = 1 ]; then
-    CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest}"
+    CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
     FILTER=
 fi
 
-# Bygg en ISO per test-värde (bara limine.conf skiljer).
+# Build one ISO per kernel and test value (only limine.conf differs).
 make_iso() {
-    local value=$1 dir="$OUT/iso-${1//:/-}"
+    local value=$1 kernel=$2 dir="$OUT/iso-$2-${1//:/-}" root=$ISO_ROOT
+    [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
-    cp -r "$ISO_ROOT" "$dir"
-    printf 'timeout: 0\n\n/Disruption OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=%s\n' \
+    cp -r "$root" "$dir"
+    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=%s\n' \
         "$value" > "$dir/boot/limine/limine.conf"
     xorriso -as mkisofs -R -r -J \
         -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
@@ -88,16 +113,17 @@ make_iso() {
 }
 
 run_case() {
-    local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 iso="$OUT/iso-${5//:/-}.iso"
+    local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
+    [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=()
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
-    # `ap-alloc-fail` har gett sporadiska trippelfel i CI innan kärnan skrivit
-    # något (DOS-035): logga också varje avbrott och undantag (`int`), så att
-    # slutet av QEMU-loggen visar undantagskedjan före trippelfelet. Bara här:
-    # loggen är stor och gör körningen långsammare.
+    # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
+    # printed anything (DOS-035): also log every interrupt and exception
+    # (`int`), so the end of the QEMU log shows the exception chain before the
+    # triple fault. Only here: the log is large and slows the run down.
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M q35 "${accelerator[@]}" -cpu "$cpu" -m 512M -smp "$smp" \
@@ -106,11 +132,11 @@ run_case() {
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
-    # Strax före tidsgränsen: var står varje kärna? (DOS-035)
+    # Shortly before the timeout: where is each core? (DOS-035)
     (
         sleep $((TIMEOUT - 30))
         if kill -0 "$qpid" 2>/dev/null; then
-            python3 -I tests/qemu_hang.py "$OUT/$name.mon" "$OUT/$name.log" "$KERNEL" > "$OUT/$name.hang" 2>&1
+            python3 -I tests/qemu_hang.py "$OUT/$name.mon" "$OUT/$name.log" "$elf" > "$OUT/$name.hang" 2>&1
         fi
     ) &
     local wpid=$!
@@ -121,74 +147,86 @@ run_case() {
     local secs=$((SECONDS - start)) verdict
     case $rc in
         33) verdict=OK ;;
-        35) verdict="UNDERKÄNT" ;;
-        124) verdict="TIDSGRÄNS (${TIMEOUT} s)" ;;
-        *) verdict="UNDERKÄNT (QEMU-kod $rc)" ;;
+        35) verdict="FAIL" ;;
+        124) verdict="TIMEOUT (${TIMEOUT} s)" ;;
+        *) verdict="FAIL (QEMU code $rc)" ;;
     esac
+    # The right kernel, and (self-test kernel) every self-test in it: a
+    # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
+    if [ "$verdict" = OK ]; then
+        local build want_built=0 want_tests=0
+        [ "$kernel" = selftest ] && { want_built=1; want_tests=$SELFTESTS; }
+        build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
+        if [ "$build" != "TEST: build selftest=$want_built tests=$want_tests" ]; then
+            verdict="FAIL (kernel: '${build#TEST: }', expected selftest=$want_built tests=$want_tests)"
+        fi
+    fi
     echo "$name|$verdict|$secs" > "$OUT/$name.result"
 }
 
-selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==5 && index($1, f)')
-[ -n "$selected" ] || { echo "Inga fall matchar '$FILTER'." >&2; exit 2; }
+selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==6 && index($1, f)')
+[ -n "$selected" ] || { echo "No cases match '$FILTER'." >&2; exit 2; }
 
-echo "$selected" | awk '{print $5}' | sort -u | while read -r v; do make_iso "$v"; done
+echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
 export -f run_case
-export OUT TIMEOUT OVMF KERNEL VIRTUAL_GUEST
+export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
 echo "$selected" | xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
 
 fail=0
 echo
-echo "Testfall:"
+echo "Test cases:"
 while read -r name _; do
     IFS='|' read -r n verdict secs < "$OUT/$name.result"
     printf '  %-24s %-28s %3s s\n' "$n" "$verdict" "$secs"
     if [ "$verdict" != OK ]; then
         fail=1
         { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
-        # Ingen testrad alls (t.ex. trippelfel: QEMU-kod 0 med -no-reboot):
-        # visa slutet av seriekonsolen och QEMU:s egen logg (återställningar
-        # med registerdump, gästfel), så att felet går att förstå direkt i
-        # CI-loggen. Artefakterna går inte alltid att hämta.
-        # Ett oväntat undantag i kärnan: visa registren (`exception_regs`).
+        # No test line at all (e.g. triple fault: QEMU code 0 with -no-reboot):
+        # show the end of the serial console and QEMU's own log (resets with
+        # register dump, guest errors), so the failure can be understood
+        # straight from the CI log. Artifacts can't always be downloaded.
+        # An unexpected exception in the kernel: show the registers (`exception_regs`).
         grep -a '^TEST: exception_regs' "$OUT/$name.log" | sed 's/^/      /'
         case $verdict in
-            OK|UNDERKÄNT) ;;
+            OK|FAIL) ;;
             *)
-                echo "      -- seriekonsol (sista 40 rader) --"
+                echo "      -- serial console (last 40 lines) --"
                 tail -n 40 "$OUT/$name.log" 2>/dev/null | sed 's/^/      /'
                 if [ -s "$OUT/$name.hang" ]; then
-                    echo "      -- kärnorna vid tidsgränsen (RIP, funktion) --"
+                    echo "      -- cores at the timeout (RIP, function) --"
                     sed 's/^/      /' "$OUT/$name.hang"
                 fi
                 if [ -s "$OUT/$name.stderr" ]; then
                     sed 's/^/      /' "$OUT/$name.stderr"
                 fi
-                echo "      -- QEMU -d cpu_reset,guest_errors (sista 80 rader) --"
+                echo "      -- QEMU -d cpu_reset,guest_errors (last 80 lines) --"
                 tail -n 80 "$OUT/$name.qemu.log" 2>/dev/null | sed 's/^/      /'
-                # Med `int`: undantagskedjan (t.ex. "check_exception old: 0xe new 0xd").
+                # With `int`: the exception chain (e.g. "check_exception old: 0xe new 0xd").
                 grep -a -n 'check_exception\|Triple fault' "$OUT/$name.qemu.log" 2>/dev/null | tail -n 20 | sed 's/^/      /'
                 ;;
         esac
     fi
 done <<< "$selected"
 
-# Prototypen mäts separat från standardkärnans resursbudget.
+# The prototype runs separately from the release kernel resource budget.
 if [ "$VIRTUAL_GUEST" = 1 ]; then
     exit "$fail"
 fi
 
 # ---- JSON ----
-if [ -f "$OUT/json-bios.log" ]; then
-    echo
-    echo "JSON-utdata (--json):"
-    python3 -I tests/check_json.py "$OUT/json-bios.log" || fail=1
-fi
+for log in json-bios release-json-bios; do
+    if [ -f "$OUT/$log.log" ]; then
+        echo
+        echo "JSON output (--json), $log:"
+        python3 -I tests/check_json.py "$OUT/$log.log" || fail=1
+    fi
+done
 
-# ---- Resursbudget ----
-# Mätningen (tests/measure.sh) sparas i $OUT/metrics.txt, som
-# tests/metrics.sh lägger till i historiken.
-tests/measure.sh "$KERNEL" "$OUT" > "$OUT/metrics.txt"
+# ---- Resource budget ----
+# The measurement (tests/measure.sh) is saved in $OUT/metrics.txt, which
+# tests/metrics.py adds to the history.
+tests/measure.sh "$KERNEL" "$KERNEL_SELFTEST" "$OUT" > "$OUT/metrics.txt"
 m() { awk -v k="$1" '$1==k && $2!="-" { print $2 }' "$OUT/metrics.txt"; }
 kernel_kib=$(m kernel_kib)
 text_kib=$(m text_kib)
@@ -199,31 +237,36 @@ ram_kib=$(m ram_used_kib)
 heap_kib=$(m heap_kib)
 ram_per_cpu_kib=$(m ram_per_cpu_kib)
 per_thread_bytes=$(m ram_per_thread_b)
+kernel_selftest_kib=$(m kernel_selftest_kib)
+ipc_same=$(m ipc_same_best_us)
+ipc_same_mean=$(m ipc_same_mean_us)
+ipc_cross=$(m ipc_cross_best_us)
+ipc_cross_mean=$(m ipc_cross_mean_us)
 lat_avg=$(m irq_latency_avg)
 lat_max=$(m irq_latency_max)
 
 echo
-echo "Resurser (jämfört med förra versionen, se $BUDGET):"
-# tests/budget.txt: namn förra mjuk hård. "-" = ingen gräns (bara mätning).
-# Över mjuk gräns: varning, kräver motivering. Över hård: underkänt.
+echo "Resources (compared with the previous version, see $BUDGET):"
+# tests/budget.txt: name previous soft hard. "-" = no limit (measurement only).
+# Over the soft limit: warning, needs a justification. Over the hard limit: fail.
 check_budget() {
     local key=$1 value=$2 unit=$3 prev soft hard
     read -r prev soft hard < <(awk -v k="$key" '$1==k { print $2, $3, $4 }' "$BUDGET")
     if [ -z "$value" ]; then
-        printf '  %-18s %10s\n' "$key" "ej mätt"
+        printf '  %-18s %10s\n' "$key" "not measured"
         return
     fi
     local status=OK limits=""
-    [ -n "$soft" ] && [ "$soft" != - ] && limits="mjuk $soft"
-    [ -n "$hard" ] && [ "$hard" != - ] && limits="$limits${limits:+, }hård $hard"
+    [ -n "$soft" ] && [ "$soft" != - ] && limits="soft $soft"
+    [ -n "$hard" ] && [ "$hard" != - ] && limits="$limits${limits:+, }hard $hard"
     if [ -n "$hard" ] && [ "$hard" != - ] && [ "$value" -gt "$hard" ]; then
-        status="ÖVER HÅRD GRÄNS"; fail=1
+        status="OVER HARD LIMIT"; fail=1
     elif [ -n "$soft" ] && [ "$soft" != - ] && [ "$value" -gt "$soft" ]; then
-        status="VARNING: över mjuk gräns, motivera i CHANGELOG"
-        [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning title=Resursbudget::$key=$value $unit över mjuk gräns $soft"
+        status="WARNING: over soft limit, justify in the changelog"
+        [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning title=Resource budget::$key=$value $unit over soft limit $soft"
     fi
     local cmp=""
-    if [ -n "$prev" ] && [ "$prev" != - ]; then cmp=$(printf '(förra: %s, %+d)' "$prev" $((value - prev))); fi
+    if [ -n "$prev" ] && [ "$prev" != - ]; then cmp=$(printf '(previous: %s, %+d)' "$prev" $((value - prev))); fi
     printf '  %-18s %7s %-5s %-22s %-22s %s\n' "$key" "$value" "$unit" "$cmp" "${limits:+[$limits]}" "$status"
 }
 check_budget kernel_kib "$kernel_kib" KiB
@@ -235,11 +278,17 @@ check_budget ram_used_kib "$ram_kib" KiB
 check_budget heap_kib "$heap_kib" KiB
 check_budget ram_per_cpu_kib "$ram_per_cpu_kib" KiB
 check_budget ram_per_thread_b "$per_thread_bytes" B
-# Bara information, ingen gräns: TCG (QEMU utan KVM) ger brusiga tider.
+# Information only: the self-test kernel (never shipped, see "Two kernels").
+[ -n "$kernel_selftest_kib" ] && printf '  %-18s %7s KiB   self-test kernel, information only\n' "kernel_selftest" "$kernel_selftest_kib"
+# Information only, no limit: TCG (QEMU without KVM) gives noisy timings.
+if [ -n "$ipc_same" ]; then
+    printf '  %-18s %7s µs (same core, mean %s), %s µs (across cores, mean %s); fastest batch of 200, information only\n' \
+        "ipc_roundtrip" "$ipc_same" "$ipc_same_mean" "${ipc_cross:--}" "${ipc_cross_mean:--}"
+fi
 if [ -n "$lat_avg" ]; then
-    printf '  %-18s %7s µs (medel), %s µs (största), bara information\n' "irq_latency" "$lat_avg" "$lat_max"
+    printf '  %-18s %7s µs (mean), %s µs (max), information only\n' "irq_latency" "$lat_avg" "$lat_max"
 fi
 
 echo
-if [ $fail -eq 0 ]; then echo "Alla tester godkända."; else echo "Tester underkända. Loggar: $OUT/"; fi
+if [ $fail -eq 0 ]; then echo "All tests passed."; else echo "Tests failed. Logs: $OUT/"; fi
 exit $fail

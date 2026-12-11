@@ -59,6 +59,9 @@ pub enum State {
     Ready,
     /// Sover tills timern räknat till det här ticket.
     Sleeping(u64),
+    /// Waits for `wake` (IPC), at most until this tick (`u64::MAX` =
+    /// no limit).
+    Blocked(u64),
     /// Klar, väntar på att städas bort.
     Dead,
 }
@@ -69,6 +72,7 @@ impl State {
             State::Running => "running",
             State::Ready => "ready",
             State::Sleeping(_) => "sleeping",
+            State::Blocked(_) => "blocked",
             State::Dead => "dead",
         }
     }
@@ -114,6 +118,11 @@ struct Thread {
     process: Option<alloc::sync::Arc<crate::process::Process>>,
     /// Var tråden börjar i användarläge: (ingång, stack, argument).
     user_start: Option<(u64, u64, u64)>,
+    /// FS and GS base in user mode (ADR-0017 requirement 6). 0 for a new thread.
+    tls: (u64, u64),
+    /// A `wake` came while the thread was not blocked: its next `block`
+    /// returns at once (no lost wake-up).
+    wake_pending: bool,
 }
 
 impl Thread {
@@ -133,6 +142,8 @@ impl Thread {
             space: None,
             process: None,
             user_start: None,
+            tls: (0, 0),
+            wake_pending: false,
         }
     }
 }
@@ -237,7 +248,7 @@ impl Sched {
     }
 
     fn at(&mut self, i: usize) -> &mut Thread {
-        self.slots[i].as_mut().expect("tråd saknas")
+        self.slots[i].as_mut().expect("thread missing")
     }
 
     /// Lägg in en tråd på en ledig plats. Ingen allokering.
@@ -262,10 +273,10 @@ pub fn init(main_stack_pages: u64) {
     main.stack_pages = main_stack_pages;
     with(|s, c| {
         s.slots = slots;
-        let (_, i) = s.insert(main).ok().expect("tom tabell");
+        let (_, i) = s.insert(main).ok().expect("empty table");
         c[arch::cpu_index()].current = i;
     });
-    spawn_inner("idle/0", Some(0), Some(0), || idle_loop()).expect("ingen plats för tomgångstråden");
+    spawn_inner("idle/0", Some(0), Some(0), || idle_loop()).expect("no slot for the idle thread");
     STARTED.store(true, Ordering::Release);
 }
 
@@ -345,6 +356,22 @@ pub fn current_user_start() -> Option<(u64, u64, u64)> {
         return None;
     }
     with(|s, c| s.at(c[arch::cpu_index()].current).user_start)
+}
+
+/// Set the current user thread's FS or GS base (`gs` = true for GS) and load
+/// it at once. The value must already be checked (user half). Under the
+/// scheduler lock, so no thread switch lands between the field and the
+/// register.
+pub fn set_current_tls(gs: bool, value: u64) {
+    with(|s, c| {
+        let t = s.at(c[arch::cpu_index()].current);
+        if gs {
+            t.tls.1 = value;
+        } else {
+            t.tls.0 = value;
+        }
+        arch::set_user_tls(t.tls.0, t.tls.1);
+    })
 }
 
 /// Processen som den nuvarande tråden tillhör.
@@ -446,7 +473,7 @@ pub fn exit() -> ! {
         s.at(cur).state = State::Dead;
         schedule_locked();
     });
-    unreachable!("död tråd kördes igen")
+    unreachable!("dead thread ran again")
 }
 
 /// Lämna CPU:n till nästa tråd som kan köra. Får inte anropas med ett lås
@@ -488,6 +515,106 @@ pub fn sleep_ms(ms: u64) {
     yield_now();
 }
 
+/// The current thread's id (0 before the scheduler runs).
+pub fn current_id() -> u64 {
+    if !started() {
+        return 0;
+    }
+    with(|s, c| s.at(c[arch::cpu_index()].current).id)
+}
+
+/// Block the current thread until `wake` or the timer tick `until`
+/// (`u64::MAX` = no limit). Returns at once if a `wake` came since the last
+/// `block`. Callers re-check their condition afterwards: a return is a hint,
+/// not a promise (a wake meant for an earlier wait can end this one). Not
+/// with a lock held.
+pub fn block(until: u64) {
+    sync::assert_may_schedule();
+    if !started() {
+        return;
+    }
+    sync::without_interrupts(|| {
+        lock();
+        let (s, c) = data();
+        let t = s.at(c[arch::cpu_index()].current);
+        if t.wake_pending || crate::time::ticks() >= until {
+            t.wake_pending = false;
+            unlock();
+            return;
+        }
+        t.state = State::Blocked(until);
+        schedule_locked();
+    });
+}
+
+/// Make thread `id` runnable if it is blocked, otherwise make its next
+/// `block` return at once. Unknown or ended threads are ignored. Safe with
+/// interrupts off; not with the scheduler lock held.
+pub fn wake(id: u64) {
+    let kick = with(|s, c| {
+        let i = s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.id == id && t.state != State::Dead))?;
+        let pinned = s.at(i).pinned;
+        wake_thread(s.at(i)).then(|| idle_cpu_for(s, c, pinned)).flatten()
+    });
+    if let Some(cpu) = kick {
+        arch::smp::kick(cpu);
+    }
+}
+
+/// `wake` for every thread of `process` (it is ending: threads blocked in
+/// the kernel must notice).
+pub fn wake_process(process: &crate::process::Process) {
+    // A process ends rarely; its threads are picked up at the next tick at
+    // the latest. No IPIs here.
+    with(|s, _| {
+        for t in s.live_mut().iter_mut().flatten() {
+            if t.state != State::Dead && t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process)) {
+                wake_thread(t);
+            }
+        }
+    });
+}
+
+/// `true` if the thread went from blocked to ready (so a core may have to be
+/// told), `false` if only its next `block` returns at once.
+fn wake_thread(t: &mut Thread) -> bool {
+    if let State::Blocked(_) = t.state {
+        t.state = State::Ready;
+        true
+    } else {
+        t.wake_pending = true;
+        false
+    }
+}
+
+/// An idle core, other than this one, that may run a thread pinned to
+/// `pinned` (any core if `None`): it would otherwise only notice the thread
+/// at its next timer tick, up to 10 ms later (found by the IPC round-trip
+/// measurement, 0.5 step 5). A busy core picks the thread at its next tick
+/// as before (round robin). Under the scheduler lock.
+fn idle_cpu_for(s: &Sched, c: &[Cpu; MAX_CPUS], pinned: Option<usize>) -> Option<usize> {
+    let me = arch::cpu_index();
+    let idle = |i: usize| i != me && c[i].current != NONE && s.live()[c[i].current].as_ref().is_some_and(|t| t.idle_for == Some(i));
+    match pinned {
+        Some(p) => (p < MAX_CPUS && idle(p)).then_some(p),
+        None => (0..MAX_CPUS).find(|&i| idle(i)),
+    }
+}
+
+/// Called from the reschedule IPI (after EOI), with interrupts off.
+pub fn on_resched() {
+    if !started() {
+        return;
+    }
+    lock();
+    let (_, c) = data();
+    if c[arch::cpu_index()].current == NONE {
+        unlock();
+        return;
+    }
+    schedule_locked();
+}
+
 /// Vänta en stund (högst två timertick) och låt andra trådar köra under
 /// tiden. Används av skalet när det väntar på tangenter: då räknas väntan
 /// som tomgång, inte som skalets CPU-tid. (Senare: väck tråden direkt från
@@ -516,7 +643,7 @@ pub fn on_timer() {
     let now = crate::time::ticks();
     s.at(cur).ticks += 1;
     for t in s.live_mut().iter_mut().flatten() {
-        if let State::Sleeping(until) = t.state
+        if let State::Sleeping(until) | State::Blocked(until) = t.state
             && now >= until
         {
             t.state = State::Ready;
@@ -562,6 +689,13 @@ fn schedule_locked() {
     // Stacken som avbrott och systemanrop i användarläge byter till.
     if let Some(st) = &s.at(next).stack {
         arch::set_kernel_stack(st.top());
+    }
+    // The user thread's personality and FS/GS base. A kernel thread uses
+    // neither, so they are left as they are.
+    if let Some(p) = &s.at(next).process {
+        crate::process::set_current_personality(me, p.personality());
+        let (fs, gs) = s.at(next).tls;
+        arch::set_user_tls(fs, gs);
     }
     let old = &mut s.at(cur).rsp as *mut u64;
     let new = s.at(next).rsp;
@@ -650,12 +784,14 @@ pub fn reap() {
 }
 
 /// Se `STACK_VIOLATIONS`.
+#[cfg(feature = "selftest")]
 pub fn stack_violations() -> u64 {
     STACK_VIOLATIONS.load(Ordering::Relaxed)
 }
 
 /// Står den nuvarande tråden på en stack som någon kärna kör? (Självtest:
 /// kontrollen i `reap` ska svara ja för den egna tråden.)
+#[cfg(feature = "selftest")]
 pub fn current_is_in_use() -> bool {
     with(|_, c| {
         let me = c[arch::cpu_index()].current;
@@ -689,6 +825,8 @@ pub fn wait_threads(threads: usize, ms: u64) -> bool {
 #[derive(Clone, Copy)]
 pub struct Info {
     pub id: u64,
+    /// The process the thread belongs to; 0 for a kernel thread.
+    pub pid: u64,
     pub name: &'static str,
     pub state: State,
     pub ticks: u64,
@@ -701,9 +839,27 @@ pub fn list() -> Vec<Info> {
     let mut out = Vec::with_capacity(MAX_THREADS);
     with(|s, _| {
         for t in s.live().iter().flatten() {
-            out.push(Info { id: t.id, name: t.name, state: t.state, ticks: t.ticks, stack_kib: t.stack_pages * 4, cpu: t.cpu });
+            out.push(Info { id: t.id, pid: t.process.as_ref().map_or(0, |p| p.id), name: t.name, state: t.state, ticks: t.ticks, stack_kib: t.stack_pages * 4, cpu: t.cpu });
         }
     });
+    out
+}
+
+/// The processes that have at least one live thread, sorted by id. The
+/// references are taken under the scheduler lock (no allocation there: room
+/// is reserved first, DOS-011) and deduplicated outside it; dropping the
+/// last one, if the process ends meanwhile, also happens outside it.
+pub fn processes() -> Vec<alloc::sync::Arc<crate::process::Process>> {
+    let mut out = Vec::with_capacity(MAX_THREADS);
+    with(|s, _| {
+        for t in s.live().iter().flatten() {
+            if let Some(p) = &t.process {
+                out.push(p.clone());
+            }
+        }
+    });
+    out.sort_by_key(|p| p.id);
+    out.dedup_by_key(|p| p.id);
     out
 }
 

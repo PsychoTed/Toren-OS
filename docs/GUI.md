@@ -146,7 +146,7 @@ The following are not yet decided and shall be investigated only when graphics d
 
 * Compositor, rendering, window protocol and component process boundaries: the process boundaries and
 contract between program and compositor are decided in
-[ADR-0019](adr/0019-gui-i-anvandarlage.md), specified in [ADR-0020](adr/0020-ytkontraktets-livscykel-och-aterhamtning.md). The protocol's binary form and GPU strategy are still open.
+[ADR-0019](adr/0019-gui-in-user-mode.md), specified in [ADR-0020](adr/0020-surface-contract-lifecycle-and-recovery.md). The protocol's binary form and GPU strategy are still open.
 * How input focus, scaling, DPI and resolution are handled when multiple workspaces are displayed simultaneously or moved between displays.
 * How workspaces spanning multiple displays are represented and whether the same workspace can be displayed in multiple places simultaneously.
 * Secure handling of external widgets, imported configurations and trusted system dialogs.

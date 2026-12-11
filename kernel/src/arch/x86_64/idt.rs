@@ -131,6 +131,7 @@ pub fn use_ist() {
 }
 
 /// IST-platsen för en vektor (för självtestet).
+#[cfg(feature = "selftest")]
 pub fn gate_ist(vector: u8) -> u8 {
     // SAFETY: läsning av en post; tabellen ändras bara vid start.
     unsafe { (*core::ptr::addr_of!(IDT))[vector as usize].ist }

@@ -1,31 +1,33 @@
-# changelog.d: ändringsloggens fragment
+# changelog.d: changelog fragments
 
-Varje PR lägger sin post i ändringsloggen som **en egen fil här**, i stället för att redigera
-"Ej släppt" i `CHANGELOG.md`. Två PR:er som körs parallellt (t.ex. kärnan och DFS) rör då aldrig
-samma rader och krockar inte vid sammanslagning.
+Each PR puts its changelog entry in **a file of its own here**, instead of editing "Unreleased" in
+`CHANGELOG.md`. Two PRs running in parallel (e.g. the kernel and TFS) then never touch the same lines
+and don't conflict when merged.
 
-## Regler
+## Rules
 
-- **En fil per PR** (fler går bra om PR:en gör flera oberoende saker). Filnamn med gemener, siffror,
-  punkt och bindestreck, gärna med spåret först: `kernel-dos-031.md`, `dfs-steg6-fuzz.md`,
-  `docs-adr-0019.md`, `ci-changelog-fragment.md`. Namnet syns aldrig i loggen, det ska bara vara unikt.
-- **Innehåll:** exakt det som annars hade stått under "Ej släppt": en rubrik `### ...` på första raden
-  (med prefix som `DFS:` eller `Granskningsfynd DOS-NNN` som tidigare), sedan punkterna. Inga rubriker
-  på nivå `#` eller `##`.
-- **Ändras posten i samma PR**, ändra filen. Ändras den i en senare PR (före release), ändra samma fil.
-- **`CHANGELOG.md` redigeras inte** under "Ej släppt" av vanliga PR:er. Den ändras bara vid en release.
-- `tools/changelog.sh check` (eller `make changelog-check`) kontrollerar formatet; CI kör samma
-  kontroll och kräver ett nytt fragment när en PR ändrar `kernel/` eller `dfs/`. En PR som verkligen
-  inte behöver någon post (t.ex. bara en kommentar) får etiketten `ingen-changelog`.
+- **One file per PR** (more is fine if the PR does several independent things). File names in lower
+  case letters, digits, dots and hyphens, preferably with the track first: `kernel-dos-031.md`,
+  `tfs-step6-fuzz.md`, `docs-adr-0019.md`, `ci-changelog-fragment.md`. The name never shows in the log,
+  it only has to be unique.
+- **Content:** exactly what would otherwise have been under "Unreleased": a heading `### ...` on the
+  first line (with a prefix such as `TFS:` or `Review findings DOS-NNN` as before), then the bullets.
+  No headings at level `#` or `##`.
+- **If the entry changes in the same PR**, change the file. If it changes in a later PR (before a
+  release), change the same file.
+- **`CHANGELOG.md` is not edited** under "Unreleased" by ordinary PRs. It only changes at a release.
+- `tools/changelog.sh check` (or `make changelog-check`) checks the format; CI runs the same check and
+  requires a new fragment when a PR changes `kernel/` or `tfs/`. A PR that really needs no entry
+  (e.g. only a comment) gets the label `no-changelog`.
 
 ## Release
 
 ```sh
-tools/changelog.sh preview             # visa hur "Ej släppt" ser ut just nu
-tools/changelog.sh release 0.4         # eller: make changelog-release VERSION=0.4
+tools/changelog.sh preview             # show what "Unreleased" looks like right now
+tools/changelog.sh release 0.4         # or: make changelog-release VERSION=0.4
 ```
 
-`release` lägger fragmenten (nyast först, efter när de checkades in) under en ny rubrik
-`## [0.4] – <dagens datum>`, följda av det som redan stod under "Ej släppt", tömmer "Ej släppt" och
-tar bort fragmenten med `git rm`. Skriv sedan sammanfattningen under versionsrubriken, granska och
-checka in.
+`release` puts the fragments (newest first, by when they were committed) under a new heading
+`## [0.4] – <today's date>`, followed by what was already under "Unreleased", empties "Unreleased" and
+removes the fragments with `git rm`. Then write the summary under the version heading, review and
+commit.

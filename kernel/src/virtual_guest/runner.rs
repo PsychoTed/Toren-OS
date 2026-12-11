@@ -13,8 +13,8 @@ use x86_vlapic::{
 
 struct Host;
 
-// vLAPIC-konstruktorn förutsätter att den får en sida. Reservera den
-// innan konstruktorn anropas, så att minnesbrist ger ett testfel.
+// The vLAPIC constructor expects a page. Reserve it first so allocation
+// failure can be reported as a test failure.
 static APIC_FRAME: AtomicU64 = AtomicU64::new(0);
 static DEFER_HOST_IRQ: AtomicBool = AtomicBool::new(false);
 static HOST_IRQ: AtomicU16 = AtomicU16::new(256);
@@ -39,7 +39,7 @@ impl X86VlapicHostOps for Host {
     }
 
     fn dealloc_frame(paddr: x86_vlapic::X86HostPhysAddr) {
-        // SAFETY: vLAPIC lämnar tillbaka en sida från alloc_frame.
+        // SAFETY: The vLAPIC returns a page obtained from alloc_frame.
         unsafe { frame::free_raw(paddr.as_usize() as u64, 0) }
     }
 
@@ -49,7 +49,7 @@ impl X86VlapicHostOps for Host {
 
     fn virt_to_phys(vaddr: x86_vlapic::X86HostVirtAddr) -> x86_vlapic::X86HostPhysAddr {
         let (phys, _) = crate::arch::paging::translate(vaddr.as_usize() as u64)
-            .expect("vLAPIC-sidan ska ligga i kärnans adressrymd");
+            .expect("vLAPIC page must be in the kernel address space");
         x86_vlapic::X86HostPhysAddr::from_usize(phys as usize)
     }
 
@@ -97,8 +97,8 @@ impl X86HostOps for Host {
     }
 
     fn dealloc_contiguous_frames(address: X86HostPhysAddr, count: usize) {
-        let pages = count.checked_next_power_of_two().expect("antal sidor från SVM");
-        // SAFETY: biblioteket lämnar tillbaka samma adress och antal som vid allokering.
+        let pages = count.checked_next_power_of_two().expect("valid SVM page count");
+        // SAFETY: The library returns the original allocation address and page count.
         unsafe { frame::free_raw(address.as_usize() as u64, pages.trailing_zeros() as usize) };
     }
 
@@ -106,7 +106,7 @@ impl X86HostOps for Host {
         X86HostVirtAddr::from_usize(phys_to_virt(paddr.as_usize() as u64) as usize)
     }
 
-    // Inget allmänt gästminne exponeras via återanropet.
+    // This callback does not expose general guest memory.
     fn read_guest_u8(_: X86GuestPhysAddr) -> X86VcpuResult<u8> {
         Err(X86VcpuError::InvalidInput)
     }
@@ -180,7 +180,7 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
         if features & LEGACY_FPU != LEGACY_FPU {
             return check_stage("extended_requires_fxsave", Err(X86VcpuError::Unsupported));
         }
-        // Starta tomgångstråden och värm allokatorn före jämförelsen.
+        // Start the idle thread and warm up the allocator before measuring.
         crate::sched::sleep_ms(20);
         run_once(format, true, None)?;
         crate::sched::reap();
@@ -235,13 +235,13 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
     let mut cpu = check_stage("cpu_state_new", X86PerCpuState::<Host>::new(0))?;
 
     let saved = crate::sync::without_interrupts(|| {
-        // SAFETY: testet kör på enda aktiva kärnan med avbrott av.
+        // SAFETY: The test runs on the only active CPU with interrupts disabled.
         let (cr0, cr2, cr4): (u64, u64, u64);
         unsafe {
             core::arch::asm!("mov {}, cr0", "mov {}, cr2", "mov {}, cr4",
                 out(reg) cr0, out(reg) cr2, out(reg) cr4, options(nostack, preserves_flags));
             if extended || probe.is_some() {
-                // Tillåt FXSAVE och x87 för detta interna prov.
+                // Enable FXSAVE and x87 for this internal test.
                 core::arch::asm!("mov cr0, {}", "mov cr4, {}",
                     in(reg) cr0 & !0xc_u64, in(reg) cr4 | (1 << 9), options(nostack, preserves_flags));
             }
@@ -252,15 +252,15 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
     let ((cr0, cr2, cr4), enabled) = saved;
     let result = if enabled.is_ok() {
         let result = run_guest(root, extended, probe);
-        // run_guest har redan förstört vCPU:n, även vid fel.
+        // run_guest has already destroyed the vCPU, including on failure.
         crate::sync::without_interrupts(|| cpu.hardware_disable())
-            .expect("kunde inte stänga den virtuella processorn");
+            .expect("could not disable the virtual CPU");
         result
     } else {
         enabled
     };
     crate::sync::without_interrupts(|| {
-        // SAFETY: gästen är stängd och värdens ursprungliga värden återställs.
+        // SAFETY: The guest has stopped and the original host values are restored.
         unsafe {
             core::arch::asm!("mov cr2, {}", "mov cr4, {}", "mov cr0, {}",
                 in(reg) cr2, in(reg) cr4, in(reg) cr0, options(nostack, preserves_flags));
@@ -275,7 +275,7 @@ fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
     let guest = X86Vcpu::<Host>::new_with_config(0, 0, Default::default());
     let unused = APIC_FRAME.swap(0, Ordering::Relaxed);
     if unused != 0 {
-        // SAFETY: vLAPIC tog aldrig sidan. Den ägs fortfarande av testet.
+        // SAFETY: The vLAPIC never took the page. The test still owns it.
         unsafe { frame::free_raw(unused, 0) };
     }
     let mut guest = check_stage("vcpu_new", guest)?;
@@ -283,7 +283,7 @@ fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
     check_stage("vcpu_nested_table", guest.set_nested_page_table(
         X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root as usize), 4, 48, 0),
     ))?;
-    // Det fasta testprogrammet behöver varken avkodning eller en gästenhet.
+    // The fixed test program needs no instruction decoding or guest devices.
     check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig::default()))?;
     check_stage("vcpu_bind", guest.bind())?;
     let result = if let Some(probe) = probe {
@@ -347,8 +347,8 @@ fn run_extended(guest: &mut X86Vcpu<Host>) -> X86VcpuResult {
             let mut original = LegacyFpu::initial();
             let mut marker = LegacyFpu::initial();
             let mut actual = LegacyFpu::initial();
-            // SAFETY: värdens original sparas före ändringar. Bilderna har
-            // rätt storlek och justering och sparas tillbaka före trådbyte.
+            // SAFETY: The original host state is saved before modification. The state areas
+            // have the required size and alignment. Restore before scheduling.
             unsafe {
                 core::arch::asm!(
                     "fxsave64 [{original}]", "fninit", "fldz",

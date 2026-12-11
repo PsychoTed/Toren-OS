@@ -1,4 +1,7 @@
 /kernel/target
 /build
 /vendor
-/dfs/target
+/tfs/target
+
+/gui/target
+/gui/linux/target

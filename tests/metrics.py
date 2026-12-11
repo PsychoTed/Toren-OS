@@ -1,52 +1,90 @@
 #!/usr/bin/env python3
-"""Historik över kärnans resursmått, en rad per PR eller version.
+"""History of the kernel's resource metrics, one row per PR or version.
 
-Historiken ligger i tests/metrics.tsv och är incheckad, så att långsam
-tillväxt syns över tid (CI-artefakter försvinner efter 30 dagar). Måtten
-kommer från tests/measure.sh via `make test` (build/test/metrics.txt).
+The history lives in tests/metrics.tsv plus one file per PR in
+tests/metrics.d/ and is committed, so slow growth is visible over time (CI
+artifacts disappear after 30 days). Each PR adds its own file, so two open PRs
+never conflict over the same last line (like changelog.d/). The metrics come
+from tests/measure.sh via `make test` (build/test/metrics.txt).
 
-  tests/metrics.py add <etikett>   lägg till senaste mätningen
-  tests/metrics.py trend [mått..]  visa tabell och utveckling per mått
-  tests/metrics.py check           säg till om mätningen saknas i historiken
+  tests/metrics.py add <label>     add the latest measurement (tests/metrics.d/<label>.tsv)
+  tests/metrics.py collect         move tests/metrics.d/ into tests/metrics.tsv (at a release)
+  tests/metrics.py trend [key..]   show table and trend per metric
+  tests/metrics.py check           say if the measurement is missing from the history
 
-Körs med `python3 -I` (som tests/check_json.py).
+Run with `python3 -I` (like tests/check_json.py).
 """
 import datetime
+import glob
 import os
+import re
 import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HISTORY = os.path.join(ROOT, "tests", "metrics.tsv")
+FRAGMENTS = os.path.join(ROOT, "tests", "metrics.d")
 MEASURED = os.path.join(ROOT, "build", "test", "metrics.txt")
-COLUMNS = ["datum", "etikett", "commit", "kernel_kib", "text_kib", "rodata_kib", "data_kib",
-           "bss_kib", "ram_used_kib", "heap_kib", "ram_per_cpu_kib", "ram_per_thread_b"]
+COLUMNS = ["date", "label", "commit", "kernel_kib", "text_kib", "rodata_kib", "data_kib",
+           "bss_kib", "ram_used_kib", "heap_kib", "ram_per_cpu_kib", "ram_per_thread_b",
+           "kernel_selftest_kib"]
+# Rows written before a column was added have one cell less: the new column
+# is "-" (not measured) for them. kernel_selftest_kib: since the self-tests
+# became the cargo feature `selftest`; kernel_kib is the release kernel from then on.
+ADDED_LAST = 1
 METRICS = COLUMNS[3:]
-# Mått som ska vara exakt samma vid samma kod (RAM varierar några KiB mellan körningar).
-EXACT = ["kernel_kib", "text_kib", "rodata_kib", "data_kib", "bss_kib"]
+# Metrics that must be exactly equal for the same code (RAM varies a few KiB between runs).
+EXACT = ["kernel_kib", "text_kib", "rodata_kib", "data_kib", "bss_kib", "kernel_selftest_kib"]
 DEFAULT_TREND = ["kernel_kib", "ram_used_kib", "ram_per_cpu_kib", "ram_per_thread_b"]
 
 
-def read_history():
+def read_rows(path):
     rows = []
-    with open(HISTORY, encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         for line in f:
             if line.startswith("#") or not line.strip():
                 continue
             cells = line.rstrip("\n").split("\t")
-            if cells[0] == "datum":
-                if cells != COLUMNS:
-                    sys.exit(f"{HISTORY}: fel kolumner: {cells}")
+            if cells[0] == "date":
+                if cells != COLUMNS[:len(cells)] or len(cells) < len(COLUMNS) - ADDED_LAST:
+                    sys.exit(f"{path}: wrong columns: {cells}")
                 continue
+            if len(cells) == len(COLUMNS) - ADDED_LAST:
+                cells += ["-"] * ADDED_LAST
             if len(cells) != len(COLUMNS):
-                sys.exit(f"{HISTORY}: rad med {len(cells)} kolumner, väntade {len(COLUMNS)}: {line!r}")
+                sys.exit(f"{path}: row with {len(cells)} columns, expected {len(COLUMNS)}: {line!r}")
             rows.append(dict(zip(COLUMNS, cells)))
     return rows
 
 
+def fragment_files():
+    return sorted(glob.glob(os.path.join(FRAGMENTS, "*.tsv")))
+
+
+def fragment_order(row):
+    # By date, then by PR number in the label ("PR #60"), then by label. A
+    # label without a PR number (a release, "v0.4") comes after the PRs of
+    # its date: it measures what they merged.
+    m = re.search(r"#(\d+)", row["label"])
+    return (row["date"], int(m.group(1)) if m else float("inf"), row["label"])
+
+
+def read_history():
+    """metrics.tsv in file order, then the fragments sorted (see fragment_order)."""
+    fragments = [r for path in fragment_files() for r in read_rows(path)]
+    return read_rows(HISTORY) + sorted(fragments, key=fragment_order)
+
+
+def fragment_name(label):
+    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+    if not slug:
+        sys.exit(f"The label {label!r} gives an empty file name.")
+    return os.path.join(FRAGMENTS, slug + ".tsv")
+
+
 def read_measured(path):
     if not os.path.exists(path):
-        sys.exit(f"Saknar {path}: kör `make test` först.")
+        sys.exit(f"Missing {path}: run `make test` first.")
     values = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -66,8 +104,8 @@ def git_commit():
                              capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--", "kernel"],
                                capture_output=True, text=True, check=True).stdout.strip()
-        # "+" = mätt på HEAD med ändringar i kärnan som inte är incheckade än
-        # (det normala när raden läggs till i samma PR som ändringen).
+        # "+" = measured on HEAD with kernel changes not yet committed
+        # (the normal case when the row is added in the same PR as the change).
         return sha + ("+" if dirty else "")
     except (OSError, subprocess.CalledProcessError):
         return "-"
@@ -75,16 +113,31 @@ def git_commit():
 
 def cmd_add(args):
     if not args:
-        sys.exit("Användning: tests/metrics.py add <etikett> [metrics.txt]")
+        sys.exit("Usage: tests/metrics.py add <label> [metrics.txt]")
     label = args[0]
     if "\t" in label:
-        sys.exit("Etiketten får inte innehålla tabb.")
+        sys.exit("The label may not contain a tab.")
     measured = read_measured(args[1] if len(args) > 1 else MEASURED)
     row = [datetime.date.today().isoformat(), label, git_commit()]
     row += [measured.get(k, "-") for k in METRICS]
-    with open(HISTORY, "a", encoding="utf-8") as f:
+    # One file per label: running `add` again for the same PR replaces its row.
+    path = fragment_name(label)
+    os.makedirs(FRAGMENTS, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
         f.write("\t".join(row) + "\n")
-    print("Tillagd:", " ".join(row))
+    print(f"Added to {os.path.relpath(path, ROOT)}:", " ".join(row))
+
+
+def cmd_collect(args):
+    """Append the fragments to metrics.tsv in history order and remove them."""
+    files = fragment_files()
+    rows = sorted((r for path in files for r in read_rows(path)), key=fragment_order)
+    with open(HISTORY, "a", encoding="utf-8") as f:
+        for r in rows:
+            f.write("\t".join(r[c] for c in COLUMNS) + "\n")
+    for path in files:
+        os.remove(path)
+    print(f"Moved {len(rows)} rows from tests/metrics.d/ into tests/metrics.tsv.")
 
 
 def bar(value, top, width=40):
@@ -98,7 +151,7 @@ def cmd_trend(args):
     keys = args or DEFAULT_TREND
     for k in keys:
         if k not in METRICS:
-            sys.exit(f"Okänt mått {k}. Finns: {' '.join(METRICS)}")
+            sys.exit(f"Unknown metric {k}. Available: {' '.join(METRICS)}")
     for k in keys:
         values = [num(r[k]) for r in rows]
         top = max((v for v in values if v is not None), default=0)
@@ -107,13 +160,13 @@ def cmd_trend(args):
         for r, v in zip(rows, values):
             delta = "" if v is None or prev is None else f"{v - prev:+d}"
             shown = "-" if v is None else str(v)
-            print(f"  {r['datum']}  {r['etikett']:<14} {shown:>7} {delta:>6}  {bar(v, top)}")
+            print(f"  {r['date']}  {r['label']:<14} {shown:>7} {delta:>6}  {bar(v, top)}")
             if v is not None:
                 prev = v
         known = [(r, v) for r, v in zip(rows, values) if v is not None]
         if len(known) >= 2:
             (r0, v0), (r1, v1) = known[0], known[-1]
-            print(f"  Totalt {r0['etikett']} -> {r1['etikett']}: {v1 - v0:+d} ({(v1 - v0) * 100 / v0:+.0f} %)")
+            print(f"  Total {r0['label']} -> {r1['label']}: {v1 - v0:+d} ({(v1 - v0) * 100 / v0:+.0f} %)")
 
 
 def cmd_check(args):
@@ -124,20 +177,21 @@ def cmd_check(args):
     last = rows[-1]
     changed = [f"{k} {last[k]} -> {measured.get(k, '-')}" for k in EXACT if last[k] != measured.get(k, "-")]
     if changed:
-        msg = (f"Mätningen skiljer sig från sista raden i tests/metrics.tsv ({last['etikett']}): "
-               + ", ".join(changed) + ". Lägg till en rad med `make metrics-add LABEL=...`.")
+        msg = (f"The measurement differs from the last row of the metrics history ({last['label']}): "
+               + ", ".join(changed) + ". Add a row with `make metrics-add LABEL=...`.")
         if os.environ.get("GITHUB_ACTIONS"):
-            print(f"::notice title=Mätvärdeshistorik::{msg}")
+            print(f"::notice title=Metrics history::{msg}")
         else:
             print(msg)
     else:
-        print(f"Mätningen stämmer med sista raden i tests/metrics.tsv ({last['etikett']}).")
+        print(f"The measurement matches the last row of the metrics history ({last['label']}).")
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("add", "trend", "check"):
+    commands = {"add": cmd_add, "collect": cmd_collect, "trend": cmd_trend, "check": cmd_check}
+    if len(sys.argv) < 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
-    {"add": cmd_add, "trend": cmd_trend, "check": cmd_check}[sys.argv[1]](sys.argv[2:])
+    commands[sys.argv[1]](sys.argv[2:])
 
 
 if __name__ == "__main__":

@@ -17,8 +17,12 @@
 //! BSP använder de statiska, övriga kärnor får sina från heapen (`init_ap`).
 //!
 //! **Selektorernas ordning är bunden av `syscall`/`sysret`** (STAR-registret):
-//! kärnans data direkt efter kärnans kod, användarens data direkt före
-//! användarens kod.
+//! kernel data directly after kernel code, and for `sysret` a base where base
+//! + 0 is 32-bit user code, base + 8 user data and base + 16 64-bit user
+//! code. The slot for 32-bit user code (0x18) is reserved but empty
+//! (ADR-0017 requirement 6): a selector there raises #GP, so no 32-bit
+//! program can run, but a syscall path from 32-bit mode can be added later
+//! without moving the selectors.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -42,11 +46,13 @@ static mut TSS: Tss = TSS_EMPTY;
 
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
+/// Reserved for 32-bit user code (ADR-0017 requirement 6). Empty in 0.4.
+pub const USER_CS32: u16 = 0x18 | 3;
 /// Användarlägets data/stack (RPL 3).
-pub const USER_DS: u16 = 0x18 | 3;
+pub const USER_DS: u16 = 0x20 | 3;
 /// Användarlägets kod, 64-bitar (RPL 3).
-pub const USER_CS: u16 = 0x20 | 3;
-const TSS_SEL: u16 = 0x28;
+pub const USER_CS: u16 = 0x28 | 3;
+const TSS_SEL: u16 = 0x30;
 
 /// IST-platser (1-baserade, som i IDT:n).
 pub const IST_DOUBLE_FAULT: u8 = 1;
@@ -55,11 +61,13 @@ pub const IST_MACHINE_CHECK: u8 = 3;
 /// Antal IST-stackar varje kärna har.
 pub const IST_COUNT: usize = 3;
 
-const GDT_LEN: usize = 7;
+const GDT_LEN: usize = 8;
+const _: () = assert!(TSS_SEL as usize / 8 + 2 == GDT_LEN);
 const GDT_TEMPLATE: [u64; GDT_LEN] = [
     0,
     0x00AF_9A00_0000_FFFF, // kärnkod, 64-bitar, DPL 0
     0x00CF_9200_0000_FFFF, // kärndata, DPL 0
+    0,                     // 32-bit user code: reserved, empty (USER_CS32)
     0x00CF_F200_0000_FFFF, // användardata, DPL 3
     0x00AF_FA00_0000_FFFF, // användarkod, 64-bitar, DPL 3
     0,                     // TSS (låg del), fylls i av load
@@ -120,6 +128,7 @@ pub fn set_kernel_stack(cpu: usize, top: u64) {
 }
 
 /// IST-stackarnas toppar för kärnan `cpu` (för självtestet).
+#[cfg(feature = "selftest")]
 pub fn ist_tops(cpu: usize) -> Option<[u64; IST_COUNT]> {
     let tss = TSS_OF[cpu].load(Ordering::Acquire) as *const Tss;
     if tss.is_null() {
@@ -134,12 +143,13 @@ pub fn ist_tops(cpu: usize) -> Option<[u64; IST_COUNT]> {
 unsafe fn load(gdt: &'static mut [u64; GDT_LEN], tss: u64) {
     unsafe {
         let limit = (core::mem::size_of::<Tss>() - 1) as u64;
-        gdt[5] = (limit & 0xFFFF)
+        let i = (TSS_SEL / 8) as usize;
+        gdt[i] = (limit & 0xFFFF)
             | ((tss & 0xFF_FFFF) << 16)
             | (0x89 << 40) // närvarande, 64-bitars TSS (ledig)
             | (((limit >> 16) & 0xF) << 48)
             | (((tss >> 24) & 0xFF) << 56);
-        gdt[6] = tss >> 32;
+        gdt[i + 1] = tss >> 32;
 
         let ptr = Pointer { limit: (core::mem::size_of::<[u64; GDT_LEN]>() - 1) as u16, base: gdt.as_ptr() as u64 };
         asm!(

@@ -20,12 +20,12 @@ const CODE: u64 = 0x40_0000;
 
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
-    ".section .rodata.disruption_usertest,\"a\"",
+    ".section .rodata.toren_usertest,\"a\"",
     // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
-    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.1,
+    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.5,
     // och avslutar med 42 (1 vid fel).
-    ".global disruption_ut_exit42_start",
-    "disruption_ut_exit42_start:",
+    ".global toren_ut_exit42_start",
+    "toren_ut_exit42_start:",
     "movabs rbx, 0x1111222233334444",
     "movabs r12, 0x5555666677778888",
     "movabs r15, 0x9999aaaabbbbcccc",
@@ -44,7 +44,7 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 1",
+    "cmp rdx, 5",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",
@@ -71,11 +71,11 @@ core::arch::global_asm!(
     "mov eax, 1",
     "syscall",
     "ud2",
-    ".global disruption_ut_exit42_end",
-    "disruption_ut_exit42_end:",
+    ".global toren_ut_exit42_end",
+    "toren_ut_exit42_end:",
     // spin: räknar ner länge utan systemanrop (timern måste avbryta i ring 3).
-    ".global disruption_ut_spin_start",
-    "disruption_ut_spin_start:",
+    ".global toren_ut_spin_start",
+    "toren_ut_spin_start:",
     "mov ecx, 40000000",
     "2: dec ecx",
     "jnz 2b",
@@ -83,35 +83,39 @@ core::arch::global_asm!(
     "mov eax, 1",
     "syscall",
     "ud2",
-    ".global disruption_ut_spin_end",
-    "disruption_ut_spin_end:",
+    ".global toren_ut_spin_end",
+    "toren_ut_spin_end:",
     // Fel som ska avsluta programmet, inte kärnan.
-    ".global disruption_ut_hlt", "disruption_ut_hlt: hlt",
-    ".global disruption_ut_cli", "disruption_ut_cli: cli",
-    ".global disruption_ut_in", "disruption_ut_in: in al, 0x60",
-    ".global disruption_ut_int", "disruption_ut_int: int 0x20",
-    ".global disruption_ut_ud", "disruption_ut_ud: ud2",
-    ".global disruption_ut_kread",
-    "disruption_ut_kread: movabs rax, 0xffffffff80000000",
+    ".global toren_ut_hlt", "toren_ut_hlt: hlt",
+    ".global toren_ut_cli", "toren_ut_cli: cli",
+    ".global toren_ut_in", "toren_ut_in: in al, 0x60",
+    ".global toren_ut_int", "toren_ut_int: int 0x20",
+    ".global toren_ut_ud", "toren_ut_ud: ud2",
+    ".global toren_ut_kread",
+    "toren_ut_kread: movabs rax, 0xffffffff80000000",
     "mov rax, [rax]",
-    ".global disruption_ut_wcode",
-    "disruption_ut_wcode: lea rax, [rip]",
+    ".global toren_ut_wcode",
+    "toren_ut_wcode: lea rax, [rip]",
     "mov byte ptr [rax], 0",
     // Skriv `ud2` på stacken och hoppa dit: stacken är inte körbar (NX).
-    ".global disruption_ut_xstack",
-    "disruption_ut_xstack: sub rsp, 16",
+    ".global toren_ut_xstack",
+    "toren_ut_xstack: sub rsp, 16",
     "mov word ptr [rsp], 0x0b0f",
     "jmp rsp",
-    ".global disruption_ut_sse", "disruption_ut_sse: xorps xmm0, xmm0",
-    ".global disruption_ut_x87", "disruption_ut_x87: fninit",
-    ".global disruption_ut_end",
-    "disruption_ut_end:",
+    ".global toren_ut_sse", "toren_ut_sse: xorps xmm0, xmm0",
+    ".global toren_ut_x87", "toren_ut_x87: fninit",
+    // The slot for 32-bit user code (0x18) is reserved but empty
+    // (ADR-0017 requirement 6): the selector raises #GP.
+    ".global toren_ut_cs32", "toren_ut_cs32: mov ax, 0x1b",
+    "mov ds, ax",
+    ".global toren_ut_end",
+    "toren_ut_end:",
     // threxit: tre trådar och huvudtråden väntar på samma flagga och gör
     // sedan `thread_exit` samtidigt (DOS-030). Stackar på 0x2000_0000
     // (16 sidor), flaggan på 0x3000_0000. Processen ska alltid sluta med
     // `Exited(0)`. Misslyckas en förberedelse: exit(1).
-    ".global disruption_ut_threxit_start",
-    "disruption_ut_threxit_start:",
+    ".global toren_ut_threxit_start",
+    "toren_ut_threxit_start:",
     "mov eax, 4", "mov edi, 0x20000000", "mov esi, 65536", "mov edx, 1", "syscall", "test rax, rax", "jnz 3f",
     "mov eax, 4", "mov edi, 0x30000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 3f",
     "mov r12d, 0x20004000",
@@ -134,23 +138,23 @@ core::arch::global_asm!(
     "jne 4b",
     "mov eax, 8", "syscall",
     "ud2",
-    ".global disruption_ut_threxit_end",
-    "disruption_ut_threxit_end:",
+    ".global toren_ut_threxit_end",
+    "toren_ut_threxit_end:",
     // rdgsbase: ska ge #UD (CR4.FSGSBASE av, DOS-029). Lyckas den avslutas
     // programmet med 0 och testet underkänns.
-    ".global disruption_ut_rdgsbase_start",
-    "disruption_ut_rdgsbase_start:",
+    ".global toren_ut_rdgsbase_start",
+    "toren_ut_rdgsbase_start:",
     "rdgsbase rax",
     "xor edi, edi",
     "mov eax, 1",
     "syscall",
     "ud2",
-    ".global disruption_ut_rdgsbase_end",
-    "disruption_ut_rdgsbase_end:",
+    ".global toren_ut_rdgsbase_end",
+    "toren_ut_rdgsbase_end:",
     // io: debug_write med giltig och ogiltiga pekare, clock_get. Exit 42
     // om alla svar är rätt, annars numret på första felet (10 + n).
-    ".global disruption_ut_io_start",
-    "disruption_ut_io_start:",
+    ".global toren_ut_io_start",
+    "toren_ut_io_start:",
     "mov r15d, 11",
     "mov eax, 3", "lea rdi, [rip + 8f]", "mov esi, 6", "syscall",
     "test rax, rax", "jnz 7f", "cmp rdx, 6", "jne 7f",
@@ -180,12 +184,12 @@ core::arch::global_asm!(
     "ud2",
     "8: .ascii \"hello\\n\"",
     "9: .byte 0xC3, 0x28",
-    ".global disruption_ut_io_end",
-    "disruption_ut_io_end:",
+    ".global toren_ut_io_end",
+    "toren_ut_io_end:",
     // mem: mem_map/mem_unmap, trådar och att `exit` avslutar alla trådar.
     // Exit 42 om allt stämmer, annars 20 + steg.
-    ".global disruption_ut_mem_start",
-    "disruption_ut_mem_start:",
+    ".global toren_ut_mem_start",
+    "toren_ut_mem_start:",
     "mov r15d, 21",
     // 1: två skrivbara sidor på 0x1000_0000.
     "mov eax, 4", "mov edi, 0x10000000", "mov esi, 8192", "mov edx, 1", "syscall",
@@ -218,9 +222,13 @@ core::arch::global_asm!(
     "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20003ff1", "mov edx, 0x20000000", "syscall", "cmp rax, 5", "jne 7f",
     "inc r15d",
     "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20004000", "mov edx, 0x20000000", "syscall", "test rax, rax", "jnz 7f",
-    "mov r13d, 2000",
+    // Wait for the thread at most 10 s (the clock, not a number of `yield`s:
+    // a `yield` can return at once, and how many fit depends on the host's
+    // load).
+    "mov eax, 7", "syscall", "mov r14, rdx", "movabs rax, 10000000000", "add r14, rax",
     "2:", "cmp qword ptr [0x20000000], 0x55", "je 3f",
-    "mov eax, 2", "syscall", "dec r13d", "jnz 2b", "jmp 7f",
+    "mov eax, 2", "syscall",
+    "mov eax, 7", "syscall", "cmp rdx, r14", "jb 2b", "jmp 7f",
     "3:",
     "inc r15d",
     // En tråd som snurrar för evigt; `exit` måste avsluta den också.
@@ -231,13 +239,13 @@ core::arch::global_asm!(
     // Trådens kod: skriv 0x55 till [rdi] och avsluta tråden.
     "5:", "mov qword ptr [rdi], 0x55", "mov eax, 8", "syscall", "ud2",
     "6:", "jmp 6b",
-    ".global disruption_ut_mem_end",
-    "disruption_ut_mem_end:",
+    ".global toren_ut_mem_end",
+    "toren_ut_mem_end:",
     // dwoom: `debug_write` av 3001 byte (nollor från en ny sida) när kärnan
     // inte kan allokera bufferten ska ge NO_MEMORY (4), inte stoppa kärnan,
     // och samma anrop ska lyckas när minnet räcker igen (DOS-033).
-    ".global disruption_ut_dwoom_start",
-    "disruption_ut_dwoom_start:",
+    ".global toren_ut_dwoom_start",
+    "toren_ut_dwoom_start:",
     "mov r15d, 1",
     "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
     "inc r15d",
@@ -247,15 +255,15 @@ core::arch::global_asm!(
     "mov r15d, 42",
     "7:",
     "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
-    ".global disruption_ut_dwoom_end",
-    "disruption_ut_dwoom_end:",
+    ".global toren_ut_dwoom_end",
+    "toren_ut_dwoom_end:",
     // tblom: `mem_map` när en mellanliggande sidtabell inte kan skapas ska ge
     // NO_MEMORY (4), inte INVALID_ARGUMENT (DOS-034). Programmet sätter
     // [0x1000_0000] = 1 och väntar på 2 (felet är då injicerat), mappar på
     // 0x40_0000_0000 (256 GiB: nya mellantabeller), och sedan igen när
     // felet är borta.
-    ".global disruption_ut_tblom_start",
-    "disruption_ut_tblom_start:",
+    ".global toren_ut_tblom_start",
+    "toren_ut_tblom_start:",
     "mov r15d, 1",
     "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
     "mov qword ptr [0x10000000], 1",
@@ -275,40 +283,488 @@ core::arch::global_asm!(
     "mov r15d, 42",
     "7:",
     "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
-    ".global disruption_ut_tblom_end",
-    "disruption_ut_tblom_end:",
+    ".global toren_ut_tblom_end",
+    "toren_ut_tblom_end:",
+    // tls: FS and GS base per thread via `thread_set_base` (ADR-0017
+    // requirement 6). Pages at 0x1000_0000 (A = 0x1111), 0x1000_1000
+    // (B = 0x2222) and 0x1000_2000 (flag), thread stack at 0x2000_0000. Main
+    // thread: FS = A, GS = B, invalid values are refused and change nothing,
+    // a new thread starts with both bases 0 and sets its own FS = B, and both
+    // threads' bases survive switches and interrupts. All correct: exit(42),
+    // otherwise exit(step).
+    ".global toren_ut_tls_start",
+    "toren_ut_tls_start:",
+    "mov r15d, 1",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 12288", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 4", "mov edi, 0x20000000", "mov esi, 16384", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov qword ptr [0x10000000], 0x1111",
+    "mov qword ptr [0x10001000], 0x2222",
+    "inc r15d",
+    "mov eax, 9", "xor edi, edi", "mov esi, 0x10000000", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 9", "mov edi, 1", "mov esi, 0x10001000", "syscall", "test rax, rax", "jnz 7f",
+    "cmp qword ptr fs:[0], 0x1111", "jne 7f",
+    "cmp qword ptr gs:[0], 0x2222", "jne 7f",
+    "inc r15d",
+    "mov eax, 9", "mov edi, 2", "xor esi, esi", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 9", "mov edi, 1", "movabs rsi, 0x800000000000", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 9", "mov edi, 1", "movabs rsi, 0xffffffff80000000", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 9", "xor edi, edi", "mov rsi, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "cmp qword ptr fs:[0], 0x1111", "jne 7f",
+    "cmp qword ptr gs:[0], 0x2222", "jne 7f",
+    "inc r15d",
+    "mov eax, 6", "lea rdi, [rip + 5f]", "mov esi, 0x20004000", "xor edx, edx", "syscall", "test rax, rax", "jnz 7f",
+    "inc r15d",
+    // At most 10 s (the clock, not a number of rounds).
+    "mov eax, 7", "syscall", "mov r14, rdx", "movabs rax, 10000000000", "add r14, rax",
+    "2:",
+    "cmp qword ptr fs:[0], 0x1111", "jne 7f",
+    "cmp qword ptr gs:[0], 0x2222", "jne 7f",
+    "mov rax, [0x10002000]", "cmp rax, 0x55", "je 3f", "test rax, rax", "jnz 7f",
+    "mov ecx, 2000", "4: dec ecx", "jnz 4b",
+    "mov eax, 2", "syscall",
+    "mov eax, 7", "syscall", "cmp rdx, r14", "jb 2b",
+    "jmp 7f",
+    "3:", "mov r15d, 42",
+    "7:", "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    // The thread: bases are 0 (absolute addresses work), sets FS = B.
+    "5:",
+    "cmp qword ptr fs:[0x10000000], 0x1111", "jne 6f",
+    "cmp qword ptr gs:[0x10001000], 0x2222", "jne 6f",
+    "mov eax, 9", "xor edi, edi", "mov esi, 0x10001000", "syscall", "test rax, rax", "jnz 6f",
+    "mov r13d, 200",
+    "8:", "cmp qword ptr fs:[0], 0x2222", "jne 6f",
+    "mov ecx, 2000", "4: dec ecx", "jnz 4b",
+    "mov eax, 2", "syscall", "dec r13d", "jnz 8b",
+    "mov qword ptr [0x10002000], 0x55",
+    "mov eax, 8", "syscall", "ud2",
+    "6:", "mov qword ptr [0x10002000], 0xBAD", "mov eax, 8", "syscall", "ud2",
+    ".global toren_ut_tls_end",
+    "toren_ut_tls_end:",
+    // gsfault: an exception in ring 3 with a user GS base set. The stub must
+    // choose `swapgs` (the base is in the user half, DOS-029) and terminate
+    // the program with Faulted(6); a wrong base in the kernel would be a
+    // kernel fault.
+    ".global toren_ut_gsfault_start",
+    "toren_ut_gsfault_start:",
+    "mov eax, 9", "mov edi, 1", "mov esi, 0x10000000", "syscall", "test rax, rax", "jnz 7f",
+    "ud2",
+    "7:", "mov edi, 1", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_gsfault_end",
+    "toren_ut_gsfault_end:",
+    // linux: a process with the Linux personality (reserved in 0.4). Every
+    // syscall, even the native `exit`, must return NOT_SUPPORTED (9). All
+    // correct: `ud2` -> Faulted(6). A native call that runs: exit(42) or
+    // `hlt` -> Faulted(13).
+    ".global toren_ut_linux_start",
+    "toren_ut_linux_start:",
+    "mov eax, 1", "mov edi, 42", "syscall", "cmp rax, 9", "jne 7f",
+    "xor eax, eax", "syscall", "cmp rax, 9", "jne 7f",
+    "mov eax, 9", "xor edi, edi", "xor esi, esi", "syscall", "cmp rax, 9", "jne 7f",
+    "mov eax, 2", "syscall", "cmp rax, 9", "jne 7f",
+    "ud2",
+    "7:", "hlt",
+    ".global toren_ut_linux_end",
+    "toren_ut_linux_end:",
     ".section .text",
 );
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    static disruption_ut_exit42_start: u8;
-    static disruption_ut_exit42_end: u8;
-    static disruption_ut_spin_start: u8;
-    static disruption_ut_spin_end: u8;
-    static disruption_ut_hlt: u8;
-    static disruption_ut_cli: u8;
-    static disruption_ut_in: u8;
-    static disruption_ut_int: u8;
-    static disruption_ut_ud: u8;
-    static disruption_ut_kread: u8;
-    static disruption_ut_wcode: u8;
-    static disruption_ut_xstack: u8;
-    static disruption_ut_sse: u8;
-    static disruption_ut_x87: u8;
-    static disruption_ut_end: u8;
-    static disruption_ut_threxit_start: u8;
-    static disruption_ut_threxit_end: u8;
-    static disruption_ut_rdgsbase_start: u8;
-    static disruption_ut_rdgsbase_end: u8;
-    static disruption_ut_io_start: u8;
-    static disruption_ut_io_end: u8;
-    static disruption_ut_mem_start: u8;
-    static disruption_ut_mem_end: u8;
-    static disruption_ut_dwoom_start: u8;
-    static disruption_ut_dwoom_end: u8;
-    static disruption_ut_tblom_start: u8;
-    static disruption_ut_tblom_end: u8;
+    static toren_ut_exit42_start: u8;
+    static toren_ut_exit42_end: u8;
+    static toren_ut_spin_start: u8;
+    static toren_ut_spin_end: u8;
+    static toren_ut_hlt: u8;
+    static toren_ut_cli: u8;
+    static toren_ut_in: u8;
+    static toren_ut_int: u8;
+    static toren_ut_ud: u8;
+    static toren_ut_kread: u8;
+    static toren_ut_wcode: u8;
+    static toren_ut_xstack: u8;
+    static toren_ut_sse: u8;
+    static toren_ut_x87: u8;
+    static toren_ut_cs32: u8;
+    static toren_ut_end: u8;
+    static toren_ut_threxit_start: u8;
+    static toren_ut_threxit_end: u8;
+    static toren_ut_rdgsbase_start: u8;
+    static toren_ut_rdgsbase_end: u8;
+    static toren_ut_io_start: u8;
+    static toren_ut_io_end: u8;
+    static toren_ut_mem_start: u8;
+    static toren_ut_mem_end: u8;
+    static toren_ut_dwoom_start: u8;
+    static toren_ut_dwoom_end: u8;
+    static toren_ut_tblom_start: u8;
+    static toren_ut_tblom_end: u8;
+    static toren_ut_tls_start: u8;
+    static toren_ut_tls_end: u8;
+    static toren_ut_gsfault_start: u8;
+    static toren_ut_gsfault_end: u8;
+    static toren_ut_linux_start: u8;
+    static toren_ut_linux_end: u8;
+}
+
+// caps: the capability syscalls (10-14) from ring 3, including misuse.
+// Exits 42 if every step gives the expected answer, else 20 + the step.
+// Leaves 255 capabilities open on purpose: the kernel must close them when
+// the process ends.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_caps_start",
+    "toren_ut_caps_start:",
+    "mov r15d, 21",
+    // 21: endpoint_create -> h (r12).
+    "mov eax, 14", "syscall", "test rax, rax", "jnz 7f", "mov r12, rdx", "inc r15d",
+    // 22: cap_info(h) = SEND|RECEIVE|GRANT|REVOKE, TRANSFERABLE, kind 1.
+    "mov eax, 13", "mov rdi, r12", "syscall", "test rax, rax", "jnz 7f",
+    "movabs rax, 0x101000000F0", "cmp rdx, rax", "jne 7f", "inc r15d",
+    // 23: cap_derive(h, SEND, 0) -> c (r13).
+    "mov eax, 10", "mov rdi, r12", "mov esi, 0x40", "xor edx, edx", "syscall", "test rax, rax", "jnz 7f",
+    "mov r13, rdx", "inc r15d",
+    // 24: a right c does not have: CAP_DENIED.
+    "mov eax, 10", "mov rdi, r13", "mov esi, 0x80", "xor edx, edx", "syscall", "cmp rax, 2", "jne 7f", "inc r15d",
+    // 25: adding TRANSFERABLE: CAP_DENIED.
+    "mov eax, 10", "mov rdi, r13", "mov esi, 0x40", "mov edx, 1", "syscall", "cmp rax, 2", "jne 7f", "inc r15d",
+    // 26: an unknown right (bit 8): INVALID_ARGUMENT.
+    "mov eax, 10", "mov rdi, r12", "mov esi, 0x100", "xor edx, edx", "syscall", "cmp rax, 5", "jne 7f", "inc r15d",
+    // 27: rights with bit 32 set: INVALID_ARGUMENT.
+    "mov eax, 10", "mov rdi, r12", "movabs rsi, 0x100000040", "xor edx, edx", "syscall", "cmp rax, 5", "jne 7f", "inc r15d",
+    // 28: an unknown flag (bit 2): INVALID_ARGUMENT.
+    "mov eax, 10", "mov rdi, r12", "mov esi, 0x40", "mov edx, 4", "syscall", "cmp rax, 5", "jne 7f", "inc r15d",
+    // 29: handle 0: INVALID_HANDLE.
+    "mov eax, 13", "xor edi, edi", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 30: h with bit 32 set: INVALID_HANDLE.
+    "mov eax, 13", "mov rdi, r12", "bts rdi, 32", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 31: h with another slot generation: INVALID_HANDLE.
+    "mov eax, 13", "mov rdi, r12", "xor edi, 0x10000", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 32: cap_revoke(c) without REVOKE: CAP_DENIED.
+    "mov eax, 11", "mov rdi, r13", "syscall", "cmp rax, 2", "jne 7f", "inc r15d",
+    // 33: cap_revoke(h) frees one capability (c).
+    "mov eax, 11", "mov rdi, r12", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 1", "jne 7f", "inc r15d",
+    // 34: c is revoked: CAP_REVOKED, also for derive.
+    "mov eax, 13", "mov rdi, r13", "syscall", "cmp rax, 3", "jne 7f",
+    "mov eax, 10", "mov rdi, r13", "mov esi, 0x40", "xor edx, edx", "syscall", "cmp rax, 3", "jne 7f", "inc r15d",
+    // 35: cap_close(c), then c is gone: INVALID_HANDLE.
+    "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 13", "mov rdi, r13", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 36: notifications: create, two signals merge, wait takes them,
+    // then empty (WOULD_BLOCK); 0 bits is refused; wait on an endpoint is
+    // CAP_DENIED; syscall 21 does not exist (NOT_SUPPORTED).
+    "mov eax, 18", "syscall", "test rax, rax", "jnz 7f", "mov r13, rdx",
+    "mov eax, 19", "mov rdi, r13", "mov esi, 2", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 19", "mov rdi, r13", "mov esi, 4", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 20", "mov rdi, r13", "xor esi, esi", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 6", "jne 7f",
+    "mov eax, 20", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 6", "jne 7f",
+    "mov eax, 19", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 20", "mov rdi, r12", "xor esi, esi", "syscall", "cmp rax, 2", "jne 7f",
+    "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 21", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
+    // 37: endpoints until NO_MEMORY: exactly 254 more (budget 255).
+    "xor r14d, r14d",
+    "2:", "mov eax, 14", "syscall", "test rax, rax", "jnz 3f", "inc r14d", "cmp r14d, 1000", "jb 2b", "jmp 7f",
+    "3:", "cmp rax, 4", "jne 7f", "cmp r14d, 254", "jne 7f", "inc r15d",
+    // 38: closing h gives its budget back: one more works.
+    "mov eax, 12", "mov rdi, r12", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 14", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 14", "syscall", "cmp rax, 4", "jne 7f",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_caps_end",
+    "toren_ut_caps_end:",
+    ".text",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    static toren_ut_caps_start: u8;
+    static toren_ut_caps_end: u8;
+}
+
+/// Capabilities from ring 3 (0.5 step 1): every syscall answers as
+/// docs/ABI.md says, misuse gives the right error and nothing else, and the
+/// 255 capabilities the program leaves open are freed when it ends (no
+/// node, endpoint or budget left behind).
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_caps() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let (nodes, endpoints) = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_caps_start, &toren_ut_caps_end) };
+    // The process is still held here: its capabilities must go when its
+    // last thread ends, not when the last reference to it does.
+    let Some(p) = run("user-caps", code, None) else { return false };
+    let got = p.wait(10_000);
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    let ok = got == Some(ExitStatus::Exited(42)) && after == (nodes, endpoints);
+    if !ok {
+        crate::test::line(format_args!("user_caps got={:?} nodes={}->{} endpoints={}->{}", got, nodes, after.0, endpoints, after.1));
+    }
+    drop(p);
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_caps() -> bool {
+    true
+}
+
+// ipcsrv / ipccli: a server and a client over one endpoint (handle in rdi).
+// The server answers each message with its first 8 bytes + 1 and ends
+// (exit 42) on "q" without answering. The client makes 100 calls, checks
+// misuse, sends "q" (PEER_DEAD: the server ended with the call open) and
+// calls once more (PEER_DEAD: no receiver left). Exit 42, else 20 + step.
+// Descriptor at 0x1000_0000, data at 0x1000_0100 (docs/ABI.md).
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_ipcsrv_start",
+    "toren_ut_ipcsrv_start:",
+    "mov r12, rdi", "mov r15d, 21",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "inc r15d",
+    "mov rax, 0x10000100", "mov [0x10000000], rax",
+    "2:",
+    "mov dword ptr [0x10000008], 0", "mov dword ptr [0x1000000c], 64",
+    "mov dword ptr [0x10000020], 0", "mov dword ptr [0x10000024], 0",
+    "mov eax, 16", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
+    "mov r14, rdx",
+    "cmp dword ptr [0x10000008], 1", "jne 3f", "cmp byte ptr [0x10000100], 0x71", "je 8f",
+    "3:",
+    "cmp dword ptr [0x10000024], 64", "jne 7f",
+    "mov dword ptr [0x10000024], 0",
+    "inc qword ptr [0x10000100]",
+    "mov eax, 17", "mov rdi, r14", "mov esi, 0x10000000", "syscall", "test rax, rax", "jnz 7f",
+    "jmp 2b",
+    "8:", "mov r15d, 42",
+    "7:", "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipcsrv_end",
+    "toren_ut_ipcsrv_end:",
+    ".global toren_ut_ipccli_start",
+    "toren_ut_ipccli_start:",
+    "mov r12, rdi", "mov r15d, 21",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "inc r15d",
+    "mov rax, 0x10000100", "mov [0x10000000], rax", "mov dword ptr [0x1000000c], 64",
+    // 22: 100 calls.
+    "xor r13d, r13d",
+    "2:",
+    "mov dword ptr [0x10000008], 8", "mov [0x10000100], r13",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
+    "cmp dword ptr [0x10000008], 8", "jne 7f",
+    "lea rax, [r13 + 1]", "cmp [0x10000100], rax", "jne 7f",
+    "inc r13d", "cmp r13d, 100", "jb 2b",
+    "inc r15d",
+    // 23: a nonzero reserved field: INVALID_ARGUMENT.
+    "mov dword ptr [0x10000024], 1",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov dword ptr [0x10000024], 0", "inc r15d",
+    // 24: a descriptor in kernel memory: INVALID_ARGUMENT.
+    "mov eax, 15", "mov rdi, r12", "movabs rsi, 0xffff800000000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // 25: receiving with a send-only handle: CAP_DENIED.
+    "mov dword ptr [0x10000008], 0",
+    "mov eax, 16", "mov rdi, r12", "mov esi, 0x10000000", "xor edx, edx", "syscall", "cmp rax, 2", "jne 7f",
+    "inc r15d",
+    // 26: a reply with an unknown token: INVALID_ARGUMENT.
+    "mov eax, 17", "mov edi, 12345", "mov esi, 0x10000000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // 27: a capability without GRANT on the endpoint: CAP_DENIED.
+    "mov [0x10000010], r12d", "mov dword ptr [0x10000020], 1",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 2", "jne 7f",
+    "mov dword ptr [0x10000020], 0", "inc r15d",
+    // 28: "q": the server ends with the call open: PEER_DEAD.
+    "mov dword ptr [0x10000008], 1", "mov byte ptr [0x10000100], 0x71",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    "inc r15d",
+    // 29: no receiver left: PEER_DEAD at once.
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    "mov r15d, 42",
+    "7:", "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipccli_end",
+    "toren_ut_ipccli_end:",
+    // ipcblk: one thread blocks in ipc_recv forever, another ends the
+    // process (exit 42) a little later: the blocked thread must be woken
+    // and leave, or the process never finishes. 30 = recv came back.
+    ".global toren_ut_ipcblk_start",
+    "toren_ut_ipcblk_start:",
+    "mov r12, rdi",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 8192", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov rax, 0x10000100", "mov [0x10000000], rax", "mov dword ptr [0x1000000c], 64",
+    "lea rdi, [rip + 5f]", "mov esi, 0x10002000", "xor edx, edx", "mov eax, 6", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 16", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall",
+    "mov edi, 30", "mov eax, 1", "syscall", "ud2",
+    "5:", "mov r13d, 2000",
+    "6:", "mov eax, 2", "syscall", "dec r13d", "jnz 6b",
+    "mov edi, 42", "mov eax, 1", "syscall", "ud2",
+    "7:", "mov edi, 21", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipcblk_end",
+    "toren_ut_ipcblk_end:",
+    ".text",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    static toren_ut_ipcsrv_start: u8;
+    static toren_ut_ipcsrv_end: u8;
+    static toren_ut_ipccli_start: u8;
+    static toren_ut_ipccli_end: u8;
+    static toren_ut_ipcblk_start: u8;
+    static toren_ut_ipcblk_end: u8;
+}
+
+/// A server and a client process over one endpoint the kernel gives them
+/// (receive to the server, send to the client): 100 round trips, misuse
+/// refused, `PEER_DEAD` when the server ends, and nothing left behind.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_ipc() -> bool {
+    use crate::cap::{Endpoint, Object, rights};
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    let mut got = (None, None);
+    let blocked;
+    {
+        let Some(ep) = Endpoint::create() else { return false };
+        let seg = |code: &'static [u8]| Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
+        let give = |r: u32| {
+            let ep = ep.clone();
+            move |p: &process::Process| p.caps().insert_root(Object::Endpoint(ep.clone()), r, 0).map(u64::from).map_err(|_| process::SpawnError::NoMemory)
+        };
+        // SAFETY: symbols from the global_asm above.
+        let (srv, cli) = unsafe { (bytes(&toren_ut_ipcsrv_start, &toren_ut_ipcsrv_end), bytes(&toren_ut_ipccli_start, &toren_ut_ipccli_end)) };
+        // The kernel holds a send capability until the client exists: else
+        // the server can reach `ipc_recv` first and get PEER_DEAD (no sender
+        // yet). Since wake-ups use an IPI the server starts on another core
+        // at once, and the race showed up (server and client exit 22).
+        let starting = crate::cap::Table::new().ok().filter(|t| t.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).is_ok());
+        let s = process::spawn_with("user-ipcsrv", process::Personality::Native, &[seg(srv)], CODE, None, &give(rights::RECEIVE));
+        let c = process::spawn_with("user-ipccli", process::Personality::Native, &[seg(cli)], CODE, None, &give(rights::SEND));
+        let held = starting.is_some();
+        drop(starting);
+        if let (true, Ok(s), Ok(c)) = (held, s, c) {
+            got = (c.wait(10_000), s.wait(10_000));
+        }
+        // A thread blocked in `ipc_recv` while another ends the process.
+        // The kernel keeps a send capability, so the receiver has a peer.
+        // SAFETY: symbols from the global_asm above.
+        let blk = unsafe { bytes(&toren_ut_ipcblk_start, &toren_ut_ipcblk_end) };
+        let mut kernel_side = None;
+        if let Ok(t) = crate::cap::Table::new() {
+            if t.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).is_ok() {
+                kernel_side = Some(t);
+            }
+        }
+        let b = process::spawn_with("user-ipcblk", process::Personality::Native, &[seg(blk)], CODE, None, &give(rights::RECEIVE));
+        blocked = b.ok().and_then(|b| b.wait(10_000).map(|st| (st, b.threads())));
+        drop(kernel_side);
+    }
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    let ok = got == (Some(ExitStatus::Exited(42)), Some(ExitStatus::Exited(42))) && blocked == Some((ExitStatus::Exited(42), 0)) && after == base;
+    if !ok {
+        crate::test::line(format_args!("user_ipc client={:?} server={:?} blocked={:?} nodes={}->{} endpoints={}->{}", got.0, got.1, blocked, base.0, after.0, base.1, after.1));
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_ipc() -> bool {
+    true
+}
+
+// ipcbench (0.5 step 5): the client half of a round-trip measurement against
+// `ipcsrv` above. 1000 calls of 8 bytes in 5 batches of 200, each timed with
+// `clock_get`; then "q" ends the server. A round trip is call + receive +
+// reply + return to the caller (two address-space switches). Exits with the
+// mean over all calls and the fastest batch's mean, in µs (see
+// `ipc_roundtrip_us`), or 0xFFFFFFFF if any call failed.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_ipcbench_start",
+    "toren_ut_ipcbench_start:",
+    "mov r12, rdi",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov rax, 0x10000100", "mov [0x10000000], rax", "mov dword ptr [0x1000000c], 64",
+    // r13 = calls made, r14 = fastest batch (ns), r15 = all batches (ns),
+    // ebp = batch. Only rbx, rbp and r12-r15 survive a syscall.
+    "xor r13d, r13d", "mov r14, -1", "xor r15d, r15d", "xor ebp, ebp",
+    "3:",
+    "lea rax, [r13 + 200]", "mov [0x10000200], rax",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "mov rbx, rdx",
+    "2:",
+    "mov dword ptr [0x10000008], 8", "mov [0x10000100], r13",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
+    "lea rax, [r13 + 1]", "cmp [0x10000100], rax", "jne 7f",
+    "inc r13", "cmp r13, [0x10000200]", "jb 2b",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "sub rdx, rbx",
+    "add r15, rdx", "cmp rdx, r14", "cmovb r14, rdx",
+    "inc ebp", "cmp ebp, 5", "jb 3b",
+    // "q": the server ends with the call open, so this call gets PEER_DEAD.
+    "mov dword ptr [0x10000008], 1", "mov byte ptr [0x10000100], 0x71",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    // Exit code: mean µs per call (all 1000) << 16 | fastest batch's mean
+    // µs per call, each at most 0xFFFE.
+    "mov rax, r15", "xor edx, edx", "mov ecx, 1000000", "div rcx", "mov ecx, 0xFFFE", "cmp rax, rcx", "cmova rax, rcx", "mov rbx, rax",
+    "mov rax, r14", "xor edx, edx", "mov ecx, 200000", "div rcx", "mov ecx, 0xFFFE", "cmp rax, rcx", "cmova rax, rcx",
+    "shl rbx, 16", "or rax, rbx",
+    "mov edi, eax", "mov eax, 1", "syscall", "ud2",
+    "7:", "mov edi, 0xFFFFFFFF", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipcbench_end",
+    "toren_ut_ipcbench_end:",
+    ".text",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    static toren_ut_ipcbench_start: u8;
+    static toren_ut_ipcbench_end: u8;
+}
+
+/// IPC round trip between two user processes, in µs per call: (mean over
+/// 1000 calls, mean of the fastest batch of 200). The fastest batch filters
+/// out time the host takes the virtual CPUs away (parallel QEMU instances
+/// under TCG); the mean includes it. Server on `server_cpu`, client on
+/// `client_cpu` (0.5 step 5, measurement only). `None` if a call failed, a
+/// process did not end as expected, or it took longer than 10 s.
+#[cfg(target_arch = "x86_64")]
+pub fn ipc_roundtrip_us(server_cpu: usize, client_cpu: usize) -> Option<(u32, u32)> {
+    use crate::cap::{Endpoint, Object, rights};
+    let ep = Endpoint::create()?;
+    let seg = |code: &'static [u8]| Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
+    let give = |r: u32| {
+        let ep = ep.clone();
+        move |p: &process::Process| p.caps().insert_root(Object::Endpoint(ep.clone()), r, 0).map(u64::from).map_err(|_| process::SpawnError::NoMemory)
+    };
+    // The kernel holds a send capability until both processes exist: else
+    // the server could reach `ipc_recv` before the client's capability does
+    // and get PEER_DEAD (no sender). Dropping it lets the server end with
+    // PEER_DEAD if the client never starts.
+    let kernel_side = crate::cap::Table::new().ok()?;
+    kernel_side.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).ok()?;
+    // SAFETY: symbols from the global_asm blocks above.
+    let (srv, cli) = unsafe { (bytes(&toren_ut_ipcsrv_start, &toren_ut_ipcsrv_end), bytes(&toren_ut_ipcbench_start, &toren_ut_ipcbench_end)) };
+    let s = process::spawn_with("ipc-bench-srv", process::Personality::Native, &[seg(srv)], CODE, Some(server_cpu), &give(rights::RECEIVE)).ok()?;
+    let c = process::spawn_with("ipc-bench-cli", process::Personality::Native, &[seg(cli)], CODE, Some(client_cpu), &give(rights::SEND));
+    drop(kernel_side);
+    drop(ep);
+    let Ok(c) = c else {
+        let _ = s.wait(10_000);
+        return None;
+    };
+    match (c.wait(10_000), s.wait(10_000)) {
+        (Some(ExitStatus::Exited(v)), Some(ExitStatus::Exited(42))) if v != u32::MAX => Some((v >> 16, v & 0xFFFF)),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn ipc_roundtrip_us(_: usize, _: usize) -> Option<(u32, u32)> {
+    None
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
@@ -321,7 +777,7 @@ fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {
 
 fn run(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<alloc::sync::Arc<process::Process>> {
     let seg = Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
-    process::spawn(name, &[seg], CODE, cpu).ok()
+    process::spawn(name, process::Personality::Native, &[seg], CODE, cpu).ok()
 }
 
 fn run_wait(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<ExitStatus> {
@@ -334,8 +790,8 @@ fn run_wait(name: &'static str, code: &[u8], cpu: Option<usize>) -> Option<ExitS
 pub fn test_user_mode() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_exit42_start, &disruption_ut_exit42_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
     let ok = run_wait("user-exit42", code, None) == Some(ExitStatus::Exited(42));
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
@@ -346,8 +802,8 @@ pub fn test_user_mode() -> bool {
 pub fn test_user_preempt() -> bool {
     let threads = crate::sched::list().len();
     let before = crate::arch::user::user_irqs();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_spin_start, &disruption_ut_spin_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_spin_start, &toren_ut_spin_end) };
     let ok = run_wait("user-spin", code, None) == Some(ExitStatus::Exited(7));
     ok & (crate::arch::user::user_irqs() > before) & crate::sched::wait_threads(threads, 3000)
 }
@@ -364,19 +820,20 @@ pub fn test_user_faults() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
     // SAFETY: symboler från global_asm ovan (varje fel slutar vid nästa).
-    let cases: [(&'static str, &'static u8, &'static u8, u8); 10] = unsafe {
+    let cases: [(&'static str, &'static u8, &'static u8, u8); 11] = unsafe {
         [
-            ("user-hlt", &disruption_ut_hlt, &disruption_ut_cli, 13),
-            ("user-cli", &disruption_ut_cli, &disruption_ut_in, 13),
-            ("user-in", &disruption_ut_in, &disruption_ut_int, 13),
-            ("user-int", &disruption_ut_int, &disruption_ut_ud, 13),
-            ("user-ud", &disruption_ut_ud, &disruption_ut_kread, 6),
-            ("user-kread", &disruption_ut_kread, &disruption_ut_wcode, 14),
-            ("user-wcode", &disruption_ut_wcode, &disruption_ut_xstack, 14),
-            ("user-xstack", &disruption_ut_xstack, &disruption_ut_sse, 14),
+            ("user-hlt", &toren_ut_hlt, &toren_ut_cli, 13),
+            ("user-cli", &toren_ut_cli, &toren_ut_in, 13),
+            ("user-in", &toren_ut_in, &toren_ut_int, 13),
+            ("user-int", &toren_ut_int, &toren_ut_ud, 13),
+            ("user-ud", &toren_ut_ud, &toren_ut_kread, 6),
+            ("user-kread", &toren_ut_kread, &toren_ut_wcode, 14),
+            ("user-wcode", &toren_ut_wcode, &toren_ut_xstack, 14),
+            ("user-xstack", &toren_ut_xstack, &toren_ut_sse, 14),
             // Flyttal/SIMD är av tills tillståndet sparas per tråd.
-            ("user-sse", &disruption_ut_sse, &disruption_ut_x87, 6),
-            ("user-x87", &disruption_ut_x87, &disruption_ut_end, 7),
+            ("user-sse", &toren_ut_sse, &toren_ut_x87, 6),
+            ("user-x87", &toren_ut_x87, &toren_ut_cs32, 7),
+            ("user-cs32", &toren_ut_cs32, &toren_ut_end, 13),
         ]
     };
     let mut ok = true;
@@ -395,7 +852,7 @@ pub fn test_user_faults() -> bool {
     page[PAGE_SIZE as usize - 2..].copy_from_slice(&[0x0F, 0x05]);
     let last = crate::arch::paging::USER_END - PAGE_SIZE;
     let seg = Segment { vaddr: last, bytes: &page, pages: 1, flags: MapFlags::RX };
-    let got = process::spawn("user-noncanon", &[seg], last, None).ok().and_then(|p| p.wait(10_000));
+    let got = process::spawn("user-noncanon", process::Personality::Native, &[seg], last, None).ok().and_then(|p| p.wait(10_000));
     if got != Some(ExitStatus::BadReturnAddress) {
         crate::test::line(format_args!("user_fault noncanonical got={:?}", got));
         ok = false;
@@ -414,8 +871,8 @@ pub fn test_user_faults() -> bool {
 pub fn test_user_io() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_io_start, &disruption_ut_io_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_io_start, &toren_ut_io_end) };
     let mut got = None;
     let text = crate::syscall::capture_debug_write(|| got = run_wait("user-io", code, None));
     if got != Some(ExitStatus::Exited(42)) {
@@ -467,8 +924,8 @@ fn copy_checks() -> bool {
 pub fn test_user_mem() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_mem_start, &disruption_ut_mem_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_mem_start, &toren_ut_mem_end) };
     let got = run_wait("user-mem", code, None);
     if got != Some(ExitStatus::Exited(42)) {
         crate::test::line(format_args!("user_mem got={:?}", got));
@@ -482,8 +939,8 @@ pub fn test_user_mem() -> bool {
 pub fn test_user_smp() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_exit42_start, &disruption_ut_exit42_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
     let cpus = crate::arch::smp::online_count();
     let mut procs = alloc::vec::Vec::new();
     for i in 0..2 * cpus {
@@ -585,7 +1042,7 @@ pub fn test_user_image() -> bool {
         (&[rx(CODE, 1)], 0xFFFF_FFFF_8000_0000),
     ];
     for (segs, entry) in bad {
-        if process::spawn("user-bad-image", segs, entry, None).is_ok() {
+        if process::spawn("user-bad-image", process::Personality::Native, segs, entry, None).is_ok() {
             crate::test::line(format_args!("user_image spawn accepted entry={:#x}", entry));
             ok = false;
         }
@@ -633,8 +1090,8 @@ pub fn test_fsgsbase() -> bool {
         crate::test::line(format_args!("fsgsbase cpus={:#x} checked={:#x} on={:#x}", want, checked, on));
         ok = false;
     }
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_rdgsbase_start, &disruption_ut_rdgsbase_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_rdgsbase_start, &toren_ut_rdgsbase_end) };
     for (cpu, _) in crate::arch::smp::cpus() {
         EXPECTED_FAULTS.fetch_add(1, Ordering::Relaxed);
         let got = run("user-rdgsbase", code, Some(cpu)).and_then(|p| p.wait(10_000));
@@ -655,8 +1112,8 @@ pub fn test_fsgsbase() -> bool {
 pub fn test_thread_exit_race() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_threxit_start, &disruption_ut_threxit_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_threxit_start, &toren_ut_threxit_end) };
     let cpus = crate::arch::smp::online_count();
     let mut ok = true;
     for round in 0..16 {
@@ -695,8 +1152,8 @@ pub fn test_thread_exit_race() -> bool {
 pub fn test_debug_write_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_dwoom_start, &disruption_ut_dwoom_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_dwoom_start, &toren_ut_dwoom_end) };
     let mut got = None;
     let text = crate::syscall::capture_debug_write(|| {
         crate::mm::heap::fail_next_alloc(3001, None);
@@ -718,8 +1175,8 @@ pub fn test_debug_write_oom() -> bool {
 pub fn test_mem_map_table_oom() -> bool {
     let threads = crate::sched::list().len();
     let kept = crate::selftest::kept_frames();
-    // SAFETY: symboler från global_asm ovan.
-    let code = unsafe { bytes(&disruption_ut_tblom_start, &disruption_ut_tblom_end) };
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_tblom_start, &toren_ut_tblom_end) };
     let Some(p) = run("user-tblom", code, None) else { return false };
     let flag = 0x1000_0000u64;
     let deadline = crate::time::ticks() + 5 * crate::time::HZ;
@@ -741,6 +1198,91 @@ pub fn test_mem_map_table_oom() -> bool {
     }
     drop(p);
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// FS and GS base per thread (ADR-0017 requirement 6, syscall 9
+/// `thread_set_base`): set and read via `fs:`/`gs:`, invalid values (kernel
+/// half, non-canonical, unknown register) are refused without changing
+/// anything, a new thread starts at 0, the bases follow the thread through
+/// switches and interrupts, and an exception with the user's GS base set is
+/// handled correctly (DOS-029). Once pinned to each CPU (main thread) and
+/// once unpinned.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_tls() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_tls_start, &toren_ut_tls_end) };
+    let cpus = crate::arch::smp::online_count();
+    let mut ok = true;
+    for cpu in (0..cpus.min(8)).map(Some).chain([None]) {
+        let got = run_wait("user-tls", code, cpu);
+        if got != Some(ExitStatus::Exited(42)) {
+            crate::test::line(format_args!("user_tls cpu={:?} got={:?}", cpu, got));
+            ok = false;
+        }
+        ok &= crate::sched::wait_threads(threads, 3000);
+    }
+    // An exception with the user's GS base set (once: every `USER_FAULT`
+    // is counted by test mode and lands in the 32-entry event log).
+    // SAFETY: symbols from the global_asm above.
+    let gsfault = unsafe { bytes(&toren_ut_gsfault_start, &toren_ut_gsfault_end) };
+    EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let got = run_wait("user-gsfault", gsfault, None);
+    if got != Some(ExitStatus::Faulted(6)) {
+        crate::test::line(format_args!("user_tls gsfault got={:?}", got));
+        ok = false;
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+/// Personality per process (ADR-0017 requirement 1): a process with the
+/// reserved Linux personality gets `NOT_SUPPORTED` on every call, even the
+/// native `exit`, while native programs on the same CPUs work at the same
+/// time (the personality follows the thread, not the CPU). An unknown
+/// personality creates no process.
+#[cfg(target_arch = "x86_64")]
+pub fn test_personality() -> bool {
+    use process::Personality;
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let mut ok = matches!(Personality::from_raw(0), Ok(Personality::Native)) && matches!(Personality::from_raw(1), Ok(Personality::Linux));
+    ok &= matches!(Personality::from_raw(2), Err(process::SpawnError::NotSupported));
+    ok &= matches!(Personality::from_raw(u32::MAX), Err(process::SpawnError::NotSupported));
+    // SAFETY: symbols from the global_asm above.
+    let linux = unsafe { bytes(&toren_ut_linux_start, &toren_ut_linux_end) };
+    let native = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
+    // The Linux programs can only end with an exception, and each one is a
+    // `USER_FAULT` in a 32-entry log: Linux programs on at most two CPUs,
+    // native programs on all (up to 8).
+    let cpus = crate::arch::smp::online_count().min(8);
+    for _ in 0..2 {
+        let mut procs = alloc::vec::Vec::new();
+        for cpu in 0..cpus {
+            if cpu < 2 {
+                let seg = Segment { vaddr: CODE, bytes: linux, pages: 1, flags: MapFlags::RX };
+                EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                match process::spawn("user-linux", Personality::Linux, &[seg], CODE, Some(cpu)) {
+                    Ok(p) => procs.push((p, ExitStatus::Faulted(6))),
+                    Err(_) => return false,
+                }
+            }
+            match run("user-exit42", native, Some(cpu)) {
+                Some(p) => procs.push((p, ExitStatus::Exited(42))),
+                None => return false,
+            }
+        }
+        for (p, want) in &procs {
+            let got = p.wait(10_000);
+            if got != Some(*want) {
+                crate::test::line(format_args!("personality {:?} got={:?} want={:?}", p.personality(), got, want));
+                ok = false;
+            }
+        }
+        drop(procs);
+        ok &= crate::sched::wait_threads(threads, 5000);
+    }
+    ok & (crate::selftest::kept_frames() == kept)
 }
 
 /// Varje kärna har tre egna IST-stackar (dubbelfel, NMI, maskinkontroll),
@@ -812,5 +1354,13 @@ pub fn test_debug_write_oom() -> bool {
 }
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_mem_map_table_oom() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_tls() -> bool {
+    true
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_personality() -> bool {
     true
 }

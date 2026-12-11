@@ -1,0 +1,40 @@
+[package]
+name = "tfs"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.88"
+description = "TFS: Toren File System, separate library (no_std + alloc, std mode for Linux)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["std"]
+# std-läge: felsökning och tester på Linux. Kärnan i biblioteket kräver bara alloc.
+std = ["blake3/std"]
+
+[dependencies]
+# SHA-384 för checksummor (CRYPTO.md: SHA-384/512 för allt säkerhetskritiskt).
+sha2 = { version = "0.11.3", default-features = false }
+# Block encryption (TFS.md "AES-GCM or AES-GCM-SIV": AES-256-GCM-SIV, John 2026-12-11) and the
+# per-transaction subkey (HKDF-SHA-384). Keys are wiped on drop (zeroize).
+aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes", "zeroize"] }
+hkdf = { version = "0.13", default-features = false }
+zeroize = { version = "1.8", default-features = false }
+# Block checksums (format v0.11, John 2026-12-11): BLAKE3 for tree and data blocks; SHA-384 stays
+# for the superblock and label. `std` turns on runtime CPU feature detection (SIMD).
+blake3 = { version = "1.8.9", default-features = false }
+
+# Bare-metal targets (the kernel check build): pure Rust, no C or assembly to cross-compile.
+[target.'cfg(target_os = "none")'.dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+
+[dev-dependencies]
+# Slumpade egenskapstester på stabil Rust (slumpade fält, slumpade byte, bitflippar).
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[profile.test]
+opt-level = 1
+
+[lints.rust]
+# `cargo fuzz` bygger med `--cfg fuzzing` (tfs/fuzz). Bara fuzzkrokar hänger på den.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

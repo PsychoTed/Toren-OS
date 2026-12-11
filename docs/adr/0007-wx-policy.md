@@ -1,21 +1,21 @@
-# ADR-0007: W^X utan undantag i kärnan, dubbelmappning för JIT
+# ADR-0007: W^X without exception in the kernel, double mapping for JIT
 
-- **Status:** Ersatt av [ADR-0015](0015-fysisk-wx.md)
-- **Typ:** Säkerhetspolicy
-- **Datum:** 2026-12-08 (v0.2)
+- **Status:** Superseded by [ADR-0015](0015-physical-wx.md)
+- **Type:** Security policy
+- **Date:** 2026-12-08 (v0.2)
 
-## Sammanhang
+## Context
 
-W^X stoppar en hel klass av angrepp men kan bryta JIT-motorer, emulatorer och Wine.
+W^X stops an entire class of attacks, but can break JIT engines, emulators and Wine.
 
-## Beslut
+## Decision
 
-Kärnan: W^X utan undantag. JIT: dubbelmappning (skrivbar och körbar vy på olika adresser) eller växling, som capability. Äkta RWX: uttrycklig, synlig capability per program, aldrig standard. Se MEMORY.md.
+The kernel: W^X without exception. JIT: double mapping (writable and executable view at different addresses) or toggling, as capability. True RWX: explicit, visible capability per program, never default. See MEMORY.md.
 
-## Alternativ som övervägdes
+## Alternatives considered
 
-Tillåta RWX för alla program (som vanligt Linux), förbjuda JIT helt (som iOS för tredjepart).
+Allow RWX for all programs (like regular Linux), forbid JIT completely (like iOS for third parties).
 
-## Konsekvenser och accepterade nackdelar
+## Consequences and accepted drawbacks
 
-JIT-motorer som kräver äkta RWX behöver ett synligt undantag.
+JIT engines requiring true RWX need a visible exception.

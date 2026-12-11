@@ -1,0 +1,2480 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Copy-on-write B-träd med Merkle-checksummor och två kopior av varje nod.
+//!
+//! Nyckel ([`Key`]: objekt, sort, position) → värde. Ett värde ligger antingen direkt i lövet
+//! (högst [`MAX_VALUE`] byte) eller i egna datablock som lövet pekar på (högst [`MAX_DATA`] byte,
+//! [`Tree::insert_data`]). Träden ändras i minnet och skrivs i en följd när transaktionen
+//! bekräftas ([`Tree::commit`]): varje ändrad nod och varje ändrat datavärde skrivs **en gång per
+//! transaktion**, oavsett hur många ändringar som gjorts i den. Det är motmedlet mot det
+//! vandrande trädet (TFS.md, slitage): många små ändringar i samma transaktion delar på
+//! omskrivningen av vägen till roten.
+//!
+//! - Varje nod är ett block med två kopior på skilda platser (den andra från en egen markör mitt
+//!   i dataområdet). Pekaren i föräldern bär checksumman (Merkle-träd).
+//! - Vid läsning används första kopian som stämmer med checksumman. Är en kopia trasig och den
+//!   andra hel lagas den trasiga (samma innehåll skrivs tillbaka).
+//! - En ändrad nod skrivs alltid till nya block (CoW). Den gamla frigörs i transaktionen och
+//!   återanvänds tidigast efter fördröjningen i [`crate::space`].
+//! - Vid montering verifieras hela trädet för det senaste överblocket. Går det inte (en nod
+//!   trasig i båda kopiorna) går poolen tillbaka till den senaste äldre transaktion vars träd är
+//!   helt, och nästa bekräftelse ersätter de nyare överblocken.
+//!
+//! Datablock har en kopia (fildata, inte metadata) och läses inte vid monteringen: pekaren
+//! kontrolleras och blocken räknas som använda, men innehållet verifieras först när det läses
+//! eller skrubbas. Att läsa all data vid varje montering vore att läsa hela disken.
+//!
+//! Ingen ombalansering vid borttagning i v0: noder kan bli glesa men aldrig felaktiga. Tomma noder
+//! tas bort, och en rot med ett enda barn ersätts av barnet.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
+
+use crate::crypto::{Crypt, CryptError, Entropy, KeyRing};
+use crate::dev::{BlockDevice, IoError};
+use crate::format::{
+    BLKPTR_SIZE, BLOCK_SIZE, BlockAddr, BlockPtr, ChecksumAlg, CompressionAlg, EncryptionAlg,
+    Features, FormatError, INCOMPAT_ENCRYPTION, ObjectType, Region, Uuid,
+};
+use crate::pool::{OpenReport, Pool, PoolError};
+use crate::space::{AllocError, Allocator, Reachable};
+
+/// Största värde i byte som ligger direkt i lövet.
+pub const MAX_VALUE: usize = 1024;
+/// Största värde i byte som ligger i egna datablock ([`Tree::insert_data`]): 32 block.
+pub const MAX_DATA: usize = 128 * 1024;
+/// Storlek på en kodad nyckel.
+pub const KEY_SIZE: usize = 17;
+/// Högsta nivå (0 = löv). Med minst två barn per inre nod räcker det långt.
+pub const MAX_LEVEL: u8 = 16;
+
+const NODE_MAGIC: [u8; 8] = *b"TFS-NODE";
+const HDR: usize = 16;
+/// Nyckel, värdets sort (0 = i lövet, 1 = pekare till datablock) och längd.
+const LEAF_ENTRY_HDR: usize = KEY_SIZE + 1 + 2;
+const INTERIOR_ENTRY: usize = KEY_SIZE + BLKPTR_SIZE;
+const VAL_INLINE: u8 = 0;
+const VAL_DATA: u8 = 1;
+/// Leaf value: root pointer of a subtree (only in the pool's own tree).
+const VAL_TREE: u8 = 2;
+/// Största antal barn i en inre nod.
+pub const MAX_CHILDREN: usize = (BLOCK_SIZE - HDR) / INTERIOR_ENTRY;
+
+/// Nyckel i trädet. Ordnas efter objekt, sort och position i den ordningen, så att allt som hör
+/// till ett objekt ligger intill varandra och kan läsas med [`Tree::range`]. Trädet tolkar inte
+/// fälten; det gör lagret ovanpå (filer och kataloger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Key {
+    /// Objekt (t.ex. en fil).
+    pub obj: u64,
+    /// Sort av post för objektet.
+    pub kind: u8,
+    /// Position inom sorten (t.ex. byteposition i en fil).
+    pub off: u64,
+}
+
+impl Key {
+    /// Minsta nyckeln.
+    pub const MIN: Self = Self::new(0, 0, 0);
+    /// Största nyckeln.
+    pub const MAX: Self = Self::new(u64::MAX, u8::MAX, u64::MAX);
+
+    /// Ny nyckel.
+    pub const fn new(obj: u64, kind: u8, off: u64) -> Self {
+        Self { obj, kind, off }
+    }
+
+    fn encode(&self, b: &mut [u8]) {
+        b[0..8].copy_from_slice(&self.obj.to_le_bytes());
+        b[8] = self.kind;
+        b[9..17].copy_from_slice(&self.off.to_le_bytes());
+    }
+
+    fn decode(b: &[u8]) -> Self {
+        let u = |r: core::ops::Range<usize>| {
+            let mut x = [0u8; 8];
+            x.copy_from_slice(&b[r]);
+            u64::from_le_bytes(x)
+        };
+        Self::new(u(0..8), b[8], u(9..17))
+    }
+}
+
+/// En `u64` som nyckel: objekt 0, sort 0, position `off`. För tester och enkla användare av
+/// trädet som bara behöver ett tal som nyckel.
+impl From<u64> for Key {
+    fn from(off: u64) -> Self {
+        Self::new(0, 0, off)
+    }
+}
+
+/// Det tidigare värdet vid [`Tree::insert`], [`Tree::insert_data`] och [`Tree::remove`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prev {
+    /// Värdet låg i lövet.
+    Inline(Vec<u8>),
+    /// Värdet låg i datablock (läses inte i onödan; blocken frigörs vid bekräftelsen).
+    Data {
+        /// Längd i byte.
+        len: u32,
+    },
+}
+
+impl Prev {
+    /// Värdet om det låg i lövet.
+    pub fn into_inline(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Inline(v) => Some(v),
+            Self::Data { .. } => None,
+        }
+    }
+}
+
+/// Fel från trädet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeError {
+    /// Fel från poolen.
+    Pool(PoolError),
+    /// Fel från allokatorn (t.ex. fullt).
+    Space(AllocError),
+    /// Fel från enheten.
+    Io(IoError),
+    /// En nod gick inte att läsa i någon kopia, eller var ogiltig.
+    Corrupt {
+        /// Första kopians block.
+        block: u64,
+    },
+    /// Inget överblock i ringen har ett helt träd.
+    NoValidTree,
+    /// En pekare till en trädnod bryter mot reglerna för trädnoder (typ, storlek, adresser
+    /// utanför dataområdet). Upptäcks innan något läses (DFS-009).
+    InvalidNodePointer {
+        /// Första kopians block.
+        block: u64,
+    },
+    /// Värdet är större än [`MAX_VALUE`] (i lövet) eller [`MAX_DATA`] (i datablock), eller ett
+    /// datavärde är tomt.
+    ValueTooLarge,
+    /// En pekare till datablock bryter mot reglerna (typ, storlek, adresser utanför
+    /// dataområdet). Upptäcks innan något läses.
+    InvalidDataPointer {
+        /// Första kopians block.
+        block: u64,
+    },
+    /// The key holds a subtree. Use [`Tree::sub`] and [`Tree::remove_subtree`].
+    IsSubtree,
+    /// There is no subtree at the key (it is missing or holds a plain value).
+    NoSubtree,
+    /// [`Tree::create_subtree`]: the key already exists.
+    KeyExists,
+    /// [`Tree::rollback_subtree`]: the source has changes that are not committed, or blocks
+    /// newer than the destination keeps, so it is not a clone the destination may take over.
+    NotAClone,
+    /// Encryption error (see [`CryptError`]). [`CryptError::Auth`]: a block with a correct
+    /// checksum failed authentication (wrong key, or forged).
+    Crypt(CryptError),
+    /// The pool is encrypted: open it with [`Tree::open_encrypted`].
+    Locked,
+    /// [`Tree::open_encrypted`]: no transaction in the pool is encrypted.
+    NotEncrypted,
+}
+
+impl From<CryptError> for TreeError {
+    fn from(e: CryptError) -> Self {
+        Self::Crypt(e)
+    }
+}
+
+impl From<PoolError> for TreeError {
+    fn from(e: PoolError) -> Self {
+        Self::Pool(e)
+    }
+}
+impl From<AllocError> for TreeError {
+    fn from(e: AllocError) -> Self {
+        Self::Space(e)
+    }
+}
+impl From<IoError> for TreeError {
+    fn from(e: IoError) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl fmt::Display for TreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for TreeError {}
+
+/// Räknare för diagnostik.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TreeStats {
+    /// Kopior som lagats vid läsning och vars lagning är beständig (enheten har flushats efter
+    /// skrivningen, DFS-012). En lagning räknas först när den nått disken.
+    pub repaired: u64,
+    /// Kopior som visade sig trasiga (fel vid läsning eller fel checksumma), lagade eller inte.
+    pub bad_copies: u64,
+    /// Noder som skrivits (varje nod räknas en gång, två block).
+    pub nodes_written: u64,
+    /// Datavärden som skrivits till datablock.
+    pub data_written: u64,
+    /// Block som kastats med TRIM.
+    pub trimmed_blocks: u64,
+    /// TRIM-anrop som misslyckades (påverkar inte data).
+    pub trim_errors: u64,
+}
+
+/// Vad monteringen gjorde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TreeOpenReport {
+    /// Poolens rapport.
+    pub pool: OpenReport,
+    /// Antal nyare överblock som hoppades över för att deras träd var skadat.
+    pub rewound: u32,
+}
+
+/// Vad en skrubbning hittade ([`Tree::scrub`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrubReport {
+    /// Noder som kontrollerades.
+    pub nodes: u64,
+    /// Datavärden (pekare till datablock) som kontrollerades.
+    pub data: u64,
+    /// Trasiga kopior som hittades (läsfel eller fel checksumma).
+    pub bad_copies: u64,
+    /// Av dem: lagade och beständiga (bara när poolen får skrivas). Skrubbningen flushar enheten
+    /// innan den rapporterar (DFS-012).
+    pub repaired: u64,
+    /// Noder där ingen kopia gick att läsa. Deras delträd kunde inte kontrolleras.
+    pub unreadable: u64,
+}
+
+/// Räknare plus om läsningar får laga trasiga kopior. Lagning är en skrivning, så den görs bara
+/// när poolen får skrivas (DFS-006).
+#[derive(Debug)]
+struct Reads {
+    stats: TreeStats,
+    repair: bool,
+    /// Läs alla kopior, inte bara fram till första hela (skrubbning, DFS-010).
+    check_all: bool,
+    /// Lagningar som skrivits men ännu inte flushats. De räknas i `stats.repaired` först efter
+    /// en lyckad flush (DFS-012): ett avbrott före den kan lämna kopian trasig.
+    unflushed: u64,
+    /// Poolens dataområde. Trädnoder får bara ligga här, så en pekare utanför det (t.ex. in i
+    /// etiketten eller ringen) avvisas innan något läses eller lagas (DFS-009).
+    data: Region,
+    /// Keys of an encrypted pool. `Some` means every block must be encrypted, `None` that none
+    /// may be: a pointer that says otherwise is rejected before anything is read.
+    crypt: Option<Crypt>,
+}
+
+#[derive(Debug)]
+enum Child {
+    Clean(BlockPtr),
+    Dirty(Box<Node>),
+}
+
+#[derive(Debug)]
+struct Node {
+    level: u8,
+    entries: Entries,
+}
+
+#[derive(Debug)]
+enum Entries {
+    Leaf(Vec<(Key, Val)>),
+    Interior(Vec<(Key, Child)>),
+}
+
+/// Ett värde i ett löv.
+#[derive(Debug)]
+enum Val {
+    /// Ligger direkt i lövet.
+    Inline(Vec<u8>),
+    /// Ligger i egna datablock.
+    Data(Data),
+    /// Root of a subtree (`None` = empty subtree). Only in the pool's own tree: a subtree node
+    /// never holds one, so trees nest exactly one level.
+    Tree(Option<Child>),
+}
+
+#[derive(Debug, Clone)]
+enum Data {
+    /// Skrivet; pekaren ligger i lövet.
+    Clean(BlockPtr),
+    /// Ändrat i den här transaktionen; skrivs vid bekräftelsen (en gång, hur många gånger värdet
+    /// än ändrats).
+    Dirty(Vec<u8>),
+}
+
+impl Val {
+    /// Byte som värdet tar i lövet.
+    fn disk_len(&self) -> usize {
+        match self {
+            Self::Inline(v) => v.len(),
+            Self::Data(_) | Self::Tree(_) => BLKPTR_SIZE,
+        }
+    }
+
+    fn prev(self) -> Prev {
+        match self {
+            Self::Inline(v) => Prev::Inline(v),
+            Self::Data(Data::Clean(p)) => Prev::Data { len: p.lsize },
+            Self::Data(Data::Dirty(v)) => Prev::Data {
+                len: v.len() as u32,
+            },
+            // The plain-value paths refuse subtrees (`IsSubtree`) before replacing or removing.
+            Self::Tree(_) => unreachable!("subtrees are removed with remove_subtree"),
+        }
+    }
+
+    /// Pekaren till datablock som inte längre används när värdet ersätts eller tas bort.
+    fn freed(&self) -> Option<BlockPtr> {
+        match self {
+            Self::Data(Data::Clean(p)) => Some(*p),
+            _ => None,
+        }
+    }
+}
+
+impl Node {
+    fn len(&self) -> usize {
+        match &self.entries {
+            Entries::Leaf(v) => v.len(),
+            Entries::Interior(v) => v.len(),
+        }
+    }
+
+    fn encoded_size(&self) -> usize {
+        HDR + match &self.entries {
+            Entries::Leaf(v) => v
+                .iter()
+                .map(|(_, val)| LEAF_ENTRY_HDR + val.disk_len())
+                .sum(),
+            Entries::Interior(v) => v.len() * INTERIOR_ENTRY,
+        }
+    }
+
+    fn min_key(&self) -> Option<Key> {
+        match &self.entries {
+            Entries::Leaf(v) => v.first().map(|e| e.0),
+            Entries::Interior(v) => v.first().map(|e| e.0),
+        }
+    }
+
+    /// Kodar en nod vars barn alla är skrivna.
+    fn encode(&self) -> [u8; BLOCK_SIZE] {
+        let mut b = [0u8; BLOCK_SIZE];
+        b[0..8].copy_from_slice(&NODE_MAGIC);
+        b[8] = self.level;
+        b[9] = matches!(self.entries, Entries::Interior(_)) as u8;
+        b[10..12].copy_from_slice(&(self.len() as u16).to_le_bytes());
+        let mut off = HDR;
+        match &self.entries {
+            Entries::Leaf(v) => {
+                for (k, val) in v {
+                    k.encode(&mut b[off..off + KEY_SIZE]);
+                    let len = val.disk_len();
+                    let h = off + KEY_SIZE;
+                    b[h + 1..h + 3].copy_from_slice(&(len as u16).to_le_bytes());
+                    let d = h + 3..h + 3 + len;
+                    match val {
+                        Val::Inline(x) => {
+                            b[h] = VAL_INLINE;
+                            b[d].copy_from_slice(x);
+                        }
+                        Val::Data(Data::Clean(p)) => {
+                            b[h] = VAL_DATA;
+                            b[d].copy_from_slice(&BlockPtr::encode(Some(p)));
+                        }
+                        Val::Data(Data::Dirty(_)) => unreachable!("data skrivs före lövet"),
+                        Val::Tree(t) => {
+                            b[h] = VAL_TREE;
+                            let p = match t {
+                                None => None,
+                                Some(Child::Clean(p)) => Some(p),
+                                Some(Child::Dirty(_)) => {
+                                    unreachable!("subtrees are written before the leaf")
+                                }
+                            };
+                            b[d].copy_from_slice(&BlockPtr::encode(p));
+                        }
+                    }
+                    off += LEAF_ENTRY_HDR + len;
+                }
+            }
+            Entries::Interior(v) => {
+                for (k, c) in v {
+                    let Child::Clean(p) = c else {
+                        unreachable!("barn skrivs före föräldern")
+                    };
+                    k.encode(&mut b[off..off + KEY_SIZE]);
+                    b[off + KEY_SIZE..off + INTERIOR_ENTRY]
+                        .copy_from_slice(&BlockPtr::encode(Some(p)));
+                    off += INTERIOR_ENTRY;
+                }
+            }
+        }
+        b
+    }
+
+    /// Avkodar och validerar en nod som lästs via en pekare på nivå `level` och av typen `ty`
+    /// (`TreeNode` for the pool's tree, `SubtreeNode` for a subtree).
+    fn decode(b: &[u8; BLOCK_SIZE], level: u8, ty: ObjectType) -> Option<Self> {
+        if b[0..8] != NODE_MAGIC || b[8] != level || level > MAX_LEVEL {
+            return None;
+        }
+        let interior = match b[9] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        if interior != (level > 0) || b[12..16] != [0; 4] {
+            return None;
+        }
+        let n = u16::from_le_bytes([b[10], b[11]]) as usize;
+        if n == 0 {
+            return None;
+        }
+        let mut off = HDR;
+        let mut prev: Option<Key> = None;
+        let mut key_at = |off: usize| -> Option<Key> {
+            let k = Key::decode(&b[off..off + KEY_SIZE]);
+            if prev.is_some_and(|p| p >= k) {
+                return None;
+            }
+            prev = Some(k);
+            Some(k)
+        };
+        let entries = if interior {
+            if n > MAX_CHILDREN {
+                return None;
+            }
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let k = key_at(off)?;
+                let raw: [u8; BLKPTR_SIZE] =
+                    b[off + KEY_SIZE..off + INTERIOR_ENTRY].try_into().ok()?;
+                let p = BlockPtr::decode(&raw).ok()??;
+                if p.obj_type != ty
+                    || p.level.checked_add(1) != Some(level)
+                    || p.lsize as usize != BLOCK_SIZE
+                {
+                    return None;
+                }
+                v.push((k, Child::Clean(p)));
+                off += INTERIOR_ENTRY;
+            }
+            Entries::Interior(v)
+        } else {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                if off + LEAF_ENTRY_HDR > BLOCK_SIZE {
+                    return None;
+                }
+                let k = key_at(off)?;
+                let h = off + KEY_SIZE;
+                let len = u16::from_le_bytes([b[h + 1], b[h + 2]]) as usize;
+                if len > MAX_VALUE || off + LEAF_ENTRY_HDR + len > BLOCK_SIZE {
+                    return None;
+                }
+                let d = &b[h + 3..h + 3 + len];
+                let val = match b[h] {
+                    VAL_INLINE => Val::Inline(d.to_vec()),
+                    VAL_DATA => {
+                        let raw: [u8; BLKPTR_SIZE] = d.try_into().ok()?;
+                        let p = BlockPtr::decode(&raw).ok()??;
+                        if p.obj_type != ObjectType::Data {
+                            return None;
+                        }
+                        Val::Data(Data::Clean(p))
+                    }
+                    VAL_TREE if ty == ObjectType::TreeNode => {
+                        let raw: [u8; BLKPTR_SIZE] = d.try_into().ok()?;
+                        match BlockPtr::decode(&raw).ok()? {
+                            None => Val::Tree(None),
+                            Some(p) => {
+                                if p.obj_type != ObjectType::SubtreeNode
+                                    || p.lsize as usize != BLOCK_SIZE
+                                {
+                                    return None;
+                                }
+                                Val::Tree(Some(Child::Clean(p)))
+                            }
+                        }
+                    }
+                    _ => return None,
+                };
+                v.push((k, val));
+                off += LEAF_ENTRY_HDR + len;
+            }
+            Entries::Leaf(v)
+        };
+        // Resten måste vara nollor: kanonisk kodning.
+        if b[off..].iter().any(|&x| x != 0) {
+            return None;
+        }
+        Some(Self { level, entries })
+    }
+}
+
+/// Bara för fuzzning (`cargo fuzz` bygger med `--cfg fuzzing`): avkodar ett block som en nod på
+/// nivå `level`, och kontrollerar att det som godtas kodar tillbaka till exakt samma byte
+/// (kanonisk kodning). Panik betyder fel. Finns inte i vanliga byggen.
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub fn fuzz_node_roundtrip(b: &[u8; BLOCK_SIZE], level: u8, subtree: bool) {
+    let ty = if subtree {
+        ObjectType::SubtreeNode
+    } else {
+        ObjectType::TreeNode
+    };
+    if let Some(n) = Node::decode(b, level, ty) {
+        assert_eq!(&n.encode(), b, "noden inte kanonisk");
+    }
+}
+
+/// Reglerna för en pekare till en trädnod, utöver blockpekarens allmänna regler: rätt typ, ett
+/// helt block, ingen komprimering eller kryptering (finns inte än), och båda kopiorna på enhet 0
+/// inom dataområdet. Kontrolleras innan något läses eller lagas (DFS-009), så att en manipulerad
+/// pekare varken kan ge panik (`psize` större än ett block) eller få lagningen att skriva över
+/// etiketten eller ringen.
+///
+/// `keys`: whether the pool has keys. Without them an encrypted pointer cannot be read. Which
+/// pointers must be encrypted is decided by the parent (see [`load`]).
+fn check_node_ptr(p: &BlockPtr, data: &Region, keys: bool) -> Result<(), TreeError> {
+    let bad = TreeError::InvalidNodePointer {
+        block: p.addr0.block,
+    };
+    if p.validate().is_err()
+        || !matches!(p.obj_type, ObjectType::TreeNode | ObjectType::SubtreeNode)
+        || p.lsize as usize != BLOCK_SIZE
+        || p.psize as usize != BLOCK_SIZE
+        || p.comp != CompressionAlg::None
+        || (p.enc != EncryptionAlg::None && !keys)
+        || p.level > MAX_LEVEL
+    {
+        return Err(bad);
+    }
+    for a in [p.addr0, p.addr1] {
+        if a.device != 0 || !data.contains(a.block) {
+            return Err(bad);
+        }
+    }
+    Ok(())
+}
+
+/// Reglerna för en pekare till datablock: rätt typ, högst [`MAX_DATA`] byte, ingen komprimering
+/// eller kryptering (finns inte än), och varje kopia på enhet 0 helt inom dataområdet.
+/// Kontrolleras när lövet läses, innan något datablock läses, räknas som använt eller lagas.
+fn check_data_ptr(p: &BlockPtr, data: &Region, keys: bool) -> Result<(), TreeError> {
+    let bad = TreeError::InvalidDataPointer {
+        block: p.addr0.block,
+    };
+    if p.validate().is_err()
+        || p.obj_type != ObjectType::Data
+        || p.lsize as usize > MAX_DATA
+        || p.comp != CompressionAlg::None
+        || (p.enc != EncryptionAlg::None && !keys)
+    {
+        return Err(bad);
+    }
+    let n = p.blocks();
+    for a in [p.addr0, p.addr1] {
+        if a.is_none() {
+            continue;
+        }
+        // `validate` har kontrollerat att a.block + n inte slår runt.
+        if a.device != 0 || !data.contains(a.block) || !data.contains(a.block + n - 1) {
+            return Err(bad);
+        }
+    }
+    Ok(())
+}
+
+/// Läser en trädnod via en pekare och verifierar checksumman. Lagar en trasig kopia om den
+/// andra är hel.
+fn read_verified<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    stats: &mut Reads,
+) -> Result<[u8; BLOCK_SIZE], TreeError> {
+    check_node_ptr(p, &stats.data, stats.crypt.is_some())?;
+    let v = read_copies(dev, p, stats)?;
+    let mut b = [0u8; BLOCK_SIZE];
+    b.copy_from_slice(&v);
+    Ok(b)
+}
+
+/// Läser ett datavärde via en pekare och verifierar checksumman. Returnerar `lsize` byte.
+fn read_data<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    stats: &mut Reads,
+) -> Result<Vec<u8>, TreeError> {
+    check_data_ptr(p, &stats.data, stats.crypt.is_some())?;
+    let mut v = read_copies(dev, p, stats)?;
+    v.truncate(p.lsize as usize);
+    Ok(v)
+}
+
+/// Läser kopiorna som en redan kontrollerad pekare anger (hela block, `p.blocks()` per kopia)
+/// och returnerar innehållet i den första som stämmer, opened when the pool is encrypted. Lagar
+/// trasiga kopior när det är tillåtet.
+///
+/// A copy is whole when its checksum matches and, in an encrypted pool, its tag authenticates.
+/// Damage (bit rot, a torn write) fails the checksum; a copy whose checksum is right but whose
+/// tag is not was sealed with another key or forged by someone who can compute checksums but
+/// not tags. Either way the other copy is tried and the bad one repaired from it. Only when no
+/// copy is whole does the kind matter: damage gives [`TreeError::Corrupt`] (the mount may fall
+/// back to an older transaction), an authentication failure [`CryptError::Auth`], which stops
+/// the mount, so a wrong key can never make the pool fall back to an old or empty transaction
+/// and treat the newer blocks as free.
+fn read_copies<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    stats: &mut Reads,
+) -> Result<Vec<u8>, TreeError> {
+    let size = p.blocks() as usize * BLOCK_SIZE;
+    let psize = p.psize as usize;
+    // (stored bytes for repairs, contents)
+    let mut good: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut bad: Vec<BlockAddr> = Vec::new();
+    let mut auth_failed = false;
+    for a in [p.addr0, p.addr1] {
+        if a.is_none() {
+            continue;
+        }
+        // Vanliga läsningar slutar vid första hela kopian. En trasig reservkopia hittas därför
+        // bara av skrubbning (`check_all`), som läser båda (DFS-010).
+        if good.is_some() && !stats.check_all {
+            break;
+        }
+        let mut buf = vec![0u8; size];
+        let ok = a.device == 0
+            && dev.read(a.block, &mut buf).is_ok()
+            && p.checksum_matches(&buf[..psize]);
+        if !ok {
+            bad.push(a);
+            continue;
+        }
+        // Plain blocks (an unencrypted pool, or a volume with encryption off) have nothing to open.
+        let Some(c) = stats
+            .crypt
+            .as_mut()
+            .filter(|_| p.enc != EncryptionAlg::None)
+        else {
+            good.get_or_insert_with(|| (buf.clone(), buf));
+            continue;
+        };
+        let mut plain = buf.clone();
+        match c.open(p, &mut plain[..psize]) {
+            Ok(()) => {
+                good.get_or_insert((buf, plain));
+            }
+            Err(CryptError::Auth) => {
+                auth_failed = true;
+                bad.push(a);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    stats.stats.bad_copies += bad.len() as u64;
+    let Some((stored, contents)) = good else {
+        return Err(if auth_failed {
+            CryptError::Auth.into()
+        } else {
+            TreeError::Corrupt {
+                block: p.addr0.block,
+            }
+        });
+    };
+    for a in bad {
+        if stats.repair && a.device == 0 && dev.write(a.block, &stored).is_ok() {
+            stats.unflushed += 1;
+        }
+    }
+    Ok(contents)
+}
+
+/// Gör skrivna lagningar beständiga (DFS-012): flushar enheten och räknar dem först därefter.
+/// Misslyckas flushen vet vi inte vad som nådde disken, så de räknas inte alls.
+fn persist_repairs<D: BlockDevice>(dev: &mut D, stats: &mut Reads) -> Result<(), IoError> {
+    let n = core::mem::take(&mut stats.unflushed);
+    if n > 0 {
+        dev.flush()?;
+        stats.stats.repaired += n;
+    }
+    Ok(())
+}
+
+/// Läser och avkodar en nod. Ett löv med en ogiltig pekare till datablock räknas som en trasig
+/// nod: checksumman stämmer, men innehållet bryter mot formatet.
+///
+/// Encryption follows the parent: every child node and data block is encrypted exactly when the
+/// node is. The one exception is a subtree root held by an encrypted leaf, which follows its
+/// owner's choice (a volume with encryption off, format v0.12); the leaf is authenticated, so
+/// only the writer decides it. A plain subtree can therefore never point at sealed blocks of
+/// another volume, and an encrypted one never at plain blocks.
+fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<Node, TreeError> {
+    let corrupt = TreeError::Corrupt {
+        block: p.addr0.block,
+    };
+    let b = read_verified(dev, p, stats)?;
+    let node = Node::decode(&b, p.level, p.obj_type).ok_or(corrupt)?;
+    let sealed = p.enc != EncryptionAlg::None;
+    let same = |c: &BlockPtr| (c.enc != EncryptionAlg::None) == sealed;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Clean(cp) = c
+                    && !same(cp)
+                {
+                    return Err(corrupt);
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                match v {
+                    Val::Data(Data::Clean(d)) => {
+                        check_data_ptr(d, &stats.data, stats.crypt.is_some())
+                            .map_err(|_| corrupt)?;
+                        if !same(d) {
+                            return Err(corrupt);
+                        }
+                    }
+                    // A plain leaf holds plain subtrees only.
+                    Val::Tree(Some(Child::Clean(sp))) if !sealed && !same(sp) => {
+                        return Err(corrupt);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(node)
+}
+
+/// Värdets innehåll: läser datablock vid behov.
+fn materialize<D: BlockDevice>(
+    dev: &mut D,
+    v: &Val,
+    stats: &mut Reads,
+) -> Result<Vec<u8>, TreeError> {
+    match v {
+        Val::Inline(x) | Val::Data(Data::Dirty(x)) => Ok(x.clone()),
+        Val::Data(Data::Clean(p)) => read_data(dev, p, stats),
+        Val::Tree(_) => Err(TreeError::IsSubtree),
+    }
+}
+
+/// Index för barnet som täcker `k`: sista nyckeln ≤ `k`, eller 0.
+fn child_index<T>(v: &[(Key, T)], k: Key) -> usize {
+    match v.binary_search_by_key(&k, |e| e.0) {
+        Ok(i) => i,
+        Err(0) => 0,
+        Err(i) => i - 1,
+    }
+}
+
+/// A block to free at commit, with the owner it is charged to (see [`Tree::pending_space`]).
+type Freed = (Option<u64>, BlockPtr);
+
+/// Blocks a pointer holds on disk: its size times its copies.
+fn disk_blocks(p: &BlockPtr) -> u64 {
+    let copies = [p.addr0, p.addr1].iter().filter(|a| !a.is_none()).count() as u64;
+    p.blocks() * copies
+}
+
+/// Blocks the next commit writes for the dirty nodes and data under `node` (two copies per
+/// node, one per data block). Clean children write nothing.
+fn pending_alloc(node: &Node) -> u64 {
+    let mut n = 2;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Dirty(d) = c {
+                    n += pending_alloc(d);
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                if let Val::Data(Data::Dirty(b)) = v {
+                    n += b.len().div_ceil(BLOCK_SIZE) as u64;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Adds the pending writes of every dirty subtree under the pool-tree node `node` to its
+/// owner (the object number of its key).
+fn pending_subtrees(node: &Node, out: &mut BTreeMap<u64, (u64, u64)>) {
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Dirty(d) = c {
+                    pending_subtrees(d, out);
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (k, v) in e {
+                if let Val::Tree(Some(Child::Dirty(d))) = v {
+                    out.entry(k.obj).or_default().0 += pending_alloc(d);
+                }
+            }
+        }
+    }
+}
+
+/// Resultat av en inläggning: gammalt värde och eventuell ny högersyskon (minsta nyckel, nod).
+type InsertResult = Result<(Option<Val>, Option<(Key, Node)>), TreeError>;
+
+struct Ctx<'a, D> {
+    dev: &'a mut D,
+    to_free: &'a mut Vec<Freed>,
+    stats: &'a mut Reads,
+    /// Owner charged for blocks this context frees (see [`Tree::pending_space`]): the object
+    /// number of the subtree's key, `None` in the pool's own tree.
+    owner: Option<u64>,
+    /// Blocks born at or before this txg may be shared with a clone (see [`Tree::set_keep`]):
+    /// a change that replaces one does not free it. 0 in the pool's own tree.
+    keep: u64,
+}
+
+impl<D: BlockDevice> Ctx<'_, D> {
+    /// Gör ett barn ändringsbart. En ren nod läses, och dess block frigörs vid bekräftelsen.
+    fn dirty<'c>(&mut self, c: &'c mut Child) -> Result<&'c mut Node, TreeError> {
+        if let Child::Clean(p) = c {
+            let p = *p;
+            let node = load(self.dev, &p, self.stats)?;
+            if p.birth_txg > self.keep {
+                self.to_free.push((self.owner, p));
+            }
+            *c = Child::Dirty(Box::new(node));
+        }
+        match c {
+            Child::Dirty(n) => Ok(n),
+            Child::Clean(_) => unreachable!(),
+        }
+    }
+
+    /// Lägger in i `node`. Returnerar en ny högersyskon om noden delades.
+    fn insert(&mut self, node: &mut Node, k: Key, v: Val) -> InsertResult {
+        let old = match &mut node.entries {
+            Entries::Leaf(e) => match e.binary_search_by_key(&k, |x| x.0) {
+                Ok(i) if matches!(e[i].1, Val::Tree(_)) => return Err(TreeError::IsSubtree),
+                Ok(i) => Some(core::mem::replace(&mut e[i].1, v)),
+                Err(i) => {
+                    e.insert(i, (k, v));
+                    None
+                }
+            },
+            Entries::Interior(e) => {
+                let i = child_index(e, k);
+                let child = self.dirty(&mut e[i].1)?;
+                let (old, split) = self.insert(child, k, v)?;
+                if k < e[i].0 {
+                    e[i].0 = k;
+                }
+                if let Some((sk, right)) = split {
+                    e.insert(i + 1, (sk, Child::Dirty(Box::new(right))));
+                }
+                old
+            }
+        };
+        Ok((old, split_if_needed(node)))
+    }
+
+    /// Tar bort ur `node`. Tomma barn tas bort. A subtree value is removed only when
+    /// `subtree` is set, and only a subtree value then.
+    fn remove(&mut self, node: &mut Node, k: Key, subtree: bool) -> Result<Option<Val>, TreeError> {
+        match &mut node.entries {
+            Entries::Leaf(e) => Ok(match e.binary_search_by_key(&k, |x| x.0) {
+                Ok(i) if matches!(e[i].1, Val::Tree(_)) != subtree => {
+                    return Err(if subtree {
+                        TreeError::NoSubtree
+                    } else {
+                        TreeError::IsSubtree
+                    });
+                }
+                Ok(i) => Some(e.remove(i).1),
+                Err(_) => None,
+            }),
+            Entries::Interior(e) => {
+                if k < e[0].0 {
+                    return Ok(None);
+                }
+                let i = child_index(e, k);
+                // Gå inte ner i (och skriv om) ett barn i onödan: bara om nyckeln kan finnas där.
+                if !self.contains(&e[i].1, k)? {
+                    return Ok(None);
+                }
+                let child = self.dirty(&mut e[i].1)?;
+                let old = self.remove(child, k, subtree)?;
+                if child.len() == 0 {
+                    e.remove(i);
+                }
+                Ok(old)
+            }
+        }
+    }
+
+    /// Makes the path from `c` to the leaf for `k` writable (see [`Tree::touch`]).
+    fn touch(&mut self, c: &mut Child, k: Key) -> Result<(), TreeError> {
+        let node = self.dirty(c)?;
+        if let Entries::Interior(e) = &mut node.entries {
+            let i = child_index(e, k);
+            self.touch(&mut e[i].1, k)?;
+        }
+        Ok(())
+    }
+
+    fn contains(&mut self, c: &Child, k: Key) -> Result<bool, TreeError> {
+        Ok(get_in(self.dev, c, k, self.stats, |_, _, _| Ok(()))?.is_some())
+    }
+
+    fn is_subtree(&mut self, c: &Child, k: Key) -> Result<bool, TreeError> {
+        let r = get_in(self.dev, c, k, self.stats, |_, _, v| {
+            Ok(matches!(v, Val::Tree(_)))
+        })?;
+        Ok(r == Some(true))
+    }
+
+    /// Every block of the subtree at `k` born after `after` (see [`collect_blocks`]). Error
+    /// `NoSubtree` if `k` holds none.
+    fn subtree_blocks(
+        &mut self,
+        top: &Child,
+        k: Key,
+        after: u64,
+    ) -> Result<Vec<BlockPtr>, TreeError> {
+        let mut out = Vec::new();
+        get_in(
+            &mut *self.dev,
+            top,
+            k,
+            &mut *self.stats,
+            |dev, stats, v| match v {
+                Val::Tree(Some(t)) => collect_blocks(dev, stats, t, after, &mut out),
+                Val::Tree(None) => Ok(()),
+                _ => Err(TreeError::NoSubtree),
+            },
+        )?
+        .ok_or(TreeError::NoSubtree)?;
+        Ok(out)
+    }
+
+    /// Takes the subtree at `k` out of the pool's tree without freeing any of its blocks.
+    fn detach(&mut self, root: &mut Option<Child>, k: Key) -> Result<(), TreeError> {
+        match self.remove_root(root, k, true)? {
+            Some(Val::Tree(_)) => Ok(()),
+            _ => Err(TreeError::NoSubtree),
+        }
+    }
+
+    /// The root slot of the subtree at `k`, making the path to it writable. The caller has
+    /// checked with [`is_subtree`](Self::is_subtree) that it exists, so no node is rewritten in
+    /// vain.
+    fn subtree_slot<'c>(
+        &mut self,
+        c: &'c mut Child,
+        k: Key,
+    ) -> Result<&'c mut Option<Child>, TreeError> {
+        let node = self.dirty(c)?;
+        match &mut node.entries {
+            Entries::Leaf(e) => match e.binary_search_by_key(&k, |x| x.0) {
+                Ok(i) => match &mut e[i].1 {
+                    Val::Tree(t) => Ok(t),
+                    _ => Err(TreeError::NoSubtree),
+                },
+                Err(_) => Err(TreeError::NoSubtree),
+            },
+            Entries::Interior(e) => {
+                if k < e[0].0 {
+                    return Err(TreeError::NoSubtree);
+                }
+                let i = child_index(e, k);
+                self.subtree_slot(&mut e[i].1, k)
+            }
+        }
+    }
+
+    /// Inserts at the root level: creates the root leaf, and a new root when the old one
+    /// splits. Returns the replaced value.
+    fn put_root(
+        &mut self,
+        slot: &mut Option<Child>,
+        k: Key,
+        v: Val,
+    ) -> Result<Option<Val>, TreeError> {
+        let mut root = slot.take().unwrap_or_else(|| {
+            Child::Dirty(Box::new(Node {
+                level: 0,
+                entries: Entries::Leaf(Vec::new()),
+            }))
+        });
+        let r = (|| {
+            let node = self.dirty(&mut root)?;
+            let (old, split) = self.insert(node, k, v)?;
+            if let Some((sk, right)) = split {
+                let left_key = node.min_key().unwrap_or(Key::MIN).min(k);
+                let level = node.level + 1;
+                let left = core::mem::replace(&mut root, Child::Clean(dummy_ptr()));
+                root = Child::Dirty(Box::new(Node {
+                    level,
+                    entries: Entries::Interior(vec![
+                        (left_key, left),
+                        (sk, Child::Dirty(Box::new(right))),
+                    ]),
+                }));
+            }
+            Ok(old)
+        })();
+        // An empty leaf created above for a failed insert is not kept.
+        if !matches!(&root, Child::Dirty(n) if n.len() == 0) {
+            *slot = Some(root);
+        }
+        r
+    }
+
+    /// Removes at the root level and shrinks the root: an empty root means no tree, an interior
+    /// root with one child is replaced by the child.
+    fn remove_root(
+        &mut self,
+        slot: &mut Option<Child>,
+        k: Key,
+        subtree: bool,
+    ) -> Result<Option<Val>, TreeError> {
+        let Some(mut root) = slot.take() else {
+            return Ok(None);
+        };
+        let r = (|| {
+            if !self.contains(&root, k)? {
+                return Ok(None);
+            }
+            let node = self.dirty(&mut root)?;
+            self.remove(node, k, subtree)
+        })();
+        loop {
+            match &mut root {
+                Child::Dirty(n) if n.len() == 0 => return r,
+                Child::Dirty(n) if n.len() == 1 && n.level > 0 => {
+                    let Entries::Interior(e) = &mut n.entries else {
+                        unreachable!()
+                    };
+                    root = e.pop().expect("ett barn").1;
+                }
+                _ => break,
+            }
+        }
+        *slot = Some(root);
+        r
+    }
+}
+
+/// Collects every block of a subtree (nodes and data) so that it can be freed. Clean nodes are
+/// read; dirty ones are in memory, and the blocks they replaced are already queued.
+///
+/// Blocks born at or before `after` are left out, and so is everything under such a node: a
+/// node is written after its children, so nothing under it is newer (copy-on-write).
+fn collect_blocks<D: BlockDevice>(
+    dev: &mut D,
+    stats: &mut Reads,
+    c: &Child,
+    after: u64,
+    out: &mut Vec<BlockPtr>,
+) -> Result<(), TreeError> {
+    let loaded;
+    let node: &Node = match c {
+        Child::Dirty(n) => n,
+        Child::Clean(p) if p.birth_txg <= after => return Ok(()),
+        Child::Clean(p) => {
+            loaded = load(dev, p, stats)?;
+            out.push(*p);
+            &loaded
+        }
+    };
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, child) in e {
+                collect_blocks(dev, stats, child, after, out)?;
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                match v {
+                    Val::Data(Data::Clean(p)) if p.birth_txg > after => out.push(*p),
+                    Val::Tree(Some(t)) => collect_blocks(dev, stats, t, after, out)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Frigör (vid bekräftelsen) datablocken för ett värde som ersatts eller tagits bort, unless
+/// they are born at or before `keep` (shared with a clone).
+fn retire(
+    to_free: &mut Vec<Freed>,
+    keep: u64,
+    owner: Option<u64>,
+    old: Option<Val>,
+) -> Option<Prev> {
+    let old = old?;
+    if let Some(p) = old.freed()
+        && p.birth_txg > keep
+    {
+        to_free.push((owner, p));
+    }
+    Some(old.prev())
+}
+
+/// Applies `f` to the value for `k` as it lies in the tree (data blocks are not read unless
+/// `f` reads them). `None` if the key is missing.
+fn get_in<D: BlockDevice, T>(
+    dev: &mut D,
+    c: &Child,
+    k: Key,
+    stats: &mut Reads,
+    f: impl FnOnce(&mut D, &mut Reads, &Val) -> Result<T, TreeError>,
+) -> Result<Option<T>, TreeError> {
+    let loaded;
+    let node: &Node = match c {
+        Child::Dirty(n) => n,
+        Child::Clean(p) => {
+            loaded = load(dev, p, stats)?;
+            &loaded
+        }
+    };
+    match &node.entries {
+        Entries::Leaf(e) => match e.binary_search_by_key(&k, |x| x.0) {
+            Ok(i) => f(dev, stats, &e[i].1).map(Some),
+            Err(_) => Ok(None),
+        },
+        Entries::Interior(e) => {
+            if k < e[0].0 {
+                return Ok(None);
+            }
+            get_in(dev, &e[child_index(e, k)].1, k, stats, f)
+        }
+    }
+}
+
+/// Anropas för varje post i ett intervall; `Ok(false)` avbryter.
+type Visitor<'a, D> = dyn FnMut(&mut D, &mut Reads, Key, &Val) -> Result<bool, TreeError> + 'a;
+
+/// Besöker posterna med nyckel i `[lo, hi]` i ordning tills `visit` returnerar `false`.
+/// Barn utanför intervallet läses inte. Returnerar `false` när inget mer ska besökas (gränsen
+/// nådd eller besöket avbrutet).
+fn range_in<D: BlockDevice>(
+    dev: &mut D,
+    c: &Child,
+    lo: Key,
+    hi: Key,
+    stats: &mut Reads,
+    visit: &mut Visitor<'_, D>,
+) -> Result<bool, TreeError> {
+    let loaded;
+    let node: &Node = match c {
+        Child::Dirty(n) => n,
+        Child::Clean(p) => {
+            loaded = load(dev, p, stats)?;
+            &loaded
+        }
+    };
+    match &node.entries {
+        Entries::Leaf(e) => {
+            let start = e.partition_point(|x| x.0 < lo);
+            for (k, v) in &e[start..] {
+                if *k > hi || !visit(dev, stats, *k, v)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Entries::Interior(e) => {
+            // Barn i täcker nycklarna från e[i].0 till (men inte med) e[i + 1].0.
+            let first = if lo < e[0].0 { 0 } else { child_index(e, lo) };
+            for (_, child) in e[first..].iter().take_while(|x| x.0 <= hi) {
+                if !range_in(dev, child, lo, hi, stats, visit)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Delar en nod som inte ryms i ett block. Returnerar högerhalvan och dess minsta nyckel.
+fn split_if_needed(node: &mut Node) -> Option<(Key, Node)> {
+    let fits = match &node.entries {
+        Entries::Leaf(_) => node.encoded_size() <= BLOCK_SIZE,
+        Entries::Interior(e) => e.len() <= MAX_CHILDREN,
+    };
+    if fits {
+        return None;
+    }
+    let right = match &mut node.entries {
+        Entries::Leaf(e) => {
+            // Dela efter storlek så att båda halvorna ryms.
+            let total: usize = e.iter().map(|x| LEAF_ENTRY_HDR + x.1.disk_len()).sum();
+            let mut acc = 0;
+            let mut at = e.len() - 1;
+            for (i, x) in e.iter().enumerate() {
+                acc += LEAF_ENTRY_HDR + x.1.disk_len();
+                if acc * 2 >= total {
+                    at = (i + 1).min(e.len() - 1);
+                    break;
+                }
+            }
+            Entries::Leaf(e.split_off(at.max(1)))
+        }
+        Entries::Interior(e) => {
+            let at = e.len() / 2;
+            Entries::Interior(e.split_off(at))
+        }
+    };
+    let right = Node {
+        level: node.level,
+        entries: right,
+    };
+    let k = right.min_key().expect("högerhalvan är aldrig tom");
+    Some((k, right))
+}
+
+/// Ett B-träd i en pool. Äger poolen och allokatorn.
+#[derive(Debug)]
+pub struct Tree<D> {
+    pool: Pool<D>,
+    space: Allocator,
+    root: Option<Child>,
+    to_free: Vec<Freed>,
+    stats: Reads,
+    /// Per subtree: blocks born at or before this txg may be shared with a clone and are not
+    /// freed when a change replaces them (see [`set_keep`](Self::set_keep)).
+    keep: BTreeMap<Key, u64>,
+    /// Clones to make at the next commit: (source, destination).
+    clones: Vec<(Key, Key)>,
+    /// See [`changes`](Self::changes).
+    changes: u64,
+}
+
+impl<D: BlockDevice> Tree<D> {
+    /// Skapar en pool med ett tomt träd. `trim` slår på TRIM av frigjorda block.
+    pub fn create(
+        dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        trim: bool,
+    ) -> Result<Self, TreeError> {
+        Self::create_inner(dev, pool_uuid, device_uuid, trim, None)
+    }
+
+    /// Creates an encrypted pool (format v0.10): every block is sealed with AES-256-GCM-SIV
+    /// (see [`crate::crypto`]), the pool's own tree with the pool key of `keys`, a subtree with
+    /// the key assigned to its owner. `entropy` supplies a fresh salt for every commit; when it
+    /// fails, the commit fails before anything is written.
+    ///
+    /// Every transaction of the pool, from the first, carries
+    /// [`crate::format::INCOMPAT_ENCRYPTION`].
+    pub fn create_encrypted(
+        dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        trim: bool,
+        keys: KeyRing,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<Self, TreeError> {
+        let crypt = Crypt::new(keys, entropy, pool_uuid);
+        Self::create_inner(dev, pool_uuid, device_uuid, trim, Some(crypt))
+    }
+
+    fn create_inner(
+        dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        trim: bool,
+        crypt: Option<Crypt>,
+    ) -> Result<Self, TreeError> {
+        let features = Features {
+            incompat: if crypt.is_some() {
+                INCOMPAT_ENCRYPTION
+            } else {
+                0
+            },
+            ..Features::default()
+        };
+        let pool = Pool::create_with(dev, pool_uuid, device_uuid, features)?;
+        let pool_data = pool.label().geometry.data;
+        let space = Allocator::new(pool.label().geometry.data, pool.txg(), trim);
+        Ok(Self {
+            pool,
+            space,
+            root: None,
+            to_free: Vec::new(),
+            keep: BTreeMap::new(),
+            clones: Vec::new(),
+            changes: 0,
+            stats: Reads {
+                stats: TreeStats::default(),
+                repair: true,
+                check_all: false,
+                unflushed: 0,
+                data: pool_data,
+                crypt,
+            },
+        })
+    }
+
+    /// Monterar poolen och trädet. Verifierar hela trädet för det senaste överblocket (varje nod
+    /// läses och kontrolleras, trasiga kopior lagas). Är det trasigt används det senaste äldre
+    /// överblocket vars träd är helt. Allokatorn byggs från allt som går att nå från ringen.
+    ///
+    /// An encrypted pool gives [`TreeError::Locked`]: use [`open_encrypted`](Self::open_encrypted).
+    pub fn open(dev: D, trim: bool) -> Result<(Self, TreeOpenReport), TreeError> {
+        Self::open_inner(dev, trim, None)
+    }
+
+    /// Mounts an encrypted pool, like [`open`](Self::open). `keys` must hold every key
+    /// generation the pool's blocks use. Only encrypted transactions are considered: a newer
+    /// unencrypted one (which only a forger could have written) counts as damaged, and a pool
+    /// with no encrypted transaction at all gives [`TreeError::NotEncrypted`]. A block that fails
+    /// authentication stops the mount with [`CryptError::Auth`] (a wrong key, or a forgery)
+    /// instead of rewinding to an older transaction.
+    pub fn open_encrypted(
+        dev: D,
+        trim: bool,
+        keys: KeyRing,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), TreeError> {
+        // The pool UUID is needed for the subkeys; read it from the label after Pool::open.
+        Self::open_inner(dev, trim, Some((keys, entropy)))
+    }
+
+    fn open_inner(
+        dev: D,
+        trim: bool,
+        keys: Option<(KeyRing, Box<dyn Entropy + Send>)>,
+    ) -> Result<(Self, TreeOpenReport), TreeError> {
+        let (mut pool, pool_report) = Pool::open(dev)?;
+        let encrypted =
+            |u: &crate::format::Uberblock| u.features.incompat & INCOMPAT_ENCRYPTION != 0;
+        let want = keys.is_some();
+        match pool.ring().first() {
+            Some(u) if encrypted(u) && !want => return Err(TreeError::Locked),
+            _ => {}
+        }
+        if want && !pool.ring().iter().any(encrypted) {
+            return Err(TreeError::NotEncrypted);
+        }
+        let pool_uuid = pool.label().pool_uuid;
+        let crypt = keys.map(|(k, e)| Crypt::new(k, e, pool_uuid));
+        // Lagning vid läsning bara om det nyaste överblocket får skrivas, och för varje träd
+        // bara om dess eget överblock också får det (samma regel som Pool::rewind, DFS-004).
+        let newest_rw = pool.check_writable().is_ok();
+        let mut stats = Reads {
+            stats: TreeStats::default(),
+            repair: false,
+            check_all: false,
+            unflushed: 0,
+            data: pool.label().geometry.data,
+            crypt,
+        };
+        let ring: Vec<_> = pool.ring().to_vec();
+        // block → (längd, högsta txg som pekar på det)
+        let mut reach: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        let mut verified = BTreeMap::new();
+        let mut chosen = None;
+        let mut rewound = 0;
+        for ub in &ring {
+            stats.repair =
+                newest_rw && ub.features.mount_mode() == Ok(crate::format::MountMode::ReadWrite);
+            let complete = match &ub.root {
+                // A transaction whose encryption differs from what the caller expects is never
+                // used: without keys it cannot be read, and an unencrypted transaction in an
+                // encrypted pool can only be a forgery or a downgrade.
+                _ if encrypted(ub) != want => false,
+                None => true,
+                // The pool's own root is encrypted exactly when the pool is.
+                Some(r) if (r.enc != EncryptionAlg::None) != want => false,
+                // The pool's root is a `TreeNode`; a subtree node there would let a leaf of the
+                // root hold subtrees without the type saying so.
+                Some(r) if r.obj_type != ObjectType::TreeNode => false,
+                Some(r) => walk(
+                    pool.device_unchecked(),
+                    r,
+                    ub.txg,
+                    &mut reach,
+                    &mut verified,
+                    &mut stats,
+                )?,
+            };
+            if chosen.is_none() {
+                if complete {
+                    chosen = Some(*ub);
+                } else {
+                    rewound += 1;
+                }
+            }
+        }
+        // Lagningar under monteringen räknas bara om de blev beständiga (DFS-012). Lagningen är
+        // ett tillägg: misslyckas flushen går det ändå att läsa från den hela kopian, så
+        // monteringen fortsätter.
+        let _ = persist_repairs(pool.device_unchecked(), &mut stats);
+        let chosen = chosen.ok_or(TreeError::NoValidTree)?;
+        if chosen.txg != pool.txg() {
+            pool.rewind(chosen.txg)?;
+        }
+        let items = reach
+            .into_iter()
+            .map(|(start, (len, last_ref_txg))| Reachable {
+                start,
+                len,
+                last_ref_txg,
+            });
+        let space = Allocator::from_reachable(pool.label().geometry.data, chosen.txg, trim, items)?;
+        let root = chosen.root.map(Child::Clean);
+        stats.repair = pool.check_writable().is_ok();
+        let tree = Self {
+            pool,
+            space,
+            root,
+            to_free: Vec::new(),
+            stats,
+            keep: BTreeMap::new(),
+            clones: Vec::new(),
+            changes: 0,
+        };
+        Ok((
+            tree,
+            TreeOpenReport {
+                pool: pool_report,
+                rewound,
+            },
+        ))
+    }
+
+    /// The key ring of an encrypted pool (`None` when unencrypted), to add keys and assign
+    /// owners. Keys cannot be removed or replaced through it.
+    pub fn keys_mut(&mut self) -> Option<&mut KeyRing> {
+        self.stats.crypt.as_mut().map(|c| c.ring_mut())
+    }
+
+    /// Whether the pool is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.stats.crypt.is_some()
+    }
+
+    /// Värdet för `k`. Ett värde i datablock läses och verifieras.
+    pub fn get(&mut self, k: impl Into<Key>) -> Result<Option<Vec<u8>>, TreeError> {
+        self.get_at(None, k.into())
+    }
+
+    /// Lägger in eller ersätter ett värde som ligger direkt i lövet (högst [`MAX_VALUE`] byte).
+    /// Returnerar det gamla värdet. Beständigt först efter [`commit`](Self::commit).
+    pub fn insert(&mut self, k: impl Into<Key>, v: &[u8]) -> Result<Option<Prev>, TreeError> {
+        self.insert_at(None, k.into(), v)
+    }
+
+    /// Lägger in eller ersätter ett värde som lagras i egna datablock (1 till [`MAX_DATA`]
+    /// byte, en kopia). Värdet hålls i minnet och skrivs vid [`commit`](Self::commit), en gång
+    /// hur många gånger det än ändras i transaktionen. Ersatta datablock frigörs vid
+    /// bekräftelsen.
+    pub fn insert_data(&mut self, k: impl Into<Key>, v: &[u8]) -> Result<Option<Prev>, TreeError> {
+        self.insert_data_at(None, k.into(), v)
+    }
+
+    /// Tar bort `k`. Returnerar det gamla värdet.
+    pub fn remove(&mut self, k: impl Into<Key>) -> Result<Option<Prev>, TreeError> {
+        self.remove_at(None, k.into())
+    }
+
+    /// Posterna med nyckel i `[lo, hi]`, i ordning, högst `limit` stycken. Värden i datablock
+    /// läses och verifieras. Delträd utanför intervallet läses inte.
+    pub fn range(
+        &mut self,
+        lo: Key,
+        hi: Key,
+        limit: usize,
+    ) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
+        self.range_at(None, lo, hi, limit)
+    }
+
+    /// Nycklarna i `[lo, hi]`, i ordning, högst `limit` stycken. Datablock läses inte (för att
+    /// t.ex. ta bort en fils innehåll utan att läsa det).
+    pub fn range_keys(&mut self, lo: Key, hi: Key, limit: usize) -> Result<Vec<Key>, TreeError> {
+        self.range_keys_at(None, lo, hi, limit)
+    }
+
+    /// Makes the path to the leaf where `k` lives (or would be inserted) writable, without
+    /// changing any key or value, so that a following insert or remove of `k` reads nothing
+    /// and cannot fail on a read. A change to several keys can then be made all or nothing:
+    /// touch every key first, then change them. A failed touch changes nothing a commit
+    /// would show; the touched nodes are rewritten unchanged.
+    pub fn touch(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
+        self.touch_at(None, k.into())
+    }
+
+    /// Creates an empty subtree at `k` in the pool's tree. Its root pointer is the value at `k`;
+    /// it is written at commit like any node. Error `KeyExists` if `k` is in use.
+    pub fn create_subtree(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
+        let k = k.into();
+        // In an encrypted pool the owner needs a key before its subtree can hold anything;
+        // checked here so a commit never finds out half-way.
+        write_gen(&self.stats, Some(k.obj))?;
+        self.with_root(None, |ctx, root| {
+            if let Some(c) = root.as_ref()
+                && ctx.contains(c, k)?
+            {
+                return Err(TreeError::KeyExists);
+            }
+            ctx.put_root(root, k, Val::Tree(None)).map(|_| ())
+        })?;
+        self.changes += 1;
+        Ok(())
+    }
+
+    /// Whether `k` holds a subtree.
+    pub fn has_subtree(&mut self, k: impl Into<Key>) -> Result<bool, TreeError> {
+        let k = k.into();
+        let dev = self.pool.device_unchecked();
+        match &self.root {
+            None => Ok(false),
+            Some(c) => Ok(get_in(dev, c, k, &mut self.stats, |_, _, v| {
+                Ok(matches!(v, Val::Tree(_)))
+            })? == Some(true)),
+        }
+    }
+
+    /// Removes the subtree at `k` and frees its blocks at commit, except those it may share
+    /// with a clone (born at or before its [`keep`](Self::set_keep) txg). Reads every node of
+    /// the subtree it frees to find them (cost: one read per node, data blocks are not read).
+    /// Nothing changes if a read fails.
+    pub fn remove_subtree(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
+        let k = k.into();
+        let keep = self.keep.get(&k).copied().unwrap_or(0);
+        self.with_root(None, |ctx, root| {
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
+            // Collect first: a read error then leaves everything as it was.
+            let blocks = ctx.subtree_blocks(top, k, keep)?;
+            ctx.detach(root, k)?;
+            ctx.to_free
+                .extend(blocks.into_iter().map(|p| (Some(k.obj), p)));
+            Ok(())
+        })?;
+        self.keep.remove(&k);
+        self.changes += 1;
+        Ok(())
+    }
+
+    /// Removes the subtrees at `keys`, which may share blocks with each other (clones), and
+    /// frees every block any of them holds, once. Nothing changes if a read fails or a key
+    /// holds no subtree.
+    pub fn remove_subtrees(&mut self, keys: &[Key]) -> Result<(), TreeError> {
+        self.with_root(None, |ctx, root| {
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
+            let mut blocks = Vec::new();
+            for &k in keys {
+                let b = ctx.subtree_blocks(top, k, 0)?;
+                blocks.extend(b.into_iter().map(|p| (Some(k.obj), p)));
+            }
+            let mut seen = BTreeSet::new();
+            blocks.retain(|(_, p)| seen.insert(p.addr0.block));
+            for &k in keys {
+                ctx.detach(root, k)?;
+            }
+            ctx.to_free.extend(blocks);
+            Ok(())
+        })?;
+        for k in keys {
+            self.keep.remove(k);
+        }
+        self.changes += 1;
+        Ok(())
+    }
+
+    /// Sets the txg at or before which blocks of the subtree at `k` may be shared with a clone
+    /// (0: none are). A change in the subtree then frees a block it replaces only if the block
+    /// is newer. [`clone_subtree`](Self::clone_subtree) sets it for both trees; the owner of
+    /// the clones sets it again after a mount and when a clone is removed.
+    pub fn set_keep(&mut self, k: impl Into<Key>, txg: u64) {
+        let k = k.into();
+        if txg == 0 {
+            self.keep.remove(&k);
+        } else {
+            self.keep.insert(k, txg);
+        }
+    }
+
+    /// The keep txg of the subtree at `k` (see [`set_keep`](Self::set_keep)).
+    pub fn keep(&self, k: impl Into<Key>) -> u64 {
+        self.keep.get(&k.into()).copied().unwrap_or(0)
+    }
+
+    /// Space the next commit changes per owner, in blocks on disk: `(written, freed)`. The
+    /// owner of a subtree is the object number of its key (a volume's number for its file
+    /// system and its snapshots); the pool's own tree has none and is left out. Exact: every
+    /// block the commit writes for a subtree and every block it frees from one is counted, so
+    /// a counter kept from these values equals what the owner's subtrees hold. No I/O.
+    pub fn pending_space(&self) -> BTreeMap<u64, (u64, u64)> {
+        let mut out = BTreeMap::new();
+        if let Some(Child::Dirty(top)) = &self.root {
+            pending_subtrees(top, &mut out);
+        }
+        for (owner, p) in &self.to_free {
+            if let Some(o) = owner {
+                out.entry(*o).or_default().1 += disk_blocks(p);
+            }
+        }
+        out
+    }
+
+    /// Blocks on disk held by the subtrees at `keys`, each block once (clones share). Reads
+    /// every node; for checks and recovery.
+    pub fn subtrees_space(&mut self, keys: &[Key]) -> Result<u64, TreeError> {
+        let mut seen = BTreeSet::new();
+        let mut n = 0;
+        for &k in keys {
+            let mut blocks = Vec::new();
+            self.with_root_ref(Some(k), |dev, stats, r| match r {
+                Some(c) => collect_blocks(dev, stats, c, 0, &mut blocks),
+                None => Ok(()),
+            })?;
+            for p in blocks {
+                if seen.insert(p.addr0.block) {
+                    n += disk_blocks(&p);
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// The txg the next commit will have.
+    pub fn next_txg(&self) -> u64 {
+        self.pool.next_txg()
+    }
+
+    /// Birth txg of the root node of the subtree at `k` (`None` for an empty subtree or one
+    /// whose root has uncommitted changes).
+    pub fn subtree_birth(&mut self, k: impl Into<Key>) -> Result<Option<u64>, TreeError> {
+        self.with_root_ref(Some(k.into()), |_, _, r| {
+            Ok(match r {
+                Some(Child::Clean(p)) => Some(p.birth_txg),
+                _ => None,
+            })
+        })
+    }
+
+    /// At the next commit, makes `dst` a clone of the subtree at `src` as committed then: the
+    /// same root, so every block is shared until one of them changes. Both trees then keep
+    /// (see [`set_keep`](Self::set_keep)) everything born up to that txg. Error `NoSubtree` if
+    /// `src` holds no subtree, `KeyExists` if `dst` is in use.
+    pub fn clone_subtree(
+        &mut self,
+        src: impl Into<Key>,
+        dst: impl Into<Key>,
+    ) -> Result<(), TreeError> {
+        let (src, dst) = (src.into(), dst.into());
+        if !self.has_subtree(src)? {
+            return Err(TreeError::NoSubtree);
+        }
+        let taken = self.clones.iter().any(|c| c.1 == dst || c.1 == src);
+        if taken
+            || self.with_root_ref(None, |dev, stats, r| match r {
+                None => Ok(false),
+                Some(c) => Ok(get_in(dev, c, dst, stats, |_, _, _| Ok(()))?.is_some()),
+            })?
+        {
+            return Err(TreeError::KeyExists);
+        }
+        self.clones.push((src, dst));
+        self.changes += 1;
+        Ok(())
+    }
+
+    /// Replaces the subtree at `dst` with the committed subtree at `src` (a clone of an earlier
+    /// state of `dst`, see [`clone_subtree`](Self::clone_subtree)). Changes in `dst` since then,
+    /// committed or not, are dropped, and the blocks only they used (born after `dst`'s keep
+    /// txg) are freed at commit. Error `NotAClone` if `src` has uncommitted changes or blocks
+    /// newer than `dst` keeps: taking them over would let a later change in `dst` free a block
+    /// `src` still uses.
+    pub fn rollback_subtree(
+        &mut self,
+        dst: impl Into<Key>,
+        src: impl Into<Key>,
+    ) -> Result<(), TreeError> {
+        let (dst, src) = (dst.into(), src.into());
+        let keep = self.keep.get(&dst).copied().unwrap_or(0);
+        self.with_root(None, |ctx, root| {
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
+            let src_root = get_in(
+                &mut *ctx.dev,
+                top,
+                src,
+                &mut *ctx.stats,
+                |_, _, v| match v {
+                    Val::Tree(None) => Ok(None),
+                    Val::Tree(Some(Child::Clean(p))) if p.birth_txg <= keep => Ok(Some(*p)),
+                    Val::Tree(Some(_)) => Err(TreeError::NotAClone),
+                    _ => Err(TreeError::NoSubtree),
+                },
+            )?
+            .ok_or(TreeError::NoSubtree)?;
+            let blocks = ctx.subtree_blocks(top, dst, keep)?;
+            *ctx.subtree_slot(top, dst)? = src_root.map(Child::Clean);
+            ctx.to_free
+                .extend(blocks.into_iter().map(|p| (Some(dst.obj), p)));
+            Ok(())
+        })?;
+        self.changes += 1;
+        Ok(())
+    }
+
+    /// Removes the clone at `k` and frees, at commit, the blocks only it uses: those born after
+    /// `after` (the txg up to which an older clone shares them) that `next` (the next newer
+    /// clone, or the tree that was cloned) does not also hold. Reads every node of both trees
+    /// born after `after`. Nothing changes if a read fails.
+    pub fn remove_clone(
+        &mut self,
+        k: impl Into<Key>,
+        after: u64,
+        next: impl Into<Key>,
+    ) -> Result<(), TreeError> {
+        let (k, next) = (k.into(), next.into());
+        self.with_root(None, |ctx, root| {
+            let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
+            let mut blocks = ctx.subtree_blocks(top, k, after)?;
+            let shared: BTreeSet<u64> = ctx
+                .subtree_blocks(top, next, after)?
+                .iter()
+                .map(|p| p.addr0.block)
+                .collect();
+            blocks.retain(|p| !shared.contains(&p.addr0.block));
+            ctx.detach(root, k)?;
+            ctx.to_free
+                .extend(blocks.into_iter().map(|p| (Some(k.obj), p)));
+            Ok(())
+        })?;
+        self.keep.remove(&k);
+        self.changes += 1;
+        Ok(())
+    }
+
+    /// The subtree at `k`, with the same operations as the pool's tree. Every operation fails
+    /// with `NoSubtree` if `k` does not hold a subtree.
+    pub fn sub(&mut self, k: impl Into<Key>) -> Subtree<'_, D> {
+        Subtree {
+            tree: self,
+            key: k.into(),
+        }
+    }
+
+    fn get_at(&mut self, sub: Option<Key>, k: Key) -> Result<Option<Vec<u8>>, TreeError> {
+        self.with_root_ref(sub, |dev, stats, root| match root {
+            None => Ok(None),
+            Some(c) => get_in(dev, c, k, stats, |dev, stats, v| materialize(dev, v, stats)),
+        })
+    }
+
+    fn insert_at(&mut self, sub: Option<Key>, k: Key, v: &[u8]) -> Result<Option<Prev>, TreeError> {
+        if v.len() > MAX_VALUE {
+            return Err(TreeError::ValueTooLarge);
+        }
+        self.put(sub, k, Val::Inline(v.to_vec()))
+    }
+
+    fn insert_data_at(
+        &mut self,
+        sub: Option<Key>,
+        k: Key,
+        v: &[u8],
+    ) -> Result<Option<Prev>, TreeError> {
+        if v.is_empty() || v.len() > MAX_DATA {
+            return Err(TreeError::ValueTooLarge);
+        }
+        self.put(sub, k, Val::Data(Data::Dirty(v.to_vec())))
+    }
+
+    fn put(&mut self, sub: Option<Key>, k: Key, v: Val) -> Result<Option<Prev>, TreeError> {
+        let r = self.with_root(sub, |ctx, root| {
+            let old = ctx.put_root(root, k, v)?;
+            Ok(retire(ctx.to_free, ctx.keep, ctx.owner, old))
+        })?;
+        self.changes += 1;
+        Ok(r)
+    }
+
+    /// Makes the path to the leaf where `k` lives (or would be inserted) writable, without
+    /// changing any key or value. A change to `k` afterwards needs no read, so it cannot fail
+    /// on one: callers that must change several keys all or nothing touch them all first. A
+    /// failed touch has changed nothing that a commit would show (the nodes are rewritten
+    /// unchanged).
+    fn touch_at(&mut self, sub: Option<Key>, k: Key) -> Result<(), TreeError> {
+        self.with_root(sub, |ctx, root| match root {
+            Some(c) => ctx.touch(c, k),
+            None => Ok(()),
+        })
+    }
+
+    fn remove_at(&mut self, sub: Option<Key>, k: Key) -> Result<Option<Prev>, TreeError> {
+        let r = self.with_root(sub, |ctx, root| {
+            let old = ctx.remove_root(root, k, false)?;
+            Ok(retire(ctx.to_free, ctx.keep, ctx.owner, old))
+        })?;
+        if r.is_some() {
+            self.changes += 1;
+        }
+        Ok(r)
+    }
+
+    /// How many plain values have been inserted, replaced or removed since the tree was
+    /// opened (touches and subtree operations not counted). A caller compares it before and
+    /// after a change made of several steps to see whether a failed change left part of
+    /// itself behind.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    fn range_at(
+        &mut self,
+        sub: Option<Key>,
+        lo: Key,
+        hi: Key,
+        limit: usize,
+    ) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
+        let mut out = Vec::new();
+        if limit > 0 {
+            self.visit_range(sub, lo, hi, &mut |dev, stats, k, v| {
+                out.push((k, materialize(dev, v, stats)?));
+                Ok(out.len() < limit)
+            })?;
+        }
+        Ok(out)
+    }
+
+    fn range_keys_at(
+        &mut self,
+        sub: Option<Key>,
+        lo: Key,
+        hi: Key,
+        limit: usize,
+    ) -> Result<Vec<Key>, TreeError> {
+        let mut out = Vec::new();
+        if limit > 0 {
+            self.visit_range(sub, lo, hi, &mut |_, _, k, _| {
+                out.push(k);
+                Ok(out.len() < limit)
+            })?;
+        }
+        Ok(out)
+    }
+
+    fn visit_range(
+        &mut self,
+        sub: Option<Key>,
+        lo: Key,
+        hi: Key,
+        visit: &mut Visitor<'_, D>,
+    ) -> Result<(), TreeError> {
+        self.with_root_ref(sub, |dev, stats, root| {
+            if let Some(c) = root
+                && lo <= hi
+            {
+                range_in(dev, c, lo, hi, stats, visit)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Runs `f` on the root of the pool's tree (`sub` = `None`) or of the subtree at `sub`,
+    /// without changing anything.
+    fn with_root_ref<T>(
+        &mut self,
+        sub: Option<Key>,
+        f: impl FnOnce(&mut D, &mut Reads, Option<&Child>) -> Result<T, TreeError>,
+    ) -> Result<T, TreeError> {
+        let dev = self.pool.device_unchecked();
+        match sub {
+            None => f(dev, &mut self.stats, self.root.as_ref()),
+            Some(sk) => {
+                let Some(top) = &self.root else {
+                    return Err(TreeError::NoSubtree);
+                };
+                get_in(dev, top, sk, &mut self.stats, |dev, stats, v| match v {
+                    Val::Tree(t) => f(dev, stats, t.as_ref()),
+                    _ => Err(TreeError::NoSubtree),
+                })?
+                .ok_or(TreeError::NoSubtree)
+            }
+        }
+    }
+
+    /// Runs `f` on the root slot of the pool's tree or of the subtree at `sub`, for a change.
+    /// For a subtree, the path to it in the pool's tree is made writable only once it is known
+    /// to exist.
+    fn with_root<T>(
+        &mut self,
+        sub: Option<Key>,
+        f: impl FnOnce(&mut Ctx<'_, D>, &mut Option<Child>) -> Result<T, TreeError>,
+    ) -> Result<T, TreeError> {
+        let keep = sub.and_then(|k| self.keep.get(&k).copied()).unwrap_or(0);
+        let mut ctx = Ctx {
+            dev: self.pool.device_unchecked(),
+            to_free: &mut self.to_free,
+            stats: &mut self.stats,
+            keep: 0,
+            owner: None,
+        };
+        match sub {
+            None => f(&mut ctx, &mut self.root),
+            Some(sk) => {
+                let Some(top) = self.root.as_mut() else {
+                    return Err(TreeError::NoSubtree);
+                };
+                if !ctx.is_subtree(top, sk)? {
+                    return Err(TreeError::NoSubtree);
+                }
+                let slot = ctx.subtree_slot(top, sk)?;
+                // The pool's own nodes on the path are never shared; the subtree's may be.
+                ctx.keep = keep;
+                ctx.owner = Some(sk.obj);
+                f(&mut ctx, slot)
+            }
+        }
+    }
+
+    /// Alla nycklar och värden i ordning (för tester och `tfs-recovery`).
+    pub fn scan(&mut self) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
+        self.range(Key::MIN, Key::MAX, usize::MAX)
+    }
+
+    /// Skriver alla ändrade noder (barn före föräldrar, varje nod en gång, två kopior),
+    /// frigör de gamla och bekräftar transaktionen. Efter `Ok` är allt beständigt.
+    ///
+    /// Skrivrätten prövas innan något skrivs (DFS-006): en skrivskyddad eller trasig pool ger
+    /// fel utan en enda skrivning. Ett fel efter att skrivningarna börjat gör poolen trasig
+    /// ([`PoolError::Failed`]) tills den monteras om, eftersom det inte går att veta vad som
+    /// nådde disken och allokatorns tillstånd inte längre stämmer.
+    pub fn commit(&mut self) -> Result<u64, TreeError> {
+        self.pool.check_writable()?;
+        let txg = self.pool.next_txg();
+        let r = self.commit_inner(txg);
+        if r.is_err() {
+            self.pool.mark_failed();
+            self.stats.repair = false;
+        }
+        r
+    }
+
+    fn commit_inner(&mut self, txg: u64) -> Result<u64, TreeError> {
+        // A fresh salt before the first block is written (TFS.md, "The nonce rule"): a failing
+        // entropy source leaves the disk untouched.
+        if let Some(c) = self.stats.crypt.as_mut() {
+            c.begin_txg()?;
+        }
+        // Clones first: the source subtree is written, and the destination gets its root.
+        let clones = core::mem::take(&mut self.clones);
+        for &(src, dst) in &clones {
+            let dev = self.pool.device_mut()?;
+            let mut ctx = Ctx {
+                dev,
+                to_free: &mut self.to_free,
+                stats: &mut self.stats,
+                keep: 0,
+                owner: None,
+            };
+            let top = self.root.as_mut().ok_or(TreeError::NoSubtree)?;
+            if !ctx.is_subtree(top, src)? {
+                return Err(TreeError::NoSubtree);
+            }
+            let key_gen = write_gen(ctx.stats, Some(src.obj))?;
+            let ptr = match ctx.subtree_slot(top, src)? {
+                None => None,
+                Some(c) => Some(write_child(
+                    &mut *ctx.dev,
+                    &mut self.space,
+                    c,
+                    txg,
+                    &mut *ctx.stats,
+                    ObjectType::SubtreeNode,
+                    key_gen,
+                )?),
+            };
+            ctx.put_root(&mut self.root, dst, Val::Tree(ptr.map(Child::Clean)))?;
+        }
+        let key_gen = write_gen(&self.stats, None)?;
+        let root_ptr = match &mut self.root {
+            None => None,
+            Some(c) => Some(write_child(
+                self.pool.device_mut()?,
+                &mut self.space,
+                c,
+                txg,
+                &mut self.stats,
+                ObjectType::TreeNode,
+                key_gen,
+            )?),
+        };
+        for (_, p) in core::mem::take(&mut self.to_free) {
+            for a in [p.addr0, p.addr1] {
+                if !a.is_none() {
+                    self.space.free_on_disk(a.block, p.blocks(), txg)?;
+                }
+            }
+        }
+        let committed = self.pool.commit(root_ptr)?;
+        debug_assert_eq!(committed, txg);
+        for (src, dst) in clones {
+            for k in [src, dst] {
+                let keep = self.keep.entry(k).or_insert(0);
+                *keep = (*keep).max(txg);
+            }
+        }
+        // Bekräftelsen flushar efter alla tidigare skrivningar, också lagningar (DFS-012).
+        self.stats.stats.repaired += core::mem::take(&mut self.stats.unflushed);
+        self.space.txg_committed(txg)?;
+        for (s, l) in self.space.take_trim() {
+            if self.pool.device_mut()?.discard(s, l).is_err() {
+                self.stats.stats.trim_errors += 1;
+            } else {
+                self.stats.stats.trimmed_blocks += l;
+            }
+        }
+        Ok(txg)
+    }
+
+    /// Skrubbning (DFS-010): läser **båda** kopiorna av varje nod i det senast bekräftade trädet,
+    /// kontrollerar checksummorna och lagar en trasig kopia från den hela (bara när poolen får
+    /// skrivas). Vanliga läsningar och monteringen läser bara tills en kopia stämmer, så en trasig
+    /// reservkopia märks först här. Ändringar som inte bekräftats berörs inte.
+    ///
+    /// Kostnaden är en läsning av två block per nod i trädet, så skrubbning körs när systemet
+    /// väljer (t.ex. schemalagt), inte vid varje montering.
+    pub fn scrub(&mut self) -> Result<ScrubReport, TreeError> {
+        let before = self.stats.stats;
+        let mut report = ScrubReport::default();
+        if let Some(root) = self.pool.root() {
+            self.stats.repair = self.pool.check_writable().is_ok();
+            self.stats.check_all = true;
+            let r = scrub_in(
+                self.pool.device_unchecked(),
+                &root,
+                &mut self.stats,
+                &mut report,
+                &mut BTreeSet::new(),
+            );
+            self.stats.check_all = false;
+            r?;
+        }
+        // DFS-012: en lagning är klar först när den är beständig. Flusha innan den rapporteras;
+        // misslyckas flushen returneras felet och inget räknas som lagat.
+        if self.stats.unflushed > 0 {
+            let dev = match self.pool.device_mut() {
+                Ok(d) => d,
+                Err(e) => {
+                    self.stats.unflushed = 0;
+                    return Err(e.into());
+                }
+            };
+            persist_repairs(dev, &mut self.stats)?;
+        }
+        report.bad_copies = self.stats.stats.bad_copies - before.bad_copies;
+        report.repaired = self.stats.stats.repaired - before.repaired;
+        Ok(report)
+    }
+
+    /// Räknare.
+    pub fn stats(&self) -> TreeStats {
+        self.stats.stats
+    }
+
+    /// Poolen (för diagnostik). Skrivning till enheten går bara via
+    /// [`Pool::device_mut`], som kontrollerar skrivrätten.
+    pub fn pool(&mut self) -> &mut Pool<D> {
+        &mut self.pool
+    }
+
+    /// Allokatorn (för diagnostik).
+    pub fn space(&self) -> &Allocator {
+        &self.space
+    }
+
+    /// Avmonterar och lämnar tillbaka enheten. Ändringar efter senaste `commit` försvinner.
+    pub fn into_device(self) -> D {
+        self.pool.into_device()
+    }
+}
+
+/// A subtree of the pool's tree (from [`Tree::sub`]): the same operations as [`Tree`], on the
+/// B-tree whose root pointer is the value at `key`. Changes become durable with
+/// [`Tree::commit`], together with everything else in the transaction.
+#[derive(Debug)]
+pub struct Subtree<'a, D> {
+    tree: &'a mut Tree<D>,
+    key: Key,
+}
+
+impl<D: BlockDevice> Subtree<'_, D> {
+    /// See [`Tree::get`].
+    pub fn get(&mut self, k: impl Into<Key>) -> Result<Option<Vec<u8>>, TreeError> {
+        self.tree.get_at(Some(self.key), k.into())
+    }
+
+    /// See [`Tree::insert`].
+    pub fn insert(&mut self, k: impl Into<Key>, v: &[u8]) -> Result<Option<Prev>, TreeError> {
+        self.tree.insert_at(Some(self.key), k.into(), v)
+    }
+
+    /// See [`Tree::insert_data`].
+    pub fn insert_data(&mut self, k: impl Into<Key>, v: &[u8]) -> Result<Option<Prev>, TreeError> {
+        self.tree.insert_data_at(Some(self.key), k.into(), v)
+    }
+
+    /// Makes the path to `k` writable without changing anything, so that a following change
+    /// to `k` cannot fail on a read. See [`Tree::touch`].
+    pub fn touch(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
+        self.tree.touch_at(Some(self.key), k.into())
+    }
+
+    /// See [`Tree::remove`].
+    pub fn remove(&mut self, k: impl Into<Key>) -> Result<Option<Prev>, TreeError> {
+        self.tree.remove_at(Some(self.key), k.into())
+    }
+
+    /// See [`Tree::range`].
+    pub fn range(
+        &mut self,
+        lo: Key,
+        hi: Key,
+        limit: usize,
+    ) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
+        self.tree.range_at(Some(self.key), lo, hi, limit)
+    }
+
+    /// See [`Tree::range_keys`].
+    pub fn range_keys(&mut self, lo: Key, hi: Key, limit: usize) -> Result<Vec<Key>, TreeError> {
+        self.tree.range_keys_at(Some(self.key), lo, hi, limit)
+    }
+
+    /// Every key and value in order.
+    pub fn scan(&mut self) -> Result<Vec<(Key, Vec<u8>)>, TreeError> {
+        self.range(Key::MIN, Key::MAX, usize::MAX)
+    }
+}
+
+/// Platshållare som bara finns ett ögonblick medan roten byts ut. Skrivs aldrig.
+fn dummy_ptr() -> BlockPtr {
+    BlockPtr {
+        addr0: BlockAddr {
+            device: 0,
+            block: 1,
+        },
+        addr1: BlockAddr::default(),
+        lsize: 1,
+        psize: 1,
+        birth_txg: 1,
+        key_gen: 0,
+        enc: EncryptionAlg::None,
+        comp: CompressionAlg::None,
+        cksum_alg: ChecksumAlg::WRITE,
+        obj_type: ObjectType::Data,
+        level: 0,
+        nonce: [0; 12],
+        salt: [0; 24],
+        cksum: [0; 16],
+        tag: [0; 16],
+    }
+}
+
+/// `seen` holds the blocks already checked: a node or data block shared by clones is read once.
+fn scrub_in<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    stats: &mut Reads,
+    report: &mut ScrubReport,
+    seen: &mut BTreeSet<u64>,
+) -> Result<(), TreeError> {
+    if !seen.insert(p.addr0.block) {
+        return Ok(());
+    }
+    report.nodes += 1;
+    let node = match load(dev, p, stats) {
+        Ok(n) => n,
+        Err(TreeError::Corrupt { .. } | TreeError::InvalidNodePointer { .. }) => {
+            report.unreadable += 1;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Clean(cp) = c {
+                    scrub_in(dev, cp, stats, report, seen)?;
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                if let Val::Tree(Some(Child::Clean(sp))) = v {
+                    scrub_in(dev, sp, stats, report, seen)?;
+                }
+                if let Val::Data(Data::Clean(dp)) = v
+                    && seen.insert(dp.addr0.block)
+                {
+                    report.data += 1;
+                    match read_data(dev, dp, stats) {
+                        Ok(_) => {}
+                        Err(TreeError::Corrupt { .. }) => report.unreadable += 1,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Skriver ett ändrat barn (och dess ändrade barn) och gör det rent. `ty` is the node type:
+/// `TreeNode` in the pool's tree, `SubtreeNode` in a subtree. `key_gen` is the key the node and
+/// its data blocks are sealed with, 0 in an unencrypted pool.
+fn write_child<D: BlockDevice>(
+    dev: &mut D,
+    space: &mut Allocator,
+    c: &mut Child,
+    txg: u64,
+    stats: &mut Reads,
+    ty: ObjectType,
+    key_gen: u32,
+) -> Result<BlockPtr, TreeError> {
+    let node = match c {
+        Child::Clean(p) => return Ok(*p),
+        Child::Dirty(n) => n,
+    };
+    match &mut node.entries {
+        Entries::Interior(e) => {
+            for (_, child) in e.iter_mut() {
+                write_child(dev, space, child, txg, stats, ty, key_gen)?;
+            }
+        }
+        Entries::Leaf(e) => {
+            // Data före lövet som pekar på den (skrivordningen data → metadata, TFS.md).
+            for (k, v) in e.iter_mut() {
+                if let Val::Data(d @ Data::Dirty(_)) = v {
+                    let Data::Dirty(bytes) = &*d else {
+                        unreachable!()
+                    };
+                    *d = Data::Clean(write_data(dev, space, bytes, txg, stats, key_gen)?);
+                    stats.stats.data_written += 1;
+                }
+                // A subtree is written before the leaf that holds its root pointer, with the
+                // key of its owner (the object number of its key).
+                if let Val::Tree(Some(t)) = v {
+                    let sub_gen = write_gen(stats, Some(k.obj))?;
+                    write_child(dev, space, t, txg, stats, ObjectType::SubtreeNode, sub_gen)?;
+                }
+            }
+        }
+    }
+    let mut block = node.encode();
+    let a0 = space.alloc(1)?;
+    let a1 = space.alloc_ditto(1)?;
+    let mut p = BlockPtr {
+        addr0: BlockAddr {
+            device: 0,
+            block: a0.start(),
+        },
+        addr1: BlockAddr {
+            device: 0,
+            block: a1.start(),
+        },
+        lsize: BLOCK_SIZE as u32,
+        psize: BLOCK_SIZE as u32,
+        birth_txg: txg,
+        key_gen: 0,
+        enc: EncryptionAlg::None,
+        comp: CompressionAlg::None,
+        cksum_alg: ChecksumAlg::WRITE,
+        obj_type: ty,
+        level: node.level,
+        nonce: [0; 12],
+        salt: [0; 24],
+        cksum: [0; 16],
+        tag: [0; 16],
+    };
+    seal(stats, key_gen, &mut p, &mut block)?;
+    // The checksum covers the stored (sealed) bytes, so scrubbing and repair need no key.
+    p.set_checksum(&block);
+    p.validate()
+        .map_err(|_: FormatError| TreeError::Corrupt { block: a0.start() })?;
+    dev.write(a0.start(), &block)?;
+    dev.write(a1.start(), &block)?;
+    stats.stats.nodes_written += 1;
+    *c = Child::Clean(p);
+    Ok(p)
+}
+
+/// The key generation new blocks of `owner` get (`None` = the pool's own tree), or 0 in an
+/// unencrypted pool.
+fn write_gen(stats: &Reads, owner: Option<u64>) -> Result<u32, TreeError> {
+    match &stats.crypt {
+        None => Ok(0),
+        Some(c) => Ok(c.ring().write_gen(owner)?),
+    }
+}
+
+/// Seals `buf` with `key_gen` and fills in the pointer's encryption fields. Does nothing when
+/// `key_gen` is 0 (unencrypted pool).
+fn seal(
+    stats: &mut Reads,
+    key_gen: u32,
+    p: &mut BlockPtr,
+    buf: &mut [u8],
+) -> Result<(), TreeError> {
+    if key_gen == 0 {
+        return Ok(());
+    }
+    let c = stats.crypt.as_mut().ok_or(TreeError::Locked)?;
+    c.seal(key_gen, p, buf)?;
+    Ok(())
+}
+
+/// Skriver ett datavärde till nya, sammanhängande block (en kopia). Resten av sista blocket fylls
+/// med nollor; checksumman gäller de `len` byte som värdet har.
+fn write_data<D: BlockDevice>(
+    dev: &mut D,
+    space: &mut Allocator,
+    bytes: &[u8],
+    txg: u64,
+    stats: &mut Reads,
+    key_gen: u32,
+) -> Result<BlockPtr, TreeError> {
+    let len = bytes.len();
+    debug_assert!(len > 0 && len <= MAX_DATA);
+    let n = len.div_ceil(BLOCK_SIZE);
+    let ext = space.alloc(n as u64)?;
+    let mut buf = vec![0u8; n * BLOCK_SIZE];
+    buf[..len].copy_from_slice(bytes);
+    let mut p = BlockPtr {
+        addr0: BlockAddr {
+            device: 0,
+            block: ext.start(),
+        },
+        addr1: BlockAddr::default(),
+        lsize: len as u32,
+        psize: len as u32,
+        birth_txg: txg,
+        key_gen: 0,
+        enc: EncryptionAlg::None,
+        comp: CompressionAlg::None,
+        cksum_alg: ChecksumAlg::WRITE,
+        obj_type: ObjectType::Data,
+        level: 0,
+        nonce: [0; 12],
+        salt: [0; 24],
+        cksum: [0; 16],
+        tag: [0; 16],
+    };
+    seal(stats, key_gen, &mut p, &mut buf[..len])?;
+    p.set_checksum(&buf[..len]);
+    p.validate()
+        .map_err(|_: FormatError| TreeError::InvalidDataPointer { block: ext.start() })?;
+    dev.write(ext.start(), &buf)?;
+    Ok(p)
+}
+
+/// Går igenom ett träd vid montering och noterar alla block. Returnerar om trädet var helt.
+/// Delade delträd som redan gåtts igenom (från ett nyare överblock) läses inte igen, men deras
+/// resultat (helt eller inte) gäller också här.
+fn walk<D: BlockDevice>(
+    dev: &mut D,
+    p: &BlockPtr,
+    txg: u64,
+    reach: &mut BTreeMap<u64, (u64, u64)>,
+    verified: &mut BTreeMap<[u8; BLKPTR_SIZE], Visit>,
+    stats: &mut Reads,
+) -> Result<bool, TreeError> {
+    // DFS-008: att ett block är nåbart och att delträdet under det är helt är två olika saker.
+    // Resultatet för delträdet sparas per pekare, så att ett äldre träd som delar en nod med ett
+    // trasigt barn också räknas som trasigt. Tidigare räckte det att noden redan var besökt.
+    // Nyckeln är hela pekaren: en annan pekare till samma block (t.ex. en ogiltig) får inte ärva
+    // eller förstöra resultatet. Ett delat delträd nås alltid via samma pekare.
+    let key = BlockPtr::encode(Some(p));
+    // DFS-011: bara en nod som faktiskt lästs och godkänts får läggas in bland de nåbara blocken,
+    // också när samma pekare dyker upp igen i ett annat överblock. En ogiltig eller oläsbar pekare
+    // (t.ex. in i ringen) skulle annars hamna i allokatorn och stoppa monteringen, trots att ett
+    // äldre helt träd hittats.
+    match verified.get(&key) {
+        Some(Visit::Rejected) => return Ok(false),
+        Some(&Visit::Loaded { complete }) => {
+            record(reach, p, txg);
+            return Ok(complete);
+        }
+        None => {}
+    }
+    let node = match load(dev, p, stats) {
+        Ok(n) => n,
+        Err(TreeError::Corrupt { .. } | TreeError::InvalidNodePointer { .. }) => {
+            verified.insert(key, Visit::Rejected);
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    record(reach, p, txg);
+    let mut complete = true;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Clean(cp) = c {
+                    complete &= walk(dev, cp, txg, reach, verified, stats)?;
+                }
+            }
+        }
+        // Datablock läses inte vid monteringen (det vore att läsa hela disken). Pekarna är
+        // kontrollerade av `load`, så blocken ligger inom dataområdet och kan räknas som använda.
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                match v {
+                    Val::Data(Data::Clean(dp)) => record(reach, dp, txg),
+                    // Subtrees are walked like the pool's tree. They nest one level only
+                    // (`Node::decode`), so the recursion depth stays bounded.
+                    Val::Tree(Some(Child::Clean(sp))) => {
+                        complete &= walk(dev, sp, txg, reach, verified, stats)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    verified.insert(key, Visit::Loaded { complete });
+    Ok(complete)
+}
+
+/// Resultatet av att gå igenom ett delträd vid montering, sparat per pekare.
+#[derive(Debug, Clone, Copy)]
+enum Visit {
+    /// Pekaren var ogiltig eller noden oläsbar. Dess block är inte nåbara.
+    Rejected,
+    /// Noden lästes; `complete` säger om hela delträdet under den var helt.
+    Loaded { complete: bool },
+}
+
+/// Noterar ett blocks kopior som nåbara, med högsta txg som pekar på dem.
+fn record(reach: &mut BTreeMap<u64, (u64, u64)>, p: &BlockPtr, txg: u64) {
+    for a in [p.addr0, p.addr1] {
+        if !a.is_none() {
+            reach.entry(a.block).or_insert((p.blocks(), txg));
+        }
+    }
+}

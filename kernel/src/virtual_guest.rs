@@ -1,4 +1,4 @@
-//! Fast minne för den interna testgästen. Inga enheter mappas här.
+//! Fixed memory layout for the internal test guest, with no device mappings.
 
 use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
 
@@ -26,8 +26,8 @@ fn program(format: X86NestedPagingFormat) -> [u8; 9] {
     [0x66, 0xb8, a, b, c, d, 0x0f, 0x01, call]
 }
 
-// x87: ladda 1, vänta tillräckligt länge för ett värdavbrott och
-// lämna sedan tillbaka samma kontrollvärde som det korta provet.
+// x87: load 1, wait for a host interrupt, then return the same check value
+// as the short test.
 fn long_program(format: X86NestedPagingFormat) -> [u8; 21] {
     let mut image = [0; 21];
     image[..12].copy_from_slice(&[
@@ -48,7 +48,7 @@ fn table_flags(format: X86NestedPagingFormat, leaf: bool) -> u64 {
     }
 }
 
-/// Äger alla fyra tabellsidor och gästens enda sida.
+/// Owns the four page table pages and the single guest page.
 struct GuestMemory {
     tables: [Option<frame::PhysicalBlock>; TABLE_LEVELS],
     code: Option<frame::PhysicalBlock>,
@@ -69,7 +69,7 @@ impl GuestMemory {
             *table = Some(frame::alloc()?);
         }
         let code = frame::alloc()?;
-        // SAFETY: allokatorn gav oss en egen sida. Programmet ryms på sidan.
+        // SAFETY: The allocator returned an owned page large enough for the program.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 program.as_ptr(), phys_to_virt(code.phys()), program.len(),
@@ -81,8 +81,8 @@ impl GuestMemory {
             let is_leaf = index + 1 == TABLE_LEVELS;
             let next = if is_leaf { memory.code.as_ref()? } else { memory.tables[index + 1].as_ref()? };
             let flags = table_flags(format, is_leaf);
-            // SAFETY: tabellen är en egen, nollställd och sidjusterad sida.
-            // Ingen virtuell processor använder tabellen när den byggs.
+            // SAFETY: The table is an owned, zeroed, page-aligned page.
+            // No vCPU uses the table while it is being built.
             unsafe { phys_to_virt(table.as_ref()?.phys()).cast::<u64>().write(next.phys() | flags) };
         }
         Some(memory)
@@ -95,7 +95,7 @@ impl GuestMemory {
             let next = if is_leaf { self.code.as_ref() } else { self.tables[index + 1].as_ref() };
             let flags = table_flags(self.format, is_leaf);
             let Some(next) = next else { return false };
-            // SAFETY: sidan ägs av oss och är fortfarande mappad via direktmappningen.
+            // SAFETY: The page is owned here and remains accessible through the direct map.
             let entries = unsafe {
                 core::slice::from_raw_parts(
                     phys_to_virt(table.phys()).cast::<u64>(), PAGE_SIZE as usize / size_of::<u64>(),
@@ -123,8 +123,8 @@ impl Drop for GuestMemory {
     }
 }
 
-/// Bygg och städa gästens minne upprepade gånger utan att starta en gäst.
-/// Kör på en kärna så att sidräkningen bara mäter det här testet.
+/// Repeatedly allocate and drop guest memory without starting a guest.
+/// Run on one CPU so the frame count only tracks this test.
 pub(crate) fn memory_selftest() -> bool {
     if crate::arch::smp::online_count() != 1 {
         return false;

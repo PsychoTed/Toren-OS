@@ -12,6 +12,9 @@ pub const VEC_KEYBOARD: u8 = 33;
 pub const VEC_COM1: u8 = 36;
 /// IPI: glöm mappningar ur TLB (se `smp::tlb_shootdown`).
 pub const VEC_TLB: u8 = 0xF0;
+/// IPI: a thread this core may run became ready while the core was idle
+/// (see `sched::wake`). The handler only reschedules.
+pub const VEC_RESCHED: u8 = 0xF1;
 pub const VEC_SPURIOUS: u8 = 0xFF;
 
 macro_rules! stub {
@@ -24,7 +27,7 @@ global_asm!(
     ".section .text",
     stub!(32), stub!(33), stub!(34), stub!(35), stub!(36), stub!(37), stub!(38), stub!(39),
     stub!(40), stub!(41), stub!(42), stub!(43), stub!(44), stub!(45), stub!(46), stub!(47),
-    stub!(240), stub!(255),
+    stub!(240), stub!(241), stub!(255),
     "irq_common:",
     // Från användarläge (CS på stacken har RPL 3): byt till kärnans GS-bas.
     // Hårdvaruavbrott kan inte komma i systemanropets fönster runt `swapgs`
@@ -57,13 +60,13 @@ global_asm!(
     "irq_table:",
     ".quad irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39",
     ".quad irq40, irq41, irq42, irq43, irq44, irq45, irq46, irq47",
-    ".quad irq240, irq255",
+    ".quad irq240, irq241, irq255",
     ".section .text",
     dispatch = sym dispatch,
 );
 
 unsafe extern "C" {
-    static irq_table: [u64; 18];
+    static irq_table: [u64; 19];
 }
 
 pub fn install() {
@@ -71,7 +74,8 @@ pub fn install() {
         idt::set_gate(32 + i as u8, unsafe { irq_table[i] }, 0);
     }
     idt::set_gate(VEC_TLB, unsafe { irq_table[16] }, 0);
-    idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[17] }, 0);
+    idt::set_gate(VEC_RESCHED, unsafe { irq_table[17] }, 0);
+    idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[18] }, 0);
 }
 
 extern "C" fn dispatch(vector: u64, cs: u64) {
@@ -79,25 +83,26 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
         super::user::count_user_irq();
     }
     dispatch_acknowledged(vector as u8);
-    // Efter EOI, så att nästa timeravbrott kan komma i den tråd vi byter till.
-    if vector as u8 == VEC_TIMER {
-        #[cfg(feature = "hypervisor")]
-        let deferred = GUEST_IRQ_POLL.load(core::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(feature = "hypervisor"))]
-        let deferred = false;
-        if !deferred {
-            crate::sched::on_timer();
+    // Schedule after EOI so the next timer interrupt can reach the selected thread.
+    #[cfg(feature = "hypervisor")]
+    let deferred = GUEST_IRQ_POLL.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "hypervisor"))]
+    let deferred = false;
+    if !deferred {
+        match vector as u8 {
+            VEC_TIMER => crate::sched::on_timer(),
+            VEC_RESCHED => crate::sched::on_resched(),
+            _ => {}
         }
     }
-    // Avbrottet kom i användarläge: har processen avslutats av en annan
-    // tråd slutar den här tråden här (på sin kärnstack, efter EOI).
+    // After an interrupt from userspace, exit on this kernel stack if another
+    // thread has terminated the process.
     if cs & 3 == 3 {
         crate::process::check_killed();
     }
 }
 
-
-/// Hantera ett redan kvitterat avbrott och avsluta det hos APIC.
+/// Handle an acknowledged interrupt and signal end of interrupt to the APIC.
 pub(super) fn dispatch_acknowledged(vector: u8) {
     use super::smp::{self, count_irq};
     match vector {
@@ -121,6 +126,7 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
             count_irq(smp::IRQ_TLB);
             smp::poll()
         }
+        VEC_RESCHED => count_irq(smp::IRQ_RESCHED),
         // Falska avbrott (från APIC eller den avstängda gamla PIC:en): ingen EOI.
         VEC_SPURIOUS | 39 | 47 => {
             count_irq(smp::IRQ_SPURIOUS);
@@ -131,7 +137,6 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
     apic::eoi();
 }
 
-
 #[cfg(feature = "hypervisor")]
 static GUEST_IRQ_POLL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -140,9 +145,9 @@ pub(super) fn poll_virtual_guest_irq() {
     use core::sync::atomic::Ordering;
 
     GUEST_IRQ_POLL.store(true, Ordering::Relaxed);
-    // SAFETY: det interna provet kör på enda aktiva kärnan. SVM har
-    // återställt värden, och vi lämnar tillbaka kontrollen med avbrott av.
-    // Avbrottshanteraren kvitterar avbrottet utan att byta tråd här.
+    // SAFETY: The internal test runs on the only active CPU. SVM has restored
+    // host state. The handler acknowledges the interrupt without scheduling
+    // another thread, and interrupts are disabled again before returning.
     unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack, preserves_flags)) };
     GUEST_IRQ_POLL.store(false, Ordering::Relaxed);
 }

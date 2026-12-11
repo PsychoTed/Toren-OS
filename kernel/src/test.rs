@@ -20,11 +20,20 @@
 //!   AP:ns IST-stack "misslyckas". Godkänt om den kärnan parkerats, alla
 //!   andra startat med sammanhängande index och stacken lämnats tillbaka
 //!   (DOS-023). Kör annars som `selftest`.
+//! - `test=boot`        boot checks only, no self-tests: boot stacks, idle
+//!   resources, cost per thread, leak and event checks. Works in every
+//!   kernel; `make test` runs it on the release kernel (no `selftest`
+//!   feature), so the kernel that ships is booted and checked too.
 //! - `test=crash:<typ>`  framkalla ett fel (samma typer som `crash`). Godkänt
 //!   bara om undantagshanteraren fångar exakt det förväntade felet.
 //!
-//! Utan `test=` på bootraden gör modulen ingenting. Samma kärna testas som
-//! den som körs, det finns ingen separat testkärna.
+//! Utan `test=` på bootraden gör modulen ingenting.
+//!
+//! Two kernels: the self-tests are only built in with the cargo feature
+//! `selftest`. `make test` runs every case on that kernel and the boot,
+//! JSON and crash cases on the release kernel too (docs/TESTING.md, "Two
+//! kernels"). The first line says which kernel it is (`build selftest=`), and
+//! a case that needs the self-tests fails on a kernel without them.
 //!
 //! Raderna på serieporten är avsiktligt oöversatta (de läses av skript).
 
@@ -45,8 +54,9 @@ const CASE_CRASH: u8 = 5;
 /// Utanför krascherna (som räknas uppåt från `CASE_CRASH`).
 const CASE_BOOT_MAP: u8 = 255;
 const CASE_AP_ALLOC: u8 = 254;
+const CASE_BOOT: u8 = 253;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
-const CASE_VIRTUAL_CPU_CHECK: u8 = 253;
+const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_MEMORY_CHECK: u8 = 252;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -58,7 +68,7 @@ const CASE_VIRTUAL_GUEST_RESTRICTIONS: u8 = 249;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
-    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "irq", "log",
+    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "cap list", "run hello", "irq", "log",
 ];
 
 /// Utfall till `isa-debug-exit`. QEMU avslutas med koden `(värde << 1) | 1`,
@@ -77,6 +87,7 @@ pub fn set(value: &str) {
         "parked" => CASE_PARKED,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
+        "boot" => CASE_BOOT,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         "virtual_cpu_check" => CASE_VIRTUAL_CPU_CHECK,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -96,6 +107,9 @@ pub fn set(value: &str) {
         },
     };
     CASE.store(case, Ordering::Relaxed);
+    // Which kernel this is, first of all (even cases that stop during boot
+    // print it): tests/run.sh checks it against the kernel the case names.
+    line(format_args!("build selftest={} tests={}", crate::selftest::BUILT_IN as u8, crate::selftest::TESTS.len()));
 }
 
 pub fn active() -> bool {
@@ -116,11 +130,11 @@ pub fn ap_alloc_fault() -> bool {
 
 fn crash_case() -> Option<Crash> {
     let c = CASE.load(Ordering::Relaxed);
-    if c >= CASE_CRASH && c != CASE_BOOT_MAP && c != CASE_AP_ALLOC { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
+    if c >= CASE_CRASH && c != CASE_BOOT_MAP && c != CASE_AP_ALLOC && c != CASE_BOOT { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
 }
 
-/// Kontrollera att processorn visar de funktioner som den första testgästen
-/// behöver. Kontrollen läser CPU-information och startar ingen gäst.
+/// Check whether the CPU exposes the features required by the test guest.
+/// This only queries CPU capabilities.
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 fn virtual_cpu_check() -> ! {
     use x86_vcpu::{X86NestedPagingFormat, initialize_hardware_support, selected_nested_paging_format};
@@ -137,6 +151,13 @@ pub fn run() -> ! {
     // vid tidsgräns): jämför med `nm`.
     #[cfg(target_arch = "x86_64")]
     line(format_args!("kaslr exception={:#x}", crate::panic::exception as *const () as usize));
+    let case = CASE.load(Ordering::Relaxed);
+    let needs_selftests = matches!(case, CASE_SELFTEST | CASE_PARKED | CASE_AP_ALLOC);
+    if needs_selftests && !crate::selftest::BUILT_IN {
+        // Never an empty pass: the case would otherwise run zero tests.
+        line(format_args!("error selftests_not_built"));
+        exit(false);
+    }
     #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
     if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_CPU_CHECK {
         virtual_cpu_check();
@@ -169,8 +190,7 @@ pub fn run() -> ! {
     let stacks_ok = boot_stacks == 5 + 4 * (arch::smp::online_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
-    let case = CASE.load(Ordering::Relaxed);
-    if case == CASE_SELFTEST {
+    if case == CASE_SELFTEST || case == CASE_BOOT {
         per_thread_cost();
     }
     if let Some(crash) = crash_case() {
@@ -208,6 +228,8 @@ pub fn run() -> ! {
             if r.ok { "pass" } else { "fail" }, r.threads, arch::smp::online_count(), r.cpus_used, r.ops
         ));
         (r.ok as usize, 1)
+    } else if case == CASE_BOOT {
+        (0, 0)
     } else {
         // Tiden per test (monoton klocka): visar vilka tester som gör ett
         // fall långsamt, t.ex. med många kärnor i CI (DOS-035).
@@ -218,6 +240,27 @@ pub fn run() -> ! {
             t0 = now;
         })
     };
+    // IPC round trip between two user processes (0.5 step 5): on one core,
+    // and across two when there are. Information (TCG timings are noisy),
+    // but a failed measurement fails the case.
+    #[cfg_attr(not(feature = "selftest"), allow(unused_mut))]
+    let mut ipc_ok = true;
+    #[cfg(feature = "selftest")]
+    if case == CASE_SELFTEST {
+        let same = crate::usertest::ipc_roundtrip_us(0, 0);
+        let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
+        crate::sched::sleep_ms(20);
+        match (same, cross) {
+            (Some((sm, sb)), Some(c)) => match c {
+                Some((cm, cb)) => line(format_args!("ipc_roundtrip_us same_mean={} same_best={} cross_mean={} cross_best={} calls=1000", sm, sb, cm, cb)),
+                None => line(format_args!("ipc_roundtrip_us same_mean={} same_best={} calls=1000", sm, sb)),
+            },
+            _ => {
+                line(format_args!("ipc_roundtrip fail same_cpu={:?} cross_cpu={:?}", same, cross));
+                ipc_ok = false;
+            }
+        }
+    }
     resources("after_selftest");
     let after = usage();
     // Läckor: allt självtestet allokerat ska vara frigjort. Slab-sidor som
@@ -232,26 +275,28 @@ pub fn run() -> ! {
     // Inga varningar eller fel får ha loggats under uppstart och självtest.
     // Med parkerade kärnor ska just de två varningarna för det finnas.
     let parked_case = case == CASE_PARKED || case == CASE_AP_ALLOC;
-    let mut expected_warnings = 0;
+    // The per-id counters (`event::count`), not the log: the log holds only
+    // the latest 32 events, and with many CPUs the self-test produces more,
+    // so a warning could be evicted and go unnoticed.
+    use crate::event::EventId;
+    let severe = |id: EventId| crate::event::count(id).1;
+    let expected_warnings = if parked_case { severe(EventId::SmpStarted) + severe(EventId::MemoryReclaimed) } else { 0 };
+    // The self-test provokes faults in programs on purpose: exactly that
+    // many `USER_FAULT` must exist, no more.
+    let user_faults = crate::event::count(EventId::UserFault).0;
     let mut bad_events = 0;
-    // Självtestet `user_faults` framkallar fel i program med flit: exakt så
-    // många `USER_FAULT` ska finnas, inte fler.
-    let mut user_faults = 0;
+    for &id in EventId::ALL {
+        let expected = id == EventId::UserFault || (parked_case && matches!(id, EventId::SmpStarted | EventId::MemoryReclaimed));
+        if !expected && severe(id) > 0 {
+            bad_events += severe(id);
+            line(format_args!("bad_event {} count={}", id.code(), severe(id)));
+        }
+    }
+    // Details of the unexpected ones still in the log.
     crate::event::for_each(&mut |ev| {
-        use crate::event::{EventId, Severity};
-        if ev.id == EventId::UserFault {
-            user_faults += 1;
-            return;
-        }
-        if parked_case
-            && ev.severity == Severity::Warning
-            && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed)
-        {
-            expected_warnings += 1;
-            return;
-        }
-        if ev.severity as u16 >= crate::event::Severity::Warning as u16 {
-            bad_events += 1;
+        use crate::event::Severity;
+        let expected = ev.id == EventId::UserFault || (parked_case && matches!(ev.id, EventId::SmpStarted | EventId::MemoryReclaimed));
+        if !expected && ev.severity as u16 >= Severity::Warning as u16 {
             line(format_args!("bad_event {} severity={}", ev.id.code(), ev.severity.code()));
             // Fälten visas så att ett fel i CI går att förstå utan omkörning.
             for (k, v) in ev.fields() {
@@ -261,7 +306,11 @@ pub fn run() -> ! {
             }
         }
     });
+    #[cfg(feature = "selftest")]
     let faults_expected = crate::usertest::expected_user_faults();
+    // No user-mode self-tests in this kernel, so no faults are provoked.
+    #[cfg(not(feature = "selftest"))]
+    let faults_expected = 0;
     if user_faults != faults_expected {
         bad_events += 1;
         line(format_args!("bad_event USER_FAULT count={} expected={}", user_faults, faults_expected));
@@ -271,7 +320,7 @@ pub fn run() -> ! {
         // Bara information: TCG ger brusiga tider (se TESTING.md).
         line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
     }
-    let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok;
+    let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok && ipc_ok;
     if case == CASE_AP_ALLOC {
         // En kärna parkerad, de andra igång med index 0..online utan hål, och
         // inget index registrerat utan kärna.

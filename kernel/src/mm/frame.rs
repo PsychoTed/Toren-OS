@@ -173,7 +173,7 @@ impl Buddy {
 }
 
 pub fn init() {
-    let map = limine::MEMMAP.response().expect("minneskarta saknas");
+    let map = limine::MEMMAP.response().expect("memory map missing");
     let usable = || map.entries().filter(|e| e.kind == MEMMAP_USABLE);
 
     // Högsta sidnumret vi hanterar avgör hur stor metadatan blir. Räkna med
@@ -187,7 +187,7 @@ pub fn init() {
     let meta_pages = super::align_up(frames, PAGE_SIZE) / PAGE_SIZE;
 
     // Ta metadatan från första lediga område som är stort nog.
-    let meta_entry = usable().find(|e| e.length / PAGE_SIZE >= meta_pages + 1).expect("för lite minne");
+    let meta_entry = usable().find(|e| e.length / PAGE_SIZE >= meta_pages + 1).expect("too little memory");
     let meta_phys = super::align_up(meta_entry.base, PAGE_SIZE);
     let meta_end = meta_phys + meta_pages * PAGE_SIZE;
 
@@ -254,6 +254,7 @@ pub fn max_phys() -> u64 {
 
 /// Vad allokatorn vet om en fysisk sida (för självtest och felsökning).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub enum PageState {
     Free,
     Allocated,
@@ -263,6 +264,7 @@ pub enum PageState {
     Unmanaged,
 }
 
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub fn page_state(phys: u64) -> PageState {
     let b = BUDDY.lock();
     let pfn = phys / PAGE_SIZE;
@@ -280,7 +282,7 @@ pub fn page_state(phys: u64) -> PageState {
 /// Ett ägt block om 2^order sammanhängande fysiska sidor. Går inte att
 /// kopiera. Lämnas tillbaka med `free_block`, eller lämnar ifrån sig
 /// ägarskapet med `into_raw`.
-#[must_use = "ett block som tappas utan free_block läcker"]
+#[must_use = "a block dropped without free_block leaks"]
 pub struct PhysicalBlock {
     phys: u64,
     order: u8,

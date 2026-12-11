@@ -3,9 +3,12 @@
 Status: target state, revised 2026-12-08 (rev. 3, after external review). DESIGN.md states *why*,
 this states *how* at a high level, and the detail documents below state the rest.
 
-**Current state (v0.3, 0.4 in progress: per-process address spaces exist, ring 3 not yet):** the kernel has its own memory management with W^X, KASLR and guard pages, interrupts,
-kernel threads and multiple cores (SMP), and is tested automatically in QEMU. However, everything still runs in ring 0, there are no processes and no user mode. The protections make the kernel
-more robust against its own bugs, but **there is no boundary between programs yet**. Everything regarding
+**Current state (v0.4):** the kernel has its own memory management with W^X, KASLR and guard pages, interrupts,
+kernel threads and multiple cores (SMP), and is tested automatically in QEMU. Programs run in user mode
+(ring 3) in their own address spaces with a minimal syscall ABI (ABI 0.2), and a fault in a program
+ends only that program. But the shell and the services still run in the kernel, and there are no
+capabilities or IPC yet: **a program can do little, but nothing yet limits what the kernel gives it
+beyond the fixed checks in each syscall**. Everything regarding
 capabilities, user-mode drivers, encryption and verified boot below is plan.
 
 ## Document map
@@ -20,8 +23,8 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 |[IPC.md](IPC.md)|Communication between processes and services|
 |[ABI.md](ABI.md)|Interface between kernel and user mode, versioning, error codes|
 |[MEMORY.md](MEMORY.md)|Memory management: built in 0.2 and target state|
-|[DFS.md](DFS.md)|Filesystem: pools, volumes, disk format, nonces, recovery|
-|[DFS\_FORMAT.md](DFS_FORMAT.md)|DFS disk format byte for byte (v0, draft)|
+|[TFS.md](TFS.md)|Filesystem: pools, volumes, disk format, nonces, recovery|
+|[TFS\_FORMAT.md](TFS_FORMAT.md)|TFS disk format byte for byte (v0, draft)|
 |[CRYPTO.md](CRYPTO.md)|Algorithms, key hierarchy, crypto agility, quantum safety|
 |[BOOT.md](BOOT.md)|Boot chain, verified boot, updates, recovery mode|
 |[IDENTITY.md](IDENTITY.md)|Identities, ownership (User, Administrator, System Owner)|
@@ -39,7 +42,7 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 │   native programs (Toren API) │ Linux programs (layer) │
 ├──────────────────────────────────────────────────────────┤
 │ System services in user mode                             │
-│   filesystem (DFS) · network · window · search index ·   │
+│   filesystem (TFS) · network · window · search index ·   │
 │   translation (Fluent) · powerbox · update               │
 ├──────────────────────────────────────────────────────────┤
 │ Drivers in user mode (MMIO, interrupts, DMA via IOMMU    │
@@ -58,17 +61,17 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 
 |Area|Decision|Details|
 |-|-|-|
-|Kernel model|Microkernel. Drivers, filesystem, network, graphics in user mode. **No loadable modules in ring 0**|[ADR-0003](adr/0003-mikrokarna.md)|
+|Kernel model|Microkernel. Drivers, filesystem, network, graphics in user mode. **No loadable modules in ring 0**|[ADR-0003](adr/0003-microkernel.md)|
 |Authorization|Capabilities, no global paths, no root. The kernel holds permissions and revocation, services hold richer policy|[CAPABILITIES.md](CAPABILITIES.md)|
 |ABI|Versioned, language-neutral, not Rust's internal ABI|[ABI.md](ABI.md)|
 |Memory|Pools with properties (also cost, bandwidth, DMA addressability, per-device visibility), buddy + slab, W^X without exception in the kernel|[MEMORY.md](MEMORY.md)|
-|Filesystem|Own CoW filesystem (DFS) as a separate library, tested on Linux before integration. Open format, `dfs-recovery`|[DFS.md](DFS.md)|
-|Disk encryption|Per-block AEAD with per-transaction derived keys. AES-256-GCM-SIV is evaluated against AES-256-GCM|[CRYPTO.md](CRYPTO.md), [DFS.md](DFS.md)|
-|Signatures|**SLH-DSA-SHA2-256s + ML-DSA-87**, both must verify, for root, boot and updates (stateless, LMS was rejected)|[CRYPTO.md](CRYPTO.md), [ADR-0009](adr/0009-kvantsaker-kryptografi.md)|
+|Filesystem|Own CoW filesystem (TFS) as a separate library, tested on Linux before integration. Open format, `tfs-recovery`|[TFS.md](TFS.md)|
+|Disk encryption|Per-block AEAD with per-transaction derived keys. AES-256-GCM-SIV is evaluated against AES-256-GCM|[CRYPTO.md](CRYPTO.md), [TFS.md](TFS.md)|
+|Signatures|**SLH-DSA-SHA2-256s + ML-DSA-87**, both must verify, for root, boot and updates (stateless, LMS was rejected)|[CRYPTO.md](CRYPTO.md), [ADR-0009](adr/0009-post-quantum-cryptography.md)|
 |Crypto agility|Requirement. Algorithm ID and version in every format|[CRYPTO.md](CRYPTO.md)|
 |System volume|Read-only, Merkle-verified, A/B with automatic rollback|[BOOT.md](BOOT.md)|
 |Ownership|User, Administrator, System Owner|[IDENTITY.md](IDENTITY.md)|
-|License|MIT OR Apache-2.0|[ADR-0008](adr/0008-licens.md)|
+|License|MIT OR Apache-2.0|[ADR-0008](adr/0008-license.md)|
 
 ## The microkernel in brief
 
@@ -89,7 +92,9 @@ may be lost. Isolation limits the damage, it does not reduce it to zero.
 
 * **Kernel threads** (`kernel/src/sched.rs`) with dedicated 16 KiB stack and guard page. The shell is thread 0
 ("main"), and an idle thread runs `hlt` when nothing else can run. `ps` (and `ps --json`) shows
-the threads, their state and CPU time.
+the processes (pid, name, personality, threads, memory) and the threads (process, state, CPU time).
+`run <program>` starts one of the built-in user-mode programs (`kernel/src/programs.rs`, copied into
+a new address space like any image) until there is a filesystem to load programs from.
 * **Round robin with time slicing:** the timer interrupt (100 Hz) switches threads, so a thread that never yields
 the CPU cannot stop the others. Threads can also yield the CPU themselves or sleep. No priorities
 yet: those come with processes. Each core has its own cursor and advances from the thread it itself
@@ -126,12 +131,16 @@ The lock is held *across* the thread switch and released by the thread taking ov
 `on\_cpu` until then, so no other core can select it or free its stack before registers are
 saved. `reap` double-checks against all cores' current and previous thread. Per-CPU queues come
 when a single lock becomes a bottleneck.
-* **Real-time (goal,** [**ADR-0018**](adr/0018-realtid-och-ljud.md)**):** the scheduler lacks priorities today,
+* **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** the scheduler lacks priorities today,
 but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,
 later reservation per period) and priority inheritance in 0.5, and high-resolution one-shot timers, affinity
 and locked memory in 0.6. No work with interrupts disabled or under the scheduler's lock may have
 unbounded length. Latency is measured in worst case and jitter, not only average. What is built now must
 not lock the 100 Hz tick or the 10 ms resolution into any interface.
+* **Wake-up IPI (DOS-039):** `sched::wake` that makes a blocked thread ready sends a reschedule IPI
+(vector 0xF1) to an idle core that may run it (its pinned core, or any idle core), so the thread runs at
+once instead of at that core's next tick (up to 10 ms). A busy core takes it at its next tick, as before
+(round robin). Found by the IPC round-trip measurement: across cores a call took exactly one tick.
 * **TLB shootdown:** when a mapping is removed on one core, the others receive an IPI (vector 0xF0) and
 flush the address from their TLB before `unmap` returns. `unmap\_range` removes an entire range
 (at most 64 pages at a time) with a single shootdown and returns the pages only afterward; kernel stacks
@@ -175,13 +184,24 @@ or with the stack and its guard page (adjacent is fine), at most 16 segments and
 `MAX\_PAGES\_PER\_PROCESS` pages including the stack. The entry point must lie in an executable segment and
 is thus canonical and in the user half: `iretq` to a non-canonical address would otherwise raise #GP
 in ring 0. Nothing is allocated and no thread is created until everything passes.
-* **GDT:** kernel code, kernel data, user data, user code (64-bit), TSS. The order is fixed by
-`syscall`/`sysret`. No 32-bit user code exists.
+* **GDT:** kernel code (0x08), kernel data (0x10), **reserved slot for 32-bit user code (0x18,
+empty)**, user data (0x20), user code 64-bit (0x28), TSS (0x30). The order is fixed by
+`syscall`/`sysret`: the `sysret` base in STAR is 0x18, so 64-bit code sits at base + 16 and data at
+base + 8, and a future 32-bit path (base + 0) needs no move (ADR-0017 requirement 6). The slot is an
+empty entry: a selector there raises #GP (self-test `user\_faults`, case `user-cs32`).
+* **Personality per process** (ADR-0017 requirement 1): `process::Personality`, Native = 0 and Linux = 1
+(reserved), set in `process::spawn` and never changed. The scheduler writes the running thread's
+personality into a per-CPU table before every switch to a user thread, and the syscall path reads it
+without a lock. Anything but Native gets `NOT\_SUPPORTED` on every call in 0.4 (no Linux table yet); an
+unknown number creates no process (`SpawnError::NotSupported`).
 * **Per-core TSS:** `rsp0` = the running thread's kernel stack, set by the scheduler before every
 thread switch (same value in per-CPU data for `syscall`). IST 1 double fault, IST 2 NMI, IST 3
 machine check (DOS-025). No I/O bitmap.
-* **GS base and `swapgs`:** in the kernel GS points to per-CPU data, in user mode to the user's base (0;
-no call can change it yet). **CR4.FSGSBASE is explicitly off** on each core and checked
+* **GS base and `swapgs`:** in the kernel GS points to per-CPU data, in user mode to the user's base.
+The FS and GS base are per thread and set only with syscall 9 `thread\_set\_base`, which requires a value
+in the user half (ADR-0017 requirement 6). The scheduler writes the thread's values to `FS\_BASE` and
+`KERNEL\_GS\_BASE` before every switch to a user thread (the user's GS base sits in `KERNEL\_GS\_BASE`
+while the kernel runs, and `swapgs` on the way out swaps); a new thread starts at 0. **CR4.FSGSBASE is explicitly off** on each core and checked
 immediately (DOS-029): with it on, ring 3 could set the GS base itself (`wrgsbase`), to an address in
 the kernel half, and the exception stub would mistake it for the kernel's. Syscalls and hardware interrupts switch with `swapgs` based on CS;
 the exception stub looks at the GS base itself (works even in the window around `swapgs`). `lfence` after
@@ -233,6 +253,11 @@ page tables → `mm::frame`, and heap → page tables → `mm::frame`. `audit` a
 without the page table lock. TLB shootdown occurs after the page table lock is released but before `unmap`
 returns, and waits on the other cores, which respond even while spinning on a lock. A core
 auditing (`audit`) with the lock held responds when the audit is done.
+Capabilities (0.5): a process's table → the capability arena; neither is held while allocating
+(arena chunks are allocated before, freed objects and chunks dropped after), and revocation releases
+the arena lock every 64 nodes. IPC (0.5): an endpoint's queue → a call → the scheduler; messages
+and the capabilities in them are dropped only after these are released, since closing a capability
+can take an endpoint's lock.
 The event log and console are acquired last and hold no other locks. The scheduler's lock is never acquired
 simultaneously with any other lock: with it held no others are acquired, and voluntary thread switches with a lock
 held are halted (above), so it cannot be acquired while another is held either.
