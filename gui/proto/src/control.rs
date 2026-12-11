@@ -16,6 +16,9 @@ enum Startup {
 pub enum Request {
     Reply(CompositorMessage),
     Poll,
+    RegisterBuffer {
+        buffer: u64,
+    },
     Submit {
         frame: u64,
         buffer: u64,
@@ -57,6 +60,9 @@ impl Session {
                     height: self.height,
                 },
                 (Startup::DrawNext, ClientEvent::NextEvent) => CompositorEvent::DrawNext,
+                (Startup::Ready, ClientEvent::RegisterBuffer { buffer }) => {
+                    return Request::RegisterBuffer { buffer };
+                }
                 (Startup::Ready, ClientEvent::NextEvent) => {
                     return Request::Poll;
                 }

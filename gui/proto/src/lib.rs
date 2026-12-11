@@ -7,7 +7,7 @@ pub mod control;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 7 * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +40,9 @@ pub enum Key {
 pub enum ClientEvent {
     Connect,
     NextEvent,
+    RegisterBuffer {
+        buffer: u64,
+    },
     Submit {
         frame: u64,
         buffer: u64,
@@ -58,6 +61,7 @@ pub enum CompositorEvent {
     Released { frame: u64 },
     Input(Key),
     ClientBudgetAvailable,
+    BufferRegistered { buffer: u64 },
     Rejected(Rejection),
 }
 
@@ -69,6 +73,8 @@ pub enum Rejection {
     Session = 2,
     NoEvent = 3,
     PixelTransportUnavailable = 4,
+    BufferBudget = 5,
+    UnknownBuffer = 6,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -89,6 +95,9 @@ impl ClientMessage {
         match self.event {
             ClientEvent::Connect => encode_words(output, 1, &[generation]),
             ClientEvent::NextEvent => encode_words(output, 14, &[generation]),
+            ClientEvent::RegisterBuffer { buffer } => {
+                encode_words(output, 16, &[generation, nonzero(buffer)?])
+            }
             ClientEvent::Submit {
                 frame,
                 buffer,
@@ -101,7 +110,7 @@ impl ClientMessage {
                         generation,
                         frame,
                         buffer,
-                        0, // Memory object, when attached, occupies IPC slot zero.
+                        0, // Reserved.
                         pair(damage.x, damage.y),
                         pair(damage.width, damage.height),
                         0,
@@ -123,6 +132,15 @@ impl ClientMessage {
                     ClientEvent::NextEvent
                 };
                 Ok(Self { generation, event })
+            }
+            16 => {
+                let [generation, buffer] = decode_words(packet.payload)?;
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::RegisterBuffer {
+                        buffer: nonzero(buffer)?,
+                    },
+                })
             }
             6 => {
                 let [
@@ -162,20 +180,22 @@ impl ClientMessage {
         write_ipc(message, |out| self.encode(out))
     }
 
-    /// Submit a frame with one memory object in IPC attachment slot zero.
-    pub fn write_shared_submit(
+    /// Register a buffer with one memory object in IPC attachment slot zero.
+    pub fn write_registration(
         self,
         message: &mut libtoren::Message<'_>,
         memory: libtoren::Handle,
     ) -> Result<(), DecodeError> {
-        if !matches!(self.event, ClientEvent::Submit { .. }) || message.caps().next().is_some() {
+        if !matches!(self.event, ClientEvent::RegisterBuffer { .. })
+            || message.caps().next().is_some()
+        {
             return Err(DecodeError::Value);
         }
         self.write_ipc(message)?;
         message.push_cap(memory).map_err(|_| DecodeError::Value)
     }
 
-    /// Decode a client request and admit exactly one attachment on Submit only.
+    /// Decode a client request and require exactly one attachment on RegisterBuffer only.
     /// The receiver must validate the capability kind and rights before mapping it.
     pub fn read_with_attachment(
         message: &libtoren::Message<'_>,
@@ -183,8 +203,8 @@ impl ClientMessage {
         let request = Self::decode(message.bytes())?;
         let mut caps = message.caps();
         let memory = caps.next();
-        if memory.is_some()
-            && (!matches!(request.event, ClientEvent::Submit { .. }) || caps.next().is_some())
+        if memory.is_some() != matches!(request.event, ClientEvent::RegisterBuffer { .. })
+            || caps.next().is_some()
         {
             return Err(DecodeError::Value);
         }
@@ -214,6 +234,9 @@ impl CompositorMessage {
             CompositorEvent::Released { frame } => encode_words(output, 9, &[g, nonzero(frame)?]),
             CompositorEvent::Input(key) => encode_words(output, 10, &[g, key as u64]),
             CompositorEvent::ClientBudgetAvailable => encode_words(output, 13, &[g]),
+            CompositorEvent::BufferRegistered { buffer } => {
+                encode_words(output, 17, &[g, nonzero(buffer)?])
+            }
             CompositorEvent::Rejected(reason) => encode_words(output, 15, &[g, reason as u64]),
             _ => Err(DecodeError::Value),
         }
@@ -271,6 +294,15 @@ impl CompositorMessage {
                 };
                 (g, CompositorEvent::Input(key))
             }
+            17 => {
+                let [g, buffer] = decode_words(packet.payload)?;
+                (
+                    g,
+                    CompositorEvent::BufferRegistered {
+                        buffer: nonzero(buffer)?,
+                    },
+                )
+            }
             15 => {
                 let [g, reason] = decode_words(packet.payload)?;
                 let reason = match reason {
@@ -278,6 +310,8 @@ impl CompositorMessage {
                     2 => Rejection::Session,
                     3 => Rejection::NoEvent,
                     4 => Rejection::PixelTransportUnavailable,
+                    5 => Rejection::BufferBudget,
+                    6 => Rejection::UnknownBuffer,
                     _ => return Err(DecodeError::Value),
                 };
                 (g, CompositorEvent::Rejected(reason))

@@ -114,14 +114,21 @@ mod target {
             CompositorEvent::Rejected(Rejection::NoEvent),
             "duplicate draw request",
         )?;
+        let registration = |buffer, memory| {
+            let message = ClientMessage {
+                generation: 0,
+                event: ClientEvent::RegisterBuffer { buffer },
+            };
+            exchange(
+                endpoint,
+                |out| message.write_registration(out, memory),
+                "register buffer",
+            )
+        };
         expect(
             0,
-            ClientEvent::Submit {
-                frame: 1,
-                buffer: 1,
-                damage: DAMAGE,
-            },
-            CompositorEvent::Rejected(Rejection::PixelTransportUnavailable),
+            ClientEvent::RegisterBuffer { buffer: 1 },
+            CompositorEvent::Rejected(Rejection::Malformed),
             "missing pixel capability",
         )?;
         let memory = mem_create(PAGES).map_err(|_| "create pixel object")?;
@@ -136,22 +143,23 @@ mod target {
                 flags::TRANSFERABLE,
             )
             .map_err(|_| "derive writable pixel capability")?;
-        let submission = ClientMessage {
-            generation: 0,
-            event: ClientEvent::Submit {
-                frame: 1,
-                buffer: 1,
-                damage: DAMAGE,
-            },
-        };
-        if exchange(
-            endpoint,
-            |out| submission.write_shared_submit(out, extra_rights.handle()),
-            "reject writable pixel capability",
-        )? != CompositorEvent::Rejected(Rejection::Malformed)
+        if registration(1, extra_rights.handle())?
+            != CompositorEvent::Rejected(Rejection::Malformed)
         {
             return Err("accepted writable pixel capability");
         }
+        let register = |buffer, expected| {
+            let readable = memory
+                .handle()
+                .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)
+                .map_err(|_| "derive read-only pixel capability")?;
+            (registration(buffer, readable.handle())? == expected)
+                .then_some(())
+                .ok_or("register buffer response")
+        };
+        register(1, CompositorEvent::BufferRegistered { buffer: 1 })?;
+        register(2, CompositorEvent::BufferRegistered { buffer: 2 })?;
+        register(3, CompositorEvent::Rejected(Rejection::BufferBudget))?;
         for frame in 1..=2 {
             pixels.fill(frame).map_err(|_| "fill client pixels")?;
             let submission = ClientMessage {
@@ -162,14 +170,10 @@ mod target {
                     damage: DAMAGE,
                 },
             };
-            let readable = memory
-                .handle()
-                .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)
-                .map_err(|_| "derive read-only pixel capability")?;
             let reply = exchange(
                 endpoint,
-                |out| submission.write_shared_submit(out, readable.handle()),
-                "submit shared pixels",
+                |out| submission.write_ipc(out),
+                "submit registered pixels",
             )?;
             if reply != (CompositorEvent::Released { frame }) {
                 return Err("release shared pixels");
@@ -193,6 +197,33 @@ mod target {
                 "duplicate shared draw request",
             )?;
         }
+        memory
+            .handle()
+            .revoke()
+            .map_err(|_| "revoke registered capabilities")?;
+        let submit_unknown = |buffer| {
+            expect(
+                0,
+                ClientEvent::Submit {
+                    frame: 3,
+                    buffer,
+                    damage: DAMAGE,
+                },
+                CompositorEvent::Rejected(Rejection::UnknownBuffer),
+                "expired or revoked buffer",
+            )
+        };
+        submit_unknown(1)?;
+        register(3, CompositorEvent::BufferRegistered { buffer: 3 })?;
+        // A silent client must not keep stale registrations indefinitely.
+        let until = clock_get()
+            .map_err(|_| "idle expiry clock")?
+            .saturating_add(2_100_000_000);
+        while clock_get().map_err(|_| "idle expiry clock")? < until {
+            libtoren::yield_now().map_err(|_| "wait for idle expiry")?;
+        }
+        submit_unknown(3)?;
+        register(4, CompositorEvent::BufferRegistered { buffer: 4 })?;
         pixels.close().map_err(|_| "unmap client pixels")
     }
 }

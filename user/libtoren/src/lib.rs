@@ -120,6 +120,11 @@ impl OwnedHandle {
         Ok(Self(Handle::from_raw(value)?))
     }
 
+    /// Take ownership of a capability received by IPC.
+    pub fn from_received(handle: Handle) -> Self {
+        Self(handle)
+    }
+
     pub const fn handle(&self) -> Handle {
         self.0
     }

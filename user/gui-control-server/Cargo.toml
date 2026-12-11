@@ -5,6 +5,6 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
-[target.'cfg(target_os = "none")'.dependencies]
+[dependencies]
 libtoren = { path = "../libtoren" }
 toren-gui-proto = { path = "../../gui/proto" }
