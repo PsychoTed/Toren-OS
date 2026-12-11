@@ -128,8 +128,12 @@ cryptographic random number generator. **The salt is never read from disk and is
 2. The transaction's subkey is `K\_t = HKDF-SHA-384(volume\_key\[key\_gen], salt, "TFS-block-v1" ‖ volume-UUID)`.
 3. Within the transaction, nonce is a counter in RAM starting at 0 and incremented for each encrypted block.
 It is saved in the block pointer but is never read back to choose the next nonce.
-4. Associated data (AAD) for each block: volume UUID, object ID, logical block position, `key\_gen`,
-`alg\_id`, `birth\_txg`. A block moved to another location or volume cannot be decrypted.
+4. Associated data (AAD) for each block: pool UUID and the pointer's `birth\_txg`, sizes, `key\_gen`,
+algorithms, type and level (exact layout in TFS\_FORMAT.md, "Encryption"). The block's place (object,
+position, volume) is bound by its parent instead: every pointer, with its tag, sits inside an
+authenticated parent block up to the root, so a block moved to another place is never read through
+a pointer that authenticates it. Keys are per owner: a volume's blocks use its own key, so a block
+moved to another volume does not open either.
 
 **Why it holds:** two encryptions with the same (key, nonce) require the same subkey, hence the same
 salt. Salt is drawn fresh at every opening of a transaction, regardless of what the disk contains, so restored
@@ -159,7 +163,14 @@ can detect that, and it does not exist on Pi 5.
 |Hardware support|AES-NI/ARMv8 Crypto + PCLMUL/PMULL|Same|
 |Rust|`aes-gcm` (RustCrypto, aws-lc-rs)|`aes-gcm-siv` (RustCrypto)|
 
-**Decision (preliminary):** the nonce rule above is what provides the guarantee, regardless of algorithm. GCM-SIV gives an
+**Decision (John, 2026-12-11): AES-256-GCM-SIV**, for its tolerance of nonce reuse given snapshots,
+rollback and power loss. Measured with RustCrypto `aes-gcm-siv` 0.12.1 and `aes-gcm` 0.11.1 on an x86
+cloud machine with AES-NI/VAES: sealing 4 KiB blocks 1,952 MiB/s (GCM 2,339), 128 KiB blocks 2,836
+MiB/s (GCM 2,703), opening at the same level. The SHA-384 checksum runs at about 490 MiB/s, so it,
+not the AEAD, sets the write speed. Without AES hardware both run at 80-90 MiB/s. Pi 5 is not measured yet.
+Built in format v0.10.
+
+**Earlier reasoning (kept):** the nonce rule above is what provides the guarantee, regardless of algorithm. GCM-SIV gives an
 extra safety margin if something in that chain goes wrong (bug, bad randomness). Therefore: **AES-256-GCM-SIV
 is the first choice**, provided that measurements in the TFS prototype show that write performance is
 acceptable on the target hardware (Pi 5 and a regular x86). Otherwise AES-256-GCM. Where AES hardware is missing:
@@ -305,6 +316,14 @@ the whole requested range and looks up every chunk, holes included, so a large r
 file costs much memory and many lookups. Before TFS is wired into the system, reads should fill a
 buffer the caller provides (the system controls the memory budget) and skip holes by range
 instead of one lookup per chunk.
+* **Encryption, what step 1 (format v0.10) leaves open.** (a) Mounting needs every key the pool
+uses, because the allocator is rebuilt by walking all trees and their child pointers sit in sealed
+nodes. A volume that stays locked while the pool is mounted (Vault Lock, CRYPTO.md) therefore needs
+its used blocks recorded somewhere readable with the pool key alone (for example a per-volume
+extent list) before it can be built. (b) Where keys come from: key slots, master key and wrapped
+volume keys are the next step. (c) Superblock MAC (`mac\_alg`, HMAC-SHA-384): today a forged or
+downgraded superblock is never used by a reader with keys, but the code that decides whether a pool
+is encrypted must not rely on the superblock's feature bits alone; the key slots will say so.
 * Snapshot removal cost (format v0.8): removing a snapshot reads every node of it and of the next
 newer tree that is newer than the previous snapshot, because nothing on disk records which blocks a
 snapshot alone holds. ZFS keeps per-snapshot dead lists for this. Measure with large volumes before

@@ -15,8 +15,11 @@ use super::error::FormatError;
 pub const KNOWN_COMPAT: u64 = 0;
 /// Kända ro_compat-funktioner i den här versionen av koden.
 pub const KNOWN_RO_COMPAT: u64 = 0;
+/// Incompat feature: the pool's blocks are encrypted (format v0.10). Code that does not know
+/// it must not mount the pool; code that does needs the keys.
+pub const INCOMPAT_ENCRYPTION: u64 = 1 << 0;
 /// Kända incompat-funktioner i den här versionen av koden.
-pub const KNOWN_INCOMPAT: u64 = 0;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_ENCRYPTION;
 
 /// Funktionsflaggorna i ett överblock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

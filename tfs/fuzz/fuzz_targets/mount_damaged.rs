@@ -7,6 +7,9 @@
 //! från den andra kopian) ska innehållet vara en av de bekräftade transaktionerna. Datablock
 //! läses inte vid monteringen, så en skada i ett datablock får ge fel vid läsning av just det
 //! värdet, men aldrig fel innehåll.
+//!
+//! The same holds for an encrypted pool (format v0.10), mounted with its keys: damage may give
+//! errors (also `CryptError::Auth`), never other contents.
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -14,6 +17,7 @@ use std::sync::OnceLock;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
+use tfs::crypto::{BlockKey, Entropy, EntropyError, KeyRing};
 use tfs::dev::{BlockDevice, MemDevice};
 use tfs::format::BLOCK_SIZE;
 use tfs::tree::Tree;
@@ -36,16 +40,40 @@ enum Damage {
 
 #[derive(Debug, Arbitrary)]
 struct Input {
+    encrypted: bool,
     damage: Vec<Damage>,
     trim: bool,
     keys: Vec<u16>,
 }
 
-/// Avbilden och modellen efter varje bekräftad transaktion. Byggs en gång.
-fn base() -> &'static (Vec<u8>, Vec<Model>) {
-    static BASE: OnceLock<(Vec<u8>, Vec<Model>)> = OnceLock::new();
-    BASE.get_or_init(|| {
-        let mut t = Tree::create(MemDevice::new(BLOCKS), POOL, DEV, true).unwrap();
+/// A counter as entropy: fine for a fuzz target, which only needs distinct salts.
+struct Counter(u64);
+impl Entropy for Counter {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyError> {
+        self.0 += 1;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (self.0 >> (8 * (i % 8))) as u8 ^ i as u8;
+        }
+        Ok(())
+    }
+}
+
+fn keys() -> KeyRing {
+    KeyRing::new(1, BlockKey::from_bytes([0x5a; 32])).unwrap()
+}
+
+/// Avbilden och modellen efter varje bekräftad transaktion. Byggs en gång per variant.
+fn base(encrypted: bool) -> &'static (Vec<u8>, Vec<Model>) {
+    static PLAIN: OnceLock<(Vec<u8>, Vec<Model>)> = OnceLock::new();
+    static SEALED: OnceLock<(Vec<u8>, Vec<Model>)> = OnceLock::new();
+    let cell = if encrypted { &SEALED } else { &PLAIN };
+    cell.get_or_init(|| {
+        let dev = MemDevice::new(BLOCKS);
+        let mut t = if encrypted {
+            Tree::create_encrypted(dev, POOL, DEV, true, keys(), Box::new(Counter(0))).unwrap()
+        } else {
+            Tree::create(dev, POOL, DEV, true).unwrap()
+        };
         let mut m = Model::new();
         let mut snaps = vec![m.clone()];
         for round in 0..12u64 {
@@ -73,7 +101,7 @@ fn base() -> &'static (Vec<u8>, Vec<Model>) {
 }
 
 fuzz_target!(|input: Input| {
-    let (image, snaps) = base();
+    let (image, snaps) = base(input.encrypted);
     let mut img = image.clone();
     for d in input.damage.iter().take(16) {
         match d {
@@ -98,7 +126,12 @@ fuzz_target!(|input: Input| {
         }
     }
     let dev = MemDevice::from_image(img).unwrap();
-    let Ok((mut t, _)) = Tree::open(dev, input.trim) else {
+    let opened = if input.encrypted {
+        Tree::open_encrypted(dev, input.trim, keys(), Box::new(Counter(1 << 40)))
+    } else {
+        Tree::open(dev, input.trim)
+    };
+    let Ok((mut t, _)) = opened else {
         return;
     };
     // Monteringen verifierade hela trädet: innehållet måste vara en bekräftad transaktion.

@@ -153,7 +153,26 @@ impl<D: BlockDevice> Pool<D> {
     /// Vid avbrott ger [`Pool::open`] därför antingen den gamla poolen orörd (avbrott före steg 1:s
     /// flush), ingen pool, eller den nya poolen. Aldrig en äldre transaktion i den gamla poolen,
     /// vars block kan ha återanvänts.
-    pub fn create(mut dev: D, pool_uuid: Uuid, device_uuid: Uuid) -> Result<Self, PoolError> {
+    pub fn create(dev: D, pool_uuid: Uuid, device_uuid: Uuid) -> Result<Self, PoolError> {
+        Self::create_with(dev, pool_uuid, device_uuid, Features::default())
+    }
+
+    /// Like [`create`](Self::create), with `features` set from the first transaction on (for
+    /// example [`INCOMPAT_ENCRYPTION`](crate::format::INCOMPAT_ENCRYPTION)), so no transaction
+    /// of the pool ever lacks them. Unknown feature bits are refused before anything is written.
+    pub fn create_with(
+        mut dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        features: Features,
+    ) -> Result<Self, PoolError> {
+        if features.mount_mode() != Ok(MountMode::ReadWrite)
+            || features.compat & !crate::format::KNOWN_COMPAT != 0
+        {
+            return Err(PoolError::Format(FormatError::InvalidField {
+                field: "features",
+            }));
+        }
         let label =
             Label::new(pool_uuid, device_uuid, dev.block_count()).map_err(PoolError::Format)?;
         let g = label.geometry;
@@ -173,7 +192,7 @@ impl<D: BlockDevice> Pool<D> {
             current: Uberblock {
                 pool_uuid,
                 txg: 0,
-                features: Features::default(),
+                features,
                 root: None,
                 mac_alg: crate::format::MacAlg::None,
             },

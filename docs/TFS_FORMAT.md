@@ -9,10 +9,10 @@ Why a dedicated document: invariant D3 in [SECURITY\_MODEL.md](SECURITY_MODEL.md
 format that `tfs-recovery` and others can read without Toren OS. TFS.md explains *why*, this
 document states *exact how* bytes are laid out, and becomes the frozen specification for v1.
 
-**What exists in v0.6:** label, superblock, block pointer, the order for creating, mounting
-and committing, tree nodes with values in the leaf or in data blocks, subtrees, volumes, files, directories, and rules for
-free space, with fields for encryption, compression and key generations from the start. **Not
-yet:** contents of key slots, encryption. What does not exist is explicitly marked as reserved.
+**What exists in v0.10:** label, superblock, block pointer, the order for creating, mounting
+and committing, tree nodes with values in the leaf or in data blocks, subtrees, volumes, files, directories,
+snapshots, space accounting, block encryption, and rules for free space, with fields for compression from the
+start. **Not yet:** contents of key slots (where keys come from), superblock MAC, compression. What does not exist is explicitly marked as reserved.
 
 ## General
 
@@ -501,8 +501,14 @@ Three bitsets, like in ext4:
 |`ro\_compat`|The pool may be mounted read-only only|
 |`incompat`|The pool may not be mounted (`UnsupportedFeatures`)|
 
-Format v0.2 defines **no** features. Encryption, compression and new pointer types are added
-as bits when built.
+Defined bits:
+
+|Class|Bit|Name|Meaning|
+|-|-|-|-|
+|`incompat`|0|`INCOMPAT\_ENCRYPTION`|Every block of the transaction is encrypted (format v0.10, "Encryption" below)|
+
+A pool gets its features in its first transaction (`Pool::create\_with`) and keeps them in every
+later one. Compression and new pointer types are added as bits when built.
 
 ## Block pointer
 
@@ -517,8 +523,8 @@ pointer**.
 |32|4|`lsize`|Logical size in bytes, 1 to 1 MiB|
 |36|4|`psize`|Stored size in bytes, 1 to `lsize`. Without compression = `lsize`|
 |40|8|`birth\_txg`|The transaction in which the block was written, ≥ 1|
-|48|4|`key\_gen`|Generation of the volume key. 0 when unencrypted|
-|52|1|`enc\_alg`|0 = none. Reserved: 1 AES-256-GCM-SIV, 2 AES-256-GCM, 3 XChaCha20-Poly1305|
+|48|4|`key\_gen`|Key generation: unique in the pool, names the key the block is sealed with. 0 when unencrypted, never 0 when encrypted|
+|52|1|`enc\_alg`|0 = none, 1 = AES-256-GCM-SIV. Reserved: 2 AES-256-GCM, 3 XChaCha20-Poly1305|
 |53|1|`comp\_alg`|0 = none. Reserved: 1 LZ4, 2 zstd|
 |54|1|`cksum\_alg`|1 = SHA-384, first 128 bits. 0 is disallowed|
 |55|1|`type`|1 = tree node (metadata), 2 = file data, 3 = subtree node (metadata)|
@@ -551,18 +557,48 @@ reader seeing overlapping copies rejects the pointer instead of reading it, sinc
 "copies" sharing blocks provide no redundancy.
 
 **`cksum` and `tag` are distinct fields.** The checksum is computed over the stored (possibly encrypted)
-bytes, so scrubbing and repair from the other copy work without keys. The tag authenticates
-the contents when encryption exists. Unencrypted, the tag is zero and the checksum is the only protection.
+bytes, so a damaged copy is found and rewritten from the other one without decrypting it. Walking
+the tree still needs the keys, since child pointers sit inside sealed nodes. The tag authenticates
+the contents. Unencrypted, the tag is zero and the checksum is the only protection.
 
 **The salt resides in each pointer** (24 bytes), not in a per-transaction salt table. That answers the
 open question in TFS.md: simplest and most robust, no extra structure that can be lost, and the pointer
 still fits in 128 bytes.
 
+## Encryption
+
+Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reasons in TFS.md
+("The nonce rule", "AES-GCM or AES-GCM-SIV").
+
+* **All or nothing.** In a transaction with `INCOMPAT\_ENCRYPTION` every node and data block is
+  encrypted; in one without, none is. A reader with keys rejects an unencrypted pointer, and a
+  reader without keys an encrypted one, before reading anything.
+* **What is sealed:** the block's stored bytes (`psize`), in place, so the stored size does not
+  change. The 16-byte tag goes in `tag`. `cksum` is computed over the sealed bytes.
+* **Subkey:** `HKDF-SHA-384(salt = salt, ikm = key[key\_gen], info = "TFS-block-v1" ‖ pool UUID)`,
+  32 bytes. `salt` is drawn fresh for each commit and never read from disk to choose a new one.
+* **Nonce:** a counter per commit, starting at 0, as a little-endian u64 in bytes 0..8; bytes
+  8..12 are 0.
+* **Associated data** (48 bytes): `"TFS-AAD1"` ‖ pool UUID (16) ‖ `birth\_txg` (u64) ‖ `lsize`
+  (u32) ‖ `psize` (u32) ‖ `key\_gen` (u32) ‖ `enc\_alg` ‖ `comp\_alg` ‖ `type` ‖ `level`, integers
+  little-endian. The block's place in the tree is bound by its parent: the pointer, with tag and
+  checksum, sits in an authenticated parent block, up to the root.
+* **Keys:** the pool's own tree uses the pool key; a subtree uses the key assigned to its owner
+  (the object number of the subtree's key, i.e. the volume). Where keys come from (key slots,
+  master key, wrapped volume keys) is not defined yet: the key slot areas stay zero.
+* **Mounting:** damage is found by the checksum and handled as in an unencrypted pool (other
+  copy, older transaction). A block with a correct checksum that fails authentication stops the
+  mount (wrong key or forgery); it never makes the pool fall back to an older transaction.
+* **Not authenticated yet:** the superblock (`mac\_alg` stays 0). Its root pointer leads to an
+  authenticated root, and a superblock without `INCOMPAT\_ENCRYPTION` is never used by a reader
+  with keys, but a genuine old superblock can be replayed (TFS.md, "Preconditions").
+
 ## Building for the kernel (`no\_std`)
 
 `tfs` builds without `std` (`--no-default-features`). The kernel's target `x86\_64-unknown-none` lacks
 floating-point registers (soft-float), and `sha2` otherwise selects SIMD variants that cannot compile
-there. Add `--cfg sha2\_backend="soft"` to `RUSTFLAGS`, as CI does. TFS shall according to
+there. Add `--cfg sha2\_backend="soft" --cfg aes\_backend="soft" --cfg polyval\_backend="soft"` to
+`RUSTFLAGS`, as CI does (the AES and POLYVAL crates likewise pick SIMD code otherwise). TFS shall according to
 the microkernel's design run in user mode, where SIMD exists, so this applies only to the check build.
 
 ## Changes
@@ -578,6 +614,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.7|Volumes: pool super entry `TFS-VOLS`, volume records `(vol, 1, 0)` with name policy and secret name-hash salt, each file system in the subtree `(vol, 2, 0)`; byte 10 of the file system super entry is reserved; dirent hash over salt + name (step 8b)|
 |0.8|Snapshots: records `(vol, 3, sid)` and clones `(vol, 4, sid)` that share the volume's blocks; freeing by birth txg (step 8c)|
 |0.9|Volume space entry `(vol, 0, 0)`: blocks used by the volume and its snapshots (kept exact per transaction), quota and reservation (step 8d)|
+|0.10|Encryption: `enc\_alg` 1 = AES-256-GCM-SIV, feature `INCOMPAT\_ENCRYPTION`, `key\_gen` unique per pool and never 0 when encrypted, subkey, nonce and associated data defined (crypto step 1)|
 
 
 

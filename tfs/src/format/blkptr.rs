@@ -81,12 +81,14 @@ pub enum ChecksumAlg {
     Sha384Trunc128 = 1,
 }
 
-/// Krypteringsalgoritm för ett block (`enc_alg`). Bara `None` är implementerad i v0. Reserverade
-/// värden (se specifikationen) avvisas tills krypteringen finns.
+/// Encryption of a block (`enc_alg`). Values 2 and 3 are reserved (see the specification) and
+/// rejected until they are built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncryptionAlg {
     /// Okrypterat.
     None = 0,
+    /// AES-256-GCM-SIV (RFC 8452) with a per-transaction subkey (format v0.10, `crate::crypto`).
+    Aes256GcmSiv = 1,
 }
 
 /// Komprimering för ett block (`comp_alg`). Bara `None` i v0.
@@ -187,6 +189,7 @@ impl BlockPtr {
 
         let enc = match get_u8(b, OFF_ENC) {
             0 => EncryptionAlg::None,
+            1 => EncryptionAlg::Aes256GcmSiv,
             value => {
                 return Err(FormatError::UnknownAlgorithm {
                     field: "enc_alg",
@@ -297,6 +300,9 @@ impl BlockPtr {
             if self.tag != [0; 16] {
                 return invalid("tag");
             }
+        } else if self.key_gen == 0 {
+            // Generation 0 means "unencrypted"; an encrypted block always names its key.
+            return invalid("key_gen");
         }
         Ok(())
     }

@@ -260,8 +260,9 @@ lockfile, so that the library itself only needs stable Rust. Nine targets:
   with `--cfg fuzzing`, which cargo-fuzz sets).
 - `tree_ops`: arbitrary operations against a `BTreeMap` on a small device, so that space runs
   out. After an error, remounting gives exact the latest committed transaction.
-- `mount_damaged`: a real pool is damaged (bit flips, overwritten and copied blocks), mounted
-  and used. If mounted, the content must be a committed transaction.
+- `mount_damaged`: a real pool, unencrypted or encrypted, is damaged (bit flips, overwritten and
+  copied blocks), mounted (with its keys when encrypted) and used. If mounted, the content must be
+  a committed transaction.
 - `forged_tree`: a tree of arbitrary nodes where all checksums match, as on a deliberately
   written disk. Keys in wrong order between nodes, shared children, varying depth. Nothing may panic.
 - `subtree_ops`: operations on the pool's tree and several subtrees against a model (see
@@ -562,6 +563,34 @@ commit ignoring it, plain-value changes not counted (insert or remove), the obje
 given back, the empty-write case and the directory check removed); every one fails a test. The
 pool-level calls read everything before they change anything, so none fails half-way today; the
 abort rule there guards later changes and no intentional bug can show it yet.
+
+**Encryption** (crypto step 1, format v0.10, `tfs/tests/crypto.rs` and unit tests in
+`tfs/src/crypto.rs`):
+
+- Round trip through remounts: inline values, data blocks and a subtree with its owner's key;
+  scrubbing reads every sealed copy. A marker written in every kind of value is found on the disk
+  of an unencrypted pool and not even in part on an encrypted one.
+- Keys at mount: no keys gives `Locked`; a wrong pool or subtree key gives `CryptError::Auth` and
+  never falls back to an older (or the empty first) transaction; a missing generation gives
+  `MissingKey`; an unencrypted pool is not opened as encrypted. A subtree needs its owner's key
+  before it is created; a rotated key applies to new blocks only.
+- The nonce rule: one salt per commit, the root carries the salt of its own commit, and after a
+  restored disk image every new salt is new. A failing entropy source fails the commit with the
+  disk unchanged.
+- Damage and forgery: one damaged copy of a sealed root is repaired from the other; a forged
+  newer superblock pointing at a plain tree (with or without the feature bit, or with no root) is
+  never used; a forged sealed root whose checksum is right stops the mount.
+- Unit tests: every field in the associated data, salt, nonce, tag, ciphertext and pool UUID is
+  bound (also isolated: two generations with the same key bytes, and the subkey alone); no plain
+  text is left in the buffer after a failed open.
+
+Verified with 19 intentional bugs (fixed salt, no nonce counter, a field left out of the
+associated data or of the subkey, no wipe on failure, the pointer, superblock, `Locked`,
+`NotEncrypted`, owner-key and feature checks off, authentication failure treated as damage, the
+pool key used for subtrees, the salt drawn after writing, unknown features at creation, generation
+0 when encrypted); 18 fail a test. The 19th, the check that a data pointer in an encrypted tree is
+encrypted, cannot be reached from outside: such a pointer can only sit in a leaf that already
+authenticated, so only a bug in the writer could put it there.
 
 **Directories** (step 7c, `tfs/tests/dirs.rs`):
 
