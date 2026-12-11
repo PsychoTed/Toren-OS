@@ -49,6 +49,8 @@ pub mod smp {
         1
     }
     pub fn ap_in_scheduler() {}
+    /// One core: nothing to wake.
+    pub fn kick(_cpu: usize) {}
     /// Stomme: en kärna, inget att stoppa.
     pub fn stop_other_cpus() -> (u32, u32) {
         (0, 0)
@@ -73,9 +75,10 @@ pub mod smp {
     pub fn bootloader_memory_unused() -> bool {
         true
     }
-    pub const IRQ_KINDS: [&str; 5] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious"];
-    pub fn cpus() -> impl Iterator<Item = (usize, [u64; 5])> {
-        core::iter::once((0, [0; 5]))
+    pub const IRQ_KINDS: [&str; 6] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious", "resched_ipi"];
+    pub const IRQ_RESCHED: usize = 5;
+    pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
+        core::iter::once((0, [0; IRQ_KINDS.len()]))
     }
 }
 

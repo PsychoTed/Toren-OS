@@ -551,16 +551,21 @@ pub fn block(until: u64) {
 /// `block` return at once. Unknown or ended threads are ignored. Safe with
 /// interrupts off; not with the scheduler lock held.
 pub fn wake(id: u64) {
-    with(|s, _| {
-        if let Some(t) = s.live_mut().iter_mut().flatten().find(|t| t.id == id && t.state != State::Dead) {
-            wake_thread(t);
-        }
+    let kick = with(|s, c| {
+        let i = s.live().iter().position(|t| t.as_ref().is_some_and(|t| t.id == id && t.state != State::Dead))?;
+        let pinned = s.at(i).pinned;
+        wake_thread(s.at(i)).then(|| idle_cpu_for(s, c, pinned)).flatten()
     });
+    if let Some(cpu) = kick {
+        arch::smp::kick(cpu);
+    }
 }
 
 /// `wake` for every thread of `process` (it is ending: threads blocked in
 /// the kernel must notice).
 pub fn wake_process(process: &crate::process::Process) {
+    // A process ends rarely; its threads are picked up at the next tick at
+    // the latest. No IPIs here.
     with(|s, _| {
         for t in s.live_mut().iter_mut().flatten() {
             if t.state != State::Dead && t.process.as_ref().is_some_and(|p| core::ptr::eq(&**p, process)) {
@@ -570,12 +575,44 @@ pub fn wake_process(process: &crate::process::Process) {
     });
 }
 
-fn wake_thread(t: &mut Thread) {
+/// `true` if the thread went from blocked to ready (so a core may have to be
+/// told), `false` if only its next `block` returns at once.
+fn wake_thread(t: &mut Thread) -> bool {
     if let State::Blocked(_) = t.state {
         t.state = State::Ready;
+        true
     } else {
         t.wake_pending = true;
+        false
     }
+}
+
+/// An idle core, other than this one, that may run a thread pinned to
+/// `pinned` (any core if `None`): it would otherwise only notice the thread
+/// at its next timer tick, up to 10 ms later (found by the IPC round-trip
+/// measurement, 0.5 step 5). A busy core picks the thread at its next tick
+/// as before (round robin). Under the scheduler lock.
+fn idle_cpu_for(s: &Sched, c: &[Cpu; MAX_CPUS], pinned: Option<usize>) -> Option<usize> {
+    let me = arch::cpu_index();
+    let idle = |i: usize| i != me && c[i].current != NONE && s.live()[c[i].current].as_ref().is_some_and(|t| t.idle_for == Some(i));
+    match pinned {
+        Some(p) => (p < MAX_CPUS && idle(p)).then_some(p),
+        None => (0..MAX_CPUS).find(|&i| idle(i)),
+    }
+}
+
+/// Called from the reschedule IPI (after EOI), with interrupts off.
+pub fn on_resched() {
+    if !started() {
+        return;
+    }
+    lock();
+    let (_, c) = data();
+    if c[arch::cpu_index()].current == NONE {
+        unlock();
+        return;
+    }
+    schedule_locked();
 }
 
 /// Vänta en stund (högst två timertick) och låt andra trådar köra under
