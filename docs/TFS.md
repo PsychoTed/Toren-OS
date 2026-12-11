@@ -150,8 +150,10 @@ salts. v0.2's TSC fallback for KASLR is not enough here.
 also be copied. The random number generator shall therefore receive fresh entropy from hardware at every new txg, not
 only at boot.
 * **Full-disk replay:** an attacker who puts back an old, genuine disk image gets a
-genuine old state. That is not detected by encryption. Only a counter outside the disk (TPM NV counter)
-can detect that, and it does not exist on Pi 5.
+genuine old state. That is not detected by encryption, nor by a future superblock MAC, which proves a
+superblock genuine but not that it is the latest. **Requirement (external review, 2026-12-11):** if the
+threat model covers tampering with the disk, detecting rollback needs trusted state outside the disk
+image (for example a TPM NV counter) that is compared at unlock. It does not exist on Pi 5.
 
 ## AES-GCM or AES-GCM-SIV
 
@@ -265,7 +267,7 @@ The device type (rotational or flash) selects the allocation policy and can be s
 * **Requirement before kernel integration (John, 2026-12-11): the block path scales across
 cores.** A Gen5 NVMe drive reads about 14 GB/s. Sealing (AES-256-GCM-SIV) plus the BLAKE3 checksum
 runs at about 1.2 GB/s for 4 KiB blocks and 1.8 GB/s for 128 KiB blocks per core on the measured
-x86 machine, so filling such a drive takes 6-8 cores. Every block is sealed, opened and checksummed
+x86 machine, so filling such a drive takes about 8-12 cores before any other cost is counted. Every block is sealed, opened and checksummed
 independently; the read and write paths must not serialize that work (no global lock around it,
 no single-threaded commit pipeline). Today the library does it on one thread.
 * **Checksum choice (John, 2026-12-11).** SHA-384 ran at about 0.46 GB/s per core and made sealing +
@@ -276,8 +278,11 @@ about 64-bit collision resistance, too little for a signed root or a future dedu
 encrypted block keeps 128 bits; its 128-bit AEAD tag authenticates it, and identical encrypted blocks
 cannot be deduplicated anyway (each has its own nonce). Trust
 anchors keep SHA-384: the label and superblock (full 384 bits), and key material when key slots
-come. The old SHA-384 checksum was truncated to 128 bits, so the change costs no
-security anywhere and adds collision resistance to unencrypted blocks.
+come. What the change preserves, precisely: on encrypted blocks a copy is accepted
+only after its AES-256-GCM-SIV tag verifies, so authenticity is unchanged; the 128-bit checksum in
+their pointer is as long as the truncated SHA-384 checksum it replaces. Unencrypted blocks get the
+full 256-bit BLAKE3, which finds damage and gives full collision resistance, but it is no protection
+against offline modification: whoever can change the disk can recompute it.
 * CoW fragments on random writes (databases, VM images): CoW can be disabled per file or
 volume (then snapshots do not apply fully to that file, and that shall be visible).
 * **Intent log** (like ZFS ZIL) for fast `fsync`. The log is encrypted with the same nonce rule.
@@ -339,7 +344,14 @@ its used blocks recorded somewhere readable with the pool key alone (for example
 extent list) before it can be built. (b) Where keys come from: key slots, master key and wrapped
 volume keys are the next step. Requirement (John, 2026-12-11): no classical asymmetric
 cryptography (RSA, ECC) protects a key slot; any asymmetric wrapping (TPM, network unlock, backup)
-uses ML-KEM (CNSA 2.0); password slots use a memory-hard KDF (Argon2id). Since mounting walks every
+uses ML-KEM (CNSA 2.0); password slots use a memory-hard KDF (Argon2id). **Requirement (external
+review, 2026-12-11):** a disk image bypasses login lockouts and delays, and Argon2id only makes each
+guess dearer: a weak password stays guessable. For strong protection of a stolen disk alone, the
+requirement applies to **every** unlock and recovery path, not only the normal one: each must rest on
+a strong secret (such as the 256-bit recovery key) or on a separate key that is absent from the disk
+image (TPM, FIDO2, key file). The reason: resistance to offline guessing equals that of the weakest
+slot. A strong normal unlock does not help if the same volume key can also be unlocked with a
+weaker recovery secret; an attacker simply attacks that slot. Since mounting walks every
 subtree, volume keys must be available before the pool tree is read (stored outside the tree,
 derived from the master key, or a two-phase mount). (c) Superblock MAC (`mac\_alg`, HMAC-SHA-384): today a forged or
 downgraded superblock is never used by a reader with keys, but the code that decides whether a pool
