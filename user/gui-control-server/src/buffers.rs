@@ -2,16 +2,17 @@
 
 use toren_gui_proto::Rejection;
 
-// Each registration is one fixed-size pixel object. Three slots bound the
-// server as a whole; two per connection leave room for another client.
-const TOTAL: usize = 3;
+// Keep space for non-buffer handles, including the screen and at least the
+// four free receive slots required by ipc_recv.
+const RESERVED_CAPABILITIES: usize = 32;
+const TOTAL: usize = libtoren::CAPABILITY_SLOTS - RESERVED_CAPABILITIES;
 const PER_CLIENT: usize = 2;
 pub const IDLE_NS: u64 = 2_000_000_000;
 
 struct Entry<T> {
     client: u64,
     buffer: u64,
-    expires: u64,
+    last_used: u64,
     value: T,
 }
 
@@ -33,37 +34,44 @@ impl<T> Buffers<T> {
         now: u64,
         value: T,
     ) -> Result<(), Rejection> {
-        let slot = &mut self.entries[self.available_slot(client, buffer)?];
+        let slot = &mut self.entries[self.available_slot(client, buffer, now)?];
         *slot = Some(Entry {
             client,
             buffer,
-            expires: now.saturating_add(IDLE_NS),
+            last_used: now,
             value,
         });
         Ok(())
     }
 
-    pub fn check_capacity(&self, client: u64, buffer: u64) -> Result<(), Rejection> {
-        self.available_slot(client, buffer).map(|_| ())
+    pub fn check_capacity(&self, client: u64, buffer: u64, now: u64) -> Result<(), Rejection> {
+        self.available_slot(client, buffer, now).map(|_| ())
     }
 
-    fn available_slot(&self, client: u64, buffer: u64) -> Result<usize, Rejection> {
+    fn available_slot(&self, client: u64, buffer: u64, now: u64) -> Result<usize, Rejection> {
         if self.index(client, buffer).is_some() {
             return Err(Rejection::Malformed);
         }
-        if self
+        let client_full = self
             .entries
             .iter()
             .flatten()
             .filter(|entry| entry.client == client)
             .count()
-            >= PER_CLIENT
-        {
-            return Err(Rejection::BufferBudget);
+            >= PER_CLIENT;
+        if !client_full && let Some(slot) = self.entries.iter().position(Option::is_none) {
+            return Ok(slot);
         }
         self.entries
             .iter()
-            .position(Option::is_none)
+            .enumerate()
+            .filter_map(|(slot, entry)| Some((slot, entry.as_ref()?)))
+            .filter(|(_, entry)| {
+                (!client_full || entry.client == client)
+                    && now.saturating_sub(entry.last_used) >= IDLE_NS
+            })
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(slot, _)| slot)
             .ok_or(Rejection::BufferBudget)
     }
 
@@ -77,7 +85,7 @@ impl<T> Buffers<T> {
         if let Some(i) = self.index(client, buffer)
             && let Some(entry) = &mut self.entries[i]
         {
-            entry.expires = now.saturating_add(IDLE_NS);
+            entry.last_used = now;
         }
     }
 
@@ -85,18 +93,6 @@ impl<T> Buffers<T> {
         if let Some(i) = self.index(client, buffer) {
             self.entries[i] = None;
         }
-    }
-
-    pub fn expire(&mut self, now: u64) {
-        self.retain(|entry| entry.expires > now);
-    }
-
-    pub fn deadline(&self) -> Option<u64> {
-        self.entries
-            .iter()
-            .flatten()
-            .map(|entry| entry.expires)
-            .min()
     }
 
     pub fn disconnect(&mut self, client: u64) {
@@ -122,37 +118,56 @@ impl<T> Buffers<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Buffers, IDLE_NS, Rejection};
+    use super::{Buffers, IDLE_NS, Rejection, TOTAL};
 
     #[test]
-    fn budgets_and_buffer_ids_are_isolated_across_clients() {
+    fn idle_buffers_survive_without_pressure_and_keep_client_scope() {
         let mut buffers = Buffers::new();
         assert_eq!(buffers.insert(1, 1, 0, "first"), Ok(()));
-        assert_eq!(buffers.insert(1, 2, 0, "second"), Ok(()));
-        assert_eq!(buffers.check_capacity(1, 3), Err(Rejection::BufferBudget));
-        assert_eq!(buffers.insert(1, 3, 0, ""), Err(Rejection::BufferBudget));
-        assert_eq!(buffers.get(2, 1), None);
-        assert_eq!(buffers.insert(2, 1, 0, "other client"), Ok(()));
-        assert_eq!(buffers.insert(2, 2, 0, ""), Err(Rejection::BufferBudget));
+        assert_eq!(buffers.insert(2, 1, IDLE_NS, "other client"), Ok(()));
+        assert_eq!(buffers.get(1, 1), Some(&"first"));
         assert_eq!(buffers.get(2, 1), Some(&"other client"));
         buffers.disconnect(1);
-        assert_eq!(buffers.insert(2, 2, 0, ""), Ok(()));
         assert_eq!(buffers.get(1, 1), None);
+        assert_eq!(buffers.get(2, 1), Some(&"other client"));
     }
 
     #[test]
-    fn removing_or_expiring_registrations_recovers_capacity() {
+    fn client_pressure_only_reclaims_that_clients_oldest_idle_buffer() {
         let mut buffers = Buffers::new();
+        assert_eq!(buffers.insert(2, 1, 0, 20), Ok(()));
         assert_eq!(buffers.insert(1, 1, 0, 10), Ok(()));
-        assert_eq!(buffers.insert(1, 1, 0, 11), Err(Rejection::Malformed));
-        assert_eq!(buffers.insert(1, 2, 0, 20), Ok(()));
+        assert_eq!(buffers.insert(1, 2, 0, 11), Ok(()));
         buffers.refresh(1, 1, 1);
-        assert_eq!(buffers.deadline(), Some(IDLE_NS));
-        buffers.expire(IDLE_NS);
+        assert_eq!(
+            buffers.insert(1, 3, IDLE_NS - 1, 12),
+            Err(Rejection::BufferBudget)
+        );
+        assert_eq!(buffers.check_capacity(1, 3, IDLE_NS), Ok(()));
+        assert_eq!(buffers.get(1, 2), Some(&11));
+        assert_eq!(buffers.insert(1, 3, IDLE_NS, 12), Ok(()));
         assert_eq!(buffers.get(1, 1), Some(&10));
         assert_eq!(buffers.get(1, 2), None);
-        buffers.remove(1, 1);
-        assert_eq!(buffers.deadline(), None);
-        assert_eq!(buffers.insert(1, 1, IDLE_NS, 11), Ok(()));
+        assert_eq!(buffers.get(2, 1), Some(&20));
+        buffers.remove(1, 3);
+        assert_eq!(buffers.insert(1, 2, IDLE_NS, 11), Ok(()));
+    }
+
+    #[test]
+    fn global_pressure_reclaims_one_idle_buffer_even_below_client_limit() {
+        let mut buffers = Buffers::new();
+        for client in 1..=TOTAL as u64 {
+            assert_eq!(buffers.insert(client, 1, 0, client), Ok(()));
+        }
+        buffers.refresh(1, 1, 1);
+        assert_eq!(
+            buffers.insert(0, 1, IDLE_NS - 1, 0),
+            Err(Rejection::BufferBudget)
+        );
+        assert_eq!(buffers.insert(0, 1, IDLE_NS, 0), Ok(()));
+        assert_eq!(buffers.get(1, 1), Some(&1));
+        assert_eq!(buffers.get(2, 1), None);
+        assert_eq!(buffers.get(3, 1), Some(&3));
+        assert_eq!(buffers.get(0, 1), Some(&0));
     }
 }

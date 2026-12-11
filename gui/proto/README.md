@@ -47,8 +47,11 @@ PixelTransportUnavailable (4), BufferBudget (5), and UnknownBuffer (6).
 
 The existing shell launcher supplies one dedicated endpoint. The demo uses
 fixed 192 × 80, four-byte pixels, at most two registered buffers per client
-and three total. A registration expires after two seconds without a
-successful submission. A revoked registration is removed on use and
+and 223 total (255 capability slots less 32 reserved for IPC and
+other handles). Registrations remain valid while idle. If a budget is full,
+a new registration can reclaim the oldest slot unused for at least two
+seconds. Per-client pressure only reclaims from that client. UnknownBuffer
+can be recovered by registering the buffer again when budget is available. A revoked registration is removed on use and
 the receiver removes all session registrations on peer closure. The server
 keeps only one temporary read-only mapping and one private row of scratch
 space. There is at most one pending frame outcome and it holds no pixels.
@@ -60,6 +63,6 @@ scheduling policy. The shared session does not schedule frames on release.
 
 For an automated boot test, run `make iso` followed by
 `python3 user/check-gui-control.py build/toren-x86_64.iso`. The client checks
-the startup exchange, validation, per-client budget, lazy revocation and idle
-expiry. Host tests exercise several clients against a shared registry. The
+the startup exchange, validation, per-client budget, lazy revocation, idle
+retention, and reclamation under pressure. Host tests exercise several clients against a shared registry. The
 server confirms that it observed peer closure.
