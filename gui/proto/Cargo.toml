@@ -1,0 +1,12 @@
+[package]
+name = "toren-gui-proto"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+libtoren = { path = "../../user/libtoren" }
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

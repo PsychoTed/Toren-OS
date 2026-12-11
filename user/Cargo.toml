@@ -1,0 +1,6 @@
+[workspace]
+members = ["libtoren", "ipc-demo-client", "ipc-demo-server"]
+resolver = "3"
+
+[profile.release]
+panic = "abort"
