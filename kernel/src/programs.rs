@@ -1,4 +1,5 @@
-//! Built-in user-mode programs for `run` (0.4 step 4).
+//! User-mode programs for `run`: built-in ones (0.4 step 4) and static ELF
+//! executables loaded as boot modules (0.5).
 //!
 //! There is no filesystem in the kernel yet (TFS comes in 0.8), so the
 //! programs that `run` can start are small position-independent assembler
@@ -6,10 +7,14 @@
 //! in `.rodata` and are only ever copied into a new address space, never
 //! executed where they are. They call the kernel per docs/ABI.md.
 
+use crate::cap::Object;
+use crate::elf::{self, ElfError};
 use crate::i18n::Msg;
+use crate::limine::Module;
 use crate::mm::{MapFlags, PAGE_SIZE};
 use crate::process::{self, Personality, Process, Segment, SpawnError};
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 /// Where a program is placed in its address space.
 const CODE: u64 = 0x40_0000;
@@ -126,6 +131,7 @@ pub static PROGRAMS: &[Program] = &[
     Program { name: "ticker", help: Msg::ProgTicker, code: ticker },
 ];
 
+#[cfg(feature = "selftest")]
 pub fn find(name: &str) -> Option<&'static Program> {
     PROGRAMS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
 }
@@ -140,6 +146,154 @@ pub fn start(program: &'static Program) -> Result<Arc<Process>, SpawnError> {
     let pages = code.len().div_ceil(PAGE_SIZE as usize) as u64;
     let seg = Segment { vaddr: CODE, bytes: code, pages, flags: MapFlags::RX };
     process::spawn(program.name, Personality::Native, &[seg], CODE, None)
+}
+
+// ---- Programs from boot modules (static ELF, docs/ABI.md) ----
+
+/// A program `run` can start: built into the kernel or a boot module.
+#[derive(Clone, Copy)]
+pub enum Target {
+    Builtin(&'static Program),
+    Module(&'static Module),
+}
+
+impl Target {
+    pub fn name(self) -> &'static str {
+        match self {
+            Target::Builtin(p) => p.name,
+            Target::Module(m) => m.name.as_str(),
+        }
+    }
+}
+
+/// Every program by name: the built-in ones first, then the boot modules.
+pub fn all() -> impl Iterator<Item = Target> {
+    PROGRAMS.iter().map(Target::Builtin).chain(crate::limine::modules().iter().map(Target::Module))
+}
+
+/// Find a program (built-in first; names are compared without case).
+pub fn find_any(name: &str) -> Option<Target> {
+    all().find(|t| t.name().eq_ignore_ascii_case(name))
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // the fields are read through `Debug`
+pub enum StartError {
+    Elf(ElfError),
+    Spawn(SpawnError),
+    /// The arguments and capability names do not fit in the startup block.
+    TooLong,
+    /// The kernel lacks memory for the loader's own bookkeeping.
+    NoMemory,
+    /// `pair` with a built-in program (they do not read a startup block).
+    NotModule,
+}
+
+/// The startup block's magic, "TSB1" little-endian.
+pub const STARTUP_MAGIC: u32 = 0x3142_5354;
+pub const STARTUP_HEADER: usize = 32;
+pub const STARTUP_ENTRY: usize = 32;
+pub const STARTUP_NAME: usize = 24;
+pub const STARTUP_MAX_CAPS: usize = 16;
+
+/// Build a startup block (docs/ABI.md, "Process startup"): header, one
+/// entry per capability (name, handle) and the arguments. Fits in one page
+/// or gives `TooLong`; a name longer than 24 bytes is `TooLong` too.
+pub fn startup_block(args: &str, caps: &[(&str, u32)]) -> Result<Vec<u8>, StartError> {
+    let args_offset = STARTUP_HEADER + caps.len() * STARTUP_ENTRY;
+    let size = args_offset + args.len();
+    if caps.len() > STARTUP_MAX_CAPS || size > PAGE_SIZE as usize || caps.iter().any(|(n, _)| n.is_empty() || n.len() > STARTUP_NAME) {
+        return Err(StartError::TooLong);
+    }
+    let mut b = Vec::new();
+    b.try_reserve_exact(size).map_err(|_| StartError::NoMemory)?;
+    b.resize(size, 0);
+    b[0..4].copy_from_slice(&STARTUP_MAGIC.to_le_bytes());
+    b[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    b[8..16].copy_from_slice(&((crate::syscall::ABI_MAJOR << 32) | crate::syscall::ABI_MINOR).to_le_bytes());
+    b[16..20].copy_from_slice(&(caps.len() as u32).to_le_bytes());
+    b[20..24].copy_from_slice(&(args.len() as u32).to_le_bytes());
+    b[24..28].copy_from_slice(&(args_offset as u32).to_le_bytes());
+    for (i, (name, handle)) in caps.iter().enumerate() {
+        let e = STARTUP_HEADER + i * STARTUP_ENTRY;
+        b[e..e + name.len()].copy_from_slice(name.as_bytes());
+        b[e + STARTUP_NAME..e + STARTUP_NAME + 4].copy_from_slice(&handle.to_le_bytes());
+    }
+    b[args_offset..].copy_from_slice(args.as_bytes());
+    Ok(b)
+}
+
+/// A capability given to a program at start, under `name` in its startup
+/// block.
+pub struct Grant<'a> {
+    pub name: &'a str,
+    pub object: Object,
+    pub rights: u32,
+}
+
+/// Start the ELF program in `module` with `args` (UTF-8, shown in its
+/// startup block) and the capabilities in `grants`. The file is parsed and
+/// the whole image checked before anything is allocated for the process;
+/// the startup block is built after the capabilities exist (it holds their
+/// handles) and mapped before the first thread runs.
+pub fn start_module(module: &'static Module, args: &str, grants: &[Grant]) -> Result<Arc<Process>, StartError> {
+    start_image(module.name.as_str(), module.bytes(), args, grants)
+}
+
+/// `start_module` for any file (the self-test feeds it damaged copies).
+fn start_image(name: &'static str, file: &[u8], args: &str, grants: &[Grant]) -> Result<Arc<Process>, StartError> {
+    let image = match elf::parse(file, process::STARTUP_ADDR) {
+        None => return Err(StartError::NoMemory),
+        Some(r) => r.map_err(StartError::Elf)?,
+    };
+    // The startup page comes on top of the image: keep the total within
+    // the per-process limit.
+    let pages = process::check_image(&image.segments, image.entry).map_err(StartError::Spawn)?;
+    if pages >= process::MAX_PAGES_PER_PROCESS {
+        return Err(StartError::Spawn(SpawnError::TooLarge));
+    }
+    // Check the block's size before creating anything (handles are 0 here).
+    let mut names: Vec<(&str, u32)> = Vec::new();
+    names.try_reserve_exact(grants.len()).map_err(|_| StartError::NoMemory)?;
+    names.extend(grants.iter().map(|g| (g.name, 0)));
+    drop(startup_block(args, &names)?);
+    let init = |p: &Process| {
+        let mut names = names.clone();
+        for (slot, g) in names.iter_mut().zip(grants) {
+            slot.1 = p.caps().insert_root(g.object.clone(), g.rights, 0).map_err(|_| SpawnError::NoMemory)?;
+        }
+        let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
+        process::map_startup(p, &block)
+    };
+    process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)
+}
+
+/// Start `target` with `args` and no capabilities (`run`). Built-in programs
+/// take no arguments.
+pub fn start_any(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
+    match target {
+        Target::Builtin(p) => start(p).map_err(StartError::Spawn),
+        Target::Module(m) => start_module(m, args, &[]),
+    }
+}
+
+/// `pair`: start `server` and `client` sharing a new endpoint, named
+/// `service` in both startup blocks. The server gets RECEIVE; the client
+/// SEND and GRANT, so it can pass capabilities in its calls. The kernel holds
+/// a send capability until both exist, so the server never sees "no
+/// sender" (PEER_DEAD) while the client is still being created.
+pub fn start_pair(service: &str, server: Target, client: Target) -> Result<(Arc<Process>, Arc<Process>), StartError> {
+    use crate::cap::{Endpoint, Table, rights};
+    let (Target::Module(s), Target::Module(c)) = (server, client) else {
+        return Err(StartError::NotModule);
+    };
+    let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
+    let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
+    holder.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
+    let srv = start_module(s, "", &[Grant { name: service, object: Object::Endpoint(ep.clone()), rights: rights::RECEIVE }])?;
+    let cli = start_module(c, "", &[Grant { name: service, object: Object::Endpoint(ep), rights: rights::SEND | rights::GRANT }]);
+    drop(holder);
+    Ok((srv, cli?))
 }
 
 /// Self-test: every built-in program starts as its own process, is listed
@@ -175,4 +329,239 @@ pub fn test_programs() -> bool {
         ok &= status == Some(ExitStatus::Exited(0)) && out == want && (name != "ticker" || listed);
     }
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+// writero: writes to its startup block (`rdi`), which must be read-only:
+// the process must die with a page fault (14), never exit 0.
+#[cfg(all(target_arch = "x86_64", feature = "selftest"))]
+core::arch::global_asm!(
+    ".section .rodata.toren_programs,\"a\"",
+    ".global toren_prog_writero_start",
+    "toren_prog_writero_start:",
+    "mov byte ptr [rdi], 1",
+    "xor edi, edi",
+    "mov eax, 1",
+    "syscall",
+    "ud2",
+    ".global toren_prog_writero_end",
+    "toren_prog_writero_end:",
+);
+
+/// Self-test of the ELF loader with the boot module `elftest` (user/elftest):
+///
+/// - The module is there and parses: entry point and four segments.
+/// - Damaged copies give exactly the expected error, one case per check in
+///   `elf::parse` (truncated, magic, kind, type, header sizes, program
+///   header table outside the file, interpreter, dynamic, TLS, W+X, file
+///   size above memory size, bytes outside the file, offset and address in
+///   different page positions, a segment over the startup page), and none
+///   creates a process.
+/// - 3000 random damages of the headers (seeded, the seed is printed on
+///   failure) never fault the kernel; what parses is checked like any image.
+/// - `run elftest a b`: exits 0 with exactly `elftest: OK args=a b` (the
+///   program checks its startup block, data, zeroed bss and read-only data).
+/// - The startup page is read-only: a program writing to it page-faults.
+/// - `pair test elftest elftest`: server and client exchange ten calls and
+///   a notification capability and both exit 0.
+/// - `pair` with a built-in program, arguments that do not fit in the
+///   startup block and a capability name over 24 bytes are refused.
+/// - Afterwards every thread, page, capability, endpoint and notification
+///   is back.
+#[cfg(feature = "selftest")]
+pub fn test_elf_load() -> bool {
+    use process::ExitStatus;
+    let Some(Target::Module(module)) = find_any("elftest") else {
+        crate::test::line(format_args!("elf_load no module elftest"));
+        return false;
+    };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    let file = module.bytes();
+    let mut ok = true;
+    let fail = |what: &str| {
+        crate::test::line(format_args!("elf_load {}", what));
+        false
+    };
+
+    // The real file.
+    let phoff = match elf::parse(file, process::STARTUP_ADDR) {
+        Some(Ok(img)) if img.segments.len() == 4 && img.segments.iter().any(|s| s.flags.exec && (s.vaddr..s.vaddr + s.pages * PAGE_SIZE).contains(&img.entry)) => {
+            u64::from_le_bytes(file[32..40].try_into().unwrap_or_default()) as usize
+        }
+        _ => return fail("parse elftest"),
+    };
+    let phnum = u16::from_le_bytes([file[56], file[57]]) as usize;
+    let ph = |i: usize| phoff + i * 56;
+    let kind = |i: usize| u32::from_le_bytes(file[ph(i)..ph(i) + 4].try_into().unwrap_or_default());
+    let Some(load) = (0..phnum).find(|&i| kind(i) == 1) else { return fail("no load") };
+    let Some(other) = (0..phnum).find(|&i| kind(i) != 1) else { return fail("no other phdr") };
+    let Some(exec) = (0..phnum).find(|&i| kind(i) == 1 && file[ph(i) + 4] & 1 != 0) else { return fail("no exec") };
+
+    // Damaged copies: (name, change, expected error).
+    type Change = fn(&mut Vec<u8>, usize, usize, usize);
+    let cases: [(&str, Change, ElfError); 18] = [
+        ("short", |f, _, _, _| f.truncate(63), ElfError::Truncated),
+        ("magic", |f, _, _, _| f[1] = b'X', ElfError::BadMagic),
+        ("class32", |f, _, _, _| f[4] = 1, ElfError::WrongKind),
+        ("big_endian", |f, _, _, _| f[5] = 2, ElfError::WrongKind),
+        ("machine", |f, _, _, _| f[18] = 3, ElfError::WrongKind),
+        ("dyn", |f, _, _, _| f[16] = 3, ElfError::NotExecutable),
+        ("phentsize", |f, _, _, _| f[54] = 32, ElfError::BadHeader),
+        ("phnum0", |f, _, _, _| f[56..58].copy_from_slice(&[0, 0]), ElfError::BadHeader),
+        ("phoff_out", |f, _, _, _| f[32..40].copy_from_slice(&u64::MAX.to_le_bytes()), ElfError::Truncated),
+        ("phdrs_cut", |f, ph, _, _| f.truncate(ph + 8), ElfError::Truncated),
+        ("interp", |f, _, o, _| f[o..o + 4].copy_from_slice(&3u32.to_le_bytes()), ElfError::Dynamic),
+        ("dynamic", |f, _, o, _| f[o..o + 4].copy_from_slice(&2u32.to_le_bytes()), ElfError::Dynamic),
+        ("tls", |f, _, o, _| f[o..o + 4].copy_from_slice(&7u32.to_le_bytes()), ElfError::Tls),
+        ("w_and_x", |f, _, _, x| f[x + 4] |= 2, ElfError::WriteExecute),
+        ("filesz", |f, _, l, _| {
+            let m = u64::from_le_bytes(f[l + 40..l + 48].try_into().unwrap_or_default());
+            f[l + 32..l + 40].copy_from_slice(&(m + 1).to_le_bytes())
+        }, ElfError::BadSegment),
+        ("offset_out", |f, _, l, _| f[l + 8..l + 16].copy_from_slice(&0x7fff_f000u64.to_le_bytes()), ElfError::BadSegment),
+        ("misaligned", |f, _, l, _| f[l + 16] ^= 8, ElfError::BadSegment),
+        ("reserved", |f, _, l, _| {
+            let v = process::STARTUP_ADDR + u64::from_le_bytes(f[l + 8..l + 16].try_into().unwrap_or_default()) % PAGE_SIZE;
+            f[l + 16..l + 24].copy_from_slice(&v.to_le_bytes())
+        }, ElfError::Reserved),
+    ];
+    for (name, change, want) in cases {
+        let mut f = file.to_vec();
+        let at = if matches!(name, "interp" | "dynamic" | "tls") { ph(other) } else { ph(load) };
+        change(&mut f, phoff, at, ph(exec));
+        let got = start_image("elf-damaged", &f, "", &[]);
+        if !matches!(got, Err(StartError::Elf(e)) if e == want) {
+            ok &= fail(name);
+            crate::test::line(format_args!("elf_load {} got={:?}", name, got.map(|p| p.id)));
+        }
+    }
+
+    // Random damage to the headers never faults the kernel.
+    let seed = crate::time::ticks() | 1;
+    let mut x = seed;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let head = file.len().min(phoff + phnum * 56);
+    let mut f = file.to_vec();
+    for _ in 0..3000 {
+        f.copy_from_slice(file);
+        for _ in 0..1 + next() % 4 {
+            let i = next() as usize % head;
+            f[i] = next() as u8;
+        }
+        if let Some(Ok(img)) = elf::parse(&f, process::STARTUP_ADDR) {
+            // Whatever parses is a well-formed image request: `check_image`
+            // decides, and must not fault either.
+            let _ = process::check_image(&img.segments, img.entry);
+        }
+    }
+
+    // `run elftest a b`.
+    let mut status = None;
+    let out = crate::syscall::capture_debug_write(|| {
+        if let Ok(p) = start_any(Target::Module(module), "a b") {
+            status = p.wait(10_000);
+        }
+    });
+    if status != Some(ExitStatus::Exited(0)) || out != b"elftest: OK args=a b\n" {
+        ok &= fail("run");
+        crate::test::line(format_args!("elf_load run status={:?} out={}", status, alloc::string::String::from_utf8_lossy(&out)));
+    }
+
+    // The startup page is read-only.
+    #[cfg(target_arch = "x86_64")]
+    {
+        unsafe extern "C" {
+            static toren_prog_writero_start: u8;
+            static toren_prog_writero_end: u8;
+        }
+        // SAFETY: symbols from the global_asm above.
+        let code = bytes(unsafe { &toren_prog_writero_start }, unsafe { &toren_prog_writero_end });
+        let seg = Segment { vaddr: CODE, bytes: code, pages: 1, flags: MapFlags::RX };
+        crate::usertest::expect_user_fault();
+        let st = process::spawn_with("elf-writero", Personality::Native, &[seg], CODE, None, &|p| process::map_startup(p, &[0u8; 32]))
+            .ok()
+            .and_then(|p| p.wait(10_000));
+        if st != Some(ExitStatus::Faulted(14)) {
+            ok &= fail("startup page writable");
+        }
+    }
+
+    // `pair test elftest elftest`.
+    let mut got = (None, None);
+    let out = crate::syscall::capture_debug_write(|| {
+        if let Ok((s, c)) = start_pair("test", Target::Module(module), Target::Module(module)) {
+            got = (s.wait(10_000), c.wait(10_000));
+        }
+    });
+    let out = alloc::string::String::from_utf8_lossy(&out);
+    if got != (Some(ExitStatus::Exited(0)), Some(ExitStatus::Exited(0))) || !out.contains("elftest: server OK\n") || !out.contains("elftest: client OK\n") {
+        ok &= fail("pair");
+        crate::test::line(format_args!("elf_load pair {:?} out={}", got, out));
+    }
+
+    // Refusals.
+    let hello = find_any("hello");
+    if !matches!(hello.map(|h| start_pair("test", h, Target::Module(module))), Some(Err(StartError::NotModule))) {
+        ok &= fail("pair builtin");
+    }
+    let long = alloc::vec![b'a'; 4096];
+    let long = core::str::from_utf8(&long).unwrap_or("");
+    if !matches!(start_module(module, long, &[]), Err(StartError::TooLong)) {
+        ok &= fail("args too long");
+    }
+    if !matches!(start_pair("a-name-longer-than-24-bytes", Target::Module(module), Target::Module(module)), Err(StartError::TooLong)) {
+        ok &= fail("name too long");
+    }
+
+    ok &= crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept);
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    if after != base {
+        ok &= fail("objects left");
+        crate::test::line(format_args!("elf_load objects {:?} -> {:?} seed={}", base, after, seed));
+    }
+    if !ok {
+        crate::test::line(format_args!("elf_load seed={}", seed));
+    }
+    ok
+}
+
+/// Self-test with Codex's demo programs (user/ipc-demo-*, built on
+/// libtoren): `pair ipc-demo ipc-demo-server ipc-demo-client`. The client
+/// checks ping, echo up to a full 4096-byte message, a passed notification
+/// and malformed requests, prints `ipc-demo: OK` and exits 0; the server
+/// exits 0 when its last sender is gone. Nothing may be left behind.
+#[cfg(feature = "selftest")]
+pub fn test_ipc_demo() -> bool {
+    use process::ExitStatus;
+    let (Some(server), Some(client)) = (find_any("ipc-demo-server"), find_any("ipc-demo-client")) else {
+        crate::test::line(format_args!("ipc_demo modules missing"));
+        return false;
+    };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    let mut got = (None, None);
+    let out = crate::syscall::capture_debug_write(|| {
+        if let Ok((s, c)) = start_pair("ipc-demo", server, client) {
+            got = (c.wait(15_000), s.wait(15_000));
+        }
+    });
+    let out = alloc::string::String::from_utf8_lossy(&out);
+    let mut ok = got == (Some(ExitStatus::Exited(0)), Some(ExitStatus::Exited(0))) && out.ends_with("ipc-demo: OK\n") && !out.contains("FAIL");
+    if !ok {
+        crate::test::line(format_args!("ipc_demo client={:?} server={:?} out={}", got.0, got.1, out));
+    }
+    ok &= crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept);
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    if after != base {
+        ok = false;
+        crate::test::line(format_args!("ipc_demo objects {:?} -> {:?}", base, after));
+    }
+    ok
 }

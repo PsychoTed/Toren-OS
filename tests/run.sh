@@ -105,6 +105,10 @@ make_iso() {
     cp -r "$root" "$dir"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=%s\n' \
         "$value" > "$dir/boot/limine/limine.conf"
+    # The same boot modules (user programs) as limine.conf.
+    for m in "$dir"/boot/user/*; do
+        [ -f "$m" ] && printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$dir/boot/limine/limine.conf"
+    done
     xorriso -as mkisofs -R -r -J \
         -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
         -hfsplus -apm-block-size 2048 \

@@ -1,0 +1,20 @@
+[package]
+name = "elftest"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Test program for the Toren OS ELF loader (boot module)"
+publish = false
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+debug = false
+strip = true
+
+[profile.dev]
+panic = "abort"
+
+# Its own workspace: user/ may hold a workspace for the other programs.
+[workspace]

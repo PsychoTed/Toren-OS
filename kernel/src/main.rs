@@ -21,6 +21,7 @@ mod arch;
 mod cap;
 mod console;
 mod cpu;
+mod elf;
 mod event;
 mod fs;
 mod i18n;

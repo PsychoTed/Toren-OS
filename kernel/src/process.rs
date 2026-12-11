@@ -307,6 +307,33 @@ pub fn check_image(segments: &[Segment], entry: u64) -> Result<u64, SpawnError> 
     Ok(total)
 }
 
+/// Where a loaded program's startup block is mapped (read-only, one page):
+/// below the stack region with a gap, out of the way of programs linked at
+/// low addresses. Programs get the address in `rdi` and must not assume it
+/// (docs/ABI.md, "Process startup"). The ELF loader refuses segments that
+/// cover it.
+pub const STARTUP_ADDR: u64 = 0x0000_7FFF_FFE0_0000;
+const _: () = assert!(STARTUP_ADDR + PAGE_SIZE < STACK_REGION.start);
+
+/// Map `block` (at most one page) read-only at `STARTUP_ADDR` in a process
+/// that is being created (from `spawn_with`'s `init`, before its first
+/// thread runs). Returns the address for the first thread's `rdi`. The page
+/// is counted in the process's pages and freed with its address space.
+pub fn map_startup(p: &Process, block: &[u8]) -> Result<u64, SpawnError> {
+    if block.len() > PAGE_SIZE as usize {
+        return Err(SpawnError::BadSegment);
+    }
+    let page = frame::alloc().ok_or(SpawnError::NoMemory)?;
+    // SAFETY: the page is newly allocated (zeroed) and ours, reached
+    // writably through the HHDM; nothing else sees it yet.
+    unsafe { core::ptr::copy_nonoverlapping(block.as_ptr(), mm::phys_to_virt(page.phys()), block.len()) };
+    p.space.map(STARTUP_ADDR, page, MapFlags::READ).map_err(|(e, page)| {
+        frame::free_block(page);
+        SpawnError::Map(e)
+    })?;
+    Ok(STARTUP_ADDR)
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Skapa en process: ny adressrymd, segmenten och en stack, och en tråd som

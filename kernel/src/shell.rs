@@ -53,6 +53,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest, json: Some(json_selftest) },
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
     Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
+    Command { names: &["pair"], usage: Usage::Arg(Msg::ArgPair), help: Msg::HelpPair, run: cmd_pair, json: None },
     Command { names: &["cap"], usage: Usage::Lit("list [pid]"), help: Msg::HelpCap, run: cmd_cap, json: Some(json_cap) },
     Command { names: &["irq", "interrupts"], usage: Usage::None, help: Msg::HelpIrq, run: cmd_irq, json: Some(json_irq) },
     Command { names: &["stress"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpStress, run: cmd_stress, json: Some(json_stress) },
@@ -1356,29 +1357,78 @@ fn json_cap(args: &str) {
 // ---- Programs ----
 
 fn list_programs() {
+    use crate::programs::Target;
     cprint!(Color::Dim, "{}:\n", t(Msg::RunPrograms));
-    for p in crate::programs::PROGRAMS {
-        println!("  {:<10} {}", p.name, t(p.help));
+    for p in crate::programs::all() {
+        let help = match p {
+            Target::Builtin(b) => b.help,
+            Target::Module(_) => Msg::ProgModule,
+        };
+        println!("  {:<10} {}", p.name(), t(help));
     }
 }
 
-/// `run <program>`: start a built-in program as a new process and return at
-/// once. Its output (`debug_write`) appears on the console as it runs; `ps`
-/// shows it while it lives.
+/// Split `<program> [arguments]`.
+fn program_and_args(args: &str) -> (&str, &str) {
+    match args.split_once(' ') {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (args, ""),
+    }
+}
+
+/// `run <program> [arguments]`: start a program as a new process and return
+/// at once. A program from a boot module gets the arguments in its startup
+/// block; built-in ones ignore them. Its output (`debug_write`) appears on
+/// the console as it runs; `ps` shows it while it lives.
 fn cmd_run(args: &str) {
     if args.is_empty() {
         println!("{} run {}", t(Msg::Usage), t(Msg::ArgProgram));
         list_programs();
         return;
     }
-    let Some(program) = crate::programs::find(args) else {
-        cprint!(Color::Red, "{}: {}\n", t(Msg::RunUnknown), args);
+    let (name, rest) = program_and_args(args);
+    let Some(program) = crate::programs::find_any(name) else {
+        cprint!(Color::Red, "{}: {}\n", t(Msg::RunUnknown), name);
         list_programs();
         return;
     };
-    match crate::programs::start(program) {
-        Ok(p) => println!("{} {} ({})", t(Msg::RunStarted), p.id, program.name),
-        Err(e) => cprint!(Color::Red, "{}: {:?}\n", t(Msg::RunFailed), e),
+    match crate::programs::start_any(program, rest) {
+        Ok(p) => println!("{} {} ({})", t(Msg::RunStarted), p.id, program.name()),
+        Err(e) => run_failed(&e),
+    }
+}
+
+/// `pair <service> <server> <client>`: start two programs from boot modules
+/// that share a new endpoint, named `<service>` in both startup blocks (the
+/// server may receive on it, the client may send and pass capabilities).
+/// Until there is an init process, this is how two programs get connected.
+fn cmd_pair(args: &str) {
+    let mut words = args.split_whitespace();
+    let (Some(service), Some(server), Some(client), None) = (words.next(), words.next(), words.next(), words.next()) else {
+        println!("{} pair {}", t(Msg::Usage), t(Msg::ArgPair));
+        list_programs();
+        return;
+    };
+    let (Some(s), Some(c)) = (crate::programs::find_any(server), crate::programs::find_any(client)) else {
+        cprint!(Color::Red, "{}\n", t(Msg::RunUnknown));
+        list_programs();
+        return;
+    };
+    match crate::programs::start_pair(service, s, c) {
+        Ok((s, c)) => {
+            println!("{} {} ({})", t(Msg::RunStarted), s.id, server);
+            println!("{} {} ({})", t(Msg::RunStarted), c.id, client);
+        }
+        Err(e) => run_failed(&e),
+    }
+}
+
+/// A loader error by its stable code (`elf bad_magic`, ...), others as
+/// their debug form.
+fn run_failed(e: &crate::programs::StartError) {
+    match e {
+        crate::programs::StartError::Elf(e) => cprint!(Color::Red, "{}: elf {}\n", t(Msg::RunFailed), e.code()),
+        e => cprint!(Color::Red, "{}: {:?}\n", t(Msg::RunFailed), e),
     }
 }
 
@@ -1389,11 +1439,12 @@ const RUN_JSON_WAIT_MS: u64 = 10_000;
 /// `RUN_JSON_WAIT_MS`) and return its status and its output as one object,
 /// so a script gets the result instead of text mixed into the console.
 fn json_run(args: &str) {
-    let Some(program) = crate::programs::find(args) else {
+    let (name, rest) = program_and_args(args);
+    let Some(program) = crate::programs::find_any(name) else {
         crate::json::print(&mut |j| {
             j.begin_obj().field_bool("ok", false).field_str("error", "unknown_program").key("programs").begin_arr();
-            for p in crate::programs::PROGRAMS {
-                j.str(p.name);
+            for p in crate::programs::all() {
+                j.str(p.name());
             }
             j.end_arr().end_obj();
         });
@@ -1401,7 +1452,7 @@ fn json_run(args: &str) {
     };
     let mut started = None;
     let output = crate::syscall::capture_debug_write(|| {
-        started = Some(crate::programs::start(program).map(|p| {
+        started = Some(crate::programs::start_any(program, rest).map(|p| {
             let status = p.wait(RUN_JSON_WAIT_MS);
             (p.id, status)
         }));
@@ -1411,7 +1462,7 @@ fn json_run(args: &str) {
         j.begin_obj();
         match &started {
             Some(Ok((pid, status))) => {
-                j.field_bool("ok", true).field_u64("pid", *pid).field_str("program", program.name);
+                j.field_bool("ok", true).field_u64("pid", *pid).field_str("program", program.name());
                 match status {
                     None => j.field_str("status", "running"),
                     Some(crate::process::ExitStatus::Exited(c)) => j.field_str("status", "exited").field_u64("code", *c as u64),
