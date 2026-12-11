@@ -247,6 +247,8 @@ fn endpoint(t: &Table, h: u32, need: u32) -> Result<(TryArc<Endpoint>, bool), u6
     let info = t.info(h).map_err(cap_code)?;
     match t.object(h, need).map_err(cap_code)? {
         Object::Endpoint(e) => Ok((e, info.flags & cap::flags::ONCE != 0)),
+        // Not an endpoint: this capability does not allow IPC.
+        _ => Err(code::CAP_DENIED),
     }
 }
 
@@ -509,6 +511,233 @@ pub fn reply(t: &Table, pending: &Pending, token: u64, data: Vec<u8>, send: &[u3
         Err(code::PEER_DEAD)
     }
 }
+
+// ---- Notifications (0.5 step 3) ----
+
+/// A notification: one 64-bit word. `signal` ORs bits into it (needs
+/// `SEND`), `wait` takes and clears them (needs `RECEIVE`), blocking while
+/// it is 0. No data, no queue: signals before a wait are merged, never lost.
+pub struct Notification {
+    word: AtomicU64,
+    senders: core::sync::atomic::AtomicUsize,
+    waiters: Mutex<Waiters>,
+}
+
+static LIVE_NOTIFICATIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Notifications that exist right now (for leak checks).
+pub fn live_notifications() -> usize {
+    LIVE_NOTIFICATIONS.load(Ordering::Relaxed)
+}
+
+/// Threads blocked on one object (woken all at once; they re-check).
+pub struct Waiters {
+    tids: [u64; QUEUE],
+    n: usize,
+}
+
+impl Waiters {
+    const fn new() -> Waiters {
+        Waiters { tids: [0; QUEUE], n: 0 }
+    }
+
+    fn add(&mut self, tid: u64) {
+        if !self.tids[..self.n].contains(&tid) && self.n < QUEUE {
+            self.tids[self.n] = tid;
+            self.n += 1;
+        }
+    }
+
+    fn remove(&mut self, tid: u64) {
+        if let Some(k) = self.tids[..self.n].iter().position(|&t| t == tid) {
+            self.tids.copy_within(k + 1..self.n, k);
+            self.n -= 1;
+        }
+    }
+
+    fn wake_all(&mut self) {
+        for &t in &self.tids[..self.n] {
+            crate::sched::wake(t);
+        }
+        self.n = 0;
+    }
+}
+
+const NO_WAITERS: Mutex<Waiters> = Mutex::new(Waiters::new());
+
+impl Notification {
+    /// A new notification on the heap, built in place (the waiter list is
+    /// 1 KiB). `None` if the heap is out of memory.
+    pub fn create() -> Option<TryArc<Notification>> {
+        // SAFETY: all three fields are written.
+        let n = unsafe {
+            TryArc::new_init(|p: *mut Notification| {
+                core::ptr::addr_of_mut!((*p).word).write(AtomicU64::new(0));
+                core::ptr::addr_of_mut!((*p).senders).write(core::sync::atomic::AtomicUsize::new(0));
+                core::ptr::addr_of_mut!((*p).waiters).write(NO_WAITERS);
+            })
+        }?;
+        LIVE_NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+        Some(n)
+    }
+
+    pub(crate) fn holder_added(&self, r: u32) {
+        if r & rights::SEND != 0 {
+            self.senders.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn holder_gone(&self, r: u32) {
+        if r & rights::SEND != 0 && self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Waiters learn that no signal can come.
+            self.waiters.lock().wake_all();
+        }
+    }
+}
+
+impl Drop for Notification {
+    fn drop(&mut self) {
+        LIVE_NOTIFICATIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn notification(t: &Table, h: u32, need: u32) -> Result<TryArc<Notification>, u64> {
+    match t.object(h, need).map_err(cap_code)? {
+        Object::Notification(n) => Ok(n),
+        _ => Err(code::CAP_DENIED),
+    }
+}
+
+/// OR `bits` (not 0) into the notification `h` (needs `SEND`) and wake
+/// whoever waits.
+pub fn signal(t: &Table, h: u32, bits: u64) -> Result<(), u64> {
+    if bits == 0 {
+        return Err(code::INVALID_ARGUMENT);
+    }
+    let n = notification(t, h, rights::SEND)?;
+    n.word.fetch_or(bits, Ordering::AcqRel);
+    // After the OR, under the lock a waiter registers under: a waiter that
+    // saw 0 is in the list by now, or will see the bits.
+    n.waiters.lock().wake_all();
+    Ok(())
+}
+
+/// Take and clear the bits of notification `h` (needs `RECEIVE`), waiting
+/// until some are set. `PEER_DEAD` when none are set and no capability that
+/// can signal exists.
+pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) -> Result<u64, u64> {
+    let n = notification(t, h, rights::RECEIVE)?;
+    let me = crate::sched::current_id();
+    let result = loop {
+        let bits = n.word.swap(0, Ordering::AcqRel);
+        if bits != 0 {
+            break Ok(bits);
+        }
+        {
+            let mut w = n.waiters.lock();
+            if n.word.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            if n.senders.load(Ordering::Acquire) == 0 {
+                break Err(code::PEER_DEAD);
+            }
+            if deadline.passed() || killed() {
+                break Err(if deadline.now { code::WOULD_BLOCK } else { code::TIMED_OUT });
+            }
+            w.add(me);
+        }
+        crate::sched::block(deadline.until);
+    };
+    n.waiters.lock().remove(me);
+    result
+}
+
+/// Wait for a notification and check that signals from several cores are
+/// never lost: each worker sets its own bit once per round and waits until
+/// the round is over; the waiter collects bits until it has all of them.
+pub fn test_notify() -> bool {
+    use cap::flags::TRANSFERABLE;
+    use rights::*;
+    let threads = crate::sched::list().len();
+    let base = (cap::live_nodes(), live_notifications());
+    let never = || false;
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::test::line(format_args!("notify fail={}", what));
+            ok = false;
+        }
+    };
+    {
+        let Ok(t) = Table::new() else { return false };
+        let Ok(t) = TryArc::new(t) else { return false };
+        let Some(n) = Notification::create() else { return false };
+        let Ok(h) = t.insert_root(Object::Notification(n), SEND | RECEIVE | REVOKE, TRANSFERABLE) else { return false };
+        let (sig, rcv) = (t.derive(h, SEND, 0).unwrap_or(0), t.derive(h, RECEIVE, 0).unwrap_or(0));
+        check("kind", t.info(h).is_ok_and(|i| i.kind == cap::Kind::Notification));
+        check("zero_bits", signal(&t, sig, 0) == Err(code::INVALID_ARGUMENT));
+        check("signal_right", signal(&t, rcv, 1) == Err(code::CAP_DENIED));
+        check("wait_right", wait(&t, sig, Deadline::from_ns(0), &never) == Err(code::CAP_DENIED));
+        check("not_endpoint", call(&t, h, Vec::new(), &[], 0, Deadline::from_ns(0), &never).err() == Some(code::CAP_DENIED));
+        check("empty_now", wait(&t, rcv, Deadline::from_ns(0), &never) == Err(code::WOULD_BLOCK));
+        check("timeout", wait(&t, rcv, after_ms(20), &never) == Err(code::TIMED_OUT));
+        check("merged", signal(&t, sig, 1).is_ok() && signal(&t, sig, 4).is_ok() && wait(&t, rcv, Deadline::from_ns(0), &never) == Ok(5));
+        check("cleared", wait(&t, rcv, Deadline::from_ns(0), &never) == Err(code::WOULD_BLOCK));
+        // Signals from several cores, many rounds.
+        let online = crate::arch::smp::online_count().max(1);
+        let workers = online.clamp(2, 8);
+        let all = (1u64 << workers) - 1;
+        ROUND.store(0, Ordering::Release);
+        for w in 0..workers {
+            let t = t.clone();
+            let r = crate::sched::spawn_on(w % online, "notify-sig", move || {
+                for round in 1..=ROUNDS {
+                    while ROUND.load(Ordering::Acquire) < round - 1 {
+                        crate::sched::yield_now();
+                    }
+                    let _ = signal(&t, sig, 1 << w);
+                    while ROUND.load(Ordering::Acquire) < round {
+                        crate::sched::yield_now();
+                    }
+                }
+            });
+            check("spawn", r.is_ok());
+        }
+        let mut rounds_ok = true;
+        for round in 1..=ROUNDS {
+            let mut got = 0;
+            while got != all {
+                // A signal must wake the waiter, not just be found when
+                // the deadline ends the wait.
+                let d = after_ms(1000);
+                match wait(&t, rcv, d, &never) {
+                    Ok(b) if crate::time::ticks() < d.until => got |= b,
+                    _ => break,
+                }
+            }
+            rounds_ok &= got == all;
+            ROUND.store(round, Ordering::Release);
+            if !rounds_ok {
+                break;
+            }
+        }
+        ROUND.store(ROUNDS, Ordering::Release);
+        check("no_lost_signal", rounds_ok);
+        check("workers_done", crate::sched::wait_threads(threads, 5000));
+        // No sender left: a waiter gets PEER_DEAD.
+        let _ = t.close(sig);
+        let _ = t.revoke(h);
+        let Ok(t2) = Table::new() else { return false };
+        let Some(n2) = Notification::create() else { return false };
+        let Ok(r2) = t2.insert_root(Object::Notification(n2), RECEIVE, 0) else { return false };
+        check("no_senders", wait(&t2, r2, after_ms(2000), &never) == Err(code::PEER_DEAD));
+    }
+    check("leaks", (cap::live_nodes(), live_notifications()) == base);
+    ok & crate::sched::wait_threads(threads, 3000)
+}
+
+const ROUNDS: u64 = 200;
+static ROUND: AtomicU64 = AtomicU64::new(0);
 
 // ---- Self-tests ----
 

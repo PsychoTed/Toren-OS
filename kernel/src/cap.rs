@@ -77,6 +77,7 @@ pub mod flags {
 #[repr(u16)]
 pub enum Kind {
     Endpoint = 1,
+    Notification = 2,
 }
 
 /// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities
@@ -160,12 +161,14 @@ pub fn live_endpoints() -> usize {
 #[derive(Clone)]
 pub enum Object {
     Endpoint(TryArc<Endpoint>),
+    Notification(TryArc<crate::ipc::Notification>),
 }
 
 impl Object {
     pub fn kind(&self) -> Kind {
         match self {
             Object::Endpoint(_) => Kind::Endpoint,
+            Object::Notification(_) => Kind::Notification,
         }
     }
 }
@@ -297,8 +300,10 @@ impl Arena {
     }
 
     fn insert(&mut self, i: u32, node: Node) {
-        if let Some(Object::Endpoint(e)) = &node.object {
-            e.holder_added(node.rights);
+        match &node.object {
+            Some(Object::Endpoint(e)) => e.holder_added(node.rights),
+            Some(Object::Notification(n)) => n.holder_added(node.rights),
+            None => {}
         }
         let generation = self.node_mut(i).generation;
         *self.node_mut(i) = Node { generation, ..node };
@@ -390,8 +395,10 @@ impl Drop for Freed {
         if let Some(b) = self.charged.take() {
             b.refund();
         }
-        if let Some(Object::Endpoint(e)) = &self.object {
-            e.holder_gone(self.rights);
+        match &self.object {
+            Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
+            Some(Object::Notification(n)) => n.holder_gone(self.rights),
+            None => {}
         }
     }
 }
@@ -896,6 +903,7 @@ fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
+        Object::Notification(_) => None,
     }
 }
 
