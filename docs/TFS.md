@@ -346,10 +346,12 @@ volume keys are the next step. Requirement (John, 2026-12-11): no classical asym
 cryptography (RSA, ECC) protects a key slot; any asymmetric wrapping (TPM, network unlock, backup)
 uses ML-KEM (CNSA 2.0); password slots use a memory-hard KDF (Argon2id). **Requirement (external
 review, 2026-12-11):** a disk image bypasses login lockouts and delays, and Argon2id only makes each
-guess dearer: a weak password stays guessable. For strong protection of a stolen disk alone, every
-unlock and recovery path must rest on a strong secret (such as the 256-bit recovery key) or on a
-separate key that is absent from the disk image (TPM, FIDO2, key file). The weakest slot sets the
-protection of the whole pool. Since mounting walks every
+guess dearer: a weak password stays guessable. For strong protection of a stolen disk alone, the
+requirement applies to **every** unlock and recovery path, not only the normal one: each must rest on
+a strong secret (such as the 256-bit recovery key) or on a separate key that is absent from the disk
+image (TPM, FIDO2, key file). The reason: resistance to offline guessing equals that of the weakest
+slot. A strong normal unlock does not help if the same volume key can also be unlocked with a
+weaker recovery secret; an attacker simply attacks that slot. Since mounting walks every
 subtree, volume keys must be available before the pool tree is read (stored outside the tree,
 derived from the master key, or a two-phase mount). (c) Superblock MAC (`mac\_alg`, HMAC-SHA-384): today a forged or
 downgraded superblock is never used by a reader with keys, but the code that decides whether a pool
