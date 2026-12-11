@@ -182,6 +182,11 @@ impl KeyRing {
         }
     }
 
+    /// The generations in the ring, lowest first.
+    pub fn key_gens(&self) -> Vec<u32> {
+        self.keys.keys().copied().collect()
+    }
+
     fn get(&self, key_gen: u32) -> Result<&BlockKey, CryptError> {
         self.keys
             .get(&key_gen)
@@ -266,6 +271,15 @@ impl Crypt {
 
     pub(crate) fn ring_mut(&mut self) -> &mut KeyRing {
         &mut self.ring
+    }
+
+    /// Replaces the key ring and forgets every cached subkey.
+    pub(crate) fn replace_ring(&mut self, ring: KeyRing) {
+        self.ring = ring;
+        self.cache.clear();
+        if let Some(s) = self.seal.as_mut() {
+            s.subkeys.clear();
+        }
     }
 
     pub(crate) fn entropy_mut(&mut self) -> &mut dyn Entropy {
@@ -519,6 +533,24 @@ mod tests {
         assert_eq!(
             alloc::format!("{:?}", BlockKey::from_bytes([0xab; 32])),
             "BlockKey(..)"
+        );
+    }
+
+    /// A replaced ring takes the retired keys out of memory: no cached read cipher or
+    /// transaction subkey of theirs survives, so an old block no longer opens.
+    #[test]
+    fn a_replaced_ring_forgets_retired_keys() {
+        let mut c = crypt();
+        c.begin_txg().unwrap();
+        let (p, b) = sealed(&mut c, 2);
+        let mut buf = b;
+        c.open(&p, &mut buf).unwrap();
+        c.replace_ring(KeyRing::new(1, BlockKey::from_bytes([1; 32])).unwrap());
+        assert!(c.seal.as_ref().unwrap().subkeys.is_empty());
+        let mut buf = b;
+        assert_eq!(
+            c.open(&p, &mut buf),
+            Err(CryptError::MissingKey { key_gen: 2 })
         );
     }
 }

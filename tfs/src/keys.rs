@@ -733,6 +733,27 @@ impl Keystore {
         Ok(())
     }
 
+    /// Removes every generation not in `used`, except the newest one of the pool and of each
+    /// owner (new blocks are written with those). Returns how many were removed.
+    pub fn retire(&mut self, used: &alloc::collections::BTreeSet<u32>) -> usize {
+        let newest = |e: &Entry, all: &[Entry]| {
+            !all.iter()
+                .any(|x| x.owner == e.owner && x.key_gen > e.key_gen)
+        };
+        let keep: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|e| used.contains(&e.key_gen) || newest(e, &self.entries))
+            .collect();
+        let before = self.entries.len();
+        let mut i = 0;
+        self.entries.retain(|_| {
+            i += 1;
+            keep[i - 1]
+        });
+        before - self.entries.len()
+    }
+
     fn recoveries(&self) -> usize {
         self.slots
             .iter()
@@ -808,6 +829,11 @@ impl Keystore {
             }
         }
         Ok(ring)
+    }
+
+    /// The generations in the table, oldest first.
+    pub fn key_gens(&self) -> Vec<u32> {
+        self.entries.iter().map(|e| e.key_gen).collect()
     }
 
     /// A copy of the key with generation `key_gen`.

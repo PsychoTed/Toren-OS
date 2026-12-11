@@ -242,3 +242,201 @@ fn rotation_keeps_encryption_off_volumes_plain() {
     assert_eq!(get(&mut fs, home, b"diary"), marked(b'H'));
     assert_eq!(get(&mut fs, cache, b"scratch"), marked(b'C'));
 }
+
+fn gens(fs: &mut Fs<MemDevice>) -> Vec<u32> {
+    fs.tree().keystore().unwrap().key_gens()
+}
+
+/// After a new master key, re-encryption rewrites every live block with the new generations and
+/// the old ones leave the key table: an old key area can then open nothing. Space accounting
+/// stays exact, and the pool reads back after a remount.
+#[test]
+fn reencryption_retires_the_old_keys() {
+    let mut fs = sealed_fs(5);
+    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    let cache = fs
+        .create_volume_with(b"cache", [3; 16], [3; 32], opts(false, true))
+        .unwrap();
+    for i in 0..6u8 {
+        put(&mut fs, home, &[b'f', b'0' + i], &marked(i));
+    }
+    put(&mut fs, cache, b"scratch", &marked(b'C'));
+    fs.commit().unwrap();
+    let before = fs
+        .tree()
+        .keys_mut()
+        .unwrap()
+        .write_gen(Some(home.0))
+        .unwrap();
+    let old_img = {
+        let mut f = fs;
+        f.commit().unwrap();
+        f.into_device().into_image()
+    };
+    let mut fs = open(old_img.clone(), Secret::Recovery(&RECOVERY)).unwrap();
+    let rec = [0x62u8; 32];
+    fs.tree().rotate_master(&rec).unwrap();
+    assert_eq!(
+        gens(&mut fs).len(),
+        4,
+        "old pool + old home + new pool + new home"
+    );
+    // The smallest budget: one value per step, each committed, so the cursor is exercised.
+    assert_eq!(fs.reencrypt(1), Ok(2));
+    let now = gens(&mut fs);
+    assert_eq!(now.len(), 2);
+    assert!(!now.contains(&before));
+    assert_eq!(fs.reencrypt(16 * 1024), Ok(0), "nothing left to retire");
+    assert_eq!(
+        fs.count_volume_space(home).unwrap(),
+        fs.volume_space(home).unwrap().used
+    );
+    let new_img = fs.into_device().into_image();
+    let mut fs = open(new_img.clone(), Secret::Recovery(&rec)).unwrap();
+    for i in 0..6u8 {
+        assert_eq!(get(&mut fs, home, &[b'f', b'0' + i]), marked(i));
+    }
+    assert_eq!(get(&mut fs, cache, b"scratch"), marked(b'C'));
+    let r = fs.tree().scrub().unwrap();
+    assert_eq!((r.bad_copies, r.unreadable), (0, 0));
+    // The old key area in the new image: none of its generations is used any more.
+    let g = tfs::format::Geometry::new(BLOCKS).unwrap();
+    let mut mixed = new_img;
+    for r in [g.keyslots_a, g.keyslots_b] {
+        let (a, b) = (
+            r.start as usize * tfs::format::BLOCK_SIZE,
+            r.end() as usize * tfs::format::BLOCK_SIZE,
+        );
+        mixed[a..b].copy_from_slice(&old_img[a..b]);
+    }
+    let e = open(mixed, Secret::Recovery(&RECOVERY)).err().unwrap();
+    assert!(
+        matches!(
+            e,
+            FsError::Tree(TreeError::Crypt(tfs::crypto::CryptError::MissingKey { .. }))
+        ),
+        "{e:?}"
+    );
+}
+
+/// A snapshot keeps its blocks, and with them its old generation, until it is removed; the
+/// next re-encryption then retires it.
+#[test]
+fn snapshots_keep_their_generation_until_removed() {
+    let mut fs = sealed_fs(6);
+    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    put(&mut fs, home, b"diary", &marked(b'H'));
+    let sid = fs.snapshot(home, b"old").unwrap();
+    fs.commit().unwrap();
+    let old_home = fs
+        .tree()
+        .keys_mut()
+        .unwrap()
+        .write_gen(Some(home.0))
+        .unwrap();
+    fs.tree().rotate_master(&[0x63; 32]).unwrap();
+    assert_eq!(fs.reencrypt(1 << 20), Ok(1), "only the old pool key");
+    assert!(gens(&mut fs).contains(&old_home));
+    let h = fs.open_snapshot(home, sid).unwrap();
+    assert_eq!(get(&mut fs, h, b"diary"), marked(b'H'));
+    fs.close_snapshot(h).unwrap();
+    fs.remove_snapshot(home, sid).unwrap();
+    assert_eq!(fs.reencrypt(1 << 20), Ok(1));
+    assert!(!gens(&mut fs).contains(&old_home));
+    assert_eq!(get(&mut fs, home, b"diary"), marked(b'H'));
+}
+
+#[test]
+fn reseal_needs_an_encrypted_pool_and_retiring_a_committed_tree() {
+    let mut plain = Fs::create(MemDevice::new(BLOCKS), POOL, DEV, false).unwrap();
+    assert_eq!(
+        plain.tree().reseal(None, tfs::tree::Key::new(0, 0, 0), 1),
+        Err(TreeError::NotEncrypted)
+    );
+    let mut fs = sealed_fs(7);
+    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    put(&mut fs, home, b"x", b"y");
+    assert_eq!(fs.tree().retire_key_gens(), Err(TreeError::Uncommitted));
+}
+
+/// Retiring keeps every generation a live block still uses: data blocks written before a new
+/// master key (their leaf already rewritten), nodes of volumes not touched since, and each
+/// owner's newest generation even while nothing uses it yet. Re-encryption then rewrites exactly
+/// the encrypted data (plain volumes are left alone) and the pool's own tree, and retires the
+/// rest.
+#[test]
+fn retiring_keeps_every_generation_still_in_use() {
+    let mut fs = sealed_fs(9);
+    // docs first: its new generation is then neither used nor the newest in the pool.
+    let docs = fs.create_volume(b"docs", [4; 16], [4; 32]).unwrap();
+    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    let cache = fs
+        .create_volume_with(b"cache", [3; 16], [3; 32], opts(false, true))
+        .unwrap();
+    // Enough plain volumes that some leaves of the pool's own tree hold only their entries:
+    // re-encrypting the volumes does not rewrite those leaves, only the pool tree's own step.
+    let fillers: Vec<VolId> = (0..24u8)
+        .map(|i| {
+            fs.create_volume_with(&[b'v', b'a' + i], [5; 16], [5; 32], opts(false, true))
+                .unwrap()
+        })
+        .collect();
+    fs.commit().unwrap();
+    let data = |fs: &mut Fs<MemDevice>| fs.tree().stats().data_written;
+    let d0 = data(&mut fs);
+    for i in 0..3u8 {
+        put(&mut fs, home, &[b'f', b'0' + i], &marked(i));
+    }
+    fs.commit().unwrap();
+    let home_data = data(&mut fs) - d0;
+    put(&mut fs, docs, b"note", b"inline only");
+    let d1 = data(&mut fs);
+    put(&mut fs, cache, b"scratch", &marked(b'C'));
+    fs.commit().unwrap();
+    assert!(
+        home_data > 0 && data(&mut fs) > d1,
+        "both wrote data blocks"
+    );
+    let img = fs.into_device().into_image();
+    let mut fs = open(img, Secret::Recovery(&RECOVERY)).unwrap();
+    let rec = [0x63u8; 32];
+    fs.tree().rotate_master(&rec).unwrap();
+    // Rewrites home's leaf with the new generation; the old data blocks keep the old one.
+    put(&mut fs, home, b"new", b"after the new master key");
+    for _ in 0..tfs::format::RING_SLOTS {
+        fs.commit().unwrap();
+    }
+    assert_eq!(
+        fs.tree().retire_key_gens(),
+        Ok(0),
+        "every old generation still in use"
+    );
+    let all = gens(&mut fs);
+    assert_eq!(fs.tree().keys_mut().unwrap().key_gens(), all);
+    put(&mut fs, docs, b"later", b"written with the new key");
+    fs.commit().unwrap();
+    let img = fs.into_device().into_image();
+    let mut fs = open(img, Secret::Recovery(&rec)).unwrap();
+    for i in 0..3u8 {
+        assert_eq!(get(&mut fs, home, &[b'f', b'0' + i]), marked(i));
+    }
+    assert_eq!(get(&mut fs, docs, b"note"), b"inline only");
+
+    let d2 = data(&mut fs);
+    // Old pool, home and docs.
+    assert_eq!(fs.reencrypt(1 << 20), Ok(3));
+    assert_eq!(
+        data(&mut fs) - d2,
+        home_data,
+        "home's data blocks, not cache's"
+    );
+    let left = gens(&mut fs);
+    assert_eq!(left.len(), 3, "one per encrypted owner and the pool");
+    assert_eq!(fs.tree().keys_mut().unwrap().key_gens(), left);
+    let img = fs.into_device().into_image();
+    let mut fs = open(img, Secret::Recovery(&rec)).unwrap();
+    assert_eq!(get(&mut fs, cache, b"scratch"), marked(b'C'));
+    assert_eq!(get(&mut fs, docs, b"later"), b"written with the new key");
+    assert!(fs.volumes().unwrap().len() == 3 + fillers.len());
+    assert_eq!(fs.tree().scrub().unwrap().bad_copies, 0);
+}

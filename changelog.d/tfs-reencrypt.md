@@ -1,0 +1,4 @@
+### TFS: re-encryption after a new master key
+- `Fs::reencrypt(budget)`: rewrites every encrypted volume and the pool's own tree with the current key generations in bounded steps (about `budget` bytes of nodes and data each), committing after each, then commits once per superblock ring slot and retires the generations no block uses. Volumes with encryption off are not rewritten; snapshots keep their old generations until removed.
+- `Tree::reseal` (one step, resumable by key) and `Tree::retire_key_gens` (counts every transaction in the ring on disk, keeps each owner's newest generation; refuses an uncommitted tree). `Pool::on_disk` tracks the ring as it is on disk, not as it was at mount. A replaced key ring drops cached ciphers and subkeys of retired keys.
+- No format change. Documented in TFS.md, CRYPTO.md and TESTING.md.

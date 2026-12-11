@@ -771,3 +771,52 @@ fn rotating_the_master_key() {
     // The documented limit: the image taken before still opens with the old secret.
     assert_readable(&mut open(&before, Secret::Recovery(&RECOVERY)).unwrap());
 }
+
+/// Re-encryption steps with the smallest budget take one value each, resume at strictly
+/// increasing keys and rewrite only the path to that value's leaf: no node before the cursor is
+/// written again. Afterwards no live block uses the old generations and they are retired.
+#[test]
+fn reseal_walks_the_tree_once_one_value_per_step() {
+    let mut t = with_owner(sealed_pool(31));
+    let sub = key(OWNER, 2, 0);
+    let n = 200u64;
+    for i in 1..n {
+        t.sub(sub).insert(key(9, 1, i), &[i as u8; 60]).unwrap();
+    }
+    t.sub(sub).insert_data(key(9, 2, 0), &[7; 5000]).unwrap();
+    t.commit().unwrap();
+    t.rotate_master(&[0x77; 32]).unwrap();
+    let mut from = Some(key(0, 0, 0));
+    let (mut steps, mut last, mut per_step) = (0u64, None, Vec::new());
+    while let Some(k) = from {
+        let before = t.stats().nodes_written;
+        from = t.reseal(Some(sub), k, 1).unwrap();
+        t.commit().unwrap();
+        per_step.push(t.stats().nodes_written - before);
+        if let Some(next) = from {
+            assert!(last < Some(next) && k < next, "cursor {k:?} -> {next:?}");
+            last = Some(next);
+        }
+        steps += 1;
+    }
+    // n values in the subtree (key (9,1,0) from with_owner, 1..n inline, one data value).
+    assert_eq!(steps, n + 1);
+    let first = per_step[0];
+    assert!(
+        per_step.iter().all(|&w| w == first),
+        "nodes written per step: {per_step:?}"
+    );
+    assert!(t.reseal(None, key(0, 0, 0), u64::MAX).unwrap().is_none());
+    for _ in 0..RING_SLOTS {
+        t.commit().unwrap();
+    }
+    assert_eq!(
+        t.retire_key_gens(),
+        Ok(2),
+        "old pool and old owner generation"
+    );
+    let img = image(t);
+    let mut t = open(&img, Secret::Recovery(&[0x77; 32])).unwrap();
+    assert_eq!(t.sub(sub).get(key(9, 1, 5)).unwrap(), Some(vec![5; 60]));
+    assert_eq!(t.sub(sub).get(key(9, 2, 0)).unwrap(), Some(vec![7; 5000]));
+}

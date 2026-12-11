@@ -658,6 +658,22 @@ at the start or half way, changes nothing. Verified with 9 intentional bugs (las
 replace, slots kept, no new generations, the same master key, plain owners lost, the key ring not
 updated, no undo on failure, and two in the earlier slot code); all fail a test.
 
+**Re-encryption** (`tfs/tests/keys.rs`, `tfs/tests/sealed_fs.rs`, unit test in `crypto.rs`): with
+the smallest budget each step takes one value, resumes at a strictly larger key and writes the same
+number of nodes (no node before the cursor is rewritten). After `Fs::reencrypt` only one generation
+per encrypted owner and the pool is left, the key ring matches the key table, an old key area in
+the new image opens nothing (`MissingKey`), space accounting stays exact, and everything reads back
+after a remount and scrubs clean. Exactly the encrypted data is rewritten (a volume with encryption
+off is not), and pool-tree leaves holding only plain volumes are resealed by the pool tree's own
+step. Retiring keeps generations still used by old data blocks under a rewritten leaf, by nodes of
+untouched volumes and by every transaction still in the superblock ring, and each owner's newest
+generation even when unused; it refuses an uncommitted tree. A snapshot keeps its generation until
+removed. A replaced key ring drops cached ciphers and subkeys of retired keys. Verified with 25
+intentional bugs (cursor skip and resume, budget, progress flag, freeing snapshot blocks, data not
+rewritten, each source of used generations, the ring on disk not tracked, too few ring commits,
+plain volumes or the pool tree skipped, the newest-generation rule, cache and subkeys kept); all
+fail a test.
+
 **Recovery words and passphrases** (`tfs/tests/words.rs`): the five 256-bit BIP-39 test vectors
 (Trezor's list) both ways; the word list's SHA-256 matches the one published with BIP-39, and it is
 sorted and unique in four letters; four letters, any case and any whitespace read back, while three

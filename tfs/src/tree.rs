@@ -182,6 +182,8 @@ pub enum TreeError {
     Keys(KeysError),
     /// [`Tree::open_encrypted`]: no transaction in the pool is encrypted.
     NotEncrypted,
+    /// [`Tree::retire_key_gens`]: the tree has changes that are not committed.
+    Uncommitted,
 }
 
 impl From<KeysError> for TreeError {
@@ -307,6 +309,43 @@ enum KeySource<'a> {
     Ring(KeyRing),
     /// A secret for the key area ([`Tree::open_sealed`]).
     Secret(Secret<'a>),
+}
+
+/// Adds the key generation of every block reachable from `p` to `used`. Blocks already in
+/// `seen` (shared between transactions or with snapshots) are walked once.
+fn used_gens<D: BlockDevice>(
+    dev: &mut D,
+    stats: &mut Reads,
+    p: &BlockPtr,
+    seen: &mut BTreeSet<u64>,
+    used: &mut BTreeSet<u32>,
+) -> Result<(), TreeError> {
+    if !seen.insert(p.addr0.block) {
+        return Ok(());
+    }
+    used.insert(p.key_gen);
+    let node = load(dev, p, stats)?;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Clean(q) = c {
+                    used_gens(dev, stats, q, seen, used)?;
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                match v {
+                    Val::Data(Data::Clean(q)) => {
+                        used.insert(q.key_gen);
+                    }
+                    Val::Tree(Some(Child::Clean(q))) => used_gens(dev, stats, q, seen, used)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ett värde i ett löv.
@@ -947,6 +986,60 @@ impl<D: BlockDevice> Ctx<'_, D> {
         }
     }
 
+    /// Rewrites the tree under `c` from key `from` on (see [`Tree::reseal`]): every node is made
+    /// dirty and every data value is read back into memory, so the commit writes them anew with
+    /// the owner's current key generation. Subtree values are left alone. Stops once about
+    /// `budget` bytes of nodes and data are held and returns the key to resume from; `None` when done.
+    /// At least one value is taken per call, so repeated calls always finish.
+    fn reseal(
+        &mut self,
+        c: &mut Child,
+        from: Key,
+        budget: &mut u64,
+        took: &mut bool,
+    ) -> Result<Option<Key>, TreeError> {
+        let node = self.dirty(c)?;
+        // Every dirty node is a block held until the commit, so it counts too; only values
+        // count as progress (`took`), so a budget smaller than a path still finishes.
+        *budget = budget.saturating_sub(BLOCK_SIZE as u64);
+        match &mut node.entries {
+            Entries::Interior(e) => {
+                let n = e.len();
+                for i in 0..n {
+                    if i + 1 < n && e[i + 1].0 <= from {
+                        continue;
+                    }
+                    // Only a later child can be reached with `took` set, and a later child's
+                    // first key lies past `from`.
+                    if *took && *budget == 0 {
+                        return Ok(Some(e[i].0));
+                    }
+                    if let Some(k) = self.reseal(&mut e[i].1, from, budget, took)? {
+                        return Ok(Some(k));
+                    }
+                }
+            }
+            Entries::Leaf(e) => {
+                for (k, v) in e.iter_mut().filter(|(k, _)| *k >= from) {
+                    if *took && *budget == 0 {
+                        return Ok(Some(*k));
+                    }
+                    *took = true;
+                    if let Val::Data(Data::Clean(p)) = v {
+                        let p = *p;
+                        let bytes = read_data(self.dev, &p, self.stats)?;
+                        if p.birth_txg > self.keep {
+                            self.to_free.push((self.owner, p));
+                        }
+                        *budget = budget.saturating_sub(p.lsize as u64);
+                        *v = Val::Data(Data::Dirty(bytes));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Makes the path from `c` to the leaf for `k` writable (see [`Tree::touch`]).
     fn touch(&mut self, c: &mut Child, k: Key) -> Result<(), TreeError> {
         let node = self.dirty(c)?;
@@ -1579,16 +1672,7 @@ impl<D: BlockDevice> Tree<D> {
         recovery: &[u8; crate::crypto::KEY_LEN],
     ) -> Result<(), TreeError> {
         self.change_keys(|ks, e| ks.rotate_master(recovery, e))?;
-        let ks = self.keystore.as_ref().ok_or(TreeError::Locked)?;
-        let mut ring = ks.key_ring()?;
-        let crypt = self.stats.crypt.as_mut().ok_or(TreeError::Locked)?;
-        // Owners written unencrypted stay so: the key table only knows encrypted owners.
-        let plain: Vec<u64> = crypt.ring().plain_owners().collect();
-        for o in plain {
-            ring.assign_plain(o);
-        }
-        *crypt.ring_mut() = ring;
-        Ok(())
+        self.rebuild_ring()
     }
 
     /// Empties key slot `index` (see [`Keystore::remove_slot`]) and writes the key area. Old
@@ -1628,6 +1712,72 @@ impl<D: BlockDevice> Tree<D> {
         let v = f(ks, crypt.entropy_mut())?;
         keys::write_area(self.pool.device_mut()?, &g, ks, crypt.entropy_mut())?;
         Ok(v)
+    }
+
+    /// Re-encryption, one step (TFS.md "Password change and a new master key"): rewrites the
+    /// pool's own tree (`sub = None`, subtrees left alone) or the subtree at `sub`, from key
+    /// `from` on, so the next commit seals every node and data block with the current key
+    /// generation. Stops after about `budget` bytes of nodes and data (at least one value) and
+    /// returns the key to resume from, `None` when the tree is done. Commit between steps to
+    /// bound memory and to free old blocks. Snapshots are not rewritten: rewriting them would break the blocks
+    /// they share, so their old generations stay until they are removed.
+    pub fn reseal(
+        &mut self,
+        sub: Option<Key>,
+        from: Key,
+        budget: u64,
+    ) -> Result<Option<Key>, TreeError> {
+        if !self.is_encrypted() {
+            return Err(TreeError::NotEncrypted);
+        }
+        let mut budget = budget;
+        let mut took = false;
+        let r = self.with_root(sub, |ctx, root| match root {
+            Some(c) => ctx.reseal(c, from, &mut budget, &mut took),
+            None => Ok(None),
+        })?;
+        Ok(r)
+    }
+
+    /// Key generations that no block of the pool uses any more are removed from the key table
+    /// and the key area is written (the pool's and each owner's newest generation always stay).
+    /// Walks every tree of every transaction in the superblock ring, snapshots included, so a
+    /// generation stays until the ring has moved past the last transaction that used it (32
+    /// commits); needs a committed tree. Returns how many were removed. Once removed, an old copy of the key area is the only place such a key remains.
+    pub fn retire_key_gens(&mut self) -> Result<usize, TreeError> {
+        if matches!(self.root, Some(Child::Dirty(_))) {
+            return Err(TreeError::Uncommitted);
+        }
+        // Every transaction in the superblock ring counts, not only the newest: mounting reads
+        // them all, and an older one may be needed after an interruption.
+        let roots: Vec<BlockPtr> = self.pool.on_disk().iter().filter_map(|u| u.root).collect();
+        let (mut seen, mut used) = (BTreeSet::new(), BTreeSet::new());
+        for r in &roots {
+            used_gens(
+                self.pool.device_unchecked(),
+                &mut self.stats,
+                r,
+                &mut seen,
+                &mut used,
+            )?;
+        }
+        let removed = self.change_keys(|ks, _| Ok(ks.retire(&used)))?;
+        self.rebuild_ring()?;
+        Ok(removed)
+    }
+
+    /// Replaces the key ring with the key table's, keeping owners marked plain.
+    fn rebuild_ring(&mut self) -> Result<(), TreeError> {
+        let ks = self.keystore.as_ref().ok_or(TreeError::Locked)?;
+        let mut ring = ks.key_ring()?;
+        let crypt = self.stats.crypt.as_mut().ok_or(TreeError::Locked)?;
+        // Owners written unencrypted stay so: the key table only knows encrypted owners.
+        let plain: Vec<u64> = crypt.ring().plain_owners().collect();
+        for o in plain {
+            ring.assign_plain(o);
+        }
+        crypt.replace_ring(ring);
+        Ok(())
     }
 
     /// Whether the pool is encrypted.
