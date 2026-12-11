@@ -6,7 +6,8 @@ use crate::{
 };
 
 pub const MAGIC: u32 = 0x31425354;
-const HEADER: usize = 32;
+pub const HEADER_SIZE: usize = 32;
+pub const MAX_STARTUP_SIZE: usize = 4096;
 const ENTRY: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,18 +19,26 @@ pub struct Startup<'a> {
     entries: &'a [u8],
 }
 
+pub(crate) fn declared_size(header: &[u8]) -> Result<usize, InvalidStartup> {
+    let size = u32_at(header, 4).ok_or(InvalidStartup)? as usize;
+    if u32_at(header, 0) != Some(MAGIC) || !(HEADER_SIZE..=MAX_STARTUP_SIZE).contains(&size) {
+        return Err(InvalidStartup);
+    }
+    Ok(size)
+}
+
 impl<'a> Startup<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, InvalidStartup> {
         let field = |at| u32_at(bytes, at).ok_or(InvalidStartup);
-        if field(0)? != MAGIC || field(4)? as usize != bytes.len() || field(28)? != 0 {
+        if declared_size(bytes)? != bytes.len() || field(28)? != 0 {
             return Err(InvalidStartup);
         }
         let count = field(16)? as usize;
         if count > 16 {
             return Err(InvalidStartup);
         }
-        let table_end = HEADER + count * ENTRY;
-        let entries = bytes.get(HEADER..table_end).ok_or(InvalidStartup)?;
+        let table_end = HEADER_SIZE + count * ENTRY;
+        let entries = bytes.get(HEADER_SIZE..table_end).ok_or(InvalidStartup)?;
         let offset = field(24)? as usize;
         let length = field(20)? as usize;
         if offset < table_end {
@@ -83,4 +92,25 @@ fn decode_entry(entry: &[u8; ENTRY]) -> Result<(&str, Handle), InvalidStartup> {
         core::str::from_utf8(&name[..end]).map_err(|_| InvalidStartup)?,
         Handle::from_raw(u32_at(entry, 24).ok_or(InvalidStartup)?).map_err(|_| InvalidStartup)?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_size_is_bounded_before_it_can_extend_the_slice() {
+        let mut header = [0u8; HEADER_SIZE];
+        header[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        for (size, valid) in [
+            (31u32, false),
+            (32, true),
+            (4096, true),
+            (4097, false),
+            (u32::MAX, false),
+        ] {
+            header[4..8].copy_from_slice(&size.to_le_bytes());
+            assert_eq!(declared_size(&header).is_ok(), valid);
+        }
+    }
 }

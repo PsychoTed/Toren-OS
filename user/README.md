@@ -12,7 +12,7 @@ RUSTFLAGS="-C relocation-model=static -C link-arg=--image-base=0x400000" \
 python3 user/check-elf.py user/target/x86_64-unknown-none/release/ipc-demo-{client,server}
 ```
 
-The loader must pass the proposed TSB1 startup block. The `ipc-demo` handle
+The loader must place the TSB1 startup block within one 4096-byte page. The `ipc-demo` handle
 needs RECEIVE on the server and SEND + GRANT on the client. A sender must
 remain alive during startup so the server can block waiting for the client.
 The client derives a transferable SEND-only notification handle for the

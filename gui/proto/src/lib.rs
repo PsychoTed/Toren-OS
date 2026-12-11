@@ -2,7 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header, u64_at};
+use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
 pub const VERSION: u16 = 1;
@@ -35,207 +35,259 @@ pub enum Key {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Event {
+pub enum ClientEvent {
     Connect,
-    Connected,
-    Configure {
-        width: u32,
-        height: u32,
-    },
-    DrawNext,
-    Hidden,
     Submit {
         frame: u64,
         buffer: u64,
         damage: Damage,
     },
-    Presented {
-        frame: u64,
-        monotonic_ns: u64,
-    },
-    Discarded {
-        frame: u64,
-    },
-    Released {
-        frame: u64,
-    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompositorEvent {
+    Connected,
+    Configure { width: u32, height: u32 },
+    DrawNext,
+    Hidden,
+    Presented { frame: u64, monotonic_ns: u64 },
+    Discarded { frame: u64 },
+    Released { frame: u64 },
     Input(Key),
-    PeerLost,
-    Reconnect,
     ClientBudgetAvailable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Message {
+pub struct ClientMessage {
     pub generation: u64,
-    pub event: Event,
+    pub event: ClientEvent,
 }
 
-impl Message {
-    /// Encode directly into the ABI IPC buffer. Version 1 has no attachments.
-    pub fn write_ipc(self, message: &mut libtoren::Message<'_>) -> Result<(), DecodeError> {
-        if message.caps().next().is_some() {
-            return Err(DecodeError::Value);
-        }
-        let length = self.encode(message.buffer_mut())?;
-        message.set_len(length).map_err(|_| DecodeError::Length)
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompositorMessage {
+    pub generation: u64,
+    pub event: CompositorEvent,
+}
 
-    pub fn read_ipc(message: &libtoren::Message<'_>) -> Result<Self, DecodeError> {
-        if message.caps().next().is_some() {
-            return Err(DecodeError::Value);
-        }
-        Self::decode(message.bytes())
-    }
-
+impl ClientMessage {
     pub fn encode(self, output: &mut [u8]) -> Result<usize, DecodeError> {
-        let mut words = [0; 7];
-        words[0] = self.generation;
-        let (op, count) = match self.event {
-            Event::Connect => (1, 1),
-            Event::Connected => (2, 1),
-            Event::Configure { width, height } if width != 0 && height != 0 => {
-                words[1] = pair(width, height);
-                (3, 2)
-            }
-            Event::DrawNext => (4, 1),
-            Event::Hidden => (5, 1),
-            Event::Submit {
+        let generation = self.generation;
+        match self.event {
+            ClientEvent::Connect => encode_words(output, 1, &[generation]),
+            ClientEvent::Submit {
                 frame,
                 buffer,
                 damage,
             } if frame != 0 && buffer != 0 && damage.valid() => {
-                // word 3 reserves an IPC attachment reference for the memory-object capability.
-                words[1..7].copy_from_slice(&[
-                    frame,
-                    buffer,
-                    0,
-                    pair(damage.x, damage.y),
-                    pair(damage.width, damage.height),
-                    0,
-                ]);
-                (6, 7)
+                encode_words(
+                    output,
+                    6,
+                    &[
+                        generation,
+                        frame,
+                        buffer,
+                        0, // Reserved memory-object attachment.
+                        pair(damage.x, damage.y),
+                        pair(damage.width, damage.height),
+                        0,
+                    ],
+                )
             }
-            Event::Presented {
-                frame,
-                monotonic_ns,
-            } if frame != 0 => {
-                words[1] = frame;
-                words[2] = monotonic_ns;
-                (7, 3)
-            }
-            Event::Discarded { frame } if frame != 0 => {
-                words[1] = frame;
-                (8, 2)
-            }
-            Event::Released { frame } if frame != 0 => {
-                words[1] = frame;
-                (9, 2)
-            }
-            Event::Input(key) => {
-                words[1] = key as u64;
-                (10, 2)
-            }
-            Event::PeerLost => (11, 1),
-            Event::Reconnect => (12, 1),
-            Event::ClientBudgetAvailable => (13, 1),
-            _ => return Err(DecodeError::Value),
-        };
-        let len = header(output, PROTOCOL, VERSION, op, 0, count * 8)?;
-        for (out, word) in output[HEADER_SIZE..len]
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .zip(words)
-        {
-            out.copy_from_slice(&word.to_le_bytes());
+            _ => Err(DecodeError::Value),
         }
-        Ok(len)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let packet = Packet::decode(bytes)?;
-        if packet.protocol != PROTOCOL {
-            return Err(DecodeError::Protocol);
-        }
-        if packet.version != VERSION {
-            return Err(DecodeError::Version);
-        }
-        if packet.flags != 0 {
-            return Err(DecodeError::Flags);
-        }
-        let count = match packet.op {
-            1 | 2 | 4 | 5 | 11 | 12 | 13 => 1,
-            3 | 8 | 9 | 10 => 2,
-            7 => 3,
-            6 => 7,
-            _ => return Err(DecodeError::Operation),
-        };
-        if packet.payload.len() != count * 8 {
-            return Err(DecodeError::Length);
-        }
-        let word = |index: usize| u64_at(packet.payload, index * 8).ok_or(DecodeError::Length);
-        let generation = word(0)?;
-        let event = match packet.op {
-            1 => Event::Connect,
-            2 => Event::Connected,
-            3 => {
-                let (width, height) = split(word(1)?);
-                if width == 0 || height == 0 {
-                    return Err(DecodeError::Value);
-                }
-                Event::Configure { width, height }
+        let packet = decode_packet(bytes)?;
+        match packet.op {
+            1 => {
+                let [generation] = decode_words(packet.payload)?;
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::Connect,
+                })
             }
-            4 => Event::DrawNext,
-            5 => Event::Hidden,
             6 => {
-                let frame = nonzero(word(1)?)?;
-                let buffer = nonzero(word(2)?)?;
-                let memory_object_attachment = word(3)?;
-                if memory_object_attachment != 0 || word(6)? != 0 {
-                    return Err(DecodeError::Value);
-                }
-                let (x, y) = split(word(4)?);
-                let (width, height) = split(word(5)?);
+                let [
+                    generation,
+                    frame,
+                    buffer,
+                    memory_object_attachment,
+                    position,
+                    size,
+                    padding,
+                ] = decode_words(packet.payload)?;
+                let (x, y) = split(position);
+                let (width, height) = split(size);
                 let damage = Damage {
                     x,
                     y,
                     width,
                     height,
                 };
-                if !damage.valid() {
+                if memory_object_attachment != 0 || padding != 0 || !damage.valid() {
                     return Err(DecodeError::Value);
                 }
-                Event::Submit {
-                    frame,
-                    buffer,
-                    damage,
-                }
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::Submit {
+                        frame: nonzero(frame)?,
+                        buffer: nonzero(buffer)?,
+                        damage,
+                    },
+                })
             }
-            7 => Event::Presented {
-                frame: nonzero(word(1)?)?,
-                monotonic_ns: word(2)?,
-            },
-            8 => Event::Discarded {
-                frame: nonzero(word(1)?)?,
-            },
-            9 => Event::Released {
-                frame: nonzero(word(1)?)?,
-            },
-            10 => Event::Input(match word(1)? {
-                1 => Key::Tab,
-                2 => Key::ShiftTab,
-                3 => Key::Enter,
-                4 => Key::Space,
-                _ => return Err(DecodeError::Value),
-            }),
-            11 => Event::PeerLost,
-            12 => Event::Reconnect,
-            13 => Event::ClientBudgetAvailable,
+            _ => Err(DecodeError::Operation),
+        }
+    }
+
+    pub fn write_ipc(self, message: &mut libtoren::Message<'_>) -> Result<(), DecodeError> {
+        write_ipc(message, |out| self.encode(out))
+    }
+
+    pub fn read_ipc(message: &libtoren::Message<'_>) -> Result<Self, DecodeError> {
+        Self::decode(ipc_bytes(message)?)
+    }
+}
+
+impl CompositorMessage {
+    pub fn encode(self, output: &mut [u8]) -> Result<usize, DecodeError> {
+        let g = self.generation;
+        match self.event {
+            CompositorEvent::Connected => encode_words(output, 2, &[g]),
+            CompositorEvent::Configure { width, height } if width != 0 && height != 0 => {
+                encode_words(output, 3, &[g, pair(width, height)])
+            }
+            CompositorEvent::DrawNext => encode_words(output, 4, &[g]),
+            CompositorEvent::Hidden => encode_words(output, 5, &[g]),
+            CompositorEvent::Presented {
+                frame,
+                monotonic_ns,
+            } => encode_words(output, 7, &[g, nonzero(frame)?, monotonic_ns]),
+            CompositorEvent::Discarded { frame } => encode_words(output, 8, &[g, nonzero(frame)?]),
+            CompositorEvent::Released { frame } => encode_words(output, 9, &[g, nonzero(frame)?]),
+            CompositorEvent::Input(key) => encode_words(output, 10, &[g, key as u64]),
+            CompositorEvent::ClientBudgetAvailable => encode_words(output, 13, &[g]),
+            _ => Err(DecodeError::Value),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let packet = decode_packet(bytes)?;
+        let (generation, event) = match packet.op {
+            2 | 4 | 5 | 13 => {
+                let [g] = decode_words(packet.payload)?;
+                let event = match packet.op {
+                    2 => CompositorEvent::Connected,
+                    4 => CompositorEvent::DrawNext,
+                    5 => CompositorEvent::Hidden,
+                    _ => CompositorEvent::ClientBudgetAvailable,
+                };
+                (g, event)
+            }
+            3 => {
+                let [g, size] = decode_words(packet.payload)?;
+                let (width, height) = split(size);
+                if width == 0 || height == 0 {
+                    return Err(DecodeError::Value);
+                }
+                (g, CompositorEvent::Configure { width, height })
+            }
+            7 => {
+                let [g, frame, monotonic_ns] = decode_words(packet.payload)?;
+                (
+                    g,
+                    CompositorEvent::Presented {
+                        frame: nonzero(frame)?,
+                        monotonic_ns,
+                    },
+                )
+            }
+            8 | 9 => {
+                let [g, frame] = decode_words(packet.payload)?;
+                let frame = nonzero(frame)?;
+                let event = if packet.op == 8 {
+                    CompositorEvent::Discarded { frame }
+                } else {
+                    CompositorEvent::Released { frame }
+                };
+                (g, event)
+            }
+            10 => {
+                let [g, key] = decode_words(packet.payload)?;
+                let key = match key {
+                    1 => Key::Tab,
+                    2 => Key::ShiftTab,
+                    3 => Key::Enter,
+                    4 => Key::Space,
+                    _ => return Err(DecodeError::Value),
+                };
+                (g, CompositorEvent::Input(key))
+            }
             _ => return Err(DecodeError::Operation),
         };
         Ok(Self { generation, event })
     }
+
+    pub fn write_ipc(self, message: &mut libtoren::Message<'_>) -> Result<(), DecodeError> {
+        write_ipc(message, |out| self.encode(out))
+    }
+
+    pub fn read_ipc(message: &libtoren::Message<'_>) -> Result<Self, DecodeError> {
+        Self::decode(ipc_bytes(message)?)
+    }
+}
+
+fn ipc_bytes<'a>(message: &'a libtoren::Message<'_>) -> Result<&'a [u8], DecodeError> {
+    if message.caps().next().is_some() {
+        return Err(DecodeError::Value);
+    }
+    Ok(message.bytes())
+}
+
+fn write_ipc(
+    message: &mut libtoren::Message<'_>,
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, DecodeError>,
+) -> Result<(), DecodeError> {
+    ipc_bytes(message)?;
+    let length = encode(message.buffer_mut())?;
+    message.set_len(length).map_err(|_| DecodeError::Length)
+}
+
+fn encode_words(output: &mut [u8], op: u32, words: &[u64]) -> Result<usize, DecodeError> {
+    let len = header(output, PROTOCOL, VERSION, op, 0, words.len() * 8)?;
+    for (out, word) in output[HEADER_SIZE..len]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(words)
+    {
+        *out = word.to_le_bytes();
+    }
+    Ok(len)
+}
+
+fn decode_packet(bytes: &[u8]) -> Result<Packet<'_>, DecodeError> {
+    let packet = Packet::decode(bytes)?;
+    if packet.protocol != PROTOCOL {
+        return Err(DecodeError::Protocol);
+    }
+    if packet.version != VERSION {
+        return Err(DecodeError::Version);
+    }
+    if packet.flags != 0 {
+        return Err(DecodeError::Flags);
+    }
+    Ok(packet)
+}
+
+fn decode_words<const N: usize>(payload: &[u8]) -> Result<[u64; N], DecodeError> {
+    let (words, rest) = payload.as_chunks::<8>();
+    let exact: &[[u8; 8]; N] = words.try_into().map_err(|_| DecodeError::Length)?;
+    if !rest.is_empty() {
+        return Err(DecodeError::Length);
+    }
+    Ok(exact.map(u64::from_le_bytes))
 }
 
 fn pair(lo: u32, hi: u32) -> u64 {

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::{Error, startup::Startup, wire};
+use crate::{
+    Error,
+    startup::{HEADER_SIZE, Startup, declared_size},
+};
 
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub(crate) fn invoke(number: u64, [a, b, mut c, d, e, f]: [u64; 6]) -> Result<u64, Error> {
@@ -28,17 +31,19 @@ pub(crate) fn invoke(_: u64, _: [u64; 6]) -> Result<u64, Error> {
 /// Starts a Toren process using the block provided by its trusted loader.
 ///
 /// # Safety
-/// The loader must provide a non-null, immutable allocation covering the fixed
-/// header and all bytes named by its size field, for the duration of this call.
+/// The loader must provide an immutable, readable startup allocation within
+/// one page for the duration of this call. The fixed header and the checked
+/// extent it describes must be readable.
 pub unsafe fn enter(block: *const u8, main: fn(Startup<'_>) -> u32) -> ! {
-    if !block.is_null() {
+    let page_size = crate::startup::MAX_STARTUP_SIZE;
+    let remaining = page_size - block.addr() % page_size;
+    if !block.is_null() && remaining >= HEADER_SIZE {
         // SAFETY: the loader contract guarantees the fixed header is readable.
-        let header = unsafe { core::slice::from_raw_parts(block, 32) };
-        let size = wire::u32_at(header, 4).unwrap_or(0) as usize;
-        if wire::u32_at(header, 0) == Some(crate::startup::MAGIC)
-            && (32..=isize::MAX as usize).contains(&size)
+        let header = unsafe { core::slice::from_raw_parts(block, HEADER_SIZE) };
+        if let Ok(size) = declared_size(header)
+            && size <= remaining
         {
-            // SAFETY: the loader guarantees that this range is readable and immutable.
+            // SAFETY: the checked size lies within the readable, immutable startup page.
             let bytes = unsafe { core::slice::from_raw_parts(block, size) };
             if let Ok(startup) = Startup::parse(bytes)
                 && crate::abi_version() == Ok(startup.abi_version())
