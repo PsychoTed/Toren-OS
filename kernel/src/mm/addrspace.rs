@@ -148,7 +148,10 @@ impl AddressSpace {
         let mut frames = frames.into_iter();
         let err = {
             let mut t = self.tables.lock();
-            if self.pages.load(Ordering::Relaxed).saturating_add(pages) > limit {
+            // The page tables the call creates count too (DOS-038): exactly
+            // the missing ones, worked out under the same lock.
+            let after = self.pages.load(Ordering::Relaxed).saturating_add(pages).saturating_add(t.table_pages()).saturating_add(t.tables_needed(virt, pages));
+            if after > limit {
                 drop(t);
                 frames.for_each(frame::free_block);
                 return Err(MapNewError::Quota);
@@ -199,13 +202,51 @@ impl AddressSpace {
     /// Ta bort mappningen på `virt` och lämna tillbaka sidan, efter att alla
     /// kärnor glömt den. `false` om inget var mappat.
     pub fn unmap(&self, virt: u64) -> bool {
-        let Some(phys) = self.tables.lock().unmap(virt) else { return false };
-        crate::arch::smp::tlb_shootdown(virt & !(PAGE_SIZE - 1), 1);
-        self.pages.fetch_sub(1, Ordering::Relaxed);
-        // SAFETY: sidan lämnades till tabellerna i `map` (into_raw), posten är
-        // borta och ingen kärna har den kvar i sin TLB (shootdown ovan).
-        unsafe { frame::free_raw(phys, 0) };
-        true
+        self.unmap_range(virt & !(PAGE_SIZE - 1), 1) == 1
+    }
+
+    /// Remove the mappings of `pages` pages from `virt` (page-aligned) and
+    /// give the pages back; returns how many were mapped (DOS-037). In
+    /// batches of `UNMAP_BATCH`: each batch is removed under the lock, then
+    /// **one** TLB shootdown covers it, then its pages are freed. Before,
+    /// every page cost its own shootdown, a round trip to every core.
+    pub fn unmap_range(&self, virt: u64, pages: u64) -> u64 {
+        const UNMAP_BATCH: u64 = 64;
+        let mut removed = 0;
+        let mut done = 0;
+        while done < pages {
+            let n = (pages - done).min(UNMAP_BATCH);
+            let start = virt + done * PAGE_SIZE;
+            let mut phys = [0u64; UNMAP_BATCH as usize];
+            let mut count = 0;
+            {
+                let mut t = self.tables.lock();
+                for i in 0..n {
+                    if let Some(p) = t.unmap(start + i * PAGE_SIZE) {
+                        phys[count] = p;
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                crate::arch::smp::tlb_shootdown(start, n);
+                self.pages.fetch_sub(count as u64, Ordering::Relaxed);
+                for &p in &phys[..count] {
+                    // SAFETY: the page was given to the tables in `map`
+                    // (into_raw), its entry is gone and no core has it in
+                    // its TLB any more (shootdown above).
+                    unsafe { frame::free_raw(p, 0) };
+                }
+            }
+            removed += count as u64;
+            done += n;
+        }
+        removed
+    }
+
+    /// Page-table pages this space owns, the root included (DOS-038).
+    pub fn table_pages(&self) -> u64 {
+        self.tables.lock().table_pages()
     }
 
     /// Slå upp `virt` under låset: (fysisk adress, egenskaper).

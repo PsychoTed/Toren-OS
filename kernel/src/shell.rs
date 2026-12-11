@@ -1152,7 +1152,7 @@ fn cmd_ps(_: &str) {
     if !procs.is_empty() {
         cprint!(Color::Dim, "{:>4}  {:<12} {:<7} {:>7} {:>9}\n", "PID", t(Msg::PsName), "ABI", t(Msg::PsThreadCount), t(Msg::PsMemory));
         for p in &procs {
-            println!("{:>4}  {:<12} {:<7} {:>7} {:>5} KiB", p.id, p.name(), personality_code(p.personality()), p.threads(), p.space().pages() * 4);
+            println!("{:>4}  {:<12} {:<7} {:>7} {:>5} KiB", p.id, p.name(), personality_code(p.personality()), p.threads(), (p.space().pages() + p.space().table_pages()) * 4);
         }
         println!();
     }
@@ -1188,7 +1188,7 @@ fn json_ps(_: &str) {
                 .field_str("name", p.name())
                 .field_str("personality", personality_code(p.personality()))
                 .field_u64("threads", p.threads() as u64)
-                .field_u64("memory_kib", p.space().pages() * 4)
+                .field_u64("memory_kib", (p.space().pages() + p.space().table_pages()) * 4)
                 .end_obj();
         }
         j.end_arr().key("threads").begin_arr();

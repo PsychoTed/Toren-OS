@@ -58,6 +58,9 @@ pub mod smp {
     }
     pub fn delay_ms(_ms: u64) {}
     pub fn tlb_shootdown(_start: u64, _pages: u64) {}
+    pub fn shootdowns() -> u64 {
+        0
+    }
     pub fn shootdown_timeout_mask() -> u64 {
         0
     }
@@ -247,6 +250,12 @@ pub mod paging {
         }
         pub fn unmap(&mut self, _virt: u64) -> Option<u64> {
             None
+        }
+        pub fn table_pages(&self) -> u64 {
+            0
+        }
+        pub fn tables_needed(&self, _virt: u64, _pages: u64) -> u64 {
+            0
         }
         pub fn translate(&self, _virt: u64) -> Option<(u64, u64)> {
             None

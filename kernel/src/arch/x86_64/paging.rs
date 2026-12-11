@@ -650,6 +650,28 @@ pub unsafe fn load_root(root: u64) {
 /// och ser till att ingen kärna har roten laddad när den släpps.
 pub struct UserTables {
     root: u64,
+    /// Table pages this half owns, the root included (DOS-038): counted
+    /// against the process's memory quota like mapped pages. Tables are
+    /// only freed with the whole half (`Drop`).
+    tables: u64,
+}
+
+/// How many tables exist below `root` on the path to `virt` (0-3: page
+/// directory pointer table, page directory, page table). The user half has
+/// no huge pages.
+fn path_tables(root: u64, virt: u64) -> u64 {
+    let mut t = root;
+    for (n, level) in (1..=3).rev().enumerate() {
+        let e = entry(t, index(virt, level));
+        if e & P == 0 {
+            return n as u64;
+        }
+        if e & PS != 0 {
+            return 3;
+        }
+        t = e & ADDR;
+    }
+    3
 }
 
 impl UserTables {
@@ -666,7 +688,7 @@ impl UserTables {
             u[i].store(k[i].load(Ordering::Acquire), Ordering::Release);
         }
         TABLES.fetch_add(1, Ordering::Relaxed);
-        Ok(UserTables { root: new_root })
+        Ok(UserTables { root: new_root, tables: 1 })
     }
 
     pub fn root(&self) -> u64 {
@@ -685,7 +707,36 @@ impl UserTables {
         }
         // `&mut self`: anroparen har rymdens lås, så `next` kan skapa
         // mellantabeller utan det globala låset (de hör bara till rymden).
-        map_in(self.root, virt, phys, PAGE_SIZE, MapFlags { user: true, ..flags })
+        let before = path_tables(self.root, virt);
+        let r = map_in(self.root, virt, phys, PAGE_SIZE, MapFlags { user: true, ..flags });
+        // Tables made on the way stay even if the leaf failed: count them.
+        self.tables += path_tables(self.root, virt) - before;
+        r
+    }
+
+    /// Table pages this half owns, the root included (DOS-038).
+    pub fn table_pages(&self) -> u64 {
+        self.tables
+    }
+
+    /// Exactly how many new tables mapping `pages` pages from `virt` would
+    /// create (DOS-038): one per 2 MiB, 1 GiB and 512 GiB region of the
+    /// range whose table does not exist yet.
+    pub fn tables_needed(&self, virt: u64, pages: u64) -> u64 {
+        let end = virt.saturating_add(pages.saturating_mul(PAGE_SIZE));
+        let mut needed = 0;
+        // (region size, tables that must exist on the path for this level's
+        // table to exist).
+        for (size, have) in [(PAGE_SIZE << 27, 1), (PAGE_SIZE << 18, 2), (PAGE_SIZE << 9, 3)] {
+            let mut r = virt & !(size - 1);
+            while r < end {
+                if path_tables(self.root, r) < have {
+                    needed += 1;
+                }
+                r += size;
+            }
+        }
+        needed
     }
 
     /// Ta bort en mappning och returnera den fysiska sidan (som anroparen nu

@@ -380,6 +380,6 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
 fn mem_unmap(addr: u64, len: u64) -> (u64, u64) {
     let Some((addr, pages)) = user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS) else { return (INVALID_ARGUMENT, 0) };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
-    let removed = (0..pages).filter(|i| p.space().unmap(addr + i * crate::mm::PAGE_SIZE)).count();
-    (OK, removed as u64)
+    // One TLB shootdown per batch, not per page (DOS-037).
+    (OK, p.space().unmap_range(addr, pages))
 }
