@@ -37,7 +37,6 @@
 //!
 //! Raderna på serieporten är avsiktligt oöversatta (de läses av skript).
 
-use crate::i18n::Msg;
 use crate::selftest::{Crash, Expected};
 use crate::{arch, mm};
 use core::fmt::{self, Write};
@@ -196,7 +195,7 @@ pub fn run() -> ! {
     if let Some(crash) = crash_case() {
         match crash.expected() {
             Expected::Vector(v) => line(format_args!("crash {} expect_vector={}", crash.code(), v)),
-            Expected::Reason(r) => line(format_args!("crash {} expect_reason={}", crash.code(), crate::selftest::reason_code(r))),
+            Expected::Reason(r) => line(format_args!("crash {} expect_reason={}", crash.code(), r.code())),
             Expected::Bug(b) => line(format_args!("crash {} expect_bug={}", crash.code(), b.code())),
         }
         crate::selftest::trigger(crash);
@@ -418,7 +417,7 @@ fn per_thread_cost() {
 }
 
 /// Anropas av undantagshanteraren. Gör ingenting utanför testläget.
-pub fn on_exception(vector: u64, reason: Option<Msg>) {
+pub fn on_exception(vector: u64, reason: Option<crate::panic::FaultReason>) {
     if !active() {
         return;
     }
@@ -428,7 +427,7 @@ pub fn on_exception(vector: u64, reason: Option<Msg>) {
         Some(Expected::Bug(_)) => false,
         None => false, // självtestet ska inte krascha
     };
-    line(format_args!("exception vector={} reason={}", vector, reason.map(crate::selftest::reason_code).unwrap_or("none")));
+    line(format_args!("exception vector={} reason={}", vector, reason.map(|r| r.code()).unwrap_or("none")));
     last_event();
     line(format_args!("result {}", if ok { "pass" } else { "fail" }));
     exit(ok)

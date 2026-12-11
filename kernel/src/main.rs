@@ -61,7 +61,8 @@ extern "C" fn kmain() -> ! {
     console::init(fb);
 
     if !limine::BASE_REVISION.is_supported() {
-        panic!("{}", t(Msg::BaseRevUnsupported));
+        // The kernel's own fatal message: English (see `panic::FaultReason`).
+        panic!("The bootloader does not support Limine protocol base revision 3");
     }
 
     mm::init();

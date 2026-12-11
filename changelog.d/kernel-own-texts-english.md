@@ -1,0 +1,4 @@
+### The kernel's own texts outside the translation table
+- The panic screen, page-fault causes and the fatal boot error are now English with stable codes and no longer go through `i18n`: a panic never depends on the translation table, and the table holds only the shell's texts, so it can leave the kernel with the shell (ROADMAP 0.5). 15 messages removed from the table (decided by John 2026-12-11).
+- New `panic::FaultReason` (code + English text) replaces the `Msg::Fault*` values used as fault identities in the panic path, the `reason` event field and the crash tests; codes unchanged (`stack_guard`, `heap_guard`, `null`, `not_mapped`, `exec_nx`, `user_access`, `user_exec`, `write_readonly`, `other`).
+- With `lang=sv` the panic screen is now in English. The boot banner, the shell, event descriptions in `log` and test names keep both languages until the shell moves to user mode.

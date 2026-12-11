@@ -76,7 +76,8 @@ fields: (u16 key-id, u8 type, value) × field_count
 Example: `MEMORY_ALLOCATION_FAILED requested=4096 available=1024 pid=1042`. The shell or a logging service
 translates to "Memory allocation failed." in the user's language. Event IDs are stable and
 never translated. The panic screen and early boot are exceptions: there the kernel itself writes minimal text,
-since no services exist.
+since no services exist. That text is English only, with stable codes (fault causes such as `stack_guard`,
+`exec_nx`), and does not go through the translation table (since 0.5).
 
 ### Event IDs (stable numbers, since 0.3)
 

@@ -107,7 +107,8 @@ Decided in 0.1.1 and adjusted after the December 2026 review:
 user mode (the shell, a system service or the graphical interface). When the shell moves out of
 the kernel (v0.5), the translation tables move with it. **Fluent ends up in user mode, never in
 the kernel.** The kernel retains only a minimal set of texts for panic screen and early boot, when no
-services exist. Event codes are defined in [ABI.md](ABI.md).
+services exist: English with stable codes, outside the translation table (done in 0.5, so the
+table is only the shell's and leaves with it). Event codes are defined in [ABI.md](ABI.md).
 * **English is the source language, the default and the fallback language.** Swedish is an optional
 locale (`lang=sv`, the boot menu entry "Toren OS (svenska)"), one translation among others.
 * **Never translated:** command names, flags, filenames, error codes, event IDs and technical names

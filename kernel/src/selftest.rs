@@ -1669,25 +1669,9 @@ pub enum Expected {
     /// CPU-undantag med det här numret.
     Vector(u64),
     /// Sidfel (eller dubbelfel på skyddssida) med den här förklaringen.
-    Reason(Msg),
+    Reason(crate::panic::FaultReason),
     /// Ett fel som kärnan själv upptäcker och stoppar för (`panic::bug`).
     Bug(crate::panic::Bug),
-}
-
-/// Stabil kod för ett sidfels förklaring (händelsefältet `reason`, testloggar).
-/// Översätts aldrig.
-pub fn reason_code(reason: Msg) -> &'static str {
-    match reason {
-        Msg::FaultGuardStack => "stack_guard",
-        Msg::FaultGuardHeap => "heap_guard",
-        Msg::FaultNull => "null",
-        Msg::FaultNotMapped => "not_mapped",
-        Msg::FaultExec => "exec_nx",
-        Msg::FaultUserAccess => "user_access",
-        Msg::FaultUserExec => "user_exec",
-        Msg::FaultWrite => "write_readonly",
-        _ => "other",
-    }
 }
 
 impl Crash {
@@ -1719,18 +1703,18 @@ impl Crash {
     pub fn expected(self) -> Expected {
         match self {
             Crash::Ud => Expected::Vector(6),
-            Crash::Wx | Crash::Hhdm => Expected::Reason(Msg::FaultWrite),
-            Crash::Nx => Expected::Reason(Msg::FaultExec),
-            Crash::Null => Expected::Reason(Msg::FaultNull),
-            Crash::Stack => Expected::Reason(Msg::FaultGuardStack),
+            Crash::Wx | Crash::Hhdm => Expected::Reason(crate::panic::FaultReason::WriteReadonly),
+            Crash::Nx => Expected::Reason(crate::panic::FaultReason::ExecNx),
+            Crash::Null => Expected::Reason(crate::panic::FaultReason::Null),
+            Crash::Stack => Expected::Reason(crate::panic::FaultReason::StackGuard),
             Crash::YieldLocked => Expected::Bug(crate::panic::Bug::ScheduleWithLock),
             Crash::DoubleFree => Expected::Bug(crate::panic::Bug::FrameDoubleFree),
             Crash::BadOrder => Expected::Bug(crate::panic::Bug::FrameInvalid),
             Crash::SwitchState => Expected::Bug(crate::panic::Bug::SwitchStateMisuse),
             Crash::PanicSmp => Expected::Bug(crate::panic::Bug::TestPanic),
             Crash::TlbTimeout => Expected::Bug(crate::panic::Bug::TlbShootdownTimeout),
-            Crash::Smap => Expected::Reason(Msg::FaultUserAccess),
-            Crash::Smep => Expected::Reason(Msg::FaultUserExec),
+            Crash::Smap => Expected::Reason(crate::panic::FaultReason::UserAccess),
+            Crash::Smep => Expected::Reason(crate::panic::FaultReason::UserExec),
         }
     }
 }

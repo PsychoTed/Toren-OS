@@ -1,7 +1,6 @@
 //! Felhantering: Rust-panik och CPU-undantag hamnar här.
 
 use crate::console::{CONSOLE, Color};
-use crate::i18n::{Msg, t};
 use crate::{arch, cprint, println};
 
 /// Kända programmeringsfel som kärnan upptäcker själv och stoppar för, i
@@ -185,14 +184,19 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     crate::test::on_panic(info);
     if take_console(all_stopped) {
         println!();
-        cprint!(Color::Red, "{}\n", t(Msg::KernelPanic));
+        cprint!(Color::Red, "{}\n", PANIC_TITLE);
         println!("{}", info);
-        println!("{}", t(Msg::Halted));
+        println!("{}", HALTED);
     } else {
-        emergency(format_args!("\r\n{}\r\n{}\r\n{}\r\n", t(Msg::KernelPanic), info, t(Msg::Halted)));
+        emergency(format_args!("\r\n{}\r\n{}\r\n{}\r\n", PANIC_TITLE, info, HALTED));
     }
     arch::halt()
 }
+
+/// The kernel's own panic texts: English, never translated (see
+/// `FaultReason`).
+const PANIC_TITLE: &str = "*** KERNEL PANIC ***";
+const HALTED: &str = "The system has been halted. Restart the machine.";
 
 #[cfg(target_arch = "x86_64")]
 // Tekniska namn enligt Intels manual. Avsiktligt oöversatta: de ska gå att söka på.
@@ -206,33 +210,82 @@ const EXCEPTIONS: [&str; 32] = [
     "#SX Security", "Reserved",
 ];
 
+/// Why a page fault (or double fault) happened. The kernel's own panic
+/// screen is English with stable codes and never goes through the
+/// translation table: the table is the shell's and leaves the kernel with
+/// it (ROADMAP 0.5), and a panic must not depend on more state than needed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaultReason {
+    StackGuard,
+    HeapGuard,
+    Null,
+    NotMapped,
+    ExecNx,
+    UserAccess,
+    UserExec,
+    WriteReadonly,
+    Other,
+}
+
+impl FaultReason {
+    /// Stable code (events, test output; never translated).
+    pub fn code(self) -> &'static str {
+        match self {
+            FaultReason::StackGuard => "stack_guard",
+            FaultReason::HeapGuard => "heap_guard",
+            FaultReason::Null => "null",
+            FaultReason::NotMapped => "not_mapped",
+            FaultReason::ExecNx => "exec_nx",
+            FaultReason::UserAccess => "user_access",
+            FaultReason::UserExec => "user_exec",
+            FaultReason::WriteReadonly => "write_readonly",
+            FaultReason::Other => "other",
+        }
+    }
+
+    /// Explanation on the panic screen.
+    pub fn text(self) -> &'static str {
+        match self {
+            FaultReason::StackGuard => "Cause: stack guard page hit (stack overflow)",
+            FaultReason::HeapGuard => "Cause: heap guard page hit",
+            FaultReason::Null => "Cause: null pointer",
+            FaultReason::NotMapped => "Cause: address is not mapped",
+            FaultReason::ExecNx => "Cause: tried to run memory that may not be run (NX / W^X)",
+            FaultReason::UserAccess => "Cause: the kernel touched user memory directly (SMAP)",
+            FaultReason::UserExec => "Cause: the kernel tried to run user memory (SMEP)",
+            FaultReason::WriteReadonly => "Cause: write to read-only page (W^X / write protection)",
+            FaultReason::Other => "Cause: protection violation",
+        }
+    }
+}
+
 /// Förklara ett sidfel i klartext. Felkodens bitar: 0 = sidan fanns,
 /// 1 = skrivning, 4 = instruktionshämtning.
 #[cfg(target_arch = "x86_64")]
-fn fault_reason(vector: u64, err: u64, addr: u64) -> Msg {
+fn fault_reason(vector: u64, err: u64, addr: u64) -> FaultReason {
     if crate::mm::stack::is_guard(addr) {
-        return Msg::FaultGuardStack;
+        return FaultReason::StackGuard;
     }
     if crate::mm::heap::is_guard(addr) {
-        return Msg::FaultGuardHeap;
+        return FaultReason::HeapGuard;
     }
     if vector == 8 {
-        return Msg::FaultOther;
+        return FaultReason::Other;
     }
     let present = err & 1 != 0;
     if !present {
-        return if addr < 0x1000 { Msg::FaultNull } else { Msg::FaultNotMapped };
+        return if addr < 0x1000 { FaultReason::Null } else { FaultReason::NotMapped };
     }
     // Kärnan (U-biten 0) rörde en användarsida: SMEP (körning) eller SMAP.
     if err & 0x04 == 0 && addr < arch::paging::USER_END {
-        return if err & 0x10 != 0 { Msg::FaultUserExec } else { Msg::FaultUserAccess };
+        return if err & 0x10 != 0 { FaultReason::UserExec } else { FaultReason::UserAccess };
     }
     if err & 0x10 != 0 {
-        Msg::FaultExec
+        FaultReason::ExecNx
     } else if err & 0x02 != 0 {
-        Msg::FaultWrite
+        FaultReason::WriteReadonly
     } else {
-        Msg::FaultOther
+        FaultReason::Other
     }
 }
 
@@ -250,7 +303,7 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
     if f.cs & 3 == 3 && !matches!(f.vector, 2 | 8 | 18) {
         let address = (f.vector == 14).then(|| {
             let addr = arch::read_fault_address();
-            (addr, crate::selftest::reason_code(fault_reason(f.vector, f.error, addr)))
+            (addr, fault_reason(f.vector, f.error, addr).code())
         });
         crate::process::user_fault(f.vector, f.rip, address);
     }
@@ -264,7 +317,7 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         use crate::event::{Event, EventId, Key, Severity};
         let mut ev = Event::new(EventId::CpuException, Severity::Fatal).with(Key::Vector, f.vector).addr(Key::Rip, f.rip);
         if let Some((addr, reason)) = fault {
-            ev = ev.addr(Key::Address, addr).with(Key::Reason, crate::selftest::reason_code(reason));
+            ev = ev.addr(Key::Address, addr).with(Key::Reason, reason.code());
         }
         ev.emit();
     }
@@ -306,15 +359,15 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         }
     };
     say(Color::Normal, format_args!(""));
-    say(Color::Red, format_args!("{} {}: {} ***", t(Msg::CpuException), f.vector, name));
-    say(Color::Normal, format_args!("RIP={:#018x}  CS={:#x}  RFLAGS={:#x}  {}={:#x}", f.rip, f.cs, f.rflags, t(Msg::ErrorCode), f.error));
+    say(Color::Red, format_args!("*** CPU EXCEPTION {}: {} ***", f.vector, name));
+    say(Color::Normal, format_args!("RIP={:#018x}  CS={:#x}  RFLAGS={:#x}  error code={:#x}", f.rip, f.cs, f.rflags, f.error));
     say(Color::Normal, format_args!("RSP={:#018x}  RBP={:#018x}", f.rsp, f.rbp));
     say(Color::Normal, format_args!("RAX={:#018x}  RBX={:#018x}  RCX={:#018x}", f.rax, f.rbx, f.rcx));
     say(Color::Normal, format_args!("RDX={:#018x}  RSI={:#018x}  RDI={:#018x}", f.rdx, f.rsi, f.rdi));
     if let Some((addr, reason)) = fault {
-        say(Color::Normal, format_args!("{} {:#018x}", t(Msg::PageFaultAddr), addr));
-        say(Color::Yellow, format_args!("{}", t(reason)));
+        say(Color::Normal, format_args!("Address that caused the page fault (CR2): {:#018x}", addr));
+        say(Color::Yellow, format_args!("{}", reason.text()));
     }
-    say(Color::Normal, format_args!("{}", t(Msg::Halted)));
+    say(Color::Normal, format_args!("{}", HALTED));
     arch::halt()
 }

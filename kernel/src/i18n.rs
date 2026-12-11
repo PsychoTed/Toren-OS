@@ -12,8 +12,12 @@
 //! New language: add a variant to `Lang`, a field to the macro and a text per
 //! message. The compiler lists exactly which ones are missing.
 //!
-//! The table lives in the kernel only while the shell does (ADR-0006); it moves
-//! to user mode with the shell in v0.5, where Fluent can handle plurals.
+//! The table holds the shell's texts and lives in the kernel only while the
+//! shell does (ADR-0006); it moves to user mode with the shell, where Fluent
+//! can handle plurals. The kernel's own messages (the panic screen, fault
+//! causes, fatal boot errors) are not in it: they are English with stable
+//! codes (`panic::FaultReason`), so a panic never depends on the table and
+//! nothing in the kernel needs it once the shell has left.
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -89,7 +93,6 @@ messages! {
     Tagline { en: "Own kernel in Rust", sv: "Egen kärna i Rust" }
     Motd { en: "Impossible is just another problem to be solved.", sv: "Omöjligt är bara ännu ett problem att lösa." }
     TypeHelp { en: "Type 'help' for commands.", sv: "Skriv 'help' för kommandon." }
-    BaseRevUnsupported { en: "The bootloader does not support Limine protocol base revision 3", sv: "Bootladdaren stöder inte Limine-protokollets basrevision 3" }
 
     // ---- Shell ----
     HelpTitle { en: "Commands", sv: "Kommandon" }
@@ -356,20 +359,6 @@ messages! {
     SelftestNotBuilt { en: "This kernel has no self-tests built in (a release build). They run in every test build: make test, or build with --features selftest.", sv: "Den här kärnan har inga självtester inbyggda (en release-byggnad). De körs i varje testbygge: make test, eller bygg med --features selftest." }
 
     FaultAlias { en: "(write through the HHDM alias of kernel code: physical W^X)", sv: "(skrivning via HHDM-aliaset till kärnkoden: fysisk W^X)" }
-    FaultGuardStack { en: "Cause: stack guard page hit (stack overflow)", sv: "Orsak: stackens skyddssida (stackspill)" }
-    FaultGuardHeap { en: "Cause: heap guard page hit", sv: "Orsak: heapens skyddssida" }
-    FaultNull { en: "Cause: null pointer", sv: "Orsak: nollpekare" }
-    FaultNotMapped { en: "Cause: address is not mapped", sv: "Orsak: adressen är inte mappad" }
-    FaultWrite { en: "Cause: write to read-only page (W^X / write protection)", sv: "Orsak: skrivning till skrivskyddad sida (W^X / skrivskydd)" }
-    FaultExec { en: "Cause: tried to run memory that may not be run (NX / W^X)", sv: "Orsak: försök att köra minne som inte får köras (NX / W^X)" }
-    FaultOther { en: "Cause: protection violation", sv: "Orsak: skyddsbrott" }
-    FaultUserAccess { en: "Cause: the kernel touched user memory directly (SMAP)", sv: "Orsak: kärnan rörde användarminne direkt (SMAP)" }
-    FaultUserExec { en: "Cause: the kernel tried to run user memory (SMEP)", sv: "Orsak: kärnan försökte köra användarminne (SMEP)" }
 
     // ---- Errors ----
-    KernelPanic { en: "*** KERNEL PANIC ***", sv: "*** KÄRNPANIK ***" }
-    CpuException { en: "*** CPU EXCEPTION", sv: "*** CPU-UNDANTAG" }
-    ErrorCode { en: "error code", sv: "felkod" }
-    PageFaultAddr { en: "Address that caused the page fault (CR2):", sv: "Adress som orsakade sidfelet (CR2):" }
-    Halted { en: "The system has been halted. Restart the machine.", sv: "Systemet har stoppats. Starta om maskinen." }
 }
