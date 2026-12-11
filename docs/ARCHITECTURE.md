@@ -249,6 +249,9 @@ page tables → `mm::frame`, and heap → page tables → `mm::frame`. `audit` a
 without the page table lock. TLB shootdown occurs after the page table lock is released but before `unmap`
 returns, and waits on the other cores, which respond even while spinning on a lock. A core
 auditing (`audit`) with the lock held responds when the audit is done.
+Capabilities (0.5): a process's table → the capability arena; neither is held while allocating
+(arena chunks are allocated before, freed objects and chunks dropped after), and revocation releases
+the arena lock every 64 nodes.
 The event log and console are acquired last and hold no other locks. The scheduler's lock is never acquired
 simultaneously with any other lock: with it held no others are acquired, and voluntary thread switches with a lock
 held are halted (above), so it cannot be acquired while another is held either.

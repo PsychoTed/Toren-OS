@@ -18,6 +18,7 @@ extern crate alloc;
 
 mod acpi;
 mod arch;
+mod cap;
 mod console;
 mod cpu;
 mod event;

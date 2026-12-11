@@ -10,10 +10,13 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 2;
+pub const ABI_MINOR: u64 = 3;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
+pub const INVALID_HANDLE: u64 = 1;
+pub const CAP_DENIED: u64 = 2;
+pub const CAP_REVOKED: u64 = 3;
 pub const NO_MEMORY: u64 = 4;
 pub const INVALID_ARGUMENT: u64 = 5;
 pub const NOT_SUPPORTED: u64 = 9;
@@ -30,6 +33,11 @@ pub const SYS_THREAD_CREATE: u64 = 6;
 pub const SYS_CLOCK_GET: u64 = 7;
 pub const SYS_THREAD_EXIT: u64 = 8;
 pub const SYS_THREAD_SET_BASE: u64 = 9;
+pub const SYS_CAP_DERIVE: u64 = 10;
+pub const SYS_CAP_REVOKE: u64 = 11;
+pub const SYS_CAP_CLOSE: u64 = 12;
+pub const SYS_CAP_INFO: u64 = 13;
+pub const SYS_ENDPOINT_CREATE: u64 = 14;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -73,6 +81,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         },
         SYS_THREAD_EXIT => crate::process::exit_thread(),
         SYS_THREAD_SET_BASE => thread_set_base(args[0], args[1]),
+        SYS_CAP_DERIVE..=SYS_ENDPOINT_CREATE => caps(nr, args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -124,6 +133,60 @@ fn thread_set_base(which: u64, value: u64) -> (u64, u64) {
     }
     crate::sched::set_current_tls(which == 1, value);
     (OK, 0)
+}
+
+fn cap_error(e: crate::cap::CapError) -> (u64, u64) {
+    use crate::cap::CapError;
+    let code = match e {
+        CapError::InvalidHandle => INVALID_HANDLE,
+        CapError::Denied => CAP_DENIED,
+        CapError::Revoked => CAP_REVOKED,
+        CapError::NoMemory => NO_MEMORY,
+        CapError::InvalidArgument => INVALID_ARGUMENT,
+    };
+    (code, 0)
+}
+
+/// A handle argument: handles are 32 bits, a register with any of the
+/// upper bits set is no handle.
+fn handle_arg(v: u64) -> Result<u32, crate::cap::CapError> {
+    u32::try_from(v).map_err(|_| crate::cap::CapError::InvalidHandle)
+}
+
+/// A rights or flags argument: unknown bits (also above bit 31) are refused.
+fn bits_arg(v: u64) -> Result<u32, crate::cap::CapError> {
+    u32::try_from(v).map_err(|_| crate::cap::CapError::InvalidArgument)
+}
+
+/// Syscalls 10-14: the capability table (0.5, ADR-0023).
+///
+/// * `cap_derive(handle, rights, flags)` → new handle with fewer or equal
+///   rights.
+/// * `cap_revoke(handle)` → number of capabilities freed below it (needs
+///   `REVOKE`).
+/// * `cap_close(handle)` → 0.
+/// * `cap_info(handle)` → `rights | flags << 32 | kind << 40`.
+/// * `endpoint_create()` → handle to a new endpoint with send, receive,
+///   grant and revoke, transferable.
+fn caps(nr: u64, args: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{flags, rights, Endpoint, Object};
+    let Some(p) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let t = p.caps();
+    let r = (|| match nr {
+        SYS_CAP_DERIVE => t.derive(handle_arg(args[0])?, bits_arg(args[1])?, bits_arg(args[2])?).map(u64::from),
+        SYS_CAP_REVOKE => t.revoke(handle_arg(args[0])?).map(|n| n as u64),
+        SYS_CAP_CLOSE => t.close(handle_arg(args[0])?).map(|()| 0),
+        SYS_CAP_INFO => t.info(handle_arg(args[0])?).map(|i| u64::from(i.rights) | u64::from(i.flags) << 32 | (i.kind as u64) << 40),
+        _ => {
+            let e = crate::mm::tryarc::TryArc::new(Endpoint::new()).map_err(|_| crate::cap::CapError::NoMemory)?;
+            let all = rights::SEND | rights::RECEIVE | rights::GRANT | rights::REVOKE;
+            t.insert_root(Object::Endpoint(e), all, flags::TRANSFERABLE).map(u64::from)
+        }
+    })();
+    match r {
+        Ok(v) => (OK, v),
+        Err(e) => cap_error(e),
+    }
 }
 
 /// Sidorna `[addr, addr + len)`, om intervallet är sidjusterat, inte tomt

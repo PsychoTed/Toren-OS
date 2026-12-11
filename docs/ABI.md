@@ -116,14 +116,14 @@ events cross the boundary to user mode (0.4 and 0.5). JSON form:
 
 Addresses are strings in hex, since JSON numbers above 2^53 lose precision in many languages.
 
-## Syscalls in ABI v0 (v0.4)
+## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.2 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.3 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -134,8 +134,20 @@ never a fault in the kernel.
 | 8 | `thread_exit` | Terminates the calling thread; if it was the last one, the process exits with code 0 |
 | 9 | `thread_set_base` | `which` (0 = FS, 1 = GS), `value` (in the user half, 0 is fine) → 0. The calling thread's base for `fs:`/`gs:` addressing (TLS). Another `which` or a value in the kernel half returns `INVALID_ARGUMENT` and changes nothing. A new thread starts at 0. The FSGSBASE instructions are off (DOS-029), so this is the only way (ADR-0017 requirement 6) |
 
-v0.5 adds `cap_derive`, `cap_revoke`, `cap_close`, `cap_info`, `ipc_call`, `ipc_recv`,
-`ipc_reply`, `notify_signal`, `notify_wait`.
+| 10 | `cap_derive` | `handle`, `rights`, `flags` → new handle. `rights` must be a subset of the handle's (`CAP_DENIED` otherwise); `TRANSFERABLE` may be dropped but not added, `ONCE` may be added but not dropped (`CAP_DENIED`). Unknown bits, also above bit 31: `INVALID_ARGUMENT`. Full table, empty budget, depth 64 reached or no kernel memory: `NO_MEMORY`. The new capability is charged to the caller (creator pays) |
+| 11 | `cap_revoke` | `handle` (needs `REVOKE`) → number of capabilities freed. Frees every capability derived from it, in any process, but not the handle itself. When the call returns, none of them works (`CAP_REVOKED`) and nothing can be derived below the handle while it runs |
+| 12 | `cap_close` | `handle` → 0. Releases the handle (also a revoked one). The capabilities derived from it stay and move up to its parent, so a revocation further up still reaches them |
+| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint |
+| 14 | `endpoint_create` | → handle to a new endpoint with `SEND`, `RECEIVE`, `GRANT` and `REVOKE`, `TRANSFERABLE`. Uses the endpoint operations of 0.5 step 2 |
+
+Handles are 32 bits: bits 0–15 index the process's table (255 entries, 0 is never valid), bits
+16–31 are the entry's generation, so a closed handle never reaches a later capability. A handle
+argument with any of the upper 32 bits set gives `INVALID_HANDLE`. Rights: read 0, write 1,
+execute 2, map 3, grant 4, revoke 5, send 6, receive 7. Flags: transferable 0, once 1. Each process
+may have at most 255 capabilities it created alive at the same time; all of a process's handles are
+closed when its last thread ends ([ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)).
+
+Still to come in v0.5: `ipc_call`, `ipc_recv`, `ipc_reply`, `notify_signal`, `notify_wait`.
 
 ## Process startup
 

@@ -22,7 +22,7 @@ const CODE: u64 = 0x40_0000;
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
     // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
-    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.2,
+    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.3,
     // och avslutar med 42 (1 vid fel).
     ".global toren_ut_exit42_start",
     "toren_ut_exit42_start:",
@@ -44,7 +44,7 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 2",
+    "cmp rdx, 3",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",
@@ -404,6 +404,103 @@ unsafe extern "C" {
     static toren_ut_gsfault_end: u8;
     static toren_ut_linux_start: u8;
     static toren_ut_linux_end: u8;
+}
+
+// caps: the capability syscalls (10-14) from ring 3, including misuse.
+// Exits 42 if every step gives the expected answer, else 20 + the step.
+// Leaves 255 capabilities open on purpose: the kernel must close them when
+// the process ends.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_caps_start",
+    "toren_ut_caps_start:",
+    "mov r15d, 21",
+    // 21: endpoint_create -> h (r12).
+    "mov eax, 14", "syscall", "test rax, rax", "jnz 7f", "mov r12, rdx", "inc r15d",
+    // 22: cap_info(h) = SEND|RECEIVE|GRANT|REVOKE, TRANSFERABLE, kind 1.
+    "mov eax, 13", "mov rdi, r12", "syscall", "test rax, rax", "jnz 7f",
+    "movabs rax, 0x101000000F0", "cmp rdx, rax", "jne 7f", "inc r15d",
+    // 23: cap_derive(h, SEND, 0) -> c (r13).
+    "mov eax, 10", "mov rdi, r12", "mov esi, 0x40", "xor edx, edx", "syscall", "test rax, rax", "jnz 7f",
+    "mov r13, rdx", "inc r15d",
+    // 24: a right c does not have: CAP_DENIED.
+    "mov eax, 10", "mov rdi, r13", "mov esi, 0x80", "xor edx, edx", "syscall", "cmp rax, 2", "jne 7f", "inc r15d",
+    // 25: adding TRANSFERABLE: CAP_DENIED.
+    "mov eax, 10", "mov rdi, r13", "mov esi, 0x40", "mov edx, 1", "syscall", "cmp rax, 2", "jne 7f", "inc r15d",
+    // 26: an unknown right (bit 8): INVALID_ARGUMENT.
+    "mov eax, 10", "mov rdi, r12", "mov esi, 0x100", "xor edx, edx", "syscall", "cmp rax, 5", "jne 7f", "inc r15d",
+    // 27: rights with bit 32 set: INVALID_ARGUMENT.
+    "mov eax, 10", "mov rdi, r12", "movabs rsi, 0x100000040", "xor edx, edx", "syscall", "cmp rax, 5", "jne 7f", "inc r15d",
+    // 28: an unknown flag (bit 2): INVALID_ARGUMENT.
+    "mov eax, 10", "mov rdi, r12", "mov esi, 0x40", "mov edx, 4", "syscall", "cmp rax, 5", "jne 7f", "inc r15d",
+    // 29: handle 0: INVALID_HANDLE.
+    "mov eax, 13", "xor edi, edi", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 30: h with bit 32 set: INVALID_HANDLE.
+    "mov eax, 13", "mov rdi, r12", "bts rdi, 32", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 31: h with another slot generation: INVALID_HANDLE.
+    "mov eax, 13", "mov rdi, r12", "xor edi, 0x10000", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 32: cap_revoke(c) without REVOKE: CAP_DENIED.
+    "mov eax, 11", "mov rdi, r13", "syscall", "cmp rax, 2", "jne 7f", "inc r15d",
+    // 33: cap_revoke(h) frees one capability (c).
+    "mov eax, 11", "mov rdi, r12", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 1", "jne 7f", "inc r15d",
+    // 34: c is revoked: CAP_REVOKED, also for derive.
+    "mov eax, 13", "mov rdi, r13", "syscall", "cmp rax, 3", "jne 7f",
+    "mov eax, 10", "mov rdi, r13", "mov esi, 0x40", "xor edx, edx", "syscall", "cmp rax, 3", "jne 7f", "inc r15d",
+    // 35: cap_close(c), then c is gone: INVALID_HANDLE.
+    "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 13", "mov rdi, r13", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
+    // 36: syscall 15 does not exist: NOT_SUPPORTED.
+    "mov eax, 15", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
+    // 37: endpoints until NO_MEMORY: exactly 254 more (budget 255).
+    "xor r14d, r14d",
+    "2:", "mov eax, 14", "syscall", "test rax, rax", "jnz 3f", "inc r14d", "cmp r14d, 1000", "jb 2b", "jmp 7f",
+    "3:", "cmp rax, 4", "jne 7f", "cmp r14d, 254", "jne 7f", "inc r15d",
+    // 38: closing h gives its budget back: one more works.
+    "mov eax, 12", "mov rdi, r12", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 14", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 14", "syscall", "cmp rax, 4", "jne 7f",
+    "mov r15d, 42",
+    "7:",
+    "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_caps_end",
+    "toren_ut_caps_end:",
+    ".text",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    static toren_ut_caps_start: u8;
+    static toren_ut_caps_end: u8;
+}
+
+/// Capabilities from ring 3 (0.5 step 1): every syscall answers as
+/// docs/ABI.md says, misuse gives the right error and nothing else, and the
+/// 255 capabilities the program leaves open are freed when it ends (no
+/// node, endpoint or budget left behind).
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_caps() -> bool {
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let (nodes, endpoints) = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_caps_start, &toren_ut_caps_end) };
+    // The process is still held here: its capabilities must go when its
+    // last thread ends, not when the last reference to it does.
+    let Some(p) = run("user-caps", code, None) else { return false };
+    let got = p.wait(10_000);
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    let ok = got == Some(ExitStatus::Exited(42)) && after == (nodes, endpoints);
+    if !ok {
+        crate::test::line(format_args!("user_caps got={:?} nodes={}->{} endpoints={}->{}", got, nodes, after.0, endpoints, after.1));
+    }
+    drop(p);
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_caps() -> bool {
+    true
 }
 
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
