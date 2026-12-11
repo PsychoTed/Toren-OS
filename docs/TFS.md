@@ -189,6 +189,29 @@ BLAKE3 checksums, so an offline change is found as damage, never returned. Its n
 in the encrypted volume record. The gain is small on hardware with AES instructions (the checksum,
 not the cipher, sets the speed), larger without them (about 80-90 MB/s per core for AES in software).
 * **Key hierarchy:** see [CRYPTO.md](CRYPTO.md). Changing password re-wraps a key, not the disk.
+* **Key slots (format v0.13, layout in TFS\_FORMAT.md "Key area").** The key area sits outside the
+tree, in both key slot regions, so every key is available before the first tree block is read
+(mounting walks every subtree). Up to 8 slots each wrap the random master key: the 256-bit
+recovery key (always at least one slot; the last one cannot be removed), key files (256-bit keys kept
+off the disk) and passwords through Argon2id. The master key seals the key table, which holds a
+random key per generation for the pool tree and for each volume; the master key never seals a
+block. A pool with a key area counts as encrypted whatever its superblocks say, since they carry
+no MAC yet. Argon2id default 1 GiB, 3 passes, 4 lanes (cryptsetup's LUKS2 memory; about 3.3 s on one
+2.1 GHz core, measured 2026-12-11); floor 64 MiB and 3 passes (RFC 9106's second recommendation)
+for small devices. Slots for TPM + PIN, FIDO2 and ML-KEM come later; each slot has room for an
+ML-KEM-1024 ciphertext.
+* **Password policy: the user chooses (John, 2026-12-11).** Like GrapheneOS, the user decides how
+strong the protection is, and the system is honest about what each choice gives. The default at
+installation is a strong passphrase (the system can suggest 4-5 random words). A weaker password is
+allowed, but only after a clear warning that a stolen disk can then be cracked. A key file or TPM +
+PIN can be added. The recovery key is always 256 bits. What this means, precisely: protection of a
+stolen disk equals the weakest slot the user kept, and only the default gives strong protection.
+The library does not judge password strength; the installer and the settings program carry the
+default and the warning.
+* **Old key areas still open.** Removing a slot or changing a password rewrites both copies, but an
+earlier disk image, a backup of the area, or flash cells the drive has not yet erased still open with
+the old secret. A suspected leak of a password therefore calls for a new master key (re-encryption),
+not only a new slot. Rotating the master key is not built yet.
 * **Key rotation and re-encryption in the background:** new `key\_gen` is used for all new writes (CoW makes
 it natural), a background job rewrites the rest. Old generations are deleted only once no blocks
 use them.
@@ -348,8 +371,9 @@ instead of one lookup per chunk.
 uses, because the allocator is rebuilt by walking all trees and their child pointers sit in sealed
 nodes. A volume that stays locked while the pool is mounted (Vault Lock, CRYPTO.md) therefore needs
 its used blocks recorded somewhere readable with the pool key alone (for example a per-volume
-extent list) before it can be built. (b) Where keys come from: key slots, master key and wrapped
-volume keys are the next step. Requirement (John, 2026-12-11): no classical asymmetric
+extent list) before it can be built. (b) Where keys come from: key slots, the master key and the
+key table exist since format v0.13 ("Other security", "Key slots"); wiring them into `Fs` (the system
+volume never unencrypted, a key generation per volume) is the next step. Requirement (John, 2026-12-11): no classical asymmetric
 cryptography (RSA, ECC) protects a key slot; any asymmetric wrapping (TPM, network unlock, backup)
 uses ML-KEM (CNSA 2.0); password slots use a memory-hard KDF (Argon2id). **Requirement (external
 review, 2026-12-11):** a disk image bypasses login lockouts and delays, and Argon2id only makes each
@@ -359,10 +383,11 @@ a strong secret (such as the 256-bit recovery key) or on a separate key that is 
 image (TPM, FIDO2, key file). The reason: resistance to offline guessing equals that of the weakest
 slot. A strong normal unlock does not help if the same volume key can also be unlocked with a
 weaker recovery secret; an attacker simply attacks that slot. Since mounting walks every
-subtree, volume keys must be available before the pool tree is read (stored outside the tree,
-derived from the master key, or a two-phase mount). (c) Superblock MAC (`mac\_alg`, HMAC-SHA-384): today a forged or
+subtree, volume keys must be available before the pool tree is read: solved in v0.13 by keeping
+them in the key table outside the tree. (c) Superblock MAC (`mac\_alg`, HMAC-SHA-384): today a forged or
 downgraded superblock is never used by a reader with keys, but the code that decides whether a pool
-is encrypted must not rely on the superblock's feature bits alone; the key slots will say so.
+is encrypted must not rely on the superblock's feature bits alone. Since v0.13 the key area says
+so: a pool with one is locked even if its superblocks claim otherwise.
 * Snapshot removal cost (format v0.8): removing a snapshot reads every node of it and of the next
 newer tree that is newer than the previous snapshot, because nothing on disk records which blocks a
 snapshot alone holds. ZFS keeps per-snapshot dead lists for this. Measure with large volumes before

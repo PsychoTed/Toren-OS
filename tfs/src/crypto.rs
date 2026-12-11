@@ -51,6 +51,10 @@ impl BlockKey {
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Self {
         Self(bytes)
     }
+
+    pub(crate) fn bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
 }
 
 impl Drop for BlockKey {
@@ -254,6 +258,10 @@ impl Crypt {
 
     pub(crate) fn ring_mut(&mut self) -> &mut KeyRing {
         &mut self.ring
+    }
+
+    pub(crate) fn entropy_mut(&mut self) -> &mut dyn Entropy {
+        &mut *self.entropy
     }
 
     /// Starts a transaction: draws a new salt and resets the nonce counter. Called before the

@@ -1,6 +1,6 @@
 # TFS disk format v0
 
-Status: **draft, not frozen** (format version 0.9). Describes exact what `tfs/src/format/`
+Status: **draft, not frozen** (format version 0.13). Describes exact what `tfs/src/format/`
 encodes and decodes today. Code and this document are changed in the same commit, and the tests in
 `tfs/tests/format.rs` lock every field position against the tables below. The design and rationales
 are stated in [TFS.md](TFS.md), the cryptography in [CRYPTO.md](CRYPTO.md).
@@ -9,10 +9,11 @@ Why a dedicated document: invariant D3 in [SECURITY\_MODEL.md](SECURITY_MODEL.md
 format that `tfs-recovery` and others can read without Toren OS. TFS.md explains *why*, this
 document states *exact how* bytes are laid out, and becomes the frozen specification for v1.
 
-**What exists in v0.10:** label, superblock, block pointer, the order for creating, mounting
+**What exists in v0.13:** label, superblock, block pointer, the order for creating, mounting
 and committing, tree nodes with values in the leaf or in data blocks, subtrees, volumes, files, directories,
-snapshots, space accounting, block encryption, and rules for free space, with fields for compression from the
-start. **Not yet:** contents of key slots (where keys come from), superblock MAC, compression. What does not exist is explicitly marked as reserved.
+snapshots, space accounting, block encryption, key slots with the master key and key table, and rules for
+free space, with fields for compression from the start. **Not yet:** superblock MAC, compression, key slots
+for TPM, FIDO2 or ML-KEM. What does not exist is explicitly marked as reserved.
 
 ## General
 
@@ -52,8 +53,8 @@ match the calculated layout (`GeometryMismatch`), so that a changed layout is ne
 The copies reside at opposite ends of the device, so that a damaged region at the beginning (e.g. an overwritten
 partition table) or end does not destroy both.
 
-**Key slots:** reserved region, written as zeroes in v0. The format is defined when encryption is
-built and is then protected by an incompat feature flag.
+**Key slots:** zero in an unencrypted pool. In an encrypted pool made with key slots, each copy
+holds the key area (format v0.13, see "Key area").
 
 ## Label
 
@@ -595,8 +596,9 @@ Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reaso
   little-endian. The block's place in the tree is bound by its parent: the pointer, with tag and
   checksum, sits in an authenticated parent block, up to the root.
 * **Keys:** the pool's own tree uses the pool key; a subtree uses the key assigned to its owner
-  (the object number of the subtree's key, i.e. the volume). Where keys come from (key slots,
-  master key, wrapped volume keys) is not defined yet: the key slot areas stay zero.
+  (the object number of the subtree's key, i.e. the volume). The keys come from the key table in
+  the key area (v0.13, "Key area"). The library can also mount with a key ring the caller
+  supplies; such a pool has no key area.
 * **Mounting:** a copy is whole when its checksum matches and its tag authenticates; otherwise the
   other copy is tried and the bad one repaired. When no copy is whole, damage (checksum) is handled
   as in an unencrypted pool (older transaction), but an authentication failure stops the mount
@@ -605,6 +607,62 @@ Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reaso
   authenticated root, and a superblock without `INCOMPAT\_ENCRYPTION` is never used by a reader
   with keys, but a genuine old superblock can be replayed; detecting that needs trusted state outside
   the disk (TFS.md, "Preconditions").
+
+## Key area
+
+Format v0.13. One copy in each key slot region (16 blocks, 65,536 bytes); copy A at block 1, copy B
+at block N − 17. Both copies hold the same contents except the `copy` byte and the checksum. Design
+and limits in TFS.md ("Key slots"), the key hierarchy in CRYPTO.md.
+
+|Offset|Size|Field|Rule|
+|-|-|-|-|
+|0|8|magic|`TFS-KEYS`|
+|8|2|`version`|1|
+|10|1|`copy`|0 = A, 1 = B; must match the region|
+|11|5|reserved|0|
+|16|16|`pool\_uuid`|the label's pool UUID|
+|32|8|`seq`|≥ 1; each write adds 1|
+|40|4|`entries`|1..=937 key table entries|
+|44|4|`next\_gen`|> `entries`; the next key generation to hand out (generations are never reused)|
+|48|12|`table\_nonce`|random per write|
+|60|4036|reserved|0|
+|4096|8 × 2048|slots|see below|
+|20480|`entries` × 48 + 16|key table|sealed, then its 16-byte tag; the rest up to the checksum is 0|
+|65488|48|checksum|SHA-384 over bytes 0..65488|
+
+**Slot** (2,048 bytes; an empty slot is all zero):
+
+|Offset|Size|Field|Rule|
+|-|-|-|-|
+|0|1|`kind`|0 empty, 1 recovery key, 2 password, 3 key file|
+|1|3|reserved|0|
+|4|4|`m\_kib`|password: Argon2id memory, 65,536..=4,194,304 KiB; otherwise 0|
+|8|4|`t`|password: passes, 3..=64; otherwise 0|
+|12|4|`p`|password: lanes, 1..=16; otherwise 0|
+|16|32|`salt`|random|
+|48|12|`nonce`|random|
+|60|4|reserved|0|
+|64|48|wrapped master key|32-byte ciphertext and 16-byte tag|
+|112|1936|reserved|0 (room for an ML-KEM-1024 ciphertext, 1,568 bytes)|
+
+**Key table entry** (48 bytes, before sealing): `key\_gen` (u32, ≥ 1, < `next\_gen`, unique) ‖
+`flags` (u32: bit 0 = pool key, others 0) ‖ `owner` (u64, 0 for a pool key) ‖ key (32 bytes). At
+least one entry is a pool key; the pool writes with its newest pool key, an owner with its newest
+generation.
+
+* **Slot key:** recovery key and key file: `HKDF-SHA-384(salt = salt, ikm = secret, info =
+  "TFS-slot-v1" ‖ pool UUID)`. Password: `Argon2id v1.3(password, salt, m_kib, t, p)`, 32 bytes.
+* **Slot sealing:** AES-256-GCM-SIV over the master key, nonce `nonce`, associated data
+  `"TFS-SLT1"` ‖ pool UUID ‖ slot index (u8) ‖ slot bytes 0..48 (kind, parameters, salt).
+* **Table key:** `HKDF-SHA-384(salt = none, ikm = master key, info = "TFS-table-v1" ‖ pool
+  UUID)`. The table is sealed with AES-256-GCM-SIV, nonce `table\_nonce`, associated data
+  `"TFS-TBL1"` ‖ `version` (u16) ‖ pool UUID ‖ `seq` (u64) ‖ `entries` (u32) ‖ `next\_gen` (u32).
+* **Rules:** every pool with a key area has at least one recovery slot. A reader checks magic,
+  checksum, version, copy, pool UUID, reserved bytes, counts and slots before it tries a secret, and
+  takes the valid copy with the higher `seq` (A on a tie). A secret is tried only against slots of its
+  own kind. A pool with a key area is encrypted whatever its superblocks say.
+* **Writing:** the whole area with `seq` + 1, copy A, flush, copy B, flush. A new key generation is
+  used only after both copies are written.
 
 ## Building for the kernel (`no\_std`)
 
@@ -631,6 +689,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.10|Encryption: `enc\_alg` 1 = AES-256-GCM-SIV, feature `INCOMPAT\_ENCRYPTION`, `key\_gen` unique per pool and never 0 when encrypted, subkey, nonce and associated data defined (crypto step 1)|
 |0.11|Block checksums: `cksum\_alg` 2 = BLAKE3 for all new blocks (256 bits in `cksum` + `tag` when unencrypted, 128 when encrypted); SHA-384 (1) stays readable; label and superblock keep SHA-384. A copy whose checksum is right but whose tag is not counts as bad and the other copy is tried|
 |0.12|Volumes with encryption off: in an encrypted pool, a subtree root held by an encrypted leaf may be unencrypted; every other child follows its parent's encryption (crypto step 2)|
+|0.13|Key area in the key slot regions: 8 slots wrapping a random master key (recovery key, key file, Argon2id password), a key table of generations sealed under the master key; a pool with a key area is encrypted (crypto step 3)|
 
 
 
