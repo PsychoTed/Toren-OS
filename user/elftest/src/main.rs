@@ -4,7 +4,8 @@
 //! startup block in `rdi`, initialized data, zeroed `.bss`, read-only data,
 //! and the arguments. Started by `pair` it finds a capability named `test`
 //! and becomes the server (RECEIVE) or the client (SEND + GRANT) of a short
-//! IPC exchange that also passes a notification capability.
+//! IPC exchange that also passes a notification capability and a shared
+//! memory object (writable for the client, read-only for the server).
 //!
 //! Output goes through `debug_write`; the exit code is 0 on success and a
 //! check number otherwise, so the self-test can name what failed. Kept free
@@ -24,6 +25,19 @@ const SYS_IPC_REPLY: u64 = 17;
 const SYS_NOTIFY_CREATE: u64 = 18;
 const SYS_NOTIFY_SIGNAL: u64 = 19;
 const SYS_NOTIFY_WAIT: u64 = 20;
+const SYS_MEM_CREATE: u64 = 21;
+const SYS_MEM_MAP_OBJECT: u64 = 22;
+const SYS_MEM_UNMAP: u64 = 5;
+const SYS_CAP_DERIVE: u64 = 10;
+const SYS_ABI_VERSION: u64 = 0;
+
+const RIGHT_READ: u64 = 1 << 0;
+const RIGHT_MAP: u64 = 1 << 3;
+const MAP_WRITE: u64 = 1;
+const CAP_DENIED: u64 = 2;
+/// Where the shared buffer is mapped (client and server).
+const SHARED: u64 = 0x1000_0000;
+const SHARED_PAGES: u64 = 2;
 
 const RIGHT_GRANT: u64 = 1 << 4;
 const RIGHT_SEND: u64 = 1 << 6;
@@ -104,7 +118,7 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     let block = unsafe { core::slice::from_raw_parts(startup, size) };
     let abi = u64::from(u32_at(block, 8)) | u64::from(u32_at(block, 12)) << 32;
     let (caps, args_len, args_off) = (u32_at(block, 16) as usize, u32_at(block, 20) as usize, u32_at(block, 24) as usize);
-    if abi != 6 || caps > 16 || args_off != 32 + caps * 32 || args_off + args_len != size || u32_at(block, 28) != 0 {
+    if abi != syscall(SYS_ABI_VERSION, 0, 0, 0).1 || caps > 16 || args_off != 32 + caps * 32 || args_off + args_len != size || u32_at(block, 28) != 0 {
         fail(4, b"startup fields");
     }
     let args = &block[args_off..];
@@ -171,6 +185,35 @@ fn server(ep: u64) -> ! {
             fail(20, b"server recv");
         }
         let n = m.len as usize;
+        if m.cap_count == 1 && &buf[..n] == b"mem" {
+            // A memory object: map it read-only, check the client's
+            // pattern, and make sure it cannot be mapped writable.
+            let h = u64::from(m.caps[0]);
+            if syscall(SYS_MEM_MAP_OBJECT, h, SHARED, 0) != (0, SHARED_PAGES) {
+                fail(23, b"server map");
+            }
+            if syscall(SYS_MEM_MAP_OBJECT, h, SHARED + 0x10_0000, MAP_WRITE).0 != CAP_DENIED {
+                fail(24, b"server map writable");
+            }
+            // SAFETY: mapped read-only just above, `SHARED_PAGES` pages.
+            let mem = unsafe { core::slice::from_raw_parts(SHARED as *const u8, (SHARED_PAGES * 4096) as usize) };
+            let mut sum = 0u32;
+            for (i, &b) in mem.iter().enumerate() {
+                if b != (i % 251) as u8 {
+                    fail(25, b"server pattern");
+                }
+                sum = sum.wrapping_add(u32::from(b));
+            }
+            if syscall(SYS_MEM_UNMAP, SHARED, SHARED_PAGES * 4096, 0) != (0, SHARED_PAGES) {
+                fail(26, b"server unmap");
+            }
+            buf[..4].copy_from_slice(&sum.to_le_bytes());
+            let mut r = Msg::new(&mut buf, 4);
+            if syscall(SYS_IPC_REPLY, token, &mut r as *mut Msg as u64, 0).0 != 0 {
+                fail(22, b"server reply");
+            }
+            continue;
+        }
         if m.cap_count == 1 {
             let (st, _) = syscall(SYS_NOTIFY_SIGNAL, u64::from(m.caps[0]), 2, 0);
             if st != 0 {
@@ -226,6 +269,31 @@ fn client(ep: u64) -> ! {
     let (st, bits) = syscall(SYS_NOTIFY_WAIT, n, NEVER, 0);
     if st != 0 || bits != 2 {
         fail(34, b"notify wait");
+    }
+    // Share a memory object: map it writable, fill it, pass a read-only
+    // copy of the capability; the server sums what it sees.
+    let (st, mem) = syscall(SYS_MEM_CREATE, SHARED_PAGES, 0, 0);
+    if st != 0 || syscall(SYS_MEM_MAP_OBJECT, mem, SHARED, MAP_WRITE) != (0, SHARED_PAGES) {
+        fail(36, b"mem create/map");
+    }
+    // SAFETY: mapped writable just above, `SHARED_PAGES` pages.
+    let shared = unsafe { core::slice::from_raw_parts_mut(SHARED as *mut u8, (SHARED_PAGES * 4096) as usize) };
+    let mut sum = 0u32;
+    for (i, b) in shared.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+        sum = sum.wrapping_add(u32::from(*b));
+    }
+    let (st, ro) = syscall(SYS_CAP_DERIVE, mem, RIGHT_READ | RIGHT_MAP, 1);
+    if st != 0 {
+        fail(37, b"mem derive");
+    }
+    buf[..3].copy_from_slice(b"mem");
+    let mut m = Msg::new(&mut buf, 3);
+    m.caps[0] = ro as u32;
+    m.cap_count = 1;
+    let (st, _) = syscall(SYS_IPC_CALL, ep, &mut m as *mut Msg as u64, NEVER);
+    if st != 0 || m.len != 4 || u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != sum {
+        fail(38, b"mem exchange");
     }
     buf[..3].copy_from_slice(b"bye");
     let mut m = Msg::new(&mut buf, 3);

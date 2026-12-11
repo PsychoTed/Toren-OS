@@ -1,6 +1,6 @@
 # IPC: communication between processes and services
 
-Status: synchronous endpoints (0.5 step 2) and notifications (0.5 step 3) implemented (syscalls 15–20 in [ABI.md](ABI.md), `kernel/src/ipc.rs`); shared memory follows (implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)). In a microkernel, IPC is what determines whether
+Status: synchronous endpoints (0.5 step 2) and notifications (0.5 step 3) implemented (syscalls 15–20 in [ABI.md](ABI.md), `kernel/src/ipc.rs`); shared memory objects since ABI 0.7 (`mem_create`, `mem_map_object`, [ABI.md](ABI.md)); implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md). In a microkernel, IPC is what determines whether
 the system is fast or sluggish, so the form shall be decided before the first service is written.
 
 ## Three mechanisms

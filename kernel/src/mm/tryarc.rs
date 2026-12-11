@@ -51,6 +51,11 @@ impl<T> TryArc<T> {
         Some(TryArc { ptr: NonNull::from(alloc::boxed::Box::leak(b)) })
     }
 
+    /// Do `a` and `b` point to the same value?
+    pub fn ptr_eq(a: &TryArc<T>, b: &TryArc<T>) -> bool {
+        a.ptr == b.ptr
+    }
+
     fn inner(&self) -> &Inner<T> {
         // SAFETY: the allocation lives as long as any `TryArc` to it, and
         // `self` is one.
