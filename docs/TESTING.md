@@ -163,11 +163,13 @@ speed or security to meet the target: no `opt-level = "z"` and no code that beco
 slower just to become smaller. The budget is a tripwire forcing a justification, not
 a goal in itself. Exceeding the soft limit is acceptable when the growth is justified in CHANGELOG.
 When the hard limit is reached, a documented revision of the budget is proposed instead of shrinking the
-code. First time: 0.4 step 3 reached 256 KiB, and John decided soft 300, hard 384 KiB.
+code. First time: 0.4 step 3 reached 256 KiB, and John decided soft 300, hard 384 KiB. Second time: 0.5
+(memory objects) reached 304 KiB, and John decided soft 400, hard 512 KiB: the limits are there to keep the
+kernel lean, not to stop needed work.
 
 | Metric | What | Limits in 0.3 |
 |---|---|---|
-| `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 300, hard 384 (0.3: 230/256) |
+| `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 400, hard 512 (0.4: 300/384, 0.3: 230/256) |
 | `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Same per section: code, constants, initialized data, zeroed data | measured |
 | `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | hard 1,370 |
 | `heap_kib` | The heap's size at rest (included in `ram_used_kib`) | measured |

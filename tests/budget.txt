@@ -35,7 +35,10 @@
 # `selftest`. Everything here is measured on the release kernel (no test code,
 # the one that ships); the self-test kernel is measured for information only
 # (docs/TESTING.md, "Two kernels"). Limits unchanged.
-kernel_kib           316    300    384
+# 0.5 memory objects (decided by John 2026-12-11): the release kernel reached
+# 304 KiB with the program loader and shared memory; revised to soft 400, hard
+# 512 KiB. The limits keep the kernel lean, they do not block needed work.
+kernel_kib           316    400    512
 text_kib             181    -      -
 rodata_kib           72     -      -
 data_kib             15     -      -
