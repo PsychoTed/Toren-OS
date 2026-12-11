@@ -63,3 +63,6 @@ out ram_per_thread_b "$(field "$four" "per_thread" ram_bytes)"
 out irq_latency_avg "$(field "$LOGS/selftest-bios.log" "irq_latency_us" avg)"
 out irq_latency_max "$(field "$LOGS/selftest-bios.log" "irq_latency_us" max)"
 out kernel_selftest_kib "$kernel_selftest_kib"
+# IPC round trip between two user processes, mean ns (0.5 step 5).
+out ipc_same_cpu_ns "$(field "$LOGS/selftest-bios.log" "ipc_roundtrip_ns" same_cpu)"
+out ipc_cross_cpu_ns "$(field "$LOGS/selftest-bios.log" "ipc_roundtrip_ns" cross_cpu)"

@@ -174,6 +174,7 @@ code. First time: 0.4 step 3 reached 256 KiB, and John decided soft 300, hard 38
 | `ram_per_cpu_kib` | Extra RAM per core: (4 cores − 1 core) / 3 | measured |
 | `ram_per_thread_b` | RAM per kernel thread, with 16 sleeping threads | measured |
 | `irq_latency` | Time from when the timer fires until the handler runs (average, maximum), self-test kernel | informational only |
+| `ipc_roundtrip` | Mean IPC round trip between two user processes, 1000 calls, same core and across cores (`TEST: ipc_roundtrip_ns`); a failed measurement fails `selftest` cases | informational only |
 | `kernel_selftest_kib` | The self-test kernel's image (never shipped; see "Two kernels") | informational only |
 
 The value after the self-test is also logged (`when=after_selftest`). There it is visible that the heap grows to just over

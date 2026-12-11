@@ -676,6 +676,85 @@ pub fn test_user_ipc() -> bool {
     true
 }
 
+// ipcbench (0.5 step 5): the client half of a round-trip measurement against
+// `ipcsrv` above. 1000 calls of 8 bytes, timed with `clock_get` around the
+// loop; then "q" ends the server. Exits with the mean round trip in ns
+// (call + receive + reply + return to the caller, two address-space
+// switches), or 0xFFFFFFFF if any call failed.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_ipcbench_start",
+    "toren_ut_ipcbench_start:",
+    "mov r12, rdi",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov rax, 0x10000100", "mov [0x10000000], rax", "mov dword ptr [0x1000000c], 64",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "mov rbx, rdx",
+    "xor r13d, r13d",
+    "2:",
+    "mov dword ptr [0x10000008], 8", "mov [0x10000100], r13",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
+    "lea rax, [r13 + 1]", "cmp [0x10000100], rax", "jne 7f",
+    "inc r13d", "cmp r13d, 1000", "jb 2b",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "sub rdx, rbx", "mov rbx, rdx",
+    // "q": the server ends with the call open, so this call gets PEER_DEAD.
+    "mov dword ptr [0x10000008], 1", "mov byte ptr [0x10000100], 0x71",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    "mov rax, rbx", "xor edx, edx", "mov ecx, 1000", "div rcx",
+    "mov ecx, 0xFFFFFFFE", "cmp rax, rcx", "cmova rax, rcx",
+    "mov edi, eax", "mov eax, 1", "syscall", "ud2",
+    "7:", "mov edi, 0xFFFFFFFF", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipcbench_end",
+    "toren_ut_ipcbench_end:",
+    ".text",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    static toren_ut_ipcbench_start: u8;
+    static toren_ut_ipcbench_end: u8;
+}
+
+/// Mean IPC round trip between two user processes, in ns: the server on
+/// `server_cpu`, the client on `client_cpu` (0.5 step 5, measurement only).
+/// `None` if a call failed, a process did not end as expected, or it took
+/// longer than 10 s.
+#[cfg(target_arch = "x86_64")]
+pub fn ipc_roundtrip_ns(server_cpu: usize, client_cpu: usize) -> Option<u32> {
+    use crate::cap::{Endpoint, Object, rights};
+    let ep = Endpoint::create()?;
+    let seg = |code: &'static [u8]| Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
+    let give = |r: u32| {
+        let ep = ep.clone();
+        move |p: &process::Process| p.caps().insert_root(Object::Endpoint(ep.clone()), r, 0).map(u64::from).map_err(|_| process::SpawnError::NoMemory)
+    };
+    // The kernel holds a send capability until both processes exist: else
+    // the server could reach `ipc_recv` before the client's capability does
+    // and get PEER_DEAD (no sender). Dropping it lets the server end with
+    // PEER_DEAD if the client never starts.
+    let kernel_side = crate::cap::Table::new().ok()?;
+    kernel_side.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).ok()?;
+    // SAFETY: symbols from the global_asm blocks above.
+    let (srv, cli) = unsafe { (bytes(&toren_ut_ipcsrv_start, &toren_ut_ipcsrv_end), bytes(&toren_ut_ipcbench_start, &toren_ut_ipcbench_end)) };
+    let s = process::spawn_with("ipc-bench-srv", process::Personality::Native, &[seg(srv)], CODE, Some(server_cpu), &give(rights::RECEIVE)).ok()?;
+    let c = process::spawn_with("ipc-bench-cli", process::Personality::Native, &[seg(cli)], CODE, Some(client_cpu), &give(rights::SEND));
+    drop(kernel_side);
+    drop(ep);
+    let Ok(c) = c else {
+        let _ = s.wait(10_000);
+        return None;
+    };
+    match (c.wait(10_000), s.wait(10_000)) {
+        (Some(ExitStatus::Exited(ns)), Some(ExitStatus::Exited(42))) if ns != u32::MAX => Some(ns),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn ipc_roundtrip_ns(_: usize, _: usize) -> Option<u32> {
+    None
+}
+
 /// Bytes från `start` till `end` (symboler i `.rodata` ovan).
 #[cfg(target_arch = "x86_64")]
 fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {

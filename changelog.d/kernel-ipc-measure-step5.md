@@ -1,0 +1,4 @@
+### IPC round-trip measurement (0.5 step 5)
+- `test=selftest` now measures the IPC round trip between two user processes after the self-tests: a client (`ipcbench`) makes 1000 calls of 8 bytes to the `ipcsrv` server and times the loop with `clock_get`, once with both on one core and once across two. Printed as `TEST: ipc_roundtrip_ns same_cpu=… cross_cpu=…` and in the `make test` summary (information only; a failed measurement fails the case, and it runs inside the leak check).
+- In QEMU TCG: ~70–130 µs on one core, ~180–340 µs across two. Far from the IPC.md target (a few µs): there is no fast path yet and TCG is slow; noted in IPC.md. This measurement found DOS-039 (across cores a call took a whole 10 ms tick).
+- The kernel holds a send capability while it spawns the two processes, so the server never sees PEER_DEAD before the client exists (the race fixed in `user_ipc` in DOS-039).
