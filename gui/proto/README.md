@@ -44,8 +44,9 @@ with NoEvent. The other rejection codes are Malformed (1), Session (2),
 and PixelTransportUnavailable (4). NoEvent is 3. A Submit without an
 attachment receives PixelTransportUnavailable. The demo checks the pixels in
 two submissions using the same memory object, closing its mapping before
-sending Released and offering a new DrawNext. It does not display frames or
-poll for runtime input.
+sending Released. On subsequent polls, the demo reports Discarded because
+it has no display backend, then issues one DrawNext according to its own
+scheduling policy. The shared session does not schedule frames on release.
 
 For an automated boot test, run `make iso` followed by
 `python3 user/check-gui-control.py build/toren-x86_64.iso`. The client checks

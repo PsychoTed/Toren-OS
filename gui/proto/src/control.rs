@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Initial GUI session for a dedicated client endpoint.
 
-use crate::{ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Rejection};
+use crate::{ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, Rejection};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Startup {
@@ -9,6 +9,18 @@ enum Startup {
     Configure,
     DrawNext,
     Ready,
+}
+
+/// A validated request. The caller owns pixel transport and event scheduling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Request {
+    Reply(CompositorMessage),
+    Poll,
+    Submit {
+        frame: u64,
+        buffer: u64,
+        damage: Damage,
+    },
 }
 
 /// One session on a dedicated endpoint. The generation is assigned by the
@@ -32,7 +44,7 @@ impl Session {
 
     /// Check the application request without advancing session state. The
     /// caller commits the reply only after successfully delivering it.
-    pub fn reply(&self, request: Option<ClientMessage>) -> CompositorMessage {
+    pub fn route(&self, request: Option<ClientMessage>) -> Request {
         let event = match request {
             None => CompositorEvent::Rejected(Rejection::Malformed),
             Some(request) if request.generation != self.generation => {
@@ -46,14 +58,29 @@ impl Session {
                 },
                 (Startup::DrawNext, ClientEvent::NextEvent) => CompositorEvent::DrawNext,
                 (Startup::Ready, ClientEvent::NextEvent) => {
-                    CompositorEvent::Rejected(Rejection::NoEvent)
+                    return Request::Poll;
                 }
-                (Startup::Ready, ClientEvent::Submit { .. }) => {
-                    CompositorEvent::Rejected(Rejection::PixelTransportUnavailable)
+                (
+                    Startup::Ready,
+                    ClientEvent::Submit {
+                        frame,
+                        buffer,
+                        damage,
+                    },
+                ) => {
+                    return Request::Submit {
+                        frame,
+                        buffer,
+                        damage,
+                    };
                 }
                 _ => CompositorEvent::Rejected(Rejection::Session),
             },
         };
+        Request::Reply(self.response(event))
+    }
+
+    pub fn response(&self, event: CompositorEvent) -> CompositorMessage {
         CompositorMessage {
             generation: self.generation,
             event,
@@ -65,7 +92,6 @@ impl Session {
             (Startup::WaitingForConnect, CompositorEvent::Connected) => Startup::Configure,
             (Startup::Configure, CompositorEvent::Configure { .. }) => Startup::DrawNext,
             (Startup::DrawNext, CompositorEvent::DrawNext) => Startup::Ready,
-            (Startup::Ready, CompositorEvent::Released { .. }) => Startup::DrawNext,
             (state, _) => state,
         };
     }
