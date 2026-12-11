@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Initial control-only session for a dedicated client endpoint.
+//! Initial GUI session for a dedicated client endpoint.
 
 use crate::{ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Rejection};
 
@@ -65,6 +65,7 @@ impl Session {
             (Startup::WaitingForConnect, CompositorEvent::Connected) => Startup::Configure,
             (Startup::Configure, CompositorEvent::Configure { .. }) => Startup::DrawNext,
             (Startup::DrawNext, CompositorEvent::DrawNext) => Startup::Ready,
+            (Startup::Ready, CompositorEvent::Released { .. }) => Startup::DrawNext,
             (state, _) => state,
         };
     }

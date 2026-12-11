@@ -7,7 +7,9 @@ mod sys;
 pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
-pub use sys::{enter, mem_map, mem_unmap, thread_create, thread_exit, thread_set_base};
+pub use sys::{
+    enter, mem_map, mem_map_object, mem_unmap, thread_create, thread_exit, thread_set_base,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -172,4 +174,9 @@ pub fn debug_write(text: &str) -> Result<u64, Error> {
 
 pub fn clock_get() -> Result<u64, Error> {
     call(7, [0; 6])
+}
+
+/// Allocate a shared memory object backed by zeroed pages.
+pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
+    OwnedHandle::from_result(call(21, [pages, 0, 0, 0, 0, 0]))
 }

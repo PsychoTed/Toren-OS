@@ -6,9 +6,18 @@
 fn main() {}
 
 #[cfg(target_os = "none")]
+#[path = "../../gui-control-pixels.rs"]
+mod pixels;
+
+#[cfg(target_os = "none")]
 mod target {
-    use libtoren::{Deadline, Endpoint, Error, Message, debug_write, startup::Startup};
-    use toren_gui_proto::{ClientMessage, MAX_ENCODED, control::Session};
+    use super::pixels::{DAMAGE, Pixels};
+    use libtoren::{
+        Deadline, Endpoint, Error, Handle, Message, debug_write, rights, startup::Startup,
+    };
+    use toren_gui_proto::{
+        ClientEvent, ClientMessage, CompositorEvent, MAX_ENCODED, Rejection, control::Session,
+    };
 
     libtoren::entry!(run);
 
@@ -36,9 +45,36 @@ mod target {
                 }
                 Err(error) => return Err(error),
             };
-            let response = session.reply(ClientMessage::read_ipc(&request).ok());
+            let decoded = ClientMessage::read_with_attachment(&request).ok();
+            let mut response = session.reply(decoded.map(|(message, _)| message));
+            let copied = match decoded {
+                Some((
+                    ClientMessage {
+                        event: ClientEvent::Submit { frame, damage, .. },
+                        ..
+                    },
+                    Some(handle),
+                )) if response.event
+                    == CompositorEvent::Rejected(Rejection::PixelTransportUnavailable) =>
+                {
+                    if damage == DAMAGE {
+                        copy_and_check(handle, frame)
+                    } else {
+                        Ok(false)
+                    }
+                    .map(|valid| Some((frame, valid)))
+                }
+                _ => Ok(None),
+            };
             for handle in request.caps() {
                 let _ = handle.close();
+            }
+            if let Some((frame, valid)) = copied? {
+                response.event = if valid {
+                    CompositorEvent::Released { frame }
+                } else {
+                    CompositorEvent::Rejected(Rejection::Malformed)
+                };
             }
             let mut reply = Message::new(&mut storage)?;
             response
@@ -58,5 +94,22 @@ mod target {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    fn copy_and_check(handle: Handle, frame: u64) -> Result<bool, Error> {
+        let Ok(info) = handle.info() else {
+            return Ok(false);
+        };
+        if info.kind != 3 || info.rights != rights::READ | rights::MAP {
+            return Ok(false);
+        }
+        // SAFETY: The static single-threaded server reserves this address
+        // range for one mapping, and closes it before accepting another.
+        let Ok(pixels) = (unsafe { Pixels::map(handle, false) }) else {
+            return Ok(false);
+        };
+        let valid = pixels.check(frame);
+        pixels.close()?;
+        Ok(valid)
     }
 }

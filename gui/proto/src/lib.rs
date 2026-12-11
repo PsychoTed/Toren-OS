@@ -101,7 +101,7 @@ impl ClientMessage {
                         generation,
                         frame,
                         buffer,
-                        0, // Reserved memory-object attachment.
+                        0, // Memory object, when attached, occupies IPC slot zero.
                         pair(damage.x, damage.y),
                         pair(damage.width, damage.height),
                         0,
@@ -160,6 +160,35 @@ impl ClientMessage {
 
     pub fn write_ipc(self, message: &mut libtoren::Message<'_>) -> Result<(), DecodeError> {
         write_ipc(message, |out| self.encode(out))
+    }
+
+    /// Submit a frame with one memory object in IPC attachment slot zero.
+    pub fn write_shared_submit(
+        self,
+        message: &mut libtoren::Message<'_>,
+        memory: libtoren::Handle,
+    ) -> Result<(), DecodeError> {
+        if !matches!(self.event, ClientEvent::Submit { .. }) || message.caps().next().is_some() {
+            return Err(DecodeError::Value);
+        }
+        self.write_ipc(message)?;
+        message.push_cap(memory).map_err(|_| DecodeError::Value)
+    }
+
+    /// Decode a client request and admit exactly one attachment on Submit only.
+    /// The receiver must validate the capability kind and rights before mapping it.
+    pub fn read_with_attachment(
+        message: &libtoren::Message<'_>,
+    ) -> Result<(Self, Option<libtoren::Handle>), DecodeError> {
+        let request = Self::decode(message.bytes())?;
+        let mut caps = message.caps();
+        let memory = caps.next();
+        if memory.is_some()
+            && (!matches!(request.event, ClientEvent::Submit { .. }) || caps.next().is_some())
+        {
+            return Err(DecodeError::Value);
+        }
+        Ok((request, memory))
     }
 
     pub fn read_ipc(message: &libtoren::Message<'_>) -> Result<Self, DecodeError> {

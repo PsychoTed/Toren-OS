@@ -120,3 +120,20 @@ pub fn thread_exit() -> ! {
 pub unsafe fn thread_set_base(which: u64, value: u64) -> Result<(), Error> {
     invoke(9, [which, value, 0, 0, 0, 0]).map(|_| ())
 }
+
+/// Map a shared memory object and return the mapped page count.
+///
+/// # Safety
+/// The caller must reserve the entire possible mapping range at `address` for
+/// this mapping. Shared pages may change externally and must not be accessed
+/// through Rust references.
+pub unsafe fn mem_map_object(
+    handle: crate::Handle,
+    address: u64,
+    writable: bool,
+) -> Result<u64, Error> {
+    invoke(
+        22,
+        [handle.raw().into(), address, u64::from(writable), 0, 0, 0],
+    )
+}
