@@ -22,12 +22,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub const MAX_CPUS: usize = crate::sync::MAX_CPUS;
 
 /// Räknare för avbrott per kärna (`irq`).
-pub const IRQ_KINDS: [&str; 5] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious"];
+pub const IRQ_KINDS: [&str; 6] = ["timer", "keyboard", "com1", "tlb_ipi", "spurious", "resched_ipi"];
 pub const IRQ_TIMER: usize = 0;
 pub const IRQ_KEYBOARD: usize = 1;
 pub const IRQ_COM1: usize = 2;
 pub const IRQ_TLB: usize = 3;
 pub const IRQ_SPURIOUS: usize = 4;
+pub const IRQ_RESCHED: usize = 5;
 
 #[repr(C)]
 pub struct PerCpu {
@@ -119,6 +120,18 @@ pub fn count_irq(kind: usize) {
 
 pub fn online_count() -> usize {
     ONLINE.load(Ordering::Acquire) as usize
+}
+
+/// Make core `cpu` reschedule now instead of at its next timer tick (a
+/// thread it may run became ready while it was idle). Not for this core,
+/// and only for a core that is online. Takes no lock.
+pub fn kick(cpu: usize) {
+    if cpu == cpu_index() || !PERCPU.get(cpu).is_some_and(|p| p.online.load(Ordering::Acquire)) {
+        return;
+    }
+    if let Some(info) = crate::cpu::info(cpu) {
+        apic::send_ipi(info.hw_id as u32, super::irq::VEC_RESCHED);
+    }
 }
 
 /// Kärnor som är igång: (index, avbrott per slag i `IRQ_KINDS`). Identitet

@@ -261,6 +261,7 @@ messages! {
     TestCaps { en: "Capabilities: rights only shrink, revocation reaches all descendants, budget, no leaks", sv: "Capabilities: rättigheter krymper bara, återkallning når alla ättlingar, budget, inga läckor" }
     TestCapsSmp { en: "Capabilities: derive and revoke on several cores at once", sv: "Capabilities: härled och återkalla på flera kärnor samtidigt" }
     TestCapList { en: "cap list: kind, rights, flags, depth, origin; transfer, revocation", sv: "cap list: sort, rättigheter, flaggor, djup, ursprung; överföring, återkallelse" }
+    TestWakeIpi { en: "A thread woken on an idle core runs at once (reschedule IPI), not at the next tick", sv: "En tråd som väcks på en ledig kärna kör direkt (IPI), inte vid nästa tick" }
     TestUserCaps { en: "User mode: capability syscalls, misuse refused, cleaned up at exit", sv: "Användarläge: capability-anrop, missbruk nekas, städas vid avslut" }
     TestIpc { en: "IPC: call, receive, reply, capability transfer, timeouts, PEER_DEAD", sv: "IPC: anrop, mottagning, svar, överföring av capabilities, tidsgränser, PEER_DEAD" }
     TestUserIpc { en: "User mode: a client and a server talk over an endpoint", sv: "Användarläge: en klient och en server pratar via en endpoint" }

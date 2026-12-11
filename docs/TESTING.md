@@ -51,7 +51,7 @@ of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `test=selftest` runs all self-tests (60 total, including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
+- `test=selftest` runs all self-tests (61 total, including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
   kernel memory, writing to own code, executing on the stack, invalid instruction, SSE, x87 and the

@@ -86,7 +86,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
 ||`run \[program]`, `start`|starts a built-in user-mode program (`hello`, `ticker`) as a new process|
 ||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|
-||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown)|
+||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown, reschedule IPI)|
 ||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
 ||`log`, `dmesg`|the event log (structured events with stable IDs)|
 ||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `run`, `irq`, `log`: machine-readable output (`run --json` waits for the program and returns its exit status and output)|

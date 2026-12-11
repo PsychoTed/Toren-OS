@@ -81,6 +81,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "tlb_shootdown", name: Msg::TestTlb, run: test_tlb },
     Test { id: "shootdown_stall", name: Msg::TestShootdownStall, run: arch::smp::stall_check },
     Test { id: "pinned_fairness", name: Msg::TestPinnedFairness, run: test_pinned_fairness },
+    Test { id: "wake_ipi", name: Msg::TestWakeIpi, run: test_wake_ipi },
     Test { id: "paging_smp", name: Msg::TestPagingSmp, run: test_paging_smp },
     Test { id: "slab", name: Msg::TestSlab, run: test_slab },
     Test { id: "reclaim", name: Msg::TestReclaim, run: test_reclaim },
@@ -1032,6 +1033,73 @@ fn test_timer() -> bool {
 /// Uppställning: först en bunden tråd per kärna som sover en stund (så den
 /// hamnar tidigt i tabellen), sedan lika många obundna snurrande trådar som
 /// kärnor. När de bundna vaknar ska alla ha kört inom 2 s.
+/// A thread woken on an idle core runs at once, not at that core's next
+/// timer tick (reschedule IPI). Rounds of: a thread pinned to core 1
+/// blocks, one pinned to core 0 wakes it; the median wake-to-run time must
+/// be under 2 ms (a tick is 10 ms: without the IPI the median is ~5 ms),
+/// and the wakes must have gone through reschedule IPIs.
+#[cfg(feature = "selftest")]
+fn test_wake_ipi() -> bool {
+    use crate::sched;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    const ROUNDS: usize = 21;
+    static TARGET: AtomicU64 = AtomicU64::new(0);
+    static WOKEN_AT: AtomicU64 = AtomicU64::new(0);
+    static ROUND: AtomicU64 = AtomicU64::new(0);
+    static LATENCY: [AtomicU64; ROUNDS] = [const { AtomicU64::new(u64::MAX) }; ROUNDS];
+    if arch::smp::online_count() < 2 {
+        return true;
+    }
+    let threads = sched::list().len();
+    TARGET.store(0, Ordering::SeqCst);
+    WOKEN_AT.store(0, Ordering::SeqCst);
+    ROUND.store(0, Ordering::SeqCst);
+    for l in &LATENCY {
+        l.store(u64::MAX, Ordering::SeqCst);
+    }
+    let ipis = || arch::smp::cpus().map(|(_, n)| n[arch::smp::IRQ_RESCHED]).sum::<u64>();
+    let ipis_before = ipis();
+    let deadline = sched::deadline_after_ms(5000);
+    let mut ok = sched::spawn_on(1, "test-wake-target", move || {
+        TARGET.store(sched::current_id(), Ordering::SeqCst);
+        while (ROUND.load(Ordering::SeqCst) as usize) < ROUNDS && crate::time::ticks() < deadline {
+            sched::block(deadline);
+            let t0 = WOKEN_AT.swap(0, Ordering::SeqCst);
+            if t0 != 0 {
+                let r = ROUND.load(Ordering::SeqCst) as usize;
+                LATENCY[r].store(arch::monotonic_ns().saturating_sub(t0), Ordering::SeqCst);
+                ROUND.store(r as u64 + 1, Ordering::SeqCst);
+            }
+        }
+    })
+    .is_ok();
+    ok &= sched::spawn_on(0, "test-wake-waker", move || {
+        while TARGET.load(Ordering::SeqCst) == 0 && crate::time::ticks() < deadline {
+            crate::time::sleep_ms(1);
+        }
+        for r in 0..ROUNDS as u64 {
+            // Give the target time to block again (its core is then idle).
+            crate::time::sleep_ms(2);
+            WOKEN_AT.store(arch::monotonic_ns(), Ordering::SeqCst);
+            sched::wake(TARGET.load(Ordering::SeqCst));
+            while ROUND.load(Ordering::SeqCst) == r && crate::time::ticks() < deadline {
+                crate::time::sleep_ms(1);
+            }
+        }
+    })
+    .is_ok();
+    ok &= sched::wait_threads(threads, 8000);
+    let mut lat: [u64; ROUNDS] = core::array::from_fn(|i| LATENCY[i].load(Ordering::SeqCst));
+    lat.sort_unstable();
+    let (median, max) = (lat[ROUNDS / 2], lat[ROUNDS - 1]);
+    let sent = ipis() - ipis_before;
+    let good = ok && max != u64::MAX && median < 2_000_000 && sent >= ROUNDS as u64 / 2;
+    if !good {
+        crate::test::line(format_args!("wake_ipi median_us={} max_us={} resched_ipis={}", median / 1000, max / 1000, sent));
+    }
+    good
+}
+
 #[cfg(feature = "selftest")]
 fn test_pinned_fairness() -> bool {
     use crate::sched;

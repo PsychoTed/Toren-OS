@@ -637,9 +637,16 @@ pub fn test_user_ipc() -> bool {
         };
         // SAFETY: symbols from the global_asm above.
         let (srv, cli) = unsafe { (bytes(&toren_ut_ipcsrv_start, &toren_ut_ipcsrv_end), bytes(&toren_ut_ipccli_start, &toren_ut_ipccli_end)) };
+        // The kernel holds a send capability until the client exists: else
+        // the server can reach `ipc_recv` first and get PEER_DEAD (no sender
+        // yet). Since wake-ups use an IPI the server starts on another core
+        // at once, and the race showed up (server and client exit 22).
+        let starting = crate::cap::Table::new().ok().filter(|t| t.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).is_ok());
         let s = process::spawn_with("user-ipcsrv", process::Personality::Native, &[seg(srv)], CODE, None, &give(rights::RECEIVE));
         let c = process::spawn_with("user-ipccli", process::Personality::Native, &[seg(cli)], CODE, None, &give(rights::SEND));
-        if let (Ok(s), Ok(c)) = (s, c) {
+        let held = starting.is_some();
+        drop(starting);
+        if let (true, Ok(s), Ok(c)) = (held, s, c) {
             got = (c.wait(10_000), s.wait(10_000));
         }
         // A thread blocked in `ipc_recv` while another ends the process.

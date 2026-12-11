@@ -83,6 +83,17 @@ pub fn send_ipi_all_but_self(vector: u8) {
     lapic_write(LAPIC_ICR_LOW, (0b11 << 18) | (1 << 14) | vector as u32);
 }
 
+/// Send interrupt `vector` to the core with Local APIC ID `apic_id` (fixed
+/// delivery, physical destination). Waits for an earlier IPI to be
+/// delivered first, as `send_ipi_all_but_self` does.
+pub fn send_ipi(apic_id: u32, vector: u8) {
+    while lapic_read(LAPIC_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+    lapic_write(LAPIC_ICR_HIGH, apic_id << 24);
+    lapic_write(LAPIC_ICR_LOW, (1 << 14) | vector as u32);
+}
+
 /// Skicka ett NMI till kärnan med Local APIC-ID `apic_id` (panik: stoppa
 /// övriga kärnor). Ett NMI kommer fram även med avbrott avstängda. Väntar
 /// en begränsad tid på att ett tidigare IPI levererats, och tar inga lås.

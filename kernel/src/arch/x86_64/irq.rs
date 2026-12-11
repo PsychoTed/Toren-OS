@@ -12,6 +12,9 @@ pub const VEC_KEYBOARD: u8 = 33;
 pub const VEC_COM1: u8 = 36;
 /// IPI: glöm mappningar ur TLB (se `smp::tlb_shootdown`).
 pub const VEC_TLB: u8 = 0xF0;
+/// IPI: a thread this core may run became ready while the core was idle
+/// (see `sched::wake`). The handler only reschedules.
+pub const VEC_RESCHED: u8 = 0xF1;
 pub const VEC_SPURIOUS: u8 = 0xFF;
 
 macro_rules! stub {
@@ -24,7 +27,7 @@ global_asm!(
     ".section .text",
     stub!(32), stub!(33), stub!(34), stub!(35), stub!(36), stub!(37), stub!(38), stub!(39),
     stub!(40), stub!(41), stub!(42), stub!(43), stub!(44), stub!(45), stub!(46), stub!(47),
-    stub!(240), stub!(255),
+    stub!(240), stub!(241), stub!(255),
     "irq_common:",
     // Från användarläge (CS på stacken har RPL 3): byt till kärnans GS-bas.
     // Hårdvaruavbrott kan inte komma i systemanropets fönster runt `swapgs`
@@ -57,13 +60,13 @@ global_asm!(
     "irq_table:",
     ".quad irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39",
     ".quad irq40, irq41, irq42, irq43, irq44, irq45, irq46, irq47",
-    ".quad irq240, irq255",
+    ".quad irq240, irq241, irq255",
     ".section .text",
     dispatch = sym dispatch,
 );
 
 unsafe extern "C" {
-    static irq_table: [u64; 18];
+    static irq_table: [u64; 19];
 }
 
 pub fn install() {
@@ -71,7 +74,8 @@ pub fn install() {
         idt::set_gate(32 + i as u8, unsafe { irq_table[i] }, 0);
     }
     idt::set_gate(VEC_TLB, unsafe { irq_table[16] }, 0);
-    idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[17] }, 0);
+    idt::set_gate(VEC_RESCHED, unsafe { irq_table[17] }, 0);
+    idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[18] }, 0);
 }
 
 extern "C" fn dispatch(vector: u64, cs: u64) {
@@ -100,6 +104,7 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
             count_irq(smp::IRQ_TLB);
             smp::poll()
         }
+        VEC_RESCHED => count_irq(smp::IRQ_RESCHED),
         // Falska avbrott (från APIC eller den avstängda gamla PIC:en): ingen EOI.
         VEC_SPURIOUS | 39 | 47 => {
             count_irq(smp::IRQ_SPURIOUS);
@@ -111,6 +116,8 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
     // Efter EOI, så att nästa timeravbrott kan komma i den tråd vi byter till.
     if vector as u8 == VEC_TIMER {
         crate::sched::on_timer();
+    } else if vector as u8 == VEC_RESCHED {
+        crate::sched::on_resched();
     }
     // Avbrottet kom i användarläge: har processen avslutats av en annan
     // tråd slutar den här tråden här (på sin kärnstack, efter EOI).

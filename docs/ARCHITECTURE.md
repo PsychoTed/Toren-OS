@@ -137,6 +137,10 @@ later reservation per period) and priority inheritance in 0.5, and high-resoluti
 and locked memory in 0.6. No work with interrupts disabled or under the scheduler's lock may have
 unbounded length. Latency is measured in worst case and jitter, not only average. What is built now must
 not lock the 100 Hz tick or the 10 ms resolution into any interface.
+* **Wake-up IPI (DOS-039):** `sched::wake` that makes a blocked thread ready sends a reschedule IPI
+(vector 0xF1) to an idle core that may run it (its pinned core, or any idle core), so the thread runs at
+once instead of at that core's next tick (up to 10 ms). A busy core takes it at its next tick, as before
+(round robin). Found by the IPC round-trip measurement: across cores a call took exactly one tick.
 * **TLB shootdown:** when a mapping is removed on one core, the others receive an IPI (vector 0xF0) and
 flush the address from their TLB before `unmap` returns. `unmap\_range` removes an entire range
 (at most 64 pages at a time) with a single shootdown and returns the pages only afterward; kernel stacks

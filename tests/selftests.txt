@@ -1,4 +1,4 @@
-60
+61
 # The exact number of self-tests in the self-test kernel (cargo feature
 # `selftest`). tests/run.sh fails every case on that kernel that reports
 # another number, so a self-test can never disappear without this file
