@@ -67,3 +67,22 @@ The `gui` GitHub Actions workflow runs the host tests, the SDL offscreen
 window test, formatting and lint checks, and freestanding builds for x86-64
 and AArch64. For a desktop smoke test, open the demo, use Tab and Enter,
 click a button, minimize and restore the window, and close it.
+
+## Desktop composition prototype
+
+Run the two-app SDL example with:
+
+```sh
+cargo run --locked --manifest-path gui/linux/Cargo.toml --example desktop
+```
+
+Click either app to focus it and bring it forward. Tab and Enter operate
+inside the focused app. Arrow keys move that app, including partially past
+the desktop edge. Right-drag also moves the app, while left click operates its
+controls. The terminal prints the app number for each action.
+Clicking the desktop clears keyboard focus.
+
+Both apps are local simulations in one SDL window. The compositor owns
+placement, clipping, stacking and input routing. The two apps supply pixel
+buffers using the existing toolkit. This example exercises composition
+before the Toren userspace process and IPC integration.
