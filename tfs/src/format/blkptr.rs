@@ -77,8 +77,28 @@ impl BlockAddr {
 /// Checksumalgoritm för ett block (`cksum_alg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumAlg {
-    /// SHA-384, de första 128 bitarna, över blockets lagrade byte.
+    /// SHA-384, de första 128 bitarna, över blockets lagrade byte. Read only since format
+    /// v0.11; new blocks get [`Blake3`](Self::Blake3).
     Sha384Trunc128 = 1,
+    /// BLAKE3 over the block's stored bytes (format v0.11, John 2026-12-11): a cryptographic
+    /// hash 3-12 times faster than SHA-384 per core. All 256 bits when the block is unencrypted
+    /// (`cksum` holds the first 128, `tag` the last 128), so a plain block's identity keeps full
+    /// collision resistance (Merkle integrity, future deduplication); the first 128 bits when it
+    /// is encrypted, where `tag` holds the AEAD tag that authenticates it.
+    Blake3 = 2,
+}
+
+impl ChecksumAlg {
+    /// The algorithm new blocks are written with.
+    pub const WRITE: Self = Self::Blake3;
+
+    /// The first 128 bits of the checksum of `data` with this algorithm (the `cksum` field).
+    pub fn digest(self, data: &[u8]) -> [u8; 16] {
+        match self {
+            Self::Sha384Trunc128 => super::checksum::sha384_trunc128(data),
+            Self::Blake3 => super::checksum::blake3_trunc128(data),
+        }
+    }
 }
 
 /// Encryption of a block (`enc_alg`). Values 2 and 3 are reserved (see the specification) and
@@ -208,6 +228,7 @@ impl BlockPtr {
         };
         let cksum_alg = match get_u8(b, OFF_CKSUM_ALG) {
             1 => ChecksumAlg::Sha384Trunc128,
+            2 => ChecksumAlg::Blake3,
             value => {
                 return Err(FormatError::UnknownAlgorithm {
                     field: "cksum_alg",
@@ -297,7 +318,8 @@ impl BlockPtr {
             if self.salt != [0; 24] {
                 return invalid("salt");
             }
-            if self.tag != [0; 16] {
+            // An unencrypted BLAKE3 block keeps the second half of its 256-bit checksum here.
+            if self.tag != [0; 16] && self.cksum_alg != ChecksumAlg::Blake3 {
                 return invalid("tag");
             }
         } else if self.key_gen == 0 {
@@ -305,6 +327,32 @@ impl BlockPtr {
             return invalid("key_gen");
         }
         Ok(())
+    }
+
+    /// Sets the checksum over the block's stored bytes (`psize` bytes; sealed bytes when
+    /// encrypted). For an unencrypted BLAKE3 block it fills `cksum` and `tag` with all 256 bits;
+    /// otherwise only `cksum`. Call after sealing, since sealing sets `tag`.
+    pub fn set_checksum(&mut self, data: &[u8]) {
+        match (self.cksum_alg, self.enc) {
+            (ChecksumAlg::Blake3, EncryptionAlg::None) => {
+                let h = super::checksum::blake3_256(data);
+                self.cksum.copy_from_slice(&h[..16]);
+                self.tag.copy_from_slice(&h[16..]);
+            }
+            (alg, _) => self.cksum = alg.digest(data),
+        }
+    }
+
+    /// Whether `data` (the block's stored bytes) matches the checksum, all of it: 256 bits for
+    /// an unencrypted BLAKE3 block (see [`set_checksum`](Self::set_checksum)).
+    pub fn checksum_matches(&self, data: &[u8]) -> bool {
+        match (self.cksum_alg, self.enc) {
+            (ChecksumAlg::Blake3, EncryptionAlg::None) => {
+                let h = super::checksum::blake3_256(data);
+                h[..16] == self.cksum && h[16..] == self.tag
+            }
+            (alg, _) => alg.digest(data) == self.cksum,
+        }
     }
 
     /// Antal block som en kopia upptar.

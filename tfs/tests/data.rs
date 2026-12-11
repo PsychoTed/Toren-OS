@@ -174,7 +174,9 @@ fn leaf_layout_matches_spec() {
     );
     assert!(p.addr1.is_none(), "data har en kopia");
     let d = &img[p.addr0.block as usize * BLOCK_SIZE..][..2 * BLOCK_SIZE];
-    assert_eq!(sha384_trunc128(&d[..5000]), p.cksum);
+    assert_eq!(p.cksum_alg, ChecksumAlg::Blake3);
+    let full = blake3_256(&d[..5000]);
+    assert_eq!((&full[..16], &full[16..]), (&p.cksum[..], &p.tag[..]));
     assert!(d[5000..].iter().all(|&x| x == 0), "utfyllnaden är nollor");
     assert!(b[e + 20 + BLKPTR_SIZE..].iter().all(|&x| x == 0));
 }

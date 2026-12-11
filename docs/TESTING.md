@@ -592,6 +592,18 @@ pool key used for subtrees, the salt drawn after writing, unknown features at cr
 encrypted, cannot be reached from outside: such a pointer can only sit in a leaf that already
 authenticated, so only a bug in the writer could put it there.
 
+**Block checksums** (format v0.11): known BLAKE3 and SHA-384 vectors, both `cksum\_alg` values
+encode and decode, an unencrypted BLAKE3 block keeps bits 128-255 in `tag` and both halves count
+(`tests/format.rs`, and a pointer with a wrong second half makes the mount rewind in `tests/tree.rs`),
+data blocks carry all 256 bits (`tests/data.rs`), a pointer with a
+SHA-384 checksum is still verified with SHA-384 (`tests/tree.rs`), and a sealed copy is repaired with
+its sealed bytes (`tests/crypto.rs`). Verified with 11 intentional bugs (only the first half checked on read or in the pointer
+check, 256 bits written over an encrypted block's tag, the tag rule for plain pointers off, SHA-384 for new blocks, the
+pointer's algorithm ignored on read, BLAKE3 not decoded, the wrong 128 bits, authentication failure
+treated as damage, repair with the opened bytes, no tag check on read); all fail a test. That a copy
+whose checksum is right but whose tag is not leads to the other copy cannot be shown: with a
+cryptographic checksum both copies would need the same forged bytes, which then fail alike.
+
 **Directories** (step 7c, `tfs/tests/dirs.rs`):
 
 - `dirs_match_model` (proptest): create files and directories, link, remove, rename (including over

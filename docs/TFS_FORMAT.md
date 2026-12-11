@@ -27,8 +27,11 @@ randomized inputs). There are thus never two different byte sequences for the sa
 * **Version rule during development:** major version 0 promises no compatibility. Every change of
 the format increments the minor version, and the code reads only its exact own version. From v1 the
 feature flags below apply instead.
-* **Checksums** are SHA-384 (RustCrypto `sha2`). They protect against corruption, not against attackers:
-whoever can write to the disk can recompute them. Authentication (MAC, AEAD) comes with encryption.
+* **Checksums:** the label and the superblock use full SHA-384 (RustCrypto `sha2`); block pointers use
+BLAKE3 (since v0.11; SHA-384 pointers stay readable): all 256 bits for an unencrypted block, the first
+128 for an encrypted one, whose `tag` field holds the AEAD tag. Checksums protect against
+corruption, not against attackers: whoever can write to the disk can recompute them. Authentication
+comes from the AEAD tag on encrypted blocks.
 
 ## Device layout
 
@@ -526,7 +529,7 @@ pointer**.
 |48|4|`key\_gen`|Key generation: unique in the pool, names the key the block is sealed with. 0 when unencrypted, never 0 when encrypted|
 |52|1|`enc\_alg`|0 = none, 1 = AES-256-GCM-SIV. Reserved: 2 AES-256-GCM, 3 XChaCha20-Poly1305|
 |53|1|`comp\_alg`|0 = none. Reserved: 1 LZ4, 2 zstd|
-|54|1|`cksum\_alg`|1 = SHA-384, first 128 bits. 0 is disallowed|
+|54|1|`cksum\_alg`|2 = BLAKE3 (written since v0.11): all 256 bits when unencrypted (`cksum` = bits 0-127, `tag` = bits 128-255), the first 128 bits when encrypted. 1 = SHA-384, first 128 bits (read only). 0 is disallowed|
 |55|1|`type`|1 = tree node (metadata), 2 = file data, 3 = subtree node (metadata)|
 |56|1|`level`|Level in the tree, 0 = leaf. File data always has 0|
 |57|1|`flags`|None defined, 0|
@@ -534,7 +537,7 @@ pointer**.
 |60|12|`nonce`|96-bit counter within the transaction. 0 when unencrypted|
 |72|24|`salt`|The transaction's 192-bit salt. 0 when unencrypted|
 |96|16|`cksum`|Checksum over the block's stored bytes (`psize` bytes), always|
-|112|16|`tag`|AEAD tag. 0 when unencrypted|
+|112|16|`tag`|AEAD tag when encrypted. Unencrypted: bits 128-255 of a BLAKE3 checksum, else 0|
 
 **Address** (16 bytes):
 
@@ -586,9 +589,10 @@ Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reaso
 * **Keys:** the pool's own tree uses the pool key; a subtree uses the key assigned to its owner
   (the object number of the subtree's key, i.e. the volume). Where keys come from (key slots,
   master key, wrapped volume keys) is not defined yet: the key slot areas stay zero.
-* **Mounting:** damage is found by the checksum and handled as in an unencrypted pool (other
-  copy, older transaction). A block with a correct checksum that fails authentication stops the
-  mount (wrong key or forgery); it never makes the pool fall back to an older transaction.
+* **Mounting:** a copy is whole when its checksum matches and its tag authenticates; otherwise the
+  other copy is tried and the bad one repaired. When no copy is whole, damage (checksum) is handled
+  as in an unencrypted pool (older transaction), but an authentication failure stops the mount
+  (wrong key or forgery); it never makes the pool fall back to an older transaction.
 * **Not authenticated yet:** the superblock (`mac\_alg` stays 0). Its root pointer leads to an
   authenticated root, and a superblock without `INCOMPAT\_ENCRYPTION` is never used by a reader
   with keys, but a genuine old superblock can be replayed (TFS.md, "Preconditions").
@@ -598,7 +602,8 @@ Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reaso
 `tfs` builds without `std` (`--no-default-features`). The kernel's target `x86\_64-unknown-none` lacks
 floating-point registers (soft-float), and `sha2` otherwise selects SIMD variants that cannot compile
 there. Add `--cfg sha2\_backend="soft" --cfg aes\_backend="soft" --cfg polyval\_backend="soft"` to
-`RUSTFLAGS`, as CI does (the AES and POLYVAL crates likewise pick SIMD code otherwise). TFS shall according to
+`RUSTFLAGS`, as CI does (the AES and POLYVAL crates likewise pick SIMD code otherwise). On bare-metal
+targets `blake3` is built with its `pure` feature (no C or assembly to cross-compile). TFS shall according to
 the microkernel's design run in user mode, where SIMD exists, so this applies only to the check build.
 
 ## Changes
@@ -615,6 +620,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.8|Snapshots: records `(vol, 3, sid)` and clones `(vol, 4, sid)` that share the volume's blocks; freeing by birth txg (step 8c)|
 |0.9|Volume space entry `(vol, 0, 0)`: blocks used by the volume and its snapshots (kept exact per transaction), quota and reservation (step 8d)|
 |0.10|Encryption: `enc\_alg` 1 = AES-256-GCM-SIV, feature `INCOMPAT\_ENCRYPTION`, `key\_gen` unique per pool and never 0 when encrypted, subkey, nonce and associated data defined (crypto step 1)|
+|0.11|Block checksums: `cksum\_alg` 2 = BLAKE3 for all new blocks (256 bits in `cksum` + `tag` when unencrypted, 128 when encrypted); SHA-384 (1) stays readable; label and superblock keep SHA-384. A copy whose checksum is right but whose tag is not counts as bad and the other copy is tried|
 
 
 

@@ -887,3 +887,68 @@ fn scrub_reports_nothing_repaired_when_flush_fails() {
     assert_eq!(t.stats().repaired, 0);
     assert_eq!(t.pool().device_ref().ops(), ops + 2, "skrivning + flush");
 }
+
+/// Format v0.11: blocks are written with BLAKE3, and a pointer that says SHA-384 (written by
+/// earlier code) is still verified with SHA-384. The root of a real pool is re-pointed with a
+/// SHA-384 checksum through a newer superblock; the mount must use it, not rewind.
+#[test]
+fn sha384_pointers_stay_readable() {
+    let mut t = Tree::create(MemDevice::new(2048), POOL, DEV, false).unwrap();
+    t.insert(1, b"one").unwrap();
+    t.commit().unwrap();
+    let mut root = t.pool().root().unwrap();
+    assert_eq!(root.cksum_alg, ChecksumAlg::Blake3);
+    let (txg, g) = (t.pool().txg(), t.pool().label().geometry);
+    let mut node = vec![0u8; BLOCK_SIZE];
+    t.pool().read(root.addr0.block, &mut node).unwrap();
+    // An unencrypted block carries all 256 bits: the second half in `tag`.
+    let full = blake3_256(&node);
+    assert_eq!((&full[..16], &full[16..]), (&root.cksum[..], &root.tag[..]));
+    let mut dev = t.into_device();
+    root.cksum_alg = ChecksumAlg::Sha384Trunc128;
+    root.cksum = sha384_trunc128(&node);
+    root.tag = [0; 16];
+    let u = Uberblock {
+        pool_uuid: POOL,
+        txg: txg + 1,
+        features: Features::default(),
+        root: Some(root),
+        mac_alg: MacAlg::None,
+    };
+    let b = u.encode().unwrap();
+    let slot = Uberblock::slot_for(txg + 1) as u64;
+    dev.write(g.ring_a.start + slot, &b).unwrap();
+    dev.write(g.ring_b.start + slot, &b).unwrap();
+    let (mut t, report) = Tree::open(dev, false).unwrap();
+    assert_eq!((report.rewound, t.pool().txg()), (0, txg + 1));
+    assert_eq!(t.get(1).unwrap(), Some(b"one".to_vec()));
+    assert_eq!(t.stats().bad_copies, 0);
+}
+
+/// Reads check all 256 bits of an unencrypted BLAKE3 checksum, not only the first 128 in
+/// `cksum`: a pointer whose second half (in `tag`) is wrong does not verify the block, and the
+/// mount falls back to the previous transaction.
+#[test]
+fn the_second_half_of_a_plain_checksum_is_checked() {
+    let mut t = Tree::create(MemDevice::new(2048), POOL, DEV, false).unwrap();
+    t.insert(1, b"one").unwrap();
+    t.commit().unwrap();
+    let mut root = t.pool().root().unwrap();
+    let (txg, g) = (t.pool().txg(), t.pool().label().geometry);
+    let mut dev = t.into_device();
+    root.tag[15] ^= 1;
+    let u = Uberblock {
+        pool_uuid: POOL,
+        txg: txg + 1,
+        features: Features::default(),
+        root: Some(root),
+        mac_alg: MacAlg::None,
+    };
+    let b = u.encode().unwrap();
+    let slot = Uberblock::slot_for(txg + 1) as u64;
+    dev.write(g.ring_a.start + slot, &b).unwrap();
+    dev.write(g.ring_b.start + slot, &b).unwrap();
+    let (mut t, report) = Tree::open(dev, false).unwrap();
+    assert_eq!((report.rewound, t.pool().txg()), (1, txg));
+    assert_eq!(t.get(1).unwrap(), Some(b"one".to_vec()));
+}
