@@ -595,7 +595,8 @@ Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reaso
   (wrong key or forgery); it never makes the pool fall back to an older transaction.
 * **Not authenticated yet:** the superblock (`mac\_alg` stays 0). Its root pointer leads to an
   authenticated root, and a superblock without `INCOMPAT\_ENCRYPTION` is never used by a reader
-  with keys, but a genuine old superblock can be replayed (TFS.md, "Preconditions").
+  with keys, but a genuine old superblock can be replayed; detecting that needs trusted state outside
+  the disk (TFS.md, "Preconditions").
 
 ## Building for the kernel (`no\_std`)
 
