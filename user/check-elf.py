@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
+import os
 import pathlib
 import re
 import subprocess
@@ -8,7 +9,12 @@ import sys
 
 
 def readelf(path, option):
-    return subprocess.check_output(["readelf", option, "--wide", path], text=True)
+    # The checker matches stable English field names and status text.
+    return subprocess.check_output(
+        ["readelf", option, "--wide", path],
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
 
 
 def check(path):
