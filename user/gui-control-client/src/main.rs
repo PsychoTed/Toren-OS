@@ -177,8 +177,20 @@ mod target {
             expect(
                 0,
                 ClientEvent::NextEvent,
+                CompositorEvent::Discarded { frame },
+                "shared frame discarded by the headless demo",
+            )?;
+            expect(
+                0,
+                ClientEvent::NextEvent,
                 CompositorEvent::DrawNext,
                 "next shared frame",
+            )?;
+            expect(
+                0,
+                ClientEvent::NextEvent,
+                CompositorEvent::Rejected(Rejection::NoEvent),
+                "duplicate shared draw request",
             )?;
         }
         pixels.close().map_err(|_| "unmap client pixels")

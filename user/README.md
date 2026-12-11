@@ -41,7 +41,9 @@ read-only and copies each row to private scratch memory for verification.
 It unmaps before replying with `Released`, after which the client overwrites
 and resubmits the same object. The demo has no display backend.
 
-`gui-control-pixels.rs` contains the demo's audited raw pixel access. Both
-single-threaded executables reserve a fixed 16 MiB virtual address arena for
-it. Pixel access uses raw volatile byte operations on the OS mapping and
+`gui-control-pixels.rs` contains the demo's audited raw pixel access. In both
+static, single-threaded executables, the demo keeps the 16 MiB range starting
+at `0x1000_0000` free for pixel objects, outside the ELF image and stack.
+This is a demo address-layout convention. The range is mapped only on demand
+and the kernel rejects a map that overlaps existing pages. Pixel access uses raw volatile byte operations on the OS mapping and
 never forms Rust references to the shared bytes.

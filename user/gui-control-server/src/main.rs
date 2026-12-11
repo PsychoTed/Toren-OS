@@ -16,7 +16,8 @@ mod target {
         Deadline, Endpoint, Error, Handle, Message, debug_write, rights, startup::Startup,
     };
     use toren_gui_proto::{
-        ClientEvent, ClientMessage, CompositorEvent, MAX_ENCODED, Rejection, control::Session,
+        ClientMessage, CompositorEvent, MAX_ENCODED, Rejection,
+        control::{Request, Session},
     };
 
     libtoren::entry!(run);
@@ -31,9 +32,36 @@ mod target {
         1
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FollowUp {
+        Idle,
+        Discard(u64),
+        Draw,
+    }
+
+    impl FollowUp {
+        fn event(self) -> CompositorEvent {
+            match self {
+                Self::Idle => CompositorEvent::Rejected(Rejection::NoEvent),
+                Self::Discard(frame) => CompositorEvent::Discarded { frame },
+                Self::Draw => CompositorEvent::DrawNext,
+            }
+        }
+
+        fn delivered(&mut self, event: CompositorEvent) {
+            *self = match (*self, event) {
+                (Self::Idle, CompositorEvent::Released { frame }) => Self::Discard(frame),
+                (Self::Discard(_), CompositorEvent::Discarded { .. }) => Self::Draw,
+                (Self::Draw, CompositorEvent::DrawNext) => Self::Idle,
+                (state, _) => state,
+            };
+        }
+    }
+
     fn serve(endpoint: Endpoint) -> Result<(), Error> {
         // This demo is launched with a dedicated endpoint and a single generation.
         let mut session = Session::new(0, 192, 80).ok_or(Error::InvalidArgument)?;
+        let mut follow_up = FollowUp::Idle;
         let mut storage = [0; MAX_ENCODED];
         loop {
             let mut request = Message::new(&mut storage)?;
@@ -46,36 +74,18 @@ mod target {
                 Err(error) => return Err(error),
             };
             let decoded = ClientMessage::read_with_attachment(&request).ok();
-            let mut response = session.reply(decoded.map(|(message, _)| message));
-            let copied = match decoded {
-                Some((
-                    ClientMessage {
-                        event: ClientEvent::Submit { frame, damage, .. },
-                        ..
-                    },
-                    Some(handle),
-                )) if response.event
-                    == CompositorEvent::Rejected(Rejection::PixelTransportUnavailable) =>
-                {
-                    if damage == DAMAGE {
-                        copy_and_check(handle, frame)
-                    } else {
-                        Ok(false)
-                    }
-                    .map(|valid| Some((frame, valid)))
+            let response = match session.route(decoded.map(|(message, _)| message)) {
+                Request::Reply(reply) => Ok(reply),
+                Request::Poll => Ok(session.response(follow_up.event())),
+                Request::Submit { frame, damage, .. } => {
+                    let memory = decoded.and_then(|(_, memory)| memory);
+                    submit(follow_up, frame, damage, memory).map(|event| session.response(event))
                 }
-                _ => Ok(None),
             };
             for handle in request.caps() {
                 let _ = handle.close();
             }
-            if let Some((frame, valid)) = copied? {
-                response.event = if valid {
-                    CompositorEvent::Released { frame }
-                } else {
-                    CompositorEvent::Rejected(Rejection::Malformed)
-                };
-            }
+            let response = response?;
             let mut reply = Message::new(&mut storage)?;
             response
                 .write_ipc(&mut reply)
@@ -89,11 +99,34 @@ mod target {
                 }
             }
             match token.reply(reply) {
-                Ok(()) => session.delivered(response),
+                Ok(()) => {
+                    session.delivered(response);
+                    follow_up.delivered(response.event);
+                }
                 Err(Error::PeerDead) => {}
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    fn submit(
+        follow_up: FollowUp,
+        frame: u64,
+        damage: toren_gui_proto::Damage,
+        memory: Option<Handle>,
+    ) -> Result<CompositorEvent, Error> {
+        if follow_up != FollowUp::Idle {
+            return Ok(CompositorEvent::Rejected(Rejection::Session));
+        }
+        let Some(memory) = memory else {
+            return Ok(CompositorEvent::Rejected(
+                Rejection::PixelTransportUnavailable,
+            ));
+        };
+        if damage != DAMAGE || !copy_and_check(memory, frame)? {
+            return Ok(CompositorEvent::Rejected(Rejection::Malformed));
+        }
+        Ok(CompositorEvent::Released { frame })
     }
 
     fn copy_and_check(handle: Handle, frame: u64) -> Result<bool, Error> {
