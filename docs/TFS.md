@@ -269,12 +269,15 @@ x86 machine, so filling such a drive takes 6-8 cores. Every block is sealed, ope
 independently; the read and write paths must not serialize that work (no global lock around it,
 no single-threaded commit pipeline). Today the library does it on one thread.
 * **Checksum choice (John, 2026-12-11).** SHA-384 ran at about 0.46 GB/s per core and made sealing +
-checksum 0.34-0.37 GB/s. Block checksums are now BLAKE3 (first 128 bits): a cryptographic hash, so
-still sound if a tag check had a bug and usable for a future deduplication index (which would need
-a full-length hash of its own; 128 bits is too short for collision resistance there). Trust
+checksum 0.34-0.37 GB/s. Block checksums are now BLAKE3, a cryptographic hash. An unencrypted
+block keeps all 256 bits in its pointer (`cksum` plus the otherwise unused `tag` field, so no extra
+bytes): there the checksum is the block's only integrity and identity, and 128 bits would give only
+about 64-bit collision resistance, too little for a signed root or a future deduplication index. An
+encrypted block keeps 128 bits; its 128-bit AEAD tag authenticates it, and identical encrypted blocks
+cannot be deduplicated anyway (each has its own nonce). Trust
 anchors keep SHA-384: the label and superblock (full 384 bits), and key material when key slots
-come. A SHA-384 checksum truncated to 128 bits had no more strength than BLAKE3 truncated to 128
-bits, so the change costs no security; the AEAD tag (128 bits) is what authenticates encrypted blocks.
+come. The old SHA-384 checksum was truncated to 128 bits, so the change costs no
+security anywhere and adds collision resistance to unencrypted blocks.
 * CoW fragments on random writes (databases, VM images): CoW can be disabled per file or
 volume (then snapshots do not apply fully to that file, and that shall be visible).
 * **Intent log** (like ZFS ZIL) for fast `fsync`. The log is encrypted with the same nonce rule.

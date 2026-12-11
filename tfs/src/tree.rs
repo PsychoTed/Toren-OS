@@ -656,7 +656,7 @@ fn read_copies<D: BlockDevice>(
         let mut buf = vec![0u8; size];
         let ok = a.device == 0
             && dev.read(a.block, &mut buf).is_ok()
-            && p.cksum_alg.digest(&buf[..psize]) == p.cksum;
+            && p.checksum_matches(&buf[..psize]);
         if !ok {
             bad.push(a);
             continue;
@@ -2275,7 +2275,7 @@ fn write_child<D: BlockDevice>(
     };
     seal(stats, key_gen, &mut p, &mut block)?;
     // The checksum covers the stored (sealed) bytes, so scrubbing and repair need no key.
-    p.cksum = p.cksum_alg.digest(&block);
+    p.set_checksum(&block);
     p.validate()
         .map_err(|_: FormatError| TreeError::Corrupt { block: a0.start() })?;
     dev.write(a0.start(), &block)?;
@@ -2347,7 +2347,7 @@ fn write_data<D: BlockDevice>(
         tag: [0; 16],
     };
     seal(stats, key_gen, &mut p, &mut buf[..len])?;
-    p.cksum = p.cksum_alg.digest(&buf[..len]);
+    p.set_checksum(&buf[..len]);
     p.validate()
         .map_err(|_: FormatError| TreeError::InvalidDataPointer { block: ext.start() })?;
     dev.write(ext.start(), &buf)?;

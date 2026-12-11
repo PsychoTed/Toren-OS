@@ -21,7 +21,7 @@ pub use blkptr::{
     BLKPTR_SIZE, BlockAddr, BlockPtr, ChecksumAlg, CompressionAlg, EncryptionAlg, MAX_LSIZE,
     ObjectType,
 };
-pub use checksum::{blake3_trunc128, sha384, sha384_trunc128};
+pub use checksum::{blake3_256, blake3_trunc128, sha384, sha384_trunc128};
 pub use error::FormatError;
 pub use features::{
     Features, INCOMPAT_ENCRYPTION, KNOWN_COMPAT, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MountMode,

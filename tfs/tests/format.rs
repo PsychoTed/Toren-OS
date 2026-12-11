@@ -395,6 +395,17 @@ fn blkptr_rules() {
     let mut p = sample_ptr(ObjectType::Data);
     p.tag[5] = 1;
     assert_eq!(check(p), invalid("tag"));
+    // ...except for an unencrypted BLAKE3 block, whose tag holds bits 128-255 of the checksum.
+    let mut p = sample_ptr(ObjectType::Data);
+    p.cksum_alg = ChecksumAlg::Blake3;
+    p.tag[5] = 1;
+    assert_eq!(check(p), Ok(()));
+    let data = [0x42u8; 100];
+    p.set_checksum(&data);
+    assert_eq!(&p.tag[..], &blake3_256(&data)[16..]);
+    assert!(p.checksum_matches(&data));
+    p.tag[15] ^= 1; // the second half counts too
+    assert!(!p.checksum_matches(&data));
 
     // Encrypted (format v0.10): the key generation is never 0; salt, nonce and tag are free.
     let mut p = sample_ptr(ObjectType::Data);
@@ -748,19 +759,16 @@ proptest! {
 /// (BLAKE3 of "abc", and SHA-384 of "abc" from FIPS 180-2), first 128 bits.
 #[test]
 fn block_checksum_algorithms() {
-    assert_eq!(ChecksumAlg::WRITE, ChecksumAlg::Blake3Trunc128);
+    assert_eq!(ChecksumAlg::WRITE, ChecksumAlg::Blake3);
     assert_eq!(
-        hex(&ChecksumAlg::Blake3Trunc128.digest(b"abc")),
+        hex(&ChecksumAlg::Blake3.digest(b"abc")),
         "6437b3ac38465133ffb63b75273a8db5"
     );
     assert_eq!(
         hex(&ChecksumAlg::Sha384Trunc128.digest(b"abc")),
         "cb00753f45a35e8bb5a03d699ac65007"
     );
-    for (v, alg) in [
-        (1, ChecksumAlg::Sha384Trunc128),
-        (2, ChecksumAlg::Blake3Trunc128),
-    ] {
+    for (v, alg) in [(1, ChecksumAlg::Sha384Trunc128), (2, ChecksumAlg::Blake3)] {
         let mut p = sample_ptr(ObjectType::Data);
         p.cksum_alg = alg;
         let b = BlockPtr::encode(Some(&p));
