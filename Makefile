@@ -31,8 +31,13 @@ LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
 # User programs (user/<name>, static ELF), loaded as boot modules from
 # /boot/user/<name> (limine.conf lists them, docs/ABI.md "Process startup").
+# Standalone crates (user/<name>, own target directory) and members of the
+# user/ workspace (user/target). The workspace has no .cargo/config, so the
+# static-executable flags are given here.
 USER_PROGRAMS := elftest
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client
 USER_TARGET := x86_64-unknown-none
+USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all user kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
@@ -45,6 +50,7 @@ kernel:
 
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --release --locked) || exit 1; done
+	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET)
 
 kernel-selftest:
 	cd kernel && cargo build --release --target $(TARGET) --features selftest --target-dir target/selftest
@@ -60,6 +66,7 @@ define make_iso
 	cp limine.conf $(2)/boot/limine/
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
+	for p in $(USER_WORKSPACE_PROGRAMS); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
 	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(2)/EFI/BOOT/
@@ -129,4 +136,5 @@ changelog-release:
 clean:
 	cd kernel && cargo clean
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo clean); done
+	cargo clean --manifest-path user/Cargo.toml
 	rm -rf build

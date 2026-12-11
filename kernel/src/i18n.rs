@@ -239,6 +239,7 @@ messages! {
     TestUserTls { en: "User mode: FS/GS base per thread, checked values", sv: "Användarläge: FS/GS-bas per tråd, kontrollerade värden" }
     TestPrograms { en: "Programs: run starts a process, ps lists it, exact output", sv: "Program: run startar en process, ps listar den, exakt utdata" }
     TestElfLoad { en: "ELF loader: boot module runs, damaged files refused, pair over IPC", sv: "ELF-laddare: bootmodul körs, skadade filer avvisas, par över IPC" }
+    TestIpcDemo { en: "IPC demo: libtoren server and client run as a pair", sv: "IPC-demo: libtoren-server och -klient körs som par" }
     TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }

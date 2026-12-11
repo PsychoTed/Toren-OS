@@ -530,3 +530,38 @@ pub fn test_elf_load() -> bool {
     }
     ok
 }
+
+/// Self-test with Codex's demo programs (user/ipc-demo-*, built on
+/// libtoren): `pair ipc-demo ipc-demo-server ipc-demo-client`. The client
+/// checks ping, echo up to a full 4096-byte message, a passed notification
+/// and malformed requests, prints `ipc-demo: OK` and exits 0; the server
+/// exits 0 when its last sender is gone. Nothing may be left behind.
+#[cfg(feature = "selftest")]
+pub fn test_ipc_demo() -> bool {
+    use process::ExitStatus;
+    let (Some(server), Some(client)) = (find_any("ipc-demo-server"), find_any("ipc-demo-client")) else {
+        crate::test::line(format_args!("ipc_demo modules missing"));
+        return false;
+    };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    let mut got = (None, None);
+    let out = crate::syscall::capture_debug_write(|| {
+        if let Ok((s, c)) = start_pair("ipc-demo", server, client) {
+            got = (c.wait(15_000), s.wait(15_000));
+        }
+    });
+    let out = alloc::string::String::from_utf8_lossy(&out);
+    let mut ok = got == (Some(ExitStatus::Exited(0)), Some(ExitStatus::Exited(0))) && out.ends_with("ipc-demo: OK\n") && !out.contains("FAIL");
+    if !ok {
+        crate::test::line(format_args!("ipc_demo client={:?} server={:?} out={}", got.0, got.1, out));
+    }
+    ok &= crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept);
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    if after != base {
+        ok = false;
+        crate::test::line(format_args!("ipc_demo objects {:?} -> {:?}", base, after));
+    }
+    ok
+}

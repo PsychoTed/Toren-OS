@@ -183,7 +183,8 @@ segments, none both writable and executable, each with file offset and address i
 position within a page, no two in the same page. No `PT_INTERP`, `PT_DYNAMIC` or `PT_TLS`. The
 image must stay out of the stack region and the startup page, and below 64 MiB in total with the
 stack. Bytes past a segment's file size are zero (`.bss`). With Rust, `-C relocation-model=static
--C link-arg=--image-base=0x400000` for `x86_64-unknown-none` gives such a file (`user/elftest`).
+-C link-arg=--image-base=0x400000` for `x86_64-unknown-none` gives such a file (`user/elftest`; the `user/` workspace with `libtoren` and the ipc-demo is built
+the same way by `make`).
 A file that breaks a rule is refused with a stable code (`truncated`, `bad_magic`, `wrong_kind`,
 `not_executable`, `bad_header`, `bad_segment`, `dynamic`, `tls`, `write_execute`, `segments`,
 `reserved`) and no process is created.
