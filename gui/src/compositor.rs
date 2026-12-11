@@ -43,7 +43,9 @@ pub struct Hit {
 pub struct Desktop {
     viewport: Size,
     surface_size: Size,
+    title_height: usize,
     positions: [Point; 2],
+    attached: [bool; 2],
     front: SurfaceId,
     focus: Option<SurfaceId>,
     pressed: Option<SurfaceId>,
@@ -60,7 +62,9 @@ impl Desktop {
         Ok(Self {
             viewport,
             surface_size,
+            title_height: 0,
             positions,
+            attached: [true; 2],
             front: SurfaceId::Second,
             focus: Some(SurfaceId::Second),
             pressed: None,
@@ -68,8 +72,54 @@ impl Desktop {
         })
     }
 
+    /// Reserve a compositor-owned strip above each app's content.
+    pub fn with_title_bar(mut self, height: usize) -> Result<Self, Error> {
+        let total = self
+            .surface_size
+            .height
+            .checked_add(height)
+            .ok_or(Error::InvalidSize)?;
+        i32::try_from(total).map_err(|_| Error::InvalidSize)?;
+        self.title_height = height;
+        Ok(self)
+    }
+
     pub fn focused(&self) -> Option<SurfaceId> {
         self.focus
+    }
+
+    pub fn is_attached(&self, id: SurfaceId) -> bool {
+        self.attached[id.index()]
+    }
+
+    /// Remove the surface and cancel any input held on its behalf.
+    pub fn detach(&mut self, id: SurfaceId) {
+        self.attached[id.index()] = false;
+        if self.pressed == Some(id) {
+            self.pressed = None;
+        }
+        if self.drag.is_some_and(|hit| hit.surface == id) {
+            self.drag = None;
+        }
+        if self.front == id && self.is_attached(id.other()) {
+            self.front = id.other();
+        }
+        if self.focus == Some(id) {
+            self.focus = self.is_attached(id.other()).then_some(id.other());
+        }
+    }
+
+    /// Open a vacant slot in front. An ongoing gesture is canceled so its
+    /// release cannot be delivered to a newly attached client.
+    pub fn attach(&mut self, id: SurfaceId, position: Point) {
+        if self.is_attached(id) {
+            return;
+        }
+        self.cancel_pointer();
+        self.attached[id.index()] = true;
+        self.move_surface(id, position);
+        self.front = id;
+        self.focus = Some(id);
     }
 
     pub fn position(&self, id: SurfaceId) -> Point {
@@ -80,7 +130,10 @@ impl Desktop {
         self.positions[id.index()] = position;
     }
 
-    fn coordinates(&self, id: SurfaceId, point: Point) -> Option<Hit> {
+    fn window_hit(&self, id: SurfaceId, point: Point) -> Option<Hit> {
+        if !self.is_attached(id) {
+            return None;
+        }
         let local = |absolute: i32, origin: i32, extent| {
             let value = usize::try_from(i64::from(absolute) - i64::from(origin)).ok()?;
             (value < extent).then_some(value)
@@ -89,16 +142,29 @@ impl Desktop {
         Some(Hit {
             surface: id,
             x: local(point.x, position.x, self.surface_size.width)?,
-            y: local(point.y, position.y, self.surface_size.height)?,
+            y: local(
+                point.y,
+                position.y,
+                self.title_height + self.surface_size.height,
+            )?,
         })
     }
 
     pub fn hit_test(&self, point: Point) -> Option<Hit> {
+        self.content_hit(self.topmost_at(point)?)
+    }
+
+    fn topmost_at(&self, point: Point) -> Option<Hit> {
         if !self.in_viewport(point) {
             return None;
         }
-        self.coordinates(self.front, point)
-            .or_else(|| self.coordinates(self.front.other(), point))
+        self.window_hit(self.front, point)
+            .or_else(|| self.window_hit(self.front.other(), point))
+    }
+
+    fn content_hit(&self, mut hit: Hit) -> Option<Hit> {
+        hit.y = hit.y.checked_sub(self.title_height)?;
+        Some(hit)
     }
 
     fn in_viewport(&self, point: Point) -> bool {
@@ -108,33 +174,23 @@ impl Desktop {
             && (point.y as usize) < self.viewport.height
     }
 
-    fn focus_at(&mut self, point: Point) -> Option<Hit> {
-        let hit = self.hit_test(point);
-        self.focus = hit.map(|hit| hit.surface);
-        if let Some(hit) = hit {
-            self.front = hit.surface;
-        }
-        hit
-    }
-
+    /// Route a left-button press to app content or start a title-bar drag.
     pub fn pointer_down(&mut self, point: Point) -> Option<Hit> {
         if self.drag.is_some() {
             return None;
         }
-        let hit = self.focus_at(point);
-        self.pressed = self.focus;
-        hit
-    }
-
-    /// Take ownership of the gesture and raise the surface under the pointer.
-    pub fn begin_drag(&mut self, point: Point) -> Option<SurfaceId> {
-        if self.drag.is_some() {
-            return None;
-        }
+        let hit = self.topmost_at(point);
+        self.focus = hit.map(|hit| hit.surface);
         self.pressed = None;
-        let grab = self.focus_at(point)?;
-        self.drag = Some(grab);
-        Some(grab.surface)
+        let hit = hit?;
+        self.front = hit.surface;
+        if let Some(content) = self.content_hit(hit) {
+            self.pressed = Some(hit.surface);
+            Some(content)
+        } else {
+            self.drag = Some(hit);
+            None
+        }
     }
 
     /// Retain the original grab offset even when movement clips the app.
@@ -147,11 +203,6 @@ impl Desktop {
         self.move_visible(drag.surface, position);
     }
 
-    pub fn end_drag(&mut self, point: Point) {
-        self.drag_to(point);
-        self.drag = None;
-    }
-
     /// Keep a strip of the app accessible when moving it past a viewport edge.
     pub fn move_visible(&mut self, id: SurfaceId, position: Point) {
         fn clamp_axis(position: i32, viewport: usize, surface: usize) -> i32 {
@@ -162,7 +213,15 @@ impl Desktop {
             id,
             Point {
                 x: clamp_axis(position.x, self.viewport.width, self.surface_size.width),
-                y: clamp_axis(position.y, self.viewport.height, self.surface_size.height),
+                y: clamp_axis(
+                    position.y,
+                    self.viewport.height,
+                    if self.title_height > 0 {
+                        self.title_height
+                    } else {
+                        self.surface_size.height
+                    },
+                ),
             },
         );
     }
@@ -170,9 +229,14 @@ impl Desktop {
     /// Keep a click with the app that received the press. Outside releases
     /// return no hit and the caller cancels the app's pending click.
     pub fn pointer_up(&mut self, point: Point) -> Option<Hit> {
+        if self.drag.is_some() {
+            self.drag_to(point);
+            self.drag = None;
+            return None;
+        }
         let id = self.pressed.take()?;
         if self.in_viewport(point) {
-            self.coordinates(id, point)
+            self.content_hit(self.window_hit(id, point)?)
         } else {
             None
         }
@@ -191,9 +255,10 @@ impl Desktop {
         background: [u8; 3],
     ) -> Result<(), Error> {
         if output.len() != self.viewport.pixel_count()?
-            || surfaces
-                .iter()
-                .any(|pixels| pixels.len() != self.surface_size.width * self.surface_size.height)
+            || surfaces.iter().enumerate().any(|(slot, pixels)| {
+                self.attached[slot]
+                    && pixels.len() != self.surface_size.width * self.surface_size.height
+            })
         {
             return Err(Error::InvalidSize);
         }
@@ -201,13 +266,18 @@ impl Desktop {
         let [r, g, b] = background;
         output.fill([r, g, b, 255]);
         for id in [self.front.other(), self.front] {
+            if !self.is_attached(id) {
+                continue;
+            }
             let position = self.position(id);
             let x = i64::from(position.x);
             let y = i64::from(position.y);
             let left = x.max(0);
             let top = y.max(0);
             let right = (x + self.surface_size.width as i64).min(self.viewport.width as i64);
-            let bottom = (y + self.surface_size.height as i64).min(self.viewport.height as i64);
+            let content_top = y + self.title_height as i64;
+            let bottom =
+                (content_top + self.surface_size.height as i64).min(self.viewport.height as i64);
             if right <= left || bottom <= top {
                 continue;
             }
@@ -215,8 +285,18 @@ impl Desktop {
             let width = (right - left) as usize;
             let source = surfaces[id.index()];
             for row in top..bottom {
-                let src = (row - y) as usize * self.surface_size.width + (left - x) as usize;
                 let dst = row as usize * self.viewport.width + left as usize;
+                if row < content_top {
+                    let color = if self.focus == Some(id) {
+                        [0x56, 0xc8, 0xe8, 255]
+                    } else {
+                        [0x6b, 0x72, 0x80, 255]
+                    };
+                    output[dst..dst + width].fill(color);
+                    continue;
+                }
+                let src =
+                    (row - content_top) as usize * self.surface_size.width + (left - x) as usize;
                 for (target, &pixel) in output[dst..dst + width]
                     .iter_mut()
                     .zip(&source[src..src + width])

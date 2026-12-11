@@ -14,6 +14,7 @@ use toren_gui::{
 
 const WIDTH: u32 = 360;
 const HEIGHT: u32 = 220;
+const TITLE_HEIGHT: usize = 18;
 const APP: Size = Size {
     width: 192,
     height: 80,
@@ -23,6 +24,9 @@ const SCREEN: Size = Size {
     height: HEIGHT as usize,
 };
 const BACKGROUND: [u8; 3] = [16, 20, 28];
+
+const POSITIONS: [Point; 2] = [Point { x: 32, y: 38 }, Point { x: 116, y: 83 }];
+const APP_COLORS: [[u8; 3]; 2] = [[36, 44, 66], [59, 39, 55]];
 
 struct App {
     demo: Demo,
@@ -72,19 +76,26 @@ fn main() -> Result<(), String> {
     let mut texture = creator
         .create_texture_streaming(PixelFormatEnum::RGBA32, WIDTH, HEIGHT)
         .map_err(|error| error.to_string())?;
-    let mut desktop = Desktop::new(
-        SCREEN,
-        APP,
-        [Point { x: 32, y: 38 }, Point { x: 116, y: 83 }],
-    )
-    .map_err(gui_error)?;
-    let mut apps = [App::new([36, 44, 66])?, App::new([59, 39, 55])?];
+    let mut desktop = Desktop::new(SCREEN, APP, POSITIONS)
+        .and_then(|desktop| desktop.with_title_bar(TITLE_HEIGHT))
+        .map_err(gui_error)?;
+    let mut apps = [
+        Some(App::new(APP_COLORS[0])?),
+        Some(App::new(APP_COLORS[1])?),
+    ];
     let mut output = vec![[0; 4]; SCREEN.width * SCREEN.height];
     let mut events = sdl.event_pump()?;
     loop {
-        let frames = [apps[0].render()?, apps[1].render()?];
+        let [first, second] = &mut apps;
+        let frames = [
+            first.as_mut().map(App::render).transpose()?.flatten(),
+            second.as_mut().map(App::render).transpose()?.flatten(),
+        ];
+        let pixels = apps
+            .each_ref()
+            .map(|app| app.as_ref().map_or(&[][..], |app| app.pixels.as_slice()));
         desktop
-            .compose(&mut output, [&apps[0].pixels, &apps[1].pixels], BACKGROUND)
+            .compose(&mut output, pixels, BACKGROUND)
             .map_err(gui_error)?;
         texture
             .update(None, output.as_flattened(), SCREEN.width * 4)
@@ -92,7 +103,7 @@ fn main() -> Result<(), String> {
         canvas.copy(&texture, None, None)?;
         canvas.present();
         for (app, frame) in apps.iter_mut().zip(frames) {
-            if let Some(frame) = frame {
+            if let (Some(app), Some(frame)) = (app, frame) {
                 app.surface.present(frame, 0).map_err(gui_error)?;
                 app.surface.release(frame).map_err(gui_error)?;
             }
@@ -109,42 +120,27 @@ fn main() -> Result<(), String> {
                 ..
             } => {
                 desktop.cancel_pointer();
-                for app in &mut apps {
+                for app in apps.iter_mut().flatten() {
                     app.demo.cancel_pointer();
-                }
-            }
-            Event::MouseButtonDown {
-                mouse_btn: MouseButton::Right,
-                x,
-                y,
-                ..
-            } => {
-                for app in &mut apps {
-                    app.demo.cancel_pointer();
-                }
-                if let Some(id) = desktop.begin_drag(Point { x, y }) {
-                    println!("Focused app {}", id.index() + 1);
                 }
             }
             Event::MouseMotion { x, y, .. } => desktop.drag_to(Point { x, y }),
-            Event::MouseButtonUp {
-                mouse_btn: MouseButton::Right,
-                x,
-                y,
-                ..
-            } => desktop.end_drag(Point { x, y }),
             Event::MouseButtonDown {
                 mouse_btn: MouseButton::Left,
                 x,
                 y,
                 ..
             } => {
-                for app in &mut apps {
+                for app in apps.iter_mut().flatten() {
                     app.demo.cancel_pointer();
                 }
-                if let Some(hit) = desktop.pointer_down(Point { x, y }) {
-                    apps[hit.surface.index()].demo.pointer_down(hit.x, hit.y);
-                    println!("Focused app {}", hit.surface.index() + 1);
+                if let Some(hit) = desktop.pointer_down(Point { x, y })
+                    && let Some(app) = &mut apps[hit.surface.index()]
+                {
+                    app.demo.pointer_down(hit.x, hit.y);
+                }
+                if let Some(id) = desktop.focused() {
+                    println!("Focused app {}", id.index() + 1);
                 }
             }
             Event::MouseButtonUp {
@@ -154,11 +150,12 @@ fn main() -> Result<(), String> {
                 ..
             } => {
                 if let Some(hit) = desktop.pointer_up(Point { x, y })
-                    && let Some(action) = apps[hit.surface.index()].demo.pointer_up(hit.x, hit.y)
+                    && let Some(app) = &mut apps[hit.surface.index()]
+                    && let Some(action) = app.demo.pointer_up(hit.x, hit.y)
                 {
                     println!("App {}: {action:?}", hit.surface.index() + 1);
                 }
-                for app in &mut apps {
+                for app in apps.iter_mut().flatten() {
                     app.demo.cancel_pointer();
                 }
             }
@@ -168,7 +165,19 @@ fn main() -> Result<(), String> {
                 repeat: false,
                 ..
             } => {
-                if let Some((id, action)) = key(&mut desktop, &mut apps, code, keymod) {
+                if let Some(id) = match code {
+                    Keycode::F2 => Some(SurfaceId::First),
+                    Keycode::F3 => Some(SurfaceId::Second),
+                    _ => None,
+                } {
+                    toggle_app(&mut desktop, &mut apps, id)?;
+                    let action = if desktop.is_attached(id) {
+                        "Opened"
+                    } else {
+                        "Closed"
+                    };
+                    println!("{action} app {}", id.index() + 1);
+                } else if let Some((id, action)) = key(&mut desktop, &mut apps, code, keymod) {
                     println!("App {}: {action:?}", id.index() + 1);
                 }
             }
@@ -178,9 +187,28 @@ fn main() -> Result<(), String> {
     Ok(())
 }
 
+fn toggle_app(
+    desktop: &mut Desktop,
+    apps: &mut [Option<App>; 2],
+    id: SurfaceId,
+) -> Result<(), String> {
+    let index = id.index();
+    if desktop.is_attached(id) {
+        desktop.detach(id);
+        apps[index] = None;
+    } else {
+        apps[index] = Some(App::new(APP_COLORS[index])?);
+        for app in apps.iter_mut().flatten() {
+            app.demo.cancel_pointer();
+        }
+        desktop.attach(id, POSITIONS[index]);
+    }
+    Ok(())
+}
+
 fn key(
     desktop: &mut Desktop,
-    apps: &mut [App; 2],
+    apps: &mut [Option<App>; 2],
     code: Keycode,
     modifiers: Mod,
 ) -> Option<(SurfaceId, Action)> {
@@ -201,6 +229,7 @@ fn key(
                 _ => return None,
             };
             return apps[focused.index()]
+                .as_mut()?
                 .demo
                 .key(input)
                 .map(|action| (focused, action));
@@ -234,8 +263,8 @@ mod tests {
         )
         .unwrap();
         let mut apps = [
-            App::new([36, 44, 66]).unwrap(),
-            App::new([59, 39, 55]).unwrap(),
+            Some(App::new(APP_COLORS[0]).unwrap()),
+            Some(App::new(APP_COLORS[1]).unwrap()),
         ];
 
         desktop.pointer_down(Point { x: 120, y: 90 }).unwrap();
