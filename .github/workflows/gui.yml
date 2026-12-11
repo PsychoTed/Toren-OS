@@ -1,0 +1,45 @@
+name: gui
+
+on:
+  push:
+    paths:
+      - "gui/**"
+      - ".github/workflows/gui.yml"
+      - "rust-toolchain.toml"
+  pull_request:
+    paths:
+      - "gui/**"
+      - ".github/workflows/gui.yml"
+      - "rust-toolchain.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  gui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Linux window dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsdl2-dev
+          rustup component add rustfmt clippy
+      - name: Check formatting and lint
+        run: |
+          cargo fmt --manifest-path gui/Cargo.toml --check
+          cargo fmt --manifest-path gui/linux/Cargo.toml --check
+          cargo clippy --locked --manifest-path gui/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path gui/linux/Cargo.toml --all-targets -- -D warnings
+      - name: Test toolkit and Linux window
+        env:
+          PROPTEST_CASES: "2048"
+          SDL_VIDEODRIVER: offscreen
+        run: |
+          cargo test --locked --manifest-path gui/Cargo.toml
+          cargo test --locked --manifest-path gui/linux/Cargo.toml
+      - name: Check freestanding toolkit
+        run: |
+          cargo check --locked --manifest-path gui/Cargo.toml --target x86_64-unknown-none
+          cargo check --locked --manifest-path gui/Cargo.toml --target aarch64-unknown-none
