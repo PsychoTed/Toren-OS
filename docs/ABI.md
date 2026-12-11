@@ -118,12 +118,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.3 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.4 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -138,7 +138,10 @@ never a fault in the kernel.
 | 11 | `cap_revoke` | `handle` (needs `REVOKE`) → number of capabilities freed. Frees every capability derived from it, in any process, but not the handle itself. When the call returns, none of them works (`CAP_REVOKED`) and nothing can be derived below the handle while it runs |
 | 12 | `cap_close` | `handle` → 0. Releases the handle (also a revoked one). The capabilities derived from it stay and move up to its parent, so a revocation further up still reaches them |
 | 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint |
-| 14 | `endpoint_create` | → handle to a new endpoint with `SEND`, `RECEIVE`, `GRANT` and `REVOKE`, `TRANSFERABLE`. Uses the endpoint operations of 0.5 step 2 |
+| 14 | `endpoint_create` | → handle to a new endpoint with `SEND`, `RECEIVE`, `GRANT` and `REVOKE`, `TRANSFERABLE` |
+| 15 | `ipc_call` | `handle` (needs `SEND`, and `GRANT` to carry capabilities), `msg` (descriptor, see below), `deadline` → 0. Sends `len` bytes and up to 4 capabilities and waits for the reply, which replaces the message: `len`, `caps` and `cap_count` are written back, at most `capacity` bytes. The capabilities sent must be `TRANSFERABLE` and are moved (gone from the caller even if the call later fails; derive first to keep one). `PEER_DEAD` if no capability that can receive exists, or the receiving process ended before replying. `INVALID_ARGUMENT` if the receiver accepts fewer bytes than `len` |
+| 16 | `ipc_recv` | `handle` (needs `RECEIVE`), `msg` (`len` and `cap_count` must be 0), `deadline` → token for `ipc_reply`. Takes the oldest waiting message; `reply_capacity` is set to the longest reply the caller accepts. Needs 4 free table entries (`NO_MEMORY`) and at most 16 unanswered calls per process. `PEER_DEAD` when the queue is empty and no capability that can send exists |
+| 17 | `ipc_reply` | `token`, `msg` → 0. Answers a received call with data and up to 4 `TRANSFERABLE` capabilities (moved). Longer than the caller accepts: `INVALID_ARGUMENT`, the call stays open. Unknown token: `INVALID_ARGUMENT`. `PEER_DEAD` if the caller gave up (deadline) or ended; then nothing moved |
 
 Handles are 32 bits: bits 0–15 index the process's table (255 entries, 0 is never valid), bits
 16–31 are the entry's generation, so a closed handle never reaches a later capability. A handle
@@ -147,7 +150,17 @@ execute 2, map 3, grant 4, revoke 5, send 6, receive 7. Flags: transferable 0, o
 may have at most 255 capabilities it created alive at the same time; all of a process's handles are
 closed when its last thread ends ([ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)).
 
-Still to come in v0.5: `ipc_call`, `ipc_recv`, `ipc_reply`, `notify_signal`, `notify_wait`.
+**IPC message descriptor** (40 bytes in user memory, little-endian): `data` u64 (buffer),
+`len` u32 (bytes to send; bytes received), `capacity` u32 (buffer size for what arrives, at most
+4096), `caps` [u32; 4] (handles to send; handles received), `cap_count` u32, `reply_capacity` u32
+(written by `ipc_recv`, must be 0 when calling). **Deadlines** are absolute `clock_get` times in
+nanoseconds: 0 = do not wait (`WOULD_BLOCK`; for `ipc_call`: only if a receiver is waiting right now,
+and then the reply is awaited without limit), `u64::MAX` = no limit, otherwise `TIMED_OUT` when it
+passes (resolution one timer tick, never early). A thread blocked in IPC leaves when another thread
+ends its process. Messages are copied through the kernel (no kernel queue beyond the blocked caller:
+[ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)).
+
+Still to come in v0.5: `notify_signal`, `notify_wait`.
 
 ## Process startup
 

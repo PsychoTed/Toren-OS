@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 3;
+pub const ABI_MINOR: u64 = 4;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -19,6 +19,9 @@ pub const CAP_DENIED: u64 = 2;
 pub const CAP_REVOKED: u64 = 3;
 pub const NO_MEMORY: u64 = 4;
 pub const INVALID_ARGUMENT: u64 = 5;
+pub const WOULD_BLOCK: u64 = 6;
+pub const TIMED_OUT: u64 = 7;
+pub const PEER_DEAD: u64 = 8;
 pub const NOT_SUPPORTED: u64 = 9;
 pub const WX_VIOLATION: u64 = 10;
 
@@ -38,6 +41,9 @@ pub const SYS_CAP_REVOKE: u64 = 11;
 pub const SYS_CAP_CLOSE: u64 = 12;
 pub const SYS_CAP_INFO: u64 = 13;
 pub const SYS_ENDPOINT_CREATE: u64 = 14;
+pub const SYS_IPC_CALL: u64 = 15;
+pub const SYS_IPC_RECV: u64 = 16;
+pub const SYS_IPC_REPLY: u64 = 17;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -82,6 +88,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_THREAD_EXIT => crate::process::exit_thread(),
         SYS_THREAD_SET_BASE => thread_set_base(args[0], args[1]),
         SYS_CAP_DERIVE..=SYS_ENDPOINT_CREATE => caps(nr, args),
+        SYS_IPC_CALL..=SYS_IPC_REPLY => ipc(nr, args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -178,7 +185,7 @@ fn caps(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CAP_CLOSE => t.close(handle_arg(args[0])?).map(|()| 0),
         SYS_CAP_INFO => t.info(handle_arg(args[0])?).map(|i| u64::from(i.rights) | u64::from(i.flags) << 32 | (i.kind as u64) << 40),
         _ => {
-            let e = crate::mm::tryarc::TryArc::new(Endpoint::new()).map_err(|_| crate::cap::CapError::NoMemory)?;
+            let e = Endpoint::create().ok_or(()).map_err(|_| crate::cap::CapError::NoMemory)?;
             let all = rights::SEND | rights::RECEIVE | rights::GRANT | rights::REVOKE;
             t.insert_root(Object::Endpoint(e), all, flags::TRANSFERABLE).map(u64::from)
         }
@@ -186,6 +193,109 @@ fn caps(nr: u64, args: [u64; 6]) -> (u64, u64) {
     match r {
         Ok(v) => (OK, v),
         Err(e) => cap_error(e),
+    }
+}
+
+/// The IPC message descriptor in user memory (docs/ABI.md), 40 bytes:
+/// `data` u64, `len` u32, `capacity` u32, `caps` [u32; 4], `cap_count` u32,
+/// `reply_capacity` u32 (written by `ipc_recv`, must be 0 otherwise).
+struct MsgDesc {
+    data: u64,
+    len: u32,
+    capacity: u32,
+    caps: [u32; 4],
+    cap_count: u32,
+}
+
+const MSG_DESC_SIZE: usize = 40;
+
+fn read_desc(space: &crate::mm::addrspace::AddressSpace, at: u64) -> Result<MsgDesc, u64> {
+    let mut b = [0u8; MSG_DESC_SIZE];
+    space.copy_from_user(at, &mut b).map_err(|_| INVALID_ARGUMENT)?;
+    let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let d = MsgDesc {
+        data: u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        len: u32_at(8),
+        capacity: u32_at(12),
+        caps: [u32_at(16), u32_at(20), u32_at(24), u32_at(28)],
+        cap_count: u32_at(32),
+    };
+    let max = crate::ipc::MAX_DATA as u32;
+    if d.len > max || d.capacity > max || d.cap_count as usize > crate::cap::MAX_TRANSFER || u32_at(36) != 0 {
+        return Err(INVALID_ARGUMENT);
+    }
+    Ok(d)
+}
+
+/// Write what arrived into the descriptor at `at` and the data buffer.
+fn write_back(space: &crate::mm::addrspace::AddressSpace, at: u64, d: &MsgDesc, data: &[u8], handles: &[u32; 4], count: usize, reply_capacity: u32) -> Result<(), u64> {
+    space.copy_to_user(d.data, data).map_err(|_| INVALID_ARGUMENT)?;
+    let mut b = [0u8; 32];
+    b[0..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    for (k, h) in handles.iter().enumerate() {
+        b[8 + 4 * k..12 + 4 * k].copy_from_slice(&h.to_le_bytes());
+    }
+    b[24..28].copy_from_slice(&(count as u32).to_le_bytes());
+    b[28..32].copy_from_slice(&reply_capacity.to_le_bytes());
+    // `len` at 8; `capacity` (12..16) is left as the program wrote it.
+    space.copy_to_user(at + 8, &b[0..4]).map_err(|_| INVALID_ARGUMENT)?;
+    space.copy_to_user(at + 16, &b[8..32]).map_err(|_| INVALID_ARGUMENT)
+}
+
+/// The data `d` points at, copied into a fallibly allocated buffer.
+fn read_data(space: &crate::mm::addrspace::AddressSpace, d: &MsgDesc) -> Result<alloc::vec::Vec<u8>, u64> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(d.len as usize).map_err(|_| NO_MEMORY)?;
+    v.resize(d.len as usize, 0);
+    space.copy_from_user(d.data, &mut v).map_err(|_| INVALID_ARGUMENT)?;
+    Ok(v)
+}
+
+/// Syscalls 15-17: synchronous IPC (0.5 step 2, `crate::ipc`).
+///
+/// * `ipc_call(handle, msg, deadline)` → 0; the reply replaces the message.
+/// * `ipc_recv(handle, msg, deadline)` → token for `ipc_reply`.
+/// * `ipc_reply(token, msg)` → 0.
+fn ipc(nr: u64, args: [u64; 6]) -> (u64, u64) {
+    use crate::ipc::{self, Deadline};
+    let Some(p) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let space = p.space();
+    let killed = || p.status().is_some();
+    let r = (|| -> Result<u64, u64> {
+        let d = read_desc(space, args[1])?;
+        match nr {
+            SYS_IPC_CALL => {
+                let h = handle_arg(args[0]).map_err(ipc::cap_code)?;
+                let data = read_data(space, &d)?;
+                let caps = &d.caps[..d.cap_count as usize];
+                let r = ipc::call(p.caps(), h, data, caps, d.capacity as usize, Deadline::from_ns(args[2]), &killed)?;
+                write_back(space, args[1], &d, &r.data, &r.handles, r.count, 0)?;
+                Ok(0)
+            }
+            SYS_IPC_RECV => {
+                let h = handle_arg(args[0]).map_err(ipc::cap_code)?;
+                if d.len != 0 || d.cap_count != 0 {
+                    return Err(INVALID_ARGUMENT);
+                }
+                let r = ipc::recv(p.caps(), p.ipc(), h, d.capacity as usize, Deadline::from_ns(args[2]), &killed)?;
+                if let Err(e) = write_back(space, args[1], &d, &r.data, &r.handles, r.count, r.reply_capacity) {
+                    // The program cannot learn the token: do not leave the
+                    // caller waiting for a reply that never comes.
+                    ipc::abort(p.ipc(), r.token);
+                    return Err(e);
+                }
+                Ok(r.token)
+            }
+            _ => {
+                let data = read_data(space, &d)?;
+                ipc::reply(p.caps(), p.ipc(), args[0], data, &d.caps[..d.cap_count as usize])?;
+                Ok(0)
+            }
+        }
+    })();
+    match r {
+        Ok(v) => (OK, v),
+        Err(e) => (e, 0),
     }
 }
 

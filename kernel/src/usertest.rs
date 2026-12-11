@@ -22,7 +22,7 @@ const CODE: u64 = 0x40_0000;
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
     // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
-    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.3,
+    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.4,
     // och avslutar med 42 (1 vid fel).
     ".global toren_ut_exit42_start",
     "toren_ut_exit42_start:",
@@ -44,7 +44,7 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 3",
+    "cmp rdx, 4",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",
@@ -450,8 +450,8 @@ core::arch::global_asm!(
     // 35: cap_close(c), then c is gone: INVALID_HANDLE.
     "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
     "mov eax, 13", "mov rdi, r13", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
-    // 36: syscall 15 does not exist: NOT_SUPPORTED.
-    "mov eax, 15", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
+    // 36: syscall 18 does not exist: NOT_SUPPORTED.
+    "mov eax, 18", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
     // 37: endpoints until NO_MEMORY: exactly 254 more (budget 255).
     "xor r14d, r14d",
     "2:", "mov eax, 14", "syscall", "test rax, rax", "jnz 3f", "inc r14d", "cmp r14d, 1000", "jb 2b", "jmp 7f",
@@ -500,6 +500,162 @@ pub fn test_user_caps() -> bool {
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn test_user_caps() -> bool {
+    true
+}
+
+// ipcsrv / ipccli: a server and a client over one endpoint (handle in rdi).
+// The server answers each message with its first 8 bytes + 1 and ends
+// (exit 42) on "q" without answering. The client makes 100 calls, checks
+// misuse, sends "q" (PEER_DEAD: the server ended with the call open) and
+// calls once more (PEER_DEAD: no receiver left). Exit 42, else 20 + step.
+// Descriptor at 0x1000_0000, data at 0x1000_0100 (docs/ABI.md).
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .rodata.toren_usertest,\"a\"",
+    ".global toren_ut_ipcsrv_start",
+    "toren_ut_ipcsrv_start:",
+    "mov r12, rdi", "mov r15d, 21",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "inc r15d",
+    "mov rax, 0x10000100", "mov [0x10000000], rax",
+    "2:",
+    "mov dword ptr [0x10000008], 0", "mov dword ptr [0x1000000c], 64",
+    "mov dword ptr [0x10000020], 0", "mov dword ptr [0x10000024], 0",
+    "mov eax, 16", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
+    "mov r14, rdx",
+    "cmp dword ptr [0x10000008], 1", "jne 3f", "cmp byte ptr [0x10000100], 0x71", "je 8f",
+    "3:",
+    "cmp dword ptr [0x10000024], 64", "jne 7f",
+    "mov dword ptr [0x10000024], 0",
+    "inc qword ptr [0x10000100]",
+    "mov eax, 17", "mov rdi, r14", "mov esi, 0x10000000", "syscall", "test rax, rax", "jnz 7f",
+    "jmp 2b",
+    "8:", "mov r15d, 42",
+    "7:", "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipcsrv_end",
+    "toren_ut_ipcsrv_end:",
+    ".global toren_ut_ipccli_start",
+    "toren_ut_ipccli_start:",
+    "mov r12, rdi", "mov r15d, 21",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "inc r15d",
+    "mov rax, 0x10000100", "mov [0x10000000], rax", "mov dword ptr [0x1000000c], 64",
+    // 22: 100 calls.
+    "xor r13d, r13d",
+    "2:",
+    "mov dword ptr [0x10000008], 8", "mov [0x10000100], r13",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
+    "cmp dword ptr [0x10000008], 8", "jne 7f",
+    "lea rax, [r13 + 1]", "cmp [0x10000100], rax", "jne 7f",
+    "inc r13d", "cmp r13d, 100", "jb 2b",
+    "inc r15d",
+    // 23: a nonzero reserved field: INVALID_ARGUMENT.
+    "mov dword ptr [0x10000024], 1",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov dword ptr [0x10000024], 0", "inc r15d",
+    // 24: a descriptor in kernel memory: INVALID_ARGUMENT.
+    "mov eax, 15", "mov rdi, r12", "movabs rsi, 0xffff800000000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // 25: receiving with a send-only handle: CAP_DENIED.
+    "mov dword ptr [0x10000008], 0",
+    "mov eax, 16", "mov rdi, r12", "mov esi, 0x10000000", "xor edx, edx", "syscall", "cmp rax, 2", "jne 7f",
+    "inc r15d",
+    // 26: a reply with an unknown token: INVALID_ARGUMENT.
+    "mov eax, 17", "mov edi, 12345", "mov esi, 0x10000000", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
+    // 27: a capability without GRANT on the endpoint: CAP_DENIED.
+    "mov [0x10000010], r12d", "mov dword ptr [0x10000020], 1",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 2", "jne 7f",
+    "mov dword ptr [0x10000020], 0", "inc r15d",
+    // 28: "q": the server ends with the call open: PEER_DEAD.
+    "mov dword ptr [0x10000008], 1", "mov byte ptr [0x10000100], 0x71",
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    "inc r15d",
+    // 29: no receiver left: PEER_DEAD at once.
+    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    "mov r15d, 42",
+    "7:", "mov edi, r15d", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipccli_end",
+    "toren_ut_ipccli_end:",
+    // ipcblk: one thread blocks in ipc_recv forever, another ends the
+    // process (exit 42) a little later: the blocked thread must be woken
+    // and leave, or the process never finishes. 30 = recv came back.
+    ".global toren_ut_ipcblk_start",
+    "toren_ut_ipcblk_start:",
+    "mov r12, rdi",
+    "mov eax, 4", "mov edi, 0x10000000", "mov esi, 8192", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
+    "mov rax, 0x10000100", "mov [0x10000000], rax", "mov dword ptr [0x1000000c], 64",
+    "lea rdi, [rip + 5f]", "mov esi, 0x10002000", "xor edx, edx", "mov eax, 6", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 16", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall",
+    "mov edi, 30", "mov eax, 1", "syscall", "ud2",
+    "5:", "mov r13d, 2000",
+    "6:", "mov eax, 2", "syscall", "dec r13d", "jnz 6b",
+    "mov edi, 42", "mov eax, 1", "syscall", "ud2",
+    "7:", "mov edi, 21", "mov eax, 1", "syscall", "ud2",
+    ".global toren_ut_ipcblk_end",
+    "toren_ut_ipcblk_end:",
+    ".text",
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    static toren_ut_ipcsrv_start: u8;
+    static toren_ut_ipcsrv_end: u8;
+    static toren_ut_ipccli_start: u8;
+    static toren_ut_ipccli_end: u8;
+    static toren_ut_ipcblk_start: u8;
+    static toren_ut_ipcblk_end: u8;
+}
+
+/// A server and a client process over one endpoint the kernel gives them
+/// (receive to the server, send to the client): 100 round trips, misuse
+/// refused, `PEER_DEAD` when the server ends, and nothing left behind.
+#[cfg(target_arch = "x86_64")]
+pub fn test_user_ipc() -> bool {
+    use crate::cap::{Endpoint, Object, rights};
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    let mut got = (None, None);
+    let blocked;
+    {
+        let Some(ep) = Endpoint::create() else { return false };
+        let seg = |code: &'static [u8]| Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
+        let give = |r: u32| {
+            let ep = ep.clone();
+            move |p: &process::Process| p.caps().insert_root(Object::Endpoint(ep.clone()), r, 0).map(u64::from).map_err(|_| process::SpawnError::NoMemory)
+        };
+        // SAFETY: symbols from the global_asm above.
+        let (srv, cli) = unsafe { (bytes(&toren_ut_ipcsrv_start, &toren_ut_ipcsrv_end), bytes(&toren_ut_ipccli_start, &toren_ut_ipccli_end)) };
+        let s = process::spawn_with("user-ipcsrv", process::Personality::Native, &[seg(srv)], CODE, None, &give(rights::RECEIVE));
+        let c = process::spawn_with("user-ipccli", process::Personality::Native, &[seg(cli)], CODE, None, &give(rights::SEND));
+        if let (Ok(s), Ok(c)) = (s, c) {
+            got = (c.wait(10_000), s.wait(10_000));
+        }
+        // A thread blocked in `ipc_recv` while another ends the process.
+        // The kernel keeps a send capability, so the receiver has a peer.
+        // SAFETY: symbols from the global_asm above.
+        let blk = unsafe { bytes(&toren_ut_ipcblk_start, &toren_ut_ipcblk_end) };
+        let mut kernel_side = None;
+        if let Ok(t) = crate::cap::Table::new() {
+            if t.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).is_ok() {
+                kernel_side = Some(t);
+            }
+        }
+        let b = process::spawn_with("user-ipcblk", process::Personality::Native, &[seg(blk)], CODE, None, &give(rights::RECEIVE));
+        blocked = b.ok().and_then(|b| b.wait(10_000).map(|st| (st, b.threads())));
+        drop(kernel_side);
+    }
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints());
+    let ok = got == (Some(ExitStatus::Exited(42)), Some(ExitStatus::Exited(42))) && blocked == Some((ExitStatus::Exited(42), 0)) && after == base;
+    if !ok {
+        crate::test::line(format_args!("user_ipc client={:?} server={:?} blocked={:?} nodes={}->{} endpoints={}->{}", got.0, got.1, blocked, base.0, after.0, base.1, after.1));
+    }
+    ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn test_user_ipc() -> bool {
     true
 }
 
