@@ -356,8 +356,8 @@ pub fn spawn_with(
             SpawnError::Map(e)
         })?;
     }
-    let caps = crate::cap::Table::new().map_err(|_| SpawnError::NoMemory)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
     let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), caps, ipc: crate::ipc::Pending::new() });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;

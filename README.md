@@ -85,6 +85,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON (only in a self-test build: `make run-selftest`)|
 ||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
 ||`run \[program]`, `start`|starts a built-in user-mode program (`hello`, `ticker`) as a new process|
+||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|
 ||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown)|
 ||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
 ||`log`, `dmesg`|the event log (structured events with stable IDs)|

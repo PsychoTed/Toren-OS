@@ -53,6 +53,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["selftest"], usage: Usage::None, help: Msg::HelpSelftest, run: cmd_selftest, json: Some(json_selftest) },
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
     Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
+    Command { names: &["cap"], usage: Usage::Lit("list [pid]"), help: Msg::HelpCap, run: cmd_cap, json: Some(json_cap) },
     Command { names: &["irq", "interrupts"], usage: Usage::None, help: Msg::HelpIrq, run: cmd_irq, json: Some(json_irq) },
     Command { names: &["stress"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpStress, run: cmd_stress, json: Some(json_stress) },
     Command { names: &["log", "dmesg"], usage: Usage::None, help: Msg::HelpLog, run: cmd_log, json: Some(json_log) },
@@ -1209,6 +1210,146 @@ fn json_ps(_: &str) {
                 .end_obj();
         }
         j.end_arr().field_u64("switches", crate::sched::switches()).end_obj();
+    });
+}
+
+// ---- Capabilities ----
+
+/// `cap list [pid]`: the processes to show, or `Err` with a message.
+fn cap_processes(args: &str) -> Result<alloc::vec::Vec<alloc::sync::Arc<crate::process::Process>>, &'static str> {
+    let mut words = args.split_whitespace();
+    if words.next() != Some("list") {
+        return Err("usage");
+    }
+    let procs = crate::sched::processes();
+    match words.next() {
+        None => Ok(procs),
+        Some(w) => {
+            let pid: u64 = w.parse().map_err(|_| "usage")?;
+            if words.next().is_some() {
+                return Err("usage");
+            }
+            let one: alloc::vec::Vec<_> = procs.into_iter().filter(|p| p.id == pid).collect();
+            if one.is_empty() { Err("no_process") } else { Ok(one) }
+        }
+    }
+}
+
+/// Names of the set bits, comma-separated, or "-".
+fn bit_names(bits: u32, names: &[(u32, &'static str)]) -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    for &(b, n) in names {
+        if bits & b != 0 {
+            if !s.is_empty() {
+                s.push(',');
+            }
+            s.push_str(n);
+        }
+    }
+    if s.is_empty() {
+        s.push('-');
+    }
+    s
+}
+
+fn cmd_cap(args: &str) {
+    let procs = match cap_processes(args) {
+        Ok(p) => p,
+        Err("no_process") => {
+            cprint!(Color::Red, "{} {}\n", t(Msg::CapNoProcess), args.trim_start_matches("list").trim());
+            return;
+        }
+        Err(_) => {
+            println!("{} cap list [pid]", t(Msg::Usage));
+            return;
+        }
+    };
+    for p in &procs {
+        let table = p.caps();
+        cprint!(Color::Cyan, "PID {}  {}", p.id, p.name());
+        cprint!(Color::Dim, "  {} {} {}\n", table.budget_used(), t(Msg::CapBudget), crate::cap::BUDGET);
+        let Ok(list) = table.list() else {
+            cprint!(Color::Red, "{}\n", t(Msg::CapListNoMemory));
+            continue;
+        };
+        if list.is_empty() {
+            cprint!(Color::Dim, "  {}\n", t(Msg::CapNone));
+            continue;
+        }
+        cprint!(Color::Dim, "  {:<10} {:<13} {:>6}  {:<22} {:<18} {:>5}  {}\n", "HANDLE", t(Msg::CapKind), t(Msg::CapObject), t(Msg::CapRights), t(Msg::CapFlags), t(Msg::CapDepth), t(Msg::CapOrigin));
+        for l in &list {
+            match l.cap {
+                None => cprint!(Color::Yellow, "  {:<#10x} {}\n", l.handle, t(Msg::CapRevoked)),
+                Some(c) => {
+                    print!(
+                        "  {:<#10x} {:<13} {:>6}  {:<22} {:<18} {:>5}  ",
+                        l.handle,
+                        c.kind.code(),
+                        c.object,
+                        bit_names(c.rights, &crate::cap::RIGHT_NAMES),
+                        bit_names(c.flags, &crate::cap::FLAG_NAMES),
+                        c.depth
+                    );
+                    if c.origin == 0 { println!("{}", t(Msg::CapKernel)) } else { println!("PID {}", c.origin) }
+                }
+            }
+        }
+    }
+    if procs.is_empty() {
+        cprint!(Color::Dim, "{}\n", t(Msg::CapNone));
+    }
+}
+
+fn json_cap(args: &str) {
+    let procs = cap_processes(args);
+    crate::json::print(&mut |j| {
+        let procs = match &procs {
+            Ok(p) => p,
+            Err(e) => {
+                j.begin_obj().field_bool("ok", false).field_str("error", e).end_obj();
+                return;
+            }
+        };
+        j.begin_obj().field_bool("ok", true).key("processes").begin_arr();
+        for p in procs {
+            let table = p.caps();
+            j.begin_obj()
+                .field_u64("pid", p.id)
+                .field_str("name", p.name())
+                .field_u64("budget_used", table.budget_used() as u64)
+                .field_u64("budget_max", crate::cap::BUDGET as u64);
+            match table.list() {
+                Err(_) => {
+                    j.field_str("error", "no_memory");
+                }
+                Ok(list) => {
+                    j.key("caps").begin_arr();
+                    for l in &list {
+                        j.begin_obj().field_u64("handle", l.handle as u64).field_bool("revoked", l.cap.is_none());
+                        if let Some(c) = l.cap {
+                            j.field_str("kind", c.kind.code()).field_u64("object", c.object).key("rights").begin_arr();
+                            for (b, n) in crate::cap::RIGHT_NAMES {
+                                if c.rights & b != 0 {
+                                    j.str(n);
+                                }
+                            }
+                            j.end_arr().key("flags").begin_arr();
+                            for (b, n) in crate::cap::FLAG_NAMES {
+                                if c.flags & b != 0 {
+                                    j.str(n);
+                                }
+                            }
+                            // 0 = created by the kernel.
+                            j.end_arr().field_u64("depth", c.depth as u64).field_u64("origin_pid", c.origin);
+                        }
+                        j.end_obj();
+                    }
+                    j.end_arr();
+                }
+            }
+            j.end_obj();
+        }
+        j.end_arr().end_obj();
     });
 }
 

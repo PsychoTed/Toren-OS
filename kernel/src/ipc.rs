@@ -519,12 +519,15 @@ pub fn reply(t: &Table, pending: &Pending, token: u64, data: Vec<u8>, send: &[u3
 /// `SEND`), `wait` takes and clears them (needs `RECEIVE`), blocking while
 /// it is 0. No data, no queue: signals before a wait are merged, never lost.
 pub struct Notification {
+    /// Unique number (`cap list`).
+    pub id: u64,
     word: AtomicU64,
     senders: core::sync::atomic::AtomicUsize,
     waiters: Mutex<Waiters>,
 }
 
 static LIVE_NOTIFICATIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static NEXT_NOTIFICATION: AtomicU64 = AtomicU64::new(1);
 
 /// Notifications that exist right now (for leak checks).
 #[cfg(feature = "selftest")]
@@ -571,9 +574,10 @@ impl Notification {
     /// A new notification on the heap, built in place (the waiter list is
     /// 1 KiB). `None` if the heap is out of memory.
     pub fn create() -> Option<TryArc<Notification>> {
-        // SAFETY: all three fields are written.
+        // SAFETY: all four fields are written.
         let n = unsafe {
             TryArc::new_init(|p: *mut Notification| {
+                core::ptr::addr_of_mut!((*p).id).write(NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed));
                 core::ptr::addr_of_mut!((*p).word).write(AtomicU64::new(0));
                 core::ptr::addr_of_mut!((*p).senders).write(core::sync::atomic::AtomicUsize::new(0));
                 core::ptr::addr_of_mut!((*p).waiters).write(NO_WAITERS);
