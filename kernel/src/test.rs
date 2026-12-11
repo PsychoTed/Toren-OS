@@ -55,6 +55,16 @@ const CASE_CRASH: u8 = 5;
 const CASE_BOOT_MAP: u8 = 255;
 const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_MEMORY_CHECK: u8 = 252;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_GUEST: u8 = 251;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_GUEST_EXTENDED: u8 = 250;
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+const CASE_VIRTUAL_GUEST_RESTRICTIONS: u8 = 249;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
@@ -78,6 +88,16 @@ pub fn set(value: &str) {
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_cpu_check" => CASE_VIRTUAL_CPU_CHECK,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_memory_check" => CASE_VIRTUAL_MEMORY_CHECK,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_guest" => CASE_VIRTUAL_GUEST,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_guest_extended" => CASE_VIRTUAL_GUEST_EXTENDED,
+        #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+        "virtual_guest_restrictions" => CASE_VIRTUAL_GUEST_RESTRICTIONS,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -113,6 +133,18 @@ fn crash_case() -> Option<Crash> {
     if c >= CASE_CRASH && c != CASE_BOOT_MAP && c != CASE_AP_ALLOC && c != CASE_BOOT { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
 }
 
+/// Check whether the CPU exposes the features required by the test guest.
+/// This only queries CPU capabilities.
+#[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+fn virtual_cpu_check() -> ! {
+    use x86_vcpu::{X86NestedPagingFormat, initialize_hardware_support, selected_nested_paging_format};
+
+    let result = initialize_hardware_support().and_then(|()| selected_nested_paging_format());
+    let ok = matches!(result, Ok(X86NestedPagingFormat::Ept | X86NestedPagingFormat::Npt));
+    line(format_args!("virtual_cpu_check {} format={result:?}", if ok { "pass" } else { "fail" }));
+    exit(ok)
+}
+
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
 pub fn run() -> ! {
     // KASLR-förskjutningen, för att tolka adresser i CI (tests/qemu_hang.py
@@ -125,6 +157,24 @@ pub fn run() -> ! {
         // Never an empty pass: the case would otherwise run zero tests.
         line(format_args!("error selftests_not_built"));
         exit(false);
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_CPU_CHECK {
+        virtual_cpu_check();
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_MEMORY_CHECK {
+        let ok = crate::virtual_guest::memory_selftest();
+        line(format_args!("virtual_memory_check {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
+    if matches!(CASE.load(Ordering::Relaxed), CASE_VIRTUAL_GUEST | CASE_VIRTUAL_GUEST_EXTENDED | CASE_VIRTUAL_GUEST_RESTRICTIONS) {
+        let extended = CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_GUEST_EXTENDED;
+        let restrictions = CASE.load(Ordering::Relaxed) == CASE_VIRTUAL_GUEST_RESTRICTIONS;
+        let result = crate::virtual_guest::run_selftest(extended, restrictions);
+        line(format_args!("virtual_guest {} detail={result:?}", if result.is_ok() { "pass" } else { "fail" }));
+        exit(result.is_ok());
     }
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;

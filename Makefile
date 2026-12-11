@@ -16,12 +16,15 @@
 #   make changelog-release VERSION=0.4  collects the fragments into CHANGELOG.md
 
 ARCH       ?= x86_64
+KERNEL_FEATURES ?=
 TARGET     := $(ARCH)-unknown-none
-KERNEL     := kernel/target/$(TARGET)/release/kernel
+KERNEL_TARGET_DIR ?= target
+KERNEL     := kernel/$(KERNEL_TARGET_DIR)/$(TARGET)/release/kernel
 # The kernel with the cargo feature `selftest`, in its own target directory so
 # the two builds never overwrite each other.
 KERNEL_SELFTEST := kernel/target/selftest/$(TARGET)/release/kernel
 ISO        := build/toren-$(ARCH).iso
+ISO_ROOT   ?= build/iso_root
 ISO_SELFTEST := build/toren-$(ARCH)-selftest.iso
 LIMINE_DIR ?= vendor/limine
 LIMINE_TAG := v11.x-binary
@@ -29,12 +32,12 @@ OVMF       ?= /usr/share/ovmf/OVMF.fd
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
 .PHONY: all kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
-        changelog-check changelog-preview changelog-release clean
+        changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
 
 kernel:
-	cd kernel && cargo build --release --target $(TARGET)
+	cd kernel && cargo build --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
 
 kernel-selftest:
 	cd kernel && cargo build --release --target $(TARGET) --features selftest --target-dir target/selftest
@@ -60,10 +63,20 @@ define make_iso
 endef
 
 iso: kernel $(LIMINE_DIR)
-	$(call make_iso,$(KERNEL),build/iso_root,$(ISO))
+	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO))
 
 iso-selftest: kernel-selftest $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST))
+
+# The internal guest test requires nested KVM.
+test-virtual-guest-extended: GUEST_CASE := virtual_guest_extended
+test-virtual-guest-restrictions: GUEST_CASE := virtual_guest_restrictions
+test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions:
+	@test -r /dev/kvm && test -w /dev/kvm || { echo "The guest test requires access to /dev/kvm." >&2; exit 2; }
+	@command -v qemu-system-x86_64 >/dev/null || { echo "The guest test requires qemu-system-x86_64." >&2; exit 2; }
+	$(MAKE) iso ARCH=x86_64 KERNEL_FEATURES=hypervisor KERNEL_TARGET_DIR=target/hypervisor \
+	    ISO_ROOT=build/iso_root_hypervisor ISO=build/toren-x86_64-hypervisor.iso
+	TEST_VIRTUAL_GUEST=1 TEST_GUEST_CASE=$(or $(GUEST_CASE),virtual_guest) bash tests/run.sh
 
 run: iso
 	qemu-system-x86_64 $(QEMU_FLAGS) -serial stdio

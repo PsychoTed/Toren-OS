@@ -22,3 +22,24 @@ xorriso (GPL-3.0), the Rust toolchain (MIT OR Apache-2.0), proptest (MIT OR Apac
 The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). Full
 license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).
 
+
+## x86_vcpu (optional prototype dependency)
+
+Version 0.7.1, Apache-2.0. Published source: https://crates.io/crates/x86_vcpu/0.7.1.
+Upstream commit: `d64451917eb513f3737f7366637cd1e8504b0f84`.
+SHA-256 of the published archive: `afb2c147b67bf5ad46522480d38b45d84977b47b835a692e8635801d9c7e94e3`.
+The license is in `kernel/third_party/x86_vcpu/LICENSE`.
+
+### Local patches against upstream 0.7.1
+
+Paths below are relative to `kernel/third_party/x86_vcpu/`. Recheck every
+patch and rerun the Intel and AMD guest tests when updating this dependency.
+
+| Files | Local change |
+| --- | --- |
+| `Cargo.toml` | Select `x86_64` with `instructions` and without its default nightly-only features. Add the opt-in `toren-test-probes` feature. |
+| `src/vmx/instructions.rs`, `src/vmx/structs.rs`, `src/vmx/vmcs.rs` | Keep EPT accessed/dirty disabled, choose a supported INVEPT scope, and capture the instruction status immediately. Regressions cover EPT without accessed/dirty support. |
+| `src/types.rs`, `src/xstate.rs` | Report rejected extended-state writes and intercepted guest exceptions. Limit guest XCR0 to legacy x87/SSE, clear guest XSS, and share the CPUID leaf 1 extended-state mask. |
+| `src/vmx/vcpu.rs` | Hide extended state from CPUID, keep OSXSAVE clear in the normal guest, reject writes that enable it and reject XSETBV. Report intercepted exceptions and return control-register errors to the caller. Do not enable guest XSAVES/XRSTORS. |
+| `src/svm/vcpu.rs` | Apply the same extended-state policy via SVM intercepts, including masking AMD XOP and FMA4 and reporting intercepted exceptions. |
+| `src/runtime.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Add feature-gated hooks for a fixed guest test. Start the fixture with OSXSAVE and XCR0 limited to x87/SSE, keep XSETBV trapped, and advance past the instruction only after confirming the XSETBV exit. The fixture then reads XCR0 back inside the guest. |

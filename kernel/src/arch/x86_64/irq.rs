@@ -79,11 +79,33 @@ pub fn install() {
 }
 
 extern "C" fn dispatch(vector: u64, cs: u64) {
-    use super::smp::{self, count_irq};
     if cs & 3 == 3 {
         super::user::count_user_irq();
     }
-    match vector as u8 {
+    dispatch_acknowledged(vector as u8);
+    // Schedule after EOI so the next timer interrupt can reach the selected thread.
+    #[cfg(feature = "hypervisor")]
+    let deferred = GUEST_IRQ_POLL.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "hypervisor"))]
+    let deferred = false;
+    if !deferred {
+        match vector as u8 {
+            VEC_TIMER => crate::sched::on_timer(),
+            VEC_RESCHED => crate::sched::on_resched(),
+            _ => {}
+        }
+    }
+    // After an interrupt from userspace, exit on this kernel stack if another
+    // thread has terminated the process.
+    if cs & 3 == 3 {
+        crate::process::check_killed();
+    }
+}
+
+/// Handle an acknowledged interrupt and signal end of interrupt to the APIC.
+pub(super) fn dispatch_acknowledged(vector: u8) {
+    use super::smp::{self, count_irq};
+    match vector {
         VEC_TIMER => {
             apic::sample_timer_latency();
             count_irq(smp::IRQ_TIMER);
@@ -113,15 +135,19 @@ extern "C" fn dispatch(vector: u64, cs: u64) {
         _ => {}
     }
     apic::eoi();
-    // Efter EOI, så att nästa timeravbrott kan komma i den tråd vi byter till.
-    if vector as u8 == VEC_TIMER {
-        crate::sched::on_timer();
-    } else if vector as u8 == VEC_RESCHED {
-        crate::sched::on_resched();
-    }
-    // Avbrottet kom i användarläge: har processen avslutats av en annan
-    // tråd slutar den här tråden här (på sin kärnstack, efter EOI).
-    if cs & 3 == 3 {
-        crate::process::check_killed();
-    }
+}
+
+#[cfg(feature = "hypervisor")]
+static GUEST_IRQ_POLL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "hypervisor")]
+pub(super) fn poll_virtual_guest_irq() {
+    use core::sync::atomic::Ordering;
+
+    GUEST_IRQ_POLL.store(true, Ordering::Relaxed);
+    // SAFETY: The internal test runs on the only active CPU. SVM has restored
+    // host state. The handler acknowledges the interrupt without scheduling
+    // another thread, and interrupts are disabled again before returning.
+    unsafe { core::arch::asm!("sti", "nop", "cli", options(nostack, preserves_flags)) };
+    GUEST_IRQ_POLL.store(false, Ordering::Relaxed);
 }

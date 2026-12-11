@@ -289,3 +289,42 @@ pub fn keymap() -> Keymap {
 pub fn trigger_exception() {
     unsafe { core::arch::asm!("ud2") };
 }
+
+#[cfg(feature = "hypervisor")]
+pub(crate) fn virtual_guest_host_irq(vector: u8) {
+    irq::dispatch_acknowledged(vector);
+}
+
+#[cfg(feature = "hypervisor")]
+pub(crate) fn virtual_guest_tsc_per_ms() -> u64 {
+    apic::tsc_per_ms()
+}
+
+#[cfg(feature = "hypervisor")]
+pub(crate) fn virtual_guest_firmware_enabled() -> bool {
+    const IA32_FEATURE_CONTROL: u32 = 0x3a;
+    const LOCKED: u64 = 1;
+    const ENABLED_OUTSIDE_SMX: u64 = 1 << 2;
+    let required = LOCKED | ENABLED_OUTSIDE_SMX;
+    cpu::rdmsr(IA32_FEATURE_CONTROL) & required == required
+}
+
+#[cfg(feature = "hypervisor")]
+pub(crate) fn virtual_guest_npt_supported() -> bool {
+    use core::arch::x86_64::__cpuid;
+    const SVM_FEATURES: u32 = 0x8000_000a;
+    const NESTED_PAGING: u32 = 1;
+    const FLUSH_BY_ASID: u32 = 1 << 6;
+    if __cpuid(0x8000_0000).eax < SVM_FEATURES {
+        return false;
+    }
+    let features = __cpuid(SVM_FEATURES);
+    // The library uses guest ASID 1 and flushes the TLB by ASID.
+    let required = NESTED_PAGING | FLUSH_BY_ASID;
+    features.ebx > 1 && features.edx & required == required
+}
+
+#[cfg(feature = "hypervisor")]
+pub(crate) fn virtual_guest_poll_host_irq() {
+    irq::poll_virtual_guest_irq();
+}

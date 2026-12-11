@@ -24,6 +24,7 @@ OVMF=${OVMF:-/usr/share/ovmf/OVMF.fd}
 TIMEOUT=${TEST_TIMEOUT:-180}
 JOBS=${TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}
 FILTER=${TEST_FILTER:-}
+VIRTUAL_GUEST=${TEST_VIRTUAL_GUEST:-0}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
 KERNEL_SELFTEST=kernel/target/selftest/x86_64-unknown-none/release/kernel
 ISO_ROOT=build/iso_root
@@ -31,11 +32,18 @@ ISO_ROOT_SELFTEST=build/iso_root_selftest
 SELFTESTS=$(awk '!/^#/ && NF { print $1; exit }' tests/selftests.txt)
 OUT=build/test
 BUDGET=tests/budget.txt
+if [ "$VIRTUAL_GUEST" = 1 ]; then
+    OUT=build/test-virtual-guest
+    KERNEL=kernel/target/hypervisor/x86_64-unknown-none/release/kernel
+    ISO_ROOT=build/iso_root_hypervisor
+fi
 
-[ -d "$ISO_ROOT" ] || { echo "Missing $ISO_ROOT: run 'make iso' first." >&2; exit 2; }
-[ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
-[ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
-[ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
+[ -d "$ISO_ROOT" ] || { echo "Missing ISO staging directory: $ISO_ROOT." >&2; exit 2; }
+if [ "$VIRTUAL_GUEST" != 1 ]; then
+    [ -d "$ISO_ROOT_SELFTEST" ] || { echo "Missing $ISO_ROOT_SELFTEST: run 'make iso-selftest' first." >&2; exit 2; }
+    [ -n "$SELFTESTS" ] || { echo "Missing the self-test count in tests/selftests.txt." >&2; exit 2; }
+    [ -f "$OVMF" ] || { echo "Missing UEFI firmware $OVMF (set OVMF=...)." >&2; exit 2; }
+fi
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 
@@ -84,6 +92,11 @@ release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
 
+if [ "$VIRTUAL_GUEST" = 1 ]; then
+    CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
+    FILTER=
+fi
+
 # Build one ISO per kernel and test value (only limine.conf differs).
 make_iso() {
     local value=$1 kernel=$2 dir="$OUT/iso-$2-${1//:/-}" root=$ISO_ROOT
@@ -102,7 +115,8 @@ make_iso() {
 run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
-    local fwflag=()
+    local fwflag=() accelerator=()
+    [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
@@ -112,11 +126,11 @@ run_case() {
     # triple fault. Only here: the log is large and slows the run down.
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
-    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 -cpu "$cpu" -m 512M -smp "$smp" \
+    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 "${accelerator[@]}" -cpu "$cpu" -m 512M -smp "$smp" \
         -cdrom "$iso" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
-        -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>&1 &
+        -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
     # Shortly before the timeout: where is each core? (DOS-035)
     (
@@ -156,7 +170,7 @@ selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==6 && index($1, f)')
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
 export -f run_case
-export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS
+export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
 echo "$selected" | xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
 
 fail=0
@@ -183,6 +197,9 @@ while read -r name _; do
                     echo "      -- cores at the timeout (RIP, function) --"
                     sed 's/^/      /' "$OUT/$name.hang"
                 fi
+                if [ -s "$OUT/$name.stderr" ]; then
+                    sed 's/^/      /' "$OUT/$name.stderr"
+                fi
                 echo "      -- QEMU -d cpu_reset,guest_errors (last 80 lines) --"
                 tail -n 80 "$OUT/$name.qemu.log" 2>/dev/null | sed 's/^/      /'
                 # With `int`: the exception chain (e.g. "check_exception old: 0xe new 0xd").
@@ -191,6 +208,11 @@ while read -r name _; do
         esac
     fi
 done <<< "$selected"
+
+# The prototype runs separately from the release kernel resource budget.
+if [ "$VIRTUAL_GUEST" = 1 ]; then
+    exit "$fail"
+fi
 
 # ---- JSON ----
 for log in json-bios release-json-bios; do
