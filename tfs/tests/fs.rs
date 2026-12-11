@@ -35,6 +35,10 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 }
 
 fn model_write(f: &mut Vec<u8>, pos: usize, data: &[u8]) {
+    // An empty write changes nothing, also past the end (TFS-015).
+    if data.is_empty() {
+        return;
+    }
     if f.len() < pos + data.len() {
         f.resize(pos + data.len(), 0);
     }
