@@ -59,6 +59,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_caps", name: Msg::TestUserCaps, run: crate::usertest::test_user_caps },
     Test { id: "ipc", name: Msg::TestIpc, run: crate::ipc::test_ipc },
     Test { id: "user_ipc", name: Msg::TestUserIpc, run: crate::usertest::test_user_ipc },
+    Test { id: "unmap_batch", name: Msg::TestUnmapBatch, run: test_unmap_batch },
+    Test { id: "table_quota", name: Msg::TestTableQuota, run: test_table_quota },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },
     Test { id: "threads", name: Msg::TestThreads, run: test_threads },
     Test { id: "smp", name: Msg::TestSmp, run: test_smp },
@@ -626,11 +628,15 @@ fn test_map_new() -> bool {
         ok &= matches!(space.map_new(virt, pages, user_rw, 1 << 20), Err(MapNewError::BadRange));
     }
     ok &= space.pages() == 0;
-    // Kvoten: exakt upp till gränsen går, en sida till vägras.
-    ok &= space.map_new(x, 4, user_rw, 6).is_ok();
-    ok &= matches!(space.map_new(x + 8 * PAGE_SIZE, 3, user_rw, 6), Err(MapNewError::Quota));
+    // Kvoten: exakt upp till gränsen går, en sida till vägras. The quota
+    // counts page tables too (DOS-038): the root plus the three tables the
+    // first page needs make 4.
+    let lim = 6 + 4;
+    ok &= matches!(space.map_new(x, 7, user_rw, lim), Err(MapNewError::Quota)) && space.table_pages() == 1;
+    ok &= space.map_new(x, 4, user_rw, lim).is_ok() && space.table_pages() == 4;
+    ok &= matches!(space.map_new(x + 8 * PAGE_SIZE, 3, user_rw, lim), Err(MapNewError::Quota));
     ok &= space.translate(x + 8 * PAGE_SIZE).is_none() && space.pages() == 4;
-    ok &= space.map_new(x + 8 * PAGE_SIZE, 2, user_rw, 6).is_ok() && space.pages() == 6;
+    ok &= space.map_new(x + 8 * PAGE_SIZE, 2, user_rw, lim).is_ok() && space.pages() == 6;
     for i in [0, 1, 2, 3, 8, 9] {
         ok &= space.unmap(x + i * PAGE_SIZE);
     }
@@ -651,6 +657,65 @@ fn test_map_new() -> bool {
     ok &= space.map_new(x + 16 * PAGE_SIZE, 1, user_rw, 1 << 20).is_ok();
     let mut buf = [0xFFu8; 64];
     ok &= space.copy_from_user(x + 16 * PAGE_SIZE, &mut buf).is_ok() && buf.iter().all(|&b| b == 0);
+    drop(space);
+    ok && kept_frames() == kept_before
+}
+
+/// `mem_unmap` of many pages (DOS-037): every page goes, the pages come
+/// back, and it takes one TLB shootdown per batch of 64, not one per page.
+fn test_unmap_batch() -> bool {
+    use crate::mm::addrspace::AddressSpace;
+    use crate::mm::{MapFlags, PAGE_SIZE};
+    let kept_before = kept_frames();
+    let Ok(space) = AddressSpace::new() else { return false };
+    let x = 0x40_0000u64;
+    const N: u64 = 300;
+    let mut ok = space.map_new(x, N, MapFlags { user: true, ..MapFlags::RW }, 1 << 20).is_ok();
+    // A hole in the middle: not counted, no error.
+    ok &= space.unmap(x + 100 * PAGE_SIZE);
+    let before = arch::smp::shootdowns();
+    let removed = space.unmap_range(x, N);
+    let rounds = arch::smp::shootdowns() - before;
+    ok &= removed == N - 1 && space.pages() == 0 && (0..N).all(|i| space.translate(x + i * PAGE_SIZE).is_none());
+    // 5 batches; a few more only if other cores free kernel stacks meanwhile
+    // (per page it was 299).
+    ok &= rounds <= N.div_ceil(64) + 5;
+    if !ok {
+        crate::test::line(format_args!("unmap_batch removed={} rounds={}", removed, rounds));
+    }
+    drop(space);
+    ok && kept_frames() == kept_before
+}
+
+/// Page tables count against the quota (DOS-038): single pages 1 GiB
+/// apart need two new tables each, so a sparse process cannot hold more
+/// memory than its quota through tables.
+fn test_table_quota() -> bool {
+    use crate::mm::addrspace::{AddressSpace, MapNewError};
+    use crate::mm::MapFlags;
+    let kept_before = kept_frames();
+    let Ok(space) = AddressSpace::new() else { return false };
+    let fl = MapFlags { user: true, ..MapFlags::RW };
+    let limit = 20u64;
+    let gib = 1u64 << 30;
+    let mut mapped = 0;
+    let mut quota = false;
+    for i in 1..16u64 {
+        match space.map_new(i * gib, 1, fl, limit) {
+            Ok(()) => mapped += 1,
+            Err(MapNewError::Quota) => {
+                quota = true;
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    let total = space.pages() + space.table_pages();
+    // Root + PDPT + (PD + PT + page) per GiB: 2 + 3n <= 20 gives n = 6.
+    let ok = quota && mapped == 6 && total == 2 + 3 * 6 && total <= limit;
+    if !ok {
+        crate::test::line(format_args!("table_quota mapped={} pages={} tables={} quota={}", mapped, space.pages(), space.table_pages(), quota));
+    }
     drop(space);
     ok && kept_frames() == kept_before
 }
@@ -720,7 +785,9 @@ fn test_map_new_smp() -> bool {
         let Ok(space) = AddressSpace::new() else { return false };
         ok &= race(&space, |s, i| {
             let fl = MapFlags { user: true, ..MapFlags::RW };
-            s.map_new(0x40_0000 + i * 2 * CHUNK * PAGE_SIZE, CHUNK, fl, 3 * CHUNK + CHUNK / 2).is_ok()
+            // + 4: the root and the three tables all ranges share (one
+            // 2 MiB region), counted by the quota (DOS-038).
+            s.map_new(0x40_0000 + i * 2 * CHUNK * PAGE_SIZE, CHUNK, fl, 3 * CHUNK + CHUNK / 2 + 4).is_ok()
         });
         let mapped = (0..workers as u64 * 2 * CHUNK).filter(|&p| space.translate(base + p * PAGE_SIZE).is_some()).count() as u64;
         if WON.load(Ordering::SeqCst) != 3 || space.pages() != 3 * CHUNK || mapped != 3 * CHUNK {

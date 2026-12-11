@@ -445,7 +445,15 @@ pub const SHOOTDOWN_TIMEOUT_MS: u64 = 2000;
 /// aldrig frigöra en sida som någon kärna fortfarande kan nå. Felvägen tar
 /// inga lås (se `panic`), eftersom kärnan som inte svarar kan hålla vilket
 /// lås som helst.
+/// Shootdowns started since boot (all cores), for tests (DOS-037).
+static SHOOTDOWNS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn shootdowns() -> u64 {
+    SHOOTDOWNS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn tlb_shootdown(start: u64, pages: u64) {
+    SHOOTDOWNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let _irq = crate::sync::IrqGuard::new();
     let me = cpu_index();
     for i in 0..pages {

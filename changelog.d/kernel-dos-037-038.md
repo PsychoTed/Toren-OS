@@ -1,0 +1,5 @@
+### Unmap batching and page tables in the quota (DOS-037, DOS-038)
+- DOS-037: `mem_unmap` did one TLB shootdown per page, each a round trip to every core. `AddressSpace::unmap_range` now removes up to 64 pages under the lock, covers them with one shootdown and frees them afterwards. Self-test `unmap_batch`: 300 pages (one hole) take at most 5 shootdowns plus slack for other cores, not 299.
+- DOS-038: page-table pages were not counted against a process's memory quota, so a process mapping single pages far apart could hold much more memory than the quota showed until it ended. `UserTables` now counts its table pages (root included); `map_new` checks mapped pages + tables + exactly the tables the call would create, under the same lock. `ps` and `ps --json` (`memory_kib`) include tables. Empty tables are still only freed when the process ends; safe reclamation is a separate step. Self-test `table_quota`, and the quota limits in `map_new`/`map_new_smp` now include the tables they create.
+- 58 self-tests. Both fixes mutation-checked.
+- Size: kernel 364 → 368 KiB (two self-tests and the table walk); still over the soft limit, see the open size question from #70.
