@@ -93,3 +93,14 @@ proptest! {
         prop_assert_eq!(Error::from_status(value.into(), 0), Err(Error::Unknown(value)));
     }
 }
+
+#[test]
+fn startup_block_accepts_one_page_and_rejects_larger_blocks() {
+    let full = startup(&"a".repeat(4096 - 64));
+    assert_eq!(full.len(), 4096);
+    assert!(Startup::parse(&full).is_ok());
+
+    let oversized = startup(&"a".repeat(4097 - 64));
+    assert_eq!(oversized.len(), 4097);
+    assert!(Startup::parse(&oversized).is_err());
+}
