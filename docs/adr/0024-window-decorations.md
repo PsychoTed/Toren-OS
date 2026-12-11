@@ -1,6 +1,6 @@
 # ADR-0024: Window decorations: server-side by default, a trust border the client cannot cover
 
-* **Status:** Proposal
+* **Status:** Decided
 * **Type:** Architecture
 * **Supplements:** [ADR-0019](0019-gui-in-user-mode.md), [ADR-0020](0020-surface-contract-lifecycle-and-recovery.md)
 * **Date:** 2026-12-11
