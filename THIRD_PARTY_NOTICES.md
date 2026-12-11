@@ -9,6 +9,9 @@ third-party components are used:
 |[noto-sans-mono-bitmap](https://crates.io/crates/noto-sans-mono-bitmap)|0.4.0|The crate: MIT OR Apache-2.0. The font Noto Sans Mono: SIL Open Font License 1.1|Console font, baked into the kernel, and deterministic text in the GUI toolkit|
 |[linked\_list\_allocator](https://crates.io/crates/linked_list_allocator)|0.10.6|Apache-2.0 OR MIT|Heap allocator in the kernel|
 |[sha2](https://crates.io/crates/sha2) (RustCrypto) with `digest`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`|0.11.3|MIT OR Apache-2.0|SHA-384 checksums in the TFS library (`tfs/`)|
+|[aes-gcm-siv](https://crates.io/crates/aes-gcm-siv), [hkdf](https://crates.io/crates/hkdf), [argon2](https://crates.io/crates/argon2) (RustCrypto, with `aes`, `polyval`, `aead`, `blake2` and their helpers), [zeroize](https://crates.io/crates/zeroize)|0.12, 0.13, 0.6, 1.8|MIT OR Apache-2.0|Block encryption, key derivation and password key slots in `tfs/`|
+|[blake3](https://crates.io/crates/blake3)|1.8|CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Block checksums in `tfs/`|
+|[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
 [rust-sdl2](https://crates.io/crates/sdl2) 0.38.0 (MIT), `sdl2-sys` 0.38.1

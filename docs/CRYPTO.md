@@ -84,7 +84,8 @@ audit. Total signature size approximately 34 KB per signed object.
 The password and recovery key protect separate encrypted copies of it.
 * Changing password = re-wrapping the master key, no re-encryption of the disk.
 * The recovery key suffices alone, without the old password.
-* 24 words BIP-39 style = 256 bits of entropy + checksum. Since entropy is already full, no
+* 24 words BIP-39 style = 256 bits of entropy + checksum (built: `tfs::words`, BIP-39's English
+list and encoding; the words are the key itself, nothing is derived from them as a wallet does). Since entropy is already full, no
 Argon2id is needed for it, HKDF suffices.
 * Volume keys are random and have **generations** (`key\_gen`) for key rotation.
 TFS keeps them in a key table sealed with a key derived from the master key, next to the key slots

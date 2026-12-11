@@ -644,6 +644,17 @@ Verified with 6 intentional bugs (no generation per volume, the system rule, the
 decode, the system flag not stored, the encryption-off flag ignored at mount, the encrypted-pool
 guard at mount); all fail a test.
 
+**Recovery words and passphrases** (`tfs/tests/words.rs`): the five 256-bit BIP-39 test vectors
+(Trezor's list) both ways; the word list's SHA-256 matches the one published with BIP-39, and it is
+sorted and unique in four letters; four letters, any case and any whitespace read back, while three
+letters, unknown words, wrong counts and two swapped words are refused; every key round-trips, and
+one replaced word never reads as the same key (property tests); passphrase suggestions have the
+asked length, refuse lengths outside 4-12 and a failing entropy source, and reach every word of the
+list. Verified with 8 intentional bugs (checksum not written or not checked, three letters
+accepted, case not folded, biased word choice, count check, bit order, prefix uniqueness); 7 fail a
+test. The 8th, the check that a four-letter prefix names only one word, cannot be reached with this
+list, which is unique in four letters (tested); it stays for other lists.
+
 **Block checksums** (format v0.11): known BLAKE3 and SHA-384 vectors, both `cksum\_alg` values
 encode and decode, an unencrypted BLAKE3 block keeps bits 128-255 in `tag` and both halves count
 (`tests/format.rs`, and a pointer with a wrong second half makes the mount rewind in `tests/tree.rs`),

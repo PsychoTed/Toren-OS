@@ -208,7 +208,10 @@ allowed, but only after a clear warning that a stolen disk can then be cracked. 
 PIN can be added. The recovery key is always 256 bits. What this means, precisely: protection of a
 stolen disk equals the weakest slot the user kept, and only the default gives strong protection.
 The library does not judge password strength; the installer and the settings program carry the
-default and the warning.
+default and the warning. `tfs::words` gives them the pieces: the recovery key as 24 words (BIP-39's
+encoding of 256 bits plus an 8-bit checksum; the words are the key, never a wallet seed; typing
+four letters per word is enough), and passphrase suggestions drawn uniformly from the same 2,048
+words (11 bits per word: 5 words = 55 bits, 4 words = 44 bits).
 * **Old key areas still open.** Removing a slot or changing a password rewrites both copies, but an
 earlier disk image, a backup of the area, or flash cells the drive has not yet erased still open with
 the old secret. A suspected leak of a password therefore calls for a new master key (re-encryption),
