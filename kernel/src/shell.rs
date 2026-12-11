@@ -144,16 +144,62 @@ fn replace_line(line: &mut Line, new: &Line) {
     print!("{}", line.as_str());
 }
 
+/// Characters of the prompt and the line being edited that are on screen,
+/// 0 when the shell is not waiting at the prompt. Output from a program that
+/// runs in the background (`debug_write`) erases them first and the shell
+/// draws them again afterwards, so program output and the prompt never end
+/// up mixed on one line.
+static SHOWN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Set when background output erased the prompt: draw it again.
+static REDRAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether the last background output ended a line.
+static OUTPUT_ENDED_LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Called before a program's output is printed on the console: if the
+/// shell is at the prompt, erase the prompt and the line (redrawn by
+/// `read_line` when it next wakes). Cosmetic only: a race with typing can
+/// at worst leave a stray character on screen.
+pub fn before_program_output() {
+    use core::sync::atomic::Ordering;
+    let n = SHOWN.swap(0, Ordering::AcqRel);
+    if n > 0 {
+        erase(n);
+        REDRAW.store(true, Ordering::Release);
+    }
+}
+
+/// Called after a program's output is printed.
+pub fn after_program_output(text: &str) {
+    use core::sync::atomic::Ordering;
+    if !text.is_empty() {
+        OUTPUT_ENDED_LINE.store(text.ends_with('\n'), Ordering::Release);
+    }
+}
+
+fn shown(line: &Line) {
+    SHOWN.store(PROMPT.chars().count() + line.chars(), core::sync::atomic::Ordering::Release);
+}
+
 fn read_line() -> Line {
+    use core::sync::atomic::Ordering;
     let mut line = Line::EMPTY;
     let mut hist_pos = HIST.lock().count;
     loop {
+        if REDRAW.swap(false, Ordering::AcqRel) {
+            if !OUTPUT_ENDED_LINE.swap(true, Ordering::AcqRel) {
+                println!();
+            }
+            prompt();
+            print!("{}", line.as_str());
+        }
+        shown(&line);
         let Some(key) = arch::poll_input() else {
             crate::sched::wait(); // sov tills en tangent eller timern väcker oss (andra trådar kör under tiden)
             continue;
         };
         match key {
             Key::Enter => {
+                SHOWN.store(0, Ordering::Release);
                 println!();
                 return line;
             }
@@ -169,6 +215,7 @@ fn read_line() -> Line {
             }
             Key::Tab => complete(&mut line),
             Key::CtrlC => {
+                SHOWN.store(0, Ordering::Release);
                 cprint!(Color::Dim, "^C");
                 println!();
                 return Line::EMPTY;

@@ -263,6 +263,13 @@ fn arb_ops() -> impl Strategy<Value = Vec<Op>> {
 /// Model: volume name → (id, file name → contents).
 type Model = BTreeMap<u8, (VolId, BTreeMap<u8, Vec<u8>>)>;
 
+/// After a commit, the space counter of `v` equals the blocks its trees hold, counted by
+/// reading every node.
+fn assert_space<D: BlockDevice>(fs: &mut Fs<D>, v: VolId) {
+    let counted = fs.count_volume_space(v).unwrap();
+    assert_eq!(fs.volume_space(v).unwrap().used, counted, "space of {v:?}");
+}
+
 fn vname(n: u8) -> Vec<u8> {
     vec![b'v', b'0' + n]
 }
@@ -348,6 +355,11 @@ proptest! {
                 }
             }
             assert_same(&mut fs, &m);
+            if matches!(op, Op::Commit | Op::Reopen) {
+                for (id, _) in m.values() {
+                    assert_space(&mut fs, *id);
+                }
+            }
         }
         for (_, (id, _)) in std::mem::take(&mut m) {
             fs.remove_volume(id).unwrap();
@@ -441,6 +453,9 @@ fn power_cut_at_every_point_with_volumes() {
                 }
                 let want = snaps.get(&txg).cloned().unwrap_or_default();
                 assert_same(&mut fs, &want);
+                for (id, _) in want.values() {
+                    assert_space(&mut fs, *id);
+                }
                 let v = fs.create_volume(b"after", uuid(9), salt(9)).unwrap();
                 fs.create_at(v, ROOT_OBJ, b"x", None).unwrap();
                 fs.commit().unwrap();
@@ -448,4 +463,56 @@ fn power_cut_at_every_point_with_volumes() {
             Err(e) => assert!(!created, "cut at {cut}: {e}"),
         }
     }
+}
+
+/// The space entry: byte layout, an exact count before and after a commit, and damaged entries
+/// refused (also by a commit that would update one, before anything is written).
+#[test]
+fn space_entry_layout_and_counting() {
+    let mut fs = Fs::create(MemDevice::new(4096), POOL, DEV, false).unwrap();
+    let v = fs.create_volume(b"home", uuid(1), salt(1)).unwrap();
+    let k = Key::new(v.0, KIND_VOL_SPACE, 0);
+    assert_eq!(
+        fs.tree().get(k).unwrap().unwrap(),
+        vec![1u8].into_iter().chain([0; 31]).collect::<Vec<_>>()
+    );
+    let f = fs.create_at(v, ROOT_OBJ, b"f", Some(12)).unwrap();
+    fs.write(v, f, 0, &[7; 20_000]).unwrap();
+    // Before the commit the count already includes what it will write.
+    let pending = fs.volume_space(v).unwrap().used;
+    fs.commit().unwrap();
+    assert_eq!(fs.volume_space(v).unwrap().used, pending);
+    assert_eq!(fs.count_volume_space(v).unwrap(), pending);
+    let raw = fs.tree().get(k).unwrap().unwrap();
+    assert_eq!(raw[0], 1);
+    assert_eq!(u64::from_le_bytes(raw[8..16].try_into().unwrap()), pending);
+    // 5 data blocks of 4 KiB plus at least one node (two copies).
+    assert!(pending >= 5 + 2, "{pending}");
+    // Damaged: refused when read and by a commit that must update it.
+    for i in [0usize, 1, 7] {
+        let mut bad = raw.clone();
+        bad[i] ^= 1;
+        fs.tree().insert(k, &bad).unwrap();
+        assert_eq!(
+            fs.volume_space(v),
+            Err(FsError::InvalidVolume { vol: v }),
+            "byte {i}"
+        );
+        fs.write(v, f, 0, b"x").unwrap();
+        assert_eq!(
+            fs.commit(),
+            Err(FsError::InvalidVolume { vol: v }),
+            "byte {i}"
+        );
+    }
+    let mut short = raw.clone();
+    short.pop();
+    fs.tree().insert(k, &short).unwrap();
+    assert_eq!(fs.volume_space(v), Err(FsError::InvalidVolume { vol: v }));
+    // A count below what is freed is refused rather than wrapped.
+    let mut low = raw.clone();
+    low[8..16].copy_from_slice(&0u64.to_le_bytes());
+    fs.tree().insert(k, &low).unwrap();
+    fs.unlink(v, ROOT_OBJ, b"f").unwrap();
+    assert_eq!(fs.commit(), Err(FsError::InvalidVolume { vol: v }));
 }

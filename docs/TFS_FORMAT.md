@@ -1,6 +1,6 @@
 # TFS disk format v0
 
-Status: **draft, not frozen** (format version 0.8). Describes exact what `tfs/src/format/`
+Status: **draft, not frozen** (format version 0.9). Describes exact what `tfs/src/format/`
 encodes and decodes today. Code and this document are changed in the same commit, and the tests in
 `tfs/tests/format.rs` lock every field position against the tables below. The design and rationales
 are stated in [TFS.md](TFS.md), the cryptography in [CRYPTO.md](CRYPTO.md).
@@ -278,6 +278,7 @@ The pool's tree holds the volume table; each volume is a file system in a subtre
 |Key in the pool's tree|Value|
 |-|-|
 |`(0, 0, 0)`|Pool super entry (32 bytes, below)|
+|`(vol, 0, 0)`|Volume space entry (32 bytes, below)|
 |`(vol, 1, 0)`|Volume record (64 bytes + name, below)|
 |`(vol, 2, 0)`|The volume's subtree (`vkind` 2): its file system, see "Files"|
 |`(vol, 3, sid)`|Snapshot record (32 bytes + name, see "Snapshots")|
@@ -308,6 +309,22 @@ a damaged volume (`InvalidVolume`); other volumes are unaffected.
 |24|32|`salt`|Secret name-hash salt, random when the volume is created|
 |56|8|reserved|0|
 |64|`name\_len`|`name`|The volume's name, same rules as a file name, unique in the pool|
+
+**Volume space entry:**
+
+|Position|Size|Field|Rule|
+|-|-|-|-|
+|0|1|`version`|1|
+|1|7|reserved|0|
+|8|8|`used`|Blocks on disk held by the volume and its snapshots, each shared block once, node copies counted|
+|16|8|`quota`|Most blocks the volume and its snapshots may hold; 0 = no limit|
+|24|8|`reservation`|Blocks set aside for the volume; 0 = none|
+
+`used` is updated in every transaction that changes the volume, by exactly what the transaction
+writes into and frees from the volume's subtrees (data blocks, and two blocks per node). It
+always equals what a walk of the volume's subtrees counts, so quotas need no walk. A count that
+would go below zero is a damaged entry (`InvalidVolume`), not a wrap. Quota and reservation are
+enforced by the writer (see TESTING.md and the changelog for the release that does it).
 
 The salt is stored in plain text while encryption does not exist; with encryption it will be
 derived from the volume key instead, so it is as secret as the volume's contents.
@@ -556,6 +573,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.6|Subtrees: leaf `vkind` 2 (root pointer of a subtree), block pointer `type` 3 (subtree node), one level of nesting (step 8a)|
 |0.7|Volumes: pool super entry `TFS-VOLS`, volume records `(vol, 1, 0)` with name policy and secret name-hash salt, each file system in the subtree `(vol, 2, 0)`; byte 10 of the file system super entry is reserved; dirent hash over salt + name (step 8b)|
 |0.8|Snapshots: records `(vol, 3, sid)` and clones `(vol, 4, sid)` that share the volume's blocks; freeing by birth txg (step 8c)|
+|0.9|Volume space entry `(vol, 0, 0)`: blocks used by the volume and its snapshots (kept exact per transaction), quota and reservation (step 8d)|
 
 
 

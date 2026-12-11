@@ -467,6 +467,14 @@ replacing a subtree. Every bug fails at least one test.
 - `removing_a_volume_frees_everything`, `volume_subtree_is_not_a_plain_value`.
 - `power_cut_at_every_point_with_volumes`: power cut at every call while volumes are created,
   filled and removed, with TRIM.
+- Space accounting (step 8d): after every commit and remount in the volume and snapshot model
+  tests, after every power cut, and at the end of the fuzz target `snapshot_ops`, each volume's
+  space counter must equal the blocks a walk of its subtrees counts (`count_volume_space`).
+  `space_entry_layout_and_counting` locks the entry's bytes and refuses damaged entries and a
+  count that would go below zero; `freed_space_is_charged_to_owners` checks the tree level.
+  Verified with 12 intentional bugs (one copy per node, data not counted, frees charged to no
+  owner in each of the five freeing paths, copies ignored, interior nodes skipped, the counter
+  not saved, pending changes ignored, reserved bytes unchecked); every one fails a test.
 
 Verified with intentional bugs: hash without the salt, removing a volume without its subtree, no
 uniqueness check, the next volume number not stored, reserved record bytes not checked, and a

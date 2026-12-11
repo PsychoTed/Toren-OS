@@ -155,6 +155,13 @@ fuzz_target!(|input: Input| {
         }
     }
     same(&mut fs, v, &m);
+    fs.commit().expect("commit");
+    let counted = fs.count_volume_space(v).expect("count");
+    assert_eq!(
+        fs.volume_space(v).expect("space").used,
+        counted,
+        "space counter"
+    );
     fs.remove_volume(v).expect("remove_volume");
     for _ in 0..=DEFER_TXGS {
         fs.commit().expect("commit");
