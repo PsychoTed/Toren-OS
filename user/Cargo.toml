@@ -1,5 +1,11 @@
 [workspace]
-members = ["libtoren", "ipc-demo-client", "ipc-demo-server"]
+members = [
+    "libtoren",
+    "ipc-demo-client",
+    "ipc-demo-server",
+    "gui-control-client",
+    "gui-control-server",
+]
 resolver = "3"
 
 [profile.release]

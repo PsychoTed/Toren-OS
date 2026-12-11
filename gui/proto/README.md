@@ -17,6 +17,8 @@ bytes carry the connection generation.
 | 9 | Compositor to client | Released | frame u64 |
 | 10 | Compositor to client | Input | key u32 (Tab 1, Shift+Tab 2, Enter 3, Space 4), reserved u32 |
 | 13 | Compositor to client | ClientBudgetAvailable | Empty |
+| 14 | Client to compositor | NextEvent | Empty |
+| 15 | Compositor to client | Rejected | reason u64 |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -25,3 +27,22 @@ transition after the supervisor supplies a replacement endpoint. Opcodes
 11 and 12 are reserved and rejected in both directions.
 Frame submission carries an ID and damage only. Version 1 requires the
 memory-object attachment field to be zero and rejects attached handles.
+
+## Control-only demo
+
+Start a dedicated endpoint and both ELF processes from the Toren shell:
+
+```text
+pair gui-control gui-control-server gui-control-client
+```
+
+The client expects `gui-control: OK`. Connect returns Connected. Two
+NextEvent calls receive Configure and DrawNext. Further calls get Rejected
+with NoEvent. The other rejection codes are Malformed (1), Session (2),
+and PixelTransportUnavailable (4). NoEvent is 3. This demo makes a finite
+startup exchange. It does not poll for runtime input or accept pixel buffers.
+
+For an automated boot test, run `make iso` followed by
+`python3 user/check-gui-control.py build/toren-x86_64.iso`. The client checks
+the startup exchange and invalid requests. The server confirms that it
+observed peer closure.

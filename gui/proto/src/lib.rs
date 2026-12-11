@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod control;
+
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
@@ -37,6 +39,7 @@ pub enum Key {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientEvent {
     Connect,
+    NextEvent,
     Submit {
         frame: u64,
         buffer: u64,
@@ -55,6 +58,17 @@ pub enum CompositorEvent {
     Released { frame: u64 },
     Input(Key),
     ClientBudgetAvailable,
+    Rejected(Rejection),
+}
+
+/// Application-level status for the control endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum Rejection {
+    Malformed = 1,
+    Session = 2,
+    NoEvent = 3,
+    PixelTransportUnavailable = 4,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +88,7 @@ impl ClientMessage {
         let generation = self.generation;
         match self.event {
             ClientEvent::Connect => encode_words(output, 1, &[generation]),
+            ClientEvent::NextEvent => encode_words(output, 14, &[generation]),
             ClientEvent::Submit {
                 frame,
                 buffer,
@@ -100,12 +115,14 @@ impl ClientMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         match packet.op {
-            1 => {
+            1 | 14 => {
                 let [generation] = decode_words(packet.payload)?;
-                Ok(Self {
-                    generation,
-                    event: ClientEvent::Connect,
-                })
+                let event = if packet.op == 1 {
+                    ClientEvent::Connect
+                } else {
+                    ClientEvent::NextEvent
+                };
+                Ok(Self { generation, event })
             }
             6 => {
                 let [
@@ -168,6 +185,7 @@ impl CompositorMessage {
             CompositorEvent::Released { frame } => encode_words(output, 9, &[g, nonzero(frame)?]),
             CompositorEvent::Input(key) => encode_words(output, 10, &[g, key as u64]),
             CompositorEvent::ClientBudgetAvailable => encode_words(output, 13, &[g]),
+            CompositorEvent::Rejected(reason) => encode_words(output, 15, &[g, reason as u64]),
             _ => Err(DecodeError::Value),
         }
     }
@@ -223,6 +241,17 @@ impl CompositorMessage {
                     _ => return Err(DecodeError::Value),
                 };
                 (g, CompositorEvent::Input(key))
+            }
+            15 => {
+                let [g, reason] = decode_words(packet.payload)?;
+                let reason = match reason {
+                    1 => Rejection::Malformed,
+                    2 => Rejection::Session,
+                    3 => Rejection::NoEvent,
+                    4 => Rejection::PixelTransportUnavailable,
+                    _ => return Err(DecodeError::Value),
+                };
+                (g, CompositorEvent::Rejected(reason))
             }
             _ => return Err(DecodeError::Operation),
         };

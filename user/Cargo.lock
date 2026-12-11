@@ -59,6 +59,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gui-control-client"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "toren-gui-proto",
+]
+
+[[package]]
+name = "gui-control-server"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "toren-gui-proto",
+]
+
+[[package]]
 name = "ipc-demo-client"
 version = "0.1.0"
 dependencies = [
@@ -146,6 +162,13 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "toren-gui-proto"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+]
 
 [[package]]
 name = "unarray"
