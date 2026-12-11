@@ -398,6 +398,7 @@ impl Arena {
         let object = n.object.take();
         let charged = n.charged.take();
         let rights = n.rights;
+        let generation = n.generation;
         // Generations only grow; `RETIRED` (reached after 2^32 - 1 uses)
         // keeps the node out of use for good.
         n.generation += 1;
@@ -422,7 +423,7 @@ impl Arena {
                 give_back = self.chunks[ci].take();
             }
         }
-        Freed { object, rights, charged, _chunk: give_back }
+        Freed { object, rights, charged, node: i, generation, _chunk: give_back }
     }
 }
 
@@ -432,6 +433,10 @@ struct Freed {
     object: Option<Object>,
     rights: u32,
     charged: Option<TryArc<Budget>>,
+    /// The node that was freed and its generation then (memory objects cut
+    /// the mapping that hung on it, `MemObject::node_gone`).
+    node: u32,
+    generation: u32,
     _chunk: Option<Box<Chunk>>,
 }
 
@@ -443,9 +448,76 @@ impl Drop for Freed {
         match &self.object {
             Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
             Some(Object::Notification(n)) => n.holder_gone(self.rights),
-            Some(Object::Memory(_)) | None => {}
+            Some(Object::Memory(m)) => m.node_gone(MappingNode { node: self.node, generation: self.generation }),
+            None => {}
         }
     }
+}
+
+/// The capability node behind one mapping of a memory object. It has no
+/// table entry: it is a sibling of the capability the mapping was made
+/// with (a child of that one's parent, or a root if it had none), with the
+/// rights the mapping uses. So revoking a capability above the one used
+/// cuts the mapping (that node is freed with the rest), while closing or
+/// revoking below the handle itself does not. Freed by its mapping when
+/// the mapping goes away normally (`close_mapping_node`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MappingNode {
+    node: u32,
+    generation: u32,
+}
+
+impl Table {
+    /// Make the node for a mapping through `h` (which needs `need`): the
+    /// object and the node. Charged to this table's budget like any
+    /// capability (creator pays).
+    pub fn derive_mapping(&self, h: u32, need: u32) -> Result<(MappingNode, Object), CapError> {
+        let (e, _, object) = self.lookup(h, need)?;
+        loop {
+            if !reserve() {
+                return Err(CapError::NoMemory);
+            }
+            if !self.budget.charge() {
+                return Err(CapError::NoMemory);
+            }
+            let mut a = ARENA.lock();
+            let Some(n) = a.get(e.node, e.node_gen) else {
+                drop(a);
+                self.budget.refund();
+                return Err(CapError::Revoked);
+            };
+            let (parent, depth) = (n.parent, n.depth);
+            if revoking_above(&a, e.node) {
+                drop(a);
+                self.budget.refund();
+                return Err(CapError::Revoked);
+            }
+            let Ok(i) = a.free_slot() else {
+                // Another CPU took the free node `reserve` made: again.
+                drop(a);
+                self.budget.refund();
+                continue;
+            };
+            let node = Node { object: Some(object.clone()), rights: need, flags: 0, depth, charged: Some(self.budget.clone()), origin: self.owner, ..FREE_NODE };
+            a.insert(i, node);
+            if parent != NONE {
+                a.link_child(parent, i);
+            }
+            let generation = a.node_mut(i).generation;
+            return Ok((MappingNode { node: i, generation }, object));
+        }
+    }
+}
+
+/// Is the mapping's node still there (not revoked)?
+pub fn mapping_node_alive(m: MappingNode) -> bool {
+    ARENA.lock().get(m.node, m.generation).is_some()
+}
+
+/// Free a mapping's node (the mapping went away normally). Nothing if it
+/// was revoked already.
+pub fn close_mapping_node(m: MappingNode) {
+    drop(close_node(m.node, m.generation));
 }
 
 /// Make sure the arena has a free node, allocating a chunk outside the lock

@@ -273,6 +273,7 @@ pub fn init() {
     arch::paging::init();
     pool::init();
     heap::init();
+    memobj::init();
     arch::paging::freeze_kernel_half();
 }
 

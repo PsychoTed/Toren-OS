@@ -29,6 +29,7 @@ const SYS_MEM_CREATE: u64 = 21;
 const SYS_MEM_MAP_OBJECT: u64 = 22;
 const SYS_MEM_UNMAP: u64 = 5;
 const SYS_CAP_DERIVE: u64 = 10;
+const SYS_CAP_REVOKE: u64 = 11;
 const SYS_ABI_VERSION: u64 = 0;
 
 const RIGHT_READ: u64 = 1 << 0;
@@ -47,12 +48,17 @@ const NEVER: u64 = u64::MAX;
 
 /// Raw syscall: (status, value).
 fn syscall(nr: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
+    syscall5(nr, a, b, c, 0, 0)
+}
+
+/// Raw syscall with five arguments (the 4th in r10, the 5th in r8).
+fn syscall5(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> (u64, u64) {
     let (status, value);
     // SAFETY: the native ABI (docs/ABI.md): the kernel validates every
     // argument and clobbers only rcx and r11 besides rax and rdx.
     unsafe {
         asm!("syscall", inlateout("rax") nr => status, in("rdi") a, in("rsi") b, inlateout("rdx") c => value,
-             out("rcx") _, out("r11") _, options(nostack));
+             in("r10") d, in("r8") e, out("rcx") _, out("r11") _, options(nostack));
     }
     (status, value)
 }
@@ -175,9 +181,12 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
 }
 
 /// Answer `ping n` with `n + 1`; signal bit 1 on a notification that comes
-/// with a call; end after `bye`.
+/// with a call; sum a shared buffer (`mem`); map one with a revocation
+/// notification (`rev`) and check after the client revoked it (`check`);
+/// end after `bye`.
 fn server(ep: u64) -> ! {
     let mut buf = [0u8; 64];
+    let mut revoke_notify = 0;
     loop {
         let mut m = Msg::new(&mut buf, 0);
         let (st, token) = syscall(SYS_IPC_RECV, ep, &mut m as *mut Msg as u64, NEVER);
@@ -209,6 +218,36 @@ fn server(ep: u64) -> ! {
             }
             buf[..4].copy_from_slice(&sum.to_le_bytes());
             let mut r = Msg::new(&mut buf, 4);
+            if syscall(SYS_IPC_REPLY, token, &mut r as *mut Msg as u64, 0).0 != 0 {
+                fail(22, b"server reply");
+            }
+            continue;
+        }
+        if m.cap_count == 1 && &buf[..n] == b"rev" {
+            // Map read-only with a notification for revocation (bit 4).
+            let (st, notify) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+            if st != 0 || syscall5(SYS_MEM_MAP_OBJECT, u64::from(m.caps[0]), SHARED, 0, notify, 4) != (0, SHARED_PAGES) {
+                fail(27, b"server map with notification");
+            }
+            revoke_notify = notify;
+            let mut r = Msg::new(&mut buf, 0);
+            if syscall(SYS_IPC_REPLY, token, &mut r as *mut Msg as u64, 0).0 != 0 {
+                fail(22, b"server reply");
+            }
+            continue;
+        }
+        if &buf[..n] == b"check" {
+            // The client revoked the object: the notification says so, the
+            // pages read as zeros (no fault), and they can still be unmapped.
+            if syscall(SYS_NOTIFY_WAIT, revoke_notify, NEVER, 0) != (0, 4) {
+                fail(28, b"revocation notification");
+            }
+            // SAFETY: still mapped read-only (now the zero page).
+            let mem = unsafe { core::slice::from_raw_parts(SHARED as *const u8, (SHARED_PAGES * 4096) as usize) };
+            if mem.iter().any(|&b| b != 0) || syscall(SYS_MEM_UNMAP, SHARED, SHARED_PAGES * 4096, 0) != (0, SHARED_PAGES) {
+                fail(29, b"revoked pages");
+            }
+            let mut r = Msg::new(&mut buf, 0);
             if syscall(SYS_IPC_REPLY, token, &mut r as *mut Msg as u64, 0).0 != 0 {
                 fail(22, b"server reply");
             }
@@ -294,6 +333,31 @@ fn client(ep: u64) -> ! {
     let (st, _) = syscall(SYS_IPC_CALL, ep, &mut m as *mut Msg as u64, NEVER);
     if st != 0 || m.len != 4 || u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) != sum {
         fail(38, b"mem exchange");
+    }
+    // Revocation: pass another read-only copy, which the server maps with a
+    // notification, then revoke everything below `mem`. The server's
+    // mapping is cut; this one (made through `mem` itself) is not.
+    let (st, ro) = syscall(SYS_CAP_DERIVE, mem, RIGHT_READ | RIGHT_MAP, 1);
+    if st != 0 {
+        fail(39, b"mem derive");
+    }
+    buf[..3].copy_from_slice(b"rev");
+    let mut m = Msg::new(&mut buf, 3);
+    m.caps[0] = ro as u32;
+    m.cap_count = 1;
+    let (st, _) = syscall(SYS_IPC_CALL, ep, &mut m as *mut Msg as u64, NEVER);
+    if st != 0 {
+        fail(40, b"rev");
+    }
+    let (st, freed) = syscall(SYS_CAP_REVOKE, mem, 0, 0);
+    if st != 0 || freed < 2 || shared.iter().enumerate().any(|(i, &b)| b != (i % 251) as u8) {
+        fail(41, b"revoke");
+    }
+    buf[..5].copy_from_slice(b"check");
+    let mut m = Msg::new(&mut buf, 5);
+    let (st, _) = syscall(SYS_IPC_CALL, ep, &mut m as *mut Msg as u64, NEVER);
+    if st != 0 {
+        fail(42, b"check");
     }
     buf[..3].copy_from_slice(b"bye");
     let mut m = Msg::new(&mut buf, 3);

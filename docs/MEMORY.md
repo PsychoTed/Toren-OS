@@ -148,6 +148,18 @@ the kernel's PML4 entries once, and the tables beneath them are shared.
   of its pages there) and lets go only after the TLB shootdown that removed its last page, so the
   object's pages are freed after every core has forgotten them. Lock order `tables` → `shared` →
   `mm::frame`. Self-test `mem_objects`; `elftest` shares a buffer between two processes.
+- **Revocation of mapped objects (ABI 0.8, decided by John 2026-12-11):** each mapping hangs on a
+  hidden capability node (`cap::Table::derive_mapping`), a sibling of the handle used, and the object
+  keeps a record of it (space, address, rights, notification; at most 64). When a revocation frees that
+  node (`cap::Freed` → `MemObject::node_gone`), `AddressSpace::revoke_object` cuts the mapping before
+  `cap_revoke` returns: read-only leaves are swapped in one atomic store to a global zero page
+  (`memobj::zero_page`, allocated at boot, never freed; still marked borrowed, so `unmap_range` skips
+  it), writable leaves are unmapped; one shootdown per 64 pages. Only leaves that still hold the object's
+  page are touched. A mapping made while a revocation runs is checked under the `tables` lock after it
+  is mapped (`map_object`'s `alive`): if its node is already gone it is undone, otherwise the
+  revocation finds the record and waits for the lock. When a space lets go of an object it forgets its
+  records (`MemObject::forget`), also in `Drop`. Object records are never locked together with a
+  space's locks or the capability arena. Self-test `mem_revoke`; `elftest` checks it end to end.
 - Self-test `address_space` (frozen kernel half, W^X, address limits, lookup with lock, `unmap`, everything
   returned after `Drop`) and `address_space_smp` (threads in the same space on each core load the space's
   root and see the kernel half, the space is inactive everywhere once they are cleaned up, all memory returned).

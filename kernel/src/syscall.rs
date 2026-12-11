@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 7;
+pub const ABI_MINOR: u64 = 8;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -96,7 +96,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_IPC_CALL..=SYS_IPC_REPLY => ipc(nr, args),
         SYS_NOTIFY_CREATE..=SYS_NOTIFY_WAIT => notify(nr, args),
         SYS_MEM_CREATE => mem_create(args[0]),
-        SYS_MEM_MAP_OBJECT => mem_map_object(args[0], args[1], args[2]),
+        SYS_MEM_MAP_OBJECT => mem_map_object(args[0], args[1], args[2], args[3], args[4]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -400,13 +400,17 @@ fn mem_create(pages: u64) -> (u64, u64) {
     }
 }
 
-/// `mem_map_object(handle, addr, flags)`: map the whole object from `addr`.
-/// Needs MAP and READ, and WRITE for `MAP_WRITE`. Executable mappings of
-/// shared memory are refused (`NOT_SUPPORTED`; W^X across processes needs
-/// its own rules). Value: page count.
-fn mem_map_object(handle: u64, addr: u64, flags: u64) -> (u64, u64) {
+/// `mem_map_object(handle, addr, flags, notify, bits)`: map the whole
+/// object from `addr`. Needs MAP and READ, and WRITE for `MAP_WRITE`.
+/// Executable mappings of shared memory are refused (`NOT_SUPPORTED`; W^X
+/// across processes needs its own rules). If a capability above `handle`
+/// is revoked, the mapping is cut (read-only pages show zeros, writable
+/// pages are unmapped) and, when `notify` is a notification handle (needs
+/// SEND; 0 = none), `bits` (not 0) are raised in it. Value: page count.
+fn mem_map_object(handle: u64, addr: u64, flags: u64, notify: u64, bits: u64) -> (u64, u64) {
     use crate::cap::{Object, rights};
     use crate::mm::addrspace::MapObjectError;
+    use crate::mm::memobj::{MapThroughError, MemObject};
     if flags & !(MAP_WRITE | MAP_EXEC) != 0 {
         return (INVALID_ARGUMENT, 0);
     }
@@ -416,20 +420,43 @@ fn mem_map_object(handle: u64, addr: u64, flags: u64) -> (u64, u64) {
     if flags & MAP_EXEC != 0 {
         return (NOT_SUPPORTED, 0);
     }
+    if (notify == 0) != (bits == 0) {
+        return (INVALID_ARGUMENT, 0);
+    }
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let Ok(h) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    let notify = if notify == 0 {
+        None
+    } else {
+        let Ok(nh) = handle_arg(notify) else { return (INVALID_HANDLE, 0) };
+        match p.caps().object(nh, rights::SEND) {
+            Ok(Object::Notification(n)) => Some((n, bits)),
+            Ok(_) => return (CAP_DENIED, 0),
+            Err(e) => return (crate::ipc::cap_code(e), 0),
+        }
+    };
     let writable = flags & MAP_WRITE != 0;
     let need = rights::MAP | rights::READ | if writable { rights::WRITE } else { 0 };
-    let obj = match p.caps().object(h, need) {
-        Ok(Object::Memory(m)) => m,
+    // The kind first, so that no node is made for another kind of object.
+    match p.caps().object(h, need) {
+        Ok(Object::Memory(_)) => {}
         // Another kind of object: the right to map it does not exist.
         Ok(_) => return (CAP_DENIED, 0),
         Err(e) => return (crate::ipc::cap_code(e), 0),
+    }
+    let (node, obj) = match p.caps().derive_mapping(h, need) {
+        Ok((node, Object::Memory(m))) => (node, m),
+        Ok((node, _)) => {
+            crate::cap::close_mapping_node(node);
+            return (CAP_DENIED, 0);
+        }
+        Err(e) => return (crate::ipc::cap_code(e), 0),
     };
-    match p.space().map_object(&obj, addr, writable, crate::process::MAX_PAGES_PER_PROCESS) {
+    match MemObject::map_through(&obj, node, p.space(), addr, writable, p.id, notify, crate::process::MAX_PAGES_PER_PROCESS) {
         Ok(n) => (OK, n),
-        Err(MapObjectError::NoMemory) => (NO_MEMORY, 0),
-        Err(MapObjectError::BadRange | MapObjectError::Overlap) => (INVALID_ARGUMENT, 0),
+        Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => (NO_MEMORY, 0),
+        Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => (CAP_REVOKED, 0),
+        Err(MapThroughError::Map(MapObjectError::BadRange | MapObjectError::Overlap)) => (INVALID_ARGUMENT, 0),
     }
 }
 

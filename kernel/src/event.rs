@@ -55,6 +55,7 @@ stable_ids! {
         MemoryReclaimed = 8, "MEMORY_RECLAIMED";
         SmpStarted = 9, "SMP_STARTED";
         UserFault = 10, "USER_FAULT";
+        MemoryRevoked = 11, "MEMORY_REVOKED";
     }
 }
 
@@ -82,6 +83,8 @@ stable_ids! {
         Cpus = 18, "cpus";
         Expected = 19, "expected";
         Pid = 20, "pid";
+        Object = 21, "object";
+        Pages = 22, "pages";
     }
 }
 
@@ -110,6 +113,7 @@ impl EventId {
             EventId::MemoryReclaimed => Msg::EvMemoryReclaimed,
             EventId::SmpStarted => Msg::EvSmpStarted,
             EventId::UserFault => Msg::EvUserFault,
+            EventId::MemoryRevoked => Msg::EvMemoryRevoked,
         }
     }
 }

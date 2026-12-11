@@ -20,15 +20,80 @@
 //! also when the capability has been passed on. A process that ends stops
 //! being charged; the pages stay with the object until its last holder lets
 //! go (ADR-0023's rule for capabilities).
+//!
+//! **Revocation.** Every mapping hangs on a capability node of its own
+//! (`cap::Table::derive_mapping`), a sibling of the capability it was made
+//! with, and the object keeps a record of it. When that node is freed by a
+//! revocation above it (`node_gone`), the mapping is cut at once, before
+//! the revocation returns: read-only pages are pointed at a shared page of
+//! zeros (a reader never faults), writable pages are unmapped (a writer
+//! cannot go on writing into memory it lost). The mapping's notification
+//! (if it gave one) gets its bits, and a `MEMORY_REVOKED` event tells the
+//! system (decided by John 2026-12-11).
 
+use super::addrspace::{AddressSpace, MapObjectError};
 use super::frame;
 use super::tryarc::TryArc;
-use alloc::sync::Arc;
+use crate::cap::MappingNode;
+use crate::ipc::Notification;
+use crate::sync::Mutex;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// At most this many pages per object (16 MiB, like `mem_map`).
 pub const MAX_OBJECT_PAGES: u64 = 4096;
+
+/// At most this many mappings of one object at a time (all spaces).
+pub const MAX_MAPPINGS: usize = 64;
+
+/// The page of zeros that revoked read-only mappings show. Allocated at
+/// boot (`init`) and never freed or written.
+static ZERO_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate the zero page (from `mm::init`, before any process exists).
+pub fn init() {
+    let page = frame::alloc().expect("memobj: no page for the zero page");
+    // Zeroed by the allocator; owned by the kernel for good.
+    ZERO_PAGE.store(page.into_raw(), Ordering::Release);
+}
+
+/// The physical address of the zero page.
+pub fn zero_page() -> u64 {
+    ZERO_PAGE.load(Ordering::Acquire)
+}
+
+/// One mapping of an object: where, how, and who to tell when it is cut.
+struct Record {
+    node: MappingNode,
+    space: Weak<AddressSpace>,
+    virt: u64,
+    writable: bool,
+    pid: u64,
+    /// The notification and the bits to raise in it. Counted as a sender
+    /// while the record exists, so a waiter is not told that no signal
+    /// can come.
+    notify: Option<(TryArc<Notification>, u64)>,
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if let Some((n, _)) = &self.notify {
+            n.holder_gone(crate::cap::rights::SEND);
+        }
+    }
+}
+
+/// Why `map_through` was refused. Nothing is mapped when it fails, and the
+/// mapping's node is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapThroughError {
+    Map(MapObjectError),
+    /// The capability was revoked while the mapping was being made.
+    Revoked,
+    /// `MAX_MAPPINGS` reached, or no kernel memory for the record.
+    NoMemory,
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -48,6 +113,9 @@ pub struct MemObject {
     sorted: Vec<u64>,
     /// The creator's charge (`AddressSpace::object_pages`).
     charge: Arc<AtomicU64>,
+    /// The mappings, to cut them when their node is revoked. Never locked
+    /// together with a space's locks or the capability arena.
+    records: Mutex<Vec<Record>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +165,7 @@ impl MemObject {
         sorted.extend_from_slice(&frames);
         sorted.sort_unstable();
         LIVE.fetch_add(1, Ordering::Relaxed);
-        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: charge.clone() };
+        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: charge.clone(), records: Mutex::new(Vec::new()) };
         // On failure the object is dropped, which frees the pages and the
         // charge and counts it out of `LIVE` again.
         TryArc::new(obj).map_err(|_| CreateError::NoMemory)
@@ -115,6 +183,102 @@ impl MemObject {
     /// Is `phys` one of this object's pages?
     pub fn contains(&self, phys: u64) -> bool {
         self.sorted.binary_search(&phys).is_ok()
+    }
+
+    /// Map `obj` into `space` from `virt` under the capability node `node`
+    /// (made by `Table::derive_mapping` for this object), on behalf of
+    /// process `pid`. When the node is revoked the mapping is cut and
+    /// `notify`'s bits are raised. On failure the node is freed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_through(
+        obj: &TryArc<MemObject>,
+        node: MappingNode,
+        space: &Arc<AddressSpace>,
+        virt: u64,
+        writable: bool,
+        pid: u64,
+        notify: Option<(TryArc<Notification>, u64)>,
+        limit: u64,
+    ) -> Result<u64, MapThroughError> {
+        {
+            let mut records = obj.records.lock();
+            if records.len() == MAX_MAPPINGS || records.try_reserve(1).is_err() {
+                drop(records);
+                crate::cap::close_mapping_node(node);
+                return Err(MapThroughError::NoMemory);
+            }
+            if let Some((n, _)) = &notify {
+                n.holder_added(crate::cap::rights::SEND);
+            }
+            // Recorded before mapping: a revocation from now on finds the
+            // record and cuts whatever the mapping got (it waits for the
+            // space's lock if the mapping is under way).
+            records.push(Record { node, space: Arc::downgrade(space), virt, writable, pid, notify });
+        }
+        // The node is checked under the space's lock after mapping: if it
+        // was revoked before that, nothing stays mapped.
+        let r = space.map_object(obj, virt, writable, limit, &|| crate::cap::mapping_node_alive(node));
+        match r {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                drop(obj.take_record(node));
+                crate::cap::close_mapping_node(node);
+                Err(match e {
+                    MapObjectError::Revoked => MapThroughError::Revoked,
+                    e => MapThroughError::Map(e),
+                })
+            }
+        }
+    }
+
+    fn take_record(&self, node: MappingNode) -> Option<Record> {
+        let mut records = self.records.lock();
+        let k = records.iter().position(|r| r.node == node)?;
+        Some(records.swap_remove(k))
+    }
+
+    /// The capability node of a mapping was freed (`cap::Freed`). If it was
+    /// revoked (its record is still here), cut the mapping, raise its
+    /// notification and log `MEMORY_REVOKED`. A node freed because its
+    /// mapping went away normally has no record left: nothing happens.
+    pub fn node_gone(&self, node: MappingNode) {
+        let Some(rec) = self.take_record(node) else { return };
+        let Some(space) = rec.space.upgrade() else { return };
+        let cut = space.revoke_object(self, rec.virt, rec.writable);
+        if cut == 0 {
+            // Already unmapped by the process itself: nothing happened to it.
+            return;
+        }
+        if let Some((n, bits)) = &rec.notify {
+            n.raise(*bits);
+        }
+        use crate::event::{Event, EventId, Key, Severity};
+        Event::new(EventId::MemoryRevoked, Severity::Info)
+            .with(Key::Pid, rec.pid)
+            .with(Key::Object, self.id)
+            .with(Key::Pages, cut)
+            .with(Key::Reason, if rec.writable { "write_unmapped" } else { "read_zeroed" })
+            .emit();
+    }
+
+    /// `space` no longer maps any page of this object: forget its records
+    /// and free their nodes (a revocation has nothing left to cut there).
+    pub fn forget(&self, space: *const AddressSpace) {
+        loop {
+            let rec = {
+                let mut records = self.records.lock();
+                let Some(k) = records.iter().position(|r| core::ptr::eq(r.space.as_ptr(), space)) else { return };
+                records.swap_remove(k)
+            };
+            // Without the record the node's `node_gone` does nothing.
+            crate::cap::close_mapping_node(rec.node);
+        }
+    }
+
+    /// Mappings recorded now (self-tests).
+    #[cfg(feature = "selftest")]
+    pub fn mappings(&self) -> usize {
+        self.records.lock().len()
     }
 }
 
@@ -162,8 +326,8 @@ pub fn test_mem_objects() -> bool {
     check("too_big", MemObject::create(MAX_OBJECT_PAGES + 1, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
     check("quota", MemObject::create(8, &charge, LIMIT - 10, LIMIT).err() == Some(CreateError::Quota) && charge.load(Ordering::Acquire) == 3);
     let (va, vb) = (0x40_0000, 0x80_0000);
-    check("map_rw", a.map_object(&obj, va, true, LIMIT) == Ok(3));
-    check("map_ro", b.map_object(&obj, vb, false, LIMIT) == Ok(3));
+    check("map_rw", a.map_object(&obj, va, true, LIMIT, &|| true) == Ok(3));
+    check("map_ro", b.map_object(&obj, vb, false, LIMIT, &|| true) == Ok(3));
     // Borrowed pages are not the mapper's: `pages` counts only its own.
     check("not_counted", a.pages() == 0 && b.pages() == 0);
     let data = [0x5au8; 100];
@@ -173,15 +337,15 @@ pub fn test_mem_objects() -> bool {
     check("b_read_only", b.copy_to_user(vb, &data).is_err());
     check("same_frames", a.translate(va).map(|t| t.0) == b.translate(vb).map(|t| t.0) && a.translate(va).is_some_and(|t| !t.1.exec));
     // Refusals leave nothing mapped.
-    check("overlap", a.map_object(&obj, va + PAGE_SIZE, false, LIMIT) == Err(MapObjectError::Overlap) && a.translate(va + 3 * PAGE_SIZE).is_none());
-    check("unaligned", a.map_object(&obj, va + 1, false, LIMIT) == Err(MapObjectError::BadRange));
-    check("kernel_half", a.map_object(&obj, crate::arch::paging::USER_END - PAGE_SIZE, false, LIMIT) == Err(MapObjectError::BadRange));
-    check("table_quota", a.map_object(&obj, 0x4000_0000_0000, false, 0) == Err(MapObjectError::NoMemory));
+    check("overlap", a.map_object(&obj, va + PAGE_SIZE, false, LIMIT, &|| true) == Err(MapObjectError::Overlap) && a.translate(va + 3 * PAGE_SIZE).is_none());
+    check("unaligned", a.map_object(&obj, va + 1, false, LIMIT, &|| true) == Err(MapObjectError::BadRange));
+    check("kernel_half", a.map_object(&obj, crate::arch::paging::USER_END - PAGE_SIZE, false, LIMIT, &|| true) == Err(MapObjectError::BadRange));
+    check("table_quota", a.map_object(&obj, 0x4000_0000_0000, false, 0, &|| true) == Err(MapObjectError::NoMemory));
     // At most MAX_SHARED_OBJECTS different objects in one space.
     let mut many = alloc::vec::Vec::new();
     for i in 0..MAX_SHARED_OBJECTS {
         let Ok(o) = MemObject::create(1, &charge, 0, LIMIT) else { return false };
-        let r = a.map_object(&o, 0x100_0000 + i as u64 * PAGE_SIZE, false, LIMIT);
+        let r = a.map_object(&o, 0x100_0000 + i as u64 * PAGE_SIZE, false, LIMIT, &|| true);
         // `obj` is already one of them.
         check("many", if i + 1 < MAX_SHARED_OBJECTS { r == Ok(1) } else { r == Err(MapObjectError::NoMemory) });
         many.push(o);
@@ -196,12 +360,97 @@ pub fn test_mem_objects() -> bool {
     drop(a);
     check("b_after_a", b.copy_from_user(vb + 2 * PAGE_SIZE - 50, &mut got).is_ok() && got == data);
     // Same object twice in one space.
-    check("twice", b.map_object(&obj, vb + 16 * PAGE_SIZE, false, LIMIT) == Ok(3));
+    check("twice", b.map_object(&obj, vb + 16 * PAGE_SIZE, false, LIMIT, &|| true) == Ok(3));
     drop(obj);
     check("alive_while_mapped", live() == live0 + 1);
     check("unmap_all", b.unmap_range(vb, 3) == 3 && live() == live0 + 1 && b.unmap_range(vb + 16 * PAGE_SIZE, 3) == 3);
     check("freed", live() == live0 && charge.load(Ordering::Acquire) == 0);
     drop(b);
+    check("frames", crate::selftest::kept_frames() == kept);
+    ok
+}
+
+/// Self-test: revocation of mapped memory (John's option A plus a
+/// notification). An object is mapped through a derived capability `c`:
+/// writable in one space, read-only (with a notification) in another, and
+/// through the root `h` itself in a third mapping. Revoking or closing at
+/// or below `c` leaves the mappings alone; revoking `h` cuts the two made
+/// through `c` before it returns: the reader sees zeros without a fault,
+/// the writer's pages are gone, the notification has its bits, two
+/// `MEMORY_REVOKED` events are logged; the mapping through `h` itself is
+/// untouched. Mapping through a revoked capability or with `alive` false
+/// maps nothing. Afterwards no node, record, object or page is left.
+#[cfg(feature = "selftest")]
+pub fn test_mem_revoke() -> bool {
+    use super::PAGE_SIZE;
+    use crate::cap::{Object, Table, flags, rights::*};
+    use crate::event::EventId;
+    let kept = crate::selftest::kept_frames();
+    let base = (live(), crate::cap::live_nodes(), crate::ipc::live_notifications());
+    let revoked0 = crate::event::count(EventId::MemoryRevoked).0;
+    let never = || false;
+    let mut ok = true;
+    let mut check = |name: &str, c: bool| {
+        if !c {
+            crate::test::line(format_args!("mem_revoke {}", name));
+            ok = false;
+        }
+    };
+    {
+        const LIMIT: u64 = 1 << 20;
+        let (Ok(a), Ok(b)) = (AddressSpace::new(), AddressSpace::new()) else { return false };
+        let Ok(t) = Table::new() else { return false };
+        let (used, charge) = a.object_charge();
+        let charge = charge.clone();
+        let Ok(obj) = MemObject::create(2, &charge, used, LIMIT) else { return false };
+        let Ok(h) = t.insert_root(Object::Memory(obj.clone()), READ | WRITE | MAP | REVOKE, flags::TRANSFERABLE) else { return false };
+        let Ok(c) = t.derive(h, READ | WRITE | MAP | REVOKE, 0) else { return false };
+        let Some(n) = Notification::create() else { return false };
+        let Ok(nh) = t.insert_root(Object::Notification(n.clone()), SEND | RECEIVE, 0) else { return false };
+        let map = |via: u32, space: &Arc<AddressSpace>, virt: u64, writable: bool, notify: Option<(TryArc<Notification>, u64)>| {
+            let need = MAP | READ | if writable { WRITE } else { 0 };
+            match t.derive_mapping(via, need) {
+                Ok((node, Object::Memory(m))) => MemObject::map_through(&m, node, space, virt, writable, 7, notify, LIMIT),
+                Ok(_) => Err(MapThroughError::NoMemory),
+                Err(_) => Err(MapThroughError::Revoked),
+            }
+        };
+        let (va, vb, vh) = (0x40_0000, 0x80_0000, 0x100_0000);
+        check("map_writer", map(c, &a, va, true, None) == Ok(2));
+        check("map_reader", map(c, &b, vb, false, Some((n.clone(), 0x10))) == Ok(2));
+        check("map_root", map(h, &a, vh, false, None) == Ok(2));
+        check("records", obj.mappings() == 3);
+        let data = [0xa5u8; 64];
+        check("write", a.copy_to_user(va + PAGE_SIZE, &data).is_ok());
+        let mut got = [0u8; 64];
+        // The derived node needs its own rights: no write mapping without WRITE.
+        let Ok(ro) = t.derive(c, READ | MAP, 0) else { return false };
+        check("ro_cap", map(ro, &b, 0x200_0000, true, None) == Err(MapThroughError::Revoked) && b.translate(0x200_0000).is_none());
+        // At or below `c`: the mappings stay.
+        check("revoke_c", t.revoke(c).is_ok_and(|k| k == 1) && t.close(c).is_ok());
+        check("intact", b.copy_from_user(vb + PAGE_SIZE, &mut got).is_ok() && got == data && a.translate(va).is_some());
+        check("no_signal_yet", crate::ipc::wait(&t, nh, crate::ipc::Deadline::from_ns(0), &never) == Err(crate::syscall::WOULD_BLOCK));
+        // `alive` false (revoked during the call): nothing stays mapped.
+        check("alive_false", a.map_object(&obj, 0x300_0000, false, LIMIT, &|| false) == Err(MapObjectError::Revoked) && a.translate(0x300_0000).is_none());
+        // Revoke the root: the two mappings made through `c` are cut now.
+        check("revoke_h", t.revoke(h).is_ok());
+        check("reader_zeros", b.copy_from_user(vb + PAGE_SIZE, &mut got).is_ok() && got == [0u8; 64]);
+        check("reader_ro", b.translate(vb).is_some_and(|(p, f)| p == zero_page() && !f.write && !f.exec) && b.copy_to_user(vb, &data).is_err());
+        check("writer_gone", a.translate(va).is_none() && a.translate(va + PAGE_SIZE).is_none());
+        check("root_kept", a.copy_from_user(vh + PAGE_SIZE, &mut got).is_ok() && got == data);
+        check("signal", crate::ipc::wait(&t, nh, crate::ipc::Deadline::from_ns(0), &never) == Ok(0x10));
+        check("events", crate::event::count(EventId::MemoryRevoked).0 == revoked0 + 2);
+        check("records_after", obj.mappings() == 1);
+        // `b` no longer maps the object: it let go of it.
+        check("b_released", b.unmap_range(vb, 2) == 2 && b.translate(vb).is_none());
+        // `a` still maps it through `h`; dropping `a` forgets the record.
+        drop(a);
+        check("forgotten", obj.mappings() == 0);
+        drop((b, obj, n));
+        let _ = t.close(nh);
+        let _ = t.close(h);
+    }
+    check("leaks", (live(), crate::cap::live_nodes(), crate::ipc::live_notifications()) == base);
     check("frames", crate::selftest::kept_frames() == kept);
     ok
 }
