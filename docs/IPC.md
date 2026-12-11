@@ -49,6 +49,19 @@ other languages can talk to the services (see [ABI.md](ABI.md)). Choice of IDL i
   real hardware.
 - Priority inheritance on call, so that a low-priority service does not block a high-priority client.
 
+**Measured (0.5 step 5).** `make test` (case `selftest-bios`, 4 cores) runs 1000 calls of 8 bytes between
+two user processes (`usertest::ipc_roundtrip_us`, the client times 5 batches of 200 with `clock_get`) and
+prints the round trip (call, receive, reply and return, two address-space switches) as the mean of all
+calls and the mean of the fastest batch. The fastest batch filters out some of the time the host takes the
+virtual CPUs away: `make test` runs many QEMU instances at once, which inflates the numbers. In QEMU
+**TCG** (no KVM, as in CI), fastest batch: **~60–160 µs on one core, ~0.2–1 ms across two** (the low end
+when few instances run in parallel). That is far from the target above: there is
+no fast path yet (every call goes through the scheduler's round robin), and TCG itself is much slower than
+hardware, so these numbers say little about real hardware. A measurement under KVM and on the test
+machine comes with the fast path. Only the mean is measured; worst case and jitter (ADR-0018) need per-call
+timestamps and come with the real-time work. Before DOS-039 a call across cores took a whole timer tick
+(10 ms): that is what this measurement found first.
+
 ## Open questions
 
 - IDL: own minimal format, Cap'n Proto schema, or something WIT-like (WebAssembly Component Model)?

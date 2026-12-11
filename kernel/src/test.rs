@@ -190,6 +190,27 @@ pub fn run() -> ! {
             t0 = now;
         })
     };
+    // IPC round trip between two user processes (0.5 step 5): on one core,
+    // and across two when there are. Information (TCG timings are noisy),
+    // but a failed measurement fails the case.
+    #[cfg_attr(not(feature = "selftest"), allow(unused_mut))]
+    let mut ipc_ok = true;
+    #[cfg(feature = "selftest")]
+    if case == CASE_SELFTEST {
+        let same = crate::usertest::ipc_roundtrip_us(0, 0);
+        let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
+        crate::sched::sleep_ms(20);
+        match (same, cross) {
+            (Some((sm, sb)), Some(c)) => match c {
+                Some((cm, cb)) => line(format_args!("ipc_roundtrip_us same_mean={} same_best={} cross_mean={} cross_best={} calls=1000", sm, sb, cm, cb)),
+                None => line(format_args!("ipc_roundtrip_us same_mean={} same_best={} calls=1000", sm, sb)),
+            },
+            _ => {
+                line(format_args!("ipc_roundtrip fail same_cpu={:?} cross_cpu={:?}", same, cross));
+                ipc_ok = false;
+            }
+        }
+    }
     resources("after_selftest");
     let after = usage();
     // Läckor: allt självtestet allokerat ska vara frigjort. Slab-sidor som
@@ -249,7 +270,7 @@ pub fn run() -> ! {
         // Bara information: TCG ger brusiga tider (se TESTING.md).
         line(format_args!("irq_latency_us avg={} max={} samples={}", avg, max, n));
     }
-    let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok;
+    let mut ok = passed == total && leak_free && bad_events == 0 && stacks_ok && ipc_ok;
     if case == CASE_AP_ALLOC {
         // En kärna parkerad, de andra igång med index 0..online utan hål, och
         // inget index registrerat utan kärna.
