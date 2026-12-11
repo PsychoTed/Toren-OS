@@ -62,12 +62,15 @@ pub mod flags {
     pub const ONCE: u32 = 2;
 }
 
+/// Number of handle slots in a process capability table (ABI.md).
+pub const CAPABILITY_SLOTS: usize = 255;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Handle(u32);
 
 impl Handle {
     pub fn from_raw(value: u32) -> Result<Self, Error> {
-        if (1..=255).contains(&(value & 0xffff)) {
+        if (1..=CAPABILITY_SLOTS as u32).contains(&(value & 0xffff)) {
             Ok(Self(value))
         } else {
             Err(Error::InvalidHandle)

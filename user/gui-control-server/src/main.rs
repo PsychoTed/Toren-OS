@@ -71,14 +71,9 @@ mod target {
         let mut follow_up = FollowUp::Idle;
         let mut storage = [0; MAX_ENCODED];
         loop {
-            buffers.expire(clock_get()?);
             let mut request = Message::new(&mut storage)?;
-            let mut token = match endpoint.recv(
-                &mut request,
-                buffers.deadline().map_or(Deadline::Never, Deadline::At),
-            ) {
+            let mut token = match endpoint.recv(&mut request, Deadline::Never) {
                 Ok(token) => token,
-                Err(Error::TimedOut) => continue,
                 Err(Error::PeerDead) => {
                     buffers.disconnect(CLIENT);
                     let _ = debug_write("gui-control-server: peer closed\n");
@@ -92,13 +87,18 @@ mod target {
                 *slot = Some(OwnedHandle::from_received(handle));
             }
             let now = clock_get()?;
-            buffers.expire(now);
+            let mut registration = None;
             let response = match session.route(decoded.map(|(message, _)| message)) {
                 Request::Reply(reply) => reply,
                 Request::Poll => session.response(follow_up.event()),
                 Request::RegisterBuffer { buffer } => {
                     let memory = received[0].take().ok_or(Error::InvalidArgument)?;
-                    session.response(register(&mut buffers, CLIENT, buffer, now, memory)?)
+                    let event =
+                        validate_registration(&buffers, CLIENT, buffer, now, memory.handle())?;
+                    if matches!(event, CompositorEvent::BufferRegistered { .. }) {
+                        registration = Some((buffer, memory));
+                    }
+                    session.response(event)
                 }
                 Request::Submit {
                     frame,
@@ -120,14 +120,7 @@ mod target {
             response
                 .write_ipc(&mut reply)
                 .map_err(|_| Error::InvalidArgument)?;
-            let registered = match response.event {
-                CompositorEvent::BufferRegistered { buffer } => Some(buffer),
-                _ => None,
-            };
             if reply.bytes().len() > token.capacity() {
-                if let Some(buffer) = registered {
-                    buffers.remove(CLIENT, buffer);
-                }
                 // A short reply buffer must not leave the caller waiting.
                 reply.set_len(0)?;
                 match token.reply(reply) {
@@ -137,36 +130,35 @@ mod target {
             }
             match token.reply(reply) {
                 Ok(()) => {
+                    // A timed-out or short call must not displace an existing buffer.
+                    if let Some((buffer, memory)) = registration {
+                        buffers
+                            .insert(CLIENT, buffer, now, memory)
+                            .map_err(|_| Error::InvalidArgument)?;
+                    }
                     session.delivered(response);
                     follow_up.delivered(response.event);
                 }
-                Err(Error::PeerDead) => {
-                    // A timed-out call may also return PeerDead. Discard any
-                    // registration whose acknowledgement did not arrive.
-                    if let Some(buffer) = registered {
-                        buffers.remove(CLIENT, buffer);
-                    }
-                }
+                Err(Error::PeerDead) => {}
                 Err(error) => return Err(error),
             }
         }
     }
 
-    fn register(
-        buffers: &mut Buffers<OwnedHandle>,
+    fn validate_registration(
+        buffers: &Buffers<OwnedHandle>,
         client: u64,
         buffer: u64,
         now: u64,
-        memory: OwnedHandle,
+        handle: Handle,
     ) -> Result<CompositorEvent, Error> {
-        let handle = memory.handle();
         let Ok(info) = handle.info() else {
             return Ok(CompositorEvent::Rejected(Rejection::Malformed));
         };
         if info.kind != 3 || info.rights != rights::READ | rights::MAP {
             return Ok(CompositorEvent::Rejected(Rejection::Malformed));
         }
-        if let Err(reason) = buffers.check_capacity(client, buffer) {
+        if let Err(reason) = buffers.check_capacity(client, buffer, now) {
             return Ok(CompositorEvent::Rejected(reason));
         }
         // Verify the exact fixed object size before assigning a budget slot.
@@ -174,10 +166,7 @@ mod target {
             return Ok(CompositorEvent::Rejected(Rejection::Malformed));
         };
         pixels.close()?;
-        Ok(match buffers.insert(client, buffer, now, memory) {
-            Ok(()) => CompositorEvent::BufferRegistered { buffer },
-            Err(reason) => CompositorEvent::Rejected(reason),
-        })
+        Ok(CompositorEvent::BufferRegistered { buffer })
     }
 
     fn submit(

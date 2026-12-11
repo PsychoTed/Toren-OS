@@ -210,20 +210,46 @@ mod target {
                     damage: DAMAGE,
                 },
                 CompositorEvent::Rejected(Rejection::UnknownBuffer),
-                "expired or revoked buffer",
+                "reclaimed or revoked buffer",
             )
         };
         submit_unknown(1)?;
         register(3, CompositorEvent::BufferRegistered { buffer: 3 })?;
-        // A silent client must not keep stale registrations indefinitely.
+        // An idle registration survives as long as no budget needs its slot.
         let until = clock_get()
-            .map_err(|_| "idle expiry clock")?
+            .map_err(|_| "idle clock")?
             .saturating_add(2_100_000_000);
-        while clock_get().map_err(|_| "idle expiry clock")? < until {
-            libtoren::yield_now().map_err(|_| "wait for idle expiry")?;
+        while clock_get().map_err(|_| "idle clock")? < until {
+            libtoren::yield_now().map_err(|_| "wait for idle threshold")?;
         }
-        submit_unknown(3)?;
+        pixels.fill(3).map_err(|_| "fill idle buffer")?;
+        expect(
+            0,
+            ClientEvent::Submit {
+                frame: 3,
+                buffer: 3,
+                damage: DAMAGE,
+            },
+            CompositorEvent::Released { frame: 3 },
+            "idle registration survives without pressure",
+        )?;
+        expect(
+            0,
+            ClientEvent::NextEvent,
+            CompositorEvent::Discarded { frame: 3 },
+            "discard idle frame",
+        )?;
+        expect(
+            0,
+            ClientEvent::NextEvent,
+            CompositorEvent::DrawNext,
+            "draw after idle frame",
+        )?;
         register(4, CompositorEvent::BufferRegistered { buffer: 4 })?;
+        submit_unknown(2)?;
+        // An unknown ID is recoverable by registering the same ID again.
+        // This time both remaining slots were used recently.
+        register(2, CompositorEvent::Rejected(Rejection::BufferBudget))?;
         pixels.close().map_err(|_| "unmap client pixels")
     }
 }
