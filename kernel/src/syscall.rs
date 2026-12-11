@@ -106,7 +106,10 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
             return (OK, len);
         }
     }
+    // Background output must not end up mixed with the shell's prompt.
+    crate::shell::before_program_output();
     crate::print!("{}", text);
+    crate::shell::after_program_output(text);
     (OK, len)
 }
 
