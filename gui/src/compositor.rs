@@ -47,6 +47,7 @@ pub struct Desktop {
     front: SurfaceId,
     focus: Option<SurfaceId>,
     pressed: Option<SurfaceId>,
+    drag: Option<Hit>,
 }
 
 impl Desktop {
@@ -63,6 +64,7 @@ impl Desktop {
             front: SurfaceId::Second,
             focus: Some(SurfaceId::Second),
             pressed: None,
+            drag: None,
         })
     }
 
@@ -106,14 +108,63 @@ impl Desktop {
             && (point.y as usize) < self.viewport.height
     }
 
-    pub fn pointer_down(&mut self, point: Point) -> Option<Hit> {
+    fn focus_at(&mut self, point: Point) -> Option<Hit> {
         let hit = self.hit_test(point);
         self.focus = hit.map(|hit| hit.surface);
-        self.pressed = self.focus;
         if let Some(hit) = hit {
             self.front = hit.surface;
         }
         hit
+    }
+
+    pub fn pointer_down(&mut self, point: Point) -> Option<Hit> {
+        if self.drag.is_some() {
+            return None;
+        }
+        let hit = self.focus_at(point);
+        self.pressed = self.focus;
+        hit
+    }
+
+    /// Take ownership of the gesture and raise the surface under the pointer.
+    pub fn begin_drag(&mut self, point: Point) -> Option<SurfaceId> {
+        if self.drag.is_some() {
+            return None;
+        }
+        self.pressed = None;
+        let grab = self.focus_at(point)?;
+        self.drag = Some(grab);
+        Some(grab.surface)
+    }
+
+    /// Retain the original grab offset even when movement clips the app.
+    pub fn drag_to(&mut self, point: Point) {
+        let Some(drag) = &self.drag else { return };
+        let position = Point {
+            x: point.x.saturating_sub(drag.x as i32),
+            y: point.y.saturating_sub(drag.y as i32),
+        };
+        self.move_visible(drag.surface, position);
+    }
+
+    pub fn end_drag(&mut self, point: Point) {
+        self.drag_to(point);
+        self.drag = None;
+    }
+
+    /// Keep a strip of the app accessible when moving it past a viewport edge.
+    pub fn move_visible(&mut self, id: SurfaceId, position: Point) {
+        fn clamp_axis(position: i32, viewport: usize, surface: usize) -> i32 {
+            let strip = viewport.min(surface).min(24) as i32;
+            position.clamp(strip - surface as i32, viewport as i32 - strip)
+        }
+        self.move_surface(
+            id,
+            Point {
+                x: clamp_axis(position.x, self.viewport.width, self.surface_size.width),
+                y: clamp_axis(position.y, self.viewport.height, self.surface_size.height),
+            },
+        );
     }
 
     /// Keep a click with the app that received the press. Outside releases
@@ -129,6 +180,7 @@ impl Desktop {
 
     pub fn cancel_pointer(&mut self) {
         self.pressed = None;
+        self.drag = None;
     }
 
     /// App pixels are premultiplied RGBA. The composed desktop is opaque.

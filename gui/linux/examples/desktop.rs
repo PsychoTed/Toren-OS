@@ -105,7 +105,7 @@ fn main() -> Result<(), String> {
                 ..
             } => break,
             Event::Window {
-                win_event: WindowEvent::FocusLost,
+                win_event: WindowEvent::FocusLost | WindowEvent::Hidden | WindowEvent::Minimized,
                 ..
             } => {
                 desktop.cancel_pointer();
@@ -113,6 +113,26 @@ fn main() -> Result<(), String> {
                     app.demo.cancel_pointer();
                 }
             }
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Right,
+                x,
+                y,
+                ..
+            } => {
+                for app in &mut apps {
+                    app.demo.cancel_pointer();
+                }
+                if let Some(id) = desktop.begin_drag(Point { x, y }) {
+                    println!("Focused app {}", id.index() + 1);
+                }
+            }
+            Event::MouseMotion { x, y, .. } => desktop.drag_to(Point { x, y }),
+            Event::MouseButtonUp {
+                mouse_btn: MouseButton::Right,
+                x,
+                y,
+                ..
+            } => desktop.end_drag(Point { x, y }),
             Event::MouseButtonDown {
                 mouse_btn: MouseButton::Left,
                 x,
@@ -187,11 +207,11 @@ fn key(
         }
     };
     let position = desktop.position(focused);
-    desktop.move_surface(
+    desktop.move_visible(
         focused,
         Point {
-            x: (position.x + dx).clamp(24 - APP.width as i32, WIDTH as i32 - 24),
-            y: (position.y + dy).clamp(24 - APP.height as i32, HEIGHT as i32 - 24),
+            x: position.x.saturating_add(dx),
+            y: position.y.saturating_add(dy),
         },
     );
     None

@@ -87,3 +87,43 @@ fn translucent_pixels_are_composited_over_the_surface_below() {
         .unwrap();
     assert_eq!(pixels[4], [127, 0, 128, 255]);
 }
+
+#[test]
+fn dragging_keeps_its_surface_and_grab_offset_until_release_or_cancel() {
+    let view = Size {
+        width: 100,
+        height: 100,
+    };
+    let app = Size {
+        width: 40,
+        height: 40,
+    };
+    let mut desktop =
+        Desktop::new(view, app, [Point { x: 10, y: 10 }, Point { x: 40, y: 40 }]).unwrap();
+    let grab = Point { x: 15, y: 16 };
+    assert!(desktop.pointer_down(grab).is_some());
+    assert_eq!(desktop.begin_drag(grab), Some(SurfaceId::First));
+    assert_eq!(desktop.pointer_up(grab), None);
+
+    let overlap = Point { x: 50, y: 50 };
+    desktop.drag_to(overlap);
+    assert_eq!(desktop.position(SurfaceId::First), Point { x: 45, y: 44 });
+    assert_eq!(desktop.position(SurfaceId::Second), Point { x: 40, y: 40 });
+    assert_eq!(desktop.pointer_down(overlap), None);
+    assert_eq!(desktop.focused(), Some(SurfaceId::First));
+
+    desktop.drag_to(Point {
+        x: i32::MIN,
+        y: i32::MAX,
+    });
+    assert_eq!(desktop.position(SurfaceId::First), Point { x: -16, y: 76 });
+    desktop.end_drag(Point { x: 35, y: 36 });
+    assert_eq!(desktop.position(SurfaceId::First), Point { x: 30, y: 30 });
+    desktop.drag_to(overlap);
+    assert_eq!(desktop.position(SurfaceId::First), Point { x: 30, y: 30 });
+
+    assert_eq!(desktop.begin_drag(overlap), Some(SurfaceId::First));
+    desktop.cancel_pointer();
+    desktop.end_drag(Point { x: 0, y: 0 });
+    assert_eq!(desktop.position(SurfaceId::First), Point { x: 30, y: 30 });
+}
