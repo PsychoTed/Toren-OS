@@ -128,6 +128,9 @@ pub struct Pool<D> {
     current: Uberblock,
     /// Alla giltiga överblock för poolen som fanns i ringen vid montering, högst txg först.
     ring: Vec<Uberblock>,
+    /// The valid uberblocks in the ring on disk now, highest txg first: the mount-time ring,
+    /// minus each one a later commit overwrote, plus every commit since.
+    on_disk: Vec<Uberblock>,
     /// Högsta txg som någonsin setts eller skrivits. Nästa transaktion får ett högre nummer,
     /// även efter en återgång, så att numren alltid ökar.
     max_txg: u64,
@@ -197,6 +200,7 @@ impl<D: BlockDevice> Pool<D> {
                 mac_alg: crate::format::MacAlg::None,
             },
             ring: Vec::new(),
+            on_disk: Vec::new(),
             max_txg: 0,
             committed_since_open: false,
             newest_mode: MountMode::ReadWrite,
@@ -311,6 +315,7 @@ impl<D: BlockDevice> Pool<D> {
                 dev,
                 label,
                 current,
+                on_disk: ring.clone(),
                 ring,
                 max_txg,
                 committed_since_open: false,
@@ -349,6 +354,9 @@ impl<D: BlockDevice> Pool<D> {
         match result {
             Ok(()) => {
                 self.current = next;
+                self.on_disk
+                    .retain(|u| Uberblock::slot_for(u.txg) != Uberblock::slot_for(txg));
+                self.on_disk.insert(0, next);
                 self.max_txg = txg;
                 self.committed_since_open = true;
                 Ok(txg)
@@ -363,6 +371,12 @@ impl<D: BlockDevice> Pool<D> {
     /// Alla giltiga överblock för poolen som fanns i ringen vid montering, högst txg först.
     pub fn ring(&self) -> &[Uberblock] {
         &self.ring
+    }
+
+    /// The valid uberblocks in the ring on disk now, highest txg first: what a mount would
+    /// find, so every tree they point at must stay readable.
+    pub fn on_disk(&self) -> &[Uberblock] {
+        &self.on_disk
     }
 
     /// Går tillbaka till en äldre transaktion i ringen, t.ex. för att den senastes träd är

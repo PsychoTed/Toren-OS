@@ -1335,6 +1335,42 @@ impl<D: BlockDevice> Fs<D> {
         Ok(self.tree.commit()?)
     }
 
+    /// Re-encrypts the pool after a new master key ([`Tree::rotate_master`]): rewrites every
+    /// encrypted volume and then the pool's own tree with the current key generations,
+    /// committing after about `budget` bytes of nodes and data each step, and then removes the
+    /// generations no block uses any more ([`Tree::retire_key_gens`]). Returns how many were removed. Before retiring it
+    /// commits once per superblock ring slot, so no transaction that can still be mounted uses
+    /// an old generation (an older state can no longer be rewound to afterwards). Volumes with
+    /// encryption off are skipped. Snapshots are not rewritten: their old generations stay until
+    /// they are removed (snapshot retention prunes them), and a later call retires them. Each
+    /// step needs free space for what it rewrites, plus blocks a snapshot still shares.
+    pub fn reencrypt(&mut self, budget: u64) -> Result<usize, FsError> {
+        self.commit()?;
+        let mut trees: Vec<Option<Key>> = self
+            .volumes()?
+            .into_iter()
+            .filter(|v| !v.encryption_off)
+            .map(|v| Some(vol_root_key(v.id)))
+            .collect();
+        trees.push(None);
+        for sub in trees {
+            let mut from = Some(Key::new(0, 0, 0));
+            while let Some(k) = from {
+                from = self.tree.reseal(sub, k, budget)?;
+                self.commit()?;
+            }
+        }
+        // Mounting reads every transaction in the superblock ring, so the old generations stay
+        // needed until the ring holds only transactions written since the last step: the
+        // commit after it was the first with every tree resealed, and one commit per remaining
+        // ring slot (one superblock each) overwrites the rest. The older transactions can then
+        // no longer be rewound to; that is the point of retiring keys.
+        for _ in 1..crate::format::RING_SLOTS {
+            self.commit()?;
+        }
+        Ok(self.tree.retire_key_gens()?)
+    }
+
     /// `vol`'s space (see [`VolumeSpace`]): the committed count plus what the next commit
     /// writes and frees for it.
     pub fn volume_space(&mut self, vol: VolId) -> Result<VolumeSpace, FsError> {

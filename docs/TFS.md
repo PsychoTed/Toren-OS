@@ -224,11 +224,25 @@ encrypted volume a new key generation; volumes with encryption off stay so. What
 precisely: everything written after the change uses keys the old master key never wrapped, so an
 old secret together with an old copy of the key area cannot read it. Blocks written before keep
 their old generation until they are rewritten, and an old copy of the area still opens them with the
-old secret. Rewriting everything under new keys (re-encryption in the background) is a later step;
-only then can old generations leave the table.
-* **Key rotation and re-encryption in the background:** new `key\_gen` is used for all new writes (CoW makes
-it natural), a background job rewrites the rest. Old generations are deleted only once no blocks
-use them.
+old secret until re-encryption has rewritten them and the old generations have left the table.
+* **Re-encryption** (built: `Fs::reencrypt`, `Tree::reseal`, `Tree::retire_key_gens`). New
+`key\_gen`s apply to all new writes (CoW makes that natural); re-encryption rewrites the rest. It
+walks every encrypted volume and then the pool's own tree in key order, a bounded step at a time
+(about `budget` bytes of nodes and data held in memory, at least one value), and commits after each
+step, so it can run in the background between other work and the space it rewrites is freed as it
+goes. Volumes with encryption off are not rewritten. Then it commits once per remaining superblock
+ring slot, so no transaction a mount could still choose uses an old generation (rewinding to a state
+before the re-encryption is no longer possible, which is the point), and retires every generation
+no block of those transactions uses. Each owner's and the pool's newest generation always stays.
+After that an old secret with an old copy of the key area opens nothing in the current pool.
+**Limits:** snapshots are not rewritten, since rewriting them would break the blocks they share
+with the live volume; their old generations stay until the snapshot is removed (retention prunes
+them), and a later call retires them. An old disk image or flash cells not yet erased still hold
+the old blocks and the old key area; re-encryption cannot reach copies outside the pool. Each step
+needs free space for what it rewrites; a block a snapshot still shares stays allocated beside its
+rewritten copy until the snapshot is removed, and that growth is not held to the volume's quota
+(re-encryption adds no data of the user's). Today
+the walk is a library call; scheduling it (idle time, I/O priority) belongs to the system.
 * **Crypto-erasure:** destroying a volume's keys renders data unreadable, **provided no copies of
 the keys remain** (old key packages, backups, memory dumps).
 * **Ransomware:** snapshots can be deleted only with a dedicated capability, with a delay (proposal:
@@ -360,7 +374,7 @@ power loss from day one.
 2. Volumes, quotas, snapshots.
 3. Encryption (nonce rule, key hierarchy), `tfs-recovery`.
 4. Compression, intent log, change journal.
-5. Send/receive, pool shrinking, re-encryption in the background.
+5. Send/receive, pool shrinking.
 
 ## Open questions
 

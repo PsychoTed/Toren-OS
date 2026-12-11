@@ -84,7 +84,9 @@ audit. Total signature size approximately 34 KB per signed object.
 The password and recovery key protect separate encrypted copies of it.
 * Changing password = re-wrapping the master key, no re-encryption of the disk.
 * A new master key (built in TFS: `rotate_master`) gives new volume key generations for everything
-written afterwards; data written before stays under its old keys until rewritten.
+written afterwards; data written before stays under its old keys until rewritten. Re-encryption
+(built in TFS: `Fs::reencrypt`) rewrites it in bounded, committed steps and then retires the old
+generations; snapshots keep theirs until removed.
 * The recovery key suffices alone, without the old password.
 * 24 words BIP-39 style = 256 bits of entropy + checksum (built: `tfs::words`, BIP-39's English
 list and encoding; the words are the key itself, nothing is derived from them as a wallet does). Since entropy is already full, no
