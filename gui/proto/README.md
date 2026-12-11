@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 1, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 2, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -11,7 +11,7 @@ bytes carry the connection generation.
 | 3 | Compositor to client | Configure | width and height as u32 |
 | 4 | Compositor to client | DrawNext | Empty |
 | 5 | Compositor to client | Hidden | Empty |
-| 6 | Client to compositor | Submit | frame u64, buffer u64, memory-object attachment slot u64, damage x/y/width/height as four u32, reserved u64 |
+| 6 | Client to compositor | Submit | frame u64, buffer u64, reserved u64, damage x/y/width/height as four u32, reserved u64 |
 | 7 | Compositor to client | Presented | frame u64, monotonic timestamp u64 |
 | 8 | Compositor to client | Discarded | frame u64 |
 | 9 | Compositor to client | Released | frame u64 |
@@ -19,16 +19,18 @@ bytes carry the connection generation.
 | 13 | Compositor to client | ClientBudgetAvailable | Empty |
 | 14 | Client to compositor | NextEvent | Empty |
 | 15 | Compositor to client | Rejected | reason u64 |
+| 16 | Client to compositor | RegisterBuffer | buffer u64 and one memory-object capability in IPC slot zero |
+| 17 | Compositor to client | BufferRegistered | buffer u64 |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
 the current generation. Peer loss comes from the kernel IPC status. Reconnection is a local
 transition after the supervisor supplies a replacement endpoint. Opcodes
 11 and 12 are reserved and rejected in both directions.
-The Submit attachment field is zero, the slot index of the optional single
-memory-object capability carried in the IPC descriptor. The receiver
-validates that the attachment has only READ and MAP rights before mapping
-it. All other messages reject attachments.
+Version 2 transfers a capability during RegisterBuffer. Submit refers to a
+buffer id scoped to its session. Its former attachment field is reserved and
+must be zero. All messages except RegisterBuffer reject attachments. The
+receiver validates that the memory-object capability has only READ and MAP.
 
 ## Native IPC demo
 
@@ -40,15 +42,24 @@ pair gui-control gui-control-server gui-control-client
 
 The client expects `gui-control: OK`. Connect returns Connected. Two
 NextEvent calls receive Configure and DrawNext. Further calls get Rejected
-with NoEvent. The other rejection codes are Malformed (1), Session (2),
-and PixelTransportUnavailable (4). NoEvent is 3. A Submit without an
-attachment receives PixelTransportUnavailable. The demo checks the pixels in
-two submissions using the same memory object, closing its mapping before
-sending Released. On subsequent polls, the demo reports Discarded because
+with NoEvent. Rejection codes are Malformed (1), Session (2), NoEvent (3),
+PixelTransportUnavailable (4), BufferBudget (5), and UnknownBuffer (6).
+
+The existing shell launcher supplies one dedicated endpoint. The demo uses
+fixed 192 × 80, four-byte pixels, at most two registered buffers per client
+and three total. A registration expires after two seconds without a
+successful submission. A revoked registration is removed on use and
+the receiver removes all session registrations on peer closure. The server
+keeps only one temporary read-only mapping and one private row of scratch
+space. There is at most one pending frame outcome and it holds no pixels.
+
+The demo checks two submissions from one registration, closing its mapping
+before sending Released. On subsequent polls, it reports Discarded because
 it has no display backend, then issues one DrawNext according to its own
 scheduling policy. The shared session does not schedule frames on release.
 
 For an automated boot test, run `make iso` followed by
 `python3 user/check-gui-control.py build/toren-x86_64.iso`. The client checks
-the startup exchange and invalid requests. The server confirms that it
-observed peer closure.
+the startup exchange, validation, per-client budget, lazy revocation and idle
+expiry. Host tests exercise several clients against a shared registry. The
+server confirms that it observed peer closure.

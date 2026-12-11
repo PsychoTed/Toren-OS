@@ -15,7 +15,7 @@ proptest! {
         width in 1u32..10_000, height in 1u32..10_000,
     ) {
         for event in [
-            ClientEvent::Connect, ClientEvent::NextEvent,
+            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::Submit { frame, buffer, damage: Damage { x, y, width, height } },
         ] {
             let message = ClientMessage { generation, event };
@@ -33,8 +33,9 @@ proptest! {
             CompositorEvent::Discarded { frame }, CompositorEvent::Released { frame },
             CompositorEvent::Input(Key::Tab), CompositorEvent::Input(Key::ShiftTab),
             CompositorEvent::Input(Key::Enter), CompositorEvent::Input(Key::Space),
-            CompositorEvent::ClientBudgetAvailable,
+            CompositorEvent::ClientBudgetAvailable, CompositorEvent::BufferRegistered { buffer },
             CompositorEvent::Rejected(Rejection::Malformed), CompositorEvent::Rejected(Rejection::Session),
+            CompositorEvent::Rejected(Rejection::BufferBudget), CompositorEvent::Rejected(Rejection::UnknownBuffer),
             CompositorEvent::Rejected(Rejection::NoEvent), CompositorEvent::Rejected(Rejection::PixelTransportUnavailable),
         ] {
             let message = CompositorMessage { generation, event };
@@ -49,7 +50,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 16u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 18u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());
