@@ -14,6 +14,7 @@ use toren_gui::{
 
 const WIDTH: u32 = 360;
 const HEIGHT: u32 = 220;
+const TITLE_HEIGHT: usize = 18;
 const APP: Size = Size {
     width: 192,
     height: 80,
@@ -77,6 +78,7 @@ fn main() -> Result<(), String> {
         APP,
         [Point { x: 32, y: 38 }, Point { x: 116, y: 83 }],
     )
+    .and_then(|desktop| desktop.with_title_bar(TITLE_HEIGHT))
     .map_err(gui_error)?;
     let mut apps = [App::new([36, 44, 66])?, App::new([59, 39, 55])?];
     let mut output = vec![[0; 4]; SCREEN.width * SCREEN.height];
@@ -113,26 +115,7 @@ fn main() -> Result<(), String> {
                     app.demo.cancel_pointer();
                 }
             }
-            Event::MouseButtonDown {
-                mouse_btn: MouseButton::Right,
-                x,
-                y,
-                ..
-            } => {
-                for app in &mut apps {
-                    app.demo.cancel_pointer();
-                }
-                if let Some(id) = desktop.begin_drag(Point { x, y }) {
-                    println!("Focused app {}", id.index() + 1);
-                }
-            }
             Event::MouseMotion { x, y, .. } => desktop.drag_to(Point { x, y }),
-            Event::MouseButtonUp {
-                mouse_btn: MouseButton::Right,
-                x,
-                y,
-                ..
-            } => desktop.end_drag(Point { x, y }),
             Event::MouseButtonDown {
                 mouse_btn: MouseButton::Left,
                 x,
@@ -144,7 +127,9 @@ fn main() -> Result<(), String> {
                 }
                 if let Some(hit) = desktop.pointer_down(Point { x, y }) {
                     apps[hit.surface.index()].demo.pointer_down(hit.x, hit.y);
-                    println!("Focused app {}", hit.surface.index() + 1);
+                }
+                if let Some(id) = desktop.focused() {
+                    println!("Focused app {}", id.index() + 1);
                 }
             }
             Event::MouseButtonUp {

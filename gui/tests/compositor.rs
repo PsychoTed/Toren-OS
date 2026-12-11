@@ -98,12 +98,13 @@ fn dragging_keeps_its_surface_and_grab_offset_until_release_or_cancel() {
         width: 40,
         height: 40,
     };
-    let mut desktop =
-        Desktop::new(view, app, [Point { x: 10, y: 10 }, Point { x: 40, y: 40 }]).unwrap();
+    let mut desktop = Desktop::new(view, app, [Point { x: 10, y: 10 }, Point { x: 40, y: 40 }])
+        .unwrap()
+        .with_title_bar(8)
+        .unwrap();
     let grab = Point { x: 15, y: 16 };
-    assert!(desktop.pointer_down(grab).is_some());
-    assert_eq!(desktop.begin_drag(grab), Some(SurfaceId::First));
-    assert_eq!(desktop.pointer_up(grab), None);
+    assert_eq!(desktop.pointer_down(grab), None);
+    assert_eq!(desktop.focused(), Some(SurfaceId::First));
 
     let overlap = Point { x: 50, y: 50 };
     desktop.drag_to(overlap);
@@ -116,14 +117,36 @@ fn dragging_keeps_its_surface_and_grab_offset_until_release_or_cancel() {
         x: i32::MIN,
         y: i32::MAX,
     });
-    assert_eq!(desktop.position(SurfaceId::First), Point { x: -16, y: 76 });
-    desktop.end_drag(Point { x: 35, y: 36 });
+    assert_eq!(desktop.position(SurfaceId::First), Point { x: -16, y: 92 });
+    assert_eq!(desktop.pointer_up(Point { x: 35, y: 36 }), None);
     assert_eq!(desktop.position(SurfaceId::First), Point { x: 30, y: 30 });
     desktop.drag_to(overlap);
     assert_eq!(desktop.position(SurfaceId::First), Point { x: 30, y: 30 });
 
-    assert_eq!(desktop.begin_drag(overlap), Some(SurfaceId::First));
+    assert_eq!(desktop.pointer_down(Point { x: 35, y: 35 }), None);
     desktop.cancel_pointer();
-    desktop.end_drag(Point { x: 0, y: 0 });
+    assert_eq!(desktop.pointer_up(Point { x: 0, y: 0 }), None);
     assert_eq!(desktop.position(SurfaceId::First), Point { x: 30, y: 30 });
+}
+
+#[test]
+fn title_bar_overlays_the_app_below_and_consumes_pointer_input() {
+    let mut desktop = desktop().with_title_bar(1).unwrap();
+    let overlap = Point { x: 1, y: 1 };
+    let mut pixels = [BG; 9];
+    desktop
+        .compose(&mut pixels, [&[RED; 4], &[BLUE; 4]], [0; 3])
+        .unwrap();
+    assert_eq!(pixels[4], [0x56, 0xc8, 0xe8, 255]);
+    assert_eq!(desktop.hit_test(overlap), None);
+    assert_eq!(desktop.pointer_down(overlap), None);
+    assert_eq!(desktop.focused(), Some(SurfaceId::Second));
+    assert_eq!(desktop.pointer_up(overlap), None);
+
+    let content = Point { x: 1, y: 2 };
+    let hit = desktop.pointer_down(content).unwrap();
+    assert_eq!((hit.surface, hit.x, hit.y), (SurfaceId::Second, 0, 0));
+    desktop.drag_to(Point { x: 2, y: 2 });
+    assert_eq!(desktop.position(SurfaceId::Second), overlap);
+    assert_eq!(desktop.pointer_up(content), Some(hit));
 }

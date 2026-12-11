@@ -78,8 +78,9 @@ cargo run --locked --manifest-path gui/linux/Cargo.toml --example desktop
 
 Click either app to focus it and bring it forward. Tab and Enter operate
 inside the focused app. Arrow keys move that app, including partially past
-the desktop edge. Right-drag also moves the app, while left click operates its
-controls. The terminal prints the app number for each action.
+the desktop edge. Drag the title bar with the left mouse button to move an
+app. The focused title bar is cyan. Click inside the app to use its controls.
+The terminal prints the app number for each action.
 Clicking the desktop clears keyboard focus.
 
 Both apps are local simulations in one SDL window. The compositor owns
