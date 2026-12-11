@@ -1,6 +1,6 @@
 # IPC: communication between processes and services
 
-Status: design, not implemented (planned for v0.5). In a microkernel, IPC is what determines whether
+Status: design, not implemented (planned for v0.5; implementation choices in [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)). In a microkernel, IPC is what determines whether
 the system is fast or sluggish, so the form shall be decided before the first service is written.
 
 ## Three mechanisms

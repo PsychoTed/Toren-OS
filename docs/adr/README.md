@@ -54,3 +54,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0020](0020-surface-contract-lifecycle-and-recovery.md) | The surface contract: ownership, buffer lifecycle, compositor budget and recovery | Architecture | Decided |
 | [0021](0021-hypervisor-prototype.md) | Optional hypervisor feature in the kernel, prototyped with x86_vcpu | Architecture | Decided (prototype scope) |
 | [0022](0022-driver-strategy.md) | Driver strategy: Linux drivers in an isolated VM first, compatibility runtime later | Architecture | Decided (direction) |
+| [0023](0023-capabilities-and-ipc-implementation.md) | Capabilities and IPC in 0.5: handles, budget, derivation tree, revocation, synchronous endpoints | Implementation | Proposal |
