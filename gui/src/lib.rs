@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+pub mod compositor;
 pub mod headless;
 mod ui;
 
