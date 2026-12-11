@@ -311,6 +311,34 @@ fn argon2_parameters_have_a_floor_and_a_ceiling() {
     );
     assert_eq!(ks.new_key(None, &mut NoEntropy), Err(KeysError::NoEntropy));
     assert_eq!(
+        ks.rotate_master(&[3; 32], &mut NoEntropy),
+        Err(KeysError::NoEntropy)
+    );
+    // Failing half way (after the new keys were drawn, at the new slot's salt) also changes
+    // nothing: the old recovery key still opens the store.
+    struct FailAfter(u32, TestRng);
+    impl Entropy for FailAfter {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            if self.0 == 0 {
+                return Err(EntropyError);
+            }
+            self.0 -= 1;
+            self.1.fill(buf)
+        }
+    }
+    let mut half = FailAfter(2, TestRng::new(17));
+    assert_eq!(
+        ks.rotate_master(&[3; 32], &mut half),
+        Err(KeysError::NoEntropy)
+    );
+    assert_eq!(ks.slots().count(), 1);
+    let ring = ks.key_ring().unwrap();
+    assert_eq!(ring.write_gen(None), Ok(1));
+    let mut dev = MemDevice::new(BLOCKS);
+    write_area(&mut dev, &geometry(), &mut ks, &mut e).unwrap();
+    let area = read_area(&mut dev, &geometry(), &POOL).unwrap();
+    assert!(area.unlock(Secret::Recovery(&RECOVERY)).is_ok());
+    assert_eq!(
         Keystore::create(POOL, &RECOVERY, &mut NoEntropy).err(),
         Some(KeysError::NoEntropy)
     );
@@ -640,4 +668,106 @@ fn key_area_golden() {
     let sum = sha384(&img[a..a + KEYSLOT_BLOCKS as usize * BLOCK_SIZE]);
     let hex: String = sum[..16].iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(hex, "8ea485ad59d21a82681bc3f6ff3cca3b");
+}
+
+#[test]
+fn a_password_change_replaces_the_slot_in_place() {
+    let mut t = with_owner(sealed_pool(15));
+    let i = t
+        .add_slot(Secret::Password(PASSWORD), Some(Argon2Params::MIN))
+        .unwrap();
+    let new_pw: &[u8] = b"new four word phrase";
+    t.replace_slot(i, Secret::Password(new_pw), Some(Argon2Params::MIN))
+        .unwrap();
+    let slots: Vec<_> = t.keystore().unwrap().slots().map(|s| (s.0, s.1)).collect();
+    assert_eq!(slots, [(0, SlotKind::Recovery), (i, SlotKind::Password)]);
+    // Refused changes leave everything as it was.
+    assert_eq!(
+        t.replace_slot(0, Secret::KeyFile(&KEY_FILE), None),
+        Err(TreeError::Keys(KeysError::LastRecovery))
+    );
+    assert_eq!(
+        t.replace_slot(5, Secret::KeyFile(&KEY_FILE), None),
+        Err(TreeError::Keys(KeysError::NoSuchSlot))
+    );
+    assert_eq!(
+        t.replace_slot(i, Secret::Password(PASSWORD), None),
+        Err(TreeError::Keys(KeysError::BadParams))
+    );
+    // The recovery slot can take a new recovery key.
+    let new_rec = [0x77u8; 32];
+    t.replace_slot(0, Secret::Recovery(&new_rec), None).unwrap();
+    let img = image(t);
+    for s in [Secret::Password(PASSWORD), Secret::Recovery(&RECOVERY)] {
+        assert_eq!(
+            wrong(open(&img, s)),
+            TreeError::Keys(KeysError::WrongSecret)
+        );
+    }
+    assert_readable(&mut open(&img, Secret::Password(new_pw)).unwrap());
+    assert_readable(&mut open(&img, Secret::Recovery(&new_rec)).unwrap());
+}
+
+/// A new master key: only the new recovery slot opens the pool, old data stays readable, and
+/// every new block is sealed with a generation the old master key never wrapped. An image taken
+/// before still opens with the old secret, and only its own (old) data.
+#[test]
+fn rotating_the_master_key() {
+    let mut t = with_owner(sealed_pool(16));
+    t.add_slot(Secret::KeyFile(&KEY_FILE), None).unwrap();
+    let old_owner = t.keys_mut().unwrap().write_gen(Some(OWNER)).unwrap();
+    let before = image(t);
+    let mut t = open(&before, Secret::KeyFile(&KEY_FILE)).unwrap();
+    let new_rec = [0x99u8; 32];
+    t.rotate_master(&new_rec).unwrap();
+    assert_eq!(t.keystore().unwrap().slots().count(), 1);
+    let new_pool = t.keys_mut().unwrap().write_gen(None).unwrap();
+    let new_owner = t.keys_mut().unwrap().write_gen(Some(OWNER)).unwrap();
+    assert!(new_pool > old_owner && new_owner > old_owner && new_pool != new_owner);
+    t.insert(key(1, 1, 1), b"after rotation").unwrap();
+    t.sub(key(OWNER, 2, 0))
+        .insert(key(9, 1, 1), b"after rotation")
+        .unwrap();
+    t.commit().unwrap();
+    let after = image(t);
+    for s in [Secret::Recovery(&RECOVERY), Secret::KeyFile(&KEY_FILE)] {
+        assert_eq!(
+            wrong(open(&after, s)),
+            TreeError::Keys(KeysError::WrongSecret)
+        );
+    }
+    let mut t = open(&after, Secret::Recovery(&new_rec)).unwrap();
+    assert_readable(&mut t);
+    assert_eq!(t.keys_mut().unwrap().write_gen(None), Ok(new_pool));
+    assert_eq!(t.keys_mut().unwrap().write_gen(Some(OWNER)), Ok(new_owner));
+    // The old key area (from the earlier image) knows nothing of the new generations: swapping
+    // it into the new image cannot open the new blocks.
+    let g = geometry();
+    let mut mixed = after.clone();
+    for r in [g.keyslots_a, g.keyslots_b] {
+        let (a, b) = (r.start as usize * BLOCK_SIZE, r.end() as usize * BLOCK_SIZE);
+        mixed[a..b].copy_from_slice(&before[a..b]);
+    }
+    let e = wrong(open(&mixed, Secret::Recovery(&RECOVERY)));
+    assert!(
+        matches!(
+            e,
+            TreeError::Crypt(tfs::crypto::CryptError::MissingKey { .. })
+        ),
+        "{e:?}"
+    );
+    // An old slot (it wraps the old master key) planted in the new area cannot open the new
+    // table: the master key really changed.
+    let mut planted = after.clone();
+    for c in [0u8, 1] {
+        let s = area_off(c) + BLOCK_SIZE;
+        planted[s..s + 2048].copy_from_slice(&before[s..s + 2048]);
+        fix_checksum(&mut planted, c);
+    }
+    assert_eq!(
+        wrong(open(&planted, Secret::Recovery(&RECOVERY))),
+        TreeError::Keys(KeysError::TableAuth)
+    );
+    // The documented limit: the image taken before still opens with the old secret.
+    assert_readable(&mut open(&before, Secret::Recovery(&RECOVERY)).unwrap());
 }

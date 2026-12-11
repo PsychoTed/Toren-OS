@@ -202,3 +202,43 @@ fn the_pool_opens_only_with_a_slot_secret() {
     let mut fs = open(img, Secret::Password(pw)).unwrap();
     assert_eq!(get(&mut fs, home, b"diary"), marked(b'H'));
 }
+
+/// A new master key keeps each volume's choice: encrypted volumes get new generations, a
+/// volume with encryption off keeps writing unencrypted.
+#[test]
+fn rotation_keeps_encryption_off_volumes_plain() {
+    let mut fs = sealed_fs(4);
+    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    let cache = fs
+        .create_volume_with(b"cache", [3; 16], [3; 32], opts(false, true))
+        .unwrap();
+    fs.commit().unwrap();
+    let old = fs
+        .tree()
+        .keys_mut()
+        .unwrap()
+        .write_gen(Some(home.0))
+        .unwrap();
+    let rec = [0x61u8; 32];
+    fs.tree().rotate_master(&rec).unwrap();
+    let new = fs
+        .tree()
+        .keys_mut()
+        .unwrap()
+        .write_gen(Some(home.0))
+        .unwrap();
+    assert!(new > old);
+    assert_eq!(
+        fs.tree().keys_mut().unwrap().write_gen(Some(cache.0)),
+        Ok(0)
+    );
+    put(&mut fs, home, b"diary", &marked(b'H'));
+    put(&mut fs, cache, b"scratch", &marked(b'C'));
+    fs.commit().unwrap();
+    let img = fs.into_device().into_image();
+    assert!(contains(&img, &marked(b'C')[..40]));
+    assert!(!contains(&img, &marked(b'H')[..40]));
+    let mut fs = open(img, Secret::Recovery(&rec)).unwrap();
+    assert_eq!(get(&mut fs, home, b"diary"), marked(b'H'));
+    assert_eq!(get(&mut fs, cache, b"scratch"), marked(b'C'));
+}

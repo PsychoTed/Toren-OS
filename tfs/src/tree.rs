@@ -1558,6 +1558,39 @@ impl<D: BlockDevice> Tree<D> {
         self.change_keys(|ks, e| ks.add_slot(secret, params, e))
     }
 
+    /// Puts a new secret in key slot `index` (a password change, see
+    /// [`Keystore::replace_slot`]) and writes the key area. Old copies of the area still open
+    /// with the old secret.
+    pub fn replace_slot(
+        &mut self,
+        index: usize,
+        secret: Secret<'_>,
+        params: Option<Argon2Params>,
+    ) -> Result<(), TreeError> {
+        self.change_keys(|ks, e| ks.replace_slot(index, secret, params, e))
+    }
+
+    /// A new master key and new key generations for the pool and every owner (see
+    /// [`Keystore::rotate_master`]); `recovery` becomes the only slot. Blocks written from now on
+    /// use the new generations. Blocks written before keep theirs until rewritten, so an old copy
+    /// of the key area with an old secret still opens them.
+    pub fn rotate_master(
+        &mut self,
+        recovery: &[u8; crate::crypto::KEY_LEN],
+    ) -> Result<(), TreeError> {
+        self.change_keys(|ks, e| ks.rotate_master(recovery, e))?;
+        let ks = self.keystore.as_ref().ok_or(TreeError::Locked)?;
+        let mut ring = ks.key_ring()?;
+        let crypt = self.stats.crypt.as_mut().ok_or(TreeError::Locked)?;
+        // Owners written unencrypted stay so: the key table only knows encrypted owners.
+        let plain: Vec<u64> = crypt.ring().plain_owners().collect();
+        for o in plain {
+            ring.assign_plain(o);
+        }
+        *crypt.ring_mut() = ring;
+        Ok(())
+    }
+
     /// Empties key slot `index` (see [`Keystore::remove_slot`]) and writes the key area. Old
     /// copies of the area (disk images, flash cells not yet erased) still open with it.
     pub fn remove_slot(&mut self, index: usize) -> Result<(), TreeError> {

@@ -214,8 +214,18 @@ four letters per word is enough), and passphrase suggestions drawn uniformly fro
 words (11 bits per word: 5 words = 55 bits, 4 words = 44 bits).
 * **Old key areas still open.** Removing a slot or changing a password rewrites both copies, but an
 earlier disk image, a backup of the area, or flash cells the drive has not yet erased still open with
-the old secret. A suspected leak of a password therefore calls for a new master key (re-encryption),
-not only a new slot. Rotating the master key is not built yet.
+the old secret. A suspected leak of a password therefore calls for a new master key, not only a new
+slot.
+* **Password change and a new master key.** `replace_slot` puts a new secret in a slot in place
+(a password change; the last recovery slot only takes another recovery key). `rotate_master` draws
+a new master key, empties every slot except a new recovery key (other slots must be added again,
+since the old master key cannot be re-wrapped without their secrets), and gives the pool and every
+encrypted volume a new key generation; volumes with encryption off stay so. What it protects,
+precisely: everything written after the change uses keys the old master key never wrapped, so an
+old secret together with an old copy of the key area cannot read it. Blocks written before keep
+their old generation until they are rewritten, and an old copy of the area still opens them with the
+old secret. Rewriting everything under new keys (re-encryption in the background) is a later step;
+only then can old generations leave the table.
 * **Key rotation and re-encryption in the background:** new `key\_gen` is used for all new writes (CoW makes
 it natural), a background job rewrites the rest. Old generations are deleted only once no blocks
 use them.

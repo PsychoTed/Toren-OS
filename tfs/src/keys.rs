@@ -621,16 +621,29 @@ impl Keystore {
         params: Option<Argon2Params>,
         entropy: &mut dyn Entropy,
     ) -> Result<usize, KeysError> {
-        let params = match (secret, params) {
-            (Secret::Password(_), Some(p)) if p.valid() => Some(p),
-            (Secret::Recovery(_) | Secret::KeyFile(_), None) => None,
-            _ => return Err(KeysError::BadParams),
-        };
         let i = self
             .slots
             .iter()
             .position(|s| s.kind.is_none())
             .ok_or(KeysError::SlotsFull)?;
+        self.add_slot_at(i, secret, params, entropy)?;
+        Ok(i)
+    }
+
+    /// Wraps the master key for `secret` into slot `i`, replacing what is there. On error the
+    /// slot is unchanged.
+    fn add_slot_at(
+        &mut self,
+        i: usize,
+        secret: Secret<'_>,
+        params: Option<Argon2Params>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), KeysError> {
+        let params = match (secret, params) {
+            (Secret::Password(_), Some(p)) if p.valid() => Some(p),
+            (Secret::Recovery(_) | Secret::KeyFile(_), None) => None,
+            _ => return Err(KeysError::BadParams),
+        };
         let mut slot = Slot {
             kind: Some(secret.kind()),
             params,
@@ -651,7 +664,80 @@ impl Keystore {
         slot.wrapped[KEY_LEN..].copy_from_slice(&tag);
         m.zeroize();
         self.slots[i] = slot;
-        Ok(i)
+        Ok(())
+    }
+
+    /// Puts a new secret in slot `index` in place of the old one, which stops opening it (a
+    /// password change). The last recovery slot can only be replaced by another recovery key.
+    pub fn replace_slot(
+        &mut self,
+        index: usize,
+        secret: Secret<'_>,
+        params: Option<Argon2Params>,
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), KeysError> {
+        let kind = self
+            .slots
+            .get(index)
+            .and_then(|s| s.kind)
+            .ok_or(KeysError::NoSuchSlot)?;
+        if kind == SlotKind::Recovery
+            && secret.kind() != SlotKind::Recovery
+            && self.recoveries() == 1
+        {
+            return Err(KeysError::LastRecovery);
+        }
+        self.add_slot_at(index, secret, params, entropy)
+    }
+
+    /// A new master key (CRYPTO.md, "Key hierarchy"): every slot is emptied and `recovery`
+    /// becomes slot 0, and the pool and every owner get a new key generation, so all blocks
+    /// written from now on use keys the old master key never wrapped. Older generations stay
+    /// in the table: blocks written before still need them until they are rewritten. Add the
+    /// other slots (a password) again afterwards.
+    pub fn rotate_master(
+        &mut self,
+        recovery: &[u8; KEY_LEN],
+        entropy: &mut dyn Entropy,
+    ) -> Result<(), KeysError> {
+        let mut owners: Vec<Option<u64>> = self.entries.iter().map(|e| e.owner).collect();
+        owners.sort();
+        owners.dedup();
+        if self.entries.len() + owners.len() > MAX_ENTRIES
+            || (self.next_gen as u64) + owners.len() as u64 > u32::MAX as u64
+        {
+            return Err(KeysError::TableFull);
+        }
+        // Draw everything first, so a failing entropy source changes nothing.
+        let master = BlockKey::from_bytes(random(entropy)?);
+        let mut fresh = Vec::new();
+        for _ in &owners {
+            fresh.push(BlockKey::from_bytes(random(entropy)?));
+        }
+        let (old_master, old_slots) = (core::mem::replace(&mut self.master, master), self.slots);
+        self.slots = [Slot::EMPTY; SLOTS];
+        if let Err(e) = self.add_slot(Secret::Recovery(recovery), None, entropy) {
+            self.master = old_master;
+            self.slots = old_slots;
+            return Err(e);
+        }
+        for (owner, key) in owners.into_iter().zip(fresh) {
+            let key_gen = self.next_gen;
+            self.next_gen += 1;
+            self.entries.push(Entry {
+                key_gen,
+                owner,
+                key,
+            });
+        }
+        Ok(())
+    }
+
+    fn recoveries(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| s.kind == Some(SlotKind::Recovery))
+            .count()
     }
 
     /// Empties slot `index`. The last recovery slot cannot be removed.
@@ -661,12 +747,7 @@ impl Keystore {
             .get(index)
             .and_then(|s| s.kind)
             .ok_or(KeysError::NoSuchSlot)?;
-        let recoveries = self
-            .slots
-            .iter()
-            .filter(|s| s.kind == Some(SlotKind::Recovery))
-            .count();
-        if kind == SlotKind::Recovery && recoveries == 1 {
+        if kind == SlotKind::Recovery && self.recoveries() == 1 {
             return Err(KeysError::LastRecovery);
         }
         self.slots[index] = Slot::EMPTY;
