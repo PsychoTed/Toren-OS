@@ -63,6 +63,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_tls", name: Msg::TestUserTls, run: crate::usertest::test_user_tls },
     Test { id: "personality", name: Msg::TestPersonality, run: crate::usertest::test_personality },
     Test { id: "programs", name: Msg::TestPrograms, run: crate::programs::test_programs },
+    Test { id: "elf_load", name: Msg::TestElfLoad, run: crate::programs::test_elf_load },
     Test { id: "debug_write_oom", name: Msg::TestDebugWriteOom, run: crate::usertest::test_debug_write_oom },
     Test { id: "thread_exit_race", name: Msg::TestThreadExitRace, run: crate::usertest::test_thread_exit_race },
     Test { id: "caps", name: Msg::TestCaps, run: crate::cap::test_caps },

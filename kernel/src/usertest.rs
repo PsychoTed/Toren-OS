@@ -15,6 +15,11 @@ pub fn expected_user_faults() -> u64 {
     EXPECTED_FAULTS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// A self-test elsewhere is about to provoke one fault in user mode.
+pub fn expect_user_fault() {
+    EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Där testprogrammen läggs i sin adressrymd.
 const CODE: u64 = 0x40_0000;
 
@@ -22,7 +27,7 @@ const CODE: u64 = 0x40_0000;
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
     // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
-    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.5,
+    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.6,
     // och avslutar med 42 (1 vid fel).
     ".global toren_ut_exit42_start",
     "toren_ut_exit42_start:",
@@ -44,7 +49,7 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 5",
+    "cmp rdx, 6",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",

@@ -29,15 +29,22 @@ ISO_SELFTEST := build/toren-$(ARCH)-selftest.iso
 LIMINE_DIR ?= vendor/limine
 LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
+# User programs (user/<name>, static ELF), loaded as boot modules from
+# /boot/user/<name> (limine.conf lists them, docs/ABI.md "Process startup").
+USER_PROGRAMS := elftest
+USER_TARGET := x86_64-unknown-none
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
+.PHONY: all user kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
 
 kernel:
 	cd kernel && cargo build --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
+
+user:
+	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --release --locked) || exit 1; done
 
 kernel-selftest:
 	cd kernel && cargo build --release --target $(TARGET) --features selftest --target-dir target/selftest
@@ -51,6 +58,8 @@ define make_iso
 	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
 	cp $(1) $(2)/boot/kernel
 	cp limine.conf $(2)/boot/limine/
+	mkdir -p $(2)/boot/user
+	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
 	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(2)/EFI/BOOT/
@@ -62,10 +71,10 @@ define make_iso
 	@echo "Done: $(3)"
 endef
 
-iso: kernel $(LIMINE_DIR)
+iso: kernel user $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO))
 
-iso-selftest: kernel-selftest $(LIMINE_DIR)
+iso-selftest: kernel-selftest user $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST))
 
 # The internal guest test requires nested KVM.
@@ -119,4 +128,5 @@ changelog-release:
 
 clean:
 	cd kernel && cargo clean
+	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo clean); done
 	rm -rf build

@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.5 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.6 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -172,9 +172,44 @@ on a notification, or a notification call on an endpoint, gives `CAP_DENIED`.
 
 ## Process startup
 
-A new process receives a startup block (at a known address, described by a register at startup) containing:
-ABI version, arguments (UTF-8), and a table of the capabilities the parent gave it (name → handle).
-No global environment, no inherited permissions beyond those.
+*Since 0.5 (ABI 0.6).* Programs are static ELF files that Limine loads as boot modules (`module_path`
+in limine.conf, files in `/boot/user/`); there is no filesystem in the kernel yet. `run <name>
+[arguments]` starts one by its file name, and `pair <service> <server> <client>` starts two that
+share a new endpoint (until there is an init process, this is how programs get connected).
+
+**The file** (`kernel/src/elf.rs`): ELF64, little-endian, System V ABI, `ET_EXEC` for x86_64, so
+static and not position-independent (the kernel does no relocation). At most 16 `PT_LOAD`
+segments, none both writable and executable, each with file offset and address in the same
+position within a page, no two in the same page. No `PT_INTERP`, `PT_DYNAMIC` or `PT_TLS`. The
+image must stay out of the stack region and the startup page, and below 64 MiB in total with the
+stack. Bytes past a segment's file size are zero (`.bss`). With Rust, `-C relocation-model=static
+-C link-arg=--image-base=0x400000` for `x86_64-unknown-none` gives such a file (`user/elftest`).
+A file that breaks a rule is refused with a stable code (`truncated`, `bad_magic`, `wrong_kind`,
+`not_executable`, `bad_header`, `bad_segment`, `dynamic`, `tls`, `write_execute`, `segments`,
+`reserved`) and no process is created.
+
+**The startup block**: the first thread starts with `rdi` = the address of a read-only page that
+holds the block (currently `0x7FFF_FFE0_0000`; use `rdi`, not the constant). Little-endian:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | u32 | magic `0x31425354` ("TSB1") |
+| 4 | u32 | total size in bytes (at most 4096) |
+| 8 | u64 | ABI version, `(major << 32) \| minor` as `abi_version` gives it |
+| 16 | u32 | number of capabilities (at most 16) |
+| 20 | u32 | length of the arguments in bytes (UTF-8) |
+| 24 | u32 | offset of the arguments from the start of the block |
+| 28 | u32 | reserved, 0 |
+| 32 | 32 each | capabilities: name `[u8; 24]` (UTF-8, padded with 0, not empty), handle `u32`, reserved `u32` = 0 |
+
+The arguments follow the table directly, so `offset = 32 + 32 × count` and `offset + length =
+size`. The block is the only thing a program gets from its parent: no global environment, no
+inherited permissions beyond the capabilities named in it. `pair` names the endpoint `<service>`
+in both blocks; the server gets `RECEIVE`, the client `SEND` and `GRANT` (so its calls may carry
+capabilities). The kernel holds a send capability while it creates the two, so the server never
+sees `PEER_DEAD` before the client exists.
+
+Built-in programs (`hello`, `ticker`) are assembly in the kernel and get `rdi` = 0.
 
 ## Prepared for personalities (ADR-0017)
 

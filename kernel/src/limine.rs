@@ -160,6 +160,41 @@ impl CmdlineResponse {
 }
 
 #[repr(C)]
+pub struct ModuleResponse {
+    pub revision: u64,
+    count: u64,
+    modules: *const *const File,
+}
+
+/// `struct limine_file`, as far as the kernel reads it.
+#[repr(C)]
+pub struct File {
+    pub revision: u64,
+    address: *const u8,
+    size: u64,
+    path: *const c_char,
+    string: *const c_char,
+}
+
+impl ModuleResponse {
+    pub fn files(&self) -> impl Iterator<Item = &'static File> {
+        let (n, p) = (self.count as usize, self.modules);
+        (0..n).filter_map(move |i| unsafe { (*p.add(i)).as_ref() })
+    }
+}
+
+impl File {
+    fn text(p: *const c_char) -> &'static str {
+        if p.is_null() {
+            return "";
+        }
+        // SAFETY: Limine gives 0-terminated strings that live until the
+        // bootloader memory is reclaimed; they are copied before that.
+        unsafe { CStr::from_ptr(p).to_str().unwrap_or("") }
+    }
+}
+
+#[repr(C)]
 pub struct ExecutableAddressResponse {
     pub revision: u64,
     pub physical_base: u64,
@@ -275,6 +310,12 @@ pub static MP: MpRequest =
 pub static CMDLINE: Request<CmdlineResponse> =
     Request::new([0x4b161536e598651e, 0xb390ad4a2f1f303a], 0);
 
+/// Boot modules: the user programs listed with `module_path` in
+/// limine.conf (`programs.rs` starts them by name).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static MODULES: Request<ModuleResponse> = Request::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee], 0);
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static END: Marker<2> = Marker([0xadc0e0531bb10d03, 0x9572709f31764c62]);
@@ -286,6 +327,46 @@ struct Kept {
     bootloader: Option<(alloc::string::String, alloc::string::String)>,
     memmap: alloc::vec::Vec<MemmapEntry>,
     executable: Option<(u64, u64)>,
+    modules: alloc::vec::Vec<Module>,
+}
+
+/// A boot module: a file Limine loaded next to the kernel. Its bytes stay
+/// where Limine put them (memory of the kind "executable and modules",
+/// never reclaimed and mapped read-only in the HHDM).
+pub struct Module {
+    /// The file name without directories, e.g. `elftest` for
+    /// `/boot/user/elftest`.
+    pub name: alloc::string::String,
+    phys: u64,
+    size: u64,
+}
+
+impl Module {
+    pub fn bytes(&self) -> &'static [u8] {
+        // SAFETY: checked in `copy_modules` to lie inside one memory-map
+        // entry of the kind "executable and modules", which the kernel maps
+        // read-only in the HHDM for its whole lifetime and never frees.
+        unsafe { core::slice::from_raw_parts(crate::mm::phys_to_virt(self.phys), self.size as usize) }
+    }
+}
+
+/// Copy the module list. A module that does not lie wholly in an
+/// "executable and modules" region, or has no name, is left out: the kernel
+/// would otherwise read memory it does not own.
+fn copy_modules() -> alloc::vec::Vec<Module> {
+    let Some(r) = MODULES.response() else { return alloc::vec::Vec::new() };
+    let hhdm = crate::mm::hhdm_offset();
+    let regions: alloc::vec::Vec<MemmapEntry> =
+        MEMMAP.response().map(|m| m.entries().filter(|e| e.kind == MEMMAP_EXECUTABLE_AND_MODULES).copied().collect()).unwrap_or_default();
+    r.files()
+        .filter_map(|f| {
+            let phys = (f.address as u64).checked_sub(hhdm)?;
+            let end = phys.checked_add(f.size)?;
+            let inside = regions.iter().any(|e| e.base <= phys && e.base.checked_add(e.length).is_some_and(|re| end <= re));
+            let name = File::text(f.path).rsplit('/').next().unwrap_or("");
+            (inside && f.size > 0 && !name.is_empty()).then(|| Module { name: name.into(), phys, size: f.size })
+        })
+        .collect()
 }
 
 static KEPT: AtomicPtr<Kept> = AtomicPtr::new(core::ptr::null_mut());
@@ -302,6 +383,7 @@ pub fn keep_and_release() -> &'static [MemmapEntry] {
         bootloader: BOOTLOADER_INFO.response().map(|b| (b.name().into(), b.version().into())),
         memmap: MEMMAP.response().map(|m| m.entries().copied().collect()).unwrap_or_default(),
         executable: EXECUTABLE_ADDRESS.response().map(|e| (e.physical_base, e.virtual_base)),
+        modules: copy_modules(),
     });
     KEPT.store(alloc::boxed::Box::leak(k), Ordering::Release);
     RECLAIMED.store(true, Ordering::Release);
@@ -328,4 +410,12 @@ pub fn bootloader() -> Option<(&'static str, &'static str)> {
 /// (fysisk, virtuell) startadress för kärnan.
 pub fn executable_address() -> Option<(u64, u64)> {
     kept()?.executable
+}
+
+/// The boot modules (empty before the bootloader memory is reclaimed).
+pub fn modules() -> &'static [Module] {
+    match kept() {
+        Some(k) => &k.modules,
+        None => &[],
+    }
 }

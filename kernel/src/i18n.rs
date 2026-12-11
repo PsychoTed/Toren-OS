@@ -188,8 +188,10 @@ messages! {
     HelpSecurity { en: "Show which protections are active", sv: "Visar vilka skydd som är aktiva" }
     HelpAcpi { en: "List ACPI tables (hardware description)", sv: "Listar ACPI-tabeller (maskinens beskrivning)" }
     HelpPs { en: "List processes and threads", sv: "Listar processer och trådar" }
-    HelpRun { en: "Start a built-in program in user mode", sv: "Startar ett inbyggt program i användarläge" }
-    ArgProgram { en: "<program>", sv: "<program>" }
+    HelpRun { en: "Start a program in user mode", sv: "Startar ett program i användarläge" }
+    ArgProgram { en: "<program> [arguments]", sv: "<program> [argument]" }
+    HelpPair { en: "Start two programs sharing a new endpoint", sv: "Startar två program som delar en ny endpoint" }
+    ArgPair { en: "<service> <server> <client>", sv: "<tjänst> <server> <klient>" }
     HelpCap { en: "Capabilities each process holds now (rights, origin)", sv: "Capabilities som varje process har just nu (rättigheter, ursprung)" }
     CapNoProcess { en: "No such process:", sv: "Ingen sådan process:" }
     CapNone { en: "(no capabilities)", sv: "(inga capabilities)" }
@@ -209,6 +211,7 @@ messages! {
     RunPrograms { en: "Programs", sv: "Program" }
     ProgHello { en: "Writes one line and exits", sv: "Skriver en rad och avslutar" }
     ProgTicker { en: "Writes a line once per second for 5 s", sv: "Skriver en rad per sekund i 5 s" }
+    ProgModule { en: "Program file (ELF) loaded at boot", sv: "Programfil (ELF) laddad vid start" }
     PsProcesses { en: "processes", sv: "processer" }
     PsThreadCount { en: "THREADS", sv: "TRÅDAR" }
     PsMemory { en: "MEMORY", sv: "MINNE" }
@@ -235,6 +238,7 @@ messages! {
     TestMemMapTableOom { en: "User mode: mem_map without memory for page tables gives NO_MEMORY", sv: "Användarläge: mem_map utan minne för sidtabeller ger NO_MEMORY" }
     TestUserTls { en: "User mode: FS/GS base per thread, checked values", sv: "Användarläge: FS/GS-bas per tråd, kontrollerade värden" }
     TestPrograms { en: "Programs: run starts a process, ps lists it, exact output", sv: "Program: run startar en process, ps listar den, exakt utdata" }
+    TestElfLoad { en: "ELF loader: boot module runs, damaged files refused, pair over IPC", sv: "ELF-laddare: bootmodul körs, skadade filer avvisas, par över IPC" }
     TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }

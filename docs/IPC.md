@@ -18,7 +18,7 @@ capability (zero-copy, see [MEMORY.md](MEMORY.md)).
 
 ```
 Header (16 bytes, little-endian):
-  u32 len        total length of data
+  u32 len        length of the data after the header (so header + data <= 4096)
   u16 protocol   which protocol (filesystem, network, ...)
   u16 version    protocol version
   u32 op         operation within the protocol
