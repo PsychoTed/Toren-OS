@@ -475,6 +475,15 @@ replacing a subtree. Every bug fails at least one test.
   Verified with 12 intentional bugs (one copy per node, data not counted, frees charged to no
   owner in each of the five freeing paths, copies ignored, interior nodes skipped, the counter
   not saved, pending changes ignored, reserved bytes unchecked); every one fails a test.
+- Limits (`tfs/tests/limits.rs`): a pool filled to its reserve (partly with data only a snapshot
+  holds) removes everything, one file per commit and all at once, and gets every block back;
+  one large uncommitted transaction stops at the reserve too; a quota counts the volume and its
+  snapshots, stops writes within one change's metadata of the limit, allows removals over it
+  and survives a remount with the count exact; a reservation stops other volumes short of it and
+  can be written by its volume, and impossible limits are refused. Verified with 10 intentional
+  bugs (no reserve, no quota or pool check, other reservations or pending writes ignored, the
+  reservation shortcut always taken, no limit validation, data size not counted, the pending
+  count stored); every one fails a test.
 
 Verified with intentional bugs: hash without the salt, removing a volume without its subtree, no
 uniqueness check, the next volume number not stored, reserved record bytes not checked, and a

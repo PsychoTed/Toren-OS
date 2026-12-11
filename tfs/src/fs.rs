@@ -44,7 +44,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::dev::BlockDevice;
-use crate::format::{Uuid, sha384};
+use crate::format::{BLOCK_SIZE, Uuid, sha384};
 use crate::tree::{Key, MAX_DATA, MAX_VALUE, Subtree, Tree, TreeError, TreeOpenReport};
 
 /// Objektnummer för filsystemets egen metadata.
@@ -169,6 +169,17 @@ pub enum FsError {
     SnapshotExists,
     /// A change through a snapshot handle: snapshots are read only.
     ReadOnly,
+    /// The volume (with its snapshots) would hold more than its quota. Removing files or
+    /// snapshots is still allowed.
+    QuotaExceeded {
+        /// The volume.
+        vol: VolId,
+    },
+    /// The pool has no room for the change: what is left is the pool's reserve (kept so that
+    /// files and snapshots can always be removed) or other volumes' reservations.
+    PoolFull,
+    /// A reservation larger than the quota.
+    InvalidLimits,
     /// A volume's record or super entry violates the format, or its subtree is missing.
     InvalidVolume {
         /// The volume.
@@ -437,6 +448,8 @@ pub const KIND_SNAP_RECORD: u8 = 3;
 pub const KIND_SNAP_ROOT: u8 = 4;
 const SNAP_RECORD_VERSION: u8 = 1;
 const SNAP_RECORD_HDR: usize = 32;
+/// Smallest pool reserve in blocks (see [`Fs::pool_reserve`]).
+pub const POOL_RESERVE_MIN: u64 = 64;
 /// Handles from [`Fs::open_snapshot`] are numbered from here; volume numbers stay below.
 pub const SNAPSHOT_HANDLE_BASE: u64 = 1 << 63;
 
@@ -982,6 +995,8 @@ impl<D: BlockDevice> Fs<D> {
     /// objektnumret. Filen har inget namn (`nlink` 0): ge den ett med [`link`](Self::link),
     /// eller skapa den med [`create_at`](Self::create_at).
     pub fn create_file(&mut self, vol: VolId, chunk_log2: Option<u8>) -> Result<u64, FsError> {
+        self.view_mut(vol)?;
+        self.admit(vol, 1)?;
         self.view_mut(vol)?.create_file(chunk_log2)
     }
     /// Inoden för `obj`.
@@ -995,6 +1010,8 @@ impl<D: BlockDevice> Fs<D> {
     }
     /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
     pub fn write(&mut self, vol: VolId, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
+        self.view_mut(vol)?;
+        self.admit(vol, data.len().div_ceil(BLOCK_SIZE) as u64)?;
         self.view_mut(vol)?.write(obj, pos, data)
     }
     /// Ändrar filens storlek. Krymper den tas allt efter den nya storleken bort (och kommer inte
@@ -1027,14 +1044,20 @@ impl<D: BlockDevice> Fs<D> {
         name: &[u8],
         chunk_log2: Option<u8>,
     ) -> Result<u64, FsError> {
+        self.view_mut(vol)?;
+        self.admit(vol, 1)?;
         self.view_mut(vol)?.create_at(dir, name, chunk_log2)
     }
     /// Skapar en tom katalog med namnet `name` i `dir`. Returnerar objektnumret.
     pub fn mkdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<u64, FsError> {
+        self.view_mut(vol)?;
+        self.admit(vol, 1)?;
         self.view_mut(vol)?.mkdir(dir, name)
     }
     /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
     pub fn link(&mut self, vol: VolId, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
+        self.view_mut(vol)?;
+        self.admit(vol, 1)?;
         self.view_mut(vol)?.link(dir, name, file)
     }
     /// Tar bort namnet `name` (en fil) ur `dir`. Filen tas bort när dess sista namn försvinner.
@@ -1126,6 +1149,101 @@ impl<D: BlockDevice> Fs<D> {
             .and_then(|u| u.checked_sub(freed))
             .ok_or(FsError::InvalidVolume { vol })?;
         Ok(sp)
+    }
+
+    /// Blocks every pool keeps free for changes that remove data: 1/32 of the data region
+    /// (about 3 %), at least 64 blocks and at most half the region. A removal writes new nodes
+    /// before the old ones are freed, and freed blocks become usable only after
+    /// [`DEFER_TXGS`](crate::space::DEFER_TXGS) more commits, so a pool with no free blocks
+    /// could otherwise not even delete. Writes that add data stop at the reserve
+    /// ([`FsError::PoolFull`]); removals may use it.
+    pub fn pool_reserve(&self) -> u64 {
+        let total = self.tree.space().region().len;
+        (total / 32).max(POOL_RESERVE_MIN).min(total / 2)
+    }
+
+    /// Sets `vol`'s quota and reservation (blocks, 0 = none; see [`VolumeSpace`]). A quota
+    /// below what the volume holds is allowed: changes that add data then fail until enough is
+    /// removed. A reservation must not exceed the quota and must fit in the free space outside
+    /// the pool reserve and other reservations. Durable with the next commit.
+    pub fn set_volume_limits(
+        &mut self,
+        vol: VolId,
+        quota: u64,
+        reservation: u64,
+    ) -> Result<(), FsError> {
+        if quota > 0 && reservation > quota {
+            return Err(FsError::InvalidLimits);
+        }
+        let mut sp = self.volume_space(vol)?;
+        // The unused part of a reservation is held from the free space.
+        if reservation > sp.reservation
+            && self.pool_room(vol)? < reservation.saturating_sub(sp.used)
+        {
+            return Err(FsError::PoolFull);
+        }
+        // Store the committed count: the next commit adds what is pending.
+        let raw = self
+            .tree
+            .get(vol_space_key(vol))?
+            .ok_or(FsError::InvalidVolume { vol })?;
+        sp.used = decode_vol_space(&raw)
+            .ok_or(FsError::InvalidVolume { vol })?
+            .used;
+        sp.quota = quota;
+        sp.reservation = reservation;
+        self.tree
+            .insert(vol_space_key(vol), &encode_vol_space(&sp))?;
+        Ok(())
+    }
+
+    /// Free blocks `vol` may still take: the allocator's free blocks less what the next commit
+    /// writes, the pool reserve, and the unused part of every other volume's reservation.
+    fn pool_room(&mut self, vol: VolId) -> Result<u64, FsError> {
+        let pending = self.tree.pending_space();
+        let written: u64 = pending.values().map(|w| w.0).sum();
+        let mut held = written.saturating_add(self.pool_reserve());
+        let keys = self
+            .tree
+            .range_keys(Key::new(1, 0, 0), Key::MAX, usize::MAX)?;
+        for k in keys {
+            if k.kind != KIND_VOL_SPACE || k.off != 0 || k.obj == vol.0 {
+                continue;
+            }
+            let w = VolId(k.obj);
+            let raw = self.tree.get(k)?.ok_or(FsError::InvalidVolume { vol: w })?;
+            let sp = decode_vol_space(&raw).ok_or(FsError::InvalidVolume { vol: w })?;
+            if sp.reservation > 0 {
+                let (a, f) = pending.get(&k.obj).copied().unwrap_or_default();
+                let used = (sp.used + a).saturating_sub(f);
+                held = held.saturating_add(sp.reservation.saturating_sub(used));
+            }
+        }
+        Ok(self.tree.space().free_blocks().saturating_sub(held))
+    }
+
+    /// Admits a change to `vol` that adds about `add` blocks: error `QuotaExceeded` if the
+    /// volume would go over its quota, `PoolFull` if the pool has no room outside its reserve
+    /// and other volumes' reservations. The check is made before the change with the size of
+    /// its data; the nodes a change rewrites are not estimated, so a volume can end up over
+    /// its quota by the metadata of one change (a few blocks), like ZFS.
+    fn admit(&mut self, vol: VolId, add: u64) -> Result<(), FsError> {
+        if vol.0 >= SNAPSHOT_HANDLE_BASE {
+            // Snapshot handles refuse every change (`view_mut`).
+            return Ok(());
+        }
+        let sp = self.volume_space(vol)?;
+        if sp.quota > 0 && sp.used.saturating_add(add) > sp.quota {
+            return Err(FsError::QuotaExceeded { vol });
+        }
+        // Inside its own reservation a volume needs nothing from the pool.
+        if sp.used.saturating_add(add) <= sp.reservation {
+            return Ok(());
+        }
+        if self.pool_room(vol)? < add.max(1) {
+            return Err(FsError::PoolFull);
+        }
+        Ok(())
     }
 
     /// Blocks on disk that `vol` and its snapshots hold, counted by reading every node (each

@@ -324,7 +324,11 @@ a damaged volume (`InvalidVolume`); other volumes are unaffected.
 writes into and frees from the volume's subtrees (data blocks, and two blocks per node). It
 always equals what a walk of the volume's subtrees counts, so quotas need no walk. A count that
 would go below zero is a damaged entry (`InvalidVolume`), not a wrap. Quota and reservation are
-enforced by the writer (see TESTING.md and the changelog for the release that does it).
+enforced by the writer before a change that adds data: a volume over its quota, or a pool with no
+room outside its reserve (1/32 of the data region, at least 64 blocks) and other volumes' unused
+reservations, refuses it. Removals are always allowed and may use the reserve. The check uses the
+change's data size; the nodes it rewrites are not estimated, so a volume can end over its quota by
+one change's metadata.
 
 The salt is stored in plain text while encryption does not exist; with encryption it will be
 derived from the volume key instead, so it is as secret as the volume's contents.
