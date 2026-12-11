@@ -521,6 +521,26 @@ rollback keeping stale volume state, removal of a snapshot with the wrong previo
 handles that survive their snapshot or volume, and rollback to a clone newer than the volume
 keeps. Every bug fails at least one test.
 
+**Atomic calls** (TFS-014..016, John's external audit 2026-12-11, `tfs/tests/atomic.rs`):
+
+- TFS-014: a failed call never becomes partly durable. A write reads everything first (the
+  partial first and last chunks, and `touch` of the path to every key it changes), so an error
+  leaves the file as it was; every other change that fails after it has changed part of the
+  pending transaction aborts it (`FsError::Aborted`: commits and changes refused until a
+  remount), and an object number taken by a failed call is given back. Tested with read errors
+  on one block or on every block from one on, and with a disk that fails after `n` reads for
+  every `n` until the call succeeds (`FaultDevice::fail_reads_after`): after a failure the
+  commit carries nothing of it or is refused, a remount shows the state before the call, and a
+  write is never aborted. Also for volume, snapshot and limit calls.
+- TFS-015: an empty write changes neither size nor times.
+- TFS-016: `.` and a trailing `/` after a file give `NotADirectory`, as in Unix.
+
+Verified with 10 intentional bugs (no touch of chunks or of the inode, the abort rule off, a
+commit ignoring it, plain-value changes not counted (insert or remove), the object number not
+given back, the empty-write case and the directory check removed); every one fails a test. The
+pool-level calls read everything before they change anything, so none fails half-way today; the
+abort rule there guards later changes and no intentional bug can show it yet.
+
 **Directories** (step 7c, `tfs/tests/dirs.rs`):
 
 - `dirs_match_model` (proptest): create files and directories, link, remove, rename (including over

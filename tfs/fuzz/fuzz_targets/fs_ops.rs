@@ -99,10 +99,13 @@ fuzz_target!(|input: Input| {
                 let d: Vec<u8> = (0..len).map(|i| fill ^ i as u8).collect();
                 let c = m.get_mut(&f).unwrap();
                 let end = pos as usize + d.len();
-                if c.len() < end {
-                    c.resize(end, 0);
+                // An empty write changes nothing (TFS-015).
+                if !d.is_empty() {
+                    if c.len() < end {
+                        c.resize(end, 0);
+                    }
+                    c[pos as usize..end].copy_from_slice(&d);
                 }
-                c[pos as usize..end].copy_from_slice(&d);
                 fs.write(V, f, pos as u64, &d)
             }
             Op::Truncate { file, size } => {

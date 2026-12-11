@@ -843,6 +843,16 @@ impl<D: BlockDevice> Ctx<'_, D> {
         }
     }
 
+    /// Makes the path from `c` to the leaf for `k` writable (see [`Tree::touch`]).
+    fn touch(&mut self, c: &mut Child, k: Key) -> Result<(), TreeError> {
+        let node = self.dirty(c)?;
+        if let Entries::Interior(e) = &mut node.entries {
+            let i = child_index(e, k);
+            self.touch(&mut e[i].1, k)?;
+        }
+        Ok(())
+    }
+
     fn contains(&mut self, c: &Child, k: Key) -> Result<bool, TreeError> {
         Ok(get_in(self.dev, c, k, self.stats, |_, _, _| Ok(()))?.is_some())
     }
@@ -1169,6 +1179,8 @@ pub struct Tree<D> {
     keep: BTreeMap<Key, u64>,
     /// Clones to make at the next commit: (source, destination).
     clones: Vec<(Key, Key)>,
+    /// See [`changes`](Self::changes).
+    changes: u64,
 }
 
 impl<D: BlockDevice> Tree<D> {
@@ -1189,6 +1201,7 @@ impl<D: BlockDevice> Tree<D> {
             to_free: Vec::new(),
             keep: BTreeMap::new(),
             clones: Vec::new(),
+            changes: 0,
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
@@ -1271,6 +1284,7 @@ impl<D: BlockDevice> Tree<D> {
             stats,
             keep: BTreeMap::new(),
             clones: Vec::new(),
+            changes: 0,
         };
         Ok((
             tree,
@@ -1322,6 +1336,15 @@ impl<D: BlockDevice> Tree<D> {
         self.range_keys_at(None, lo, hi, limit)
     }
 
+    /// Makes the path to the leaf where `k` lives (or would be inserted) writable, without
+    /// changing any key or value, so that a following insert or remove of `k` reads nothing
+    /// and cannot fail on a read. A change to several keys can then be made all or nothing:
+    /// touch every key first, then change them. A failed touch changes nothing a commit
+    /// would show; the touched nodes are rewritten unchanged.
+    pub fn touch(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
+        self.touch_at(None, k.into())
+    }
+
     /// Creates an empty subtree at `k` in the pool's tree. Its root pointer is the value at `k`;
     /// it is written at commit like any node. Error `KeyExists` if `k` is in use.
     pub fn create_subtree(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
@@ -1333,7 +1356,9 @@ impl<D: BlockDevice> Tree<D> {
                 return Err(TreeError::KeyExists);
             }
             ctx.put_root(root, k, Val::Tree(None)).map(|_| ())
-        })
+        })?;
+        self.changes += 1;
+        Ok(())
     }
 
     /// Whether `k` holds a subtree.
@@ -1365,6 +1390,7 @@ impl<D: BlockDevice> Tree<D> {
             Ok(())
         })?;
         self.keep.remove(&k);
+        self.changes += 1;
         Ok(())
     }
 
@@ -1390,6 +1416,7 @@ impl<D: BlockDevice> Tree<D> {
         for k in keys {
             self.keep.remove(k);
         }
+        self.changes += 1;
         Ok(())
     }
 
@@ -1488,6 +1515,7 @@ impl<D: BlockDevice> Tree<D> {
             return Err(TreeError::KeyExists);
         }
         self.clones.push((src, dst));
+        self.changes += 1;
         Ok(())
     }
 
@@ -1524,7 +1552,9 @@ impl<D: BlockDevice> Tree<D> {
             ctx.to_free
                 .extend(blocks.into_iter().map(|p| (Some(dst.obj), p)));
             Ok(())
-        })
+        })?;
+        self.changes += 1;
+        Ok(())
     }
 
     /// Removes the clone at `k` and frees, at commit, the blocks only it uses: those born after
@@ -1553,6 +1583,7 @@ impl<D: BlockDevice> Tree<D> {
             Ok(())
         })?;
         self.keep.remove(&k);
+        self.changes += 1;
         Ok(())
     }
 
@@ -1592,17 +1623,43 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     fn put(&mut self, sub: Option<Key>, k: Key, v: Val) -> Result<Option<Prev>, TreeError> {
-        self.with_root(sub, |ctx, root| {
+        let r = self.with_root(sub, |ctx, root| {
             let old = ctx.put_root(root, k, v)?;
             Ok(retire(ctx.to_free, ctx.keep, ctx.owner, old))
+        })?;
+        self.changes += 1;
+        Ok(r)
+    }
+
+    /// Makes the path to the leaf where `k` lives (or would be inserted) writable, without
+    /// changing any key or value. A change to `k` afterwards needs no read, so it cannot fail
+    /// on one: callers that must change several keys all or nothing touch them all first. A
+    /// failed touch has changed nothing that a commit would show (the nodes are rewritten
+    /// unchanged).
+    fn touch_at(&mut self, sub: Option<Key>, k: Key) -> Result<(), TreeError> {
+        self.with_root(sub, |ctx, root| match root {
+            Some(c) => ctx.touch(c, k),
+            None => Ok(()),
         })
     }
 
     fn remove_at(&mut self, sub: Option<Key>, k: Key) -> Result<Option<Prev>, TreeError> {
-        self.with_root(sub, |ctx, root| {
+        let r = self.with_root(sub, |ctx, root| {
             let old = ctx.remove_root(root, k, false)?;
             Ok(retire(ctx.to_free, ctx.keep, ctx.owner, old))
-        })
+        })?;
+        if r.is_some() {
+            self.changes += 1;
+        }
+        Ok(r)
+    }
+
+    /// How many plain values have been inserted, replaced or removed since the tree was
+    /// opened (touches and subtree operations not counted). A caller compares it before and
+    /// after a change made of several steps to see whether a failed change left part of
+    /// itself behind.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 
     fn range_at(
@@ -1889,6 +1946,12 @@ impl<D: BlockDevice> Subtree<'_, D> {
     /// See [`Tree::insert_data`].
     pub fn insert_data(&mut self, k: impl Into<Key>, v: &[u8]) -> Result<Option<Prev>, TreeError> {
         self.tree.insert_data_at(Some(self.key), k.into(), v)
+    }
+
+    /// Makes the path to `k` writable without changing anything, so that a following change
+    /// to `k` cannot fail on a read. See [`Tree::touch`].
+    pub fn touch(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
+        self.tree.touch_at(Some(self.key), k.into())
     }
 
     /// See [`Tree::remove`].

@@ -180,6 +180,10 @@ pub enum FsError {
     PoolFull,
     /// A reservation larger than the quota.
     InvalidLimits,
+    /// A change failed after it had changed part of the pending transaction (for example on
+    /// a read error), so the transaction is aborted: commits and changes fail until the pool
+    /// is mounted again, and the pending transaction is lost (TFS-014).
+    Aborted,
     /// A volume's record or super entry violates the format, or its subtree is missing.
     InvalidVolume {
         /// The volume.
@@ -621,6 +625,8 @@ pub struct Fs<D> {
     vols: BTreeMap<VolId, VolState>,
     now_ns: u64,
     next_handle: u64,
+    /// See [`FsError::Aborted`].
+    aborted: bool,
 }
 
 impl<D: BlockDevice> Fs<D> {
@@ -635,6 +641,7 @@ impl<D: BlockDevice> Fs<D> {
             vols: BTreeMap::new(),
             now_ns: 0,
             next_handle: SNAPSHOT_HANDLE_BASE,
+            aborted: false,
         })
     }
 
@@ -652,6 +659,7 @@ impl<D: BlockDevice> Fs<D> {
             vols: BTreeMap::new(),
             now_ns: 0,
             next_handle: SNAPSHOT_HANDLE_BASE,
+            aborted: false,
         };
         // Which blocks each volume shares with its snapshots is not stored: it follows from
         // the snapshots that exist.
@@ -674,6 +682,15 @@ impl<D: BlockDevice> Fs<D> {
     /// secret name-hash salt and must come from a cryptographically secure random source; it
     /// is stored in the volume's record. Durable with the next [`commit`](Self::commit).
     pub fn create_volume(
+        &mut self,
+        name: &[u8],
+        uuid: Uuid,
+        salt: [u8; SALT_SIZE],
+    ) -> Result<VolId, FsError> {
+        self.atomic(|fs| fs.create_volume_inner(name, uuid, salt))
+    }
+
+    fn create_volume_inner(
         &mut self,
         name: &[u8],
         uuid: Uuid,
@@ -731,6 +748,10 @@ impl<D: BlockDevice> Fs<D> {
     /// next commit (see [`Tree::remove_subtrees`]). The number is never reused, and every
     /// snapshot handle of the volume is closed.
     pub fn remove_volume(&mut self, vol: VolId) -> Result<(), FsError> {
+        self.atomic(|fs| fs.remove_volume_inner(vol))
+    }
+
+    fn remove_volume_inner(&mut self, vol: VolId) -> Result<(), FsError> {
         self.check_volume(vol)?;
         let sids = self.snapshot_ids(vol)?;
         let mut roots = vec![vol_root_key(vol)];
@@ -782,6 +803,10 @@ impl<D: BlockDevice> Fs<D> {
     /// Makes a snapshot of `vol` named `name` and **commits**: the snapshot holds the volume
     /// as of this commit, pending changes included. Returns its number (the commit's txg).
     pub fn snapshot(&mut self, vol: VolId, name: &[u8]) -> Result<u64, FsError> {
+        self.atomic(|fs| fs.snapshot_inner(vol, name))
+    }
+
+    fn snapshot_inner(&mut self, vol: VolId, name: &[u8]) -> Result<u64, FsError> {
         check_name(name)?;
         self.check_volume(vol)?;
         if self.snapshots(vol)?.iter().any(|s| s.name == name) {
@@ -823,6 +848,10 @@ impl<D: BlockDevice> Fs<D> {
     /// finding them reads the nodes of the snapshot and of the next newer one (or the volume)
     /// that are newer than the previous snapshot. Its handles are closed.
     pub fn remove_snapshot(&mut self, vol: VolId, sid: u64) -> Result<(), FsError> {
+        self.atomic(|fs| fs.remove_snapshot_inner(vol, sid))
+    }
+
+    fn remove_snapshot_inner(&mut self, vol: VolId, sid: u64) -> Result<(), FsError> {
         self.check_volume(vol)?;
         let sids = self.snapshot_ids(vol)?;
         let i = sids
@@ -850,6 +879,10 @@ impl<D: BlockDevice> Fs<D> {
     /// dropped, and the blocks only those changes used are freed at the next commit. The
     /// snapshot stays. Error `NoSuchSnapshot` if the volume has none.
     pub fn rollback(&mut self, vol: VolId) -> Result<(), FsError> {
+        self.atomic(|fs| fs.rollback_inner(vol))
+    }
+
+    fn rollback_inner(&mut self, vol: VolId) -> Result<(), FsError> {
         self.check_volume(vol)?;
         let sid = *self
             .snapshot_ids(vol)?
@@ -977,8 +1010,50 @@ impl<D: BlockDevice> Fs<D> {
         })
     }
 
-    /// [`view`](Self::view) for a change: error `ReadOnly` for a snapshot handle.
+    /// Runs a pool-level change (volumes, snapshots, limits) under the same rule as
+    /// [`guarded`](Self::guarded).
+    fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, FsError>) -> Result<T, FsError> {
+        if self.aborted {
+            return Err(FsError::Aborted);
+        }
+        let before = self.tree.changes();
+        let r = f(self);
+        if r.is_err() && self.tree.changes() != before {
+            self.aborted = true;
+        }
+        r
+    }
+
+    /// Runs a change on `vol`'s file system. TFS-014: if it fails after it has changed part of
+    /// the pending transaction, the transaction is aborted: [`commit`](Self::commit) and every
+    /// further change fail with [`FsError::Aborted`], so no part of a failed call can become
+    /// durable. Mount again to continue (the pending transaction is lost). Changes that read
+    /// everything first (such as [`write`](Self::write)) leave nothing behind and never abort.
+    fn guarded<T>(
+        &mut self,
+        vol: VolId,
+        f: impl FnOnce(&mut View<'_, D>) -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        let before = self.tree.changes();
+        let mut v = self.view_mut(vol)?;
+        let saved = (v.st.next_obj, v.st.meta_dirty);
+        let r = f(&mut v);
+        if r.is_err() {
+            // An object number taken by the failed call is not kept either.
+            (v.st.next_obj, v.st.meta_dirty) = saved;
+            if self.tree.changes() != before {
+                self.aborted = true;
+            }
+        }
+        r
+    }
+
+    /// [`view`](Self::view) for a change: error `ReadOnly` for a snapshot handle, `Aborted`
+    /// after a change failed half-way.
     fn view_mut(&mut self, vol: VolId) -> Result<View<'_, D>, FsError> {
+        if self.aborted {
+            return Err(FsError::Aborted);
+        }
         let v = self.view(vol)?;
         if v.st.snap.is_some() {
             return Err(FsError::ReadOnly);
@@ -997,7 +1072,7 @@ impl<D: BlockDevice> Fs<D> {
     pub fn create_file(&mut self, vol: VolId, chunk_log2: Option<u8>) -> Result<u64, FsError> {
         self.view_mut(vol)?;
         self.admit(vol, 1)?;
-        self.view_mut(vol)?.create_file(chunk_log2)
+        self.guarded(vol, |v| v.create_file(chunk_log2))
     }
     /// Inoden för `obj`.
     pub fn stat(&mut self, vol: VolId, obj: u64) -> Result<Inode, FsError> {
@@ -1012,12 +1087,12 @@ impl<D: BlockDevice> Fs<D> {
     pub fn write(&mut self, vol: VolId, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
         self.view_mut(vol)?;
         self.admit(vol, data.len().div_ceil(BLOCK_SIZE) as u64)?;
-        self.view_mut(vol)?.write(obj, pos, data)
+        self.guarded(vol, |v| v.write(obj, pos, data))
     }
     /// Ändrar filens storlek. Krymper den tas allt efter den nya storleken bort (och kommer inte
     /// tillbaka om filen växer igen); växer den blir det nya ett hål.
     pub fn truncate(&mut self, vol: VolId, obj: u64, size: u64) -> Result<(), FsError> {
-        self.view_mut(vol)?.truncate(obj, size)
+        self.guarded(vol, |v| v.truncate(obj, size))
     }
     /// Tar bort ett objekt utan namn (`nlink` 0, t.ex. en fil från [`create_file`]) helt: inod
     /// och innehåll. Datablocken frigörs vid bekräftelsen. Objekt med namn tas bort via
@@ -1025,7 +1100,7 @@ impl<D: BlockDevice> Fs<D> {
     ///
     /// [`create_file`]: Self::create_file
     pub fn remove_object(&mut self, vol: VolId, obj: u64) -> Result<(), FsError> {
-        self.view_mut(vol)?.remove_object(obj)
+        self.guarded(vol, |v| v.remove_object(obj))
     }
     /// Posten för `name` i `dir`, eller `None`. Posten kontrolleras mot objektets inod.
     pub fn lookup(
@@ -1046,27 +1121,27 @@ impl<D: BlockDevice> Fs<D> {
     ) -> Result<u64, FsError> {
         self.view_mut(vol)?;
         self.admit(vol, 1)?;
-        self.view_mut(vol)?.create_at(dir, name, chunk_log2)
+        self.guarded(vol, |v| v.create_at(dir, name, chunk_log2))
     }
     /// Skapar en tom katalog med namnet `name` i `dir`. Returnerar objektnumret.
     pub fn mkdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<u64, FsError> {
         self.view_mut(vol)?;
         self.admit(vol, 1)?;
-        self.view_mut(vol)?.mkdir(dir, name)
+        self.guarded(vol, |v| v.mkdir(dir, name))
     }
     /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
     pub fn link(&mut self, vol: VolId, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
         self.view_mut(vol)?;
         self.admit(vol, 1)?;
-        self.view_mut(vol)?.link(dir, name, file)
+        self.guarded(vol, |v| v.link(dir, name, file))
     }
     /// Tar bort namnet `name` (en fil) ur `dir`. Filen tas bort när dess sista namn försvinner.
     pub fn unlink(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<(), FsError> {
-        self.view_mut(vol)?.unlink(dir, name)
+        self.guarded(vol, |v| v.unlink(dir, name))
     }
     /// Tar bort den tomma katalogen `name` ur `dir`.
     pub fn rmdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<(), FsError> {
-        self.view_mut(vol)?.rmdir(dir, name)
+        self.guarded(vol, |v| v.rmdir(dir, name))
     }
     /// Katalogens förälder (roten är sin egen).
     pub fn parent(&mut self, vol: VolId, dir: u64) -> Result<u64, FsError> {
@@ -1083,20 +1158,24 @@ impl<D: BlockDevice> Fs<D> {
         to_dir: u64,
         to: &[u8],
     ) -> Result<(), FsError> {
-        self.view_mut(vol)?.rename(from_dir, from, to_dir, to)
+        self.guarded(vol, |v| v.rename(from_dir, from, to_dir, to))
     }
     /// Alla poster i `dir`, i hashordning (stabil mellan anrop så länge katalogen inte ändras).
     pub fn read_dir(&mut self, vol: VolId, dir: u64) -> Result<Vec<DirEntry>, FsError> {
         self.view(vol)?.read_dir(dir)
     }
-    /// Objektet för en absolut sökväg (`/a/b`). Tomma delar och `.` hoppas över, `..` går till
-    /// föräldern.
+    /// The object for an absolute path (`/a/b`). Empty parts and `.` are skipped but need a
+    /// directory before them, as in Unix (`/file/` and `/file/.` give `NotADirectory`,
+    /// TFS-016); `..` goes to the parent.
     pub fn resolve(&mut self, vol: VolId, path: &[u8]) -> Result<u64, FsError> {
         self.view(vol)?.resolve(path)
     }
 
     /// Bekräftar transaktionen (se [`Tree::commit`]).
     pub fn commit(&mut self) -> Result<u64, FsError> {
+        if self.aborted {
+            return Err(FsError::Aborted);
+        }
         for st in self.vols.values_mut() {
             if st.meta_dirty {
                 self.tree
@@ -1167,6 +1246,15 @@ impl<D: BlockDevice> Fs<D> {
     /// removed. A reservation must not exceed the quota and must fit in the free space outside
     /// the pool reserve and other reservations. Durable with the next commit.
     pub fn set_volume_limits(
+        &mut self,
+        vol: VolId,
+        quota: u64,
+        reservation: u64,
+    ) -> Result<(), FsError> {
+        self.atomic(|fs| fs.set_volume_limits_inner(vol, quota, reservation))
+    }
+
+    fn set_volume_limits_inner(
         &mut self,
         vol: VolId,
         quota: u64,
@@ -1395,21 +1483,47 @@ impl<D: BlockDevice> View<'_, D> {
             .checked_add(data.len() as u64)
             .filter(|&e| e <= MAX_FILE_SIZE)
             .ok_or(FsError::FileTooLarge)?;
+        // TFS-015: an empty write changes nothing (not the size, not the times).
+        if data.is_empty() {
+            return Ok(());
+        }
+        // TFS-014: all or nothing. Everything that reads is done first: the partial first and
+        // last chunks are read, and the path to every key the write changes is made writable
+        // (`touch`). The changes after that need no read and cannot fail on one, so an error
+        // leaves the file as it was.
         let cs = ino.chunk();
-        let mut c = pos & !(cs - 1);
-        while c < end {
+        let first = pos & !(cs - 1);
+        let last = (end - 1) & !(cs - 1);
+        let mut partial = Vec::new();
+        for c in [first, last] {
             let from = (pos.max(c) - c) as usize;
             let to = (end.min(c + cs) - c) as usize;
-            let src = &data[(c + from as u64 - pos) as usize..(c + to as u64 - pos) as usize];
-            let chunk = if from == 0 && to as u64 == cs {
-                src.to_vec()
-            } else {
+            if (from != 0 || to as u64 != cs) && partial.iter().all(|(p, _)| *p != c) {
                 let mut v = self.read_chunk(obj, &ino, c)?;
                 if v.len() < to {
                     v.resize(to, 0);
                 }
-                v[from..to].copy_from_slice(src);
-                v
+                partial.push((c, v));
+            }
+        }
+        let mut c = first;
+        while c < end {
+            self.t().touch(chunk_key(obj, c))?;
+            c += cs;
+        }
+        self.t().touch(inode_key(obj))?;
+        let mut c = first;
+        while c < end {
+            let from = (pos.max(c) - c) as usize;
+            let to = (end.min(c + cs) - c) as usize;
+            let src = &data[(c + from as u64 - pos) as usize..(c + to as u64 - pos) as usize];
+            let chunk = match partial.iter().position(|(p, _)| *p == c) {
+                Some(i) => {
+                    let mut v = partial.swap_remove(i).1;
+                    v[from..to].copy_from_slice(src);
+                    v
+                }
+                None => src.to_vec(),
             };
             self.store_chunk(obj, c, chunk)?;
             c += cs;
@@ -1826,7 +1940,10 @@ impl<D: BlockDevice> View<'_, D> {
         let mut cur = ROOT_OBJ;
         for part in path.split(|&c| c == b'/') {
             match part {
-                b"" | b"." => {}
+                // TFS-016: as in Unix, `/file/` and `/file/.` need a directory.
+                b"" | b"." => {
+                    self.dir(cur)?;
+                }
                 b".." => cur = self.parent(cur)?,
                 name => {
                     cur = self.lookup(cur, name)?.ok_or(FsError::NoSuchName)?.obj;

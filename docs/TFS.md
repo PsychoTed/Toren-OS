@@ -300,6 +300,11 @@ raised to land volumes, but the extra flash wear should be removed if possible. 
 volume root pointers directly in the superblock's reserved area (it is written every commit
 anyway; room for about 29 pointers), and fewer, larger transactions. Decide before the format is
 frozen.
+* **TFS-017 (open, from John's external audit 2026-12-11): bounded reads.** `Fs::read` allocates
+the whole requested range and looks up every chunk, holes included, so a large read of a sparse
+file costs much memory and many lookups. Before TFS is wired into the system, reads should fill a
+buffer the caller provides (the system controls the memory budget) and skip holes by range
+instead of one lookup per chunk.
 * Snapshot removal cost (format v0.8): removing a snapshot reads every node of it and of the next
 newer tree that is newer than the previous snapshot, because nothing on disk records which blocks a
 snapshot alone holds. ZFS keeps per-snapshot dead lists for this. Measure with large volumes before

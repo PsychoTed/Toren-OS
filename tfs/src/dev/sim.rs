@@ -283,6 +283,8 @@ pub struct FaultDevice<D> {
     write_errors: BTreeMap<u64, bool>,
     /// Bitflippar som läggs på vid läsning: block → (byte i blocket, mask).
     flips: BTreeMap<u64, Vec<(usize, u8)>>,
+    /// Reads that still succeed before every read fails (`None`: no limit).
+    reads_left: Option<u64>,
 }
 
 impl<D: BlockDevice> FaultDevice<D> {
@@ -293,7 +295,14 @@ impl<D: BlockDevice> FaultDevice<D> {
             read_errors: BTreeSet::new(),
             write_errors: BTreeMap::new(),
             flips: BTreeMap::new(),
+            reads_left: None,
         }
+    }
+
+    /// After `n` more successful reads, every read fails with [`IoError::Medium`] (a disk that
+    /// starts failing in the middle of an operation).
+    pub fn fail_reads_after(&mut self, n: u64) {
+        self.reads_left = Some(n);
     }
 
     /// Läsning av `block` ger [`IoError::Medium`] (trasig sektor som disken själv upptäcker).
@@ -325,6 +334,7 @@ impl<D: BlockDevice> FaultDevice<D> {
         self.read_errors.clear();
         self.write_errors.clear();
         self.flips.clear();
+        self.reads_left = None;
     }
 
     /// Den inre enheten.
@@ -352,6 +362,11 @@ impl<D: BlockDevice> BlockDevice for FaultDevice<D> {
         let count = check_range(self.block_count(), block, buf.len())?;
         if let Some(&b) = self.read_errors.range(block..block + count).next() {
             return Err(IoError::Medium { block: b });
+        }
+        match &mut self.reads_left {
+            Some(0) => return Err(IoError::Medium { block }),
+            Some(n) => *n -= 1,
+            None => {}
         }
         self.inner.read(block, buf)?;
         for (&b, flips) in self.flips.range(block..block + count) {
