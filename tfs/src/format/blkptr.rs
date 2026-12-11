@@ -77,8 +77,25 @@ impl BlockAddr {
 /// Checksumalgoritm för ett block (`cksum_alg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumAlg {
-    /// SHA-384, de första 128 bitarna, över blockets lagrade byte.
+    /// SHA-384, de första 128 bitarna, över blockets lagrade byte. Read only since format
+    /// v0.11; new blocks get [`Blake3Trunc128`](Self::Blake3Trunc128).
     Sha384Trunc128 = 1,
+    /// BLAKE3, the first 128 bits, over the block's stored bytes (format v0.11, John
+    /// 2026-12-11): a cryptographic hash 3-12 times faster than SHA-384 per core.
+    Blake3Trunc128 = 2,
+}
+
+impl ChecksumAlg {
+    /// The algorithm new blocks are written with.
+    pub const WRITE: Self = Self::Blake3Trunc128;
+
+    /// The 128-bit checksum of `data` with this algorithm.
+    pub fn digest(self, data: &[u8]) -> [u8; 16] {
+        match self {
+            Self::Sha384Trunc128 => super::checksum::sha384_trunc128(data),
+            Self::Blake3Trunc128 => super::checksum::blake3_trunc128(data),
+        }
+    }
 }
 
 /// Encryption of a block (`enc_alg`). Values 2 and 3 are reserved (see the specification) and
@@ -208,6 +225,7 @@ impl BlockPtr {
         };
         let cksum_alg = match get_u8(b, OFF_CKSUM_ALG) {
             1 => ChecksumAlg::Sha384Trunc128,
+            2 => ChecksumAlg::Blake3Trunc128,
             value => {
                 return Err(FormatError::UnknownAlgorithm {
                     field: "cksum_alg",

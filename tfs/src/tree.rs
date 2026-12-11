@@ -36,7 +36,7 @@ use crate::crypto::{Crypt, CryptError, Entropy, KeyRing};
 use crate::dev::{BlockDevice, IoError};
 use crate::format::{
     BLKPTR_SIZE, BLOCK_SIZE, BlockAddr, BlockPtr, ChecksumAlg, CompressionAlg, EncryptionAlg,
-    Features, FormatError, INCOMPAT_ENCRYPTION, ObjectType, Region, Uuid, sha384_trunc128,
+    Features, FormatError, INCOMPAT_ENCRYPTION, ObjectType, Region, Uuid,
 };
 use crate::pool::{OpenReport, Pool, PoolError};
 use crate::space::{AllocError, Allocator, Reachable};
@@ -603,8 +603,7 @@ fn read_verified<D: BlockDevice>(
     stats: &mut Reads,
 ) -> Result<[u8; BLOCK_SIZE], TreeError> {
     check_node_ptr(p, &stats.data, stats.crypt.is_some())?;
-    let mut v = read_copies(dev, p, stats)?;
-    decrypt(p, &mut v, stats)?;
+    let v = read_copies(dev, p, stats)?;
     let mut b = [0u8; BLOCK_SIZE];
     b.copy_from_slice(&v);
     Ok(b)
@@ -618,38 +617,33 @@ fn read_data<D: BlockDevice>(
 ) -> Result<Vec<u8>, TreeError> {
     check_data_ptr(p, &stats.data, stats.crypt.is_some())?;
     let mut v = read_copies(dev, p, stats)?;
-    decrypt(p, &mut v, stats)?;
     v.truncate(p.lsize as usize);
     Ok(v)
 }
 
-/// Opens an encrypted block in place, after its checksum was verified.
-///
-/// Damage (bit rot, a torn write) is caught by the checksum before this point, and handled like
-/// in an unencrypted pool: the other copy, or an older transaction. A block whose checksum is
-/// right but which fails authentication is different: it was sealed with another key, or
-/// written by someone who can compute checksums but not tags. That gives
-/// [`CryptError::Auth`] and stops the mount instead of rewinding, so a wrong key can never make
-/// the pool fall back to an old or empty transaction and free the newer blocks.
-fn decrypt(p: &BlockPtr, v: &mut [u8], stats: &mut Reads) -> Result<(), TreeError> {
-    let Some(c) = stats.crypt.as_mut() else {
-        return Ok(());
-    };
-    c.open(p, &mut v[..p.psize as usize])?;
-    Ok(())
-}
-
 /// Läser kopiorna som en redan kontrollerad pekare anger (hela block, `p.blocks()` per kopia)
-/// och returnerar den första som stämmer med checksumman. Lagar trasiga kopior när det är
-/// tillåtet.
+/// och returnerar innehållet i den första som stämmer, opened when the pool is encrypted. Lagar
+/// trasiga kopior när det är tillåtet.
+///
+/// A copy is whole when its checksum matches and, in an encrypted pool, its tag authenticates.
+/// Damage (bit rot, a torn write) fails the checksum; a copy whose checksum is right but whose
+/// tag is not was sealed with another key or forged by someone who can compute checksums but
+/// not tags. Either way the other copy is tried and the bad one repaired from it. Only when no
+/// copy is whole does the kind matter: damage gives [`TreeError::Corrupt`] (the mount may fall
+/// back to an older transaction), an authentication failure [`CryptError::Auth`], which stops
+/// the mount, so a wrong key can never make the pool fall back to an old or empty transaction
+/// and treat the newer blocks as free.
 fn read_copies<D: BlockDevice>(
     dev: &mut D,
     p: &BlockPtr,
     stats: &mut Reads,
 ) -> Result<Vec<u8>, TreeError> {
     let size = p.blocks() as usize * BLOCK_SIZE;
-    let mut good: Option<Vec<u8>> = None;
+    let psize = p.psize as usize;
+    // (stored bytes for repairs, contents)
+    let mut good: Option<(Vec<u8>, Vec<u8>)> = None;
     let mut bad: Vec<BlockAddr> = Vec::new();
+    let mut auth_failed = false;
     for a in [p.addr0, p.addr1] {
         if a.is_none() {
             continue;
@@ -662,23 +656,43 @@ fn read_copies<D: BlockDevice>(
         let mut buf = vec![0u8; size];
         let ok = a.device == 0
             && dev.read(a.block, &mut buf).is_ok()
-            && sha384_trunc128(&buf[..p.psize as usize]) == p.cksum;
-        if ok {
-            good.get_or_insert(buf);
-        } else {
+            && p.cksum_alg.digest(&buf[..psize]) == p.cksum;
+        if !ok {
             bad.push(a);
+            continue;
+        }
+        let Some(c) = stats.crypt.as_mut() else {
+            good.get_or_insert_with(|| (buf.clone(), buf));
+            continue;
+        };
+        let mut plain = buf.clone();
+        match c.open(p, &mut plain[..psize]) {
+            Ok(()) => {
+                good.get_or_insert((buf, plain));
+            }
+            Err(CryptError::Auth) => {
+                auth_failed = true;
+                bad.push(a);
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     stats.stats.bad_copies += bad.len() as u64;
-    let buf = good.ok_or(TreeError::Corrupt {
-        block: p.addr0.block,
-    })?;
+    let Some((stored, contents)) = good else {
+        return Err(if auth_failed {
+            CryptError::Auth.into()
+        } else {
+            TreeError::Corrupt {
+                block: p.addr0.block,
+            }
+        });
+    };
     for a in bad {
-        if stats.repair && a.device == 0 && dev.write(a.block, &buf).is_ok() {
+        if stats.repair && a.device == 0 && dev.write(a.block, &stored).is_ok() {
             stats.unflushed += 1;
         }
     }
-    Ok(buf)
+    Ok(contents)
 }
 
 /// Gör skrivna lagningar beständiga (DFS-012): flushar enheten och räknar dem först därefter.
@@ -2133,7 +2147,7 @@ fn dummy_ptr() -> BlockPtr {
         key_gen: 0,
         enc: EncryptionAlg::None,
         comp: CompressionAlg::None,
-        cksum_alg: ChecksumAlg::Sha384Trunc128,
+        cksum_alg: ChecksumAlg::WRITE,
         obj_type: ObjectType::Data,
         level: 0,
         nonce: [0; 12],
@@ -2251,7 +2265,7 @@ fn write_child<D: BlockDevice>(
         key_gen: 0,
         enc: EncryptionAlg::None,
         comp: CompressionAlg::None,
-        cksum_alg: ChecksumAlg::Sha384Trunc128,
+        cksum_alg: ChecksumAlg::WRITE,
         obj_type: ty,
         level: node.level,
         nonce: [0; 12],
@@ -2261,7 +2275,7 @@ fn write_child<D: BlockDevice>(
     };
     seal(stats, key_gen, &mut p, &mut block)?;
     // The checksum covers the stored (sealed) bytes, so scrubbing and repair need no key.
-    p.cksum = sha384_trunc128(&block);
+    p.cksum = p.cksum_alg.digest(&block);
     p.validate()
         .map_err(|_: FormatError| TreeError::Corrupt { block: a0.start() })?;
     dev.write(a0.start(), &block)?;
@@ -2324,7 +2338,7 @@ fn write_data<D: BlockDevice>(
         key_gen: 0,
         enc: EncryptionAlg::None,
         comp: CompressionAlg::None,
-        cksum_alg: ChecksumAlg::Sha384Trunc128,
+        cksum_alg: ChecksumAlg::WRITE,
         obj_type: ObjectType::Data,
         level: 0,
         nonce: [0; 12],
@@ -2333,7 +2347,7 @@ fn write_data<D: BlockDevice>(
         tag: [0; 16],
     };
     seal(stats, key_gen, &mut p, &mut buf[..len])?;
-    p.cksum = sha384_trunc128(&buf[..len]);
+    p.cksum = p.cksum_alg.digest(&buf[..len]);
     p.validate()
         .map_err(|_: FormatError| TreeError::InvalidDataPointer { block: ext.start() })?;
     dev.write(ext.start(), &buf)?;

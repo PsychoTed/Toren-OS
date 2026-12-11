@@ -356,6 +356,13 @@ fn sealed_blocks_are_repaired_from_the_other_copy() {
     assert_eq!(report.rewound, 0);
     assert_filled(&mut t);
     assert!(t.stats().repaired >= 1, "{:?}", t.stats());
+    // The repair wrote the sealed bytes, not the opened ones: both copies are equal again.
+    let mut c0 = vec![0u8; BLOCK_SIZE];
+    let mut c1 = vec![0u8; BLOCK_SIZE];
+    t.pool().read(root.addr0.block, &mut c0).unwrap();
+    t.pool().read(root.addr1.block, &mut c1).unwrap();
+    assert_eq!(c0, c1);
+    assert_eq!(t.scrub().unwrap().bad_copies, 0);
 }
 
 /// Replaces the newest transaction with a forged one: an uberblock with a higher txg whose root
@@ -436,7 +443,7 @@ fn a_forged_sealed_root_stops_the_mount() {
     t.pool().read(root.addr0.block, &mut node).unwrap();
     let img = t.into_device().into_image();
     node[200] ^= 1;
-    root.cksum = sha384_trunc128(&node);
+    root.cksum = root.cksum_alg.digest(&node);
     root.addr0.block = 3000;
     root.addr1.block = 3500;
     let f = Features {

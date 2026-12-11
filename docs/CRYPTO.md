@@ -39,7 +39,7 @@ openly where there are reasons. \[8]\[9]
 |Purpose|CNSA 2.0|Our choice|Deviation?|
 |-|-|-|-|
 |Symmetric encryption|AES-256|AES-256-GCM-SIV or AES-256-GCM (see TFS.md), XChaCha20-Poly1305 without AES hardware|No (ChaCha only as fallback)|
-|Hash|SHA-384/512|SHA-384/512 for everything security-critical. BLAKE3 only for non-security-critical checksums|No|
+|Hash|SHA-384/512|SHA-384/512 for security-critical uses and trust anchors (TFS label and superblock, key material). BLAKE3 for TFS block checksums, where authenticity rests on the AEAD tag (John, 2026-12-11)|Yes, for block checksums: speed (3-12 times SHA-384 per core)|
 |Key exchange|ML-KEM-1024|ML-KEM-1024 + X25519 in own protocols. TLS: X25519MLKEM768 as floor, SecP384r1MLKEM1024 where possible (RFC 10024) \[10]|Hybrid, see below|
 |Signatures|ML-DSA-87. LMS/XMSS for firmware and software|**SLH-DSA-SHA2-256s + ML-DSA-87** (both must verify)|Yes: SLH-DSA is not approved in CNSA 2.0, see next section|
 |Hybrid|Not required, viewed as intermediate step \[9]|Hybrid everywhere|Yes: intentional|

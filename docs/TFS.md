@@ -262,6 +262,19 @@ The device type (rotational or flash) selects the allocation policy and can be s
 
 ## Speed
 
+* **Requirement before kernel integration (John, 2026-12-11): the block path scales across
+cores.** A Gen5 NVMe drive reads about 14 GB/s. Sealing (AES-256-GCM-SIV) plus the BLAKE3 checksum
+runs at about 1.2 GB/s for 4 KiB blocks and 1.8 GB/s for 128 KiB blocks per core on the measured
+x86 machine, so filling such a drive takes 6-8 cores. Every block is sealed, opened and checksummed
+independently; the read and write paths must not serialize that work (no global lock around it,
+no single-threaded commit pipeline). Today the library does it on one thread.
+* **Checksum choice (John, 2026-12-11).** SHA-384 ran at about 0.46 GB/s per core and made sealing +
+checksum 0.34-0.37 GB/s. Block checksums are now BLAKE3 (first 128 bits): a cryptographic hash, so
+still sound if a tag check had a bug and usable for a future deduplication index (which would need
+a full-length hash of its own; 128 bits is too short for collision resistance there). Trust
+anchors keep SHA-384: the label and superblock (full 384 bits), and key material when key slots
+come. A SHA-384 checksum truncated to 128 bits had no more strength than BLAKE3 truncated to 128
+bits, so the change costs no security; the AEAD tag (128 bits) is what authenticates encrypted blocks.
 * CoW fragments on random writes (databases, VM images): CoW can be disabled per file or
 volume (then snapshots do not apply fully to that file, and that shall be visible).
 * **Intent log** (like ZFS ZIL) for fast `fsync`. The log is encrypted with the same nonce rule.
@@ -321,7 +334,11 @@ uses, because the allocator is rebuilt by walking all trees and their child poin
 nodes. A volume that stays locked while the pool is mounted (Vault Lock, CRYPTO.md) therefore needs
 its used blocks recorded somewhere readable with the pool key alone (for example a per-volume
 extent list) before it can be built. (b) Where keys come from: key slots, master key and wrapped
-volume keys are the next step. (c) Superblock MAC (`mac\_alg`, HMAC-SHA-384): today a forged or
+volume keys are the next step. Requirement (John, 2026-12-11): no classical asymmetric
+cryptography (RSA, ECC) protects a key slot; any asymmetric wrapping (TPM, network unlock, backup)
+uses ML-KEM (CNSA 2.0); password slots use a memory-hard KDF (Argon2id). Since mounting walks every
+subtree, volume keys must be available before the pool tree is read (stored outside the tree,
+derived from the master key, or a two-phase mount). (c) Superblock MAC (`mac\_alg`, HMAC-SHA-384): today a forged or
 downgraded superblock is never used by a reader with keys, but the code that decides whether a pool
 is encrypted must not rely on the superblock's feature bits alone; the key slots will say so.
 * Snapshot removal cost (format v0.8): removing a snapshot reads every node of it and of the next

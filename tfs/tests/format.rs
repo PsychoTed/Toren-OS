@@ -159,7 +159,7 @@ fn label_golden() {
     assert_eq!(hex(&sha384(&b)[..16]), GOLDEN_LABEL);
 }
 
-const GOLDEN_LABEL: &str = "df449a4814c44977fb9a9bc4874b0d7d";
+const GOLDEN_LABEL: &str = "c7b2c1573884c0271f47bcc09c33dfb0";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -439,12 +439,13 @@ fn blkptr_rejects_unknown_algorithms_and_reserved() {
                 value: 0,
             },
         ),
+        // 1 = SHA-384 (read only), 2 = BLAKE3 (format v0.11); 3 is unknown.
         (
             54,
-            2,
+            3,
             FormatError::UnknownAlgorithm {
                 field: "cksum_alg",
-                value: 2,
+                value: 3,
             },
         ),
         (55, 0, FormatError::InvalidField { field: "type" }),
@@ -740,5 +741,30 @@ proptest! {
         if let Ok(m) = Label::decode(&b, LabelCopy::A) {
             prop_assert_eq!(m.encode(LabelCopy::A), b);
         }
+    }
+}
+
+/// Format v0.11: new blocks get BLAKE3; SHA-384 pointers stay readable. Known vectors pin both
+/// (BLAKE3 of "abc", and SHA-384 of "abc" from FIPS 180-2), first 128 bits.
+#[test]
+fn block_checksum_algorithms() {
+    assert_eq!(ChecksumAlg::WRITE, ChecksumAlg::Blake3Trunc128);
+    assert_eq!(
+        hex(&ChecksumAlg::Blake3Trunc128.digest(b"abc")),
+        "6437b3ac38465133ffb63b75273a8db5"
+    );
+    assert_eq!(
+        hex(&ChecksumAlg::Sha384Trunc128.digest(b"abc")),
+        "cb00753f45a35e8bb5a03d699ac65007"
+    );
+    for (v, alg) in [
+        (1, ChecksumAlg::Sha384Trunc128),
+        (2, ChecksumAlg::Blake3Trunc128),
+    ] {
+        let mut p = sample_ptr(ObjectType::Data);
+        p.cksum_alg = alg;
+        let b = BlockPtr::encode(Some(&p));
+        assert_eq!(b[54], v);
+        assert_eq!(BlockPtr::decode(&b), Ok(Some(p)));
     }
 }
