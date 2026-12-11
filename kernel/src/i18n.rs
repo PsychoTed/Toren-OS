@@ -250,6 +250,7 @@ messages! {
     TestUserCaps { en: "User mode: capability syscalls, misuse refused, cleaned up at exit", sv: "Användarläge: capability-anrop, missbruk nekas, städas vid avslut" }
     TestIpc { en: "IPC: call, receive, reply, capability transfer, timeouts, PEER_DEAD", sv: "IPC: anrop, mottagning, svar, överföring av capabilities, tidsgränser, PEER_DEAD" }
     TestUserIpc { en: "User mode: a client and a server talk over an endpoint", sv: "Användarläge: en klient och en server pratar via en endpoint" }
+    TestNotify { en: "Notifications: signals merge, are never lost across cores, PEER_DEAD", sv: "Notifieringar: signaler slås ihop, försvinner aldrig mellan kärnor, PEER_DEAD" }
     TestThreadExitRace { en: "User mode: simultaneous thread exits always give an exit status", sv: "Användarläge: samtidiga trådavslut ger alltid avslutsstatus" }
     HelpLog { en: "Show the event log", sv: "Visar händelseloggen" }
     HelpJson { en: "* also gives JSON for scripts: add --json", sv: "* ger även JSON för skript: lägg till --json" }

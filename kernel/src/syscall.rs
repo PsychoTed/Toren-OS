@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 4;
+pub const ABI_MINOR: u64 = 5;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -44,6 +44,9 @@ pub const SYS_ENDPOINT_CREATE: u64 = 14;
 pub const SYS_IPC_CALL: u64 = 15;
 pub const SYS_IPC_RECV: u64 = 16;
 pub const SYS_IPC_REPLY: u64 = 17;
+pub const SYS_NOTIFY_CREATE: u64 = 18;
+pub const SYS_NOTIFY_SIGNAL: u64 = 19;
+pub const SYS_NOTIFY_WAIT: u64 = 20;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -89,6 +92,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_THREAD_SET_BASE => thread_set_base(args[0], args[1]),
         SYS_CAP_DERIVE..=SYS_ENDPOINT_CREATE => caps(nr, args),
         SYS_IPC_CALL..=SYS_IPC_REPLY => ipc(nr, args),
+        SYS_NOTIFY_CREATE..=SYS_NOTIFY_WAIT => notify(nr, args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -190,6 +194,34 @@ fn caps(nr: u64, args: [u64; 6]) -> (u64, u64) {
     match r {
         Ok(v) => (OK, v),
         Err(e) => cap_error(e),
+    }
+}
+
+/// Syscalls 18-20: notifications (0.5 step 3).
+///
+/// * `notify_create()` → handle with send, receive and revoke, transferable.
+/// * `notify_signal(handle, bits)` → 0 (bits not 0, needs `SEND`).
+/// * `notify_wait(handle, deadline)` → the bits, now cleared (needs
+///   `RECEIVE`).
+fn notify(nr: u64, args: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{flags, rights, Object};
+    use crate::ipc::{self, Deadline, Notification};
+    let Some(p) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let killed = || p.status().is_some();
+    let r = (|| -> Result<u64, u64> {
+        match nr {
+            SYS_NOTIFY_CREATE => {
+                let n = Notification::create().ok_or(()).map_err(|_| NO_MEMORY)?;
+                let all = rights::SEND | rights::RECEIVE | rights::REVOKE;
+                p.caps().insert_root(Object::Notification(n), all, flags::TRANSFERABLE).map(u64::from).map_err(ipc::cap_code)
+            }
+            SYS_NOTIFY_SIGNAL => ipc::signal(p.caps(), handle_arg(args[0]).map_err(ipc::cap_code)?, args[1]).map(|()| 0),
+            _ => ipc::wait(p.caps(), handle_arg(args[0]).map_err(ipc::cap_code)?, Deadline::from_ns(args[1]), &killed),
+        }
+    })();
+    match r {
+        Ok(v) => (OK, v),
+        Err(e) => (e, 0),
     }
 }
 
