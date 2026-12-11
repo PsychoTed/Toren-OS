@@ -139,7 +139,8 @@ impl KeyRing {
     }
 
     /// New blocks of subtrees owned by `owner` are sealed with generation `key_gen`, which must
-    /// be in the ring. Older blocks keep the generation they were written with.
+    /// be in the ring. Older blocks keep the generation they were written with. Replaces an
+    /// earlier [`assign_plain`](Self::assign_plain) for new blocks.
     pub fn assign(&mut self, owner: u64, key_gen: u32) -> Result<(), CryptError> {
         if !self.keys.contains_key(&key_gen) {
             return Err(CryptError::MissingKey { key_gen });
@@ -148,8 +149,16 @@ impl KeyRing {
         Ok(())
     }
 
+    /// Subtrees owned by `owner` are written unencrypted ("encryption off" for a volume, format
+    /// v0.12): no confidentiality. Their blocks still hang off the authenticated pool tree by
+    /// full 256-bit BLAKE3 checksums, so changes made offline are found as damage. Which owners
+    /// may never be plain (the system volume) is the file system's rule, not the ring's.
+    pub fn assign_plain(&mut self, owner: u64) {
+        self.owners.insert(owner, 0);
+    }
+
     /// The generation new blocks get: the pool key for the pool's own tree (`None`), else the
-    /// owner's assigned key.
+    /// owner's assigned key; 0 (unencrypted) for an owner marked plain.
     pub fn write_gen(&self, owner: Option<u64>) -> Result<u32, CryptError> {
         match owner {
             None => Ok(self.pool_gen),

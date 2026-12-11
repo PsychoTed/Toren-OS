@@ -479,3 +479,66 @@ fn pools_are_created_with_known_features_only() {
     let (p, _) = Pool::open(p.into_device()).unwrap();
     assert_eq!(p.ring()[0].features, enc);
 }
+
+/// Format v0.12: a volume with encryption off. Its subtree is written in plain text inside an
+/// encrypted pool; everything else stays sealed. Its blocks still hang off the authenticated
+/// pool tree by full BLAKE3 checksums, so a change made offline is found, never returned.
+#[test]
+fn a_plain_owner_is_readable_on_disk_but_not_changeable() {
+    const PLAIN: u64 = 6;
+    const OPEN_MARKER: &[u8] = b"VISIBLE-ON-PURPOSE-123";
+    let open = |n: usize| -> Vec<u8> { OPEN_MARKER.iter().copied().cycle().take(n).collect() };
+    let mut r = ring();
+    r.assign_plain(PLAIN);
+    assert_eq!(r.write_gen(Some(PLAIN)), Ok(0));
+    let mut t = Tree::create_encrypted(
+        MemDevice::new(BLOCKS),
+        POOL,
+        DEV,
+        false,
+        r,
+        TestRng::new(12).boxed(),
+    )
+    .unwrap();
+    fill(&mut t);
+    t.create_subtree(key(PLAIN, 2, 0)).unwrap();
+    t.sub(key(PLAIN, 2, 0))
+        .insert(key(1, 1, 0), &open(60))
+        .unwrap();
+    t.sub(key(PLAIN, 2, 0))
+        .insert_data(key(1, 2, 0), &open(6_000))
+        .unwrap();
+    t.commit().unwrap();
+    let mut img = t.into_device().into_image();
+    assert!(
+        contains(&img, OPEN_MARKER),
+        "the plain volume is plain on disk"
+    );
+    assert!(!contains(&img, MARKER), "the rest stays sealed");
+
+    // Reading needs no policy: the pointers say what is sealed.
+    let (mut t, _) = open_enc(MemDevice::from_image(img.clone()).unwrap(), ring()).unwrap();
+    assert_filled(&mut t);
+    assert_eq!(
+        t.sub(key(PLAIN, 2, 0)).get(key(1, 2, 0)).unwrap(),
+        Some(open(6_000))
+    );
+    assert_eq!(t.scrub().unwrap().bad_copies, 0);
+
+    // Change the plain data block offline: the read fails, it never returns other bytes.
+    let data_block = (0..img.len() / BLOCK_SIZE)
+        .find(|&b| {
+            contains(
+                &img[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE],
+                &open(4096)[..512],
+            )
+        })
+        .unwrap();
+    img[data_block * BLOCK_SIZE + 10] ^= 0x01;
+    let (mut t, _) = open_enc(MemDevice::from_image(img).unwrap(), ring()).unwrap();
+    assert!(matches!(
+        t.sub(key(PLAIN, 2, 0)).get(key(1, 2, 0)),
+        Err(TreeError::Corrupt { .. })
+    ));
+    assert_filled(&mut t);
+}

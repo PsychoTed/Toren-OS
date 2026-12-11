@@ -573,9 +573,17 @@ still fits in 128 bytes.
 Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reasons in TFS.md
 ("The nonce rule", "AES-GCM or AES-GCM-SIV").
 
-* **All or nothing.** In a transaction with `INCOMPAT\_ENCRYPTION` every node and data block is
-  encrypted; in one without, none is. A reader with keys rejects an unencrypted pointer, and a
-  reader without keys an encrypted one, before reading anything.
+* **Encryption follows the parent.** In a transaction without `INCOMPAT\_ENCRYPTION` no block is
+  encrypted; in one with it the pool's root is. Below that, every child node and data block is
+  encrypted exactly when its parent node is. The one exception (v0.12): a subtree root held by an
+  encrypted leaf follows its owner's choice, so a volume can have **encryption off**. A reader
+  rejects a pointer that breaks this before reading it, and a reader without keys any encrypted
+  pointer.
+* **Volumes with encryption off** (v0.12): their subtree is written unencrypted (no
+  confidentiality: names and contents are readable on the disk). Its root pointer sits in an
+  authenticated leaf and every block below it carries a full 256-bit BLAKE3 checksum, so a change
+  made offline is still found, as damage. Which volumes may turn encryption off is the file
+  system's rule: never the system volume (John, 2026-12-11).
 * **What is sealed:** the block's stored bytes (`psize`), in place, so the stored size does not
   change. The 16-byte tag goes in `tag`. `cksum` is computed over the sealed bytes.
 * **Subkey:** `HKDF-SHA-384(salt = salt, ikm = key[key\_gen], info = "TFS-block-v1" ‖ pool UUID)`,
@@ -622,6 +630,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.9|Volume space entry `(vol, 0, 0)`: blocks used by the volume and its snapshots (kept exact per transaction), quota and reservation (step 8d)|
 |0.10|Encryption: `enc\_alg` 1 = AES-256-GCM-SIV, feature `INCOMPAT\_ENCRYPTION`, `key\_gen` unique per pool and never 0 when encrypted, subkey, nonce and associated data defined (crypto step 1)|
 |0.11|Block checksums: `cksum\_alg` 2 = BLAKE3 for all new blocks (256 bits in `cksum` + `tag` when unencrypted, 128 when encrypted); SHA-384 (1) stays readable; label and superblock keep SHA-384. A copy whose checksum is right but whose tag is not counts as bad and the other copy is tried|
+|0.12|Volumes with encryption off: in an encrypted pool, a subtree root held by an encrypted leaf may be unencrypted; every other child follows its parent's encryption (crypto step 2)|
 
 
 
