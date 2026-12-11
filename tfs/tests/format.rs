@@ -159,7 +159,7 @@ fn label_golden() {
     assert_eq!(hex(&sha384(&b)[..16]), GOLDEN_LABEL);
 }
 
-const GOLDEN_LABEL: &str = "270c816747064a153e4d62d4802f90ae";
+const GOLDEN_LABEL: &str = "df449a4814c44977fb9a9bc4874b0d7d";
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -395,18 +395,32 @@ fn blkptr_rules() {
     let mut p = sample_ptr(ObjectType::Data);
     p.tag[5] = 1;
     assert_eq!(check(p), invalid("tag"));
+
+    // Encrypted (format v0.10): the key generation is never 0; salt, nonce and tag are free.
+    let mut p = sample_ptr(ObjectType::Data);
+    p.enc = EncryptionAlg::Aes256GcmSiv;
+    assert_eq!(check(p), invalid("key_gen"));
+    p.key_gen = 1;
+    p.salt[23] = 1;
+    p.nonce[0] = 1;
+    p.tag[5] = 1;
+    assert_eq!(check(p), Ok(()));
+    let b = BlockPtr::encode(Some(&p));
+    assert_eq!(b[52], 1);
+    assert_eq!(BlockPtr::decode(&b), Ok(Some(p)));
 }
 
 #[test]
 fn blkptr_rejects_unknown_algorithms_and_reserved() {
     let good = BlockPtr::encode(Some(&sample_ptr(ObjectType::Data)));
     let cases: [(usize, u8, FormatError); 7] = [
+        // 1 is AES-256-GCM-SIV (format v0.10); 2 and 3 are still reserved.
         (
             52,
-            1,
+            2,
             FormatError::UnknownAlgorithm {
                 field: "enc_alg",
-                value: 1,
+                value: 2,
             },
         ),
         (
@@ -605,18 +619,23 @@ fn uberblock_field_rules() {
         with(&|b| b[32..40].copy_from_slice(&0u64.to_le_bytes())),
         Err(FormatError::InvalidField { field: "txg" })
     );
-    // Okänd incompat: giltigt i övrigt, men får inte användas (DFS-004).
-    match with(&|b| b[56] = 1) {
+    // Okänd incompat: giltigt i övrigt, men får inte användas (DFS-004). Bit 0 is
+    // INCOMPAT_ENCRYPTION (format v0.10), so bit 1 is the first unknown one.
+    match with(&|b| b[56] = 2) {
         Ok(SlotContent::Unsupported(u)) => assert_eq!(
             u.features.mount_mode(),
-            Err(FormatError::UnsupportedFeatures { incompat: 1 })
+            Err(FormatError::UnsupportedFeatures { incompat: 2 })
         ),
+        other => panic!("{other:?}"),
+    }
+    match with(&|b| b[56] = INCOMPAT_ENCRYPTION as u8) {
+        Ok(SlotContent::Valid(u)) => assert_eq!(u.features.mount_mode(), Ok(MountMode::ReadWrite)),
         other => panic!("{other:?}"),
     }
     // Okänd incompat gör inte ett annars ogiltigt överblock till `Unsupported`.
     assert_eq!(
         with(&|b| {
-            b[56] = 1;
+            b[56] = 2;
             b[32..40].copy_from_slice(&0u64.to_le_bytes());
         }),
         Err(FormatError::InvalidField { field: "txg" })

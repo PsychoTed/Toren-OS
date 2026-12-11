@@ -23,7 +23,9 @@ pub use blkptr::{
 };
 pub use checksum::{sha384, sha384_trunc128};
 pub use error::FormatError;
-pub use features::{Features, KNOWN_COMPAT, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MountMode};
+pub use features::{
+    Features, INCOMPAT_ENCRYPTION, KNOWN_COMPAT, KNOWN_INCOMPAT, KNOWN_RO_COMPAT, MountMode,
+};
 pub use geometry::{Geometry, KEYSLOT_BLOCKS, MIN_DATA_BLOCKS, RING_SLOTS, Region};
 pub use label::{LABEL_MAGIC, Label, LabelCopy};
 pub use uberblock::{MacAlg, SlotContent, UBERBLOCK_MAGIC, Uberblock};
@@ -36,7 +38,7 @@ pub const BLOCK_SIZE_LOG2: u8 = 12;
 /// Formatets huvudversion. 0 = under utveckling, ingen kompatibilitet utlovas.
 pub const FORMAT_MAJOR: u16 = 0;
 /// Formatets underversion. Ökas vid varje ändring av formatet medan huvudversionen är 0.
-pub const FORMAT_MINOR: u16 = 9;
+pub const FORMAT_MINOR: u16 = 10;
 
 /// Storlek på en SHA-384-summa i byte.
 pub const SHA384_LEN: usize = 48;

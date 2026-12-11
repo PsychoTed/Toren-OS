@@ -32,10 +32,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::crypto::{Crypt, CryptError, Entropy, KeyRing};
 use crate::dev::{BlockDevice, IoError};
 use crate::format::{
     BLKPTR_SIZE, BLOCK_SIZE, BlockAddr, BlockPtr, ChecksumAlg, CompressionAlg, EncryptionAlg,
-    FormatError, ObjectType, Region, Uuid, sha384_trunc128,
+    Features, FormatError, INCOMPAT_ENCRYPTION, ObjectType, Region, Uuid, sha384_trunc128,
 };
 use crate::pool::{OpenReport, Pool, PoolError};
 use crate::space::{AllocError, Allocator, Reachable};
@@ -171,6 +172,19 @@ pub enum TreeError {
     /// [`Tree::rollback_subtree`]: the source has changes that are not committed, or blocks
     /// newer than the destination keeps, so it is not a clone the destination may take over.
     NotAClone,
+    /// Encryption error (see [`CryptError`]). [`CryptError::Auth`]: a block with a correct
+    /// checksum failed authentication (wrong key, or forged).
+    Crypt(CryptError),
+    /// The pool is encrypted: open it with [`Tree::open_encrypted`].
+    Locked,
+    /// [`Tree::open_encrypted`]: no transaction in the pool is encrypted.
+    NotEncrypted,
+}
+
+impl From<CryptError> for TreeError {
+    fn from(e: CryptError) -> Self {
+        Self::Crypt(e)
+    }
 }
 
 impl From<PoolError> for TreeError {
@@ -255,6 +269,9 @@ struct Reads {
     /// Poolens dataområde. Trädnoder får bara ligga här, så en pekare utanför det (t.ex. in i
     /// etiketten eller ringen) avvisas innan något läses eller lagas (DFS-009).
     data: Region,
+    /// Keys of an encrypted pool. `Some` means every block must be encrypted, `None` that none
+    /// may be: a pointer that says otherwise is rejected before anything is read.
+    crypt: Option<Crypt>,
 }
 
 #[derive(Debug)]
@@ -528,7 +545,7 @@ pub fn fuzz_node_roundtrip(b: &[u8; BLOCK_SIZE], level: u8, subtree: bool) {
 /// inom dataområdet. Kontrolleras innan något läses eller lagas (DFS-009), så att en manipulerad
 /// pekare varken kan ge panik (`psize` större än ett block) eller få lagningen att skriva över
 /// etiketten eller ringen.
-fn check_node_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
+fn check_node_ptr(p: &BlockPtr, data: &Region, encrypted: bool) -> Result<(), TreeError> {
     let bad = TreeError::InvalidNodePointer {
         block: p.addr0.block,
     };
@@ -537,7 +554,7 @@ fn check_node_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
         || p.lsize as usize != BLOCK_SIZE
         || p.psize as usize != BLOCK_SIZE
         || p.comp != CompressionAlg::None
-        || p.enc != EncryptionAlg::None
+        || (p.enc != EncryptionAlg::None) != encrypted
         || p.level > MAX_LEVEL
     {
         return Err(bad);
@@ -553,7 +570,7 @@ fn check_node_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
 /// Reglerna för en pekare till datablock: rätt typ, högst [`MAX_DATA`] byte, ingen komprimering
 /// eller kryptering (finns inte än), och varje kopia på enhet 0 helt inom dataområdet.
 /// Kontrolleras när lövet läses, innan något datablock läses, räknas som använt eller lagas.
-fn check_data_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
+fn check_data_ptr(p: &BlockPtr, data: &Region, encrypted: bool) -> Result<(), TreeError> {
     let bad = TreeError::InvalidDataPointer {
         block: p.addr0.block,
     };
@@ -561,7 +578,7 @@ fn check_data_ptr(p: &BlockPtr, data: &Region) -> Result<(), TreeError> {
         || p.obj_type != ObjectType::Data
         || p.lsize as usize > MAX_DATA
         || p.comp != CompressionAlg::None
-        || p.enc != EncryptionAlg::None
+        || (p.enc != EncryptionAlg::None) != encrypted
     {
         return Err(bad);
     }
@@ -585,8 +602,9 @@ fn read_verified<D: BlockDevice>(
     p: &BlockPtr,
     stats: &mut Reads,
 ) -> Result<[u8; BLOCK_SIZE], TreeError> {
-    check_node_ptr(p, &stats.data)?;
-    let v = read_copies(dev, p, stats)?;
+    check_node_ptr(p, &stats.data, stats.crypt.is_some())?;
+    let mut v = read_copies(dev, p, stats)?;
+    decrypt(p, &mut v, stats)?;
     let mut b = [0u8; BLOCK_SIZE];
     b.copy_from_slice(&v);
     Ok(b)
@@ -598,10 +616,27 @@ fn read_data<D: BlockDevice>(
     p: &BlockPtr,
     stats: &mut Reads,
 ) -> Result<Vec<u8>, TreeError> {
-    check_data_ptr(p, &stats.data)?;
+    check_data_ptr(p, &stats.data, stats.crypt.is_some())?;
     let mut v = read_copies(dev, p, stats)?;
+    decrypt(p, &mut v, stats)?;
     v.truncate(p.lsize as usize);
     Ok(v)
+}
+
+/// Opens an encrypted block in place, after its checksum was verified.
+///
+/// Damage (bit rot, a torn write) is caught by the checksum before this point, and handled like
+/// in an unencrypted pool: the other copy, or an older transaction. A block whose checksum is
+/// right but which fails authentication is different: it was sealed with another key, or
+/// written by someone who can compute checksums but not tags. That gives
+/// [`CryptError::Auth`] and stops the mount instead of rewinding, so a wrong key can never make
+/// the pool fall back to an old or empty transaction and free the newer blocks.
+fn decrypt(p: &BlockPtr, v: &mut [u8], stats: &mut Reads) -> Result<(), TreeError> {
+    let Some(c) = stats.crypt.as_mut() else {
+        return Ok(());
+    };
+    c.open(p, &mut v[..p.psize as usize])?;
+    Ok(())
 }
 
 /// Läser kopiorna som en redan kontrollerad pekare anger (hela block, `p.blocks()` per kopia)
@@ -668,7 +703,7 @@ fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<
     if let Entries::Leaf(e) = &node.entries {
         for (_, v) in e {
             if let Val::Data(Data::Clean(d)) = v {
-                check_data_ptr(d, &stats.data).map_err(|_| corrupt)?;
+                check_data_ptr(d, &stats.data, stats.crypt.is_some()).map_err(|_| corrupt)?;
             }
         }
     }
@@ -1191,7 +1226,44 @@ impl<D: BlockDevice> Tree<D> {
         device_uuid: Uuid,
         trim: bool,
     ) -> Result<Self, TreeError> {
-        let pool = Pool::create(dev, pool_uuid, device_uuid)?;
+        Self::create_inner(dev, pool_uuid, device_uuid, trim, None)
+    }
+
+    /// Creates an encrypted pool (format v0.10): every block is sealed with AES-256-GCM-SIV
+    /// (see [`crate::crypto`]), the pool's own tree with the pool key of `keys`, a subtree with
+    /// the key assigned to its owner. `entropy` supplies a fresh salt for every commit; when it
+    /// fails, the commit fails before anything is written.
+    ///
+    /// Every transaction of the pool, from the first, carries
+    /// [`crate::format::INCOMPAT_ENCRYPTION`].
+    pub fn create_encrypted(
+        dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        trim: bool,
+        keys: KeyRing,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<Self, TreeError> {
+        let crypt = Crypt::new(keys, entropy, pool_uuid);
+        Self::create_inner(dev, pool_uuid, device_uuid, trim, Some(crypt))
+    }
+
+    fn create_inner(
+        dev: D,
+        pool_uuid: Uuid,
+        device_uuid: Uuid,
+        trim: bool,
+        crypt: Option<Crypt>,
+    ) -> Result<Self, TreeError> {
+        let features = Features {
+            incompat: if crypt.is_some() {
+                INCOMPAT_ENCRYPTION
+            } else {
+                0
+            },
+            ..Features::default()
+        };
+        let pool = Pool::create_with(dev, pool_uuid, device_uuid, features)?;
         let pool_data = pool.label().geometry.data;
         let space = Allocator::new(pool.label().geometry.data, pool.txg(), trim);
         Ok(Self {
@@ -1208,6 +1280,7 @@ impl<D: BlockDevice> Tree<D> {
                 check_all: false,
                 unflushed: 0,
                 data: pool_data,
+                crypt,
             },
         })
     }
@@ -1215,8 +1288,46 @@ impl<D: BlockDevice> Tree<D> {
     /// Monterar poolen och trädet. Verifierar hela trädet för det senaste överblocket (varje nod
     /// läses och kontrolleras, trasiga kopior lagas). Är det trasigt används det senaste äldre
     /// överblocket vars träd är helt. Allokatorn byggs från allt som går att nå från ringen.
+    ///
+    /// An encrypted pool gives [`TreeError::Locked`]: use [`open_encrypted`](Self::open_encrypted).
     pub fn open(dev: D, trim: bool) -> Result<(Self, TreeOpenReport), TreeError> {
+        Self::open_inner(dev, trim, None)
+    }
+
+    /// Mounts an encrypted pool, like [`open`](Self::open). `keys` must hold every key
+    /// generation the pool's blocks use. Only encrypted transactions are considered: a newer
+    /// unencrypted one (which only a forger could have written) counts as damaged, and a pool
+    /// with no encrypted transaction at all gives [`TreeError::NotEncrypted`]. A block that fails
+    /// authentication stops the mount with [`CryptError::Auth`] (a wrong key, or a forgery)
+    /// instead of rewinding to an older transaction.
+    pub fn open_encrypted(
+        dev: D,
+        trim: bool,
+        keys: KeyRing,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), TreeError> {
+        // The pool UUID is needed for the subkeys; read it from the label after Pool::open.
+        Self::open_inner(dev, trim, Some((keys, entropy)))
+    }
+
+    fn open_inner(
+        dev: D,
+        trim: bool,
+        keys: Option<(KeyRing, Box<dyn Entropy + Send>)>,
+    ) -> Result<(Self, TreeOpenReport), TreeError> {
         let (mut pool, pool_report) = Pool::open(dev)?;
+        let encrypted =
+            |u: &crate::format::Uberblock| u.features.incompat & INCOMPAT_ENCRYPTION != 0;
+        let want = keys.is_some();
+        match pool.ring().first() {
+            Some(u) if encrypted(u) && !want => return Err(TreeError::Locked),
+            _ => {}
+        }
+        if want && !pool.ring().iter().any(encrypted) {
+            return Err(TreeError::NotEncrypted);
+        }
+        let pool_uuid = pool.label().pool_uuid;
+        let crypt = keys.map(|(k, e)| Crypt::new(k, e, pool_uuid));
         // Lagning vid läsning bara om det nyaste överblocket får skrivas, och för varje träd
         // bara om dess eget överblock också får det (samma regel som Pool::rewind, DFS-004).
         let newest_rw = pool.check_writable().is_ok();
@@ -1226,6 +1337,7 @@ impl<D: BlockDevice> Tree<D> {
             check_all: false,
             unflushed: 0,
             data: pool.label().geometry.data,
+            crypt,
         };
         let ring: Vec<_> = pool.ring().to_vec();
         // block → (längd, högsta txg som pekar på det)
@@ -1237,6 +1349,10 @@ impl<D: BlockDevice> Tree<D> {
             stats.repair =
                 newest_rw && ub.features.mount_mode() == Ok(crate::format::MountMode::ReadWrite);
             let complete = match &ub.root {
+                // A transaction whose encryption differs from what the caller expects is never
+                // used: without keys it cannot be read, and an unencrypted transaction in an
+                // encrypted pool can only be a forgery or a downgrade.
+                _ if encrypted(ub) != want => false,
                 None => true,
                 // The pool's root is a `TreeNode`; a subtree node there would let a leaf of the
                 // root hold subtrees without the type saying so.
@@ -1295,6 +1411,17 @@ impl<D: BlockDevice> Tree<D> {
         ))
     }
 
+    /// The key ring of an encrypted pool (`None` when unencrypted), to add keys and assign
+    /// owners. Keys cannot be removed or replaced through it.
+    pub fn keys_mut(&mut self) -> Option<&mut KeyRing> {
+        self.stats.crypt.as_mut().map(|c| c.ring_mut())
+    }
+
+    /// Whether the pool is encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.stats.crypt.is_some()
+    }
+
     /// Värdet för `k`. Ett värde i datablock läses och verifieras.
     pub fn get(&mut self, k: impl Into<Key>) -> Result<Option<Vec<u8>>, TreeError> {
         self.get_at(None, k.into())
@@ -1349,6 +1476,9 @@ impl<D: BlockDevice> Tree<D> {
     /// it is written at commit like any node. Error `KeyExists` if `k` is in use.
     pub fn create_subtree(&mut self, k: impl Into<Key>) -> Result<(), TreeError> {
         let k = k.into();
+        // In an encrypted pool the owner needs a key before its subtree can hold anything;
+        // checked here so a commit never finds out half-way.
+        write_gen(&self.stats, Some(k.obj))?;
         self.with_root(None, |ctx, root| {
             if let Some(c) = root.as_ref()
                 && ctx.contains(c, k)?
@@ -1794,6 +1924,11 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     fn commit_inner(&mut self, txg: u64) -> Result<u64, TreeError> {
+        // A fresh salt before the first block is written (TFS.md, "The nonce rule"): a failing
+        // entropy source leaves the disk untouched.
+        if let Some(c) = self.stats.crypt.as_mut() {
+            c.begin_txg()?;
+        }
         // Clones first: the source subtree is written, and the destination gets its root.
         let clones = core::mem::take(&mut self.clones);
         for &(src, dst) in &clones {
@@ -1809,6 +1944,7 @@ impl<D: BlockDevice> Tree<D> {
             if !ctx.is_subtree(top, src)? {
                 return Err(TreeError::NoSubtree);
             }
+            let key_gen = write_gen(ctx.stats, Some(src.obj))?;
             let ptr = match ctx.subtree_slot(top, src)? {
                 None => None,
                 Some(c) => Some(write_child(
@@ -1818,10 +1954,12 @@ impl<D: BlockDevice> Tree<D> {
                     txg,
                     &mut *ctx.stats,
                     ObjectType::SubtreeNode,
+                    key_gen,
                 )?),
             };
             ctx.put_root(&mut self.root, dst, Val::Tree(ptr.map(Child::Clean)))?;
         }
+        let key_gen = write_gen(&self.stats, None)?;
         let root_ptr = match &mut self.root {
             None => None,
             Some(c) => Some(write_child(
@@ -1831,6 +1969,7 @@ impl<D: BlockDevice> Tree<D> {
                 txg,
                 &mut self.stats,
                 ObjectType::TreeNode,
+                key_gen,
             )?),
         };
         for (_, p) in core::mem::take(&mut self.to_free) {
@@ -2054,7 +2193,8 @@ fn scrub_in<D: BlockDevice>(
 }
 
 /// Skriver ett ändrat barn (och dess ändrade barn) och gör det rent. `ty` is the node type:
-/// `TreeNode` in the pool's tree, `SubtreeNode` in a subtree.
+/// `TreeNode` in the pool's tree, `SubtreeNode` in a subtree. `key_gen` is the key the node and
+/// its data blocks are sealed with, 0 in an unencrypted pool.
 fn write_child<D: BlockDevice>(
     dev: &mut D,
     space: &mut Allocator,
@@ -2062,6 +2202,7 @@ fn write_child<D: BlockDevice>(
     txg: u64,
     stats: &mut Reads,
     ty: ObjectType,
+    key_gen: u32,
 ) -> Result<BlockPtr, TreeError> {
     let node = match c {
         Child::Clean(p) => return Ok(*p),
@@ -2070,32 +2211,32 @@ fn write_child<D: BlockDevice>(
     match &mut node.entries {
         Entries::Interior(e) => {
             for (_, child) in e.iter_mut() {
-                write_child(dev, space, child, txg, stats, ty)?;
+                write_child(dev, space, child, txg, stats, ty, key_gen)?;
             }
         }
         Entries::Leaf(e) => {
             // Data före lövet som pekar på den (skrivordningen data → metadata, TFS.md).
-            for (_, v) in e.iter_mut() {
+            for (k, v) in e.iter_mut() {
                 if let Val::Data(d @ Data::Dirty(_)) = v {
                     let Data::Dirty(bytes) = &*d else {
                         unreachable!()
                     };
-                    *d = Data::Clean(write_data(dev, space, bytes, txg)?);
+                    *d = Data::Clean(write_data(dev, space, bytes, txg, stats, key_gen)?);
                     stats.stats.data_written += 1;
                 }
-                // A subtree is written before the leaf that holds its root pointer.
+                // A subtree is written before the leaf that holds its root pointer, with the
+                // key of its owner (the object number of its key).
                 if let Val::Tree(Some(t)) = v {
-                    write_child(dev, space, t, txg, stats, ObjectType::SubtreeNode)?;
+                    let sub_gen = write_gen(stats, Some(k.obj))?;
+                    write_child(dev, space, t, txg, stats, ObjectType::SubtreeNode, sub_gen)?;
                 }
             }
         }
     }
-    let block = node.encode();
+    let mut block = node.encode();
     let a0 = space.alloc(1)?;
     let a1 = space.alloc_ditto(1)?;
-    dev.write(a0.start(), &block)?;
-    dev.write(a1.start(), &block)?;
-    let p = BlockPtr {
+    let mut p = BlockPtr {
         addr0: BlockAddr {
             device: 0,
             block: a0.start(),
@@ -2115,14 +2256,44 @@ fn write_child<D: BlockDevice>(
         level: node.level,
         nonce: [0; 12],
         salt: [0; 24],
-        cksum: sha384_trunc128(&block),
+        cksum: [0; 16],
         tag: [0; 16],
     };
+    seal(stats, key_gen, &mut p, &mut block)?;
+    // The checksum covers the stored (sealed) bytes, so scrubbing and repair need no key.
+    p.cksum = sha384_trunc128(&block);
     p.validate()
         .map_err(|_: FormatError| TreeError::Corrupt { block: a0.start() })?;
+    dev.write(a0.start(), &block)?;
+    dev.write(a1.start(), &block)?;
     stats.stats.nodes_written += 1;
     *c = Child::Clean(p);
     Ok(p)
+}
+
+/// The key generation new blocks of `owner` get (`None` = the pool's own tree), or 0 in an
+/// unencrypted pool.
+fn write_gen(stats: &Reads, owner: Option<u64>) -> Result<u32, TreeError> {
+    match &stats.crypt {
+        None => Ok(0),
+        Some(c) => Ok(c.ring().write_gen(owner)?),
+    }
+}
+
+/// Seals `buf` with `key_gen` and fills in the pointer's encryption fields. Does nothing when
+/// `key_gen` is 0 (unencrypted pool).
+fn seal(
+    stats: &mut Reads,
+    key_gen: u32,
+    p: &mut BlockPtr,
+    buf: &mut [u8],
+) -> Result<(), TreeError> {
+    if key_gen == 0 {
+        return Ok(());
+    }
+    let c = stats.crypt.as_mut().ok_or(TreeError::Locked)?;
+    c.seal(key_gen, p, buf)?;
+    Ok(())
 }
 
 /// Skriver ett datavärde till nya, sammanhängande block (en kopia). Resten av sista blocket fylls
@@ -2132,6 +2303,8 @@ fn write_data<D: BlockDevice>(
     space: &mut Allocator,
     bytes: &[u8],
     txg: u64,
+    stats: &mut Reads,
+    key_gen: u32,
 ) -> Result<BlockPtr, TreeError> {
     let len = bytes.len();
     debug_assert!(len > 0 && len <= MAX_DATA);
@@ -2139,8 +2312,7 @@ fn write_data<D: BlockDevice>(
     let ext = space.alloc(n as u64)?;
     let mut buf = vec![0u8; n * BLOCK_SIZE];
     buf[..len].copy_from_slice(bytes);
-    dev.write(ext.start(), &buf)?;
-    let p = BlockPtr {
+    let mut p = BlockPtr {
         addr0: BlockAddr {
             device: 0,
             block: ext.start(),
@@ -2157,11 +2329,14 @@ fn write_data<D: BlockDevice>(
         level: 0,
         nonce: [0; 12],
         salt: [0; 24],
-        cksum: sha384_trunc128(bytes),
+        cksum: [0; 16],
         tag: [0; 16],
     };
+    seal(stats, key_gen, &mut p, &mut buf[..len])?;
+    p.cksum = sha384_trunc128(&buf[..len]);
     p.validate()
         .map_err(|_: FormatError| TreeError::InvalidDataPointer { block: ext.start() })?;
+    dev.write(ext.start(), &buf)?;
     Ok(p)
 }
 
