@@ -55,6 +55,13 @@ fn assert_snapshot<D: BlockDevice>(fs: &mut Fs<D>, v: VolId, sid: u64, want: &Fi
     fs.close_snapshot(h).unwrap();
 }
 
+/// After a commit, the space counter of `v` equals the blocks its trees hold, counted by
+/// reading every node.
+fn assert_space<D: BlockDevice>(fs: &mut Fs<D>, v: VolId) {
+    let counted = fs.count_volume_space(v).unwrap();
+    assert_eq!(fs.volume_space(v).unwrap().used, counted, "space of {v:?}");
+}
+
 fn settle<D: BlockDevice>(fs: &mut Fs<D>) {
     for _ in 0..=DEFER_TXGS {
         fs.commit().unwrap();
@@ -396,6 +403,10 @@ proptest! {
             }
             assert_model(&mut fs, v, &m);
             assert_files(&mut fs, other, &Files::from([(0, vec![9; 5000])]), "other");
+            if matches!(op, Op::Commit | Op::Reopen | Op::Settle | Op::Snapshot) {
+                assert_space(&mut fs, v);
+                assert_space(&mut fs, other);
+            }
         }
         if one_by_one {
             // Middle first, then the rest: each removal frees only what nothing else holds.
@@ -514,6 +525,7 @@ fn power_cut_at_every_point_with_snapshots() {
         match (vol, states.get(&txg)) {
             (Some(v), Some(want)) => {
                 assert_model(&mut fs, v, want);
+                assert_space(&mut fs, v);
                 put(&mut fs, v, 7, b"after").unwrap();
                 fs.snapshot(v, b"after").unwrap();
                 settle(&mut fs);
@@ -525,4 +537,34 @@ fn power_cut_at_every_point_with_snapshots() {
             _ => assert!(fs.volumes().unwrap().is_empty(), "cut at {cut}"),
         }
     }
+}
+
+/// Removing subtrees charges what they free to their owners (the object number of each key),
+/// and each shared block once.
+#[test]
+fn freed_space_is_charged_to_owners() {
+    use tfs::tree::Tree;
+    let mut t = Tree::create(MemDevice::new(4096), POOL, DEV, false).unwrap();
+    let (a, a2, b) = (Key::new(1, 2, 0), Key::new(1, 4, 9), Key::new(2, 2, 0));
+    for k in [a, b] {
+        t.create_subtree(k).unwrap();
+        for i in 0..50u64 {
+            t.sub(k).insert_data(i, &[i as u8; 5000]).unwrap();
+        }
+    }
+    t.clone_subtree(a, a2).unwrap();
+    t.commit().unwrap();
+    assert!(t.pending_space().is_empty());
+    let (sa, sb) = (
+        t.subtrees_space(&[a, a2]).unwrap(),
+        t.subtrees_space(&[b]).unwrap(),
+    );
+    assert_eq!(
+        t.subtrees_space(&[a]).unwrap(),
+        sa,
+        "the clone shares everything"
+    );
+    t.remove_subtrees(&[a, a2, b]).unwrap();
+    let p = t.pending_space();
+    assert_eq!((p[&1].1, p[&2].1), (sa, sb));
 }

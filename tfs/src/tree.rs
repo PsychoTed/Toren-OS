@@ -697,13 +697,69 @@ fn child_index<T>(v: &[(Key, T)], k: Key) -> usize {
     }
 }
 
+/// A block to free at commit, with the owner it is charged to (see [`Tree::pending_space`]).
+type Freed = (Option<u64>, BlockPtr);
+
+/// Blocks a pointer holds on disk: its size times its copies.
+fn disk_blocks(p: &BlockPtr) -> u64 {
+    let copies = [p.addr0, p.addr1].iter().filter(|a| !a.is_none()).count() as u64;
+    p.blocks() * copies
+}
+
+/// Blocks the next commit writes for the dirty nodes and data under `node` (two copies per
+/// node, one per data block). Clean children write nothing.
+fn pending_alloc(node: &Node) -> u64 {
+    let mut n = 2;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Dirty(d) = c {
+                    n += pending_alloc(d);
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                if let Val::Data(Data::Dirty(b)) = v {
+                    n += b.len().div_ceil(BLOCK_SIZE) as u64;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Adds the pending writes of every dirty subtree under the pool-tree node `node` to its
+/// owner (the object number of its key).
+fn pending_subtrees(node: &Node, out: &mut BTreeMap<u64, (u64, u64)>) {
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Dirty(d) = c {
+                    pending_subtrees(d, out);
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (k, v) in e {
+                if let Val::Tree(Some(Child::Dirty(d))) = v {
+                    out.entry(k.obj).or_default().0 += pending_alloc(d);
+                }
+            }
+        }
+    }
+}
+
 /// Resultat av en inläggning: gammalt värde och eventuell ny högersyskon (minsta nyckel, nod).
 type InsertResult = Result<(Option<Val>, Option<(Key, Node)>), TreeError>;
 
 struct Ctx<'a, D> {
     dev: &'a mut D,
-    to_free: &'a mut Vec<BlockPtr>,
+    to_free: &'a mut Vec<Freed>,
     stats: &'a mut Reads,
+    /// Owner charged for blocks this context frees (see [`Tree::pending_space`]): the object
+    /// number of the subtree's key, `None` in the pool's own tree.
+    owner: Option<u64>,
     /// Blocks born at or before this txg may be shared with a clone (see [`Tree::set_keep`]):
     /// a change that replaces one does not free it. 0 in the pool's own tree.
     keep: u64,
@@ -716,7 +772,7 @@ impl<D: BlockDevice> Ctx<'_, D> {
             let p = *p;
             let node = load(self.dev, &p, self.stats)?;
             if p.birth_txg > self.keep {
-                self.to_free.push(p);
+                self.to_free.push((self.owner, p));
             }
             *c = Child::Dirty(Box::new(node));
         }
@@ -973,12 +1029,17 @@ fn collect_blocks<D: BlockDevice>(
 
 /// Frigör (vid bekräftelsen) datablocken för ett värde som ersatts eller tagits bort, unless
 /// they are born at or before `keep` (shared with a clone).
-fn retire(to_free: &mut Vec<BlockPtr>, keep: u64, old: Option<Val>) -> Option<Prev> {
+fn retire(
+    to_free: &mut Vec<Freed>,
+    keep: u64,
+    owner: Option<u64>,
+    old: Option<Val>,
+) -> Option<Prev> {
     let old = old?;
     if let Some(p) = old.freed()
         && p.birth_txg > keep
     {
-        to_free.push(p);
+        to_free.push((owner, p));
     }
     Some(old.prev())
 }
@@ -1101,7 +1162,7 @@ pub struct Tree<D> {
     pool: Pool<D>,
     space: Allocator,
     root: Option<Child>,
-    to_free: Vec<BlockPtr>,
+    to_free: Vec<Freed>,
     stats: Reads,
     /// Per subtree: blocks born at or before this txg may be shared with a clone and are not
     /// freed when a change replaces them (see [`set_keep`](Self::set_keep)).
@@ -1299,7 +1360,8 @@ impl<D: BlockDevice> Tree<D> {
             // Collect first: a read error then leaves everything as it was.
             let blocks = ctx.subtree_blocks(top, k, keep)?;
             ctx.detach(root, k)?;
-            ctx.to_free.extend(blocks);
+            ctx.to_free
+                .extend(blocks.into_iter().map(|p| (Some(k.obj), p)));
             Ok(())
         })?;
         self.keep.remove(&k);
@@ -1314,10 +1376,11 @@ impl<D: BlockDevice> Tree<D> {
             let top = root.as_mut().ok_or(TreeError::NoSubtree)?;
             let mut blocks = Vec::new();
             for &k in keys {
-                blocks.extend(ctx.subtree_blocks(top, k, 0)?);
+                let b = ctx.subtree_blocks(top, k, 0)?;
+                blocks.extend(b.into_iter().map(|p| (Some(k.obj), p)));
             }
             let mut seen = BTreeSet::new();
-            blocks.retain(|p| seen.insert(p.addr0.block));
+            blocks.retain(|(_, p)| seen.insert(p.addr0.block));
             for &k in keys {
                 ctx.detach(root, k)?;
             }
@@ -1346,6 +1409,44 @@ impl<D: BlockDevice> Tree<D> {
     /// The keep txg of the subtree at `k` (see [`set_keep`](Self::set_keep)).
     pub fn keep(&self, k: impl Into<Key>) -> u64 {
         self.keep.get(&k.into()).copied().unwrap_or(0)
+    }
+
+    /// Space the next commit changes per owner, in blocks on disk: `(written, freed)`. The
+    /// owner of a subtree is the object number of its key (a volume's number for its file
+    /// system and its snapshots); the pool's own tree has none and is left out. Exact: every
+    /// block the commit writes for a subtree and every block it frees from one is counted, so
+    /// a counter kept from these values equals what the owner's subtrees hold. No I/O.
+    pub fn pending_space(&self) -> BTreeMap<u64, (u64, u64)> {
+        let mut out = BTreeMap::new();
+        if let Some(Child::Dirty(top)) = &self.root {
+            pending_subtrees(top, &mut out);
+        }
+        for (owner, p) in &self.to_free {
+            if let Some(o) = owner {
+                out.entry(*o).or_default().1 += disk_blocks(p);
+            }
+        }
+        out
+    }
+
+    /// Blocks on disk held by the subtrees at `keys`, each block once (clones share). Reads
+    /// every node; for checks and recovery.
+    pub fn subtrees_space(&mut self, keys: &[Key]) -> Result<u64, TreeError> {
+        let mut seen = BTreeSet::new();
+        let mut n = 0;
+        for &k in keys {
+            let mut blocks = Vec::new();
+            self.with_root_ref(Some(k), |dev, stats, r| match r {
+                Some(c) => collect_blocks(dev, stats, c, 0, &mut blocks),
+                None => Ok(()),
+            })?;
+            for p in blocks {
+                if seen.insert(p.addr0.block) {
+                    n += disk_blocks(&p);
+                }
+            }
+        }
+        Ok(n)
     }
 
     /// The txg the next commit will have.
@@ -1420,7 +1521,8 @@ impl<D: BlockDevice> Tree<D> {
             .ok_or(TreeError::NoSubtree)?;
             let blocks = ctx.subtree_blocks(top, dst, keep)?;
             *ctx.subtree_slot(top, dst)? = src_root.map(Child::Clean);
-            ctx.to_free.extend(blocks);
+            ctx.to_free
+                .extend(blocks.into_iter().map(|p| (Some(dst.obj), p)));
             Ok(())
         })
     }
@@ -1446,7 +1548,8 @@ impl<D: BlockDevice> Tree<D> {
                 .collect();
             blocks.retain(|p| !shared.contains(&p.addr0.block));
             ctx.detach(root, k)?;
-            ctx.to_free.extend(blocks);
+            ctx.to_free
+                .extend(blocks.into_iter().map(|p| (Some(k.obj), p)));
             Ok(())
         })?;
         self.keep.remove(&k);
@@ -1491,14 +1594,14 @@ impl<D: BlockDevice> Tree<D> {
     fn put(&mut self, sub: Option<Key>, k: Key, v: Val) -> Result<Option<Prev>, TreeError> {
         self.with_root(sub, |ctx, root| {
             let old = ctx.put_root(root, k, v)?;
-            Ok(retire(ctx.to_free, ctx.keep, old))
+            Ok(retire(ctx.to_free, ctx.keep, ctx.owner, old))
         })
     }
 
     fn remove_at(&mut self, sub: Option<Key>, k: Key) -> Result<Option<Prev>, TreeError> {
         self.with_root(sub, |ctx, root| {
             let old = ctx.remove_root(root, k, false)?;
-            Ok(retire(ctx.to_free, ctx.keep, old))
+            Ok(retire(ctx.to_free, ctx.keep, ctx.owner, old))
         })
     }
 
@@ -1590,6 +1693,7 @@ impl<D: BlockDevice> Tree<D> {
             to_free: &mut self.to_free,
             stats: &mut self.stats,
             keep: 0,
+            owner: None,
         };
         match sub {
             None => f(&mut ctx, &mut self.root),
@@ -1603,6 +1707,7 @@ impl<D: BlockDevice> Tree<D> {
                 let slot = ctx.subtree_slot(top, sk)?;
                 // The pool's own nodes on the path are never shared; the subtree's may be.
                 ctx.keep = keep;
+                ctx.owner = Some(sk.obj);
                 f(&mut ctx, slot)
             }
         }
@@ -1641,6 +1746,7 @@ impl<D: BlockDevice> Tree<D> {
                 to_free: &mut self.to_free,
                 stats: &mut self.stats,
                 keep: 0,
+                owner: None,
             };
             let top = self.root.as_mut().ok_or(TreeError::NoSubtree)?;
             if !ctx.is_subtree(top, src)? {
@@ -1670,7 +1776,7 @@ impl<D: BlockDevice> Tree<D> {
                 ObjectType::TreeNode,
             )?),
         };
-        for p in core::mem::take(&mut self.to_free) {
+        for (_, p) in core::mem::take(&mut self.to_free) {
             for a in [p.addr0, p.addr1] {
                 if !a.is_none() {
                     self.space.free_on_disk(a.block, p.blocks(), txg)?;
