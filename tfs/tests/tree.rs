@@ -952,3 +952,31 @@ fn the_second_half_of_a_plain_checksum_is_checked() {
     assert_eq!((report.rewound, t.pool().txg()), (1, txg));
     assert_eq!(t.get(1).unwrap(), Some(b"one".to_vec()));
 }
+
+/// A pool without keys never reads a block whose pointer says it is encrypted: a newer
+/// superblock pointing at the genuine root, marked as sealed, is not used.
+#[test]
+fn a_pool_without_keys_never_reads_sealed_pointers() {
+    let mut t = Tree::create(MemDevice::new(2048), POOL, DEV, false).unwrap();
+    t.insert(1, b"one").unwrap();
+    t.commit().unwrap();
+    let mut root = t.pool().root().unwrap();
+    let (txg, g) = (t.pool().txg(), t.pool().label().geometry);
+    let mut dev = t.into_device();
+    root.enc = EncryptionAlg::Aes256GcmSiv;
+    root.key_gen = 1;
+    let u = Uberblock {
+        pool_uuid: POOL,
+        txg: txg + 1,
+        features: Features::default(),
+        root: Some(root),
+        mac_alg: MacAlg::None,
+    };
+    let b = u.encode().unwrap();
+    let slot = Uberblock::slot_for(txg + 1) as u64;
+    dev.write(g.ring_a.start + slot, &b).unwrap();
+    dev.write(g.ring_b.start + slot, &b).unwrap();
+    let (mut t, report) = Tree::open(dev, false).unwrap();
+    assert_eq!((report.rewound, t.pool().txg()), (1, txg));
+    assert_eq!(t.get(1).unwrap(), Some(b"one".to_vec()));
+}

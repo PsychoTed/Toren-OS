@@ -545,7 +545,10 @@ pub fn fuzz_node_roundtrip(b: &[u8; BLOCK_SIZE], level: u8, subtree: bool) {
 /// inom dataområdet. Kontrolleras innan något läses eller lagas (DFS-009), så att en manipulerad
 /// pekare varken kan ge panik (`psize` större än ett block) eller få lagningen att skriva över
 /// etiketten eller ringen.
-fn check_node_ptr(p: &BlockPtr, data: &Region, encrypted: bool) -> Result<(), TreeError> {
+///
+/// `keys`: whether the pool has keys. Without them an encrypted pointer cannot be read. Which
+/// pointers must be encrypted is decided by the parent (see [`load`]).
+fn check_node_ptr(p: &BlockPtr, data: &Region, keys: bool) -> Result<(), TreeError> {
     let bad = TreeError::InvalidNodePointer {
         block: p.addr0.block,
     };
@@ -554,7 +557,7 @@ fn check_node_ptr(p: &BlockPtr, data: &Region, encrypted: bool) -> Result<(), Tr
         || p.lsize as usize != BLOCK_SIZE
         || p.psize as usize != BLOCK_SIZE
         || p.comp != CompressionAlg::None
-        || (p.enc != EncryptionAlg::None) != encrypted
+        || (p.enc != EncryptionAlg::None && !keys)
         || p.level > MAX_LEVEL
     {
         return Err(bad);
@@ -570,7 +573,7 @@ fn check_node_ptr(p: &BlockPtr, data: &Region, encrypted: bool) -> Result<(), Tr
 /// Reglerna för en pekare till datablock: rätt typ, högst [`MAX_DATA`] byte, ingen komprimering
 /// eller kryptering (finns inte än), och varje kopia på enhet 0 helt inom dataområdet.
 /// Kontrolleras när lövet läses, innan något datablock läses, räknas som använt eller lagas.
-fn check_data_ptr(p: &BlockPtr, data: &Region, encrypted: bool) -> Result<(), TreeError> {
+fn check_data_ptr(p: &BlockPtr, data: &Region, keys: bool) -> Result<(), TreeError> {
     let bad = TreeError::InvalidDataPointer {
         block: p.addr0.block,
     };
@@ -578,7 +581,7 @@ fn check_data_ptr(p: &BlockPtr, data: &Region, encrypted: bool) -> Result<(), Tr
         || p.obj_type != ObjectType::Data
         || p.lsize as usize > MAX_DATA
         || p.comp != CompressionAlg::None
-        || (p.enc != EncryptionAlg::None) != encrypted
+        || (p.enc != EncryptionAlg::None && !keys)
     {
         return Err(bad);
     }
@@ -661,7 +664,12 @@ fn read_copies<D: BlockDevice>(
             bad.push(a);
             continue;
         }
-        let Some(c) = stats.crypt.as_mut() else {
+        // Plain blocks (an unencrypted pool, or a volume with encryption off) have nothing to open.
+        let Some(c) = stats
+            .crypt
+            .as_mut()
+            .filter(|_| p.enc != EncryptionAlg::None)
+        else {
             good.get_or_insert_with(|| (buf.clone(), buf));
             continue;
         };
@@ -708,16 +716,46 @@ fn persist_repairs<D: BlockDevice>(dev: &mut D, stats: &mut Reads) -> Result<(),
 
 /// Läser och avkodar en nod. Ett löv med en ogiltig pekare till datablock räknas som en trasig
 /// nod: checksumman stämmer, men innehållet bryter mot formatet.
+///
+/// Encryption follows the parent: every child node and data block is encrypted exactly when the
+/// node is. The one exception is a subtree root held by an encrypted leaf, which follows its
+/// owner's choice (a volume with encryption off, format v0.12); the leaf is authenticated, so
+/// only the writer decides it. A plain subtree can therefore never point at sealed blocks of
+/// another volume, and an encrypted one never at plain blocks.
 fn load<D: BlockDevice>(dev: &mut D, p: &BlockPtr, stats: &mut Reads) -> Result<Node, TreeError> {
     let corrupt = TreeError::Corrupt {
         block: p.addr0.block,
     };
     let b = read_verified(dev, p, stats)?;
     let node = Node::decode(&b, p.level, p.obj_type).ok_or(corrupt)?;
-    if let Entries::Leaf(e) = &node.entries {
-        for (_, v) in e {
-            if let Val::Data(Data::Clean(d)) = v {
-                check_data_ptr(d, &stats.data, stats.crypt.is_some()).map_err(|_| corrupt)?;
+    let sealed = p.enc != EncryptionAlg::None;
+    let same = |c: &BlockPtr| (c.enc != EncryptionAlg::None) == sealed;
+    match &node.entries {
+        Entries::Interior(e) => {
+            for (_, c) in e {
+                if let Child::Clean(cp) = c
+                    && !same(cp)
+                {
+                    return Err(corrupt);
+                }
+            }
+        }
+        Entries::Leaf(e) => {
+            for (_, v) in e {
+                match v {
+                    Val::Data(Data::Clean(d)) => {
+                        check_data_ptr(d, &stats.data, stats.crypt.is_some())
+                            .map_err(|_| corrupt)?;
+                        if !same(d) {
+                            return Err(corrupt);
+                        }
+                    }
+                    // A plain leaf holds plain subtrees only.
+                    Val::Tree(Some(Child::Clean(sp))) if !sealed && !same(sp) => {
+                        return Err(corrupt);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1368,6 +1406,8 @@ impl<D: BlockDevice> Tree<D> {
                 // encrypted pool can only be a forgery or a downgrade.
                 _ if encrypted(ub) != want => false,
                 None => true,
+                // The pool's own root is encrypted exactly when the pool is.
+                Some(r) if (r.enc != EncryptionAlg::None) != want => false,
                 // The pool's root is a `TreeNode`; a subtree node there would let a leaf of the
                 // root hold subtrees without the type saying so.
                 Some(r) if r.obj_type != ObjectType::TreeNode => false,

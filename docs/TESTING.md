@@ -593,6 +593,16 @@ pool key used for subtrees, the salt drawn after writing, unknown features at cr
 encrypted, cannot be reached from outside: such a pointer can only sit in a leaf that already
 authenticated, so only a bug in the writer could put it there.
 
+**Volumes with encryption off** (format v0.12, `tfs/tests/crypto.rs`): a plain owner's subtree is
+plain on disk while the rest stays sealed, reads back after a remount without any policy given,
+scrubs clean, and a byte changed offline in its data block makes the read fail with `Corrupt`; a
+pool without keys never reads a pointer marked as sealed (`tests/tree.rs`). Verified with 7
+intentional bugs: the root rule, the plain marking, and skipping decryption of plain blocks are
+caught. Four checks cannot be reached from outside: that an interior child, a data block or a
+subtree root in a plain leaf follows its parent, and that a reader without keys rejects a sealed
+pointer below the root. Every parent is verified by a full checksum or a tag first, so only a bug in
+the writer could break them; they stay as guards.
+
 **Block checksums** (format v0.11): known BLAKE3 and SHA-384 vectors, both `cksum\_alg` values
 encode and decode, an unencrypted BLAKE3 block keeps bits 128-255 in `tag` and both halves count
 (`tests/format.rs`, and a pointer with a wrong second half makes the mount rewind in `tests/tree.rs`),

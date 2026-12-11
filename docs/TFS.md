@@ -181,6 +181,13 @@ XChaCha20-Poly1305 (192-bit nonce). The choice resides in `alg\_id`, so it can b
 ## Other security
 
 * **Metadata is encrypted too:** filenames, sizes, volume names.
+* **Encryption off per volume (John, 2026-12-11; format v0.12).** A volume (cache, scratch, game
+images) may be written unencrypted, as long as it stays simple. Never the system volume: otherwise
+system files could be changed offline. What it means: no confidentiality for that volume's names and
+contents; integrity remains, since its blocks hang off the authenticated pool tree by full 256-bit
+BLAKE3 checksums, so an offline change is found as damage, never returned. Its name and policy stay
+in the encrypted volume record. The gain is small on hardware with AES instructions (the checksum,
+not the cipher, sets the speed), larger without them (about 80-90 MB/s per core for AES in software).
 * **Key hierarchy:** see [CRYPTO.md](CRYPTO.md). Changing password re-wraps a key, not the disk.
 * **Key rotation and re-encryption in the background:** new `key\_gen` is used for all new writes (CoW makes
 it natural), a background job rewrites the rest. Old generations are deleted only once no blocks
