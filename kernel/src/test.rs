@@ -20,11 +20,20 @@
 //!   AP:ns IST-stack "misslyckas". Godkänt om den kärnan parkerats, alla
 //!   andra startat med sammanhängande index och stacken lämnats tillbaka
 //!   (DOS-023). Kör annars som `selftest`.
+//! - `test=boot`        boot checks only, no self-tests: boot stacks, idle
+//!   resources, cost per thread, leak and event checks. Works in every
+//!   kernel; `make test` runs it on the release kernel (no `selftest`
+//!   feature), so the kernel that ships is booted and checked too.
 //! - `test=crash:<typ>`  framkalla ett fel (samma typer som `crash`). Godkänt
 //!   bara om undantagshanteraren fångar exakt det förväntade felet.
 //!
-//! Utan `test=` på bootraden gör modulen ingenting. Samma kärna testas som
-//! den som körs, det finns ingen separat testkärna.
+//! Utan `test=` på bootraden gör modulen ingenting.
+//!
+//! Two kernels: the self-tests are only built in with the cargo feature
+//! `selftest`. `make test` runs every case on that kernel and the boot,
+//! JSON and crash cases on the release kernel too (docs/TESTING.md, "Two
+//! kernels"). The first line says which kernel it is (`build selftest=`), and
+//! a case that needs the self-tests fails on a kernel without them.
 //!
 //! Raderna på serieporten är avsiktligt oöversatta (de läses av skript).
 
@@ -45,6 +54,7 @@ const CASE_CRASH: u8 = 5;
 /// Utanför krascherna (som räknas uppåt från `CASE_CRASH`).
 const CASE_BOOT_MAP: u8 = 255;
 const CASE_AP_ALLOC: u8 = 254;
+const CASE_BOOT: u8 = 253;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
 const JSON_COMMANDS: &[&str] = &[
@@ -67,6 +77,7 @@ pub fn set(value: &str) {
         "parked" => CASE_PARKED,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
+        "boot" => CASE_BOOT,
         _ => match value.strip_prefix("crash:").and_then(Crash::from_code) {
             Some(c) => CASE_CRASH + Crash::ALL.iter().position(|&x| x == c).unwrap_or(0) as u8,
             None => {
@@ -76,6 +87,9 @@ pub fn set(value: &str) {
         },
     };
     CASE.store(case, Ordering::Relaxed);
+    // Which kernel this is, first of all (even cases that stop during boot
+    // print it): tests/run.sh checks it against the kernel the case names.
+    line(format_args!("build selftest={} tests={}", crate::selftest::BUILT_IN as u8, crate::selftest::TESTS.len()));
 }
 
 pub fn active() -> bool {
@@ -96,7 +110,7 @@ pub fn ap_alloc_fault() -> bool {
 
 fn crash_case() -> Option<Crash> {
     let c = CASE.load(Ordering::Relaxed);
-    if c >= CASE_CRASH && c != CASE_BOOT_MAP && c != CASE_AP_ALLOC { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
+    if c >= CASE_CRASH && c != CASE_BOOT_MAP && c != CASE_AP_ALLOC && c != CASE_BOOT { Crash::ALL.get((c - CASE_CRASH) as usize).copied() } else { None }
 }
 
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
@@ -105,6 +119,13 @@ pub fn run() -> ! {
     // vid tidsgräns): jämför med `nm`.
     #[cfg(target_arch = "x86_64")]
     line(format_args!("kaslr exception={:#x}", crate::panic::exception as *const () as usize));
+    let case = CASE.load(Ordering::Relaxed);
+    let needs_selftests = matches!(case, CASE_SELFTEST | CASE_PARKED | CASE_AP_ALLOC);
+    if needs_selftests && !crate::selftest::BUILT_IN {
+        // Never an empty pass: the case would otherwise run zero tests.
+        line(format_args!("error selftests_not_built"));
+        exit(false);
+    }
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
     line(format_args!(
@@ -119,8 +140,7 @@ pub fn run() -> ! {
     let stacks_ok = boot_stacks == 5 + 4 * (arch::smp::online_count() - 1);
     line(format_args!("boot_stacks {} count={}", if stacks_ok { "pass" } else { "fail" }, boot_stacks));
     resources("idle");
-    let case = CASE.load(Ordering::Relaxed);
-    if case == CASE_SELFTEST {
+    if case == CASE_SELFTEST || case == CASE_BOOT {
         per_thread_cost();
     }
     if let Some(crash) = crash_case() {
@@ -158,6 +178,8 @@ pub fn run() -> ! {
             if r.ok { "pass" } else { "fail" }, r.threads, arch::smp::online_count(), r.cpus_used, r.ops
         ));
         (r.ok as usize, 1)
+    } else if case == CASE_BOOT {
+        (0, 0)
     } else {
         // Tiden per test (monoton klocka): visar vilka tester som gör ett
         // fall långsamt, t.ex. med många kärnor i CI (DOS-035).
@@ -213,7 +235,11 @@ pub fn run() -> ! {
             }
         }
     });
+    #[cfg(feature = "selftest")]
     let faults_expected = crate::usertest::expected_user_faults();
+    // No user-mode self-tests in this kernel, so no faults are provoked.
+    #[cfg(not(feature = "selftest"))]
+    let faults_expected = 0;
     if user_faults != faults_expected {
         bad_events += 1;
         line(format_args!("bad_event USER_FAULT count={} expected={}", user_faults, faults_expected));

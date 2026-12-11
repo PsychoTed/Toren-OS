@@ -259,6 +259,7 @@ pub fn count_user_irq() {
     USER_IRQS.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(feature = "selftest")]
 pub fn user_irqs() -> u64 {
     USER_IRQS.load(Ordering::Relaxed)
 }

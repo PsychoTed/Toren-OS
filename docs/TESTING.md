@@ -17,9 +17,30 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Automated QEMU tests (`make test`)
 
-Same kernel as usual, no separate test kernel: the boot line `test=<case>` starts test mode
-(`kernel/src/test.rs`) instead of the shell. The tests themselves reside in `kernel/src/selftest.rs` and
-are shared with the shell's `selftest`, so what is tested automatically is exact what can be run manually.
+The boot line `test=<case>` starts test mode (`kernel/src/test.rs`) instead of the shell. The tests
+themselves reside in `kernel/src/selftest.rs` (and the modules they test) and are shared with the shell's
+`selftest`, so what is tested automatically is exactly what can be run manually on a self-test kernel.
+
+### Two kernels
+
+The self-tests are built in only with the cargo feature `selftest` (decided by John 2026-12-11, on the
+condition that everything stays tested just as rigorously). The release kernel, the one `make` puts on the
+ISO, has no test code: no self-tests, no user-mode test programs and no fault-injection setters (the checks
+those setters arm stay in both kernels, so the code paths are the same). That took ~108 KiB of test code out
+of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
+
+- **Self-test kernel** (`make iso-selftest`, `make run-selftest`; `--features selftest`, own target
+  directory `kernel/target/selftest`): every case below that is not `release-*` runs on it, exactly as before.
+- **Release kernel** (`make`): the `release-*` cases boot it with `test=boot` (boot stacks, idle
+  resources, cost per thread, leak and event checks, BIOS + UEFI, with and without protections), `test=json`
+  (every command with `--json`) and two crash cases (W^X, panic on several cores). The budget's sizes and
+  idle RAM are measured on it, since it is what ships. The shell's `selftest` says the tests are not built in.
+- **Guards.** Each kernel prints `TEST: build selftest=<0|1> tests=<n>` first of all (also in cases that
+  stop during boot), and `tests/run.sh` fails a case that ran on the wrong kernel. On the self-test kernel
+  `n` must equal `tests/selftests.txt` exactly, so a self-test cannot be lost to a wrong `cfg` without that
+  file changing in the same PR. A case that needs the self-tests (`selftest`, `parked`, `ap_alloc_fail`)
+  fails on a kernel without them (`error selftests_not_built`), never an empty pass.
+- `make check-arm` builds the aarch64 skeleton with and without the feature. Both kernels build without warnings.
 
 - The kernel writes machine-readable lines starting with `TEST: ` on the serial port and exits QEMU via
   the `isa-debug-exit` device (port 0xF4): QEMU code **33 = pass, 35 = fail**. Timeout, panic,
@@ -146,13 +167,14 @@ code. First time: 0.4 step 3 reached 256 KiB, and John decided soft 300, hard 38
 
 | Metric | What | Limits in 0.3 |
 |---|---|---|
-| `kernel_kib` | The kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB | soft 300, hard 384 (0.3: 230/256) |
+| `kernel_kib` | The release kernel's image in memory (the ELF segments, page-rounded). Not the file size, which contains debug info. 0.2.1: 336 KiB. Before 0.5 the self-tests were included | soft 300, hard 384 (0.3: 230/256) |
 | `text_kib`, `rodata_kib`, `data_kib`, `bss_kib` | Same per section: code, constants, initialized data, zeroed data | measured |
 | `ram_used_kib` | Physical memory taken by the kernel from the allocator at rest after boot (heap, page tables, stacks), 512 MiB RAM, one core. 0.2.1: 1,244 KiB | hard 1,370 |
 | `heap_kib` | The heap's size at rest (included in `ram_used_kib`) | measured |
 | `ram_per_cpu_kib` | Extra RAM per core: (4 cores − 1 core) / 3 | measured |
 | `ram_per_thread_b` | RAM per kernel thread, with 16 sleeping threads | measured |
-| `irq_latency` | Time from when the timer fires until the handler runs (average, maximum) | informational only |
+| `irq_latency` | Time from when the timer fires until the handler runs (average, maximum), self-test kernel | informational only |
+| `kernel_selftest_kib` | The self-test kernel's image (never shipped; see "Two kernels") | informational only |
 
 The value after the self-test is also logged (`when=after_selftest`). There it is visible that the heap grows to just over
 3 MiB during the test and does not return the memory: the heap never shrinks today. That is known and

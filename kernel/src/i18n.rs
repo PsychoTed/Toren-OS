@@ -338,6 +338,7 @@ messages! {
     Pass { en: "OK", sv: "OK" }
     Fail { en: "FAILED", sv: "MISSLYCKADES" }
     TestSummary { en: "tests passed", sv: "tester godkända" }
+    SelftestNotBuilt { en: "This kernel has no self-tests built in (a release build). They run in every test build: make test, or build with --features selftest.", sv: "Den här kärnan har inga självtester inbyggda (en release-byggnad). De körs i varje testbygge: make test, eller bygg med --features selftest." }
 
     FaultAlias { en: "(write through the HHDM alias of kernel code: physical W^X)", sv: "(skrivning via HHDM-aliaset till kärnkoden: fysisk W^X)" }
     FaultGuardStack { en: "Cause: stack guard page hit (stack overflow)", sv: "Orsak: stackens skyddssida (stackspill)" }

@@ -25,6 +25,9 @@
 pub mod addrspace;
 pub mod frame;
 pub mod heap;
+// No kernel user yet, only the self-tests: kept in the release kernel as an
+// interface (the linker drops it while nothing calls it).
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub mod jit;
 pub mod pool;
 pub mod slab;
@@ -196,6 +199,7 @@ static MAP_PHYS: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 static MAP_PHYS_FAIL_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Kör `f` med felinjektion i `map_phys` (se `MAP_PHYS_FAIL_AT`).
+#[cfg(feature = "selftest")]
 pub fn with_map_phys_failure<R>(at: u64, f: impl FnOnce() -> R) -> R {
     MAP_PHYS_FAIL_AT.store(at, Ordering::Relaxed);
     let r = f();

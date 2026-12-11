@@ -9,7 +9,7 @@
 # hard   above it: the test fails. Raised only by a deliberate decision,
 #        documented in the changelog. "-" = none (measurement only).
 #
-# kernel_kib         the kernel image in memory (ELF segments, page-rounded)
+# kernel_kib         the release kernel's image in memory (ELF segments, page-rounded)
 # text/rodata/data/bss_kib  the same per section, so growth shows where it is
 # ram_used_kib       physical memory the kernel has taken at idle after boot
 #                    (heap, page tables, stacks), 512 MiB RAM, one core
@@ -31,6 +31,10 @@
 # ring 3 and ABI v0; revised to soft 300, hard 384 KiB. Speed and safety come
 # before size; every increase is still justified in the changelog.
 # 0.4 (released 2026-12-10): kernel 316 / RAM 1304, "prev" below is 0.4.
+# 0.5 (decided by John 2026-12-11): the self-tests became the cargo feature
+# `selftest`. Everything here is measured on the release kernel (no test code,
+# the one that ships); the self-test kernel is measured for information only
+# (docs/TESTING.md, "Two kernels"). Limits unchanged.
 kernel_kib           316    300    384
 text_kib             181    -      -
 rodata_kib           72     -      -

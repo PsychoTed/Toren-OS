@@ -154,6 +154,7 @@ impl Drop for Endpoint {
 }
 
 /// Endpoints that exist right now (for leak checks).
+#[cfg(feature = "selftest")]
 pub fn live_endpoints() -> usize {
     LIVE_ENDPOINTS.load(Ordering::Relaxed)
 }
@@ -197,6 +198,7 @@ impl Budget {
         Budget { used: AtomicU32::new(0) }
     }
 
+    #[cfg(feature = "selftest")]
     pub fn used(&self) -> u32 {
         self.used.load(Ordering::Acquire)
     }
@@ -498,11 +500,13 @@ impl Table {
     }
 
     /// Nodes this process has created that still exist.
+    #[cfg(feature = "selftest")]
     pub fn budget_used(&self) -> u32 {
         self.budget.used()
     }
 
     /// Handles in use (including revoked ones not yet closed).
+    #[cfg(feature = "selftest")]
     pub fn handles(&self) -> usize {
         self.entries.lock().iter().filter(|e| e.used).count()
     }
@@ -884,22 +888,26 @@ fn revoke_below(i: u32, g: u32) -> usize {
 }
 
 /// Nodes in the arena right now (all processes).
+#[cfg(feature = "selftest")]
 pub fn live_nodes() -> usize {
     ARENA.lock().live
 }
 
 /// Chunks allocated right now.
+#[cfg(feature = "selftest")]
 pub fn chunks() -> usize {
     ARENA.lock().chunks.iter().filter(|c| c.is_some()).count()
 }
 
 // ---- Self-tests ----
 
+#[cfg(feature = "selftest")]
 fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
     let e = Endpoint::create().ok_or(()).map_err(|_| CapError::NoMemory)?;
     t.insert_root(Object::Endpoint(e), r, f)
 }
 
+#[cfg(feature = "selftest")]
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
@@ -912,6 +920,7 @@ fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
 /// reaches every descendant and only those, close moves children up, the
 /// depth limit and the budget hold and one table's budget never limits
 /// another, and everything is given back (nodes, endpoints, chunks).
+#[cfg(feature = "selftest")]
 pub fn test_caps() -> bool {
     use rights::*;
     let base = (live_nodes(), live_endpoints(), chunks());
@@ -1053,6 +1062,7 @@ pub fn test_caps() -> bool {
 
 /// Derivation from several CPUs while the root is revoked over and over:
 /// no lost or doubled node (counts and budgets add up), no deadlock.
+#[cfg(feature = "selftest")]
 pub fn test_caps_smp() -> bool {
     use alloc::vec::Vec;
     use core::sync::atomic::AtomicBool;

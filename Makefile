@@ -1,7 +1,10 @@
 # Toren OS – build and run
 #
-#   make          builds a bootable ISO (BIOS + UEFI)
+#   make          builds a bootable ISO (BIOS + UEFI) with the release kernel
+#                 (no self-tests built in, see docs/TESTING.md "Two kernels")
+#   make iso-selftest  the same with the self-tests built in (build/toren-x86_64-selftest.iso)
 #   make run      runs in QEMU with a window (BIOS)
+#   make run-selftest  the same with the self-tests built in
 #   make run-uefi runs in QEMU with UEFI firmware (OVMF)
 #   make run-serial  runs without a window, the terminal becomes the system console
 #   make check-arm   checks that the kernel compiles for aarch64
@@ -15,13 +18,17 @@
 ARCH       ?= x86_64
 TARGET     := $(ARCH)-unknown-none
 KERNEL     := kernel/target/$(TARGET)/release/kernel
+# The kernel with the cargo feature `selftest`, in its own target directory so
+# the two builds never overwrite each other.
+KERNEL_SELFTEST := kernel/target/selftest/$(TARGET)/release/kernel
 ISO        := build/toren-$(ARCH).iso
+ISO_SELFTEST := build/toren-$(ARCH)-selftest.iso
 LIMINE_DIR ?= vendor/limine
 LIMINE_TAG := v11.x-binary
 OVMF       ?= /usr/share/ovmf/OVMF.fd
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all kernel iso run run-uefi run-serial check-arm test metrics metrics-add \
+.PHONY: all kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
         changelog-check changelog-preview changelog-release clean
 
 all: iso
@@ -29,26 +36,40 @@ all: iso
 kernel:
 	cd kernel && cargo build --release --target $(TARGET)
 
+kernel-selftest:
+	cd kernel && cargo build --release --target $(TARGET) --features selftest --target-dir target/selftest
+
 $(LIMINE_DIR):
 	git clone --depth 1 -b $(LIMINE_TAG) https://github.com/limine-bootloader/limine.git $(LIMINE_DIR)
 
-iso: kernel $(LIMINE_DIR)
-	rm -rf build/iso_root
-	mkdir -p build/iso_root/boot/limine build/iso_root/EFI/BOOT
-	cp $(KERNEL) build/iso_root/boot/kernel
-	cp limine.conf build/iso_root/boot/limine/
+# make_iso <kernel> <iso root directory> <ISO file>
+define make_iso
+	rm -rf $(2)
+	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
+	cp $(1) $(2)/boot/kernel
+	cp limine.conf $(2)/boot/limine/
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
-	   $(LIMINE_DIR)/limine-uefi-cd.bin build/iso_root/boot/limine/
-	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI build/iso_root/EFI/BOOT/
+	   $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
+	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(2)/EFI/BOOT/
 	xorriso -as mkisofs -R -r -J \
 	   -b boot/limine/limine-bios-cd.bin -no-emul-boot -boot-load-size 4 -boot-info-table \
 	   -hfsplus -apm-block-size 2048 \
 	   --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
-	   --protective-msdos-label build/iso_root -o $(ISO) 2>/dev/null
-	@echo "Done: $(ISO)"
+	   --protective-msdos-label $(2) -o $(3) 2>/dev/null
+	@echo "Done: $(3)"
+endef
+
+iso: kernel $(LIMINE_DIR)
+	$(call make_iso,$(KERNEL),build/iso_root,$(ISO))
+
+iso-selftest: kernel-selftest $(LIMINE_DIR)
+	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST))
 
 run: iso
 	qemu-system-x86_64 $(QEMU_FLAGS) -serial stdio
+
+run-selftest: iso-selftest
+	qemu-system-x86_64 -M q35 -cpu max -m 512M -cdrom $(ISO_SELFTEST) -no-reboot -serial stdio
 
 run-uefi: iso
 	qemu-system-x86_64 $(QEMU_FLAGS) -bios $(OVMF) -serial stdio
@@ -58,9 +79,11 @@ run-serial: iso
 
 check-arm:
 	cd kernel && cargo build --release --target aarch64-unknown-none
+	cd kernel && cargo build --release --target aarch64-unknown-none --features selftest --target-dir target/selftest
 
-# The tests rebuild the ISO and check that the aarch64 skeleton compiles.
-test: iso check-arm
+# The tests build both kernels (release and with self-tests), check that the
+# aarch64 skeleton compiles with and without them, and boot both in QEMU.
+test: iso iso-selftest check-arm
 	tests/compile_fail.sh
 	OVMF=$(OVMF) tests/run.sh
 

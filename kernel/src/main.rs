@@ -38,6 +38,7 @@ mod sync;
 mod syscall;
 mod test;
 mod time;
+#[cfg(feature = "selftest")]
 mod usertest;
 
 use console::Color;

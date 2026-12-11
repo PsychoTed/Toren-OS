@@ -1,5 +1,5 @@
 # Automated tests on every push and pull request (docs/TESTING.md).
-# Runs `make test`: builds the kernel and the ISO, checks the aarch64 skeleton
+# Runs `make test`: builds both kernels (release + self-tests) and the ISO, checks the aarch64 skeleton
 # and boots the test cases in QEMU (BIOS + UEFI). Without KVM (TCG), as locally.
 name: test
 

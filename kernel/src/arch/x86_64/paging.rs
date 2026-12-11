@@ -146,6 +146,7 @@ fn leaf_bits(f: MapFlags, huge: bool) -> u64 {
 static FAIL_USER_TABLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Låt nästa mellantabell i en användarrymd misslyckas (självtest).
+#[cfg(feature = "selftest")]
 pub fn fail_next_user_table(on: bool) {
     FAIL_USER_TABLE.store(on, Ordering::SeqCst);
 }
@@ -320,6 +321,7 @@ pub fn decode(e: u64) -> MapFlags {
 }
 
 /// Är sidan på adressen skrivbar/körbar? (för självtest och felmeddelanden)
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub fn page_rights(virt: u64) -> Option<(bool, bool)> {
     translate(virt).map(|(_, e)| (e & W != 0, e & NX == 0))
 }

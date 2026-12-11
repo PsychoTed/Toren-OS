@@ -221,6 +221,7 @@ impl Pending {
         }
     }
 
+    #[cfg(feature = "selftest")]
     pub fn len(&self) -> usize {
         self.calls.lock().iter().filter(|c| c.is_some()).count()
     }
@@ -526,6 +527,7 @@ pub struct Notification {
 static LIVE_NOTIFICATIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Notifications that exist right now (for leak checks).
+#[cfg(feature = "selftest")]
 pub fn live_notifications() -> usize {
     LIVE_NOTIFICATIONS.load(Ordering::Relaxed)
 }
@@ -655,6 +657,7 @@ pub fn wait(t: &Table, h: u32, deadline: Deadline, killed: &dyn Fn() -> bool) ->
 /// Wait for a notification and check that signals from several cores are
 /// never lost: each worker sets its own bit once per round and waits until
 /// the round is over; the waiter collects bits until it has all of them.
+#[cfg(feature = "selftest")]
 pub fn test_notify() -> bool {
     use cap::flags::TRANSFERABLE;
     use rights::*;
@@ -736,12 +739,15 @@ pub fn test_notify() -> bool {
     ok & crate::sched::wait_threads(threads, 3000)
 }
 
+#[cfg(feature = "selftest")]
 const ROUNDS: u64 = 200;
+#[cfg(feature = "selftest")]
 static ROUND: AtomicU64 = AtomicU64::new(0);
 
 // ---- Self-tests ----
 
 /// Move capability `h` of table `from` into table `to` (as IPC would).
+#[cfg(feature = "selftest")]
 fn hand_over(from: &Table, h: u32, to: &Table) -> Option<u32> {
     let slots = to.reserve(1).ok()?;
     let caps = from.detach(&[h]).ok()?;
@@ -749,6 +755,7 @@ fn hand_over(from: &Table, h: u32, to: &Table) -> Option<u32> {
     (n == 1).then_some(handles[0])
 }
 
+#[cfg(feature = "selftest")]
 fn after_ms(ms: u64) -> Deadline {
     Deadline::from_ns(crate::arch::monotonic_ns() + ms * 1_000_000)
 }
@@ -757,6 +764,7 @@ fn after_ms(ms: u64) -> Deadline {
 /// misuse, echo, capability transfer (move, revoked in flight, without
 /// `GRANT`, not transferable), too long messages and replies, timeouts,
 /// abandoned calls, `PEER_DEAD` both ways, and nothing left behind.
+#[cfg(feature = "selftest")]
 pub fn test_ipc() -> bool {
     use cap::flags::TRANSFERABLE;
     use rights::*;
@@ -881,11 +889,13 @@ pub fn test_ipc() -> bool {
 }
 
 /// Did the last `spawn_caller` thread get what it expected?
+#[cfg(feature = "selftest")]
 static ABANDONED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// A kernel thread that makes one call on `c` (with `cap`, waiting `ms` or
 /// forever) and records whether the status was `expect` (0 = success).
 /// One closure type for every such thread keeps the test small.
+#[cfg(feature = "selftest")]
 fn spawn_caller(tc: &TryArc<Table>, c: u32, data: &'static [u8], cap: Option<u32>, ms: Option<u64>, expect: u64) -> Result<u64, crate::sched::SpawnError> {
     let tc = tc.clone();
     ABANDONED.store(false, Ordering::Release);
