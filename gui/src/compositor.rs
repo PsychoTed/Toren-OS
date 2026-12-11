@@ -45,6 +45,7 @@ pub struct Desktop {
     surface_size: Size,
     title_height: usize,
     positions: [Point; 2],
+    attached: [bool; 2],
     front: SurfaceId,
     focus: Option<SurfaceId>,
     pressed: Option<SurfaceId>,
@@ -63,6 +64,7 @@ impl Desktop {
             surface_size,
             title_height: 0,
             positions,
+            attached: [true; 2],
             front: SurfaceId::Second,
             focus: Some(SurfaceId::Second),
             pressed: None,
@@ -86,6 +88,40 @@ impl Desktop {
         self.focus
     }
 
+    pub fn is_attached(&self, id: SurfaceId) -> bool {
+        self.attached[id.index()]
+    }
+
+    /// Remove the surface and cancel any input held on its behalf.
+    pub fn detach(&mut self, id: SurfaceId) {
+        self.attached[id.index()] = false;
+        if self.pressed == Some(id) {
+            self.pressed = None;
+        }
+        if self.drag.is_some_and(|hit| hit.surface == id) {
+            self.drag = None;
+        }
+        if self.front == id && self.is_attached(id.other()) {
+            self.front = id.other();
+        }
+        if self.focus == Some(id) {
+            self.focus = self.is_attached(id.other()).then_some(id.other());
+        }
+    }
+
+    /// Open a vacant slot in front. An ongoing gesture is canceled so its
+    /// release cannot be delivered to a newly attached client.
+    pub fn attach(&mut self, id: SurfaceId, position: Point) {
+        if self.is_attached(id) {
+            return;
+        }
+        self.cancel_pointer();
+        self.attached[id.index()] = true;
+        self.move_surface(id, position);
+        self.front = id;
+        self.focus = Some(id);
+    }
+
     pub fn position(&self, id: SurfaceId) -> Point {
         self.positions[id.index()]
     }
@@ -95,6 +131,9 @@ impl Desktop {
     }
 
     fn window_hit(&self, id: SurfaceId, point: Point) -> Option<Hit> {
+        if !self.is_attached(id) {
+            return None;
+        }
         let local = |absolute: i32, origin: i32, extent| {
             let value = usize::try_from(i64::from(absolute) - i64::from(origin)).ok()?;
             (value < extent).then_some(value)
@@ -216,9 +255,10 @@ impl Desktop {
         background: [u8; 3],
     ) -> Result<(), Error> {
         if output.len() != self.viewport.pixel_count()?
-            || surfaces
-                .iter()
-                .any(|pixels| pixels.len() != self.surface_size.width * self.surface_size.height)
+            || surfaces.iter().enumerate().any(|(slot, pixels)| {
+                self.attached[slot]
+                    && pixels.len() != self.surface_size.width * self.surface_size.height
+            })
         {
             return Err(Error::InvalidSize);
         }
@@ -226,6 +266,9 @@ impl Desktop {
         let [r, g, b] = background;
         output.fill([r, g, b, 255]);
         for id in [self.front.other(), self.front] {
+            if !self.is_attached(id) {
+                continue;
+            }
             let position = self.position(id);
             let x = i64::from(position.x);
             let y = i64::from(position.y);

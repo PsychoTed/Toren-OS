@@ -87,3 +87,8 @@ Both apps are local simulations in one SDL window. The compositor owns
 placement, clipping, stacking and input routing. The two apps supply pixel
 buffers using the existing toolkit. This example exercises composition
 before the Toren userspace process and IPC integration.
+
+In the desktop example, F2 toggles app 1 and F3 toggles app 2. Closing the
+focused app hands focus to the remaining app. Reopening creates a fresh
+client and brings its surface to the front. These shortcuts simulate the
+surface lifecycle of connecting and disconnecting clients.

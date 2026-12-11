@@ -150,3 +150,47 @@ fn title_bar_overlays_the_app_below_and_consumes_pointer_input() {
     assert_eq!(desktop.position(SurfaceId::Second), overlap);
     assert_eq!(desktop.pointer_up(content), Some(hit));
 }
+
+#[test]
+fn detaching_a_focused_app_removes_its_pixels_and_cancels_its_click() {
+    let mut desktop = desktop();
+    let overlap = Point { x: 1, y: 1 };
+    assert_eq!(
+        desktop.pointer_down(overlap).unwrap().surface,
+        SurfaceId::Second
+    );
+    desktop.detach(SurfaceId::Second);
+    assert_eq!(desktop.focused(), Some(SurfaceId::First));
+    assert_eq!(desktop.pointer_up(overlap), None);
+    assert_eq!(desktop.hit_test(overlap).unwrap().surface, SurfaceId::First);
+
+    let mut pixels = [BG; 9];
+    desktop
+        .compose(&mut pixels, [&[RED; 4], &[]], [0; 3])
+        .unwrap();
+    assert_eq!(pixels, [RED, RED, BG, RED, RED, BG, BG, BG, BG]);
+
+    desktop.detach(SurfaceId::First);
+    assert_eq!(desktop.focused(), None);
+    desktop.compose(&mut pixels, [&[], &[]], [0; 3]).unwrap();
+    assert_eq!(pixels, [BG; 9]);
+    desktop.attach(SurfaceId::Second, overlap);
+    assert_eq!(desktop.focused(), Some(SurfaceId::Second));
+    assert_eq!(desktop.pointer_up(overlap), None);
+    assert_eq!(
+        desktop.pointer_down(overlap).unwrap().surface,
+        SurfaceId::Second
+    );
+}
+
+#[test]
+fn detaching_during_title_drag_does_not_move_the_replacement() {
+    let mut desktop = desktop().with_title_bar(1).unwrap();
+    let title = Point { x: 1, y: 1 };
+    assert_eq!(desktop.pointer_down(title), None);
+    desktop.detach(SurfaceId::Second);
+    desktop.attach(SurfaceId::Second, title);
+    desktop.drag_to(Point { x: 2, y: 2 });
+    assert_eq!(desktop.pointer_up(Point { x: 2, y: 2 }), None);
+    assert_eq!(desktop.position(SurfaceId::Second), title);
+}
