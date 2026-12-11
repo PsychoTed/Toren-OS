@@ -197,13 +197,13 @@ pub fn run() -> ! {
     let mut ipc_ok = true;
     #[cfg(feature = "selftest")]
     if case == CASE_SELFTEST {
-        let same = crate::usertest::ipc_roundtrip_ns(0, 0);
-        let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_ns(0, 1).map(Some) } else { Some(None) };
+        let same = crate::usertest::ipc_roundtrip_us(0, 0);
+        let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
         crate::sched::sleep_ms(20);
         match (same, cross) {
-            (Some(s), Some(c)) => match c {
-                Some(c) => line(format_args!("ipc_roundtrip_ns same_cpu={} cross_cpu={} calls=1000", s, c)),
-                None => line(format_args!("ipc_roundtrip_ns same_cpu={} calls=1000", s)),
+            (Some((sm, sb)), Some(c)) => match c {
+                Some((cm, cb)) => line(format_args!("ipc_roundtrip_us same_mean={} same_best={} cross_mean={} cross_best={} calls=1000", sm, sb, cm, cb)),
+                None => line(format_args!("ipc_roundtrip_us same_mean={} same_best={} calls=1000", sm, sb)),
             },
             _ => {
                 line(format_args!("ipc_roundtrip fail same_cpu={:?} cross_cpu={:?}", same, cross));

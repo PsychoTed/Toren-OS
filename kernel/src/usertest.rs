@@ -677,10 +677,11 @@ pub fn test_user_ipc() -> bool {
 }
 
 // ipcbench (0.5 step 5): the client half of a round-trip measurement against
-// `ipcsrv` above. 1000 calls of 8 bytes, timed with `clock_get` around the
-// loop; then "q" ends the server. Exits with the mean round trip in ns
-// (call + receive + reply + return to the caller, two address-space
-// switches), or 0xFFFFFFFF if any call failed.
+// `ipcsrv` above. 1000 calls of 8 bytes in 5 batches of 200, each timed with
+// `clock_get`; then "q" ends the server. A round trip is call + receive +
+// reply + return to the caller (two address-space switches). Exits with the
+// mean over all calls and the fastest batch's mean, in µs (see
+// `ipc_roundtrip_us`), or 0xFFFFFFFF if any call failed.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
@@ -689,19 +690,28 @@ core::arch::global_asm!(
     "mov r12, rdi",
     "mov eax, 4", "mov edi, 0x10000000", "mov esi, 4096", "mov edx, 1", "syscall", "test rax, rax", "jnz 7f",
     "mov rax, 0x10000100", "mov [0x10000000], rax", "mov dword ptr [0x1000000c], 64",
+    // r13 = calls made, r14 = fastest batch (ns), r15 = all batches (ns),
+    // ebp = batch. Only rbx, rbp and r12-r15 survive a syscall.
+    "xor r13d, r13d", "mov r14, -1", "xor r15d, r15d", "xor ebp, ebp",
+    "3:",
+    "lea rax, [r13 + 200]", "mov [0x10000200], rax",
     "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "mov rbx, rdx",
-    "xor r13d, r13d",
     "2:",
     "mov dword ptr [0x10000008], 8", "mov [0x10000100], r13",
     "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
     "lea rax, [r13 + 1]", "cmp [0x10000100], rax", "jne 7f",
-    "inc r13d", "cmp r13d, 1000", "jb 2b",
-    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "sub rdx, rbx", "mov rbx, rdx",
+    "inc r13", "cmp r13, [0x10000200]", "jb 2b",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "sub rdx, rbx",
+    "add r15, rdx", "cmp rdx, r14", "cmovb r14, rdx",
+    "inc ebp", "cmp ebp, 5", "jb 3b",
     // "q": the server ends with the call open, so this call gets PEER_DEAD.
     "mov dword ptr [0x10000008], 1", "mov byte ptr [0x10000100], 0x71",
     "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
-    "mov rax, rbx", "xor edx, edx", "mov ecx, 1000", "div rcx",
-    "mov ecx, 0xFFFFFFFE", "cmp rax, rcx", "cmova rax, rcx",
+    // Exit code: mean µs per call (all 1000) << 16 | fastest batch's mean
+    // µs per call, each at most 0xFFFE.
+    "mov rax, r15", "xor edx, edx", "mov ecx, 1000000", "div rcx", "mov ecx, 0xFFFE", "cmp rax, rcx", "cmova rax, rcx", "mov rbx, rax",
+    "mov rax, r14", "xor edx, edx", "mov ecx, 200000", "div rcx", "mov ecx, 0xFFFE", "cmp rax, rcx", "cmova rax, rcx",
+    "shl rbx, 16", "or rax, rbx",
     "mov edi, eax", "mov eax, 1", "syscall", "ud2",
     "7:", "mov edi, 0xFFFFFFFF", "mov eax, 1", "syscall", "ud2",
     ".global toren_ut_ipcbench_end",
@@ -715,12 +725,14 @@ unsafe extern "C" {
     static toren_ut_ipcbench_end: u8;
 }
 
-/// Mean IPC round trip between two user processes, in ns: the server on
-/// `server_cpu`, the client on `client_cpu` (0.5 step 5, measurement only).
-/// `None` if a call failed, a process did not end as expected, or it took
-/// longer than 10 s.
+/// IPC round trip between two user processes, in µs per call: (mean over
+/// 1000 calls, mean of the fastest batch of 200). The fastest batch filters
+/// out time the host takes the virtual CPUs away (parallel QEMU instances
+/// under TCG); the mean includes it. Server on `server_cpu`, client on
+/// `client_cpu` (0.5 step 5, measurement only). `None` if a call failed, a
+/// process did not end as expected, or it took longer than 10 s.
 #[cfg(target_arch = "x86_64")]
-pub fn ipc_roundtrip_ns(server_cpu: usize, client_cpu: usize) -> Option<u32> {
+pub fn ipc_roundtrip_us(server_cpu: usize, client_cpu: usize) -> Option<(u32, u32)> {
     use crate::cap::{Endpoint, Object, rights};
     let ep = Endpoint::create()?;
     let seg = |code: &'static [u8]| Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
@@ -745,13 +757,13 @@ pub fn ipc_roundtrip_ns(server_cpu: usize, client_cpu: usize) -> Option<u32> {
         return None;
     };
     match (c.wait(10_000), s.wait(10_000)) {
-        (Some(ExitStatus::Exited(ns)), Some(ExitStatus::Exited(42))) if ns != u32::MAX => Some(ns),
+        (Some(ExitStatus::Exited(v)), Some(ExitStatus::Exited(42))) if v != u32::MAX => Some((v >> 16, v & 0xFFFF)),
         _ => None,
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn ipc_roundtrip_ns(_: usize, _: usize) -> Option<u32> {
+pub fn ipc_roundtrip_us(_: usize, _: usize) -> Option<(u32, u32)> {
     None
 }
 

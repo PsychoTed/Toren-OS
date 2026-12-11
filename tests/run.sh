@@ -216,8 +216,10 @@ heap_kib=$(m heap_kib)
 ram_per_cpu_kib=$(m ram_per_cpu_kib)
 per_thread_bytes=$(m ram_per_thread_b)
 kernel_selftest_kib=$(m kernel_selftest_kib)
-ipc_same=$(m ipc_same_cpu_ns)
-ipc_cross=$(m ipc_cross_cpu_ns)
+ipc_same=$(m ipc_same_best_us)
+ipc_same_mean=$(m ipc_same_mean_us)
+ipc_cross=$(m ipc_cross_best_us)
+ipc_cross_mean=$(m ipc_cross_mean_us)
 lat_avg=$(m irq_latency_avg)
 lat_max=$(m irq_latency_max)
 
@@ -258,7 +260,8 @@ check_budget ram_per_thread_b "$per_thread_bytes" B
 [ -n "$kernel_selftest_kib" ] && printf '  %-18s %7s KiB   self-test kernel, information only\n' "kernel_selftest" "$kernel_selftest_kib"
 # Information only, no limit: TCG (QEMU without KVM) gives noisy timings.
 if [ -n "$ipc_same" ]; then
-    printf '  %-18s %7s µs (same core), %s µs (across cores), mean of 1000, information only\n' "ipc_roundtrip" "$((ipc_same / 1000))" "$(( ${ipc_cross:-0} / 1000 ))"
+    printf '  %-18s %7s µs (same core, mean %s), %s µs (across cores, mean %s); fastest batch of 200, information only\n' \
+        "ipc_roundtrip" "$ipc_same" "$ipc_same_mean" "${ipc_cross:--}" "${ipc_cross_mean:--}"
 fi
 if [ -n "$lat_avg" ]; then
     printf '  %-18s %7s µs (mean), %s µs (max), information only\n' "irq_latency" "$lat_avg" "$lat_max"
