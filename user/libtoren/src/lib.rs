@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+#![no_std]
+
+mod ipc;
+pub mod startup;
+mod sys;
+pub mod wire;
+
+pub use ipc::{Endpoint, Message, Notification, ReplyToken};
+pub use sys::{enter, mem_map, mem_unmap, thread_create, thread_exit, thread_set_base};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    InvalidHandle = 1,
+    CapDenied = 2,
+    CapRevoked = 3,
+    NoMemory = 4,
+    InvalidArgument = 5,
+    WouldBlock = 6,
+    TimedOut = 7,
+    PeerDead = 8,
+    NotSupported = 9,
+    WxViolation = 10,
+    Unknown(u32),
+}
+
+impl Error {
+    pub fn from_status(status: u64, value: u64) -> Result<u64, Self> {
+        Err(match status {
+            0 => return Ok(value),
+            1 => Self::InvalidHandle,
+            2 => Self::CapDenied,
+            3 => Self::CapRevoked,
+            4 => Self::NoMemory,
+            5 => Self::InvalidArgument,
+            6 => Self::WouldBlock,
+            7 => Self::TimedOut,
+            8 => Self::PeerDead,
+            9 => Self::NotSupported,
+            10 => Self::WxViolation,
+            _ => Self::Unknown(u32::try_from(status).unwrap_or(u32::MAX)),
+        })
+    }
+}
+
+pub mod rights {
+    pub const READ: u32 = 1;
+    pub const WRITE: u32 = 2;
+    pub const EXECUTE: u32 = 4;
+    pub const MAP: u32 = 8;
+    pub const GRANT: u32 = 16;
+    pub const REVOKE: u32 = 32;
+    pub const SEND: u32 = 64;
+    pub const RECEIVE: u32 = 128;
+}
+
+pub mod flags {
+    pub const TRANSFERABLE: u32 = 1;
+    pub const ONCE: u32 = 2;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Handle(u32);
+
+impl Handle {
+    pub fn from_raw(value: u32) -> Result<Self, Error> {
+        if (1..=255).contains(&(value & 0xffff)) {
+            Ok(Self(value))
+        } else {
+            Err(Error::InvalidHandle)
+        }
+    }
+
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub fn derive(self, rights: u32, flags: u32) -> Result<OwnedHandle, Error> {
+        OwnedHandle::from_result(call(
+            10,
+            [self.0.into(), rights.into(), flags.into(), 0, 0, 0],
+        ))
+    }
+
+    pub fn revoke(self) -> Result<u64, Error> {
+        call(11, [self.0.into(), 0, 0, 0, 0, 0])
+    }
+
+    pub fn close(self) -> Result<(), Error> {
+        call(12, [self.0.into(), 0, 0, 0, 0, 0]).map(|_| ())
+    }
+
+    pub fn info(self) -> Result<CapabilityInfo, Error> {
+        let value = call(13, [self.0.into(), 0, 0, 0, 0, 0])?;
+        Ok(CapabilityInfo {
+            rights: value as u32,
+            flags: (value >> 32) as u8,
+            kind: (value >> 40) as u8,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CapabilityInfo {
+    pub rights: u32,
+    pub flags: u8,
+    pub kind: u8,
+}
+
+/// Closes this handle on drop. A successful IPC move invalidates the old
+/// generation, so cleanup of a donated handle cannot close a replacement.
+pub struct OwnedHandle(Handle);
+
+impl OwnedHandle {
+    pub fn from_result(result: Result<u64, Error>) -> Result<Self, Error> {
+        let value = u32::try_from(result?).map_err(|_| Error::InvalidHandle)?;
+        Ok(Self(Handle::from_raw(value)?))
+    }
+
+    pub const fn handle(&self) -> Handle {
+        self.0
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = self.0.close();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Deadline {
+    Now,
+    Never,
+    At(u64),
+}
+
+impl Deadline {
+    fn encode(self) -> Result<u64, Error> {
+        match self {
+            Self::Now => Ok(0),
+            Self::Never => Ok(u64::MAX),
+            Self::At(value) if value != 0 && value != u64::MAX => Ok(value),
+            Self::At(_) => Err(Error::InvalidArgument),
+        }
+    }
+}
+
+fn call(number: u64, args: [u64; 6]) -> Result<u64, Error> {
+    sys::invoke(number, args)
+}
+
+pub fn abi_version() -> Result<u64, Error> {
+    call(0, [0; 6])
+}
+
+pub fn exit(code: u32) -> ! {
+    let _ = call(1, [code.into(), 0, 0, 0, 0, 0]);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn yield_now() -> Result<(), Error> {
+    call(2, [0; 6]).map(|_| ())
+}
+
+pub fn debug_write(text: &str) -> Result<u64, Error> {
+    call(3, [text.as_ptr() as u64, text.len() as u64, 0, 0, 0, 0])
+}
+
+pub fn clock_get() -> Result<u64, Error> {
+    call(7, [0; 6])
+}
