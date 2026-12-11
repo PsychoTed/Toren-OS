@@ -35,7 +35,7 @@ OVMF       ?= /usr/share/ovmf/OVMF.fd
 # user/ workspace (user/target). The workspace has no .cargo/config, so the
 # static-executable flags are given here.
 USER_PROGRAMS := elftest
-USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client
+USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client
 USER_TARGET := x86_64-unknown-none
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
