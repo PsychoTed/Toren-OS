@@ -1,6 +1,6 @@
 # TFS disk format v0
 
-Status: **draft, not frozen** (format version 0.13). Describes exact what `tfs/src/format/`
+Status: **draft, not frozen** (format version 0.14). Describes exact what `tfs/src/format/`
 encodes and decodes today. Code and this document are changed in the same commit, and the tests in
 `tfs/tests/format.rs` lock every field position against the tables below. The design and rationales
 are stated in [TFS.md](TFS.md), the cryptography in [CRYPTO.md](CRYPTO.md).
@@ -9,7 +9,7 @@ Why a dedicated document: invariant D3 in [SECURITY\_MODEL.md](SECURITY_MODEL.md
 format that `tfs-recovery` and others can read without Toren OS. TFS.md explains *why*, this
 document states *exact how* bytes are laid out, and becomes the frozen specification for v1.
 
-**What exists in v0.13:** label, superblock, block pointer, the order for creating, mounting
+**What exists in v0.14:** label, superblock, block pointer, the order for creating, mounting
 and committing, tree nodes with values in the leaf or in data blocks, subtrees, volumes, files, directories,
 snapshots, space accounting, block encryption, key slots with the master key and key table, and rules for
 free space, with fields for compression from the start. **Not yet:** superblock MAC, compression, key slots
@@ -308,7 +308,8 @@ a damaged volume (`InvalidVolume`); other volumes are unaffected.
 |0|1|`version`|1|
 |1|1|`name\_policy`|0 = names compared byte for byte (see "Directories")|
 |2|1|`name\_len`|1–255, and the record is exactly `64 + name\_len` bytes|
-|3|5|reserved|0|
+|3|1|`flags`|bit 0 = system volume, bit 1 = encryption off (v0.14); both together, or any other bit, is invalid|
+|4|4|reserved|0|
 |8|16|`uuid`|The volume's UUID|
 |24|32|`salt`|Secret name-hash salt, random when the volume is created|
 |56|8|reserved|0|
@@ -584,7 +585,11 @@ Format v0.10, `enc\_alg` = 1 (AES-256-GCM-SIV, RFC 8452). Construction and reaso
   confidentiality: names and contents are readable on the disk). Its root pointer sits in an
   authenticated leaf and every block below it carries a full 256-bit BLAKE3 checksum, so a change
   made offline is still found, as damage. Which volumes may turn encryption off is the file
-  system's rule: never the system volume (John, 2026-12-11).
+  system's rule: never the system volume (John, 2026-12-11). The volume record's `flags` say so
+  (v0.14): a volume with encryption off writes unencrypted after every remount, and a record
+  marking the system volume with encryption off is invalid.
+* **Keys per volume** (v0.14): in a pool with key slots, each encrypted volume gets its own key
+  generation (owner = volume number) when it is created; its snapshots share it.
 * **What is sealed:** the block's stored bytes (`psize`), in place, so the stored size does not
   change. The 16-byte tag goes in `tag`. `cksum` is computed over the sealed bytes.
 * **Subkey:** `HKDF-SHA-384(salt = salt, ikm = key[key\_gen], info = "TFS-block-v1" ‖ pool UUID)`,
@@ -689,6 +694,7 @@ the microkernel's design run in user mode, where SIMD exists, so this applies on
 |0.10|Encryption: `enc\_alg` 1 = AES-256-GCM-SIV, feature `INCOMPAT\_ENCRYPTION`, `key\_gen` unique per pool and never 0 when encrypted, subkey, nonce and associated data defined (crypto step 1)|
 |0.11|Block checksums: `cksum\_alg` 2 = BLAKE3 for all new blocks (256 bits in `cksum` + `tag` when unencrypted, 128 when encrypted); SHA-384 (1) stays readable; label and superblock keep SHA-384. A copy whose checksum is right but whose tag is not counts as bad and the other copy is tried|
 |0.12|Volumes with encryption off: in an encrypted pool, a subtree root held by an encrypted leaf may be unencrypted; every other child follows its parent's encryption (crypto step 2)|
+|0.14|Volume record `flags`: system volume and encryption off; a volume gets its own key generation in pools with key slots (crypto step 4)|
 |0.13|Key area in the key slot regions: 8 slots wrapping a random master key (recovery key, key file, Argon2id password), a key table of generations sealed under the master key; a pool with a key area is encrypted (crypto step 3)|
 
 

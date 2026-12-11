@@ -186,7 +186,8 @@ images) may be written unencrypted, as long as it stays simple. Never the system
 system files could be changed offline. What it means: no confidentiality for that volume's names and
 contents; integrity remains, since its blocks hang off the authenticated pool tree by full 256-bit
 BLAKE3 checksums, so an offline change is found as damage, never returned. Its name and policy stay
-in the encrypted volume record. The gain is small on hardware with AES instructions (the checksum,
+in the encrypted volume record, with a flag that keeps it so after every remount (format v0.14);
+the record of the system volume can never carry that flag. The gain is small on hardware with AES instructions (the checksum,
 not the cipher, sets the speed), larger without them (about 80-90 MB/s per core for AES in software).
 * **Key hierarchy:** see [CRYPTO.md](CRYPTO.md). Changing password re-wraps a key, not the disk.
 * **Key slots (format v0.13, layout in TFS\_FORMAT.md "Key area").** The key area sits outside the
@@ -372,8 +373,8 @@ uses, because the allocator is rebuilt by walking all trees and their child poin
 nodes. A volume that stays locked while the pool is mounted (Vault Lock, CRYPTO.md) therefore needs
 its used blocks recorded somewhere readable with the pool key alone (for example a per-volume
 extent list) before it can be built. (b) Where keys come from: key slots, the master key and the
-key table exist since format v0.13 ("Other security", "Key slots"); wiring them into `Fs` (the system
-volume never unencrypted, a key generation per volume) is the next step. Requirement (John, 2026-12-11): no classical asymmetric
+key table exist since format v0.13 ("Other security", "Key slots"), and `Fs` uses them since
+v0.14 (a key generation per volume, the system volume never unencrypted). Requirement (John, 2026-12-11): no classical asymmetric
 cryptography (RSA, ECC) protects a key slot; any asymmetric wrapping (TPM, network unlock, backup)
 uses ML-KEM (CNSA 2.0); password slots use a memory-hard KDF (Argon2id). **Requirement (external
 review, 2026-12-11):** a disk image bypasses login lockouts and delays, and Argon2id only makes each

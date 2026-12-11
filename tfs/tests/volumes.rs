@@ -53,12 +53,16 @@ fn create_list_remove_volumes() {
                 name: b"home".to_vec(),
                 uuid: uuid(1),
                 name_policy: NAME_POLICY_BYTES,
+                system: false,
+                encryption_off: false,
             },
             VolumeInfo {
                 id: b,
                 name: b"system".to_vec(),
                 uuid: uuid(2),
                 name_policy: NAME_POLICY_BYTES,
+                system: false,
+                encryption_off: false,
             },
         ]
     );
