@@ -34,3 +34,14 @@ the same operation.
 
 If the caller offers less than 20 bytes for a failed request, the server
 returns an empty reply. Received capabilities are closed after each request.
+
+The native GUI IPC demo attaches one memory-object capability to `Submit` in
+IPC slot zero. It transfers only READ and MAP. The server maps the object
+read-only and copies each row to private scratch memory for verification.
+It unmaps before replying with `Released`, after which the client overwrites
+and resubmits the same object. The demo has no display backend.
+
+`gui-control-pixels.rs` contains the demo's audited raw pixel access. Both
+single-threaded executables reserve a fixed 16 MiB virtual address arena for
+it. Pixel access uses raw volatile byte operations on the OS mapping and
+never forms Rust references to the shared bytes.

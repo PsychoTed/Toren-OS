@@ -6,11 +6,18 @@
 fn main() {}
 
 #[cfg(target_os = "none")]
+#[path = "../../gui-control-pixels.rs"]
+mod pixels;
+
+#[cfg(target_os = "none")]
 mod target {
-    use libtoren::{Deadline, Endpoint, Message, clock_get, debug_write, startup::Startup};
+    use super::pixels::{DAMAGE, PAGES, Pixels};
+    use libtoren::{
+        Deadline, Endpoint, Message, clock_get, debug_write, flags, mem_create, rights,
+        startup::Startup,
+    };
     use toren_gui_proto::{
-        ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
-        Rejection,
+        ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, MAX_ENCODED, Rejection,
     };
 
     libtoren::entry!(run);
@@ -112,15 +119,68 @@ mod target {
             ClientEvent::Submit {
                 frame: 1,
                 buffer: 1,
-                damage: Damage {
-                    x: 0,
-                    y: 0,
-                    width: 192,
-                    height: 80,
-                },
+                damage: DAMAGE,
             },
             CompositorEvent::Rejected(Rejection::PixelTransportUnavailable),
-            "pixel transport",
-        )
+            "missing pixel capability",
+        )?;
+        let memory = mem_create(PAGES).map_err(|_| "create pixel object")?;
+        // SAFETY: The static, single-threaded demo reserves the fixed pixel
+        // arena (separate from its ELF and stack) for this mapping only.
+        let mut pixels =
+            unsafe { Pixels::map(memory.handle(), true) }.map_err(|_| "map client pixels")?;
+        let extra_rights = memory
+            .handle()
+            .derive(
+                rights::READ | rights::WRITE | rights::MAP,
+                flags::TRANSFERABLE,
+            )
+            .map_err(|_| "derive writable pixel capability")?;
+        let submission = ClientMessage {
+            generation: 0,
+            event: ClientEvent::Submit {
+                frame: 1,
+                buffer: 1,
+                damage: DAMAGE,
+            },
+        };
+        if exchange(
+            endpoint,
+            |out| submission.write_shared_submit(out, extra_rights.handle()),
+            "reject writable pixel capability",
+        )? != CompositorEvent::Rejected(Rejection::Malformed)
+        {
+            return Err("accepted writable pixel capability");
+        }
+        for frame in 1..=2 {
+            pixels.fill(frame).map_err(|_| "fill client pixels")?;
+            let submission = ClientMessage {
+                generation: 0,
+                event: ClientEvent::Submit {
+                    frame,
+                    buffer: 1,
+                    damage: DAMAGE,
+                },
+            };
+            let readable = memory
+                .handle()
+                .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)
+                .map_err(|_| "derive read-only pixel capability")?;
+            let reply = exchange(
+                endpoint,
+                |out| submission.write_shared_submit(out, readable.handle()),
+                "submit shared pixels",
+            )?;
+            if reply != (CompositorEvent::Released { frame }) {
+                return Err("release shared pixels");
+            }
+            expect(
+                0,
+                ClientEvent::NextEvent,
+                CompositorEvent::DrawNext,
+                "next shared frame",
+            )?;
+        }
+        pixels.close().map_err(|_| "unmap client pixels")
     }
 }
