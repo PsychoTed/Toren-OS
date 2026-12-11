@@ -22,7 +22,7 @@ const CODE: u64 = 0x40_0000;
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
     // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
-    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.4,
+    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.5,
     // och avslutar med 42 (1 vid fel).
     ".global toren_ut_exit42_start",
     "toren_ut_exit42_start:",
@@ -44,7 +44,7 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 4",
+    "cmp rdx, 5",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",
@@ -450,8 +450,18 @@ core::arch::global_asm!(
     // 35: cap_close(c), then c is gone: INVALID_HANDLE.
     "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
     "mov eax, 13", "mov rdi, r13", "syscall", "cmp rax, 1", "jne 7f", "inc r15d",
-    // 36: syscall 18 does not exist: NOT_SUPPORTED.
-    "mov eax, 18", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
+    // 36: notifications: create, two signals merge, wait takes them,
+    // then empty (WOULD_BLOCK); 0 bits is refused; wait on an endpoint is
+    // CAP_DENIED; syscall 21 does not exist (NOT_SUPPORTED).
+    "mov eax, 18", "syscall", "test rax, rax", "jnz 7f", "mov r13, rdx",
+    "mov eax, 19", "mov rdi, r13", "mov esi, 2", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 19", "mov rdi, r13", "mov esi, 4", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 20", "mov rdi, r13", "xor esi, esi", "syscall", "test rax, rax", "jnz 7f", "cmp rdx, 6", "jne 7f",
+    "mov eax, 20", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 6", "jne 7f",
+    "mov eax, 19", "mov rdi, r13", "xor esi, esi", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 20", "mov rdi, r12", "xor esi, esi", "syscall", "cmp rax, 2", "jne 7f",
+    "mov eax, 12", "mov rdi, r13", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 21", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
     // 37: endpoints until NO_MEMORY: exactly 254 more (budget 255).
     "xor r14d, r14d",
     "2:", "mov eax, 14", "syscall", "test rax, rax", "jnz 3f", "inc r14d", "cmp r14d, 1000", "jb 2b", "jmp 7f",

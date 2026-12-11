@@ -489,16 +489,24 @@ fn space_entry_layout_and_counting() {
     // 5 data blocks of 4 KiB plus at least one node (two copies).
     assert!(pending >= 5 + 2, "{pending}");
     // Damaged: refused when read and by a commit that must update it.
+    // (A write is admitted against the entry, so it is refused too; the commit test makes
+    // its change first.)
     for i in [0usize, 1, 7] {
         let mut bad = raw.clone();
         bad[i] ^= 1;
+        fs.tree().insert(k, &raw).unwrap();
+        fs.write(v, f, 0, b"x").unwrap();
         fs.tree().insert(k, &bad).unwrap();
         assert_eq!(
             fs.volume_space(v),
             Err(FsError::InvalidVolume { vol: v }),
             "byte {i}"
         );
-        fs.write(v, f, 0, b"x").unwrap();
+        assert_eq!(
+            fs.write(v, f, 0, b"y"),
+            Err(FsError::InvalidVolume { vol: v }),
+            "byte {i}"
+        );
         assert_eq!(
             fs.commit(),
             Err(FsError::InvalidVolume { vol: v }),

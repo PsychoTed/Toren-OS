@@ -118,12 +118,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.4 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.5 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -137,7 +137,7 @@ never a fault in the kernel.
 | 10 | `cap_derive` | `handle`, `rights`, `flags` → new handle. `rights` must be a subset of the handle's (`CAP_DENIED` otherwise); `TRANSFERABLE` may be dropped but not added, `ONCE` may be added but not dropped (`CAP_DENIED`). Unknown bits, also above bit 31: `INVALID_ARGUMENT`. Full table, empty budget, depth 64 reached or no kernel memory: `NO_MEMORY`. The new capability is charged to the caller (creator pays) |
 | 11 | `cap_revoke` | `handle` (needs `REVOKE`) → number of capabilities freed. Frees every capability derived from it, in any process, but not the handle itself. When the call returns, none of them works (`CAP_REVOKED`) and nothing can be derived below the handle while it runs |
 | 12 | `cap_close` | `handle` → 0. Releases the handle (also a revoked one). The capabilities derived from it stay and move up to its parent, so a revocation further up still reaches them |
-| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint |
+| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint, 2 = notification |
 | 14 | `endpoint_create` | → handle to a new endpoint with `SEND`, `RECEIVE`, `GRANT` and `REVOKE`, `TRANSFERABLE` |
 | 15 | `ipc_call` | `handle` (needs `SEND`, and `GRANT` to carry capabilities), `msg` (descriptor, see below), `deadline` → 0. Sends `len` bytes and up to 4 capabilities and waits for the reply, which replaces the message: `len`, `caps` and `cap_count` are written back, at most `capacity` bytes. The capabilities sent must be `TRANSFERABLE` and are moved (gone from the caller even if the call later fails; derive first to keep one). `PEER_DEAD` if no capability that can receive exists, or the receiving process ended before replying. `INVALID_ARGUMENT` if the receiver accepts fewer bytes than `len` |
 | 16 | `ipc_recv` | `handle` (needs `RECEIVE`), `msg` (`len` and `cap_count` must be 0), `deadline` → token for `ipc_reply`. Takes the oldest waiting message; `reply_capacity` is set to the longest reply the caller accepts. Needs 4 free table entries (`NO_MEMORY`) and at most 16 unanswered calls per process. `PEER_DEAD` when the queue is empty and no capability that can send exists |
@@ -160,7 +160,14 @@ passes (resolution one timer tick, never early). A thread blocked in IPC leaves 
 ends its process. Messages are copied through the kernel (no kernel queue beyond the blocked caller:
 [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)).
 
-Still to come in v0.5: `notify_signal`, `notify_wait`.
+| No. | Name | Arguments → value |
+|---|---|---|
+| 18 | `notify_create` | → handle to a new notification with `SEND`, `RECEIVE` and `REVOKE`, `TRANSFERABLE` |
+| 19 | `notify_signal` | `handle` (needs `SEND`), `bits` (not 0, else `INVALID_ARGUMENT`) → 0. ORs `bits` into the notification's 64-bit word and wakes its waiters |
+| 20 | `notify_wait` | `handle` (needs `RECEIVE`), `deadline` → the bits that were set, now cleared. Waits while the word is 0 (deadline as for IPC). `PEER_DEAD` when the word is 0 and no capability that can signal exists |
+
+A notification carries no data and has no queue: signals before a wait are merged, never lost. IPC
+on a notification, or a notification call on an endpoint, gives `CAP_DENIED`.
 
 ## Process startup
 

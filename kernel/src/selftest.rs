@@ -59,6 +59,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "user_caps", name: Msg::TestUserCaps, run: crate::usertest::test_user_caps },
     Test { id: "ipc", name: Msg::TestIpc, run: crate::ipc::test_ipc },
     Test { id: "user_ipc", name: Msg::TestUserIpc, run: crate::usertest::test_user_ipc },
+    Test { id: "notify", name: Msg::TestNotify, run: crate::ipc::test_notify },
     Test { id: "unmap_batch", name: Msg::TestUnmapBatch, run: test_unmap_batch },
     Test { id: "table_quota", name: Msg::TestTableQuota, run: test_table_quota },
     Test { id: "stacks", name: Msg::TestStacks, run: test_stacks },

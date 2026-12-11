@@ -30,7 +30,7 @@ are shared with the shell's `selftest`, so what is tested automatically is exact
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `test=selftest` runs all self-tests (58 total, including capabilities and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
+- `test=selftest` runs all self-tests (59 total, including capabilities and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
   kernel memory, writing to own code, executing on the stack, invalid instruction, SSE, x87 and the
@@ -475,6 +475,15 @@ replacing a subtree. Every bug fails at least one test.
   Verified with 12 intentional bugs (one copy per node, data not counted, frees charged to no
   owner in each of the five freeing paths, copies ignored, interior nodes skipped, the counter
   not saved, pending changes ignored, reserved bytes unchecked); every one fails a test.
+- Limits (`tfs/tests/limits.rs`): a pool filled to its reserve (partly with data only a snapshot
+  holds) removes everything, one file per commit and all at once, and gets every block back;
+  one large uncommitted transaction stops at the reserve too; a quota counts the volume and its
+  snapshots, stops writes within one change's metadata of the limit, allows removals over it
+  and survives a remount with the count exact; a reservation stops other volumes short of it and
+  can be written by its volume, and impossible limits are refused. Verified with 10 intentional
+  bugs (no reserve, no quota or pool check, other reservations or pending writes ignored, the
+  reservation shortcut always taken, no limit validation, data size not counted, the pending
+  count stored); every one fails a test.
 
 Verified with intentional bugs: hash without the salt, removing a volume without its subtree, no
 uniqueness check, the next volume number not stored, reserved record bytes not checked, and a
