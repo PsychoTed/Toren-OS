@@ -22,12 +22,73 @@ pub fn keymap() -> Keymap {
 }
 
 static QUEUE: Ring = Ring::new();
+/// Bytes from the PS/2 mouse (aux port), for `crate::input`.
+static MOUSE_QUEUE: Ring = Ring::new();
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
-/// Anropas från tangentbordsavbrottet: lägg scancoden i kön, inget mer.
+/// From the keyboard and mouse interrupts (IRQ 1 and 12): put the byte in
+/// the keyboard's or the mouse's queue, nothing more.
 pub fn irq() {
-    if let Some(code) = read_scancode() {
-        QUEUE.push(code);
+    // SAFETY: the i8042 ports; reading 0x60 only after status says a byte
+    // is there.
+    unsafe {
+        let status = inb(0x64);
+        if status & 1 == 0 {
+            return;
+        }
+        let byte = inb(0x60);
+        if status & 0x20 != 0 { MOUSE_QUEUE.push(byte) } else { QUEUE.push(byte) }
+    }
+}
+
+/// Self-tests: queue a byte as if it came from the device. The test thread
+/// is then the only writer: no real input arrives in the test VMs.
+#[cfg(feature = "selftest")]
+pub fn inject(raw: crate::arch::RawInput) {
+    match raw {
+        crate::arch::RawInput::Key(b) => QUEUE.push(b),
+        crate::arch::RawInput::Mouse(b) => MOUSE_QUEUE.push(b),
+    }
+}
+
+/// One raw byte from the keyboard or the mouse, keyboard first.
+pub fn raw_input() -> Option<crate::arch::RawInput> {
+    use crate::arch::RawInput;
+    if IRQ_MODE.load(Ordering::Relaxed) {
+        QUEUE.pop().map(RawInput::Key).or_else(|| MOUSE_QUEUE.pop().map(RawInput::Mouse))
+    } else {
+        read_scancode().map(RawInput::Key)
+    }
+}
+
+/// Send `cmd` to the mouse (through the i8042) and wait for its ACK (0xFA).
+/// Before interrupts are on for the mouse, so the ACK is read here.
+fn mouse_command(cmd: u8) -> bool {
+    // SAFETY: the i8042 ports.
+    unsafe {
+        wait_write();
+        outb(0x64, 0xD4);
+        wait_write();
+        outb(0x60, cmd);
+        wait_read() && inb(0x60) == 0xFA
+    }
+}
+
+/// Turn on the PS/2 mouse: aux port, its interrupt (IRQ 12), defaults and
+/// streaming. Without a mouse (no ACK) nothing changes for the keyboard.
+fn enable_mouse(cfg: u8) {
+    // SAFETY: the i8042 ports.
+    unsafe {
+        wait_write();
+        outb(0x64, 0xA8); // enable the aux port
+        if !(mouse_command(0xF6) && mouse_command(0xF4)) {
+            return;
+        }
+        wait_write();
+        outb(0x64, 0x60);
+        wait_write();
+        // IRQ 12 on, aux clock on.
+        outb(0x60, (cfg | 0x02) & !0x20);
     }
 }
 
@@ -65,6 +126,7 @@ pub fn enable_irq() {
         outb(0x64, 0x60); // skriv konfigurationsbyte
         wait_write();
         outb(0x60, cfg);
+        enable_mouse(cfg);
     }
     IRQ_MODE.store(true, Ordering::Relaxed);
 }
@@ -84,16 +146,8 @@ fn read_scancode() -> Option<u8> {
     }
 }
 
-pub fn poll() -> Option<Key> {
-    loop {
-        let code = if IRQ_MODE.load(Ordering::Relaxed) { QUEUE.pop()? } else { read_scancode()? };
-        if let Some(k) = decode(code) {
-            return Some(k);
-        }
-    }
-}
-
-fn decode(code: u8) -> Option<Key> {
+/// A scancode (set 1) as a console key, keeping modifier state.
+pub fn decode(code: u8) -> Option<Key> {
     if code == 0xE0 {
         EXTENDED.store(true, Ordering::Relaxed);
         return None;

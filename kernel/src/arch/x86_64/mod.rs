@@ -208,8 +208,25 @@ fn poll_serial() -> Option<Key> {
     }
 }
 
-pub fn poll_input() -> Option<Key> {
-    keyboard::poll().or_else(poll_serial)
+/// One raw byte from the PS/2 keyboard or mouse (routed by `crate::input`).
+pub fn raw_input() -> Option<crate::arch::RawInput> {
+    keyboard::raw_input()
+}
+
+/// Self-tests: a raw input byte as if from the device.
+#[cfg(feature = "selftest")]
+pub fn inject_raw_input(raw: crate::arch::RawInput) {
+    keyboard::inject(raw)
+}
+
+/// A keyboard scancode as a console key (layout and modifiers applied).
+pub fn decode_key(code: u8) -> Option<Key> {
+    keyboard::decode(code)
+}
+
+/// A key from the serial console.
+pub fn poll_serial_key() -> Option<Key> {
+    poll_serial()
 }
 
 pub fn halt() -> ! {

@@ -600,6 +600,12 @@ impl Notification {
         self.waiters.lock().wake_all();
     }
 
+    /// Take and clear the bits (self-tests).
+    #[cfg(feature = "selftest")]
+    pub(crate) fn take_bits(&self) -> u64 {
+        self.word.swap(0, Ordering::AcqRel)
+    }
+
     pub(crate) fn holder_gone(&self, r: u32) {
         if r & rights::SEND != 0 && self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Waiters learn that no signal can come.

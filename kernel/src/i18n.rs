@@ -192,6 +192,8 @@ messages! {
     ArgProgram { en: "<program> [arguments]", sv: "<program> [argument]" }
     HelpPair { en: "Start two programs sharing a new endpoint", sv: "Startar två program som delar en ny endpoint" }
     HelpDisplay { en: "Start a program that owns the screen until it ends", sv: "Startar ett program som äger skärmen tills det avslutas" }
+    HelpSession { en: "Start a compositor with the screen and its clients, one endpoint each", sv: "Startar en compositor med skärmen och dess klienter, en endpoint var" }
+    ArgSession { en: "<compositor> <client>...", sv: "<compositor> <klient>..." }
     ArgPair { en: "<service> <server> <client>", sv: "<tjänst> <server> <klient>" }
     HelpCap { en: "Capabilities each process holds now (rights, origin)", sv: "Capabilities som varje process har just nu (rättigheter, ursprung)" }
     CapNoProcess { en: "No such process:", sv: "Ingen sådan process:" }
@@ -244,6 +246,7 @@ messages! {
     TestMemObjects { en: "Memory objects: shared between spaces, rights per mapping, quota, freed last", sv: "Minnesobjekt: delas mellan rymder, rättigheter per mappning, kvot, frigörs sist" }
     TestMemRevoke { en: "Memory revocation: readers see zeros, writers lose the pages, notification and event", sv: "Återkallat minne: läsare ser nollor, skrivare förlorar sidorna, notifiering och händelse" }
     TestDisplay { en: "Screen capability: write-combining mapping of the real pixels, one owner, console back after", sv: "Skärmkapabilitet: write-combining-mappning av riktiga pixlar, en ägare, konsolen tillbaka efteråt" }
+    TestInput { en: "Input events: scancodes and mouse packets decoded, overflow reported, notification raised", sv: "Indatahändelser: scancodes och muspaket avkodas, överflöd rapporteras, notifiering höjs" }
     TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }

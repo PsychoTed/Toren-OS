@@ -14,6 +14,7 @@
 //! program regardless.
 
 use crate::cap::{Object, Table, flags, rights};
+use crate::input::InputQueue;
 use crate::mm::memobj::MemObject;
 use crate::mm::tryarc::TryArc;
 use crate::mm::{CacheMode, PAGE_SIZE};
@@ -55,6 +56,10 @@ struct State {
     root: u32,
     obj: TryArc<MemObject>,
     info: DisplayInfo,
+    /// Keyboard and mouse events for the screen's owner (`crate::input`),
+    /// and the kernel's root capability for it.
+    input: TryArc<InputQueue>,
+    input_root: u32,
 }
 
 /// Set once by `init`, never freed.
@@ -66,6 +71,8 @@ const CLAIMED: u64 = u64::MAX;
 
 /// The rights a program gets on the screen.
 pub const GRANT_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP;
+/// The rights it gets on the input queue.
+pub const INPUT_RIGHTS: u32 = rights::RECEIVE;
 
 /// Turn the console's screen into a memory object (after `mm::init`).
 /// Without a screen, or one not starting on a page, there is no display.
@@ -77,6 +84,8 @@ pub fn init() {
     let Some(obj) = MemObject::device(phys, pages, CacheMode::WriteCombining) else { return };
     let Ok(table) = Table::with_owner(0) else { return };
     let Ok(root) = table.insert_root(Object::Memory(obj.clone()), rights::READ | rights::WRITE | rights::MAP | rights::REVOKE, flags::TRANSFERABLE) else { return };
+    let Some(input) = InputQueue::create() else { return };
+    let Ok(input_root) = table.insert_root(Object::Input(input.clone()), rights::RECEIVE | rights::REVOKE, flags::TRANSFERABLE) else { return };
     let info = DisplayInfo {
         width: s.width as u32,
         height: s.height as u32,
@@ -86,7 +95,7 @@ pub fn init() {
         green: (s.shifts.1, s.sizes.1),
         blue: (s.shifts.2, s.sizes.2),
     };
-    let state = alloc::boxed::Box::new(State { table, root, obj, info });
+    let state = alloc::boxed::Box::new(State { table, root, obj, info, input, input_root });
     STATE.store(alloc::boxed::Box::leak(state), Ordering::Release);
 }
 
@@ -112,15 +121,30 @@ pub enum ClaimError {
     Busy,
 }
 
-/// Reserve the screen for a program about to start, and pause the console.
-/// Returns the kernel table and root to derive the program's capability
-/// from (`programs::Grant::under`). The starter must `bind` the new process
+/// What `claim` hands the starter: the kernel table and the roots to
+/// derive the program's capabilities from (`programs::Grant::under`).
+pub struct Claimed {
+    pub table: &'static Table,
+    pub screen: u32,
+    pub input: u32,
+}
+
+/// Reserve the screen and the keyboard and mouse for a program about to
+/// start, and pause the console. The starter must `bind` the new process
 /// (from its init) or `abandon` the claim if the start fails.
-pub fn claim() -> Result<(&'static Table, u32), ClaimError> {
+pub fn claim() -> Result<Claimed, ClaimError> {
     let s = state().ok_or(ClaimError::NoDisplay)?;
     HOLDER.compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Acquire).map_err(|_| ClaimError::Busy)?;
+    s.input.reset();
     crate::console::pause();
-    Ok((&s.table, s.root))
+    Ok(Claimed { table: &s.table, screen: s.root, input: s.input_root })
+}
+
+/// The input queue, while a program owns (or is about to own) the screen:
+/// keyboard and mouse go there instead of to the console.
+pub fn input_owner() -> Option<&'static InputQueue> {
+    let s = state()?;
+    (HOLDER.load(Ordering::Acquire) != 0).then_some(&*s.input)
 }
 
 /// The claimed screen belongs to process `pid` now (before it runs).
@@ -149,6 +173,8 @@ pub fn process_gone(pid: u64) {
 fn release() {
     if let Some(s) = state() {
         let _ = s.table.revoke(s.root);
+        let _ = s.table.revoke(s.input_root);
+        s.input.reset();
     }
     HOLDER.store(0, Ordering::Release);
     crate::console::resume();
@@ -191,12 +217,25 @@ pub fn test_display() -> bool {
     {
         let Ok(t) = Table::new() else { return false };
         let Ok(space) = AddressSpace::new() else { return false };
-        let Ok((kt, root)) = claim() else { return false };
+        let Ok(Claimed { table: kt, screen: root, input: iroot }) = claim() else { return false };
+        check("input_owner", input_owner().is_some());
+        let Ok(ih) = kt.derive_into(iroot, INPUT_RIGHTS, 0, &t) else { return false };
         check("paused", crate::console::paused());
         check("busy", claim().err() == Some(ClaimError::Busy));
         let Ok(h) = kt.derive_into(root, GRANT_RIGHTS, 0, &t) else { return false };
         check("not_transferable", t.info(h).is_ok_and(|x| x.flags & flags::TRANSFERABLE == 0 && x.rights == GRANT_RIGHTS));
         bind(4242);
+        // Routing (the test thread is the only reader in test mode: no
+        // shell runs): device bytes go to the owner's queue, not the console.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::arch::RawInput;
+            for raw in [RawInput::Key(0x1E), RawInput::Key(0x9E), RawInput::Mouse(0x09), RawInput::Mouse(0), RawInput::Mouse(0)] {
+                crate::arch::inject_raw_input(raw);
+            }
+            check("routed", crate::input::poll_console().is_none() && s.input.pending() == 3);
+            s.input.reset();
+        }
         let va = 0x4000_0000;
         let mapped = match t.derive_mapping(h, rights::MAP | rights::READ | rights::WRITE) {
             Ok((node, Object::Memory(m))) => MemObject::map_through(&m, node, &space, va, true, 4242, None, 1 << 20),
@@ -215,8 +254,18 @@ pub fn test_display() -> bool {
         check("still_ours", holder() == 4242 && space.translate(va).is_some());
         process_gone(4242);
         check("released", holder() == 0 && !crate::console::paused() && space.translate(va).is_none());
+        // The console has the keyboard again.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::arch::{Key, RawInput};
+            crate::arch::inject_raw_input(RawInput::Key(0x1E));
+            crate::arch::inject_raw_input(RawInput::Key(0x9E));
+            check("console_key", crate::input::poll_console() == Some(Key::Char('a')) && crate::input::poll_console().is_none() && s.input.pending() == 0);
+        }
         check("cap_revoked", t.info(h).is_err() || t.object(h, 0).is_err());
+        check("input_revoked", t.object(ih, 0).is_err() && input_owner().is_none());
         let _ = t.close(h);
+        let _ = t.close(ih);
         // Claim and abandon (a start that failed).
         check("abandon", claim().is_ok() && { abandon(); holder() == 0 && !crate::console::paused() });
     }
@@ -230,6 +279,11 @@ pub fn test_display() -> bool {
             let out = crate::syscall::capture_debug_write(|| {
                 if let Ok(p) = crate::programs::start_display(target, "") {
                     started = true;
+                    // The program waits for these two key events.
+                    if let Some(q) = input_owner() {
+                        q.feed_key(0x1E);
+                        q.feed_key(0x9E);
+                    }
                     status = p.wait(15_000);
                 }
             });
@@ -244,6 +298,44 @@ pub fn test_display() -> bool {
                 crate::sched::sleep_ms(1);
             }
             check("elftest_released", holder() == 0 && !crate::console::paused());
+            // `session`: the same program as compositor with two clients.
+            // The compositor holds two different endpoints to receive on;
+            // each client checks its `gui` endpoint itself (it may have
+            // exited before the kernel could look).
+            use crate::cap::{Kind, rights::*};
+            let mut caps_ok = false;
+            let mut statuses = alloc::vec::Vec::new();
+            let out = crate::syscall::capture_debug_write(|| {
+                let Ok((comp, clients)) = crate::programs::start_session(target, &[target, target]) else { return };
+                let listed = |p: &crate::process::Process| p.caps().list().unwrap_or_default().into_iter().filter_map(|l| l.cap).collect::<alloc::vec::Vec<_>>();
+                let c = listed(&comp);
+                let eps: alloc::vec::Vec<u64> = c.iter().filter(|x| x.kind == Kind::Endpoint && x.rights == RECEIVE).map(|x| x.object).collect();
+                caps_ok = clients.len() == 2
+                    // (The program creates objects of its own meanwhile.)
+                    && c.iter().filter(|x| x.kind == Kind::Memory && x.rights == GRANT_RIGHTS).count() == 1
+                    && c.iter().filter(|x| x.kind == Kind::Input && x.rights == RECEIVE).count() == 1
+                    && eps.len() == 2
+                    && eps[0] != eps[1];
+                if let Some(q) = input_owner() {
+                    q.feed_key(0x1E);
+                    q.feed_key(0x9E);
+                }
+                statuses.push(comp.wait(15_000));
+                for p in &clients {
+                    statuses.push(p.wait(15_000));
+                }
+            });
+            check("session_caps", caps_ok);
+            let count = |pat: &[u8]| out.windows(pat.len()).filter(|w| *w == pat).count();
+            check("session_ok", statuses.len() == 3 && statuses.iter().all(|s| *s == Some(crate::process::ExitStatus::Exited(0))) && count(b"elftest: display OK\n") == 1 && count(b"elftest: gui OK\n") == 2);
+            for _ in 0..3000 {
+                if holder() == 0 {
+                    break;
+                }
+                crate::sched::sleep_ms(1);
+            }
+            check("session_released", holder() == 0);
+            check("session_limits", crate::programs::start_session(target, &[]).is_err() && crate::programs::start_session(target, &[target; 9]).is_err() && holder() == 0);
         }
         None => check("elftest_module", false),
     }

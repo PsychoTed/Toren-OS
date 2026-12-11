@@ -26,6 +26,7 @@ mod elf;
 mod event;
 mod fs;
 mod i18n;
+mod input;
 mod ipc;
 mod json;
 mod limine;

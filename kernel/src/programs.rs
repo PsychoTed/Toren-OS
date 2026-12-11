@@ -310,24 +310,93 @@ pub fn start_pair(service: &str, server: Target, client: Target) -> Result<(Arc<
 
 /// The name of the screen capability in a startup block.
 pub const DISPLAY_CAP: &str = "display";
+/// The name of the keyboard and mouse capability that comes with it.
+pub const INPUT_CAP: &str = "input";
 
 /// Start `target` (a module) with `args` and the screen (`display`): the
 /// console pauses until the program ends.
 pub fn start_display(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
+    start_display_with(target, args, &[])
+}
+
+/// `start_display` with more capabilities for the program (`session`).
+fn start_display_with(target: Target, args: &str, extra: &[Grant]) -> Result<Arc<Process>, StartError> {
     let Target::Module(m) = target else { return Err(StartError::NotModule) };
-    let (table, root) = crate::display::claim().map_err(StartError::Display)?;
-    let obj = match table.object(root, 0) {
-        Ok(o) => o,
-        Err(_) => {
-            crate::display::abandon();
-            return Err(StartError::NoMemory);
-        }
+    let c = crate::display::claim().map_err(StartError::Display)?;
+    let (Ok(screen), Ok(input)) = (c.table.object(c.screen, 0), c.table.object(c.input, 0)) else {
+        crate::display::abandon();
+        return Err(StartError::NoMemory);
     };
-    let r = start_module(m, args, &[Grant { name: DISPLAY_CAP, object: obj, rights: crate::display::GRANT_RIGHTS, under: Some((table, root)) }]);
+    let mut grants: Vec<Grant> = Vec::new();
+    if grants.try_reserve_exact(2 + extra.len()).is_err() {
+        crate::display::abandon();
+        return Err(StartError::NoMemory);
+    }
+    grants.push(Grant { name: DISPLAY_CAP, object: screen, rights: crate::display::GRANT_RIGHTS, under: Some((c.table, c.screen)) });
+    grants.push(Grant { name: INPUT_CAP, object: input, rights: crate::display::INPUT_RIGHTS, under: Some((c.table, c.input)) });
+    grants.extend(extra.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under }));
+    let r = start_module(m, args, &grants);
     if r.is_err() {
         crate::display::abandon();
     }
     r
+}
+
+/// At most this many clients in a `session`.
+pub const SESSION_MAX_CLIENTS: usize = 8;
+/// The compositor's capability names for its clients' endpoints.
+pub const SESSION_CLIENT_CAPS: [&str; SESSION_MAX_CLIENTS] = ["client1", "client2", "client3", "client4", "client5", "client6", "client7", "client8"];
+/// The client's name for its endpoint to the compositor.
+pub const SESSION_GUI_CAP: &str = "gui";
+
+/// `session`: start `compositor` with the screen, the input and one new
+/// endpoint per client (`client1`... with `RECEIVE`), then each client
+/// with its endpoint (`gui`, `SEND` and `GRANT`). One endpoint per client,
+/// so the compositor knows who called without trusting the message. The
+/// clients are started even if one fails; the first error is returned
+/// with the processes that did start.
+pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
+    use crate::cap::{Endpoint, Table, rights};
+    if clients.is_empty() || clients.len() > SESSION_MAX_CLIENTS {
+        return Err(StartError::TooLong);
+    }
+    if clients.iter().any(|c| !matches!(c, Target::Module(_))) {
+        return Err(StartError::NotModule);
+    }
+    let mut eps = Vec::new();
+    eps.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
+    // The kernel holds a sender on each endpoint while the processes start,
+    // so a receiver never sees "no senders" before its client exists.
+    let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
+    for _ in clients {
+        let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
+        holder.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
+        eps.push(ep);
+    }
+    let mut extra = Vec::new();
+    extra.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
+    for (k, ep) in eps.iter().enumerate() {
+        extra.push(Grant { name: SESSION_CLIENT_CAPS[k], object: Object::Endpoint(ep.clone()), rights: rights::RECEIVE, under: None });
+    }
+    let comp = start_display_with(compositor, "", &extra)?;
+    let mut started = Vec::new();
+    started.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
+    let mut first_err = None;
+    for (client, ep) in clients.iter().zip(&eps) {
+        let Target::Module(m) = *client else { continue };
+        let g = [Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(ep.clone()), rights: rights::SEND | rights::GRANT, under: None }];
+        match start_module(m, "", &g) {
+            Ok(p) => started.push(p),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    drop(holder);
+    match first_err {
+        None => Ok((comp, started)),
+        Some(e) => Err(e),
+    }
 }
 
 /// Self-test: every built-in program starts as its own process, is listed

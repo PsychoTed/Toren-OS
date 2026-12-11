@@ -7,7 +7,8 @@
 //! - `NAME`                     arkitekturens namn
 //! - `init()`                   tidig init (seriell port, avbrottstabell, ...)
 //! - `serial_write(u8)`         skriv en byte till seriekonsolen
-//! - `poll_input() -> Option<Key>`  läs tangentbord/seriell port utan att blockera
+//! - `raw_input() -> Option<RawInput>`, `decode_key(u8) -> Option<Key>`,
+//!   `poll_serial_key() -> Option<Key>`  indata utan att blockera (routas av `crate::input`)
 //! - `halt() -> !`              stoppa CPU:n för gott
 //! - `reboot() -> !`, `poweroff() -> !`
 //! - `exit_emulator(u8)`         avsluta QEMU med testutfall (testläget)
@@ -35,6 +36,17 @@ pub use self::x86_64::*;
 mod aarch64;
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::*;
+
+/// One raw input byte, before `crate::input` decides whether the console or
+/// the program owning the screen gets it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+pub enum RawInput {
+    /// A keyboard scancode byte (set 1, `0xE0` prefixes included).
+    Key(u8),
+    /// A byte of a PS/2 mouse packet.
+    Mouse(u8),
+}
 
 /// En tangenttryckning, oberoende av om den kom från PS/2 eller seriell port.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
