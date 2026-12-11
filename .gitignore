@@ -5,4 +5,6 @@
 
 /gui/target
 /gui/linux/target
+/user/target
 /user/*/target
+/gui/proto/target
