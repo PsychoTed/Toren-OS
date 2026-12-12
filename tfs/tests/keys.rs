@@ -368,7 +368,16 @@ fn every_slot_field_is_authenticated() {
         let mut f = img.clone();
         f[off] ^= x;
         fix_checksum(&mut f, 0);
-        let e = wrong(open(&f, s));
+        // This fixture checks authentication independently of the default pass budget.
+        let dev = MemDevice::from_image(f).unwrap();
+        let limits = UnlockLimits {
+            max_passes: 7,
+            ..UnlockLimits::default()
+        };
+        let e = wrong(
+            Tree::open_sealed_with_limits(dev, false, s, limits, TestRng::new(77).boxed())
+                .map(|(tree, _)| tree),
+        );
         assert!(
             matches!(
                 e,
