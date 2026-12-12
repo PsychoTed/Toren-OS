@@ -11,6 +11,7 @@ pub struct Display {
     bytes_per_pixel: usize,
     channels: [(u8, u8); 3],
     columns: usize,
+    rows: usize,
 }
 
 impl Display {
@@ -67,12 +68,19 @@ impl Display {
             bytes_per_pixel,
             channels,
             columns,
+            rows,
         })
     }
 
-    pub fn present(&self, client: usize, snapshot: &[u8; BYTES]) {
+    pub fn present(&self, client: usize, snapshot: &[u8; BYTES]) -> Result<(), Error> {
+        let row = client / self.columns;
+        if row >= self.rows {
+            return Err(Error::InvalidArgument);
+        }
+        // Both coordinates are now in the grid computed from the mapped
+        // width and height. In particular a huge client ID cannot wrap y.
         let x = GAP + client % self.columns * (DAMAGE.width as usize + GAP);
-        let y = GAP + client / self.columns * (DAMAGE.height as usize + GAP);
+        let y = GAP + row * (DAMAGE.height as usize + GAP);
         let direct = self.bytes_per_pixel == 4 && self.channels == [(16, 8), (8, 8), (0, 8)];
         for (row, source) in snapshot.as_chunks::<ROW>().0.iter().enumerate() {
             let start = ADDRESS + (y + row) * self.pitch + x * self.bytes_per_pixel;
@@ -110,5 +118,6 @@ impl Display {
         unsafe {
             core::arch::x86_64::_mm_sfence()
         };
+        Ok(())
     }
 }

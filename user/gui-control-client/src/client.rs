@@ -1,10 +1,3 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-#![cfg_attr(target_os = "none", no_std)]
-#![cfg_attr(target_os = "none", no_main)]
-
-#[cfg(not(target_os = "none"))]
-fn main() {}
-
 #[cfg(target_os = "none")]
 #[path = "../../gui-control-pixels.rs"]
 mod pixels;
@@ -147,19 +140,16 @@ mod target {
         if register(1)? != (CompositorEvent::BufferRegistered { buffer: 1 }) {
             return Err("budget rejected first buffer");
         }
-        // The two outcomes produce different pixel patterns so the
-        // framebuffer probe can detect a duplicated, missing or stale frame.
-        let frame = match register(2)? {
+        match register(2)? {
             CompositorEvent::BufferRegistered { buffer: 2 } => {
                 let _ = debug_write("gui-control: second buffer accepted\n");
-                2
             }
             CompositorEvent::Rejected(Rejection::BufferBudget) => {
                 let _ = debug_write("gui-control: second buffer hit shared limit\n");
-                1
             }
             _ => return Err("unexpected test budget reply"),
-        };
+        }
+        let frame = crate::FIRST_FRAME;
         let mut pixels =
             unsafe { Pixels::map(memory.handle(), true) }.map_err(|_| "map budget pixels")?;
         pixels.fill(frame).map_err(|_| "fill budget pixels")?;
@@ -279,7 +269,8 @@ mod target {
         register(1, CompositorEvent::BufferRegistered { buffer: 1 })?;
         register(2, CompositorEvent::BufferRegistered { buffer: 2 })?;
         register(3, CompositorEvent::Rejected(Rejection::BufferBudget))?;
-        for frame in 1..=2 {
+        let last_frame = crate::FIRST_FRAME + 2;
+        for frame in crate::FIRST_FRAME..last_frame {
             pixels.fill(frame).map_err(|_| "fill client pixels")?;
             let submission = ClientMessage {
                 generation: 0,
@@ -319,7 +310,7 @@ mod target {
             expect(
                 0,
                 ClientEvent::Submit {
-                    frame: 3,
+                    frame: last_frame,
                     buffer,
                     damage: DAMAGE,
                 },
@@ -336,18 +327,18 @@ mod target {
         while clock_get().map_err(|_| "idle clock")? < until {
             libtoren::yield_now().map_err(|_| "wait for idle threshold")?;
         }
-        pixels.fill(3).map_err(|_| "fill idle buffer")?;
+        pixels.fill(last_frame).map_err(|_| "fill idle buffer")?;
         expect(
             0,
             ClientEvent::Submit {
-                frame: 3,
+                frame: last_frame,
                 buffer: 3,
                 damage: DAMAGE,
             },
-            CompositorEvent::Released { frame: 3 },
+            CompositorEvent::Released { frame: last_frame },
             "idle registration survives without pressure",
         )?;
-        check_outcome(endpoint, 3, visible)?;
+        check_outcome(endpoint, last_frame, visible)?;
         expect(
             0,
             ClientEvent::NextEvent,

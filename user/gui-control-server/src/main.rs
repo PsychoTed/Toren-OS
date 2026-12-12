@@ -91,6 +91,13 @@ mod target {
         // access to the private staging buffer.
         let snapshot = &raw mut SNAPSHOT;
         let snapshot = unsafe { &mut *snapshot };
+        #[cfg(feature = "test-budget")]
+        if let Some(display) = &display {
+            if display.present(usize::MAX, snapshot) != Err(Error::InvalidArgument) {
+                return Err(Error::InvalidArgument.into());
+            }
+            let _ = debug_write("gui-control-server: out-of-range window rejected\n");
+        }
         let mut pixels = NativePixels { display, snapshot };
         serve(&mut connections, input, &mut pixels)
     }
@@ -313,7 +320,7 @@ mod target {
                 return Ok(CopyResult::InvalidPixels);
             }
             if let Some(display) = &self.display {
-                display.present(client as usize, self.snapshot);
+                display.present(client as usize, self.snapshot)?;
                 Ok(CopyResult::Presented(clock_get()?))
             } else {
                 Ok(CopyResult::Copied)
