@@ -68,8 +68,14 @@ const CASE_VIRTUAL_GUEST_EXTENDED: u8 = 250;
 const CASE_VIRTUAL_GUEST_RESTRICTIONS: u8 = 249;
 
 /// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
+///
+/// `log` runs twice: first before `selftest`, while the log (the latest
+/// `event::CAPACITY` events) still holds `BOOT_COMPLETE`, which
+/// tests/check_json.py requires there; last, after the self-tests, for the
+/// JSON of many kinds of events. The self-tests alone fill the log, so the
+/// boot event cannot be required at the end.
 const JSON_COMMANDS: &[&str] = &[
-    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "selftest", "ps", "cap list", "run hello", "irq", "log",
+    "ver", "mem", "cpu", "date", "uptime", "locale", "ls", "pools", "security", "acpi", "log", "selftest", "ps", "cap list", "run hello", "irq", "log",
 ];
 
 /// Utfall till `isa-debug-exit`. QEMU avslutas med koden `(värde << 1) | 1`,

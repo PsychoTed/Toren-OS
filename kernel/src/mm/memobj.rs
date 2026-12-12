@@ -63,12 +63,27 @@ pub fn zero_page() -> u64 {
     ZERO_PAGE.load(Ordering::Acquire)
 }
 
+/// Where a mapping stands (DOS-056).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Recorded, not mapped yet (`map_through` before `map_object`
+    /// commits). Nothing to cut: a revocation now makes the mapping fail.
+    Pending,
+    /// Mapped; this many of its pages are still mapped (partial
+    /// `mem_unmap` counts down, `unmapped`).
+    Mapped(u64),
+    /// Every page unmapped by the process: nothing to cut, the record and
+    /// its node go (`reap`).
+    Unmapped,
+}
+
 /// One mapping of an object: where, how, and who to tell when it is cut.
 struct Record {
     node: MappingNode,
     space: Weak<AddressSpace>,
     virt: u64,
     writable: bool,
+    state: State,
     pid: u64,
     /// The notification and the bits to raise in it. Counted as a sender
     /// while the record exists, so a waiter is not told that no signal
@@ -127,8 +142,10 @@ pub struct MemObject {
     device: bool,
     /// How mappings cache the pages (write-combining for the screen).
     cache: super::CacheMode,
-    /// The mappings, to cut them when their node is revoked. Never locked
-    /// together with a space's locks or the capability arena.
+    /// The mappings, to cut them when their node is revoked. A leaf lock:
+    /// taken under a space's `tables` and `shared` (`activate`,
+    /// `unmapped`), never the other way round, and nothing (the arena, a
+    /// notification) is locked or dropped under it.
     records: Mutex<Vec<Record>>,
 }
 
@@ -252,11 +269,12 @@ impl MemObject {
             // Recorded before mapping: a revocation from now on finds the
             // record and cuts whatever the mapping got (it waits for the
             // space's lock if the mapping is under way).
-            records.push(Record { node, space: Arc::downgrade(space), virt, writable, pid, notify });
+            records.push(Record { node, space: Arc::downgrade(space), virt, writable, state: State::Pending, pid, notify });
         }
-        // The node is checked under the space's lock after mapping: if it
-        // was revoked before that, nothing stays mapped.
-        let r = space.map_object(obj, virt, writable, limit, &|| crate::cap::mapping_node_alive(node));
+        // The node is checked under the space's lock after mapping, and the
+        // record becomes `Mapped` under it: if the node was revoked before
+        // that (or its record taken by `node_gone`), nothing stays mapped.
+        let r = space.map_object(obj, virt, writable, limit, &|| crate::cap::mapping_node_alive(node) && obj.activate(node));
         match r {
             Ok(n) => Ok(n),
             Err(e) => {
@@ -268,6 +286,43 @@ impl MemObject {
                 })
             }
         }
+    }
+
+    /// The mapping of `node` is in place (under the space's locks, from
+    /// `map_object`'s `alive`). `false` if its record is gone: it was
+    /// revoked meanwhile, and the mapping must be undone.
+    fn activate(&self, node: MappingNode) -> bool {
+        let mut records = self.records.lock();
+        match records.iter_mut().find(|r| r.node == node && r.state == State::Pending) {
+            Some(r) => {
+                r.state = State::Mapped(self.pages());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `space` unmapped its page `phys` of this object at `virt` (under the
+    /// space's locks, from `unmap_range`): count it off the one mapping it
+    /// belonged to. Two mappings in a space never hold the same page at
+    /// the same address (that would be the same address for the whole
+    /// object, and mapped pages never overlap), so the page names its
+    /// mapping exactly. `true` when that was the mapping's last page: call
+    /// `reap` once the space's locks are released.
+    pub fn unmapped(&self, space: *const AddressSpace, virt: u64, phys: u64) -> bool {
+        let size = self.pages() * super::PAGE_SIZE;
+        let mut records = self.records.lock();
+        let found = records.iter_mut().find(|r| {
+            matches!(r.state, State::Mapped(_))
+                && core::ptr::eq(r.space.as_ptr(), space)
+                && virt >= r.virt
+                && virt - r.virt < size
+                && self.frame((virt - r.virt) / super::PAGE_SIZE) == phys
+        });
+        let Some(r) = found else { return false };
+        let State::Mapped(left) = r.state else { return false };
+        r.state = if left > 1 { State::Mapped(left - 1) } else { State::Unmapped };
+        left == 1
     }
 
     fn take_record(&self, node: MappingNode) -> Option<Record> {
@@ -284,6 +339,11 @@ impl MemObject {
     /// mapping went away normally has no record left: nothing happens.
     pub fn node_gone(&self, node: MappingNode) {
         let Some(rec) = self.take_record(node) else { return };
+        // Pending: its `activate` fails now and the mapping is undone.
+        // Unmapped: the process let go of every page already.
+        if !matches!(rec.state, State::Mapped(_)) {
+            return;
+        }
         let Some(space) = rec.space.upgrade() else { return };
         let cut = space.revoke_object(self, rec.virt, rec.writable);
         if cut == 0 {
@@ -304,17 +364,32 @@ impl MemObject {
 
     /// `space` no longer maps any page of this object: forget its records
     /// and free their nodes (a revocation has nothing left to cut there).
+    /// A pending record belongs to a `map_through` still under way, which
+    /// holds the space alive: it stays.
     pub fn forget(&self, space: *const AddressSpace) {
+        self.drop_records(space, |s| s != State::Pending);
+    }
+
+    /// Drop `space`'s records whose mappings were unmapped completely
+    /// (`unmapped` said so) and free their nodes. Called without the
+    /// space's locks (closing a node takes the capability arena).
+    pub fn reap(&self, space: *const AddressSpace) {
+        self.drop_records(space, |s| s == State::Unmapped);
+    }
+
+    fn drop_records(&self, space: *const AddressSpace, which: impl Fn(State) -> bool) {
         loop {
             let rec = {
                 let mut records = self.records.lock();
-                let Some(k) = records.iter().position(|r| core::ptr::eq(r.space.as_ptr(), space)) else { return };
+                let Some(k) = records.iter().position(|r| which(r.state) && core::ptr::eq(r.space.as_ptr(), space)) else { return };
                 let r = records.swap_remove(k);
                 release_if_empty(&mut records);
                 r
             };
-            // Without the record the node's `node_gone` does nothing.
+            // Without the record the node's `node_gone` does nothing. The
+            // record (and its notification's count) goes outside the lock.
             crate::cap::close_mapping_node(rec.node);
+            drop(rec);
         }
     }
 
@@ -498,6 +573,83 @@ pub fn test_mem_revoke() -> bool {
         let _ = t.close(h);
     }
     check("leaks", (live(), crate::cap::live_nodes(), crate::ipc::live_notifications()) == base);
+    check("frames", crate::selftest::kept_frames() == kept);
+    ok
+}
+
+/// Self-test (DOS-056): a mapping's record follows exactly the pages it
+/// still maps. A 2-page object is mapped writable through `c1` (under its
+/// own subtree `s1`) and read-only through `c2` (under `s2`). Unmapping
+/// `c1`'s mapping a page at a time drops its record when its last page
+/// goes, although the space still maps the object through `c2`. `c2` is
+/// then mapped read-only where `c1`'s mapping was: revoking `s1` must not
+/// touch it (before, `c1`'s stale writable record unmapped it), revoking
+/// `s2` turns both of `c2`'s mappings into zeros. A mapping that was partly
+/// unmapped is cut only where it still maps. Nothing is left afterwards.
+#[cfg(feature = "selftest")]
+pub fn test_mem_stale_record() -> bool {
+    use super::PAGE_SIZE;
+    use crate::cap::{Object, Table, flags, rights::*};
+    use crate::event::EventId;
+    let kept = crate::selftest::kept_frames();
+    let base = (live(), crate::cap::live_nodes());
+    let revoked0 = crate::event::count(EventId::MemoryRevoked).0;
+    let mut ok = true;
+    let mut check = |name: &str, c: bool| {
+        if !c {
+            crate::test::line(format_args!("mem_stale_record {}", name));
+            ok = false;
+        }
+    };
+    {
+        const LIMIT: u64 = 1 << 20;
+        let Ok(a) = AddressSpace::new() else { return false };
+        let Ok(t) = Table::new() else { return false };
+        let (used, charge) = a.object_charge();
+        let charge = charge.clone();
+        let Ok(obj) = MemObject::create(2, &charge, used, LIMIT) else { return false };
+        let all = READ | WRITE | MAP | REVOKE;
+        let Ok(h) = t.insert_root(Object::Memory(obj.clone()), all, flags::TRANSFERABLE) else { return false };
+        let (Ok(s1), Ok(s2), Ok(s3)) = (t.derive(h, all, 0), t.derive(h, all, 0), t.derive(h, all, 0)) else { return false };
+        let (Ok(c1), Ok(c2), Ok(c3)) = (t.derive(s1, READ | WRITE | MAP, 0), t.derive(s2, READ | MAP, 0), t.derive(s3, READ | WRITE | MAP, 0)) else { return false };
+        let map = |via: u32, virt: u64, writable: bool| {
+            let need = MAP | READ | if writable { WRITE } else { 0 };
+            match t.derive_mapping(via, need) {
+                Ok((node, Object::Memory(m))) => MemObject::map_through(&m, node, &a, virt, writable, 7, None, LIMIT),
+                Ok(_) => Err(MapThroughError::NoMemory),
+                Err(_) => Err(MapThroughError::Revoked),
+            }
+        };
+        let (v1, v2, v3) = (0x40_0000, 0x80_0000, 0xc0_0000);
+        check("map_c1", map(c1, v1, true) == Ok(2));
+        check("map_c2", map(c2, v2, false) == Ok(2));
+        let data = [0x3cu8; 32];
+        check("write", a.copy_to_user(v1, &data).is_ok());
+        // Partly unmapped: the record stays for the page still mapped.
+        check("unmap_part", a.unmap_range(v1, 1) == 1 && obj.mappings() == 2);
+        // Its last page: the record and its node go, `c2`'s stays.
+        let nodes = crate::cap::live_nodes();
+        check("unmap_rest", a.unmap_range(v1 + PAGE_SIZE, 1) == 1 && obj.mappings() == 1 && crate::cap::live_nodes() == nodes - 1);
+        // `c2` read-only where `c1`'s writable mapping was.
+        check("remap_c2", map(c2, v1, false) == Ok(2) && obj.mappings() == 2);
+        check("revoke_s1", t.revoke(s1).is_ok());
+        let mut got = [0u8; 32];
+        check("c2_untouched", a.translate(v1).is_some_and(|(p, f)| p == obj.frame(0) && !f.write) && a.copy_from_user(v1, &mut got).is_ok() && got == data);
+        check("no_event", crate::event::count(EventId::MemoryRevoked).0 == revoked0);
+        check("revoke_s2", t.revoke(s2).is_ok());
+        let zeros = |v: u64| a.translate(v).is_some_and(|(p, f)| p == zero_page() && !f.write) && a.translate(v + PAGE_SIZE).is_some_and(|(p, _)| p == zero_page());
+        check("c2_zeroed", zeros(v1) && zeros(v2) && a.copy_from_user(v1, &mut got).is_ok() && got == [0u8; 32]);
+        check("events", crate::event::count(EventId::MemoryRevoked).0 == revoked0 + 2);
+        // Partly unmapped and then revoked: only the page still mapped is cut.
+        check("map_c3", map(c3, v3, true) == Ok(2) && a.unmap_range(v3, 1) == 1);
+        check("revoke_s3", t.revoke(s3).is_ok() && a.translate(v3 + PAGE_SIZE).is_none() && obj.mappings() == 0);
+        check("unmap_zeros", a.unmap_range(v1, 2) == 2 && a.unmap_range(v2, 2) == 2);
+        drop((a, obj));
+        for x in [c2, s1, s2, s3, h] {
+            let _ = t.close(x);
+        }
+    }
+    check("leaks", (live(), crate::cap::live_nodes()) == base);
     check("frames", crate::selftest::kept_frames() == kept);
     ok
 }

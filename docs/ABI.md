@@ -198,9 +198,10 @@ cannot be revoked. A cut mapping:
   `write_unmapped`), so both the process and the system know what happened.
 
 Pages the process already unmapped or replaced are left alone; if nothing was left to cut, there is no
-notification and no event. A process that unmaps part of a mapping and maps the same object at an
-overlapping address again may see both mappings cut when either one is revoked (never fewer pages
-than its rights require).
+notification and no event. Each mapping is tracked page by page: a revocation cuts only the pages
+that mapping still maps, also after part of it was unmapped and the same object was mapped there
+again through another capability (DOS-056). A mapping whose pages were all unmapped is gone, and
+counts no longer towards the 64 mappings per object.
 
 **The screen** (ABI 0.9; ADR-0019: the compositor is a user program). The framebuffer the console
 draws on is a memory object over device memory, mapped write-combining. The kernel keeps its root
