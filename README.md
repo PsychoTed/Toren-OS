@@ -3,9 +3,12 @@
 > **Early prototype.** Toren OS is under active development and is not yet safe for real data or daily use.
 
 An original operating system kernel in Rust, written from scratch. No Linux underneath, no DOS.
-Version 0.2 has its own memory management (W^X, KASLR, guard pages, heap) and interrupts.
-It boots in QEMU (BIOS and UEFI) into a text terminal with a shell whose
-commands are available with both DOS and Linux names.
+It boots in QEMU (BIOS and UEFI) into a text terminal with a shell whose commands are available
+with both DOS and Linux names. Today it has its own memory management (W^X, KASLR, guard pages),
+SMP, user-mode processes loaded from ELF, capabilities and IPC, shared memory, and framebuffer and
+input capabilities. On top of that runs a prototype compositor that shows two client windows.
+TFS, the Toren File System (encryption, volumes, snapshots), is a standalone library that the kernel
+does not mount yet. See [CHANGELOG.md](CHANGELOG.md) for what each release added.
 
 ![Toren OS console](docs/screenshot.png)
 
