@@ -147,3 +147,22 @@ The QEMU suite boots Intel and AMD CPU models and selects each reference in
 a self-test build. The CPUID fixture checks the selection and ratio math
 with an independently measured input because TCG does not provide the
 frequency leaves. The all-disabled case must stop with the calibration panic.
+
+## Early framebuffer diagnostics
+
+On a supported Limine RGB framebuffer, the top eight scanlines show the
+current boot stage. The band starts on the bootloader's mapping after initial
+GDT and IDT setup, and continues on the verified kernel write-combining
+mapping after CR3 changes. Unsupported framebuffers or failed mapping
+validation leave serial diagnostics available.
+
+| Colour | Stage |
+| --- | --- |
+| Violet (`#7e57c2`) | GDT and IDT ready |
+| Blue (`#2878ff`) | Page tables and PAT |
+| Cyan (`#15bdd4`) | Console and display setup |
+| Amber (`#ffb000`) | ACPI |
+| White (`#ffffff`) | Interrupts and timer |
+| Lime (`#88cc00`) | Scheduler and secondary cores |
+| Green (`#00b45a`) | Boot complete |
+| Red (`#ff2020`) | Early panic or CPU exception |

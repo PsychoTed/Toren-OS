@@ -178,26 +178,125 @@ pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
 
 pub fn init(fb: Option<&Framebuffer>) {
     let mut c = CONSOLE.lock();
-    if let Some(fb) = fb.filter(|f| f.bpp == 32 || f.bpp == 24) {
-        c.cell_w = get_raster_width(WEIGHT, HEIGHT);
-        c.cell_h = HEIGHT.val() + LINE_GAP;
-        c.screen = Some(Screen {
-            addr: fb.address,
-            width: fb.width as usize,
-            height: fb.height as usize,
-            pitch: fb.pitch as usize,
-            bytes_pp: fb.bpp as usize / 8,
-            shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
-            sizes: (fb.red_mask_size, fb.green_mask_size, fb.blue_mask_size),
-        });
-        c.cols = ((fb.width as usize - 2 * MARGIN) / c.cell_w).min(MAX_COLS);
-        c.rows = ((fb.height as usize - 2 * MARGIN) / c.cell_h).min(MAX_ROWS);
+    c.cell_w = get_raster_width(WEIGHT, HEIGHT);
+    c.cell_h = HEIGHT.val() + LINE_GAP;
+    c.screen = fb.and_then(|fb| boot_screen(fb, c.cell_w, c.cell_h));
+    if let Some((width, height)) = c.resolution() {
+        c.cols = ((width - 2 * MARGIN) / c.cell_w).min(MAX_COLS);
+        c.rows = ((height - 2 * MARGIN) / c.cell_h).min(MAX_ROWS);
     } else {
-        // Ingen skärm: bara seriell konsol.
         c.cols = 80;
         c.rows = 25;
     }
     c.clear();
+}
+
+fn boot_screen(fb: &Framebuffer, cell_w: usize, cell_h: usize) -> Option<Screen> {
+    use crate::limine::{HHDM, MEMMAP, MEMMAP_FRAMEBUFFER};
+
+    if fb.memory_model != 1 || !matches!(fb.bpp, 24 | 32) || fb.address.is_null() {
+        return None;
+    }
+    let bytes_pp = usize::from(fb.bpp / 8);
+    let addr = fb.address as usize;
+    let (width, height, pitch) = (fb.width as usize, fb.height as usize, fb.pitch as usize);
+    if width < 2 * MARGIN + cell_w || height < 2 * MARGIN + cell_h
+        || width.checked_mul(bytes_pp)? > pitch
+        || (bytes_pp == 4 && (addr | pitch) & 3 != 0)
+    {
+        return None;
+    }
+    let mut used = 0u32;
+    for (shift, bits) in [
+        (fb.red_mask_shift, fb.red_mask_size),
+        (fb.green_mask_shift, fb.green_mask_size),
+        (fb.blue_mask_shift, fb.blue_mask_size),
+    ] {
+        if bits != 8 || u16::from(shift) + 8 > fb.bpp {
+            return None;
+        }
+        let mask = 0xff << shift;
+        if used & mask != 0 {
+            return None;
+        }
+        used |= mask;
+    }
+    let bytes = height.checked_mul(pitch)?;
+    addr.checked_add(bytes)?;
+    let phys = (addr as u64).checked_sub(HHDM.response()?.offset)?;
+    let end = phys.checked_add(bytes as u64)?;
+    if !MEMMAP.response()?.entries().any(|e| e.kind == MEMMAP_FRAMEBUFFER && e.base <= phys
+        && e.base.checked_add(e.length).is_some_and(|limit| end <= limit))
+    {
+        return None;
+    }
+    Some(Screen {
+        addr: fb.address, width, height, pitch, bytes_pp,
+        shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
+        sizes: (fb.red_mask_size, fb.green_mask_size, fb.blue_mask_size),
+    })
+}
+
+/// The Limine address is also the kernel HHDM address. Keep using it after
+/// the switch only if every framebuffer page has the expected WC mapping.
+#[cfg(target_arch = "x86_64")]
+pub fn check_boot_screen(mut mapped: impl FnMut(u64) -> bool) {
+    use crate::mm::{PAGE_SIZE, align_down};
+    let mut c = CONSOLE.lock();
+    if let Some(s) = &c.screen {
+        let start = s.addr as u64;
+        let last = start + (s.pitch * s.height - 1) as u64;
+        let pages = align_down(start, PAGE_SIZE)..=align_down(last, PAGE_SIZE);
+        if !pages.step_by(PAGE_SIZE as usize).all(&mut mapped) {
+            c.screen = None;
+            c.cols = 80;
+            c.rows = 25;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum BootStage {
+    Descriptors,
+    PageTables,
+    Console,
+    Acpi,
+    Timer,
+    Scheduler,
+    Ready,
+    Panic,
+}
+
+static BOOT_DIAGNOSTICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Draw inside the top margin without allocating, reading pixels or waiting
+/// on a console lock that a fault may have interrupted.
+pub fn boot_stage(stage: BootStage) {
+    use core::sync::atomic::Ordering;
+    if !BOOT_DIAGNOSTICS.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(c) = CONSOLE.try_lock() else { return };
+    let rgb = match stage {
+        BootStage::Descriptors => 0x7e57c2,
+        BootStage::PageTables => 0x2878ff,
+        BootStage::Console => 0x15bdd4,
+        BootStage::Acpi => 0xffb000,
+        BootStage::Timer => 0xffffff,
+        BootStage::Scheduler => 0x88cc00,
+        BootStage::Ready => 0x00b45a,
+        BootStage::Panic => 0xff2020,
+    };
+    let Some(s) = &c.screen else { return };
+    for y in 0..MARGIN {
+        for x in 0..s.width {
+            c.put_pixel(x, y, rgb);
+        }
+    }
+}
+
+pub fn finish_boot_diagnostics() {
+    BOOT_DIAGNOSTICS.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Skapa rutnätet på heapen. Anropas en gång, när heapen finns.
