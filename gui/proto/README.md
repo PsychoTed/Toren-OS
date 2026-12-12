@@ -92,13 +92,15 @@ key and checks that the same notification wakes the server. The standard
 build is tested for the absence of both trace messages.
 
 A display session requires a working input capability. A missing
-capability, bind or read failure, or queue overflow exits the server with code
-2. Other server failures use code 1. The server attempts to remove the input
+capability or a bind or read failure exits the server with code 2.
+On overflow the server clears all pressed keys, discards the queued backlog
+until an empty read, then accepts fresh input. It drains input readiness
+before dispatching frame requests in the same notification pass. Other server failures use code 1. The server attempts to remove the input
 binding with zero notification and bits and reports a failed unbind. Process
 exit releases the display, revokes its grants and resets the input queue.
 The shell's demo launcher does not restart a failed process. A supervisor can
 use code 2 to distinguish input failure from other exit reasons.
 
-The trace build also accepts F12 as an injected input failure for the boot
-test. That test confirms that another process can claim the display after
+The trace build also accepts F11 to inject an overflow and F12 to inject an
+input failure for the boot test. That test confirms that another process can claim the display after
 the compositor exits. The injection is compiled out of the standard build.
