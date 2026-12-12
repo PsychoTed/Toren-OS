@@ -5,7 +5,6 @@ use crate::{
     host::PhysFrame,
     msr::Msr,
     svm::flags::{VmCr, VmCrFlags},
-    xstate::enable_xsave,
 };
 
 const EFER_SVME: u64 = 1 << 12;
@@ -36,8 +35,6 @@ impl<H: X86HostOps> SvmPerCpuState<H> {
         if self.is_enabled() {
             return x86_err!(ResourceBusy, "SVM is already turned on");
         }
-
-        enable_xsave();
 
         self.hsave_page = PhysFrame::<H>::alloc_zero()?;
         let hsave_pa = self.hsave_page.start_paddr().as_usize() as u64;
