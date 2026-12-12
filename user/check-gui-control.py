@@ -49,9 +49,27 @@ def inject_key(path):
     with socket.socket(socket.AF_UNIX) as monitor:
         monitor.settimeout(3)
         monitor.connect(path)
-        monitor.recv(4096)
-        monitor.sendall(b"sendkey a\n")
-        monitor.recv(4096)
+        with monitor.makefile("rwb") as stream:
+            greeting = json.loads(stream.readline())
+            if "QMP" not in greeting:
+                raise ValueError(f"expected QMP greeting: {greeting}")
+
+            def execute(command, arguments=None):
+                request = {"execute": command}
+                if arguments is not None:
+                    request["arguments"] = arguments
+                stream.write(json.dumps(request).encode() + b"\n")
+                stream.flush()
+                while True:
+                    response = json.loads(stream.readline())
+                    if "event" in response:
+                        continue
+                    if "error" in response or "return" not in response:
+                        raise ValueError(f"QMP {command} failed: {response}")
+                    return response["return"]
+
+            execute("qmp_capabilities")
+            execute("send-key", {"keys": [{"type": "qcode", "data": "a"}]})
 
 
 def check_guest(args, idle, monitor):
@@ -60,7 +78,7 @@ def check_guest(args, idle, monitor):
             args.qemu,
             "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", "2",
             "-nic", "none", "-cdrom", args.iso, "-display", "none",
-            "-serial", "stdio", "-monitor", f"unix:{monitor},server,nowait", "-no-reboot",
+            "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
         ],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as qemu, selectors.DefaultSelector() as selector:
