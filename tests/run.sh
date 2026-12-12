@@ -91,6 +91,7 @@ ap-alloc-fail            bios max     4 ap_alloc_fail   selftest
 timer-intel              bios Skylake-Client 2 boot       release
 timer-amd                bios EPYC    2 boot           release
 timer-cpuid-fixture      bios max     2 timer_cpuid    selftest
+timer-cpuid-delayed      bios max     2 timer_cpuid_delayed selftest
 timer-cpuid-mismatch     bios max     2 timer_cpuid_mismatch selftest
 timer-pm                 bios max     2 timer_pm       selftest
 timer-hpet               bios max     2 timer_hpet     selftest
@@ -182,7 +183,7 @@ run_case() {
     if [ "$verdict" = OK ]; then
         local source=
         case "$value" in
-            timer_cpuid) source=cpuid ;;
+            timer_cpuid|timer_cpuid_delayed) source=cpuid ;;
             timer_pm|timer_cpuid_mismatch) source=acpi-pm ;;
             timer_hpet) source=hpet ;;
             timer_pit|timer_pit_retry) source=pit ;;
