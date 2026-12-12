@@ -9,6 +9,9 @@ fn main() {}
 #[path = "../../gui-control-pixels.rs"]
 mod pixels;
 
+#[cfg(target_os = "none")]
+mod display;
+
 #[cfg(any(target_os = "none", test))]
 mod buffers;
 
@@ -28,8 +31,9 @@ mod target {
         ConnectionStatus, INPUT_READY, SessionError, endpoint_bit, finish_reply, receive_error,
         serve_connections,
     };
+    use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
-    use super::pixels::{DAMAGE, Pixels};
+    use super::pixels::{BYTES, DAMAGE, Pixels};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
         debug_write, input_bind, input_read, rights, startup::Startup,
@@ -53,6 +57,8 @@ mod target {
     }
 
     fn run_session(start: Startup<'_>) -> Result<(), SessionError> {
+        #[cfg(feature = "test-budget")]
+        let _ = debug_write("gui-control-server: test buffer budget=3\n");
         let mut connections = [const { None }; 8];
         let input = if let Some(handle) = start.capability("gui-control") {
             connections[0] = Some(Connection::new(handle, 0)?);
@@ -74,7 +80,19 @@ mod target {
         if connections.iter().all(Option::is_none) {
             return Err(Error::InvalidArgument.into());
         }
-        serve(&mut connections, input)
+        let display = if input.is_some() {
+            let handle = start.capability("display").ok_or(Error::InvalidArgument)?;
+            let slots = connections.iter().rposition(Option::is_some).unwrap_or(0) + 1;
+            Some(Display::map(handle, slots)?)
+        } else {
+            None
+        };
+        // SAFETY: There is one entry invocation and no other thread or
+        // access to the private staging buffer.
+        let snapshot = &raw mut SNAPSHOT;
+        let snapshot = unsafe { &mut *snapshot };
+        let mut pixels = NativePixels { display, snapshot };
+        serve(&mut connections, input, &mut pixels)
     }
 
     struct Connection {
@@ -96,6 +114,7 @@ mod target {
     fn serve(
         connections: &mut [Option<Connection>],
         input: Option<Handle>,
+        pixels: &mut NativePixels,
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
@@ -144,7 +163,7 @@ mod target {
                 Ok(bits & !INPUT_READY)
             },
             |connection, compositor| {
-                receive(connection, compositor, &mut storage).map_err(SessionError::from)
+                receive(connection, compositor, &mut storage, pixels).map_err(SessionError::from)
             },
             |connection, compositor| {
                 let _ = connection.endpoint.bind(None);
@@ -160,6 +179,7 @@ mod target {
         connection: &mut Connection,
         compositor: &mut Compositor<OwnedHandle>,
         storage: &mut [u8],
+        pixels: &mut NativePixels,
     ) -> Result<ConnectionStatus, Error> {
         let mut request = Message::new(storage)?;
         let mut token = match connection.endpoint.recv(&mut request, Deadline::Now) {
@@ -179,7 +199,7 @@ mod target {
             decoded.map(|(message, _)| message),
             donated,
             clock_get()?,
-            &NativePixels,
+            pixels,
         )?;
         drop(received);
         let mut message = Message::new(storage)?;
@@ -253,7 +273,12 @@ mod target {
         )
     }
 
-    struct NativePixels;
+    static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
+
+    struct NativePixels {
+        display: Option<Display>,
+        snapshot: &'static mut [u8; BYTES],
+    }
 
     impl PixelTransport<OwnedHandle> for NativePixels {
         fn validate(&self, memory: &OwnedHandle) -> Result<bool, Error> {
@@ -271,19 +296,28 @@ mod target {
             Ok(true)
         }
 
-        fn copy_and_check(&self, memory: &OwnedHandle, frame: u64) -> Result<CopyResult, Error> {
+        fn copy_and_check(
+            &mut self,
+            client: u64,
+            memory: &OwnedHandle,
+            frame: u64,
+        ) -> Result<CopyResult, Error> {
             let pixels = match map_read_only(memory.handle()) {
                 Ok(pixels) => pixels,
                 Err(Error::CapRevoked | Error::InvalidHandle) => return Ok(CopyResult::Revoked),
                 Err(_) => return Ok(CopyResult::Unavailable),
             };
-            let valid = pixels.check(frame);
+            let valid = pixels.copy_and_check(frame, self.snapshot);
             pixels.close()?;
-            Ok(if valid {
-                CopyResult::Copied
+            if !valid {
+                return Ok(CopyResult::InvalidPixels);
+            }
+            if let Some(display) = &self.display {
+                display.present(client as usize, self.snapshot);
+                Ok(CopyResult::Presented(clock_get()?))
             } else {
-                CopyResult::InvalidPixels
-            })
+                Ok(CopyResult::Copied)
+            }
         }
     }
 

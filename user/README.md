@@ -38,9 +38,21 @@ returns an empty reply. Received capabilities are closed after each request.
 The native GUI IPC demo attaches one memory-object capability to `RegisterBuffer` in
 IPC slot zero. It transfers only READ and MAP. Submit sends a registered buffer
 ID. The server maps the object
-read-only and copies each row to private scratch memory for verification.
-It unmaps before replying with `Released`, after which the client overwrites
-and resubmits the same object. The demo has no display backend.
+read-only and copies the frame into private scratch memory for verification.
+The server unmaps the object before replying with `Released`, after which
+the client can overwrite and resubmit it.
+
+In Toren, run `session gui-control-server gui-control-client gui-control-client`
+to see two fixed 192 × 80 client windows. The compositor paints each copied
+frame in its endpoint's rectangle and reports `Presented`. The `pair` demo
+remains headless and reports `Discarded`.
+
+`python3 user/check-gui-control.py build/toren-x86_64.iso` checks both windows
+against a QEMU framebuffer dump. For the shared budget case, build with
+`make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget`
+and run the script with `--test-budget`. This build allows three registrations
+total and two per client. Both clients stay connected while the fourth
+registration is rejected.
 
 `gui-control-pixels.rs` contains the demo's audited raw pixel access. In both
 static, single-threaded executables, the demo keeps the 16 MiB range starting

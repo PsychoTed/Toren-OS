@@ -8,7 +8,8 @@ pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
 pub use sys::{
-    enter, mem_map, mem_map_object, mem_unmap, thread_create, thread_exit, thread_set_base,
+    display_info, enter, mem_map, mem_map_object, mem_unmap, thread_create, thread_exit,
+    thread_set_base,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

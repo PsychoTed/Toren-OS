@@ -27,7 +27,13 @@ mod target {
         let result = session
             .or_else(|| start.capability("gui-control"))
             .ok_or("missing endpoint")
-            .and_then(|handle| check(Endpoint(handle)))
+            .and_then(|handle| {
+                #[cfg(feature = "test-budget")]
+                if session.is_some() {
+                    return check_session_budget(Endpoint(handle));
+                }
+                check(Endpoint(handle), session.is_some())
+            })
             .and_then(|()| {
                 if session.is_some() {
                     wait_idle()
@@ -79,7 +85,100 @@ mod target {
         Ok(response.event)
     }
 
-    fn check(endpoint: Endpoint) -> Result<(), &'static str> {
+    fn request(endpoint: Endpoint, event: ClientEvent) -> Result<CompositorEvent, &'static str> {
+        exchange(
+            endpoint,
+            |out| {
+                ClientMessage {
+                    generation: 0,
+                    event,
+                }
+                .write_ipc(out)
+            },
+            "request",
+        )
+    }
+
+    fn check_outcome(endpoint: Endpoint, frame: u64, visible: bool) -> Result<(), &'static str> {
+        let reply = request(endpoint, ClientEvent::NextEvent)?;
+        match reply {
+            CompositorEvent::Presented {
+                frame: id,
+                monotonic_ns,
+            } if visible && id == frame && monotonic_ns > 0 => Ok(()),
+            CompositorEvent::Discarded { frame: id } if !visible && id == frame => Ok(()),
+            _ => Err("unexpected frame outcome"),
+        }
+    }
+
+    #[cfg(feature = "test-budget")]
+    fn check_session_budget(endpoint: Endpoint) -> Result<(), &'static str> {
+        if request(endpoint, ClientEvent::Connect)? != CompositorEvent::Connected {
+            return Err("connect under test budget");
+        }
+        if request(endpoint, ClientEvent::NextEvent)?
+            != (CompositorEvent::Configure {
+                width: DAMAGE.width,
+                height: DAMAGE.height,
+            })
+            || request(endpoint, ClientEvent::NextEvent)? != CompositorEvent::DrawNext
+        {
+            return Err("configure under test budget");
+        }
+        let memory = mem_create(PAGES).map_err(|_| "create budget pixel object")?;
+        let register = |buffer| {
+            let readable = memory
+                .handle()
+                .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)
+                .map_err(|_| "derive budget buffer")?;
+            let message = ClientMessage {
+                generation: 0,
+                event: ClientEvent::RegisterBuffer { buffer },
+            };
+            exchange(
+                endpoint,
+                |out| message.write_registration(out, readable.handle()),
+                "budget registration",
+            )
+        };
+
+        // Each client needs one buffer to paint. Neither can claim more
+        // than two of the test's three global slots.
+        if register(1)? != (CompositorEvent::BufferRegistered { buffer: 1 }) {
+            return Err("budget rejected first buffer");
+        }
+        // The two outcomes produce different pixel patterns so the
+        // framebuffer probe can detect a duplicated, missing or stale frame.
+        let frame = match register(2)? {
+            CompositorEvent::BufferRegistered { buffer: 2 } => {
+                let _ = debug_write("gui-control: second buffer accepted\n");
+                2
+            }
+            CompositorEvent::Rejected(Rejection::BufferBudget) => {
+                let _ = debug_write("gui-control: second buffer hit shared limit\n");
+                1
+            }
+            _ => return Err("unexpected test budget reply"),
+        };
+        let mut pixels =
+            unsafe { Pixels::map(memory.handle(), true) }.map_err(|_| "map budget pixels")?;
+        pixels.fill(frame).map_err(|_| "fill budget pixels")?;
+        if request(
+            endpoint,
+            ClientEvent::Submit {
+                frame,
+                buffer: 1,
+                damage: DAMAGE,
+            },
+        )? != (CompositorEvent::Released { frame })
+        {
+            return Err("submit budget pixels");
+        }
+        check_outcome(endpoint, frame, true)?;
+        pixels.close().map_err(|_| "close budget pixels")
+    }
+
+    fn check(endpoint: Endpoint, visible: bool) -> Result<(), &'static str> {
         let expect = |generation, request, want, check| {
             let message = ClientMessage {
                 generation,
@@ -198,12 +297,7 @@ mod target {
             if reply != (CompositorEvent::Released { frame }) {
                 return Err("release shared pixels");
             }
-            expect(
-                0,
-                ClientEvent::NextEvent,
-                CompositorEvent::Discarded { frame },
-                "shared frame discarded by the headless demo",
-            )?;
+            check_outcome(endpoint, frame, visible)?;
             expect(
                 0,
                 ClientEvent::NextEvent,
@@ -253,12 +347,7 @@ mod target {
             CompositorEvent::Released { frame: 3 },
             "idle registration survives without pressure",
         )?;
-        expect(
-            0,
-            ClientEvent::NextEvent,
-            CompositorEvent::Discarded { frame: 3 },
-            "discard idle frame",
-        )?;
+        check_outcome(endpoint, 3, visible)?;
         expect(
             0,
             ClientEvent::NextEvent,

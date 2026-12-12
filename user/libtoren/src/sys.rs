@@ -137,3 +137,23 @@ pub unsafe fn mem_map_object(
         [handle.raw().into(), address, u64::from(writable), 0, 0, 0],
     )
 }
+
+/// Read the fixed-size screen descriptor defined by ABI 0.9.
+pub fn display_info(handle: crate::Handle) -> Result<[u8; 24], Error> {
+    let mut bytes = [0; 24];
+    let written = invoke(
+        23,
+        [
+            handle.raw().into(),
+            bytes.as_mut_ptr() as u64,
+            bytes.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    )?;
+    if written != bytes.len() as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(bytes)
+}
