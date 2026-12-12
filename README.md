@@ -1,4 +1,6 @@
-# Toren OS 0.2
+# Toren OS
+
+> **Early prototype.** Toren OS is under active development and is not yet safe for real data or daily use.
 
 An original operating system kernel in Rust, written from scratch. No Linux underneath, no DOS.
 Version 0.2 has its own memory management (W^X, KASLR, guard pages, heap) and interrupts.
