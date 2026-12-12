@@ -449,7 +449,7 @@ fn abandoned_volume_transaction_leaves_key_area_unchanged() {
     let before = gens(&mut fs);
 
     let mut salt = [0; SALT_SIZE];
-    getrandom::fill(&mut salt).unwrap();
+    rng.clone().fill(&mut salt).unwrap();
     let home = fs.create_volume(b"home", [2; 16], salt).unwrap();
     let file = fs.create_at(home, ROOT_OBJ, b"large", None).unwrap();
     assert_eq!(
