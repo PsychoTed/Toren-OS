@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use libtoren::Error;
+
+const INPUT_BATCH: usize = 32;
+
 const KIND_KEY: u8 = 1;
 const KIND_OVERFLOW: u8 = 4;
 const KEY_RELEASED: i32 = 0;
@@ -17,6 +21,7 @@ pub enum Update {
     Ignored,
     KeyChanged,
     Overflow,
+    Resynchronized,
     #[cfg(feature = "test-trace")]
     InjectFailure,
 }
@@ -80,6 +85,28 @@ impl Keyboard {
     }
 }
 
+/// Read one batch for this pass. A nonempty read needs another pass,
+/// including a final empty read to complete overflow recovery.
+pub fn drain_batch(
+    keyboard: &mut Keyboard,
+    read: impl FnOnce(&mut [[u8; 16]; INPUT_BATCH]) -> Result<usize, Error>,
+    mut report: impl FnMut(Update) -> Result<(), Error>,
+    reschedule: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut events = [[0; 16]; INPUT_BATCH];
+    let count = read(&mut events)?;
+    if count == 0 {
+        if keyboard.drained() {
+            report(Update::Resynchronized)?;
+        }
+        return Ok(());
+    }
+    for event in events.get(..count).ok_or(Error::InvalidArgument)? {
+        report(keyboard.update(event))?;
+    }
+    reschedule()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +117,71 @@ mod tests {
         event[2..4].copy_from_slice(&code.to_le_bytes());
         event[4..8].copy_from_slice(&value.to_le_bytes());
         event
+    }
+
+    #[test]
+    fn input_backlog_yields_to_client_dispatch_and_resynchronizes_after_empty() {
+        use crate::connections::{ConnectionStatus, INPUT_READY, serve_connections};
+        use core::cell::Cell;
+
+        let mut keyboard = Keyboard::default();
+        let pending = Cell::new(INPUT_READY | 1);
+        let queued = Cell::new(INPUT_BATCH * 2 + 1);
+        let mut slots = [Some(())];
+        let mut reads = 0;
+        let serviced = Cell::new(false);
+        let mut recovered = false;
+        serve_connections(
+            &mut slots,
+            &mut (),
+            |_| {
+                let ready = pending.replace(0);
+                assert_ne!(ready, 0, "test notifications must wake the loop");
+                if ready & INPUT_READY != 0 {
+                    drain_batch(
+                        &mut keyboard,
+                        |events| {
+                            let count = queued.get().min(events.len());
+                            queued.set(queued.get() - count);
+                            reads += 1;
+                            if reads == 1 {
+                                events[0][0] = KIND_OVERFLOW;
+                            }
+                            Ok(count)
+                        },
+                        |update| {
+                            if update == Update::Resynchronized {
+                                assert_eq!(queued.get(), 0);
+                                recovered = true;
+                            }
+                            Ok(())
+                        },
+                        || {
+                            pending.set(INPUT_READY);
+                            Ok(())
+                        },
+                    )?;
+                    if pending.get() == 0 {
+                        pending.set(1);
+                    }
+                }
+                Ok::<_, Error>(ready & !INPUT_READY)
+            },
+            |_, _| {
+                if serviced.get() {
+                    assert_eq!(queued.get(), 0);
+                    Ok(ConnectionStatus::Disconnect)
+                } else {
+                    assert_eq!(queued.get(), INPUT_BATCH + 1);
+                    serviced.set(true);
+                    Ok(ConnectionStatus::Idle)
+                }
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(reads, 4);
+        assert!(recovered);
     }
 
     #[test]
