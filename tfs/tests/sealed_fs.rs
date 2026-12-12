@@ -448,7 +448,9 @@ fn abandoned_volume_transaction_leaves_key_area_unchanged() {
     let mut fs = Fs::create_sealed(MemDevice::new(162), POOL, DEV, false, ks, rng.boxed()).unwrap();
     let before = gens(&mut fs);
 
-    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    let mut salt = [0; SALT_SIZE];
+    getrandom::fill(&mut salt).unwrap();
+    let home = fs.create_volume(b"home", [2; 16], salt).unwrap();
     let file = fs.create_at(home, ROOT_OBJ, b"large", None).unwrap();
     assert_eq!(
         fs.write(home, file, 0, &vec![0x42; 1024 * 1024]),
