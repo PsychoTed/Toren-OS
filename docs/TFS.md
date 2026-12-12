@@ -395,6 +395,8 @@ the whole requested range and looks up every chunk, holes included, so a large r
 file costs much memory and many lookups. Before TFS is wired into the system, reads should fill a
 buffer the caller provides (the system controls the memory budget) and skip holes by range
 instead of one lookup per chunk.
+* A crash after the key area is flushed and before the new superblock is published can
+  leave an unused volume key generation in the table. Reclaiming that entry is a follow-up.
 * **TFS-020 (open, low priority): temporary HKDF/HMAC buffers.** SHA-384 clears the
 keyed digest states on drop. Temporary key-derived buffers in HKDF-Extract, HKDF-Expand,
 and HMAC still need explicit wiping. See [issue #140](https://github.com/PsychoTed/Toren-OS/issues/140).

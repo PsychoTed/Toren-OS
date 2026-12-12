@@ -1699,8 +1699,15 @@ impl<D: BlockDevice> Tree<D> {
             return Err(TreeError::Locked);
         };
         let key_gen = ks.new_key(Some(owner), crypt.entropy_mut())?;
+        if let Err(err) = self.assign_new_key(owner, key_gen) {
+            self.keystore
+                .as_mut()
+                .expect("staged volume key")
+                .discard_unpublished_key(key_gen);
+            return Err(err);
+        }
         self.pending_volume_keys = true;
-        self.assign_new_key(owner, key_gen)
+        Ok(())
     }
 
     fn assign_new_key(&mut self, owner: u64, key_gen: u32) -> Result<(), TreeError> {

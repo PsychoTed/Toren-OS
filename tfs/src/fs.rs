@@ -794,7 +794,10 @@ impl<D: BlockDevice> Fs<D> {
         salt: [u8; SALT_SIZE],
         opts: VolumeOptions,
     ) -> Result<VolId, FsError> {
-        self.atomic(|fs| fs.create_volume_inner(name, uuid, salt, opts))
+        if self.aborted {
+            return Err(FsError::Aborted);
+        }
+        self.create_volume_inner(name, uuid, salt, opts)
     }
 
     fn create_volume_inner(
@@ -827,39 +830,80 @@ impl<D: BlockDevice> Fs<D> {
             btime_ns: self.now_ns,
         };
         let stage_key = !opts.encryption_off && self.tree.keystore().is_some();
-        if opts.encryption_off {
-            self.tree
-                .keys_mut()
-                .ok_or(FsError::PoolNotEncrypted)?
-                .assign_plain(id.0);
+        if opts.encryption_off && self.tree.keys_mut().is_none() {
+            return Err(FsError::PoolNotEncrypted);
         }
-        if stage_key {
+        let record = vol_record_key(id);
+        let space = vol_space_key(id);
+        if self.tree.get(record)?.is_some() || self.tree.get(space)?.is_some() {
+            return Err(FsError::InvalidVolume { vol: id });
+        }
+        // Load the paths before editing. Rollback then uses in-memory nodes
+        // even if the operation failed because the device stopped responding.
+        for key in [root, record, space, POOL_META_KEY] {
+            self.tree.touch(key)?;
+        }
+        if stage_key || opts.encryption_off {
             self.tree.create_subtree_pending_key(root)?;
         } else {
             self.tree.create_subtree(root)?;
         }
-        let mut t = self.tree.sub(root);
-        t.insert(META_KEY, &encode_meta(FIRST_OBJ))?;
-        t.insert(inode_key(ROOT_OBJ), &ino.encode())?;
-        t.insert(parent_key(ROOT_OBJ), &ROOT_OBJ.to_le_bytes())?;
-        self.tree.insert(
-            vol_record_key(id),
-            &encode_vol_record(
-                name,
-                &uuid,
-                &salt,
-                NAME_POLICY_BYTES,
-                (opts.system as u8 * VOL_FLAG_SYSTEM)
-                    | (opts.encryption_off as u8 * VOL_FLAG_PLAIN),
-            ),
-        )?;
-        self.tree.insert(
-            vol_space_key(id),
-            &encode_vol_space(&VolumeSpace::default()),
-        )?;
-        self.tree.insert(POOL_META_KEY, &encode_pool_meta(next))?;
-        if stage_key {
-            self.tree.stage_volume_key(id.0)?;
+
+        let mut inserted_record = false;
+        let mut inserted_space = false;
+        let mut changed_pool_meta = false;
+        let result = (|| {
+            let mut t = self.tree.sub(root);
+            t.insert(META_KEY, &encode_meta(FIRST_OBJ))?;
+            t.insert(inode_key(ROOT_OBJ), &ino.encode())?;
+            t.insert(parent_key(ROOT_OBJ), &ROOT_OBJ.to_le_bytes())?;
+            self.tree.insert(
+                record,
+                &encode_vol_record(
+                    name,
+                    &uuid,
+                    &salt,
+                    NAME_POLICY_BYTES,
+                    (opts.system as u8 * VOL_FLAG_SYSTEM)
+                        | (opts.encryption_off as u8 * VOL_FLAG_PLAIN),
+                ),
+            )?;
+            inserted_record = true;
+            self.tree
+                .insert(space, &encode_vol_space(&VolumeSpace::default()))?;
+            inserted_space = true;
+            self.tree.insert(POOL_META_KEY, &encode_pool_meta(next))?;
+            changed_pool_meta = true;
+            if stage_key {
+                self.tree.stage_volume_key(id.0)?;
+            }
+            Ok::<(), TreeError>(())
+        })();
+        if let Err(err) = result {
+            let rollback = (|| {
+                if changed_pool_meta {
+                    self.tree
+                        .insert(POOL_META_KEY, &encode_pool_meta(self.next_vol))?;
+                }
+                if inserted_space {
+                    self.tree.remove(space)?;
+                }
+                if inserted_record {
+                    self.tree.remove(record)?;
+                }
+                self.tree.remove_subtree(root)
+            })();
+            if rollback.is_err() {
+                self.aborted = true;
+                self.tree.pool().mark_failed();
+            }
+            return Err(err.into());
+        }
+        if opts.encryption_off {
+            self.tree
+                .keys_mut()
+                .expect("checked above")
+                .assign_plain(id.0);
         }
         self.next_vol = next;
         self.vols.insert(

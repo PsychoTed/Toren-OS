@@ -815,6 +815,16 @@ impl Keystore {
         Ok(key_gen)
     }
 
+    /// Discard the newest key when installing it into the ring failed.
+    /// Keep the generation counter monotonic.
+    pub(crate) fn discard_unpublished_key(&mut self, key_gen: u32) {
+        assert_eq!(
+            self.entries.last().map(|entry| entry.key_gen),
+            Some(key_gen)
+        );
+        self.entries.pop();
+    }
+
     /// A key ring with every generation. The pool and each owner write with their newest
     /// generation.
     pub fn key_ring(&self) -> Result<KeyRing, KeysError> {
