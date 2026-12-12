@@ -644,8 +644,29 @@ pub fn test_mem_stale_record() -> bool {
         check("map_c3", map(c3, v3, true) == Ok(2) && a.unmap_range(v3, 1) == 1);
         check("revoke_s3", t.revoke(s3).is_ok() && a.translate(v3 + PAGE_SIZE).is_none() && obj.mappings() == 0);
         check("unmap_zeros", a.unmap_range(v1, 2) == 2 && a.unmap_range(v2, 2) == 2);
+        // DOS-058: the same, but revoked while the unmapping thread is
+        // paused before it reaps the emptied record (state `Unmapped`): the
+        // revocation must leave `c5`'s new mapping at that address alone.
+        let (Ok(s4), Ok(s5)) = (t.derive(h, all, 0), t.derive(h, all, 0)) else { return false };
+        let (Ok(c4), Ok(c5)) = (t.derive(s4, READ | WRITE | MAP, 0), t.derive(s5, READ | MAP, 0)) else { return false };
+        let threads = crate::sched::list().len();
+        check("map_c4", map(c4, v1, true) == Ok(2) && a.unmap_range(v1, 1) == 1);
+        let unmapper = {
+            let a = a.clone();
+            crate::sched::spawn("mem-unmapper", move || {
+                crate::testhook::arm_me(crate::testhook::Point::UnmapBeforeReap);
+                a.unmap_range(v1 + PAGE_SIZE, 1);
+            })
+        };
+        check("paused", unmapper.is_ok() && crate::testhook::wait_paused(3000));
+        let events = crate::event::count(EventId::MemoryRevoked).0;
+        check("map_c5", map(c5, v1, false) == Ok(2) && t.revoke(s4).is_ok());
+        check("c5_untouched", a.translate(v1).is_some_and(|(p, f)| p == obj.frame(0) && !f.write) && crate::event::count(EventId::MemoryRevoked).0 == events);
+        crate::testhook::release();
+        check("unmapper_done", crate::sched::wait_threads(threads, 3000));
+        check("unmap_c5", a.unmap_range(v1, 2) == 2 && obj.mappings() == 0);
         drop((a, obj));
-        for x in [c2, s1, s2, s3, h] {
+        for x in [c2, c5, s1, s2, s3, s4, s5, h] {
             let _ = t.close(x);
         }
     }
