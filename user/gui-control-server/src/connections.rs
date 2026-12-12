@@ -22,6 +22,23 @@ pub fn receive_error(error: Error) -> Result<ConnectionStatus, Error> {
     }
 }
 
+/// A dropped call leaves the endpoint usable. Any other reply error
+/// isolates the endpoint, even if an empty fallback manages to retire the token.
+pub fn finish_reply(
+    result: Result<(), Error>,
+    retire: impl FnOnce(),
+    delivered: impl FnOnce() -> Result<(), Error>,
+) -> Result<ConnectionStatus, Error> {
+    match result {
+        Ok(()) => delivered().map(|()| ConnectionStatus::Ready),
+        Err(Error::PeerDead) => Ok(ConnectionStatus::Ready),
+        Err(_) => {
+            retire();
+            Ok(ConnectionStatus::Disconnect)
+        }
+    }
+}
+
 pub fn serve_connections<C, S>(
     connections: &mut [Option<C>],
     service: &mut S,
@@ -130,6 +147,49 @@ mod tests {
         .unwrap();
         assert_eq!(visits, [1, 0, 1, 0, 0]);
         assert_eq!(wakes.next(), None);
+    }
+
+    #[test]
+    fn reply_failure_retires_call_and_disconnects_only_its_client() {
+        let mut slots = [Some(0), Some(1)];
+        let mut closed = std::vec::Vec::new();
+        let retired = std::cell::Cell::new(0);
+        let delivered = std::cell::Cell::new(0);
+        serve_connections(
+            &mut slots,
+            &mut closed,
+            |_| Ok(0b11),
+            |id, closed| {
+                let sent = match *id {
+                    0 => Err(Error::InvalidArgument),
+                    1 if delivered.get() == 0 => {
+                        assert_eq!(closed, &[0]);
+                        Ok(())
+                    }
+                    _ => return Ok(ConnectionStatus::Disconnect),
+                };
+                finish_reply(
+                    sent,
+                    || retired.set(retired.get() + 1),
+                    || {
+                        delivered.set(delivered.get() + 1);
+                        Ok(())
+                    },
+                )
+            },
+            |id, closed| closed.push(id),
+        )
+        .unwrap();
+        assert_eq!(closed, [0, 1]);
+        assert_eq!((retired.get(), delivered.get()), (1, 1));
+        assert_eq!(
+            finish_reply(
+                Err(Error::PeerDead),
+                || panic!("already retired"),
+                || panic!("undelivered")
+            ),
+            Ok(ConnectionStatus::Ready)
+        );
     }
 
     #[test]

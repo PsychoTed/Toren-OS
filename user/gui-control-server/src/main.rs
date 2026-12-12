@@ -21,11 +21,11 @@ mod connections;
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
-    use super::connections::{ConnectionStatus, receive_error, serve_connections};
+    use super::connections::{ConnectionStatus, finish_reply, receive_error, serve_connections};
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
-        debug_write, rights, startup::Startup,
+        debug_write, input_bind, input_read, rights, startup::Startup,
     };
     use toren_gui_proto::{ClientMessage, MAX_ENCODED};
 
@@ -59,7 +59,7 @@ mod target {
         if connections.iter().all(Option::is_none) {
             return Err(Error::InvalidArgument);
         }
-        serve(&mut connections)
+        serve(&mut connections, start.capability("input"))
     }
 
     struct Connection {
@@ -78,7 +78,7 @@ mod target {
         }
     }
 
-    fn serve(connections: &mut [Option<Connection>]) -> Result<(), Error> {
+    fn serve(connections: &mut [Option<Connection>], input: Option<Handle>) -> Result<(), Error> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
         let mut compositor = Compositor::new(DAMAGE);
@@ -87,6 +87,10 @@ mod target {
             if let Some(connection) = connection {
                 connection.endpoint.bind(Some((notification, 1 << index)))?;
             }
+        }
+        const INPUT_READY: u64 = 1 << 8;
+        if let Some(input) = input {
+            input_bind(input, notification, INPUT_READY)?;
         }
         serve_connections(
             connections,
@@ -97,10 +101,21 @@ mod target {
                 } else {
                     Deadline::Now
                 };
-                match notification.wait(deadline) {
-                    Err(Error::WouldBlock) if !blocking => Ok(0),
-                    result => result,
+                let result = notification.wait(deadline);
+                if blocking && input.is_some() {
+                    // Trace every return from a blocking wait, including errors.
+                    let _ = debug_write("gui-control-server: wake\n");
                 }
+                let bits = match result {
+                    Err(Error::WouldBlock) if !blocking => 0,
+                    result => result?,
+                };
+                if bits & INPUT_READY != 0
+                    && let Some(input) = input
+                {
+                    drain_input(input)?;
+                }
+                Ok(bits & !INPUT_READY)
             },
             |connection, compositor| receive(connection, compositor, &mut storage),
             |connection, compositor| {
@@ -144,20 +159,42 @@ mod target {
             .message
             .write_ipc(&mut message)
             .map_err(|_| Error::InvalidArgument)?;
-        if message.bytes().len() > token.capacity() {
+        let fits = message.bytes().len() <= token.capacity();
+        if !fits {
             message.set_len(0)?;
-            match token.reply(message) {
-                Ok(()) | Err(Error::PeerDead) => return Ok(ConnectionStatus::Ready),
-                Err(error) => return Err(error),
+        }
+        let sent = token.reply(message);
+        finish_reply(
+            sent,
+            || {
+                // A failed send can leave the token open. Retire it with an
+                // empty response before closing this connection.
+                if let Ok(empty) = Message::new(storage) {
+                    let _ = token.reply(empty);
+                }
+            },
+            || {
+                if fits {
+                    compositor.delivered(&mut connection.client, reply)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    fn drain_input(input: Handle) -> Result<(), Error> {
+        let mut events = [[0; 16]; 32];
+        loop {
+            let count = input_read(input, &mut events)?;
+            if count == 0 {
+                return Ok(());
+            }
+            // The headless demo traces key records for the boot test.
+            // A visible compositor will route decoded events to its focus.
+            if events[..count].iter().any(|event| event[0] == 1) {
+                let _ = debug_write("gui-control-server: input key\n");
             }
         }
-        match token.reply(message) {
-            Ok(()) => compositor.delivered(&mut connection.client, reply)?,
-            // A caller timeout does not imply the endpoint has disconnected.
-            Err(Error::PeerDead) => {}
-            Err(error) => return Err(error),
-        }
-        Ok(ConnectionStatus::Ready)
     }
 
     struct NativePixels;

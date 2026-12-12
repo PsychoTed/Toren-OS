@@ -188,3 +188,31 @@ pub fn clock_get() -> Result<u64, Error> {
 pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
     OwnedHandle::from_result(call(21, [pages, 0, 0, 0, 0, 0]))
 }
+
+/// Bind the input stream to a notification bitmask (ABI 0.10).
+pub fn input_bind(handle: Handle, notify: Notification, bits: u64) -> Result<(), Error> {
+    call(
+        25,
+        [handle.raw().into(), notify.0.raw().into(), bits, 0, 0, 0],
+    )
+    .map(|_| ())
+}
+
+/// Read fixed-size input records into a batch without blocking.
+pub fn input_read(handle: Handle, events: &mut [[u8; 16]; 32]) -> Result<usize, Error> {
+    let count = call(
+        24,
+        [
+            handle.raw().into(),
+            events.as_mut_ptr() as u64,
+            events.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    )?;
+    if count > events.len() as u64 {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(count as usize)
+}

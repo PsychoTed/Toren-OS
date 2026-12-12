@@ -7,14 +7,18 @@ import argparse
 import json
 import os
 import selectors
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 
 def idle_samples(transcript):
     samples = []
+    wakes = 0
     for line in transcript.splitlines():
+        wakes += line.count(b"gui-control-server: wake")
         start = line.find(b'{"processes":')
         if start < 0:
             continue
@@ -32,17 +36,31 @@ def idle_samples(transcript):
         if any(t["state"] != "blocked" for t in threads):
             raise ValueError("compositor and both idle clients must be blocked")
         server = next(t for t in threads if t["pid"] in pids)
-        samples.append((server["id"], server["cpu_ms"]))
+        samples.append((server["id"], server["cpu_ms"], wakes))
     return samples
 
 
 def check(args, idle=False):
+    with tempfile.TemporaryDirectory(prefix="toren-gui-") as directory:
+        return check_guest(args, idle, os.path.join(directory, "monitor"))
+
+
+def inject_key(path):
+    with socket.socket(socket.AF_UNIX) as monitor:
+        monitor.settimeout(3)
+        monitor.connect(path)
+        monitor.recv(4096)
+        monitor.sendall(b"sendkey a\n")
+        monitor.recv(4096)
+
+
+def check_guest(args, idle, monitor):
     with subprocess.Popen(
         [
             args.qemu,
             "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", "2",
             "-nic", "none", "-cdrom", args.iso, "-display", "none",
-            "-serial", "stdio", "-monitor", "none", "-no-reboot",
+            "-serial", "stdio", "-monitor", f"unix:{monitor},server,nowait", "-no-reboot",
         ],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as qemu, selectors.DefaultSelector() as selector:
@@ -53,7 +71,7 @@ def check(args, idle=False):
         first_sample_sent = False
         first_sample_at = None
         second_sample_sent = False
-        passed_idle = False
+        input_after = None
         def send(command):
             qemu.stdin.write(command + b"\r")
             qemu.stdin.flush()
@@ -80,7 +98,7 @@ def check(args, idle=False):
                             and time.monotonic() - idle_since >= 0.1):
                         send(b"ps --json")
                         first_sample_sent = True
-                    if first_sample_sent and not passed_idle:
+                    if first_sample_sent and input_after is None:
                         samples = idle_samples(transcript)
                         if len(samples) == 1 and first_sample_at is None:
                             first_sample_at = time.monotonic()
@@ -89,14 +107,18 @@ def check(args, idle=False):
                             send(b"ps --json")
                             second_sample_sent = True
                         if len(samples) == 2:
-                            if samples[0] != samples[1]:
+                            if samples[0][2] != samples[1][2]:
+                                raise ValueError(f"idle compositor woke: {samples}")
+                            if samples[0][:2] != samples[1][:2]:
                                 raise ValueError(f"idle compositor CPU advanced: {samples}")
-                            passed_idle = True
-                            print(f"Idle compositor: 0 ms CPU delta over at least one second "
-                                  f"({samples[0][1]} ms total, two blocked clients)")
+                            input_after = len(transcript)
+                            print("Idle compositor: 0 wakes and 0 ms CPU delta over at least "
+                                  "one second with two blocked clients")
+                            inject_key(monitor)
                 if (sent and transcript.count(b"gui-control: OK") == (2 if idle else 1)
                         and b"gui-control-server: peer closed" in transcript):
-                    return not idle or passed_idle
+                    return not idle or (input_after is not None
+                                        and b"gui-control-server: input key" in transcript[input_after:])
             return False
         finally:
             sys.stdout.write(transcript.decode("utf-8", errors="replace"))
