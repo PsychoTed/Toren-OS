@@ -766,14 +766,12 @@ fn cmd_security(_: &str) {
     let mut detail = alloc::format!("{} ({} {}, {} {})", t(Msg::SecOn), a.mappings, t(Msg::SecMappings), a.virtual_wx, t(Msg::SecViolations));
     status_line(t(Msg::SecWx), a.virtual_wx == 0, &detail);
     detail = alloc::format!(
-        "{} ({} {}, {} {}, {} {})",
+        "{} ({} {}, {} {})",
         if a.physical_wx == 0 { t(Msg::SecOn) } else { t(Msg::Violated) },
         a.exec_pages,
         t(Msg::SecExecPages),
         a.physical_wx,
-        t(Msg::SecViolations),
-        a.jit_aliases,
-        t(Msg::SecJitAliases)
+        t(Msg::SecViolations)
     );
     status_line(t(Msg::SecWxPhys), a.physical_wx == 0, &detail);
     for (label_msg, p) in [
@@ -1093,7 +1091,7 @@ fn json_security(_: &str) {
             .field_u64("exec_pages", a.exec_pages)
             .field_u64("virtual_violations", a.virtual_wx)
             .field_u64("physical_violations", a.physical_wx)
-            .field_u64("jit_aliases", a.jit_aliases)
+            .field_u64("jit_aliases", 0) // Legacy field: no kernel JIT exception.
             .end_obj();
         j.field_bool("nx", on(sec.nx))
             .field_bool("kernel_wp", on(sec.kernel_wp))

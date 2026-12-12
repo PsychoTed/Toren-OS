@@ -6,7 +6,6 @@
 //! 3. `stack`  – egna stackar med skyddssidor (guard pages).
 //! 4. `heap`   – kärnans heap (`alloc`), växer vid behov, nollställer vid free.
 //!    Små allokeringar (≤ 1 KiB) går till slab-cachar (`slab`) ovanpå heapen.
-//! 5. `jit`    – minne för JIT-kompilerad kod via dubbelmappning (W^X utan undantag).
 //! 6. `pool`   – beskrivning av minnespooler (systemminne, bildbuffert, senare VRAM).
 //!
 //! Undre halvan (PML4 0–255) är användarläge, egen per process
@@ -18,17 +17,11 @@
 //! | 256–399    | HHDM: hela fysiska minnet (läs/skriv, aldrig kör) |
 //! | 400        | heap (slumpad start, skyddssida före)         |
 //! | 401        | stackar (skyddssida under varje stack)        |
-//! | 402        | JIT, skrivbar vy (aldrig kör)                 |
-//! | 403        | JIT, körbar vy (aldrig skriv)                 |
 //! | 511        | kärnans kod och data (slumpad av Limine, KASLR) |
 
 pub mod addrspace;
 pub mod frame;
 pub mod heap;
-// No kernel user yet, only the self-tests: kept in the release kernel as an
-// interface (the linker drops it while nothing calls it).
-#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
-pub mod jit;
 pub mod memobj;
 pub mod pool;
 pub mod slab;
@@ -47,8 +40,9 @@ pub const fn slot_base(slot: u64) -> u64 {
 
 pub const SLOT_HEAP: u64 = 400;
 pub const SLOT_STACKS: u64 = 401;
-pub const SLOT_JIT_RW: u64 = 402;
-pub const SLOT_JIT_RX: u64 = 403;
+
+// Well above the randomized heap and its growth limit, in an existing slot.
+pub const TEST_MAPPING_BASE: u64 = slot_base(SLOT_HEAP) + (256 << 30);
 
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 
@@ -319,8 +313,6 @@ pub struct WxAudit {
     pub virtual_wx: u64,
     /// Körbara fysiska sidor som också är skrivbara via en annan adress. Ska vara 0.
     pub physical_wx: u64,
-    /// Avsiktliga JIT-dubbelmappningar (kontrollerat undantag). 0 utanför självtestet.
-    pub jit_aliases: u64,
 }
 
 impl WxAudit {

@@ -202,11 +202,14 @@ fn map_in(root: u64, virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result
     Ok(())
 }
 
-/// Mappa en sida (4 KiB eller 2 MiB) i kärnans halva. Vägrar W+X, och
-/// adresser i användarhalvan (de hör till en process, `UserTables`).
+/// Map a non-executable page (4 KiB or 2 MiB) in the kernel half.
+/// The kernel image's executable mappings are established at boot.
 pub fn map(virt: u64, phys: u64, size: u64, flags: MapFlags) -> Result<(), MapError> {
     if flags.write && flags.exec {
         return Err(MapError::WriteAndExecute);
+    }
+    if flags.exec {
+        return Err(MapError::InvalidFlags);
     }
     if virt < USER_END || flags.user {
         return Err(MapError::InvalidRange);
@@ -484,25 +487,23 @@ pub fn init() {
     cpu::enable_protections();
 }
 
-/// Besök varje mappad sida i kärnans halva: (virtuell, fysisk, storlek, skrivbar, körbar).
-/// Rättigheterna är de effektiva: W kräver W på alla nivåer, NX på någon nivå räcker.
-/// Anroparen håller `LOCK` (för en konsekvent bild); `f` får inte allokera.
-fn walk(_locked: &crate::sync::Guard<'_, ()>, mut f: impl FnMut(u64, u64, u64, bool, bool)) {
+/// Visit each kernel-half mapping with its physical interval and effective
+/// permissions. Writable requires W at every level. NX at any level prevents
+/// execution. The caller holds LOCK, so the visitor must not allocate.
+fn walk(_locked: &crate::sync::Guard<'_, ()>, mut f: impl FnMut(u64, u64, bool, bool)) {
     let load = |phys: u64| entries(phys).iter().map(|e| e.load(Ordering::Acquire));
     for i4 in 256..512u64 {
         let e4 = entry(root(), i4 as usize);
         if e4 & P == 0 {
             continue;
         }
-        let va4 = 0xffff_0000_0000_0000 | (i4 << 39);
-        for (i3, e3) in load(e4 & ADDR).enumerate() {
+        for e3 in load(e4 & ADDR) {
             if e3 & P == 0 {
                 continue;
             }
             // Låset hålls länge med avbrott avstängda: svara på andra kärnors
             // TLB-shootdowns under tiden, annars väntar alla `unmap` på oss.
             super::smp::poll();
-            let va3 = va4 | ((i3 as u64) << 30);
             let rights = |e: &[u64]| {
                 let all = e.iter().fold(!0u64, |a, &b| a & b);
                 let any = e.iter().fold(0u64, |a, &b| a | b);
@@ -510,36 +511,32 @@ fn walk(_locked: &crate::sync::Guard<'_, ()>, mut f: impl FnMut(u64, u64, u64, b
             };
             if e3 & PS != 0 {
                 let (w, x) = rights(&[e4, e3]);
-                f(va3, e3 & ADDR & !0x3fff_ffff, 1 << 30, w, x);
+                f(e3 & ADDR & !0x3fff_ffff, 1 << 30, w, x);
                 continue;
             }
-            for (i2, e2) in load(e3 & ADDR).enumerate() {
+            for e2 in load(e3 & ADDR) {
                 if e2 & P == 0 {
                     continue;
                 }
-                let va2 = va3 | ((i2 as u64) << 21);
                 if e2 & PS != 0 {
                     let (w, x) = rights(&[e4, e3, e2]);
-                    f(va2, e2 & ADDR & !(HUGE - 1), HUGE, w, x);
+                    f(e2 & ADDR & !(HUGE - 1), HUGE, w, x);
                     continue;
                 }
-                for (i1, e1) in load(e2 & ADDR).enumerate() {
+                for e1 in load(e2 & ADDR) {
                     if e1 & P == 0 {
                         continue;
                     }
                     let (w, x) = rights(&[e4, e3, e2, e1]);
-                    f(va2 | ((i1 as u64) << 12), e1 & ADDR, PAGE_SIZE, w, x);
+                    f(e1 & ADDR, PAGE_SIZE, w, x);
                 }
             }
         }
     }
 }
 
-/// W^X-granskning på två nivåer:
-/// - virtuell: ingen enskild mappning är både skrivbar och körbar
-/// - fysisk: ingen fysisk sida är körbar via en adress och skrivbar via en annan
-///   (t.ex. kärnkod som också nås skrivbart via HHDM). JIT-minnets avsiktliga
-///   dubbelmappning räknas separat, som kontrollerat undantag.
+/// Check individual mappings for W+X and physical ranges for writable
+/// aliases of executable mappings, including the direct map.
 pub fn audit() -> mm::WxAudit {
     audit_with_capacity(64)
 }
@@ -548,10 +545,8 @@ pub fn audit() -> mm::WxAudit {
 /// att prova att genomgången görs om när bufferten inte räcker.
 pub fn audit_with_capacity(initial: usize) -> mm::WxAudit {
     use alloc::vec::Vec;
-    let jit_rx = mm::slot_base(mm::SLOT_JIT_RX);
-    // Körbara fysiska områden: (start, slut, är JIT). Bufferten allokeras
-    // innan låset tas; räcker den inte görs genomgången om med större buffert.
-    let mut exec: Vec<(u64, u64, bool)> = Vec::new();
+    // Allocate before taking the lock. Retry with a larger buffer if needed.
+    let mut exec: Vec<(u64, u64)> = Vec::new();
     let mut want = initial.max(1);
     loop {
         exec.clear();
@@ -560,17 +555,16 @@ pub fn audit_with_capacity(initial: usize) -> mm::WxAudit {
         let mut a = mm::WxAudit::default();
         let mut overflow = false;
         // 1. Alla fysiska områden som är körbara någonstans.
-        walk(&g, |va, pa, size, w, x| {
+        walk(&g, |pa, size, w, x| {
             a.mappings += 1;
             if w && x {
                 a.virtual_wx += 1;
             }
             if x {
-                let jit = va >= jit_rx && va < jit_rx + (1 << 39);
                 let room = exec.len() < exec.capacity();
                 match exec.last_mut() {
-                    Some(last) if last.1 == pa && last.2 == jit => last.1 = pa + size,
-                    _ if room => exec.push((pa, pa + size, jit)),
+                    Some(last) if last.1 == pa => last.1 = pa + size,
+                    _ if room => exec.push((pa, pa + size)),
                     _ => overflow = true,
                 }
             }
@@ -582,24 +576,43 @@ pub fn audit_with_capacity(initial: usize) -> mm::WxAudit {
         }
         a.exec_pages = exec.iter().map(|r| (r.1 - r.0) / PAGE_SIZE).sum();
         // 2. Varje skrivbar mappning som täcker någon av dem.
-        walk(&g, |_va, pa, size, w, _x| {
+        walk(&g, |pa, size, w, _x| {
             if !w {
                 return;
             }
-            for &(start, end, jit) in &exec {
+            for &(start, end) in &exec {
                 let (lo, hi) = (pa.max(start), (pa + size).min(end));
                 if lo < hi {
-                    let pages = (hi - lo) / PAGE_SIZE;
-                    if jit {
-                        a.jit_aliases += pages;
-                    } else {
-                        a.physical_wx += pages;
-                    }
+                    a.physical_wx += (hi - lo) / PAGE_SIZE;
                 }
             }
         });
         return a;
     }
+}
+
+/// Verify that the audit flags an executable alias of a writable direct-map
+/// page. Only the self-test can install this temporary mapping, and it never
+/// executes from it.
+#[cfg(feature = "selftest")]
+pub fn test_alias_detection() -> bool {
+    use crate::mm::{TEST_MAPPING_BASE, frame};
+
+    let Some(page) = frame::alloc() else { return false };
+    let phys = page.phys();
+    let alias = TEST_MAPPING_BASE;
+    let mapped = {
+        let _guard = LOCK.lock();
+        map_in(root(), alias, phys, PAGE_SIZE, MapFlags::RX)
+    };
+    if mapped.is_err() {
+        frame::free_block(page);
+        return false;
+    }
+    let during = audit();
+    assert_eq!(unmap(alias), Some(phys));
+    frame::free_block(page);
+    during.virtual_wx == 0 && during.physical_wx > 0 && !during.ok() && audit().ok()
 }
 
 /// (antal sidtabeller, antal stora sidor)
@@ -609,13 +622,11 @@ pub fn stats() -> (u64, u64) {
 
 // ---- 0.4: fryst kärnhalva och användarhalvor per process ----
 
-/// Skapa alla PML4-poster i kärnhalvan som kärnan någonsin behöver, och frys
-/// dem: heap, stackar, båda JIT-vyerna, och HHDM för allt RAM och de första
-/// 4 GiB (där enhetsregister och ACPI-tabeller som `map_phys` mappar finns).
-/// Därefter skapas inga nya, så varje process kan kopiera posterna en gång.
-/// Kostar en sida per post som inte redan fanns (oftast 2: JIT-vyerna).
+/// Reserve the kernel's heap, stack and direct-map PML4 entries before
+/// processes copy the kernel half. The direct map covers RAM and the first
+/// 4 GiB, where devices and ACPI tables mapped by `map_phys` may reside.
 pub fn freeze_kernel_half() {
-    use crate::mm::{SLOT_HEAP, SLOT_JIT_RW, SLOT_JIT_RX, SLOT_STACKS, slot_base};
+    use crate::mm::{SLOT_HEAP, SLOT_STACKS, slot_base};
     let _g = LOCK.lock();
     let root = root();
     let ensure = |virt: u64| {
@@ -623,7 +634,7 @@ pub fn freeze_kernel_half() {
             boot_map_failed("freeze", virt, MapError::OutOfMemory);
         }
     };
-    for slot in [SLOT_HEAP, SLOT_STACKS, SLOT_JIT_RW, SLOT_JIT_RX] {
+    for slot in [SLOT_HEAP, SLOT_STACKS] {
         ensure(slot_base(slot));
     }
     let ram_end = crate::mm::frame::max_phys().max(4 << 30);

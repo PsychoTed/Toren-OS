@@ -103,7 +103,7 @@ and returns `Result`:
 - `heap` never returns pages, and the kernel half's page tables are never freed: they retain their
   pages via `into_raw`. `paging::translate` reads the kernel half's tables without a lock and presupposes precisely
   that (DOS-014). The user half's tables are freed, however (0.4), and are therefore accessed only with a lock, see
-  Address spaces below. JIT allocation rolls back half-finished blocks instead of leaking them.
+  Address spaces below.
 
 ## Per-process address spaces (0.4)
 
@@ -112,10 +112,9 @@ Each process gets its own **user half** (PML4 entries 0–255, addresses below
 the kernel's PML4 entries once, and the tables beneath them are shared.
 
 - **Frozen kernel half.** Immediately after the heap starts, all PML4 entries in the kernel half that
-  the kernel will ever need (heap, stacks, both JIT views, HHDM for all RAM and the first 4 GiB) are created,
+  the kernel will ever need (heap, stacks, HHDM for all RAM and the first 4 GiB) are created,
   and thereafter no new ones are created (`freeze_kernel_half`). The copy in each space thus never becomes
-  stale. A mapping that would need a new entry is rejected (`KernelSlotMissing`). Costs 2 pages
-  (8 KiB) of RAM in QEMU: the JIT views' tables were previously created only at the first JIT block.
+  stale. A mapping that would need a new entry is rejected (`KernelSlotMissing`).
   Limitation: device registers above 4 GiB and outside RAM (e.g. 64-bit PCI windows) cannot be
   mapped with `map_phys` until needed, and then as an intentional addition in the freeze.
 - **Own tables per space** (`arch::paging::UserTables`), owning their pages, their tables and
@@ -217,13 +216,13 @@ from 364 to 188 KiB.
 
 | Protection | Status | Checked by |
 |---|---|---|
-| Virtual W^X: no mapping both writable and executable | `map()` rejects, and `audit()` walks all tables | `selftest`, `security`, `crash wx` |
+| Virtual W^X: no mapping both writable and executable | `map()` rejects, and `audit()` walks the kernel-half tables | `selftest`, `security`, `crash wx` |
 | Physical W^X: no executable physical page writable via any alias | the kernel's image is mirrored read-only in HHDM, and `audit()` compares all writable mappings against all executable physical pages | `selftest`, `security`, `crash hhdm` |
 | NX on all data, heap and stack | on | `crash nx` |
 | WP: write protection applies to the kernel too | on | `crash wx` |
 | SMEP, SMAP, UMIP | on if the CPU has them (`-cpu max` in QEMU). The kernel never touches user memory directly | `security`, `crash smap`, `crash smep` |
 | User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
-| KASLR for the kernel, randomized start for heap, stacks and JIT | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
+| KASLR for the kernel, randomized start for heap and stacks | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
 | Guard pages below every stack (at least 128 KiB unmapped) and before the heap | on. Stack overflow causes double fault on a dedicated IST stack with clear message | `crash stack` |
 | First 4 KiB (and entire lower half) unmapped | on | `crash null` |
 | Zeroing: pages when handed out, heap and slab objects when freed | on | `selftest` |
@@ -241,52 +240,21 @@ from 364 to 188 KiB.
 own image, was mirrored read + write via HHDM. All 14 code pages were thus writable via their
 HHDM alias, and `crash hhdm` could write into kernel code without anything stopping it. The bug was found
 after an external review. Now the kernel's image is mirrored read-only, and `security` displays both the
-virtual and physical audits. The kernel's JIT test frees its memory immediately, so during normal
-execution the number of JIT aliases is 0.
+virtual and physical audits. Every writable alias of an executable kernel frame is counted
+as a violation. The legacy `security --json` field `jit_aliases` is always zero.
 
 ## W^X and compatibility (JIT, emulators, Wine)
 
-John let me choose policy, on the condition that it does not cause deep compatibility issues later.
-Here is how it looks:
+The kernel's executable mappings are established at boot. Runtime kernel
+mappings are non-executable. The self-test installs an executable alias of a
+writable frame to verify that the physical audit fails during the mapping and
+passes after it is removed. The test never executes from the alias.
 
-1. **In the kernel: physical W^X without exception.** No kernel code needs to be writable, neither at its own address
-   nor via any alias.
-2. **JIT (emulators, JavaScript, WebAssembly, .NET, Java's HotSpot): double mapping.** The same physical
-   memory is mapped twice: one writable view and one executable view, at different addresses. This already exists
-   (`mm::jit`) and is tested by `selftest`, which writes machine code via one view and executes it via the
-   other. .NET (since version 7) uses double mapping by default. The other W^X-compatible
-   way, toggling a page between writable and executable (as Firefox does), is also allowed, since
-   the page is never both at the same time. Major JIT engines already support one or the other, because
-   macOS on Apple Silicon (MAP_JIT) and OpenBSD require it. Being allowed to create JIT memory becomes a
-   capability, like on macOS where an app needs an entitlement for MAP_JIT.
-   Limits (DOS-013): a block is 1 to 16384 pages (64 MiB), all blocks lie within the first
-   256 GiB of JIT slots, calculations are checked against overflow, and an attempt that
-   fails maps nothing and returns its address space if no other block was taken afterward.
-   Self-test `jit_limits`.
-   **Ownership (DOS-016):** `JitBlock` has private fields and is created only by `jit::alloc`, so safe code
-   cannot forge a block with arbitrary address or length and make `write` or freeing
-   touch other memory. The block cannot be copied or cloned, is neither `Send` nor `Sync`, and
-   is freed when dropped (`Drop`). The executable view is removed first, and every page is forgotten by all
-   cores' TLBs (`unmap` waits for confirmation) before being returned: no core can fetch
-   instructions from a page that has been handed out again. Code still running in the block gets a page fault;
-   calling the code is `unsafe` and the caller promises that the block lives during the call. Self-test
-   `jit_ownership`, compile checks in `tests/compile_fail.sh`.
-   **Concurrency (DOS-026):** `write` takes `&mut self`, so two writes in the same block can never
-   overlap: that follows from the borrowing rules and holds even if the block should one day become `Sync`.
-   Executing code in the block while the same interval is rewritten is possible only via `rx_ptr` and an `unsafe` call,
-   and the caller promises that no core is executing in the interval being written (as for all
-   self-modifying code). Compile checks: the block is not `Sync`, and `write` cannot be
-   called through a shared reference or while another reference is alive.
-3. **Older programs requiring true RWX memory** (certain Windows programs via Wine, old JITs that
-   call `mprotect(RWX)`): an explicit per-program capability, roughly like OpenBSD's `wxallowed`
-   and macOS's entitlement for unsigned executable memory. It is visible to the user and is never granted by
-   default. Programs that already work on hardened Linux systems (PaX MPROTECT, SELinux denying
-   `execmem`) and OpenBSD work without it.
-4. **ARM:** after code has been written, the instruction cache must be synced (`arch::sync_icache`). This is in
-   place in the interface and is implemented when the aarch64 port arrives.
-
-Conclusion: W^X closes no doors. The worst case (older RWX programs) gets a visible exception path
-per program instead of the entire system becoming weaker.
+ADR-0015 reserves dynamic code generation for user processes with an explicit
+JIT capability. The current ABI has no JIT operation or grant. A normal
+program can load a static executable image, and its `mem_map` requests for
+executable data still fail. Any future JIT grant must be explicit, including
+for system services.
 
 ## Memory pools
 

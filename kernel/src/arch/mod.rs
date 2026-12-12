@@ -24,7 +24,7 @@
 //!                              mindre än `sync::MAX_CPUS` (fler kärnor startas inte)
 //! - `context::{switch, init_stack, enable_interrupts}`  (trådar)
 //! - `switch_stack(top, f)`     byt till kärnans egen stack
-//! - `random_u64()`, `sync_icache()`, `read_fault_address()`, `security()`
+//! - `random_u64()`, `read_fault_address()`, `security()`
 //! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`
 
 #[cfg(target_arch = "x86_64")]

@@ -229,8 +229,6 @@ messages! {
     TestSleep { en: "Sleep: at least the requested time", sv: "Sömn: minst den begärda tiden" }
     TestCpuIndex { en: "Per-CPU state: valid index, no wraparound", sv: "Per-CPU-tillstånd: giltigt index, ingen modulo" }
     TestCpuInfo { en: "CPU info: registered once, topology unknown, capacity 1024", sv: "CPU-uppgifter: registrerade en gång, okänd topologi, kapacitet 1024" }
-    TestJitLimits { en: "JIT: size and range limits", sv: "JIT: storleks- och områdesgränser" }
-    TestJitOwnership { en: "JIT: block ownership, release returns all pages", sv: "JIT: blockets ägarskap, frigöring lämnar tillbaka alla sidor" }
     TestAddressSpace { en: "Address spaces: own user half, locked lookup, everything returned", sv: "Adressrymder: egen användarhalva, uppslag med lås, allt tillbaka" }
     TestAddressSpaceSmp { en: "Address spaces on all cores: loaded, tracked, released", sv: "Adressrymder på alla kärnor: laddas, följs, släpps" }
     TestMapNew { en: "mem_map: ranges, quota, rollback leaves others' pages", sv: "mem_map: intervall, kvot, återställning rör inte andras sidor" }
@@ -327,7 +325,6 @@ messages! {
     SecWx { en: "Virtual W^X (no mapping both writable and executable)", sv: "Virtuell W^X (ingen mappning skrivbar och körbar)" }
     SecWxPhys { en: "Physical W^X (no code page writable via any alias)", sv: "Fysisk W^X (ingen kodsida skrivbar via alias)" }
     SecExecPages { en: "executable pages", sv: "körbara sidor" }
-    SecJitAliases { en: "controlled JIT exceptions", sv: "kontrollerade JIT-undantag" }
     SecMappings { en: "mappings checked", sv: "mappningar kontrollerade" }
     SecNx { en: "NX (data cannot be executed)", sv: "NX (data går inte att köra)" }
     SecWp { en: "WP (read-only applies to the kernel too)", sv: "WP (skrivskydd gäller även kärnan)" }
@@ -356,12 +353,11 @@ messages! {
 
     TestFrames { en: "Physical pages: allocate, zeroed, free, merge", sv: "Fysiska sidor: allokera, nollställt, frigör, slå ihop" }
     TestHeap { en: "Heap: Vec, String, Box, growth, zeroing", sv: "Heap: Vec, String, Box, tillväxt, nollställning" }
-    TestJit { en: "JIT: write via RW view, run via RX view", sv: "JIT: skriv via RW-vy, kör via RX-vy" }
     TestRefuse { en: "W^X: map() refuses writable+executable", sv: "W^X: map() vägrar skrivbar+körbar" }
     TestSections { en: "Kernel sections: code RX, constants R, data RW+NX", sv: "Kärnans sektioner: kod RX, konstanter R, data RW+NX" }
     TestWx { en: "W^X audit, virtual and physical (all aliases)", sv: "W^X-granskning, virtuell och fysisk (alla alias)" }
     TestHhdm { en: "Kernel code is read-only via HHDM too", sv: "Kärnkoden är skrivskyddad även via HHDM" }
-    TestAlias { en: "Audit sees the JIT alias, gone after free", sv: "Granskningen ser JIT-aliaset, borta efter free" }
+    TestAlias { en: "Audit rejects an executable alias of writable memory", sv: "Granskningen underkänner ett körbart alias till skrivbart minne" }
     TestGuard { en: "Guard pages are unmapped", sv: "Skyddssidorna är omappade" }
     TestTimer { en: "Timer: interrupts arrive", sv: "Timer: avbrott kommer" }
     TestReclaim { en: "Bootloader memory reclaimed, copies kept", sv: "Bootladdarens minne återtaget, kopior sparade" }
