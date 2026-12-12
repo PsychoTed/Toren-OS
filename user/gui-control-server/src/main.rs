@@ -22,8 +22,8 @@ mod connections;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::connections::{
-        ConnectionStatus, INPUT_READY, endpoint_bit, finish_reply, receive_error,
-        serve_connections, service_input,
+        ConnectionStatus, INPUT_READY, SessionError, endpoint_bit, finish_reply, receive_error,
+        serve_connections,
     };
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
@@ -35,17 +35,24 @@ mod target {
     libtoren::entry!(run);
 
     fn run(start: Startup<'_>) -> u32 {
-        if run_session(start).is_ok() {
-            return 0;
+        match run_session(start) {
+            Ok(()) => 0,
+            Err(error) => {
+                let message = match error {
+                    SessionError::Runtime => "gui-control-server: FAIL\n",
+                    SessionError::Input => "gui-control-server: input failure (exit 2)\n",
+                };
+                let _ = debug_write(message);
+                error.exit_code()
+            }
         }
-        let _ = debug_write("gui-control-server: FAIL\n");
-        1
     }
 
-    fn run_session(start: Startup<'_>) -> Result<(), Error> {
+    fn run_session(start: Startup<'_>) -> Result<(), SessionError> {
         let mut connections = [const { None }; 8];
-        if let Some(handle) = start.capability("gui-control") {
+        let input = if let Some(handle) = start.capability("gui-control") {
             connections[0] = Some(Connection::new(handle, 0)?);
+            None
         } else {
             for (index, name) in [
                 "client1", "client2", "client3", "client4", "client5", "client6", "client7",
@@ -58,11 +65,12 @@ mod target {
                     connections[index] = Some(Connection::new(handle, index as u64)?);
                 }
             }
-        }
+            Some(start.capability("input").ok_or(SessionError::Input)?)
+        };
         if connections.iter().all(Option::is_none) {
-            return Err(Error::InvalidArgument);
+            return Err(Error::InvalidArgument.into());
         }
-        serve(&mut connections, start.capability("input"))
+        serve(&mut connections, input)
     }
 
     struct Connection {
@@ -83,8 +91,8 @@ mod target {
 
     fn serve(
         connections: &mut [Option<Connection>],
-        mut input: Option<Handle>,
-    ) -> Result<(), Error> {
+        input: Option<Handle>,
+    ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
         let mut compositor = Compositor::new(DAMAGE);
@@ -96,11 +104,12 @@ mod target {
                     .bind(Some((notification, endpoint_bit(index)?)))?;
             }
         }
-        service_input(
-            &mut input,
-            |handle| input_bind(handle, Some((notification, INPUT_READY))),
-            disable_input,
-        );
+        if let Some(handle) = input {
+            require_input(
+                handle,
+                input_bind(handle, Some((notification, INPUT_READY))),
+            )?;
+        }
         serve_connections(
             connections,
             &mut compositor,
@@ -120,12 +129,16 @@ mod target {
                     Err(Error::WouldBlock) if !blocking => 0,
                     result => result?,
                 };
-                if bits & INPUT_READY != 0 {
-                    service_input(&mut input, drain_input, disable_input);
+                if bits & INPUT_READY != 0
+                    && let Some(handle) = input
+                {
+                    require_input(handle, drain_input(handle))?;
                 }
                 Ok(bits & !INPUT_READY)
             },
-            |connection, compositor| receive(connection, compositor, &mut storage),
+            |connection, compositor| {
+                receive(connection, compositor, &mut storage).map_err(SessionError::from)
+            },
             |connection, compositor| {
                 let _ = connection.endpoint.bind(None);
                 compositor.disconnect(connection.client);
@@ -190,10 +203,16 @@ mod target {
         )
     }
 
-    fn disable_input(handle: Handle) {
-        let _ = input_bind(handle, None);
-        let _ = handle.close();
-        let _ = debug_write("gui-control-server: input disabled\n");
+    fn require_input(handle: Handle, result: Result<(), Error>) -> Result<(), SessionError> {
+        if result.is_err() {
+            if input_bind(handle, None).is_err() {
+                let _ = debug_write("gui-control-server: input unbind failed\n");
+            }
+            // Process exit revokes the display and input capabilities and
+            // resets the queue even when the explicit unbind cannot succeed.
+            return Err(SessionError::Input);
+        }
+        Ok(())
     }
 
     fn drain_input(input: Handle) -> Result<(), Error> {
@@ -202,6 +221,19 @@ mod target {
             let count = input_read(input, &mut events)?;
             if count == 0 {
                 return Ok(());
+            }
+            // The queue reports dropped events as an overflow record.
+            if events[..count].iter().any(|event| event[0] == 4) {
+                let _ = debug_write("gui-control-server: input overflow\n");
+                return Err(Error::InvalidArgument);
+            }
+            #[cfg(feature = "test-trace")]
+            if events[..count]
+                .iter()
+                .any(|event| event[..8] == [1, 0, 0x58, 0, 1, 0, 0, 0])
+            {
+                // In the instrumented build, F12 exercises the failed read path.
+                return Err(Error::CapDenied);
             }
             // The headless demo traces key records for the boot test.
             // A visible compositor will route decoded events to its focus.

@@ -89,5 +89,16 @@ For the trace build, run `make iso USER_FEATURES=gui-control-server/test-trace`
 and pass `--test-trace` to the boot test. It counts returns from the
 compositor's blocking wait in addition to CPU milliseconds, then injects a
 key and checks that the same notification wakes the server. The standard
-build is tested for the absence of both trace messages. If reading input
-fails, the server unbinds that source and continues serving client IPC.
+build is tested for the absence of both trace messages.
+
+A display session requires a working input capability. A missing
+capability, bind or read failure, or queue overflow exits the server with code
+2. Other server failures use code 1. The server attempts to remove the input
+binding with zero notification and bits and reports a failed unbind. Process
+exit releases the display, revokes its grants and resets the input queue.
+The shell's demo launcher does not restart a failed process. A supervisor can
+use code 2 to distinguish input failure from other exit reasons.
+
+The trace build also accepts F12 as an injected input failure for the boot
+test. That test confirms that another process can claim the display after
+the compositor exits. The injection is compiled out of the standard build.

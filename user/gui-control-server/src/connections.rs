@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use libtoren::{Error, Handle};
+use libtoren::Error;
 
 pub const INPUT_READY: u64 = 1 << (u64::BITS - 1);
 
@@ -13,16 +13,24 @@ pub fn endpoint_bit(index: usize) -> Result<u64, Error> {
         .ok_or(Error::InvalidArgument)
 }
 
-pub fn service_input(
-    input: &mut Option<Handle>,
-    drain: impl FnOnce(Handle) -> Result<(), Error>,
-    disable: impl FnOnce(Handle),
-) {
-    if let Some(handle) = *input
-        && drain(handle).is_err()
-    {
-        *input = None;
-        disable(handle);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionError {
+    Runtime,
+    Input,
+}
+
+impl From<Error> for SessionError {
+    fn from(_: Error) -> Self {
+        Self::Runtime
+    }
+}
+
+impl SessionError {
+    pub fn exit_code(self) -> u32 {
+        match self {
+            Self::Runtime => 1,
+            Self::Input => 2,
+        }
     }
 }
 
@@ -63,15 +71,15 @@ pub fn finish_reply(
     }
 }
 
-pub fn serve_connections<C, S>(
+pub fn serve_connections<C, S, E: From<Error>>(
     connections: &mut [Option<C>],
     service: &mut S,
-    mut wait: impl FnMut(bool) -> Result<u64, Error>,
-    mut receive: impl FnMut(&mut C, &mut S) -> Result<ConnectionStatus, Error>,
+    mut wait: impl FnMut(bool) -> Result<u64, E>,
+    mut receive: impl FnMut(&mut C, &mut S) -> Result<ConnectionStatus, E>,
     mut disconnect: impl FnMut(C, &mut S),
-) -> Result<(), Error> {
+) -> Result<(), E> {
     if connections.len() >= u64::BITS as usize {
-        return Err(Error::InvalidArgument);
+        return Err(Error::InvalidArgument.into());
     }
     let mut active = connections
         .iter()
@@ -119,39 +127,18 @@ mod tests {
     }
 
     #[test]
-    fn failed_input_is_disabled_once_without_consuming_client_readiness() {
-        let handle = Handle::from_raw(1).unwrap();
-        let mut input = Some(handle);
+    fn input_failure_exits_before_dispatching_ready_clients() {
         let mut slots = [Some(())];
-        let mut disconnected = false;
-        let mut disabled = 0;
-        serve_connections(
+        let result = serve_connections(
             &mut slots,
-            &mut disconnected,
-            |_| {
-                service_input(
-                    &mut input,
-                    |_| Err(Error::CapRevoked),
-                    |old| {
-                        assert_eq!(old, handle);
-                        disabled += 1;
-                    },
-                );
-                Ok(1)
-            },
-            |_, disconnected| {
-                if *disconnected {
-                    Ok(ConnectionStatus::Disconnect)
-                } else {
-                    *disconnected = true;
-                    Ok(ConnectionStatus::Idle)
-                }
-            },
+            &mut (),
+            |_| Err(SessionError::Input),
+            |_, _| panic!("dispatch after input failure"),
             |_, _| {},
-        )
-        .unwrap();
-        assert_eq!(input, None);
-        assert_eq!(disabled, 1);
+        );
+        assert_eq!(result, Err(SessionError::Input));
+        assert_eq!(result.unwrap_err().exit_code(), 2);
+        assert_ne!(SessionError::Runtime.exit_code(), 2);
     }
 
     #[test]
@@ -201,7 +188,7 @@ mod tests {
             |blocking| {
                 let (expected, ready) = wakes.next().expect("wait only when no endpoint is ready");
                 assert_eq!(blocking, expected);
-                Ok(ready)
+                Ok::<_, Error>(ready)
             },
             |connection, visits| {
                 visits.push(*connection);
