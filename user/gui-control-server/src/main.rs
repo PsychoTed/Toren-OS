@@ -21,7 +21,10 @@ mod connections;
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
-    use super::connections::{ConnectionStatus, finish_reply, receive_error, serve_connections};
+    use super::connections::{
+        ConnectionStatus, INPUT_READY, endpoint_bit, finish_reply, receive_error,
+        serve_connections, service_input,
+    };
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
@@ -78,20 +81,26 @@ mod target {
         }
     }
 
-    fn serve(connections: &mut [Option<Connection>], input: Option<Handle>) -> Result<(), Error> {
+    fn serve(
+        connections: &mut [Option<Connection>],
+        mut input: Option<Handle>,
+    ) -> Result<(), Error> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
         let mut compositor = Compositor::new(DAMAGE);
         let mut storage = [0; MAX_ENCODED];
         for (index, connection) in connections.iter().enumerate() {
             if let Some(connection) = connection {
-                connection.endpoint.bind(Some((notification, 1 << index)))?;
+                connection
+                    .endpoint
+                    .bind(Some((notification, endpoint_bit(index)?)))?;
             }
         }
-        const INPUT_READY: u64 = 1 << 8;
-        if let Some(input) = input {
-            input_bind(input, notification, INPUT_READY)?;
-        }
+        service_input(
+            &mut input,
+            |handle| input_bind(handle, Some((notification, INPUT_READY))),
+            disable_input,
+        );
         serve_connections(
             connections,
             &mut compositor,
@@ -102,7 +111,8 @@ mod target {
                     Deadline::Now
                 };
                 let result = notification.wait(deadline);
-                if blocking && input.is_some() {
+                #[cfg(feature = "test-trace")]
+                if blocking {
                     // Trace every return from a blocking wait, including errors.
                     let _ = debug_write("gui-control-server: wake\n");
                 }
@@ -110,10 +120,8 @@ mod target {
                     Err(Error::WouldBlock) if !blocking => 0,
                     result => result?,
                 };
-                if bits & INPUT_READY != 0
-                    && let Some(input) = input
-                {
-                    drain_input(input)?;
+                if bits & INPUT_READY != 0 {
+                    service_input(&mut input, drain_input, disable_input);
                 }
                 Ok(bits & !INPUT_READY)
             },
@@ -182,6 +190,12 @@ mod target {
         )
     }
 
+    fn disable_input(handle: Handle) {
+        let _ = input_bind(handle, None);
+        let _ = handle.close();
+        let _ = debug_write("gui-control-server: input disabled\n");
+    }
+
     fn drain_input(input: Handle) -> Result<(), Error> {
         let mut events = [[0; 16]; 32];
         loop {
@@ -191,6 +205,7 @@ mod target {
             }
             // The headless demo traces key records for the boot test.
             // A visible compositor will route decoded events to its focus.
+            #[cfg(feature = "test-trace")]
             if events[..count].iter().any(|event| event[0] == 1) {
                 let _ = debug_write("gui-control-server: input key\n");
             }

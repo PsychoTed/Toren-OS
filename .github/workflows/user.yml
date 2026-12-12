@@ -52,3 +52,5 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso
           make iso
           python3 user/check-gui-control.py build/toren-x86_64.iso
+          make iso USER_FEATURES=gui-control-server/test-trace
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-trace

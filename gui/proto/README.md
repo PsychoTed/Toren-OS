@@ -85,6 +85,9 @@ waits without a deadline. The boot test also launches two clients with
 remains blocked with zero additional accounted CPU time over at least one
 second. This test exercises the headless protocol path.
 
-The idle probe counts returns from the compositor's blocking wait in addition
-to CPU milliseconds. After sampling, QEMU injects a key and checks that the
-same notification wakes the headless server and that it reads the input record.
+For the trace build, run `make iso USER_FEATURES=gui-control-server/test-trace`
+and pass `--test-trace` to the boot test. It counts returns from the
+compositor's blocking wait in addition to CPU milliseconds, then injects a
+key and checks that the same notification wakes the server. The standard
+build is tested for the absence of both trace messages. If reading input
+fails, the server unbinds that source and continues serving client IPC.

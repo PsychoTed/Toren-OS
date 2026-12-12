@@ -1,6 +1,30 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use libtoren::Error;
+use libtoren::{Error, Handle};
+
+pub const INPUT_READY: u64 = 1 << (u64::BITS - 1);
+
+pub fn endpoint_bit(index: usize) -> Result<u64, Error> {
+    let bit = 1u64
+        .checked_shl(u32::try_from(index).map_err(|_| Error::InvalidArgument)?)
+        .ok_or(Error::InvalidArgument)?;
+    (bit != INPUT_READY)
+        .then_some(bit)
+        .ok_or(Error::InvalidArgument)
+}
+
+pub fn service_input(
+    input: &mut Option<Handle>,
+    drain: impl FnOnce(Handle) -> Result<(), Error>,
+    disable: impl FnOnce(Handle),
+) {
+    if let Some(handle) = *input
+        && drain(handle).is_err()
+    {
+        *input = None;
+        disable(handle);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionStatus {
@@ -46,7 +70,7 @@ pub fn serve_connections<C, S>(
     mut receive: impl FnMut(&mut C, &mut S) -> Result<ConnectionStatus, Error>,
     mut disconnect: impl FnMut(C, &mut S),
 ) -> Result<(), Error> {
-    if connections.len() > u64::BITS as usize {
+    if connections.len() >= u64::BITS as usize {
         return Err(Error::InvalidArgument);
     }
     let mut active = connections
@@ -84,6 +108,51 @@ pub fn serve_connections<C, S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_bit_is_separate_from_all_supported_endpoint_bits() {
+        for index in 0..63 {
+            assert_eq!(endpoint_bit(index), Ok(1 << index));
+        }
+        assert_eq!(endpoint_bit(63), Err(Error::InvalidArgument));
+        assert_eq!(endpoint_bit(64), Err(Error::InvalidArgument));
+    }
+
+    #[test]
+    fn failed_input_is_disabled_once_without_consuming_client_readiness() {
+        let handle = Handle::from_raw(1).unwrap();
+        let mut input = Some(handle);
+        let mut slots = [Some(())];
+        let mut disconnected = false;
+        let mut disabled = 0;
+        serve_connections(
+            &mut slots,
+            &mut disconnected,
+            |_| {
+                service_input(
+                    &mut input,
+                    |_| Err(Error::CapRevoked),
+                    |old| {
+                        assert_eq!(old, handle);
+                        disabled += 1;
+                    },
+                );
+                Ok(1)
+            },
+            |_, disconnected| {
+                if *disconnected {
+                    Ok(ConnectionStatus::Disconnect)
+                } else {
+                    *disconnected = true;
+                    Ok(ConnectionStatus::Idle)
+                }
+            },
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(input, None);
+        assert_eq!(disabled, 1);
+    }
 
     #[test]
     fn endpoint_failure_cleans_one_connection_and_keeps_serving_the_other() {

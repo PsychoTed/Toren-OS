@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+test-trace = []
+
 [dependencies]
 libtoren = { path = "../libtoren" }
 toren-gui-proto = { path = "../../gui/proto" }
