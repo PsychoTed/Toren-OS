@@ -142,6 +142,12 @@ of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
   no stack was freed while a core stood on it, `tlb_shootdown` that another core forgets an
   old mapping.
 
+- **Races with a narrow window:** `kernel/src/testhook.rs` has pause points (self-test kernel only;
+  in the release kernel `pause` is an empty inline function). A thread arms itself with
+  `testhook::arm_me(point)`, stops when it reaches the point (no lock held there), the test acts from
+  another thread and then calls `testhook::release()`. `ipc` uses it for a `recv` leaving with
+  `TIMED_OUT` (DOS-058), `mem_stale_record` for an unmap before its record is reaped.
+
 Limitations: no KVM in the tests (TCG). Keyboard and screen are not tested (only that the kernel
 boots to the point where the shell otherwise takes over). Timings under TCG are noisy: interrupt latency
 is measured and displayed, but not used as a limit.

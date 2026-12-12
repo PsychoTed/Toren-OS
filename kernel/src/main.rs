@@ -40,6 +40,7 @@ mod shell;
 mod sync;
 mod syscall;
 mod test;
+mod testhook;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 mod virtual_guest;
 mod time;

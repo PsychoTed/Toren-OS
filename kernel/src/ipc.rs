@@ -440,21 +440,12 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
     }
     let slots = t.reserve(MAX_TRANSFER).map_err(cap_code)?;
     let me = crate::sched::current_id();
-    // However `recv` ends, it is no longer waiting (a stale entry would
-    // make `call` with deadline 0 think a receiver is there).
-    struct Leave<'a>(&'a Endpoint, u64);
-    impl Drop for Leave<'_> {
-        fn drop(&mut self) {
-            self.0.queue.lock().remove_receiver(self.1);
-        }
-    }
-    let _leave = Leave(&ep, me);
     let (c, msg) = loop {
         let mut too_long: Option<Message> = None;
         let mut waiting = false;
         let got = {
             let mut q = ep.queue.lock();
-            match q.pop() {
+            let got = match q.pop() {
                 Some(c) => {
                     let mut st = c.state.lock();
                     if let State::Queued(m) = &*st {
@@ -479,12 +470,22 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
                     waiting = true;
                     None
                 }
+            };
+            // However `recv` ends, it stops waiting under this same lock
+            // (DOS-058): a stale entry would make `call` with deadline 0
+            // queue on a receiver that is gone, and wait forever.
+            if got.is_some() {
+                q.remove_receiver(me);
             }
+            got
         };
         drop(too_long);
         match got {
             Some(Ok(x)) => break x,
-            Some(Err(e)) => return Err(e),
+            Some(Err(e)) => {
+                crate::testhook::pause(crate::testhook::Point::IpcRecvExit);
+                return Err(e);
+            }
             // A message was refused (or its caller had gone): look at the
             // next one. Sleep only when registered as waiting, else no
             // `call` would wake us.
@@ -834,6 +835,7 @@ pub fn test_ipc() -> bool {
             ok = false;
         }
     };
+    stale_receiver(&mut check);
     {
         let (Ok(ts), Ok(tc)) = (Table::new(), Table::new()) else { return false };
         let (Ok(ts), Ok(tc)) = (TryArc::new(ts), TryArc::new(tc)) else { return false };
@@ -941,6 +943,56 @@ pub fn test_ipc() -> bool {
     }
     check("leaks", (cap::live_nodes(), cap::live_endpoints()) == base);
     ok & crate::sched::wait_threads(threads, 3000)
+}
+
+/// DOS-058: a `recv` that timed out no longer counts as a waiting receiver
+/// once it has left the queue lock. Its thread is paused right there (on
+/// its way out with `TIMED_OUT`); a `call` with deadline 0 meanwhile must
+/// get `WOULD_BLOCK`. Before, it saw the stale entry, queued, turned into
+/// a wait without end and hung.
+#[cfg(feature = "selftest")]
+fn stale_receiver(check: &mut dyn FnMut(&str, bool)) {
+    use crate::testhook::{self, Point};
+    use rights::*;
+    static RECV: AtomicU64 = AtomicU64::new(0);
+    static CALL: AtomicU64 = AtomicU64::new(0);
+    let threads = crate::sched::list().len();
+    let (Ok(ts), Ok(tc)) = (Table::new(), Table::new()) else { return check("stale_setup", false) };
+    let (Ok(ts), Ok(tc), Ok(pending)) = (TryArc::new(ts), TryArc::new(tc), TryArc::new(Pending::new())) else { return check("stale_setup", false) };
+    let Some(ep) = Endpoint::create() else { return check("stale_setup", false) };
+    let (Ok(rh), Ok(sh)) = (ts.insert_root(Object::Endpoint(ep.clone()), RECEIVE, 0), tc.insert_root(Object::Endpoint(ep), SEND, 0)) else {
+        return check("stale_setup", false);
+    };
+    // Status + 1 (0 = not back yet).
+    RECV.store(0, Ordering::Release);
+    CALL.store(0, Ordering::Release);
+    let receiver = {
+        let (ts, pending) = (ts.clone(), pending.clone());
+        crate::sched::spawn("ipc-stale-recv", move || {
+            testhook::arm_me(Point::IpcRecvExit);
+            let r = recv(&ts, &pending, rh, 8, after_ms(10), &|| false);
+            RECV.store(r.err().unwrap_or(0) + 1, Ordering::Release);
+        })
+    };
+    check("stale_paused", receiver.is_ok() && testhook::wait_paused(3000));
+    let caller = {
+        let tc = tc.clone();
+        crate::sched::spawn("ipc-stale-call", move || {
+            let r = call(&tc, sh, Vec::new(), &[], 8, Deadline::from_ns(0), &|| false);
+            CALL.store(r.err().unwrap_or(0) + 1, Ordering::Release);
+        })
+    };
+    let back = (0..100).any(|_| {
+        crate::sched::sleep_ms(10);
+        CALL.load(Ordering::Acquire) != 0
+    });
+    check("stale_would_block", caller.is_ok() && back && CALL.load(Ordering::Acquire) == code::WOULD_BLOCK + 1);
+    testhook::release();
+    // A call left waiting (the bug) ends with `PEER_DEAD` once the
+    // receiving table is gone.
+    drop((ts, tc, pending));
+    check("stale_done", crate::sched::wait_threads(threads, 3000));
+    check("stale_timed_out", RECV.load(Ordering::Acquire) == code::TIMED_OUT + 1);
 }
 
 /// Did the last `spawn_caller` thread get what it expected?

@@ -315,6 +315,7 @@ impl AddressSpace {
                     unsafe { frame::free_raw(p, 0) };
                 }
             }
+            crate::testhook::pause(crate::testhook::Point::UnmapBeforeReap);
             for o in emptied.iter_mut().filter_map(Option::take) {
                 o.reap(self);
             }
