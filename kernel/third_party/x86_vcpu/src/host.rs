@@ -13,7 +13,7 @@ use crate::{
 pub trait X86HostOps: X86VlapicHostOps {
     /// Verify the restored host protection bits before IRQs or exit handlers
     /// are allowed to run, including exits handled entirely in the backend.
-    fn verify_host_protections() {}
+    fn verify_host_protections();
 
     /// Allocate one host frame.
     fn alloc_frame() -> Option<X86HostPhysAddr>;

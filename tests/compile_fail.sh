@@ -67,4 +67,21 @@ while IFS='|' read -r name code body; do
         fail=1
     fi
 done <<< "$CASES"
-exit $fail
+
+# Remove just the host protection callback from the real hypervisor adapter.
+# Its trait must reject the omission (DOS-054).
+cp kernel/src/main.rs "$WORK/kernel/src/main.rs"
+runner="$WORK/kernel/src/virtual_guest/runner.rs"
+sed -i '/^    fn verify_host_protections() {$/,/^    }$/d' "$runner"
+out=$(cd "$WORK/kernel" && cargo check --locked --release --target x86_64-unknown-none \
+    --features hypervisor --message-format short 2>&1)
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'virtual_guest/runner.rs.*error\[E0046\].*verify_host_protections' <<< "$out"; then
+    printf '  %-20s OK (E0046)\n' vm_host_check_required
+else
+    printf '  %-20s FAIL (expected E0046 for verify_host_protections)\n' vm_host_check_required
+    echo "$out" | grep -E '^error|error\[' | head -5 | sed 's/^/      /'
+    fail=1
+fi
+
+exit "$fail"

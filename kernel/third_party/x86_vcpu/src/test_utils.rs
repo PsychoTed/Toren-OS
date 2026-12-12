@@ -260,6 +260,10 @@ pub mod mock {
     }
 
     impl X86HostOps for MockMmHal {
+        fn verify_host_protections() {
+            panic!("host-only mock cannot verify hardware VM-exit state");
+        }
+
         fn alloc_frame() -> Option<X86HostPhysAddr> {
             Self::alloc_frame_usize().map(X86HostPhysAddr::from_usize)
         }
