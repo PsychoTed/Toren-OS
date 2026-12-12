@@ -17,6 +17,7 @@
 
 ARCH       ?= x86_64
 KERNEL_FEATURES ?=
+USER_FEATURES ?=
 TARGET     := $(ARCH)-unknown-none
 KERNEL_TARGET_DIR ?= target
 KERNEL     := kernel/$(KERNEL_TARGET_DIR)/$(TARGET)/release/kernel
@@ -50,7 +51,7 @@ kernel:
 
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --release --locked) || exit 1; done
-	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET)
+	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 
 kernel-selftest:
 	cd kernel && cargo build --release --target $(TARGET) --features selftest --target-dir target/selftest

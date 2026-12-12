@@ -125,18 +125,29 @@ def check_guest(args, idle, monitor):
                             send(b"ps --json")
                             second_sample_sent = True
                         if len(samples) == 2:
+                            if args.test_trace and samples[0][2] == 0:
+                                raise ValueError("test build did not trace startup wakeups")
                             if samples[0][2] != samples[1][2]:
                                 raise ValueError(f"idle compositor woke: {samples}")
                             if samples[0][:2] != samples[1][:2]:
                                 raise ValueError(f"idle compositor CPU advanced: {samples}")
                             input_after = len(transcript)
-                            print("Idle compositor: 0 wakes and 0 ms CPU delta over at least "
-                                  "one second with two blocked clients")
-                            inject_key(monitor)
+                            metric = "0 wakes and 0 ms CPU delta" if args.test_trace else "0 ms CPU delta"
+                            print(f"Idle compositor: {metric} over at least one second "
+                                  "with two blocked clients")
+                            if args.test_trace:
+                                inject_key(monitor)
                 if (sent and transcript.count(b"gui-control: OK") == (2 if idle else 1)
                         and b"gui-control-server: peer closed" in transcript):
-                    return not idle or (input_after is not None
-                                        and b"gui-control-server: input key" in transcript[input_after:])
+                    if not args.test_trace and (b"gui-control-server: wake" in transcript
+                                                or b"gui-control-server: input key" in transcript):
+                        raise ValueError("unexpected test tracing in the standard build")
+                    if not idle:
+                        return True
+                    return input_after is not None and (
+                        not args.test_trace
+                        or b"gui-control-server: input key" in transcript[input_after:]
+                    )
             return False
         finally:
             sys.stdout.write(transcript.decode("utf-8", errors="replace"))
@@ -152,6 +163,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument("--test-trace", action="store_true")
     args = parser.parse_args()
     if not check(args) or not check(args, idle=True):
         sys.exit("GUI control IPC smoke test failed")

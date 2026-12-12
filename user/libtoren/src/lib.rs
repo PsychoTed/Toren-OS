@@ -190,12 +190,10 @@ pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
 }
 
 /// Bind the input stream to a notification bitmask (ABI 0.10).
-pub fn input_bind(handle: Handle, notify: Notification, bits: u64) -> Result<(), Error> {
-    call(
-        25,
-        [handle.raw().into(), notify.0.raw().into(), bits, 0, 0, 0],
-    )
-    .map(|_| ())
+/// Passing None clears its binding.
+pub fn input_bind(handle: Handle, binding: Option<(Notification, u64)>) -> Result<(), Error> {
+    let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
+    call(25, [handle.raw().into(), notify, bits, 0, 0, 0]).map(|_| ())
 }
 
 /// Read fixed-size input records into a batch without blocking.
