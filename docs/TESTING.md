@@ -145,6 +145,9 @@ of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
 Limitations: no KVM in the tests (TCG). Keyboard and screen are not tested (only that the kernel
 boots to the point where the shell otherwise takes over). Timings under TCG are noisy: interrupt latency
 is measured and displayed, but not used as a limit.
+The `timer-*` cases run QEMU with `-icount shift=2,sleep=off` (DOS-057): guest time then comes from the
+instruction count, so the host descheduling QEMU cannot make the kernel reject calibration samples and pick
+another timer reference than the case expects. The guest TSC reads as 1 GHz there.
 
 ## Resource budget
 

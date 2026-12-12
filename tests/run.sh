@@ -137,6 +137,15 @@ run_case() {
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=()
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
+    # Timer cases (DOS-057): guest time from the instruction count, not the
+    # host clock. Under TCG the TSC, LAPIC timer, ACPI PM timer, HPET and PIT
+    # otherwise all follow host time, so a host that deschedules the vCPU
+    # thread inside a calibration sample's bracket makes the kernel
+    # (correctly) reject that sample; with 4 of 7 rejected it (correctly)
+    # falls back to another reference, and the case fails for a reason that
+    # is not in the kernel. `shift=2` is 4 ns per instruction, `sleep=off`
+    # warps over idle time instead of waiting for it.
+    [[ "$name" == timer-* ]] && accelerator=(-icount shift=2,sleep=off)
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
