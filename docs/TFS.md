@@ -395,6 +395,9 @@ the whole requested range and looks up every chunk, holes included, so a large r
 file costs much memory and many lookups. Before TFS is wired into the system, reads should fill a
 buffer the caller provides (the system controls the memory budget) and skip holes by range
 instead of one lookup per chunk.
+* **TFS-020 (open, low priority): temporary HKDF/HMAC buffers.** SHA-384 clears the
+keyed digest states on drop. Temporary key-derived buffers in HKDF-Extract, HKDF-Expand,
+and HMAC still need explicit wiping. See [issue #140](https://github.com/PsychoTed/Toren-OS/issues/140).
 * **Encryption, what step 1 (format v0.10) leaves open.** (a) Mounting needs every key the pool
 uses, because the allocator is rebuilt by walking all trees and their child pointers sit in sealed
 nodes. A volume that stays locked while the pool is mounted (Vault Lock, CRYPTO.md) therefore needs

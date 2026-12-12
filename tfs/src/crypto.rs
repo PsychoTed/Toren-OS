@@ -29,6 +29,13 @@ use hkdf::Hkdf;
 use sha2::Sha384;
 use zeroize::Zeroize;
 
+// HKDF's HMAC stores keyed SHA-384 states.
+#[cfg(test)]
+const _: fn() = || {
+    fn requires_wipe<T: zeroize::ZeroizeOnDrop>() {}
+    requires_wipe::<Sha384>();
+};
+
 use crate::format::{BlockPtr, EncryptionAlg, Uuid};
 
 /// Length of a key in bytes (AES-256).
@@ -230,6 +237,7 @@ fn subkey(key: &BlockKey, salt: &[u8; SALT_LEN], pool_uuid: &Uuid) -> Aes256GcmS
     info[..SUBKEY_INFO.len()].copy_from_slice(SUBKEY_INFO);
     info[SUBKEY_INFO.len()..].copy_from_slice(pool_uuid);
     let mut okm = [0u8; KEY_LEN];
+    // TODO(TFS-020, #140): Wipe the HKDF/HMAC intermediates in the dependency.
     Hkdf::<Sha384>::new(Some(salt), &key.0)
         .expand(&info, &mut okm)
         .expect("32 bytes is a valid HKDF-SHA-384 output length");
