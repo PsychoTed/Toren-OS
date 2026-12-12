@@ -6,6 +6,7 @@
 import argparse
 import json
 import os
+import re
 import selectors
 import socket
 import subprocess
@@ -40,12 +41,12 @@ def idle_samples(transcript):
     return samples
 
 
-def check(args, idle=False):
+def check(args, idle=False, input_failure=False):
     with tempfile.TemporaryDirectory(prefix="toren-gui-") as directory:
-        return check_guest(args, idle, os.path.join(directory, "monitor"))
+        return check_guest(args, idle, os.path.join(directory, "monitor"), input_failure)
 
 
-def inject_key(path):
+def inject_key(path, key):
     with socket.socket(socket.AF_UNIX) as monitor:
         monitor.settimeout(3)
         monitor.connect(path)
@@ -69,10 +70,10 @@ def inject_key(path):
                     return response["return"]
 
             execute("qmp_capabilities")
-            execute("send-key", {"keys": [{"type": "qcode", "data": "a"}]})
+            execute("send-key", {"keys": [{"type": "qcode", "data": key}]})
 
 
-def check_guest(args, idle, monitor):
+def check_guest(args, idle, monitor, input_failure):
     with subprocess.Popen(
         [
             args.qemu,
@@ -85,11 +86,13 @@ def check_guest(args, idle, monitor):
         selector.register(qemu.stdout, selectors.EVENT_READ)
         transcript = bytearray()
         sent = False
+        exit_probe_sent = False
         idle_since = None
         first_sample_sent = False
         first_sample_at = None
         second_sample_sent = False
         input_after = None
+        recovery_after = None
         def send(command):
             qemu.stdin.write(command + b"\r")
             qemu.stdin.flush()
@@ -101,7 +104,15 @@ def check_guest(args, idle, monitor):
                     if not chunk:
                         break
                     transcript.extend(chunk)
-                if not sent and b"toren:/>" in transcript:
+                if input_failure and not exit_probe_sent and b"toren:/>" in transcript:
+                    send(b"run --json gui-control-server")
+                    exit_probe_sent = True
+                probe = re.search(rb'\{"ok":true,"pid":[0-9]+,"program":"gui-control-server",'
+                                  rb'"status":"exited","code":([0-9]+),', transcript)
+                if input_failure and probe is not None and probe[1] != b"2":
+                    raise ValueError(f"input failure exit status: {probe[1]!r}")
+                if (not sent and b"toren:/>" in transcript
+                        and (not input_failure or probe is not None)):
                     if idle:
                         send(b"session gui-control-server gui-control-client gui-control-client")
                     else:
@@ -136,7 +147,20 @@ def check_guest(args, idle, monitor):
                             print(f"Idle compositor: {metric} over at least one second "
                                   "with two blocked clients")
                             if args.test_trace:
-                                inject_key(monitor)
+                                inject_key(monitor, "f12" if input_failure else "a")
+                if input_failure and input_after is not None:
+                    after_input = transcript[input_after:]
+                    if b"gui-control-server: input unbind failed" in after_input:
+                        raise ValueError("the live input source could not be unbound")
+                    if (recovery_after is None
+                            and b"gui-control-server: input failure (exit 2)" in after_input
+                            and transcript.count(b"gui-control: OK") == 2):
+                        recovery_after = len(transcript)
+                        send(b"display elftest")
+                    if recovery_after is not None and re.search(
+                            rb"Started process [0-9]+ \(elftest\)", transcript[recovery_after:]):
+                        print("Input failure: compositor exited and a new process claimed the display")
+                        return True
                 if (sent and transcript.count(b"gui-control: OK") == (2 if idle else 1)
                         and b"gui-control-server: peer closed" in transcript):
                     if not args.test_trace and (b"gui-control-server: wake" in transcript
@@ -165,5 +189,6 @@ if __name__ == "__main__":
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     parser.add_argument("--test-trace", action="store_true")
     args = parser.parse_args()
-    if not check(args) or not check(args, idle=True):
+    if (not check(args) or not check(args, idle=True)
+            or (args.test_trace and not check(args, idle=True, input_failure=True))):
         sys.exit("GUI control IPC smoke test failed")
