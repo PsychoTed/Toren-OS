@@ -115,6 +115,7 @@ check-arm:
 # aarch64 skeleton compiles with and without them, and boot both in QEMU.
 test: iso iso-selftest check-arm
 	tests/compile_fail.sh
+	python3 -I tests/check-vmx-guest-mode.py
 	OVMF=$(OVMF) tests/run.sh
 
 metrics:

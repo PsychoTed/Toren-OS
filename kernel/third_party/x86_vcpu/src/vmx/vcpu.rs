@@ -331,7 +331,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
 
     /// Get CPU mode of the guest.
     pub fn get_cpu_mode(&self) -> VmCpuMode {
-        let ia32_efer = Msr::IA32_EFER.read();
+        let ia32_efer = VmcsGuest64::IA32_EFER.read().unwrap();
         let cs_access_right = VmcsGuest32::CS_ACCESS_RIGHTS.read().unwrap();
         let cr0 = VmcsGuestNW::CR0.read().unwrap();
         if (ia32_efer & MSR_IA32_EFER_LMA_BIT) != 0 {
