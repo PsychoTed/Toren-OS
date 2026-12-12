@@ -18,14 +18,13 @@
 //! (`process::ExitStatus::BadReturnAddress`). RFLAGS rensas från IOPL, NT,
 //! RF och VM, och IF slås alltid på.
 
-use super::cpu::{rdmsr, wrmsr};
+use super::cpu::{self, Control, wrmsr};
 use super::gdt::{KERNEL_CS, USER_CS, USER_CS32, USER_DS};
 use super::idt::Frame;
 use super::smp::{PERCPU_KERNEL_RSP, PERCPU_USER_RSP};
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-const EFER: u32 = 0xC000_0080;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
 const CSTAR: u32 = 0xC000_0083;
@@ -136,7 +135,7 @@ pub fn init_cpu() {
     wrmsr(SFMASK, SYSCALL_MASK);
     wrmsr(KERNEL_GS_BASE, 0);
     wrmsr(FS_BASE, 0);
-    wrmsr(EFER, rdmsr(EFER) | 1); // SCE: syscall/sysret på
+    cpu::enable_syscall();
     disable_fpu();
     disable_fsgsbase();
 }
@@ -150,17 +149,8 @@ const CR4_FSGSBASE: u64 = 1 << 16;
 /// köra kärnan med en GS-bas som programmet valt. Kontrolleras direkt
 /// efteråt: är biten fortfarande på stoppas kärnan.
 fn disable_fsgsbase() {
-    // SAFETY: ändrar bara FSGSBASE-biten i den här kärnans CR4.
-    unsafe {
-        core::arch::asm!(
-            "mov {t}, cr4",
-            "and {t}, {mask}",
-            "mov cr4, {t}",
-            t = out(reg) _,
-            mask = in(reg) !CR4_FSGSBASE,
-            options(nostack)
-        );
-    }
+    // SAFETY: Only FSGSBASE is cleared during CPU setup.
+    unsafe { Control::Cr4.write(Control::Cr4.read() & !CR4_FSGSBASE) }.expect("disable FSGSBASE");
     if fsgsbase_enabled() {
         crate::panic::bug(crate::panic::Bug::FsgsbaseEnabled);
     }
@@ -168,10 +158,7 @@ fn disable_fsgsbase() {
 
 /// Är FSGSBASE på i den här kärnans CR4? Ska alltid vara nej.
 pub fn fsgsbase_enabled() -> bool {
-    let cr4: u64;
-    // SAFETY: läser bara CR4.
-    unsafe { core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags)) };
-    cr4 & CR4_FSGSBASE != 0
+    Control::Cr4.read() & CR4_FSGSBASE != 0
 }
 
 /// Flyttal och SIMD av, tills deras tillstånd sparas per tråd: annars kunde
@@ -180,20 +167,11 @@ pub fn fsgsbase_enabled() -> bool {
 /// program som försöker avslutas i stället för att se någon annans data.
 /// Kärnan använder själv inga flyttal (målet bygger med mjukvaruflyttal).
 fn disable_fpu() {
-    // SAFETY: ändrar bara flyttalsbitarna i den här kärnans CR0 och CR4.
+    // SAFETY: These changes disable only user floating-point facilities
+    // during CPU setup and leave all pinned bits in the requested values.
     unsafe {
-        core::arch::asm!(
-            "mov {t}, cr0",
-            "or {t}, 0x4",   // EM
-            "and {t}, -3",   // MP av
-            "mov cr0, {t}",
-            "mov {t}, cr4",
-            "and {t}, {mask}",
-            "mov cr4, {t}",
-            t = out(reg) _,
-            mask = in(reg) !((1u64 << 9) | (1 << 10) | (1 << 18)), // OSFXSR, OSXMMEXCPT, OSXSAVE
-            options(nostack)
-        );
+        Control::Cr0.write((Control::Cr0.read() | (1 << 2)) & !(1 << 1)).expect("disable x87");
+        Control::Cr4.write(Control::Cr4.read() & !((1 << 9) | (1 << 10) | (1 << 18))).expect("disable SIMD state");
     }
 }
 

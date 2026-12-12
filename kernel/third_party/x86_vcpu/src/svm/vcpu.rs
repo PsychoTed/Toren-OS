@@ -1706,6 +1706,7 @@ impl<H: X86HostOps> SvmVcpu<H> {
         self.regs_mut().rax = unsafe { self.vmcb.as_vmcb().state.rax.get() };
         // Keep guest XCR0/XSS from becoming observable by a host interrupt.
         self.load_host_xstate();
+        H::verify_host_protections();
         unsafe {
             super::instructions::stgi();
         }

@@ -22,10 +22,44 @@ pub fn rdmsr(msr: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+#[inline]
 pub fn wrmsr(msr: u32, v: u64) {
+    try_wrmsr(msr, v).expect("attempt to clear pinned EFER.NXE");
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PinnedBitCleared;
+
+#[inline]
+fn try_wrmsr(msr: u32, v: u64) -> Result<(), PinnedBitCleared> {
+    if msr == EFER && v & EFER_NXE == 0 {
+        return Err(PinnedBitCleared);
+    }
+    // SAFETY: The caller selected the MSR and NXE has been checked.
+    unsafe { write_msr_raw(msr, v) };
+    if msr == EFER {
+        verify_efer();
+    }
+    Ok(())
+}
+
+#[inline(always)]
+unsafe fn write_msr_raw(msr: u32, v: u64) {
     unsafe {
         asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack, preserves_flags))
     };
+}
+
+fn verify_efer() {
+    let observed = rdmsr(EFER);
+    if observed & EFER_NXE == 0 {
+        // SAFETY: Restore the mandatory bit while preserving other EFER bits.
+        unsafe { write_msr_raw(EFER, observed | EFER_NXE) };
+        if rdmsr(EFER) & EFER_NXE == 0 {
+            crate::arch::halt();
+        }
+        crate::panic::bug_with(crate::panic::Bug::ControlPinLost, format_args!("EFER.NXE restored"));
+    }
 }
 
 pub fn read_cr3() -> u64 {
@@ -38,16 +72,84 @@ pub fn write_cr3(v: u64) {
     unsafe { asm!("mov cr3, {}", in(reg) v, options(nostack, preserves_flags)) };
 }
 
-fn read_cr0() -> u64 {
-    let v: u64;
-    unsafe { asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
+const CR0_WP: u64 = 1 << 16;
+const CR4_UMIP: u64 = 1 << 11;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Control {
+    Cr0,
+    Cr4,
 }
 
-fn read_cr4() -> u64 {
-    let v: u64;
-    unsafe { asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
+impl Control {
+    pub(crate) fn read(self) -> u64 {
+        let v: u64;
+        unsafe {
+            match self {
+                Self::Cr0 => asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags)),
+                Self::Cr4 => asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)),
+            }
+        }
+        v
+    }
+
+    fn pinned(self) -> u64 {
+        match self {
+            Self::Cr0 => CR0_WP,
+            Self::Cr4 => supported_cr4_pins(),
+        }
+    }
+
+    /// Reject a write that would clear a pinned host protection.
+    ///
+    /// # Safety
+    /// The caller must remain on this CPU and preserve all other hardware
+    /// and memory-safety invariants for the control register.
+    pub(crate) unsafe fn write(self, v: u64) -> Result<(), PinnedBitCleared> {
+        unsafe { self.write_with_readback(v, Self::read) }
+    }
+
+    unsafe fn write_with_readback(
+        self, v: u64, readback: impl FnOnce(Self) -> u64,
+    ) -> Result<(), PinnedBitCleared> {
+        let pinned = self.pinned();
+        if v & pinned != pinned {
+            return Err(PinnedBitCleared);
+        }
+        // SAFETY: The caller owns the current CPU's control state.
+        unsafe { self.write_raw(v) };
+        self.verify_pins(readback(self));
+        Ok(())
+    }
+
+    #[inline(always)]
+    unsafe fn write_raw(self, v: u64) {
+        unsafe {
+            match self {
+                Self::Cr0 => asm!("mov cr0, {}", in(reg) v, options(nostack, preserves_flags)),
+                Self::Cr4 => asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags)),
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn verify_pins(self, observed: u64) {
+        let pinned = self.pinned();
+        if observed & pinned != pinned {
+            // SAFETY: Restore only the required bits for this CPU.
+            unsafe { self.write_raw(observed | pinned) };
+            if self.read() & pinned != pinned {
+                crate::arch::halt();
+            }
+            crate::panic::bug_with(
+                crate::panic::Bug::ControlPinLost,
+                format_args!("{self:?} protection bits {:#x} restored", pinned & !observed),
+            );
+        }
+    }
+
 }
 
 pub fn invlpg(addr: u64) {
@@ -55,10 +157,15 @@ pub fn invlpg(addr: u64) {
 }
 
 const EFER: u32 = 0xC000_0080;
+const EFER_NXE: u64 = 1 << 11;
 const PAT: u32 = 0x277;
 
 pub fn enable_nx() {
-    wrmsr(EFER, rdmsr(EFER) | (1 << 11));
+    wrmsr(EFER, rdmsr(EFER) | EFER_NXE);
+}
+
+pub fn enable_syscall() {
+    wrmsr(EFER, rdmsr(EFER) | 1);
 }
 
 pub fn set_pat(v: u64) {
@@ -74,34 +181,81 @@ pub const PROT_UMIP: u32 = 1 << 3;
 pub const PROT_NX: u32 = 1 << 4;
 static ENABLED: AtomicU32 = AtomicU32::new(0);
 
-/// Slå på de skydd processorn stöder:
-/// - WP: kärnan kan inte heller skriva till skrivskyddade sidor
-/// - SMEP/SMAP: kärnan kan inte köra eller av misstag läsa användarminne
-/// - UMIP: program i användarläge kan inte läsa ut GDT/IDT-adresser (läcker KASLR)
+// Policy comes from this CPU and constants in the kernel image. There is
+// no writable policy table to corrupt, and no AP publication dependency.
+fn supported_cr4_pins() -> u64 {
+    if max_leaf() < 7 {
+        return 0;
+    }
+    let [_, ebx, ecx, _] = cpuid(7, 0);
+    (u64::from(ebx & (1 << 7) != 0) * CR4_SMEP)
+        | (u64::from(ebx & (1 << 20) != 0) * CR4_SMAP)
+        | (u64::from(ecx & (1 << 2) != 0) * CR4_UMIP)
+}
+
+/// Enable and pin the supported host protections on the current CPU.
 pub fn enable_protections() {
-    let mut on = PROT_NX;
+    let cr4 = supported_cr4_pins();
+    // SAFETY: Boot runs pinned to this CPU and sets only supported bits.
     unsafe {
-        asm!("mov cr0, {}", in(reg) read_cr0() | (1 << 16), options(nostack, preserves_flags));
+        Control::Cr0.write(Control::Cr0.read() | CR0_WP).expect("enable WP");
+        Control::Cr4.write(Control::Cr4.read() | cr4 | (1 << 7)).expect("enable PGE and CR4 protections");
     }
-    on |= PROT_WP;
-    let mut cr4 = read_cr4() | (1 << 7); // PGE: globala sidor
-    if max_leaf() >= 7 {
-        let [_, ebx, ecx, _] = cpuid(7, 0);
-        if ebx & (1 << 7) != 0 {
-            cr4 |= 1 << 20;
-            on |= PROT_SMEP;
-        }
-        if ebx & (1 << 20) != 0 {
-            cr4 |= 1 << 21;
-            on |= PROT_SMAP;
-        }
-        if ecx & (1 << 2) != 0 {
-            cr4 |= 1 << 11;
-            on |= PROT_UMIP;
-        }
-    }
-    unsafe { asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags)) };
+    let on = PROT_NX | PROT_WP
+        | u32::from(cr4 & CR4_SMEP != 0) * PROT_SMEP
+        | u32::from(cr4 & CR4_SMAP != 0) * PROT_SMAP
+        | u32::from(cr4 & CR4_UMIP != 0) * PROT_UMIP;
     ENABLED.store(on, Ordering::Relaxed);
+}
+
+// The optional VMX backend adjusts host CR0/CR4 using Intel's fixed
+// masks. Check the same masks before it is allowed to write host state.
+#[cfg(feature = "hypervisor")]
+pub(crate) fn vmx_preserves_pins() -> bool {
+    const VMX_CR0_FIXED1: u32 = 0x487;
+    const VMX_CR4_FIXED1: u32 = 0x489;
+    Control::Cr0.pinned() & !rdmsr(VMX_CR0_FIXED1) == 0
+        && Control::Cr4.pinned() & !rdmsr(VMX_CR4_FIXED1) == 0
+}
+
+#[cfg(feature = "hypervisor")]
+pub(crate) fn verify_host_protections() {
+    Control::Cr0.verify_pins(Control::Cr0.read());
+    Control::Cr4.verify_pins(Control::Cr4.read());
+    verify_efer();
+}
+
+#[cfg(feature = "selftest")]
+pub fn simulate_lost_wp() {
+    crate::sync::without_interrupts(|| {
+        // SAFETY: Write the unchanged CR0. Only its sampled read-back
+        // is perturbed so this crash fixture never disables WP.
+        unsafe { Control::Cr0.write_with_readback(Control::Cr0.read(), |reg| reg.read() & !CR0_WP) }
+            .expect("unchanged CR0 must be accepted");
+    });
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_control_register_pins() -> bool {
+    crate::sync::without_interrupts(|| {
+        let cr0 = Control::Cr0.read();
+        let cr4 = Control::Cr4.read();
+        let efer = rdmsr(EFER);
+        let pins = supported_cr4_pins();
+        if cr0 & CR0_WP == 0 || cr4 & pins != pins || efer & EFER_NXE == 0 {
+            return false;
+        }
+        // SAFETY: Only a pinned bit is requested clear. The central
+        // writers must reject each request and leave the register intact.
+        let wp_ok = unsafe { Control::Cr0.write(cr0 & !CR0_WP) } == Err(PinnedBitCleared);
+        let optional_ok = [CR4_SMEP, CR4_SMAP, CR4_UMIP].into_iter().all(|bit| {
+            let removed = unsafe { Control::Cr4.write(cr4 & !bit) };
+            removed == if pins & bit != 0 { Err(PinnedBitCleared) } else { Ok(()) }
+        });
+        let nx_ok = try_wrmsr(EFER, efer & !EFER_NXE) == Err(PinnedBitCleared);
+        wp_ok && optional_ok && nx_ok
+            && Control::Cr0.read() == cr0 && Control::Cr4.read() == cr4 && rdmsr(EFER) == efer
+    })
 }
 
 pub fn enabled_protections() -> u32 {

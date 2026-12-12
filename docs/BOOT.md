@@ -153,6 +153,17 @@ a self-test build. The CPUID fixture checks the selection and ratio math
 with an independently measured input because TCG does not provide the
 frequency leaves. The all-disabled case must stop with the calibration panic.
 
+## x86 control-register protections
+
+Kernel CPU setup pins CR0.WP and EFER.NXE. Each CPU also pins CR4.SMEP,
+SMAP and UMIP when its CPUID advertises them. Kernel-owned register writers
+reject attempts to clear those bits before issuing a write and verify them
+by reading the register back. A missing bit is restored before the kernel
+halts. CR4 policy is derived from CPUID and kernel-image constants, with no
+mutable pin table. The optional VMX prototype checks its fixed masks before
+entry. Both VMX and SVM verify the restored host protections before exit
+dispatch or interrupt restoration.
+
 ## Early framebuffer diagnostics
 
 On a supported Limine RGB framebuffer, the top eight scanlines show the

@@ -1,3 +1,4 @@
+use crate::arch::cpu::{self as host_cpu, Control};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use super::{GUEST_RESULT, GuestMemory, frame, long_program, phys_to_virt, program};
@@ -80,6 +81,10 @@ impl X86VlapicHostOps for Host {
 }
 
 impl X86HostOps for Host {
+    fn verify_host_protections() {
+        host_cpu::verify_host_protections();
+    }
+
     fn alloc_frame() -> Option<X86HostPhysAddr> {
         frame::alloc().map(|page| X86HostPhysAddr::from_usize(page.into_raw() as usize))
     }
@@ -161,6 +166,9 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
         };
         return check_stage(stage, Err(X86VcpuError::Unsupported));
     }
+    if format == X86NestedPagingFormat::Ept && !host_cpu::vmx_preserves_pins() {
+        return check_stage("vmx_host_protection_bits", Err(X86VcpuError::Unsupported));
+    }
     crate::test::line(format_args!("virtual_guest format={format:?}"));
     if restrictions {
         let features = core::arch::x86_64::__cpuid(1).ecx;
@@ -236,24 +244,31 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
 
     let saved = crate::sync::without_interrupts(|| {
         // SAFETY: The test runs on the only active CPU with interrupts disabled.
-        let (cr0, cr2, cr4): (u64, u64, u64);
+        let cr0 = Control::Cr0.read();
+        let cr4 = Control::Cr4.read();
+        let cr2: u64;
         unsafe {
-            core::arch::asm!("mov {}, cr0", "mov {}, cr2", "mov {}, cr4",
-                out(reg) cr0, out(reg) cr2, out(reg) cr4, options(nostack, preserves_flags));
+            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nostack, preserves_flags));
             if extended || probe.is_some() {
                 // Enable FXSAVE and x87 for this internal test.
-                core::arch::asm!("mov cr0, {}", "mov cr4, {}",
-                    in(reg) cr0 & !0xc_u64, in(reg) cr4 | (1 << 9), options(nostack, preserves_flags));
+                Control::Cr0.write(cr0 & !0xc_u64).expect("enable test x87");
+                Control::Cr4.write(cr4 | (1 << 9)).expect("enable test FXSAVE");
             }
         }
-        let result = check_stage("hardware_enable", cpu.hardware_enable());
+        let enabled = cpu.hardware_enable();
+        host_cpu::verify_host_protections();
+        let result = check_stage("hardware_enable", enabled);
         ((cr0, cr2, cr4), result)
     });
     let ((cr0, cr2, cr4), enabled) = saved;
     let result = if enabled.is_ok() {
         let result = run_guest(root, extended, probe);
         // run_guest has already destroyed the vCPU, including on failure.
-        crate::sync::without_interrupts(|| cpu.hardware_disable())
+        crate::sync::without_interrupts(|| {
+            let disabled = cpu.hardware_disable();
+            host_cpu::verify_host_protections();
+            disabled
+        })
             .expect("could not disable the virtual CPU");
         result
     } else {
@@ -262,8 +277,9 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
     crate::sync::without_interrupts(|| {
         // SAFETY: The guest has stopped and the original host values are restored.
         unsafe {
-            core::arch::asm!("mov cr2, {}", "mov cr4, {}", "mov cr0, {}",
-                in(reg) cr2, in(reg) cr4, in(reg) cr0, options(nostack, preserves_flags));
+            core::arch::asm!("mov cr2, {}", in(reg) cr2, options(nostack, preserves_flags));
+            Control::Cr4.write(cr4).expect("restore host CR4");
+            Control::Cr0.write(cr0).expect("restore host CR0");
         }
     });
     result
