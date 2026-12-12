@@ -487,6 +487,12 @@ pub fn init() {
 
     // 3. Byt. Stacken, konsolen och allt annat vi använder ligger i HHDM
     //    eller kärnan, så det fortsätter fungera.
+    crate::console::check_boot_screen(|v| {
+        translate_in(new_root, v).is_some_and(|(phys, leaf)| {
+            v.checked_sub(hhdm) == Some(phys)
+                && decode(leaf) == (MapFlags { cache: CacheMode::WriteCombining, ..MapFlags::RW })
+        })
+    });
     cpu::write_cr3(new_root);
     ROOT.store(new_root, Ordering::Relaxed);
     cpu::enable_protections();

@@ -46,7 +46,7 @@ mod time;
 #[cfg(feature = "selftest")]
 mod usertest;
 
-use console::Color;
+use console::{BootStage, Color, boot_stage};
 use i18n::{Msg, t};
 
 pub const OS_NAME: &str = "Toren OS";
@@ -62,13 +62,16 @@ extern "C" fn kmain() -> ! {
 
     let fb = limine::FRAMEBUFFER.response().and_then(|r| r.first());
     console::init(fb);
+    boot_stage(BootStage::Descriptors);
 
     if !limine::BASE_REVISION.is_supported() {
         // The kernel's own fatal message: English (see `panic::FaultReason`).
         panic!("The bootloader does not support Limine protocol base revision 3");
     }
 
+    boot_stage(BootStage::PageTables);
     mm::init();
+    boot_stage(BootStage::Console);
     console::enable_grid();
     display::init();
     let top = mm::stack::alloc(KERNEL_STACK_PAGES).expect("no stack for the kernel").leak();
@@ -76,8 +79,11 @@ extern "C" fn kmain() -> ! {
 }
 
 extern "C" fn kmain2() -> ! {
+    boot_stage(BootStage::Acpi);
     let acpi = acpi::init();
+    boot_stage(BootStage::Timer);
     arch::init_late(&acpi);
+    boot_stage(BootStage::Scheduler);
     sched::init(KERNEL_STACK_PAGES);
     // Övriga kärnor väntar i bootladdarens minne: starta dem före återtagningen.
     let cpus = arch::smp::start_aps();
@@ -92,6 +98,8 @@ extern "C" fn kmain2() -> ! {
     test::record_acpi_reclaim(acpi, acpi_reclaimed);
     #[cfg(not(feature = "selftest"))]
     let _ = acpi_reclaimed;
+    boot_stage(BootStage::Ready);
+    console::finish_boot_diagnostics();
     boot_events(cpus);
     banner();
     if test::active() {

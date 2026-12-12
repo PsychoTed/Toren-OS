@@ -178,6 +178,7 @@ fn take_console(all_stopped: bool) -> bool {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let all_stopped = enter_panic();
+    crate::console::boot_stage(crate::console::BootStage::Panic);
     {
         use crate::event::{Event, EventId, Key, Severity};
         let mut ev = Event::new(EventId::KernelPanic, Severity::Fatal);
@@ -315,6 +316,7 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         crate::process::user_fault(f.vector, f.rip, address);
     }
     let all_stopped = enter_panic();
+    crate::console::boot_stage(crate::console::BootStage::Panic);
     let name = EXCEPTIONS.get(f.vector as usize).copied().unwrap_or("?");
     let fault = (f.vector == 14 || f.vector == 8).then(|| {
         let addr = arch::read_fault_address();
