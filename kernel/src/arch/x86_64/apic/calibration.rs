@@ -49,8 +49,12 @@ pub fn calibrate(info: &Info) -> Option<Calibration> {
         true
     };
     #[cfg(feature = "selftest")]
+    let delay_fixture = *TEST_SOURCE.lock() == Some("cpuid-delayed");
+    #[cfg(not(feature = "selftest"))]
+    let delay_fixture = false;
+    #[cfg(feature = "selftest")]
     let fixture = match *TEST_SOURCE.lock() {
-        Some("cpuid-fixture") => Some(false),
+        Some("cpuid-fixture" | "cpuid-delayed") => Some(false),
         Some("cpuid-mismatch") => Some(true),
         _ => None,
     };
@@ -85,8 +89,27 @@ pub fn calibrate(info: &Info) -> Option<Calibration> {
         }
         intel_tsc_hz()
     };
+    let cpuid_sample = |hz| {
+        let mut index = 0;
+        repeat(CPUID, AGREEMENT_PERCENT, || {
+            // In the delayed fixture, model uneven VCPU scheduling gaps
+            // after LAPIC starts but before the first reference snapshot.
+            let mut gap = if delay_fixture { index * (hz / 1000) } else { 0 };
+            index += 1;
+            measure_counter(|| {
+                if gap != 0 {
+                    let start = rdtsc();
+                    while rdtsc().wrapping_sub(start) < gap {
+                        core::hint::spin_loop();
+                    }
+                    gap = 0;
+                }
+                rdtsc()
+            }, u64::MAX, hz)
+        })
+    };
     if (allowed(CPUID) || fixture.is_some()) && let Some((hz, nominal)) = cpuid_hz()
-        && let Some(mut sample) = repeat(CPUID, AGREEMENT_PERCENT, || measure(|| wait_counter(rdtsc, u64::MAX, hz)))
+        && let Some(mut sample) = cpuid_sample(hz)
     {
         sample.tsc_hz = hz;
         // An independent ACPI reference can expose bad CPUID data even when
@@ -220,11 +243,11 @@ fn consensus(
     best
 }
 
-fn measure(reference: impl FnOnce() -> Option<(u64, u64)>) -> Option<(u64, u64)> {
+fn measure_pit() -> Option<(u64, u64)> {
     lapic_write(LAPIC_TIMER_DIV, 0x3); // Divide by 16.
     let start = rdtsc();
     lapic_write(LAPIC_TIMER_INIT, u32::MAX);
-    let reference = reference();
+    let reference = wait_pit();
     let remaining = lapic_read(LAPIC_TIMER_CURRENT);
     let tsc_ticks = rdtsc().checked_sub(start);
     lapic_write(LAPIC_TIMER_INIT, 0);
@@ -238,21 +261,60 @@ fn measure(reference: impl FnOnce() -> Option<(u64, u64)>) -> Option<(u64, u64)>
     (plausible_tsc(tsc) && (10_000..=1_000_000_000).contains(&lapic)).then_some((tsc, lapic))
 }
 
-fn wait_counter(read: impl Fn() -> u64, mask: u64, hz: u64) -> Option<(u64, u64)> {
-    let start = read();
+#[derive(Clone, Copy)]
+struct Snapshot {
+    reference: u64,
+    span: u64,
+    tsc: u64,
+    lapic: u32,
+}
+
+fn snapshot(read: &mut impl FnMut() -> u64, mask: u64) -> Snapshot {
+    let before = read();
+    // Keep the TSC read inside the reference bracket even on CPUs that
+    // would otherwise execute RDTSC ahead of the surrounding loads.
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!("lfence", "rdtsc", "lfence",
+            out("eax") lo, out("edx") hi, options(nostack, preserves_flags));
+    }
+    let tsc = (u64::from(hi) << 32) | u64::from(lo);
+    let lapic = lapic_read(LAPIC_TIMER_CURRENT);
+    let span = read().wrapping_sub(before) & mask;
+    Snapshot { reference: before.wrapping_add(span / 2) & mask, span, tsc, lapic }
+}
+
+fn measure_counter(mut read: impl FnMut() -> u64, mask: u64, hz: u64) -> Option<(u64, u64)> {
+    lapic_write(LAPIC_TIMER_DIV, 0x3);
+    lapic_write(LAPIC_TIMER_INIT, u32::MAX);
+    let start = snapshot(&mut read, mask);
     let target = hz.div_ceil(SAMPLE_HZ);
-    for _ in 0..PROBE_LIMIT {
-        let ticks = read().wrapping_sub(start) & mask;
-        if ticks >= target {
-            // The reference reports the actual interval even if the VCPU
-            // was descheduled. Reject values too long to trust, without
-            // treating a late poll as though it happened at the target.
-            let maximum = (hz / MAX_SAMPLE_HZ).min(mask / 4);
-            return (ticks <= maximum).then_some((ticks, hz));
+    let end = (0..PROBE_LIMIT).find_map(|_| {
+        let elapsed = read().wrapping_sub(start.reference) & mask;
+        if elapsed >= target {
+            return Some(snapshot(&mut read, mask));
         }
         core::hint::spin_loop();
+        None
+    });
+    lapic_write(LAPIC_TIMER_INIT, 0);
+    counter_rates(start, end?, mask, hz)
+}
+
+fn counter_rates(start: Snapshot, end: Snapshot, mask: u64, hz: u64) -> Option<(u64, u64)> {
+    let ticks = end.reference.wrapping_sub(start.reference) & mask;
+    let maximum = (hz / MAX_SAMPLE_HZ).min(mask / 4);
+    // Each bracket may span at most 0.2% of the measured interval.
+    // A descheduled VCPU between snapshot reads must not turn a single
+    // sample into a plausible-looking but inaccurate frequency.
+    if ticks == 0 || ticks > maximum || end.lapic == 0
+        || start.span > ticks / 500 || end.span > ticks / 500
+    {
+        return None;
     }
-    None
+    let tsc = end.tsc.checked_sub(start.tsc)?.checked_mul(hz)? / ticks;
+    let lapic = u64::from(start.lapic.checked_sub(end.lapic)?).checked_mul(hz)? / ticks;
+    (plausible_tsc(tsc) && (10_000..=1_000_000_000).contains(&lapic)).then_some((tsc, lapic))
 }
 
 fn pm_sample(timer: PmTimer, source: &'static str) -> Option<Calibration> {
@@ -260,14 +322,14 @@ fn pm_sample(timer: PmTimer, source: &'static str) -> Option<Calibration> {
     match timer.register {
         TimerRegister::Port(port) => repeat(source, AGREEMENT_PERCENT, || {
             // SAFETY: The FADT supplies a validated dword I/O register.
-            measure(|| wait_counter(|| u64::from(unsafe { inl(port) }), mask, PM_HZ))
+            measure_counter(|| u64::from(unsafe { inl(port) }), mask, PM_HZ)
         }),
         TimerRegister::Mmio(base) => {
             let pointer = mm::map_phys(base, 4, MapFlags::MMIO).ok()?.cast::<u32>();
             // SAFETY: The parser checks alignment and the mapping covers the register.
-            repeat(source, AGREEMENT_PERCENT, || measure(|| wait_counter(|| {
+            repeat(source, AGREEMENT_PERCENT, || measure_counter(|| {
                 u64::from(unsafe { pointer.read_volatile() })
-            }, mask, PM_HZ)))
+            }, mask, PM_HZ))
         }
     }
 }
@@ -286,9 +348,9 @@ fn hpet_sample(base: u64, source: &'static str) -> Option<Calibration> {
     if old & 1 == 0 {
         unsafe { config.write_volatile(old | 1) };
     }
-    let result = repeat(source, AGREEMENT_PERCENT, || measure(|| wait_counter(|| {
+    let result = repeat(source, AGREEMENT_PERCENT, || measure_counter(|| {
         u64::from(unsafe { counter.read_volatile() })
-    }, u64::from(u32::MAX), hz)));
+    }, u64::from(u32::MAX), hz));
     if old & 1 == 0 {
         unsafe { config.write_volatile(old) };
     }
@@ -299,7 +361,7 @@ fn pit_sample(source: &'static str, force_retry: bool) -> Option<Calibration> {
     const WINDOWS: usize = 3;
     for window in 1..=WINDOWS {
         let samples = core::array::from_fn(|_| {
-            if force_retry && window == 1 { None } else { measure(wait_pit) }
+            if force_retry && window == 1 { None } else { measure_pit() }
         });
         if let Some((tsc_hz, lapic_hz)) = consensus(samples, PIT_AGREEMENT_PERCENT) {
             return Some(Calibration { source, tsc_hz, lapic_hz });
@@ -349,6 +411,16 @@ pub fn test_cpuid_reference() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_counter_snapshots() -> bool {
+    let mask = (1 << 24) - 1;
+    let start = Snapshot { reference: mask - 4_999, span: 2, tsc: 20_000_000, lapic: 1_000_000 };
+    let end = Snapshot { reference: 5_000, span: 2, tsc: 45_000_000, lapic: 375_000 };
+    let slow = Snapshot { span: 21, ..end };
+    counter_rates(start, end, mask, 1_000_000) == Some((2_500_000_000, 62_500_000))
+        && counter_rates(start, slow, mask, 1_000_000).is_none()
+}
+
+#[cfg(feature = "selftest")]
 pub fn test_timer_consensus() -> bool {
     let good = [
         Some((10_000, 20_000)), Some((10_030, 20_040)),
@@ -364,7 +436,8 @@ pub fn test_timer_consensus() -> bool {
     cpuid.tsc_hz = 10_200;
     let boundary_accepted = cpuid_agrees(cpuid, reference);
     cpuid.tsc_hz = 10_201;
-    consensus(good, AGREEMENT_PERCENT) == Some((10_045, 20_060))
+    test_counter_snapshots()
+        && consensus(good, AGREEMENT_PERCENT) == Some((10_045, 20_060))
         && consensus(too_few, AGREEMENT_PERCENT).is_none()
         && consensus(pit, AGREEMENT_PERCENT).is_none()
         && consensus(pit, PIT_AGREEMENT_PERCENT) == Some((10_045, 20_060))

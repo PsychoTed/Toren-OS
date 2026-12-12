@@ -138,12 +138,15 @@ match the TSC or the core crystal.
 The ACPI paths verify the table checksum and register descriptor. The PM
 timer is unavailable on hardware-reduced ACPI. Counter waits are bounded,
 and at least four of seven measurements must fit within a 1% spread on both
-clocks. The kernel uses their median. The PIT uses a 5% spread to account for
-one-shot polling jitter and must show its expected output transition. A rejected
-PIT window logs why it failed and can be retried twice. Each window must
-independently meet the four-of-seven quorum. If no
-reference qualifies, boot stops with `timer_calibration_failed`. The boot log and `uptime --json` report the
-chosen reference, TSC frequency and LAPIC frequency at divide-by-16.
+clocks. The kernel uses their median. For a running reference, two paired
+snapshots measure the TSC and LAPIC over the same interval. A sample with
+a slow snapshot is rejected to bound skew between the reads. The PIT uses a
+5% spread to account for one-shot polling jitter and must show its expected
+output transition. A rejected PIT window logs why it failed and can be retried
+twice. Each window must independently meet the four-of-seven quorum. If no
+reference qualifies, boot stops with `timer_calibration_failed`. The boot log
+and `uptime --json` report the chosen reference, TSC frequency and LAPIC
+frequency at divide-by-16.
 
 The QEMU suite boots Intel and AMD CPU models and selects each reference in
 a self-test build. The CPUID fixture checks the selection and ratio math
