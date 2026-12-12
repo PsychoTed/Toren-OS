@@ -1,0 +1,44 @@
+name: Bug Report
+description: Report a kernel panic, QEMU test failure, or unexpected behavior in Toren OS.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing Toren OS! Please include as much detail as possible so we can reproduce the issue.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug, kernel panic, or unexpected behavior.
+      placeholder: E.g., Triple fault when booting with 8 cores in UEFI mode...
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment / Boot Mode
+      options:
+        - QEMU (BIOS)
+        - QEMU (UEFI / OVMF)
+        - QEMU (Serial / headless)
+        - Real Hardware
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `make run-uefi`
+        2. Execute command `...`
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Serial console output or panic screen
+      description: Paste any panic dump, event log (`log --json`), or QEMU output here.
+      render: shell
