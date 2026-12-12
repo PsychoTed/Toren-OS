@@ -928,6 +928,12 @@ pub(crate) fn kept_frames() -> u64 {
 
 #[cfg(feature = "selftest")]
 fn test_timer() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if !arch::test_cpuid_reference() || !arch::test_timer_consensus()
+        || !crate::acpi::test_timer_descriptors()
+    {
+        return false;
+    }
     let t0 = crate::time::ticks();
     crate::time::sleep_ms(50);
     crate::time::ticks() > t0

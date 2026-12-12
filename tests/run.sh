@@ -83,6 +83,14 @@ parked-bios-smp20        bios max    20 parked          selftest
 boot-map-fail            bios max     1 boot_map_fail   selftest
 boot-map-fail-uefi       uefi max     1 boot_map_fail   selftest
 ap-alloc-fail            bios max     4 ap_alloc_fail   selftest
+timer-intel              bios Skylake-Client 2 boot       release
+timer-amd                bios EPYC    2 boot           release
+timer-cpuid-fixture      bios max     2 timer_cpuid    selftest
+timer-cpuid-mismatch     bios max     2 timer_cpuid_mismatch selftest
+timer-pm                 bios max     2 timer_pm       selftest
+timer-hpet               bios max     2 timer_hpet     selftest
+timer-pit                bios max     2 timer_pit      selftest
+timer-no-source          bios max     1 timer_failure  selftest
 release-boot-bios-smp1   bios max     1 boot            release
 release-boot-bios        bios max     4 boot            release
 release-boot-uefi        uefi max     4 boot            release
@@ -163,6 +171,24 @@ run_case() {
         build=$(grep -a -m1 '^TEST: build ' "$OUT/$name.log" | tr -d '\r')
         if [ "$build" != "TEST: build selftest=$want_built tests=$want_tests" ]; then
             verdict="FAIL (kernel: '${build#TEST: }', expected selftest=$want_built tests=$want_tests)"
+        fi
+    fi
+    if [ "$verdict" = OK ]; then
+        local source=
+        case "$value" in
+            timer_cpuid) source=cpuid ;;
+            timer_pm|timer_cpuid_mismatch) source=acpi-pm ;;
+            timer_hpet) source=hpet ;;
+            timer_pit) source=pit ;;
+        esac
+        if [ -n "$source" ] && ! grep -aq "Timer: $source TSC=" "$OUT/$name.log"; then
+            verdict="FAIL (expected timer reference $source)"
+        fi
+        if [ "$value" = timer_cpuid_mismatch ] && ! grep -aq '^TEST: timer_cpuid_rejected' "$OUT/$name.log"; then
+            verdict="FAIL (CPUID cross-check did not reject the candidate)"
+        fi
+        if [ "$value" = timer_failure ] && ! grep -aq '^TEST: crash bug=timer_calibration_failed' "$OUT/$name.log"; then
+            verdict="FAIL (boot continued without a reliable timer reference)"
         fi
     fi
     echo "$name|$verdict|$secs" > "$OUT/$name.result"

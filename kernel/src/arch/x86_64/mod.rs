@@ -1,6 +1,9 @@
 //! x86_64 (PC, QEMU q35/i440fx).
 
 mod apic;
+pub use apic::timer_calibration;
+#[cfg(feature = "selftest")]
+pub use apic::{set_test_source, test_cpuid_reference, test_timer_consensus};
 mod cmos;
 pub mod context;
 mod cpu;

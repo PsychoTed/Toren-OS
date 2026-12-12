@@ -697,6 +697,10 @@ fn cmd_shutdown(_: &str) {
 fn cmd_uptime(_: &str) {
     let s = crate::time::uptime_ms() / 1000;
     println!("{} {} h {} min {} s", t(Msg::Uptime), s / 3600, (s / 60) % 60, s % 60);
+    #[cfg(target_arch = "x86_64")]
+    if let Some((source, tsc, lapic)) = arch::timer_calibration() {
+        println!("{}: {} TSC={} Hz LAPIC/16={} Hz", t(Msg::TimerCalibration), source, tsc, lapic);
+    }
 }
 
 fn cmd_sleep(args: &str) {
@@ -1036,7 +1040,14 @@ fn json_date(_: &str) {
 
 fn json_uptime(_: &str) {
     crate::json::print(&mut |j| {
-        j.begin_obj().field_u64("uptime_ms", crate::time::uptime_ms()).end_obj();
+        j.begin_obj().field_u64("uptime_ms", crate::time::uptime_ms());
+        #[cfg(target_arch = "x86_64")]
+        if let Some((source, tsc, lapic)) = arch::timer_calibration() {
+            j.field_str("timer_source", source)
+                .field_u64("tsc_hz", tsc)
+                .field_u64("lapic_div16_hz", lapic);
+        }
+        j.end_obj();
     });
 }
 

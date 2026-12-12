@@ -54,6 +54,8 @@ const CASE_CRASH: u8 = 5;
 const CASE_BOOT_MAP: u8 = 255;
 const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_TIMER_FAILURE: u8 = 247;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -87,6 +89,19 @@ pub fn set(value: &str) {
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "timer_cpuid" | "timer_cpuid_mismatch" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_failure" => {
+            let source = match value {
+                "timer_cpuid" => "cpuid-fixture",
+                "timer_cpuid_mismatch" => "cpuid-mismatch",
+                "timer_pm" => "acpi-pm",
+                "timer_hpet" => "hpet",
+                "timer_pit" => "pit",
+                _ => "none",
+            };
+            arch::set_test_source(source);
+            if source == "none" { CASE_TIMER_FAILURE } else { CASE_BOOT }
+        }
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
         "virtual_cpu_check" => CASE_VIRTUAL_CPU_CHECK,
         #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -448,6 +463,12 @@ pub fn on_panic(info: &core::panic::PanicInfo) {
             Some(Expected::Bug(b)) => Some(b),
             _ => None,
         }
+    };
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    let expected = if CASE.load(Ordering::Relaxed) == CASE_TIMER_FAILURE {
+        Some(crate::panic::Bug::TimerCalibrationFailed)
+    } else {
+        expected
     };
     let mut ok = expected.is_some() && expected == bug;
     if let Some(b) = bug {

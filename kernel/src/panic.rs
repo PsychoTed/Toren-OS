@@ -31,6 +31,8 @@ pub enum Bug {
     AddressSpaceActive = 10,
     /// CR4.FSGSBASE gick inte att stänga av (DOS-029).
     FsgsbaseEnabled = 11,
+    /// No reliable reference for the TSC and LAPIC timers was available.
+    TimerCalibrationFailed = 12,
 }
 
 impl Bug {
@@ -47,6 +49,7 @@ impl Bug {
             Bug::TestPanic => "test_panic",
             Bug::AddressSpaceActive => "address_space_active",
             Bug::FsgsbaseEnabled => "fsgsbase_enabled",
+            Bug::TimerCalibrationFailed => "timer_calibration_failed",
         }
     }
 }
@@ -81,6 +84,7 @@ pub fn last_bug() -> Option<Bug> {
         9 => Some(Bug::TestPanic),
         10 => Some(Bug::AddressSpaceActive),
         11 => Some(Bug::FsgsbaseEnabled),
+        12 => Some(Bug::TimerCalibrationFailed),
         _ => None,
     }
 }
