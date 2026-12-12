@@ -84,3 +84,7 @@ waits without a deadline. The boot test also launches two clients with
 `session`, waits for both to become idle, and checks that the compositor
 remains blocked with zero additional accounted CPU time over at least one
 second. This test exercises the headless protocol path.
+
+The idle probe counts returns from the compositor's blocking wait in addition
+to CPU milliseconds. After sampling, QEMU injects a key and checks that the
+same notification wakes the headless server and that it reads the input record.
