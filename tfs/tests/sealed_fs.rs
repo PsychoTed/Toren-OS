@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use tfs::crypto::{Entropy, EntropyError};
-use tfs::dev::sim::SimRng;
+use tfs::dev::sim::{CrashDevice, SimRng};
 use tfs::dev::*;
 use tfs::fs::*;
 use tfs::keys::*;
@@ -449,7 +449,7 @@ fn abandoned_volume_transaction_leaves_key_area_unchanged() {
     let before = gens(&mut fs);
 
     let mut salt = [0; SALT_SIZE];
-    getrandom::fill(&mut salt).unwrap();
+    rng.clone().fill(&mut salt).unwrap();
     let home = fs.create_volume(b"home", [2; 16], salt).unwrap();
     let file = fs.create_at(home, ROOT_OBJ, b"large", None).unwrap();
     assert_eq!(
@@ -460,4 +460,103 @@ fn abandoned_volume_transaction_leaves_key_area_unchanged() {
     let mut reopened = open(image, Secret::Recovery(&RECOVERY)).unwrap();
     assert!(reopened.volumes().unwrap().is_empty());
     assert_eq!(gens(&mut reopened), before);
+}
+
+#[test]
+fn volume_creation_rolls_back_if_key_generation_fails() {
+    struct FailOnce {
+        rng: TestRng,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Entropy for FailOnce {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            if self.fail.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                return Err(EntropyError);
+            }
+            self.rng.fill(buf)
+        }
+    }
+
+    let rng = TestRng::new(22);
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ks = Keystore::create(POOL, &RECOVERY, &mut rng.clone()).unwrap();
+    let entropy = Box::new(FailOnce {
+        rng: rng.clone(),
+        fail: fail.clone(),
+    });
+    let mut fs = Fs::create_sealed(MemDevice::new(162), POOL, DEV, false, ks, entropy).unwrap();
+    let before = fs.tree().scan().unwrap();
+    let mut salt = [0; SALT_SIZE];
+    rng.clone().fill(&mut salt).unwrap();
+    fail.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    assert!(matches!(
+        fs.create_volume(b"home", [2; 16], salt),
+        Err(FsError::Tree(TreeError::Keys(_)))
+    ));
+    fs.tree().commit().unwrap();
+    let mut reopened = open(fs.into_device().into_image(), Secret::Recovery(&RECOVERY)).unwrap();
+    assert_eq!(reopened.tree().scan().unwrap(), before);
+    assert!(reopened.volumes().unwrap().is_empty());
+    assert_eq!(reopened.create_volume(b"home", [2; 16], salt), Ok(VolId(1)));
+}
+
+#[test]
+fn crash_after_volume_key_area_before_superblock() {
+    fn attempt(img: &MemDevice, cut: Option<u64>) -> (CrashDevice, u32) {
+        let rng = TestRng::new(23);
+        let (mut fs, _) = Fs::open_sealed(
+            CrashDevice::from_image(img.clone()),
+            false,
+            Secret::Recovery(&RECOVERY),
+            rng.boxed(),
+        )
+        .unwrap();
+        let mut salt = [0; SALT_SIZE];
+        rng.clone().fill(&mut salt).unwrap();
+        let vol = fs.create_volume(b"pending", [3; 16], salt).unwrap();
+        let generation = fs
+            .tree()
+            .keys_mut()
+            .unwrap()
+            .write_gen(Some(vol.0))
+            .unwrap();
+        if let Some(cut) = cut {
+            fs.tree().pool().device_mut().unwrap().cut_power_after(cut);
+        }
+        assert_eq!(fs.commit().is_ok(), cut.is_none());
+        (fs.into_device(), generation)
+    }
+
+    let mut fs = sealed_fs(23);
+    let mut salt = [0; SALT_SIZE];
+    TestRng::new(24).fill(&mut salt).unwrap();
+    let before = fs.create_volume(b"existing", [1; 16], salt).unwrap();
+    put(&mut fs, before, b"proof", b"existing data");
+    let txg = fs.commit().unwrap();
+    let image = fs.into_device();
+    let (complete, generation) = attempt(&image, None);
+    // Pool commit ends with: flush, superblock A, superblock B, flush.
+    // Cut at the first superblock write. The key copies have been flushed.
+    let cut = complete.ops() - 2;
+    let (interrupted, _) = attempt(&image, Some(cut));
+    assert!(!interrupted.is_powered());
+    assert_eq!(interrupted.ops(), cut);
+    let mut remounted = open(
+        interrupted.durable_image().into_image(),
+        Secret::Recovery(&RECOVERY),
+    )
+    .unwrap();
+    assert_eq!(remounted.tree().pool().txg(), txg);
+    assert_eq!(remounted.volumes().unwrap().len(), 1);
+    assert_eq!(get(&mut remounted, before, b"proof"), b"existing data");
+    assert!(gens(&mut remounted).contains(&generation));
+
+    let mut complete = open(
+        complete.durable_image().into_image(),
+        Secret::Recovery(&RECOVERY),
+    )
+    .unwrap();
+    assert_eq!(complete.volumes().unwrap().len(), 2);
 }
