@@ -174,20 +174,21 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[adr/](docs/adr/)|Decisions with alternatives and drawbacks|
 |[CHANGELOG](CHANGELOG.md), [SECURITY](SECURITY.md), [CONTRIBUTING](CONTRIBUTING.md), [THIRD\_PARTY\_NOTICES](THIRD_PARTY_NOTICES.md)||
 
-## Honest limitations in 0.4
+## Honest limitations
 
-* At most 16 cores. On machines with more, the rest are parked, and then bootloader memory is not reclaimed.
-* One shared run queue and one lock for the scheduler: good enough for now, not for many cores.
-* No storage: the "files" and the programs `run` can start are baked into the kernel.
-* Programs run in user mode, but the shell and all services still run in the kernel, and there are no
-capabilities or IPC yet. The capability model ([docs/CAPABILITIES.md](docs/CAPABILITIES.md)) is still
-a plan, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not apply yet.
-* No floating point or SIMD in programs (disabled until it is saved per thread), no sleep or wait
-syscall (a waiting program spins with `yield`), and memory only at fixed addresses.
-* No PCID: every switch between address spaces flushes the TLB, and shootdowns go to all cores.
-* The triple fault seen a few times in CI in the `ap-alloc-fail` case is not explained yet (logging is
-in place).
-* Tests run in QEMU without KVM: timings are noisy, and real hardware has not been tried yet.
+Toren OS is an early prototype. Do not use it for real data.
+
+* No storage: there are no disk, USB or network drivers yet. TFS works as a standalone library, but the
+kernel does not mount it, so the "files" and the programs `run` can start are baked into the kernel.
+* Capabilities and IPC exist, but the shell and the device input pump still run in the kernel, and the
+guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully apply yet.
+* The compositor and GUI toolkit are prototypes (two client windows, CPU rendering on the framebuffer).
+* No floating point or SIMD in programs yet (disabled until it is saved per thread), and memory only
+at fixed addresses.
+* At most 16 cores, with one shared run queue and one scheduler lock. No PCID: every switch between
+address spaces flushes the TLB.
+* The triple fault seen a few times in CI in the `ap-alloc-fail` case is not explained yet.
+* Tested almost only in QEMU; real hardware has barely been tried.
 * KASLR falls back to TSC if the CPU lacks RDRAND, which is weak randomness.
 * aarch64 compiles but does not boot.
 
