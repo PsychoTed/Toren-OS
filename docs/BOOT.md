@@ -122,3 +122,25 @@ That is intentional: that version had a security flaw.
   the first stage proves necessary, since Limine today only verifies hash).
 - Update format: own manifest or TUF (The Update Framework)? TUF handles key rotation and
   freeze attacks and is worth evaluating.
+
+## x86 timer calibration
+
+The kernel tries an invariant Intel TSC described by CPUID leaf 0x15, then
+the ACPI PM timer, HPET and PIT channel 2. CPU vendor and leaf support,
+nonzero ratios and plausible frequencies are checked. When leaf 0x15 omits
+the crystal rate, the nominal core MHz from leaf 0x16 supplies an estimate
+that also needs agreement with an independent timer. The LAPIC countdown is
+measured against the chosen reference, since its rate need not match the TSC
+or the core crystal.
+
+The ACPI paths verify the table checksum and register descriptor. The PM
+timer is unavailable on hardware-reduced ACPI. Counter waits are bounded,
+and at least two measurements must agree within tolerance. The PIT must
+show its expected output transition. If no reference qualifies, boot stops
+with `timer_calibration_failed`. The boot log and `uptime --json` report the
+chosen reference, TSC frequency and LAPIC frequency at divide-by-16.
+
+The QEMU suite boots Intel and AMD CPU models and selects each reference in
+a self-test build. The CPUID fixture checks the selection and ratio math
+with an independently measured input because TCG does not provide the
+frequency leaves. The all-disabled case must stop with the calibration panic.

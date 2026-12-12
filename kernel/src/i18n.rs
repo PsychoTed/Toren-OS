@@ -301,6 +301,7 @@ messages! {
     EvSettingChanged { en: "Setting changed", sv: "Inställningen ändrades" }
     HelpSelftest { en: "Test memory, W^X, timer, events and JSON", sv: "Testar minne, W^X, timer, händelser och JSON" }
     ArgSeconds { en: "<seconds>", sv: "<sekunder>" }
+    TimerCalibration { en: "Timer calibration", sv: "Timerkalibrering" }
     Uptime { en: "Up:", sv: "Igång:" }
 
     MemPhysTotal { en: "Physical RAM (managed):", sv: "Fysiskt RAM (hanterat):" }

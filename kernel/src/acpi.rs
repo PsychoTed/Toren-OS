@@ -22,6 +22,18 @@ pub struct Override {
 }
 
 #[derive(Clone, Copy)]
+pub enum TimerRegister {
+    Port(u16),
+    Mmio(u64),
+}
+
+#[derive(Clone, Copy)]
+pub struct PmTimer {
+    pub register: TimerRegister,
+    pub bits: u8,
+}
+
+#[derive(Clone, Copy)]
 pub struct Info {
     pub revision: u8,
     pub tables: [[u8; 4]; MAX_TABLES],
@@ -31,6 +43,8 @@ pub struct Info {
     pub overrides: [Override; MAX_OVERRIDES],
     pub override_count: usize,
     pub cpus: u32,
+    pub pm_timer: Option<PmTimer>,
+    pub hpet: Option<u64>,
 }
 
 impl Info {
@@ -43,6 +57,8 @@ impl Info {
         overrides: [Override { irq: 0, gsi: 0, flags: 0 }; MAX_OVERRIDES],
         override_count: 0,
         cpus: 0,
+        pm_timer: None,
+        hpet: None,
     };
 
     /// GSI och flaggor för en gammal ISA-IRQ (t.ex. 1 = tangentbord).
@@ -110,10 +126,63 @@ pub fn init() -> Info {
         }
         if &sig == b"APIC" {
             parse_madt(t, tlen, &mut info);
+        } else if matches!(&sig, b"FACP" | b"HPET") && tlen <= 4096 {
+            // SAFETY: map_table mapped the full SDT, and this slice is used
+            // only while parsing it into owned scalar descriptors.
+            let table = unsafe { core::slice::from_raw_parts(t, tlen) };
+            if table.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+                continue;
+            }
+            match &sig {
+                b"FACP" if info.pm_timer.is_none() => info.pm_timer = pm_timer(table),
+                b"HPET" if info.hpet.is_none() => info.hpet = hpet_base(table),
+                _ => {}
+            }
         }
     }
     *INFO.lock() = info;
     info
+}
+
+// ACPI 6.5 FADT and Generic Address Structure. Reject unsupported access
+// widths or spaces before attempting any port or MMIO access.
+fn pm_timer(table: &[u8]) -> Option<PmTimer> {
+    let flags = u32::from_le_bytes(table.get(112..116)?.try_into().ok()?);
+    if flags & (1 << 20) != 0 {
+        return None; // HW_REDUCED_ACPI
+    }
+    let bits = if flags & (1 << 8) != 0 { 32 } else { 24 };
+    let register = if let Some(gas) = table.get(208..220)
+        && u64::from_le_bytes(gas[4..12].try_into().ok()?) != 0
+    {
+        if !matches!(gas[1], 0 | 24 | 32) || gas[2] != 0 || !matches!(gas[3], 0 | 3) {
+            return None;
+        }
+        let base = u64::from_le_bytes(gas[4..12].try_into().ok()?);
+        match gas[0] {
+            0 if base & 3 == 0 => TimerRegister::Mmio(base),
+            1 => TimerRegister::Port(timer_port(base)?),
+            _ => return None,
+        }
+    } else {
+        if *table.get(91)? != 4 {
+            return None;
+        }
+        let base = u32::from_le_bytes(table.get(76..80)?.try_into().ok()?);
+        TimerRegister::Port(timer_port(base.into())?)
+    };
+    Some(PmTimer { register, bits })
+}
+
+fn timer_port(base: u64) -> Option<u16> {
+    (base != 0 && base <= 0xfffc).then_some(base as u16)
+}
+
+// ACPI HPET table: the GAS at offset 40 names the register block.
+fn hpet_base(table: &[u8]) -> Option<u64> {
+    let gas = table.get(40..52)?;
+    let base = u64::from_le_bytes(gas[4..12].try_into().ok()?);
+    (gas[0] == 0 && gas[2] == 0 && base != 0 && base & 0x3ff == 0).then_some(base)
 }
 
 fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
@@ -148,4 +217,28 @@ fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
 
 pub fn info() -> Info {
     *INFO.lock()
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn test_timer_descriptors() -> bool {
+    let mut fadt = [0; 220];
+    fadt[76..80].copy_from_slice(&0x608u32.to_le_bytes());
+    fadt[91] = 4;
+    let legacy_port = matches!(pm_timer(&fadt), Some(PmTimer {
+        register: TimerRegister::Port(0x608), bits: 24,
+    }));
+    fadt[112..116].copy_from_slice(&(1u32 << 8).to_le_bytes());
+    fadt[209] = 32;
+    fadt[211] = 3;
+    fadt[212..220].copy_from_slice(&0xfed0_1000u64.to_le_bytes());
+    let extended_mmio = matches!(pm_timer(&fadt), Some(PmTimer {
+        register: TimerRegister::Mmio(0xfed0_1000), bits: 32,
+    }));
+    fadt[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    let reduced = pm_timer(&fadt).is_none();
+    let mut hpet = [0; 56];
+    hpet[41] = 64;
+    hpet[44..52].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
+    legacy_port && extended_mmio && reduced && pm_timer(&fadt[..112]).is_none()
+        && hpet_base(&hpet) == Some(0xfed0_0000) && hpet_base(&hpet[..50]).is_none()
 }
