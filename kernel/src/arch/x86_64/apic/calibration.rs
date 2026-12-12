@@ -35,10 +35,15 @@ pub fn calibrate(info: &Info) -> Option<Calibration> {
     const HPET: &str = "hpet";
     const PIT: &str = "pit";
 
+    #[cfg(feature = "selftest")]
+    let force_pit_retry = *TEST_SOURCE.lock() == Some("pit-retry");
+    #[cfg(not(feature = "selftest"))]
+    let force_pit_retry = false;
+
     let allowed = |name| {
         #[cfg(feature = "selftest")]
         if let Some(source) = *TEST_SOURCE.lock() {
-            return source == name;
+            return source == name || (force_pit_retry && name == PIT);
         }
         let _ = name;
         true
@@ -65,7 +70,7 @@ pub fn calibrate(info: &Info) -> Option<Calibration> {
     };
     let pit_reference = || {
         if allowed(PIT) {
-            return repeat(PIT, PIT_AGREEMENT_PERCENT, || measure(wait_pit));
+            return pit_sample(PIT, force_pit_retry);
         }
         None
     };
@@ -288,6 +293,24 @@ fn hpet_sample(base: u64, source: &'static str) -> Option<Calibration> {
         unsafe { config.write_volatile(old) };
     }
     result
+}
+
+fn pit_sample(source: &'static str, force_retry: bool) -> Option<Calibration> {
+    const WINDOWS: usize = 3;
+    for window in 1..=WINDOWS {
+        let samples = core::array::from_fn(|_| {
+            if force_retry && window == 1 { None } else { measure(wait_pit) }
+        });
+        if let Some((tsc_hz, lapic_hz)) = consensus(samples, PIT_AGREEMENT_PERCENT) {
+            return Some(Calibration { source, tsc_hz, lapic_hz });
+        }
+
+        let valid = samples.iter().flatten().count();
+        let reason = if valid < QUORUM { "too few valid samples" } else { "no 5% quorum" };
+        let outcome = if window < WINDOWS { "retrying" } else { "giving up" };
+        crate::println!("Timer: PIT window {window}/{WINDOWS} rejected ({reason}, {valid}/{SAMPLE_ATTEMPTS} valid); {outcome}");
+    }
+    None
 }
 
 fn wait_pit() -> Option<(u64, u64)> {

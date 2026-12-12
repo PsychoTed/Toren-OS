@@ -23,7 +23,7 @@ jobs:
       - name: Rust (per rust-toolchain.toml)
         run: rustup show
       - name: make test
-        run: make test
+        run: TEST_GROUP=general make test
       - name: Metrics history
         run: python3 -I tests/metrics.py check
       - name: Save ISO
@@ -37,6 +37,31 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: test-logs
+          path: |
+            build/test/*.log
+            build/test/*.hang
+
+
+  qemu-timers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso
+      - name: Rust (per rust-toolchain.toml)
+        run: rustup show
+      - name: Build both kernels
+        run: make iso iso-selftest
+      - name: Run timer tests serially
+        run: TEST_GROUP=timer tests/run.sh
+      - name: Save timer logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: timer-test-logs
           path: |
             build/test/*.log
             build/test/*.hang
