@@ -66,3 +66,10 @@ For an automated boot test, run `make iso` followed by
 the startup exchange, validation, per-client budget, lazy revocation, idle
 retention, and reclamation under pressure. Host tests exercise several clients against a shared registry. The
 server confirms that it observed peer closure.
+The native server keeps startup and frame outcomes per connection. Its
+receive loop accepts dedicated endpoints, visits each live endpoint once per
+pass, and uses a short receive deadline while several clients are connected.
+A disconnected endpoint releases only its own registrations. The existing
+`pair` command still starts the server with one endpoint. Host tests exercise
+the same request dispatcher with interleaved clients, overlapping buffer and
+frame IDs, and a disconnect while another client has an outstanding outcome.

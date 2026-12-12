@@ -12,24 +12,29 @@ mod pixels;
 #[cfg(any(target_os = "none", test))]
 mod buffers;
 
+#[cfg(any(target_os = "none", test))]
+mod compositor;
+
 #[cfg(target_os = "none")]
 mod target {
-    use super::buffers::Buffers;
+    use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get, debug_write, rights,
         startup::Startup,
     };
-    use toren_gui_proto::{
-        ClientMessage, CompositorEvent, MAX_ENCODED, Rejection,
-        control::{Request, Session},
-    };
+    use toren_gui_proto::{ClientMessage, MAX_ENCODED};
 
     libtoren::entry!(run);
 
     fn run(start: Startup<'_>) -> u32 {
         if let Some(handle) = start.capability("gui-control")
-            && serve(Endpoint(handle)).is_ok()
+            && let Some(client) = Client::new(0, 0, DAMAGE.width, DAMAGE.height)
+            && serve(&mut [Some(Connection {
+                endpoint: Endpoint(handle),
+                client,
+            })])
+            .is_ok()
         {
             return 0;
         }
@@ -37,167 +42,118 @@ mod target {
         1
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum FollowUp {
-        Idle,
-        Discard(u64),
-        Draw,
+    struct Connection {
+        endpoint: Endpoint,
+        client: Client,
     }
 
-    impl FollowUp {
-        fn event(self) -> CompositorEvent {
-            match self {
-                Self::Idle => CompositorEvent::Rejected(Rejection::NoEvent),
-                Self::Discard(frame) => CompositorEvent::Discarded { frame },
-                Self::Draw => CompositorEvent::DrawNext,
-            }
-        }
-
-        fn delivered(&mut self, event: CompositorEvent) {
-            *self = match (*self, event) {
-                (Self::Idle, CompositorEvent::Released { frame }) => Self::Discard(frame),
-                (Self::Discard(_), CompositorEvent::Discarded { .. }) => Self::Draw,
-                (Self::Draw, CompositorEvent::DrawNext) => Self::Idle,
-                (state, _) => state,
-            };
-        }
-    }
-
-    fn serve(endpoint: Endpoint) -> Result<(), Error> {
-        // This demo is launched with a dedicated endpoint and a single generation.
-        let mut session = Session::new(0, 192, 80).ok_or(Error::InvalidArgument)?;
-        const CLIENT: u64 = 0;
-        let mut buffers = Buffers::new();
-        let mut follow_up = FollowUp::Idle;
+    fn serve(connections: &mut [Option<Connection>]) -> Result<(), Error> {
+        let mut compositor = Compositor::new(DAMAGE);
+        let mut active = connections.iter().flatten().count();
         let mut storage = [0; MAX_ENCODED];
-        loop {
-            let mut request = Message::new(&mut storage)?;
-            let mut token = match endpoint.recv(&mut request, Deadline::Never) {
-                Ok(token) => token,
-                Err(Error::PeerDead) => {
-                    buffers.disconnect(CLIENT);
-                    let _ = debug_write("gui-control-server: peer closed\n");
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
-            let decoded = ClientMessage::read_with_attachment(&request).ok();
-            let mut received = [const { None }; 4];
-            for (slot, handle) in received.iter_mut().zip(request.caps()) {
-                *slot = Some(OwnedHandle::from_received(handle));
-            }
-            let now = clock_get()?;
-            let mut registration = None;
-            let response = match session.route(decoded.map(|(message, _)| message)) {
-                Request::Reply(reply) => reply,
-                Request::Poll => session.response(follow_up.event()),
-                Request::RegisterBuffer { buffer } => {
-                    let memory = received[0].take().ok_or(Error::InvalidArgument)?;
-                    let event =
-                        validate_registration(&buffers, CLIENT, buffer, now, memory.handle())?;
-                    if matches!(event, CompositorEvent::BufferRegistered { .. }) {
-                        registration = Some((buffer, memory));
-                    }
-                    session.response(event)
-                }
-                Request::Submit {
-                    frame,
-                    buffer,
-                    damage,
-                } => {
-                    let event = if follow_up != FollowUp::Idle {
-                        CompositorEvent::Rejected(Rejection::Session)
-                    } else if damage != DAMAGE {
-                        CompositorEvent::Rejected(Rejection::Malformed)
-                    } else {
-                        submit(&mut buffers, CLIENT, buffer, frame, now)?
-                    };
-                    session.response(event)
-                }
-            };
-            drop(received);
-            let mut reply = Message::new(&mut storage)?;
-            response
-                .write_ipc(&mut reply)
-                .map_err(|_| Error::InvalidArgument)?;
-            if reply.bytes().len() > token.capacity() {
-                // A short reply buffer must not leave the caller waiting.
-                reply.set_len(0)?;
-                match token.reply(reply) {
-                    Ok(()) | Err(Error::PeerDead) => continue,
-                    Err(error) => return Err(error),
+        while active != 0 {
+            for slot in connections.iter_mut() {
+                let Some(connection) = slot else { continue };
+                // Receive at most one call per endpoint per pass. A quiet
+                // client can only block other connections for this short wait.
+                let deadline = if active == 1 {
+                    Deadline::Never
+                } else {
+                    Deadline::At(clock_get()?.saturating_add(1_000_000).min(u64::MAX - 1))
+                };
+                if !receive(connection, &mut compositor, &mut storage, deadline)? {
+                    let connection = slot.take().ok_or(Error::InvalidArgument)?;
+                    compositor.disconnect(connection.client);
+                    active -= 1;
                 }
             }
-            match token.reply(reply) {
-                Ok(()) => {
-                    // A timed-out or short call must not displace an existing buffer.
-                    if let Some((buffer, memory)) = registration {
-                        buffers
-                            .insert(CLIENT, buffer, now, memory)
-                            .map_err(|_| Error::InvalidArgument)?;
-                    }
-                    session.delivered(response);
-                    follow_up.delivered(response.event);
-                }
-                Err(Error::PeerDead) => {}
+        }
+        let _ = debug_write("gui-control-server: peer closed\n");
+        Ok(())
+    }
+
+    fn receive(
+        connection: &mut Connection,
+        compositor: &mut Compositor<OwnedHandle>,
+        storage: &mut [u8],
+        deadline: Deadline,
+    ) -> Result<bool, Error> {
+        let mut request = Message::new(storage)?;
+        let mut token = match connection.endpoint.recv(&mut request, deadline) {
+            Ok(token) => token,
+            Err(Error::PeerDead) => return Ok(false),
+            Err(Error::TimedOut) => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let decoded = ClientMessage::read_with_attachment(&request).ok();
+        let mut received = [const { None }; 4];
+        for (slot, handle) in received.iter_mut().zip(request.caps()) {
+            *slot = Some(OwnedHandle::from_received(handle));
+        }
+        let donated = decoded
+            .and_then(|(_, attachment)| attachment)
+            .and_then(|_| received[0].take());
+        let reply = compositor.prepare(
+            &connection.client,
+            decoded.map(|(message, _)| message),
+            donated,
+            clock_get()?,
+            &NativePixels,
+        )?;
+        drop(received);
+        let mut message = Message::new(storage)?;
+        reply
+            .message
+            .write_ipc(&mut message)
+            .map_err(|_| Error::InvalidArgument)?;
+        if message.bytes().len() > token.capacity() {
+            message.set_len(0)?;
+            match token.reply(message) {
+                Ok(()) | Err(Error::PeerDead) => return Ok(true),
                 Err(error) => return Err(error),
             }
         }
+        match token.reply(message) {
+            Ok(()) => compositor.delivered(&mut connection.client, reply)?,
+            // A caller timeout does not imply the endpoint has disconnected.
+            Err(Error::PeerDead) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(true)
     }
 
-    fn validate_registration(
-        buffers: &Buffers<OwnedHandle>,
-        client: u64,
-        buffer: u64,
-        now: u64,
-        handle: Handle,
-    ) -> Result<CompositorEvent, Error> {
-        let Ok(info) = handle.info() else {
-            return Ok(CompositorEvent::Rejected(Rejection::Malformed));
-        };
-        if info.kind != 3 || info.rights != rights::READ | rights::MAP {
-            return Ok(CompositorEvent::Rejected(Rejection::Malformed));
-        }
-        if let Err(reason) = buffers.check_capacity(client, buffer, now) {
-            return Ok(CompositorEvent::Rejected(reason));
-        }
-        // Verify the exact fixed object size before assigning a budget slot.
-        let Ok(pixels) = map_read_only(handle) else {
-            return Ok(CompositorEvent::Rejected(Rejection::Malformed));
-        };
-        pixels.close()?;
-        Ok(CompositorEvent::BufferRegistered { buffer })
-    }
+    struct NativePixels;
 
-    fn submit(
-        buffers: &mut Buffers<OwnedHandle>,
-        client: u64,
-        buffer: u64,
-        frame: u64,
-        now: u64,
-    ) -> Result<CompositorEvent, Error> {
-        let Some(memory) = buffers.get(client, buffer) else {
-            return Ok(CompositorEvent::Rejected(Rejection::UnknownBuffer));
-        };
-        let pixels = match map_read_only(memory.handle()) {
-            Ok(pixels) => pixels,
-            Err(Error::CapRevoked | Error::InvalidHandle) => {
-                buffers.remove(client, buffer);
-                return Ok(CompositorEvent::Rejected(Rejection::UnknownBuffer));
+    impl PixelTransport<OwnedHandle> for NativePixels {
+        fn validate(&self, memory: &OwnedHandle) -> Result<bool, Error> {
+            let handle = memory.handle();
+            let Ok(info) = handle.info() else {
+                return Ok(false);
+            };
+            if info.kind != 3 || info.rights != rights::READ | rights::MAP {
+                return Ok(false);
             }
-            Err(_) => {
-                return Ok(CompositorEvent::Rejected(
-                    Rejection::PixelTransportUnavailable,
-                ));
-            }
-        };
-        let valid = pixels.check(frame);
-        pixels.close()?;
-        if !valid {
-            return Ok(CompositorEvent::Rejected(Rejection::Malformed));
+            let Ok(pixels) = map_read_only(handle) else {
+                return Ok(false);
+            };
+            pixels.close()?;
+            Ok(true)
         }
-        buffers.refresh(client, buffer, now);
-        Ok(CompositorEvent::Released { frame })
+
+        fn copy_and_check(&self, memory: &OwnedHandle, frame: u64) -> Result<CopyResult, Error> {
+            let pixels = match map_read_only(memory.handle()) {
+                Ok(pixels) => pixels,
+                Err(Error::CapRevoked | Error::InvalidHandle) => return Ok(CopyResult::Revoked),
+                Err(_) => return Ok(CopyResult::Unavailable),
+            };
+            let valid = pixels.check(frame);
+            pixels.close()?;
+            Ok(if valid {
+                CopyResult::Copied
+            } else {
+                CopyResult::InvalidPixels
+            })
+        }
     }
 
     fn map_read_only(handle: Handle) -> Result<Pixels, Error> {
