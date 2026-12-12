@@ -86,6 +86,7 @@ ap-alloc-fail            bios max     4 ap_alloc_fail   selftest
 timer-intel              bios Skylake-Client 2 boot       release
 timer-amd                bios EPYC    2 boot           release
 timer-cpuid-fixture      bios max     2 timer_cpuid    selftest
+timer-cpuid-mismatch     bios max     2 timer_cpuid_mismatch selftest
 timer-pm                 bios max     2 timer_pm       selftest
 timer-hpet               bios max     2 timer_hpet     selftest
 timer-pit                bios max     2 timer_pit      selftest
@@ -176,12 +177,15 @@ run_case() {
         local source=
         case "$value" in
             timer_cpuid) source=cpuid ;;
-            timer_pm) source=acpi-pm ;;
+            timer_pm|timer_cpuid_mismatch) source=acpi-pm ;;
             timer_hpet) source=hpet ;;
             timer_pit) source=pit ;;
         esac
         if [ -n "$source" ] && ! grep -aq "Timer: $source TSC=" "$OUT/$name.log"; then
             verdict="FAIL (expected timer reference $source)"
+        fi
+        if [ "$value" = timer_cpuid_mismatch ] && ! grep -aq '^TEST: timer_cpuid_rejected' "$OUT/$name.log"; then
+            verdict="FAIL (CPUID cross-check did not reject the candidate)"
         fi
         if [ "$value" = timer_failure ] && ! grep -aq '^TEST: crash bug=timer_calibration_failed' "$OUT/$name.log"; then
             verdict="FAIL (boot continued without a reliable timer reference)"

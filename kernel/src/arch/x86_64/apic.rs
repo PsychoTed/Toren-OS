@@ -27,7 +27,7 @@ pub fn timer_calibration() -> Option<(&'static str, u64, u64)> {
 }
 
 #[cfg(feature = "selftest")]
-pub use calibration::{set_test_source, test_cpuid_reference};
+pub use calibration::{set_test_source, test_cpuid_reference, test_timer_consensus};
 
 /// Monoton tid i nanosekunder sedan kalibreringen (TSC). Aldrig mindre än
 /// ett tidigare svar, på någon kärna. 0 innan TSC mätts.

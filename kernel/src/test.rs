@@ -90,9 +90,10 @@ pub fn set(value: &str) {
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
-        "timer_cpuid" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_failure" => {
+        "timer_cpuid" | "timer_cpuid_mismatch" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_failure" => {
             let source = match value {
                 "timer_cpuid" => "cpuid-fixture",
+                "timer_cpuid_mismatch" => "cpuid-mismatch",
                 "timer_pm" => "acpi-pm",
                 "timer_hpet" => "hpet",
                 "timer_pit" => "pit",

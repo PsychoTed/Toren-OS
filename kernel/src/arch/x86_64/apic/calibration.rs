@@ -43,54 +43,68 @@ pub fn calibrate(info: &Info) -> Option<Calibration> {
         let _ = name;
         true
     };
-    let hardware = || {
-        if allowed(PM) && let Some(timer) = info.pm_timer
+    #[cfg(feature = "selftest")]
+    let fixture = match *TEST_SOURCE.lock() {
+        Some("cpuid-fixture") => Some(false),
+        Some("cpuid-mismatch") => Some(true),
+        _ => None,
+    };
+    #[cfg(not(feature = "selftest"))]
+    let fixture: Option<bool> = None;
+
+    let acpi_reference = || {
+        if (allowed(PM) || fixture.is_some()) && let Some(timer) = info.pm_timer
             && let Some(sample) = pm_sample(timer, PM)
         {
             return Some(sample);
         }
-        if allowed(HPET) && let Some(base) = info.hpet
-            && let Some(sample) = hpet_sample(base, HPET)
-        {
-            return Some(sample);
+        if (allowed(HPET) || fixture.is_some()) && let Some(base) = info.hpet {
+            return hpet_sample(base, HPET);
         }
+        None
+    };
+    let pit_reference = || {
         if allowed(PIT) {
-            return repeat(PIT, || measure(wait_pit));
+            return repeat(PIT, PIT_AGREEMENT_PERCENT, || measure(wait_pit));
         }
         None
     };
     let cpuid_hz = || {
-        #[cfg(feature = "selftest")]
-        if *TEST_SOURCE.lock() == Some("cpuid-fixture") {
-            // QEMU TCG does not implement architectural leaves 0x15/0x16.
-            // Convert an independently measured TSC rate through the same
-            // ratio parser to exercise selection and LAPIC measurement.
-            let reference = info.pm_timer.and_then(|timer| pm_sample(timer, PM))
-                .or_else(|| repeat(PIT, || measure(wait_pit)))?;
-            let hz = cpuid_frequency(1, 100, u32::try_from(reference.tsc_hz / 100).ok()?, 0)?;
+        if let Some(disagree) = fixture {
+            // TCG lacks these leaves. Exercise the same selection and
+            // cross-check with a valid ratio or an intentionally wrong one.
+            let reference = acpi_reference()?;
+            let numerator = if disagree { 110 } else { 100 };
+            let hz = cpuid_frequency(1, numerator, u32::try_from(reference.tsc_hz / 100).ok()?, 0)?;
             return Some((hz, false));
         }
         intel_tsc_hz()
     };
-    #[cfg(feature = "selftest")]
-    let cpuid_allowed = allowed(CPUID) || allowed("cpuid-fixture");
-    #[cfg(not(feature = "selftest"))]
-    let cpuid_allowed = allowed(CPUID);
-    if cpuid_allowed && let Some((hz, nominal)) = cpuid_hz()
-        && let Some(mut sample) = repeat(CPUID, || measure(|| wait_counter(rdtsc, u64::MAX, hz)))
+    if (allowed(CPUID) || fixture.is_some()) && let Some((hz, nominal)) = cpuid_hz()
+        && let Some(mut sample) = repeat(CPUID, AGREEMENT_PERCENT, || measure(|| wait_counter(rdtsc, u64::MAX, hz)))
     {
         sample.tsc_hz = hz;
-        if !nominal {
-            return Some(sample);
-        }
-        // Leaf 0x16 describes nominal core frequency, which can differ
-        // from the invariant TSC. Accept it only with independent evidence.
-        let reference = hardware()?;
-        let agrees = sample.tsc_hz.abs_diff(reference.tsc_hz) <= reference.tsc_hz / 50
-            && sample.lapic_hz.abs_diff(reference.lapic_hz) <= reference.lapic_hz / 8;
-        return Some(if agrees { sample } else { reference });
+        // An independent ACPI reference can expose bad CPUID data even when
+        // the crystal rate was supplied directly. A nominal leaf 0x16 value
+        // always needs confirmation, using PIT if neither ACPI timer works.
+        let reference = acpi_reference().or_else(|| if nominal { pit_reference() } else { None });
+        return match reference {
+            Some(reference) if !cpuid_agrees(sample, reference) => {
+                #[cfg(feature = "selftest")]
+                crate::test::line(format_args!("timer_cpuid_rejected"));
+                Some(reference)
+            }
+            Some(_) => Some(sample),
+            None if !nominal => Some(sample),
+            None => None,
+        };
     }
-    hardware()
+    acpi_reference().or_else(pit_reference)
+}
+
+fn cpuid_agrees(candidate: Calibration, reference: Calibration) -> bool {
+    candidate.tsc_hz.abs_diff(reference.tsc_hz) <= reference.tsc_hz / 50
+        && candidate.lapic_hz.abs_diff(reference.lapic_hz) <= reference.lapic_hz / 50
 }
 
 #[cfg(feature = "selftest")]
@@ -140,17 +154,65 @@ fn plausible_tsc(hz: u64) -> bool {
     (1_000_000..=20_000_000_000).contains(&hz)
 }
 
-fn repeat(source: &'static str, mut sample: impl FnMut() -> Option<(u64, u64)>) -> Option<Calibration> {
-    let mut samples: [_; SAMPLE_ATTEMPTS] = core::array::from_fn(|_| sample());
-    samples.sort_unstable_by_key(|s| s.map_or(u64::MAX, |(tsc, _)| tsc));
-    let close = |x: u64, y: u64| x.abs_diff(y) <= x.min(y) / 8;
-    for (index, a) in samples.iter().enumerate() {
-        let Some(a) = a else { break };
-        if samples[index + 1..].iter().flatten().any(|b| close(a.0, b.0) && close(a.1, b.1)) {
-            return Some(Calibration { source, tsc_hz: a.0, lapic_hz: a.1 });
+const AGREEMENT_PERCENT: u64 = 1;
+// PIT is a one-shot reference. Delayed polling can only measure an
+// interval longer than the programmed one, so allow more timing jitter.
+const PIT_AGREEMENT_PERCENT: u64 = 5;
+const QUORUM: usize = 4;
+
+fn within_percent(min: u64, max: u64, percent: u64) -> bool {
+    max - min <= min * percent / 100
+}
+
+fn repeat(
+    source: &'static str,
+    tolerance: u64,
+    mut sample: impl FnMut() -> Option<(u64, u64)>,
+) -> Option<Calibration> {
+    let samples = core::array::from_fn(|_| sample());
+    let (tsc_hz, lapic_hz) = consensus(samples, tolerance)?;
+    Some(Calibration { source, tsc_hz, lapic_hz })
+}
+
+/// Find the largest set with a bounded spread on both clocks. An agreement
+/// based only on distance from a central sample could admit twice the
+/// intended spread. Seven observations keep the subset search small.
+fn consensus(
+    samples: [Option<(u64, u64)>; SAMPLE_ATTEMPTS],
+    tolerance: u64,
+) -> Option<(u64, u64)> {
+    let mut best = None;
+    let mut best_count = QUORUM - 1;
+    for mask in 1u32..(1 << SAMPLE_ATTEMPTS) {
+        let count = mask.count_ones() as usize;
+        if count <= best_count {
+            continue;
+        }
+        let mut tsc = [0; SAMPLE_ATTEMPTS];
+        let mut lapic = [0; SAMPLE_ATTEMPTS];
+        let mut valid = 0;
+        for (index, sample) in samples.iter().enumerate() {
+            if mask & (1 << index) != 0 && let Some((t, l)) = sample {
+                tsc[valid] = *t;
+                lapic[valid] = *l;
+                valid += 1;
+            }
+        }
+        if valid != count {
+            continue;
+        }
+        let (tsc, lapic) = (&mut tsc[..count], &mut lapic[..count]);
+        tsc.sort_unstable();
+        lapic.sort_unstable();
+        if within_percent(tsc[0], tsc[count - 1], tolerance)
+            && within_percent(lapic[0], lapic[count - 1], tolerance)
+        {
+            let median = |values: &[u64]| u64::midpoint(values[(count - 1) / 2], values[count / 2]);
+            best = Some((median(tsc), median(lapic)));
+            best_count = count;
         }
     }
-    None
+    best
 }
 
 fn measure(reference: impl FnOnce() -> Option<(u64, u64)>) -> Option<(u64, u64)> {
@@ -191,14 +253,14 @@ fn wait_counter(read: impl Fn() -> u64, mask: u64, hz: u64) -> Option<(u64, u64)
 fn pm_sample(timer: PmTimer, source: &'static str) -> Option<Calibration> {
     let mask = (1u64 << timer.bits) - 1;
     match timer.register {
-        TimerRegister::Port(port) => repeat(source, || {
+        TimerRegister::Port(port) => repeat(source, AGREEMENT_PERCENT, || {
             // SAFETY: The FADT supplies a validated dword I/O register.
             measure(|| wait_counter(|| u64::from(unsafe { inl(port) }), mask, PM_HZ))
         }),
         TimerRegister::Mmio(base) => {
             let pointer = mm::map_phys(base, 4, MapFlags::MMIO).ok()?.cast::<u32>();
             // SAFETY: The parser checks alignment and the mapping covers the register.
-            repeat(source, || measure(|| wait_counter(|| {
+            repeat(source, AGREEMENT_PERCENT, || measure(|| wait_counter(|| {
                 u64::from(unsafe { pointer.read_volatile() })
             }, mask, PM_HZ)))
         }
@@ -219,7 +281,7 @@ fn hpet_sample(base: u64, source: &'static str) -> Option<Calibration> {
     if old & 1 == 0 {
         unsafe { config.write_volatile(old | 1) };
     }
-    let result = repeat(source, || measure(|| wait_counter(|| {
+    let result = repeat(source, AGREEMENT_PERCENT, || measure(|| wait_counter(|| {
         u64::from(unsafe { counter.read_volatile() })
     }, u64::from(u32::MAX), hz)));
     if old & 1 == 0 {
@@ -261,4 +323,27 @@ pub fn test_cpuid_reference() -> bool {
         && cpuid_frequency(1, 0, 24_000_000, 0).is_none()
         && cpuid_frequency(1, 100, 0, 0).is_none()
         && cpuid_frequency(u32::MAX, 1, 0, u32::MAX).is_none()
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_timer_consensus() -> bool {
+    let good = [
+        Some((10_000, 20_000)), Some((10_030, 20_040)),
+        Some((10_060, 20_080)), Some((10_090, 20_120)),
+        Some((12_000, 20_000)), Some((10_000, 18_000)), None,
+    ];
+    let mut too_few = good;
+    too_few[0] = None;
+    let mut pit = good;
+    pit[3] = Some((10_200, 20_400));
+    let reference = Calibration { source: "acpi-pm", tsc_hz: 10_000, lapic_hz: 20_000 };
+    let mut cpuid = reference;
+    cpuid.tsc_hz = 10_200;
+    let boundary_accepted = cpuid_agrees(cpuid, reference);
+    cpuid.tsc_hz = 10_201;
+    consensus(good, AGREEMENT_PERCENT) == Some((10_045, 20_060))
+        && consensus(too_few, AGREEMENT_PERCENT).is_none()
+        && consensus(pit, AGREEMENT_PERCENT).is_none()
+        && consensus(pit, PIT_AGREEMENT_PERCENT) == Some((10_045, 20_060))
+        && boundary_accepted && !cpuid_agrees(cpuid, reference)
 }
