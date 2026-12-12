@@ -31,7 +31,7 @@ def idle_samples(transcript):
         pids = {p["pid"] for p in snapshot["processes"]
                 if p["name"] == "gui-control-server"}
         clients = {p["pid"] for p in snapshot["processes"]
-                   if p["name"] == "gui-control-client"}
+                   if p["name"] in {"gui-control-client", "gui-control-client-alt"}}
         threads = [t for t in snapshot["threads"] if t["pid"] in pids | clients]
         if len(pids) != 1 or len(clients) != 2 or len(threads) != 3:
             raise ValueError("expected one compositor and two live clients")
@@ -88,10 +88,11 @@ def check_windows(monitor, expected_frames):
 
     # The normal BIOS/UEFI test modes have room for both windows in row 0.
     # Check every pixel, including scanlines that cross shared page boundaries.
-    frames = []
     for window, left in enumerate((16, 224), start=1):
         frame = pixels[(16 * width + left) * 3 + 2]
-        frames.append(frame)
+        expected_frame = expected_frames[window - 1]
+        if frame != expected_frame:
+            raise ValueError(f"window {window}: expected frame {expected_frame}, got {frame}")
         for row in range(80):
             expected = bytearray()
             for column in range(192):
@@ -101,8 +102,6 @@ def check_windows(monitor, expected_frames):
             start = ((16 + row) * width + left) * 3
             if pixels[start:start + len(expected)] != expected:
                 raise ValueError(f"window {window}, scanline {row}: wrong framebuffer pixels")
-    if sorted(frames) != expected_frames:
-        raise ValueError(f"window frames: expected {expected_frames}, got {frames}")
     print("Both windows: all 30,720 framebuffer pixels matched")
 
 
@@ -148,7 +147,7 @@ def check_guest(args, idle, monitor, input_failure):
                 if (not sent and b"toren:/>" in transcript
                         and (not input_failure or probe is not None)):
                     if idle:
-                        send(b"session gui-control-server gui-control-client gui-control-client")
+                        send(b"session gui-control-server gui-control-client gui-control-client-alt")
                     else:
                         send(b"pair gui-control gui-control-server gui-control-client")
                     sent = True
@@ -158,11 +157,12 @@ def check_guest(args, idle, monitor, input_failure):
                     if idle_since is None and transcript.count(b"gui-control: idle") == 2:
                         if args.test_budget:
                             if (transcript.count(b"gui-control-server: test buffer budget=3") != 1
+                                    or transcript.count(b"gui-control-server: out-of-range window rejected") != 1
                                     or transcript.count(b"gui-control: second buffer accepted") != 1
                                     or transcript.count(b"gui-control: second buffer hit shared limit") != 1):
                                 raise ValueError("two clients did not jointly fill the three-buffer limit")
                             print("Shared buffer budget: three registrations accepted, fourth rejected")
-                        check_windows(monitor, [1, 2] if args.test_budget else [3, 3])
+                        check_windows(monitor, [1, 17] if args.test_budget else [3, 19])
                         idle_since = time.monotonic()
                     if (idle_since is not None and not first_sample_sent
                             and time.monotonic() - idle_since >= 0.1):

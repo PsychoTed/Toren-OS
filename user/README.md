@@ -42,7 +42,7 @@ read-only and copies the frame into private scratch memory for verification.
 The server unmaps the object before replying with `Released`, after which
 the client can overwrite and resubmit it.
 
-In Toren, run `session gui-control-server gui-control-client gui-control-client`
+In Toren, run `session gui-control-server gui-control-client gui-control-client-alt`
 to see two fixed 192 × 80 client windows. The compositor paints each copied
 frame in its endpoint's rectangle and reports `Presented`. The `pair` demo
 remains headless and reports `Discarded`.
