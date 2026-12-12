@@ -403,6 +403,52 @@ fn addr(s: &u8) -> u64 {
     s as *const u8 as u64
 }
 
+const EARLY_PHYS_LIMIT: u64 = 4 << 30;
+
+const fn direct_map_fits(offset: u64, phys_end: u64) -> bool {
+    if offset < mm::slot_base(256) || offset % PAGE_SIZE != 0 {
+        return false;
+    }
+    match offset.checked_add(phys_end) {
+        Some(end) => end <= mm::slot_base(mm::SLOT_HEAP),
+        None => false,
+    }
+}
+
+#[cfg(feature = "selftest")]
+const _: () = {
+    let heap = mm::slot_base(mm::SLOT_HEAP);
+    let offset = mm::slot_base(256);
+    assert!(direct_map_fits(offset, heap - offset));
+    assert!(!direct_map_fits(offset, heap - offset + PAGE_SIZE));
+    assert!(!direct_map_fits(heap, EARLY_PHYS_LIMIT));
+    assert!(!direct_map_fits(mm::slot_base(mm::SLOT_STACKS), EARLY_PHYS_LIMIT));
+    assert!(!direct_map_fits(mm::slot_base(511), EARLY_PHYS_LIMIT));
+    assert!(!direct_map_fits(offset + 1, EARLY_PHYS_LIMIT));
+    assert!(!direct_map_fits(offset, u64::MAX));
+    assert!(!direct_map_fits(0, EARLY_PHYS_LIMIT));
+};
+
+fn direct_map_entries(map: &limine::MemmapResponse) -> impl Iterator<Item = &'static limine::MemmapEntry> + '_ {
+    map.entries().filter(|e| e.length != 0 && e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED)
+}
+
+/// Validate the full boot direct map before the frame allocator uses it.
+pub fn validate_direct_map(offset: u64) {
+    let map = limine::MEMMAP.response().expect("memory map missing");
+    if !direct_map_fits(offset, EARLY_PHYS_LIMIT) {
+        boot_map_failed("hhdm offset", offset, MapError::Conflict);
+    }
+    for entry in direct_map_entries(map) {
+        let end = entry.base.checked_add(entry.length)
+            .and_then(|end| end.checked_add(PAGE_SIZE - 1))
+            .map(|end| align_down(end, PAGE_SIZE));
+        if !end.is_some_and(|end| direct_map_fits(offset, end)) {
+            boot_map_failed("hhdm physical range", entry.base, MapError::Conflict);
+        }
+    }
+}
+
 /// Bygg kärnans egna sidtabeller och byt till dem.
 pub fn init() {
     let exe = limine::EXECUTABLE_ADDRESS.response().expect("kernel address missing");
@@ -450,9 +496,9 @@ pub fn init() {
     let map = limine::MEMMAP.response().expect("memory map missing");
     // A conflicting firmware entry must not give the executable image a
     // writable HHDM alias. Install its read-only mappings before other RAM.
-    let entries = || map.entries().filter(|e| e.length != 0);
+    let entries = || direct_map_entries(map);
     let executable = |e: &&limine::MemmapEntry| e.kind == limine::MEMMAP_EXECUTABLE_AND_MODULES;
-    let ram = entries().filter(|e| !executable(e) && e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED);
+    let ram = entries().filter(|e| !executable(e));
     for e in entries().filter(executable).chain(ram) {
         let start = align_down(e.base, PAGE_SIZE);
         let end = align_up(e.base + e.length, PAGE_SIZE);
@@ -648,10 +694,10 @@ pub fn freeze_kernel_half() {
     for slot in [SLOT_HEAP, SLOT_STACKS] {
         ensure(slot_base(slot));
     }
-    let ram_end = crate::mm::frame::max_phys().max(4 << 30);
+    let ram_end = crate::mm::frame::max_phys().max(EARLY_PHYS_LIMIT);
     let (first, last) = (mm::hhdm_offset(), mm::hhdm_offset() + ram_end - 1);
     for slot in index(first, 3)..=index(last, 3) {
-        ensure(0xffff_0000_0000_0000 | ((slot as u64) << 39));
+        ensure(slot_base(slot as u64));
     }
     FROZEN.store(true, Ordering::Release);
 }
