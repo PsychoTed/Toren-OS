@@ -155,8 +155,10 @@ frequency leaves. The all-disabled case must stop with the calibration panic.
 On a supported Limine RGB framebuffer, the top eight scanlines show the
 current boot stage. The band starts on the bootloader's mapping after initial
 GDT and IDT setup, and continues on the verified kernel write-combining
-mapping after CR3 changes. Unsupported framebuffers or failed mapping
-validation leave serial diagnostics available.
+mapping after CR3 changes. If the framebuffer cannot show the band or its
+new mapping fails the band check, the console keeps its normal framebuffer
+support. The panic band is drawn after the panic handler has stopped the
+other cores and taken ownership of the console.
 
 | Colour | Stage |
 | --- | --- |

@@ -171,6 +171,7 @@ fn take_console(all_stopped: bool) -> bool {
         // A program may own the screen (`display`): the message is drawn
         // over it.
         crate::console::unpause_for_panic();
+        crate::console::boot_panic();
     }
     all_stopped
 }
@@ -178,7 +179,7 @@ fn take_console(all_stopped: bool) -> bool {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     let all_stopped = enter_panic();
-    crate::console::boot_stage(crate::console::BootStage::Panic);
+    let console = take_console(all_stopped);
     {
         use crate::event::{Event, EventId, Key, Severity};
         let mut ev = Event::new(EventId::KernelPanic, Severity::Fatal);
@@ -190,7 +191,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         ev.emit();
     }
     crate::test::on_panic(info);
-    if take_console(all_stopped) {
+    if console {
         println!();
         cprint!(Color::Red, "{}\n", PANIC_TITLE);
         println!("{}", info);
@@ -316,7 +317,7 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         crate::process::user_fault(f.vector, f.rip, address);
     }
     let all_stopped = enter_panic();
-    crate::console::boot_stage(crate::console::BootStage::Panic);
+    let console = take_console(all_stopped);
     let name = EXCEPTIONS.get(f.vector as usize).copied().unwrap_or("?");
     let fault = (f.vector == 14 || f.vector == 8).then(|| {
         let addr = arch::read_fault_address();
@@ -359,7 +360,6 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         ));
     }
     crate::test::on_exception(f.vector, fault.map(|(_, r)| r));
-    let console = take_console(all_stopped);
     let say = |color: Color, args: core::fmt::Arguments| {
         if console {
             cprint!(color, "{}\n", args);

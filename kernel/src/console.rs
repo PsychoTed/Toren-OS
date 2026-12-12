@@ -151,6 +151,7 @@ pub fn paused() -> bool {
 
 pub struct Console {
     screen: Option<Screen>,
+    boot_band: bool,
     cols: usize,
     rows: usize,
     cx: usize,
@@ -166,6 +167,7 @@ unsafe impl Send for Console {}
 
 pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
     screen: None,
+    boot_band: false,
     cols: 0,
     rows: 0,
     cx: 0,
@@ -180,7 +182,8 @@ pub fn init(fb: Option<&Framebuffer>) {
     let mut c = CONSOLE.lock();
     c.cell_w = get_raster_width(WEIGHT, HEIGHT);
     c.cell_h = HEIGHT.val() + LINE_GAP;
-    c.screen = fb.and_then(|fb| boot_screen(fb, c.cell_w, c.cell_h));
+    c.screen = fb.and_then(|fb| console_screen(fb, c.cell_w, c.cell_h));
+    c.boot_band = fb.zip(c.screen.as_ref()).is_some_and(|(fb, screen)| supports_boot_band(fb, screen));
     if let Some((width, height)) = c.resolution() {
         c.cols = ((width - 2 * MARGIN) / c.cell_w).min(MAX_COLS);
         c.rows = ((height - 2 * MARGIN) / c.cell_h).min(MAX_ROWS);
@@ -191,10 +194,8 @@ pub fn init(fb: Option<&Framebuffer>) {
     c.clear();
 }
 
-fn boot_screen(fb: &Framebuffer, cell_w: usize, cell_h: usize) -> Option<Screen> {
-    use crate::limine::{HHDM, MEMMAP, MEMMAP_FRAMEBUFFER};
-
-    if fb.memory_model != 1 || !matches!(fb.bpp, 24 | 32) || fb.address.is_null() {
+fn console_screen(fb: &Framebuffer, cell_w: usize, cell_h: usize) -> Option<Screen> {
+    if !matches!(fb.bpp, 24 | 32) || fb.address.is_null() {
         return None;
     }
     let bytes_pp = usize::from(fb.bpp / 8);
@@ -206,30 +207,10 @@ fn boot_screen(fb: &Framebuffer, cell_w: usize, cell_h: usize) -> Option<Screen>
     {
         return None;
     }
-    let mut used = 0u32;
-    for (shift, bits) in [
-        (fb.red_mask_shift, fb.red_mask_size),
-        (fb.green_mask_shift, fb.green_mask_size),
-        (fb.blue_mask_shift, fb.blue_mask_size),
-    ] {
-        if bits != 8 || u16::from(shift) + 8 > fb.bpp {
-            return None;
-        }
-        let mask = 0xff << shift;
-        if used & mask != 0 {
-            return None;
-        }
-        used |= mask;
-    }
-    let bytes = height.checked_mul(pitch)?;
-    addr.checked_add(bytes)?;
-    let phys = (addr as u64).checked_sub(HHDM.response()?.offset)?;
-    let end = phys.checked_add(bytes as u64)?;
-    if !MEMMAP.response()?.entries().any(|e| e.kind == MEMMAP_FRAMEBUFFER && e.base <= phys
-        && e.base.checked_add(e.length).is_some_and(|limit| end <= limit))
-    {
+    if [fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift].iter().any(|&shift| shift >= 32) {
         return None;
     }
+    addr.checked_add(height.checked_mul(pitch)?)?;
     Some(Screen {
         addr: fb.address, width, height, pitch, bytes_pp,
         shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
@@ -237,21 +218,46 @@ fn boot_screen(fb: &Framebuffer, cell_w: usize, cell_h: usize) -> Option<Screen>
     })
 }
 
-/// The Limine address is also the kernel HHDM address. Keep using it after
-/// the switch only if every framebuffer page has the expected WC mapping.
+fn supports_boot_band(fb: &Framebuffer, screen: &Screen) -> bool {
+    use crate::limine::{HHDM, MEMMAP, MEMMAP_FRAMEBUFFER};
+    if fb.memory_model != 1 {
+        return false;
+    }
+    let mut used = 0u32;
+    for (shift, bits) in [
+        (fb.red_mask_shift, fb.red_mask_size),
+        (fb.green_mask_shift, fb.green_mask_size),
+        (fb.blue_mask_shift, fb.blue_mask_size),
+    ] {
+        if bits != 8 || u16::from(shift) + 8 > fb.bpp {
+            return false;
+        }
+        let mask = 0xff << shift;
+        if used & mask != 0 {
+            return false;
+        }
+        used |= mask;
+    }
+    let Some(hhdm) = HHDM.response() else { return false };
+    let Some(phys) = (screen.addr as u64).checked_sub(hhdm.offset) else { return false };
+    let Some(end) = phys.checked_add((screen.pitch * MARGIN) as u64) else { return false };
+    MEMMAP.response().is_some_and(|map| map.entries().any(|e| {
+        e.kind == MEMMAP_FRAMEBUFFER && e.base <= phys
+            && e.base.checked_add(e.length).is_some_and(|limit| end <= limit)
+    }))
+}
+
+/// Keep the diagnostic band only if the new HHDM maps its full extent with
+/// write combining. The console retains its own framebuffer eligibility.
 #[cfg(target_arch = "x86_64")]
-pub fn check_boot_screen(mut mapped: impl FnMut(u64) -> bool) {
+pub fn check_boot_band(mut mapped: impl FnMut(u64) -> bool) {
     use crate::mm::{PAGE_SIZE, align_down};
     let mut c = CONSOLE.lock();
-    if let Some(s) = &c.screen {
+    if c.boot_band && let Some(s) = &c.screen {
         let start = s.addr as u64;
-        let last = start + (s.pitch * s.height - 1) as u64;
+        let last = start + (s.pitch * MARGIN - 1) as u64;
         let pages = align_down(start, PAGE_SIZE)..=align_down(last, PAGE_SIZE);
-        if !pages.step_by(PAGE_SIZE as usize).all(&mut mapped) {
-            c.screen = None;
-            c.cols = 80;
-            c.rows = 25;
-        }
+        c.boot_band = pages.step_by(PAGE_SIZE as usize).all(&mut mapped);
     }
 }
 
@@ -264,7 +270,6 @@ pub enum BootStage {
     Timer,
     Scheduler,
     Ready,
-    Panic,
 }
 
 static BOOT_DIAGNOSTICS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
@@ -285,13 +290,15 @@ pub fn boot_stage(stage: BootStage) {
         BootStage::Timer => 0xffffff,
         BootStage::Scheduler => 0x88cc00,
         BootStage::Ready => 0x00b45a,
-        BootStage::Panic => 0xff2020,
     };
-    let Some(s) = &c.screen else { return };
-    for y in 0..MARGIN {
-        for x in 0..s.width {
-            c.put_pixel(x, y, rgb);
-        }
+    c.draw_boot_band(rgb);
+}
+
+/// Called by the panic path after it has stopped the other CPUs and
+/// recovered the console lock from any interrupted owner.
+pub fn boot_panic() {
+    if BOOT_DIAGNOSTICS.load(core::sync::atomic::Ordering::Relaxed) {
+        CONSOLE.lock().draw_boot_band(0xff2020);
     }
 }
 
@@ -311,6 +318,16 @@ pub fn enable_grid() {
 }
 
 impl Console {
+    fn draw_boot_band(&self, rgb: u32) {
+        if self.boot_band && let Some(s) = &self.screen {
+            for y in 0..MARGIN {
+                for x in 0..s.width {
+                    self.put_pixel(x, y, rgb);
+                }
+            }
+        }
+    }
+
     pub fn size(&self) -> (usize, usize) {
         (self.cols, self.rows)
     }
