@@ -46,7 +46,7 @@ use core::fmt;
 use crate::crypto::Entropy;
 use crate::dev::BlockDevice;
 use crate::format::{BLOCK_SIZE, Uuid, sha384};
-use crate::keys::{Keystore, Secret};
+use crate::keys::{Keystore, Secret, UnlockLimits};
 use crate::tree::{Key, MAX_DATA, MAX_VALUE, Subtree, Tree, TreeError, TreeOpenReport};
 use alloc::boxed::Box;
 
@@ -721,7 +721,18 @@ impl<D: BlockDevice> Fs<D> {
         secret: Secret<'_>,
         entropy: Box<dyn Entropy + Send>,
     ) -> Result<(Self, TreeOpenReport), FsError> {
-        let (tree, report) = Tree::open_sealed(dev, trim, secret, entropy)?;
+        Self::open_sealed_with_limits(dev, trim, secret, UnlockLimits::default(), entropy)
+    }
+
+    /// Like [`open_sealed`](Self::open_sealed), with a caller-supplied password unlock budget.
+    pub fn open_sealed_with_limits(
+        dev: D,
+        trim: bool,
+        secret: Secret<'_>,
+        limits: UnlockLimits,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), FsError> {
+        let (tree, report) = Tree::open_sealed_with_limits(dev, trim, secret, limits, entropy)?;
         Self::mount(tree, report)
     }
 

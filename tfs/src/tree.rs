@@ -38,7 +38,7 @@ use crate::format::{
     BLKPTR_SIZE, BLOCK_SIZE, BlockAddr, BlockPtr, ChecksumAlg, CompressionAlg, EncryptionAlg,
     Features, FormatError, INCOMPAT_ENCRYPTION, ObjectType, Region, Uuid,
 };
-use crate::keys::{self, Argon2Params, KeysError, Keystore, Secret};
+use crate::keys::{self, Argon2Params, KeysError, Keystore, Secret, UnlockLimits};
 use crate::pool::{OpenReport, Pool, PoolError};
 use crate::space::{AllocError, Allocator, Reachable};
 
@@ -308,7 +308,7 @@ enum KeySource<'a> {
     /// The caller's key ring ([`Tree::open_encrypted`]).
     Ring(KeyRing),
     /// A secret for the key area ([`Tree::open_sealed`]).
-    Secret(Secret<'a>),
+    Secret(Secret<'a>, UnlockLimits),
 }
 
 /// Adds the key generation of every block reachable from `p` to `used`. Blocks already in
@@ -1491,7 +1491,22 @@ impl<D: BlockDevice> Tree<D> {
         secret: Secret<'_>,
         entropy: Box<dyn Entropy + Send>,
     ) -> Result<(Self, TreeOpenReport), TreeError> {
-        Self::open_inner(dev, trim, Some((KeySource::Secret(secret), entropy)))
+        Self::open_sealed_with_limits(dev, trim, secret, UnlockLimits::default(), entropy)
+    }
+
+    /// Like [`open_sealed`](Self::open_sealed), with a caller-supplied password unlock budget.
+    pub fn open_sealed_with_limits(
+        dev: D,
+        trim: bool,
+        secret: Secret<'_>,
+        limits: UnlockLimits,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), TreeError> {
+        Self::open_inner(
+            dev,
+            trim,
+            Some((KeySource::Secret(secret, limits), entropy)),
+        )
     }
 
     /// Mounts an encrypted pool, like [`open`](Self::open). `keys` must hold every key
@@ -1527,9 +1542,9 @@ impl<D: BlockDevice> Tree<D> {
         let keys = match keys {
             None => None,
             Some((KeySource::Ring(r), e)) => Some((r, e)),
-            Some((KeySource::Secret(secret), e)) => {
-                let ks =
-                    keys::read_area(pool.device_unchecked(), &g, &pool_uuid)?.unlock(secret)?;
+            Some((KeySource::Secret(secret, limits), e)) => {
+                let ks = keys::read_area(pool.device_unchecked(), &g, &pool_uuid)?
+                    .unlock_with_limits(secret, limits)?;
                 let ring = ks.key_ring()?;
                 keystore = Some(ks);
                 Some((ring, e))
@@ -2390,6 +2405,8 @@ impl<D: BlockDevice> Tree<D> {
         if self.pending_volume_keys {
             self.write_key_area()?;
         }
+        // TODO(TFS-024, #147): Reclaim unused volume keys left by a crash
+        // after the key area was flushed and before the superblock was published.
         let committed = self.pool.commit(root_ptr)?;
         self.pending_volume_keys = false;
         debug_assert_eq!(committed, txg);

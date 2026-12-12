@@ -368,7 +368,16 @@ fn every_slot_field_is_authenticated() {
         let mut f = img.clone();
         f[off] ^= x;
         fix_checksum(&mut f, 0);
-        let e = wrong(open(&f, s));
+        // This fixture checks authentication independently of the default pass budget.
+        let dev = MemDevice::from_image(f).unwrap();
+        let limits = UnlockLimits {
+            max_passes: 7,
+            ..UnlockLimits::default()
+        };
+        let e = wrong(
+            Tree::open_sealed_with_limits(dev, false, s, limits, TestRng::new(77).boxed())
+                .map(|(tree, _)| tree),
+        );
         assert!(
             matches!(
                 e,
@@ -819,4 +828,51 @@ fn reseal_walks_the_tree_once_one_value_per_step() {
     let mut t = open(&img, Secret::Recovery(&[0x77; 32])).unwrap();
     assert_eq!(t.sub(sub).get(key(9, 1, 5)).unwrap(), Some(vec![5; 60]));
     assert_eq!(t.sub(sub).get(key(9, 2, 0)).unwrap(), Some(vec![7; 5000]));
+}
+
+#[test]
+fn default_unlock_rejects_slots_above_its_pass_budget() {
+    let mut t = sealed_pool(90);
+    t.add_slot(
+        Secret::Password(PASSWORD),
+        Some(Argon2Params {
+            t: Argon2Params::DEFAULT.t + 1,
+            ..Argon2Params::MIN
+        }),
+    )
+    .unwrap();
+    t.commit().unwrap();
+    let img = image(t);
+    assert_eq!(
+        open(&img, Secret::Password(PASSWORD)).err(),
+        Some(TreeError::Keys(KeysError::UnlockCostExceeded))
+    );
+
+    let open_with_limits = |secret, limits| {
+        Tree::open_sealed_with_limits(
+            MemDevice::from_image(img.clone()).unwrap(),
+            false,
+            secret,
+            limits,
+            TestRng::new(77).boxed(),
+        )
+    };
+    let allowed = UnlockLimits {
+        max_memory_kib: Argon2Params::MIN.m_kib,
+        max_passes: Argon2Params::DEFAULT.t + 1,
+    };
+    let memory_limited = UnlockLimits {
+        max_memory_kib: allowed.max_memory_kib - 1,
+        ..allowed
+    };
+    assert_eq!(
+        open_with_limits(Secret::Password(PASSWORD), memory_limited).err(),
+        Some(TreeError::Keys(KeysError::UnlockCostExceeded))
+    );
+    assert!(open_with_limits(Secret::Password(PASSWORD), allowed).is_ok());
+    let no_password_work = UnlockLimits {
+        max_memory_kib: 0,
+        max_passes: 0,
+    };
+    assert!(open_with_limits(Secret::Recovery(&RECOVERY), no_password_work).is_ok());
 }

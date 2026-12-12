@@ -199,7 +199,9 @@ random key per generation for the pool tree and for each volume; the master key 
 block. A pool with a key area counts as encrypted whatever its superblocks say, since they carry
 no MAC yet. Argon2id default 1 GiB, 3 passes, 4 lanes (cryptsetup's LUKS2 memory; about 3.3 s on one
 2.1 GHz core, measured 2026-12-11); floor 64 MiB and 3 passes (RFC 9106's second recommendation)
-for small devices. Slots for TPM + PIN, FIDO2 and ML-KEM come later; each slot has room for an
+for small devices. Password unlock defaults to a per-slot ceiling of 1 GiB and 3 passes.
+Callers can choose different ceilings with `open_sealed_with_limits`, within the on-disk
+format bounds. A slot above either ceiling is skipped before running Argon2id. Slots for TPM + PIN, FIDO2 and ML-KEM come later; each slot has room for an
 ML-KEM-1024 ciphertext.
 * **Password policy: the user chooses (John, 2026-12-11).** Like GrapheneOS, the user decides how
 strong the protection is, and the system is honest about what each choice gives. The default at
@@ -400,6 +402,9 @@ instead of one lookup per chunk.
 * **TFS-020 (open, low priority): temporary HKDF/HMAC buffers.** SHA-384 clears the
 keyed digest states on drop. Temporary key-derived buffers in HKDF-Extract, HKDF-Expand,
 and HMAC still need explicit wiping. See [issue #140](https://github.com/PsychoTed/Toren-OS/issues/140).
+* **TFS-024 (open, low priority): unused volume keys after a crash.** An interruption
+  between the key-area flush and superblock publication can leave a volume key without a
+  committed volume. See [issue #147](https://github.com/PsychoTed/Toren-OS/issues/147).
 * **Encryption, what step 1 (format v0.10) leaves open.** (a) Mounting needs every key the pool
 uses, because the allocator is rebuilt by walking all trees and their child pointers sit in sealed
 nodes. A volume that stays locked while the pool is mounted (Vault Lock, CRYPTO.md) therefore needs
