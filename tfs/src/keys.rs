@@ -342,6 +342,7 @@ fn slot_kek(secret: Secret<'_>, slot: &Slot, pool_uuid: &Uuid) -> Result<Aes256G
             let mut info = [0u8; SLOT_INFO.len() + 16];
             info[..SLOT_INFO.len()].copy_from_slice(SLOT_INFO);
             info[SLOT_INFO.len()..].copy_from_slice(pool_uuid);
+            // TODO(TFS-020, #140): Wipe the HKDF/HMAC intermediates in the dependency.
             Hkdf::<Sha384>::new(Some(&slot.salt), k)
                 .expand(&info, &mut kek[..])
                 .expect("32 bytes is a valid HKDF-SHA-384 output length");
@@ -356,6 +357,7 @@ fn table_key(master: &BlockKey, pool_uuid: &Uuid) -> Aes256GcmSiv {
     info[..TABLE_INFO.len()].copy_from_slice(TABLE_INFO);
     info[TABLE_INFO.len()..].copy_from_slice(pool_uuid);
     let mut k = [0u8; KEY_LEN];
+    // TODO(TFS-020, #140): Wipe the HKDF/HMAC intermediates in the dependency.
     Hkdf::<Sha384>::new(None, master.bytes())
         .expand(&info, &mut k)
         .expect("32 bytes is a valid HKDF-SHA-384 output length");
