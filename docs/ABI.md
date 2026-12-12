@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.10 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.11 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -243,6 +243,18 @@ An event: `kind` u8, 0 u8, `code` u16, `value` i32, `time_ms` u64 (since boot), 
 A program waits with `notify_wait` on its bound notification, then calls `input_read` until it returns
 0. Known limit: the kernel shell moves bytes from the devices to the queue, so input waits while a
 shell command blocks (for example `run --json` waiting for its program).
+
+**One wait for many endpoints** (ABI 0.11, GUI-017). A server with an endpoint per client (a
+compositor) binds them all to one notification, one bit per endpoint, and sleeps in `notify_wait`
+until any of them needs it: no polling.
+
+| No. | Name | Arguments → value |
+|---|---|---|
+| 26 | `endpoint_bind` | `handle` (endpoint, needs `RECEIVE`), `notify` (notification with `SEND`), `bits` → 0. Raises `bits` in `notify` whenever a call is queued on the endpoint or its last sender goes (the client disconnected), at once if calls are waiting or no sender is left; replaces an earlier binding. `notify` and `bits` both 0 remove it; only one of them 0: `INVALID_ARGUMENT` |
+
+After a wake, the server calls `ipc_recv` with deadline 0 on each endpoint whose bit is set until it
+returns `WOULD_BLOCK` (or `PEER_DEAD`: that client is gone). Input can be bound to the same
+notification with another bit (`input_bind`).
 
 **Sessions.** `session <compositor> <client>...` (1 to 8 clients, all boot modules) starts the compositor
 with `display` and `input`, plus one new endpoint per client named `client1`, `client2`, ... with

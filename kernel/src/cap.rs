@@ -179,6 +179,9 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
+        if let Some((n, _)) = self.queue.lock().bound.take() {
+            n.holder_gone(rights::SEND);
+        }
         LIVE_ENDPOINTS.fetch_sub(1, Ordering::Relaxed);
     }
 }

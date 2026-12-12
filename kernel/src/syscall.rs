@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 10;
+pub const ABI_MINOR: u64 = 11;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -52,6 +52,7 @@ pub const SYS_MEM_MAP_OBJECT: u64 = 22;
 pub const SYS_DISPLAY_INFO: u64 = 23;
 pub const SYS_INPUT_READ: u64 = 24;
 pub const SYS_INPUT_BIND: u64 = 25;
+pub const SYS_ENDPOINT_BIND: u64 = 26;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -103,6 +104,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_DISPLAY_INFO => display_info(args[0], args[1], args[2]),
         SYS_INPUT_READ => input_read(args[0], args[1], args[2]),
         SYS_INPUT_BIND => input_bind(args[0], args[1], args[2]),
+        SYS_ENDPOINT_BIND => endpoint_bind(args[0], args[1], args[2]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -560,6 +562,35 @@ fn input_bind(handle: u64, notify: u64, bits: u64) -> (u64, u64) {
     };
     q.bind(binding);
     (OK, 0)
+}
+
+/// `endpoint_bind(handle, notify, bits)` (GUI-017): raise `bits` in
+/// notification `notify` (needs `SEND`) whenever a call is queued on
+/// endpoint `handle` (needs `RECEIVE`) or its last sender goes, at once if
+/// calls are waiting or no sender is left; replaces an earlier binding.
+/// `notify` and `bits` both 0 remove it. A server with many endpoints then
+/// sleeps in one `notify_wait`. Value: 0.
+fn endpoint_bind(handle: u64, notify: u64, bits: u64) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    if (notify == 0) != (bits == 0) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let Ok(h) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    let binding = if notify == 0 {
+        None
+    } else {
+        let Ok(nh) = handle_arg(notify) else { return (INVALID_HANDLE, 0) };
+        match p.caps().object(nh, rights::SEND) {
+            Ok(Object::Notification(n)) => Some((n, bits)),
+            Ok(_) => return (CAP_DENIED, 0),
+            Err(e) => return (crate::ipc::cap_code(e), 0),
+        }
+    };
+    match crate::ipc::bind_endpoint(p.caps(), h, binding) {
+        Ok(()) => (OK, 0),
+        Err(e) => (e, 0),
+    }
 }
 
 /// `mem_unmap(addr, len)`: ta bort mappningarna i intervallet (sidor som
