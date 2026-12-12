@@ -404,6 +404,7 @@ dependencies = [
  "aes-gcm-siv",
  "argon2",
  "blake3",
+ "getrandom",
  "hkdf",
  "proptest",
  "sha2",

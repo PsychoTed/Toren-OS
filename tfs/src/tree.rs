@@ -182,7 +182,7 @@ pub enum TreeError {
     Keys(KeysError),
     /// [`Tree::open_encrypted`]: no transaction in the pool is encrypted.
     NotEncrypted,
-    /// [`Tree::retire_key_gens`]: the tree has changes that are not committed.
+    /// The tree has changes that must be committed before editing the key area.
     Uncommitted,
 }
 
@@ -1380,6 +1380,7 @@ pub struct Tree<D> {
     changes: u64,
     /// The unlocked key area of a pool opened with a secret ([`Tree::open_sealed`]).
     keystore: Option<Keystore>,
+    pending_volume_keys: bool,
 }
 
 impl<D: BlockDevice> Tree<D> {
@@ -1459,6 +1460,7 @@ impl<D: BlockDevice> Tree<D> {
             clones: Vec::new(),
             changes: 0,
             keystore: None,
+            pending_volume_keys: false,
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
@@ -1620,6 +1622,7 @@ impl<D: BlockDevice> Tree<D> {
             clones: Vec::new(),
             changes: 0,
             keystore,
+            pending_volume_keys: false,
         };
         Ok((
             tree,
@@ -1685,6 +1688,22 @@ impl<D: BlockDevice> Tree<D> {
     /// generation, then makes it the owner's key for new blocks. Returns the generation.
     pub fn new_key_gen(&mut self, owner: u64) -> Result<u32, TreeError> {
         let key_gen = self.change_keys(|ks, e| ks.new_key(Some(owner), e))?;
+        self.assign_new_key(owner, key_gen)?;
+        Ok(key_gen)
+    }
+
+    /// Keep a new volume's generation in memory until its transaction commits.
+    pub(crate) fn stage_volume_key(&mut self, owner: u64) -> Result<(), TreeError> {
+        self.pool.check_writable()?;
+        let (Some(ks), Some(crypt)) = (self.keystore.as_mut(), self.stats.crypt.as_mut()) else {
+            return Err(TreeError::Locked);
+        };
+        let key_gen = ks.new_key(Some(owner), crypt.entropy_mut())?;
+        self.pending_volume_keys = true;
+        self.assign_new_key(owner, key_gen)
+    }
+
+    fn assign_new_key(&mut self, owner: u64, key_gen: u32) -> Result<(), TreeError> {
         let key = self
             .keystore
             .as_ref()
@@ -1694,7 +1713,7 @@ impl<D: BlockDevice> Tree<D> {
         let ring = self.keys_mut().ok_or(TreeError::Locked)?;
         ring.insert(key_gen, key)?;
         ring.assign(owner, key_gen)?;
-        Ok(key_gen)
+        Ok(())
     }
 
     /// Runs `f` on the key store and writes the key area. Nothing is written when `f` fails; if
@@ -1705,13 +1724,24 @@ impl<D: BlockDevice> Tree<D> {
         f: impl FnOnce(&mut Keystore, &mut dyn Entropy) -> Result<T, KeysError>,
     ) -> Result<T, TreeError> {
         self.pool.check_writable()?;
-        let g = self.pool.label().geometry;
+        if self.pending_volume_keys {
+            return Err(TreeError::Uncommitted);
+        }
         let (Some(ks), Some(crypt)) = (self.keystore.as_mut(), self.stats.crypt.as_mut()) else {
             return Err(TreeError::Locked);
         };
         let v = f(ks, crypt.entropy_mut())?;
-        keys::write_area(self.pool.device_mut()?, &g, ks, crypt.entropy_mut())?;
+        self.write_key_area()?;
         Ok(v)
+    }
+
+    fn write_key_area(&mut self) -> Result<(), TreeError> {
+        let g = self.pool.label().geometry;
+        let (Some(ks), Some(crypt)) = (self.keystore.as_mut(), self.stats.crypt.as_mut()) else {
+            return Err(TreeError::Locked);
+        };
+        keys::write_area(self.pool.device_mut()?, &g, ks, crypt.entropy_mut())?;
+        Ok(())
     }
 
     /// Re-encryption, one step (TFS.md "Password change and a new master key"): rewrites the
@@ -1842,6 +1872,12 @@ impl<D: BlockDevice> Tree<D> {
         // In an encrypted pool the owner needs a key before its subtree can hold anything;
         // checked here so a commit never finds out half-way.
         write_gen(&self.stats, Some(k.obj))?;
+        self.create_subtree_pending_key(k)
+    }
+
+    /// Build a volume subtree before assigning its key. The caller must stage
+    /// the key before commit, or abort the transaction if volume creation fails.
+    pub(crate) fn create_subtree_pending_key(&mut self, k: Key) -> Result<(), TreeError> {
         self.with_root(None, |ctx, root| {
             if let Some(c) = root.as_ref()
                 && ctx.contains(c, k)?
@@ -2342,7 +2378,13 @@ impl<D: BlockDevice> Tree<D> {
                 }
             }
         }
+        // Publish the keys after the tree writes have succeeded and before
+        // a superblock can make blocks sealed with those keys reachable.
+        if self.pending_volume_keys {
+            self.write_key_area()?;
+        }
         let committed = self.pool.commit(root_ptr)?;
+        self.pending_volume_keys = false;
         debug_assert_eq!(committed, txg);
         for (src, dst) in clones {
             for k in [src, dst] {

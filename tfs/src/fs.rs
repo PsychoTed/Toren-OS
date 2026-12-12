@@ -784,8 +784,9 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Like [`create_volume`](Self::create_volume), with `opts`. In a pool with key slots an
-    /// encrypted volume gets a new key generation of its own, written to the key area at once;
-    /// one with encryption off writes unencrypted. The system volume is always encrypted.
+    /// encrypted volume gets a new key generation of its own, staged until commit.
+    /// Key-area edits require committing staged volumes first. A volume with encryption
+    /// off writes unencrypted. The system volume is always encrypted.
     pub fn create_volume_with(
         &mut self,
         name: &[u8],
@@ -825,15 +826,18 @@ impl<D: BlockDevice> Fs<D> {
             ctime_ns: self.now_ns,
             btime_ns: self.now_ns,
         };
+        let stage_key = !opts.encryption_off && self.tree.keystore().is_some();
         if opts.encryption_off {
             self.tree
                 .keys_mut()
                 .ok_or(FsError::PoolNotEncrypted)?
                 .assign_plain(id.0);
-        } else if self.tree.keystore().is_some() {
-            self.tree.new_key_gen(id.0)?;
         }
-        self.tree.create_subtree(root)?;
+        if stage_key {
+            self.tree.create_subtree_pending_key(root)?;
+        } else {
+            self.tree.create_subtree(root)?;
+        }
         let mut t = self.tree.sub(root);
         t.insert(META_KEY, &encode_meta(FIRST_OBJ))?;
         t.insert(inode_key(ROOT_OBJ), &ino.encode())?;
@@ -854,6 +858,9 @@ impl<D: BlockDevice> Fs<D> {
             &encode_vol_space(&VolumeSpace::default()),
         )?;
         self.tree.insert(POOL_META_KEY, &encode_pool_meta(next))?;
+        if stage_key {
+            self.tree.stage_volume_key(id.0)?;
+        }
         self.next_vol = next;
         self.vols.insert(
             id,

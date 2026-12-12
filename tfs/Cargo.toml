@@ -34,6 +34,7 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "ze
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 
 [dev-dependencies]
+getrandom = "0.4.4"
 # Slumpade egenskapstester på stabil Rust (slumpade fält, slumpade byte, bitflippar).
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 
