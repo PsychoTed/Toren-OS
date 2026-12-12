@@ -30,16 +30,17 @@ def main(path):
             bad += 1
             print(f"      {cmd} --json: invalid JSON: {e}")
             print("        " + body.strip()[:200])
-    # The event log must contain boot completion with its stable ID.
-    for cmd, body in blocks:
-        if cmd == "log":
-            try:
-                events = json.loads(body)["events"]
-                if not any(e["id"] == 1 and e["event"] == "BOOT_COMPLETE" for e in events):
-                    bad += 1
-                    print("      log --json: BOOT_COMPLETE missing")
-            except (ValueError, KeyError) as e:
-                pass
+    # The event log must contain boot completion with its stable ID. Checked
+    # in the first `log` (run before `selftest`): the log keeps only the
+    # latest events, and the self-tests produce more than it holds.
+    logs = [body for cmd, body in blocks if cmd == "log"]
+    try:
+        events = json.loads(logs[0])["events"] if logs else []
+    except (ValueError, KeyError):
+        events = []  # already counted as invalid JSON above
+    if not any(e.get("id") == 1 and e.get("event") == "BOOT_COMPLETE" for e in events):
+        bad += 1
+        print("      log --json (first, before selftest): BOOT_COMPLETE missing")
     # `run hello` starts a program in user mode and returns its result:
     # exit code 0 and exactly the line the program writes.
     for cmd, body in blocks:

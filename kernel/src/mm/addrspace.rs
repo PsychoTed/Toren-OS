@@ -97,7 +97,7 @@ pub struct AddressSpace {
     /// The memory objects mapped here, with how many of their pages are
     /// mapped. Holds them alive until their last page here is unmapped (and
     /// shot down). Locked only with `tables` held (order `tables` →
-    /// `shared`). Dropped after `tables`, so the borrowed entries are gone
+    /// `shared` → an object's records). Dropped after `tables`, so the borrowed entries are gone
     /// first.
     shared: Mutex<alloc::vec::Vec<(TryArc<MemObject>, u64)>>,
 }
@@ -271,6 +271,9 @@ impl AddressSpace {
             // Objects whose last page here went in this batch: let go of
             // them only after the shootdown.
             let mut released: [Option<TryArc<MemObject>>; MAX_SHARED_OBJECTS] = [const { None }; MAX_SHARED_OBJECTS];
+            // Objects one of whose mappings lost its last page here: their
+            // records (and nodes) go after the locks are released (DOS-056).
+            let mut emptied: [Option<TryArc<MemObject>>; MAX_SHARED_OBJECTS] = [const { None }; MAX_SHARED_OBJECTS];
             {
                 let mut t = self.tables.lock();
                 let mut shared = self.shared.lock();
@@ -286,6 +289,11 @@ impl AddressSpace {
                         Some((p, true)) => {
                             borrowed += 1;
                             let k = shared.iter().position(|(o, _)| o.contains(p)).expect("addrspace: borrowed page of no mapped object");
+                            let o = &shared[k].0;
+                            if o.unmapped(self, start + i * PAGE_SIZE, p) && !emptied.iter().flatten().any(|e| TryArc::ptr_eq(e, o)) {
+                                let slot = emptied.iter_mut().find(|r| r.is_none()).expect("addrspace: more objects than slots");
+                                *slot = Some(o.clone());
+                            }
                             shared[k].1 -= 1;
                             if shared[k].1 == 0 {
                                 let (o, _) = shared.swap_remove(k);
@@ -306,6 +314,9 @@ impl AddressSpace {
                     // its TLB any more (shootdown above).
                     unsafe { frame::free_raw(p, 0) };
                 }
+            }
+            for o in emptied.iter_mut().filter_map(Option::take) {
+                o.reap(self);
             }
             for o in released.iter_mut().filter_map(Option::take) {
                 o.forget(self);
@@ -555,9 +566,14 @@ impl Drop for AddressSpace {
         }
         // `UserTables::drop` lämnar tillbaka sidor, tabeller och rot.
         // The objects still mapped forget this space (their records would
-        // otherwise keep capability nodes until the object goes).
-        for (o, _) in self.shared.lock().iter() {
+        // otherwise keep capability nodes until the object goes). Taken out
+        // of `shared` first: `forget` closes nodes, which takes the
+        // capability arena, never under a space's lock. Put back after, so
+        // the objects outlive the borrowed entries (fields drop in order).
+        let objects = core::mem::take(&mut *self.shared.lock());
+        for (o, _) in objects.iter() {
             o.forget(self);
         }
+        *self.shared.lock() = objects;
     }
 }

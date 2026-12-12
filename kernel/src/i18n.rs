@@ -243,6 +243,7 @@ messages! {
     TestIpcDemo { en: "IPC demo: libtoren server and client run as a pair", sv: "IPC-demo: libtoren-server och -klient körs som par" }
     TestMemObjects { en: "Memory objects: shared between spaces, rights per mapping, quota, freed last", sv: "Minnesobjekt: delas mellan rymder, rättigheter per mappning, kvot, frigörs sist" }
     TestMemRevoke { en: "Memory revocation: readers see zeros, writers lose the pages, notification and event", sv: "Återkallat minne: läsare ser nollor, skrivare förlorar sidorna, notifiering och händelse" }
+    TestMemStaleRecord { en: "Mapping records follow partial unmaps: a stale writable record never cuts a later read-only mapping", sv: "Mappningsposter följer delvis avmappning: en inaktuell skrivbar post skär aldrig en senare läsmappning" }
     TestDisplay { en: "Screen capability: write-combining mapping of the real pixels, one owner, console back after", sv: "Skärmkapabilitet: write-combining-mappning av riktiga pixlar, en ägare, konsolen tillbaka efteråt" }
     TestInput { en: "Input events: scancodes and mouse packets decoded, overflow reported, notification raised", sv: "Indatahändelser: scancodes och muspaket avkodas, överflöd rapporteras, notifiering höjs" }
     TestEndpointBind { en: "Endpoints bound to one notification: calls and disconnects wake a server with many clients", sv: "Endpoints kopplade till en notifiering: anrop och frånkopplingar väcker en server med många klienter" }
