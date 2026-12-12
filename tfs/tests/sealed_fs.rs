@@ -440,3 +440,22 @@ fn retiring_keeps_every_generation_still_in_use() {
     assert!(fs.volumes().unwrap().len() == 3 + fillers.len());
     assert_eq!(fs.tree().scrub().unwrap().bad_copies, 0);
 }
+
+#[test]
+fn abandoned_volume_transaction_leaves_key_area_unchanged() {
+    let rng = TestRng::new(21);
+    let ks = Keystore::create(POOL, &RECOVERY, &mut rng.clone()).unwrap();
+    let mut fs = Fs::create_sealed(MemDevice::new(162), POOL, DEV, false, ks, rng.boxed()).unwrap();
+    let before = gens(&mut fs);
+
+    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    let file = fs.create_at(home, ROOT_OBJ, b"large", None).unwrap();
+    assert_eq!(
+        fs.write(home, file, 0, &vec![0x42; 1024 * 1024]),
+        Err(FsError::PoolFull)
+    );
+    let image = fs.into_device().into_image();
+    let mut reopened = open(image, Secret::Recovery(&RECOVERY)).unwrap();
+    assert!(reopened.volumes().unwrap().is_empty());
+    assert_eq!(gens(&mut reopened), before);
+}
