@@ -18,6 +18,9 @@ mod compositor;
 #[cfg(any(target_os = "none", test))]
 mod connections;
 
+#[cfg(any(target_os = "none", test))]
+mod input;
+
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
@@ -25,6 +28,7 @@ mod target {
         ConnectionStatus, INPUT_READY, SessionError, endpoint_bit, finish_reply, receive_error,
         serve_connections,
     };
+    use super::input::{Keyboard, Update};
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
@@ -97,6 +101,7 @@ mod target {
         let notification = Notification(owned_notification.handle());
         let mut compositor = Compositor::new(DAMAGE);
         let mut storage = [0; MAX_ENCODED];
+        let mut keyboard = Keyboard::default();
         for (index, connection) in connections.iter().enumerate() {
             if let Some(connection) = connection {
                 connection
@@ -132,7 +137,9 @@ mod target {
                 if bits & INPUT_READY != 0
                     && let Some(handle) = input
                 {
-                    require_input(handle, drain_input(handle))?;
+                    // The shared wait services input before dispatching client
+                    // requests, including frame submissions, in this pass.
+                    require_input(handle, drain_input(handle, &mut keyboard))?;
                 }
                 Ok(bits & !INPUT_READY)
             },
@@ -215,31 +222,32 @@ mod target {
         Ok(())
     }
 
-    fn drain_input(input: Handle) -> Result<(), Error> {
+    fn drain_input(input: Handle, keyboard: &mut Keyboard) -> Result<(), Error> {
         let mut events = [[0; 16]; 32];
         loop {
             let count = input_read(input, &mut events)?;
             if count == 0 {
+                let recovered = keyboard.drained();
+                #[cfg(feature = "test-trace")]
+                if recovered {
+                    let _ = debug_write("gui-control-server: input resynchronized\n");
+                }
+                let _ = recovered;
                 return Ok(());
             }
-            // The queue reports dropped events as an overflow record.
-            if events[..count].iter().any(|event| event[0] == 4) {
-                let _ = debug_write("gui-control-server: input overflow\n");
-                return Err(Error::InvalidArgument);
-            }
-            #[cfg(feature = "test-trace")]
-            if events[..count]
-                .iter()
-                .any(|event| event[..8] == [1, 0, 0x58, 0, 1, 0, 0, 0])
-            {
-                // In the instrumented build, F12 exercises the failed read path.
-                return Err(Error::CapDenied);
-            }
-            // The headless demo traces key records for the boot test.
-            // A visible compositor will route decoded events to its focus.
-            #[cfg(feature = "test-trace")]
-            if events[..count].iter().any(|event| event[0] == 1) {
-                let _ = debug_write("gui-control-server: input key\n");
+            for event in &events[..count] {
+                match keyboard.update(event) {
+                    Update::Overflow => {
+                        let _ = debug_write("gui-control-server: input overflow; keys released\n");
+                    }
+                    #[cfg(feature = "test-trace")]
+                    Update::InjectFailure => return Err(Error::CapDenied),
+                    Update::KeyChanged => {
+                        #[cfg(feature = "test-trace")]
+                        let _ = debug_write("gui-control-server: input key\n");
+                    }
+                    Update::Ignored => {}
+                }
             }
         }
     }
