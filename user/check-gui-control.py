@@ -4,6 +4,7 @@
 """Boot the ISO and check the GUI control client and server over Toren IPC."""
 
 import argparse
+from pathlib import Path
 import json
 import os
 import re
@@ -46,7 +47,7 @@ def check(args, idle=False, input_failure=False):
         return check_guest(args, idle, os.path.join(directory, "monitor"), input_failure)
 
 
-def inject_key(path, key):
+def qmp(path, command, arguments):
     with socket.socket(socket.AF_UNIX) as monitor:
         monitor.settimeout(3)
         monitor.connect(path)
@@ -70,7 +71,39 @@ def inject_key(path, key):
                     return response["return"]
 
             execute("qmp_capabilities")
-            execute("send-key", {"keys": [{"type": "qcode", "data": key}]})
+            return execute(command, arguments)
+
+
+def inject_key(path, key):
+    qmp(path, "send-key", {"keys": [{"type": "qcode", "data": key}]})
+
+
+def check_windows(monitor, expected_frames):
+    filename = Path(monitor).with_name("windows.ppm")
+    qmp(monitor, "screendump", {"filename": str(filename), "format": "ppm"})
+    magic, size, maximum, pixels = filename.read_bytes().split(b"\n", 3)
+    width, height = (int(value) for value in size.split())
+    if magic != b"P6" or maximum != b"255" or width < 416 or height < 96:
+        raise ValueError(f"unexpected framebuffer dump: {(magic, size, maximum)}")
+
+    # The normal BIOS/UEFI test modes have room for both windows in row 0.
+    # Check every pixel, including scanlines that cross shared page boundaries.
+    frames = []
+    for window, left in enumerate((16, 224), start=1):
+        frame = pixels[(16 * width + left) * 3 + 2]
+        frames.append(frame)
+        for row in range(80):
+            expected = bytearray()
+            for column in range(192):
+                offset = (row * 192 + column) * 4
+                expected.extend((byte + byte // 4096 + frame) & 255
+                                for byte in (offset + 2, offset + 1, offset))
+            start = ((16 + row) * width + left) * 3
+            if pixels[start:start + len(expected)] != expected:
+                raise ValueError(f"window {window}, scanline {row}: wrong framebuffer pixels")
+    if sorted(frames) != expected_frames:
+        raise ValueError(f"window frames: expected {expected_frames}, got {frames}")
+    print("Both windows: all 30,720 framebuffer pixels matched")
 
 
 def check_guest(args, idle, monitor, input_failure):
@@ -123,6 +156,13 @@ def check_guest(args, idle, monitor, input_failure):
                     break
                 if idle:
                     if idle_since is None and transcript.count(b"gui-control: idle") == 2:
+                        if args.test_budget:
+                            if (transcript.count(b"gui-control-server: test buffer budget=3") != 1
+                                    or transcript.count(b"gui-control: second buffer accepted") != 1
+                                    or transcript.count(b"gui-control: second buffer hit shared limit") != 1):
+                                raise ValueError("two clients did not jointly fill the three-buffer limit")
+                            print("Shared buffer budget: three registrations accepted, fourth rejected")
+                        check_windows(monitor, [1, 2] if args.test_budget else [3, 3])
                         idle_since = time.monotonic()
                     if (idle_since is not None and not first_sample_sent
                             and time.monotonic() - idle_since >= 0.1):
@@ -171,6 +211,8 @@ def check_guest(args, idle, monitor, input_failure):
                         return True
                 if (sent and transcript.count(b"gui-control: OK") == (2 if idle else 1)
                         and b"gui-control-server: peer closed" in transcript):
+                    if not args.test_budget and b"test buffer budget=" in transcript:
+                        raise ValueError("test buffer budget in the standard build")
                     if not args.test_trace and (b"gui-control-server: wake" in transcript
                                                 or b"gui-control-server: input key" in transcript):
                         raise ValueError("unexpected test tracing in the standard build")
@@ -196,8 +238,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
-    parser.add_argument("--test-trace", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test-trace", action="store_true")
+    mode.add_argument("--test-budget", action="store_true")
     args = parser.parse_args()
-    if (not check(args) or not check(args, idle=True)
+    if ((not args.test_budget and not check(args)) or not check(args, idle=True)
             or (args.test_trace and not check(args, idle=True, input_failure=True))):
         sys.exit("GUI control IPC smoke test failed")

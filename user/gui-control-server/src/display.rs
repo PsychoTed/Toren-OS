@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::pixels::{BYTES, DAMAGE, ROW};
+use libtoren::{Error, Handle, display_info, mem_map_object};
+
+const ADDRESS: usize = 0x1200_0000;
+const GAP: usize = 16;
+
+pub struct Display {
+    pitch: usize,
+    bytes_per_pixel: usize,
+    channels: [(u8, u8); 3],
+    columns: usize,
+}
+
+impl Display {
+    pub fn map(handle: Handle, clients: usize) -> Result<Self, Error> {
+        let info = display_info(handle)?;
+        let read = |offset| match info.get(offset..offset + 4).and_then(|b| b.try_into().ok()) {
+            Some(bytes) => u32::from_le_bytes(bytes) as usize,
+            None => 0,
+        };
+        let (width, height, pitch) = (read(0), read(4), read(8));
+        let bpp = info[12];
+        let bytes_per_pixel = match bpp {
+            24 => 3,
+            32 => 4,
+            _ => return Err(Error::InvalidArgument),
+        };
+        let columns = width.saturating_sub(GAP) / (DAMAGE.width as usize + GAP);
+        let rows = height.saturating_sub(GAP) / (DAMAGE.height as usize + GAP);
+        let channels = [
+            (info[13], info[14]),
+            (info[15], info[16]),
+            (info[17], info[18]),
+        ];
+        let mut used = 0u32;
+        for (shift, bits) in channels {
+            if !(1..=16).contains(&bits) || u16::from(shift) + u16::from(bits) > u16::from(bpp) {
+                return Err(Error::InvalidArgument);
+            }
+            let mask = ((1u32 << bits) - 1) << shift;
+            if mask & used != 0 {
+                return Err(Error::InvalidArgument);
+            }
+            used |= mask;
+        }
+        let length = pitch.checked_mul(height).ok_or(Error::InvalidArgument)?;
+        if columns == 0
+            || clients.div_ceil(columns) > rows
+            || width
+                .checked_mul(bytes_per_pixel)
+                .ok_or(Error::InvalidArgument)?
+                > pitch
+        {
+            return Err(Error::InvalidArgument);
+        }
+
+        // SAFETY: This process reserves an exclusive 16 MiB arena at ADDRESS,
+        // disjoint from the ELF, stack and temporary client pixel mapping.
+        let pages = unsafe { mem_map_object(handle, ADDRESS as u64, true) }?;
+        if length.div_ceil(4096) as u64 > pages || pages > 4096 {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(Self {
+            pitch,
+            bytes_per_pixel,
+            channels,
+            columns,
+        })
+    }
+
+    pub fn present(&self, client: usize, snapshot: &[u8; BYTES]) {
+        let x = GAP + client % self.columns * (DAMAGE.width as usize + GAP);
+        let y = GAP + client / self.columns * (DAMAGE.height as usize + GAP);
+        let direct = self.bytes_per_pixel == 4 && self.channels == [(16, 8), (8, 8), (0, 8)];
+        for (row, source) in snapshot.as_chunks::<ROW>().0.iter().enumerate() {
+            let start = ADDRESS + (y + row) * self.pitch + x * self.bytes_per_pixel;
+            if direct {
+                // SAFETY: The whole scanline segment lies inside the validated
+                // mapping, and the destination is used only for volatile writes.
+                unsafe {
+                    core::ptr::without_provenance_mut::<[u8; ROW]>(start).write_volatile(*source)
+                };
+                continue;
+            }
+            for (column, pixel) in source.as_chunks::<4>().0.iter().enumerate() {
+                let rgb = [pixel[2], pixel[1], pixel[0]];
+                let mut encoded = 0u32;
+                for (value, (shift, bits)) in rgb.into_iter().zip(self.channels) {
+                    let scaled = (u32::from(value) * ((1 << bits) - 1) + 127) / 255;
+                    encoded |= scaled << shift;
+                }
+                let destination = start + column * self.bytes_per_pixel;
+                for (byte, value) in encoded.to_le_bytes()[..self.bytes_per_pixel]
+                    .iter()
+                    .enumerate()
+                {
+                    // SAFETY: The grid and pitch were checked against the
+                    // mapped extent. The framebuffer is write-only here.
+                    unsafe {
+                        core::ptr::without_provenance_mut::<u8>(destination + byte)
+                            .write_volatile(*value)
+                    };
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Drain write-combining stores before publishing Presented.
+        unsafe {
+            core::arch::x86_64::_mm_sfence()
+        };
+    }
+}

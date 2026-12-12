@@ -11,10 +11,11 @@ pub const DAMAGE: Damage = Damage {
     height: 80,
 };
 
-const ROW: usize = DAMAGE.width as usize * 4;
+pub const ROW: usize = DAMAGE.width as usize * 4;
 const PAGE: u64 = 4096;
 const ADDRESS: u64 = 0x1000_0000;
 const LENGTH: u64 = (ROW * DAMAGE.height as usize) as u64;
+pub const BYTES: usize = LENGTH as usize;
 pub const PAGES: u64 = LENGTH.div_ceil(PAGE);
 
 pub struct Pixels {
@@ -62,26 +63,18 @@ impl Pixels {
     }
 
     #[allow(dead_code)] // Only the server reads.
-    pub fn check(&self, frame: u64) -> bool {
-        let mut row = [0; ROW];
-        for base in (0..LENGTH as usize).step_by(ROW) {
-            for (index, byte) in row.iter_mut().enumerate() {
-                // SAFETY: The address is within the live, readable mapping,
-                // outside Rust allocations. Only the local copy is referenced.
-                *byte = unsafe {
-                    core::ptr::without_provenance::<u8>(ADDRESS as usize + base + index)
-                        .read_volatile()
-                };
-            }
-            if row
-                .iter()
-                .enumerate()
-                .any(|(i, &byte)| byte != pattern(frame, base + i))
-            {
-                return false;
-            }
+    pub fn copy_and_check(&self, frame: u64, snapshot: &mut [u8; BYTES]) -> bool {
+        for (offset, byte) in snapshot.iter_mut().enumerate() {
+            // SAFETY: Each byte is in the live mapping. The snapshot is
+            // private, so further writes by the client cannot affect it.
+            *byte = unsafe {
+                core::ptr::without_provenance::<u8>(ADDRESS as usize + offset).read_volatile()
+            };
         }
-        true
+        snapshot
+            .iter()
+            .enumerate()
+            .all(|(offset, &byte)| byte == pattern(frame, offset))
     }
 }
 

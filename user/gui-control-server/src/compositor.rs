@@ -30,16 +30,19 @@ pub struct Reply<T> {
     client_id: u64,
     registration: Option<(u64, T)>,
     used: Option<u64>,
+    presented: Option<u64>,
     now: u64,
 }
 
 pub trait PixelTransport<T> {
     fn validate(&self, memory: &T) -> Result<bool, Error>;
-    fn copy_and_check(&self, memory: &T, frame: u64) -> Result<CopyResult, Error>;
+    fn copy_and_check(&mut self, client: u64, memory: &T, frame: u64) -> Result<CopyResult, Error>;
 }
 
+#[cfg_attr(test, allow(dead_code))]
 pub enum CopyResult {
     Copied,
+    Presented(u64),
     Revoked,
     InvalidPixels,
     Unavailable,
@@ -64,7 +67,7 @@ impl<T> Compositor<T> {
         request: Option<ClientMessage>,
         donated: Option<T>,
         now: u64,
-        transport: &impl PixelTransport<T>,
+        transport: &mut impl PixelTransport<T>,
     ) -> Result<Reply<T>, Error> {
         let mut reply = Reply {
             client_id: client.id,
@@ -73,6 +76,7 @@ impl<T> Compositor<T> {
                 .response(CompositorEvent::Rejected(Rejection::Malformed)),
             registration: None,
             used: None,
+            presented: None,
             now,
         };
         reply.message = match client.session.route(request) {
@@ -103,8 +107,11 @@ impl<T> Compositor<T> {
                 } else if damage != self.damage {
                     CompositorEvent::Rejected(Rejection::Malformed)
                 } else if let Some(memory) = self.buffers.get(client.id, buffer) {
-                    match transport.copy_and_check(memory, frame)? {
-                        CopyResult::Copied => {
+                    match transport.copy_and_check(client.id, memory, frame)? {
+                        result @ (CopyResult::Copied | CopyResult::Presented(_)) => {
+                            if let CopyResult::Presented(time) = result {
+                                reply.presented = Some(time);
+                            }
                             reply.used = Some(buffer);
                             CompositorEvent::Released { frame }
                         }
@@ -141,7 +148,9 @@ impl<T> Compositor<T> {
             self.buffers.refresh(client.id, id, reply.now);
         }
         client.session.delivered(reply.message);
-        client.follow_up.delivered(reply.message.event);
+        client
+            .follow_up
+            .delivered(reply.message.event, reply.presented);
         Ok(())
     }
 
@@ -153,7 +162,7 @@ impl<T> Compositor<T> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FollowUp {
     Idle,
-    Discard(u64),
+    Outcome { frame: u64, presented: Option<u64> },
     Draw,
 }
 
@@ -161,15 +170,28 @@ impl FollowUp {
     fn event(self) -> CompositorEvent {
         match self {
             Self::Idle => CompositorEvent::Rejected(Rejection::NoEvent),
-            Self::Discard(frame) => CompositorEvent::Discarded { frame },
+            Self::Outcome {
+                frame,
+                presented: Some(monotonic_ns),
+            } => CompositorEvent::Presented {
+                frame,
+                monotonic_ns,
+            },
+            Self::Outcome {
+                frame,
+                presented: None,
+            } => CompositorEvent::Discarded { frame },
             Self::Draw => CompositorEvent::DrawNext,
         }
     }
 
-    fn delivered(&mut self, event: CompositorEvent) {
+    fn delivered(&mut self, event: CompositorEvent, presented: Option<u64>) {
         *self = match (*self, event) {
-            (Self::Idle, CompositorEvent::Released { frame }) => Self::Discard(frame),
-            (Self::Discard(_), CompositorEvent::Discarded { .. }) => Self::Draw,
+            (Self::Idle, CompositorEvent::Released { frame }) => Self::Outcome { frame, presented },
+            (
+                Self::Outcome { .. },
+                CompositorEvent::Discarded { .. } | CompositorEvent::Presented { .. },
+            ) => Self::Draw,
             (Self::Draw, CompositorEvent::DrawNext) => Self::Idle,
             (state, _) => state,
         };
@@ -204,7 +226,7 @@ mod tests {
             Ok(!matches!(memory, Buffer::Invalid))
         }
 
-        fn copy_and_check(&self, memory: &Buffer, _: u64) -> Result<CopyResult, Error> {
+        fn copy_and_check(&mut self, _: u64, memory: &Buffer, _: u64) -> Result<CopyResult, Error> {
             Ok(match memory {
                 Buffer::Valid(pixel) => {
                     self.0.set(Some(*pixel));
@@ -257,7 +279,7 @@ mod tests {
                     }),
                     cap,
                     0,
-                    &self.transport,
+                    &mut self.transport,
                 )
                 .unwrap()
         }
