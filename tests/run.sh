@@ -15,7 +15,7 @@
 #
 # Environment: OVMF (UEFI firmware), TEST_TIMEOUT (seconds per case),
 # TEST_JOBS (QEMU instances in parallel), TEST_FILTER (only run cases whose
-# name contains the text).
+# name contains the text), TEST_GROUP (all, general, or timer).
 
 set -u
 cd "$(dirname "$0")/.."
@@ -24,6 +24,11 @@ OVMF=${OVMF:-/usr/share/ovmf/OVMF.fd}
 TIMEOUT=${TEST_TIMEOUT:-180}
 JOBS=${TEST_JOBS:-$(nproc 2>/dev/null || echo 2)}
 FILTER=${TEST_FILTER:-}
+GROUP=${TEST_GROUP:-all}
+case "$GROUP" in
+    all|general|timer) ;;
+    *) echo "Invalid TEST_GROUP '$GROUP'." >&2; exit 2 ;;
+esac
 VIRTUAL_GUEST=${TEST_VIRTUAL_GUEST:-0}
 KERNEL=kernel/target/x86_64-unknown-none/release/kernel
 KERNEL_SELFTEST=kernel/target/selftest/x86_64-unknown-none/release/kernel
@@ -90,6 +95,7 @@ timer-cpuid-mismatch     bios max     2 timer_cpuid_mismatch selftest
 timer-pm                 bios max     2 timer_pm       selftest
 timer-hpet               bios max     2 timer_hpet     selftest
 timer-pit                bios max     2 timer_pit      selftest
+timer-pit-retry          bios max     2 timer_pit_retry selftest
 timer-no-source          bios max     1 timer_failure  selftest
 release-boot-bios-smp1   bios max     1 boot            release
 release-boot-bios        bios max     4 boot            release
@@ -179,7 +185,7 @@ run_case() {
             timer_cpuid) source=cpuid ;;
             timer_pm|timer_cpuid_mismatch) source=acpi-pm ;;
             timer_hpet) source=hpet ;;
-            timer_pit) source=pit ;;
+            timer_pit|timer_pit_retry) source=pit ;;
         esac
         if [ -n "$source" ] && ! grep -aq "Timer: $source TSC=" "$OUT/$name.log"; then
             verdict="FAIL (expected timer reference $source)"
@@ -191,6 +197,10 @@ run_case() {
             ! grep -aqE '^TEST: acpi_reclaim pages=[1-9][0-9]*' "$OUT/$name.log"; then
             verdict="FAIL (UEFI self-test did not reclaim ACPI frames)"
         fi
+        if [ "$value" = timer_pit_retry ] &&
+            ! grep -aqF 'Timer: PIT window 1/3 rejected (too few valid samples, 0/7 valid); retrying' "$OUT/$name.log"; then
+            verdict="FAIL (expected a logged PIT retry)"
+        fi
         if [ "$value" = timer_failure ] && ! grep -aq '^TEST: crash bug=timer_calibration_failed' "$OUT/$name.log"; then
             verdict="FAIL (boot continued without a reliable timer reference)"
         fi
@@ -198,14 +208,19 @@ run_case() {
     echo "$name|$verdict|$secs" > "$OUT/$name.result"
 }
 
-selected=$(echo "$CASES" | awk -v f="$FILTER" 'NF==6 && index($1, f)')
+selected=$(echo "$CASES" | awk -v f="$FILTER" -v g="$GROUP" '
+    NF==6 && index($1, f) && (g=="all" || (g=="timer" && $1 ~ /^timer-/) || (g=="general" && $1 !~ /^timer-/))
+')
 [ -n "$selected" ] || { echo "No cases match '$FILTER'." >&2; exit 2; }
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
 export -f run_case
 export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
-echo "$selected" | xargs -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
+# Wait for general cases to finish before starting the timer cases, which
+# also run one at a time when this script is invoked outside CI.
+awk '$1 !~ /^timer-/' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
+awk '$1 ~ /^timer-/' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
 
 fail=0
 echo

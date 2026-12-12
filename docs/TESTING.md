@@ -132,7 +132,8 @@ of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
   `build/test/<case>.hang`, uploaded with the logs in CI); the KASLR offset
   comes from the line `TEST: kaslr exception=...` that test mode writes first (DOS-035). The case `ap-alloc-fail` also logs
   every interrupt (`-d int`) and shows the exception chain before a triple fault. `TEST_FILTER=crash make test`
-  runs only certain cases. Cases run in parallel (`TEST_JOBS`). Each self-test prints its duration
+  runs only certain cases. General cases run in parallel (`TEST_JOBS`). Timer cases run serially afterward, and CI
+  gives them a separate job. `TEST_GROUP=general` or `TEST_GROUP=timer` selects either set. Each self-test prints its duration
   (`TEST: selftest <id> pass ms=<time>`), so it is visible which tests make a case slow.
 
 - **Multiple cores:** each case has a core count (`-smp`). Self-tests run with 4, 2 and 1 core,

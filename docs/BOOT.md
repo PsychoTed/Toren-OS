@@ -139,7 +139,9 @@ The ACPI paths verify the table checksum and register descriptor. The PM
 timer is unavailable on hardware-reduced ACPI. Counter waits are bounded,
 and at least four of seven measurements must fit within a 1% spread on both
 clocks. The kernel uses their median. The PIT uses a 5% spread to account for
-one-shot polling jitter and must show its expected output transition. If no
+one-shot polling jitter and must show its expected output transition. A rejected
+PIT window logs why it failed and can be retried twice. Each window must
+independently meet the four-of-seven quorum. If no
 reference qualifies, boot stops with `timer_calibration_failed`. The boot log and `uptime --json` report the
 chosen reference, TSC frequency and LAPIC frequency at divide-by-16.
 
