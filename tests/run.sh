@@ -83,6 +83,7 @@ crash-panic-smp-uefi     uefi max     2 crash:panic_smp selftest
 crash-tlb-timeout        bios max     2 crash:tlb_timeout selftest
 crash-smap               bios max     1 crash:smap      selftest
 crash-smep               bios max     1 crash:smep      selftest
+crash-control-pin        bios max     1 crash:control_pin selftest
 crash-wx-uefi            uefi max     4 crash:wx        selftest
 parked-bios-smp20        bios max    20 parked          selftest
 boot-map-fail            bios max     1 boot_map_fail   selftest

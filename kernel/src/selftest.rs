@@ -1608,6 +1608,8 @@ pub enum Crash {
     Smap,
     /// Kärnan kör en användarsida: stoppas av SMEP.
     Smep,
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    ControlPin,
 }
 
 /// Vilket fel kärnan ska rapportera för en framkallad krasch.
@@ -1622,7 +1624,10 @@ pub enum Expected {
 }
 
 impl Crash {
-    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout, Crash::Smap, Crash::Smep];
+    pub const ALL: &[Crash] = &[Crash::Ud, Crash::Wx, Crash::Hhdm, Crash::Nx, Crash::Null, Crash::Stack, Crash::YieldLocked, Crash::DoubleFree, Crash::BadOrder, Crash::SwitchState, Crash::PanicSmp, Crash::TlbTimeout, Crash::Smap, Crash::Smep,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        Crash::ControlPin,
+    ];
 
     pub fn code(self) -> &'static str {
         match self {
@@ -1640,6 +1645,8 @@ impl Crash {
             Crash::TlbTimeout => "tlb_timeout",
             Crash::Smap => "smap",
             Crash::Smep => "smep",
+            #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+            Crash::ControlPin => "control_pin",
         }
     }
 
@@ -1662,6 +1669,8 @@ impl Crash {
             Crash::TlbTimeout => Expected::Bug(crate::panic::Bug::TlbShootdownTimeout),
             Crash::Smap => Expected::Reason(crate::panic::FaultReason::UserAccess),
             Crash::Smep => Expected::Reason(crate::panic::FaultReason::UserExec),
+            #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+            Crash::ControlPin => Expected::Bug(crate::panic::Bug::ControlPinLost),
         }
     }
 }
@@ -1683,6 +1692,8 @@ fn recurse(depth: u64) -> u64 {
 /// Framkalla felet. Kommer normalt inte tillbaka: undantagshanteraren tar över.
 pub fn trigger(crash: Crash) {
     match crash {
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        Crash::ControlPin => arch::cpu::simulate_lost_wp(),
         Crash::Wx => unsafe { core::ptr::write_volatile(trigger as *const () as *mut u8, 0xC3) },
         Crash::Hhdm => {
             let code = trigger as *const () as u64;

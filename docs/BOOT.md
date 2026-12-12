@@ -157,9 +157,12 @@ frequency leaves. The all-disabled case must stop with the calibration panic.
 
 Kernel CPU setup pins CR0.WP and EFER.NXE. Each CPU also pins CR4.SMEP,
 SMAP and UMIP when its CPUID advertises them. Kernel-owned register writers
-reject attempts to clear those bits before issuing a write. The optional
-VMX prototype checks that its fixed-bit masks permit all pinned host bits
-before entering VMX operation.
+reject attempts to clear those bits before issuing a write and verify them
+by reading the register back. A missing bit is restored before the kernel
+halts. CR4 policy is derived from CPUID and kernel-image constants, with no
+mutable pin table. The optional VMX prototype checks its fixed masks before
+entry. Both VMX and SVM verify the restored host protections before exit
+dispatch or interrupt restoration.
 
 ## Early framebuffer diagnostics
 

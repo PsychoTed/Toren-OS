@@ -33,6 +33,8 @@ pub enum Bug {
     FsgsbaseEnabled = 11,
     /// No reliable reference for the TSC and LAPIC timers was available.
     TimerCalibrationFailed = 12,
+    /// A pinned control-register bit was missing and had to be restored.
+    ControlPinLost = 13,
 }
 
 impl Bug {
@@ -50,6 +52,7 @@ impl Bug {
             Bug::AddressSpaceActive => "address_space_active",
             Bug::FsgsbaseEnabled => "fsgsbase_enabled",
             Bug::TimerCalibrationFailed => "timer_calibration_failed",
+            Bug::ControlPinLost => "control_pin_lost",
         }
     }
 }
@@ -85,6 +88,7 @@ pub fn last_bug() -> Option<Bug> {
         10 => Some(Bug::AddressSpaceActive),
         11 => Some(Bug::FsgsbaseEnabled),
         12 => Some(Bug::TimerCalibrationFailed),
+        13 => Some(Bug::ControlPinLost),
         _ => None,
     }
 }

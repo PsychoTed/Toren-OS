@@ -81,6 +81,10 @@ impl X86VlapicHostOps for Host {
 }
 
 impl X86HostOps for Host {
+    fn verify_host_protections() {
+        host_cpu::verify_host_protections();
+    }
+
     fn alloc_frame() -> Option<X86HostPhysAddr> {
         frame::alloc().map(|page| X86HostPhysAddr::from_usize(page.into_raw() as usize))
     }
@@ -251,14 +255,20 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
                 Control::Cr4.write(cr4 | (1 << 9)).expect("enable test FXSAVE");
             }
         }
-        let result = check_stage("hardware_enable", cpu.hardware_enable());
+        let enabled = cpu.hardware_enable();
+        host_cpu::verify_host_protections();
+        let result = check_stage("hardware_enable", enabled);
         ((cr0, cr2, cr4), result)
     });
     let ((cr0, cr2, cr4), enabled) = saved;
     let result = if enabled.is_ok() {
         let result = run_guest(root, extended, probe);
         // run_guest has already destroyed the vCPU, including on failure.
-        crate::sync::without_interrupts(|| cpu.hardware_disable())
+        crate::sync::without_interrupts(|| {
+            let disabled = cpu.hardware_disable();
+            host_cpu::verify_host_protections();
+            disabled
+        })
             .expect("could not disable the virtual CPU");
         result
     } else {

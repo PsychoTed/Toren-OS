@@ -397,6 +397,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
             );
         }
         self.load_host_xstate();
+        H::verify_host_protections();
         restore_host_interrupt_flag(self.host_rflags);
 
         #[cfg(feature = "tracing")]
