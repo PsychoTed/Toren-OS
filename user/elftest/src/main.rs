@@ -28,6 +28,8 @@ const SYS_NOTIFY_WAIT: u64 = 20;
 const SYS_MEM_CREATE: u64 = 21;
 const SYS_MEM_MAP_OBJECT: u64 = 22;
 const SYS_DISPLAY_INFO: u64 = 23;
+const SYS_INPUT_READ: u64 = 24;
+const SYS_INPUT_BIND: u64 = 25;
 const SYS_MEM_UNMAP: u64 = 5;
 const SYS_CAP_DERIVE: u64 = 10;
 const SYS_CAP_REVOKE: u64 = 11;
@@ -154,6 +156,7 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     // A capability named "test" makes this a server or a client; one named
     // "display" makes it draw on the screen.
     let mut test = None;
+    let (mut screen, mut input) = (None, None);
     for i in 0..caps {
         let e = &block[32 + i * 32..64 + i * 32];
         let name = &e[..24];
@@ -162,7 +165,26 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
             test = Some(u64::from(u32_at(e, 24)));
         }
         if &name[..len] == b"display" && e[24 + 4..32] == [0; 4] {
-            display(u64::from(u32_at(e, 24)));
+            screen = Some(u64::from(u32_at(e, 24)));
+        }
+        if &name[..len] == b"input" && e[24 + 4..32] == [0; 4] {
+            input = Some(u64::from(u32_at(e, 24)));
+        }
+    }
+    if let (Some(s), Some(i)) = (screen, input) {
+        display(s, i);
+    }
+    // A `session` client: its `gui` endpoint, send and grant only.
+    for i in 0..caps {
+        let e = &block[32 + i * 32..64 + i * 32];
+        let len = e[..24].iter().position(|&b| b == 0).unwrap_or(24);
+        if &e[..len] == b"gui" {
+            let (st, info) = syscall(SYS_CAP_INFO, u64::from(u32_at(e, 24)), 0, 0);
+            if st != 0 || (info >> 40) & 0xff != KIND_ENDPOINT || info & 0xffff_ffff != RIGHT_SEND | RIGHT_GRANT {
+                fail(60, b"gui endpoint");
+            }
+            write(b"elftest: gui OK\n");
+            exit(0)
         }
     }
     let Some(h) = test else {
@@ -190,8 +212,9 @@ const SCREEN: u64 = 0x2000_0000;
 
 /// Started by `display`: read the screen's format, map it writable, fill a
 /// 32x32 square with green and read it back. The capability cannot be
-/// passed on.
-fn display(h: u64) -> ! {
+/// passed on. Then wait (with a notification) for the key events the
+/// kernel's self-test sends: 'A' (scancode 0x1E) pressed and released.
+fn display(h: u64, input: u64) -> ! {
     let mut info = [0u8; 24];
     if syscall(SYS_DISPLAY_INFO, h, info.as_mut_ptr() as u64, 8).0 == 0 {
         fail(50, b"display info short buffer");
@@ -225,6 +248,28 @@ fn display(h: u64) -> ! {
         if unsafe { core::ptr::read_volatile((SCREEN + y * pitch + 31 * 4) as *const u32) } != green {
             fail(54, b"display readback");
         }
+    }
+    // Input: bind a notification (bit 1), wait, read both events.
+    let (st, n) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+    if st != 0 || syscall(SYS_INPUT_BIND, input, n, 1) != (0, 0) {
+        fail(56, b"input bind");
+    }
+    let mut ev = [0u8; 32];
+    let mut got = 0;
+    while got < 2 {
+        if syscall(SYS_NOTIFY_WAIT, n, NEVER, 0).0 != 0 {
+            fail(57, b"input wait");
+        }
+        let (st, k) = syscall(SYS_INPUT_READ, input, ev[got * 16..].as_mut_ptr() as u64, 2 - got as u64);
+        if st != 0 {
+            fail(58, b"input read");
+        }
+        got += k as usize;
+    }
+    // kind, code, value of both: key 0x1E down, then up.
+    let key = |i: usize| (ev[i * 16], u16::from_le_bytes([ev[i * 16 + 2], ev[i * 16 + 3]]), u32_at(&ev, i * 16 + 4));
+    if key(0) != (1, 0x1E, 1) || key(1) != (1, 0x1E, 0) {
+        fail(59, b"input events");
     }
     write(b"elftest: display OK\n");
     exit(0)

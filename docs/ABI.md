@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.9 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.10 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -218,6 +218,36 @@ screen. A kernel panic draws over the program regardless.
 
 The program maps the screen with `mem_map_object(display, addr, MAP_WRITE, 0, 0)`; the page count
 covers `pitch × height` bytes. Pixel `(x, y)` is at `addr + y × pitch + x × bpp / 8`.
+
+**Input** (ABI 0.10). With the screen, `display` also gives the program a capability named `input`
+(kind 4, `RECEIVE`, not transferable). While the program owns the screen, the PS/2 keyboard and mouse
+go to its input queue instead of to the console; the serial console stays with the shell. Events are
+raw: keyboard layouts are the program's business. The queue holds 256 events; when it is full, new
+events are counted as lost and reported as one overflow event before the next ones. When the program
+ends, the kernel revokes the capability and the console gets the keyboard back.
+
+| No. | Name | Arguments → value |
+|---|---|---|
+| 24 | `input_read` | `handle` (input, needs `RECEIVE`), `buf`, `max` (1 to 32) → events written, 16 bytes each; 0 if none are waiting. Never blocks |
+| 25 | `input_bind` | `handle`, `notify` (notification with `SEND`), `bits` → 0. Raises `bits` in `notify` whenever events arrive, at once if some are waiting; replaces an earlier binding. `notify` and `bits` both 0 remove it; only one of them 0: `INVALID_ARGUMENT` |
+
+An event: `kind` u8, 0 u8, `code` u16, `value` i32, `time_ms` u64 (since boot), little-endian.
+
+| `kind` | `code` | `value` |
+|---|---|---|
+| 1 key | scancode set 1 (`0x01`–`0x7F`), plus `0x100` for keys sent with the `0xE0` prefix | 1 pressed, 0 released |
+| 2 move | 0 x, 1 y | change in mouse units; x grows to the right, y grows downwards |
+| 3 button | 0 left, 1 right, 2 middle | 1 pressed, 0 released |
+| 4 overflow | 0 | events lost |
+
+A program waits with `notify_wait` on its bound notification, then calls `input_read` until it returns
+0. Known limit: the kernel shell moves bytes from the devices to the queue, so input waits while a
+shell command blocks (for example `run --json` waiting for its program).
+
+**Sessions.** `session <compositor> <client>...` (1 to 8 clients, all boot modules) starts the compositor
+with `display` and `input`, plus one new endpoint per client named `client1`, `client2`, ... with
+`RECEIVE`. Then it starts each client with its endpoint, named `gui`, with `SEND` and `GRANT`. Because
+each client has its own endpoint, the compositor knows who called without trusting the message.
 
 ## Process startup
 

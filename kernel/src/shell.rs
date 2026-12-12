@@ -55,6 +55,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
     Command { names: &["pair"], usage: Usage::Arg(Msg::ArgPair), help: Msg::HelpPair, run: cmd_pair, json: None },
     Command { names: &["display"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpDisplay, run: cmd_display, json: None },
+    Command { names: &["session"], usage: Usage::Arg(Msg::ArgSession), help: Msg::HelpSession, run: cmd_session, json: None },
     Command { names: &["cap"], usage: Usage::Lit("list [pid]"), help: Msg::HelpCap, run: cmd_cap, json: Some(json_cap) },
     Command { names: &["irq", "interrupts"], usage: Usage::None, help: Msg::HelpIrq, run: cmd_irq, json: Some(json_irq) },
     Command { names: &["stress"], usage: Usage::Arg(Msg::ArgSeconds), help: Msg::HelpStress, run: cmd_stress, json: Some(json_stress) },
@@ -196,7 +197,7 @@ fn read_line() -> Line {
             print!("{}", line.as_str());
         }
         shown(&line);
-        let Some(key) = arch::poll_input() else {
+        let Some(key) = crate::input::poll_console() else {
             crate::sched::wait(); // sov tills en tangent eller timern väcker oss (andra trådar kör under tiden)
             continue;
         };
@@ -1411,6 +1412,39 @@ fn cmd_display(args: &str) {
     };
     match crate::programs::start_display(program, rest) {
         Ok(p) => println!("{} {} ({})", t(Msg::RunStarted), p.id, program.name()),
+        Err(e) => run_failed(&e),
+    }
+}
+
+/// `session <compositor> <client>...`: the compositor gets the screen, the
+/// input and one endpoint per client (`client1`...); each client gets its
+/// endpoint as `gui`. At most `SESSION_MAX_CLIENTS` clients.
+fn cmd_session(args: &str) {
+    let mut names = args.split_whitespace();
+    let Some(comp) = names.next() else {
+        println!("{} session {}", t(Msg::Usage), t(Msg::ArgSession));
+        list_programs();
+        return;
+    };
+    let mut clients = alloc::vec::Vec::new();
+    for n in names {
+        let Some(c) = crate::programs::find_any(n) else {
+            cprint!(Color::Red, "{}: {}\n", t(Msg::RunUnknown), n);
+            return;
+        };
+        clients.push(c);
+    }
+    let Some(c) = crate::programs::find_any(comp) else {
+        cprint!(Color::Red, "{}: {}\n", t(Msg::RunUnknown), comp);
+        return;
+    };
+    match crate::programs::start_session(c, &clients) {
+        Ok((p, cs)) => {
+            println!("{} {} ({})", t(Msg::RunStarted), p.id, comp);
+            for q in cs {
+                println!("{} {} ({})", t(Msg::RunStarted), q.id, q.name());
+            }
+        }
         Err(e) => run_failed(&e),
     }
 }

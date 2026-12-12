@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 9;
+pub const ABI_MINOR: u64 = 10;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -50,6 +50,8 @@ pub const SYS_NOTIFY_WAIT: u64 = 20;
 pub const SYS_MEM_CREATE: u64 = 21;
 pub const SYS_MEM_MAP_OBJECT: u64 = 22;
 pub const SYS_DISPLAY_INFO: u64 = 23;
+pub const SYS_INPUT_READ: u64 = 24;
+pub const SYS_INPUT_BIND: u64 = 25;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -99,6 +101,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_MEM_CREATE => mem_create(args[0]),
         SYS_MEM_MAP_OBJECT => mem_map_object(args[0], args[1], args[2], args[3], args[4]),
         SYS_DISPLAY_INFO => display_info(args[0], args[1], args[2]),
+        SYS_INPUT_READ => input_read(args[0], args[1], args[2]),
+        SYS_INPUT_BIND => input_bind(args[0], args[1], args[2]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -485,6 +489,77 @@ fn display_info(handle: u64, buf: u64, len: u64) -> (u64, u64) {
         Ok(()) => (OK, INFO_SIZE as u64),
         Err(_) => (INVALID_ARGUMENT, 0),
     }
+}
+
+/// The input queue behind `h` (an `input` capability with `RECEIVE`).
+fn input_queue(p: &crate::process::Process, handle: u64) -> Result<crate::mm::tryarc::TryArc<crate::input::InputQueue>, u64> {
+    use crate::cap::{Object, rights};
+    let h = handle_arg(handle).map_err(|_| INVALID_HANDLE)?;
+    match p.caps().object(h, rights::RECEIVE) {
+        Ok(Object::Input(q)) => Ok(q),
+        Ok(_) => Err(CAP_DENIED),
+        Err(e) => Err(crate::ipc::cap_code(e)),
+    }
+}
+
+/// `input_read(handle, buf, max)`: take up to `max` (1 to 32) keyboard and
+/// mouse events, 16 bytes each, into `buf`; never blocks. Value: events
+/// written (0 = none waiting).
+fn input_read(handle: u64, buf: u64, max: u64) -> (u64, u64) {
+    use crate::input::{EVENT_SIZE, Event};
+    const MAX: usize = 32;
+    if max == 0 || max > MAX as u64 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let q = match input_queue(&p, handle) {
+        Ok(q) => q,
+        Err(e) => return (e, 0),
+    };
+    // Check the buffer before taking events, so none are lost to a bad
+    // pointer.
+    let bytes = max as usize * EVENT_SIZE;
+    if p.space().copy_to_user(buf, &[0u8; MAX * EVENT_SIZE][..bytes]).is_err() {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let mut events = [Event { kind: 0, code: 0, value: 0, time_ms: 0 }; MAX];
+    let n = q.read(&mut events[..max as usize]);
+    let mut out = [0u8; MAX * EVENT_SIZE];
+    for (i, e) in events[..n].iter().enumerate() {
+        out[i * EVENT_SIZE..(i + 1) * EVENT_SIZE].copy_from_slice(&e.encode());
+    }
+    match p.space().copy_to_user(buf, &out[..n * EVENT_SIZE]) {
+        Ok(()) => (OK, n as u64),
+        Err(_) => (INVALID_ARGUMENT, 0),
+    }
+}
+
+/// `input_bind(handle, notify, bits)`: raise `bits` in notification
+/// `notify` (needs `SEND`) whenever events arrive, at once if some are
+/// waiting; replaces an earlier binding. `notify` and `bits` both 0 remove
+/// it. Value: 0.
+fn input_bind(handle: u64, notify: u64, bits: u64) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    if (notify == 0) != (bits == 0) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let q = match input_queue(&p, handle) {
+        Ok(q) => q,
+        Err(e) => return (e, 0),
+    };
+    let binding = if notify == 0 {
+        None
+    } else {
+        let Ok(nh) = handle_arg(notify) else { return (INVALID_HANDLE, 0) };
+        match p.caps().object(nh, rights::SEND) {
+            Ok(Object::Notification(n)) => Some((n, bits)),
+            Ok(_) => return (CAP_DENIED, 0),
+            Err(e) => return (crate::ipc::cap_code(e), 0),
+        }
+    };
+    q.bind(binding);
+    (OK, 0)
 }
 
 /// `mem_unmap(addr, len)`: ta bort mappningarna i intervallet (sidor som

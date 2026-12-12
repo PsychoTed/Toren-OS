@@ -10,6 +10,8 @@ use core::arch::global_asm;
 pub const VEC_TIMER: u8 = 32;
 pub const VEC_KEYBOARD: u8 = 33;
 pub const VEC_COM1: u8 = 36;
+/// PS/2 mouse (IRQ 12).
+pub const VEC_MOUSE: u8 = 44;
 /// IPI: glöm mappningar ur TLB (se `smp::tlb_shootdown`).
 pub const VEC_TLB: u8 = 0xF0;
 /// IPI: a thread this core may run became ready while the core was idle
@@ -114,7 +116,8 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
                 crate::time::tick();
             }
         }
-        VEC_KEYBOARD => {
+        // The mouse shares the i8042 (and its counter) with the keyboard.
+        VEC_KEYBOARD | VEC_MOUSE => {
             count_irq(smp::IRQ_KEYBOARD);
             keyboard::irq()
         }

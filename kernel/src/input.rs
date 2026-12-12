@@ -1,0 +1,334 @@
+//! Keyboard and mouse events for the program that owns the screen (0.5;
+//! ADR-0019: the compositor gets input from the kernel and routes it to
+//! windows itself).
+//!
+//! The interrupt handlers only queue raw bytes (`arch::raw_input`). The
+//! shell's input loop drains them (`poll_console`): while nobody owns the
+//! screen the console decodes them as keys; while a program does
+//! (`display`), keyboard and mouse bytes become events in the one input
+//! queue, which that program reads through its `input` capability
+//! (`input_read`, syscall 24) and can be woken for (`input_bind`, 25). The
+//! serial console always stays with the shell. Events are raw: scancodes,
+//! not characters (keyboard layouts are the compositor's business).
+//!
+//! Known limit: the queue is filled by the shell thread, so while a shell
+//! command blocks (e.g. `run --json` waiting for a program) input waits too.
+
+use crate::cap::rights;
+use crate::ipc::Notification;
+use crate::mm::tryarc::TryArc;
+use crate::sync::Mutex;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Event kinds (stable, `docs/ABI.md`).
+pub const KIND_KEY: u8 = 1;
+pub const KIND_MOVE: u8 = 2;
+pub const KIND_BUTTON: u8 = 3;
+/// Events were lost (the queue was full): `value` = how many.
+pub const KIND_OVERFLOW: u8 = 4;
+
+/// Key codes: the set-1 scancode (`0x01..=0x7F`), plus `EXTENDED` for keys
+/// sent with the `0xE0` prefix (arrows, right Ctrl/Alt, ...).
+pub const EXTENDED: u16 = 0x100;
+/// Move codes and button codes.
+pub const AXIS_X: u16 = 0;
+pub const AXIS_Y: u16 = 1;
+pub const BUTTON_LEFT: u16 = 0;
+pub const BUTTON_RIGHT: u16 = 1;
+pub const BUTTON_MIDDLE: u16 = 2;
+
+/// One event as `input_read` writes it: 16 bytes.
+pub const EVENT_SIZE: usize = 16;
+/// Events the queue holds.
+pub const QUEUE_EVENTS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Event {
+    pub kind: u8,
+    pub code: u16,
+    /// Key/button: 1 pressed, 0 released. Move: the change in pixels-ish
+    /// mouse units (x right, y down). Overflow: events lost.
+    pub value: i32,
+    /// Milliseconds since boot.
+    pub time_ms: u64,
+}
+
+impl Event {
+    /// kind u8, 0 u8, code u16, value i32, time_ms u64 (little-endian).
+    pub fn encode(&self) -> [u8; EVENT_SIZE] {
+        let mut b = [0u8; EVENT_SIZE];
+        b[0] = self.kind;
+        b[2..4].copy_from_slice(&self.code.to_le_bytes());
+        b[4..8].copy_from_slice(&self.value.to_le_bytes());
+        b[8..16].copy_from_slice(&self.time_ms.to_le_bytes());
+        b
+    }
+}
+
+const NO_EVENT: Event = Event { kind: 0, code: 0, value: 0, time_ms: 0 };
+
+struct Inner {
+    events: [Event; QUEUE_EVENTS],
+    head: usize,
+    len: usize,
+    /// Events dropped since the last read (reported as `KIND_OVERFLOW`).
+    lost: u64,
+    /// Raised when events arrive (`input_bind`); counted as a sender.
+    notify: Option<(TryArc<Notification>, u64)>,
+    /// Decoder state: `0xE0` seen; mouse packet so far; buttons down.
+    extended: bool,
+    packet: [u8; 3],
+    have: usize,
+    buttons: u8,
+}
+
+pub struct InputQueue {
+    /// For `cap list`.
+    pub id: u64,
+    inner: Mutex<Inner>,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl InputQueue {
+    /// A new, empty queue, built in place (4 KiB of events).
+    pub fn create() -> Option<TryArc<InputQueue>> {
+        // SAFETY: both fields are written.
+        unsafe {
+            TryArc::new_init(|p: *mut InputQueue| {
+                core::ptr::addr_of_mut!((*p).id).write(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+                core::ptr::addr_of_mut!((*p).inner).write(Mutex::new(Inner {
+                    events: [NO_EVENT; QUEUE_EVENTS],
+                    head: 0,
+                    len: 0,
+                    lost: 0,
+                    notify: None,
+                    extended: false,
+                    packet: [0; 3],
+                    have: 0,
+                    buttons: 0,
+                }));
+            })
+        }
+    }
+
+    /// Take up to `out.len()` events, oldest first. A loss is reported first,
+    /// as one `KIND_OVERFLOW` event.
+    pub fn read(&self, out: &mut [Event]) -> usize {
+        let mut q = self.inner.lock();
+        let mut n = 0;
+        if q.lost > 0 && !out.is_empty() {
+            out[0] = Event { kind: KIND_OVERFLOW, code: 0, value: q.lost.min(i32::MAX as u64) as i32, time_ms: crate::time::uptime_ms() };
+            q.lost = 0;
+            n = 1;
+        }
+        while n < out.len() && q.len > 0 {
+            out[n] = q.events[q.head];
+            q.head = (q.head + 1) % QUEUE_EVENTS;
+            q.len -= 1;
+            n += 1;
+        }
+        n
+    }
+
+    /// Raise `bits` in `notify` whenever events arrive (replacing an earlier
+    /// binding; `None` removes it). Raised at once if events are waiting.
+    pub fn bind(&self, notify: Option<(TryArc<Notification>, u64)>) {
+        if let Some((n, _)) = &notify {
+            n.holder_added(rights::SEND);
+        }
+        let (old, pending) = {
+            let mut q = self.inner.lock();
+            let pending = q.len > 0 || q.lost > 0;
+            (core::mem::replace(&mut q.notify, notify.clone()), pending)
+        };
+        if let Some((n, _)) = old {
+            n.holder_gone(rights::SEND);
+        }
+        if let (Some((n, bits)), true) = (notify, pending) {
+            n.raise(bits);
+        }
+    }
+
+    /// Forget every event, the binding and the decoder state (the screen
+    /// changed owner).
+    pub fn reset(&self) {
+        let old = {
+            let mut q = self.inner.lock();
+            q.head = 0;
+            q.len = 0;
+            q.lost = 0;
+            q.extended = false;
+            q.have = 0;
+            q.buttons = 0;
+            q.notify.take()
+        };
+        if let Some((n, _)) = old {
+            n.holder_gone(rights::SEND);
+        }
+    }
+
+    /// Events waiting (self-tests).
+    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+    pub fn pending(&self) -> usize {
+        self.inner.lock().len
+    }
+
+    /// A keyboard scancode byte.
+    pub fn feed_key(&self, code: u8) {
+        let raise = {
+            let mut q = self.inner.lock();
+            if code == 0xE0 {
+                q.extended = true;
+                return;
+            }
+            let ext = core::mem::take(&mut q.extended);
+            let key = u16::from(code & 0x7F) | if ext { EXTENDED } else { 0 };
+            q.push(Event { kind: KIND_KEY, code: key, value: i32::from(code & 0x80 == 0), time_ms: crate::time::uptime_ms() })
+        };
+        if let Some((n, bits)) = raise {
+            n.raise(bits);
+        }
+    }
+
+    /// A PS/2 mouse packet byte (3-byte packets: buttons and signs, dx, dy).
+    pub fn feed_mouse(&self, byte: u8) {
+        let raise = {
+            let mut q = self.inner.lock();
+            // The first byte always has bit 3 set: resynchronise on it.
+            if q.have == 0 && byte & 0x08 == 0 {
+                return;
+            }
+            let k = q.have;
+            q.packet[k] = byte;
+            q.have += 1;
+            if q.have < 3 {
+                return;
+            }
+            q.have = 0;
+            let [b0, bx, by] = q.packet;
+            let now = crate::time::uptime_ms();
+            let mut raise = None;
+            // Overflowed packets carry no usable movement.
+            if b0 & 0xC0 == 0 {
+                let dx = i32::from(bx) - if b0 & 0x10 != 0 { 256 } else { 0 };
+                let dy = i32::from(by) - if b0 & 0x20 != 0 { 256 } else { 0 };
+                if dx != 0 {
+                    raise = q.push(Event { kind: KIND_MOVE, code: AXIS_X, value: dx, time_ms: now }).or(raise);
+                }
+                if dy != 0 {
+                    // PS/2 counts up as positive; screens count down.
+                    raise = q.push(Event { kind: KIND_MOVE, code: AXIS_Y, value: -dy, time_ms: now }).or(raise);
+                }
+            }
+            let changed = (b0 ^ q.buttons) & 0x07;
+            for (bit, code) in [(1u8, BUTTON_LEFT), (2, BUTTON_RIGHT), (4, BUTTON_MIDDLE)] {
+                if changed & bit != 0 {
+                    raise = q.push(Event { kind: KIND_BUTTON, code, value: i32::from(b0 & bit != 0), time_ms: now }).or(raise);
+                }
+            }
+            q.buttons = b0 & 0x07;
+            raise
+        };
+        if let Some((n, bits)) = raise {
+            n.raise(bits);
+        }
+    }
+}
+
+impl Inner {
+    /// Queue `e` (or count it lost); the notification to raise, if any.
+    fn push(&mut self, e: Event) -> Option<(TryArc<Notification>, u64)> {
+        if self.len == QUEUE_EVENTS {
+            self.lost += 1;
+        } else {
+            let at = (self.head + self.len) % QUEUE_EVENTS;
+            self.events[at] = e;
+            self.len += 1;
+        }
+        self.notify.clone()
+    }
+}
+
+/// The next console key. Drains the keyboard and mouse bytes first: to the
+/// screen owner's queue if a program owns the screen, else keys to the
+/// console (mouse bytes are dropped). The serial console always goes to
+/// the shell.
+pub fn poll_console() -> Option<crate::arch::Key> {
+    use crate::arch::RawInput;
+    while let Some(raw) = crate::arch::raw_input() {
+        let owner = crate::display::input_owner();
+        match (raw, owner) {
+            (RawInput::Key(c), Some(q)) => q.feed_key(c),
+            (RawInput::Mouse(b), Some(q)) => q.feed_mouse(b),
+            (RawInput::Key(c), None) => {
+                if let Some(k) = crate::arch::decode_key(c) {
+                    return Some(k);
+                }
+            }
+            (RawInput::Mouse(_), None) => {}
+        }
+    }
+    crate::arch::poll_serial_key()
+}
+
+/// Self-test: scancodes and mouse packets become the expected events
+/// (extended keys, release, signed movement with y down, button changes,
+/// resync on a bad first byte), a full queue reports the loss once, a bound
+/// notification is raised, and `reset` forgets everything.
+#[cfg(feature = "selftest")]
+pub fn test_input() -> bool {
+    let notes = crate::ipc::live_notifications();
+    let mut ok = true;
+    let mut check = |name: &str, c: bool| {
+        if !c {
+            crate::test::line(format_args!("input {}", name));
+            ok = false;
+        }
+    };
+    {
+        let Some(q) = InputQueue::create() else { return false };
+        let Some(n) = Notification::create() else { return false };
+        q.bind(Some((n.clone(), 0x8)));
+        let mut out = [NO_EVENT; 8];
+        fn ev(out: &[Event], i: usize) -> (u8, u16, i32) {
+            (out[i].kind, out[i].code, out[i].value)
+        }
+        // 'A' down, then right arrow (E0 4D) up.
+        q.feed_key(0x1E);
+        q.feed_key(0xE0);
+        q.feed_key(0xCD);
+        let got = q.read(&mut out);
+        check("keys", got == 2 && ev(&out, 0) == (KIND_KEY, 0x1E, 1) && ev(&out, 1) == (KIND_KEY, 0x4D | EXTENDED, 0));
+        check("raised", n.take_bits() == 0x8);
+        // A stray byte, then: left down, dx = -3 (sign bit), dy = +2 (up).
+        q.feed_mouse(0x00);
+        for b in [0x08 | 0x10 | 0x01, 0xFD, 0x02] {
+            q.feed_mouse(b);
+        }
+        let got = q.read(&mut out);
+        check("mouse", got == 3 && ev(&out, 0) == (KIND_MOVE, AXIS_X, -3) && ev(&out, 1) == (KIND_MOVE, AXIS_Y, -2) && ev(&out, 2) == (KIND_BUTTON, BUTTON_LEFT, 1));
+        // Left up, no movement.
+        for b in [0x08, 0x00, 0x00] {
+            q.feed_mouse(b);
+        }
+        check("release", q.read(&mut out) == 1 && ev(&out, 0) == (KIND_BUTTON, BUTTON_LEFT, 0));
+        // Overflow: QUEUE_EVENTS + 5 keys, 5 lost, reported once.
+        for _ in 0..QUEUE_EVENTS + 5 {
+            q.feed_key(0x1E);
+        }
+        check("overflow", q.read(&mut out[..1]) == 1 && ev(&out, 0) == (KIND_OVERFLOW, 0, 5) && q.pending() == QUEUE_EVENTS);
+        q.reset();
+        check("reset", q.pending() == 0 && q.read(&mut out) == 0);
+        // Unbound: no raise.
+        let _ = n.take_bits();
+        q.feed_key(0x1E);
+        check("unbound", n.take_bits() == 0);
+        // Binding with events waiting raises at once.
+        q.bind(Some((n.clone(), 0x2)));
+        check("bind_pending", n.take_bits() == 0x2);
+        q.bind(None);
+    }
+    check("leaks", crate::ipc::live_notifications() == notes);
+    ok
+}

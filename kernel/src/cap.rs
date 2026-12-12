@@ -95,6 +95,7 @@ pub enum Kind {
     Endpoint = 1,
     Notification = 2,
     Memory = 3,
+    Input = 4,
 }
 
 impl Kind {
@@ -104,6 +105,7 @@ impl Kind {
             Kind::Endpoint => "endpoint",
             Kind::Notification => "notification",
             Kind::Memory => "memory",
+            Kind::Input => "input",
         }
     }
 }
@@ -192,6 +194,7 @@ pub enum Object {
     Endpoint(TryArc<Endpoint>),
     Notification(TryArc<crate::ipc::Notification>),
     Memory(TryArc<crate::mm::memobj::MemObject>),
+    Input(TryArc<crate::input::InputQueue>),
 }
 
 impl Object {
@@ -200,6 +203,7 @@ impl Object {
             Object::Endpoint(_) => Kind::Endpoint,
             Object::Notification(_) => Kind::Notification,
             Object::Memory(_) => Kind::Memory,
+            Object::Input(_) => Kind::Input,
         }
     }
 
@@ -210,6 +214,7 @@ impl Object {
             Object::Endpoint(e) => e.id,
             Object::Notification(n) => n.id,
             Object::Memory(m) => m.id,
+            Object::Input(q) => q.id,
         }
     }
 }
@@ -348,7 +353,7 @@ impl Arena {
         match &node.object {
             Some(Object::Endpoint(e)) => e.holder_added(node.rights),
             Some(Object::Notification(n)) => n.holder_added(node.rights),
-            Some(Object::Memory(_)) | None => {}
+            Some(Object::Memory(_) | Object::Input(_)) | None => {}
         }
         let generation = self.node_mut(i).generation;
         *self.node_mut(i) = Node { generation, ..node };
@@ -449,7 +454,7 @@ impl Drop for Freed {
             Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
             Some(Object::Notification(n)) => n.holder_gone(self.rights),
             Some(Object::Memory(m)) => m.node_gone(MappingNode { node: self.node, generation: self.generation }),
-            None => {}
+            Some(Object::Input(_)) | None => {}
         }
     }
 }
@@ -1115,7 +1120,7 @@ fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
-        Object::Notification(_) | Object::Memory(_) => None,
+        Object::Notification(_) | Object::Memory(_) | Object::Input(_) => None,
     }
 }
 

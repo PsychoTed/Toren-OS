@@ -97,7 +97,18 @@ pub fn init_late(_acpi: &crate::acpi::Info) {}
 
 pub fn serial_write(_byte: u8) {}
 
-pub fn poll_input() -> Option<Key> {
+pub fn raw_input() -> Option<super::RawInput> {
+    None
+}
+
+#[cfg(feature = "selftest")]
+pub fn inject_raw_input(_raw: super::RawInput) {}
+
+pub fn decode_key(_code: u8) -> Option<Key> {
+    None
+}
+
+pub fn poll_serial_key() -> Option<Key> {
     None
 }
 

@@ -2,7 +2,7 @@
 //! Den gamla 8259-PIC:en flyttas undan och stängs av.
 
 use super::cpu::rdmsr;
-use super::irq::{VEC_COM1, VEC_KEYBOARD, VEC_SPURIOUS, VEC_TIMER};
+use super::irq::{VEC_COM1, VEC_KEYBOARD, VEC_MOUSE, VEC_SPURIOUS, VEC_TIMER};
 use super::port::{inb, outb};
 use crate::acpi;
 use crate::mm::{self, MapFlags};
@@ -257,5 +257,6 @@ pub fn init(info: &acpi::Info) {
         let me = lapic_read(LAPIC_ID) >> 24;
         route(info, 1, VEC_KEYBOARD, me);
         route(info, 4, VEC_COM1, me);
+        route(info, 12, VEC_MOUSE, me);
     }
 }
