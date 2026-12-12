@@ -73,3 +73,12 @@ A disconnected endpoint releases only its own registrations. The existing
 `pair` command still starts the server with one endpoint. Host tests exercise
 the same request dispatcher with interleaved clients, overlapping buffer and
 frame IDs, and a disconnect while another client has an outstanding outcome.
+
+Endpoint loss or a receive capability error disconnects only that client.
+Malformed requests receive a rejection. A timed-out reply does not close
+the endpoint, since the client may issue more calls. Server-wide resource
+or invariant failures are reported separately.
+
+The multi-endpoint deadline loop is a prototype (GUI-017). Before enabling
+the real compositor, the kernel needs to provide a blocking wait for endpoint
+readiness and peer closure alongside input notifications.

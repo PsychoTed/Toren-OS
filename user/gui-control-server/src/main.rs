@@ -15,9 +15,13 @@ mod buffers;
 #[cfg(any(target_os = "none", test))]
 mod compositor;
 
+#[cfg(any(target_os = "none", test))]
+mod connections;
+
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
+    use super::connections::{ConnectionStatus, receive_error, serve_connections};
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get, debug_write, rights,
@@ -49,25 +53,25 @@ mod target {
 
     fn serve(connections: &mut [Option<Connection>]) -> Result<(), Error> {
         let mut compositor = Compositor::new(DAMAGE);
-        let mut active = connections.iter().flatten().count();
         let mut storage = [0; MAX_ENCODED];
-        while active != 0 {
-            for slot in connections.iter_mut() {
-                let Some(connection) = slot else { continue };
-                // Receive at most one call per endpoint per pass. A quiet
-                // client can only block other connections for this short wait.
+        serve_connections(
+            connections,
+            &mut compositor,
+            |connection, compositor, active| {
+                // Prototype only (GUI-017): use a kernel readiness wait
+                // before enabling multiple clients in the real compositor.
                 let deadline = if active == 1 {
                     Deadline::Never
                 } else {
                     Deadline::At(clock_get()?.saturating_add(1_000_000).min(u64::MAX - 1))
                 };
-                if !receive(connection, &mut compositor, &mut storage, deadline)? {
-                    let connection = slot.take().ok_or(Error::InvalidArgument)?;
-                    compositor.disconnect(connection.client);
-                    active -= 1;
-                }
-            }
-        }
+                receive(connection, compositor, &mut storage, deadline)
+            },
+            |connection, compositor| {
+                compositor.disconnect(connection.client);
+                let _ = connection.endpoint.0.close();
+            },
+        )?;
         let _ = debug_write("gui-control-server: peer closed\n");
         Ok(())
     }
@@ -77,13 +81,11 @@ mod target {
         compositor: &mut Compositor<OwnedHandle>,
         storage: &mut [u8],
         deadline: Deadline,
-    ) -> Result<bool, Error> {
+    ) -> Result<ConnectionStatus, Error> {
         let mut request = Message::new(storage)?;
         let mut token = match connection.endpoint.recv(&mut request, deadline) {
             Ok(token) => token,
-            Err(Error::PeerDead) => return Ok(false),
-            Err(Error::TimedOut) => return Ok(true),
-            Err(error) => return Err(error),
+            Err(error) => return receive_error(error),
         };
         let decoded = ClientMessage::read_with_attachment(&request).ok();
         let mut received = [const { None }; 4];
@@ -109,7 +111,7 @@ mod target {
         if message.bytes().len() > token.capacity() {
             message.set_len(0)?;
             match token.reply(message) {
-                Ok(()) | Err(Error::PeerDead) => return Ok(true),
+                Ok(()) | Err(Error::PeerDead) => return Ok(ConnectionStatus::Keep),
                 Err(error) => return Err(error),
             }
         }
@@ -119,7 +121,7 @@ mod target {
             Err(Error::PeerDead) => {}
             Err(error) => return Err(error),
         }
-        Ok(true)
+        Ok(ConnectionStatus::Keep)
     }
 
     struct NativePixels;
