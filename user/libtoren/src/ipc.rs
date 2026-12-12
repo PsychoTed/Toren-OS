@@ -135,6 +135,13 @@ impl Endpoint {
         message.accept(&desc)
     }
 
+    /// Raise notification bits when a call is queued or the last sender
+    /// leaves. Passing None clears the binding (ABI 0.11).
+    pub fn bind(self, binding: Option<(Notification, u64)>) -> Result<(), Error> {
+        let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
+        call(26, [self.0.raw().into(), notify, bits, 0, 0, 0]).map(|_| ())
+    }
+
     pub fn recv(self, message: &mut Message<'_>, deadline: Deadline) -> Result<ReplyToken, Error> {
         if message.len != 0 || message.cap_count != 0 {
             return Err(Error::InvalidArgument);

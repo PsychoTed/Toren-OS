@@ -13,8 +13,8 @@ mod pixels;
 mod target {
     use super::pixels::{DAMAGE, PAGES, Pixels};
     use libtoren::{
-        Deadline, Endpoint, Message, clock_get, debug_write, flags, mem_create, rights,
-        startup::Startup,
+        Deadline, Endpoint, Error, Message, Notification, clock_get, debug_write, flags,
+        mem_create, rights, startup::Startup,
     };
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, MAX_ENCODED, Rejection,
@@ -23,10 +23,18 @@ mod target {
     libtoren::entry!(run);
 
     fn run(start: Startup<'_>) -> u32 {
-        let result = start
-            .capability("gui-control")
+        let session = start.capability("gui");
+        let result = session
+            .or_else(|| start.capability("gui-control"))
             .ok_or("missing endpoint")
-            .and_then(|handle| check(Endpoint(handle)));
+            .and_then(|handle| check(Endpoint(handle)))
+            .and_then(|()| {
+                if session.is_some() {
+                    wait_idle()
+                } else {
+                    Ok(())
+                }
+            });
         match result {
             Ok(()) => {
                 let _ = debug_write("gui-control: OK\n");
@@ -38,6 +46,18 @@ mod target {
                 let _ = debug_write("\n");
                 1
             }
+        }
+    }
+
+    fn wait_idle() -> Result<(), &'static str> {
+        let idle = Notification::create().map_err(|_| "create idle notification")?;
+        let deadline = clock_get()
+            .map_err(|_| "idle clock")?
+            .saturating_add(5_000_000_000);
+        let _ = debug_write("gui-control: idle\n");
+        match Notification(idle.handle()).wait(Deadline::At(deadline)) {
+            Err(Error::TimedOut) => Ok(()),
+            _ => Err("idle wait"),
         }
     }
 
