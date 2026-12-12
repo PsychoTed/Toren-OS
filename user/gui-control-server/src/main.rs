@@ -28,7 +28,7 @@ mod target {
         ConnectionStatus, INPUT_READY, SessionError, endpoint_bit, finish_reply, receive_error,
         serve_connections,
     };
-    use super::input::{Keyboard, Update};
+    use super::input::{Keyboard, Update, drain_batch};
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
@@ -139,7 +139,7 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
-                    require_input(handle, drain_input(handle, &mut keyboard))?;
+                    require_input(handle, drain_input(handle, &mut keyboard, notification))?;
                 }
                 Ok(bits & !INPUT_READY)
             },
@@ -211,34 +211,32 @@ mod target {
     }
 
     fn require_input(handle: Handle, result: Result<(), Error>) -> Result<(), SessionError> {
-        if result.is_err() {
+        result.map_err(|_| {
             if input_bind(handle, None).is_err() {
                 let _ = debug_write("gui-control-server: input unbind failed\n");
             }
             // Process exit revokes the display and input capabilities and
             // resets the queue even when the explicit unbind cannot succeed.
-            return Err(SessionError::Input);
-        }
-        Ok(())
+            SessionError::Input
+        })
     }
 
-    fn drain_input(input: Handle, keyboard: &mut Keyboard) -> Result<(), Error> {
-        let mut events = [[0; 16]; 32];
-        loop {
-            let count = input_read(input, &mut events)?;
-            if count == 0 {
-                let recovered = keyboard.drained();
-                #[cfg(feature = "test-trace")]
-                if recovered {
-                    let _ = debug_write("gui-control-server: input resynchronized\n");
-                }
-                let _ = recovered;
-                return Ok(());
-            }
-            for event in &events[..count] {
-                match keyboard.update(event) {
+    fn drain_input(
+        input: Handle,
+        keyboard: &mut Keyboard,
+        notification: Notification,
+    ) -> Result<(), Error> {
+        drain_batch(
+            keyboard,
+            |events| input_read(input, events),
+            |update| {
+                match update {
                     Update::Overflow => {
                         let _ = debug_write("gui-control-server: input overflow; keys released\n");
+                    }
+                    Update::Resynchronized => {
+                        #[cfg(feature = "test-trace")]
+                        let _ = debug_write("gui-control-server: input resynchronized\n");
                     }
                     #[cfg(feature = "test-trace")]
                     Update::InjectFailure => return Err(Error::CapDenied),
@@ -248,8 +246,11 @@ mod target {
                     }
                     Update::Ignored => {}
                 }
-            }
-        }
+                Ok(())
+            },
+            // Carry work into the next pass even with no new kernel events.
+            || notification.signal(INPUT_READY),
+        )
     }
 
     struct NativePixels;
