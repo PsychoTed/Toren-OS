@@ -30,7 +30,6 @@ pub const TESTS: &[Test] = &[
     Test { id: "heap", name: Msg::TestHeap, run: test_heap },
     Test { id: "heap_grow_fault", name: Msg::TestHeapGrowFault, run: test_heap_grow_fault },
     Test { id: "spawn_oom", name: Msg::TestSpawnOom, run: test_spawn_oom },
-    Test { id: "jit", name: Msg::TestJit, run: test_jit },
     Test { id: "wx_refuse", name: Msg::TestRefuse, run: test_refuse },
     Test { id: "sections", name: Msg::TestSections, run: test_sections },
     Test { id: "wx_audit", name: Msg::TestWx, run: test_audit },
@@ -43,8 +42,6 @@ pub const TESTS: &[Test] = &[
     Test { id: "sleep_contract", name: Msg::TestSleep, run: test_sleep },
     Test { id: "cpu_index", name: Msg::TestCpuIndex, run: test_cpu_index },
     Test { id: "cpu_info", name: Msg::TestCpuInfo, run: test_cpu_info },
-    Test { id: "jit_limits", name: Msg::TestJitLimits, run: test_jit_limits },
-    Test { id: "jit_ownership", name: Msg::TestJitOwnership, run: test_jit_ownership },
     Test { id: "map_phys", name: Msg::TestMapPhys, run: test_map_phys },
     Test { id: "address_space", name: Msg::TestAddressSpace, run: test_address_space },
     Test { id: "address_space_smp", name: Msg::TestAddressSpaceSmp, run: test_address_space_smp },
@@ -157,26 +154,6 @@ fn test_heap() -> bool {
     sum_ok && size_after > size_before && s == "hi-42" && text == "Toren OS" && wiped
 }
 
-#[cfg(feature = "selftest")]
-fn test_jit() -> bool {
-    let Some(mut block) = crate::mm::jit::alloc(1) else { return false };
-    // x86_64: mov eax, 42 ; ret
-    #[cfg(target_arch = "x86_64")]
-    let code: &[u8] = &[0xB8, 42, 0, 0, 0, 0xC3];
-    #[cfg(not(target_arch = "x86_64"))]
-    let code: &[u8] = &[];
-    if block.write(0, code).is_err() {
-        crate::mm::jit::free(block);
-        return false;
-    }
-    let rights_ok = arch::paging::page_rights(block.rw_addr()) == Some((true, false))
-        && arch::paging::page_rights(block.rx_ptr() as u64) == Some((false, true));
-    let f: extern "C" fn() -> u32 = unsafe { core::mem::transmute(block.rx_ptr()) };
-    let ran = f() == 42;
-    crate::mm::jit::free(block);
-    rights_ok && ran
-}
-
 /// Kärnkodens fysiska sidor får inte vara skrivbara via HHDM (fysisk W^X).
 #[cfg(feature = "selftest")]
 fn test_hhdm_readonly() -> bool {
@@ -186,25 +163,32 @@ fn test_hhdm_readonly() -> bool {
     matches!(arch::paging::page_rights(alias), Some((false, false)) | None)
 }
 
-/// Granskningen ska upptäcka en avsiktlig dubbelmappning, och den ska vara
-/// borta när JIT-blocket frigjorts.
 #[cfg(feature = "selftest")]
 fn test_alias_detection() -> bool {
-    let Some(block) = crate::mm::jit::alloc(1) else { return false };
-    let during = arch::paging::audit();
-    crate::mm::jit::free(block);
-    let after = arch::paging::audit();
-    during.jit_aliases > 0 && during.physical_wx == 0 && after.jit_aliases == 0 && after.ok()
+    #[cfg(target_arch = "x86_64")]
+    return arch::paging::test_alias_detection();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 #[cfg(feature = "selftest")]
 fn test_refuse() -> bool {
-    use crate::mm::{MapError, MapFlags, frame, slot_base};
+    use crate::mm::{MapError, MapFlags, TEST_MAPPING_BASE, frame};
     let Some(p) = frame::alloc() else { return false };
     let wx = MapFlags { write: true, exec: true, ..MapFlags::READ };
-    let r = arch::paging::map(slot_base(crate::mm::SLOT_JIT_RW) - 0x1000, p.phys(), 4096, wx);
+    let refused = |flags, expected: fn(MapError) -> bool| {
+        match arch::paging::map(TEST_MAPPING_BASE, p.phys(), 4096, flags) {
+            Err(error) => expected(error),
+            Ok(()) => {
+                assert_eq!(arch::paging::unmap(TEST_MAPPING_BASE), Some(p.phys()));
+                false
+            }
+        }
+    };
+    let ok = refused(wx, |e| matches!(e, MapError::WriteAndExecute))
+        & refused(MapFlags::RX, |e| matches!(e, MapError::InvalidFlags));
     frame::free_block(p);
-    matches!(r, Err(MapError::WriteAndExecute))
+    ok
 }
 
 static TEST_DATA: crate::sync::Mutex<u32> = crate::sync::Mutex::new(7);
@@ -409,82 +393,6 @@ fn test_cpu_info() -> bool {
         && cpu::info(me) == before
         && cpu::register(CpuInfo::new(crate::sync::MAX_CPUS as u32, 0)) == Err(RegisterError::OutOfRange)
         && cpu::register(CpuInfo::new(u32::MAX, 0)) == Err(RegisterError::OutOfRange)
-}
-
-/// JIT-blockens gränser (DOS-013): 0 sidor och för stora block vägras,
-/// beräkningen av adressutrymmet svämmar inte över och stannar inom området,
-/// och ett vägrat försök tar inget adressutrymme. (Att ett försök som
-/// misslyckas på minnesbrist lämnar tillbaka sitt utrymme testas inte: det
-/// går inte att framkalla utan felinjektion i sidallokatorn.)
-#[cfg(feature = "selftest")]
-fn test_jit_limits() -> bool {
-    use crate::mm::{PAGE_SIZE, jit};
-    let sizes = jit::span(0).is_none()
-        && jit::span(jit::MAX_PAGES + 1).is_none()
-        && jit::span(u64::MAX).is_none()
-        && jit::span(1) == Some(2 * PAGE_SIZE);
-    let max = jit::span(jit::MAX_PAGES).unwrap_or(0);
-    let range = jit::reserve(0, max) == Some(max)
-        && jit::reserve(jit::REGION_END - max, max) == Some(jit::REGION_END)
-        && jit::reserve(jit::REGION_END - max + PAGE_SIZE, max).is_none()
-        && jit::reserve(u64::MAX - PAGE_SIZE, max).is_none();
-    let refused = jit::alloc(0).is_none() && jit::alloc(u64::MAX).is_none();
-    // Skrivningar utanför blocket vägras, även när offset + längd svämmar över.
-    let writes = match jit::alloc(1) {
-        Some(mut b) => {
-            let page = PAGE_SIZE as usize;
-            let ok = b.len() == page
-                && b.write(page - 1, &[0xC3]).is_ok()
-                && b.write(page, &[0xC3]).is_err()
-                && b.write(page - 1, &[0xC3, 0xC3]).is_err()
-                && b.write(usize::MAX, &[0xC3]).is_err();
-            jit::free(b);
-            ok
-        }
-        None => false,
-    };
-    // Ett vägrat försök tar inget adressutrymme: nästa block hamnar direkt
-    // efter det förra (ett block om 1 sida + skyddssida).
-    let Some(a) = jit::alloc(1) else { return false };
-    let a_rw = a.rw_addr();
-    jit::free(a);
-    let _ = jit::alloc(0);
-    let _ = jit::alloc(jit::MAX_PAGES + 1);
-    let Some(c) = jit::alloc(1) else { return false };
-    let next_ok = c.rw_addr() == a_rw + 2 * PAGE_SIZE;
-    jit::free(c);
-    sizes && range && refused && writes && next_ok
-}
-
-/// JIT-blockets ägarskap (DOS-016): att förfalska eller kopiera ett block
-/// testas vid kompilering (`tests/compile_fail.sh`). Här: att släppa blocket
-/// lämnar tillbaka exakt dess sidor, tar bort båda vyerna och lämnar inga
-/// alias kvar.
-#[cfg(feature = "selftest")]
-fn test_jit_ownership() -> bool {
-    use crate::mm::{PAGE_SIZE, frame, jit};
-    // Ett block kan behöva nya sidtabeller (blocken läggs efter varandra från
-    // en slumpad start, och korsar ibland en 2 MiB-gräns). Tabellerna frigörs
-    // aldrig och räknas för sig.
-    let tables = || arch::paging::stats().0;
-    let (_, free_before) = frame::stats();
-    let tables_before = tables();
-    let Some(b) = jit::alloc(4) else { return false };
-    let new_tables = tables() - tables_before;
-    let (_, free_during) = frame::stats();
-    let (rw, rx) = (b.rw_addr(), b.rx_ptr() as u64);
-    let mapped = (0..4).all(|i| {
-        arch::paging::page_rights(rw + i * PAGE_SIZE) == Some((true, false))
-            && arch::paging::page_rights(rx + i * PAGE_SIZE) == Some((false, true))
-    });
-    let len_ok = b.len() == 4 * PAGE_SIZE as usize;
-    drop(b);
-    let (_, free_after) = frame::stats();
-    let gone = (0..4).all(|i| {
-        arch::paging::translate(rw + i * PAGE_SIZE).is_none() && arch::paging::translate(rx + i * PAGE_SIZE).is_none()
-    });
-    mapped && len_ok && gone && free_during + 4 + new_tables == free_before && free_after + new_tables == free_before
-        && arch::paging::audit().jit_aliases == 0
 }
 
 /// `map_phys` (DOS-017): fel returneras, befintliga mappningar kontrolleras
@@ -1355,7 +1263,7 @@ fn test_spawn_smp() -> bool {
 /// Med en kärna finns inget att testa (godkänt).
 #[cfg(feature = "selftest")]
 fn test_tlb() -> bool {
-    use crate::mm::{MapFlags, frame, phys_to_virt, slot_base};
+    use crate::mm::{MapFlags, frame, phys_to_virt};
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static FIRST: AtomicU64 = AtomicU64::new(0);
     static SECOND: AtomicU64 = AtomicU64::new(0);
@@ -1373,9 +1281,7 @@ fn test_tlb() -> bool {
         *(phys_to_virt(p1) as *mut u64) = 0x1111;
         *(phys_to_virt(p2) as *mut u64) = 0x2222;
     }
-    // En adress i JIT-platsen ovanför JIT-området (`mm::jit::REGION_END`),
-    // som inget annat använder.
-    let va = slot_base(crate::mm::SLOT_JIT_RW) + (256 << 30);
+    let va = crate::mm::TEST_MAPPING_BASE;
     VA.store(va, Ordering::SeqCst);
     let threads_before = crate::sched::list().len();
     let mut ok = arch::paging::map(va, p1, 4096, MapFlags::READ).is_ok();
@@ -1415,7 +1321,7 @@ fn test_tlb() -> bool {
 /// en buffert på 1 (görs om tills den räcker) ska ge samma svar som vanligt.
 #[cfg(feature = "selftest")]
 fn test_paging_smp() -> bool {
-    use crate::mm::{MapFlags, PAGE_SIZE, frame, slot_base};
+    use crate::mm::{MapFlags, PAGE_SIZE, frame};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     const MAX: usize = crate::sync::MAX_CPUS;
     static PHYS: [AtomicU64; MAX] = [const { AtomicU64::new(0) }; MAX];
@@ -1431,8 +1337,7 @@ fn test_paging_smp() -> bool {
     // Varje `unmap` väntar på alla andra kärnor (TLB-shootdown), så arbetet
     // växer med kärnantalet i kvadrat: färre varv per kärna när de är många.
     let iter = (800 / cpus).clamp(25, 200);
-    // Ovanför JIT-området och tlb_shootdown-testets adress (se test_tlb).
-    let base = slot_base(crate::mm::SLOT_JIT_RW) + (257 << 30);
+    let base = crate::mm::TEST_MAPPING_BASE + (1 << 30);
     let mut blocks = alloc::vec::Vec::new();
     for (cpu, phys) in PHYS.iter().enumerate().take(cpus) {
         let Some(b) = frame::alloc() else { return false };
@@ -1821,7 +1726,7 @@ pub fn trigger(crash: Crash) {
         Crash::TlbTimeout => {
             // Kärna 1 stänger av avbrotten och svarar aldrig; sedan avmappas en
             // sida här. Shootdownen ska ge upp med ett kontrollerat stopp.
-            use crate::mm::{MapFlags, frame, slot_base};
+            use crate::mm::{MapFlags, frame};
             use core::sync::atomic::Ordering;
             let _ = crate::sched::spawn_on(1, "deaf", || {
                 // Avsiktligt: avbrott av för gott på den här kärnan, utan
@@ -1836,7 +1741,7 @@ pub fn trigger(crash: Crash) {
             while PANIC_SMP_COUNTER.load(Ordering::SeqCst) == 0 && crate::time::ticks() < deadline {
                 crate::sched::yield_now();
             }
-            let va = slot_base(crate::mm::SLOT_JIT_RW) + (256 << 30) + 0x10_0000;
+            let va = crate::mm::TEST_MAPPING_BASE + 0x10_0000;
             if let Some(page) = frame::alloc() {
                 let phys = page.into_raw();
                 if arch::paging::map(va, phys, 4096, MapFlags::READ).is_ok() {

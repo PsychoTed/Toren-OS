@@ -29,12 +29,12 @@ Concretely:
 
 1. The kernel's physical image (`EXECUTABLE_AND_MODULES` in the memory map) is mirrored **read-only** in HHDM.
    The kernel writes its data via its normal addresses, never via HHDM.
-2. `audit()` checks both levels: virtual violations, physical violations (each writable mapping is compared
-   against all executable physical pages) and JIT aliases, which are counted separately.
-3. The kernel's JIT mechanism (`mm::jit`) exists to test what is later given to programs. In the kernel
-   it is used only by `selftest`, which frees the block immediately. Outside the self-test, JIT aliases shall be 0.
-4. True RWX memory for older programs (certain Wine programs, old JITs) is still an explicit,
-   visible capability per program, never default. That applies only to user mode.
+2. `audit()` checks both virtual and physical violations. Every writable kernel mapping is
+   compared with the executable physical ranges, including aliases.
+3. Runtime kernel mappings are non-executable. The kernel self-test verifies that an
+   executable alias of writable memory is counted as a violation.
+4. Any user-mode JIT exception requires an explicit capability. The current user ABI
+   exposes no JIT operation or grant.
 
 ## Alternatives considered
 

@@ -128,9 +128,6 @@ pub fn random_u64() -> u64 {
     cpu::random_u64()
 }
 
-/// x86 håller instruktionscachen synkad själv.
-pub fn sync_icache(_addr: u64, _len: usize) {}
-
 pub fn read_fault_address() -> u64 {
     idt::read_cr2()
 }

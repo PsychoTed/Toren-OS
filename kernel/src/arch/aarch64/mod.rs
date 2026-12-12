@@ -186,11 +186,6 @@ pub fn random_u64() -> u64 {
     0
 }
 
-/// ARM kräver att instruktionscachen synkas efter att kod skrivits (för JIT).
-pub fn sync_icache(_addr: u64, _len: usize) {
-    // TODO: dc cvau + dsb ish + ic ivau + dsb ish + isb per cachelinje
-}
-
 pub fn read_fault_address() -> u64 {
     0
 }

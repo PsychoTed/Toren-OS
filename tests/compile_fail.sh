@@ -6,9 +6,7 @@
 # and requires it to fail with exactly the expected error code, in that very
 # module. A case that compiles, or fails for any other reason, fails.
 #
-# Cases: a JitBlock cannot be forged, have its fields read, be copied or be
-# sent to another thread (DOS-016), nor be shared between threads or written
-# through a shared reference or while another reference is alive (DOS-026).
+# The removed kernel JIT module cannot be used.
 # The context switch's interrupt state cannot be read, restored or reset
 # without `unsafe`, cannot be created or copied, and the old safe path is
 # gone (DOS-019). No arbitrary range can be added as free memory, and
@@ -29,15 +27,8 @@ export CARGO_TARGET_DIR="$PWD/build/compile-fail-target"
 # The first case is a control: allowed use must compile, otherwise the
 # other cases prove nothing.
 CASES='
-jit_allowed|-|let mut b = crate::mm::jit::alloc(1).unwrap(); let _ = (b.len(), b.rw_addr(), b.rx_ptr()); let _ = b.write(0, &[0xC3]); crate::mm::jit::free(b);
-jit_forge|E0451|let _b = crate::mm::jit::JitBlock { rw: 0, rx: 0, len: 4096, _not_send: core::marker::PhantomData };
-jit_read_field|E0616|let b = crate::mm::jit::alloc(1).unwrap(); let _p = b.rw;
-jit_set_len|E0616|let mut b = crate::mm::jit::alloc(1).unwrap(); b.len = 1 << 30;
-jit_clone|E0599|let b = crate::mm::jit::alloc(1).unwrap(); let _c = b.clone();
-jit_send|E0277|fn send<T: Send>(_: T) {} send(crate::mm::jit::alloc(1).unwrap());
-jit_sync|E0277|fn sync<T: Sync>(_: &T) {} sync(&crate::mm::jit::alloc(1).unwrap());
-jit_write_shared|E0596|let b = crate::mm::jit::alloc(1).unwrap(); let r = &b; let _ = r.write(0, &[0xC3]);
-jit_write_aliased|E0502|let mut b = crate::mm::jit::alloc(1).unwrap(); let r = &b; let _ = b.write(0, &[0xC3]); let _ = r.len();
+audit_allowed|-|let _ = crate::arch::paging::audit();
+kernel_jit_removed|E0433|let _ = crate::mm::jit::alloc(1);
 irq_restore_safe|E0133|let s = unsafe { crate::sync::save_for_switch() }; crate::sync::restore_after_switch(s);
 irq_reset_safe|E0133|crate::sync::reset_for_new_thread();
 irq_save_safe|E0133|let _s = crate::sync::save_for_switch();
