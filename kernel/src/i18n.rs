@@ -247,6 +247,7 @@ messages! {
     TestMemRevoke { en: "Memory revocation: readers see zeros, writers lose the pages, notification and event", sv: "Återkallat minne: läsare ser nollor, skrivare förlorar sidorna, notifiering och händelse" }
     TestDisplay { en: "Screen capability: write-combining mapping of the real pixels, one owner, console back after", sv: "Skärmkapabilitet: write-combining-mappning av riktiga pixlar, en ägare, konsolen tillbaka efteråt" }
     TestInput { en: "Input events: scancodes and mouse packets decoded, overflow reported, notification raised", sv: "Indatahändelser: scancodes och muspaket avkodas, överflöd rapporteras, notifiering höjs" }
+    TestEndpointBind { en: "Endpoints bound to one notification: calls and disconnects wake a server with many clients", sv: "Endpoints kopplade till en notifiering: anrop och frånkopplingar väcker en server med många klienter" }
     TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }
     TestMapPhys { en: "map_phys: errors, attribute checks, rollback", sv: "map_phys: fel, kontroll av egenskaper, återställning" }
     TestSpawnSmp { en: "Threads created and ended on all cores at once", sv: "Trådar skapas och avslutas på alla kärnor samtidigt" }

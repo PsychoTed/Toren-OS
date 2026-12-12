@@ -94,11 +94,16 @@ pub struct Queue {
     /// Threads blocked in `recv` (woken all at once; they re-check).
     receivers: [u64; QUEUE],
     waiting: usize,
+    /// Raised when a call is queued or the last sender goes
+    /// (`endpoint_bind`, GUI-017): a server with many endpoints waits on
+    /// one notification instead of polling each. Counted as a sender of
+    /// the notification.
+    pub(crate) bound: Option<(TryArc<Notification>, u64)>,
 }
 
 impl Queue {
     pub const fn new() -> Queue {
-        Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0 }
+        Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0, bound: None }
     }
 
     fn push(&mut self, c: TryArc<Call>) -> Result<(), TryArc<Call>> {
@@ -177,7 +182,36 @@ pub fn receivers_gone(e: &Endpoint) {
 /// Wake waiting receivers: no sender is left (they get `PEER_DEAD` once the
 /// queue is empty).
 pub fn senders_gone(e: &Endpoint) {
-    e.queue.lock().wake_receivers();
+    let bound = {
+        let mut q = e.queue.lock();
+        q.wake_receivers();
+        q.bound.clone()
+    };
+    if let Some((n, bits)) = bound {
+        n.raise(bits);
+    }
+}
+
+/// `endpoint_bind`: raise `bits` in `notify` whenever a call is queued on
+/// the endpoint `h` (needs `RECEIVE`) or its last sender goes, at once if
+/// calls are waiting; replaces an earlier binding; `None` removes it.
+pub fn bind_endpoint(t: &Table, h: u32, notify: Option<(TryArc<Notification>, u64)>) -> Result<(), u64> {
+    let (ep, _) = endpoint(t, h, rights::RECEIVE)?;
+    if let Some((n, _)) = &notify {
+        n.holder_added(rights::SEND);
+    }
+    let (old, now) = {
+        let mut q = ep.queue.lock();
+        let now = q.len > 0 || ep.senders() == 0;
+        (core::mem::replace(&mut q.bound, notify.clone()), now)
+    };
+    if let Some((n, _)) = old {
+        n.holder_gone(rights::SEND);
+    }
+    if let (Some((n, bits)), true) = (notify, now) {
+        n.raise(bits);
+    }
+    Ok(())
 }
 
 /// Calls a process has received and not answered yet, by token.
@@ -309,7 +343,7 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         .map_err(|_| code::NO_MEMORY)?;
     let mut msg = Message::new(data);
     msg.caps = t.detach(send).map_err(cap_code)?;
-    {
+    let bound = {
         let mut q = ep.queue.lock();
         // Checked under the queue lock: `receivers_gone` drains after the
         // count reached 0, so a call queued here is always seen.
@@ -333,6 +367,10 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
             return Err(code::NO_MEMORY);
         }
         q.wake_receivers();
+        q.bound.clone()
+    };
+    if let Some((n, bits)) = bound {
+        n.raise(bits);
     }
     // A receiver was waiting: "do not wait" applied to the hand-over only.
     let deadline = if deadline.now { Deadline { until: u64::MAX, now: false } } else { deadline };
@@ -922,4 +960,56 @@ fn spawn_caller(tc: &TryArc<Table>, c: u32, data: &'static [u8], cap: Option<u32
         let r = call(&tc, c, data.to_vec(), caps, 64, deadline, &|| false);
         ABANDONED.store(r.err().unwrap_or(0) == expect, Ordering::Release);
     })
+}
+
+/// Self-test (GUI-017): two endpoints bound to one notification (bits 1
+/// and 2). A call on the second raises bit 2, and the server then takes it
+/// without waiting; the last sender of the first going raises bit 1;
+/// binding while calls wait raises at once; unbinding stops the raises;
+/// nothing leaks.
+#[cfg(feature = "selftest")]
+pub fn test_endpoint_bind() -> bool {
+    use rights::*;
+    let threads = crate::sched::list().len();
+    let base = (cap::live_nodes(), cap::live_endpoints(), live_notifications());
+    let never = || false;
+    let mut ok = true;
+    let mut check = |what: &str, good: bool| {
+        if !good {
+            crate::test::line(format_args!("endpoint_bind fail={}", what));
+            ok = false;
+        }
+    };
+    {
+        let (Ok(ts), Ok(tc)) = (Table::new(), Table::new()) else { return false };
+        let Ok(tc) = TryArc::new(tc) else { return false };
+        let Ok(pending) = TryArc::new(Pending::new()) else { return false };
+        let (Some(ep1), Some(ep2), Some(n)) = (Endpoint::create(), Endpoint::create(), Notification::create()) else { return false };
+        let Ok(r1) = ts.insert_root(Object::Endpoint(ep1.clone()), RECEIVE, 0) else { return false };
+        let Ok(r2) = ts.insert_root(Object::Endpoint(ep2.clone()), RECEIVE, 0) else { return false };
+        let (Ok(s1), Ok(s2)) = (tc.insert_root(Object::Endpoint(ep1), SEND, 0), tc.insert_root(Object::Endpoint(ep2), SEND, 0)) else { return false };
+        let Ok(nh) = ts.insert_root(Object::Notification(n.clone()), SEND | RECEIVE, 0) else { return false };
+        check("rights", bind_endpoint(&tc, s1, Some((n.clone(), 1))) == Err(code::CAP_DENIED));
+        check("bind", bind_endpoint(&ts, r1, Some((n.clone(), 1))).is_ok() && bind_endpoint(&ts, r2, Some((n.clone(), 2))).is_ok());
+        check("quiet", n.take_bits() == 0);
+        // A client calls on the second endpoint.
+        let tcc = tc.clone();
+        let r = crate::sched::spawn("bind-caller", move || {
+            let _ = call(&tcc, s2, alloc::vec![7], &[], 8, after_ms(5000), &|| false);
+        });
+        check("spawn", r.is_ok());
+        check("raised", wait(&ts, nh, after_ms(5000), &never) == Ok(2));
+        match recv(&ts, &pending, r2, 8, Deadline::from_ns(0), &never) {
+            Ok(m) => check("recv", m.data == [7] && reply(&ts, &pending, m.token, Vec::new(), &[]).is_ok()),
+            Err(_) => check("recv", false),
+        }
+        check("caller_done", crate::sched::wait_threads(threads, 5000));
+        // The first endpoint's only sender goes: bit 1.
+        check("disconnect", tc.close(s1).is_ok() && n.take_bits() == 1);
+        // Binding again with nobody left raises at once; unbinding is quiet.
+        check("bind_now", bind_endpoint(&ts, r1, Some((n.clone(), 4))).is_ok() && n.take_bits() == 4);
+        check("unbind", bind_endpoint(&ts, r2, None).is_ok() && tc.close(s2).is_ok() && n.take_bits() == 0);
+    }
+    check("leaks", (cap::live_nodes(), cap::live_endpoints(), live_notifications()) == base);
+    ok
 }
