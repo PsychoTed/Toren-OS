@@ -298,9 +298,9 @@ extern "C" fn ap_main() -> ! {
     let ist = core::array::from_fn(|k| AP_ARGS[index].ist[k].load(Ordering::Relaxed));
     gdt::init_ap(index, ist);
     idt::load();
+    cpu::enable_protections();
     super::user::init_cpu();
     LEFT_BOOTLOADER.fetch_add(1, Ordering::Release);
-    cpu::enable_protections();
     apic::init_ap();
     PERCPU[index].online.store(true, Ordering::Release);
     ONLINE.fetch_add(1, Ordering::AcqRel);

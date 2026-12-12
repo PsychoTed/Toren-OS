@@ -388,11 +388,34 @@ fn test_cpu_info() -> bool {
     let before = cpu::info(me);
     let mut other = CpuInfo::new(me as u32, u64::MAX);
     other.capacity = 1;
+    #[cfg(target_arch = "x86_64")]
+    if !control_register_pins_on_all_cpus() {
+        return false;
+    }
     !ids.is_empty()
         && cpu::register(other) == Err(RegisterError::AlreadyRegistered)
         && cpu::info(me) == before
         && cpu::register(CpuInfo::new(crate::sync::MAX_CPUS as u32, 0)) == Err(RegisterError::OutOfRange)
         && cpu::register(CpuInfo::new(u32::MAX, 0)) == Err(RegisterError::OutOfRange)
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+fn control_register_pins_on_all_cpus() -> bool {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    static PASSED: AtomicUsize = AtomicUsize::new(0);
+
+    PASSED.store(0, Ordering::Relaxed);
+    let before = crate::sched::list().len();
+    let mut started = true;
+    for (cpu, _) in arch::smp::cpus() {
+        started &= crate::sched::spawn_on(cpu, "cr-pins", move || {
+            if arch::cpu_index() == cpu && arch::cpu::test_control_register_pins() {
+                PASSED.fetch_add(1, Ordering::Release);
+            }
+        }).is_ok();
+    }
+    let settled = crate::sched::wait_threads(before, 3000);
+    started && settled && PASSED.load(Ordering::Acquire) == arch::smp::online_count()
 }
 
 /// `map_phys` (DOS-017): fel returneras, befintliga mappningar kontrolleras

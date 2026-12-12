@@ -6,7 +6,7 @@ pub use apic::timer_calibration;
 pub use apic::{set_test_source, test_cpuid_reference, test_timer_consensus};
 mod cmos;
 pub mod context;
-mod cpu;
+pub(crate) mod cpu;
 pub mod gdt;
 pub mod idt;
 mod irq;
