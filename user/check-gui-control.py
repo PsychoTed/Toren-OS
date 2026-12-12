@@ -93,6 +93,7 @@ def check_guest(args, idle, monitor, input_failure):
         second_sample_sent = False
         input_after = None
         recovery_after = None
+        recovered_input_after = None
         def send(command):
             qemu.stdin.write(command + b"\r")
             qemu.stdin.flush()
@@ -147,7 +148,14 @@ def check_guest(args, idle, monitor, input_failure):
                             print(f"Idle compositor: {metric} over at least one second "
                                   "with two blocked clients")
                             if args.test_trace:
-                                inject_key(monitor, "f12" if input_failure else "a")
+                                inject_key(monitor, "f12" if input_failure else "f11")
+                if (args.test_trace and not input_failure and input_after is not None
+                        and recovered_input_after is None):
+                    after_overflow = transcript[input_after:]
+                    if (b"gui-control-server: input overflow; keys released" in after_overflow
+                            and b"gui-control-server: input resynchronized" in after_overflow):
+                        recovered_input_after = len(transcript)
+                        inject_key(monitor, "a")
                 if input_failure and input_after is not None:
                     after_input = transcript[input_after:]
                     if b"gui-control-server: input unbind failed" in after_input:
@@ -170,7 +178,8 @@ def check_guest(args, idle, monitor, input_failure):
                         return True
                     return input_after is not None and (
                         not args.test_trace
-                        or b"gui-control-server: input key" in transcript[input_after:]
+                        or (recovered_input_after is not None
+                            and b"gui-control-server: input key" in transcript[recovered_input_after:])
                     )
             return False
         finally:
