@@ -28,7 +28,9 @@
 //! capabilities are dropped only after these locks are released (closing a
 //! capability can lock an endpoint).
 
-use crate::cap::{self, CapError, Detached, Endpoint, MAX_TRANSFER, Object, Table, rights};
+#[cfg(feature = "selftest")]
+use crate::cap;
+use crate::cap::{CapError, Detached, Endpoint, MAX_TRANSFER, Object, Table, rights};
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
 use alloc::vec::Vec;
@@ -196,7 +198,9 @@ pub fn senders_gone(e: &Endpoint) {
 /// the endpoint `h` (needs `RECEIVE`) or its last sender goes, at once if
 /// calls are waiting; replaces an earlier binding; `None` removes it.
 pub fn bind_endpoint(t: &Table, h: u32, notify: Option<(TryArc<Notification>, u64)>) -> Result<(), u64> {
-    let (ep, _) = endpoint(t, h, rights::RECEIVE)?;
+    let Object::Endpoint(ep) = t.object(h, rights::RECEIVE).map_err(cap_code)? else {
+        return Err(code::CAP_DENIED);
+    };
     if let Some((n, _)) = &notify {
         n.holder_added(rights::SEND);
     }
@@ -278,15 +282,6 @@ fn fail(c: &Call, status: u64) {
     }
 }
 
-fn endpoint(t: &Table, h: u32, need: u32) -> Result<(TryArc<Endpoint>, bool), u64> {
-    let info = t.info(h).map_err(cap_code)?;
-    match t.object(h, need).map_err(cap_code)? {
-        Object::Endpoint(e) => Ok((e, info.flags & cap::flags::ONCE != 0)),
-        // Not an endpoint: this capability does not allow IPC.
-        _ => Err(code::CAP_DENIED),
-    }
-}
-
 /// When a wait ends.
 #[derive(Clone, Copy)]
 pub struct Deadline {
@@ -333,7 +328,7 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         return Err(code::INVALID_ARGUMENT);
     }
     let need = if send.is_empty() { rights::SEND } else { rights::SEND | rights::GRANT };
-    let (ep, once) = endpoint(t, h, need)?;
+    let (ep, _once) = t.use_endpoint(h, need).map_err(cap_code)?;
     if ep.receivers() == 0 {
         return Err(code::PEER_DEAD);
     }
@@ -392,9 +387,6 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         crate::sched::block(deadline.until);
     };
     let (handles, count) = slots.attach(reply.caps);
-    if once {
-        let _ = t.close(h);
-    }
     Ok(Reply { data: reply.data, handles, count })
 }
 
@@ -434,7 +426,7 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
     if capacity > MAX_DATA {
         return Err(code::INVALID_ARGUMENT);
     }
-    let (ep, once) = endpoint(t, h, rights::RECEIVE)?;
+    let (ep, _once) = t.use_endpoint(h, rights::RECEIVE).map_err(cap_code)?;
     if !pending.has_room() {
         return Err(code::NO_MEMORY);
     }
@@ -504,9 +496,6 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
         return Err(code::NO_MEMORY);
     }
     let (handles, count) = slots.attach(msg.caps);
-    if once {
-        let _ = t.close(h);
-    }
     Ok(Received { token, data: msg.data, handles, count, reply_capacity })
 }
 
@@ -853,6 +842,14 @@ pub fn test_ipc() -> bool {
         check("call_rights", recv(&tc, &pending, c, 64, Deadline::from_ns(0), &never).err() == Some(code::CAP_DENIED));
         check("bad_token", reply(&ts, &pending, 999_999, Vec::new(), &[]) == Err(code::INVALID_ARGUMENT));
         check("too_big", call(&tc, c, alloc::vec![0; MAX_DATA + 1], &[], 64, forever, &never).err() == Some(code::INVALID_ARGUMENT));
+        let Ok(receiver) = ts.derive(e, RECEIVE, cap::flags::ONCE) else { return false };
+        check("once_bind_denied", bind_endpoint(&ts, receiver, None) == Err(code::CAP_DENIED));
+        check("once_invalid_argument", recv(&ts, &pending, receiver, MAX_DATA + 1, forever, &never).err() == Some(code::INVALID_ARGUMENT));
+        check("once_recv_timeout", recv(&ts, &pending, receiver, 64, after_ms(30), &never).err() == Some(code::TIMED_OUT));
+        check("once_recv_consumed", ts.info(receiver).err() == Some(CapError::InvalidHandle));
+        let Ok(sender) = tc.derive(c, SEND, cap::flags::ONCE) else { return false };
+        check("once_call_now", call(&tc, sender, Vec::new(), &[], 64, Deadline::from_ns(0), &never).err() == Some(code::WOULD_BLOCK));
+        check("once_call_consumed", tc.info(sender).err() == Some(CapError::InvalidHandle));
         // Capabilities the call may not carry stay where they were.
         let own = tc.derive(c, SEND, 0).unwrap_or(0);
         check("not_transferable", call(&tc, c, Vec::new(), &[own], 64, after_ms(10), &never).err() == Some(code::CAP_DENIED));

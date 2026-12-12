@@ -480,7 +480,10 @@ impl Table {
     /// object and the node. Charged to this table's budget like any
     /// capability (creator pays).
     pub fn derive_mapping(&self, h: u32, need: u32) -> Result<(MappingNode, Object), CapError> {
-        let (e, _, object) = self.lookup(h, need)?;
+        let (e, info, object) = self.lookup(h, need)?;
+        if info.flags & flags::ONCE != 0 {
+            return Err(CapError::Denied);
+        }
         loop {
             if !reserve() {
                 return Err(CapError::NoMemory);
@@ -806,14 +809,41 @@ impl Table {
         self.lookup(h, 0).map(|(_, i, _)| i)
     }
 
-    /// The object behind `h` if it has all of `need`.
+    /// The object behind a reusable handle with all of `need`.
     pub fn object(&self, h: u32, need: u32) -> Result<Object, CapError> {
-        self.lookup(h, need).map(|(_, _, o)| o)
+        let (_, info, object) = self.lookup(h, need)?;
+        if info.flags & flags::ONCE != 0 {
+            return Err(CapError::Denied);
+        }
+        Ok(object)
+    }
+
+    /// Authorize an IPC operation and retire a single-use handle under the
+    /// table and arena locks. Its detached node remains live for the duration
+    /// of the operation, so the endpoint still counts this sender or receiver.
+    pub fn use_endpoint(&self, h: u32, need: u32) -> Result<(TryArc<Endpoint>, Option<Detached>), CapError> {
+        let mut entries = self.entries.lock();
+        let e = Self::entry(&entries, h)?;
+        let a = ARENA.lock();
+        let node = a.get(e.node, e.node_gen).ok_or(CapError::Revoked)?;
+        if node.rights & need != need {
+            return Err(CapError::Denied);
+        }
+        let Some(Object::Endpoint(endpoint)) = &node.object else { return Err(CapError::Denied) };
+        let endpoint = endpoint.clone();
+        let detached = if node.flags & flags::ONCE != 0 {
+            let (i, _) = split(h);
+            entries[i] = Entry { slot_gen: e.slot_gen.wrapping_add(1), ..EMPTY };
+            Some(Detached { node: e.node, node_gen: e.node_gen })
+        } else {
+            None
+        };
+        Ok((endpoint, detached))
     }
 
     /// A child of `h` with `rights` (a subset) and `flags`: `TRANSFERABLE`
-    /// may be kept or dropped but never added, `ONCE` may be added but never
-    /// dropped (both only ever restrict).
+    /// may be kept or dropped, and `ONCE` may be added. An already single-use
+    /// handle cannot create descendants.
     pub fn derive(&self, h: u32, new_rights: u32, new_flags: u32) -> Result<u32, CapError> {
         self.derive_into(h, new_rights, new_flags, self)
     }
@@ -832,7 +862,7 @@ impl Table {
         if new_flags & flags::TRANSFERABLE != 0 && info.flags & flags::TRANSFERABLE == 0 {
             return Err(CapError::Denied);
         }
-        if info.flags & flags::ONCE != 0 && new_flags & flags::ONCE == 0 {
+        if info.flags & flags::ONCE != 0 {
             return Err(CapError::Denied);
         }
         if info.depth + 1 >= MAX_DEPTH {
@@ -947,9 +977,9 @@ impl Drop for Table {
 /// Capabilities in one IPC message, at most.
 pub const MAX_TRANSFER: usize = 4;
 
-/// A capability taken out of a table, on its way in a message. Its node
-/// stays in the tree (revocation still reaches it: it then arrives revoked).
-/// Dropped undelivered, it is closed like a handle.
+/// A capability taken out of a table for transfer or an in-flight IPC
+/// operation. Its node stays in the tree and remains subject to revocation.
+/// Dropping it closes the node like a handle.
 pub struct Detached {
     node: u32,
     node_gen: u32,
@@ -1159,7 +1189,14 @@ pub fn test_caps() -> bool {
         check("add_transferable", t.derive(c1, SEND, flags::TRANSFERABLE) == Err(CapError::Denied));
         let c2 = t.derive(c1, SEND, flags::ONCE).unwrap_or(0);
         check("drop_once", t.derive(c2, SEND, 0) == Err(CapError::Denied));
+        check("duplicate_once", t.derive(c2, SEND, flags::ONCE) == Err(CapError::Denied));
         check("object_rights", t.object(c1, RECEIVE).is_err());
+        let Ok(single) = endpoint_root(&t, SEND, flags::ONCE) else { return false };
+        let Ok((endpoint, admitted)) = t.use_endpoint(single, SEND) else { return false };
+        check("once_handle_retired", t.info(single) == Err(CapError::InvalidHandle));
+        check("once_holder_live", admitted.is_some() && endpoint.senders() == 1);
+        drop(admitted);
+        check("once_holder_released", endpoint.senders() == 0);
         // Handles.
         check("handle_0", t.info(0) == Err(CapError::InvalidHandle));
         check("handle_max", t.info(u32::MAX) == Err(CapError::InvalidHandle));
