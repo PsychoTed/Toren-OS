@@ -21,6 +21,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -382,6 +383,7 @@ dependencies = [
 name = "tfs"
 version = "0.0.1"
 dependencies = [
+ "aes",
  "aes-gcm-siv",
  "argon2",
  "blake3",

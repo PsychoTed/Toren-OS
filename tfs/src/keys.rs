@@ -319,16 +319,23 @@ impl Slot {
     }
 }
 
+// The cipher owns an AES-256 key schedule, which must be wiped on drop.
+#[cfg(test)]
+const _: fn() = || {
+    fn requires_wipe<T: zeroize::ZeroizeOnDrop>() {}
+    requires_wipe::<aes::Aes256>();
+};
+
 /// The key that wraps the master key in a slot.
 fn slot_kek(secret: Secret<'_>, slot: &Slot, pool_uuid: &Uuid) -> Result<Aes256GcmSiv, KeysError> {
-    let mut kek = [0u8; KEY_LEN];
+    let mut kek = Zeroizing::new([0u8; KEY_LEN]);
     match secret {
         Secret::Password(pw) => {
             let p = slot.params.ok_or(KeysError::BadParams)?;
             let params =
                 Params::new(p.m_kib, p.t, p.p, Some(KEY_LEN)).map_err(|_| KeysError::BadParams)?;
             Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-                .hash_password_into(pw, &slot.salt, &mut kek)
+                .hash_password_into(pw, &slot.salt, &mut kek[..])
                 .map_err(|_| KeysError::Kdf)?;
         }
         Secret::Recovery(k) | Secret::KeyFile(k) => {
@@ -336,13 +343,11 @@ fn slot_kek(secret: Secret<'_>, slot: &Slot, pool_uuid: &Uuid) -> Result<Aes256G
             info[..SLOT_INFO.len()].copy_from_slice(SLOT_INFO);
             info[SLOT_INFO.len()..].copy_from_slice(pool_uuid);
             Hkdf::<Sha384>::new(Some(&slot.salt), k)
-                .expand(&info, &mut kek)
+                .expand(&info, &mut kek[..])
                 .expect("32 bytes is a valid HKDF-SHA-384 output length");
         }
     }
-    let c = Aes256GcmSiv::new(&kek.into());
-    kek.zeroize();
-    Ok(c)
+    Ok(Aes256GcmSiv::new_from_slice(&kek[..]).expect("slot KEK has the AES-256 key length"))
 }
 
 /// The key that seals the table, derived from the master key.
@@ -652,7 +657,8 @@ impl Keystore {
             wrapped: [0; KEY_LEN + TAG_LEN],
         };
         let kek = slot_kek(secret, &slot, &self.pool_uuid)?;
-        let mut m = Zeroizing::new(*self.master.bytes());
+        let mut m = Zeroizing::new([0u8; KEY_LEN]);
+        m.copy_from_slice(self.master.bytes());
         // Require the actual wrapping buffer to have a drop guard.
         #[cfg(test)]
         let _: &Zeroizing<[u8; KEY_LEN]> = &m;
