@@ -539,3 +539,20 @@ fn exit(pass: bool) -> ! {
     // Ingen isa-debug-exit (t.ex. riktig hårdvara): stanna.
     arch::halt()
 }
+
+
+#[cfg(feature = "selftest")]
+static ACPI_RECLAIM: crate::sync::Mutex<Option<(crate::acpi::Info, u64)>> = crate::sync::Mutex::new(None);
+
+#[cfg(feature = "selftest")]
+pub fn record_acpi_reclaim(info: crate::acpi::Info, bytes: u64) {
+    *ACPI_RECLAIM.lock() = Some((info, bytes));
+    if active() {
+        line(format_args!("acpi_reclaim pages={}", bytes / crate::mm::PAGE_SIZE));
+    }
+}
+
+#[cfg(feature = "selftest")]
+pub fn acpi_reclaim() -> Option<(crate::acpi::Info, u64)> {
+    *ACPI_RECLAIM.lock()
+}

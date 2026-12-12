@@ -271,6 +271,14 @@ pub fn init() {
     arch::paging::freeze_kernel_half();
 }
 
+/// Release ACPI reclaimable memory. ACPI NVS and reserved pages are excluded.
+///
+/// # Safety
+/// All consumers must have copied the ACPI data they need into kernel memory.
+pub unsafe fn reclaim_acpi() -> u64 {
+    (unsafe { frame::reclaim_acpi() }) * PAGE_SIZE
+}
+
 /// Återta bootladdarens minne (Limines sidtabeller, minneskarta, startstack).
 /// Det som behövs kopieras först (`limine::keep_and_release`), och efteråt
 /// stoppar `Request::response` alla läsningar. Med `free == false` (en AP

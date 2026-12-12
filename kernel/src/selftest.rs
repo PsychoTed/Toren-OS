@@ -1465,7 +1465,7 @@ fn test_slab() -> bool {
 /// och de återtagna sidorna räknas som systemets minne.
 #[cfg(feature = "selftest")]
 fn test_reclaim() -> bool {
-    use crate::limine::{self, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
+    use crate::limine::{self, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
     let map = limine::memmap();
     let pages = |kind| map.iter().filter(|e| e.kind == kind).map(|e| e.length / crate::mm::PAGE_SIZE).sum::<u64>();
     let (total, _) = crate::mm::frame::stats();
@@ -1474,7 +1474,11 @@ fn test_reclaim() -> bool {
     let freed = arch::smp::bootloader_memory_unused();
     let reclaimable = if freed { pages(MEMMAP_BOOTLOADER_RECLAIMABLE) } else { 0 };
     // Allokatorns metadata tas från användbart minne, därför "nästan".
-    let expected = pages(MEMMAP_USABLE) + reclaimable;
+    let acpi_pages = pages(MEMMAP_ACPI_RECLAIMABLE);
+    let expected = pages(MEMMAP_USABLE) + reclaimable + acpi_pages;
+    let acpi_ok = crate::test::acpi_reclaim().is_some_and(|(copied, bytes)| {
+        bytes == acpi_pages * crate::mm::PAGE_SIZE && crate::acpi::info() == copied
+    });
     // DOS-022: kärnans egen kod är aldrig något allokatorn kan få, ett andra
     // återtagande lägger inte till något, och bootladdarens sidor är antingen
     // återtagna eller fortfarande märkta (parkerade kärnor).
@@ -1492,6 +1496,8 @@ fn test_reclaim() -> bool {
         if freed { st != PageState::Reclaimable && st != PageState::Unmanaged } else { st == PageState::Reclaimable }
     });
     kernel_ok
+        && acpi_ok
+        && frame::test_conflicting_ranges()
         && again == 0
         && marks_ok
         && limine::reclaimed()

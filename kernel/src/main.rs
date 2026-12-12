@@ -85,6 +85,13 @@ extern "C" fn kmain2() -> ! {
     // SAFETY: egna sidtabeller och egen stack sedan länge, och övriga kärnor
     // har startats; `bootloader_memory_unused` säger om någon står kvar där.
     unsafe { mm::reclaim_bootloader(arch::smp::bootloader_memory_unused()) };
+    // SAFETY: ACPI discovery and late platform setup are complete. All
+    // retained ACPI data is owned by the kernel, as is the copied Limine map.
+    let acpi_reclaimed = unsafe { mm::reclaim_acpi() };
+    #[cfg(feature = "selftest")]
+    test::record_acpi_reclaim(acpi, acpi_reclaimed);
+    #[cfg(not(feature = "selftest"))]
+    let _ = acpi_reclaimed;
     boot_events(cpus);
     banner();
     if test::active() {

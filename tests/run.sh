@@ -187,6 +187,10 @@ run_case() {
         if [ "$value" = timer_cpuid_mismatch ] && ! grep -aq '^TEST: timer_cpuid_rejected' "$OUT/$name.log"; then
             verdict="FAIL (CPUID cross-check did not reject the candidate)"
         fi
+        if [ "$fw" = uefi ] && [ "$value" = selftest ] &&
+            ! grep -aqE '^TEST: acpi_reclaim pages=[1-9][0-9]*' "$OUT/$name.log"; then
+            verdict="FAIL (UEFI self-test did not reclaim ACPI frames)"
+        fi
         if [ "$value" = timer_failure ] && ! grep -aq '^TEST: crash bug=timer_calibration_failed' "$OUT/$name.log"; then
             verdict="FAIL (boot continued without a reliable timer reference)"
         fi
