@@ -32,7 +32,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use core::fmt;
 use hkdf::Hkdf;
 use sha2::Sha384;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::{BlockKey, CryptError, Entropy, KEY_LEN, KeyRing};
 use crate::dev::{BlockDevice, IoError};
@@ -652,7 +652,10 @@ impl Keystore {
             wrapped: [0; KEY_LEN + TAG_LEN],
         };
         let kek = slot_kek(secret, &slot, &self.pool_uuid)?;
-        let mut m = *self.master.bytes();
+        let mut m = Zeroizing::new(*self.master.bytes());
+        // Require the actual wrapping buffer to have a drop guard.
+        #[cfg(test)]
+        let _: &Zeroizing<[u8; KEY_LEN]> = &m;
         let tag = kek
             .encrypt_inout_detached(
                 &slot.nonce.into(),
@@ -660,9 +663,8 @@ impl Keystore {
                 (&mut m[..]).into(),
             )
             .map_err(|_| KeysError::Kdf)?;
-        slot.wrapped[..KEY_LEN].copy_from_slice(&m);
+        slot.wrapped[..KEY_LEN].copy_from_slice(&m[..]);
         slot.wrapped[KEY_LEN..].copy_from_slice(&tag);
-        m.zeroize();
         self.slots[i] = slot;
         Ok(())
     }
