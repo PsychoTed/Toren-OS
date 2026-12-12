@@ -1,6 +1,6 @@
 # ADR-0020: The surface contract: ownership, buffer lifecycle, compositor budget and recovery
 
-* **Status:** Decided. Supplemented by [ADR-0024](0024-window-decorations.md) (window decorations)
+* **Status:** Decided. Supplemented by [ADR-0024](0024-window-decorations.md) (window decorations), and by [ADR-0025](0025-secure-attention-key-and-display-path.md) (secure attention key, framebuffer, input path)
 * **Type:** Architecture
 * **Supplements:** [ADR-0019](0019-gui-in-user-mode.md) (does not supersede it)
 * **Date:** 2026-12-09

@@ -1,6 +1,6 @@
 # ADR-0024: Window decorations: server-side by default, a trust border the client cannot cover
 
-* **Status:** Decided
+* **Status:** Decided. Supplemented by [ADR-0025](0025-secure-attention-key-and-display-path.md) (secure attention key, framebuffer, input path)
 * **Type:** Architecture
 * **Supplements:** [ADR-0019](0019-gui-in-user-mode.md), [ADR-0020](0020-surface-contract-lifecycle-and-recovery.md)
 * **Date:** 2026-12-11

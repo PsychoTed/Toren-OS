@@ -50,9 +50,10 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0016](0016-console-palette.md) | The console's color scheme is fixed | Implementation | Decided |
 | [0017](0017-personalities-and-abi-preparations.md) | Layer model for programs, Linux as personality in the process, ten requirements on ABI and compatibility | Architecture | Decided |
 | [0018](0018-realtime-and-audio.md) | Real-time and professional low-latency audio as architectural goal | Architecture | Decided |
-| [0019](0019-gui-in-user-mode.md) | Graphical user interface entirely in user mode: compositor, surface contract and toolkit | Architecture | Decided, supplemented by [0020](0020-surface-contract-lifecycle-and-recovery.md) and [0024](0024-window-decorations.md) |
-| [0020](0020-surface-contract-lifecycle-and-recovery.md) | The surface contract: ownership, buffer lifecycle, compositor budget and recovery | Architecture | Decided, supplemented by [0024](0024-window-decorations.md) |
+| [0019](0019-gui-in-user-mode.md) | Graphical user interface entirely in user mode: compositor, surface contract and toolkit | Architecture | Decided, supplemented by [0020](0020-surface-contract-lifecycle-and-recovery.md), [0024](0024-window-decorations.md) and [0025](0025-secure-attention-key-and-display-path.md) |
+| [0020](0020-surface-contract-lifecycle-and-recovery.md) | The surface contract: ownership, buffer lifecycle, compositor budget and recovery | Architecture | Decided, supplemented by [0024](0024-window-decorations.md) and [0025](0025-secure-attention-key-and-display-path.md) |
 | [0021](0021-hypervisor-prototype.md) | Optional hypervisor feature in the kernel, prototyped with x86_vcpu | Architecture | Decided (prototype scope) |
 | [0022](0022-driver-strategy.md) | Driver strategy: Linux drivers in an isolated VM first, compatibility runtime later | Architecture | Decided (direction) |
 | [0023](0023-capabilities-and-ipc-implementation.md) | Capabilities and IPC in 0.5: handles, budget, derivation tree, revocation, synchronous endpoints | Implementation | Proposal |
-| [0024](0024-window-decorations.md) | Window decorations: server-side by default, a trust border the client cannot cover | Architecture | Decided |
+| [0024](0024-window-decorations.md) | Window decorations: server-side by default, a trust border the client cannot cover | Architecture | Decided, supplemented by [0025](0025-secure-attention-key-and-display-path.md) |
+| [0025](0025-secure-attention-key-and-display-path.md) | Secure attention key, write-only framebuffer and a minimal input path | Security policy | Proposal |
