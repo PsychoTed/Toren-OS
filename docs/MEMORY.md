@@ -32,6 +32,11 @@ The first part describes what is actually built in v0.2. The second part ("Targe
    panic, since the memory may have been handed out to something else: such a read is always a bug.
    The order matters: other processor cores started via Limine wait in the bootloader's memory,
    so SMP must start them before reclamation.
+8. **ACPI reclaimable memory (DOS-045)** is handed to the buddy allocator once ACPI discovery
+   and late platform setup have finished. The kernel retains owned MADT data, FADT and HPET
+   register descriptors, and table signatures (including DMAR and IVRS). ACPI NVS remains
+   reserved. Self-test kernels overwrite reclaimed ACPI and bootloader frames before reuse
+   and check that the copied data survives.
 
 ## Device registers and fixed physical regions: `map_phys` (DOS-017)
 
@@ -93,9 +98,10 @@ and returns `Result`:
   Therefore `free_raw` is unsafe.
 - Tested by `crash:double_free` and `crash:bad_order` (must halt) and the self-test `frame_ownership`.
 - **Bootloader memory (DOS-022):** there is no function that adds an arbitrary region
-  as free (`add_free` is removed). At boot, every page that the memory map calls
-  bootloader reclaimable memory is marked `RECLAIMABLE`, and `frame::reclaim_bootloader` adds
-  exactly those pages, once. The kernel's image, the allocator's metadata and reserved memory are
+  as free. Before selecting allocator metadata, the kernel checks whole-page ranges against
+  the memory map. Any overlapping entry with a different type vetoes that page, including
+  partial overlaps. Conflicts are logged and skipped. Same-type overlaps are counted only
+  once. Bootloader and ACPI pages are marked separately and each group is released once. The kernel's image, the allocator's metadata and reserved memory are
   `UNMANAGED` and can never end up in the free lists. The function (and `mm::reclaim_bootloader`) is
   `unsafe`: the caller promises that no one is using bootloader memory anymore. Self-test `reclaim`
   (the kernel's code is `Unmanaged`, a second reclamation yields 0, marking holds even with parked

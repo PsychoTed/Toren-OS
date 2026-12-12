@@ -24,21 +24,13 @@
 //! Säkerhet: varje block nollställs innan det lämnas ut. Ingen får se data
 //! som någon annan lämnat kvar.
 //!
-//! Bootladdarens återvinningsbara minne (Limines sidtabeller, minneskarta och
-//! startstack) läggs till när kärnan inte behöver det längre, se
-//! `mm::reclaim_bootloader`. Metadatan dimensioneras för det från början.
-//!
-//! **Vilket minne som får återtas (DOS-022).** Det finns ingen funktion som
-//! lägger till ett godtyckligt område. Vid start märks varje sida som enligt
-//! minneskartan är bootladdarens återvinningsbara minne `RECLAIMABLE`, och
-//! `reclaim_bootloader` lägger till exakt de sidorna, en gång. Kärnans avbild,
-//! allokatorns metadata, reserverat minne och allt annat som är `UNMANAGED`
-//! kan aldrig hamna i de fria listorna. `reclaim_bootloader` är `unsafe`:
-//! den som anropar lovar att ingen (bootladdaren, en annan kärna) längre
-//! använder det minnet.
+//! Reclaimable pages have separate pending states for ACPI and the
+//! bootloader. Only whole pages with an unambiguous memory-map type can
+//! become allocator frames. Kernel image, metadata and reserved pages
+//! remain unmanaged. See DOS-022 and DOS-045.
 
 use super::{PAGE_SIZE, phys_to_virt};
-use crate::limine::{self, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
+use crate::limine::{self, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE, MemmapEntry};
 use crate::sync::Mutex;
 
 pub const MAX_ORDER: usize = 10;
@@ -47,7 +39,8 @@ const NONE: u64 = u64::MAX;
 // 0..=MAX_ORDER        början på ett ledigt block av den storleken
 const ALLOC_HEAD: u8 = 0x40; // | order: början på ett allokerat block
 const ALLOC_TAIL: u8 = 0x80; // inne i ett allokerat block
-const RECLAIMABLE: u8 = 0xFD; // bootladdarens återvinningsbara minne, inte återtaget än
+const ACPI_PENDING: u8 = 0xFC;
+const BOOTLOADER_PENDING: u8 = 0xFD;
 const FREE_TAIL: u8 = 0xFE; // inne i ett ledigt block
 const UNMANAGED: u8 = 0xFF; // inte i allokatorn (kärnan, metadatan, ...)
 
@@ -172,79 +165,158 @@ impl Buddy {
     }
 }
 
-pub fn init() {
-    let map = limine::MEMMAP.response().expect("memory map missing");
-    let usable = || map.entries().filter(|e| e.kind == MEMMAP_USABLE);
-
-    // Högsta sidnumret vi hanterar avgör hur stor metadatan blir. Räkna med
-    // bootladdarens minne också, det läggs till senare.
-    let frames = map
-        .entries()
-        .filter(|e| e.kind == MEMMAP_USABLE || e.kind == MEMMAP_BOOTLOADER_RECLAIMABLE)
-        .map(|e| (e.base + e.length) / PAGE_SIZE)
-        .max()
-        .unwrap_or(0);
-    let meta_pages = super::align_up(frames, PAGE_SIZE) / PAGE_SIZE;
-
-    // Ta metadatan från första lediga område som är stort nog.
-    let meta_entry = usable().find(|e| e.length / PAGE_SIZE >= meta_pages + 1).expect("too little memory");
-    let meta_phys = super::align_up(meta_entry.base, PAGE_SIZE);
-    let meta_end = meta_phys + meta_pages * PAGE_SIZE;
-
-    let mut b = BUDDY.lock();
-    b.meta = phys_to_virt(meta_phys);
-    b.frames = frames;
-    unsafe { core::ptr::write_bytes(b.meta, UNMANAGED, frames as usize) };
-
-    // Bootladdarens minne: märks nu, återtas senare (DOS-022).
-    for e in map.entries().filter(|e| e.kind == MEMMAP_BOOTLOADER_RECLAIMABLE) {
-        let start = super::align_up(e.base, PAGE_SIZE) / PAGE_SIZE;
-        let end = super::align_down(e.base + e.length, PAGE_SIZE) / PAGE_SIZE;
-        for p in start..end.min(frames) {
-            b.set_meta(p, RECLAIMABLE);
+// A candidate must cover a full page. Any differently typed entry touching
+// that page vetoes it, even if the other entry covers only one byte.
+fn eligible_ranges<'a>(
+    entry: &MemmapEntry,
+    entries: impl Iterator<Item = &'a MemmapEntry> + Clone,
+    mut range: impl FnMut(u64, u64),
+    mut conflict: impl FnMut(u64, u64),
+) {
+    let mut start = entry.base.div_ceil(PAGE_SIZE);
+    let end = (entry.base + entry.length) / PAGE_SIZE;
+    while start < end {
+        let mut next = end;
+        let mut blocked_until = start;
+        for other in entries.clone().filter(|e| e.length != 0 && e.kind != entry.kind) {
+            let first = other.base / PAGE_SIZE;
+            let last = (other.base + other.length).div_ceil(PAGE_SIZE).min(end);
+            if first <= start {
+                blocked_until = blocked_until.max(last);
+            } else {
+                next = next.min(first);
+            }
         }
-    }
-
-    for e in usable() {
-        let mut start = super::align_up(e.base, PAGE_SIZE);
-        let end = super::align_down(e.base + e.length, PAGE_SIZE);
-        if start == meta_phys {
-            start = meta_end;
-        }
-        if start < end {
-            b.add_range(start / PAGE_SIZE, end / PAGE_SIZE);
+        if blocked_until > start {
+            conflict(start, blocked_until);
+            start = blocked_until;
+        } else {
+            range(start, next);
+            start = next;
         }
     }
 }
 
-/// Lämna bootladdarens återvinningsbara minne till allokatorn: exakt de sidor
-/// som märktes `RECLAIMABLE` vid start, och bara en gång (märkningen tas bort
-/// när en sida läggs till). Returnerar antal sidor (0 vid ett andra anrop).
-///
+pub fn init() {
+    let map = limine::MEMMAP.response().expect("memory map missing");
+    let entries = || map.entries().filter(|e| e.length != 0);
+    // Validate before writing either allocator metadata or free-list nodes.
+    for e in entries() {
+        assert!(e.base.checked_add(e.length)
+            .and_then(|end| end.checked_add(PAGE_SIZE - 1)).is_some(), "invalid boot memory range");
+    }
+    let usable = || entries().filter(|e| e.kind == MEMMAP_USABLE);
+    let managed = || entries().filter(|e| matches!(e.kind,
+        MEMMAP_USABLE | MEMMAP_BOOTLOADER_RECLAIMABLE | MEMMAP_ACPI_RECLAIMABLE));
+    let mut frames = 0;
+    for entry in managed() {
+        eligible_ranges(entry, entries(), |_, end| frames = frames.max(end), |start, end| {
+            crate::println!("Memory map conflict: skipping physical pages {start:#x}..{end:#x}");
+        });
+    }
+    let meta_pages = frames.div_ceil(PAGE_SIZE);
+
+    let mut backing = None;
+    for entry in usable() {
+        eligible_ranges(entry, entries(), |start, end| {
+            if backing.is_none() && end - start > meta_pages {
+                backing = Some(start);
+            }
+        }, |_, _| {});
+        if backing.is_some() {
+            break;
+        }
+    }
+    let meta_start = backing.expect("too little unconflicted usable memory");
+    let meta_end = meta_start + meta_pages;
+
+    let mut b = BUDDY.lock();
+    b.meta = phys_to_virt(meta_start * PAGE_SIZE);
+    b.frames = frames;
+    unsafe { core::ptr::write_bytes(b.meta, UNMANAGED, frames as usize) };
+
+    for entry in managed() {
+        eligible_ranges(entry, entries(), |mut p, end| {
+            while p < end {
+                // Same-kind overlaps are harmless. Never insert an existing
+                // frame twice or insert the allocator's own storage.
+                if (meta_start..meta_end).contains(&p) || b.meta(p) != UNMANAGED {
+                    p += 1;
+                    continue;
+                }
+                let start = p;
+                while p < end && !(meta_start..meta_end).contains(&p) && b.meta(p) == UNMANAGED {
+                    p += 1;
+                }
+                match entry.kind {
+                    MEMMAP_USABLE => b.add_range(start, p),
+                    kind => {
+                        let pending = if kind == MEMMAP_ACPI_RECLAIMABLE { ACPI_PENDING } else { BOOTLOADER_PENDING };
+                        for pfn in start..p {
+                            b.set_meta(pfn, pending);
+                        }
+                    }
+                }
+            }
+        }, |_, _| {});
+    }
+}
+
 /// # Safety
-/// Ingen får längre använda bootladdarens minne: kärnan kör på egna
-/// sidtabeller och egen stack, Limines svar har kopierats
-/// (`limine::keep_and_release`) och ingen annan kärna står kvar på Limines
-/// stack, GDT, IDT eller sidtabeller (`arch::smp::bootloader_memory_unused`).
+/// The kernel owns all data needed after boot. All CPUs use kernel mappings
+/// and stacks before bootloader frames are released.
 pub unsafe fn reclaim_bootloader() -> u64 {
+    reclaim(BOOTLOADER_PENDING)
+}
+
+/// # Safety
+/// No ACPI consumer may retain a reference into firmware tables.
+pub(super) unsafe fn reclaim_acpi() -> u64 {
+    reclaim(ACPI_PENDING)
+}
+
+fn reclaim(pending: u8) -> u64 {
     let mut b = BUDDY.lock();
     let mut pages = 0;
     let mut p = 0;
     while p < b.frames {
-        if b.meta(p) != RECLAIMABLE {
+        if b.meta(p) != pending {
             p += 1;
             continue;
         }
         let start = p;
-        while p < b.frames && b.meta(p) == RECLAIMABLE {
+        while p < b.frames && b.meta(p) == pending {
             p += 1;
         }
-        // Svep över tusentals sidor med låset taget: svara på TLB-shootdowns.
         crate::arch::smp_poll();
+        // Ownership has passed to the kernel. Poison before the buddy
+        // writes its free-list links and before any allocation can reuse it.
+        #[cfg(feature = "selftest")]
+        unsafe { core::ptr::write_bytes(phys_to_virt(start * PAGE_SIZE), 0xA5, ((p - start) * PAGE_SIZE) as usize) };
         b.add_range(start, p);
         pages += p - start;
     }
     pages
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_conflicting_ranges() -> bool {
+    let entry = |base, length, kind| MemmapEntry { base, length, kind };
+    let map = [
+        entry(1, 8 * PAGE_SIZE, MEMMAP_USABLE),
+        entry(2 * PAGE_SIZE + 1, 1, limine::MEMMAP_RESERVED),
+        entry(4 * PAGE_SIZE, 2 * PAGE_SIZE, MEMMAP_ACPI_RECLAIMABLE),
+        entry(5 * PAGE_SIZE, PAGE_SIZE, MEMMAP_BOOTLOADER_RECLAIMABLE),
+        entry(7 * PAGE_SIZE, 0, limine::MEMMAP_RESERVED),
+    ];
+    let allowed = |candidate: &MemmapEntry| {
+        let mut frames = 0;
+        eligible_ranges(candidate, map.iter(), |start, end| {
+            frames |= ((1u64 << end) - 1) ^ ((1u64 << start) - 1);
+        }, |_, _| {});
+        frames
+    };
+    allowed(&map[0]) == 0b1100_1010 && allowed(&map[2]) == 0 && allowed(&map[3]) == 0
 }
 
 /// Första fysiska adressen ovanför allt minne som allokatorn hanterar.
@@ -273,7 +345,7 @@ pub fn page_state(phys: u64) -> PageState {
     }
     match b.meta(pfn) {
         UNMANAGED => PageState::Unmanaged,
-        RECLAIMABLE => PageState::Reclaimable,
+        ACPI_PENDING | BOOTLOADER_PENDING => PageState::Reclaimable,
         m if m <= MAX_ORDER as u8 || m == FREE_TAIL => PageState::Free,
         _ => PageState::Allocated,
     }

@@ -14,26 +14,26 @@ use crate::sync::Mutex;
 const MAX_TABLES: usize = 32;
 const MAX_OVERRIDES: usize = 16;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Override {
     pub irq: u8,
     pub gsi: u32,
     pub flags: u16,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TimerRegister {
     Port(u16),
     Mmio(u64),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PmTimer {
     pub register: TimerRegister,
     pub bits: u8,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Info {
     pub revision: u8,
     pub tables: [[u8; 4]; MAX_TABLES],
@@ -96,6 +96,9 @@ fn map_table(phys: u64) -> Option<(*const u8, usize)> {
     Some((mm::map_phys(phys, len as u64, MapFlags::READ).ok()?, len))
 }
 
+/// Parse firmware tables into an owned snapshot. Only the DMAR/IVRS
+/// signatures are needed until an IOMMU driver exists. Table addresses and
+/// borrows never leave this function.
 pub fn init() -> Info {
     let mut info = Info::EMPTY;
     let Some(rsdp) = crate::limine::RSDP.response() else { return info };
@@ -190,21 +193,21 @@ fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
     while off + 2 <= len {
         let kind = read::<u8>(t, off);
         let elen = read::<u8>(t, off + 1) as usize;
-        if elen < 2 {
+        if elen < 2 || off + elen > len {
             break;
         }
         match kind {
-            0 => {
+            0 if elen >= 8 => {
                 // Processor (Local APIC): räkna de som är påslagna
                 if read::<u32>(t, off + 4) & 1 != 0 {
                     info.cpus += 1;
                 }
             }
-            1 if info.ioapic_addr == 0 => {
+            1 if elen >= 12 && info.ioapic_addr == 0 => {
                 info.ioapic_addr = read::<u32>(t, off + 4) as u64;
                 info.ioapic_gsi_base = read::<u32>(t, off + 8);
             }
-            2 if info.override_count < MAX_OVERRIDES => {
+            2 if elen >= 10 && info.override_count < MAX_OVERRIDES => {
                 info.overrides[info.override_count] =
                     Override { irq: read(t, off + 3), gsi: read(t, off + 4), flags: read(t, off + 8) };
                 info.override_count += 1;

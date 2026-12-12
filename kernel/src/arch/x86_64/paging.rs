@@ -448,7 +448,12 @@ pub fn init() {
     //    enhetsminne får inte mappas cachebart, och det behövs sällan. Det som
     //    behövs mappas vid behov med rätt cacheläge via `mm::map_phys`.
     let map = limine::MEMMAP.response().expect("memory map missing");
-    for e in map.entries().filter(|e| e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED) {
+    // A conflicting firmware entry must not give the executable image a
+    // writable HHDM alias. Install its read-only mappings before other RAM.
+    let entries = || map.entries().filter(|e| e.length != 0);
+    let executable = |e: &&limine::MemmapEntry| e.kind == limine::MEMMAP_EXECUTABLE_AND_MODULES;
+    let ram = entries().filter(|e| !executable(e) && e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED);
+    for e in entries().filter(executable).chain(ram) {
         let start = align_down(e.base, PAGE_SIZE);
         let end = align_up(e.base + e.length, PAGE_SIZE);
         let flags = match e.kind {

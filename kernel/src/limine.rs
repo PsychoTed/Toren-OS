@@ -125,6 +125,7 @@ pub struct MemmapEntry {
 
 pub const MEMMAP_USABLE: u64 = 0;
 pub const MEMMAP_RESERVED: u64 = 1;
+pub const MEMMAP_ACPI_RECLAIMABLE: u64 = 2;
 pub const MEMMAP_BAD_MEMORY: u64 = 4;
 pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
 pub const MEMMAP_EXECUTABLE_AND_MODULES: u64 = 6;
@@ -138,7 +139,7 @@ pub struct MemmapResponse {
 }
 
 impl MemmapResponse {
-    pub fn entries(&self) -> impl Iterator<Item = &'static MemmapEntry> {
+    pub fn entries(&self) -> impl Iterator<Item = &'static MemmapEntry> + Clone {
         let (n, p) = (self.count as usize, self.entries);
         (0..n).filter_map(move |i| unsafe { (*p.add(i)).as_ref() })
     }
