@@ -26,9 +26,8 @@ const CODE: u64 = 0x40_0000;
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
-    // exit42: lämnar CPU:n fem gånger, kontrollerar att registren som inte
-    // får ändras (rbx, rbp, r12-r15) är orörda och att ABI-versionen är 0.7,
-    // och avslutar med 42 (1 vid fel).
+    // exit42: yield five times, check the preserved registers and ABI
+    // version, then exit with 42 (1 on failure).
     ".global toren_ut_exit42_start",
     "toren_ut_exit42_start:",
     "movabs rbx, 0x1111222233334444",
@@ -49,7 +48,8 @@ core::arch::global_asm!(
     "syscall",
     "test rax, rax",
     "jnz 3f",
-    "cmp rdx, 11",
+    "movabs rax, {expected_abi}",
+    "cmp rdx, rax",
     "jne 3f",
     "movabs rax, 0x1111222233334444",
     "cmp rbx, rax",
@@ -371,6 +371,7 @@ core::arch::global_asm!(
     ".global toren_ut_linux_end",
     "toren_ut_linux_end:",
     ".section .text",
+    expected_abi = const ((crate::syscall::ABI_MAJOR << 32) | crate::syscall::ABI_MINOR),
 );
 
 #[cfg(target_arch = "x86_64")]
