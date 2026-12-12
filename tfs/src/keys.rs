@@ -162,8 +162,8 @@ impl Argon2Params {
         t: 3,
         p: 4,
     };
-    /// The ceiling a reader accepts (4 GiB, 64 passes, 16 lanes), so a forged slot cannot make
-    /// an unlock allocate without bound.
+    /// The on-disk ceiling (4 GiB, 64 passes, 16 lanes). Unlocking also
+    /// applies the caller's runtime budget.
     pub const MAX: Self = Self {
         m_kib: 1 << 22,
         t: 64,
@@ -174,6 +174,24 @@ impl Argon2Params {
         (Self::MIN.m_kib..=Self::MAX.m_kib).contains(&self.m_kib)
             && (Self::MIN.t..=Self::MAX.t).contains(&self.t)
             && (1..=Self::MAX.p).contains(&self.p)
+    }
+}
+
+/// Maximum Argon2id cost per password slot during unlock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnlockLimits {
+    /// Maximum working memory in KiB.
+    pub max_memory_kib: u32,
+    /// Maximum number of passes over the working memory.
+    pub max_passes: u32,
+}
+
+impl Default for UnlockLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_kib: Argon2Params::DEFAULT.m_kib,
+            max_passes: Argon2Params::DEFAULT.t,
+        }
     }
 }
 
@@ -193,6 +211,8 @@ pub enum KeysError {
     TableAuth,
     /// Argon2 parameters outside [`Argon2Params::MIN`]..=[`Argon2Params::MAX`].
     BadParams,
+    /// A password slot exceeded the unlock budget and no eligible slot opened.
+    UnlockCostExceeded,
     /// Argon2 failed (out of memory in practice).
     Kdf,
     /// All [`SLOTS`] slots are in use.
@@ -487,12 +507,28 @@ impl KeyArea {
         self.header.seq
     }
 
-    /// Opens the area with `secret`, trying every slot of the secret's kind (each password slot
-    /// costs one Argon2id run). Gives the master key and the key table.
+    /// Opens the area with the default unlock budget.
     pub fn unlock(&self, secret: Secret<'_>) -> Result<Keystore, KeysError> {
+        self.unlock_with_limits(secret, UnlockLimits::default())
+    }
+
+    /// Opens the area, skipping password slots that exceed the caller's budget.
+    /// Each eligible password slot can cost up to one Argon2id run.
+    pub fn unlock_with_limits(
+        &self,
+        secret: Secret<'_>,
+        limits: UnlockLimits,
+    ) -> Result<Keystore, KeysError> {
         let mut last = KeysError::WrongSecret;
+        let mut skipped = false;
         for (i, s) in self.slots.iter().enumerate() {
             if s.kind != Some(secret.kind()) {
+                continue;
+            }
+            if s.params
+                .is_some_and(|p| p.m_kib > limits.max_memory_kib || p.t > limits.max_passes)
+            {
+                skipped = true;
                 continue;
             }
             let kek = match slot_kek(secret, s, &self.pool_uuid) {
@@ -517,6 +553,9 @@ impl KeyArea {
             }
             let master = BlockKey::from_bytes(master);
             return self.open_table(master);
+        }
+        if skipped && last == KeysError::WrongSecret {
+            return Err(KeysError::UnlockCostExceeded);
         }
         Err(last)
     }
