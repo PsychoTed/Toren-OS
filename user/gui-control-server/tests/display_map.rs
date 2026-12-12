@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+extern crate self as libtoren;
+
+use std::cell::RefCell;
+
+#[allow(dead_code)]
+#[path = "../src/display.rs"]
+mod display;
+
+mod pixels {
+    pub const ROW: usize = 192 * 4;
+    pub const BYTES: usize = ROW * 80;
+    pub const DAMAGE: toren_gui_proto::Damage = toren_gui_proto::Damage {
+        x: 0,
+        y: 0,
+        width: 192,
+        height: 80,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidArgument,
+}
+
+pub type Handle = u32;
+
+const PAGE: u64 = 4096;
+const ADDRESS: u64 = 0x1200_0000;
+
+#[derive(Default)]
+struct Fixture {
+    info: [u8; 24],
+    pages: u64,
+    calls: usize,
+    mapped: Option<u64>,
+    unmapped: Option<u64>,
+}
+
+thread_local! {
+    static FIXTURE: RefCell<Fixture> = RefCell::new(Fixture::default());
+}
+
+pub fn display_info(_: Handle) -> Result<[u8; 24], Error> {
+    Ok(FIXTURE.with_borrow(|fixture| fixture.info))
+}
+
+/// # Safety
+/// This fixture only records calls and does not map memory.
+pub unsafe fn mem_map_object(_: Handle, address: u64, writable: bool) -> Result<u64, Error> {
+    assert_eq!(address, ADDRESS);
+    assert!(writable);
+    FIXTURE.with_borrow_mut(|fixture| {
+        fixture.calls += 1;
+        fixture.mapped = Some(fixture.pages);
+        Ok(fixture.pages)
+    })
+}
+
+/// # Safety
+/// This fixture only records calls and does not unmap memory.
+pub unsafe fn mem_unmap(address: u64, length: u64) -> Result<u64, Error> {
+    assert_eq!(address, ADDRESS);
+    FIXTURE.with_borrow_mut(|fixture| {
+        assert_eq!(
+            fixture.mapped.take().map(|pages| pages * PAGE),
+            Some(length)
+        );
+        fixture.unmapped = Some(length);
+        Ok(length / PAGE)
+    })
+}
+
+fn configure(width: u32, height: u32, pages: u64) {
+    let mut info = [0; 24];
+    info[..4].copy_from_slice(&width.to_le_bytes());
+    info[4..8].copy_from_slice(&height.to_le_bytes());
+    info[8..12].copy_from_slice(&(width * 4).to_le_bytes());
+    info[12..19].copy_from_slice(&[32, 16, 8, 8, 8, 0, 8]);
+    FIXTURE.set(Fixture {
+        info,
+        pages,
+        ..Fixture::default()
+    });
+}
+
+#[test]
+fn rejects_4k_before_mapping_larger_than_the_reserved_arena() {
+    configure(3840, 2160, 8100);
+    assert_eq!(
+        display::Display::map(1, 2).err(),
+        Some(Error::InvalidArgument)
+    );
+    FIXTURE.with_borrow(|fixture| {
+        assert_eq!(fixture.mapped, None, "rejected display left a live mapping");
+        assert_eq!(
+            fixture.calls, 0,
+            "oversized display reached the map syscall"
+        );
+    });
+}
+
+#[test]
+fn unmaps_the_actual_extent_on_invalid_page_counts() {
+    for pages in [1, 4097] {
+        configure(1280, 800, pages);
+        assert_eq!(
+            display::Display::map(1, 2).err(),
+            Some(Error::InvalidArgument)
+        );
+        FIXTURE.with_borrow(|fixture| {
+            assert_eq!(fixture.calls, 1);
+            assert_eq!(fixture.mapped, None, "rejected display left a live mapping");
+            assert_eq!(fixture.unmapped, Some(pages * PAGE));
+        });
+    }
+}
+
+#[test]
+fn retains_a_valid_framebuffer_mapping() {
+    configure(1280, 800, 1000);
+    assert!(display::Display::map(1, 2).is_ok());
+    FIXTURE.with_borrow(|fixture| {
+        assert_eq!(fixture.calls, 1);
+        assert_eq!(fixture.mapped, Some(1000));
+        assert_eq!(fixture.unmapped, None);
+    });
+}

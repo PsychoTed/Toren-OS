@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::pixels::{BYTES, DAMAGE, ROW};
-use libtoren::{Error, Handle, display_info, mem_map_object};
+use libtoren::{Error, Handle, display_info, mem_map_object, mem_unmap};
 
 const ADDRESS: usize = 0x1200_0000;
 const GAP: usize = 16;
+const PAGE_BYTES: u64 = 4096;
+const MAX_DISPLAY_PAGES: u64 = 4096;
 
 pub struct Display {
     pitch: usize,
@@ -57,10 +59,23 @@ impl Display {
             return Err(Error::InvalidArgument);
         }
 
-        // SAFETY: This process reserves an exclusive 16 MiB arena at ADDRESS,
-        // disjoint from the ELF, stack and temporary client pixel mapping.
+        let required = (length as u64).div_ceil(PAGE_BYTES);
+        if required == 0 || required > MAX_DISPLAY_PAGES {
+            return Err(Error::InvalidArgument);
+        }
+        // SAFETY: The display ABI maps the pages covering pitch × height.
+        // This length fits the exclusive 16 MiB arena at ADDRESS, separate
+        // from the ELF, stack and temporary client pixel mapping.
         let pages = unsafe { mem_map_object(handle, ADDRESS as u64, true) }?;
-        if length.div_ceil(4096) as u64 > pages || pages > 4096 {
+        if pages < required || pages > MAX_DISPLAY_PAGES {
+            let bytes = pages
+                .checked_mul(PAGE_BYTES)
+                .ok_or(Error::InvalidArgument)?;
+            if bytes != 0 {
+                // SAFETY: This is the extent just returned by the syscall.
+                // No Display or reference to the mapping has been created.
+                unsafe { mem_unmap(ADDRESS as u64, bytes) }?;
+            }
             return Err(Error::InvalidArgument);
         }
         Ok(Self {
