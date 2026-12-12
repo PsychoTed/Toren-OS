@@ -24,26 +24,42 @@ mod target {
     use super::connections::{ConnectionStatus, receive_error, serve_connections};
     use super::pixels::{DAMAGE, Pixels};
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, OwnedHandle, clock_get, debug_write, rights,
-        startup::Startup,
+        Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
+        debug_write, rights, startup::Startup,
     };
     use toren_gui_proto::{ClientMessage, MAX_ENCODED};
 
     libtoren::entry!(run);
 
     fn run(start: Startup<'_>) -> u32 {
-        if let Some(handle) = start.capability("gui-control")
-            && let Some(client) = Client::new(0, 0, DAMAGE.width, DAMAGE.height)
-            && serve(&mut [Some(Connection {
-                endpoint: Endpoint(handle),
-                client,
-            })])
-            .is_ok()
-        {
+        if run_session(start).is_ok() {
             return 0;
         }
         let _ = debug_write("gui-control-server: FAIL\n");
         1
+    }
+
+    fn run_session(start: Startup<'_>) -> Result<(), Error> {
+        let mut connections = [const { None }; 8];
+        if let Some(handle) = start.capability("gui-control") {
+            connections[0] = Some(Connection::new(handle, 0)?);
+        } else {
+            for (index, name) in [
+                "client1", "client2", "client3", "client4", "client5", "client6", "client7",
+                "client8",
+            ]
+            .iter()
+            .enumerate()
+            {
+                if let Some(handle) = start.capability(name) {
+                    connections[index] = Some(Connection::new(handle, index as u64)?);
+                }
+            }
+        }
+        if connections.iter().all(Option::is_none) {
+            return Err(Error::InvalidArgument);
+        }
+        serve(&mut connections)
     }
 
     struct Connection {
@@ -51,23 +67,44 @@ mod target {
         client: Client,
     }
 
+    impl Connection {
+        fn new(handle: Handle, id: u64) -> Result<Self, Error> {
+            let client =
+                Client::new(id, 0, DAMAGE.width, DAMAGE.height).ok_or(Error::InvalidArgument)?;
+            Ok(Self {
+                endpoint: Endpoint(handle),
+                client,
+            })
+        }
+    }
+
     fn serve(connections: &mut [Option<Connection>]) -> Result<(), Error> {
+        let owned_notification = Notification::create()?;
+        let notification = Notification(owned_notification.handle());
         let mut compositor = Compositor::new(DAMAGE);
         let mut storage = [0; MAX_ENCODED];
+        for (index, connection) in connections.iter().enumerate() {
+            if let Some(connection) = connection {
+                connection.endpoint.bind(Some((notification, 1 << index)))?;
+            }
+        }
         serve_connections(
             connections,
             &mut compositor,
-            |connection, compositor, active| {
-                // Prototype only (GUI-017): use a kernel readiness wait
-                // before enabling multiple clients in the real compositor.
-                let deadline = if active == 1 {
+            |blocking| {
+                let deadline = if blocking {
                     Deadline::Never
                 } else {
-                    Deadline::At(clock_get()?.saturating_add(1_000_000).min(u64::MAX - 1))
+                    Deadline::Now
                 };
-                receive(connection, compositor, &mut storage, deadline)
+                match notification.wait(deadline) {
+                    Err(Error::WouldBlock) if !blocking => Ok(0),
+                    result => result,
+                }
             },
+            |connection, compositor| receive(connection, compositor, &mut storage),
             |connection, compositor| {
+                let _ = connection.endpoint.bind(None);
                 compositor.disconnect(connection.client);
                 let _ = connection.endpoint.0.close();
             },
@@ -80,10 +117,9 @@ mod target {
         connection: &mut Connection,
         compositor: &mut Compositor<OwnedHandle>,
         storage: &mut [u8],
-        deadline: Deadline,
     ) -> Result<ConnectionStatus, Error> {
         let mut request = Message::new(storage)?;
-        let mut token = match connection.endpoint.recv(&mut request, deadline) {
+        let mut token = match connection.endpoint.recv(&mut request, Deadline::Now) {
             Ok(token) => token,
             Err(error) => return receive_error(error),
         };
@@ -111,7 +147,7 @@ mod target {
         if message.bytes().len() > token.capacity() {
             message.set_len(0)?;
             match token.reply(message) {
-                Ok(()) | Err(Error::PeerDead) => return Ok(ConnectionStatus::Keep),
+                Ok(()) | Err(Error::PeerDead) => return Ok(ConnectionStatus::Ready),
                 Err(error) => return Err(error),
             }
         }
@@ -121,7 +157,7 @@ mod target {
             Err(Error::PeerDead) => {}
             Err(error) => return Err(error),
         }
-        Ok(ConnectionStatus::Keep)
+        Ok(ConnectionStatus::Ready)
     }
 
     struct NativePixels;
