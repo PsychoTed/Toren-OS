@@ -479,7 +479,10 @@ core::arch::global_asm!(
     "mov eax, 22", "mov rdi, r12", "mov esi, 0x10000000", "xor edx, edx", "xor r10d, r10d", "xor r8d, r8d", "syscall", "cmp rax, 2", "jne 7f",
     "mov eax, 23", "mov rdi, r12", "mov esi, 0x10000000", "mov edx, 24", "syscall", "cmp rax, 2", "jne 7f",
     "mov eax, 24", "mov rdi, r12", "mov esi, 0x10000000", "mov edx, 1", "syscall", "cmp rax, 2", "jne 7f",
-    "mov eax, 27", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
+    // PCI config reads require a PCI device. Keep checking an unknown
+    // syscall separately now that ABI 0.13 uses slot 27.
+    "mov eax, 27", "mov rdi, r12", "xor esi, esi", "syscall", "cmp rax, 2", "jne 7f",
+    "mov eax, 0xFFFFFFFF", "syscall", "cmp rax, 9", "jne 7f", "inc r15d",
     // 37: endpoints until NO_MEMORY: exactly 254 more (budget 255).
     "xor r14d, r14d",
     "2:", "mov eax, 14", "syscall", "test rax, rax", "jnz 3f", "inc r14d", "cmp r14d, 1000", "jb 2b", "jmp 7f",
