@@ -572,7 +572,16 @@ fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u
 #[derive(Clone, Copy)]
 enum AliasAccess {
     Immediate,
-    Until(u64),
+    Wait(u64),
+}
+
+impl AliasAccess {
+    fn deadline(self, now: impl FnOnce() -> u64) -> Option<u64> {
+        match self {
+            Self::Immediate => None,
+            Self::Wait(timeout) => Some(now().saturating_add(timeout)),
+        }
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -584,11 +593,14 @@ fn with_pci_alias<T>(
 ) -> Result<T, ClaimError> {
     // Keep ownership through TLB invalidation, including the interval
     // after the leaf is gone but before every CPU has dropped it.
+    // A controller may sleep between MMIO accesses. Only time spent
+    // acquiring the alias for this access counts against its lock budget.
+    let deadline = access.deadline(super::monotonic_ns);
     let probe = loop {
         if let Some(probe) = PROBE_SLOT.try_lock() {
             break probe;
         }
-        let AliasAccess::Until(deadline) = access else { return Err(ClaimError::Busy) };
+        let Some(deadline) = deadline else { return Err(ClaimError::Busy) };
         if super::monotonic_ns() >= deadline {
             return Err(ClaimError::Busy);
         }
@@ -864,6 +876,29 @@ fn clear_no_snoop(mut access: impl FnMut(Option<u16>) -> u16) -> bool {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BusMasterError {
+    Preconditions,
+    Readback,
+}
+
+fn arm_bus_master(
+    command: u16, control: u16, has_backing: bool, write: impl FnOnce(u16) -> u16,
+) -> Result<(), BusMasterError> {
+    if command == u16::MAX || command & COMMAND_MEMORY == 0
+        || !has_backing || !no_snoop_disabled(control)
+    {
+        return Err(BusMasterError::Preconditions);
+    }
+    if command & COMMAND_MASTER == 0 {
+        let readback = write(command | COMMAND_MASTER);
+        if readback == u16::MAX || readback & COMMAND_MASTER == 0 {
+            return Err(BusMasterError::Readback);
+        }
+    }
+    Ok(())
+}
+
 fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
     let Some(offset) = pcie_device_control(|reg| read_ecam(config, reg as u64))
         .map_err(|_| ClaimError::Handoff)?
@@ -1079,22 +1114,17 @@ impl Device {
             let address = (function.segment, function.bus, function.device, function.function);
             let reg = pcie_device_control(|reg| read_ecam(self.config, reg as u64))
                 .map_err(|_| CapError::Denied)?.ok_or(CapError::Denied)?;
-            let command = probe_command(None);
-            if command == u16::MAX || command & COMMAND_MEMORY == 0
-                || !super::pci_dma::needs_reset(address)
-                || !no_snoop_disabled(probe_config_halfword(reg, None))
-            {
-                return Err(CapError::Denied);
+            let result = arm_bus_master(
+                probe_command(None),
+                probe_config_halfword(reg, None),
+                super::pci_dma::needs_reset(address),
+                |command| probe_command(Some(command)),
+            );
+            if result == Err(BusMasterError::Readback) {
+                function.quarantine = Some(Quarantine::Retirement);
+                unverified_write = true;
             }
-            if command & COMMAND_MASTER == 0 {
-                let readback = probe_command(Some(command | COMMAND_MASTER));
-                if readback == u16::MAX || readback & COMMAND_MASTER == 0 {
-                    function.quarantine = Some(Quarantine::Retirement);
-                    unverified_write = true;
-                    return Err(CapError::Denied);
-                }
-            }
-            Ok(())
+            result.map_err(|_| CapError::Denied)
         }).map_err(|error| match error {
             ClaimError::Busy => CapError::Busy,
             ClaimError::ProbeMapping => CapError::NoMemory,
@@ -1324,7 +1354,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     // while stopping the controller, so the assignment cannot be reused.
     let _ = table.revoke(root);
     if function.class == XHCI_CLASS {
-        let access = AliasAccess::Until(super::monotonic_ns().saturating_add(RETIRE_ALIAS_TIMEOUT_NS));
+        let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
         let halted = match table.object(root, rights::READ) {
             Ok(Object::PciDevice(device)) => stop_assigned_xhci(&device, &function, access).is_ok(),
             _ => false,
@@ -1418,7 +1448,7 @@ fn reset_xhci_dma(function: &Function, status_reg: usize) -> Result<VerifiedDire
     if !idle() {
         return Err(());
     }
-    let alias = AliasAccess::Until(super::monotonic_ns().saturating_add(RETIRE_ALIAS_TIMEOUT_NS));
+    let alias = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
     xhci_registers(function, alias, XhciWrite::NoReadBack, |size, access| {
         super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
     }).map_err(|_| ())?;
@@ -2124,6 +2154,31 @@ fn test_msix_ranges() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_activation_failures() -> bool {
+    let command = COMMAND_MEMORY | 1;
+    let preconditions = arm_bus_master(command, ENABLE_NO_SNOOP, true, |_| {
+        panic!("No Snoop must prevent the Command write")
+    });
+    let missing_bit = arm_bus_master(command, 0, true, |value| {
+        assert_eq!(value, command | COMMAND_MASTER);
+        command
+    });
+    let unavailable = arm_bus_master(command, 0, true, |_| u16::MAX);
+    preconditions == Err(BusMasterError::Preconditions)
+        && missing_bit == Err(BusMasterError::Readback)
+        && unavailable == Err(BusMasterError::Readback)
+}
+
+#[cfg(feature = "selftest")]
+fn test_alias_deadlines() -> bool {
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+    let after_reset_wait = 1_000_000_000;
+    AliasAccess::Immediate.deadline(|| panic!("Immediate access needs no clock")).is_none()
+        && access.deadline(|| 0) == Some(RETIRE_ALIAS_TIMEOUT_NS)
+        && access.deadline(|| after_reset_wait) == Some(after_reset_wait + RETIRE_ALIAS_TIMEOUT_NS)
+}
+
+#[cfg(feature = "selftest")]
 fn test_no_snoop() -> bool {
     let run = |initial, writable| {
         let mut control = initial;
@@ -2235,6 +2290,8 @@ pub fn test_scan() -> bool {
         && test_probe_restore_failure()
         && test_pcie_drain()
         && test_no_snoop()
+        && test_activation_failures()
+        && test_alias_deadlines()
         && test_msix_ranges()
         && result.is_some()
         && visited == (1 << 2 | 1 << 3)

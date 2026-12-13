@@ -313,7 +313,7 @@ bidirectional direct DMA backing. Allocate buffers and map the controller BAR be
 enabling bus mastering. Handoff resets PCIe xHCI before providing the grant and clears
 and verifies the Device Control Enable No Snoop bit. Allocation and syscall 30 recheck
 No Snoop. Activation is serialized with supervisor revocation, and an unverified write
-retires the assignment. DMA is direct and has no IOMMU isolation. Drivers receive no raw
+quarantines the function and retires the assignment. DMA is direct and has no IOMMU isolation. Drivers receive no raw
 configuration write access. Treat the returned device address as opaque.
 
 The first implementation grants direct mappings only after verified xHCI
