@@ -1,6 +1,7 @@
 # Boot, updates and recovery
 
-Status: design (planned for v0.9). Today (v0.2) Limine boots the kernel without any verification.
+Status: design (planned for v0.9). Current Toren boots through Limine without
+an enforced verified boot chain.
 The signature format is stated in [CRYPTO.md](CRYPTO.md), the guarantees in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
 ## The chain
@@ -20,6 +21,14 @@ System volume, read-only, Merkle tree of SHA-384 (like dm-verity)
 Services and programs
 ```
 
+The diagram describes the target chain. On x86 the firmware-to-loader link
+requires UEFI Secure Boot with the selected trust keys. Legacy BIOS boot
+provides no equivalent verification. The loader's expected kernel hash
+must be covered by the signed loader image. The kernel signature provides
+boot-time authentication only when a trusted earlier stage verifies it.
+See [CRYPTO.md](CRYPTO.md#boot-and-update-trust-boundaries) for the role of
+update signatures and TPM measurements.
+
 ## Verified system volume
 
 - The system volume is read-only. Every block is verified against a Merkle tree on read. One changed bit
@@ -38,6 +47,21 @@ Services and programs
   definition is an open question.
 - Staged rollout: the update source can release a version to a small percentage first (lesson from
   CrowdStrike 2024).
+
+## Update metadata
+
+[TUF](https://theupdateframework.github.io/specification/latest/) is a
+candidate for repository metadata. Its root role defines trusted keys and
+signature thresholds, targets metadata authenticates artifact hashes and
+lengths, snapshot metadata binds consistent versions, and timestamp
+metadata supplies a short-lived freshness check. A TUF client needs an
+authentic initial root, persisted trusted metadata, and a trustworthy time
+source for expiration checks. Recovery must account for unavailable time
+and expired metadata before deployment.
+
+Repository checks occur before an update is activated. Every boot still
+checks the selected slot against its signed manifest and the local minimum
+security version. The choice of update metadata format remains open.
 
 ## Versions: installed, confirmed and minimum allowed
 
@@ -99,6 +123,15 @@ That is intentional: that version had a security flaw.
   is required.
 - **Limitation:** if the root of the measurement chain (the earliest part of the firmware) is compromised, measurements
   can be forged. Measured boot detects some attacks, it prevents none.
+
+## DMA protection during boot
+
+On x86, Toren currently discovers IOMMU information through ACPI DMAR/IVRS
+tables. Discovery alone gives no DMA isolation. Before a userspace driver
+or guest can control a DMA-capable device, the planned kernel path must
+establish and enforce the device's DMA domain. A device without enforceable
+isolation cannot be handed to an untrusted driver or guest. The planned
+mapping and revocation sequence is described in [MEMORY.md](MEMORY.md).
 
 ## Raspberry Pi 5
 
