@@ -332,6 +332,38 @@ struct MemoryBar {
     prefetchable: bool,
 }
 
+impl MemoryBar {
+    /// Translate a nonempty interval wholly contained in this BAR.
+    fn interval(self, offset: u64, length: u64) -> Option<core::ops::Range<u64>> {
+        let end = offset.checked_add(length)?;
+        if length == 0 || end > self.size {
+            return None;
+        }
+        Some(self.base.checked_add(offset)?..self.base.checked_add(end)?)
+    }
+}
+
+/// Check a handoff register against BAR0 and any MSI-X structures that
+/// share BAR0. The kernel can access ordinary registers on a shared page,
+/// but must never read or write the table or PBA through this path.
+fn xhci_register(
+    bar: MemoryBar,
+    msix: Result<Option<[MsixRange; 2]>, ()>,
+    offset: u64,
+) -> Option<u64> {
+    if offset % 4 != 0 {
+        return None;
+    }
+    let register = bar.interval(offset, 4)?;
+    for range in msix.ok()?.into_iter().flatten().filter(|range| range.bar == 0) {
+        let protected = bar.interval(range.start, range.end.checked_sub(range.start)?)?;
+        if register.start < protected.end && protected.start < register.end {
+            return None;
+        }
+    }
+    Some(register.start)
+}
+
 fn memory_bar(low: u32, high: Option<u32>, mask: u64) -> Option<MemoryBar> {
     let width = if high.is_some() { u64::MAX } else { u64::from(u32::MAX) };
     let mask = mask & !15;
@@ -412,12 +444,10 @@ fn probe_bars(
 }
 
 fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u64, u64)> {
-    let bar = bars[usize::from(range.bar)]?;
-    if range.start >= range.end || range.end > bar.size {
-        return None;
-    }
-    let start = bar.base.checked_add(range.start)? & !(PAGE_SIZE - 1);
-    let end = bar.base.checked_add(range.end)?.checked_next_multiple_of(PAGE_SIZE)?;
+    let bar = bars.get(usize::from(range.bar)).copied().flatten()?;
+    let interval = bar.interval(range.start, range.end.checked_sub(range.start)?)?;
+    let start = interval.start & !(PAGE_SIZE - 1);
+    let end = interval.end.checked_next_multiple_of(PAGE_SIZE)?;
     Some((start, end))
 }
 
@@ -521,16 +551,14 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     // Firmware and controller waits therefore run without a mapping or lock.
     let mut mapping_error = None;
     let access = |offset: u64, write: Option<u32>| {
-        if offset % 4 != 0 || offset.checked_add(4)? > bar.size {
-            return None;
-        }
-        let page = bar.base + (offset & !(PAGE_SIZE - 1));
+        let register = xhci_register(bar, function.msix, offset)?;
+        let page = register & !(PAGE_SIZE - 1);
         if crate::arch::paging::mapping(page + mm::hhdm_offset()).is_some() {
             return None;
         }
         let result = with_pci_alias(page, || {
             let register = core::ptr::without_provenance_mut::<u32>(
-                (PROBE_VA + (offset & (PAGE_SIZE - 1))) as usize,
+                (PROBE_VA + (register - page)) as usize,
             );
             // SAFETY: the aligned dword lies inside the one mapped page and
             // the validated controller aperture. The device lease is exclusive.
@@ -823,6 +851,25 @@ pub fn test_mcfg() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_xhci_register_bounds() -> bool {
+    let bar = MemoryBar { base: 0x9000_0000, size: 0x2000, prefetchable: false };
+    let table = MsixRange { bar: 0, start: 0x1800, end: 0x1810 };
+    let pba = MsixRange { bar: 1, start: 0x100, end: 0x108 };
+    let msix = Ok(Some([table, pba]));
+    let broken_table = MsixRange { end: 0x2008, ..table };
+    xhci_register(bar, msix, 0x17fc) == Some(0x9000_17fc)
+        && xhci_register(bar, msix, 0x1800).is_none()
+        && xhci_register(bar, msix, 0x180c).is_none()
+        && xhci_register(bar, msix, 0x1810) == Some(0x9000_1810)
+        && xhci_register(bar, msix, 0x100) == Some(0x9000_0100)
+        && xhci_register(bar, msix, 0x1ffc) == Some(0x9000_1ffc)
+        && xhci_register(bar, msix, 0x2000).is_none()
+        && xhci_register(bar, msix, u64::MAX - 3).is_none()
+        && xhci_register(bar, Err(()), 0).is_none()
+        && xhci_register(bar, Ok(Some([broken_table, pba])), 0).is_none()
+}
+
+#[cfg(feature = "selftest")]
 fn test_bar_probe() -> bool {
     use core::cell::Cell;
 
@@ -1057,6 +1104,7 @@ pub fn test_scan() -> bool {
         })
     });
     super::pci_xhci::test()
+        && test_xhci_register_bounds()
         && test_bar_probe()
         && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
