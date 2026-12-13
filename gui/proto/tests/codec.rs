@@ -4,7 +4,7 @@ use libtoren::wire::DecodeError;
 use proptest::prelude::*;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, Key, MAX_ENCODED,
-    Rejection,
+    Output, Rejection,
 };
 
 proptest! {
@@ -16,6 +16,7 @@ proptest! {
     ) {
         for event in [
             ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::GetOutput { index: x },
             ClientEvent::Submit { frame, buffer, damage: Damage { x, y, width, height } },
         ] {
             let message = ClientMessage { generation, event };
@@ -29,6 +30,8 @@ proptest! {
         }
         for event in [
             CompositorEvent::Connected, CompositorEvent::Configure { width, height }, CompositorEvent::DrawNext,
+            CompositorEvent::Output { index: x, output: Some(Output { id: buffer, x: -(x as i32), y: y as i32, width, height }) },
+            CompositorEvent::Output { index: x, output: None },
             CompositorEvent::Hidden, CompositorEvent::Presented { frame, monotonic_ns: time },
             CompositorEvent::Discarded { frame }, CompositorEvent::Released { frame },
             CompositorEvent::Input(Key::Tab), CompositorEvent::Input(Key::ShiftTab),

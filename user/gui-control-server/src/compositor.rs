@@ -3,7 +3,7 @@
 use super::buffers::Buffers;
 use libtoren::Error;
 use toren_gui_proto::{
-    ClientMessage, CompositorEvent, CompositorMessage, Damage, Rejection,
+    ClientMessage, CompositorEvent, CompositorMessage, Damage, Output, Rejection,
     control::{Request, Session},
 };
 
@@ -35,6 +35,7 @@ pub struct Reply<T> {
 }
 
 pub trait PixelTransport<T> {
+    fn output(&self, index: usize) -> Option<Output>;
     fn validate(&self, memory: &T) -> Result<bool, Error>;
     fn copy_and_check(&mut self, client: u64, memory: &T, frame: u64) -> Result<CopyResult, Error>;
 }
@@ -82,6 +83,10 @@ impl<T> Compositor<T> {
         reply.message = match client.session.route(request) {
             Request::Reply(message) => message,
             Request::Poll => client.session.response(client.follow_up.event()),
+            Request::GetOutput { index } => client.session.response(CompositorEvent::Output {
+                index,
+                output: transport.output(index as usize),
+            }),
             Request::RegisterBuffer { buffer } => {
                 if let Some(memory) = donated {
                     let event = match self.buffers.check_capacity(client.id, buffer, now) {
@@ -219,9 +224,13 @@ mod tests {
         Unavailable,
     }
 
-    struct HostPixels(Cell<Option<u8>>);
+    struct HostPixels(Cell<Option<u8>>, [Output; 2]);
 
     impl PixelTransport<Buffer> for HostPixels {
+        fn output(&self, index: usize) -> Option<Output> {
+            self.1.get(index).copied()
+        }
+
         fn validate(&self, memory: &Buffer) -> Result<bool, Error> {
             Ok(!matches!(memory, Buffer::Invalid))
         }
@@ -248,7 +257,25 @@ mod tests {
         fn new() -> Self {
             Self {
                 compositor: Compositor::new(DAMAGE),
-                transport: HostPixels(Cell::new(None)),
+                transport: HostPixels(
+                    Cell::new(None),
+                    [
+                        Output {
+                            id: 1,
+                            x: 0,
+                            y: 0,
+                            width: 1920,
+                            height: 1080,
+                        },
+                        Output {
+                            id: 2,
+                            x: -1280,
+                            y: 0,
+                            width: 1280,
+                            height: 720,
+                        },
+                    ],
+                ),
             }
         }
 
@@ -291,6 +318,42 @@ mod tests {
         frame: 1,
         damage: DAMAGE,
     };
+
+    #[test]
+    fn output_enumeration_checks_session_and_preserves_startup() {
+        let mut host = Harness::new();
+        let mut client = Client::new(0, 0, 192, 80).unwrap();
+        assert_eq!(
+            host.call(&mut client, ClientEvent::GetOutput { index: 0 }, None),
+            CompositorEvent::Rejected(Rejection::Session),
+        );
+        assert_eq!(
+            host.call(&mut client, ClientEvent::Connect, None),
+            CompositorEvent::Connected
+        );
+        assert!(matches!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::Configure { .. },
+        ));
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::DrawNext
+        );
+        for index in 0..=2 {
+            let expected = host.transport.1.get(index as usize).copied();
+            assert_eq!(
+                host.call(&mut client, ClientEvent::GetOutput { index }, None),
+                CompositorEvent::Output {
+                    index,
+                    output: expected
+                },
+            );
+        }
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::Rejected(Rejection::NoEvent),
+        );
+    }
 
     #[test]
     fn interleaved_clients_keep_buffers_lifecycle_and_disconnect_independent() {
