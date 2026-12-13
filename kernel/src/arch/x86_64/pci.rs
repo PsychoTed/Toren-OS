@@ -290,7 +290,7 @@ const PCIE_DRAIN_WAIT_MS: [u64; 3] = [100, 200, 400];
 // Device Status occupies the high halfword of Device Control/Status.
 const PCIE_TRANSACTIONS_PENDING: u32 = 1 << (16 + 5);
 
-fn drain_register(mut read: impl FnMut(usize) -> u32) -> Result<Option<usize>, DrainError> {
+fn pcie_device_control(mut read: impl FnMut(usize) -> u32) -> Result<Option<usize>, DrainError> {
     let header = (read(0x0c) >> 16) as u8;
     let Some(cap) = conventional_capability(&mut read, header, 0x10)
         .map_err(|()| DrainError::ConfigUnavailable)?
@@ -598,9 +598,14 @@ fn with_pci_alias<T>(
 }
 
 fn probe_command(write: Option<u16>) -> u16 {
-    let register = core::ptr::without_provenance_mut::<u16>(PROBE_VA as usize + 4);
+    probe_config_halfword(4, write)
+}
+
+fn probe_config_halfword(offset: usize, write: Option<u16>) -> u16 {
+    debug_assert!(offset.is_multiple_of(2) && offset < PAGE_SIZE as usize);
+    let register = core::ptr::without_provenance_mut::<u16>(PROBE_VA as usize + offset);
     // SAFETY: callers hold the alias for this function. Access is confined
-    // to the Command halfword, leaving PCI Status untouched.
+    // to the chosen control halfword, leaving adjacent status bits untouched.
     unsafe {
         if let Some(value) = write {
             register.write_volatile(value.to_le());
@@ -829,6 +834,43 @@ fn xhci_registers(
     Ok(())
 }
 
+const ENABLE_NO_SNOOP: u16 = 1 << 11;
+
+fn no_snoop_disabled(control: u16) -> bool {
+    control != u16::MAX && control & ENABLE_NO_SNOOP == 0
+}
+
+fn clear_no_snoop(mut access: impl FnMut(Option<u16>) -> u16) -> bool {
+    let control = access(None);
+    if control == u16::MAX {
+        return false;
+    }
+    no_snoop_disabled(if control & ENABLE_NO_SNOOP != 0 {
+        access(Some(control & !ENABLE_NO_SNOOP))
+    } else {
+        control
+    })
+}
+
+fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
+    let Some(offset) = pcie_device_control(|reg| read_ecam(config, reg as u64))
+        .map_err(|_| ClaimError::Handoff)?
+    else {
+        // Conventional PCI has no PCIe No Snoop bit.
+        return Ok(());
+    };
+    if no_snoop_disabled(read_ecam(config, offset as u64) as u16) {
+        return Ok(());
+    }
+    let verified = with_pci_alias(config, AliasAccess::Immediate, || {
+        clear_no_snoop(|write| probe_config_halfword(offset, write))
+    })?;
+    if !verified {
+        return Err(ClaimError::Handoff);
+    }
+    Ok(())
+}
+
 fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     xhci_registers(function, AliasAccess::Immediate, XhciWrite::ReadBack, |size, access| {
         super::pci_xhci::handoff(
@@ -842,7 +884,8 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
             ),
         )
     })?;
-    disable_bus_master(function.config, AliasAccess::Immediate)
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    prepare_coherent_dma(function.config)
 }
 
 fn disable_bus_master(config: u64, access: AliasAccess) -> Result<(), ClaimError> {
@@ -966,6 +1009,11 @@ impl Device {
         }
         if function.class != XHCI_CLASS || function.quarantine.is_some()
             || self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0)
+            || !match pcie_device_control(|reg| read_ecam(self.config, reg as u64)) {
+                Ok(Some(offset)) => no_snoop_disabled(read_ecam(self.config, offset as u64) as u16),
+                Ok(None) => true,
+                Err(_) => false,
+            }
         {
             return Err(CapError::Denied);
         }
@@ -1274,7 +1322,7 @@ fn drain_status(config: u64) -> Result<Option<(usize, bool)>, DrainError> {
         return Ok(Some((0x48, true)));
     }
 
-    match drain_register(|reg| read_ecam(config, reg as u64))? {
+    match pcie_device_control(|reg| read_ecam(config, reg as u64))? {
         Some(reg) => Ok(Some((reg, transactions_pending(read_drain_status(config, reg))?))),
         None => Ok(None),
     }
@@ -2003,11 +2051,34 @@ fn test_msix_ranges() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_no_snoop() -> bool {
+    let run = |initial, writable| {
+        let mut control = initial;
+        let mut written = None;
+        let verified = clear_no_snoop(|write| {
+            if let Some(value) = write {
+                written = Some(value);
+                if writable {
+                    control = value;
+                }
+            }
+            control
+        });
+        (verified, written)
+    };
+    let other_bits = 0x4127;
+    run(other_bits, false) == (true, None)
+        && run(other_bits | ENABLE_NO_SNOOP, true) == (true, Some(other_bits))
+        && run(other_bits | ENABLE_NO_SNOOP, false) == (false, Some(other_bits))
+        && run(u16::MAX, true) == (false, None)
+}
+
+#[cfg(feature = "selftest")]
 fn test_pcie_drain() -> bool {
     use core::cell::Cell;
 
     let register = |first: u8, capability: u32| {
-        drain_register(|reg| match reg {
+        pcie_device_control(|reg| match reg {
             4 => 1 << 20,
             0x0c => 0,
             0x34 => u32::from(first),
@@ -2090,6 +2161,7 @@ pub fn test_scan() -> bool {
         && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
         && test_pcie_drain()
+        && test_no_snoop()
         && test_msix_ranges()
         && result.is_some()
         && visited == (1 << 2 | 1 << 3)

@@ -309,9 +309,9 @@ quota (2 MiB for xHCI). Exhausting either quota returns `NO_MEMORY`. Assignment 
 and controller reset, or keeps them pinned if retirement fails. This version provisions
 bidirectional direct DMA backing with bus mastering off. Enabling bus mastering and using
 IOMMU-translated addresses require separate kernel support. The write-back CPU mapping
-requires coherent DMA. Before enabling bus mastering for PCIe, the kernel must clear
-and verify Device Control's Enable No Snoop bit, or establish that the platform
-enforces snooping. Treat the returned device address as opaque.
+requires coherent DMA. For PCIe xHCI, handoff clears and verifies the Device Control
+Enable No Snoop bit with bus mastering off. Allocation rechecks the bit. A future
+bus-master enable operation must verify it again before setting Command.BusMaster. Treat the returned device address as opaque.
 
 The first implementation grants direct mappings only after verified xHCI
 handoff. It keeps bus mastering disabled. Closing the driver handle
