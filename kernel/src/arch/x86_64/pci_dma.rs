@@ -1,4 +1,6 @@
-//! Ownership of pinned DMA backing through PCI assignment retirement.
+//! Ownership of direct physical DMA backing through PCI assignment retirement.
+//! Buffers with IOMMU mappings require separate proof of unmap and completed
+//! invalidation before entering the allocator.
 //! Buffer provisioning is exercised by self-tests until a driver ABI and
 //! a verified device completion path are available.
 
@@ -109,7 +111,7 @@ pub(super) fn needs_reset(address: Address) -> bool {
     BUFFERS.lock().iter().any(|buffer| buffer.address == address && buffer.private.is_none())
 }
 
-pub(super) fn reclaim(reset: super::pci::VerifiedDmaReset) {
+pub(super) fn reclaim(reset: super::pci::VerifiedDirectDmaReset) {
     let address = reset.address();
     loop {
         let buffer = {
