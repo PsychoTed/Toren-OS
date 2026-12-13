@@ -153,6 +153,15 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
     if crate::arch::smp::online_count() != 1 {
         return Err(X86VcpuError::Unsupported);
     }
+    if extended {
+        let features = core::arch::x86_64::__cpuid(1).edx;
+        const LEGACY_FPU: u32 = (1 << 0) | (1 << 24) | (1 << 25);
+        if features & LEGACY_FPU != LEGACY_FPU {
+            return check_stage("extended_requires_fxsave", Err(X86VcpuError::Unsupported));
+        }
+        check_stage("host_control_scope", test_host_control_scope())?;
+        crate::test::line(format_args!("virtual_guest stage=host_control_scope pass"));
+    }
     x86_vcpu::initialize_hardware_support()?;
     let format = x86_vcpu::selected_nested_paging_format()?;
     let supported = match format {
@@ -183,11 +192,6 @@ pub(crate) fn run_selftest(extended: bool, restrictions: bool) -> X86VcpuResult 
     }
 
     if extended {
-        let features = core::arch::x86_64::__cpuid(1).edx;
-        const LEGACY_FPU: u32 = (1 << 0) | (1 << 24) | (1 << 25);
-        if features & LEGACY_FPU != LEGACY_FPU {
-            return check_stage("extended_requires_fxsave", Err(X86VcpuError::Unsupported));
-        }
         // Start the idle thread and warm up the allocator before measuring.
         crate::sched::sleep_ms(20);
         run_once(format, true, None)?;
@@ -242,66 +246,103 @@ fn run_once(format: X86NestedPagingFormat, extended: bool, probe: Option<Probe>)
     )?.phys();
     let mut cpu = check_stage("cpu_state_new", X86PerCpuState::<Host>::new(0))?;
 
-    let saved = crate::sync::without_interrupts(|| {
-        // SAFETY: The test runs on the only active CPU with interrupts disabled.
-        let cr0 = Control::Cr0.read();
-        let cr4 = Control::Cr4.read();
-        let cr2: u64;
-        unsafe {
-            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nostack, preserves_flags));
-            if extended || probe.is_some() {
-                // Enable FXSAVE and x87 for this internal test.
-                Control::Cr0.write(cr0 & !0xc_u64).expect("enable test x87");
-                Control::Cr4.write(cr4 | (1 << 9)).expect("enable test FXSAVE");
-            }
-        }
+    crate::sync::without_interrupts(|| {
         let enabled = cpu.hardware_enable();
         host_cpu::verify_host_protections();
-        let result = check_stage("hardware_enable", enabled);
-        ((cr0, cr2, cr4), result)
-    });
-    let ((cr0, cr2, cr4), enabled) = saved;
-    let result = if enabled.is_ok() {
-        let result = run_guest(root, extended, probe);
-        // run_guest has already destroyed the vCPU, including on failure.
-        crate::sync::without_interrupts(|| {
-            let disabled = cpu.hardware_disable();
-            host_cpu::verify_host_protections();
-            disabled
-        })
-            .expect("could not disable the virtual CPU");
-        result
-    } else {
-        enabled
-    };
+        check_stage("hardware_enable", enabled)
+    })?;
+    let result = run_guest(root, extended, probe);
+    // run_guest has destroyed the vCPU, including on failure.
     crate::sync::without_interrupts(|| {
-        // SAFETY: The guest has stopped and the original host values are restored.
+        let disabled = cpu.hardware_disable();
+        host_cpu::verify_host_protections();
+        disabled
+    })
+    .expect("could not disable the virtual CPU");
+    result
+}
+
+const CR0_LEGACY_FPU_DISABLE: u64 = (1 << 2) | (1 << 3);
+const CR4_OSFXSR: u64 = 1 << 9;
+const CR4_OSXSAVE: u64 = 1 << 18;
+
+fn with_guest_controls<T>(legacy_fpu: bool, f: impl FnOnce() -> T) -> T {
+    crate::sync::without_interrupts(|| {
+        let cr0 = Control::Cr0.read();
+        let cr4 = Control::Cr4.read();
+        let cr2 = crate::arch::read_fault_address();
+        let xsave = core::arch::x86_64::__cpuid(1).ecx & (1 << 26) != 0;
+        // SAFETY: this test is confined to the active CPU. Keep interrupts
+        // disabled until the original host controls have been restored.
+        unsafe {
+            if legacy_fpu {
+                Control::Cr0.write(cr0 & !CR0_LEGACY_FPU_DISABLE).expect("enable test x87");
+            }
+            let fxsr = if legacy_fpu { CR4_OSFXSR } else { 0 };
+            let osxsave = if xsave { CR4_OSXSAVE } else { 0 };
+            Control::Cr4.write(cr4 | fxsr | osxsave).expect("enable test FPU controls");
+        }
+        let result = f();
+        // SAFETY: no guest state is active here, and all values are from
+        // this CPU before entering the scope.
         unsafe {
             core::arch::asm!("mov cr2, {}", in(reg) cr2, options(nostack, preserves_flags));
             Control::Cr4.write(cr4).expect("restore host CR4");
             Control::Cr0.write(cr0).expect("restore host CR0");
         }
-    });
-    result
+        result
+    })
+}
+
+// Exercise restoration on both return paths without needing a guest entry.
+fn test_host_control_scope() -> X86VcpuResult {
+    let before = (Control::Cr0.read(), Control::Cr4.read());
+    for result in [Ok(()), Err(X86VcpuError::BadState)] {
+        let entered = with_guest_controls(true, || {
+            (
+                crate::sync::irq_depth() > 0
+                    && Control::Cr0.read() & CR0_LEGACY_FPU_DISABLE == 0
+                    && Control::Cr4.read() & CR4_OSFXSR != 0,
+                result,
+            )
+        });
+        if !entered.0 || entered.1 != result || (Control::Cr0.read(), Control::Cr4.read()) != before {
+            return Err(X86VcpuError::BadState);
+        }
+    }
+    Ok(())
+}
+
+fn guest_entry<T>(legacy_fpu: bool, run: impl FnOnce() -> T) -> T {
+    crate::sync::without_interrupts(|| {
+        DEFER_HOST_IRQ.store(true, Ordering::Relaxed);
+        let result = with_guest_controls(legacy_fpu, run);
+        finish_host_irq();
+        result
+    })
 }
 
 fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
-    let apic = check_stage("apic_alloc", frame::alloc().ok_or(X86VcpuError::NoMemory))?;
-    APIC_FRAME.store(apic.into_raw(), Ordering::Relaxed);
-    let guest = X86Vcpu::<Host>::new_with_config(0, 0, Default::default());
-    let unused = APIC_FRAME.swap(0, Ordering::Relaxed);
-    if unused != 0 {
-        // SAFETY: The vLAPIC never took the page. The test still owns it.
-        unsafe { frame::free_raw(unused, 0) };
-    }
-    let mut guest = check_stage("vcpu_new", guest)?;
-    check_stage("vcpu_entry", guest.set_entry(X86GuestPhysAddr::from_usize(0)))?;
-    check_stage("vcpu_nested_table", guest.set_nested_page_table(
-        X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root as usize), 4, 48, 0),
-    ))?;
-    // The fixed test program needs no instruction decoding or guest devices.
-    check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig::default()))?;
-    check_stage("vcpu_bind", guest.bind())?;
+    let host_controls = (Control::Cr0.read(), Control::Cr4.read());
+    let mut guest = with_guest_controls(extended || probe.is_some(), || {
+        let apic = check_stage("apic_alloc", frame::alloc().ok_or(X86VcpuError::NoMemory))?;
+        APIC_FRAME.store(apic.into_raw(), Ordering::Relaxed);
+        let guest = X86Vcpu::<Host>::new_with_config(0, 0, Default::default());
+        let unused = APIC_FRAME.swap(0, Ordering::Relaxed);
+        if unused != 0 {
+            // SAFETY: The vLAPIC never took the page. The test still owns it.
+            unsafe { frame::free_raw(unused, 0) };
+        }
+        let mut guest = check_stage("vcpu_new", guest)?;
+        check_stage("vcpu_entry", guest.set_entry(X86GuestPhysAddr::from_usize(0)))?;
+        check_stage("vcpu_nested_table", guest.set_nested_page_table(
+            X86NestedPagingConfig::new(X86HostPhysAddr::from_usize(root as usize), 4, 48, 0),
+        ))?;
+        // The fixed test program needs no instruction decoding or guest devices.
+        check_stage("vcpu_setup", guest.setup(X86VcpuSetupConfig::default()))?;
+        check_stage("vcpu_bind", guest.bind())?;
+        Ok::<_, X86VcpuError>(guest)
+    })?;
     let result = if let Some(probe) = probe {
         // Keep cleanup on the normal unbind path if fixture setup fails.
         (|| {
@@ -311,11 +352,11 @@ fn run_guest(root: u64, extended: bool, probe: Option<Probe>) -> X86VcpuResult {
             run_probe(&mut guest, probe)
         })()
     } else if extended {
-        run_extended(&mut guest)
+        run_extended(&mut guest, host_controls)
     } else {
         (|| {
             for _ in 0..16 {
-                match check_stage("vcpu_run", guest.run())? {
+                match check_stage("vcpu_run", guest_entry(false, || guest.run()))? {
                     X86VmExit::Hypercall { nr: GUEST_RESULT, .. } => return Ok(()),
                     X86VmExit::Nothing | X86VmExit::PreemptionTimer => {}
                     exit => return unexpected_exit(exit),
@@ -352,7 +393,7 @@ impl LegacyFpu {
     }
 }
 
-fn run_extended(guest: &mut X86Vcpu<Host>) -> X86VcpuResult {
+fn run_extended(guest: &mut X86Vcpu<Host>, host_controls: (u64, u64)) -> X86VcpuResult {
     static WORKER_DONE: AtomicBool = AtomicBool::new(false);
     let mut guest_fpu = LegacyFpu::initial();
     let mut observed_irq = false;
@@ -360,38 +401,37 @@ fn run_extended(guest: &mut X86Vcpu<Host>) -> X86VcpuResult {
     for _ in 0..4096 {
         let (exit, irq, host_ok) = crate::sync::without_interrupts(|| {
             let ticks = crate::time::ticks();
-            let mut original = LegacyFpu::initial();
-            let mut marker = LegacyFpu::initial();
-            let mut actual = LegacyFpu::initial();
-            // SAFETY: The original host state is saved before modification. The state areas
-            // have the required size and alignment. Restore before scheduling.
-            unsafe {
-                core::arch::asm!(
-                    "fxsave64 [{original}]", "fninit", "fldz",
-                    "fxsave64 [{marker}]", "fxrstor64 [{guest}]",
-                    original = in(reg) original.0.as_mut_ptr(),
-                    marker = in(reg) marker.0.as_mut_ptr(),
-                    guest = in(reg) guest_fpu.0.as_ptr(),
-                    options(nostack, preserves_flags)
-                );
-            }
-            let original_cr2 = crate::arch::read_fault_address();
-            DEFER_HOST_IRQ.store(true, Ordering::Relaxed);
-            let exit = guest.run();
-            unsafe {
-                core::arch::asm!(
-                    "fxsave64 [{guest}]", "fxrstor64 [{marker}]",
-                    "fxsave64 [{actual}]", "fxrstor64 [{original}]", "mov cr2, {cr2}",
-                    guest = in(reg) guest_fpu.0.as_mut_ptr(),
-                    marker = in(reg) marker.0.as_ptr(),
-                    actual = in(reg) actual.0.as_mut_ptr(),
-                    original = in(reg) original.0.as_ptr(),
-                    cr2 = in(reg) original_cr2,
-                    options(nostack, preserves_flags)
-                );
-            }
-            finish_host_irq();
-            (exit, crate::time::ticks() != ticks, actual.st0_matches(0, 0))
+            let (exit, host_ok) = guest_entry(true, || {
+                let mut original = LegacyFpu::initial();
+                let mut marker = LegacyFpu::initial();
+                let mut actual = LegacyFpu::initial();
+                // SAFETY: The original host state is saved before modification. The state areas
+                // have the required size and alignment. Restore before scheduling.
+                unsafe {
+                    core::arch::asm!(
+                        "fxsave64 [{original}]", "fninit", "fldz",
+                        "fxsave64 [{marker}]", "fxrstor64 [{guest}]",
+                        original = in(reg) original.0.as_mut_ptr(),
+                        marker = in(reg) marker.0.as_mut_ptr(),
+                        guest = in(reg) guest_fpu.0.as_ptr(),
+                        options(nostack, preserves_flags)
+                    );
+                }
+                let exit = guest.run();
+                unsafe {
+                    core::arch::asm!(
+                        "fxsave64 [{guest}]", "fxrstor64 [{marker}]",
+                        "fxsave64 [{actual}]", "fxrstor64 [{original}]",
+                        guest = in(reg) guest_fpu.0.as_mut_ptr(),
+                        marker = in(reg) marker.0.as_ptr(),
+                        actual = in(reg) actual.0.as_mut_ptr(),
+                        original = in(reg) original.0.as_ptr(),
+                        options(nostack, preserves_flags)
+                    );
+                }
+                (exit, actual.st0_matches(0, 0))
+            });
+            (exit, crate::time::ticks() != ticks, host_ok)
         });
         if !host_ok {
             return check_stage("host_x87", Err(X86VcpuError::BadState));
@@ -411,6 +451,9 @@ fn run_extended(guest: &mut X86Vcpu<Host>) -> X86VcpuResult {
             other => return unexpected_exit(other),
         }
         if irq && !observed_irq && guest_fpu.st0_matches(1 << 63, 0x3fff) {
+            if (Control::Cr0.read(), Control::Cr4.read()) != host_controls {
+                return check_stage("host_controls_before_schedule", Err(X86VcpuError::BadState));
+            }
             let threads = crate::sched::list().len();
             WORKER_DONE.store(false, Ordering::Relaxed);
             crate::sched::spawn_on(0, "guest-test-worker", || WORKER_DONE.store(true, Ordering::Relaxed))
@@ -485,7 +528,7 @@ fn run_probe(guest: &mut X86Vcpu<Host>, probe: Probe) -> X86VcpuResult {
     const CPUID_EXT: u64 = (1 << 12) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29);
     let mut xsetbv_denied = false;
     for _ in 0..16 {
-        let exit = probe_run_with_host_marker(guest)?;
+        let exit = guest_entry(true, || probe_run_with_host_marker(guest))?;
         match (&probe, exit) {
             (Probe::Cpuid, Ok(X86VmExit::Hypercall { nr: GUEST_RESULT, args })) if args[3] & CPUID_EXT == 0 => return Ok(()),
             (Probe::XsetbvExit, Err(X86VcpuError::ExtendedStateDenied)) if !xsetbv_denied => {
@@ -513,7 +556,7 @@ fn probe_run_with_host_marker(guest: &mut X86Vcpu<Host>) -> X86VcpuResult<X86Vcp
     let mut observed = [0_u8; 32];
     let xcr0: u32;
     let xcr0_high: u32;
-    // SAFETY: VMX setup enabled OSXSAVE on this CPU. CPUID has been checked.
+    // SAFETY: the guest entry scope enabled OSXSAVE. CPUID has been checked.
     // The aligned buffer covers the legacy area, header, and the AVX component.
     unsafe {
         core::arch::asm!("xgetbv", in("ecx") 0_u32, out("eax") xcr0, out("edx") xcr0_high, options(nostack));
@@ -525,7 +568,6 @@ fn probe_run_with_host_marker(guest: &mut X86Vcpu<Host>) -> X86VcpuResult<X86Vcp
             in("eax") 7_u32, in("edx") 0_u32, options(nostack)
         );
     }
-    DEFER_HOST_IRQ.store(true, Ordering::Relaxed);
     let exit = guest.run();
     // SAFETY: the CPU is back in host context with the original enabled state
     // mask for this probe. Restore our saved registers and original XCR0.
@@ -538,7 +580,6 @@ fn probe_run_with_host_marker(guest: &mut X86Vcpu<Host>) -> X86VcpuResult<X86Vcp
         );
         core::arch::asm!("xsetbv", in("ecx") 0_u32, in("eax") xcr0, in("edx") xcr0_high, options(nostack));
     }
-    finish_host_irq();
     if observed != expected {
         return check_stage("host_ymm_preserved", Err(X86VcpuError::BadState));
     }

@@ -22,7 +22,6 @@ use crate::{
     msr::Msr,
     types::X86_PAGE_SIZE_4K as PAGE_SIZE,
     vmx::structs::{FeatureControl, FeatureControlFlags, VmxBasic, VmxRegion},
-    xstate::enable_xsave,
 };
 
 /// Represents the per-CPU state for Virtual Machine Extensions (VMX).
@@ -68,9 +67,6 @@ impl<H: X86HostOps> VmxPerCpuState<H> {
         if self.is_enabled() {
             return x86_err!(ResourceBusy, "VMX is already turned on");
         }
-
-        // Enable XSAVE/XRSTOR.
-        enable_xsave();
 
         // Enable VMXON, if required.
         let ctrl = FeatureControl::read();

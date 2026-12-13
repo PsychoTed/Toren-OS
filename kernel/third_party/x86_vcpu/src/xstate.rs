@@ -1,6 +1,5 @@
 use raw_cpuid::CpuId;
 use x86::controlregs::{Xcr0, xcr0 as xcr0_read, xcr0_write};
-use x86_64::registers::control::{Cr4, Cr4Flags};
 
 use crate::msr::Msr;
 
@@ -93,12 +92,4 @@ pub fn xsaves_available() -> bool {
         .get_extended_state_info()
         .map(|features| features.has_xsaves_xrstors())
         .unwrap_or(false)
-}
-
-pub fn enable_xsave() {
-    if xsave_available() {
-        unsafe {
-            Cr4::write(Cr4::read() | Cr4Flags::OSXSAVE);
-        }
-    }
 }
