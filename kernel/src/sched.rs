@@ -722,6 +722,10 @@ fn switch_address_space(s: &mut Sched, cur: usize, next: usize, me: usize) {
     if ptr(s.at(cur)) == ptr(s.at(next)) {
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(process) = &s.at(next).process {
+        arch::smp::switch_user_domain(process.id);
+    }
     let root = match &s.at(next).space {
         Some(sp) => {
             sp.mark_active(me);

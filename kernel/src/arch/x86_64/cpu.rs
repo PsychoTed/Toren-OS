@@ -16,6 +16,56 @@ fn max_ext_leaf() -> u32 {
     cpuid(0x8000_0000, 0)[0]
 }
 
+const IA32_PRED_CMD: u32 = 0x49;
+const IA32_ARCH_CAPABILITIES: u32 = 0x10a;
+const IA32_TSX_CTRL: u32 = 0x122;
+const MD_CLEAR: u32 = 1 << 10;
+const MDS_NO: u64 = 1 << 5;
+const TSX_CTRL: u64 = 1 << 7;
+const TAA_NO: u64 = 1 << 8;
+
+// Intel documents the memory-operand form for clearing CPU buffers.
+pub(crate) static VERW_SELECTOR: u16 = super::gdt::KERNEL_DS;
+
+const fn intel_clear_buffers(features: u32, arch: u64, tsx_enabled: bool) -> bool {
+    if arch & MDS_NO == 0 {
+        return features & MD_CLEAR != 0;
+    }
+    tsx_enabled && arch & TAA_NO == 0 && arch & TSX_CTRL != 0
+}
+
+pub(crate) fn user_speculation_policy() -> (bool, bool) {
+    let [max, ebx, ecx, edx] = cpuid(0, 0);
+    match (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) {
+        (b"Genu", b"ineI", b"ntel") if max >= 7 => {
+            let [_, ebx, _, edx] = cpuid(7, 0);
+            let arch = if edx & (1 << 29) != 0 { rdmsr(IA32_ARCH_CAPABILITIES) } else { 0 };
+            let tsx = ebx & ((1 << 4) | (1 << 11)) != 0
+                && (arch & TSX_CTRL == 0 || rdmsr(IA32_TSX_CTRL) & 1 == 0);
+            (edx & (1 << 26) != 0, intel_clear_buffers(edx, arch, tsx))
+        }
+        (b"Auth", b"enti", b"cAMD") if max_ext_leaf() >= 0x8000_0008 => {
+            (cpuid(0x8000_0008, 0)[1] & (1 << 12) != 0, false)
+        }
+        _ => (false, false),
+    }
+}
+
+pub(crate) fn ibpb() {
+    // The local CPU enumerated support for IA32_PRED_CMD.IBPB.
+    wrmsr(IA32_PRED_CMD, 1);
+}
+
+#[cfg(feature = "selftest")]
+const _: () = {
+    assert!(intel_clear_buffers(MD_CLEAR, 0, false));
+    assert!(!intel_clear_buffers(0, 0, true));
+    assert!(!intel_clear_buffers(MD_CLEAR, MDS_NO, true));
+    assert!(!intel_clear_buffers(MD_CLEAR, MDS_NO | TSX_CTRL, false));
+    assert!(intel_clear_buffers(0, MDS_NO | TSX_CTRL, true));
+    assert!(!intel_clear_buffers(MD_CLEAR, MDS_NO | TSX_CTRL | TAA_NO, true));
+};
+
 pub fn rdmsr(msr: u32) -> u64 {
     let (lo, hi): (u32, u32);
     unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };

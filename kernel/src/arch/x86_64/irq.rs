@@ -55,7 +55,10 @@ global_asm!(
     // avstängda ända till `iretq`.
     "test byte ptr [rsp + 8], 3",
     "jz 4f",
-    "swapgs",
+    "cmp byte ptr gs:[{clear_buffers}], 0",
+    "je 5f",
+    "verw word ptr [rip + {verw_selector}]",
+    "5: swapgs",
     "4: iretq",
     ".section .data.rel.ro,\"aw\"",
     ".balign 8",
@@ -64,6 +67,8 @@ global_asm!(
     ".quad irq40, irq41, irq42, irq43, irq44, irq45, irq46, irq47",
     ".quad irq240, irq241, irq255",
     ".section .text",
+    clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
+    verw_selector = sym super::cpu::VERW_SELECTOR,
     dispatch = sym dispatch,
 );
 
