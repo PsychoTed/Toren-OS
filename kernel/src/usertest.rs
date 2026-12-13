@@ -691,8 +691,8 @@ pub fn test_user_ipc() -> bool {
 // `ipcsrv` above. 1000 calls of 8 bytes in 5 batches of 200, each timed with
 // `clock_get`; then "q" ends the server. A round trip is call + receive +
 // reply + return to the caller (two address-space switches). Exits with the
-// mean over all calls and the fastest batch's mean, in µs (see
-// `ipc_roundtrip_us`), or 0xFFFFFFFF if any call failed.
+// mean and fastest-batch mean in µs, or the mean in TSC ticks when the
+// startup argument has bit 32 set. 0xFFFFFFFF denotes failure.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".section .rodata.toren_usertest,\"a\"",
@@ -706,24 +706,34 @@ core::arch::global_asm!(
     "xor r13d, r13d", "mov r14, -1", "xor r15d, r15d", "xor ebp, ebp",
     "3:",
     "lea rax, [r13 + 200]", "mov [0x10000200], rax",
-    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "mov rbx, rdx",
+    "bt r12, 32", "jc 8f",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "jmp 9f",
+    "8:", "lfence", "rdtsc", "lfence", "shl rdx, 32", "or rdx, rax",
+    "9:", "mov rbx, rdx",
     "2:",
     "mov dword ptr [0x10000008], 8", "mov [0x10000100], r13",
-    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
+    "mov eax, 15", "mov edi, r12d", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "test rax, rax", "jnz 7f",
     "lea rax, [r13 + 1]", "cmp [0x10000100], rax", "jne 7f",
     "inc r13", "cmp r13, [0x10000200]", "jb 2b",
-    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "sub rdx, rbx",
+    "bt r12, 32", "jc 8f",
+    "mov eax, 7", "syscall", "test rax, rax", "jnz 7f", "jmp 9f",
+    "8:", "lfence", "rdtsc", "lfence", "shl rdx, 32", "or rdx, rax",
+    "9:", "sub rdx, rbx", "jc 7f",
     "add r15, rdx", "cmp rdx, r14", "cmovb r14, rdx",
     "inc ebp", "cmp ebp, 5", "jb 3b",
     // "q": the server ends with the call open, so this call gets PEER_DEAD.
     "mov dword ptr [0x10000008], 1", "mov byte ptr [0x10000100], 0x71",
-    "mov eax, 15", "mov rdi, r12", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    "mov eax, 15", "mov edi, r12d", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 8", "jne 7f",
+    "bt r12, 32", "jnc 6f",
+    "mov rax, r15", "xor edx, edx", "mov ecx, 1000", "div rcx",
+    "mov ecx, 0xFFFFFFFE", "cmp rax, rcx", "ja 7f", "jmp 5f",
+    "6:",
     // Exit code: mean µs per call (all 1000) << 16 | fastest batch's mean
     // µs per call, each at most 0xFFFE.
     "mov rax, r15", "xor edx, edx", "mov ecx, 1000000", "div rcx", "mov ecx, 0xFFFE", "cmp rax, rcx", "cmova rax, rcx", "mov rbx, rax",
     "mov rax, r14", "xor edx, edx", "mov ecx, 200000", "div rcx", "mov ecx, 0xFFFE", "cmp rax, rcx", "cmova rax, rcx",
     "shl rbx, 16", "or rax, rbx",
-    "mov edi, eax", "mov eax, 1", "syscall", "ud2",
+    "5:", "mov edi, eax", "mov eax, 1", "syscall", "ud2",
     "7:", "mov edi, 0xFFFFFFFF", "mov eax, 1", "syscall", "ud2",
     ".global toren_ut_ipcbench_end",
     "toren_ut_ipcbench_end:",
@@ -744,12 +754,22 @@ unsafe extern "C" {
 /// process did not end as expected, or it took longer than 10 s.
 #[cfg(target_arch = "x86_64")]
 pub fn ipc_roundtrip_us(server_cpu: usize, client_cpu: usize) -> Option<(u32, u32)> {
+    ipc_roundtrip(server_cpu, client_cpu, false).map(|v| (v >> 16, v & 0xFFFF))
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn ipc_roundtrip_tsc(server_cpu: usize, client_cpu: usize) -> Option<u32> {
+    ipc_roundtrip(server_cpu, client_cpu, true)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ipc_roundtrip(server_cpu: usize, client_cpu: usize, tsc: bool) -> Option<u32> {
     use crate::cap::{Endpoint, Object, rights};
     let ep = Endpoint::create()?;
     let seg = |code: &'static [u8]| Segment { vaddr: CODE, bytes: code, pages: code.len().div_ceil(PAGE_SIZE as usize).max(1) as u64, flags: MapFlags::RX };
-    let give = |r: u32| {
+    let give = |r: u32, mode: u64| {
         let ep = ep.clone();
-        move |p: &process::Process| p.caps().insert_root(Object::Endpoint(ep.clone()), r, 0).map(u64::from).map_err(|_| process::SpawnError::NoMemory)
+        move |p: &process::Process| p.caps().insert_root(Object::Endpoint(ep.clone()), r, 0).map(|handle| u64::from(handle) | mode).map_err(|_| process::SpawnError::NoMemory)
     };
     // The kernel holds a send capability until both processes exist: else
     // the server could reach `ipc_recv` before the client's capability does
@@ -759,8 +779,8 @@ pub fn ipc_roundtrip_us(server_cpu: usize, client_cpu: usize) -> Option<(u32, u3
     kernel_side.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).ok()?;
     // SAFETY: symbols from the global_asm blocks above.
     let (srv, cli) = unsafe { (bytes(&toren_ut_ipcsrv_start, &toren_ut_ipcsrv_end), bytes(&toren_ut_ipcbench_start, &toren_ut_ipcbench_end)) };
-    let s = process::spawn_with("ipc-bench-srv", process::Personality::Native, &[seg(srv)], CODE, Some(server_cpu), &give(rights::RECEIVE)).ok()?;
-    let c = process::spawn_with("ipc-bench-cli", process::Personality::Native, &[seg(cli)], CODE, Some(client_cpu), &give(rights::SEND));
+    let s = process::spawn_with("ipc-bench-srv", process::Personality::Native, &[seg(srv)], CODE, Some(server_cpu), &give(rights::RECEIVE, 0)).ok()?;
+    let c = process::spawn_with("ipc-bench-cli", process::Personality::Native, &[seg(cli)], CODE, Some(client_cpu), &give(rights::SEND, u64::from(tsc) << 32));
     drop(kernel_side);
     drop(ep);
     let Ok(c) = c else {
@@ -768,7 +788,7 @@ pub fn ipc_roundtrip_us(server_cpu: usize, client_cpu: usize) -> Option<(u32, u3
         return None;
     };
     match (c.wait(10_000), s.wait(10_000)) {
-        (Some(ExitStatus::Exited(v)), Some(ExitStatus::Exited(42))) if v != u32::MAX => Some((v >> 16, v & 0xFFFF)),
+        (Some(ExitStatus::Exited(v)), Some(ExitStatus::Exited(42))) if v != u32::MAX => Some(v),
         _ => None,
     }
 }

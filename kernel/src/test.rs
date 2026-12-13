@@ -282,6 +282,23 @@ pub fn run() -> ! {
     let mut ipc_ok = true;
     #[cfg(feature = "selftest")]
     if case == CASE_SELFTEST {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let same = crate::usertest::ipc_roundtrip_tsc(0, 0);
+            let cross = if arch::smp::online_count() > 1 {
+                crate::usertest::ipc_roundtrip_tsc(0, 1).map(Some)
+            } else {
+                Some(None)
+            };
+            match (same, cross) {
+                (Some(same), Some(Some(cross))) => line(format_args!("ipc_roundtrip_tsc same_mean={same} cross_mean={cross}")),
+                (Some(same), Some(None)) => line(format_args!("ipc_roundtrip_tsc same_mean={same}")),
+                _ => {
+                    line(format_args!("ipc_roundtrip_tsc fail same_cpu={same:?} cross_cpu={cross:?}"));
+                    ipc_ok = false;
+                }
+            }
+        }
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
         let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
         crate::sched::sleep_ms(20);

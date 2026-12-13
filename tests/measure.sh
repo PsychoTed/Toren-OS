@@ -68,3 +68,7 @@ out kernel_selftest_kib "$kernel_selftest_kib"
 for k in same_mean same_best cross_mean cross_best; do
     out "ipc_${k}_us" "$(field "$LOGS/selftest-bios.log" "ipc_roundtrip_us" "$k")"
 done
+
+for placement in same cross; do
+    out "ipc_${placement}_mean_tsc" "$(field "$LOGS/selftest-bios.log" "ipc_roundtrip_tsc" "${placement}_mean")"
+done
