@@ -361,7 +361,9 @@ backing through ABI 0.16. The buffer is zeroed, charged to the process and
 mapped writable and non-executable. Its device address is published after
 pinning. The xHCI assignment budget is 2 MiB, including staged allocations.
 The frame allocator keeps separate free lists below and above 4 GiB so a
-DMA32 request examines only the low-memory list heads. Write-back mappings
+DMA32 request examines only the low-memory list heads. General allocations
+search all suitable high-memory orders before using a low-memory block.
+Write-back mappings
 require coherent DMA. PCIe No Snoop must be disabled or overridden by
 platform enforcement before bus mastering is enabled. Bus mastering
 enablement and IOMMU mappings are planned.

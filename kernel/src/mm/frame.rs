@@ -118,18 +118,18 @@ impl Buddy {
         }
     }
 
-    fn alloc(&mut self, order: usize) -> Option<u64> {
-        for k in order..=MAX_ORDER {
-            let high = self.heads[HIGH][k];
-            if high != NONE {
-                return Some(self.take_block(high, k, order));
-            }
-            let low = self.heads[LOW][k];
-            if low != NONE {
-                return Some(self.take_block(low, k, order));
+    fn find_general_block(&self, order: usize) -> Option<(u64, usize)> {
+        for zone in [HIGH, LOW] {
+            if let Some(k) = (order..=MAX_ORDER).find(|&k| self.heads[zone][k] != NONE) {
+                return Some((self.heads[zone][k], k));
             }
         }
         None
+    }
+
+    fn alloc(&mut self, order: usize) -> Option<u64> {
+        let (pfn, k) = self.find_general_block(order)?;
+        Some(self.take_block(pfn, k, order))
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -493,4 +493,27 @@ pub fn free_blocks() -> [u64; MAX_ORDER + 1] {
         }
     }
     out
+}
+
+
+#[cfg(feature = "selftest")]
+pub fn test_dma32_zone_choice() -> bool {
+    // Exercise the selector without changing the live allocator inventory.
+    let mut buddy = Buddy {
+        meta: core::ptr::null_mut(),
+        frames: 0,
+        heads: [[NONE; MAX_ORDER + 1]; 2],
+        total: 0,
+        free: 0,
+    };
+    let low = DMA32_END_PFN - 1;
+    let high = DMA32_END_PFN;
+    buddy.heads[LOW][0] = low;
+    buddy.heads[HIGH][MAX_ORDER] = high;
+    let prefers_high = buddy.find_general_block(0) == Some((high, MAX_ORDER));
+
+    buddy.heads[HIGH][MAX_ORDER] = NONE;
+    let falls_back = buddy.find_general_block(0) == Some((low, 0));
+    let rejects_small = buddy.find_general_block(1).is_none();
+    prefers_high && falls_back && rejects_small
 }
