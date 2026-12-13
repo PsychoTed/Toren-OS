@@ -1384,10 +1384,12 @@ pub fn test_device_grant() -> bool {
     };
     let function = FUNCTIONS.lock().iter().find(|f| f.config == reference.config).copied();
     let Some(function) = function else { return false };
-    let msix_denied = match (function.msix_pages, function.bars[0]) {
-        (Some(pages), Some(bar)) => pages.into_iter().any(|(start, end)| {
-            start >= bar.base && end <= bar.base + bar.size
-                && matches!(reference.mmio_range(0, start - bar.base, PAGE_SIZE), Err(CapError::Denied))
+    let msix_denied = match function.msix {
+        Ok(Some(ranges)) => ranges.into_iter().all(|range| {
+            let Some(bar) = function.bars[usize::from(range.bar)] else { return false };
+            let Some((start, _)) = exclusion_pages(range, &function.bars) else { return false };
+            let Some(offset) = start.checked_sub(bar.base) else { return false };
+            matches!(reference.mmio_range(u64::from(range.bar), offset, PAGE_SIZE), Err(CapError::Denied))
         }),
         _ => false,
     };
@@ -1405,6 +1407,17 @@ pub fn test_device_grant() -> bool {
     let still_busy = matches!(claim(bdf), Err(ClaimError::Busy));
     drop(reference);
     let driver_exited = live.wait(10_000) == Some(ExitStatus::Exited(0));
-    msix_denied && correct_mapping && leaves_removed && read_before_revoke && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
-        && claim(bdf).is_ok()
+    let reassigned = claim(bdf).is_ok();
+    let ok = msix_denied && correct_mapping && leaves_removed && read_before_revoke
+        && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
+        && reassigned;
+    if !ok {
+        crate::println!(
+            "TEST: pci_mmio_lifecycle fail msix={} mapping={} leaves={} config_read={} master_off={} revoked={} handle_revoked={} busy={} exited={} reassigned={}",
+            msix_denied, correct_mapping, leaves_removed, read_before_revoke,
+            xhci_master_off, live_revoked, handle_revoked, still_busy, driver_exited, reassigned,
+        );
+        crate::println!("TEST: pci_mmio_layout msix={:?} bars={:?}", function.msix, function.bars);
+    }
+    ok
 }
