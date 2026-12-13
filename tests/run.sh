@@ -65,6 +65,7 @@ selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
 selftest-uefi            uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
+selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
 json-bios                bios max     4 json            selftest
@@ -191,6 +192,10 @@ run_case() {
         fi
     fi
     if [ "$verdict" = OK ]; then
+        if [ "$name" = selftest-bios-epyc-rsb ] &&
+            ! grep -aqE '^TEST: amd_rsb_fill pass mode=(ibpb|fill-only)[[:space:]]*$' "$OUT/$name.log"; then
+            verdict="FAIL (AMD RSB fill not observed)"
+        fi
         local source=
         case "$value" in
             timer_cpuid|timer_cpuid_delayed) source=cpuid ;;

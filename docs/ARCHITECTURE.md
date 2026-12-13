@@ -331,10 +331,10 @@ lab attacks, and a user who gives away their recovery key. See
 ## x86-64 speculation barriers
 
 Each CPU checks its own CPUID features during initialization. On Intel CPUs
-that advertise IBRS/IBPB and AMD CPUs that advertise IBPB, the scheduler
+that advertise IBRS/IBPB and AMD or Hygon CPUs that advertise IBPB, the scheduler
 issues IBPB before entering a different user address space. A kernel or idle
 thread leaves the last user domain recorded. Threads sharing an address space
-do not cause a barrier. On AMD processors without IBPB_RET, Toren fills the
+do not cause a barrier. On AMD and Hygon processors without IBPB_RET, Toren fills the
 return stack buffer immediately after IBPB.
 
 Intel CPUs use memory-operand VERW before the first entry to user mode,
@@ -343,6 +343,7 @@ uses MD_CLEAR and the MDS_NO, TAA_NO and TSX_CTRL capability bits. The
 TAA-only path needs active TSX and the architectural TSX control capability.
 FB_CLEAR and the three MMIO immunity bits govern the MMIO Stale Data case.
 RFDS_CLEAR and RFDS_NO govern the RFDS case. Both are evaluated independently
-of MDS_NO. AMD does not use these Intel buffer-clearing mechanisms. Selection depends on the CPU
-and microcode exposing their mitigation features. This does not cover
+of MDS_NO. Toren clears on every user return on affected CPUs, since user-space
+drivers can access MMIO. AMD and Hygon do not use these Intel buffer-clearing
+mechanisms. Selection depends on the CPU and microcode exposing the features. This does not cover
 simultaneous sibling-thread attacks, retpoline or CET.
