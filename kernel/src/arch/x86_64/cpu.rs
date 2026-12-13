@@ -366,21 +366,27 @@ pub fn simulate_lost_wp() {
 }
 
 #[cfg(feature = "selftest")]
+pub fn test_amd_rsb_fill() -> Option<&'static str> {
+    let [_, ebx, ecx, edx] = cpuid(0, 0);
+    if !is_amd_family_vendor(ebx, edx, ecx) {
+        return None;
+    }
+    crate::sync::without_interrupts(|| {
+        if user_speculation_policy().fill_rsb {
+            ibpb(true);
+            Some("ibpb")
+        } else {
+            // SAFETY: interrupts are off. TCG filters out IBPB, but
+            // can execute the same stack-balanced fill without WRMSR.
+            unsafe { fill_return_buffer::<false>() };
+            Some("fill-only")
+        }
+    })
+}
+
+#[cfg(feature = "selftest")]
 pub fn test_control_register_pins() -> bool {
     crate::sync::without_interrupts(|| {
-        let [_, ebx, ecx, edx] = cpuid(0, 0);
-        if is_amd_family_vendor(ebx, edx, ecx) {
-            let mode = if user_speculation_policy().fill_rsb {
-                ibpb(true);
-                "ibpb"
-            } else {
-                // SAFETY: interrupts are off. TCG filters out IBPB, but
-                // can execute the same stack-balanced fill without WRMSR.
-                unsafe { fill_return_buffer::<false>() };
-                "fill-only"
-            };
-            crate::test::line(format_args!("amd_rsb_fill pass mode={mode}"));
-        }
         let cr0 = Control::Cr0.read();
         let cr4 = Control::Cr4.read();
         let efer = rdmsr(EFER);

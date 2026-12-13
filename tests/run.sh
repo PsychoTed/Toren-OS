@@ -65,7 +65,7 @@ selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
 selftest-uefi            uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
-selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 selftest      selftest
+selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
 json-bios                bios max     4 json            selftest

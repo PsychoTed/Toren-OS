@@ -56,6 +56,8 @@ const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_TIMER_FAILURE: u8 = 247;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_AMD_RSB_FILL: u8 = 246;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -92,6 +94,8 @@ pub fn set(value: &str) {
         "json" => CASE_JSON,
         "stress" => CASE_STRESS,
         "parked" => CASE_PARKED,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "amd_rsb_fill" => CASE_AMD_RSB_FILL,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
@@ -197,6 +201,15 @@ pub fn run() -> ! {
         let result = crate::virtual_guest::run_selftest(extended, restrictions);
         line(format_args!("virtual_guest {} detail={result:?}", if result.is_ok() { "pass" } else { "fail" }));
         exit(result.is_ok());
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_AMD_RSB_FILL {
+        let Some(mode) = arch::cpu::test_amd_rsb_fill() else {
+            line(format_args!("amd_rsb_fill fail reason=unsupported_vendor"));
+            exit(false);
+        };
+        line(format_args!("amd_rsb_fill pass mode={mode}"));
+        exit(true);
     }
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
