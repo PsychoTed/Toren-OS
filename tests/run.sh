@@ -140,7 +140,7 @@ run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=()
-    [[ "$name" = pci-ecam || "$name" = pci-device* ]] && devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
+    [[ "$name" = pci-ecam || "$name" = pci-device* ]] && devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port,msi=on)
     if [[ "$name" = pci-device* ]]; then
         devices+=(-device e1000e,romfile= -device pcie-root-port,id=pci-timeout-port,chassis=2
             -device qemu-xhci,bus=pci-timeout-port)

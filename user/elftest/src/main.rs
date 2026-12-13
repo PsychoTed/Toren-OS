@@ -22,6 +22,7 @@ const SYS_CAP_INFO: u64 = 13;
 const SYS_PCI_CONFIG_READ: u64 = 27;
 const SYS_PCI_DMA_ALLOC_MAP: u64 = 29;
 const SYS_PCI_ENABLE_BUS_MASTER: u64 = 30;
+const SYS_PCI_IRQ_BIND: u64 = 31;
 const SYS_PCI_MAP_MMIO: u64 = 28;
 const SYS_IPC_CALL: u64 = 15;
 const SYS_IPC_RECV: u64 = 16;
@@ -198,6 +199,9 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
                 unsafe { asm!("ud2", options(noreturn, nostack)) };
             }
             let handle = u64::from(u32_at(e, 24));
+            if args == b"pci-irq" {
+                pci_irq_probe(handle);
+            }
             if args == b"pci-dma" {
                 pci_dma_probe(handle);
             }
@@ -230,6 +234,22 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     } else {
         fail(11, b"rights")
     }
+}
+
+fn pci_irq_probe(handle: u64) -> ! {
+    let (status, notification) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+    if status != 0
+        || syscall6(SYS_PCI_IRQ_BIND, handle, notification, 0, 0, 0, 0).0 != INVALID_ARGUMENT
+        || syscall6(SYS_PCI_IRQ_BIND, handle, handle, 1, 0, 0, 0).0 != CAP_DENIED
+        || syscall6(SYS_PCI_IRQ_BIND, handle, notification, 8, 0, 0, 0) != (0, 0)
+    {
+        fail(80, b"PCI IRQ binding");
+    }
+    let deadline = syscall(7, 0, 0, 0).1.saturating_add(5_000_000_000);
+    if syscall(SYS_NOTIFY_WAIT, notification, deadline, 0) != (0, 8) {
+        fail(81, b"PCI IRQ delivery");
+    }
+    exit(0);
 }
 
 fn pci_dma_probe(handle: u64) -> ! {
