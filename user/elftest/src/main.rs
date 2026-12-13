@@ -221,6 +221,10 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
 
 fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
     if wait_for_revoke {
+        let (status, inspected) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+        if status != 0 {
+            fail(73, b"PCI inspection notification");
+        }
         const MMIO_READ: u64 = 0x3000_0000;
         const MMIO_WRITE: u64 = MMIO_READ + 0x1000;
         let map = |bar, offset, addr, flags| syscall6(SYS_PCI_MAP_MMIO, handle, bar, offset, addr, 4096, flags);
@@ -240,6 +244,12 @@ fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
                 3 => {
                     if map(0, 0, MMIO_READ, 0).0 != 3 {
                         fail(72, b"PCI MMIO remap after revoke");
+                    }
+                    // Keep the address space and handles alive until the
+                    // kernel has inspected both revoked PTEs and the grant.
+                    let deadline = syscall(7, 0, 0, 0).1.saturating_add(5_000_000_000);
+                    if syscall(SYS_NOTIFY_WAIT, inspected, deadline, 0) != (0, 1) {
+                        fail(74, b"PCI inspection not acknowledged");
                     }
                     write(b"elftest: PCI revoked\n");
                     exit(0);

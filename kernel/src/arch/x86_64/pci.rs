@@ -1397,21 +1397,27 @@ pub fn test_device_grant() -> bool {
         && read_flags.user && !read_flags.write && !read_flags.exec
         && write_flags.user && write_flags.write && !write_flags.exec
         && read_flags.cache == mm::CacheMode::Uncached && write_flags.cache == mm::CacheMode::Uncached;
+    let Ok(handles) = live.caps().list() else { return false };
+    let Some(inspected) = handles.iter().find_map(|entry| {
+        entry.cap.as_ref().filter(|cap| cap.kind == Kind::Notification)?;
+        Some(entry.handle)
+    }) else {
+        return false;
+    };
+    let Ok(Object::Notification(inspected)) = live.caps().object(inspected, rights::SEND) else {
+        return false;
+    };
     let live_revoked = live.status().is_none() && revoke_assignment(bdf);
     let leaves_removed = live.space().translate(READ_VA).is_none() && live.space().translate(WRITE_VA).is_none();
     if !leaves_removed {
         crate::println!("TEST: pci_mmio_revoke_leaves fail");
     }
-    let handle_state = live.caps().object(handle, rights::READ).err();
+    let handle_revoked = matches!(live.caps().object(handle, rights::READ), Err(CapError::Revoked));
     // Keep an in-flight reference alive across revocation and reassignment.
     let still_busy = matches!(claim(bdf), Err(ClaimError::Busy));
     drop(reference);
+    inspected.raise(1);
     let driver_exited = live.wait(10_000) == Some(ExitStatus::Exited(0));
-    // On another CPU the driver can observe CAP_REVOKED, verify that MMIO
-    // remapping is denied, and close its handles on exit before our lookup.
-    // The test program exits successfully only after both checks passed.
-    let handle_revoked = handle_state == Some(CapError::Revoked)
-        || (handle_state == Some(CapError::InvalidHandle) && driver_exited);
     let reassigned = claim(bdf).is_ok();
     let ok = msix_denied && correct_mapping && leaves_removed && read_before_revoke
         && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
