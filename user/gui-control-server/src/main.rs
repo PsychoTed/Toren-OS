@@ -286,7 +286,7 @@ mod target {
                         let _ = debug_write("gui-control-server: input overflow; keys released\n");
                         return Err(Error::InvalidArgument);
                     }
-                    Update::SecureAttention(_) => {
+                    Update::SecureAttention(..) => {
                         if !trusted.replace(true) {
                             for display in displays {
                                 display.present_secure_attention();
@@ -301,11 +301,11 @@ mod target {
                     }
                     #[cfg(feature = "test-trace")]
                     Update::InjectFailure => return Err(Error::CapDenied),
-                    Update::KeyChanged => {
+                    Update::KeyChanged(_) if !trusted.get() => {
                         #[cfg(feature = "test-trace")]
                         let _ = debug_write("gui-control-server: input key\n");
                     }
-                    Update::Ignored => {}
+                    Update::Ignored | Update::KeyChanged(_) => {}
                 }
                 Ok(())
             },

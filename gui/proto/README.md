@@ -115,8 +115,10 @@ The trace build also accepts F11 to inject an overflow and F12 to inject an
 input failure for the boot test. That test confirms that another process can
 claim the display after the compositor exits. The injection is compiled out of the standard build.
 
-The secure attention detector reserves Ctrl, Alt, Super, extended Delete
-and Escape (presses, releases and repeats) in this prototype. Ctrl+Alt+Del
-or Super+Esc replaces all client pixels with a compositor-owned placeholder.
+The secure attention filter passes ordinary modifiers, Escape and Delete
+to the client input path. It consumes only a chord's completing key and
+its repeats and release. On activation it emits releases for keys already
+pressed on that path, then replaces all client pixels with a
+compositor-owned placeholder.
 The placeholder remains active until the compositor exits. A full trusted
 view and client input routing are future work.

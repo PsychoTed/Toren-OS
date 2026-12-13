@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![forbid(unsafe_code)]
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyEvent {
     pub scancode: u16,
     pub pressed: bool,
@@ -31,18 +31,11 @@ fn mask(code: u16) -> u8 {
     }
 }
 
-impl KeyEvent {
-    /// Reserve these keys in the prototype, including releases and repeats,
-    /// so partial chords never escape before the trigger key is known.
-    pub fn reserved(self) -> bool {
-        mask(self.scancode) != 0
-    }
-}
-
 #[derive(Default)]
 pub struct Detector {
     held: u8,
     eligible: u8,
+    consumed: u8,
 }
 
 impl Detector {
@@ -52,11 +45,17 @@ impl Detector {
         self.eligible = 0;
     }
 
+    /// Query before feeding the event, since feeding a release clears it.
+    pub fn consumed(&self, event: KeyEvent) -> bool {
+        self.consumed & mask(event.scancode) != 0
+    }
+
     pub fn feed(&mut self, event: KeyEvent) -> Option<SakEvent> {
         let bit = mask(event.scancode);
         if !event.pressed {
             self.held &= !bit;
             self.eligible &= !bit;
+            self.consumed &= !bit;
             return None;
         }
         if bit == 0 || self.held & bit != 0 {
@@ -69,6 +68,9 @@ impl Detector {
             ESCAPE => self.eligible & SUPER != 0,
             _ => false,
         };
+        if completes {
+            self.consumed |= bit;
+        }
         completes.then_some(SakEvent)
     }
 }

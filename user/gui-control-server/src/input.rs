@@ -20,7 +20,7 @@ const F12_SCANCODE: u16 = 0x58;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Update {
     Ignored,
-    KeyChanged,
+    KeyChanged(KeyEvent),
     SecureAttention(SakEvent),
     Overflow,
     Resynchronized,
@@ -78,11 +78,12 @@ impl Keyboard {
             scancode: code as u16,
             pressed: value == KEY_PRESSED,
         };
-        if key.reserved() {
-            if let Some(event) = self.sak.feed(key) {
-                self.reset_focus();
-                return Update::SecureAttention(event);
-            }
+        let consumed = self.sak.consumed(key);
+        if let Some(event) = self.sak.feed(key) {
+            self.sak.reset();
+            return Update::SecureAttention(event);
+        }
+        if consumed {
             return Update::Ignored;
         }
         let index = (code & SCANCODE_MASK) + usize::from(code & EXTENDED_KEY != 0) * 128;
@@ -94,7 +95,7 @@ impl Keyboard {
             return Update::Ignored;
         }
         *word ^= bit;
-        Update::KeyChanged
+        Update::KeyChanged(key)
     }
 
     /// The kernel reports an overflow before the older queued records. Ignore
@@ -120,7 +121,26 @@ pub fn drain_batch(
         return Ok(false);
     }
     for event in events.get(..count).ok_or(Error::InvalidArgument)? {
-        report(keyboard.update(event))?;
+        let update = keyboard.update(event);
+        if matches!(update, Update::SecureAttention(_)) {
+            // Release keys already delivered to the client before switching
+            // to the trusted view. The trigger never entered this bitmap.
+            for (word, mut bits) in core::mem::take(&mut keyboard.pressed)
+                .into_iter()
+                .enumerate()
+            {
+                while bits != 0 {
+                    let index = word * 64 + bits.trailing_zeros() as usize;
+                    let scancode = ((index & SCANCODE_MASK) | ((index & 128) << 1)) as u16;
+                    report(Update::KeyChanged(KeyEvent {
+                        scancode,
+                        pressed: false,
+                    }))?;
+                    bits &= bits - 1;
+                }
+            }
+        }
+        report(update)?;
     }
     Ok(true)
 }
@@ -138,18 +158,46 @@ mod tests {
     }
 
     #[test]
+    fn client_route_receives_ctrl_c_escape_and_delete() {
+        let mut keyboard = Keyboard::default();
+        for (code, value) in [
+            (0x1d, KEY_PRESSED),
+            (0x2e, KEY_PRESSED),
+            (0x2e, KEY_RELEASED),
+            (0x1d, KEY_RELEASED),
+            (0x01, KEY_PRESSED),
+            (0x01, KEY_RELEASED),
+            (0x153, KEY_PRESSED),
+            (0x153, KEY_RELEASED),
+        ] {
+            assert_eq!(
+                keyboard.update(&key(code, value)),
+                Update::KeyChanged(KeyEvent {
+                    scancode: code,
+                    pressed: value == KEY_PRESSED,
+                })
+            );
+        }
+    }
+
+    #[test]
     fn client_route_never_receives_secure_attention_keys() {
         let mut keyboard = Keyboard::default();
-        let mut forwarded = 0;
+        let mut forwarded = Vec::new();
+        let mut held = std::collections::BTreeSet::new();
         let mut activations = 0;
         let events = [
             key(0x1d, KEY_PRESSED),
             key(0x38, KEY_PRESSED),
+            key(0x2e, KEY_PRESSED),
+            key(0x153, KEY_PRESSED),
             key(0x153, KEY_PRESSED),
             key(0x153, KEY_RELEASED),
             key(0x38, KEY_RELEASED),
             key(0x1d, KEY_RELEASED),
+            key(0x2e, KEY_RELEASED),
             key(0x15b, KEY_PRESSED),
+            key(0x01, KEY_PRESSED),
             key(0x01, KEY_PRESSED),
             key(0x01, KEY_RELEASED),
             key(0x15b, KEY_RELEASED),
@@ -162,16 +210,39 @@ mod tests {
                 Ok(events.len())
             },
             |update| {
-                forwarded += usize::from(update == Update::KeyChanged);
-                activations += usize::from(matches!(update, Update::SecureAttention(_)));
+                match update {
+                    Update::KeyChanged(key) => {
+                        forwarded.push((key.scancode, key.pressed));
+                        if key.pressed {
+                            assert!(held.insert(key.scancode));
+                        } else {
+                            assert!(held.remove(&key.scancode));
+                        }
+                    }
+                    Update::SecureAttention(..) => {
+                        assert!(held.is_empty(), "release client keys before showing SAK");
+                        activations += 1;
+                    }
+                    _ => {}
+                }
                 Ok(())
             },
         )
         .unwrap();
         assert_eq!(activations, 2);
         assert_eq!(
-            forwarded, 1,
-            "only the ordinary key may reach the client route"
+            forwarded,
+            [
+                (0x1d, true),
+                (0x38, true),
+                (0x2e, true),
+                (0x1d, false),
+                (0x2e, false),
+                (0x38, false),
+                (0x15b, true),
+                (0x15b, false),
+                (0x1e, true),
+            ]
         );
     }
 
@@ -242,7 +313,13 @@ mod tests {
     fn overflow_clears_keys_and_ignores_stale_presses_until_empty() {
         let mut keyboard = Keyboard::default();
         for code in [0x1e, 0x14d] {
-            assert_eq!(keyboard.update(&key(code, KEY_PRESSED)), Update::KeyChanged);
+            assert_eq!(
+                keyboard.update(&key(code, KEY_PRESSED)),
+                Update::KeyChanged(KeyEvent {
+                    scancode: code,
+                    pressed: true,
+                })
+            );
         }
         let mut overflow = [0; 16];
         overflow[0] = KIND_OVERFLOW;
@@ -253,7 +330,13 @@ mod tests {
         assert!(!keyboard.drained());
         for code in [0x1e, 0x14d] {
             assert_eq!(keyboard.update(&key(code, KEY_RELEASED)), Update::Ignored);
-            assert_eq!(keyboard.update(&key(code, KEY_PRESSED)), Update::KeyChanged);
+            assert_eq!(
+                keyboard.update(&key(code, KEY_PRESSED)),
+                Update::KeyChanged(KeyEvent {
+                    scancode: code,
+                    pressed: true,
+                })
+            );
         }
     }
 }
