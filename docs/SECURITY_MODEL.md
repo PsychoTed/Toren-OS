@@ -61,6 +61,26 @@ The first version of the architecture documents was too categorical in several p
 |"Your data is yours even after intrusion"|Integrity and availability can be restored from snapshots.|**Confidentiality cannot be restored.** Code running as the user while the volume is unlocked can read what the user can read. Capabilities and separately locked volumes limit how much.|
 |"Drivers cannot own the machine"|A user-mode driver cannot access memory outside its capabilities (I7).|Applies fully only with IOMMU. Pi 5 has limited IOMMU support. Hardware bugs in the device itself are outside the model.|
 
+## Hardware security tiers
+
+The owner selected two tiers on 2026-12-13. Their driver-side design is
+proposed in [ADR-0026](adr/0026-user-space-driver-abi.md).
+
+* **Full** requires active DMA remapping with enforced device isolation
+  (VT-d or AMD-Vi), TPM 2.0 and enabled Secure Boot. I7 applies to CPU
+  access and DMA under the model's existing assumptions. Enable the
+  IOMMU early and maintain firmware pre-boot DMA protection when declared.
+* **Basic** supports installation and normal operation. DMA-capable
+  drivers and devices are treated as part of the trusted computing base. The system starts only needed DMA drivers, disables bus
+  mastering and hotplug on unused ports at boot, and uses AMD SME where
+  available. These measures leave the DMA part of I7 unenforced on
+  hardware without effective IOMMU isolation.
+
+Boot and `security` are to report the active tier and its reason, such as
+`Basic: no IOMMU`. Listing DMAR or IVRS is hardware discovery. It does not
+demonstrate active isolation or qualify a system for Full. Tier selection
+does not block installation.
+
 ## What the model does not cover
 
 * Side channels in the CPU (Spectre, etc.). Known mitigations are used, but no guarantee is given.
