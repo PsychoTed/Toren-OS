@@ -47,9 +47,6 @@ pub struct Info {
     pub hpet: Option<u64>,
     #[cfg(target_arch = "x86_64")]
     pub mcfg: crate::arch::pci::Mcfg,
-    /// Firmware described DMA translation, or discovery was incomplete.
-    #[cfg(target_arch = "x86_64")]
-    pub dma_remapping_possible: bool,
 }
 
 impl Info {
@@ -66,8 +63,6 @@ impl Info {
         hpet: None,
         #[cfg(target_arch = "x86_64")]
         mcfg: crate::arch::pci::Mcfg::EMPTY,
-        #[cfg(target_arch = "x86_64")]
-        dma_remapping_possible: true,
     };
 
     /// GSI och flaggor för en gammal ISA-IRQ (t.ex. 1 = tangentbord).
@@ -127,30 +122,11 @@ pub fn init() -> Info {
         (read::<u32>(r, 16) as u64, 4)
     };
     let Some((sdt, len)) = map_table(root) else { return info };
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: map_table mapped the complete root table.
-        let table = unsafe { core::slice::from_raw_parts(sdt, len) };
-        let expected = if entry_size == 8 { b"XSDT" } else { b"RSDT" };
-        info.dma_remapping_possible = &table[..4] != expected
-            || !(len - 36).is_multiple_of(entry_size)
-            || table.iter().copied().fold(0u8, u8::wrapping_add) != 0;
-    }
     let n = (len - 36) / entry_size;
     for i in 0..n {
         let phys = if entry_size == 8 { read::<u64>(sdt, 36 + i * 8) } else { read::<u32>(sdt, 36 + i * 4) as u64 };
-        let Some((t, tlen)) = map_table(phys) else {
-            #[cfg(target_arch = "x86_64")]
-            {
-                info.dma_remapping_possible = true;
-            }
-            continue;
-        };
+        let Some((t, tlen)) = map_table(phys) else { continue };
         let sig: [u8; 4] = read(t, 0);
-        #[cfg(target_arch = "x86_64")]
-        if matches!(&sig, b"DMAR" | b"IVRS") {
-            info.dma_remapping_possible = true;
-        }
         if info.table_count < MAX_TABLES {
             info.tables[info.table_count] = sig;
             info.table_count += 1;

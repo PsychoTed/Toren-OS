@@ -140,7 +140,8 @@ fn stop_at(
 }
 
 /// Reset a stopped controller after the caller has disabled bus mastering
-/// and verified that outstanding PCIe transactions have drained.
+/// and verified that outstanding PCIe transactions have drained. The write
+/// callback must skip readback, and each wait must sleep for at least 1 ms.
 pub(super) fn reset(
     size: u64,
     mut access: impl FnMut(u64, Option<u32>) -> Option<u32>,
@@ -155,9 +156,12 @@ pub(super) fn reset(
     {
         return Err(Error::NotHalted);
     }
+    let deadline = now().saturating_add(TIMEOUT_NS);
+    // The write callback must not read back USBCMD. Some Intel
+    // controllers hang if accessed during the first millisecond after HCRST.
     access(base, Some((command & !INTERRUPT_ENABLES) | HOST_CONTROLLER_RESET))
         .ok_or(Error::Register)?;
-    let deadline = now().saturating_add(TIMEOUT_NS);
+    wait();
     loop {
         let command = access(base, None).ok_or(Error::Register)?;
         let status = access(base + 4, None).ok_or(Error::Register)?;
@@ -185,6 +189,7 @@ fn test_reset() -> bool {
         let result = reset(
             0x100,
             |offset, write| match (offset, write) {
+                (_, None) if written.get() && polls.get() == 0 => None,
                 (0, None) => Some(0x20),
                 (0x20, Some(value)) => {
                     assert_eq!(value, HOST_CONTROLLER_RESET);
@@ -213,7 +218,7 @@ fn test_reset() -> bool {
     run(HALTED, 2, 3, HALTED) == (Ok(()), true, 3)
         && run(HALTED, 5, 0, HALTED) == (Err(Error::ResetTimeout), true, 4)
         && run(HALTED, 0, 5, HALTED) == (Err(Error::ResetTimeout), true, 4)
-        && run(HALTED, 0, 0, 0) == (Err(Error::NotHalted), true, 0)
+        && run(HALTED, 0, 0, 0) == (Err(Error::NotHalted), true, 1)
         && run(CONTROLLER_NOT_READY, 0, 0, HALTED) == (Err(Error::NotHalted), false, 0)
 }
 

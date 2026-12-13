@@ -761,9 +761,16 @@ fn bridge_path_contains(functions: &[Function], endpoint: &Function, bar: Memory
     true
 }
 
+#[derive(Clone, Copy)]
+enum XhciWrite {
+    ReadBack,
+    NoReadBack,
+}
+
 fn xhci_registers(
     function: &Function,
     alias_access: AliasAccess,
+    write_mode: XhciWrite,
     operation: impl FnOnce(
         u64, &mut dyn FnMut(u64, Option<u32>) -> Option<u32>,
     ) -> Result<(), super::pci_xhci::Error>,
@@ -792,6 +799,9 @@ fn xhci_registers(
             unsafe {
                 if let Some(value) = write {
                     register.write_volatile(value.to_le());
+                    if matches!(write_mode, XhciWrite::NoReadBack) {
+                        return Some(value);
+                    }
                 }
                 let value = u32::from_le(register.read_volatile());
                 (value != u32::MAX).then_some(value)
@@ -820,7 +830,7 @@ fn xhci_registers(
 }
 
 fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
-    xhci_registers(function, AliasAccess::Immediate, |size, access| {
+    xhci_registers(function, AliasAccess::Immediate, XhciWrite::ReadBack, |size, access| {
         super::pci_xhci::handoff(
             size,
             access,
@@ -856,7 +866,7 @@ fn stop_assigned_xhci(
     if !device.bar_matches(0, bar) {
         return Err(ClaimError::Handoff);
     }
-    xhci_registers(function, access, |size, access| {
+    xhci_registers(function, access, XhciWrite::ReadBack, |size, access| {
         super::pci_xhci::stop(size, access, super::monotonic_ns, || {
             // Service broadcasts even when this teardown came from a fault.
             super::smp_poll();
@@ -1211,21 +1221,18 @@ fn drain_status(config: u64) -> Result<Option<(usize, bool)>, DrainError> {
 }
 
 /// Proof for this retirement only, while its supervisor root is still live.
-pub(super) struct VerifiedDmaReset(super::pci_dma::Address);
+pub(super) struct VerifiedDirectDmaReset(super::pci_dma::Address);
 
-impl VerifiedDmaReset {
+impl VerifiedDirectDmaReset {
     pub(super) fn address(&self) -> super::pci_dma::Address {
         self.0
     }
 }
 
-fn reset_xhci_dma(function: &Function, status_reg: usize) -> Result<VerifiedDmaReset, ()> {
-    // Translation is not managed yet. Leave pages pinned if firmware
-    // describes an IOMMU or discovery is incomplete.
-    if crate::acpi::info().dma_remapping_possible {
-        return Err(());
-    }
-
+fn reset_xhci_dma(function: &Function, status_reg: usize) -> Result<VerifiedDirectDmaReset, ()> {
+    // The DMA backing registry only owns direct physical allocations.
+    // Toren does not install DMA translations. Firmware table presence
+    // does not imply that these allocations have Toren-managed mappings.
     let idle = || {
         read_ecam(function.config, 4) as u16 & COMMAND_MASTER == 0
             && transactions_pending(read_drain_status(function.config, status_reg)) == Ok(false)
@@ -1234,14 +1241,14 @@ fn reset_xhci_dma(function: &Function, status_reg: usize) -> Result<VerifiedDmaR
         return Err(());
     }
     let alias = AliasAccess::Until(super::monotonic_ns().saturating_add(RETIRE_ALIAS_TIMEOUT_NS));
-    xhci_registers(function, alias, |size, access| {
+    xhci_registers(function, alias, XhciWrite::NoReadBack, |size, access| {
         super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
     }).map_err(|_| ())?;
     if !idle() {
         return Err(());
     }
 
-    Ok(VerifiedDmaReset((function.segment, function.bus, function.device, function.function)))
+    Ok(VerifiedDirectDmaReset((function.segment, function.bus, function.device, function.function)))
 }
 
 fn read_drain_status(config: u64, reg: usize) -> u32 {
@@ -1273,6 +1280,9 @@ fn finish_retire(table: &Table, root: u32, function: &Function, mut quarantine: 
         Some(Quarantine::Retirement) => RetentionReason::Quiescence,
         _ => RetentionReason::Reset,
     };
+    // Allow no restart after a retirement leaves backing pinned. This
+    // bounds retention to one assignment per function, including failures
+    // after a verified drain.
     if super::pci_dma::retire(address, reason) && quarantine.is_none() {
         quarantine = Some(Quarantine::DmaRetained);
     }
@@ -1470,7 +1480,9 @@ fn test_dma_reset_or_drain_timeout(function: Function, timeout: bool) -> bool {
     let orphan_total = orphan_pages();
     let accounted = if timeout {
         pinned && drain_pages == 1 && orphan_total == before + 1
-            && matches!(claim(address), Err(ClaimError::Unusable))
+            && matches!(assign(address), Err(ClaimError::Unusable))
+            && matches!(assign(address), Err(ClaimError::Unusable))
+            && orphan_pages() == orphan_total
     } else {
         freed && drain_pages == 0 && orphan_total == before && claim(address).is_ok()
     };

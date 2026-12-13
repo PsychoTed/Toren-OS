@@ -412,11 +412,14 @@ device domain.
   (HCRST completes, CNR clears and the controller stays halted with bus
   mastering off) is a valid device-specific alternative to FLR. The reset
   and reclamation path runs on the retirement worker for xHCI functions
-  with verified PCIe drain status and complete ACPI discovery without DMAR
-  or IVRS. IOMMU-backed
-  reclamation is planned. Lack of FLR alone does not quarantine a
-  function. An unverified stop, drain or required reset keeps the pages and
-  function quarantined.
+  with verified PCIe drain status and direct physical DMA backing. Toren
+  does not program IOMMU translation yet. The presence of DMAR or IVRS
+  does not block this path. Any future translated backing requires
+  verified unmap and completed invalidation before reuse.
+  Lack of FLR alone does not quarantine a function. The first retirement
+  that retains exposed pages quarantines the function before another driver
+  can obtain an assignment, so automatic restarts cannot accumulate
+  retained pages.
 - **Plaintext:** buffers that contained decrypted data (e.g. file contents or framebuffers)
   are zeroed before being reused or exposed. This also applies when an encryption domain is locked (CRYPTO.md).
 - **Without IOMMU** (or with limited IOMMU, as on Pi 5) none of these guarantees apply against the device

@@ -67,6 +67,7 @@ selftest-uefi            uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
 pci-ecam                 uefi max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
+pci-device-dmar          uefi max     2 pci_device      selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
@@ -139,11 +140,12 @@ run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=()
-    [[ "$name" = pci-ecam || "$name" = pci-device ]] && devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
-    if [[ "$name" = pci-device ]]; then
+    [[ "$name" = pci-ecam || "$name" = pci-device* ]] && devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
+    if [[ "$name" = pci-device* ]]; then
         devices+=(-device e1000e,romfile= -device pcie-root-port,id=pci-timeout-port,chassis=2
             -device qemu-xhci,bus=pci-timeout-port)
     fi
+    [[ "$name" = pci-device-dmar ]] && devices+=(-device intel-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
     # Timer cases (DOS-057): guest time from the instruction count, not the
     # host clock. Under TCG the TSC, LAPIC timer, ACPI PM timer, HPET and PIT
@@ -206,6 +208,10 @@ run_case() {
         if [ "$name" = pci-ecam ] &&
             ! grep -aqE '^PCI: ECAM functions=[1-9][0-9]* xhci=[1-9][0-9]* complete=true[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (PCI ECAM did not enumerate the xHCI device)"
+        fi
+        if [ "$name" = pci-device-dmar ] &&
+            ! grep -aqF '"iommu_present":true' "$OUT/$name.log"; then
+            verdict="FAIL (DMAR table not observed)"
         fi
         local source=
         case "$value" in
