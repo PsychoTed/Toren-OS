@@ -13,6 +13,10 @@ not when the code "works on my machine".
 
 ## Kernel track
 
+The release-kernel image budget is 512 KiB soft and 640 KiB hard during driver
+ABI work. Review size after the first successful USB boot on real hardware.
+Safety and performance take precedence over size.
+
 |Version|Content|Status|
 |-|-|-|
 |0.1|Boot (BIOS + UEFI via Limine), text console, keyboard, shell, fault screen|✅|
