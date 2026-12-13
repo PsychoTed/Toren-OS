@@ -38,7 +38,7 @@ mod target {
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
         debug_write, input_bind, input_read, rights, startup::Startup,
     };
-    use toren_gui_proto::{ClientMessage, MAX_ENCODED};
+    use toren_gui_proto::{ClientMessage, MAX_ENCODED, Output};
 
     libtoren::entry!(run);
 
@@ -98,7 +98,10 @@ mod target {
             }
             let _ = debug_write("gui-control-server: out-of-range window rejected\n");
         }
-        let mut pixels = NativePixels { display, snapshot };
+        let mut pixels = NativePixels {
+            displays: display.as_slice(),
+            snapshot,
+        };
         serve(&mut connections, input, &mut pixels)
     }
 
@@ -121,7 +124,7 @@ mod target {
     fn serve(
         connections: &mut [Option<Connection>],
         input: Option<Handle>,
-        pixels: &mut NativePixels,
+        pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
@@ -186,7 +189,7 @@ mod target {
         connection: &mut Connection,
         compositor: &mut Compositor<OwnedHandle>,
         storage: &mut [u8],
-        pixels: &mut NativePixels,
+        pixels: &mut NativePixels<'_>,
     ) -> Result<ConnectionStatus, Error> {
         let mut request = Message::new(storage)?;
         let mut token = match connection.endpoint.recv(&mut request, Deadline::Now) {
@@ -282,12 +285,16 @@ mod target {
 
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
 
-    struct NativePixels {
-        display: Option<Display>,
+    struct NativePixels<'a> {
+        displays: &'a [Display],
         snapshot: &'static mut [u8; BYTES],
     }
 
-    impl PixelTransport<OwnedHandle> for NativePixels {
+    impl PixelTransport<OwnedHandle> for NativePixels<'_> {
+        fn output(&self, index: usize) -> Option<Output> {
+            self.displays.get(index).map(Display::output)
+        }
+
         fn validate(&self, memory: &OwnedHandle) -> Result<bool, Error> {
             let handle = memory.handle();
             let Ok(info) = handle.info() else {
@@ -319,7 +326,7 @@ mod target {
             if !valid {
                 return Ok(CopyResult::InvalidPixels);
             }
-            if let Some(display) = &self.display {
+            if let Some(display) = self.displays.first() {
                 display.present(client as usize, self.snapshot)?;
                 Ok(CopyResult::Presented(clock_get()?))
             } else {

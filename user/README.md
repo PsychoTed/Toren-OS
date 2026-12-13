@@ -54,6 +54,13 @@ and run the script with `--test-budget`. This build allows three registrations
 total and two per client. Both clients stay connected while the fourth
 registration is rejected.
 
+After startup, GUI control clients can enumerate the output list with
+`GetOutput { index }` (opcode 18), starting at zero. Each reply uses opcode 19
+and gives a nonzero output ID, signed desktop position, and pixel dimensions.
+A reply with no descriptor ends the list. Headless sessions have an empty
+list. The current display capability supplies one output at (0, 0), and the
+demo presents on that output.
+
 `gui-control-pixels.rs` contains the demo's audited raw pixel access. In both
 static, single-threaded executables, the demo keeps the 16 MiB range starting
 at `0x1000_0000` free for pixel objects, outside the ELF image and stack.

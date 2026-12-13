@@ -4,7 +4,7 @@ use libtoren::wire::DecodeError;
 use proptest::prelude::*;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, Key, MAX_ENCODED,
-    Rejection,
+    Output, Rejection,
 };
 
 proptest! {
@@ -16,6 +16,7 @@ proptest! {
     ) {
         for event in [
             ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::GetOutput { index: x },
             ClientEvent::Submit { frame, buffer, damage: Damage { x, y, width, height } },
         ] {
             let message = ClientMessage { generation, event };
@@ -29,6 +30,8 @@ proptest! {
         }
         for event in [
             CompositorEvent::Connected, CompositorEvent::Configure { width, height }, CompositorEvent::DrawNext,
+            CompositorEvent::Output { index: x, output: Some(Output { id: buffer, x: -(x as i32), y: y as i32, width, height }) },
+            CompositorEvent::Output { index: x, output: None },
             CompositorEvent::Hidden, CompositorEvent::Presented { frame, monotonic_ns: time },
             CompositorEvent::Discarded { frame }, CompositorEvent::Released { frame },
             CompositorEvent::Input(Key::Tab), CompositorEvent::Input(Key::ShiftTab),
@@ -90,4 +93,34 @@ fn submit_rejects_reserved_attachment_and_padding() {
             Err(DecodeError::Value)
         );
     }
+}
+
+#[test]
+fn output_enumeration_requires_protocol_version_three() {
+    let request = ClientMessage {
+        generation: 1,
+        event: ClientEvent::GetOutput { index: 0 },
+    };
+    let reply = CompositorMessage {
+        generation: 1,
+        event: CompositorEvent::Output {
+            index: 0,
+            output: None,
+        },
+    };
+    let mut bytes = [0; MAX_ENCODED];
+    let len = request.encode(&mut bytes).unwrap();
+    assert_eq!(&bytes[6..8], &3u16.to_le_bytes());
+    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(
+        ClientMessage::decode(&bytes[..len]),
+        Err(DecodeError::Version)
+    );
+    let len = reply.encode(&mut bytes).unwrap();
+    assert_eq!(&bytes[6..8], &3u16.to_le_bytes());
+    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(
+        CompositorMessage::decode(&bytes[..len]),
+        Err(DecodeError::Version)
+    );
 }

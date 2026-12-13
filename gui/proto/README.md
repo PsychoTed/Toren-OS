@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 2, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 3, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -21,6 +21,8 @@ bytes carry the connection generation.
 | 15 | Compositor to client | Rejected | reason u64 |
 | 16 | Client to compositor | RegisterBuffer | buffer u64 and one memory-object capability in IPC slot zero |
 | 17 | Compositor to client | BufferRegistered | buffer u64 |
+| 18 | Client to compositor | GetOutput | index u32, reserved u32 |
+| 19 | Compositor to client | Output | index u32, reserved u32, ID u64, x/y as two i32, width/height as two u32 |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -31,6 +33,12 @@ Version 2 transfers a capability during RegisterBuffer. Submit refers to a
 buffer id scoped to its session. Its former attachment field is reserved and
 must be zero. All messages except RegisterBuffer reject attachments. The
 receiver validates that the memory-object capability has only READ and MAP.
+
+Version 3 adds output enumeration. After startup, request indexes from zero.
+An all-zero ID, position and size ends the list. Clients and compositors must
+use the same protocol version. The list is fixed for the current prototype.
+The snapshot, geometry checks and ID lifetime required before hotplug are
+tracked in [GUI-034](https://github.com/PsychoTed/Toren-OS/issues/156).
 
 ## Native IPC demo
 

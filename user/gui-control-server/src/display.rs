@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::pixels::{BYTES, DAMAGE, ROW};
+use super::pixels::{BYTES, DAMAGE, MAPPING_END, ROW};
 use libtoren::{Error, Handle, display_info, mem_map_object, mem_unmap};
+use toren_gui_proto::Output;
 
 const ADDRESS: usize = 0x1200_0000;
 const GAP: usize = 16;
@@ -10,8 +11,10 @@ const PAGE_BYTES: u64 = 4096;
 // object maps only the actual framebuffer pages into this window.
 const DISPLAY_ARENA_BYTES: u64 = 256 << 20;
 const MAX_DISPLAY_PAGES: u64 = DISPLAY_ARENA_BYTES / PAGE_BYTES;
+const _: () = assert!(MAPPING_END <= ADDRESS as u64);
 
 pub struct Display {
+    output: Output,
     pitch: usize,
     bytes_per_pixel: usize,
     channels: [(u8, u8); 3],
@@ -82,12 +85,23 @@ impl Display {
             return Err(Error::InvalidArgument);
         }
         Ok(Self {
+            output: Output {
+                id: 1,
+                x: 0,
+                y: 0,
+                width: width as u32,
+                height: height as u32,
+            },
             pitch,
             bytes_per_pixel,
             channels,
             columns,
             rows,
         })
+    }
+
+    pub fn output(&self) -> Output {
+        self.output
     }
 
     pub fn present(&self, client: usize, snapshot: &[u8; BYTES]) -> Result<(), Error> {

@@ -7,7 +7,7 @@ pub mod control;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 7 * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,10 +36,23 @@ pub enum Key {
     Space = 4,
 }
 
+/// A screen in compositor desktop coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Output {
+    pub id: u64,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientEvent {
     Connect,
     NextEvent,
+    GetOutput {
+        index: u32,
+    },
     RegisterBuffer {
         buffer: u64,
     },
@@ -62,6 +75,7 @@ pub enum CompositorEvent {
     Input(Key),
     ClientBudgetAvailable,
     BufferRegistered { buffer: u64 },
+    Output { index: u32, output: Option<Output> },
     Rejected(Rejection),
 }
 
@@ -95,6 +109,9 @@ impl ClientMessage {
         match self.event {
             ClientEvent::Connect => encode_words(output, 1, &[generation]),
             ClientEvent::NextEvent => encode_words(output, 14, &[generation]),
+            ClientEvent::GetOutput { index } => {
+                encode_words(output, 18, &[generation, u64::from(index)])
+            }
             ClientEvent::RegisterBuffer { buffer } => {
                 encode_words(output, 16, &[generation, nonzero(buffer)?])
             }
@@ -132,6 +149,14 @@ impl ClientMessage {
                     ClientEvent::NextEvent
                 };
                 Ok(Self { generation, event })
+            }
+            18 => {
+                let [generation, index] = decode_words(packet.payload)?;
+                let index = u32::try_from(index).map_err(|_| DecodeError::Value)?;
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::GetOutput { index },
+                })
             }
             16 => {
                 let [generation, buffer] = decode_words(packet.payload)?;
@@ -237,6 +262,19 @@ impl CompositorMessage {
             CompositorEvent::BufferRegistered { buffer } => {
                 encode_words(output, 17, &[g, nonzero(buffer)?])
             }
+            CompositorEvent::Output {
+                index,
+                output: descriptor,
+            } => {
+                let (id, position, size) = match descriptor {
+                    Some(d) if d.id != 0 && d.width != 0 && d.height != 0 => {
+                        (d.id, pair(d.x as u32, d.y as u32), pair(d.width, d.height))
+                    }
+                    Some(_) => return Err(DecodeError::Value),
+                    None => (0, 0, 0),
+                };
+                encode_words(output, 19, &[g, u64::from(index), id, position, size])
+            }
             CompositorEvent::Rejected(reason) => encode_words(output, 15, &[g, reason as u64]),
             _ => Err(DecodeError::Value),
         }
@@ -302,6 +340,27 @@ impl CompositorMessage {
                         buffer: nonzero(buffer)?,
                     },
                 )
+            }
+            19 => {
+                let [g, index, id, position, size] = decode_words(packet.payload)?;
+                let index = u32::try_from(index).map_err(|_| DecodeError::Value)?;
+                let (width, height) = split(size);
+                let output = match id {
+                    0 if position == 0 && size == 0 => None,
+                    0 => return Err(DecodeError::Value),
+                    _ if width != 0 && height != 0 => {
+                        let (x, y) = split(position);
+                        Some(Output {
+                            id,
+                            x: x as i32,
+                            y: y as i32,
+                            width,
+                            height,
+                        })
+                    }
+                    _ => return Err(DecodeError::Value),
+                };
+                (g, CompositorEvent::Output { index, output })
             }
             15 => {
                 let [g, reason] = decode_words(packet.payload)?;
