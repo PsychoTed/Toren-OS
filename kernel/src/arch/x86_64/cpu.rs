@@ -35,6 +35,8 @@ pub(crate) static VERW_SELECTOR: u16 = super::gdt::KERNEL_DS;
 
 const fn intel_clear_buffers(features: u32, arch: u64, tsx_enabled: bool) -> bool {
     let mds = arch & MDS_NO == 0 && features & MD_CLEAR != 0;
+    // With MDS_NO, MD_CLEAR does not promise a TAA flush. TSX_CTRL
+    // enumerates the required microcode support on this path.
     let taa = arch & MDS_NO != 0 && tsx_enabled && arch & TAA_NO == 0 && arch & TSX_CTRL != 0;
     let mmio = arch & FB_CLEAR != 0 && arch & MMIO_STALE_DATA_NO != MMIO_STALE_DATA_NO;
     let rfds = arch & RFDS_CLEAR != 0 && arch & RFDS_NO == 0;
@@ -57,6 +59,13 @@ const fn amd_speculation_policy(features: u32) -> UserSpeculation {
     }
 }
 
+fn is_amd_family_vendor(ebx: u32, edx: u32, ecx: u32) -> bool {
+    matches!(
+        (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()),
+        (b"Auth", b"enti", b"cAMD") | (b"Hygo", b"nGen", b"uine")
+    )
+}
+
 pub(crate) fn user_speculation_policy() -> UserSpeculation {
     let [max, ebx, ecx, edx] = cpuid(0, 0);
     match (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) {
@@ -71,7 +80,7 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
                 clear_buffers: intel_clear_buffers(edx, arch, tsx),
             }
         }
-        (b"Auth", b"enti", b"cAMD") if max_ext_leaf() >= 0x8000_0008 => {
+        _ if is_amd_family_vendor(ebx, edx, ecx) && max_ext_leaf() >= 0x8000_0008 => {
             amd_speculation_policy(cpuid(0x8000_0008, 0)[1])
         }
         _ => UserSpeculation::default(),
@@ -80,16 +89,24 @@ pub(crate) fn user_speculation_policy() -> UserSpeculation {
 
 pub(crate) fn ibpb(fill_rsb: bool) {
     // The local CPU enumerated support for IA32_PRED_CMD.IBPB.
-    if !fill_rsb {
+    if fill_rsb {
+        // SAFETY: the IRQ-disabled domain switch is on a CPU with IBPB.
+        unsafe { fill_return_buffer::<true>() };
+    } else {
         wrmsr(IA32_PRED_CMD, 1);
-        return;
     }
-    // SAFETY: this is an IRQ-disabled domain switch on an AMD CPU with IBPB.
-    // Keep WRMSR and the RSB fill in a single block with no intervening RET.
-    // Each loop adds two trap targets and restores both stack slots.
+}
+
+/// Caller keeps interrupts disabled and must have IBPB if ISSUE_IBPB is true.
+#[inline(always)]
+unsafe fn fill_return_buffer<const ISSUE_IBPB: bool>() {
+    // SAFETY: Keep WRMSR and the fill together. Each iteration adds two
+    // trap targets and restores both stack slots without a RET.
     unsafe {
         asm!(
+            ".if {issue_ibpb}",
             "wrmsr",
+            ".endif",
             "mov r8d, 16",
             "2:",
             "call 3f",
@@ -102,6 +119,7 @@ pub(crate) fn ibpb(fill_rsb: bool) {
             "dec r8d",
             "jnz 2b",
             "lfence",
+            issue_ibpb = const ISSUE_IBPB as u8,
             in("ecx") IA32_PRED_CMD,
             in("eax") 1u32,
             in("edx") 0u32,
@@ -350,6 +368,19 @@ pub fn simulate_lost_wp() {
 #[cfg(feature = "selftest")]
 pub fn test_control_register_pins() -> bool {
     crate::sync::without_interrupts(|| {
+        let [_, ebx, ecx, edx] = cpuid(0, 0);
+        if is_amd_family_vendor(ebx, edx, ecx) {
+            let mode = if user_speculation_policy().fill_rsb {
+                ibpb(true);
+                "ibpb"
+            } else {
+                // SAFETY: interrupts are off. TCG filters out IBPB, but
+                // can execute the same stack-balanced fill without WRMSR.
+                unsafe { fill_return_buffer::<false>() };
+                "fill-only"
+            };
+            crate::test::line(format_args!("amd_rsb_fill pass mode={mode}"));
+        }
         let cr0 = Control::Cr0.read();
         let cr4 = Control::Cr4.read();
         let efer = rdmsr(EFER);
