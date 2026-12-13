@@ -318,12 +318,19 @@ During assignment the kernel can measure eligible endpoint BARs through
 a temporary, uncached, kernel-only alias of one configuration page. The
 read-only ECAM mapping remains in place. A concurrent assignment that
 needs the temporary mapping returns Busy and can be retried after the
-current probe finishes. The kernel skips devices with
-bus mastering enabled, disables I/O and memory decoding during sizing,
-and restores BAR contents before restoring decoding. Display devices
-and USB controllers are excluded. For xHCI, complete firmware ownership
-handoff via USB Legacy Support (USBLEGSUP) and establish that the controller
-is quiescent before sizing its BARs or starting a driver.
+current probe finishes. The kernel disables I/O and memory decoding
+during sizing and restores BAR contents before restoring decoding.
+Display devices and USB controllers other than xHCI are excluded.
+
+The kernel normally skips devices with bus mastering enabled. For xHCI
+it permits the short BAR0 sizing transaction with bus mastering left as
+firmware configured it. After restoring the PCI registers, the kernel
+checks BAR0 and touches only the pages that contain handoff registers.
+It waits for BIOS ownership to clear, disables legacy SMIs, stops the
+controller, and verifies both HCHalted and bus mastering disabled before
+sizing the remaining BARs and granting the device. Timeouts and invalid
+apertures deny the assignment.
+The driver is responsible for controller reset.
 
 ## Process startup
 
