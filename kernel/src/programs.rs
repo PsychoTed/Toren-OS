@@ -278,6 +278,12 @@ fn start_image(name: &'static str, file: &[u8], args: &str, grants: &[Grant]) ->
         if grants.iter().any(|g| g.under.is_some() && g.name == DISPLAY_CAP) {
             crate::display::bind(p.id);
         }
+        #[cfg(target_arch = "x86_64")]
+        for grant in grants {
+            if let Object::PciDevice(device) = &grant.object {
+                device.bind(p.id);
+            }
+        }
         Ok(arg)
     };
     process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)
@@ -319,13 +325,24 @@ pub const INPUT_CAP: &str = "input";
 #[cfg(target_arch = "x86_64")]
 pub fn start_pci_driver(target: Target, address: (u16, u8, u8, u8)) -> Result<Arc<Process>, StartError> {
     let Target::Module(module) = target else { return Err(StartError::NotModule) };
-    let device = crate::arch::pci::claim(address).map_err(StartError::Pci)?;
-    start_module(module, "", &[Grant {
+    start_pci_module(module, address, "")
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn start_pci_module(
+    module: &'static Module, address: (u16, u8, u8, u8), args: &str,
+) -> Result<Arc<Process>, StartError> {
+    let (device, table, root) = crate::arch::pci::assign(address).map_err(StartError::Pci)?;
+    let result = start_module(module, args, &[Grant {
         name: "pci-device",
-        object: Object::PciDevice(device),
+        object: Object::PciDevice(device.clone()),
         rights: crate::cap::rights::READ,
-        under: None,
-    }])
+        under: Some((table, root)),
+    }]);
+    if result.is_err() {
+        crate::arch::pci::cancel_assignment(&device, root);
+    }
+    result
 }
 
 /// Start `target` (a module) with `args` and the screen (`display`): the

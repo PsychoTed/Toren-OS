@@ -203,6 +203,8 @@ impl Process {
                 // Callers waiting for this process's replies get PEER_DEAD.
                 self.ipc.fail_all();
                 self.caps.close_all();
+                #[cfg(target_arch = "x86_64")]
+                crate::arch::pci::process_gone(self.id);
                 crate::display::process_gone(self.id, self.status() == Some(ExitStatus::Exited(2)));
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
