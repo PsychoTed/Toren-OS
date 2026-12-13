@@ -194,6 +194,12 @@ The value after the self-test is also logged (`when=after_selftest`). There it i
 3 MiB during the test and does not return the memory: the heap never shrinks today. That is known and
 is addressed with the slab caches.
 
+For IPC performance comparisons, run on the same host with the same CPU
+model and placement, and repeat the sample. Record same-address-space
+context switches separately from IPC between processes. The TSC baseline
+includes IPC lookup, delivery, reply, and scheduling. Use bare-metal
+measurements before changing the scheduler, CR3 policy or vector-state ABI.
+
 ## Metric history
 
 The budget states whether a value is too large today. The history shows how it has grown over time, so that
