@@ -314,7 +314,7 @@ whole 4 KiB pages and deny mappings that overlap those pages. Deny direct
 mapping if any required BAR information or interval cannot be validated
 (DOS-082).
 
-During enumeration the kernel can measure eligible endpoint BARs through
+During assignment the kernel can measure eligible endpoint BARs through
 a temporary, uncached, kernel-only alias of one configuration page. The
 read-only ECAM mapping remains in place. The kernel skips devices with
 bus mastering enabled, disables I/O and memory decoding during sizing,
