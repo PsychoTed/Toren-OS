@@ -638,6 +638,20 @@ fn probe_config_halfword(offset: usize, write: Option<u16>) -> u16 {
     }
 }
 
+fn probe_config_dword(offset: usize, value: u32) {
+    debug_assert!(offset.is_multiple_of(4) && offset < PAGE_SIZE as usize);
+    let register = core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + offset);
+    // SAFETY: the caller holds the temporary writable alias for this function.
+    unsafe { register.write_volatile(value.to_le()) };
+}
+
+const MSI_ENABLE: u16 = 1;
+const MSI_MULTIPLE_ENABLE: u16 = 7 << 4;
+const MSI_ADDRESS_64: u16 = 1 << 7;
+const MSI_PER_VECTOR_MASK: u16 = 1 << 8;
+const MSI_EXTENDED_DATA_ENABLE: u16 = 1 << 10;
+const MSIX_ENABLE: u32 = 1 << 31;
+
 fn read_ecam(config: u64, offset: u64) -> u32 {
     let address = config + mm::hhdm_offset() + offset;
     // SAFETY: callers use aligned dwords within a validated ECAM function.
@@ -1138,6 +1152,79 @@ impl Device {
         result
     }
 
+    pub(crate) fn bind_irq(
+        &self, pid: u64, notification: TryArc<crate::ipc::Notification>, bits: u64,
+    ) -> Result<(), crate::cap::CapError> {
+        use crate::cap::CapError;
+        let mut unverified = false;
+        let result = with_pci_alias(self.config, AliasAccess::Immediate, || {
+            let mut functions = FUNCTIONS.lock();
+            let function = &mut functions[self.index];
+            if function.owner != pid || function.root.is_none() {
+                return Err(CapError::Revoked);
+            }
+            if function.class != XHCI_CLASS || function.quarantine.is_some() {
+                return Err(CapError::Denied);
+            }
+            let mut read = |reg| read_ecam(self.config, reg as u64);
+            let header = (read(0x0c) >> 16) as u8;
+            let cap = conventional_capability(&mut read, header, 0x05)
+                .map_err(|_| CapError::Denied)?.ok_or(CapError::Denied)?;
+            if conventional_capability(&mut read, header, 0x11)
+                .map_err(|_| CapError::Denied)?.is_some_and(|offset| read(offset) & MSIX_ENABLE != 0)
+            {
+                return Err(CapError::Denied);
+            }
+            let control = probe_config_halfword(cap + 2, None);
+            let wide = control & MSI_ADDRESS_64 != 0;
+            let data = cap + if wide { 12 } else { 8 };
+            let masked = control & MSI_PER_VECTOR_MASK != 0;
+            if data + if masked { 12 } else { 4 } > 0x100
+                || control == u16::MAX || control & MSI_ENABLE != 0
+            {
+                return Err(CapError::Denied);
+            }
+            let address = 0xfee0_0000 | (super::apic::lapic_id() << 12);
+            let result = super::pci_irq::bind(self.config, cap + 2, notification, bits, |vector| {
+                probe_config_dword(cap + 4, address);
+                if wide {
+                    probe_config_dword(cap + 8, 0);
+                }
+                let message = u16::from(vector);
+                if probe_config_halfword(data, Some(message)) != message
+                    || read(cap + 4) != address || (wide && read(cap + 8) != 0)
+                {
+                    unverified = true;
+                    return false;
+                }
+                if masked {
+                    probe_config_dword(data + 4, read(data + 4) & !1);
+                    if read(data + 4) & 1 != 0 {
+                        unverified = true;
+                        return false;
+                    }
+                }
+                let enable = (control & !(MSI_MULTIPLE_ENABLE | MSI_EXTENDED_DATA_ENABLE)) | MSI_ENABLE;
+                let readback = probe_config_halfword(cap + 2, Some(enable));
+                unverified = readback == u16::MAX
+                    || readback & (MSI_MULTIPLE_ENABLE | MSI_EXTENDED_DATA_ENABLE | MSI_ENABLE) != MSI_ENABLE;
+                !unverified
+            });
+            if unverified {
+                function.quarantine = Some(Quarantine::Retirement);
+            }
+            result
+        }).map_err(|error| match error {
+            ClaimError::Busy => CapError::Busy,
+            ClaimError::ProbeMapping => CapError::NoMemory,
+            _ => CapError::Denied,
+        })?;
+        if unverified {
+            retire(|function| function.config == self.config && function.owner == pid);
+        }
+        result
+    }
+
     pub fn read_config(&self, offset: u64) -> Option<u32> {
         if offset >= PAGE_SIZE || offset % 4 != 0 {
             return None;
@@ -1352,20 +1439,31 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     };
     // Cut userspace register access first. Keep the supervisor root live
     // while stopping the controller, so the assignment cannot be reused.
+    let irq_control = super::pci_irq::unbind(function.config);
     let _ = table.revoke(root);
     if function.class == XHCI_CLASS {
         let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+        let irq_off = irq_control.is_none_or(|offset| {
+            with_pci_alias(function.config, access, || {
+                let control = probe_config_halfword(offset, None);
+                if control == u16::MAX {
+                    return false;
+                }
+                let readback = probe_config_halfword(offset, Some(control & !MSI_ENABLE));
+                readback != u16::MAX && readback & MSI_ENABLE == 0
+            }).is_ok_and(|off| off)
+        });
         let halted = match table.object(root, rights::READ) {
             Ok(Object::PciDevice(device)) => stop_assigned_xhci(&device, &function, access).is_ok(),
             _ => false,
         };
         // Even if halting failed, attempt to block new bus-master requests.
         let master_off = disable_bus_master(function.config, access).is_ok();
-        let quarantine = if !halted || !master_off {
+        let quarantine = if !halted || !master_off || !irq_off {
             crate::println!(
-                "PCI: {:04x}:{:02x}:{:02x}.{} xHCI quarantined: halted={} bus_master_off={}",
+                "PCI: {:04x}:{:02x}:{:02x}.{} xHCI quarantined: halted={} bus_master_off={} irq_off={}",
                 function.segment, function.bus, function.device, function.function,
-                halted, master_off
+                halted, master_off, irq_off
             );
             Some(Quarantine::Retirement)
         } else {
@@ -1515,7 +1613,7 @@ pub fn revoke_assignment(address: (u16, u8, u8, u8)) -> bool {
 }
 
 #[cfg(feature = "selftest")]
-fn revoke_under_alias_contention(address: (u16, u8, u8, u8)) -> bool {
+fn under_alias_contention(operation: impl FnOnce() -> bool) -> bool {
     use core::sync::atomic::{AtomicBool, Ordering};
     static HELD: AtomicBool = AtomicBool::new(false);
     static FINISHED: AtomicBool = AtomicBool::new(false);
@@ -1523,7 +1621,7 @@ fn revoke_under_alias_contention(address: (u16, u8, u8, u8)) -> bool {
 
     let cpus = super::smp::online_count();
     if cpus < 2 {
-        return revoke_assignment(address);
+        return operation();
     }
     HELD.store(false, Ordering::Relaxed);
     FINISHED.store(false, Ordering::Relaxed);
@@ -1550,15 +1648,29 @@ fn revoke_under_alias_contention(address: (u16, u8, u8, u8)) -> bool {
         crate::sched::sleep_ms(1);
     }
     let held = HELD.load(Ordering::Acquire);
-    let revoked = revoke_assignment(address);
+    let completed = operation();
     ABORT.store(true, Ordering::Release);
     let deadline = super::monotonic_ns().saturating_add(500_000_000);
     while !FINISHED.load(Ordering::Acquire) && super::monotonic_ns() < deadline {
         crate::sched::sleep_ms(1);
     }
     let observed = ALIAS_CONTENDED.load(Ordering::Acquire);
-    crate::println!("TEST: pci_retire_alias contention={} revoked={}", observed, revoked);
-    held && observed && revoked && FINISHED.load(Ordering::Acquire)
+    crate::println!("TEST: pci_retire_alias contention={} completed={}", observed, completed);
+    held && observed && completed && FINISHED.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "selftest")]
+fn test_alias_after_controller_wait(config: u64) -> bool {
+    let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
+    if with_pci_alias(config, access, || ()).is_err() {
+        return false;
+    }
+    // A real wait longer than the old shared deadline, followed by
+    // contention on another CPU during the next access.
+    crate::sched::sleep_ms(150);
+    let acquired = under_alias_contention(|| with_pci_alias(config, access, || ()).is_ok());
+    crate::println!("TEST: pci_alias_after_controller_wait acquired={}", acquired);
+    acquired
 }
 
 #[cfg(feature = "selftest")]
@@ -1636,6 +1748,34 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
     })();
     DRAIN_FIXTURE_CONFIG.store(0, Ordering::Release);
     ok
+}
+
+#[cfg(feature = "selftest")]
+fn test_driver_irq(function: Function, module: &'static crate::limine::Module) -> bool {
+    let bdf = (function.segment, function.bus, function.device, function.function);
+    let Ok(driver) = crate::programs::start_pci_module(module, bdf, "pci-irq") else { return false };
+    let deadline = crate::sched::deadline_after_ms(3_000);
+    let delivered = loop {
+        if let Some((vector, apic)) = super::pci_irq::test_route(function.config) {
+            // Exercise the real IDT stub and notification independently of
+            // the controller's transfer ring, which is not yet implemented.
+            crate::sync::without_interrupts(|| super::apic::send_ipi(apic, vector));
+            break true;
+        }
+        if driver.status().is_some() || crate::time::ticks() >= deadline {
+            break false;
+        }
+        crate::sched::sleep_ms(1);
+    };
+    let exited = driver.wait(5_000) == Some(crate::process::ExitStatus::Exited(0));
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    let disabled = conventional_capability(&mut read, header, 0x05)
+        .is_ok_and(|reg| reg.is_some_and(|offset| read(offset) >> 16 & u32::from(MSI_ENABLE) == 0));
+    let released = super::pci_irq::test_route(function.config).is_none();
+    crate::println!("TEST: pci_irq delivered={} exited={} disabled={} released={}",
+        delivered, exited, disabled, released);
+    delivered && exited && disabled && released
 }
 
 #[cfg(feature = "selftest")]
@@ -2408,6 +2548,9 @@ pub fn test_device_grant() -> bool {
     if mm::memobj::MemObject::device(f.config, 1, mm::CacheMode::Uncached).is_some() {
         return false;
     }
+    if !test_alias_after_controller_wait(f.config) {
+        return false;
+    }
     let Ok(owner) = claim(bdf) else { return false };
     let exclusive = matches!(
         programs::start_pci_driver(target, bdf),
@@ -2510,7 +2653,7 @@ pub fn test_device_grant() -> bool {
     let Ok(Object::Notification(inspected)) = live.caps().object(inspected, rights::SEND) else {
         return false;
     };
-    let live_revoked = live.status().is_none() && revoke_under_alias_contention(bdf);
+    let live_revoked = live.status().is_none() && under_alias_contention(|| revoke_assignment(bdf));
     let leaves_removed = live.space().translate(READ_VA).is_none() && live.space().translate(WRITE_VA).is_none();
     if !leaves_removed {
         crate::println!("TEST: pci_mmio_revoke_leaves fail");
@@ -2537,6 +2680,9 @@ pub fn test_device_grant() -> bool {
         return false;
     }
     if ok && !super::pci_dma::test_drop_records() {
+        return false;
+    }
+    if ok && !test_driver_irq(f, module) {
         return false;
     }
     if ok && !test_driver_dma_mapping(f, module) {

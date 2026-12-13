@@ -119,7 +119,7 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
@@ -301,6 +301,15 @@ grants neither an ECAM mapping nor a configuration write operation.
 | 28 | `pci_map_mmio` (ABI 0.14, x86-64) | `handle`, `bar`, `offset`, `addr`, `len`, `flags` → number of mapped pages. Requires a PCI device handle with READ. Use BAR index 0–5, a page-aligned byte offset and user address, and a nonzero page-multiple byte length. Flag 0 maps read-only and flag 1 maps read/write. All mappings are uncached and non-executable. Other flags or invalid ranges return `INVALID_ARGUMENT`. Unverified ownership, aliases, BARs overlapping any MCFG ECAM aperture, and protected MSI-X pages return `CAP_DENIED`. A busy PCI probe returns `WOULD_BLOCK` (ABI 0.15). |
 | 29 | `pci_dma_alloc_map` (ABI 0.16, x86-64) | `handle`, `addr`, `len`, 0, 0, 0 → device address. Requires MAP on the caller's live xHCI device grant and bus mastering off. Maps zeroed contiguous RAM writable, write-back and non-executable at a page-aligned user address. Length is a power of two in pages, from one to 256 pages. The returned range is naturally aligned and below 4 GiB. Malformed or overlapping ranges return `INVALID_ARGUMENT`. Exhausted quota or backing returns `NO_MEMORY`. |
 | 30 | `pci_enable_bus_master` (ABI 0.17, x86-64) | `handle`, 0, 0, 0, 0, 0 → 0. Requires MAP on the caller's live PCIe xHCI assignment, memory decoding enabled, committed DMA backing and verified No Snoop disabled. Enables only Command.BusMaster. A busy temporary alias returns `WOULD_BLOCK`. The same request may be repeated while these conditions hold. |
+| 31 | `pci_irq_bind` (ABI 0.18, x86-64) | `device`, `notification`, `bits`, 0, 0, 0 → 0. Requires MAP on the live xHCI PCI assignment and SEND on a notification. Binds a single MSI vector. Bits must be nonzero. The kernel programs the MSI address and data and raises the supplied bits upon interrupt. |
+
+The binding lasts until assignment retirement. The kernel detaches notification delivery
+and verifies that MSI is disabled on retirement. An uncertain configuration write
+quarantines the function. At most eight PCI functions can reserve MSI vectors per boot.
+Vectors remain reserved for their original function, including after process exit.
+This version requires conventional MSI on xHCI. MSI-X, legacy INTx and interrupt remapping
+are separate work.
+
 
 
 The supervisor grants MAP for DMA only to xHCI drivers. The DMA mapping derives from the
