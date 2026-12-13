@@ -350,12 +350,12 @@ impl<H: X86HostOps> VmxVcpu<H> {
 
     /// Run the guest. It returns when a vm-exit happens and returns the vm-exit if it cannot be handled by this [`VmxVcpu`] itself.
     fn inner_run(&mut self) -> X86VcpuResult<Option<VmxExitInfo>> {
-        self.inject_pending_events()?;
-
         // The host can change these controls after binding the vCPU. VM exit
         // must reload the values active in this entry's IRQ-disabled scope.
         VmcsHostNW::CR0.write(Cr0::read_raw() as _)?;
         VmcsHostNW::CR4.write(Cr4::read_raw() as _)?;
+        // Leave pending events untouched if either host field write failed.
+        self.inject_pending_events()?;
 
         // Run guest
         self.load_guest_xstate();
@@ -2184,6 +2184,11 @@ impl<H: X86HostOps> VmxVcpu<H> {
             return Err(X86VcpuError::BadState);
         }
         self.advance_rip(3)
+    }
+
+    #[cfg(feature = "toren-test-probes")]
+    pub(crate) fn read_host_cr4_probe(&self) -> X86VcpuResult<u64> {
+        Ok(VmcsHostNW::CR4.read()? as u64)
     }
 
     pub fn bind(&mut self) -> X86VcpuResult {

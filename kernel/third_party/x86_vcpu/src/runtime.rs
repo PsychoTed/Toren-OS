@@ -212,6 +212,16 @@ impl<H: X86HostOps> X86Vcpu<H> {
         dispatch_vcpu!(self, run)
     }
 
+    /// Read VMCS HOST_CR4 on a bound VMX vCPU, with host IRQs disabled.
+    /// SVM has no corresponding VMCS field.
+    #[cfg(feature = "toren-test-probes")]
+    pub fn read_host_cr4_probe(&self) -> X86VcpuResult<Option<u64>> {
+        match &self.inner {
+            X86VcpuInner::Vmx(vcpu) => vcpu.read_host_cr4_probe().map(Some),
+            X86VcpuInner::Svm(_) => Ok(None),
+        }
+    }
+
     /// Enable the internal XSETBV test with only x87 and SSE selected.
     #[cfg(feature = "toren-test-probes")]
     pub fn enable_xsetbv_probe(&mut self) -> X86VcpuResult {
