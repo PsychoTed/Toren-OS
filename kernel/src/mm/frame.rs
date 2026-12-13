@@ -515,9 +515,5 @@ pub fn test_dma32_zone_choice() -> bool {
     buddy.heads[HIGH][MAX_ORDER] = NONE;
     let falls_back = buddy.find_general_block(0) == Some((low, 0));
     let rejects_small = buddy.find_general_block(1).is_none();
-    crate::println!(
-        "TEST: frame_zones high_first={} low_fallback={} rejects_small={}",
-        prefers_high, falls_back, rejects_small
-    );
     prefers_high && falls_back && rejects_small
 }
