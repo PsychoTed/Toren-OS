@@ -1,12 +1,89 @@
 //! Single-message MSI notification routes for PCI assignments.
 
-use crate::cap::rights;
+use crate::cap::{CapError, rights};
 use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const FIRST: u8 = 64;
 pub(super) const LAST: u8 = 71;
+
+const IRQ_LIMIT_PER_TICK: u16 = 256;
+const WORKER_STARTING: u64 = u64::MAX;
+static WORKER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct InterruptBudget {
+    tick: u64,
+    count: u16,
+    stormed: bool,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Delivery {
+    Notify,
+    Retire,
+    Suppress,
+}
+
+impl InterruptBudget {
+    fn record(&mut self, tick: u64) -> Delivery {
+        if self.stormed {
+            return Delivery::Suppress;
+        }
+        if self.tick != tick {
+            self.tick = tick;
+            self.count = 0;
+        }
+        if self.count == IRQ_LIMIT_PER_TICK {
+            self.stormed = true;
+            return Delivery::Retire;
+        }
+        self.count += 1;
+        Delivery::Notify
+    }
+}
+
+pub(super) fn ensure_worker() -> Result<(), CapError> {
+    match WORKER.compare_exchange(0, WORKER_STARTING, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(WORKER_STARTING) => return Err(CapError::Busy),
+        Err(_) => return Ok(()),
+    }
+    match crate::sched::spawn("pci-irq-retire", retire_storms) {
+        Ok(id) => {
+            WORKER.store(id, Ordering::Release);
+            Ok(())
+        }
+        Err(_) => {
+            WORKER.store(0, Ordering::Release);
+            Err(CapError::NoMemory)
+        }
+    }
+}
+
+fn retire_storms() {
+    loop {
+        let pending = {
+            let mut routes = ROUTES.lock();
+            routes.iter_mut().filter_map(Option::as_mut).find_map(|route| {
+                let binding = route.binding.as_mut()?;
+                if !binding.retirement_pending {
+                    return None;
+                }
+                binding.retirement_pending = false;
+                Some((route.config, binding.owner))
+            })
+        };
+        if let Some((config, owner)) = pending {
+            super::pci::retire_irq_storm(config, owner);
+        } else {
+            // wake() latches a pending wake if it races this call.
+            crate::sched::block(u64::MAX);
+        }
+    }
+}
 
 struct Route {
     config: u64,
@@ -15,6 +92,9 @@ struct Route {
 
 struct Binding {
     control: usize,
+    owner: u64,
+    budget: InterruptBudget,
+    retirement_pending: bool,
     notification: TryArc<Notification>,
     bits: u64,
     active: bool,
@@ -34,7 +114,7 @@ static ROUTES: Mutex<[Option<Route>; (LAST - FIRST + 1) as usize]> =
     Mutex::new([const { None }; (LAST - FIRST + 1) as usize]);
 
 pub(super) fn bind(
-    config: u64, control: usize, notification: TryArc<Notification>, bits: u64,
+    config: u64, owner: u64, control: usize, notification: TryArc<Notification>, bits: u64,
     program: impl FnOnce(u8) -> bool,
 ) -> Result<(), crate::cap::CapError> {
     use crate::cap::CapError;
@@ -48,7 +128,8 @@ pub(super) fn bind(
     notification.holder_added(rights::SEND);
     // Keep the reservation even if enabling failed with uncertain readback.
     route.binding = Some(Binding {
-        control, notification, bits, active: false,
+        control, owner, notification, bits, active: false,
+        budget: InterruptBudget::default(), retirement_pending: false,
         #[cfg(feature = "selftest")]
         apic: super::apic::lapic_id(),
     });
@@ -66,11 +147,45 @@ pub(super) fn unbind(config: u64) -> Option<usize> {
 }
 
 pub(super) fn dispatch(vector: u8) {
-    if let Some(binding) = ROUTES.lock()[(vector - FIRST) as usize].as_ref()
-        .and_then(|route| route.binding.as_ref()).filter(|binding| binding.active)
-    {
-        binding.notification.raise(binding.bits);
+    dispatch_at(vector, crate::time::ticks());
+}
+
+fn dispatch_at(vector: u8, tick: u64) {
+    let wake = {
+        let mut routes = ROUTES.lock();
+        let Some(binding) = routes[(vector - FIRST) as usize].as_mut()
+            .and_then(|route| route.binding.as_mut()).filter(|binding| binding.active)
+        else { return };
+        match binding.budget.record(tick) {
+            Delivery::Notify => {
+                binding.notification.raise(binding.bits);
+                false
+            }
+            Delivery::Retire => {
+                binding.retirement_pending = true;
+                true
+            }
+            Delivery::Suppress => false,
+        }
+    };
+    if wake {
+        crate::sched::wake(WORKER.load(Ordering::Acquire));
     }
+}
+
+#[cfg(feature = "selftest")]
+pub(super) fn test_interrupt_budget() -> bool {
+    let mut budget = InterruptBudget::default();
+    for _ in 0..IRQ_LIMIT_PER_TICK {
+        assert_eq!(budget.record(1), Delivery::Notify);
+    }
+    // A new tick provides a fresh budget.
+    for _ in 0..IRQ_LIMIT_PER_TICK {
+        assert_eq!(budget.record(2), Delivery::Notify);
+    }
+    budget.record(2) == Delivery::Retire
+        && budget.record(2) == Delivery::Suppress
+        && budget.record(3) == Delivery::Suppress
 }
 
 #[cfg(feature = "selftest")]
@@ -79,4 +194,12 @@ pub(super) fn test_route(config: u64) -> Option<(u8, u32)> {
         let binding = route.as_ref().filter(|r| r.config == config)?.binding.as_ref().filter(|binding| binding.active)?;
         Some((FIRST + index as u8, binding.apic))
     })
+}
+
+#[cfg(feature = "selftest")]
+pub(super) fn test_dispatch_storm(vector: u8) {
+    let tick = crate::time::ticks();
+    for _ in 0..=IRQ_LIMIT_PER_TICK {
+        dispatch_at(vector, tick);
+    }
 }

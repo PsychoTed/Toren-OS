@@ -199,8 +199,8 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
                 unsafe { asm!("ud2", options(noreturn, nostack)) };
             }
             let handle = u64::from(u32_at(e, 24));
-            if args == b"pci-irq" {
-                pci_irq_probe(handle);
+            if args == b"pci-irq" || args == b"pci-irq-storm" {
+                pci_irq_probe(handle, args == b"pci-irq-storm");
             }
             if args == b"pci-dma" {
                 pci_dma_probe(handle);
@@ -236,16 +236,33 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     }
 }
 
-fn pci_irq_probe(handle: u64) -> ! {
+fn pci_irq_probe(handle: u64, storm: bool) -> ! {
     let (status, notification) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
-    if status != 0
-        || syscall6(SYS_PCI_IRQ_BIND, handle, notification, 0, 0, 0, 0).0 != INVALID_ARGUMENT
-        || syscall6(SYS_PCI_IRQ_BIND, handle, handle, 1, 0, 0, 0).0 != CAP_DENIED
-        || syscall6(SYS_PCI_IRQ_BIND, handle, notification, 8, 0, 0, 0) != (0, 0)
+    let bind = |device, notification, bits| syscall6(SYS_PCI_IRQ_BIND, device, notification, bits, 0, 0, 0);
+    let (receive_status, receive_only) = syscall(SYS_CAP_DERIVE, notification, RIGHT_RECEIVE, 0);
+    let (device_status, read_only) = syscall(SYS_CAP_DERIVE, handle, RIGHT_READ, 0);
+    if status != 0 || receive_status != 0 || device_status != 0
+        || bind(handle, notification, 0).0 != INVALID_ARGUMENT
+        || bind(handle, handle, 1).0 != CAP_DENIED
+        || bind(handle, receive_only, 8).0 != CAP_DENIED
+        || bind(read_only, notification, 8).0 != CAP_DENIED
+        || bind(handle, notification, 8) != (0, 0)
     {
         fail(80, b"PCI IRQ binding");
     }
     let deadline = syscall(7, 0, 0, 0).1.saturating_add(5_000_000_000);
+    if storm {
+        loop {
+            let status = syscall(SYS_PCI_CONFIG_READ, handle, 0, 0).0;
+            if status == 3 {
+                exit(0);
+            }
+            if status != 0 || syscall(7, 0, 0, 0).1 >= deadline {
+                fail(81, b"PCI IRQ storm did not revoke the grant");
+            }
+            syscall(2, 0, 0, 0);
+        }
+    }
     if syscall(SYS_NOTIFY_WAIT, notification, deadline, 0) != (0, 8) {
         fail(81, b"PCI IRQ delivery");
     }

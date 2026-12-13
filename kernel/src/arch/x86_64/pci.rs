@@ -15,6 +15,7 @@ const MAX_FUNCTIONS: usize = 1024;
 const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
 const COMMAND_DECODE: u16 = 3;
 const COMMAND_MEMORY: u16 = 1 << 1;
+const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const COMMAND_MASTER: u16 = 4;
 const XHCI_CLASS: u32 = 0x0c0330;
 // Driver faults can retire from an interrupt context. Bound the poll
@@ -652,6 +653,20 @@ const MSI_PER_VECTOR_MASK: u16 = 1 << 8;
 const MSI_EXTENDED_DATA_ENABLE: u16 = 1 << 10;
 const MSIX_ENABLE: u32 = 1 << 31;
 
+fn msi_address(apic: u32) -> Option<u32> {
+    // xAPIC physical destination 255 is reserved for broadcast.
+    (apic < 255).then(|| 0xfee0_0000 | (apic << 12))
+}
+
+fn disable_intx(mut access: impl FnMut(Option<u16>) -> u16) -> bool {
+    let command = access(None);
+    if command == u16::MAX {
+        return false;
+    }
+    let expected = command | COMMAND_INTX_DISABLE;
+    command == expected || access(Some(expected)) == expected
+}
+
 fn read_ecam(config: u64, offset: u64) -> u32 {
     let address = config + mm::hhdm_offset() + offset;
     // SAFETY: callers use aligned dwords within a validated ECAM function.
@@ -1156,6 +1171,7 @@ impl Device {
         &self, pid: u64, notification: TryArc<crate::ipc::Notification>, bits: u64,
     ) -> Result<(), crate::cap::CapError> {
         use crate::cap::CapError;
+        super::pci_irq::ensure_worker()?;
         let mut unverified = false;
         let result = with_pci_alias(self.config, AliasAccess::Immediate, || {
             let mut functions = FUNCTIONS.lock();
@@ -1184,8 +1200,12 @@ impl Device {
             {
                 return Err(CapError::Denied);
             }
-            let address = 0xfee0_0000 | (super::apic::lapic_id() << 12);
-            let result = super::pci_irq::bind(self.config, cap + 2, notification, bits, |vector| {
+            let address = msi_address(super::apic::lapic_id()).ok_or(CapError::Denied)?;
+            let result = super::pci_irq::bind(self.config, pid, cap + 2, notification, bits, |vector| {
+                if !disable_intx(probe_command) {
+                    unverified = true;
+                    return false;
+                }
                 probe_config_dword(cap + 4, address);
                 if wide {
                     probe_config_dword(cap + 8, 0);
@@ -1335,6 +1355,7 @@ impl Drop for Device {
 enum Quarantine {
     BarRestore,
     Retirement,
+    IrqStorm,
     PcieDrain,
     DmaRetained,
 }
@@ -1344,6 +1365,7 @@ impl Quarantine {
         match self {
             Self::BarRestore => " unusable (PCI BAR restore failed)",
             Self::Retirement => " unusable (xHCI retirement failed)",
+            Self::IrqStorm => " unusable (MSI storm)",
             Self::PcieDrain => " unusable (PCIe transaction drain failed)",
             Self::DmaRetained => " unusable (DMA reset not verified)",
         }
@@ -1608,6 +1630,22 @@ pub fn process_gone(pid: u64) {
     retire(|f| f.owner == pid);
 }
 
+pub(super) fn retire_irq_storm(config: u64, owner: u64) {
+    let function = {
+        let mut functions = FUNCTIONS.lock();
+        let Some(function) = functions.iter_mut().find(|f| {
+            f.config == config && f.owner == owner && f.root.is_some()
+        }) else { return };
+        function.quarantine = Some(Quarantine::IrqStorm);
+        *function
+    };
+    crate::println!(
+        "PCI: {:04x}:{:02x}:{:02x}.{} quarantined after an MSI storm",
+        function.segment, function.bus, function.device, function.function
+    );
+    retire(|f| f.config == config && f.owner == owner);
+}
+
 pub fn revoke_assignment(address: (u16, u8, u8, u8)) -> bool {
     retire(|f| f.owner != 0 && (f.segment, f.bus, f.device, f.function) == address)
 }
@@ -1751,15 +1789,20 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
 }
 
 #[cfg(feature = "selftest")]
-fn test_driver_irq(function: Function, module: &'static crate::limine::Module) -> bool {
+fn test_driver_irq(function: Function, module: &'static crate::limine::Module, storm: bool) -> bool {
     let bdf = (function.segment, function.bus, function.device, function.function);
-    let Ok(driver) = crate::programs::start_pci_module(module, bdf, "pci-irq") else { return false };
+    let args = if storm { "pci-irq-storm" } else { "pci-irq" };
+    let Ok(driver) = crate::programs::start_pci_module(module, bdf, args) else { return false };
     let deadline = crate::sched::deadline_after_ms(3_000);
     let delivered = loop {
         if let Some((vector, apic)) = super::pci_irq::test_route(function.config) {
             // Exercise the real IDT stub and notification independently of
             // the controller's transfer ring, which is not yet implemented.
-            crate::sync::without_interrupts(|| super::apic::send_ipi(apic, vector));
+            if storm {
+                super::pci_irq::test_dispatch_storm(vector);
+            } else {
+                crate::sync::without_interrupts(|| super::apic::send_ipi(apic, vector));
+            }
             break true;
         }
         if driver.status().is_some() || crate::time::ticks() >= deadline {
@@ -1768,14 +1811,27 @@ fn test_driver_irq(function: Function, module: &'static crate::limine::Module) -
         crate::sched::sleep_ms(1);
     };
     let exited = driver.wait(5_000) == Some(crate::process::ExitStatus::Exited(0));
+    let deadline = crate::sched::deadline_after_ms(3_000);
+    let retired = loop {
+        if FUNCTIONS.lock().iter().any(|entry| entry.config == function.config && !entry.assigned) {
+            break true;
+        }
+        if crate::time::ticks() >= deadline {
+            break false;
+        }
+        crate::sched::sleep_ms(1);
+    };
     let mut read = |reg| read_ecam(function.config, reg as u64);
     let header = (read(0x0c) >> 16) as u8;
     let disabled = conventional_capability(&mut read, header, 0x05)
         .is_ok_and(|reg| reg.is_some_and(|offset| read(offset) >> 16 & u32::from(MSI_ENABLE) == 0));
     let released = super::pci_irq::test_route(function.config).is_none();
-    crate::println!("TEST: pci_irq delivered={} exited={} disabled={} released={}",
-        delivered, exited, disabled, released);
-    delivered && exited && disabled && released
+    let command = read(4) as u16;
+    let intx_off = command != u16::MAX && command & COMMAND_INTX_DISABLE != 0;
+    let quarantined = matches!(claim(bdf), Err(ClaimError::Unusable));
+    crate::println!("TEST: pci_irq storm={} delivered={} exited={} retired={} disabled={} released={} quarantined={}",
+        storm, delivered, exited, retired, disabled, released, quarantined);
+    delivered && exited && retired && disabled && released && intx_off && quarantined == storm
 }
 
 #[cfg(feature = "selftest")]
@@ -2294,6 +2350,29 @@ fn test_msix_ranges() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_msi_preconditions() -> bool {
+    let original = COMMAND_MEMORY | COMMAND_MASTER;
+    let expected = original | COMMAND_INTX_DISABLE;
+    let refused = disable_intx(|write| {
+        if let Some(value) = write {
+            assert_eq!(value, expected);
+        }
+        original
+    });
+    let accepted = disable_intx(|write| write.unwrap_or(original));
+    !refused && accepted
+        && !disable_intx(|write| {
+            assert!(write.is_none());
+            u16::MAX
+        })
+        && msi_address(0) == Some(0xfee0_0000)
+        && msi_address(254) == Some(0xfeef_e000)
+        && msi_address(255).is_none()
+        && msi_address(256).is_none()
+        && msi_address(u32::MAX).is_none()
+}
+
+#[cfg(feature = "selftest")]
 fn test_activation_failures() -> bool {
     let command = COMMAND_MEMORY | 1;
     let preconditions = arm_bus_master(command, ENABLE_NO_SNOOP, true, |_| {
@@ -2431,6 +2510,8 @@ pub fn test_scan() -> bool {
         && test_pcie_drain()
         && test_no_snoop()
         && test_activation_failures()
+        && test_msi_preconditions()
+        && super::pci_irq::test_interrupt_budget()
         && test_alias_deadlines()
         && test_msix_ranges()
         && result.is_some()
@@ -2682,7 +2763,7 @@ pub fn test_device_grant() -> bool {
     if ok && !super::pci_dma::test_drop_records() {
         return false;
     }
-    if ok && !test_driver_irq(f, module) {
+    if ok && !test_driver_irq(f, module, false) {
         return false;
     }
     if ok && !test_driver_dma_mapping(f, module) {
@@ -2698,5 +2779,9 @@ pub fn test_device_grant() -> bool {
     let other = FUNCTIONS.lock().iter().find(|entry| {
         entry.config != f.config && entry.class == XHCI_CLASS
     }).copied();
-    ok && other.is_some_and(|function| test_dma_reset_or_drain_timeout(function, true))
+    if !ok || !other.is_some_and(|function| test_dma_reset_or_drain_timeout(function, true)) {
+        return false;
+    }
+    let storm_function = FUNCTIONS.lock().iter().filter(|entry| entry.class == XHCI_CLASS).nth(2).copied();
+    storm_function.is_some_and(|function| test_driver_irq(function, module, true))
 }
