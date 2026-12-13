@@ -504,6 +504,17 @@ pub fn recv(t: &Table, pending: &Pending, h: u32, capacity: usize, deadline: Dea
 /// moved. A reply longer than the caller accepts gives `INVALID_ARGUMENT`
 /// and the call stays open.
 pub fn reply(t: &Table, pending: &Pending, token: u64, data: Vec<u8>, send: &[u32]) -> Result<(), u64> {
+    reply_with(pending, token, data, send, || t.detach(send))
+}
+
+pub(crate) fn reply_with_kernel_grant(t: &Table, pending: &Pending, token: u64, grant: u32) -> Result<(), u64> {
+    reply_with(pending, token, Vec::new(), &[grant], || t.detach_kernel_grants(&[grant]))
+}
+
+fn reply_with(
+    pending: &Pending, token: u64, data: Vec<u8>, send: &[u32],
+    detach: impl FnOnce() -> Result<[Option<Detached>; MAX_TRANSFER], CapError>,
+) -> Result<(), u64> {
     if data.len() > MAX_DATA || send.len() > MAX_TRANSFER {
         return Err(code::INVALID_ARGUMENT);
     }
@@ -523,7 +534,7 @@ pub fn reply(t: &Table, pending: &Pending, token: u64, data: Vec<u8>, send: &[u3
     if data.len() > c.capacity as usize {
         return back(c, code::INVALID_ARGUMENT);
     }
-    let caps = match t.detach(send) {
+    let caps = match detach() {
         Ok(caps) => caps,
         Err(e) => return back(c, cap_code(e)),
     };

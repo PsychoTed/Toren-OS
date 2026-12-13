@@ -68,6 +68,8 @@ static STATE: AtomicPtr<State> = AtomicPtr::new(core::ptr::null_mut());
 /// a program being started, else its pid.
 static HOLDER: AtomicU64 = AtomicU64::new(0);
 const CLAIMED: u64 = u64::MAX;
+/// The process eligible for the session's single restart attempt.
+static RESTART: crate::sync::Mutex<Option<u64>> = crate::sync::Mutex::new(None);
 
 /// The rights a program gets on the screen.
 pub const GRANT_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP;
@@ -133,8 +135,17 @@ pub struct Claimed {
 /// start, and pause the console. The starter must `bind` the new process
 /// (from its init) or `abandon` the claim if the start fails.
 pub fn claim() -> Result<Claimed, ClaimError> {
+    claim_for(false)
+}
+
+pub fn claim_session() -> Result<Claimed, ClaimError> {
+    claim_for(true)
+}
+
+fn claim_for(restart: bool) -> Result<Claimed, ClaimError> {
     let s = state().ok_or(ClaimError::NoDisplay)?;
     HOLDER.compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Acquire).map_err(|_| ClaimError::Busy)?;
+    *RESTART.lock() = restart.then_some(CLAIMED);
     s.input.reset();
     crate::console::pause();
     Ok(Claimed { table: &s.table, screen: s.root, input: s.input_root })
@@ -149,35 +160,84 @@ pub fn input_owner() -> Option<&'static InputQueue> {
 
 /// The claimed screen belongs to process `pid` now (before it runs).
 pub fn bind(pid: u64) {
-    let _ = HOLDER.compare_exchange(CLAIMED, pid, Ordering::AcqRel, Ordering::Acquire);
+    let mut restart = RESTART.lock();
+    if HOLDER.compare_exchange(CLAIMED, pid, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        && *restart == Some(CLAIMED)
+    {
+        *restart = Some(pid);
+    }
 }
 
 /// The start after `claim` failed: give the screen back to the console.
 pub fn abandon() {
     if HOLDER.load(Ordering::Acquire) != 0 {
+        *RESTART.lock() = None;
         release();
     }
 }
 
 /// A process ended (`Process::leave`, after its capabilities were closed).
 /// If it owned the screen, the console gets it back.
-pub fn process_gone(pid: u64) {
-    if pid != 0 && pid != CLAIMED && HOLDER.compare_exchange(pid, CLAIMED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-        release();
+pub fn process_gone(pid: u64, input_failure: bool) {
+    if pid == 0 || pid == CLAIMED || HOLDER.load(Ordering::Acquire) != pid {
+        return;
+    }
+    // Called by the last thread only. Keep the PID published while revoking
+    // mappings so nobody can take the claim and no lock spans a shootdown.
+    reset_grants();
+    {
+        let mut restart = RESTART.lock();
+        if input_failure && *restart == Some(pid) {
+            HOLDER.store(CLAIMED, Ordering::Release);
+            return;
+        }
+        *restart = None;
+    }
+    resume_console();
+}
+
+/// Consume the reservation left by this exact exiting compositor.
+pub fn take_restart(pid: u64) -> Option<Claimed> {
+    let mut restart = RESTART.lock();
+    if *restart != Some(pid) || HOLDER.load(Ordering::Acquire) != CLAIMED {
+        return None;
+    }
+    *restart = None;
+    let s = state()?;
+    Some(Claimed { table: &s.table, screen: s.root, input: s.input_root })
+}
+
+/// The launcher could not install a supervisor. Give up any retained claim.
+pub fn cancel_restart(pid: u64) {
+    let abandoned = {
+        let mut restart = RESTART.lock();
+        if *restart != Some(pid) {
+            return;
+        }
+        *restart = None;
+        HOLDER.load(Ordering::Acquire) == CLAIMED
+    };
+    if abandoned {
+        resume_console();
     }
 }
 
-/// Revoke every capability and mapping below the root, then let the console
-/// draw again. Only by whoever moved `HOLDER` away from a pid or holds the
-/// claim.
-fn release() {
+fn reset_grants() {
     if let Some(s) = state() {
         let _ = s.table.revoke(s.root);
         let _ = s.table.revoke(s.input_root);
         s.input.reset();
     }
-    HOLDER.store(0, Ordering::Release);
+}
+
+fn resume_console() {
     crate::console::resume();
+    HOLDER.store(0, Ordering::Release);
+}
+
+fn release() {
+    reset_grants();
+    resume_console();
 }
 
 /// Who owns the screen (self-tests): 0 = the console.
@@ -250,9 +310,9 @@ pub fn test_display() -> bool {
         let seen = unsafe { core::ptr::read_volatile(s.info_addr() as *const u32) };
         check("pixel", seen.to_le_bytes()[..3] == px[..3]);
         // Another pid ending does nothing; ours gives the screen back.
-        process_gone(4243);
+        process_gone(4243, false);
         check("still_ours", holder() == 4242 && space.translate(va).is_some());
-        process_gone(4242);
+        process_gone(4242, false);
         check("released", holder() == 0 && !crate::console::paused() && space.translate(va).is_none());
         // The console has the keyboard again.
         #[cfg(target_arch = "x86_64")]
@@ -336,6 +396,7 @@ pub fn test_display() -> bool {
             }
             check("session_released", holder() == 0);
             check("session_limits", crate::programs::start_session(target, &[]).is_err() && crate::programs::start_session(target, &[target; 9]).is_err() && holder() == 0);
+            check("restart_launch_failed", crate::programs::test_failed_restart(target));
         }
         None => check("elftest_module", false),
     }

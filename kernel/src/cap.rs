@@ -925,6 +925,19 @@ impl Table {
     /// must exist, be live and be `TRANSFERABLE` (I4), and no handle may be
     /// given twice.
     pub fn detach(&self, handles: &[u32]) -> Result<[Option<Detached>; MAX_TRANSFER], CapError> {
+        self.detach_inner(handles, true)
+    }
+
+    /// Hand off kernel-issued grants without making them transferable by
+    /// the receiving process. Only kernel-owned tables support this path.
+    pub(crate) fn detach_kernel_grants(&self, handles: &[u32]) -> Result<[Option<Detached>; MAX_TRANSFER], CapError> {
+        if self.owner != 0 {
+            return Err(CapError::Denied);
+        }
+        self.detach_inner(handles, false)
+    }
+
+    fn detach_inner(&self, handles: &[u32], require_transferable: bool) -> Result<[Option<Detached>; MAX_TRANSFER], CapError> {
         if handles.len() > MAX_TRANSFER {
             return Err(CapError::InvalidArgument);
         }
@@ -938,7 +951,7 @@ impl Table {
                 }
                 let e = Self::entry(&entries, h)?;
                 let n = a.get(e.node, e.node_gen).ok_or(CapError::Revoked)?;
-                if n.flags & flags::TRANSFERABLE == 0 {
+                if require_transferable && n.flags & flags::TRANSFERABLE == 0 {
                     return Err(CapError::Denied);
                 }
             }

@@ -108,8 +108,11 @@ the same notification, so queued input keeps progressing alongside frames.
 Other server failures use code 1. The server attempts to remove the input
 binding with zero notification and bits and reports a failed unbind. Process
 exit releases the display, revokes its grants and resets the input queue.
-The shell's demo launcher does not restart a failed process. A supervisor can
-use code 2 to distinguish input failure from other exit reasons.
+The shell's `session` launcher makes one restart attempt on code 2.
+The optional `gui-reconnect` startup endpoint accepts an empty call with
+zero reply bytes and returns a fresh GUI capability on recovery. Clients
+discard the old endpoint and repeat session setup and buffer registration.
+The launcher closes the recovery channel if the session ends.
 
 The trace build also accepts F11 to inject an overflow and F12 to inject an
 input failure for the boot test. That test confirms that another process can
