@@ -303,14 +303,21 @@ grants neither an ECAM mapping nor a configuration write operation.
 | 30 | `pci_enable_bus_master` (ABI 0.17, x86-64) | `handle`, 0, 0, 0, 0, 0 → 0. Requires MAP on the caller's live PCIe xHCI assignment, memory decoding enabled, committed DMA backing and verified No Snoop disabled. Enables only Command.BusMaster. A busy temporary alias returns `WOULD_BLOCK`. The same request may be repeated while these conditions hold. |
 | 31 | `pci_irq_bind` (ABI 0.18, x86-64) | `device`, `notification`, `bits`, 0, 0, 0 → 0. Requires MAP on the live xHCI PCI assignment and SEND on a notification. Binds a single MSI vector. Bits must be nonzero. The kernel programs the MSI address and data and raises the supplied bits upon interrupt. |
 
-The binding lasts until assignment retirement. The kernel detaches notification delivery
-and verifies that MSI is disabled on retirement. An uncertain configuration write
-quarantines the function. At most eight PCI functions can reserve MSI vectors per boot.
+The binding lasts until assignment retirement. The kernel masks INTx before enabling MSI
+and leaves it masked at retirement. Physical APIC destinations 0–254 are supported.
+The kernel detaches notification delivery and verifies that MSI is disabled on retirement.
+An uncertain configuration write quarantines the function. At most eight PCI functions
+can reserve MSI vectors per boot.
 Vectors remain reserved for their original function, including after process exit.
 This version requires conventional MSI on xHCI. MSI-X, legacy INTx and interrupt remapping
 are separate work.
 
-
+Each route delivers at most 256 notifications in a 10 ms kernel tick. Exceeding that
+limit suppresses further notifications and queues kernel retirement and quarantine
+for the assignment. The hardware source is disabled by the retirement worker, so
+interrupts may still reach the APIC before the worker runs. Under Basic, without
+interrupt remapping, a device can forge MSI messages, including kernel interrupt
+vectors. This limit applies only to Toren's PCI MSI notification routes.
 
 The supervisor grants MAP for DMA only to xHCI drivers. The DMA mapping derives from the
 same revocable assignment as the PCI grant and cannot be transferred. `mem_unmap` removes

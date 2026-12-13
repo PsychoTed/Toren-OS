@@ -147,7 +147,9 @@ run_case() {
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,msi=on
             -device e1000e,romfile= -device pcie-root-port,id=pci-timeout-port,chassis=2
-            -device qemu-xhci,bus=pci-timeout-port)
+            -device qemu-xhci,bus=pci-timeout-port
+            -device pcie-root-port,id=pci-storm-port,chassis=3
+            -device nec-usb-xhci,bus=pci-storm-port,msi=on)
     fi
     [[ "$name" = pci-device-dmar ]] && devices+=(-device intel-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
