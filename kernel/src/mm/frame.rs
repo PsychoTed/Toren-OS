@@ -36,6 +36,13 @@ use crate::sync::Mutex;
 pub const MAX_ORDER: usize = 10;
 const NONE: u64 = u64::MAX;
 const DMA32_END_PFN: u64 = (1 << 32) / PAGE_SIZE;
+// On x86, Limine's active direct map may lack pages above 4 GiB even
+// when its memory map lists them as usable. Build our tables from low RAM.
+#[cfg(target_arch = "x86_64")]
+const BOOTSTRAP_END_PFN: u64 = DMA32_END_PFN;
+#[cfg(not(target_arch = "x86_64"))]
+const BOOTSTRAP_END_PFN: u64 = u64::MAX;
+const HIGH_PENDING: u8 = 0xFB;
 const LOW: usize = 0;
 const HIGH: usize = 1;
 // An aligned buddy block, including one formed by coalescing, cannot
@@ -247,7 +254,7 @@ pub fn init() {
     let mut backing = None;
     for entry in usable() {
         eligible_ranges(entry, entries(), |start, end| {
-            if backing.is_none() && end - start > meta_pages {
+            if backing.is_none() && end.min(BOOTSTRAP_END_PFN).saturating_sub(start) > meta_pages {
                 backing = Some(start);
             }
         }, |_, _| {});
@@ -277,7 +284,12 @@ pub fn init() {
                     p += 1;
                 }
                 match entry.kind {
-                    MEMMAP_USABLE => b.add_range(start, p),
+                    MEMMAP_USABLE => {
+                        b.add_range(start, p.min(BOOTSTRAP_END_PFN));
+                        for pfn in start.max(BOOTSTRAP_END_PFN)..p {
+                            b.set_meta(pfn, HIGH_PENDING);
+                        }
+                    }
                     kind => {
                         let pending = if kind == MEMMAP_ACPI_RECLAIMABLE { ACPI_PENDING } else { BOOTLOADER_PENDING };
                         for pfn in start..p {
@@ -288,6 +300,42 @@ pub fn init() {
             }
         }, |_, _| {});
     }
+}
+
+/// Admit usable high frames only after the kernel direct map is active.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn admit_high_memory() {
+    let mut b = BUDDY.lock();
+    let mut p = BOOTSTRAP_END_PFN;
+    while p < b.frames {
+        if b.meta(p) != HIGH_PENDING {
+            p += 1;
+            continue;
+        }
+        let start = p;
+        while p < b.frames && b.meta(p) == HIGH_PENDING {
+            p += 1;
+        }
+        crate::arch::paging::check_allocator_range(start * PAGE_SIZE, p * PAGE_SIZE);
+        b.add_range(start, p);
+    }
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn check_bootstrap_zone() {
+    let high_empty = BUDDY.lock().heads[HIGH] == [NONE; MAX_ORDER + 1];
+    crate::test::line(format_args!("high_memory bootstrap_low_only={high_empty}"));
+    assert!(high_empty, "high memory admitted before the kernel direct map");
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn test_high_memory() -> bool {
+    let Some(block) = alloc_block(MAX_ORDER) else { return false };
+    let limit = DMA32_END_PFN * PAGE_SIZE;
+    let hole = super::hhdm_offset() + limit - PAGE_SIZE;
+    let ok = block.phys() >= limit && crate::arch::paging::mapping(hole).is_none();
+    free_block(block);
+    ok
 }
 
 /// # Safety
@@ -317,6 +365,13 @@ fn reclaim(pending: u8) -> u64 {
             p += 1;
         }
         crate::arch::smp_poll();
+        #[cfg(target_arch = "x86_64")]
+        if p > BOOTSTRAP_END_PFN {
+            crate::arch::paging::check_allocator_range(
+                start.max(BOOTSTRAP_END_PFN) * PAGE_SIZE,
+                p * PAGE_SIZE,
+            );
+        }
         // Ownership has passed to the kernel. Poison before the buddy
         // writes its free-list links and before any allocation can reuse it.
         #[cfg(feature = "selftest")]

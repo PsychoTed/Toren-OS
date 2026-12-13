@@ -65,6 +65,7 @@ selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
 selftest-uefi            uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
+high-memory              uefi max     2 high_memory     selftest
 pci-ecam                 uefi max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
@@ -140,7 +141,11 @@ make_iso() {
 run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
-    local fwflag=() accelerator=() devices=()
+    local fwflag=() accelerator=() devices=() machine=q35 memory=512M
+    if [[ "$name" = high-memory ]]; then
+        machine=q35,max-ram-below-4g=2G
+        memory=5G
+    fi
     if [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-device* ]]; then
@@ -176,7 +181,7 @@ run_case() {
     # triple fault. Only here: the log is large and slows the run down.
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
-    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 "${accelerator[@]}" -cpu "$cpu" -m 512M -smp "$smp" \
+    timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" "${accelerator[@]}" -cpu "$cpu" -m "$memory" -smp "$smp" \
         -cdrom "$iso" "${devices[@]}" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
