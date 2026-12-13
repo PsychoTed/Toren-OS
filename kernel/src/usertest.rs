@@ -213,6 +213,13 @@ core::arch::global_asm!(
     "inc r15d",
     "mov eax, 4", "mov edi, 0x11000000", "mov esi, 0x1001000", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
     "inc r15d",
+    // DOS-070: unrepresentable ranges and oversized counts return an
+    // error without affecting the valid pages mapped above.
+    "mov eax, 4", "mov rdi, -4096", "mov esi, 4096", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 5", "mov edi, 0x10000000", "mov rsi, -4096", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 21", "mov rdi, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "mov eax, 24", "xor edi, edi", "mov esi, 0x10000000", "mov rdx, -1", "syscall", "cmp rax, 5", "jne 7f",
+    "inc r15d",
     // Delvis överlapp: 0x0FFF_F000 + 2 sidor krockar på andra sidan. Allt
     // eller inget: första sidan får inte finnas kvar.
     "mov eax, 4", "mov edi, 0x0FFFF000", "mov esi, 8192", "mov edx, 1", "syscall", "cmp rax, 5", "jne 7f",

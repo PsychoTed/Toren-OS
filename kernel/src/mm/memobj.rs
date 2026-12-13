@@ -166,12 +166,11 @@ impl MemObject {
         if pages == 0 || pages > MAX_OBJECT_PAGES {
             return Err(CreateError::BadSize);
         }
-        // Reserve the charge first, so two calls at once cannot both pass.
-        let before = charge.fetch_add(pages, Ordering::AcqRel);
-        if used.saturating_add(before).saturating_add(pages) > limit {
-            charge.fetch_sub(pages, Ordering::AcqRel);
-            return Err(CreateError::Quota);
-        }
+        // Reserve only a charge that fits, in one atomic update.
+        charge.try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
+            let after = before.checked_add(pages)?;
+            (used.checked_add(after)? <= limit).then_some(after)
+        }).map_err(|_| CreateError::Quota)?;
         let mut frames = Vec::new();
         let mut sorted = Vec::new();
         if frames.try_reserve_exact(pages as usize).is_err() || sorted.try_reserve_exact(pages as usize).is_err() {
@@ -445,6 +444,11 @@ pub fn test_mem_objects() -> bool {
     let Ok(obj) = MemObject::create(3, &charge, used, LIMIT) else { return false };
     check("charged", charge.load(Ordering::Acquire) == 3 && live() == live0 + 1);
     check("bad_size", MemObject::create(0, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
+    let near_max = Arc::new(AtomicU64::new(u64::MAX - 1));
+    check("charge_overflow", MemObject::create(2, &near_max, 0, u64::MAX).err() == Some(CreateError::Quota)
+        && near_max.load(Ordering::Acquire) == u64::MAX - 1);
+    check("total_overflow", MemObject::create(1, &near_max, 1, u64::MAX).err() == Some(CreateError::Quota)
+        && near_max.load(Ordering::Acquire) == u64::MAX - 1);
     check("too_big", MemObject::create(MAX_OBJECT_PAGES + 1, &charge, 0, LIMIT).err() == Some(CreateError::BadSize));
     check("quota", MemObject::create(8, &charge, LIMIT - 10, LIMIT).err() == Some(CreateError::Quota) && charge.load(Ordering::Acquire) == 3);
     let (va, vb) = (0x40_0000, 0x80_0000);
