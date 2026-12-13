@@ -114,6 +114,18 @@ release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
 
+if [ "${TEST_RAM_MATRIX:-0}" = 1 ]; then
+    CASES="
+ram-2G                   uefi max     2 selftest        selftest
+ram-4G                   uefi max     2 high_memory     selftest
+ram-5G                   uefi max     2 high_memory     selftest
+ram-16G                  uefi max     2 high_memory     selftest
+ram-64G                  uefi max     2 high_memory     selftest
+ram-sparse               uefi max     2 sparse_memory   selftest
+"
+    JOBS=1
+fi
+
 if [ "$VIRTUAL_GUEST" = 1 ]; then
     CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
     FILTER=
@@ -145,6 +157,12 @@ run_case() {
     if [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
         memory=5G
+    elif [[ "$name" = ram-sparse ]]; then
+        machine=q35,max-ram-below-4g=2G
+        memory=16G
+    elif [[ "$name" = ram-* ]]; then
+        machine=q35,max-ram-below-4g=2G
+        memory=${name#ram-}
     fi
     if [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
@@ -160,6 +178,10 @@ run_case() {
     if [[ "$name" = xhci-driver ]]; then
         devices=(-device pcie-root-port,id=xhci-port -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on
             -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
+    fi
+    if [[ "$name" = ram-* ]]; then
+        machine+=,memory-backend=matrix-ram
+        devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
     fi
     [[ "$name" = pci-device-dmar ]] && devices+=(-device intel-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)

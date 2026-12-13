@@ -202,9 +202,9 @@ impl Buddy {
 
 // A candidate must cover a full page. Any differently typed entry touching
 // that page vetoes it, even if the other entry covers only one byte.
-fn eligible_ranges<'a>(
+fn eligible_ranges(
     entry: &MemmapEntry,
-    entries: impl Iterator<Item = &'a MemmapEntry> + Clone,
+    entries: impl Iterator<Item = MemmapEntry> + Clone,
     mut range: impl FnMut(u64, u64),
     mut conflict: impl FnMut(u64, u64),
 ) {
@@ -232,11 +232,26 @@ fn eligible_ranges<'a>(
     }
 }
 
+/// Check every eligible usable interval in the supplied page-table root.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn check_usable_mappings(root: u64, bootstrap: bool) {
+    let map = limine::MEMMAP.response().expect("memory map missing");
+    let entries = || super::allocator_boot_map(map);
+    for entry in entries().filter(|e| e.kind == MEMMAP_USABLE) {
+        eligible_ranges(&entry, entries(), |start, mut end| {
+            if bootstrap {
+                end = end.min(BOOTSTRAP_END_PFN);
+            }
+            crate::arch::paging::check_allocator_range(root, start * PAGE_SIZE, end * PAGE_SIZE, bootstrap);
+        }, |_, _| {});
+    }
+}
+
 pub fn init() {
     let map = limine::MEMMAP.response().expect("memory map missing");
-    let entries = || map.entries().filter(|e| e.length != 0);
+    let entries = || super::allocator_boot_map(map);
     // Validate before writing either allocator metadata or free-list nodes.
-    for e in entries() {
+    for e in map.entries() {
         assert!(e.base.checked_add(e.length)
             .and_then(|end| end.checked_add(PAGE_SIZE - 1)).is_some(), "invalid boot memory range");
     }
@@ -245,15 +260,22 @@ pub fn init() {
         MEMMAP_USABLE | MEMMAP_BOOTLOADER_RECLAIMABLE | MEMMAP_ACPI_RECLAIMABLE));
     let mut frames = 0;
     for entry in managed() {
-        eligible_ranges(entry, entries(), |_, end| frames = frames.max(end), |start, end| {
+        eligible_ranges(&entry, entries(), |_, end| frames = frames.max(end), |start, end| {
             crate::println!("Memory map conflict: skipping physical pages {start:#x}..{end:#x}");
         });
     }
     let meta_pages = frames.div_ceil(PAGE_SIZE);
+    #[cfg(target_arch = "x86_64")]
+    check_usable_mappings(crate::arch::paging::root_phys(), true);
+    #[cfg(feature = "selftest")]
+    if crate::test::active() {
+        crate::test::line(format_args!("boot_memory buddy_metadata_bytes={}", meta_pages * PAGE_SIZE));
+    }
+
 
     let mut backing = None;
     for entry in usable() {
-        eligible_ranges(entry, entries(), |start, end| {
+        eligible_ranges(&entry, entries(), |start, end| {
             if backing.is_none() && end.min(BOOTSTRAP_END_PFN).saturating_sub(start) > meta_pages {
                 backing = Some(start);
             }
@@ -271,7 +293,7 @@ pub fn init() {
     unsafe { core::ptr::write_bytes(b.meta, UNMANAGED, frames as usize) };
 
     for entry in managed() {
-        eligible_ranges(entry, entries(), |mut p, end| {
+        eligible_ranges(&entry, entries(), |mut p, end| {
             while p < end {
                 // Same-kind overlaps are harmless. Never insert an existing
                 // frame twice or insert the allocator's own storage.
@@ -316,7 +338,6 @@ pub(super) fn admit_high_memory() {
         while p < b.frames && b.meta(p) == HIGH_PENDING {
             p += 1;
         }
-        crate::arch::paging::check_allocator_range(start * PAGE_SIZE, p * PAGE_SIZE);
         b.add_range(start, p);
     }
 }
@@ -329,11 +350,18 @@ pub fn check_bootstrap_zone() {
 }
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
-pub fn test_high_memory() -> bool {
+pub fn test_high_memory(sparse: bool) -> bool {
     let Some(block) = alloc_block(MAX_ORDER) else { return false };
     let limit = DMA32_END_PFN * PAGE_SIZE;
     let hole = super::hhdm_offset() + limit - PAGE_SIZE;
-    let ok = block.phys() >= limit && crate::arch::paging::mapping(hole).is_none();
+    let mapping = crate::arch::paging::mapping;
+    let hhdm = super::hhdm_offset();
+    let ok = block.phys() >= limit && mapping(hole).is_none()
+        && (!sparse || [4u64 << 30, 8u64 << 30].into_iter().all(|base| {
+            mapping(hhdm + base).is_none()
+                && mapping(hhdm + base + (2 << 20)) == Some((base + (2 << 20), super::MapFlags::RW))
+                && BUDDY.lock().meta(base / PAGE_SIZE) == UNMANAGED
+        }));
     free_block(block);
     ok
 }
@@ -366,10 +394,12 @@ fn reclaim(pending: u8) -> u64 {
         }
         crate::arch::smp_poll();
         #[cfg(target_arch = "x86_64")]
-        if p > BOOTSTRAP_END_PFN {
+        {
             crate::arch::paging::check_allocator_range(
-                start.max(BOOTSTRAP_END_PFN) * PAGE_SIZE,
+                crate::arch::paging::root_phys(),
+                start * PAGE_SIZE,
                 p * PAGE_SIZE,
+                false,
             );
         }
         // Ownership has passed to the kernel. Poison before the buddy
@@ -394,7 +424,7 @@ pub fn test_conflicting_ranges() -> bool {
     ];
     let allowed = |candidate: &MemmapEntry| {
         let mut frames = 0;
-        eligible_ranges(candidate, map.iter(), |start, end| {
+        eligible_ranges(candidate, map.iter().copied(), |start, end| {
             frames |= ((1u64 << end) - 1) ^ ((1u64 << start) - 1);
         }, |_, _| {});
         frames
@@ -526,6 +556,11 @@ pub unsafe fn free_raw(phys: u64, order: usize) {
         crate::panic::bug(bug);
     }
     b.free(pfn, order);
+}
+
+#[cfg(feature = "selftest")]
+pub fn metadata_pages() -> u64 {
+    BUDDY.lock().frames.div_ceil(PAGE_SIZE)
 }
 
 /// (totalt antal sidor, lediga sidor)

@@ -64,6 +64,11 @@ const CASE_PCI_DEVICE: u8 = 245;
 const CASE_XHCI_DRIVER: u8 = 244;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_HIGH_MEMORY: u8 = 243;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_SPARSE_MEMORY: u8 = 242;
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub static BOOT_START_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -108,6 +113,8 @@ pub fn set(value: &str) {
         "xhci_driver" => CASE_XHCI_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "high_memory" => CASE_HIGH_MEMORY,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "sparse_memory" => CASE_SPARSE_MEMORY,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
@@ -156,7 +163,12 @@ pub fn active() -> bool {
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub fn high_memory_case() -> bool {
-    CASE.load(Ordering::Relaxed) == CASE_HIGH_MEMORY
+    matches!(CASE.load(Ordering::Relaxed), CASE_HIGH_MEMORY | CASE_SPARSE_MEMORY)
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn sparse_memory_case() -> bool {
+    CASE.load(Ordering::Relaxed) == CASE_SPARSE_MEMORY
 }
 
 /// Ska `paging::init` låtsas att en obligatorisk mappning misslyckas? Bara i
@@ -194,6 +206,12 @@ pub fn run() -> ! {
     // vid tidsgräns): jämför med `nm`.
     #[cfg(target_arch = "x86_64")]
     line(format_args!("kaslr exception={:#x}", crate::panic::exception as *const () as usize));
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if let Some(ms) = arch::cpu::rdtsc().saturating_sub(BOOT_START_TSC.load(Ordering::Relaxed))
+        .checked_div(arch::apic_tsc_per_ms())
+    {
+        line(format_args!("boot_memory kernel_boot_ms={ms}"));
+    }
     let case = CASE.load(Ordering::Relaxed);
     let needs_selftests = matches!(case, CASE_SELFTEST | CASE_PARKED | CASE_AP_ALLOC);
     if needs_selftests && !crate::selftest::BUILT_IN {
@@ -220,11 +238,15 @@ pub fn run() -> ! {
         exit(result.is_ok());
     }
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
-    if case == CASE_HIGH_MEMORY {
-        let ok = mm::frame::test_high_memory();
+    if high_memory_case() {
+        let ok = mm::frame::test_high_memory(sparse_memory_case());
         line(format_args!("high_memory {}", if ok { "pass" } else { "fail" }));
-        exit(ok);
+        if !ok {
+            exit(false);
+        }
     }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    let case = if high_memory_case() { CASE_SELFTEST } else { case };
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
     if case == CASE_AMD_RSB_FILL {
         let Some(mode) = arch::cpu::test_amd_rsb_fill() else {

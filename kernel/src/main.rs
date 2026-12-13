@@ -58,6 +58,8 @@ const KERNEL_STACK_PAGES: u64 = 32;
 
 #[unsafe(no_mangle)]
 extern "C" fn kmain() -> ! {
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    test::BOOT_START_TSC.store(arch::cpu::rdtsc(), core::sync::atomic::Ordering::Relaxed);
     arch::init();
     apply_boot_settings();
 

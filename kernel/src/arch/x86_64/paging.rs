@@ -429,8 +429,8 @@ const _: () = {
     assert!(!direct_map_fits(0, EARLY_PHYS_LIMIT));
 };
 
-fn direct_map_entries(map: &limine::MemmapResponse) -> impl Iterator<Item = &'static limine::MemmapEntry> + '_ {
-    map.entries().filter(|e| e.length != 0 && e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED)
+fn direct_map_entries(map: &limine::MemmapResponse) -> impl Iterator<Item = limine::MemmapEntry> + '_ {
+    mm::allocator_boot_map(map).filter(|e| e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED)
 }
 
 /// Validate the full boot direct map before the frame allocator uses it.
@@ -496,8 +496,10 @@ pub fn init() {
     let map = limine::MEMMAP.response().expect("memory map missing");
     // A conflicting firmware entry must not give the executable image a
     // writable HHDM alias. Install its read-only mappings before other RAM.
+    #[cfg(feature = "selftest")]
+    let before_hhdm = stats().0;
     let entries = || direct_map_entries(map);
-    let executable = |e: &&limine::MemmapEntry| e.kind == limine::MEMMAP_EXECUTABLE_AND_MODULES;
+    let executable = |e: &limine::MemmapEntry| e.kind == limine::MEMMAP_EXECUTABLE_AND_MODULES;
     let ram = entries().filter(|e| !executable(e));
     for e in entries().filter(executable).chain(ram) {
         let start = align_down(e.base, PAGE_SIZE);
@@ -515,6 +517,12 @@ pub fn init() {
         if let Err((v, err)) = map_range(new_root, hhdm + start, start, end - start, flags) {
             boot_map_failed("hhdm", v, err);
         }
+    }
+
+    frame::check_usable_mappings(new_root, false);
+    #[cfg(feature = "selftest")]
+    if crate::test::active() {
+        crate::test::line(format_args!("boot_memory hhdm_table_bytes={}", (stats().0 - before_hhdm) * PAGE_SIZE));
     }
 
     // Kontroll innan bytet: varje sida i kärnans sektioner finns i de nya
@@ -544,21 +552,36 @@ pub fn init() {
     cpu::enable_protections();
 }
 
-/// Validate every leaf covering a candidate allocator range before the
-/// allocator stores any free-list links. The kernel tables use 4 KiB and
-/// 2 MiB leaves, with writable intermediate entries.
-pub(crate) fn check_allocator_range(mut phys: u64, end: u64) {
+/// Verify identity through the HHDM, with effective write access at every
+/// level. Walk by leaf so a large RAM bank does not require a walk per 4 KiB.
+pub(crate) fn check_allocator_range(root: u64, mut phys: u64, end: u64, bootstrap: bool) {
     let hhdm = mm::hhdm_offset();
-    let root = root();
     while phys < end {
         let virt = hhdm + phys;
-        let Some((mapped, leaf)) = translate_in(root, virt) else {
-            boot_map_failed("allocator direct map", virt, MapError::Conflict);
-        };
-        if mapped != phys || decode(leaf) != MapFlags::RW {
-            boot_map_failed("allocator direct map", virt, MapError::Conflict);
+        let mut table = root;
+        for level in (0..=3).rev() {
+            let leaf = entry(table, index(virt, level));
+            if leaf & (P | W) != P | W {
+                boot_map_failed("allocator direct map", virt, MapError::Conflict);
+            }
+            if level == 0 || (level < 3 && leaf & PS != 0) {
+                let size = PAGE_SIZE << (9 * level);
+                let offset = virt % size;
+                let mapped = (leaf & ADDR & !(size - 1)) + offset;
+                let valid = if bootstrap {
+                    let pat = if level == 0 { PS } else { 1 << 12 };
+                    leaf & (pat | PWT | PCD) == 0
+                } else {
+                    decode(leaf) == MapFlags::RW
+                };
+                if mapped != phys || !valid {
+                    boot_map_failed("allocator direct map", virt, MapError::Conflict);
+                }
+                phys += (size - offset).min(end - phys);
+                break;
+            }
+            table = leaf & ADDR;
         }
-        phys += if leaf & PS != 0 { HUGE - (virt % HUGE) } else { PAGE_SIZE };
     }
 }
 

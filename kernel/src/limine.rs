@@ -382,7 +382,7 @@ fn kept() -> Option<&'static Kept> {
 pub fn keep_and_release() -> &'static [MemmapEntry] {
     let k = alloc::boxed::Box::new(Kept {
         bootloader: BOOTLOADER_INFO.response().map(|b| (b.name().into(), b.version().into())),
-        memmap: MEMMAP.response().map(|m| m.entries().copied().collect()).unwrap_or_default(),
+        memmap: MEMMAP.response().map(|m| crate::mm::allocator_boot_map(m).collect()).unwrap_or_default(),
         executable: EXECUTABLE_ADDRESS.response().map(|e| (e.physical_base, e.virtual_base)),
         modules: copy_modules(),
     });
