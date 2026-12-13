@@ -373,7 +373,7 @@ device domain.
 | 1. Allocation | Whole pages from a pool with the right DMA addressability. Zeroed (K3) |
 | 2. Mapping | Into the driver's IOMMU domain, only the buffer's own pages, with least privilege (read-only or write-only if sufficient) |
 | 3. Use | The device reads or writes via its I/O address. The driver and possibly a program share the buffer via capabilities |
-| 4. Quiesce and unmap | Stop submissions, stop the device, disable bus mastering, and establish DMA completion. Then remove the IOMMU mapping, flush the IOTLB and any device translation caches, and wait for confirmation. |
+| 4. Quiesce and unmap | Stop submissions, stop the device, disable bus mastering, and establish DMA completion. For PCIe, wait for Transactions Pending to clear and perform FLR if supported. Then remove the IOMMU mapping, flush the IOTLB and any device translation caches, and wait for confirmation. |
 | 5. Zeroing | The buffer is zeroed if it may have contained plaintext |
 | 6. Return | Only now may the pages be reused or handed out to anyone else |
 
@@ -388,6 +388,8 @@ device domain.
 - **Crashed driver:** the device may still have I/O in flight. The kernel disables the device's
   bus master function as part of stopping the device. Pages remain pinned and charged
   until outstanding transactions have drained and invalidation has completed.
+  Lack of FLR alone does not quarantine a function. An unverified controller
+  stop or transactions that fail to drain keep the pages and function quarantined.
 - **Plaintext:** buffers that contained decrypted data (e.g. file contents or framebuffers)
   are zeroed before being reused or exposed. This also applies when an encryption domain is locked (CRYPTO.md).
 - **Without IOMMU** (or with limited IOMMU, as on Pi 5) none of these guarantees apply against the device
