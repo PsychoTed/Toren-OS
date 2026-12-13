@@ -25,14 +25,13 @@ Safety and performance take precedence over size.
 |0.3|**Automated QEMU tests** (BIOS + UEFI, `selftest` with outcome via `isa-debug-exit`), kernel threads and simple scheduler, multiple cores (SMP), reclaim bootloader memory, slab caches, structured event codes and `--json` in the shell, resource budget in the tests (kernel size and idle RAM are measured and compared with the previous version)|✅|
 |0.4|User mode (ring 3), own address spaces per process, minimal syscalls, ABI v0 ([ABI.md](ABI.md))|✅|
 |0.5|Capability system, IPC and process isolation ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). The shell and translations move out of the kernel. `cap list`. **Requirement: per-process capability budget** (CAPABILITIES.md). **Real-time (ADR-0018):** scheduling classes (time-sharing + real-time with fixed priority as capability, with ceiling limit), priority inheritance in wait primitives and IPC, latency measurements with worst case and jitter|next|
-|0.6|User-mode drivers, shared memory as capability, IOMMU (QEMU `intel-iommu`). Rhai in user mode with resource limits. **Real-time (ADR-0018):** high-resolution one-shot timers (ClockEvent), thread and interrupt affinity, locked memory without page faults||
-|0.7|virtio-blk in user mode, basic persistent storage (read TFS images created on Linux)||
+|0.6|User-mode drivers ([ADR-0026](adr/0026-user-space-driver-abi.md)), starting with xHCI and HID boot keyboard and mouse. Shared memory as capability, IOMMU (QEMU `intel-iommu`). USB input bring-up can use Basic mode. Rhai in user mode with resource limits. **Real-time (ADR-0018):** high-resolution one-shot timers (ClockEvent), thread and interrupt affinity, locked memory without page faults||
+|0.7|After USB input, bring up virtio-blk in user mode, then read-only NVMe on the same driver ABI. Basic persistent storage reads TFS images created on Linux.||
 |0.8|Integration of the separately developed and tested TFS: read/write, snapshots, encryption, key hierarchy, recovery key at installation||
 |0.9|Verified boot, signed updates, A/B with installed/confirmed/minimum version, anti-rollback, signed crypto policy, recovery mode ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md))||
 |0.10|Basic networking (virtio-net, TCP/IP in user mode, TLS with hybrid PQ)||
 |0.11|aarch64 in QEMU `virt`, then Raspberry Pi 5||
 |0.12|Basic graphical interface (virtio-gpu, then V3D on Pi 5). Design direction: [GUI.md](GUI.md)||
-|0.13|USB in user mode (xHCI, HID) as foundation for audio and input||
 |0.14|Audio (ADR-0018): Toren Audio Service, USB Audio Class 2, USB MIDI, exclusive channel access, shared buffers. Requirement: missed deadlines are measured with 64 samples at 48 kHz on real hardware||
 |later|Linux compatibility (start with a statically linked program), advanced graphics, emulators, Wine, ASIO bridge for Wine (ADR-0018)||
 
