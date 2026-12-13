@@ -45,6 +45,8 @@ pub struct Info {
     pub cpus: u32,
     pub pm_timer: Option<PmTimer>,
     pub hpet: Option<u64>,
+    #[cfg(target_arch = "x86_64")]
+    pub mcfg: crate::arch::pci::Mcfg,
 }
 
 impl Info {
@@ -59,6 +61,8 @@ impl Info {
         cpus: 0,
         pm_timer: None,
         hpet: None,
+        #[cfg(target_arch = "x86_64")]
+        mcfg: crate::arch::pci::Mcfg::EMPTY,
     };
 
     /// GSI och flaggor för en gammal ISA-IRQ (t.ex. 1 = tangentbord).
@@ -129,7 +133,7 @@ pub fn init() -> Info {
         }
         if &sig == b"APIC" {
             parse_madt(t, tlen, &mut info);
-        } else if matches!(&sig, b"FACP" | b"HPET") && tlen <= 4096 {
+        } else if matches!(&sig, b"FACP" | b"HPET" | b"MCFG") && tlen <= 4096 {
             // SAFETY: map_table mapped the full SDT, and this slice is used
             // only while parsing it into owned scalar descriptors.
             let table = unsafe { core::slice::from_raw_parts(t, tlen) };
@@ -139,6 +143,8 @@ pub fn init() -> Info {
             match &sig {
                 b"FACP" if info.pm_timer.is_none() => info.pm_timer = pm_timer(table),
                 b"HPET" if info.hpet.is_none() => info.hpet = hpet_base(table),
+                #[cfg(target_arch = "x86_64")]
+                b"MCFG" => info.mcfg = crate::arch::pci::parse_mcfg(table).unwrap_or(crate::arch::pci::Mcfg::EMPTY),
                 _ => {}
             }
         }

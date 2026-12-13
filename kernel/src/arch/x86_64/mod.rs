@@ -13,6 +13,7 @@ mod irq;
 mod keyboard;
 pub mod paging;
 pub mod smp;
+pub(crate) mod pci;
 mod port;
 mod ring;
 mod serial;

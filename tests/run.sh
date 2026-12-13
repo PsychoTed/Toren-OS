@@ -65,6 +65,7 @@ selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
 selftest-uefi            uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
+pci-ecam                 uefi max     1 boot            release
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
@@ -136,7 +137,8 @@ make_iso() {
 run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
-    local fwflag=() accelerator=()
+    local fwflag=() accelerator=() devices=()
+    [ "$name" = pci-ecam ] && devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
     # Timer cases (DOS-057): guest time from the instruction count, not the
     # host clock. Under TCG the TSC, LAPIC timer, ACPI PM timer, HPET and PIT
@@ -157,7 +159,7 @@ run_case() {
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M q35 "${accelerator[@]}" -cpu "$cpu" -m 512M -smp "$smp" \
-        -cdrom "$iso" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
+        -cdrom "$iso" "${devices[@]}" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
@@ -195,6 +197,10 @@ run_case() {
         if [ "$name" = selftest-bios-epyc-rsb ] &&
             ! grep -aqE '^TEST: amd_rsb_fill pass mode=(ibpb|fill-only)[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (AMD RSB fill not observed)"
+        fi
+        if [ "$name" = pci-ecam ] &&
+            ! grep -aqE '^PCI: ECAM functions=[1-9][0-9]* xhci=[1-9][0-9]* complete=true[[:space:]]*$' "$OUT/$name.log"; then
+            verdict="FAIL (PCI ECAM did not enumerate the xHCI device)"
         fi
         local source=
         case "$value" in
