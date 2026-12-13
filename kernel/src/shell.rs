@@ -815,13 +815,11 @@ fn cmd_security(_: &str) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        use crate::arch::pci_dma::{for_each_orphan, orphan_pages};
-        let pages = orphan_pages();
-        println!("orphaned DMA: {} pages", pages);
-        for_each_orphan(|(segment, bus, device, function), pages, reason| {
-            println!("  {:04x}:{:02x}:{:02x}.{}: {} pages ({})",
-                segment, bus, device, function, pages, reason);
+        let pages = crate::arch::pci_dma::for_each_orphan(|(segment, bus, device, function), pages, reason| {
+            println!("  {:04x}:{:02x}:{:02x}.{}: {} {} ({})",
+                segment, bus, device, function, pages, t(Msg::DmaOrphanPages), t(reason.message()));
         });
+        println!("{}: {} {}", t(Msg::DmaOrphan), pages, t(Msg::DmaOrphanPages));
     }
 }
 
@@ -1148,7 +1146,7 @@ fn json_security(_: &str) {
                     .field_u64("device", u64::from(device))
                     .field_u64("function", u64::from(function))
                     .field_u64("pages", pages)
-                    .field_str("reason", reason)
+                    .field_str("reason", reason.code())
                     .end_obj();
             });
             j.end_arr();
@@ -1197,7 +1195,7 @@ fn personality_code(p: crate::process::Personality) -> &'static str {
 
 fn cmd_ps(_: &str) {
     #[cfg(target_arch = "x86_64")]
-    println!("orphaned DMA: {} pages", crate::arch::pci_dma::orphan_pages());
+    println!("{}: {} {}", t(Msg::DmaOrphan), crate::arch::pci_dma::orphan_pages(), t(Msg::DmaOrphanPages));
     let procs = crate::sched::processes();
     if !procs.is_empty() {
         cprint!(Color::Dim, "{:>4}  {:<12} {:<7} {:>7} {:>9}\n", "PID", t(Msg::PsName), "ABI", t(Msg::PsThreadCount), t(Msg::PsMemory));

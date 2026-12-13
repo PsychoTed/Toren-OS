@@ -402,8 +402,18 @@ device domain.
   A missing PCIe capability is not evidence that DMA has drained. If
   completion cannot be verified, the associated pages are never returned
   to the allocator automatically.
-  Lack of FLR alone does not quarantine a function. An unverified controller
-  stop or transactions that fail to drain keep the pages and function quarantined.
+  Exposure consumes the normal allocator ownership token before the first
+  device address is published. Treat allocation while bus mastering is active
+  or its state is unknown as exposed at allocation time. Dropping accounting
+  metadata cannot release exposed pages.
+  Without an IOMMU, stopping the function and draining outstanding
+  transactions are insufficient on their own. Reset the device so it cannot
+  resume with stale DMA addresses. For xHCI, a verified controller reset
+  (HCRST completes, CNR clears and the controller stays halted with bus
+  mastering off) is a valid device-specific alternative to FLR. The reset
+  and reclamation path is planned. Lack of FLR alone does not quarantine a
+  function. An unverified stop, drain or required reset keeps the pages and
+  function quarantined.
 - **Plaintext:** buffers that contained decrypted data (e.g. file contents or framebuffers)
   are zeroed before being reused or exposed. This also applies when an encryption domain is locked (CRYPTO.md).
 - **Without IOMMU** (or with limited IOMMU, as on Pi 5) none of these guarantees apply against the device
