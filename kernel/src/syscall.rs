@@ -523,9 +523,12 @@ fn input_queue(p: &crate::process::Process, handle: u64) -> Result<crate::mm::tr
 fn input_read(handle: u64, buf: u64, max: u64) -> (u64, u64) {
     use crate::input::{EVENT_SIZE, Event};
     const MAX: usize = 32;
-    if max == 0 || max > MAX as u64 {
+    let Ok(max @ 1..=MAX) = usize::try_from(max) else {
         return (INVALID_ARGUMENT, 0);
-    }
+    };
+    let Some(bytes) = max.checked_mul(EVENT_SIZE) else {
+        return (INVALID_ARGUMENT, 0);
+    };
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let q = match input_queue(&p, handle) {
         Ok(q) => q,
@@ -533,12 +536,11 @@ fn input_read(handle: u64, buf: u64, max: u64) -> (u64, u64) {
     };
     // Check the buffer before taking events, so none are lost to a bad
     // pointer.
-    let bytes = max as usize * EVENT_SIZE;
     if p.space().copy_to_user(buf, &[0u8; MAX * EVENT_SIZE][..bytes]).is_err() {
         return (INVALID_ARGUMENT, 0);
     }
     let mut events = [Event { kind: 0, code: 0, value: 0, time_ms: 0 }; MAX];
-    let n = q.read(&mut events[..max as usize]);
+    let n = q.read(&mut events[..max]);
     let mut out = [0u8; MAX * EVENT_SIZE];
     for (i, e) in events[..n].iter().enumerate() {
         out[i * EVENT_SIZE..(i + 1) * EVENT_SIZE].copy_from_slice(&e.encode());
