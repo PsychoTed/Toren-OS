@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 13;
+pub const ABI_MINOR: u64 = 14;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -55,6 +55,7 @@ pub const SYS_INPUT_BIND: u64 = 25;
 pub const SYS_ENDPOINT_BIND: u64 = 26;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_CONFIG_READ: u64 = 27;
+pub const SYS_PCI_MAP_MMIO: u64 = 28;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -109,6 +110,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_ENDPOINT_BIND => endpoint_bind(args[0], args[1], args[2]),
         #[cfg(target_arch = "x86_64")]
         SYS_PCI_CONFIG_READ => pci_config_read(args[0], args[1]),
+        #[cfg(target_arch = "x86_64")]
+        SYS_PCI_MAP_MMIO => pci_map_mmio(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -634,5 +637,37 @@ fn pci_config_read(handle: u64, offset: u64) -> (u64, u64) {
         },
         Ok(_) => (CAP_DENIED, 0),
         Err(error) => (crate::ipc::cap_code(error), 0),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{CapError, Object, rights};
+    use crate::mm::addrspace::MapObjectError;
+    use crate::mm::memobj::{MapThroughError, MemObject};
+
+    if flags & !MAP_WRITE != 0 || user_pages(addr, len, crate::process::MAX_PAGES_PER_PROCESS).is_none() {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    let (node, object) = match process.caps().derive_mapping_with(handle, rights::READ, |object| {
+        let Object::PciDevice(lease) = object else { return Err(CapError::Denied) };
+        let interval = lease.mmio_range(bar, offset, len)?;
+        MemObject::pci_device(interval.start, len / crate::mm::PAGE_SIZE, lease)
+            .map(Object::Memory).ok_or(CapError::NoMemory)
+    }) {
+        Ok((node, Object::Memory(object))) => (node, object),
+        Ok(_) => unreachable!("PCI mapping constructor returns a memory object"),
+        Err(error) => return (crate::ipc::cap_code(error), 0),
+    };
+    match MemObject::map_through(
+        &object, node, process.space(), addr, flags & MAP_WRITE != 0, process.id, None,
+        crate::process::MAX_PAGES_PER_PROCESS
+    ) {
+        Ok(pages) => (OK, pages),
+        Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => (NO_MEMORY, 0),
+        Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => (CAP_REVOKED, 0),
+        Err(MapThroughError::Map(MapObjectError::BadRange | MapObjectError::Overlap)) => (INVALID_ARGUMENT, 0),
     }
 }

@@ -136,10 +136,12 @@ pub struct MemObject {
     /// The same, sorted, to find the object of a page (`contains`).
     sorted: Vec<u64>,
     /// The creator's charge (`AddressSpace::object_pages`).
-    charge: Arc<AtomicU64>,
+    charge: Option<Arc<AtomicU64>>,
     /// Device memory (the screen): the pages are not RAM the object owns,
     /// nobody is charged, nothing is freed.
     device: bool,
+    #[cfg(target_arch = "x86_64")]
+    pci_lease: Option<TryArc<crate::arch::pci::Device>>,
     /// How mappings cache the pages (write-combining for the screen).
     cache: super::CacheMode,
     /// The mappings, to cut them when their node is revoked. A leaf lock:
@@ -195,7 +197,10 @@ impl MemObject {
         sorted.extend_from_slice(&frames);
         sorted.sort_unstable();
         LIVE.fetch_add(1, Ordering::Relaxed);
-        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: charge.clone(), device: false, cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) };
+        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: Some(charge.clone()), device: false,
+            #[cfg(target_arch = "x86_64")]
+            pci_lease: None,
+            cache: super::CacheMode::WriteBack, records: Mutex::new(Vec::new()) };
         // On failure the object is dropped, which frees the pages and the
         // charge and counts it out of `LIVE` again.
         TryArc::new(obj).map_err(|_| CreateError::NoMemory)
@@ -205,6 +210,22 @@ impl MemObject {
     /// aligned), mapped with `cache`. Never freed, charged to nobody. Used
     /// once, for the screen (`display`). `None` without kernel memory.
     pub fn device(phys: u64, pages: u64, cache: super::CacheMode) -> Option<TryArc<MemObject>> {
+        Self::device_with_lease(phys, pages, cache, #[cfg(target_arch = "x86_64")] None)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn pci_device(
+        phys: u64,
+        pages: u64,
+        lease: TryArc<crate::arch::pci::Device>,
+    ) -> Option<TryArc<MemObject>> {
+        Self::device_with_lease(phys, pages, super::CacheMode::Uncached, Some(lease))
+    }
+
+    fn device_with_lease(
+        phys: u64, pages: u64, cache: super::CacheMode,
+        #[cfg(target_arch = "x86_64")] pci_lease: Option<TryArc<crate::arch::pci::Device>>,
+    ) -> Option<TryArc<MemObject>> {
         if phys % super::PAGE_SIZE != 0 || pages == 0 {
             return None;
         }
@@ -218,10 +239,11 @@ impl MemObject {
         sorted.try_reserve_exact(pages as usize).ok()?;
         frames.extend((0..pages).map(|i| phys + i * super::PAGE_SIZE));
         sorted.extend_from_slice(&frames);
-        // Boot time, once: an allocation failure here stops the boot anyway.
-        let charge = Arc::new(AtomicU64::new(0));
         LIVE.fetch_add(1, Ordering::Relaxed);
-        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge, device: true, cache, records: Mutex::new(Vec::new()) };
+        let obj = MemObject { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), frames, sorted, charge: None, device: true,
+            #[cfg(target_arch = "x86_64")]
+            pci_lease,
+            cache, records: Mutex::new(Vec::new()) };
         TryArc::new(obj).ok()
     }
 
@@ -348,7 +370,13 @@ impl MemObject {
             return;
         }
         let Some(space) = rec.space.upgrade() else { return };
-        let cut = space.revoke_object(self, rec.virt, rec.writable);
+        // A BAR must disappear even when it was mapped read-only. The
+        // memory object holds its PCI lease until all mappings and in-flight
+        // removals (including their shootdowns) have finished.
+        let unmap = rec.writable;
+        #[cfg(target_arch = "x86_64")]
+        let unmap = unmap || self.pci_lease.is_some();
+        let cut = space.revoke_object(self, rec.virt, unmap);
         if cut == 0 {
             // Already unmapped by the process itself: nothing happened to it.
             return;
@@ -361,7 +389,7 @@ impl MemObject {
             .with(Key::Pid, rec.pid)
             .with(Key::Object, self.id)
             .with(Key::Pages, cut)
-            .with(Key::Reason, if rec.writable { "write_unmapped" } else { "read_zeroed" })
+            .with(Key::Reason, if unmap { "write_unmapped" } else { "read_zeroed" })
             .emit();
     }
 
@@ -417,7 +445,9 @@ impl Drop for MemObject {
             // and are owned by the object alone now.
             unsafe { frame::free_raw(p, 0) };
         }
-        self.charge.fetch_sub(self.frames.len() as u64, Ordering::AcqRel);
+        if let Some(charge) = &self.charge {
+            charge.fetch_sub(self.frames.len() as u64, Ordering::AcqRel);
+        }
     }
 }
 

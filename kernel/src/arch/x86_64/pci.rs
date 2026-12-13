@@ -521,29 +521,33 @@ fn probe_resources(function: &mut Function, bootstrap_xhci: bool) -> Result<(), 
     Ok(())
 }
 
-fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
-    use super::pci_xhci;
-    let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
-    let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
+fn platform_mmio(base: u64, end: u64) -> bool {
     let acpi = crate::acpi::info();
-    if bar.base < 0x10_0000
-        || bar.base % PAGE_SIZE != 0
-        || bar.size % PAGE_SIZE != 0
+    !(base < 0x10_0000
+        || base % PAGE_SIZE != 0
+        || end % PAGE_SIZE != 0
         || mm::hhdm_offset().checked_add(end)
             .is_none_or(|address| address > mm::slot_base(mm::SLOT_HEAP))
-        || ecam_overlaps(bar.base, end)
-        || (bar.base < 0xfef0_0000 && 0xfec0_0000 < end)
+        || ecam_overlaps(base, end)
+        || (base < 0xfef0_0000 && 0xfec0_0000 < end)
         || [acpi.ioapic_addr, acpi.hpet.unwrap_or(0)].into_iter().any(|addr| {
             let page = addr & !(PAGE_SIZE - 1);
-            page < end && bar.base < page.saturating_add(PAGE_SIZE)
+            page < end && base < page.saturating_add(PAGE_SIZE)
         })
         || crate::limine::memmap().iter().any(|entry| {
             entry.kind != crate::limine::MEMMAP_RESERVED
                 && entry.length != 0
                 && entry.base < end
-                && bar.base < entry.base.saturating_add(entry.length)
+                && base < entry.base.saturating_add(entry.length)
         })
-    {
+    )
+}
+
+fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
+    use super::pci_xhci;
+    let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
+    let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
+    if !platform_mmio(bar.base, end) {
         return Err(ClaimError::Handoff);
     }
 
@@ -667,6 +671,99 @@ impl Device {
     }
 }
 
+/// A programmed memory BAR can decode at most the alignment of its
+/// nonzero base. Use that upper bound when its exact size is unknown.
+fn possible_bar_overlap(function: &Function, start: u64, end: u64) -> bool {
+    let read = |reg: usize| {
+        let address = function.config + mm::hhdm_offset() + reg as u64;
+        // SAFETY: enumeration validated this entire ECAM function page.
+        unsafe { u32::from_le(core::ptr::without_provenance::<u32>(address as usize).read_volatile()) }
+    };
+    if read(4) & 2 == 0 {
+        return false;
+    }
+    let count = match (read(0x0c) >> 16) & 0x7f {
+        0 => 6,
+        1 => 2,
+        _ => return true,
+    };
+    let mut slot = 0;
+    while slot < count {
+        let low = read(0x10 + 4 * slot);
+        let wide = low & 7 == 4;
+        if wide && slot + 1 == count {
+            return true;
+        }
+        if low & 1 == 0 {
+            let high = if wide { u64::from(read(0x14 + 4 * slot)) } else { 0 };
+            let base = (high << 32) | u64::from(low & !15);
+            if base != 0 {
+                let max_size = 1u64 << base.trailing_zeros();
+                if start < base.saturating_add(max_size) && base < end {
+                    return true;
+                }
+            }
+        }
+        slot += if wide { 2 } else { 1 };
+    }
+    let rom = read(if count == 6 { 0x30 } else { 0x38 });
+    if rom & 1 != 0 {
+        let base = u64::from(rom & !0x7ff);
+        base == 0 || (start < base.saturating_add(1u64 << base.trailing_zeros()) && base < end)
+    } else {
+        false
+    }
+}
+
+impl Device {
+    pub(crate) fn mmio_range(
+        &self, bar: u64, offset: u64, len: u64,
+    ) -> Result<core::ops::Range<u64>, crate::cap::CapError> {
+        use crate::cap::CapError;
+        if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0
+            || len / PAGE_SIZE > crate::process::MAX_PAGES_PER_PROCESS
+        {
+            return Err(CapError::InvalidArgument);
+        }
+        // A BAR sizing transaction temporarily changes decode and BAR
+        // contents. Never use that transient state to authorize a mapping.
+        let _probe = PROBE_SLOT.try_lock().ok_or(CapError::Denied)?;
+        let functions = FUNCTIONS.lock();
+        let function = &functions[self.index];
+        // xHCI is the only controller whose handoff and stopped state
+        // are currently verified. The ABI is shared by future drivers.
+        if function.class != XHCI_CLASS || function.unusable
+            || self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0)
+        {
+            return Err(CapError::Denied);
+        }
+        let bar = usize::try_from(bar).ok()
+            .and_then(|index| function.bars.get(index))
+            .copied().flatten().ok_or(CapError::InvalidArgument)?;
+        let interval = bar.interval(offset, len).ok_or(CapError::InvalidArgument)?;
+        let msix = match function.msix {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(function.msix_pages.ok_or(CapError::Denied)?),
+            Err(()) => return Err(CapError::Denied),
+        };
+        if !platform_mmio(interval.start, interval.end)
+            || msix.into_iter().flatten().any(|(start, end)| interval.start < end && start < interval.end)
+            || functions.iter().enumerate().any(|(index, other)| {
+                index != self.index && possible_bar_overlap(other, interval.start, interval.end)
+            })
+        {
+            return Err(CapError::Denied);
+        }
+        drop(functions);
+        if interval.clone().step_by(PAGE_SIZE as usize).any(|phys| {
+            crate::arch::paging::mapping(phys + mm::hhdm_offset()).is_some()
+        }) {
+            return Err(CapError::Denied);
+        }
+        Ok(interval)
+    }
+}
+
 impl Drop for Device {
     fn drop(&mut self) {
         FUNCTIONS.lock()[self.index].assigned = false;
@@ -770,7 +867,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     let Some(table) = *SUPERVISOR.lock() else {
         return false;
     };
-    let root = {
+    let (root, xhci, config) = {
         let mut functions = FUNCTIONS.lock();
         let Some(function) = functions
             .iter_mut()
@@ -779,11 +876,33 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             return false;
         };
         function.owner = 0;
-        function.root.take().expect("assigned PCI root")
+        (
+            function.root.take().expect("assigned PCI root"),
+            function.class == XHCI_CLASS,
+            function.config,
+        )
     };
     // Revocation and drops can acquire other locks, including FUNCTIONS
     // through Device::drop. The lease stays held until the last reference dies.
     let _ = table.revoke(root);
+    if xhci {
+        let address = config + mm::hhdm_offset() + 4;
+        // SAFETY: this is the aligned Command register of a discovered PCI function.
+        let command = unsafe {
+            u16::from_le(core::ptr::without_provenance::<u16>(address as usize).read_volatile())
+        };
+        if command & COMMAND_MASTER != 0
+            && !matches!(with_pci_alias(config, || {
+                let command = probe_command(None);
+                probe_command(Some(command & !COMMAND_MASTER)) & COMMAND_MASTER == 0
+            }), Ok(true))
+        {
+            if let Some(function) = FUNCTIONS.lock().iter_mut().find(|f| f.config == config) {
+                function.unusable = true;
+            }
+            crate::println!("PCI: xHCI quarantined because bus mastering could not be disabled");
+        }
+    }
     let _ = table.close(root);
     true
 }
@@ -1246,12 +1365,70 @@ pub fn test_device_grant() -> bool {
     let read_before_revoke = reference.read_config(0) == Some(expected_id);
     let xhci_master_off = reference.read_config(4)
         .is_some_and(|command| command as u16 & COMMAND_MASTER == 0);
+    const READ_VA: u64 = 0x3000_0000;
+    const WRITE_VA: u64 = READ_VA + PAGE_SIZE;
+    let deadline = super::monotonic_ns().saturating_add(5_000_000_000);
+    let Some((physical, read_flags, write_flags)) = (loop {
+        if let (Some((read_phys, read)), Some((write_phys, write))) =
+            (live.space().translate(READ_VA), live.space().translate(WRITE_VA))
+        {
+            break (read_phys == write_phys).then_some((read_phys, read, write));
+        }
+        if live.status().is_some() || super::monotonic_ns() >= deadline {
+            break None;
+        }
+        crate::sched::sleep_ms(1);
+    }) else {
+        crate::println!("TEST: pci_mmio_mapping fail");
+        return false;
+    };
+    let function = FUNCTIONS.lock().iter().find(|f| f.config == reference.config).copied();
+    let Some(function) = function else { return false };
+    let msix_denied = match function.msix {
+        Ok(Some(ranges)) => ranges.into_iter().all(|range| {
+            let Some(bar) = function.bars[usize::from(range.bar)] else { return false };
+            let Some((start, _)) = exclusion_pages(range, &function.bars) else { return false };
+            let Some(offset) = start.checked_sub(bar.base) else { return false };
+            matches!(reference.mmio_range(u64::from(range.bar), offset, PAGE_SIZE), Err(CapError::Denied))
+        }),
+        _ => false,
+    };
+    let correct_mapping = Some(physical) == function.bars[0].map(|bar| bar.base)
+        && read_flags.user && !read_flags.write && !read_flags.exec
+        && write_flags.user && write_flags.write && !write_flags.exec
+        && read_flags.cache == mm::CacheMode::Uncached && write_flags.cache == mm::CacheMode::Uncached;
+    let Ok(handles) = live.caps().list() else { return false };
+    let Some(inspected) = handles.iter().find_map(|entry| {
+        entry.cap.as_ref().filter(|cap| cap.kind == Kind::Notification)?;
+        Some(entry.handle)
+    }) else {
+        return false;
+    };
+    let Ok(Object::Notification(inspected)) = live.caps().object(inspected, rights::SEND) else {
+        return false;
+    };
     let live_revoked = live.status().is_none() && revoke_assignment(bdf);
+    let leaves_removed = live.space().translate(READ_VA).is_none() && live.space().translate(WRITE_VA).is_none();
+    if !leaves_removed {
+        crate::println!("TEST: pci_mmio_revoke_leaves fail");
+    }
     let handle_revoked = matches!(live.caps().object(handle, rights::READ), Err(CapError::Revoked));
     // Keep an in-flight reference alive across revocation and reassignment.
     let still_busy = matches!(claim(bdf), Err(ClaimError::Busy));
     drop(reference);
+    inspected.raise(1);
     let driver_exited = live.wait(10_000) == Some(ExitStatus::Exited(0));
-    read_before_revoke && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
-        && claim(bdf).is_ok()
+    let reassigned = claim(bdf).is_ok();
+    let ok = msix_denied && correct_mapping && leaves_removed && read_before_revoke
+        && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
+        && reassigned;
+    if !ok {
+        crate::println!(
+            "TEST: pci_mmio_lifecycle fail msix={} mapping={} leaves={} config_read={} master_off={} revoked={} handle_revoked={} busy={} exited={} reassigned={}",
+            msix_denied, correct_mapping, leaves_removed, read_before_revoke,
+            xhci_master_off, live_revoked, handle_revoked, still_busy, driver_exited, reassigned,
+        );
+        crate::println!("TEST: pci_mmio_layout msix={:?} bars={:?}", function.msix, function.bars);
+    }
+    ok
 }
