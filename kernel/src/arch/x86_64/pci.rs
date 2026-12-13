@@ -485,6 +485,7 @@ pub fn test_scan() -> bool {
 
 #[cfg(feature = "selftest")]
 pub fn test_device_grant() -> bool {
+    use crate::cap::{CapError, Kind};
     use crate::process::ExitStatus;
     use crate::programs::{self, StartError};
     let Some(f) = FUNCTIONS
@@ -534,6 +535,26 @@ pub fn test_device_grant() -> bool {
     let Ok(live) = programs::start_pci_module(module, bdf, "pci-revoke") else {
         return false;
     };
+    let Ok(handles) = live.caps().list() else {
+        return false;
+    };
+    let Some(handle) = handles.iter().find_map(|entry| {
+        entry.cap.as_ref().filter(|cap| cap.kind == Kind::PciDevice)?;
+        Some(entry.handle)
+    }) else {
+        return false;
+    };
+    let Ok(Object::PciDevice(reference)) = live.caps().object(handle, rights::READ) else {
+        return false;
+    };
+    let expected_id = u32::from(f.vendor) | (u32::from(f.product) << 16);
+    let read_before_revoke = reference.read_config(0) == Some(expected_id);
     let live_revoked = live.status().is_none() && revoke_assignment(bdf);
-    live_revoked && live.wait(10_000) == Some(ExitStatus::Exited(0)) && claim(bdf).is_ok()
+    let handle_revoked = matches!(live.caps().object(handle, rights::READ), Err(CapError::Revoked));
+    // Keep an in-flight reference alive across revocation and reassignment.
+    let still_busy = matches!(claim(bdf), Err(ClaimError::Busy));
+    drop(reference);
+    let driver_exited = live.wait(10_000) == Some(ExitStatus::Exited(0));
+    read_before_revoke && live_revoked && handle_revoked && still_busy && driver_exited
+        && claim(bdf).is_ok()
 }
