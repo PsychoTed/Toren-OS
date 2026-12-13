@@ -17,7 +17,8 @@ configuration and handles teardown when a driver cannot cooperate.
 
 ### PCI device capability
 
-The kernel enumerates PCIe through ECAM using the ACPI MCFG ranges. It
+The kernel enumerates PCIe through ECAM using the ACPI MCFG ranges or,
+on ARM platforms that use it, host bridge ranges from the device tree. It
 validates each segment and bus range before accessing configuration space
 and records the resources assigned to each function. The supervisor grants
 one device capability to the process assigned that function. The kernel
@@ -41,6 +42,13 @@ Mappings are uncached for control registers, with write combining for
 regions that explicitly support it. They are non-executable and preserve
 [physical W^X](0015-physical-wx.md). Revocation removes the mapping before
 the device or its ranges can be reassigned.
+
+MSI-X table pages stay kernel-owned even when they lie inside a granted
+BAR. The kernel validates the entire table's BAR range, then excludes all
+overlapping pages from direct userspace mappings and rejects aliases.
+If device registers share an excluded page, the kernel may mediate only
+approved register accesses. If that is unavailable, the mapping request
+fails. The IRQ interface programs the table on the driver's behalf.
 
 ### DMA buffer capability
 
@@ -101,8 +109,11 @@ work.
 
 ### Security tiers (owner decision, 2026-12-13)
 
-**Full.** Requires active, verified IOMMU isolation (VT-d or AMD-Vi),
-TPM 2.0 and enabled Secure Boot. All isolation guarantees apply within
+**Full.** Requires active, verified IOMMU DMA isolation (VT-d or AMD-Vi)
+and interrupt remapping, TPM 2.0, and enabled Secure Boot. Interrupt
+remapping validates that device-generated interrupts are authorized for
+the requesting device. DMA translation alone leaves interrupt delivery
+outside that protection. All isolation guarantees apply within
 the [security model](../SECURITY_MODEL.md). Enable DMA remapping as early
 as possible, with DMA denied until a domain is configured. Honour firmware
 pre-boot DMA protection declarations when present in the DMAR/IVRS
@@ -124,7 +135,8 @@ Boot and the `security` command show the active tier and its reason, such
 as `Basic: no IOMMU`. The report distinguishes available hardware from
 active protections. The hardware limitation is reported plainly and never
 blocks installation. The tier names describe the intended policy. Current
-IOMMU table discovery does not qualify as Full.
+IOMMU table discovery does not qualify as Full. I7 driver isolation is
+a design requirement and is not implemented yet.
 
 ## Alternatives considered
 
@@ -138,7 +150,8 @@ IOMMU table discovery does not qualify as Full.
 Kernel implementation follows this review in small PRs, in order: PCI
 enumeration, PCI device capabilities, MMIO, DMA, then IRQ capabilities.
 Each stage has self-tests, including out-of-BAR mappings, forbidden BAR
-writes, DMA access after revoke, IRQ use after driver exit, and quota
+writes, mappings overlapping MSI-X table pages, DMA access after revoke,
+IRQ use after driver exit, and quota
 exhaustion. Teardown tests assert that pages cannot be reused until the
 device is quiesced and required invalidations have completed.
 
