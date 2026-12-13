@@ -14,6 +14,8 @@ pub const DAMAGE: Damage = Damage {
 pub const ROW: usize = DAMAGE.width as usize * 4;
 const PAGE: u64 = 4096;
 const ADDRESS: u64 = 0x1000_0000;
+#[allow(dead_code)] // Only the compositor has a second window to check.
+pub const MAPPING_END: u64 = ADDRESS + 4096 * PAGE;
 const LENGTH: u64 = (ROW * DAMAGE.height as usize) as u64;
 pub const BYTES: usize = LENGTH as usize;
 pub const PAGES: u64 = LENGTH.div_ceil(PAGE);
@@ -24,8 +26,8 @@ pub struct Pixels {
 
 impl Pixels {
     /// # Safety
-    /// The process must reserve the fixed arena at ADDRESS for mappings of up
-    /// to 4096 pages, and keep it reserved until the mapping is closed.
+    /// The process must reserve the fixed arena from ADDRESS to MAPPING_END
+    /// and keep it reserved until the mapping is closed.
     pub unsafe fn map(handle: Handle, writable: bool) -> Result<Self, Error> {
         // SAFETY: The caller reserves the entire possible mapping range.
         let pages = unsafe { mem_map_object(handle, ADDRESS, writable) }?;

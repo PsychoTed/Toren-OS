@@ -9,6 +9,7 @@ use std::cell::RefCell;
 mod display;
 
 mod pixels {
+    pub const MAPPING_END: u64 = 0x1100_0000;
     pub const ROW: usize = 192 * 4;
     pub const BYTES: usize = ROW * 80;
     pub const DAMAGE: toren_gui_proto::Damage = toren_gui_proto::Damage {
@@ -139,6 +140,18 @@ fn retains_a_valid_framebuffer_mapping() {
     FIXTURE.with_borrow(|fixture| {
         assert_eq!(fixture.calls, 1);
         assert_eq!(fixture.mapped, Some(1000));
+        assert_eq!(fixture.unmapped, None);
+    });
+}
+
+#[test]
+fn accepts_exactly_the_full_framebuffer_window() {
+    let pages = (256 << 20) / PAGE;
+    configure(16384, 4096, pages);
+    let output = display::Display::map(1, 2).unwrap().output();
+    assert_eq!((output.width, output.height), (16384, 4096));
+    FIXTURE.with_borrow(|fixture| {
+        assert_eq!(fixture.mapped, Some(pages));
         assert_eq!(fixture.unmapped, None);
     });
 }
