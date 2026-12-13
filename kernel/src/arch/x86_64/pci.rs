@@ -107,6 +107,8 @@ pub struct Function {
     msix: Result<Option<[MsixRange; 2]>, ()>,
     msix_pages: Option<[(u64, u64); 2]>,
     bars: [Option<MemoryBar>; 6],
+    rom: Option<MemoryBar>,
+    inventory_complete: bool,
     unusable: bool,
     assigned: bool,
     root: Option<u32>,
@@ -114,6 +116,7 @@ pub struct Function {
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
+static SCAN_COMPLETE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PROBE_SLOT: Mutex<()> = Mutex::new(());
 static SUPERVISOR: Mutex<Option<&'static Table>> = Mutex::new(None);
 
@@ -299,6 +302,8 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     msix: msix_ranges(|reg| read(device, function, reg), header),
                     msix_pages: None,
                     bars: [None; 6],
+                    rom: None,
+                    inventory_complete: false,
                     unusable: false,
                     assigned: false,
                     root: None,
@@ -381,6 +386,7 @@ enum ProbeError {
     Unavailable,
     RestoreCommand,
     RestoreBar(usize),
+    RestoreRom,
 }
 
 fn restore_command(
@@ -394,13 +400,20 @@ fn restore_command(
     Err(ProbeError::RestoreCommand)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct BarInventory {
+    bars: [Option<MemoryBar>; 6],
+    rom: Option<MemoryBar>,
+}
+
 fn probe_bars(
-    bootstrap_xhci: bool,
+    boot: bool,
+    slots: usize,
     mut command: impl FnMut(Option<u16>) -> u16,
     mut bar: impl FnMut(usize, Option<u32>) -> u32,
-) -> Result<[Option<MemoryBar>; 6], ProbeError> {
+) -> Result<BarInventory, ProbeError> {
     let original = command(None);
-    if !bootstrap_xhci && original & COMMAND_MASTER != 0 {
+    if !boot && original & COMMAND_MASTER != 0 {
         return Err(ProbeError::Unavailable);
     }
     let disabled = original & !COMMAND_DECODE;
@@ -410,16 +423,14 @@ fn probe_bars(
     }
     let mut bars = [None; 6];
     let mut slot = 0;
-
-    let limit = if bootstrap_xhci { 1 } else { bars.len() };
-    while slot < limit {
+    while slot < slots {
         let low = bar(slot, None);
-        if low & 1 != 0 || matches!(low & 6, 2 | 6) {
+        if low & 1 != 0 {
             slot += 1;
             continue;
         }
         let wide = low & 6 == 4;
-        if wide && slot + 1 == bars.len() {
+        if matches!(low & 6, 2 | 6) || (wide && slot + 1 == slots) {
             restore_command(&mut command, original)?;
             return Err(ProbeError::Unavailable);
         }
@@ -436,11 +447,36 @@ fn probe_bars(
             // Keep decoding off if the original address cannot be restored.
             return Err(ProbeError::RestoreBar(slot));
         }
-        bars[slot] = memory_bar(low, high, (u64::from(mask_high) << 32) | u64::from(mask_low));
+        let mask = (u64::from(mask_high) << 32) | u64::from(mask_low & !15);
+        let base = (u64::from(high.unwrap_or(0)) << 32) | u64::from(low & !15);
+        bars[slot] = memory_bar(low, high, mask);
+        if base != 0 && bars[slot].is_none() {
+            restore_command(&mut command, original)?;
+            return Err(ProbeError::Unavailable);
+        }
         slot += if wide { 2 } else { 1 };
     }
+    // The logical slot after the six standard BAR dwords accesses the
+    // expansion ROM register. Its enable bit remains clear while sizing.
+    let mut rom = None;
+    if boot {
+        const ROM_MASK: u32 = !0x7ff;
+        let old = bar(6, None);
+        if old & 1 != 0 {
+            bar(6, Some(ROM_MASK));
+            let mask = bar(6, None) & ROM_MASK;
+            if bar(6, Some(old)) != old {
+                return Err(ProbeError::RestoreRom);
+            }
+            rom = memory_bar(old & ROM_MASK, None, u64::from(mask));
+            if rom.is_none() {
+                restore_command(&mut command, original)?;
+                return Err(ProbeError::Unavailable);
+            }
+        }
+    }
     restore_command(&mut command, original)?;
-    Ok(bars)
+    Ok(BarInventory { bars, rom })
 }
 
 fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u64, u64)> {
@@ -478,22 +514,19 @@ fn probe_command(write: Option<u16>) -> u16 {
     }
 }
 
-fn probe_resources(function: &mut Function, bootstrap_xhci: bool) -> Result<(), ClaimError> {
-    let xhci = function.class == XHCI_CLASS;
-    // Leave display and other USB controllers alone. Bridges must keep
-    // forwarding while in use.
-    if function.class >> 16 == 0x03 || (function.class >> 8 == 0x0c03 && !xhci) {
-        return Ok(());
-    }
+fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
     let config = function.config + mm::hhdm_offset();
     // SAFETY: scan validated this function's configuration page.
     let header = unsafe { core::ptr::without_provenance::<u8>(config as usize + 0x0e).read_volatile() };
-    if header & 0x7f != 0 {
-        return if xhci { Err(ClaimError::Handoff) } else { Ok(()) };
-    }
+    let (slots, rom_offset) = match header & 0x7f {
+        0 => (6, 0x30),
+        1 => (2, 0x38),
+        _ => return Ok(()),
+    };
     let bar = |slot, write| {
-        let register = core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + 0x10 + 4 * slot);
-        // SAFETY: probe_bars only accesses the six endpoint BAR dwords.
+        let offset = if slot == 6 { rom_offset } else { 0x10 + 4 * slot };
+        let register = core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + offset);
+        // SAFETY: probe_bars only accesses BAR dwords for this header layout.
         unsafe {
             if let Some(value) = write {
                 register.write_volatile(u32::to_le(value));
@@ -501,10 +534,20 @@ fn probe_resources(function: &mut Function, bootstrap_xhci: bool) -> Result<(), 
             u32::from_le(register.read_volatile())
         }
     };
-    let bars = with_pci_alias(function.config, || probe_bars(bootstrap_xhci, probe_command, bar))?;
-    match bars {
-        Ok(bars) => {
+    let result = with_pci_alias(function.config, || {
+        // Keep framebuffer drawing out of the brief VGA decode-off window.
+        let console = (function.class >> 16 == 3).then(|| crate::console::CONSOLE.lock());
+        let result = probe_bars(true, slots, probe_command, bar);
+        if console.is_some() && matches!(result, Err(ProbeError::RestoreCommand | ProbeError::RestoreBar(_) | ProbeError::RestoreRom)) {
+            crate::console::pause();
+        }
+        result
+    })?;
+    match result {
+        Ok(BarInventory { bars, rom }) => {
+            function.inventory_complete = true;
             function.bars = bars;
+            function.rom = rom;
             function.msix_pages = function.msix.ok().flatten().and_then(|[table, pba]| {
                 Some([exclusion_pages(table, &bars)?, exclusion_pages(pba, &bars)?])
             });
@@ -622,6 +665,14 @@ pub fn init(mcfg: Mcfg) {
             complete = false;
         }
     }
+    for function in &mut found {
+        if let Err(error) = probe_boot_resources(function) {
+            crate::println!(
+                "PCI: {:04x}:{:02x}:{:02x}.{} BAR inventory unavailable: {:?}",
+                function.segment, function.bus, function.device, function.function, error
+            );
+        }
+    }
     let xhci = found.iter().filter(|f| f.class == 0x0c0330).count();
     crate::println!(
         "PCI: ECAM functions={} xhci={} complete={}",
@@ -630,6 +681,7 @@ pub fn init(mcfg: Mcfg) {
         complete
     );
     *FUNCTIONS.lock() = found;
+    SCAN_COMPLETE.store(complete, core::sync::atomic::Ordering::Release);
 }
 
 /// Keep the entire firmware-advertised ECAM aperture out of writable
@@ -671,51 +723,42 @@ impl Device {
     }
 }
 
-/// A programmed memory BAR can decode at most the alignment of its
-/// nonzero base. Use that upper bound when its exact size is unknown.
-fn possible_bar_overlap(function: &Function, start: u64, end: u64) -> bool {
-    let read = |reg: usize| {
-        let address = function.config + mm::hhdm_offset() + reg as u64;
-        // SAFETY: enumeration validated this entire ECAM function page.
-        unsafe { u32::from_le(core::ptr::without_provenance::<u32>(address as usize).read_volatile()) }
-    };
-    if read(4) & 2 == 0 {
-        return false;
+/// The boot probe records exact sizes. An enabled function whose
+/// resources could not be established prevents granting an ambiguous BAR.
+fn bar_conflicts(function: &Function, start: u64, end: u64) -> bool {
+    if !function.inventory_complete {
+        let address = function.config + mm::hhdm_offset() + 4;
+        // SAFETY: enumeration validated this aligned ECAM command register.
+        let command = unsafe {
+            u16::from_le(core::ptr::without_provenance::<u16>(address as usize).read_volatile())
+        };
+        return command & 2 != 0;
     }
-    let count = match (read(0x0c) >> 16) & 0x7f {
-        0 => 6,
-        1 => 2,
-        _ => return true,
-    };
-    let mut slot = 0;
-    while slot < count {
-        let low = read(0x10 + 4 * slot);
-        let wide = low & 7 == 4;
-        if wide && slot + 1 == count {
-            return true;
-        }
-        if low & 1 == 0 {
-            let high = if wide { u64::from(read(0x14 + 4 * slot)) } else { 0 };
-            let base = (high << 32) | u64::from(low & !15);
-            if base != 0 {
-                let max_size = 1u64 << base.trailing_zeros();
-                if start < base.saturating_add(max_size) && base < end {
-                    return true;
-                }
-            }
-        }
-        slot += if wide { 2 } else { 1 };
-    }
-    let rom = read(if count == 6 { 0x30 } else { 0x38 });
-    if rom & 1 != 0 {
-        let base = u64::from(rom & !0x7ff);
-        base == 0 || (start < base.saturating_add(1u64 << base.trailing_zeros()) && base < end)
-    } else {
-        false
-    }
+    function.bars.iter().flatten().chain(function.rom.iter()).any(|bar| {
+        start < bar.base + bar.size && bar.base < end
+    })
 }
 
 impl Device {
+    fn bar_matches(&self, slot: usize, measured: MemoryBar) -> bool {
+        let reg = 0x10 + 4 * slot as u64;
+        let Some(low) = self.read_config(reg) else { return false };
+        if low & 1 != 0 || matches!(low & 6, 2 | 6) {
+            return false;
+        }
+        let high = if low & 6 == 4 {
+            if slot == 5 {
+                return false;
+            }
+            let Some(high) = self.read_config(reg + 4) else { return false };
+            u64::from(high) << 32
+        } else {
+            0
+        };
+        (high | u64::from(low & !15)) == measured.base
+            && (low & 8 != 0) == measured.prefetchable
+    }
+
     pub(crate) fn mmio_range(
         &self, bar: u64, offset: u64, len: u64,
     ) -> Result<core::ops::Range<u64>, crate::cap::CapError> {
@@ -727,19 +770,22 @@ impl Device {
         }
         // A BAR sizing transaction temporarily changes decode and BAR
         // contents. Never use that transient state to authorize a mapping.
-        let _probe = PROBE_SLOT.try_lock().ok_or(CapError::Denied)?;
+        let _probe = PROBE_SLOT.try_lock().ok_or(CapError::Busy)?;
         let functions = FUNCTIONS.lock();
         let function = &functions[self.index];
         // xHCI is the only controller whose handoff and stopped state
         // are currently verified. The ABI is shared by future drivers.
-        if function.class != XHCI_CLASS || function.unusable
+        if !SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
+            || function.class != XHCI_CLASS || function.unusable || !function.inventory_complete
             || self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0)
         {
             return Err(CapError::Denied);
         }
-        let bar = usize::try_from(bar).ok()
-            .and_then(|index| function.bars.get(index))
-            .copied().flatten().ok_or(CapError::InvalidArgument)?;
+        let slot = usize::try_from(bar).map_err(|_| CapError::InvalidArgument)?;
+        let bar = function.bars.get(slot).copied().flatten().ok_or(CapError::InvalidArgument)?;
+        if !self.bar_matches(slot, bar) {
+            return Err(CapError::Denied);
+        }
         let interval = bar.interval(offset, len).ok_or(CapError::InvalidArgument)?;
         let msix = match function.msix {
             Ok(None) => None,
@@ -749,7 +795,7 @@ impl Device {
         if !platform_mmio(interval.start, interval.end)
             || msix.into_iter().flatten().any(|(start, end)| interval.start < end && start < interval.end)
             || functions.iter().enumerate().any(|(index, other)| {
-                index != self.index && possible_bar_overlap(other, interval.start, interval.end)
+                index != self.index && bar_conflicts(other, interval.start, interval.end)
             })
         {
             return Err(CapError::Denied);
@@ -809,48 +855,24 @@ pub fn assign(
 ) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
     let device = claim(address)?;
     let table = supervisor()?;
-    // Hold the device lease across sizing, but drop the inventory lock
-    // before acquiring paging locks or waiting for TLB invalidation.
-    let mut function = FUNCTIONS.lock()[device.index];
-    function.bars = [None; 6];
-    function.msix_pages = None;
-    let xhci = function.class == XHCI_CLASS;
-    let prepared = probe_resources(&mut function, xhci).and_then(|()| {
-        if xhci && !function.unusable {
-            prepare_xhci(&function)?;
-            let bootstrap_bar = function.bars[0];
-            function.bars = [None; 6];
-            function.msix_pages = None;
-            probe_resources(&mut function, false)?;
-            if function.bars[0] != bootstrap_bar {
-                return Err(ClaimError::Handoff);
-            }
-        }
-        Ok(())
-    });
-    {
-        let mut functions = FUNCTIONS.lock();
-        let entry = &mut functions[device.index];
-        if prepared.is_ok() && !function.unusable {
-            entry.bars = function.bars;
-            entry.msix_pages = function.msix_pages;
-        } else {
-            entry.bars = [None; 6];
-            entry.msix_pages = None;
-        }
-        entry.unusable = function.unusable;
-    }
-    if function.unusable {
-        return Err(ClaimError::Unusable);
-    }
-    if let Err(error) = prepared {
-        if xhci {
+    let function = {
+        let _probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
+        FUNCTIONS.lock()[device.index]
+    };
+    if function.class == XHCI_CLASS {
+        let prepared = function.bars[0].filter(|&bar| device.bar_matches(0, bar))
+            .ok_or(ClaimError::Handoff)
+            .and_then(|bar| {
+                prepare_xhci(&function)?;
+                if device.bar_matches(0, bar) { Ok(()) } else { Err(ClaimError::Handoff) }
+            });
+        if let Err(error) = prepared {
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} xHCI assignment denied: {:?}",
                 function.segment, function.bus, function.device, function.function, error
             );
+            return Err(error);
         }
-        return Err(error);
     }
     let root = table
         .insert_root(
@@ -999,6 +1021,7 @@ fn test_bar_probe() -> bool {
     let changed_while_enabled = Cell::new(false);
     let result = probe_bars(
         false,
+        6,
         |write| {
             if let Some(value) = write {
                 command.set(value);
@@ -1015,9 +1038,10 @@ fn test_bar_probe() -> bool {
             if current[slot] == u32::MAX { masks[slot] } else { current[slot] }
         },
     );
-    let Ok(bars) = result else { return false };
+    let Ok(BarInventory { bars, .. }) = result else { return false };
     let active = probe_bars(
         false,
+        6,
         |write| {
             assert!(write.is_none());
             COMMAND_MASTER | COMMAND_DECODE
@@ -1048,11 +1072,60 @@ fn test_bar_probe() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_boot_bridge_inventory() -> bool {
+    use core::cell::Cell;
+
+    let original = [0x8000_0000, 0x9000_0000, 0x9100_0001];
+    let masks = [0xfff0_0000, 0xffff_f000, 0xffff_8000];
+    let registers = Cell::new(original);
+    let command = Cell::new(COMMAND_DECODE | COMMAND_MASTER);
+    let expected_decode = Cell::new(true);
+    let inventory = probe_bars(
+        true,
+        2,
+        |write| {
+            if let Some(value) = write {
+                command.set(value);
+            }
+            command.get()
+        },
+        |slot, write| {
+            // Type 1 has only two BARs, plus the separate ROM register.
+            let index = match slot {
+                0 | 1 => slot,
+                6 => 2,
+                _ => panic!("bridge sizing touched bus configuration"),
+            };
+            let mut values = registers.get();
+            if let Some(value) = write {
+                expected_decode.set(expected_decode.get() && command.get() == COMMAND_MASTER);
+                values[index] = if value == u32::MAX || (slot == 6 && value == !0x7ff) {
+                    masks[index]
+                } else {
+                    value
+                };
+                registers.set(values);
+            }
+            values[index]
+        },
+    );
+    let Ok(inventory) = inventory else { return false };
+    expected_decode.get()
+        && command.get() == COMMAND_DECODE | COMMAND_MASTER
+        && registers.get() == original
+        && inventory.bars[0].is_some_and(|bar| bar.size == 0x10_0000)
+        && inventory.bars[1].is_some_and(|bar| bar.size == PAGE_SIZE)
+        && inventory.bars[2..].iter().all(Option::is_none)
+        && inventory.rom == Some(MemoryBar { base: 0x9100_0000, size: 0x8000, prefetchable: false })
+}
+
+#[cfg(feature = "selftest")]
 fn test_truncated_64_bit_bar() -> bool {
     use core::cell::Cell;
     let command = Cell::new(COMMAND_DECODE);
     let result = probe_bars(
         false,
+        6,
         |write| {
             if let Some(value) = write {
                 command.set(value);
@@ -1075,6 +1148,7 @@ fn test_probe_restore_failure() -> bool {
     let restored_halves = Cell::new(0);
     let bar_failure = probe_bars(
         false,
+        6,
         |write| {
             if let Some(value) = write {
                 command.set(value);
@@ -1100,6 +1174,7 @@ fn test_probe_restore_failure() -> bool {
     command.set(COMMAND_DECODE);
     let command_failure = probe_bars(
         false,
+        6,
         |write| {
             if let Some(value) = write {
                 // Refuse to restore the complete original value.
@@ -1225,6 +1300,7 @@ pub fn test_scan() -> bool {
     super::pci_xhci::test()
         && test_xhci_register_bounds()
         && test_bar_probe()
+        && test_boot_bridge_inventory()
         && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
         && test_msix_ranges()
@@ -1249,11 +1325,17 @@ pub fn test_device_grant() -> bool {
         crate::println!("TEST: pci_bar_fixture missing");
         return false;
     };
+    if !FUNCTIONS.lock().iter().any(|f| {
+        f.class >> 16 == 3 && f.inventory_complete && f.bars.iter().any(Option::is_some)
+    }) {
+        crate::println!("TEST: pci_vga_inventory fail");
+        return false;
+    }
     let command = (endpoint.config + mm::hhdm_offset() + 4) as usize;
     // SAFETY: this is the aligned command register in a validated ECAM page.
     let command = unsafe { u16::from_le(core::ptr::without_provenance::<u16>(command).read_volatile()) };
     let address = (endpoint.segment, endpoint.bus, endpoint.device, endpoint.function);
-    if endpoint.bars.iter().any(Option::is_some) || endpoint.msix_pages.is_some() {
+    if !endpoint.inventory_complete {
         return false;
     }
     let probe = PROBE_SLOT.lock();
@@ -1278,7 +1360,7 @@ pub fn test_device_grant() -> bool {
         "TEST: pci_bar_fixture command={:#06x} msix={} verified={} alias_removed={}",
         command, has_msix, verified, alias_removed
     );
-    if !has_msix || (verified && command & COMMAND_MASTER != 0) || !alias_removed {
+    if !has_msix || verified != endpoint.msix_pages.is_some() || !alias_removed {
         return false;
     }
     let Some(f) = FUNCTIONS
@@ -1393,6 +1475,14 @@ pub fn test_device_grant() -> bool {
         }),
         _ => false,
     };
+    let occupied = PROBE_SLOT.lock();
+    let contended_mmio = reference.mmio_range(0, 0, PAGE_SIZE);
+    drop(occupied);
+    let mmio_busy = matches!(contended_mmio, Err(CapError::Busy))
+        && crate::ipc::cap_code(CapError::Busy) == crate::syscall::WOULD_BLOCK;
+    if !mmio_busy {
+        crate::println!("TEST: pci_mmio_contention fail");
+    }
     let correct_mapping = Some(physical) == function.bars[0].map(|bar| bar.base)
         && read_flags.user && !read_flags.write && !read_flags.exec
         && write_flags.user && write_flags.write && !write_flags.exec
@@ -1419,7 +1509,7 @@ pub fn test_device_grant() -> bool {
     inspected.raise(1);
     let driver_exited = live.wait(10_000) == Some(ExitStatus::Exited(0));
     let reassigned = claim(bdf).is_ok();
-    let ok = msix_denied && correct_mapping && leaves_removed && read_before_revoke
+    let ok = mmio_busy && msix_denied && correct_mapping && leaves_removed && read_before_revoke
         && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
         && reassigned;
     if !ok {

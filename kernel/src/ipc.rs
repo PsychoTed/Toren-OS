@@ -52,6 +52,8 @@ pub fn cap_code(e: CapError) -> u64 {
     match e {
         CapError::InvalidHandle => code::INVALID_HANDLE,
         CapError::Denied => code::CAP_DENIED,
+        #[cfg(target_arch = "x86_64")]
+        CapError::Busy => code::WOULD_BLOCK,
         CapError::Revoked => code::CAP_REVOKED,
         CapError::NoMemory => code::NO_MEMORY,
         CapError::InvalidArgument => code::INVALID_ARGUMENT,
