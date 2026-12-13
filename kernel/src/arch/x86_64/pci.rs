@@ -922,6 +922,15 @@ pub(crate) fn ecam_overlaps(start: u64, end: u64) -> bool {
 pub struct Device {
     index: usize,
     config: u64,
+    dma_pages: TryArc<core::sync::atomic::AtomicU64>,
+}
+
+/// Maximum pinned backing per assignment, selected by device class.
+fn dma_page_limit(class: u32) -> u64 {
+    match class {
+        XHCI_CLASS => (2 * 1024 * 1024) / PAGE_SIZE,
+        _ => 0,
+    }
 }
 
 impl Device {
@@ -946,6 +955,7 @@ impl Device {
         let limit = crate::process::MAX_PAGES_PER_PROCESS.saturating_sub(used);
         super::pci_dma::stage(
             (function.segment, function.bus, function.device, function.function), order, charge, limit,
+            Some((&self.dma_pages, dma_page_limit(function.class))),
         ).ok_or(CapError::NoMemory)
     }
 
@@ -1116,6 +1126,8 @@ pub enum ClaimError {
 }
 
 pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
+    let dma_pages = TryArc::new(core::sync::atomic::AtomicU64::new(0))
+        .map_err(|_| ClaimError::NoMemory)?;
     let device = {
         let mut functions = FUNCTIONS.lock();
         let (index, function) = functions
@@ -1133,6 +1145,7 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
         Device {
             index,
             config: function.config,
+            dma_pages,
         }
     };
     TryArc::new(device).map_err(|_| ClaimError::NoMemory)
@@ -1508,7 +1521,7 @@ fn test_driver_dma_mapping(function: Function, module: &'static crate::limine::M
     let contiguous = driver.space().translate(VA + PAGE_SIZE)
         .is_some_and(|(next, _)| next == phys + PAGE_SIZE);
     let before = flags.user && flags.write && !flags.exec && flags.cache == mm::CacheMode::WriteBack
-        && contiguous && driver.space().object_charge().1.load(Ordering::Acquire) == 2;
+        && contiguous && driver.space().object_charge().1.load(Ordering::Acquire) == dma_page_limit(function.class);
     let revoked = revoke_assignment(address);
     let cut = driver.space().translate(VA).is_none() && driver.space().translate(VA + PAGE_SIZE).is_none();
     let exited = driver.wait(5_000) == Some(crate::process::ExitStatus::Exited(0));

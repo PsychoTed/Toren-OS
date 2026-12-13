@@ -303,12 +303,15 @@ grants neither an ECAM mapping nor a configuration write operation.
 
 The supervisor grants MAP for DMA only to xHCI drivers. The DMA mapping derives from the
 same revocable assignment as the PCI grant and cannot be transferred. `mem_unmap` removes
-CPU access without releasing the device address or refunding the allocation. Assignment
-retirement revokes CPU access and releases committed buffers only after verified PCIe drain
+CPU access without releasing the device address or refunding the allocation. Staged and
+published backing counts toward both the process quota and the device-class assignment
+quota (2 MiB for xHCI). Exhausting either quota returns `NO_MEMORY`. Assignment retirement revokes CPU access and releases committed buffers only after verified PCIe drain
 and controller reset, or keeps them pinned if retirement fails. This version provisions
 bidirectional direct DMA backing with bus mastering off. Enabling bus mastering and using
-IOMMU-translated addresses require separate kernel support. Treat the returned device
-address as opaque.
+IOMMU-translated addresses require separate kernel support. The write-back CPU mapping
+requires coherent DMA. Before enabling bus mastering for PCIe, the kernel must clear
+and verify Device Control's Enable No Snoop bit, or establish that the platform
+enforces snooping. Treat the returned device address as opaque.
 
 The first implementation grants direct mappings only after verified xHCI
 handoff. It keeps bus mastering disabled. Closing the driver handle

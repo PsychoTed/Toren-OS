@@ -44,6 +44,7 @@ const RIGHT_MAP: u64 = 1 << 3;
 const MAP_WRITE: u64 = 1;
 const USER_END: u64 = 0x0000_8000_0000_0000;
 const INVALID_HANDLE: u64 = 1;
+const NO_MEMORY: u64 = 4;
 const INVALID_ARGUMENT: u64 = 5;
 const CAP_DENIED: u64 = 2;
 /// Where the shared buffer is mapped (client and server).
@@ -256,6 +257,21 @@ fn pci_dma_probe(handle: u64) -> ! {
     }
     if alloc(VA, LENGTH, 0).0 != INVALID_ARGUMENT {
         fail(76, b"overlapping DMA map accepted");
+    }
+    const TEMP: u64 = VA + 0x20_0000;
+    // Fill the 512-page assignment budget exactly, including the two
+    // pages above. CPU unmap must not refund published backing.
+    for pages in [256, 128, 64, 32, 16, 8, 4, 2] {
+        let bytes = pages * 4096;
+        let (status, address) = alloc(TEMP, bytes, 0);
+        if status != 0 || !address.is_multiple_of(bytes) || address + bytes > 1 << 32
+            || syscall(SYS_MEM_UNMAP, TEMP, bytes, 0) != (0, pages)
+        {
+            fail(78, b"DMA assignment budget boundary");
+        }
+    }
+    if alloc(TEMP, 4096, 0) != (NO_MEMORY, 0) {
+        fail(78, b"unmap refunded pinned DMA quota");
     }
     // SAFETY: the successful call mapped this writable, aligned range.
     unsafe {
