@@ -1,17 +1,15 @@
 //! Ownership of direct physical DMA backing through PCI assignment retirement.
 //! Buffers with IOMMU mappings require separate proof of unmap and completed
 //! invalidation before entering the allocator.
-//! Buffer provisioning is exercised by self-tests until a driver ABI and
-//! a verified device completion path are available.
+
 
 use crate::i18n::Msg;
 use crate::mm::frame::{self, PhysicalBlock};
+use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
-#[cfg(feature = "selftest")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-#[cfg(feature = "selftest")]
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub(super) type Address = (u16, u8, u8, u8);
 
@@ -41,41 +39,105 @@ impl RetentionReason {
 }
 
 enum Owner {
-    #[cfg(feature = "selftest")]
     Driver { _charge: Charge },
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     System(RetentionReason),
 }
 
-#[cfg(feature = "selftest")]
 struct Charge {
     counter: Arc<AtomicU64>,
     pages: u64,
 }
 
-#[cfg(feature = "selftest")]
 impl Drop for Charge {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.pages, Ordering::AcqRel);
     }
 }
 
+const PRIVATE: u8 = 0;
+const PINNED: u8 = 1;
+const RECLAIMABLE: u8 = 2;
+
+/// The CPU mapping and registry share this reference. Even after reset,
+/// the last CPU mapping or in-flight TLB shootdown must finish before free.
+pub(crate) struct Backing {
+    block: Option<PhysicalBlock>,
+    state: AtomicU8,
+}
+
+impl Backing {
+    pub(crate) fn phys(&self) -> u64 {
+        self.block.as_ref().expect("DMA backing").phys()
+    }
+
+    pub(crate) fn pages(&self) -> u64 {
+        1 << self.block.as_ref().expect("DMA backing").order()
+    }
+
+    fn pin(&self) {
+        self.state.store(PINNED, Ordering::Release);
+    }
+
+    fn pinned(&self) -> bool {
+        self.state.load(Ordering::Acquire) == PINNED
+    }
+}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        let block = self.block.take().expect("DMA backing");
+        match *self.state.get_mut() {
+            PRIVATE => frame::free_block(block),
+            RECLAIMABLE => {
+                // SAFETY: this is the last backing reference and device
+                // access has been retired and reset before authorizing free.
+                unsafe {
+                    core::ptr::write_bytes(crate::mm::phys_to_virt(block.phys()), 0,
+                        (crate::mm::PAGE_SIZE << block.order()) as usize);
+                }
+                frame::free_block(block);
+            }
+            // Dropping bookkeeping alone must never release exposed pages.
+            _ => { let _ = block.into_raw(); }
+        }
+    }
+}
+
+pub(crate) struct Staged {
+    address: Address,
+    pub(crate) backing: TryArc<Backing>,
+    charge: Charge,
+}
+
+pub(super) fn stage(
+    address: Address, order: usize, counter: &Arc<AtomicU64>, limit: u64,
+) -> Option<Staged> {
+    let pages = 1u64.checked_shl(u32::try_from(order).ok()?)?;
+    counter.try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
+        before.checked_add(pages).filter(|&after| after <= limit)
+    }).ok()?;
+    let charge = Charge { counter: Arc::clone(counter), pages };
+    let block = frame::alloc_block_below(order, 1 << 32)?;
+    let backing = TryArc::new(Backing { block: Some(block), state: AtomicU8::new(PRIVATE) }).ok()?;
+    Some(Staged { address, backing, charge })
+}
+
 struct Buffer {
     address: Address,
-    pages: u64,
-    // Only private pages retain the allocator's owning token. Publishing
-    // consumes it. Removing exposed metadata cannot free the underlying pages.
-    private: Option<PhysicalBlock>,
-    phys: u64,
+    backing: TryArc<Backing>,
     owner: Owner,
 }
 
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        if let Some(block) = self.private.take() {
-            frame::free_block(block);
-        }
+pub(super) fn commit(staged: Staged) -> Result<u64, Staged> {
+    let mut buffers = BUFFERS.lock();
+    if buffers.try_reserve(1).is_err() {
+        return Err(staged);
     }
+    let Staged { address, backing, charge } = staged;
+    backing.pin();
+    let phys = backing.phys();
+    buffers.push(Buffer { address, backing, owner: Owner::Driver { _charge: charge } });
+    Ok(phys)
 }
 
 static BUFFERS: Mutex<Vec<Buffer>> = Mutex::new(Vec::new());
@@ -88,19 +150,16 @@ pub(super) fn retire(address: Address, reason: RetentionReason) -> bool {
         if buffer.address != address {
             return true;
         }
-        let _ = reason;
         match &buffer.owner {
             Owner::System(_) => {
                 retained = true;
                 true
             }
-            #[cfg(feature = "selftest")]
-            Owner::Driver { .. } if buffer.private.is_none() => {
+            Owner::Driver { .. } if buffer.backing.pinned() => {
                 buffer.owner = Owner::System(reason);
                 retained = true;
                 true
             }
-            #[cfg(feature = "selftest")]
             Owner::Driver { .. } => false,
         }
     });
@@ -108,7 +167,7 @@ pub(super) fn retire(address: Address, reason: RetentionReason) -> bool {
 }
 
 pub(super) fn needs_reset(address: Address) -> bool {
-    BUFFERS.lock().iter().any(|buffer| buffer.address == address && buffer.private.is_none())
+    BUFFERS.lock().iter().any(|buffer| buffer.address == address && buffer.backing.pinned())
 }
 
 pub(super) fn reclaim(reset: super::pci::VerifiedDirectDmaReset) {
@@ -121,19 +180,8 @@ pub(super) fn reclaim(reset: super::pci::VerifiedDirectDmaReset) {
             };
             buffers.swap_remove(index)
         };
-        if buffer.private.is_none() {
-            let order = buffer.pages.trailing_zeros() as usize;
-            // SAFETY: this record alone owns the block left allocated by
-            // pin(). The reset proves the function has forgotten its DMA
-            // addresses and has no translations or transactions outstanding.
-            // Driver access was revoked before the reset. The record was
-            // removed under the lock, so it cannot be reclaimed twice.
-            unsafe {
-                core::ptr::write_bytes(crate::mm::phys_to_virt(buffer.phys), 0,
-                    (crate::mm::PAGE_SIZE << order) as usize);
-                frame::free_raw(buffer.phys, order);
-            }
-        }
+        buffer.backing.state.store(RECLAIMABLE, Ordering::Release);
+        drop(buffer);
     }
 }
 
@@ -148,10 +196,9 @@ pub(crate) fn for_each_orphan(mut visit: impl FnMut(Address, u64, RetentionReaso
     for buffer in BUFFERS.lock().iter() {
         match buffer.owner {
             Owner::System(reason) => {
-                visit(buffer.address, buffer.pages, reason);
-                total += buffer.pages;
+                visit(buffer.address, buffer.backing.pages(), reason);
+                total += buffer.backing.pages();
             }
-            #[cfg(feature = "selftest")]
             Owner::Driver { .. } => {}
         }
     }
@@ -170,46 +217,26 @@ pub(super) fn allocate(
     counter: &Arc<AtomicU64>,
     limit: u64,
 ) -> Option<BufferId> {
-    let pages = 1u64.checked_shl(u32::try_from(order).ok()?)?;
-    counter.try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
-        before.checked_add(pages).filter(|&after| after <= limit)
-    }).ok()?;
-    let charge = Charge { counter: Arc::clone(counter), pages };
+    let Staged { address, backing, charge } = stage(address, order, counter, limit)?;
     let mut buffers = BUFFERS.lock();
     buffers.try_reserve(1).ok()?;
-    let block = frame::alloc_block(order)?;
-    let phys = block.phys();
-    let mut buffer = Buffer {
-        address, pages, phys,
-        private: Some(block),
-        owner: Owner::Driver { _charge: charge },
-    };
+    let phys = backing.phys();
     if bus_mastering_or_unknown {
-        buffer.pin();
+        backing.pin();
     }
-    buffers.push(buffer);
+    buffers.push(Buffer { address, backing, owner: Owner::Driver { _charge: charge } });
     Some(BufferId(phys))
 }
 
-#[cfg(feature = "selftest")]
-impl Buffer {
-    fn pin(&mut self) {
-        if let Some(block) = self.private.take() {
-            let _ = block.into_raw();
-        }
-    }
-}
-
-/// The only publication path. Consume the reclaimable token under the lock
-/// before returning an address to the caller.
+/// Publish a test record that was already inserted by the fixture.
 #[cfg(feature = "selftest")]
 pub(super) fn publish(id: &BufferId) -> Option<u64> {
     let mut buffers = BUFFERS.lock();
     let buffer = buffers.iter_mut().find(|buffer| {
-        buffer.phys == id.0 && matches!(buffer.owner, Owner::Driver { .. })
+        buffer.backing.phys() == id.0 && matches!(buffer.owner, Owner::Driver { .. })
     })?;
-    buffer.pin();
-    Some(buffer.phys)
+    buffer.backing.pin();
+    Some(buffer.backing.phys())
 }
 
 #[cfg(feature = "selftest")]
@@ -239,7 +266,7 @@ pub(super) fn test_drop_records() -> bool {
         // Remove live records independently of retirement. Then retire and
         // remove an orphan record, exercising both destructor paths.
         BUFFERS.lock().retain(|buffer| {
-            buffer.address != address || buffer.phys == orphan_phys
+            buffer.address != address || buffer.backing.phys() == orphan_phys
         });
         let private_freed = page_state(private.0) == PageState::Free;
         let live_pinned = page_state(published_phys) == PageState::Allocated

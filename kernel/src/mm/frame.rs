@@ -109,8 +109,26 @@ impl Buddy {
     }
 
     fn alloc(&mut self, order: usize) -> Option<u64> {
-        let mut k = (order..=MAX_ORDER).find(|&k| self.heads[k] != NONE)?;
-        let pfn = self.heads[k];
+        let k = (order..=MAX_ORDER).find(|&k| self.heads[k] != NONE)?;
+        Some(self.take_block(self.heads[k], k, order))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn alloc_below(&mut self, order: usize, end: u64) -> Option<u64> {
+        for k in order..=MAX_ORDER {
+            let mut pfn = self.heads[k];
+            while pfn != NONE {
+                if pfn.checked_add(1 << order).is_some_and(|last| last <= end) {
+                    return Some(self.take_block(pfn, k, order));
+                }
+                // SAFETY: pfn is a member of this locked free list.
+                pfn = unsafe { (*node(pfn)).next };
+            }
+        }
+        None
+    }
+
+    fn take_block(&mut self, pfn: u64, mut k: usize, order: usize) -> u64 {
         self.remove(k, pfn);
         while k > order {
             k -= 1;
@@ -118,7 +136,7 @@ impl Buddy {
         }
         self.free -= 1 << order;
         self.mark(pfn, order, ALLOC_HEAD | order as u8, ALLOC_TAIL);
-        Some(pfn)
+        pfn
     }
 
     /// Kontrollera att `pfn` är början på ett allokerat block om 2^order sidor.
@@ -394,6 +412,19 @@ pub fn alloc_block(order: usize) -> Option<PhysicalBlock> {
         return None;
     };
     let phys = pfn * PAGE_SIZE;
+    unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (PAGE_SIZE << order) as usize) };
+    Some(PhysicalBlock { phys, order: order as u8 })
+}
+
+/// Allocate a naturally aligned, zeroed block below an exclusive address limit.
+#[cfg(target_arch = "x86_64")]
+pub fn alloc_block_below(order: usize, end: u64) -> Option<PhysicalBlock> {
+    if order > MAX_ORDER {
+        return None;
+    }
+    let pfn = BUDDY.lock().alloc_below(order, end / PAGE_SIZE)?;
+    let phys = pfn * PAGE_SIZE;
+    // SAFETY: the allocator owns the entire block and has not published it.
     unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (PAGE_SIZE << order) as usize) };
     Some(PhysicalBlock { phys, order: order as u8 })
 }

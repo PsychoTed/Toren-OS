@@ -933,6 +933,53 @@ impl Device {
         FUNCTIONS.lock()[self.index].owner = pid;
     }
 
+    pub(crate) fn driver_rights(&self) -> u32 {
+        rights::READ | if FUNCTIONS.lock()[self.index].class == XHCI_CLASS { rights::MAP } else { 0 }
+    }
+
+    pub(crate) fn stage_dma(
+        &self, pid: u64, order: usize, space: &mm::addrspace::AddressSpace,
+    ) -> Result<super::pci_dma::Staged, crate::cap::CapError> {
+        use crate::cap::CapError;
+        let function = self.dma_function(pid)?;
+        let (used, charge) = space.object_charge();
+        let limit = crate::process::MAX_PAGES_PER_PROCESS.saturating_sub(used);
+        super::pci_dma::stage(
+            (function.segment, function.bus, function.device, function.function), order, charge, limit,
+        ).ok_or(CapError::NoMemory)
+    }
+
+    fn check_dma_function(&self, function: &Function, pid: u64) -> Result<(), crate::cap::CapError> {
+        use crate::cap::CapError;
+        if function.root.is_none() || function.owner != pid {
+            return Err(CapError::Revoked);
+        }
+        if function.class != XHCI_CLASS || function.quarantine.is_some()
+            || self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0)
+        {
+            return Err(CapError::Denied);
+        }
+        Ok(())
+    }
+
+    fn dma_function(&self, pid: u64) -> Result<Function, crate::cap::CapError> {
+        let function = FUNCTIONS.lock()[self.index];
+        self.check_dma_function(&function, pid)?;
+        Ok(function)
+    }
+
+    pub(crate) fn commit_dma(
+        &self, pid: u64, staged: super::pci_dma::Staged,
+    ) -> Result<u64, (crate::cap::CapError, super::pci_dma::Staged)> {
+        // Serialize publication with root removal. Once retirement takes
+        // the root it will see every committed record and reject new ones.
+        let functions = FUNCTIONS.lock();
+        if let Err(error) = self.check_dma_function(&functions[self.index], pid) {
+            return Err((error, staged));
+        }
+        super::pci_dma::commit(staged).map_err(|staged| (crate::cap::CapError::NoMemory, staged))
+    }
+
     pub fn read_config(&self, offset: u64) -> Option<u32> {
         if offset >= PAGE_SIZE || offset % 4 != 0 {
             return None;
@@ -1119,7 +1166,7 @@ pub fn assign(
     let root = table
         .insert_root(
             Object::PciDevice(device.clone()),
-            rights::READ | rights::REVOKE,
+            device.driver_rights() | rights::REVOKE,
             0,
         )
         .map_err(|_| ClaimError::NoMemory)?;
@@ -1428,6 +1475,61 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
     })();
     DRAIN_FIXTURE_CONFIG.store(0, Ordering::Release);
     ok
+}
+
+#[cfg(feature = "selftest")]
+fn test_driver_dma_mapping(function: Function, module: &'static crate::limine::Module) -> bool {
+    use crate::mm::frame::{PageState, page_state};
+
+    const VA: u64 = 0x3100_0000;
+    const SENTINEL: u64 = 0x1234_5678_aabb_ccdd;
+    let address = (function.segment, function.bus, function.device, function.function);
+    let Ok(driver) = crate::programs::start_pci_module(module, address, "pci-dma") else {
+        return false;
+    };
+    let deadline = crate::sched::deadline_after_ms(5_000);
+    let Some((phys, flags)) = (loop {
+        let mut bytes = [0; 16];
+        if driver.space().copy_from_user(VA, &mut bytes).is_ok()
+            && bytes[..8] == SENTINEL.to_le_bytes()
+            && let Some((phys, flags)) = driver.space().translate(VA)
+            && bytes[8..] == phys.to_le_bytes()
+        {
+            break Some((phys, flags));
+        }
+        if driver.status().is_some() || crate::time::ticks() >= deadline {
+            break None;
+        }
+        crate::sched::sleep_ms(1);
+    }) else {
+        revoke_assignment(address);
+        return false;
+    };
+    let contiguous = driver.space().translate(VA + PAGE_SIZE)
+        .is_some_and(|(next, _)| next == phys + PAGE_SIZE);
+    let before = flags.user && flags.write && !flags.exec && flags.cache == mm::CacheMode::WriteBack
+        && contiguous && driver.space().object_charge().1.load(Ordering::Acquire) == 2;
+    let revoked = revoke_assignment(address);
+    let cut = driver.space().translate(VA).is_none() && driver.space().translate(VA + PAGE_SIZE).is_none();
+    let exited = driver.wait(5_000) == Some(crate::process::ExitStatus::Exited(0));
+    let deadline = crate::sched::deadline_after_ms(3_000);
+    let reclaimed = loop {
+        if !FUNCTIONS.lock().iter().any(|entry| entry.config == function.config && entry.assigned)
+            && page_state(phys) == PageState::Free && page_state(phys + PAGE_SIZE) == PageState::Free
+        {
+            break true;
+        }
+        if crate::time::ticks() >= deadline {
+            break false;
+        }
+        crate::sched::sleep_ms(1);
+    };
+    let uncharged = driver.space().object_charge().1.load(Ordering::Acquire) == 0;
+    crate::println!(
+        "TEST: pci_dma_user mapped={} revoked={} cut={} exited={} reclaimed={} uncharged={}",
+        before, revoked, cut, exited, reclaimed, uncharged
+    );
+    before && revoked && cut && exited && reclaimed && uncharged
 }
 
 #[cfg(feature = "selftest")]
@@ -2199,6 +2301,9 @@ pub fn test_device_grant() -> bool {
         return false;
     }
     if ok && !super::pci_dma::test_drop_records() {
+        return false;
+    }
+    if ok && !test_driver_dma_mapping(f, module) {
         return false;
     }
     if ok && !test_dma_reset_or_drain_timeout(f, false) {

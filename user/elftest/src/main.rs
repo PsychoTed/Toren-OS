@@ -20,6 +20,7 @@ const SYS_EXIT: u64 = 1;
 const SYS_DEBUG_WRITE: u64 = 3;
 const SYS_CAP_INFO: u64 = 13;
 const SYS_PCI_CONFIG_READ: u64 = 27;
+const SYS_PCI_DMA_ALLOC_MAP: u64 = 29;
 const SYS_PCI_MAP_MMIO: u64 = 28;
 const SYS_IPC_CALL: u64 = 15;
 const SYS_IPC_RECV: u64 = 16;
@@ -35,12 +36,14 @@ const SYS_INPUT_BIND: u64 = 25;
 const SYS_MEM_UNMAP: u64 = 5;
 const SYS_CAP_DERIVE: u64 = 10;
 const SYS_CAP_REVOKE: u64 = 11;
+const SYS_CAP_CLOSE: u64 = 12;
 const SYS_ABI_VERSION: u64 = 0;
 
 const RIGHT_READ: u64 = 1 << 0;
 const RIGHT_MAP: u64 = 1 << 3;
 const MAP_WRITE: u64 = 1;
 const USER_END: u64 = 0x0000_8000_0000_0000;
+const INVALID_HANDLE: u64 = 1;
 const INVALID_ARGUMENT: u64 = 5;
 const CAP_DENIED: u64 = 2;
 /// Where the shared buffer is mapped (client and server).
@@ -192,7 +195,11 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
                 // SAFETY: deliberately raise #UD in this test process.
                 unsafe { asm!("ud2", options(noreturn, nostack)) };
             }
-            pci_probe(u64::from(u32_at(e, 24)), args == b"pci-revoke");
+            let handle = u64::from(u32_at(e, 24));
+            if args == b"pci-dma" {
+                pci_dma_probe(handle);
+            }
+            pci_probe(handle, args == b"pci-revoke");
         }
         if &e[..len] == b"gui" {
             let (st, info) = syscall(SYS_CAP_INFO, u64::from(u32_at(e, 24)), 0, 0);
@@ -220,6 +227,57 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
         client(h)
     } else {
         fail(11, b"rights")
+    }
+}
+
+fn pci_dma_probe(handle: u64) -> ! {
+    const VA: u64 = 0x3100_0000;
+    const LENGTH: u64 = 8192;
+    let alloc = |addr, len, reserved| syscall6(SYS_PCI_DMA_ALLOC_MAP, handle, addr, len, reserved, 0, 0);
+    for (addr, len, reserved) in [(VA + 1, LENGTH, 0), (VA, 0, 0), (VA, 12_288, 0), (VA, LENGTH, 1)] {
+        if alloc(addr, len, reserved).0 != INVALID_ARGUMENT {
+            fail(75, b"invalid DMA allocation accepted");
+        }
+    }
+    let status = syscall6(SYS_PCI_DMA_ALLOC_MAP, 0, VA, LENGTH, 0, 0, 0).0;
+    if status != INVALID_HANDLE {
+        fail(75, b"DMA allocation without a grant");
+    }
+    let (status, memory) = syscall(SYS_MEM_CREATE, 1, 0, 0);
+    if status != 0
+        || syscall6(SYS_PCI_DMA_ALLOC_MAP, memory, VA, LENGTH, 0, 0, 0).0 != CAP_DENIED
+        || syscall(SYS_CAP_CLOSE, memory, 0, 0).0 != 0
+    {
+        fail(75, b"DMA accepted a normal memory capability");
+    }
+    let (status, address) = alloc(VA, LENGTH, 0);
+    if status != 0 || address % LENGTH != 0 || address > (1 << 32) - LENGTH {
+        fail(76, b"DMA address or allocation");
+    }
+    if alloc(VA, LENGTH, 0).0 != INVALID_ARGUMENT {
+        fail(76, b"overlapping DMA map accepted");
+    }
+    // SAFETY: the successful call mapped this writable, aligned range.
+    unsafe {
+        let first = core::ptr::without_provenance_mut::<u64>(VA as usize);
+        let last = core::ptr::without_provenance::<u64>((VA + LENGTH - 8) as usize);
+        if first.read_volatile() != 0 || last.read_volatile() != 0 {
+            fail(76, b"DMA backing was not zeroed");
+        }
+        first.add(1).write_volatile(address);
+        first.write_volatile(0x1234_5678_aabb_ccdd);
+    }
+    let start = syscall(7, 0, 0, 0).1;
+    loop {
+        match syscall(SYS_PCI_CONFIG_READ, handle, 0, 0).0 {
+            3 if alloc(VA, LENGTH, 0).0 == 3 => exit(0),
+            0 => {}
+            _ => fail(77, b"DMA after revoke"),
+        }
+        if syscall(7, 0, 0, 0).1.saturating_sub(start) > 5_000_000_000 {
+            fail(77, b"DMA grant was not revoked");
+        }
+        syscall(2, 0, 0, 0);
     }
 }
 
@@ -267,7 +325,7 @@ fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
             syscall(2, 0, 0, 0);
         }
     }
-    if syscall(SYS_CAP_INFO, handle, 0, 0) != (0, (5 << 40) | RIGHT_READ) {
+    if syscall(SYS_CAP_INFO, handle, 0, 0) != (0, (5 << 40) | RIGHT_READ | RIGHT_MAP) {
         fail(65, b"PCI grant kind and rights");
     }
     let (status, id) = syscall(SYS_PCI_CONFIG_READ, handle, 0, 0);

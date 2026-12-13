@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 15;
+pub const ABI_MINOR: u64 = 16;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -56,6 +56,8 @@ pub const SYS_ENDPOINT_BIND: u64 = 26;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_CONFIG_READ: u64 = 27;
 pub const SYS_PCI_MAP_MMIO: u64 = 28;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PCI_DMA_ALLOC_MAP: u64 = 29;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -112,6 +114,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_PCI_CONFIG_READ => pci_config_read(args[0], args[1]),
         #[cfg(target_arch = "x86_64")]
         SYS_PCI_MAP_MMIO => pci_map_mmio(args),
+        #[cfg(target_arch = "x86_64")]
+        SYS_PCI_DMA_ALLOC_MAP => pci_dma_alloc_map(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -671,5 +675,53 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
         Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => (NO_MEMORY, 0),
         Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => (CAP_REVOKED, 0),
         Err(MapThroughError::Map(MapObjectError::BadRange | MapObjectError::Overlap)) => (INVALID_ARGUMENT, 0),
+    }
+}
+
+/// Allocate one assignment-scoped direct DMA buffer and map it into the
+/// caller. The device address becomes visible only after pinning.
+#[cfg(target_arch = "x86_64")]
+fn pci_dma_alloc_map([handle, addr, len, reserved0, reserved1, reserved2]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{CapError, Object, rights};
+    use crate::mm::addrspace::MapObjectError;
+    use crate::mm::memobj::{MapThroughError, MemObject};
+
+    const MAX_DMA_PAGES: u64 = 256;
+    let Some((addr, pages)) = user_pages(addr, len, MAX_DMA_PAGES) else { return (INVALID_ARGUMENT, 0) };
+    if !pages.is_power_of_two() || reserved0 | reserved1 | reserved2 != 0 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    let mut pending = None;
+    let (node, object) = match process.caps().derive_mapping_with(handle, rights::MAP, |object| {
+        let Object::PciDevice(device) = object else { return Err(CapError::Denied) };
+        let staged = device.stage_dma(process.id, pages.trailing_zeros() as usize, process.space())?;
+        let memory = MemObject::pci_dma(staged.backing.clone()).ok_or(CapError::NoMemory)?;
+        pending = Some((device, staged));
+        Ok(Object::Memory(memory))
+    }) {
+        Ok((node, Object::Memory(object))) => (node, object),
+        Ok(_) => unreachable!("PCI DMA mapping constructor returns a memory object"),
+        Err(error) => return (crate::ipc::cap_code(error), 0),
+    };
+    let (device, staged) = pending.expect("PCI DMA mapping constructor staged a buffer");
+    match MemObject::map_through(
+        &object, node, process.space(), addr, true, process.id, None,
+        crate::process::MAX_PAGES_PER_PROCESS,
+    ) {
+        Ok(_) => {}
+        Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => return (NO_MEMORY, 0),
+        Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => return (CAP_REVOKED, 0),
+        Err(MapThroughError::Map(MapObjectError::BadRange | MapObjectError::Overlap)) => return (INVALID_ARGUMENT, 0),
+    }
+    match device.commit_dma(process.id, staged) {
+        Ok(address) => (OK, address),
+        Err((error, staged)) => {
+            object.node_gone(node);
+            crate::cap::close_mapping_node(node);
+            drop(staged);
+            (crate::ipc::cap_code(error), 0)
+        }
     }
 }
