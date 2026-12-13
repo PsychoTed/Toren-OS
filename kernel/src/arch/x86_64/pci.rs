@@ -284,44 +284,41 @@ enum DrainError {
     Timeout,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrainStatus {
-    Clear,
-    NotPcie,
-}
-
-const PCIE_DRAIN_NS: u64 = 100_000_000;
+const PCIE_DRAIN_WAIT_MS: [u64; 3] = [100, 200, 400];
 // Device Status occupies the high halfword of Device Control/Status.
 const PCIE_TRANSACTIONS_PENDING: u32 = 1 << (16 + 5);
 
-fn drain_transactions(
-    mut read: impl FnMut(usize) -> u32,
-    mut now: impl FnMut() -> u64,
-    mut poll: impl FnMut(),
-) -> Result<DrainStatus, DrainError> {
+fn drain_register(mut read: impl FnMut(usize) -> u32) -> Result<Option<usize>, DrainError> {
     let header = (read(0x0c) >> 16) as u8;
     let Some(cap) = conventional_capability(&mut read, header, 0x10)
         .map_err(|()| DrainError::ConfigUnavailable)?
     else {
-        return Ok(DrainStatus::NotPcie);
+        return Ok(None);
     };
     if cap > 0xf4 || (read(cap) >> 16) & 0xf == 0 {
         return Err(DrainError::ConfigUnavailable);
     }
-    let deadline = now().saturating_add(PCIE_DRAIN_NS);
-    loop {
-        let control_status = read(cap + 8);
-        if control_status == u32::MAX {
-            return Err(DrainError::ConfigUnavailable);
-        }
-        if control_status & PCIE_TRANSACTIONS_PENDING == 0 {
-            return Ok(DrainStatus::Clear);
-        }
-        if now() >= deadline {
-            return Err(DrainError::Timeout);
-        }
-        poll();
+    Ok(Some(cap + 8))
+}
+
+fn transactions_pending(status: u32) -> Result<bool, DrainError> {
+    if status == u32::MAX {
+        return Err(DrainError::ConfigUnavailable);
     }
+    Ok(status & PCIE_TRANSACTIONS_PENDING != 0)
+}
+
+fn wait_for_drain(
+    mut read_status: impl FnMut() -> u32,
+    mut sleep: impl FnMut(u64),
+) -> Result<(), DrainError> {
+    for delay in PCIE_DRAIN_WAIT_MS {
+        sleep(delay);
+        if !transactions_pending(read_status())? {
+            return Ok(());
+        }
+    }
+    Err(DrainError::Timeout)
 }
 
 fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
@@ -1150,18 +1147,34 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             );
             Some(Quarantine::Retirement)
         } else {
-            // The grant is still held. Device Status is read-only and
-            // polling also works when retirement began in a fault handler.
-            let drained = drain_transactions(
-                |reg| read_ecam(function.config, reg as u64),
-                super::monotonic_ns,
-                || {
-                    super::smp_poll();
-                    core::hint::spin_loop();
-                },
-            );
-            match drained {
-                Ok(DrainStatus::Clear | DrainStatus::NotPcie) => None,
+            let pending_register = drain_register(|reg| read_ecam(function.config, reg as u64))
+                .and_then(|register| match register {
+                    Some(reg) if transactions_pending(read_ecam(function.config, reg as u64))? => {
+                        Ok(Some(reg))
+                    }
+                    _ => Ok(None),
+                });
+            match pending_register {
+                Ok(None) => None,
+                Ok(Some(reg)) => {
+                    // Retirement can start in a fault handler. Sleep in a
+                    // kernel thread and keep the root until draining finishes.
+                    let config = function.config;
+                    if crate::sched::spawn("pci-drain", move || {
+                        let result = wait_for_drain(
+                            || read_ecam(config, reg as u64),
+                            crate::sched::sleep_ms,
+                        );
+                        finish_retire(table, root, config, result.err().map(|error| {
+                            crate::println!("PCI: config {:#x} transaction drain failed: {:?}", config, error);
+                            Quarantine::PcieDrain
+                        }));
+                    }).is_ok() {
+                        return true;
+                    }
+                    crate::println!("PCI: config {:#x} could not start transaction drain worker", config);
+                    Some(Quarantine::PcieDrain)
+                }
                 Err(error) => {
                     crate::println!(
                         "PCI: {:04x}:{:02x}:{:02x}.{} PCIe transaction drain failed: {:?}",
@@ -1171,14 +1184,20 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                 }
             }
         };
-        if let Some(reason) = quarantine {
-            if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
-                entry.quarantine = Some(reason);
-            }
+        finish_retire(table, root, function.config, quarantine);
+    } else {
+        let _ = table.close(root);
+    }
+    true
+}
+
+fn finish_retire(table: &crate::cap::Table, root: u32, config: u64, quarantine: Option<Quarantine>) {
+    if let Some(reason) = quarantine {
+        if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == config) {
+            entry.quarantine = Some(reason);
         }
     }
     let _ = table.close(root);
-    true
 }
 
 pub fn cancel_assignment(device: &Device, root: u32) {
@@ -1605,33 +1624,37 @@ fn test_msix_ranges() -> bool {
 fn test_pcie_drain() -> bool {
     use core::cell::Cell;
 
-    let run = |first: u8, capability: u32, status| {
-        let polls = Cell::new(0);
-        let result = drain_transactions(
-            |reg| match reg {
-                4 => 1 << 20,
-                0x0c => 0,
-                0x34 => u32::from(first),
-                0x40 | 0xf8 => capability,
-                0x48 => match status {
-                    0 if polls.get() >= 2 => 0,
-                    2 => u32::MAX,
-                    _ => PCIE_TRANSACTIONS_PENDING,
-                },
-                _ => panic!("read outside the test PCIe capability"),
+    let register = |first: u8, capability: u32| {
+        drain_register(|reg| match reg {
+            4 => 1 << 20,
+            0x0c => 0,
+            0x34 => u32::from(first),
+            0x40 | 0xf8 => capability,
+            _ => panic!("read outside the test PCIe capability"),
+        })
+    };
+    let run = |status| {
+        let elapsed = Cell::new(0);
+        let result = wait_for_drain(
+            || match status {
+                0 if elapsed.get() >= 700 => 0,
+                2 => u32::MAX,
+                _ => PCIE_TRANSACTIONS_PENDING,
             },
-            || polls.get() * (PCIE_DRAIN_NS / 4),
-            || polls.set(polls.get() + 1),
+            |ms| elapsed.set(elapsed.get() + ms),
         );
-        (result, polls.get())
+        (result, elapsed.get())
     };
     let pcie = 0x0002_0010; // PCIe v2, no next capability.
-    run(0x43, pcie, 0) == (Ok(DrainStatus::Clear), 2)
-        && run(0x40, pcie, 1) == (Err(DrainError::Timeout), 4)
-        && run(0x40, pcie, 2) == (Err(DrainError::ConfigUnavailable), 0)
-        && run(0xf8, pcie, 0) == (Err(DrainError::ConfigUnavailable), 0)
-        && run(0x40, pcie | 0x4000, 0) == (Err(DrainError::ConfigUnavailable), 0)
-        && run(0x40, 0x01, 0) == (Ok(DrainStatus::NotPcie), 0)
+    register(0x43, pcie) == Ok(Some(0x48))
+        && register(0xf8, pcie) == Err(DrainError::ConfigUnavailable)
+        && register(0x40, pcie | 0x4000) == Err(DrainError::ConfigUnavailable)
+        && register(0x40, 0x01) == Ok(None)
+        && transactions_pending(0) == Ok(false)
+        && transactions_pending(u32::MAX) == Err(DrainError::ConfigUnavailable)
+        && run(0) == (Ok(()), 700)
+        && run(1) == (Err(DrainError::Timeout), 700)
+        && run(2) == (Err(DrainError::ConfigUnavailable), 100)
 }
 
 #[cfg(feature = "selftest")]
