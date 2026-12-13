@@ -113,6 +113,7 @@ pub struct Process {
     /// Trådar som inte avslutats än. Processen är slut när status är satt
     /// och den här är 0.
     threads: AtomicU32,
+    exit_waiter: AtomicU64,
     /// The process's capabilities (0.5, ADR-0023). Closed when the last
     /// thread ends, not when the last `Arc` goes (the shell may hold one).
     caps: crate::cap::Table,
@@ -176,6 +177,17 @@ impl Process {
         }
     }
 
+    /// Wait for teardown in the session supervisor without polling.
+    pub(crate) fn wait_for_exit(&self) -> ExitStatus {
+        self.exit_waiter.store(crate::sched::current_id(), Ordering::SeqCst);
+        loop {
+            if self.threads.load(Ordering::SeqCst) == 0 {
+                return self.status().expect("a reaped process has an exit status");
+            }
+            crate::sched::block(u64::MAX);
+        }
+    }
+
     /// En tråd lämnar processen (se `leave_thread`, DOS-030). Sant om det
     /// var den sista.
     fn leave(&self) -> bool {
@@ -191,14 +203,21 @@ impl Process {
                 // Callers waiting for this process's replies get PEER_DEAD.
                 self.ipc.fail_all();
                 self.caps.close_all();
-                // The screen goes back to the console if it was ours.
-                crate::display::process_gone(self.id);
+                crate::display::process_gone(self.id, self.status() == Some(ExitStatus::Exited(2)));
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
             // hellre än att räkna runt.
             let next = n.checked_sub(1).expect("process: thread counter already 0");
-            match self.threads.compare_exchange(n, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return n == 1,
+            match self.threads.compare_exchange(n, next, Ordering::SeqCst, Ordering::Acquire) {
+                Ok(_) => {
+                    if n == 1 {
+                        let waiter = self.exit_waiter.load(Ordering::SeqCst);
+                        if waiter != 0 {
+                            crate::sched::wake(waiter);
+                        }
+                    }
+                    return n == 1;
+                }
                 Err(now) => n = now,
             }
         }
@@ -387,7 +406,7 @@ pub fn spawn_with(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), caps, ipc: crate::ipc::Pending::new() });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new() });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

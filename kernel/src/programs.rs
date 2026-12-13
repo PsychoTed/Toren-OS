@@ -316,13 +316,14 @@ pub const INPUT_CAP: &str = "input";
 /// Start `target` (a module) with `args` and the screen (`display`): the
 /// console pauses until the program ends.
 pub fn start_display(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
-    start_display_with(target, args, &[])
+    let Target::Module(module) = target else { return Err(StartError::NotModule) };
+    let claim = crate::display::claim().map_err(StartError::Display)?;
+    launch_display(module, args, claim, &[])
 }
 
-/// `start_display` with more capabilities for the program (`session`).
-fn start_display_with(target: Target, args: &str, extra: &[Grant]) -> Result<Arc<Process>, StartError> {
-    let Target::Module(m) = target else { return Err(StartError::NotModule) };
-    let c = crate::display::claim().map_err(StartError::Display)?;
+fn launch_display(
+    module: &'static Module, args: &str, c: crate::display::Claimed, extra: &[Grant],
+) -> Result<Arc<Process>, StartError> {
     let (Ok(screen), Ok(input)) = (c.table.object(c.screen, 0), c.table.object(c.input, 0)) else {
         crate::display::abandon();
         return Err(StartError::NoMemory);
@@ -335,7 +336,7 @@ fn start_display_with(target: Target, args: &str, extra: &[Grant]) -> Result<Arc
     grants.push(Grant { name: DISPLAY_CAP, object: screen, rights: crate::display::GRANT_RIGHTS, under: Some((c.table, c.screen)) });
     grants.push(Grant { name: INPUT_CAP, object: input, rights: crate::display::INPUT_RIGHTS, under: Some((c.table, c.input)) });
     grants.extend(extra.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under }));
-    let r = start_module(m, args, &grants);
+    let r = start_module(module, args, &grants);
     if r.is_err() {
         crate::display::abandon();
     }
@@ -349,54 +350,147 @@ pub const SESSION_CLIENT_CAPS: [&str; SESSION_MAX_CLIENTS] = ["client1", "client
 /// The client's name for its endpoint to the compositor.
 pub const SESSION_GUI_CAP: &str = "gui";
 
-/// `session`: start `compositor` with the screen, the input and one new
-/// endpoint per client (`client1`... with `RECEIVE`), then each client
-/// with its endpoint (`gui`, `SEND` and `GRANT`). One endpoint per client,
-/// so the compositor knows who called without trusting the message. The
-/// clients are started even if one fails; the first error is returned
-/// with the processes that did start.
+const SESSION_RECONNECT_CAP: &str = "gui-reconnect";
+
+/// Start a compositor and its clients, with a private recovery channel per client.
 pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
     use crate::cap::{Endpoint, Table, rights};
+    let Target::Module(module) = compositor else { return Err(StartError::NotModule) };
     if clients.is_empty() || clients.len() > SESSION_MAX_CLIENTS {
         return Err(StartError::TooLong);
     }
     if clients.iter().any(|c| !matches!(c, Target::Module(_))) {
         return Err(StartError::NotModule);
     }
-    let mut eps = Vec::new();
-    eps.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
-    // The kernel holds a sender on each endpoint while the processes start,
-    // so a receiver never sees "no senders" before its client exists.
     let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
-    for _ in clients {
-        let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
-        holder.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
-        eps.push(ep);
-    }
+    let mut links = Vec::new();
     let mut extra = Vec::new();
-    extra.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
-    for (k, ep) in eps.iter().enumerate() {
-        extra.push(Grant { name: SESSION_CLIENT_CAPS[k], object: Object::Endpoint(ep.clone()), rights: rights::RECEIVE, under: None });
-    }
-    let comp = start_display_with(compositor, "", &extra)?;
     let mut started = Vec::new();
+    links.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
+    extra.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
     started.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
+    for index in 0..clients.len() {
+        let gui = Endpoint::create().ok_or(StartError::NoMemory)?;
+        let reconnect = Endpoint::create().ok_or(StartError::NoMemory)?;
+        // Keep the compositor endpoint live until its client has started.
+        let sender = holder.insert_root(Object::Endpoint(gui.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
+        let receiver = holder.insert_root(Object::Endpoint(reconnect.clone()), rights::RECEIVE, 0).map_err(|_| StartError::NoMemory)?;
+        extra.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(gui.clone()), rights: rights::RECEIVE, under: None });
+        links.push((gui, reconnect, sender, receiver));
+    }
+    let claim = crate::display::claim_session().map_err(StartError::Display)?;
+    let comp = launch_display(module, "", claim, &extra)?;
     let mut first_err = None;
-    for (client, ep) in clients.iter().zip(&eps) {
-        let Target::Module(m) = *client else { continue };
-        let g = [Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(ep.clone()), rights: rights::SEND | rights::GRANT, under: None }];
-        match start_module(m, "", &g) {
-            Ok(p) => started.push(p),
+    let mut receivers = [None; SESSION_MAX_CLIENTS];
+    for (index, (client, (gui, reconnect, sender, receiver))) in clients.iter().zip(links).enumerate() {
+        let Target::Module(m) = *client else { unreachable!() };
+        let grants = [
+            Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None },
+            Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None },
+        ];
+        match start_module(m, "", &grants) {
+            Ok(p) => {
+                started.push(p);
+                receivers[index] = Some(receiver);
+            }
             Err(e) => {
                 first_err.get_or_insert(e);
+                let _ = holder.close(receiver);
             }
         }
+        let _ = holder.close(sender);
     }
-    drop(holder);
+    let original = comp.clone();
+    if let Err(err) = crate::sched::spawn("session-restart", move || {
+        original.wait_for_exit();
+        if let Some(claim) = crate::display::take_restart(original.id) {
+            drop(original);
+            if let Err(err) = restart_session(module, claim, &holder, &receivers) {
+                crate::println!("Session restart failed: {:?}", err);
+            }
+        }
+    }) {
+        crate::display::cancel_restart(comp.id);
+        return Err(StartError::Spawn(SpawnError::Thread(err)));
+    }
     match first_err {
         None => Ok((comp, started)),
         Some(e) => Err(e),
     }
+}
+
+fn restart_session(
+    module: &'static Module,
+    claim: crate::display::Claimed,
+    holder: &crate::cap::Table,
+    receivers: &[Option<u32>; SESSION_MAX_CLIENTS],
+) -> Result<(), StartError> {
+    use crate::cap::{Endpoint, rights};
+    use crate::ipc::{self, Deadline, Pending};
+
+    let prepare = || {
+        let mut grants = Vec::new();
+        grants.try_reserve_exact(receivers.len()).map_err(|_| StartError::NoMemory)?;
+        let mut senders = [None; SESSION_MAX_CLIENTS];
+        for (index, receiver) in receivers.iter().enumerate() {
+            if receiver.is_none() {
+                continue;
+            }
+            let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
+            senders[index] = Some(holder.insert_root(Object::Endpoint(ep.clone()),
+                rights::SEND | rights::GRANT, 0).map_err(|_| StartError::NoMemory)?);
+            grants.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(ep), rights: rights::RECEIVE, under: None });
+        }
+        Ok((grants, senders))
+    };
+    let (grants, senders) = match prepare() {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            crate::display::abandon();
+            return Err(err);
+        }
+    };
+    let replacement = launch_display(module, "", claim, &grants)?;
+    crate::println!("Session restarted compositor {}", replacement.id);
+    let pending = Pending::new();
+    // One deadline for the whole session, so unresponsive clients cannot
+    // retain capabilities indefinitely or extend the recovery per client.
+    let deadline = crate::arch::monotonic_ns().saturating_add(5_000_000_000);
+    for (&receiver, sender) in receivers.iter().zip(senders) {
+        let (Some(receiver), Some(sender)) = (receiver, sender) else { continue };
+        if let Ok(request) = ipc::recv(holder, &pending, receiver, 0, Deadline::from_ns(deadline), &|| replacement.status().is_some()) {
+            for &handle in &request.handles[..request.count] {
+                let _ = holder.close(handle);
+            }
+            if request.count != 0 || replacement.status().is_some()
+                || ipc::reply_with_kernel_grant(holder, &pending, request.token, sender).is_err()
+            {
+                ipc::abort(&pending, request.token);
+            }
+        }
+        let _ = holder.close(sender);
+        let _ = holder.close(receiver);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "selftest")]
+pub(crate) fn test_failed_restart(target: Target) -> bool {
+    use crate::display;
+    let Target::Module(module) = target else { return false };
+    if display::claim_session().is_err() {
+        return false;
+    }
+    const ORIGINAL: u64 = 4242;
+    display::bind(ORIGINAL);
+    display::process_gone(ORIGINAL, true);
+    let reserved = display::claim().err() == Some(display::ClaimError::Busy)
+        && display::take_restart(ORIGINAL + 1).is_none();
+    let Some(claim) = display::take_restart(ORIGINAL) else { return false };
+    // Exercise the real launcher error path with an oversized startup block.
+    let args = ["0123456789"; 420].concat();
+    let failed = matches!(launch_display(module, &args, claim, &[]), Err(StartError::TooLong));
+    reserved && failed && display::holder() == 0 && !crate::console::paused()
 }
 
 /// Self-test: every built-in program starts as its own process, is listed

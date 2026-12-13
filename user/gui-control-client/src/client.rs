@@ -6,8 +6,8 @@ mod pixels;
 mod target {
     use super::pixels::{DAMAGE, PAGES, Pixels};
     use libtoren::{
-        Deadline, Endpoint, Error, Message, Notification, clock_get, debug_write, flags,
-        mem_create, rights, startup::Startup,
+        Deadline, Endpoint, Error, Message, Notification, OwnedHandle, clock_get, debug_write,
+        flags, mem_create, rights, startup::Startup,
     };
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, MAX_ENCODED, Rejection,
@@ -28,11 +28,38 @@ mod target {
                 check(Endpoint(handle), session.is_some())
             })
             .and_then(|()| {
-                if session.is_some() {
-                    wait_idle()
-                } else {
-                    Ok(())
+                if cfg!(feature = "test-budget") && session.is_some() {
+                    return wait_idle();
                 }
+                let Some(recovery) = start.capability("gui-reconnect") else {
+                    return if session.is_some() {
+                        wait_idle()
+                    } else {
+                        Ok(())
+                    };
+                };
+                if let Some(new_endpoint) = wait_for_reconnect(Endpoint(recovery))? {
+                    if let Some(old) = session {
+                        let mut bytes = [];
+                        let mut probe =
+                            Message::new(&mut bytes).map_err(|_| "old endpoint descriptor")?;
+                        if Endpoint(old).call(&mut probe, Deadline::Now) != Err(Error::PeerDead) {
+                            return Err("retired endpoint still reachable");
+                        }
+                        old.close().map_err(|_| "close retired endpoint")?;
+                    }
+                    let info = new_endpoint
+                        .handle()
+                        .info()
+                        .map_err(|_| "reconnect capability info")?;
+                    if info.rights != rights::SEND | rights::GRANT || info.flags != 0 {
+                        return Err("unexpected reconnect capability rights");
+                    }
+                    check(Endpoint(new_endpoint.handle()), true)?;
+                    let _ = debug_write("gui-control: reconnected\n");
+                    wait_idle()?;
+                }
+                Ok(())
             });
         match result {
             Ok(()) => {
@@ -44,6 +71,27 @@ mod target {
                 let _ = debug_write(check);
                 let _ = debug_write("\n");
                 1
+            }
+        }
+    }
+
+    fn wait_for_reconnect(recovery: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {
+        let mut bytes = [];
+        let mut message = Message::new(&mut bytes).map_err(|_| "reconnect descriptor")?;
+        let deadline = clock_get()
+            .map_err(|_| "reconnect clock")?
+            .saturating_add(5_000_000_000);
+        let _ = debug_write("gui-control: idle\n");
+        match recovery.call(&mut message, Deadline::At(deadline)) {
+            Err(Error::PeerDead | Error::TimedOut) => Ok(None),
+            Err(_) => Err("reconnect call"),
+            Ok(()) => {
+                let mut caps = message.caps().map(OwnedHandle::from_received);
+                let endpoint = caps.next().ok_or("missing reconnect endpoint")?;
+                if caps.next().is_some() || !message.bytes().is_empty() {
+                    return Err("invalid reconnect reply");
+                }
+                Ok(Some(endpoint))
             }
         }
     }

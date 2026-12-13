@@ -139,6 +139,8 @@ def check_guest(args, idle, monitor, input_failure):
         second_sample_sent = False
         input_after = None
         recovery_after = None
+        retry_failed = False
+        recovery_key_sent = False
         sak_requested = False
         overflow_requested = False
         def send(command):
@@ -220,17 +222,28 @@ def check_guest(args, idle, monitor, input_failure):
                     after_input = transcript[input_after:]
                     if b"gui-control-server: input unbind failed" in after_input:
                         raise ValueError("the live input source could not be unbound")
-                    if (recovery_after is None
-                            and b"gui-control-server: input failure (exit 2)" in after_input
+                    if (not retry_failed and b"Session restarted compositor " in after_input
+                            and after_input.count(b"gui-control: reconnected") == 2):
+                        check_windows(monitor, [3, 19])
+                        retry_failed = True
+                        inject_key(monitor, "f12")
+                    if (recovery_after is None and retry_failed
+                            and after_input.count(b"gui-control-server: input failure (exit 2)") == 2
+                            and after_input.count(b"Session restarted compositor ") == 1
                             and (input_failure or (overflow_requested
                                 and b"gui-control-server: input overflow; keys released" in after_input))
                             and transcript.count(b"gui-control: OK") == 2):
                         recovery_after = len(transcript)
                         send(b"display elftest")
-                    if recovery_after is not None and re.search(
-                            rb"Started process [0-9]+ \(elftest\)", transcript[recovery_after:]):
-                        print("Input failure: compositor exited and a new process claimed the display")
-                        return True
+                    if recovery_after is not None:
+                        recovery = transcript[recovery_after:]
+                        if not recovery_key_sent and re.search(
+                                rb"Started process [0-9]+ \(elftest\)", recovery):
+                            recovery_key_sent = True
+                            inject_key(monitor, "a")
+                        if recovery_key_sent and b"elftest: display OK" in recovery:
+                            print("Both clients reconnected; the console recovered display and input")
+                            return True
                 if (sent and transcript.count(b"gui-control: OK") == (2 if idle else 1)
                         and b"gui-control-server: peer closed" in transcript):
                     if not args.test_budget and b"test buffer budget=" in transcript:

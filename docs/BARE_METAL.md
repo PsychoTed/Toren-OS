@@ -28,19 +28,17 @@ Track the device ABI separately from the driver implementation.
 
 ## Compositor recovery
 
-The current session starts one compositor and one endpoint per client.
-Process exit revokes the display and input grants and returns the screen
-to the console. A conforming supervisor needs to retain an exclusive
-session reservation across instance restarts, detach the old mappings and
-input binding, and grant fresh capabilities only to the same compositor
-image it launched. Exit status 2 requests restart. Ordinary exit,
-runtime error and unrelated processes do not acquire that privilege.
+The session launcher reserves display and input for one compositor restart.
+On exit status 2 it revokes old grants and resets input while retaining the
+reservation. It starts the same module with fresh grants and transfers a
+new GUI endpoint to each reconnecting client on its private `gui-reconnect`
+channel. A second failure or a failed launch returns display and input to
+the console. Ordinary process exit returns them directly.
 
-Before enabling automatic restart, verify that existing clients receive
-peer loss, can reconnect, and cannot submit work against a retired
-session. Exercise failed restart as well as successful restart so the
-screen returns to the console if recovery fails. The policy belongs with
-the session launcher and follows [ADR-0020](adr/0020-surface-contract-lifecycle-and-recovery.md).
+The QEMU test checks that two clients reconnect and repaint after restart,
+then forces the replacement to fail and checks that another process can
+claim the display. The kernel self-test exercises reservation ownership
+and a rejected replacement launch.
 
 Secure attention input follows [ADR-0025](adr/0025-secure-attention-key-and-display-path.md)
 with the initial detector inside the compositor. Measure physical mouse queue occupancy
