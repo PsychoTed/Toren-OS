@@ -69,6 +69,7 @@ const NO_EVENT: Event = Event { kind: 0, code: 0, value: 0, time_ms: 0 };
 
 struct Inner {
     events: [Event; QUEUE_EVENTS],
+    active: bool,
     head: usize,
     len: usize,
     /// Events dropped since the last read (reported as `KIND_OVERFLOW`).
@@ -99,6 +100,7 @@ impl InputQueue {
                 core::ptr::addr_of_mut!((*p).id).write(NEXT_ID.fetch_add(1, Ordering::Relaxed));
                 core::ptr::addr_of_mut!((*p).inner).write(Mutex::new(Inner {
                     events: [NO_EVENT; QUEUE_EVENTS],
+                    active: true,
                     head: 0,
                     len: 0,
                     lost: 0,
@@ -150,11 +152,12 @@ impl InputQueue {
         }
     }
 
-    /// Forget every event, the binding and the decoder state (the screen
-    /// changed owner).
-    pub fn reset(&self) {
+    /// Set whether device bytes are accepted, clearing the queue, binding
+    /// and decoder state atomically at the ownership boundary.
+    pub fn reset(&self, active: bool) {
         let old = {
             let mut q = self.inner.lock();
+            q.active = active;
             q.head = 0;
             q.len = 0;
             q.lost = 0;
@@ -178,6 +181,9 @@ impl InputQueue {
     pub fn feed_key(&self, code: u8) {
         let raise = {
             let mut q = self.inner.lock();
+            if !q.active {
+                return;
+            }
             if code == 0xE0 {
                 q.extended = true;
                 return;
@@ -195,6 +201,9 @@ impl InputQueue {
     pub fn feed_mouse(&self, byte: u8) {
         let raise = {
             let mut q = self.inner.lock();
+            if !q.active {
+                return;
+            }
             // The first byte always has bit 3 set: resynchronise on it.
             if q.have == 0 && byte & 0x08 == 0 {
                 return;
@@ -268,12 +277,29 @@ impl Inner {
     }
 }
 
+// Keep the raw rings single-consumer when the display changes owner on
+// another CPU while the shell is pumping input.
+static ROUTING: Mutex<()> = Mutex::new(());
+
+pub(crate) fn activate_display(queue: &InputQueue) {
+    let _routing = ROUTING.lock();
+    // Two PS/2 rings of 256 bytes each. Bound work even if input keeps
+    // arriving while the owner changes.
+    for _ in 0..512 {
+        if crate::arch::raw_input().is_none() {
+            break;
+        }
+    }
+    queue.reset(true);
+}
+
 /// The next console key. Drains the keyboard and mouse bytes first: to the
 /// screen owner's queue if a program owns the screen, else keys to the
 /// console (mouse bytes are dropped). The serial console always goes to
 /// the shell.
 pub fn poll_console() -> Option<crate::arch::Key> {
     use crate::arch::RawInput;
+    let _routing = ROUTING.lock();
     while let Some(raw) = crate::arch::raw_input() {
         let owner = crate::display::input_owner();
         match (raw, owner) {
@@ -354,7 +380,7 @@ pub fn test_input() -> bool {
             q.feed_key(0x1E);
         }
         check("overflow", q.read(&mut out[..1]) == 1 && ev(&out, 0) == (KIND_OVERFLOW, 0, 5) && q.pending() == QUEUE_EVENTS);
-        q.reset();
+        q.reset(true);
         check("reset", q.pending() == 0 && q.read(&mut out) == 0);
         // Unbound: no raise.
         let _ = n.take_bits();

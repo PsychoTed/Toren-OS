@@ -30,15 +30,22 @@ Track the device ABI separately from the driver implementation.
 
 The session launcher reserves display and input for one compositor restart.
 On exit status 2 it revokes old grants and resets input while retaining the
-reservation. It starts the same module with fresh grants and transfers a
+reservation. Input arriving during the gap is discarded. It starts the same module with fresh grants and transfers a
 new GUI endpoint to each reconnecting client on its private `gui-reconnect`
-channel. A second failure or a failed launch returns display and input to
+channel. The five-second reconnect window begins when the supervisor observes
+the original compositor exit. A second failure or a failed launch returns display and input to
 the console. Ordinary process exit returns them directly.
 
 The QEMU test checks that two clients reconnect and repaint after restart,
-then forces the replacement to fail and checks that another process can
-claim the display. The kernel self-test exercises reservation ownership
-and a rejected replacement launch.
+including after more than five idle seconds. It checks the trusted view
+on the replacement before forcing another input failure and verifies
+that another process can claim the display. The kernel self-test also
+checks discarded gap input and a rejected replacement launch.
+
+Move this temporary kernel supervisor to user mode alongside the independent
+input guard. The guard signals the supervisor, which owns the session
+reservation and coordinates recovery.
+
 
 Secure attention input follows [ADR-0025](adr/0025-secure-attention-key-and-display-path.md)
 with the initial detector inside the compositor. Measure physical mouse queue occupancy
