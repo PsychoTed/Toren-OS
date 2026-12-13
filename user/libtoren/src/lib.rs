@@ -192,6 +192,11 @@ pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
 
 /// Bind the input stream to a notification bitmask (ABI 0.10).
 /// Passing None clears its binding.
+/// Read an aligned dword from a PCI device assigned by the launcher.
+pub fn pci_config_read(device: Handle, offset: u16) -> Result<u32, Error> {
+    call(27, [device.raw().into(), offset.into(), 0, 0, 0, 0]).map(|value| value as u32)
+}
+
 pub fn input_bind(handle: Handle, binding: Option<(Notification, u64)>) -> Result<(), Error> {
     let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
     call(25, [handle.raw().into(), notify, bits, 0, 0, 0]).map(|_| ())

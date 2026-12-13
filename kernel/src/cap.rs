@@ -96,6 +96,8 @@ pub enum Kind {
     Notification = 2,
     Memory = 3,
     Input = 4,
+    #[cfg(target_arch = "x86_64")]
+    PciDevice = 5,
 }
 
 impl Kind {
@@ -106,6 +108,8 @@ impl Kind {
             Kind::Notification => "notification",
             Kind::Memory => "memory",
             Kind::Input => "input",
+            #[cfg(target_arch = "x86_64")]
+            Kind::PciDevice => "pci-device",
         }
     }
 }
@@ -198,6 +202,8 @@ pub enum Object {
     Notification(TryArc<crate::ipc::Notification>),
     Memory(TryArc<crate::mm::memobj::MemObject>),
     Input(TryArc<crate::input::InputQueue>),
+    #[cfg(target_arch = "x86_64")]
+    PciDevice(TryArc<crate::arch::pci::Device>),
 }
 
 impl Object {
@@ -207,6 +213,8 @@ impl Object {
             Object::Notification(_) => Kind::Notification,
             Object::Memory(_) => Kind::Memory,
             Object::Input(_) => Kind::Input,
+            #[cfg(target_arch = "x86_64")]
+            Object::PciDevice(_) => Kind::PciDevice,
         }
     }
 
@@ -218,6 +226,8 @@ impl Object {
             Object::Notification(n) => n.id,
             Object::Memory(m) => m.id,
             Object::Input(q) => q.id,
+            #[cfg(target_arch = "x86_64")]
+            Object::PciDevice(d) => d.id(),
         }
     }
 }
@@ -357,6 +367,8 @@ impl Arena {
             Some(Object::Endpoint(e)) => e.holder_added(node.rights),
             Some(Object::Notification(n)) => n.holder_added(node.rights),
             Some(Object::Memory(_) | Object::Input(_)) | None => {}
+            #[cfg(target_arch = "x86_64")]
+            Some(Object::PciDevice(_)) => {}
         }
         let generation = self.node_mut(i).generation;
         *self.node_mut(i) = Node { generation, ..node };
@@ -458,6 +470,8 @@ impl Drop for Freed {
             Some(Object::Notification(n)) => n.holder_gone(self.rights),
             Some(Object::Memory(m)) => m.node_gone(MappingNode { node: self.node, generation: self.generation }),
             Some(Object::Input(_)) | None => {}
+            #[cfg(target_arch = "x86_64")]
+            Some(Object::PciDevice(_)) => {}
         }
     }
 }
@@ -1167,6 +1181,8 @@ fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
         Object::Notification(_) | Object::Memory(_) | Object::Input(_) => None,
+        #[cfg(target_arch = "x86_64")]
+        Object::PciDevice(_) => None,
     }
 }
 

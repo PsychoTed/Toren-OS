@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 12;
+pub const ABI_MINOR: u64 = 13;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -53,6 +53,8 @@ pub const SYS_DISPLAY_INFO: u64 = 23;
 pub const SYS_INPUT_READ: u64 = 24;
 pub const SYS_INPUT_BIND: u64 = 25;
 pub const SYS_ENDPOINT_BIND: u64 = 26;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PCI_CONFIG_READ: u64 = 27;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -105,6 +107,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_INPUT_READ => input_read(args[0], args[1], args[2]),
         SYS_INPUT_BIND => input_bind(args[0], args[1], args[2]),
         SYS_ENDPOINT_BIND => endpoint_bind(args[0], args[1], args[2]),
+        #[cfg(target_arch = "x86_64")]
+        SYS_PCI_CONFIG_READ => pci_config_read(args[0], args[1]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -615,4 +619,20 @@ fn mem_unmap(addr: u64, len: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     // One TLB shootdown per batch, not per page (DOS-037).
     (OK, p.space().unmap_range(addr, pages))
+}
+
+
+#[cfg(target_arch = "x86_64")]
+fn pci_config_read(handle: u64, offset: u64) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    match process.caps().object(handle, rights::READ) {
+        Ok(Object::PciDevice(device)) => match device.read_config(offset) {
+            Some(value) => (OK, u64::from(value)),
+            None => (INVALID_ARGUMENT, 0),
+        },
+        Ok(_) => (CAP_DENIED, 0),
+        Err(error) => (crate::ipc::cap_code(error), 0),
+    }
 }

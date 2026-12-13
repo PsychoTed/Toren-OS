@@ -58,6 +58,8 @@ const CASE_BOOT: u8 = 253;
 const CASE_TIMER_FAILURE: u8 = 247;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_AMD_RSB_FILL: u8 = 246;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_PCI_DEVICE: u8 = 245;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -96,6 +98,8 @@ pub fn set(value: &str) {
         "parked" => CASE_PARKED,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "pci_device" => CASE_PCI_DEVICE,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
@@ -210,6 +214,12 @@ pub fn run() -> ! {
         };
         line(format_args!("amd_rsb_fill pass mode={mode}"));
         exit(true);
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_PCI_DEVICE {
+        let ok = arch::pci::test_device_grant();
+        line(format_args!("pci_device {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
     }
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;

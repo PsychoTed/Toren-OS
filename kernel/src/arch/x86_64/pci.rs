@@ -1,6 +1,6 @@
 //! Read-only PCI enumeration through ACPI MCFG and PCIe ECAM.
 
-use crate::mm::{self, MapFlags};
+use crate::mm::{self, MapFlags, PAGE_SIZE, tryarc::TryArc};
 use crate::sync::Mutex;
 use alloc::vec::Vec;
 
@@ -96,6 +96,8 @@ pub struct Function {
     pub product: u16,
     /// Class, subclass and programming interface, packed most significant first.
     pub class: u32,
+    config: u64,
+    assigned: bool,
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
@@ -112,6 +114,41 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
     }) {
         return None;
     }
+    scan_with(region, found, |bus| {
+        let base = region.bus_base(bus);
+        let config = mm::map_phys(
+            base,
+            BUS_BYTES,
+            MapFlags {
+                write: false,
+                ..MapFlags::MMIO
+            },
+        )
+        .ok()?;
+        // map_phys permits a read-only request to reuse a writable mapping.
+        // ECAM imposes the stronger rule for every page, including aliases
+        // inside the physical direct map.
+        for offset in (0..BUS_BYTES).step_by(PAGE_SIZE as usize) {
+            if crate::arch::paging::mapping(base + offset + mm::hhdm_offset())
+                .is_none_or(|(_, flags)| flags.write)
+            {
+                return None;
+            }
+        }
+        Some(move |device: u8, function: u8, reg: usize| {
+            let offset = usize::from(device) * (1 << 15) + usize::from(function) * (1 << 12);
+            // SAFETY: the ECAM bus is mapped read-only and uncached. The
+            // scanner supplies aligned offsets within the selected function.
+            u32::from_le(unsafe { config.add(offset + reg).cast::<u32>().read_volatile() })
+        })
+    })
+}
+
+fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
+    region: Region,
+    found: &mut Vec<Function>,
+    mut open: impl FnMut(u8) -> Option<R>,
+) -> Option<()> {
     let mut pending = [0; 256];
     let mut seen = [false; 256];
     let mut count = 1;
@@ -121,36 +158,22 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
     while index < count {
         let bus = pending[index];
         index += 1;
-        let config = mm::map_phys(
-            region.bus_base(bus),
-            BUS_BYTES,
-            MapFlags {
-                write: false,
-                ..MapFlags::MMIO
-            },
-        )
-        .ok()?;
+        let mut read = open(bus)?;
         for device in 0..32u8 {
             let mut last_function = 0;
             for function in 0..8u8 {
                 if function > last_function {
                     break;
                 }
-                let offset = usize::from(device) * (1 << 15) + usize::from(function) * (1 << 12);
-                let read = |reg| {
-                    // SAFETY: the ECAM bus is mapped uncached. These aligned
-                    // dword reads stay inside the selected 4 KiB function.
-                    u32::from_le(unsafe { config.add(offset + reg).cast::<u32>().read_volatile() })
-                };
-                let id = read(0);
+                let id = read(device, function, 0);
                 if id as u16 == u16::MAX {
                     continue;
                 }
-                let header = (read(0x0c) >> 16) as u8;
+                let header = (read(device, function, 0x0c) >> 16) as u8;
                 if function == 0 && header & 0x80 != 0 {
                     last_function = 7;
                 }
-                let class = read(8) >> 8;
+                let class = read(device, function, 8) >> 8;
                 if found.len() == MAX_FUNCTIONS {
                     return None;
                 }
@@ -163,9 +186,13 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
                     vendor: id as u16,
                     product: (id >> 16) as u16,
                     class,
+                    config: region.bus_base(bus)
+                        + (u64::from(device) << 15)
+                        + (u64::from(function) << 12),
+                    assigned: false,
                 });
                 if header & 0x7f == 1 && class >> 8 == 0x0604 {
-                    let numbers = read(0x18);
+                    let numbers = read(device, function, 0x18);
                     let secondary = (numbers >> 8) as u8;
                     let subordinate = (numbers >> 16) as u8;
                     if numbers as u8 == bus
@@ -206,6 +233,74 @@ pub fn init(mcfg: Mcfg) {
         complete
     );
     *FUNCTIONS.lock() = found;
+}
+
+/// Keep the entire firmware-advertised ECAM aperture out of writable
+/// physical mappings, including buses the scanner did not visit.
+pub(crate) fn ecam_overlaps(start: u64, end: u64) -> bool {
+    let mcfg = crate::acpi::info().mcfg;
+    mcfg.regions[..mcfg.count].iter().any(|region| {
+        let (base, limit) = region.extent();
+        start < limit && base < end
+    })
+}
+
+/// Exclusive owner of an enumerated function. Retained by every derived
+/// capability and by any operation holding an object reference.
+pub struct Device {
+    index: usize,
+    config: u64,
+}
+
+impl Device {
+    pub fn id(&self) -> u64 {
+        self.index as u64 + 1
+    }
+
+    pub fn read_config(&self, offset: u64) -> Option<u32> {
+        if offset >= PAGE_SIZE || offset % 4 != 0 {
+            return None;
+        }
+        let address = self.config + mm::hhdm_offset() + offset;
+        // SAFETY: scan validated and mapped this entire function page
+        // read-only and uncached. The offset is aligned and fits a dword.
+        Some(u32::from_le(unsafe {
+            core::ptr::without_provenance::<u32>(address as usize).read_volatile()
+        }))
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        FUNCTIONS.lock()[self.index].assigned = false;
+    }
+}
+
+#[derive(Debug)]
+pub enum ClaimError {
+    NotFound,
+    Busy,
+    NoMemory,
+}
+
+pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
+    let device = {
+        let mut functions = FUNCTIONS.lock();
+        let (index, function) = functions
+            .iter_mut()
+            .enumerate()
+            .find(|(_, f)| (f.segment, f.bus, f.device, f.function) == address)
+            .ok_or(ClaimError::NotFound)?;
+        if function.assigned {
+            return Err(ClaimError::Busy);
+        }
+        function.assigned = true;
+        Device {
+            index,
+            config: function.config,
+        }
+    };
+    TryArc::new(device).map_err(|_| ClaimError::NoMemory)
 }
 
 /// Print the snapshot without touching configuration space.
@@ -249,4 +344,93 @@ pub fn test_mcfg() -> bool {
     table[44..60].copy_from_slice(&entry(u64::MAX & !(BUS_BYTES - 1), 0, 0, 2));
     let overflow = parse_mcfg(&table[..60]).is_none();
     correct && truncated && physical_alias && duplicate_bus && reversed && overflow
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_scan() -> bool {
+    let region = Region {
+        base: 0x8000_0000,
+        segment: 0,
+        first_bus: 2,
+        last_bus: 4,
+    };
+    let mut found = Vec::new();
+    let mut visited = 0u8;
+    let result = scan_with(region, &mut found, |bus| {
+        if !(2..=4).contains(&bus) || visited & (1 << bus) != 0 {
+            return None;
+        }
+        visited |= 1 << bus;
+        Some(move |device, function, reg| {
+            let bridge = match (bus, device, function) {
+                (2, 0, 0) => Some(0x0004_0302), // Valid bridge to bus 3.
+                (2, 1, 0) => Some(0x00ff_ff02), // Outside the MCFG window.
+                (3, 0, 0) => Some(0x0004_0203), // Loop back toward the root.
+                (3, 1, 0) => Some(0x0004_0402), // Wrong primary bus.
+                (3, 2, 0) => Some(0x0003_0403), // Secondary after subordinate.
+                _ => None,
+            };
+            if let Some(buses) = bridge {
+                return match reg {
+                    0 => 0x1111_1234,
+                    8 => 0x0604_0000,
+                    0x0c => 0x0001_0000,
+                    0x18 => buses,
+                    _ => 0,
+                };
+            }
+            match (bus, device, function, reg) {
+                // A higher function without function zero is not probed.
+                (2, 2, 1, 0) => 0x2222_1234,
+                (3, 3, 0 | 1, 0) => 0x3333_1234,
+                (3, 3, 0, 0x0c) => 0x0080_0000,
+                (3, 3, 0 | 1, _) => 0,
+                _ => u32::MAX,
+            }
+        })
+    });
+    result.is_some()
+        && visited == (1 << 2 | 1 << 3)
+        && found.len() == 7
+        && !found.iter().any(|f| f.product == 0x2222)
+        && found
+            .iter()
+            .any(|f| f.bus == 3 && f.device == 3 && f.function == 1)
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_device_grant() -> bool {
+    use crate::process::ExitStatus;
+    use crate::programs::{self, StartError};
+    let Some(f) = FUNCTIONS
+        .lock()
+        .iter()
+        .find(|f| f.class == 0x0c0330)
+        .copied()
+    else {
+        return false;
+    };
+    let Some(target) = programs::find_any("elftest") else {
+        return false;
+    };
+    let bdf = (f.segment, f.bus, f.device, f.function);
+    if !matches!(
+        mm::map_phys(f.config, PAGE_SIZE, MapFlags::MMIO),
+        Err(mm::MapError::Conflict)
+    ) {
+        return false;
+    }
+    if mm::memobj::MemObject::device(f.config, 1, mm::CacheMode::Uncached).is_some() {
+        return false;
+    }
+    let Ok(owner) = claim(bdf) else { return false };
+    let exclusive = matches!(
+        programs::start_pci_driver(target, bdf),
+        Err(StartError::Pci(ClaimError::Busy))
+    );
+    drop(owner);
+    let Ok(driver) = programs::start_pci_driver(target, bdf) else {
+        return false;
+    };
+    exclusive && driver.wait(10_000) == Some(ExitStatus::Exited(0)) && claim(bdf).is_ok()
 }

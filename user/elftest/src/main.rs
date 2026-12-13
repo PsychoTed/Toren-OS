@@ -19,6 +19,7 @@ use core::arch::asm;
 const SYS_EXIT: u64 = 1;
 const SYS_DEBUG_WRITE: u64 = 3;
 const SYS_CAP_INFO: u64 = 13;
+const SYS_PCI_CONFIG_READ: u64 = 27;
 const SYS_IPC_CALL: u64 = 15;
 const SYS_IPC_RECV: u64 = 16;
 const SYS_IPC_REPLY: u64 = 17;
@@ -180,6 +181,9 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     for i in 0..caps {
         let e = &block[32 + i * 32..64 + i * 32];
         let len = e[..24].iter().position(|&b| b == 0).unwrap_or(24);
+        if &e[..len] == b"pci-device" {
+            pci_probe(u64::from(u32_at(e, 24)));
+        }
         if &e[..len] == b"gui" {
             let (st, info) = syscall(SYS_CAP_INFO, u64::from(u32_at(e, 24)), 0, 0);
             if st != 0 || (info >> 40) & 0xff != KIND_ENDPOINT || info & 0xffff_ffff != RIGHT_SEND | RIGHT_GRANT {
@@ -207,6 +211,29 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     } else {
         fail(11, b"rights")
     }
+}
+
+fn pci_probe(handle: u64) -> ! {
+    if syscall(SYS_CAP_INFO, handle, 0, 0) != (0, (5 << 40) | RIGHT_READ) {
+        fail(65, b"PCI grant kind and rights");
+    }
+    let (status, id) = syscall(SYS_PCI_CONFIG_READ, handle, 0, 0);
+    let (class_status, class) = syscall(SYS_PCI_CONFIG_READ, handle, 8, 0);
+    if status != 0 || id as u16 == u16::MAX || class_status != 0 || class >> 8 != 0x0c0330 {
+        fail(66, b"xHCI config reads");
+    }
+    for offset in [1, 4096, u64::MAX] {
+        if syscall(SYS_PCI_CONFIG_READ, handle, offset, 0) != (INVALID_ARGUMENT, 0) {
+            fail(67, b"invalid PCI config offset");
+        }
+    }
+    if syscall(SYS_CAP_DERIVE, handle, RIGHT_READ, 1).0 != CAP_DENIED
+        || syscall(SYS_MEM_MAP_OBJECT, handle, SCREEN, 0).0 != CAP_DENIED
+    {
+        fail(68, b"PCI grant must not transfer or map config");
+    }
+    write(b"elftest: PCI OK\n");
+    exit(0)
 }
 
 /// Where the screen is mapped.
