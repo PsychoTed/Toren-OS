@@ -316,7 +316,9 @@ mapping if any required BAR information or interval cannot be validated
 
 During assignment the kernel can measure eligible endpoint BARs through
 a temporary, uncached, kernel-only alias of one configuration page. The
-read-only ECAM mapping remains in place. The kernel skips devices with
+read-only ECAM mapping remains in place. A concurrent assignment that
+needs the temporary mapping returns Busy and can be retried after the
+current probe finishes. The kernel skips devices with
 bus mastering enabled, disables I/O and memory decoding during sizing,
 and restores BAR contents before restoring decoding. Display devices
 and USB controllers are excluded. For xHCI, complete firmware ownership

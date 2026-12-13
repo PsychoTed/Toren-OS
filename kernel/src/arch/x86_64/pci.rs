@@ -113,6 +113,7 @@ pub struct Function {
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
+static PROBE_SLOT: Mutex<()> = Mutex::new(());
 static SUPERVISOR: Mutex<Option<&'static Table>> = Mutex::new(None);
 
 fn supervisor() -> Result<&'static Table, ClaimError> {
@@ -417,23 +418,26 @@ fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u
     Some((start, end))
 }
 
-fn probe_resources(function: &mut Function) {
+fn probe_resources(function: &mut Function) -> Result<(), ClaimError> {
     // Leave display and USB controllers alone until their firmware ownership
     // can be established. Bridges must keep forwarding while in use.
     if matches!(function.class >> 16, 0x03) || function.class >> 8 == 0x0c03 {
-        return;
+        return Ok(());
     }
     let config = function.config + mm::hhdm_offset();
     // SAFETY: scan validated this function's configuration page.
     let header = unsafe { core::ptr::without_provenance::<u8>(config as usize + 0x0e).read_volatile() };
     if header & 0x7f != 0 {
-        return;
+        return Ok(());
     }
-    // A concurrent probe cannot replace this mapping. Its assignment
-    // remains config-only if the temporary slot is already occupied.
-    if crate::arch::paging::map(PROBE_VA, function.config, PAGE_SIZE, MapFlags::MMIO).is_err() {
-        return;
-    }
+    // Keep ownership through TLB invalidation, including the interval
+    // after the leaf is gone but before every CPU has dropped it.
+    let probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
+    crate::arch::paging::map(PROBE_VA, function.config, PAGE_SIZE, MapFlags::MMIO)
+        .map_err(|error| {
+            crate::println!("PCI: temporary config mapping failed: {:?}", error);
+            ClaimError::ProbeMapping
+        })?;
     let command = |write| {
         let register = core::ptr::without_provenance_mut::<u16>(PROBE_VA as usize + 4);
         // SAFETY: the single UC alias covers the aligned command register.
@@ -457,6 +461,7 @@ fn probe_resources(function: &mut Function) {
     };
     let bars = probe_bars(command, bar);
     assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(function.config));
+    drop(probe);
     match bars {
         Ok(bars) => {
             function.bars = bars;
@@ -473,6 +478,7 @@ fn probe_resources(function: &mut Function) {
             );
         }
     }
+    Ok(())
 }
 
 pub fn init(mcfg: Mcfg) {
@@ -548,6 +554,7 @@ pub enum ClaimError {
     NotFound,
     Busy,
     Unusable,
+    ProbeMapping,
     NoMemory,
 }
 
@@ -585,7 +592,7 @@ pub fn assign(
     let mut function = FUNCTIONS.lock()[device.index];
     function.bars = [None; 6];
     function.msix_pages = None;
-    probe_resources(&mut function);
+    probe_resources(&mut function)?;
     {
         let mut functions = FUNCTIONS.lock();
         let entry = &mut functions[device.index];
@@ -950,6 +957,16 @@ pub fn test_device_grant() -> bool {
     let command = unsafe { u16::from_le(core::ptr::without_provenance::<u16>(command).read_volatile()) };
     let address = (endpoint.segment, endpoint.bus, endpoint.device, endpoint.function);
     if endpoint.bars.iter().any(Option::is_some) || endpoint.msix_pages.is_some() {
+        return false;
+    }
+    let probe = PROBE_SLOT.lock();
+    let contended = assign(address);
+    drop(probe);
+    if !matches!(contended, Err(ClaimError::Busy)) {
+        if let Ok((lease, _, root)) = contended {
+            cancel_assignment(&lease, root);
+        }
+        crate::println!("TEST: pci_probe_contention fail");
         return false;
     }
     let Ok((lease, _, root)) = assign(address) else {
