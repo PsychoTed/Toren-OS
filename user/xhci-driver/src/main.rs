@@ -8,8 +8,8 @@ fn main() {}
 #[cfg(target_os = "none")]
 mod target {
     use core::sync::atomic::{Ordering, fence};
-    use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
     use libtoren::startup::Startup;
+    use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
 
     libtoren::entry!(run);
 
@@ -62,8 +62,10 @@ mod target {
             }
             if self.mapped & (1 << page) == 0 {
                 // SAFETY: this process reserves this virtual window for BAR0.
-                unsafe { libtoren::pci_map_mmio(self.device, 0, page * PAGE, BAR_VA + page * PAGE, PAGE) }
-                    .map_err(|_| "BAR mapping denied")?;
+                unsafe {
+                    libtoren::pci_map_mmio(self.device, 0, page * PAGE, BAR_VA + page * PAGE, PAGE)
+                }
+                .map_err(|_| "BAR mapping denied")?;
                 self.mapped |= 1 << page;
             }
             Ok(())
@@ -73,14 +75,19 @@ mod target {
             assert!(offset.is_multiple_of(4) && offset / PAGE < MMIO_PAGES);
             assert!(self.mapped & (1 << (offset / PAGE)) != 0);
             // SAFETY: this aligned register is in a capability-mapped BAR page.
-            unsafe { core::ptr::without_provenance::<u32>((BAR_VA + offset) as usize).read_volatile() }
+            unsafe {
+                core::ptr::without_provenance::<u32>((BAR_VA + offset) as usize).read_volatile()
+            }
         }
 
         fn write(&self, offset: u64, value: u32) {
             assert!(offset.is_multiple_of(4) && offset / PAGE < MMIO_PAGES);
             assert!(self.mapped & (1 << (offset / PAGE)) != 0);
             // SAFETY: this aligned register is in a writable BAR page.
-            unsafe { core::ptr::without_provenance_mut::<u32>((BAR_VA + offset) as usize).write_volatile(value) };
+            unsafe {
+                core::ptr::without_provenance_mut::<u32>((BAR_VA + offset) as usize)
+                    .write_volatile(value)
+            };
         }
 
         fn write_pair(&self, offset: u64, value: u64) {
@@ -92,7 +99,10 @@ mod target {
     fn dma_write(offset: u64, value: u32) {
         assert!(offset.is_multiple_of(4) && offset < PAGE);
         // SAFETY: initialized once through a reserved, writable DMA page.
-        unsafe { core::ptr::without_provenance_mut::<u32>((DMA_VA + offset) as usize).write_volatile(value) };
+        unsafe {
+            core::ptr::without_provenance_mut::<u32>((DMA_VA + offset) as usize)
+                .write_volatile(value)
+        };
     }
 
     fn dma_read(offset: u64) -> u32 {
@@ -102,7 +112,11 @@ mod target {
     }
 
     fn run(start: Startup<'_>) -> u32 {
-        match start.capability("pci-device").ok_or("missing PCI capability").and_then(probe) {
+        match start
+            .capability("pci-device")
+            .ok_or("missing PCI capability")
+            .and_then(probe)
+        {
             Ok(()) => {
                 let _ = debug_write("xhci-driver: command completion via MSI OK\n");
                 0
@@ -126,8 +140,11 @@ mod target {
         let doorbell = u64::from(regs.read(0x14) & !3);
         let runtime = u64::from(regs.read(0x18) & !31);
         let intr = runtime + 0x20;
-        if op < 0x20 || !op.is_multiple_of(4) || doorbell < op + CONFIG + 4
-            || runtime < op + CONFIG + 4 || (runtime..intr + ERDP + 8).contains(&doorbell)
+        if op < 0x20
+            || !op.is_multiple_of(4)
+            || doorbell < op + CONFIG + 4
+            || runtime < op + CONFIG + 4
+            || (runtime..intr + ERDP + 8).contains(&doorbell)
         {
             return Err("invalid controller layout");
         }
@@ -135,7 +152,8 @@ mod target {
             regs.map_register(offset)?;
         }
         // This initial probe supports controllers without scratchpads.
-        if regs.read(8) & 0xffe0_0000 != 0 || regs.read(4) & 0xff == 0
+        if regs.read(8) & 0xffe0_0000 != 0
+            || regs.read(4) & 0xff == 0
             || regs.read(op + PAGESIZE) & 1 == 0
             || regs.read(op + USBSTS) & (HALTED | CONTROLLER_NOT_READY | CONTROLLER_ERROR) != HALTED
         {
@@ -169,7 +187,9 @@ mod target {
         regs.write(intr + IMAN, 2);
         regs.write(op + USBCMD, RUN | INTERRUPT_ENABLE);
 
-        let end = clock_get().map_err(|_| "clock")?.saturating_add(2_000_000_000);
+        let end = clock_get()
+            .map_err(|_| "clock")?
+            .saturating_add(2_000_000_000);
         while regs.read(op + USBSTS) & HALTED != 0 {
             if clock_get().map_err(|_| "clock")? >= end {
                 return Err("controller did not start");
@@ -181,7 +201,12 @@ mod target {
     }
 
     fn completion(
-        regs: &Registers, op: u64, intr: u64, irq: Notification, dma: u64, end: u64,
+        regs: &Registers,
+        op: u64,
+        intr: u64,
+        irq: Notification,
+        dma: u64,
+        end: u64,
     ) -> Result<(), &'static str> {
         let mut index = 0;
         loop {

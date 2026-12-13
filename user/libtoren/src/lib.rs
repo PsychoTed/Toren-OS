@@ -200,7 +200,13 @@ pub fn pci_config_read(device: Handle, offset: u16) -> Result<u32, Error> {
 /// # Safety
 /// Reserve the virtual range for MMIO and access it only with device-safe
 /// operations. The assignment can revoke the mapping.
-pub unsafe fn pci_map_mmio(device: Handle, bar: u64, offset: u64, address: u64, length: u64) -> Result<u64, Error> {
+pub unsafe fn pci_map_mmio(
+    device: Handle,
+    bar: u64,
+    offset: u64,
+    address: u64,
+    length: u64,
+) -> Result<u64, Error> {
     call(28, [device.raw().into(), bar, offset, address, length, 1])
 }
 
@@ -218,7 +224,18 @@ pub fn pci_enable_bus_master(device: Handle) -> Result<(), Error> {
 }
 
 pub fn pci_irq_bind(device: Handle, notification: Notification, bits: u64) -> Result<(), Error> {
-    call(31, [device.raw().into(), notification.0.raw().into(), bits, 0, 0, 0]).map(|_| ())
+    call(
+        31,
+        [
+            device.raw().into(),
+            notification.0.raw().into(),
+            bits,
+            0,
+            0,
+            0,
+        ],
+    )
+    .map(|_| ())
 }
 
 /// Bind the input stream to a notification bitmask (ABI 0.10).
