@@ -65,6 +65,7 @@ selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
 selftest-uefi            uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
+high-memory              uefi max     2 high_memory     selftest
 pci-ecam                 uefi max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
@@ -113,6 +114,18 @@ release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
 
+if [ "${TEST_RAM_MATRIX:-0}" = 1 ]; then
+    CASES="
+ram-2G                   uefi max     2 selftest        selftest
+ram-4G                   uefi max     2 high_memory     selftest
+ram-5G                   uefi max     2 high_memory     selftest
+ram-16G                  uefi max     2 high_memory     selftest
+ram-64G                  uefi max     2 high_memory     selftest
+ram-sparse               uefi max     2 sparse_memory   selftest
+"
+    JOBS=1
+fi
+
 if [ "$VIRTUAL_GUEST" = 1 ]; then
     CASES="virtual-guest bios host 1 ${TEST_GUEST_CASE:-virtual_guest} release"
     FILTER=
@@ -140,7 +153,17 @@ make_iso() {
 run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
-    local fwflag=() accelerator=() devices=()
+    local fwflag=() accelerator=() devices=() machine=q35 memory=512M
+    if [[ "$name" = high-memory ]]; then
+        machine=q35,max-ram-below-4g=2G
+        memory=5G
+    elif [[ "$name" = ram-sparse ]]; then
+        machine=q35,max-ram-below-4g=2G
+        memory=16G
+    elif [[ "$name" = ram-* ]]; then
+        machine=q35,max-ram-below-4g=2G
+        memory=${name#ram-}
+    fi
     if [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-device* ]]; then
@@ -155,6 +178,10 @@ run_case() {
     if [[ "$name" = xhci-driver ]]; then
         devices=(-device pcie-root-port,id=xhci-port -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on
             -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
+    fi
+    if [[ "$name" = ram-* ]]; then
+        machine+=,memory-backend=matrix-ram
+        devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
     fi
     [[ "$name" = pci-device-dmar ]] && devices+=(-device intel-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
@@ -176,7 +203,7 @@ run_case() {
     # triple fault. Only here: the log is large and slows the run down.
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
-    timeout "$TIMEOUT" qemu-system-x86_64 -M q35 "${accelerator[@]}" -cpu "$cpu" -m 512M -smp "$smp" \
+    timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" "${accelerator[@]}" -cpu "$cpu" -m "$memory" -smp "$smp" \
         -cdrom "$iso" "${devices[@]}" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
         -serial "file:$OUT/$name.log" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
@@ -215,6 +242,10 @@ run_case() {
         if [ "$name" = selftest-bios-epyc-rsb ] &&
             ! grep -aqE '^TEST: amd_rsb_fill pass mode=(ibpb|fill-only)[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (AMD RSB fill not observed)"
+        fi
+        if [ "$name" = ram-sparse ] &&
+            ! grep -aqF 'Boot direct map mismatch: skipping physical range 0x4000000..0x4001000' "$OUT/$name.log"; then
+            verdict="FAIL (bootstrap HHDM rejection was not logged)"
         fi
         if [ "$name" = pci-ecam ] &&
             ! grep -aqE '^PCI: ECAM functions=[1-9][0-9]* xhci=[1-9][0-9]* complete=true[[:space:]]*$' "$OUT/$name.log"; then

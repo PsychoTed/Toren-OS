@@ -151,6 +151,27 @@ of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
 Limitations: no KVM in the tests (TCG). Keyboard and screen are not tested (only that the kernel
 boots to the point where the shell otherwise takes over). Timings under TCG are noisy: interrupt latency
 is measured and displayed, but not used as a limit.
+Run the high-memory matrix on demand with `make iso iso-selftest` followed
+by `TEST_RAM_MATRIX=1 bash tests/run.sh`. It runs the full self-test suite
+with 2, 4, 5, 16 and 64 GiB of RAM, one VM at a time. The sparse case uses
+16 GiB and reserves 2 MiB at both 4 GiB and 8 GiB in a self-test fixture.
+It checks that those holes are unmanaged and absent from the kernel direct
+map, and that RAM immediately after each hole remains writable.
+It also simulates one missing bootloader direct-map page below 4 GiB.
+The kernel must log the skipped page, keep it out of the allocator and
+complete the entire self-test suite.
+On Linux hosts with limited RAM, QEMU's transparent huge pages can make
+the large fixtures consume several GiB of host memory. The DOS-114 reference
+run disabled transparent huge pages for the QEMU process
+(`PR_SET_THP_DISABLE`), while leaving the guest mappings unchanged.
+
+The serial logs report `boot_memory` counters. Buddy metadata is measured in
+allocated bytes and scales with the highest managed frame number, including
+holes. Direct-map table bytes count the table pages allocated to map the boot
+memory map, excluding page tables created later for devices. Kernel boot time
+runs from kernel entry to self-test entry using the calibrated TSC and excludes
+firmware and bootloader time.
+
 The `timer-*` cases run QEMU with `-icount shift=2,sleep=off` (DOS-057): guest time then comes from the
 instruction count, so the host descheduling QEMU cannot make the kernel reject calibration samples and pick
 another timer reference than the case expects. The guest TSC reads as 1 GHz there.

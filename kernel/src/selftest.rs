@@ -1499,9 +1499,9 @@ fn test_reclaim() -> bool {
     // (DOS-015), ska inget av det ha lämnats till allokatorn.
     let freed = arch::smp::bootloader_memory_unused();
     let reclaimable = if freed { pages(MEMMAP_BOOTLOADER_RECLAIMABLE) } else { 0 };
-    // Allokatorns metadata tas från användbart minne, därför "nästan".
+    // Account for buddy metadata and usable pages refused during bootstrap.
     let acpi_pages = pages(MEMMAP_ACPI_RECLAIMABLE);
-    let expected = pages(MEMMAP_USABLE) + reclaimable + acpi_pages;
+    let expected = pages(MEMMAP_USABLE) + reclaimable + acpi_pages - crate::mm::frame::boot_excluded_pages();
     let acpi_ok = crate::test::acpi_reclaim().is_some_and(|(copied, bytes)| {
         bytes == acpi_pages * crate::mm::PAGE_SIZE && crate::acpi::info() == copied
     });

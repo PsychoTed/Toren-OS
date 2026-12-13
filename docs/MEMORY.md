@@ -332,6 +332,12 @@ memory heaps/types. In v0.2 `Pool` has the fields `kind`, `base`, `size`, `flags
 The request becomes e.g. "CPU-writable, GPU-readable, preferably device-local, under 4 GiB for DMA". The allocator
 chooses pool. Open question: how is "preferably" (requirement vs. preference) expressed in the ABI.
 
+## Open memory-management findings
+
+- **DOS-118** tracks sparse buddy metadata. The current byte-per-frame
+  table is indexed up to the highest managed physical address, so it
+  includes holes between RAM banks. See [issue #215](https://github.com/PsychoTed/Toren-OS/issues/215).
+
 ## Efficiency
 
 - **Allocators:** buddy for pages and slab caches for small objects (exists), per CPU with SMP.

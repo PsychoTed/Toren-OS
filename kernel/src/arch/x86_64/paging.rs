@@ -429,8 +429,8 @@ const _: () = {
     assert!(!direct_map_fits(0, EARLY_PHYS_LIMIT));
 };
 
-fn direct_map_entries(map: &limine::MemmapResponse) -> impl Iterator<Item = &'static limine::MemmapEntry> + '_ {
-    map.entries().filter(|e| e.length != 0 && e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED)
+fn direct_map_entries(map: &limine::MemmapResponse) -> impl Iterator<Item = limine::MemmapEntry> + '_ {
+    mm::allocator_boot_map(map).filter(|e| e.kind != limine::MEMMAP_BAD_MEMORY && e.kind != limine::MEMMAP_RESERVED)
 }
 
 /// Validate the full boot direct map before the frame allocator uses it.
@@ -496,8 +496,10 @@ pub fn init() {
     let map = limine::MEMMAP.response().expect("memory map missing");
     // A conflicting firmware entry must not give the executable image a
     // writable HHDM alias. Install its read-only mappings before other RAM.
+    #[cfg(feature = "selftest")]
+    let before_hhdm = stats().0;
     let entries = || direct_map_entries(map);
-    let executable = |e: &&limine::MemmapEntry| e.kind == limine::MEMMAP_EXECUTABLE_AND_MODULES;
+    let executable = |e: &limine::MemmapEntry| e.kind == limine::MEMMAP_EXECUTABLE_AND_MODULES;
     let ram = entries().filter(|e| !executable(e));
     for e in entries().filter(executable).chain(ram) {
         let start = align_down(e.base, PAGE_SIZE);
@@ -515,6 +517,12 @@ pub fn init() {
         if let Err((v, err)) = map_range(new_root, hhdm + start, start, end - start, flags) {
             boot_map_failed("hhdm", v, err);
         }
+    }
+
+    frame::check_usable_mappings(new_root);
+    #[cfg(feature = "selftest")]
+    if crate::test::active() {
+        crate::test::line(format_args!("boot_memory hhdm_table_bytes={}", (stats().0 - before_hhdm) * PAGE_SIZE));
     }
 
     // Kontroll innan bytet: varje sida i kärnans sektioner finns i de nya
@@ -542,6 +550,79 @@ pub fn init() {
     cpu::write_cr3(new_root);
     ROOT.store(new_root, Ordering::Relaxed);
     cpu::enable_protections();
+}
+
+/// Return the end and suitability of the current HHDM span. A missing
+/// intermediate entry covers its entire subtree.
+fn allocator_span(root: u64, phys: u64, end: u64, bootstrap: bool) -> (u64, bool) {
+    let virt = mm::hhdm_offset() + phys;
+    let mut table = root;
+    for level in (0..=3).rev() {
+        let leaf = entry(table, index(virt, level));
+        let size = PAGE_SIZE << (9 * level);
+        let offset = virt % size;
+        let next = phys + (size - offset).min(end - phys);
+        if leaf & (P | W) != P | W {
+            return (next, false);
+        }
+        if level == 0 || (level < 3 && leaf & PS != 0) {
+            let mapped = (leaf & ADDR & !(size - 1)) + offset;
+            let valid = if bootstrap {
+                let pat = if level == 0 { PS } else { 1 << 12 };
+                leaf & (pat | PWT | PCD) == 0
+            } else {
+                decode(leaf) == MapFlags::RW
+            };
+            return (next, mapped == phys && valid);
+        }
+        table = leaf & ADDR;
+    }
+    unreachable!()
+}
+
+pub(crate) fn check_allocator_range(root: u64, mut phys: u64, end: u64) {
+    while phys < end {
+        let (next, valid) = allocator_span(root, phys, end, false);
+        if !valid {
+            boot_map_failed("allocator direct map", mm::hhdm_offset() + phys, MapError::Conflict);
+        }
+        phys = next;
+    }
+}
+
+/// Partition a candidate range into mapped and unavailable runs before
+/// the allocator touches it. Limine's permissions are independent of ours.
+pub(crate) fn bootstrap_allocator_ranges(mut start: u64, end: u64, mut visit: impl FnMut(u64, u64, bool)) {
+    let root = root();
+    let mut run_start = start;
+    let mut run_valid = None;
+    while start < end {
+        let (next, valid) = allocator_span(root, start, end, true);
+        #[cfg(feature = "selftest")]
+        let (next, valid) = if crate::test::sparse_memory_case() {
+            let hole = frame::BOOTSTRAP_TEST_HOLE * PAGE_SIZE;
+            if start < hole {
+                (next.min(hole), valid)
+            } else if start == hole {
+                (next.min(hole + PAGE_SIZE), false)
+            } else {
+                (next, valid)
+            }
+        } else {
+            (next, valid)
+        };
+        if let Some(previous) = run_valid
+            && previous != valid
+        {
+            visit(run_start, start, previous);
+            run_start = start;
+        }
+        run_valid = Some(valid);
+        start = next;
+    }
+    if let Some(valid) = run_valid {
+        visit(run_start, end, valid);
+    }
 }
 
 /// Visit each kernel-half mapping with its physical interval and effective

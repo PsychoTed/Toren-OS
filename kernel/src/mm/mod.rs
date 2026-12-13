@@ -33,6 +33,36 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const PAGE_SIZE: u64 = 4096;
 
+pub(crate) fn allocator_boot_map(
+    map: &crate::limine::MemmapResponse,
+) -> impl Iterator<Item = crate::limine::MemmapEntry> + Clone + '_ {
+    let entries = map.entries().copied();
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    let entries = {
+        const BANK_HOLE: u64 = 2 << 20;
+        let sparse = crate::test::sparse_memory_case();
+        let split = move |entry: crate::limine::MemmapEntry, start: u64| {
+            let end = entry.base.saturating_add(entry.length);
+            let hole_start = start.max(entry.base);
+            let hole_end = (start + BANK_HOLE).min(end);
+            if !sparse || entry.kind != crate::limine::MEMMAP_USABLE || hole_start >= hole_end {
+                return [Some(entry), None, None].into_iter().flatten();
+            }
+            [
+                Some(crate::limine::MemmapEntry { length: hole_start - entry.base, ..entry }),
+                Some(crate::limine::MemmapEntry {
+                    base: hole_start, length: hole_end - hole_start, kind: crate::limine::MEMMAP_RESERVED,
+                }),
+                Some(crate::limine::MemmapEntry { base: hole_end, length: end - hole_end, ..entry }),
+            ].into_iter().flatten()
+        };
+        entries
+            .flat_map(move |entry| split(entry, 4 << 30))
+            .flat_map(move |entry| split(entry, 8 << 30))
+    };
+    entries.filter(|entry| entry.length != 0)
+}
+
 /// Startadress för en plats i PML4 (varje plats = 512 GiB).
 pub const fn slot_base(slot: u64) -> u64 {
     0xffff_0000_0000_0000 | (slot << 39)
@@ -270,7 +300,13 @@ pub fn init() {
     HHDM_OFFSET.store(hhdm, Ordering::Relaxed);
 
     frame::init();
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if crate::test::high_memory_case() {
+        frame::check_bootstrap_zone();
+    }
     arch::paging::init();
+    #[cfg(target_arch = "x86_64")]
+    frame::admit_high_memory();
     pool::init();
     heap::init();
     memobj::init();

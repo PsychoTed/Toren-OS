@@ -3,7 +3,7 @@
 mod apic;
 pub use apic::timer_calibration;
 #[cfg(feature = "selftest")]
-pub use apic::{set_test_source, test_cpuid_reference, test_timer_consensus};
+pub use apic::{set_test_source, test_cpuid_reference, test_timer_consensus, tsc_per_ms as apic_tsc_per_ms};
 mod cmos;
 pub mod context;
 pub(crate) mod cpu;
