@@ -365,8 +365,9 @@ DMA32 request examines only the low-memory list heads. General allocations
 search all suitable high-memory orders before using a low-memory block.
 Write-back mappings
 require coherent DMA. PCIe No Snoop must be disabled or overridden by
-platform enforcement before bus mastering is enabled. Bus mastering
-enablement and IOMMU mappings are planned.
+platform enforcement before bus mastering is enabled. The xHCI activation
+syscall verifies No Snoop before setting the bus master bit. IOMMU mappings
+are planned.
 The xHCI retirement path
 already removes userspace MMIO, verifies controller halt, and disables
 bus mastering before releasing an assignment (see ROADMAP). For PCIe

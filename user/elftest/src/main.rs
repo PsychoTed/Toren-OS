@@ -21,6 +21,7 @@ const SYS_DEBUG_WRITE: u64 = 3;
 const SYS_CAP_INFO: u64 = 13;
 const SYS_PCI_CONFIG_READ: u64 = 27;
 const SYS_PCI_DMA_ALLOC_MAP: u64 = 29;
+const SYS_PCI_ENABLE_BUS_MASTER: u64 = 30;
 const SYS_PCI_MAP_MMIO: u64 = 28;
 const SYS_IPC_CALL: u64 = 15;
 const SYS_IPC_RECV: u64 = 16;
@@ -251,6 +252,12 @@ fn pci_dma_probe(handle: u64) -> ! {
     {
         fail(75, b"DMA accepted a normal memory capability");
     }
+    let enable = |grant| syscall6(SYS_PCI_ENABLE_BUS_MASTER, grant, 0, 0, 0, 0, 0);
+    if enable(0) != (INVALID_HANDLE, 0) || enable(handle) != (CAP_DENIED, 0)
+        || syscall6(SYS_PCI_ENABLE_BUS_MASTER, handle, 1, 0, 0, 0, 0) != (INVALID_ARGUMENT, 0)
+    {
+        fail(79, b"invalid bus master request accepted");
+    }
     let (status, address) = alloc(VA, LENGTH, 0);
     if status != 0 || address % LENGTH != 0 || address > (1 << 32) - LENGTH {
         fail(76, b"DMA address or allocation");
@@ -273,6 +280,21 @@ fn pci_dma_probe(handle: u64) -> ! {
     if alloc(TEMP, 4096, 0) != (NO_MEMORY, 0) {
         fail(78, b"unmap refunded pinned DMA quota");
     }
+    let (status, command) = syscall(SYS_PCI_CONFIG_READ, handle, 4, 0);
+    match enable(handle) {
+        (0, 0) => {}
+        (6, 0) => {
+            fail(79, b"unexpected PCI probe contention");
+        }
+        _ => fail(79, b"could not enable bus mastering"),
+    }
+    let (after_status, after) = syscall(SYS_PCI_CONFIG_READ, handle, 4, 0);
+    if status != 0 || after_status != 0 || command as u16 & 4 != 0
+        || after as u16 != command as u16 | 4 || enable(handle) != (0, 0)
+        || alloc(TEMP, 4096, 0) != (CAP_DENIED, 0)
+    {
+        fail(79, b"bus master readback or DMA allocation while enabled");
+    }
     // SAFETY: the successful call mapped this writable, aligned range.
     unsafe {
         let first = core::ptr::without_provenance_mut::<u64>(VA as usize);
@@ -286,7 +308,7 @@ fn pci_dma_probe(handle: u64) -> ! {
     let start = syscall(7, 0, 0, 0).1;
     loop {
         match syscall(SYS_PCI_CONFIG_READ, handle, 0, 0).0 {
-            3 if alloc(VA, LENGTH, 0).0 == 3 => exit(0),
+            3 if alloc(VA, LENGTH, 0).0 == 3 && enable(handle) == (3, 0) => exit(0),
             0 => {}
             _ => fail(77, b"DMA after revoke"),
         }

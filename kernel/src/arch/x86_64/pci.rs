@@ -14,6 +14,7 @@ const MAX_FUNCTIONS: usize = 1024;
 // for temporary PCI configuration and xHCI register accesses.
 const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
 const COMMAND_DECODE: u16 = 3;
+const COMMAND_MEMORY: u16 = 1 << 1;
 const COMMAND_MASTER: u16 = 4;
 const XHCI_CLASS: u32 = 0x0c0330;
 // Driver faults can retire from an interrupt context. Bound the poll
@@ -896,6 +897,18 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
         )
     })?;
     disable_bus_master(function.config, AliasAccess::Immediate)?;
+    // Give the driver a clean controller before it programs any rings.
+    // Bus master activation requires PCIe drain status.
+    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
+        .map_err(|_| ClaimError::Handoff)?
+    {
+        if transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false) {
+            return Err(ClaimError::Handoff);
+        }
+        xhci_registers(function, AliasAccess::Immediate, XhciWrite::NoReadBack, |size, access| {
+            super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
+        })?;
+    }
     prepare_coherent_dma(function.config)
 }
 
@@ -1047,6 +1060,52 @@ impl Device {
             return Err((error, staged));
         }
         super::pci_dma::commit(staged).map_err(|staged| (crate::cap::CapError::NoMemory, staged))
+    }
+
+    pub(crate) fn enable_bus_master(&self, pid: u64) -> Result<(), crate::cap::CapError> {
+        use crate::cap::CapError;
+        let mut unverified_write = false;
+        let result = with_pci_alias(self.config, AliasAccess::Immediate, || {
+            // Alias lock precedes FUNCTIONS, matching the BAR mapping path.
+            // Retirement cannot take the root between the check and the write.
+            let mut functions = FUNCTIONS.lock();
+            let function = &mut functions[self.index];
+            if function.owner != pid || function.root.is_none() {
+                return Err(CapError::Revoked);
+            }
+            if function.class != XHCI_CLASS || function.quarantine.is_some() {
+                return Err(CapError::Denied);
+            }
+            let address = (function.segment, function.bus, function.device, function.function);
+            let reg = pcie_device_control(|reg| read_ecam(self.config, reg as u64))
+                .map_err(|_| CapError::Denied)?.ok_or(CapError::Denied)?;
+            let command = probe_command(None);
+            if command == u16::MAX || command & COMMAND_MEMORY == 0
+                || !super::pci_dma::needs_reset(address)
+                || !no_snoop_disabled(probe_config_halfword(reg, None))
+            {
+                return Err(CapError::Denied);
+            }
+            if command & COMMAND_MASTER == 0 {
+                let readback = probe_command(Some(command | COMMAND_MASTER));
+                if readback == u16::MAX || readback & COMMAND_MASTER == 0 {
+                    function.quarantine = Some(Quarantine::Retirement);
+                    unverified_write = true;
+                    return Err(CapError::Denied);
+                }
+            }
+            Ok(())
+        }).map_err(|error| match error {
+            ClaimError::Busy => CapError::Busy,
+            ClaimError::ProbeMapping => CapError::NoMemory,
+            _ => CapError::Denied,
+        })?;
+        if unverified_write {
+            // A write with uncertain readback must take the retirement path.
+            // That path disables mastering or quarantines the function.
+            retire(|function| function.config == self.config && function.owner == pid);
+        }
+        result
     }
 
     pub fn read_config(&self, offset: u64) -> Option<u32> {
@@ -1581,7 +1640,10 @@ fn test_driver_dma_mapping(function: Function, module: &'static crate::limine::M
         .is_some_and(|(next, _)| next == phys + PAGE_SIZE);
     let before = flags.user && flags.write && !flags.exec && flags.cache == mm::CacheMode::WriteBack
         && contiguous && driver.space().object_charge().1.load(Ordering::Acquire) == dma_page_limit(function.class);
+    let master_enabled = read_ecam(function.config, 4) as u16 & COMMAND_MASTER != 0;
     let revoked = revoke_assignment(address);
+    let command = read_ecam(function.config, 4);
+    let master_disabled = command != u32::MAX && command as u16 & COMMAND_MASTER == 0;
     let cut = driver.space().translate(VA).is_none() && driver.space().translate(VA + PAGE_SIZE).is_none();
     let exited = driver.wait(5_000) == Some(crate::process::ExitStatus::Exited(0));
     let deadline = crate::sched::deadline_after_ms(3_000);
@@ -1598,10 +1660,10 @@ fn test_driver_dma_mapping(function: Function, module: &'static crate::limine::M
     };
     let uncharged = driver.space().object_charge().1.load(Ordering::Acquire) == 0;
     crate::println!(
-        "TEST: pci_dma_user mapped={} revoked={} cut={} exited={} reclaimed={} uncharged={}",
-        before, revoked, cut, exited, reclaimed, uncharged
+        "TEST: pci_dma_user mapped={} master_on={} master_off={} revoked={} cut={} exited={} reclaimed={} uncharged={}",
+        before, master_enabled, master_disabled, revoked, cut, exited, reclaimed, uncharged
     );
-    before && revoked && cut && exited && reclaimed && uncharged
+    before && master_enabled && master_disabled && revoked && cut && exited && reclaimed && uncharged
 }
 
 #[cfg(feature = "selftest")]
