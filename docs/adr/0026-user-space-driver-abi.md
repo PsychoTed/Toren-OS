@@ -151,9 +151,9 @@ Kernel implementation follows this review in small PRs, in order: PCI
 enumeration, PCI device capabilities, MMIO, DMA, then IRQ capabilities.
 Each stage has self-tests, including out-of-BAR mappings, forbidden BAR
 writes, mappings overlapping MSI-X table pages, DMA access after revoke,
-IRQ use after driver exit, and quota
-exhaustion. Teardown tests assert that pages cannot be reused until the
-device is quiesced and required invalidations have completed.
+IRQ use after driver exit, and quota exhaustion. Teardown tests assert
+that pages cannot be reused until the device is quiesced and required
+invalidations have completed.
 
 After the kernel primitives, an isolated xHCI/HID process uses only the
 granted device resources and the supervisor-supplied input connection.

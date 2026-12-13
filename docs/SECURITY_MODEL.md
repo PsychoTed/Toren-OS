@@ -73,12 +73,12 @@ proposed in [ADR-0026](adr/0026-user-space-driver-abi.md).
   IOMMU early and maintain firmware pre-boot DMA protection when declared.
 * **Basic** supports installation and normal operation. DMA-capable
   drivers and devices are treated as part of the trusted computing base.
-  The system starts only needed DMA drivers, disables bus mastering and hotplug on unused ports at boot, and uses AMD SME where
-  available. These measures leave the DMA part of I7 unenforced on
+  The system starts only needed DMA drivers, disables bus mastering and
+  hotplug on unused ports at boot, and uses AMD SME where available. These measures leave the DMA part of I7 unenforced on
   hardware without effective IOMMU isolation.
 
-I7 driver isolation is not yet implemented. Boot and `security` are to report the active tier and its reason, such as
-`Basic: no IOMMU`. Listing DMAR or IVRS is hardware discovery. It does not
+I7 driver isolation is not yet implemented. Boot and `security` are to
+report the active tier and its reason, such as `Basic: no IOMMU`. Listing DMAR or IVRS is hardware discovery. It does not
 demonstrate active isolation or qualify a system for Full. Tier selection
 does not block installation.
 
