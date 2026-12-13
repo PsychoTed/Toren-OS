@@ -86,24 +86,39 @@ fn configure(width: u32, height: u32, pages: u64) {
 }
 
 #[test]
-fn rejects_4k_before_mapping_larger_than_the_reserved_arena() {
-    configure(3840, 2160, 8100);
+fn maps_4k_and_8k_using_the_reported_pitch_and_height() {
+    for (width, height) in [(3840_u32, 2160_u32), (7680, 4320)] {
+        let pitch = width * 4 + 128;
+        let pages = (u64::from(pitch) * u64::from(height)).div_ceil(PAGE);
+        configure(width, height, pages);
+        FIXTURE.with_borrow_mut(|fixture| {
+            fixture.info[8..12].copy_from_slice(&pitch.to_le_bytes());
+        });
+        assert!(display::Display::map(1, 2).is_ok(), "{width}x{height}");
+        FIXTURE.with_borrow(|fixture| {
+            assert_eq!(fixture.calls, 1);
+            assert_eq!(fixture.mapped, Some(pages));
+            assert_eq!(fixture.unmapped, None);
+        });
+    }
+}
+
+#[test]
+fn rejects_a_framebuffer_larger_than_the_reserved_arena_before_mapping() {
+    configure(16384, 4097, 0);
     assert_eq!(
         display::Display::map(1, 2).err(),
         Some(Error::InvalidArgument)
     );
     FIXTURE.with_borrow(|fixture| {
-        assert_eq!(fixture.mapped, None, "rejected display left a live mapping");
-        assert_eq!(
-            fixture.calls, 0,
-            "oversized display reached the map syscall"
-        );
+        assert_eq!(fixture.mapped, None);
+        assert_eq!(fixture.calls, 0);
     });
 }
 
 #[test]
 fn unmaps_the_actual_extent_on_invalid_page_counts() {
-    for pages in [1, 4097] {
+    for pages in [1, (256 << 20) / PAGE + 1] {
         configure(1280, 800, pages);
         assert_eq!(
             display::Display::map(1, 2).err(),
