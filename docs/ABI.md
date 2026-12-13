@@ -325,15 +325,18 @@ During PCI discovery the kernel measures memory BARs and enabled expansion
 ROMs through a temporary, uncached, kernel-only alias of one configuration
 page. It disables I/O and memory decoding during sizing and restores the
 original address and Command registers. PCI bus mastering is left as
-firmware configured it during the short measurement. The console is locked
-while sizing a display function. The read-only ECAM mapping remains in
+firmware configured it during the short measurement. Host bridges are read-only and are never sized. The console is locked
+while sizing a display function or a PCI-to-PCI bridge that could forward
+framebuffer traffic. The read-only ECAM mapping remains in
 place. Assignments and MMIO mapping requests can be retried if another
 operation owns the temporary slot.
 
 The boot inventory records exact resource intervals for overlap checks.
 An enabled function with unknown resources prevents granting an ambiguous
-BAR. Assignment does not resize BARs. For xHCI, after measuring BAR0 at
-boot, the kernel checks BAR0 and accesses the handoff registers through a temporary
+BAR. Each upstream PCI bridge must forward the full BAR through a valid
+memory window before xHCI handoff or a driver mapping. Assignment does not
+resize BARs. For xHCI, the kernel checks the measured BAR0 and accesses the
+handoff registers through a temporary
 kernel alias, removed with TLB invalidation after each access. If BIOS
 ownership does not clear within one second, the kernel logs the PCI
 function and force-clears the BIOS ownership bit. It then disables
