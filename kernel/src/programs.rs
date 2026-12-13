@@ -270,12 +270,13 @@ fn start_image(name: &'static str, file: &[u8], args: &str, grants: &[Grant]) ->
                 None => p.caps().insert_root(g.object.clone(), g.rights, 0),
             }
             .map_err(|_| SpawnError::NoMemory)?;
-            if g.under.is_some() && g.name == DISPLAY_CAP {
-                crate::display::bind(p.id);
-            }
         }
         let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
-        process::map_startup(p, &block)
+        let arg = process::map_startup(p, &block)?;
+        if grants.iter().any(|g| g.under.is_some() && g.name == DISPLAY_CAP) {
+            crate::display::bind(p.id);
+        }
+        Ok(arg)
     };
     process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)
 }
@@ -403,9 +404,10 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
     let original = comp.clone();
     if let Err(err) = crate::sched::spawn("session-restart", move || {
         original.wait_for_exit();
+        let reconnect_until = crate::arch::monotonic_ns().saturating_add(5_000_000_000);
         if let Some(claim) = crate::display::take_restart(original.id) {
             drop(original);
-            if let Err(err) = restart_session(module, claim, &holder, &receivers) {
+            if let Err(err) = restart_session(module, claim, &holder, &receivers, reconnect_until) {
                 crate::println!("Session restart failed: {:?}", err);
             }
         }
@@ -424,6 +426,7 @@ fn restart_session(
     claim: crate::display::Claimed,
     holder: &crate::cap::Table,
     receivers: &[Option<u32>; SESSION_MAX_CLIENTS],
+    reconnect_until: u64,
 ) -> Result<(), StartError> {
     use crate::cap::{Endpoint, rights};
     use crate::ipc::{self, Deadline, Pending};
@@ -455,14 +458,18 @@ fn restart_session(
     let pending = Pending::new();
     // One deadline for the whole session, so unresponsive clients cannot
     // retain capabilities indefinitely or extend the recovery per client.
-    let deadline = crate::arch::monotonic_ns().saturating_add(5_000_000_000);
+    let deadline = Deadline::from_ns(reconnect_until);
     for (&receiver, sender) in receivers.iter().zip(senders) {
         let (Some(receiver), Some(sender)) = (receiver, sender) else { continue };
-        if let Ok(request) = ipc::recv(holder, &pending, receiver, 0, Deadline::from_ns(deadline), &|| replacement.status().is_some()) {
+        let recovery_ended = || replacement.status().is_some()
+            || crate::arch::monotonic_ns() >= reconnect_until;
+        if !recovery_ended()
+            && let Ok(request) = ipc::recv(holder, &pending, receiver, 0, deadline, &recovery_ended)
+        {
             for &handle in &request.handles[..request.count] {
                 let _ = holder.close(handle);
             }
-            if request.count != 0 || replacement.status().is_some()
+            if request.count != 0 || recovery_ended()
                 || ipc::reply_with_kernel_grant(holder, &pending, request.token, sender).is_err()
             {
                 ipc::abort(&pending, request.token);
@@ -484,13 +491,24 @@ pub(crate) fn test_failed_restart(target: Target) -> bool {
     const ORIGINAL: u64 = 4242;
     display::bind(ORIGINAL);
     display::process_gone(ORIGINAL, true);
+    let Some(input) = display::input_owner() else { return false };
+    input.feed_key(0x1e);
+    for byte in [0x08, 1, 0] {
+        input.feed_mouse(byte);
+    }
+    let gap_discarded = input.pending() == 0;
     let reserved = display::claim().err() == Some(display::ClaimError::Busy)
         && display::take_restart(ORIGINAL + 1).is_none();
     let Some(claim) = display::take_restart(ORIGINAL) else { return false };
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::inject_raw_input(crate::arch::RawInput::Key(0x1e));
+    display::bind(ORIGINAL + 2);
+    let _ = crate::input::poll_console();
+    let raw_discarded = input.pending() == 0;
     // Exercise the real launcher error path with an oversized startup block.
     let args = ["0123456789"; 420].concat();
     let failed = matches!(launch_display(module, &args, claim, &[]), Err(StartError::TooLong));
-    reserved && failed && display::holder() == 0 && !crate::console::paused()
+    gap_discarded && raw_discarded && reserved && failed && display::holder() == 0 && !crate::console::paused()
 }
 
 /// Self-test: every built-in program starts as its own process, is listed

@@ -78,12 +78,11 @@ mod target {
     fn wait_for_reconnect(recovery: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {
         let mut bytes = [];
         let mut message = Message::new(&mut bytes).map_err(|_| "reconnect descriptor")?;
-        let deadline = clock_get()
-            .map_err(|_| "reconnect clock")?
-            .saturating_add(5_000_000_000);
         let _ = debug_write("gui-control: idle\n");
-        match recovery.call(&mut message, Deadline::At(deadline)) {
-            Err(Error::PeerDead | Error::TimedOut) => Ok(None),
+        // The supervisor closes this channel when recovery ends. A healthy
+        // session can run indefinitely before it ever needs recovery.
+        match recovery.call(&mut message, Deadline::Never) {
+            Err(Error::PeerDead) => Ok(None),
             Err(_) => Err("reconnect call"),
             Ok(()) => {
                 let mut caps = message.caps().map(OwnedHandle::from_received);

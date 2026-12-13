@@ -146,7 +146,7 @@ fn claim_for(restart: bool) -> Result<Claimed, ClaimError> {
     let s = state().ok_or(ClaimError::NoDisplay)?;
     HOLDER.compare_exchange(0, CLAIMED, Ordering::AcqRel, Ordering::Acquire).map_err(|_| ClaimError::Busy)?;
     *RESTART.lock() = restart.then_some(CLAIMED);
-    s.input.reset();
+    s.input.reset(false);
     crate::console::pause();
     Ok(Claimed { table: &s.table, screen: s.root, input: s.input_root })
 }
@@ -161,10 +161,14 @@ pub fn input_owner() -> Option<&'static InputQueue> {
 /// The claimed screen belongs to process `pid` now (before it runs).
 pub fn bind(pid: u64) {
     let mut restart = RESTART.lock();
-    if HOLDER.compare_exchange(CLAIMED, pid, Ordering::AcqRel, Ordering::Acquire).is_ok()
-        && *restart == Some(CLAIMED)
-    {
-        *restart = Some(pid);
+    if HOLDER.load(Ordering::Acquire) == CLAIMED {
+        if let Some(s) = state() {
+            crate::input::activate_display(&s.input);
+        }
+        if *restart == Some(CLAIMED) {
+            *restart = Some(pid);
+        }
+        HOLDER.store(pid, Ordering::Release);
     }
 }
 
@@ -224,9 +228,9 @@ pub fn cancel_restart(pid: u64) {
 
 fn reset_grants() {
     if let Some(s) = state() {
+        s.input.reset(false);
         let _ = s.table.revoke(s.root);
         let _ = s.table.revoke(s.input_root);
-        s.input.reset();
     }
 }
 
@@ -294,7 +298,7 @@ pub fn test_display() -> bool {
                 crate::arch::inject_raw_input(raw);
             }
             check("routed", crate::input::poll_console().is_none() && s.input.pending() == 3);
-            s.input.reset();
+            s.input.reset(true);
         }
         let va = 0x4000_0000;
         let mapped = match t.derive_mapping(h, rights::MAP | rights::READ | rights::WRITE) {

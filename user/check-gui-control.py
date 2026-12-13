@@ -140,6 +140,7 @@ def check_guest(args, idle, monitor, input_failure):
         input_after = None
         recovery_after = None
         retry_failed = False
+        replacement_sak_after = None
         recovery_key_sent = False
         sak_requested = False
         overflow_requested = False
@@ -190,7 +191,7 @@ def check_guest(args, idle, monitor, input_failure):
                         if len(samples) == 1 and first_sample_at is None:
                             first_sample_at = time.monotonic()
                         if (len(samples) == 1 and not second_sample_sent
-                                and time.monotonic() - first_sample_at >= 1.0):
+                                and time.monotonic() - first_sample_at >= (6.0 if input_failure else 1.0)):
                             send(b"ps --json")
                             second_sample_sent = True
                         if len(samples) == 2:
@@ -202,10 +203,16 @@ def check_guest(args, idle, monitor, input_failure):
                                 raise ValueError(f"idle compositor CPU advanced: {samples}")
                             input_after = len(transcript)
                             metric = "0 wakes and 0 ms CPU delta" if args.test_trace else "0 ms CPU delta"
-                            print(f"Idle compositor: {metric} over at least one second "
+                            seconds = 6 if input_failure else 1
+                            print(f"Idle compositor: {metric} over at least {seconds} second(s) "
                                   "with two blocked clients")
                             if args.test_trace:
                                 inject_key(monitor, "f12" if input_failure else "a")
+                            elif not args.test_budget:
+                                if b"test buffer budget=" in transcript or b"gui-control-server: wake" in transcript or b"gui-control-server: input key" in transcript:
+                                    raise ValueError("unexpected test configuration in the standard build")
+                                # A regular session stays alive waiting for a future restart.
+                                return True
                 if args.test_trace and not input_failure and input_after is not None:
                     after_input = transcript[input_after:]
                     if not sak_requested and b"gui-control-server: input key" in after_input:
@@ -222,9 +229,17 @@ def check_guest(args, idle, monitor, input_failure):
                     after_input = transcript[input_after:]
                     if b"gui-control-server: input unbind failed" in after_input:
                         raise ValueError("the live input source could not be unbound")
-                    if (not retry_failed and b"Session restarted compositor " in after_input
+                    if (replacement_sak_after is None and b"Session restarted compositor " in after_input
                             and after_input.count(b"gui-control: reconnected") == 2):
                         check_windows(monitor, [3, 19])
+                        replacement_sak_after = len(transcript)
+                        qmp(monitor, "send-key", {"keys": [
+                            {"type": "qcode", "data": key} for key in ("meta_l", "esc")
+                        ]})
+                    if (replacement_sak_after is not None and not retry_failed
+                            and b"gui-control-server: secure attention shown" in transcript[replacement_sak_after:]):
+                        check_secure_attention(monitor)
+                        print("Replacement compositor handled secure attention")
                         retry_failed = True
                         inject_key(monitor, "f12")
                     if (recovery_after is None and retry_failed

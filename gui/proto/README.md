@@ -112,7 +112,9 @@ The shell's `session` launcher makes one restart attempt on code 2.
 The optional `gui-reconnect` startup endpoint accepts an empty call with
 zero reply bytes and returns a fresh GUI capability on recovery. Clients
 discard the old endpoint and repeat session setup and buffer registration.
-The launcher closes the recovery channel if the session ends.
+Clients may wait on the channel throughout the session. The launcher
+applies a single five-second deadline after observing compositor exit and
+closes the channel when recovery or the session ends.
 
 The trace build also accepts F11 to inject an overflow and F12 to inject an
 input failure for the boot test. That test confirms that another process can
