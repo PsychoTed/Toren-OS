@@ -336,7 +336,7 @@ pub(crate) fn start_pci_module(
     let result = start_module(module, args, &[Grant {
         name: "pci-device",
         object: Object::PciDevice(device.clone()),
-        rights: crate::cap::rights::READ,
+        rights: device.driver_rights(),
         under: Some((table, root)),
     }]);
     if result.is_err() {

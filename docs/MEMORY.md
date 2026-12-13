@@ -356,8 +356,10 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 
 ## DMA buffers: ownership and lifecycle (ahead of user-mode drivers)
 
-DMA backing and orphan accounting are exercised by kernel self-tests.
-Driver allocation, device-visible addresses and IOMMU mappings are planned.
+The x86 xHCI driver grant supports assignment-scoped allocation of direct DMA
+backing through ABI 0.16. The buffer is zeroed, charged to the process and
+mapped writable and non-executable. Its device address is published after
+pinning. Bus mastering enablement and IOMMU mappings are planned.
 The xHCI retirement path
 already removes userspace MMIO, verifies controller halt, and disables
 bus mastering before releasing an assignment (see ROADMAP). For PCIe
@@ -402,8 +404,9 @@ device domain.
   A missing PCIe capability is not evidence that DMA has drained. If
   completion cannot be verified, the associated pages are never returned
   to the allocator automatically.
-  Exposure consumes the normal allocator ownership token before the first
-  device address is published. Treat allocation while bus mastering is active
+  Exposure disables automatic release before the first device address is
+  published. The CPU mapping retains a backing reference through its last
+  TLB shootdown, including when reset authorizes freeing the backing. Treat allocation while bus mastering is active
   or its state is unknown as exposed at allocation time. Dropping accounting
   metadata cannot release exposed pages.
   Without an IOMMU, stopping the function and draining outstanding

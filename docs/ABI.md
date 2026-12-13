@@ -119,7 +119,7 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
@@ -299,6 +299,16 @@ grants neither an ECAM mapping nor a configuration write operation.
 | # | Name | Arguments → result |
 |---|---|---|
 | 28 | `pci_map_mmio` (ABI 0.14, x86-64) | `handle`, `bar`, `offset`, `addr`, `len`, `flags` → number of mapped pages. Requires a PCI device handle with READ. Use BAR index 0–5, a page-aligned byte offset and user address, and a nonzero page-multiple byte length. Flag 0 maps read-only and flag 1 maps read/write. All mappings are uncached and non-executable. Other flags or invalid ranges return `INVALID_ARGUMENT`. Unverified ownership, aliases, and protected MSI-X pages return `CAP_DENIED`. A busy PCI probe returns `WOULD_BLOCK` (ABI 0.15). |
+| 29 | `pci_dma_alloc_map` (ABI 0.16, x86-64) | `handle`, `addr`, `len`, 0, 0, 0 → device address. Requires MAP on the caller's live xHCI device grant and bus mastering off. Maps zeroed contiguous RAM writable, write-back and non-executable at a page-aligned user address. Length is a power of two in pages, from one to 256 pages. The returned range is naturally aligned and below 4 GiB. Malformed or overlapping ranges return `INVALID_ARGUMENT`. Exhausted quota or backing returns `NO_MEMORY`. |
+
+The supervisor grants MAP for DMA only to xHCI drivers. The DMA mapping derives from the
+same revocable assignment as the PCI grant and cannot be transferred. `mem_unmap` removes
+CPU access without releasing the device address or refunding the allocation. Assignment
+retirement revokes CPU access and releases committed buffers only after verified PCIe drain
+and controller reset, or keeps them pinned if retirement fails. This version provisions
+bidirectional direct DMA backing with bus mastering off. Enabling bus mastering and using
+IOMMU-translated addresses require separate kernel support. Treat the returned device
+address as opaque.
 
 The first implementation grants direct mappings only after verified xHCI
 handoff. It keeps bus mastering disabled. Closing the driver handle
@@ -308,15 +318,16 @@ TLB shootdown. A mapping or in-flight removal holds the assignment
 until that retirement is safe. After cutting driver register access, the
 kernel stops xHCI and verifies HCHalted, then disables and verifies bus
 mastering. Retirement gives a busy temporary PCI alias up to 100 ms
-to become available. For PCIe functions, the kernel then waits up to 100 ms
-for Device Status Transactions Pending to clear. An unverified halt,
+to become available. For PCIe functions, if Device Status reports pending
+transactions the retirement worker rechecks after waits of 100, 200 and
+400 ms. An unverified halt,
 bus-master disable, or PCIe drain quarantines the function (DOS-080).
 An xHCI function without a PCIe capability can still retire its MMIO grant
 with bus mastering disabled. That path does not establish DMA completion.
 
-Before DMA is exposed, the kernel must also quiesce outstanding transactions
-and remove DMA mappings and complete IOTLB invalidation where an IOMMU is
-active before reusing pinned pages or reassigning the function.
+Before reusing exposed DMA pages or reassigning the function, the kernel
+must verify completion of the outstanding transactions and reset. Where an
+IOMMU is active, it must also remove DMA mappings and complete IOTLB invalidation.
 
 Before direct BAR mapping is enabled, resolve both MSI-X BIRs against
 the function's verified BAR resources. Each BIR must select an implemented
