@@ -47,14 +47,14 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 all: iso
 
 kernel:
-	cd kernel && cargo build --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
+	cd kernel && cargo build --locked --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
 
 user:
-	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --release --locked) || exit 1; done
+	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
 	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 
 kernel-selftest:
-	cd kernel && cargo build --release --target $(TARGET) --features selftest --target-dir target/selftest
+	cd kernel && cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest
 
 $(LIMINE_DIR):
 	git clone --depth 1 -b $(LIMINE_TAG) https://github.com/limine-bootloader/limine.git $(LIMINE_DIR)
@@ -108,8 +108,8 @@ run-serial: iso
 	qemu-system-x86_64 $(QEMU_FLAGS) -nographic
 
 check-arm:
-	cd kernel && cargo build --release --target aarch64-unknown-none
-	cd kernel && cargo build --release --target aarch64-unknown-none --features selftest --target-dir target/selftest
+	cd kernel && cargo build --locked --release --target aarch64-unknown-none
+	cd kernel && cargo build --locked --release --target aarch64-unknown-none --features selftest --target-dir target/selftest
 
 # The tests build both kernels (release and with self-tests), check that the
 # aarch64 skeleton compiles with and without them, and boot both in QEMU.

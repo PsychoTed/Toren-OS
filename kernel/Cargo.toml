@@ -31,6 +31,7 @@ panic = "abort"
 opt-level = 1
 
 [profile.release]
+overflow-checks = true
 panic = "abort"
 opt-level = "s"
 debug = 1

@@ -10,3 +10,6 @@ libtoren = { path = "../../user/libtoren" }
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[profile.release]
+overflow-checks = true

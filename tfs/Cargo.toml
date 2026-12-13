@@ -49,3 +49,6 @@ opt-level = 3
 [lints.rust]
 # `cargo fuzz` bygger med `--cfg fuzzing` (tfs/fuzz). Bara fuzzkrokar hänger på den.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[profile.release]
+overflow-checks = true
