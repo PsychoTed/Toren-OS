@@ -14,6 +14,9 @@ const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
 const COMMAND_DECODE: u16 = 3;
 const COMMAND_MASTER: u16 = 4;
 const XHCI_CLASS: u32 = 0x0c0330;
+// Driver faults can retire from an interrupt context. Bound the poll
+// without asking the scheduler to sleep. xHCI specifies a 16 ms halt.
+const XHCI_RETIRE_TIMEOUT_NS: u64 = 20_000_000;
 const HOST_BRIDGE: u32 = 0x0600;
 const PCI_BRIDGE: u32 = 0x0604;
 
@@ -670,8 +673,12 @@ fn bridge_path_contains(functions: &[Function], endpoint: &Function, bar: Memory
     true
 }
 
-fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
-    use super::pci_xhci;
+fn xhci_registers(
+    function: &Function,
+    operation: impl FnOnce(
+        u64, &mut dyn FnMut(u64, Option<u32>) -> Option<u32>,
+    ) -> Result<(), super::pci_xhci::Error>,
+) -> Result<(), ClaimError> {
     let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
     let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
     if !platform_mmio(bar.base, end) || !bridge_path_contains(&FUNCTIONS.lock(), function, bar) {
@@ -681,7 +688,7 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     // Each register access owns a temporary alias through its shootdown.
     // Firmware and controller waits therefore run without a mapping or lock.
     let mut mapping_error = None;
-    let access = |offset: u64, write: Option<u32>| {
+    let mut access = |offset: u64, write: Option<u32>| {
         let register = xhci_register(bar, function.msix, offset)?;
         let page = register & !(PAGE_SIZE - 1);
         if crate::arch::paging::mapping(page + mm::hhdm_offset()).is_some() {
@@ -709,24 +716,41 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
             }
         }
     };
-    let result = pci_xhci::handoff(
-        bar.size,
-        access,
-        super::monotonic_ns,
-        || crate::sched::sleep_ms(1),
-        || crate::println!(
-            "PCI warning: {:04x}:{:02x}:{:02x}.{} xHCI BIOS ownership timed out; forcing handoff",
-            function.segment, function.bus, function.device, function.function
-        ),
-    );
+    let result = operation(bar.size, &mut access);
     if let Some(error) = mapping_error {
         return Err(error);
     }
     if let Err(error) = result {
-        crate::println!("PCI: xHCI firmware handoff failed: {:?}", error);
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} xHCI register operation failed: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
         return Err(ClaimError::Handoff);
     }
-    let disabled = with_pci_alias(function.config, || {
+    Ok(())
+}
+
+fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
+    xhci_registers(function, |size, access| {
+        super::pci_xhci::handoff(
+            size,
+            access,
+            super::monotonic_ns,
+            || crate::sched::sleep_ms(1),
+            || crate::println!(
+                "PCI warning: {:04x}:{:02x}:{:02x}.{} xHCI BIOS ownership timed out; forcing handoff",
+                function.segment, function.bus, function.device, function.function
+            ),
+        )
+    })?;
+    disable_bus_master(function.config)
+}
+
+fn disable_bus_master(config: u64) -> Result<(), ClaimError> {
+    if read_ecam(config, 4) as u16 & COMMAND_MASTER == 0 {
+        return Ok(());
+    }
+    let disabled = with_pci_alias(config, || {
         let command = probe_command(None);
         probe_command(Some(command & !COMMAND_MASTER)) & COMMAND_MASTER == 0
     })?;
@@ -734,6 +758,20 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
         return Err(ClaimError::Handoff);
     }
     Ok(())
+}
+
+fn stop_assigned_xhci(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
+    if !device.bar_matches(0, bar) {
+        return Err(ClaimError::Handoff);
+    }
+    xhci_registers(function, |size, access| {
+        super::pci_xhci::stop(size, access, super::monotonic_ns, || {
+            // Service broadcasts even when this teardown came from a fault.
+            super::smp_poll();
+            core::hint::spin_loop();
+        }, XHCI_RETIRE_TIMEOUT_NS)
+    })
 }
 
 pub fn init(mcfg: Mcfg) {
@@ -973,7 +1011,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     let Some(table) = *SUPERVISOR.lock() else {
         return false;
     };
-    let (root, xhci, config) = {
+    let (root, function) = {
         let mut functions = FUNCTIONS.lock();
         let Some(function) = functions
             .iter_mut()
@@ -982,31 +1020,27 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             return false;
         };
         function.owner = 0;
-        (
-            function.root.take().expect("assigned PCI root"),
-            function.class == XHCI_CLASS,
-            function.config,
-        )
+        (function.root.take().expect("assigned PCI root"), *function)
     };
-    // Revocation and drops can acquire other locks, including FUNCTIONS
-    // through Device::drop. The lease stays held until the last reference dies.
+    // Cut userspace register access first. Keep the supervisor root live
+    // while stopping the controller, so the assignment cannot be reused.
     let _ = table.revoke(root);
-    if xhci {
-        let address = config + mm::hhdm_offset() + 4;
-        // SAFETY: this is the aligned Command register of a discovered PCI function.
-        let command = unsafe {
-            u16::from_le(core::ptr::without_provenance::<u16>(address as usize).read_volatile())
+    if function.class == XHCI_CLASS {
+        let halted = match table.object(root, rights::READ) {
+            Ok(Object::PciDevice(device)) => stop_assigned_xhci(&device, &function).is_ok(),
+            _ => false,
         };
-        if command & COMMAND_MASTER != 0
-            && !matches!(with_pci_alias(config, || {
-                let command = probe_command(None);
-                probe_command(Some(command & !COMMAND_MASTER)) & COMMAND_MASTER == 0
-            }), Ok(true))
-        {
-            if let Some(function) = FUNCTIONS.lock().iter_mut().find(|f| f.config == config) {
-                function.unusable = true;
+        // Even if halting failed, attempt to block new bus-master requests.
+        let master_off = disable_bus_master(function.config).is_ok();
+        if !halted || !master_off {
+            if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
+                entry.unusable = true;
             }
-            crate::println!("PCI: xHCI quarantined because bus mastering could not be disabled");
+            crate::println!(
+                "PCI: {:04x}:{:02x}:{:02x}.{} xHCI quarantined: halted={} bus_master_off={}",
+                function.segment, function.bus, function.device, function.function,
+                halted, master_off
+            );
         }
     }
     let _ = table.close(root);

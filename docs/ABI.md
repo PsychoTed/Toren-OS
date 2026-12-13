@@ -305,8 +305,10 @@ handoff. It keeps bus mastering disabled. Closing the driver handle
 does not unmap its existing BAR mappings. Supervisor revocation and
 driver exit remove both read-only and read/write BAR PTEs and complete
 TLB shootdown. A mapping or in-flight removal holds the assignment
-until that retirement is safe. A failed bus-master disable quarantines
-the function (DOS-080).
+until that retirement is safe. After cutting driver register access, the
+kernel stops xHCI and verifies HCHalted, then disables and verifies bus
+mastering. An unverified halt or bus-master disable quarantines the
+function (DOS-080).
 
 Before DMA is exposed, the kernel must also quiesce outstanding transactions
 and remove DMA mappings and complete IOTLB invalidation where an IOMMU is

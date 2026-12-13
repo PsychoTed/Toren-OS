@@ -21,6 +21,17 @@ pub(super) enum Error {
     HaltTimeout,
 }
 
+fn operational_base(
+    size: u64,
+    access: &mut impl FnMut(u64, Option<u32>) -> Option<u32>,
+) -> Result<u64, Error> {
+    let base = u64::from(access(0, None).ok_or(Error::Register)? & 0xff);
+    if base < 0x20 || base & 3 != 0 || base + 8 > size {
+        return Err(Error::Register);
+    }
+    Ok(base)
+}
+
 pub(super) fn handoff(
     size: u64,
     mut access: impl FnMut(u64, Option<u32>) -> Option<u32>,
@@ -28,10 +39,7 @@ pub(super) fn handoff(
     mut wait: impl FnMut(),
     mut warn_force_ownership: impl FnMut(),
 ) -> Result<(), Error> {
-    let cap_length = u64::from(access(0, None).ok_or(Error::Register)? & 0xff);
-    if cap_length < 0x20 || cap_length & 3 != 0 || cap_length + 8 > size {
-        return Err(Error::Register);
-    }
+    let cap_length = operational_base(size, &mut access)?;
     let hcc = access(0x10, None).ok_or(Error::Register)?;
     let mut offset = u64::from(hcc >> 16) * 4;
     let mut legacy = None;
@@ -83,7 +91,28 @@ pub(super) fn handoff(
             return Err(Error::LegacySmi);
         }
     }
-    let deadline = now().saturating_add(TIMEOUT_NS);
+    stop_at(cap_length, access, now, wait, TIMEOUT_NS)
+}
+
+pub(super) fn stop(
+    size: u64,
+    mut access: impl FnMut(u64, Option<u32>) -> Option<u32>,
+    now: impl FnMut() -> u64,
+    wait: impl FnMut(),
+    timeout_ns: u64,
+) -> Result<(), Error> {
+    let base = operational_base(size, &mut access)?;
+    stop_at(base, access, now, wait, timeout_ns)
+}
+
+fn stop_at(
+    cap_length: u64,
+    mut access: impl FnMut(u64, Option<u32>) -> Option<u32>,
+    mut now: impl FnMut() -> u64,
+    mut wait: impl FnMut(),
+    timeout_ns: u64,
+) -> Result<(), Error> {
+    let deadline = now().saturating_add(timeout_ns);
     loop {
         if access(cap_length + 4, None).ok_or(Error::Register)? & CONTROLLER_NOT_READY == 0 {
             break;
@@ -95,7 +124,7 @@ pub(super) fn handoff(
     }
     let command = access(cap_length, None).ok_or(Error::Register)?;
     access(cap_length, Some(command & !(RUN | INTERRUPT_ENABLES))).ok_or(Error::Register)?;
-    let deadline = now().saturating_add(TIMEOUT_NS);
+    let deadline = now().saturating_add(timeout_ns);
     loop {
         if access(cap_length + 4, None).ok_or(Error::Register)? & HALTED != 0 {
             return Ok(());
@@ -105,6 +134,45 @@ pub(super) fn handoff(
         }
         wait();
     }
+}
+
+#[cfg(feature = "selftest")]
+fn test_stop() -> bool {
+    use core::cell::Cell;
+
+    let run = |ready, halt| {
+        let polls = Cell::new(0);
+        let command = Cell::new(RUN | INTERRUPT_ENABLES | (1 << 10));
+        let result = stop(
+            0x100,
+            |offset, write| match offset {
+                0 => Some(0x20),
+                0x20 => {
+                    if let Some(value) = write {
+                        assert!(ready && polls.get() >= 1);
+                        command.set(value);
+                    }
+                    Some(command.get())
+                }
+                0x24 => Some(if !ready || polls.get() == 0 {
+                    CONTROLLER_NOT_READY
+                } else if halt && polls.get() >= 2 && command.get() & RUN == 0 {
+                    HALTED
+                } else {
+                    0
+                }),
+                // Retirement must not repeat the firmware handoff.
+                _ => None,
+            },
+            || polls.get(),
+            || polls.set(polls.get() + 1),
+            4,
+        );
+        (result, command.get(), polls.get())
+    };
+    run(true, true) == (Ok(()), 1 << 10, 2)
+        && run(true, false) == (Err(Error::HaltTimeout), 1 << 10, 5)
+        && run(false, false) == (Err(Error::ReadyTimeout), RUN | INTERRUPT_ENABLES | (1 << 10), 4)
 }
 
 #[cfg(feature = "selftest")]
@@ -162,7 +230,7 @@ pub(super) fn test() -> bool {
         );
         (result, touched.get(), regs.get().2, forced.get())
     };
-    run(true, true, 1, 0x100) == (Ok(()), true, 0, 0)
+    test_stop() && run(true, true, 1, 0x100) == (Ok(()), true, 0, 0)
         && run(false, true, 0, 0x100) == (Ok(()), true, 0, 1)
         && run(false, false, 0, 0x100) == (Err(Error::HaltTimeout), true, 0, 1)
         && run(true, false, 0, 0x100) == (Err(Error::HaltTimeout), true, 0, 0)
