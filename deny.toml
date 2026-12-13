@@ -1,0 +1,28 @@
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause"]
+
+# These licenses are required by the existing font and Linux demo.
+[[licenses.exceptions]]
+name = "noto-sans-mono-bitmap"
+allow = ["OFL-1.1"]
+
+[[licenses.exceptions]]
+name = "sdl2-sys"
+allow = ["Zlib"]
+
+# Fuzz-only dependencies carry additional permissive licenses.
+[[licenses.exceptions]]
+name = "libfuzzer-sys"
+allow = ["NCSA"]
+
+[[licenses.exceptions]]
+name = "unicode-ident"
+allow = ["Unicode-3.0"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"
