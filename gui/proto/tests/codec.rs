@@ -94,3 +94,33 @@ fn submit_rejects_reserved_attachment_and_padding() {
         );
     }
 }
+
+#[test]
+fn output_enumeration_requires_protocol_version_three() {
+    let request = ClientMessage {
+        generation: 1,
+        event: ClientEvent::GetOutput { index: 0 },
+    };
+    let reply = CompositorMessage {
+        generation: 1,
+        event: CompositorEvent::Output {
+            index: 0,
+            output: None,
+        },
+    };
+    let mut bytes = [0; MAX_ENCODED];
+    let len = request.encode(&mut bytes).unwrap();
+    assert_eq!(&bytes[6..8], &3u16.to_le_bytes());
+    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(
+        ClientMessage::decode(&bytes[..len]),
+        Err(DecodeError::Version)
+    );
+    let len = reply.encode(&mut bytes).unwrap();
+    assert_eq!(&bytes[6..8], &3u16.to_le_bytes());
+    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(
+        CompositorMessage::decode(&bytes[..len]),
+        Err(DecodeError::Version)
+    );
+}
