@@ -356,7 +356,9 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 
 ## DMA buffers: ownership and lifecycle (ahead of user-mode drivers)
 
-Plan, not built. Applies from user-mode drivers and IOMMU (see ROADMAP). Revocation of
+DMA buffers and IOMMU mappings are planned. The xHCI retirement path
+already removes userspace MMIO, verifies controller halt, and disables
+bus mastering before releasing an assignment (see ROADMAP). Revocation of
 DMA capabilities is stated in [CAPABILITIES.md](CAPABILITIES.md). This section describes the buffer itself.
 
 **Ownership:** a DMA buffer is a memory object with exactly one owning capability. The owner is the driver
@@ -371,7 +373,7 @@ device domain.
 | 1. Allocation | Whole pages from a pool with the right DMA addressability. Zeroed (K3) |
 | 2. Mapping | Into the driver's IOMMU domain, only the buffer's own pages, with least privilege (read-only or write-only if sufficient) |
 | 3. Use | The device reads or writes via its I/O address. The driver and possibly a program share the buffer via capabilities |
-| 4. Unmapping | The mapping is removed in IOMMU and IOTLB (and the device's own translation caches if ATS is used) is flushed. **The kernel waits until the flush is confirmed** |
+| 4. Quiesce and unmap | Stop submissions, stop the device, disable bus mastering, and establish DMA completion. Then remove the IOMMU mapping, flush the IOTLB and any device translation caches, and wait for confirmation. |
 | 5. Zeroing | The buffer is zeroed if it may have contained plaintext |
 | 6. Return | Only now may the pages be reused or handed out to anyone else |
 
@@ -384,7 +386,8 @@ device domain.
 - **No shared pages:** a buffer occupies whole pages. A device granted access to a page sees everything
   on it, so other data must not reside on the same page.
 - **Crashed driver:** the device may still have I/O in flight. The kernel disables the device's
-  bus master function or makes the IOMMU domain block all access before the buffers go through steps 4–6.
+  bus master function as part of stopping the device. Pages remain pinned and charged
+  until outstanding transactions have drained and invalidation has completed.
 - **Plaintext:** buffers that contained decrypted data (e.g. file contents or framebuffers)
   are zeroed before being reused or exposed. This also applies when an encryption domain is locked (CRYPTO.md).
 - **Without IOMMU** (or with limited IOMMU, as on Pi 5) none of these guarantees apply against the device
