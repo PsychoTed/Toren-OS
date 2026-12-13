@@ -6,7 +6,10 @@ use libtoren::{Error, Handle, display_info, mem_map_object, mem_unmap};
 const ADDRESS: usize = 0x1200_0000;
 const GAP: usize = 16;
 const PAGE_BYTES: u64 = 4096;
-const MAX_DISPLAY_PAGES: u64 = 4096;
+// Exclusive virtual window [0x1200_0000, 0x2200_0000). The display
+// object maps only the actual framebuffer pages into this window.
+const DISPLAY_ARENA_BYTES: u64 = 256 << 20;
+const MAX_DISPLAY_PAGES: u64 = DISPLAY_ARENA_BYTES / PAGE_BYTES;
 
 pub struct Display {
     pitch: usize,
@@ -64,7 +67,7 @@ impl Display {
             return Err(Error::InvalidArgument);
         }
         // SAFETY: The display ABI maps the pages covering pitch × height.
-        // This length fits the exclusive 16 MiB arena at ADDRESS, separate
+        // This length fits the exclusive 256 MiB arena at ADDRESS, separate
         // from the ELF, stack and temporary client pixel mapping.
         let pages = unsafe { mem_map_object(handle, ADDRESS as u64, true) }?;
         if pages < required || pages > MAX_DISPLAY_PAGES {
