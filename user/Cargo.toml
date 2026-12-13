@@ -9,4 +9,5 @@ members = [
 resolver = "3"
 
 [profile.release]
+overflow-checks = true
 panic = "abort"

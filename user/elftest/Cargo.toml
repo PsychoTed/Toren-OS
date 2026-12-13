@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 
 [profile.release]
+overflow-checks = true
 panic = "abort"
 debug = false
 strip = true

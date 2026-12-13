@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 sdl2 = "=0.38.0"
 toren-gui = { path = ".." }
+
+[profile.release]
+overflow-checks = true

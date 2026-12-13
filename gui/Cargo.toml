@@ -10,3 +10,6 @@ noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+
+[profile.release]
+overflow-checks = true
