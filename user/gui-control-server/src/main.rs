@@ -168,7 +168,8 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
-                    let more = drain_input(handle, &mut keyboard).map_err(|_| input_failure(handle))?;
+                    let more =
+                        drain_input(handle, &mut keyboard).map_err(|_| input_failure(handle))?;
                     // Carry work into the next pass even with no new kernel events.
                     if more {
                         notification.signal(INPUT_READY)?;
@@ -257,10 +258,7 @@ mod target {
         SessionError::Input
     }
 
-    fn drain_input(
-        input: Handle,
-        keyboard: &mut Keyboard,
-    ) -> Result<bool, Error> {
+    fn drain_input(input: Handle, keyboard: &mut Keyboard) -> Result<bool, Error> {
         drain_batch(
             keyboard,
             |events| input_read(input, events),
