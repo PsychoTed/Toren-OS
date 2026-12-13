@@ -119,7 +119,7 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
@@ -296,14 +296,21 @@ assignment is rejected until any in-flight references to the old one are gone.
 The kernel mediates reads from its read-only ECAM mapping. The capability
 grants neither an ECAM mapping nor a configuration write operation.
 
-Before the driver ABI exposes BAR or DMA mappings, revocation must prevent
-new access and remove existing BAR mappings from the driver's address space.
-The kernel must clear the PTEs and complete the TLB shootdown before releasing
-the function. For a DMA-capable assignment, it must disable bus mastering,
-quiesce outstanding transactions, and remove DMA mappings and complete IOTLB
-invalidation where an IOMMU is active before reusing the pinned pages or
-reassigning the function. If teardown cannot be completed, the function and
-affected pages must remain unavailable for reuse (DOS-080).
+| # | Name | Arguments → result |
+|---|---|---|
+| 28 | `pci_map_mmio` (ABI 0.14, x86-64) | `handle`, `bar`, `offset`, `addr`, `len`, `flags` → number of mapped pages. Requires a PCI device handle with READ. Use BAR index 0–5, a page-aligned byte offset and user address, and a nonzero page-multiple byte length. Flag 0 maps read-only and flag 1 maps read/write. All mappings are uncached and non-executable. Other flags or invalid ranges return `INVALID_ARGUMENT`. Unverified ownership, aliases, and protected MSI-X pages return `CAP_DENIED`. |
+
+The first implementation grants direct mappings only after verified xHCI
+handoff. It keeps bus mastering disabled. Closing the driver handle
+does not unmap its existing BAR mappings. Supervisor revocation and
+driver exit remove both read-only and read/write BAR PTEs and complete
+TLB shootdown. A mapping or in-flight removal holds the assignment
+until that retirement is safe. A failed bus-master disable quarantines
+the function (DOS-080).
+
+Before DMA is exposed, the kernel must also quiesce outstanding transactions
+and remove DMA mappings and complete IOTLB invalidation where an IOMMU is
+active before reusing pinned pages or reassigning the function.
 
 Before direct BAR mapping is enabled, resolve both MSI-X BIRs against
 the function's verified BAR resources. Each BIR must select an implemented

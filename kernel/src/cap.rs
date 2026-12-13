@@ -494,10 +494,22 @@ impl Table {
     /// object and the node. Charged to this table's budget like any
     /// capability (creator pays).
     pub fn derive_mapping(&self, h: u32, need: u32) -> Result<(MappingNode, Object), CapError> {
+        self.derive_mapping_with(h, need, Ok)
+    }
+
+    /// Kernel-only: build a mapping object under the source grant's
+    /// revocation parent while checking the source generation at insertion.
+    pub(crate) fn derive_mapping_with(
+        &self,
+        h: u32,
+        need: u32,
+        build: impl FnOnce(Object) -> Result<Object, CapError>,
+    ) -> Result<(MappingNode, Object), CapError> {
         let (e, info, object) = self.lookup(h, need)?;
         if info.flags & flags::ONCE != 0 {
             return Err(CapError::Denied);
         }
+        let object = build(object)?;
         loop {
             if !reserve() {
                 return Err(CapError::NoMemory);

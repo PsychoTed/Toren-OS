@@ -20,6 +20,7 @@ const SYS_EXIT: u64 = 1;
 const SYS_DEBUG_WRITE: u64 = 3;
 const SYS_CAP_INFO: u64 = 13;
 const SYS_PCI_CONFIG_READ: u64 = 27;
+const SYS_PCI_MAP_MMIO: u64 = 28;
 const SYS_IPC_CALL: u64 = 15;
 const SYS_IPC_RECV: u64 = 16;
 const SYS_IPC_REPLY: u64 = 17;
@@ -59,12 +60,17 @@ fn syscall(nr: u64, a: u64, b: u64, c: u64) -> (u64, u64) {
 
 /// Raw syscall with five arguments (the 4th in r10, the 5th in r8).
 fn syscall5(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> (u64, u64) {
+    syscall6(nr, a, b, c, d, e, 0)
+}
+
+/// Raw syscall with six arguments (the last in r9).
+fn syscall6(nr: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u64) {
     let (status, value);
     // SAFETY: the native ABI (docs/ABI.md): the kernel validates every
     // argument and clobbers only rcx and r11 besides rax and rdx.
     unsafe {
         asm!("syscall", inlateout("rax") nr => status, in("rdi") a, in("rsi") b, inlateout("rdx") c => value,
-             in("r10") d, in("r8") e, out("rcx") _, out("r11") _, options(nostack));
+             in("r10") d, in("r8") e, in("r9") f, out("rcx") _, out("r11") _, options(nostack));
     }
     (status, value)
 }
@@ -215,10 +221,26 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
 
 fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
     if wait_for_revoke {
+        const MMIO_READ: u64 = 0x3000_0000;
+        const MMIO_WRITE: u64 = MMIO_READ + 0x1000;
+        let map = |bar, offset, addr, flags| syscall6(SYS_PCI_MAP_MMIO, handle, bar, offset, addr, 4096, flags);
+        if map(6, 0, MMIO_READ, 0).0 != INVALID_ARGUMENT
+            || map(0, u64::MAX - 4095, MMIO_READ, 0).0 != INVALID_ARGUMENT
+            || map(0, 0, MMIO_READ, 2).0 != INVALID_ARGUMENT
+        {
+            fail(70, b"invalid PCI MMIO request");
+        }
+        let (status, pages) = map(0, 0, MMIO_READ, 0);
+        if (status, pages) != (0, 1) || map(0, 0, MMIO_WRITE, 1) != (0, 1) {
+            fail(71, b"PCI BAR0 mapping failed");
+        }
         let start = syscall(7, 0, 0, 0).1;
         loop {
             match syscall(SYS_PCI_CONFIG_READ, handle, 0, 0).0 {
                 3 => {
+                    if map(0, 0, MMIO_READ, 0).0 != 3 {
+                        fail(72, b"PCI MMIO remap after revoke");
+                    }
                     write(b"elftest: PCI revoked\n");
                     exit(0);
                 }
