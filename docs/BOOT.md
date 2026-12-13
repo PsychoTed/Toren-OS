@@ -1,6 +1,7 @@
 # Boot, updates and recovery
 
-Status: design (planned for v0.9). Today (v0.2) Limine boots the kernel without any verification.
+Status: design (planned for v0.9). Current Toren boots through Limine without
+an enforced verified boot chain.
 The signature format is stated in [CRYPTO.md](CRYPTO.md), the guarantees in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 
 ## The chain
@@ -20,6 +21,14 @@ System volume, read-only, Merkle tree of SHA-384 (like dm-verity)
 Services and programs
 ```
 
+The diagram describes the target chain. On x86 the firmware-to-loader link
+requires UEFI Secure Boot with the selected trust keys. Legacy BIOS boot
+provides no equivalent verification. The loader's expected kernel hash
+must be covered by the signed loader image. The kernel signature provides
+boot-time authentication only when a trusted earlier stage verifies it.
+See [CRYPTO.md](CRYPTO.md#boot-and-update-trust-boundaries) for the role of
+update signatures and TPM measurements.
+
 ## Verified system volume
 
 - The system volume is read-only. Every block is verified against a Merkle tree on read. One changed bit
@@ -38,6 +47,23 @@ Services and programs
   definition is an open question.
 - Staged rollout: the update source can release a version to a small percentage first (lesson from
   CrowdStrike 2024).
+
+## Update metadata
+
+[TUF](https://theupdateframework.github.io/specification/latest/) is a
+candidate for repository metadata. Its root role defines trusted keys and
+signature thresholds, targets metadata authenticates artifact hashes and
+lengths, snapshot metadata binds consistent versions, and timestamp
+metadata supplies a short-lived freshness check. A TUF client needs an
+authentic initial root, persisted trusted metadata, and a trustworthy time
+source for expiration checks. Recovery must account for unavailable time
+and expired metadata before deployment. Adopting TUF with Toren's hybrid
+signature policy requires checking Rust implementation support and specifying
+how the post-quantum key types and signatures are encoded and verified.
+
+Repository checks occur before an update is activated. Every boot still
+checks the selected slot against its signed manifest and the local minimum
+security version. The choice of update metadata format remains open.
 
 ## Versions: installed, confirmed and minimum allowed
 
@@ -93,12 +119,25 @@ That is intentional: that version had a security flaw.
 
 ## Measured boot (x86 with TPM 2.0)
 
-- Each step is measured into the TPM's PCR registers. The optional TPM wrapping of the master key (see
-  CRYPTO.md) is released only if the measurements match.
+- Each step is measured into the TPM's PCR registers. Each stage is measured by its
+  predecessor before control passes to it. TPM-bound unlock is an optional
+  additional key slot. An independent recovery slot must remain available.
 - Modified boot components → the disk is not unlocked automatically, the recovery key or password
   is required.
 - **Limitation:** if the root of the measurement chain (the earliest part of the firmware) is compromised, measurements
   can be forged. Measured boot detects some attacks, it prevents none.
+
+## DMA protection during boot
+
+On x86, Toren currently discovers IOMMU information through ACPI DMAR/IVRS
+tables. Discovery alone gives no DMA isolation. Before a userspace driver
+or guest can control a DMA-capable device, the planned kernel path must
+establish and enforce the device's DMA domain. A device without enforceable
+isolation cannot be handed to an untrusted driver or guest. Enable translation
+as early as possible with DMA denied until a domain is configured. If no
+IOMMU is available, warn and block external hot-plug PCIe ports such as
+Thunderbolt. The planned
+mapping and revocation sequence is described in [MEMORY.md](MEMORY.md).
 
 ## Raspberry Pi 5
 
