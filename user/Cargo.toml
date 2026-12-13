@@ -5,6 +5,7 @@ members = [
     "ipc-demo-server",
     "gui-control-client",
     "gui-control-server",
+    "xhci-driver",
 ]
 resolver = "3"
 

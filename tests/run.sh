@@ -68,6 +68,7 @@ selftest-bios-qemu64     bios qemu64  1 selftest        selftest
 pci-ecam                 uefi max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
+xhci-driver              uefi max     2 xhci_driver     selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
@@ -151,6 +152,10 @@ run_case() {
             -device pcie-root-port,id=pci-storm-port,chassis=3
             -device nec-usb-xhci,bus=pci-storm-port,msi=on)
     fi
+    if [[ "$name" = xhci-driver ]]; then
+        devices=(-device pcie-root-port,id=xhci-port -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on
+            -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
+    fi
     [[ "$name" = pci-device-dmar ]] && devices+=(-device intel-iommu)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
     # Timer cases (DOS-057): guest time from the instruction count, not the
@@ -218,6 +223,10 @@ run_case() {
         if [ "$name" = pci-device-dmar ] &&
             ! grep -aqF '"iommu_present":true' "$OUT/$name.log"; then
             verdict="FAIL (DMAR table not observed)"
+        fi
+        if [ "$name" = xhci-driver ] &&
+            ! grep -aqF 'xhci-driver: command completion via MSI OK' "$OUT/$name.log"; then
+            verdict="FAIL (xHCI command completion not observed)"
         fi
         local source=
         case "$value" in
