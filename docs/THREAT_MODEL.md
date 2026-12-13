@@ -56,6 +56,24 @@ claim that it never happens (principle 7).
 - Disks that lie about data having been written (flush).
 - The user giving away their recovery key.
 
+## Physical access and driver guests
+
+Firmware in the platform, including Intel ME and AMD PSP, and firmware in
+peripherals run outside Toren's control. A measured boot can detect changes
+covered by its measurements.
+
+Disk encryption leaves live keys and data in RAM while a volume is unlocked.
+Without active hardware memory encryption, cold-boot recovery of residual
+RAM is in scope for an attacker with physical access. On x86, `security`
+reports CPU support for Intel TME or AMD SME. Platform support alone does
+not report that encryption is active. The intended deployment enables and
+verifies the effective mode before claiming cold-boot protection.
+
+For future Linux driver and Proton guests, use one VM per trust domain.
+Treat virtio-gpu as the highest-risk guest interface under evaluation
+because it exposes a large graphics command surface. Device assignment
+requires DMA isolation as described in [MEMORY.md](MEMORY.md).
+
 ## Sources
 
 1. Symantec/Security.com on BYOVD, https://www.security.com/blog-post/byovd-vulnerable-drivers
