@@ -270,7 +270,13 @@ pub fn init() {
     HHDM_OFFSET.store(hhdm, Ordering::Relaxed);
 
     frame::init();
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if crate::test::high_memory_case() {
+        frame::check_bootstrap_zone();
+    }
     arch::paging::init();
+    #[cfg(target_arch = "x86_64")]
+    frame::admit_high_memory();
     pool::init();
     heap::init();
     memobj::init();

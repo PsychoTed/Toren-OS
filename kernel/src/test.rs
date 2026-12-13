@@ -60,6 +60,8 @@ const CASE_TIMER_FAILURE: u8 = 247;
 const CASE_AMD_RSB_FILL: u8 = 246;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE: u8 = 245;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_HIGH_MEMORY: u8 = 244;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -100,6 +102,8 @@ pub fn set(value: &str) {
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "pci_device" => CASE_PCI_DEVICE,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "high_memory" => CASE_HIGH_MEMORY,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
@@ -144,6 +148,11 @@ pub fn set(value: &str) {
 
 pub fn active() -> bool {
     CASE.load(Ordering::Relaxed) != 0
+}
+
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn high_memory_case() -> bool {
+    CASE.load(Ordering::Relaxed) == CASE_HIGH_MEMORY
 }
 
 /// Ska `paging::init` låtsas att en obligatorisk mappning misslyckas? Bara i
@@ -205,6 +214,12 @@ pub fn run() -> ! {
         let result = crate::virtual_guest::run_selftest(extended, restrictions);
         line(format_args!("virtual_guest {} detail={result:?}", if result.is_ok() { "pass" } else { "fail" }));
         exit(result.is_ok());
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_HIGH_MEMORY {
+        let ok = mm::frame::test_high_memory();
+        line(format_args!("high_memory {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
     }
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
     if case == CASE_AMD_RSB_FILL {

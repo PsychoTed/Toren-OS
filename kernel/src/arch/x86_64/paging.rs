@@ -544,6 +544,24 @@ pub fn init() {
     cpu::enable_protections();
 }
 
+/// Validate every leaf covering a candidate allocator range before the
+/// allocator stores any free-list links. The kernel tables use 4 KiB and
+/// 2 MiB leaves, with writable intermediate entries.
+pub(crate) fn check_allocator_range(mut phys: u64, end: u64) {
+    let hhdm = mm::hhdm_offset();
+    let root = root();
+    while phys < end {
+        let virt = hhdm + phys;
+        let Some((mapped, leaf)) = translate_in(root, virt) else {
+            boot_map_failed("allocator direct map", virt, MapError::Conflict);
+        };
+        if mapped != phys || decode(leaf) != MapFlags::RW {
+            boot_map_failed("allocator direct map", virt, MapError::Conflict);
+        }
+        phys += if leaf & PS != 0 { HUGE - (virt % HUGE) } else { PAGE_SIZE };
+    }
+}
+
 /// Visit each kernel-half mapping with its physical interval and effective
 /// permissions. Writable requires W at every level. NX at any level prevents
 /// execution. The caller holds LOCK, so the visitor must not allocate.
