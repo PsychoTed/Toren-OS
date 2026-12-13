@@ -6,3 +6,5 @@
 - Verify usable ranges against writable, write-back direct-map leaves
   before using allocator metadata or free-list nodes. Check reclaimed
   ranges before releasing them.
+- Skip and log unusable spans in the bootloader's direct map. Continue with
+  the remaining mapped RAM when it can support bootstrap.

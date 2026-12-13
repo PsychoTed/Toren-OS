@@ -43,6 +43,9 @@ const BOOTSTRAP_END_PFN: u64 = DMA32_END_PFN;
 #[cfg(not(target_arch = "x86_64"))]
 const BOOTSTRAP_END_PFN: u64 = u64::MAX;
 const HIGH_PENDING: u8 = 0xFB;
+const BOOT_DENIED: u8 = 0xFA;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub(crate) const BOOTSTRAP_TEST_HOLE: u64 = (64 << 20) / PAGE_SIZE;
 const LOW: usize = 0;
 const HIGH: usize = 1;
 // An aligned buddy block, including one formed by coalescing, cannot
@@ -73,12 +76,13 @@ struct Buddy {
     heads: [[u64; MAX_ORDER + 1]; 2],
     total: u64,
     free: u64,
+    boot_denied: u64,
 }
 
 unsafe impl Send for Buddy {}
 
 static BUDDY: Mutex<Buddy> =
-    Mutex::new(Buddy { meta: core::ptr::null_mut(), frames: 0, heads: [[NONE; MAX_ORDER + 1]; 2], total: 0, free: 0 });
+    Mutex::new(Buddy { meta: core::ptr::null_mut(), frames: 0, heads: [[NONE; MAX_ORDER + 1]; 2], total: 0, free: 0, boot_denied: 0 });
 
 fn node(pfn: u64) -> *mut Node {
     phys_to_virt(pfn * PAGE_SIZE) as *mut Node
@@ -234,17 +238,23 @@ fn eligible_ranges(
 
 /// Check every eligible usable interval in the supplied page-table root.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn check_usable_mappings(root: u64, bootstrap: bool) {
+pub(crate) fn check_usable_mappings(root: u64) {
     let map = limine::MEMMAP.response().expect("memory map missing");
     let entries = || super::allocator_boot_map(map);
     for entry in entries().filter(|e| e.kind == MEMMAP_USABLE) {
-        eligible_ranges(&entry, entries(), |start, mut end| {
-            if bootstrap {
-                end = end.min(BOOTSTRAP_END_PFN);
-            }
-            crate::arch::paging::check_allocator_range(root, start * PAGE_SIZE, end * PAGE_SIZE, bootstrap);
+        eligible_ranges(&entry, entries(), |start, end| {
+            crate::arch::paging::check_allocator_range(root, start * PAGE_SIZE, end * PAGE_SIZE);
         }, |_, _| {});
     }
+}
+
+fn bootstrap_ranges(start: u64, end: u64, mut visit: impl FnMut(u64, u64, bool)) {
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::paging::bootstrap_allocator_ranges(start * PAGE_SIZE, end * PAGE_SIZE, |first, last, valid| {
+        visit(first / PAGE_SIZE, last / PAGE_SIZE, valid);
+    });
+    #[cfg(not(target_arch = "x86_64"))]
+    visit(start, end, true);
 }
 
 pub fn init() {
@@ -265,26 +275,25 @@ pub fn init() {
         });
     }
     let meta_pages = frames.div_ceil(PAGE_SIZE);
-    #[cfg(target_arch = "x86_64")]
-    check_usable_mappings(crate::arch::paging::root_phys(), true);
     #[cfg(feature = "selftest")]
     if crate::test::active() {
         crate::test::line(format_args!("boot_memory buddy_metadata_bytes={}", meta_pages * PAGE_SIZE));
     }
 
-
     let mut backing = None;
     for entry in usable() {
         eligible_ranges(&entry, entries(), |start, end| {
-            if backing.is_none() && end.min(BOOTSTRAP_END_PFN).saturating_sub(start) > meta_pages {
-                backing = Some(start);
-            }
+            bootstrap_ranges(start, end.min(BOOTSTRAP_END_PFN), |start, end, valid| {
+                if valid && backing.is_none() && end - start > meta_pages {
+                    backing = Some(start);
+                }
+            });
         }, |_, _| {});
         if backing.is_some() {
             break;
         }
     }
-    let meta_start = backing.expect("too little unconflicted usable memory");
+    let meta_start = backing.expect("too little mapped usable memory for buddy metadata");
     let meta_end = meta_start + meta_pages;
 
     let mut b = BUDDY.lock();
@@ -307,7 +316,20 @@ pub fn init() {
                 }
                 match entry.kind {
                     MEMMAP_USABLE => {
-                        b.add_range(start, p.min(BOOTSTRAP_END_PFN));
+                        bootstrap_ranges(start, p.min(BOOTSTRAP_END_PFN), |first, last, valid| {
+                            if valid {
+                                b.add_range(first, last);
+                            } else {
+                                crate::println!(
+                                    "Boot direct map mismatch: skipping physical range {:#x}..{:#x}",
+                                    first * PAGE_SIZE, last * PAGE_SIZE,
+                                );
+                                b.boot_denied += last - first;
+                                for pfn in first..last {
+                                    b.set_meta(pfn, BOOT_DENIED);
+                                }
+                            }
+                        });
                         for pfn in start.max(BOOTSTRAP_END_PFN)..p {
                             b.set_meta(pfn, HIGH_PENDING);
                         }
@@ -356,12 +378,14 @@ pub fn test_high_memory(sparse: bool) -> bool {
     let hole = super::hhdm_offset() + limit - PAGE_SIZE;
     let mapping = crate::arch::paging::mapping;
     let hhdm = super::hhdm_offset();
+    let bootstrap_denied = BUDDY.lock().meta(BOOTSTRAP_TEST_HOLE) == BOOT_DENIED;
     let ok = block.phys() >= limit && mapping(hole).is_none()
-        && (!sparse || [4u64 << 30, 8u64 << 30].into_iter().all(|base| {
+        && (!sparse || (bootstrap_denied
+            && [4u64 << 30, 8u64 << 30].into_iter().all(|base| {
             mapping(hhdm + base).is_none()
                 && mapping(hhdm + base + (2 << 20)) == Some((base + (2 << 20), super::MapFlags::RW))
                 && BUDDY.lock().meta(base / PAGE_SIZE) == UNMANAGED
-        }));
+        })));
     free_block(block);
     ok
 }
@@ -399,7 +423,6 @@ fn reclaim(pending: u8) -> u64 {
                 crate::arch::paging::root_phys(),
                 start * PAGE_SIZE,
                 p * PAGE_SIZE,
-                false,
             );
         }
         // Ownership has passed to the kernel. Poison before the buddy
@@ -457,7 +480,7 @@ pub fn page_state(phys: u64) -> PageState {
         return PageState::Unmanaged;
     }
     match b.meta(pfn) {
-        UNMANAGED => PageState::Unmanaged,
+        UNMANAGED | BOOT_DENIED => PageState::Unmanaged,
         ACPI_PENDING | BOOTLOADER_PENDING => PageState::Reclaimable,
         m if m <= MAX_ORDER as u8 || m == FREE_TAIL => PageState::Free,
         _ => PageState::Allocated,
@@ -559,8 +582,9 @@ pub unsafe fn free_raw(phys: u64, order: usize) {
 }
 
 #[cfg(feature = "selftest")]
-pub fn metadata_pages() -> u64 {
-    BUDDY.lock().frames.div_ceil(PAGE_SIZE)
+pub fn boot_excluded_pages() -> u64 {
+    let b = BUDDY.lock();
+    b.frames.div_ceil(PAGE_SIZE) + b.boot_denied
 }
 
 /// (totalt antal sidor, lediga sidor)
@@ -595,6 +619,7 @@ pub fn test_dma32_zone_choice() -> bool {
         heads: [[NONE; MAX_ORDER + 1]; 2],
         total: 0,
         free: 0,
+        boot_denied: 0,
     };
     let low = DMA32_END_PFN - 1;
     let high = DMA32_END_PFN;

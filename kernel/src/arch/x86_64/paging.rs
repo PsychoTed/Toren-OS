@@ -519,7 +519,7 @@ pub fn init() {
         }
     }
 
-    frame::check_usable_mappings(new_root, false);
+    frame::check_usable_mappings(new_root);
     #[cfg(feature = "selftest")]
     if crate::test::active() {
         crate::test::line(format_args!("boot_memory hhdm_table_bytes={}", (stats().0 - before_hhdm) * PAGE_SIZE));
@@ -552,36 +552,76 @@ pub fn init() {
     cpu::enable_protections();
 }
 
-/// Verify identity through the HHDM, with effective write access at every
-/// level. Walk by leaf so a large RAM bank does not require a walk per 4 KiB.
-pub(crate) fn check_allocator_range(root: u64, mut phys: u64, end: u64, bootstrap: bool) {
-    let hhdm = mm::hhdm_offset();
-    while phys < end {
-        let virt = hhdm + phys;
-        let mut table = root;
-        for level in (0..=3).rev() {
-            let leaf = entry(table, index(virt, level));
-            if leaf & (P | W) != P | W {
-                boot_map_failed("allocator direct map", virt, MapError::Conflict);
-            }
-            if level == 0 || (level < 3 && leaf & PS != 0) {
-                let size = PAGE_SIZE << (9 * level);
-                let offset = virt % size;
-                let mapped = (leaf & ADDR & !(size - 1)) + offset;
-                let valid = if bootstrap {
-                    let pat = if level == 0 { PS } else { 1 << 12 };
-                    leaf & (pat | PWT | PCD) == 0
-                } else {
-                    decode(leaf) == MapFlags::RW
-                };
-                if mapped != phys || !valid {
-                    boot_map_failed("allocator direct map", virt, MapError::Conflict);
-                }
-                phys += (size - offset).min(end - phys);
-                break;
-            }
-            table = leaf & ADDR;
+/// Return the end and suitability of the current HHDM span. A missing
+/// intermediate entry covers its entire subtree.
+fn allocator_span(root: u64, phys: u64, end: u64, bootstrap: bool) -> (u64, bool) {
+    let virt = mm::hhdm_offset() + phys;
+    let mut table = root;
+    for level in (0..=3).rev() {
+        let leaf = entry(table, index(virt, level));
+        let size = PAGE_SIZE << (9 * level);
+        let offset = virt % size;
+        let next = phys + (size - offset).min(end - phys);
+        if leaf & (P | W) != P | W {
+            return (next, false);
         }
+        if level == 0 || (level < 3 && leaf & PS != 0) {
+            let mapped = (leaf & ADDR & !(size - 1)) + offset;
+            let valid = if bootstrap {
+                let pat = if level == 0 { PS } else { 1 << 12 };
+                leaf & (pat | PWT | PCD) == 0
+            } else {
+                decode(leaf) == MapFlags::RW
+            };
+            return (next, mapped == phys && valid);
+        }
+        table = leaf & ADDR;
+    }
+    unreachable!()
+}
+
+pub(crate) fn check_allocator_range(root: u64, mut phys: u64, end: u64) {
+    while phys < end {
+        let (next, valid) = allocator_span(root, phys, end, false);
+        if !valid {
+            boot_map_failed("allocator direct map", mm::hhdm_offset() + phys, MapError::Conflict);
+        }
+        phys = next;
+    }
+}
+
+/// Partition a candidate range into mapped and unavailable runs before
+/// the allocator touches it. Limine's permissions are independent of ours.
+pub(crate) fn bootstrap_allocator_ranges(mut start: u64, end: u64, mut visit: impl FnMut(u64, u64, bool)) {
+    let root = root();
+    let mut run_start = start;
+    let mut run_valid = None;
+    while start < end {
+        let (next, valid) = allocator_span(root, start, end, true);
+        #[cfg(feature = "selftest")]
+        let (next, valid) = if crate::test::sparse_memory_case() {
+            let hole = frame::BOOTSTRAP_TEST_HOLE * PAGE_SIZE;
+            if start < hole {
+                (next.min(hole), valid)
+            } else if start == hole {
+                (next.min(hole + PAGE_SIZE), false)
+            } else {
+                (next, valid)
+            }
+        } else {
+            (next, valid)
+        };
+        if let Some(previous) = run_valid
+            && previous != valid
+        {
+            visit(run_start, start, previous);
+            run_start = start;
+        }
+        run_valid = Some(valid);
+        start = next;
+    }
+    if let Some(valid) = run_valid {
+        visit(run_start, end, valid);
     }
 }
 

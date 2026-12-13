@@ -157,6 +157,9 @@ with 2, 4, 5, 16 and 64 GiB of RAM, one VM at a time. The sparse case uses
 16 GiB and reserves 2 MiB at both 4 GiB and 8 GiB in a self-test fixture.
 It checks that those holes are unmanaged and absent from the kernel direct
 map, and that RAM immediately after each hole remains writable.
+It also simulates one missing bootloader direct-map page below 4 GiB.
+The kernel must log the skipped page, keep it out of the allocator and
+complete the entire self-test suite.
 On Linux hosts with limited RAM, QEMU's transparent huge pages can make
 the large fixtures consume several GiB of host memory. The DOS-114 reference
 run disabled transparent huge pages for the QEMU process

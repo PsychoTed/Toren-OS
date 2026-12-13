@@ -243,6 +243,10 @@ run_case() {
             ! grep -aqE '^TEST: amd_rsb_fill pass mode=(ibpb|fill-only)[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (AMD RSB fill not observed)"
         fi
+        if [ "$name" = ram-sparse ] &&
+            ! grep -aqF 'Boot direct map mismatch: skipping physical range 0x4000000..0x4001000' "$OUT/$name.log"; then
+            verdict="FAIL (bootstrap HHDM rejection was not logged)"
+        fi
         if [ "$name" = pci-ecam ] &&
             ! grep -aqE '^PCI: ECAM functions=[1-9][0-9]* xhci=[1-9][0-9]* complete=true[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (PCI ECAM did not enumerate the xHCI device)"
