@@ -17,6 +17,7 @@ const XHCI_CLASS: u32 = 0x0c0330;
 // Driver faults can retire from an interrupt context. Bound the poll
 // without asking the scheduler to sleep. xHCI specifies a 16 ms halt.
 const XHCI_RETIRE_TIMEOUT_NS: u64 = 20_000_000;
+const RETIRE_ALIAS_TIMEOUT_NS: u64 = 100_000_000;
 const HOST_BRIDGE: u32 = 0x0600;
 const PCI_BRIDGE: u32 = 0x0604;
 
@@ -115,7 +116,7 @@ pub struct Function {
     bars: [Option<MemoryBar>; 6],
     rom: Option<MemoryBar>,
     inventory_complete: bool,
-    unusable: bool,
+    quarantine: Option<Quarantine>,
     assigned: bool,
     root: Option<u32>,
     owner: u64,
@@ -311,7 +312,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     bars: [None; 6],
                     rom: None,
                     inventory_complete: false,
-                    unusable: false,
+                    quarantine: None,
                     assigned: false,
                     root: None,
                     owner: 0,
@@ -494,10 +495,35 @@ fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u
     Some((start, end))
 }
 
-fn with_pci_alias<T>(phys: u64, operation: impl FnOnce() -> T) -> Result<T, ClaimError> {
+#[derive(Clone, Copy)]
+enum AliasAccess {
+    Immediate,
+    Until(u64),
+}
+
+#[cfg(feature = "selftest")]
+static ALIAS_CONTENDED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+fn with_pci_alias<T>(
+    phys: u64, access: AliasAccess, operation: impl FnOnce() -> T,
+) -> Result<T, ClaimError> {
     // Keep ownership through TLB invalidation, including the interval
     // after the leaf is gone but before every CPU has dropped it.
-    let probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
+    let probe = loop {
+        if let Some(probe) = PROBE_SLOT.try_lock() {
+            break probe;
+        }
+        let AliasAccess::Until(deadline) = access else { return Err(ClaimError::Busy) };
+        if super::monotonic_ns() >= deadline {
+            return Err(ClaimError::Busy);
+        }
+        #[cfg(feature = "selftest")]
+        ALIAS_CONTENDED.store(true, core::sync::atomic::Ordering::Release);
+        // Retirement can run in a fault handler with interrupts disabled.
+        super::smp_poll();
+        core::hint::spin_loop();
+    };
     crate::arch::paging::map(PROBE_VA, phys, PAGE_SIZE, MapFlags::MMIO)
         .map_err(|error| {
             crate::println!("PCI: temporary PCI mapping failed: {:?}", error);
@@ -562,7 +588,7 @@ fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
             u32::from_le(register.read_volatile())
         }
     };
-    let result = with_pci_alias(function.config, || {
+    let result = with_pci_alias(function.config, AliasAccess::Immediate, || {
         // The framebuffer may sit downstream of a PCI bridge. Prevent
         // drawing during either a display function or a bridge probe.
         let console = (function.class >> 16 == 3 || slots == 2)
@@ -584,7 +610,7 @@ fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
         }
         Err(ProbeError::Unavailable) => {}
         Err(error) => {
-            function.unusable = true;
+            function.quarantine = Some(Quarantine::BarRestore);
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} unusable after BAR probe: {:?}",
                 function.segment, function.bus, function.device, function.function, error
@@ -675,6 +701,7 @@ fn bridge_path_contains(functions: &[Function], endpoint: &Function, bar: Memory
 
 fn xhci_registers(
     function: &Function,
+    alias_access: AliasAccess,
     operation: impl FnOnce(
         u64, &mut dyn FnMut(u64, Option<u32>) -> Option<u32>,
     ) -> Result<(), super::pci_xhci::Error>,
@@ -694,7 +721,7 @@ fn xhci_registers(
         if crate::arch::paging::mapping(page + mm::hhdm_offset()).is_some() {
             return None;
         }
-        let result = with_pci_alias(page, || {
+        let result = with_pci_alias(page, alias_access, || {
             let register = core::ptr::without_provenance_mut::<u32>(
                 (PROBE_VA + (register - page)) as usize,
             );
@@ -731,7 +758,7 @@ fn xhci_registers(
 }
 
 fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
-    xhci_registers(function, |size, access| {
+    xhci_registers(function, AliasAccess::Immediate, |size, access| {
         super::pci_xhci::handoff(
             size,
             access,
@@ -743,14 +770,14 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
             ),
         )
     })?;
-    disable_bus_master(function.config)
+    disable_bus_master(function.config, AliasAccess::Immediate)
 }
 
-fn disable_bus_master(config: u64) -> Result<(), ClaimError> {
+fn disable_bus_master(config: u64, access: AliasAccess) -> Result<(), ClaimError> {
     if read_ecam(config, 4) as u16 & COMMAND_MASTER == 0 {
         return Ok(());
     }
-    let disabled = with_pci_alias(config, || {
+    let disabled = with_pci_alias(config, access, || {
         let command = probe_command(None);
         probe_command(Some(command & !COMMAND_MASTER)) & COMMAND_MASTER == 0
     })?;
@@ -760,12 +787,14 @@ fn disable_bus_master(config: u64) -> Result<(), ClaimError> {
     Ok(())
 }
 
-fn stop_assigned_xhci(device: &Device, function: &Function) -> Result<(), ClaimError> {
+fn stop_assigned_xhci(
+    device: &Device, function: &Function, access: AliasAccess,
+) -> Result<(), ClaimError> {
     let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
     if !device.bar_matches(0, bar) {
         return Err(ClaimError::Handoff);
     }
-    xhci_registers(function, |size, access| {
+    xhci_registers(function, access, |size, access| {
         super::pci_xhci::stop(size, access, super::monotonic_ns, || {
             // Service broadcasts even when this teardown came from a fault.
             super::smp_poll();
@@ -898,7 +927,7 @@ impl Device {
         // xHCI is the only controller whose handoff and stopped state
         // are currently verified. The ABI is shared by future drivers.
         if !SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
-            || function.class != XHCI_CLASS || function.unusable || !function.inventory_complete
+            || function.class != XHCI_CLASS || function.quarantine.is_some() || !function.inventory_complete
             || self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0)
         {
             return Err(CapError::Denied);
@@ -938,6 +967,21 @@ impl Drop for Device {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quarantine {
+    BarRestore,
+    Retirement,
+}
+
+impl Quarantine {
+    fn label(self) -> &'static str {
+        match self {
+            Self::BarRestore => " unusable (PCI BAR restore failed)",
+            Self::Retirement => " unusable (xHCI retirement failed)",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ClaimError {
     NotFound,
@@ -956,7 +1000,7 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
             .enumerate()
             .find(|(_, f)| (f.segment, f.bus, f.device, f.function) == address)
             .ok_or(ClaimError::NotFound)?;
-        if function.unusable {
+        if function.quarantine.is_some() {
             return Err(ClaimError::Unusable);
         }
         if function.assigned {
@@ -1026,15 +1070,16 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     // while stopping the controller, so the assignment cannot be reused.
     let _ = table.revoke(root);
     if function.class == XHCI_CLASS {
+        let access = AliasAccess::Until(super::monotonic_ns().saturating_add(RETIRE_ALIAS_TIMEOUT_NS));
         let halted = match table.object(root, rights::READ) {
-            Ok(Object::PciDevice(device)) => stop_assigned_xhci(&device, &function).is_ok(),
+            Ok(Object::PciDevice(device)) => stop_assigned_xhci(&device, &function, access).is_ok(),
             _ => false,
         };
         // Even if halting failed, attempt to block new bus-master requests.
-        let master_off = disable_bus_master(function.config).is_ok();
+        let master_off = disable_bus_master(function.config, access).is_ok();
         if !halted || !master_off {
             if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
-                entry.unusable = true;
+                entry.quarantine = Some(Quarantine::Retirement);
             }
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} xHCI quarantined: halted={} bus_master_off={}",
@@ -1059,6 +1104,72 @@ pub fn revoke_assignment(address: (u16, u8, u8, u8)) -> bool {
     retire(|f| f.owner != 0 && (f.segment, f.bus, f.device, f.function) == address)
 }
 
+#[cfg(feature = "selftest")]
+fn revoke_under_alias_contention(address: (u16, u8, u8, u8)) -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static FINISHED: AtomicBool = AtomicBool::new(false);
+    static ABORT: AtomicBool = AtomicBool::new(false);
+
+    let cpus = super::smp::online_count();
+    if cpus < 2 {
+        return revoke_assignment(address);
+    }
+    HELD.store(false, Ordering::Relaxed);
+    FINISHED.store(false, Ordering::Relaxed);
+    ABORT.store(false, Ordering::Relaxed);
+    ALIAS_CONTENDED.store(false, Ordering::Relaxed);
+    let cpu = (super::cpu_index() + 1) % cpus;
+    if crate::sched::spawn_on(cpu, "pci-probe-holder", || {
+        let guard = PROBE_SLOT.lock();
+        HELD.store(true, Ordering::Release);
+        let deadline = super::monotonic_ns().saturating_add(1_000_000_000);
+        while !ALIAS_CONTENDED.load(Ordering::Acquire) && !ABORT.load(Ordering::Acquire)
+            && super::monotonic_ns() < deadline
+        {
+            super::smp_poll();
+            core::hint::spin_loop();
+        }
+        drop(guard);
+        FINISHED.store(true, Ordering::Release);
+    }).is_err() {
+        return false;
+    }
+    let deadline = super::monotonic_ns().saturating_add(500_000_000);
+    while !HELD.load(Ordering::Acquire) && super::monotonic_ns() < deadline {
+        crate::sched::sleep_ms(1);
+    }
+    let held = HELD.load(Ordering::Acquire);
+    let revoked = revoke_assignment(address);
+    ABORT.store(true, Ordering::Release);
+    let deadline = super::monotonic_ns().saturating_add(500_000_000);
+    while !FINISHED.load(Ordering::Acquire) && super::monotonic_ns() < deadline {
+        crate::sched::sleep_ms(1);
+    }
+    let observed = ALIAS_CONTENDED.load(Ordering::Acquire);
+    crate::println!("TEST: pci_retire_alias contention={} revoked={}", observed, revoked);
+    held && observed && revoked && FINISHED.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "selftest")]
+fn test_retirement_quarantine(address: (u16, u8, u8, u8)) -> bool {
+    let Ok((device, _, root)) = assign(address) else { return false };
+    // Inject unavailable controller registers after handoff. This tests
+    // retirement failure without enabling DMA or writing device registers.
+    let bar = FUNCTIONS.lock()[device.index].bars[0].take();
+    cancel_assignment(&device, root);
+    let quarantined = {
+        let mut functions = FUNCTIONS.lock();
+        let entry = &mut functions[device.index];
+        entry.bars[0] = bar;
+        entry.root.is_none() && entry.quarantine.is_some_and(|reason| {
+            reason == Quarantine::Retirement && reason.label() == " unusable (xHCI retirement failed)"
+        })
+    };
+    drop(device);
+    quarantined && matches!(claim(address), Err(ClaimError::Unusable))
+}
+
 /// Print the snapshot without touching configuration space.
 pub fn list() {
     for f in FUNCTIONS.lock().iter() {
@@ -1071,12 +1182,12 @@ pub fn list() {
             f.vendor,
             f.product,
             f.class,
-            match f.msix {
-                _ if f.unusable => " unusable (PCI restore failed)",
-                Ok(Some(_)) if f.msix_pages.is_some() => " MSI-X (BAR ranges verified)",
-                Ok(Some(_)) => " MSI-X (BAR ranges unavailable)",
-                Ok(None) => "",
-                Err(()) => " invalid PCI capability list",
+            match (f.quarantine, f.msix) {
+                (Some(reason), _) => reason.label(),
+                (None, Ok(Some(_))) if f.msix_pages.is_some() => " MSI-X (BAR ranges verified)",
+                (None, Ok(Some(_))) => " MSI-X (BAR ranges unavailable)",
+                (None, Ok(None)) => "",
+                (None, Err(())) => " invalid PCI capability list",
             }
         );
     }
@@ -1526,10 +1637,10 @@ pub fn test_device_grant() -> bool {
         return false;
     };
     let bdf = (f.segment, f.bus, f.device, f.function);
-    let set_unusable = |unusable| {
+    let set_unusable = |unusable: bool| {
         let mut functions = FUNCTIONS.lock();
         functions.iter_mut().find(|candidate| candidate.config == f.config)
-            .expect("enumerated test function").unusable = unusable;
+            .expect("enumerated test function").quarantine = unusable.then_some(Quarantine::BarRestore);
     };
     set_unusable(true);
     let quarantined = matches!(claim(bdf), Err(ClaimError::Unusable));
@@ -1648,7 +1759,7 @@ pub fn test_device_grant() -> bool {
     let Ok(Object::Notification(inspected)) = live.caps().object(inspected, rights::SEND) else {
         return false;
     };
-    let live_revoked = live.status().is_none() && revoke_assignment(bdf);
+    let live_revoked = live.status().is_none() && revoke_under_alias_contention(bdf);
     let leaves_removed = live.space().translate(READ_VA).is_none() && live.space().translate(WRITE_VA).is_none();
     if !leaves_removed {
         crate::println!("TEST: pci_mmio_revoke_leaves fail");
@@ -1670,6 +1781,10 @@ pub fn test_device_grant() -> bool {
             xhci_master_off, live_revoked, handle_revoked, still_busy, driver_exited, reassigned,
         );
         crate::println!("TEST: pci_mmio_layout msix={:?} bars={:?}", function.msix, function.bars);
+    }
+    if ok && !test_retirement_quarantine(bdf) {
+        crate::println!("TEST: pci_retire_quarantine fail");
+        return false;
     }
     ok
 }
