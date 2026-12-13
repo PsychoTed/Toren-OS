@@ -26,6 +26,16 @@ Review and record the precise revision and license for each adopted
 driver component in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 Track the device ABI separately from the driver implementation.
 
+## PCI discovery
+
+On x86, Toren copies validated MCFG allocations before reclaiming ACPI
+memory. Read-only ECAM enumeration starts at the first bus in each
+allocation and follows configured PCI-to-PCI bridges. Root buses that
+require ACPI namespace discovery and ARM device-tree enumeration remain
+future work. The `acpi` command lists the discovered functions by PCI
+address, vendor, product and class. PCI device assignment and BAR grants
+are subsequent steps under [ADR-0026](adr/0026-user-space-driver-abi.md).
+
 ## Compositor recovery
 
 The session launcher reserves display and input for one compositor restart.

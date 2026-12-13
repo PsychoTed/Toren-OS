@@ -828,6 +828,8 @@ fn cmd_acpi(_: &str) {
     if info.ioapic_addr != 0 {
         println!("{} {:#x}", t(Msg::AcpiIoapic), info.ioapic_addr);
     }
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::pci::list();
 }
 
 fn cmd_selftest(_: &str) {

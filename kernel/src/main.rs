@@ -99,6 +99,8 @@ extern "C" fn kmain2() -> ! {
     test::record_acpi_reclaim(acpi, acpi_reclaimed);
     #[cfg(not(feature = "selftest"))]
     let _ = acpi_reclaimed;
+    #[cfg(target_arch = "x86_64")]
+    arch::pci::init(acpi.mcfg);
     boot_stage(BootStage::Ready);
     console::finish_boot_diagnostics();
     boot_events(cpus);
