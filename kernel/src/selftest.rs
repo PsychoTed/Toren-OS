@@ -132,7 +132,7 @@ fn test_frames() -> bool {
     let zeroed_again = bytes(q.phys()).iter().all(|&b| b == 0);
     frame::free_block(q);
     let (_, free_after) = frame::stats();
-    zeroed && zeroed_again && free_before == free_after
+    zeroed && zeroed_again && free_before == free_after && frame::test_dma32_zone_choice()
 }
 
 #[cfg(feature = "selftest")]
