@@ -57,7 +57,9 @@ lengths, snapshot metadata binds consistent versions, and timestamp
 metadata supplies a short-lived freshness check. A TUF client needs an
 authentic initial root, persisted trusted metadata, and a trustworthy time
 source for expiration checks. Recovery must account for unavailable time
-and expired metadata before deployment.
+and expired metadata before deployment. Adopting TUF with Toren's hybrid
+signature policy requires checking Rust implementation support and specifying
+how the post-quantum key types and signatures are encoded and verified.
 
 Repository checks occur before an update is activated. Every boot still
 checks the selected slot against its signed manifest and the local minimum
@@ -117,8 +119,9 @@ That is intentional: that version had a security flaw.
 
 ## Measured boot (x86 with TPM 2.0)
 
-- Each step is measured into the TPM's PCR registers. The optional TPM wrapping of the master key (see
-  CRYPTO.md) is released only if the measurements match.
+- Each step is measured into the TPM's PCR registers. Each stage is measured by its
+  predecessor before control passes to it. TPM-bound unlock is an optional
+  additional key slot. An independent recovery slot must remain available.
 - Modified boot components → the disk is not unlocked automatically, the recovery key or password
   is required.
 - **Limitation:** if the root of the measurement chain (the earliest part of the firmware) is compromised, measurements
@@ -130,7 +133,10 @@ On x86, Toren currently discovers IOMMU information through ACPI DMAR/IVRS
 tables. Discovery alone gives no DMA isolation. Before a userspace driver
 or guest can control a DMA-capable device, the planned kernel path must
 establish and enforce the device's DMA domain. A device without enforceable
-isolation cannot be handed to an untrusted driver or guest. The planned
+isolation cannot be handed to an untrusted driver or guest. Enable translation
+as early as possible with DMA denied until a domain is configured. If no
+IOMMU is available, warn and block external hot-plug PCIe ports such as
+Thunderbolt. The planned
 mapping and revocation sequence is described in [MEMORY.md](MEMORY.md).
 
 ## Raspberry Pi 5

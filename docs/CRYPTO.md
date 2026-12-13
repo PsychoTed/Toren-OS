@@ -151,6 +151,13 @@ memory encryption (SME/TME), which does not exist yet.
 
 No backdoors and no weakening of locking because it can be abused (principle 1 in DESIGN.md).
 
+## Signature storage
+
+An SLH-DSA-SHA2-256s signature is 29,792 bytes and an ML-DSA-87 signature
+is 4,627 bytes. The verifier must read them from mapped memory or use a
+streaming implementation. A combined signature does not fit on the
+16 KiB kernel stack. Prefer a userspace verifier where the boot stage permits it.
+
 ## Boot and update trust boundaries
 
 The target design separates repository metadata, verified boot, measured
