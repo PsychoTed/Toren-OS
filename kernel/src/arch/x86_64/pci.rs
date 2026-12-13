@@ -1151,26 +1151,42 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             );
             Some(Quarantine::Retirement)
         } else {
-            let pending_register = pending_drain_register(function.config);
-            match pending_register {
-                Ok(None) => None,
-                Ok(Some(reg)) => {
+            let address = (function.segment, function.bus, function.device, function.function);
+            let reset_needed = super::pci_dma::needs_reset(address);
+            match drain_status(function.config) {
+                Ok(Some((reg, pending))) if pending || reset_needed => {
                     // Retirement can start in a fault handler. Sleep in a
-                    // kernel thread and keep the root until draining finishes.
+                    // kernel thread and keep the root through reset and reuse.
                     if crate::sched::spawn("pci-drain", move || {
-                        let result = wait_for_drain(
-                            || read_drain_status(function.config, reg),
-                            crate::sched::sleep_ms,
-                        );
-                        let quarantine = result.err().map(|error| {
-                            log_drain_error(&function, format_args!("{:?}", error))
-                        });
+                        let quarantine = if pending {
+                            wait_for_drain(
+                                || read_drain_status(function.config, reg),
+                                crate::sched::sleep_ms,
+                            ).err().map(|error| log_drain_error(&function, format_args!("{:?}", error)))
+                        } else {
+                            None
+                        };
+                        let quarantine = if quarantine.is_none() && reset_needed {
+                            match reset_xhci_dma(&function, reg) {
+                                Ok(reset) => {
+                                    super::pci_dma::reclaim(reset);
+                                    None
+                                }
+                                Err(()) => Some(Quarantine::DmaRetained),
+                            }
+                        } else {
+                            quarantine
+                        };
                         finish_retire(table, root, &function, quarantine);
                     }).is_ok() {
                         return true;
                     }
                     Some(log_drain_error(&function, format_args!("could not start worker")))
                 }
+                Ok(None) if reset_needed => {
+                    Some(log_drain_error(&function, format_args!("PCIe transaction status unavailable")))
+                }
+                Ok(_) => None,
                 Err(error) => Some(log_drain_error(&function, format_args!("{:?}", error))),
             }
         };
@@ -1181,17 +1197,51 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     true
 }
 
-fn pending_drain_register(config: u64) -> Result<Option<usize>, DrainError> {
+fn drain_status(config: u64) -> Result<Option<(usize, bool)>, DrainError> {
     #[cfg(feature = "selftest")]
     if DRAIN_FIXTURE_CONFIG.load(Ordering::Acquire) == config {
         DRAIN_FIXTURE_IRQ_OFF.store(!super::interrupts_enabled(), Ordering::Release);
-        return Ok(Some(0x48));
+        return Ok(Some((0x48, true)));
     }
 
     match drain_register(|reg| read_ecam(config, reg as u64))? {
-        Some(reg) if transactions_pending(read_drain_status(config, reg))? => Ok(Some(reg)),
-        _ => Ok(None),
+        Some(reg) => Ok(Some((reg, transactions_pending(read_drain_status(config, reg))?))),
+        None => Ok(None),
     }
+}
+
+/// Proof for this retirement only, while its supervisor root is still live.
+pub(super) struct VerifiedDmaReset(super::pci_dma::Address);
+
+impl VerifiedDmaReset {
+    pub(super) fn address(&self) -> super::pci_dma::Address {
+        self.0
+    }
+}
+
+fn reset_xhci_dma(function: &Function, status_reg: usize) -> Result<VerifiedDmaReset, ()> {
+    // Translation is not managed yet. Leave pages pinned if firmware
+    // describes an IOMMU or discovery is incomplete.
+    if crate::acpi::info().dma_remapping_possible {
+        return Err(());
+    }
+
+    let idle = || {
+        read_ecam(function.config, 4) as u16 & COMMAND_MASTER == 0
+            && transactions_pending(read_drain_status(function.config, status_reg)) == Ok(false)
+    };
+    if !idle() {
+        return Err(());
+    }
+    let alias = AliasAccess::Until(super::monotonic_ns().saturating_add(RETIRE_ALIAS_TIMEOUT_NS));
+    xhci_registers(function, alias, |size, access| {
+        super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
+    }).map_err(|_| ())?;
+    if !idle() {
+        return Err(());
+    }
+
+    Ok(VerifiedDmaReset((function.segment, function.bus, function.device, function.function)))
 }
 
 fn read_drain_status(config: u64, reg: usize) -> u32 {
@@ -1368,6 +1418,67 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
     })();
     DRAIN_FIXTURE_CONFIG.store(0, Ordering::Release);
     ok
+}
+
+#[cfg(feature = "selftest")]
+fn test_dma_reset_or_drain_timeout(function: Function, timeout: bool) -> bool {
+    use super::pci_dma::{RetentionReason, allocate, for_each_orphan, orphan_pages, publish};
+    use crate::mm::frame::{PageState, page_state};
+    use alloc::sync::Arc;
+
+    let address = (function.segment, function.bus, function.device, function.function);
+    let Ok((device, _, root)) = assign(address) else { return false };
+    let charge = Arc::new(AtomicU64::new(0));
+    let before = orphan_pages();
+    let Some(phys) = allocate(address, 0, false, &charge, 1).and_then(|id| publish(&id)) else {
+        cancel_assignment(&device, root);
+        return false;
+    };
+
+    // The device sees no DMA address. The fixture controls only PCIe
+    // pending status. Successful retirement uses real QEMU xHCI MMIO.
+    DRAIN_FIXTURE_PENDING.store(true, Ordering::Release);
+    DRAIN_FIXTURE_CONFIG.store(function.config, Ordering::Release);
+    cancel_assignment(&device, root);
+    drop(device);
+    let busy = matches!(claim(address), Err(ClaimError::Busy));
+    if !timeout {
+        DRAIN_FIXTURE_PENDING.store(false, Ordering::Release);
+    }
+
+    let deadline = crate::sched::deadline_after_ms(3_000);
+    let completed = loop {
+        if FUNCTIONS.lock().iter().any(|entry| entry.config == function.config && !entry.assigned) {
+            break true;
+        }
+        if crate::time::ticks() >= deadline {
+            break false;
+        }
+        crate::sched::sleep_ms(1);
+    };
+    DRAIN_FIXTURE_CONFIG.store(0, Ordering::Release);
+
+    let mut drain_pages = 0;
+    for_each_orphan(|bdf, pages, reason| {
+        if bdf == address && reason == RetentionReason::Drain {
+            drain_pages += pages;
+        }
+    });
+    let pinned = page_state(phys) == PageState::Allocated;
+    let freed = page_state(phys) == PageState::Free;
+    let uncharged = charge.load(Ordering::Acquire) == 0;
+    let orphan_total = orphan_pages();
+    let accounted = if timeout {
+        pinned && drain_pages == 1 && orphan_total == before + 1
+            && matches!(claim(address), Err(ClaimError::Unusable))
+    } else {
+        freed && drain_pages == 0 && orphan_total == before && claim(address).is_ok()
+    };
+    crate::println!(
+        "TEST: pci_dma_reset timeout={} busy={} completed={} pinned={} freed={} drain_pages={} accounted={}",
+        timeout, busy, completed, pinned, freed, drain_pages, accounted
+    );
+    busy && completed && uncharged && accounted
 }
 
 #[cfg(feature = "selftest")]
@@ -2078,9 +2189,15 @@ pub fn test_device_grant() -> bool {
     if ok && !super::pci_dma::test_drop_records() {
         return false;
     }
+    if ok && !test_dma_reset_or_drain_timeout(f, false) {
+        return false;
+    }
     if ok && !test_retirement_quarantine(bdf) {
         crate::println!("TEST: pci_retire_quarantine fail");
         return false;
     }
-    ok
+    let other = FUNCTIONS.lock().iter().find(|entry| {
+        entry.config != f.config && entry.class == XHCI_CLASS
+    }).copied();
+    ok && other.is_some_and(|function| test_dma_reset_or_drain_timeout(function, true))
 }

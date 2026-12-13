@@ -411,7 +411,10 @@ device domain.
   resume with stale DMA addresses. For xHCI, a verified controller reset
   (HCRST completes, CNR clears and the controller stays halted with bus
   mastering off) is a valid device-specific alternative to FLR. The reset
-  and reclamation path is planned. Lack of FLR alone does not quarantine a
+  and reclamation path runs on the retirement worker for xHCI functions
+  with verified PCIe drain status and complete ACPI discovery without DMAR
+  or IVRS. IOMMU-backed
+  reclamation is planned. Lack of FLR alone does not quarantine a
   function. An unverified stop, drain or required reset keeps the pages and
   function quarantined.
 - **Plaintext:** buffers that contained decrypted data (e.g. file contents or framebuffers)
