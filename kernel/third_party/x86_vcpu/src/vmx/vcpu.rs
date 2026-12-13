@@ -352,6 +352,11 @@ impl<H: X86HostOps> VmxVcpu<H> {
     fn inner_run(&mut self) -> X86VcpuResult<Option<VmxExitInfo>> {
         self.inject_pending_events()?;
 
+        // The host can change these controls after binding the vCPU. VM exit
+        // must reload the values active in this entry's IRQ-disabled scope.
+        VmcsHostNW::CR0.write(Cr0::read_raw() as _)?;
+        VmcsHostNW::CR4.write(Cr4::read_raw() as _)?;
+
         // Run guest
         self.load_guest_xstate();
         let mut syscall_msr_bank = HardwareVmxSyscallMsrBank;
@@ -587,9 +592,7 @@ impl<H: X86HostOps> VmxVcpu<H> {
         VmcsHost64::IA32_PAT.write(Msr::IA32_PAT.read())?;
         VmcsHost64::IA32_EFER.write(Msr::IA32_EFER.read())?;
 
-        VmcsHostNW::CR0.write(Cr0::read_raw() as _)?;
         VmcsHostNW::CR3.write(Cr3::read_raw().0.start_address().as_u64() as _)?;
-        VmcsHostNW::CR4.write(Cr4::read_raw() as _)?;
 
         VmcsHost16::ES_SELECTOR.write(x86::segmentation::es().bits())?;
         VmcsHost16::CS_SELECTOR.write(x86::segmentation::cs().bits())?;
