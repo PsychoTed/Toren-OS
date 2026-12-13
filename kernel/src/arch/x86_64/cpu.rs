@@ -23,18 +23,41 @@ const MD_CLEAR: u32 = 1 << 10;
 const MDS_NO: u64 = 1 << 5;
 const TSX_CTRL: u64 = 1 << 7;
 const TAA_NO: u64 = 1 << 8;
+const MMIO_STALE_DATA_NO: u64 = (1 << 13) | (1 << 14) | (1 << 15);
+const FB_CLEAR: u64 = 1 << 17;
+const RFDS_NO: u64 = 1 << 27;
+const RFDS_CLEAR: u64 = 1 << 28;
+const AMD_IBPB: u32 = 1 << 12;
+const AMD_IBPB_RET: u32 = 1 << 30;
 
 // Intel documents the memory-operand form for clearing CPU buffers.
 pub(crate) static VERW_SELECTOR: u16 = super::gdt::KERNEL_DS;
 
 const fn intel_clear_buffers(features: u32, arch: u64, tsx_enabled: bool) -> bool {
-    if arch & MDS_NO == 0 {
-        return features & MD_CLEAR != 0;
-    }
-    tsx_enabled && arch & TAA_NO == 0 && arch & TSX_CTRL != 0
+    let mds = arch & MDS_NO == 0 && features & MD_CLEAR != 0;
+    let taa = arch & MDS_NO != 0 && tsx_enabled && arch & TAA_NO == 0 && arch & TSX_CTRL != 0;
+    let mmio = arch & FB_CLEAR != 0 && arch & MMIO_STALE_DATA_NO != MMIO_STALE_DATA_NO;
+    let rfds = arch & RFDS_CLEAR != 0 && arch & RFDS_NO == 0;
+    mds || taa || mmio || rfds
 }
 
-pub(crate) fn user_speculation_policy() -> (bool, bool) {
+#[derive(Default)]
+pub(crate) struct UserSpeculation {
+    pub ibpb: bool,
+    pub fill_rsb: bool,
+    pub clear_buffers: bool,
+}
+
+const fn amd_speculation_policy(features: u32) -> UserSpeculation {
+    let ibpb = features & AMD_IBPB != 0;
+    UserSpeculation {
+        ibpb,
+        fill_rsb: ibpb && features & AMD_IBPB_RET == 0,
+        clear_buffers: false,
+    }
+}
+
+pub(crate) fn user_speculation_policy() -> UserSpeculation {
     let [max, ebx, ecx, edx] = cpuid(0, 0);
     match (&ebx.to_le_bytes(), &edx.to_le_bytes(), &ecx.to_le_bytes()) {
         (b"Genu", b"ineI", b"ntel") if max >= 7 => {
@@ -42,18 +65,49 @@ pub(crate) fn user_speculation_policy() -> (bool, bool) {
             let arch = if edx & (1 << 29) != 0 { rdmsr(IA32_ARCH_CAPABILITIES) } else { 0 };
             let tsx = ebx & ((1 << 4) | (1 << 11)) != 0
                 && (arch & TSX_CTRL == 0 || rdmsr(IA32_TSX_CTRL) & 1 == 0);
-            (edx & (1 << 26) != 0, intel_clear_buffers(edx, arch, tsx))
+            UserSpeculation {
+                ibpb: edx & (1 << 26) != 0,
+                fill_rsb: false,
+                clear_buffers: intel_clear_buffers(edx, arch, tsx),
+            }
         }
         (b"Auth", b"enti", b"cAMD") if max_ext_leaf() >= 0x8000_0008 => {
-            (cpuid(0x8000_0008, 0)[1] & (1 << 12) != 0, false)
+            amd_speculation_policy(cpuid(0x8000_0008, 0)[1])
         }
-        _ => (false, false),
+        _ => UserSpeculation::default(),
     }
 }
 
-pub(crate) fn ibpb() {
+pub(crate) fn ibpb(fill_rsb: bool) {
     // The local CPU enumerated support for IA32_PRED_CMD.IBPB.
-    wrmsr(IA32_PRED_CMD, 1);
+    if !fill_rsb {
+        wrmsr(IA32_PRED_CMD, 1);
+        return;
+    }
+    // SAFETY: this is an IRQ-disabled domain switch on an AMD CPU with IBPB.
+    // Keep WRMSR and the RSB fill in a single block with no intervening RET.
+    // Each loop adds two trap targets and restores both stack slots.
+    unsafe {
+        asm!(
+            "wrmsr",
+            "mov r8d, 16",
+            "2:",
+            "call 3f",
+            "int3",
+            "3:",
+            "call 4f",
+            "int3",
+            "4:",
+            "add rsp, 16",
+            "dec r8d",
+            "jnz 2b",
+            "lfence",
+            in("ecx") IA32_PRED_CMD,
+            in("eax") 1u32,
+            in("edx") 0u32,
+            out("r8") _,
+        );
+    }
 }
 
 #[cfg(feature = "selftest")]
@@ -64,6 +118,14 @@ const _: () = {
     assert!(!intel_clear_buffers(MD_CLEAR, MDS_NO | TSX_CTRL, false));
     assert!(intel_clear_buffers(0, MDS_NO | TSX_CTRL, true));
     assert!(!intel_clear_buffers(MD_CLEAR, MDS_NO | TSX_CTRL | TAA_NO, true));
+    assert!(intel_clear_buffers(0, MDS_NO | FB_CLEAR, false));
+    assert!(!intel_clear_buffers(0, MDS_NO | FB_CLEAR | MMIO_STALE_DATA_NO, false));
+    assert!(intel_clear_buffers(0, MDS_NO | RFDS_CLEAR, false));
+    assert!(!intel_clear_buffers(0, MDS_NO | RFDS_CLEAR | RFDS_NO, false));
+    assert!(!amd_speculation_policy(0).fill_rsb);
+    assert!(amd_speculation_policy(AMD_IBPB).fill_rsb);
+    assert!(amd_speculation_policy(AMD_IBPB | AMD_IBPB_RET).ibpb);
+    assert!(!amd_speculation_policy(AMD_IBPB | AMD_IBPB_RET).fill_rsb);
 };
 
 pub fn rdmsr(msr: u32) -> u64 {

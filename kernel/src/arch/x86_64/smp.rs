@@ -42,6 +42,7 @@ pub struct PerCpu {
     pub user_rsp: AtomicU64,
     clear_user_buffers: AtomicBool,
     ibpb: AtomicBool,
+    fill_rsb: AtomicBool,
     last_user: AtomicU64,
     pub irqs: [AtomicU64; IRQ_KINDS.len()],
 }
@@ -63,6 +64,7 @@ impl PerCpu {
             user_rsp: AtomicU64::new(0),
             clear_user_buffers: AtomicBool::new(false),
             ibpb: AtomicBool::new(false),
+            fill_rsb: AtomicBool::new(false),
             last_user: AtomicU64::new(0),
             irqs: [const { AtomicU64::new(0) }; IRQ_KINDS.len()],
         }
@@ -122,10 +124,11 @@ pub fn this_cpu() -> &'static PerCpu {
 }
 
 pub(crate) fn init_user_speculation() {
-    let (ibpb, clear) = cpu::user_speculation_policy();
+    let policy = cpu::user_speculation_policy();
     let local = this_cpu();
-    local.ibpb.store(ibpb, Ordering::Relaxed);
-    local.clear_user_buffers.store(clear, Ordering::Relaxed);
+    local.ibpb.store(policy.ibpb, Ordering::Relaxed);
+    local.fill_rsb.store(policy.fill_rsb, Ordering::Relaxed);
+    local.clear_user_buffers.store(policy.clear_buffers, Ordering::Relaxed);
 }
 
 const fn user_domain_changed(previous: u64, next: u64) -> bool {
@@ -146,7 +149,7 @@ pub(crate) fn switch_user_domain(pid: u64) {
     if local.ibpb.load(Ordering::Relaxed) {
         let previous = local.last_user.load(Ordering::Relaxed);
         if user_domain_changed(previous, pid) {
-            cpu::ibpb();
+            cpu::ibpb(local.fill_rsb.load(Ordering::Relaxed));
         }
         local.last_user.store(pid, Ordering::Relaxed);
     }
