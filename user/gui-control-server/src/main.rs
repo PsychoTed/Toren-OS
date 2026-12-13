@@ -168,7 +168,12 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
-                    require_input(handle, drain_input(handle, &mut keyboard, notification))?;
+                    let more =
+                        drain_input(handle, &mut keyboard).map_err(|_| input_failure(handle))?;
+                    // Carry work into the next pass even with no new kernel events.
+                    if more {
+                        notification.signal(INPUT_READY)?;
+                    }
                 }
                 Ok(bits & !INPUT_READY)
             },
@@ -241,21 +246,19 @@ mod target {
     }
 
     fn require_input(handle: Handle, result: Result<(), Error>) -> Result<(), SessionError> {
-        result.map_err(|_| {
-            if input_bind(handle, None).is_err() {
-                let _ = debug_write("gui-control-server: input unbind failed\n");
-            }
-            // Process exit revokes the display and input capabilities and
-            // resets the queue even when the explicit unbind cannot succeed.
-            SessionError::Input
-        })
+        result.map_err(|_| input_failure(handle))
     }
 
-    fn drain_input(
-        input: Handle,
-        keyboard: &mut Keyboard,
-        notification: Notification,
-    ) -> Result<(), Error> {
+    fn input_failure(handle: Handle) -> SessionError {
+        if input_bind(handle, None).is_err() {
+            let _ = debug_write("gui-control-server: input unbind failed\n");
+        }
+        // Process exit revokes display and input capabilities and resets
+        // the queue even when the explicit unbind cannot succeed.
+        SessionError::Input
+    }
+
+    fn drain_input(input: Handle, keyboard: &mut Keyboard) -> Result<bool, Error> {
         drain_batch(
             keyboard,
             |events| input_read(input, events),
@@ -278,8 +281,6 @@ mod target {
                 }
                 Ok(())
             },
-            // Carry work into the next pass even with no new kernel events.
-            || notification.signal(INPUT_READY),
         )
     }
 
