@@ -188,6 +188,10 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
         let e = &block[32 + i * 32..64 + i * 32];
         let len = e[..24].iter().position(|&b| b == 0).unwrap_or(24);
         if &e[..len] == b"pci-device" {
+            if args == b"pci-fault" {
+                // SAFETY: deliberately raise #UD in this test process.
+                unsafe { asm!("ud2", options(noreturn, nostack)) };
+            }
             pci_probe(u64::from(u32_at(e, 24)), args == b"pci-revoke");
         }
         if &e[..len] == b"gui" {
