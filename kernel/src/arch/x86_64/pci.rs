@@ -2541,6 +2541,35 @@ fn test_mmio_ecam_guard() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+pub fn test_xhci_driver() -> bool {
+    use crate::process::ExitStatus;
+    use crate::programs;
+
+    let Some(function) = FUNCTIONS.lock().iter().find(|f| f.class == XHCI_CLASS).copied()
+    else { return false };
+    let address = (function.segment, function.bus, function.device, function.function);
+    let Some(target) = programs::find_any("xhci-driver") else { return false };
+    let orphans = super::pci_dma::orphan_pages();
+    let Ok(driver) = programs::start_pci_driver(target, address) else { return false };
+    let completed = driver.wait(8_000) == Some(ExitStatus::Exited(0));
+    let deadline = crate::sched::deadline_after_ms(3_000);
+    let retired = loop {
+        match claim(address) {
+            Ok(_) => break true,
+            Err(ClaimError::Busy) if crate::time::ticks() < deadline => crate::sched::sleep_ms(1),
+            _ => break false,
+        }
+    };
+    let command = read_ecam(function.config, 4) as u16;
+    let clean = command != u16::MAX && command & COMMAND_MASTER == 0
+        && super::pci_dma::orphan_pages() == orphans
+        && !super::pci_dma::needs_reset(address)
+        && super::pci_irq::test_route(function.config).is_none();
+    crate::println!("TEST: xhci_driver completed={} retired={} clean={}", completed, retired, clean);
+    completed && retired && clean
+}
+
+#[cfg(feature = "selftest")]
 pub fn test_device_grant() -> bool {
     use crate::cap::{CapError, Kind};
     use crate::process::ExitStatus;

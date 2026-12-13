@@ -60,6 +60,8 @@ const CASE_TIMER_FAILURE: u8 = 247;
 const CASE_AMD_RSB_FILL: u8 = 246;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE: u8 = 245;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_XHCI_DRIVER: u8 = 244;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_CPU_CHECK: u8 = 248;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
@@ -100,6 +102,8 @@ pub fn set(value: &str) {
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "pci_device" => CASE_PCI_DEVICE,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "xhci_driver" => CASE_XHCI_DRIVER,
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
@@ -223,6 +227,12 @@ pub fn run() -> ! {
             crate::shell::execute("security --json");
         }
         line(format_args!("pci_device {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_XHCI_DRIVER {
+        let ok = arch::pci::test_xhci_driver();
+        line(format_args!("xhci_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     let sec = arch::security();

@@ -190,13 +190,39 @@ pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
     OwnedHandle::from_result(call(21, [pages, 0, 0, 0, 0, 0]))
 }
 
-/// Bind the input stream to a notification bitmask (ABI 0.10).
-/// Passing None clears its binding.
 /// Read an aligned dword from a PCI device assigned by the launcher.
 pub fn pci_config_read(device: Handle, offset: u16) -> Result<u32, Error> {
     call(27, [device.raw().into(), offset.into(), 0, 0, 0, 0]).map(|value| value as u32)
 }
 
+/// Map a writable, non-executable PCI BAR slice (ABI 0.14).
+///
+/// # Safety
+/// Reserve the virtual range for MMIO and access it only with device-safe
+/// operations. The assignment can revoke the mapping.
+pub unsafe fn pci_map_mmio(device: Handle, bar: u64, offset: u64, address: u64, length: u64) -> Result<u64, Error> {
+    call(28, [device.raw().into(), bar, offset, address, length, 1])
+}
+
+/// Map pinned direct DMA backing and return its device address (ABI 0.16).
+///
+/// # Safety
+/// Reserve the virtual range for DMA. Synchronize device and CPU access and
+/// account for revocation. Never create Rust references to device-written data.
+pub unsafe fn pci_dma_alloc_map(device: Handle, address: u64, length: u64) -> Result<u64, Error> {
+    call(29, [device.raw().into(), address, length, 0, 0, 0])
+}
+
+pub fn pci_enable_bus_master(device: Handle) -> Result<(), Error> {
+    call(30, [device.raw().into(), 0, 0, 0, 0, 0]).map(|_| ())
+}
+
+pub fn pci_irq_bind(device: Handle, notification: Notification, bits: u64) -> Result<(), Error> {
+    call(31, [device.raw().into(), notification.0.raw().into(), bits, 0, 0, 0]).map(|_| ())
+}
+
+/// Bind the input stream to a notification bitmask (ABI 0.10).
+/// Passing None clears its binding.
 pub fn input_bind(handle: Handle, binding: Option<(Notification, u64)>) -> Result<(), Error> {
     let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
     call(25, [handle.raw().into(), notify, bits, 0, 0, 0]).map(|_| ())
