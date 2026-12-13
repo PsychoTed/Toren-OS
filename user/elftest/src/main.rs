@@ -38,6 +38,8 @@ const SYS_ABI_VERSION: u64 = 0;
 const RIGHT_READ: u64 = 1 << 0;
 const RIGHT_MAP: u64 = 1 << 3;
 const MAP_WRITE: u64 = 1;
+const USER_END: u64 = 0x0000_8000_0000_0000;
+const INVALID_ARGUMENT: u64 = 5;
 const CAP_DENIED: u64 = 2;
 /// Where the shared buffer is mapped (client and server).
 const SHARED: u64 = 0x1000_0000;
@@ -219,6 +221,17 @@ fn display(h: u64, input: u64) -> ! {
     if syscall(SYS_DISPLAY_INFO, h, info.as_mut_ptr() as u64, 8).0 == 0 {
         fail(50, b"display info short buffer");
     }
+    let buf = info.as_mut_ptr() as u64;
+    for len in [u64::MAX, USER_END - buf + 1] {
+        if syscall(SYS_DISPLAY_INFO, h, buf, len) != (INVALID_ARGUMENT, 0) {
+            fail(60, b"display info invalid range");
+        }
+    }
+    for buf in [u64::MAX - 7, USER_END - 8] {
+        if syscall(SYS_INPUT_READ, input, buf, 1) != (INVALID_ARGUMENT, 0) {
+            fail(61, b"input read invalid range");
+        }
+    }
     let (st, n) = syscall(SYS_DISPLAY_INFO, h, info.as_mut_ptr() as u64, 24);
     let (w, hgt, pitch, bpp) = (u32_at(&info, 0) as u64, u32_at(&info, 4) as u64, u32_at(&info, 8) as u64, info[12] as u64);
     if st != 0 || n != 24 || w < 32 || hgt < 32 || bpp != 32 || pitch < w * 4 || info[19..] != [0; 5] {
@@ -373,6 +386,21 @@ fn server(ep: u64) -> ! {
 
 fn client(ep: u64) -> ! {
     let mut buf = [0u8; 64];
+    for data in [u64::MAX - 7, USER_END - 8] {
+        let mut m = Msg::new(&mut buf, 0);
+        m.data = data;
+        let descriptor = &mut m as *mut Msg as u64;
+        for nr in [SYS_IPC_CALL, SYS_IPC_RECV] {
+            // Validate the declared receive capacity before looking up the endpoint.
+            if syscall(nr, 0, descriptor, 0) != (INVALID_ARGUMENT, 0) {
+                fail(62, b"ipc receive range");
+            }
+        }
+        m.len = m.capacity;
+        if syscall(SYS_IPC_REPLY, 0, &mut m as *mut Msg as u64, 0) != (INVALID_ARGUMENT, 0) {
+            fail(63, b"ipc reply range");
+        }
+    }
     for i in 0..10u32 {
         buf[..4].copy_from_slice(&(i * 3).to_le_bytes());
         let mut m = Msg::new(&mut buf, 4);

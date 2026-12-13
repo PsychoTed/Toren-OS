@@ -48,6 +48,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// på en mappad sida.
 pub const USER_MIN: u64 = 0x1_0000;
 
+/// Exclusive end of a range wholly within the mappable user address space.
+pub(crate) fn user_range_end(addr: u64, len: u64) -> Option<u64> {
+    let end = addr.checked_add(len)?;
+    (addr >= USER_MIN && end <= USER_END).then_some(end)
+}
+
 /// Längsta kopiering till eller från användarminne i ett anrop (64 KiB): låset
 /// hålls under kopieringen, så den ska vara kort.
 pub const MAX_USER_COPY: usize = 64 * 1024;
@@ -502,10 +508,7 @@ impl AddressSpace {
         if len > MAX_USER_COPY {
             return Err(UserCopyError::TooLong);
         }
-        let end = addr.checked_add(len as u64).ok_or(UserCopyError::BadRange)?;
-        if addr < USER_MIN || end > USER_END {
-            return Err(UserCopyError::BadRange);
-        }
+        let end = user_range_end(addr, len as u64).ok_or(UserCopyError::BadRange)?;
         let t = self.tables.lock();
         let ok = |virt: u64| {
             let (_, e) = t.translate(virt)?;
