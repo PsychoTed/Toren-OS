@@ -901,8 +901,9 @@ fn copy_checks() -> bool {
     use crate::mm::addrspace::{AddressSpace, UserCopyError};
     use crate::mm::frame;
     let Ok(space) = AddressSpace::new() else { return false };
+    let user_end = crate::arch::paging::USER_END;
     let (a, b, ro) = (0x50_0000u64, 0x50_1000u64, 0x60_0000u64);
-    for (va, flags) in [(a, MapFlags::RW), (b, MapFlags::RW), (ro, MapFlags::READ)] {
+    for (va, flags) in [(a, MapFlags::RW), (b, MapFlags::RW), (ro, MapFlags::READ), (user_end - PAGE_SIZE, MapFlags::RW)] {
         let Some(p) = frame::alloc() else { return false };
         if space.map(va, p, flags).is_err() {
             return false;
@@ -922,7 +923,17 @@ fn copy_checks() -> bool {
     ok &= space.copy_from_user(tail, &mut probe).is_ok() && probe == [0u8; 16];
     ok &= space.copy_from_user(u64::MAX - 8, &mut probe) == Err(UserCopyError::BadRange);
     ok &= space.copy_from_user(0x1000, &mut probe) == Err(UserCopyError::BadRange);
-    ok &= space.copy_from_user(crate::arch::paging::USER_END - 8, &mut probe) == Err(UserCopyError::BadRange);
+    // DOS-065: a buffer ending at the exclusive boundary is valid.
+    let last = user_end - 1;
+    let mut last_byte = [0];
+    let exact_end = space.copy_to_user(last, &[0xa5]).is_ok()
+        && space.copy_from_user(last, &mut last_byte).is_ok()
+        && last_byte == [0xa5];
+    if !exact_end {
+        crate::test::line(format_args!("user_io exact_user_end fail"));
+    }
+    ok &= exact_end;
+    ok &= space.copy_from_user(user_end - 8, &mut probe) == Err(UserCopyError::BadRange);
     ok
 }
 
