@@ -119,7 +119,7 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
@@ -300,6 +300,8 @@ grants neither an ECAM mapping nor a configuration write operation.
 |---|---|---|
 | 28 | `pci_map_mmio` (ABI 0.14, x86-64) | `handle`, `bar`, `offset`, `addr`, `len`, `flags` → number of mapped pages. Requires a PCI device handle with READ. Use BAR index 0–5, a page-aligned byte offset and user address, and a nonzero page-multiple byte length. Flag 0 maps read-only and flag 1 maps read/write. All mappings are uncached and non-executable. Other flags or invalid ranges return `INVALID_ARGUMENT`. Unverified ownership, aliases, BARs overlapping any MCFG ECAM aperture, and protected MSI-X pages return `CAP_DENIED`. A busy PCI probe returns `WOULD_BLOCK` (ABI 0.15). |
 | 29 | `pci_dma_alloc_map` (ABI 0.16, x86-64) | `handle`, `addr`, `len`, 0, 0, 0 → device address. Requires MAP on the caller's live xHCI device grant and bus mastering off. Maps zeroed contiguous RAM writable, write-back and non-executable at a page-aligned user address. Length is a power of two in pages, from one to 256 pages. The returned range is naturally aligned and below 4 GiB. Malformed or overlapping ranges return `INVALID_ARGUMENT`. Exhausted quota or backing returns `NO_MEMORY`. |
+| 30 | `pci_enable_bus_master` (ABI 0.17, x86-64) | `handle`, 0, 0, 0, 0, 0 → 0. Requires MAP on the caller's live PCIe xHCI assignment, memory decoding enabled, committed DMA backing and verified No Snoop disabled. Enables only Command.BusMaster. A busy temporary alias returns `WOULD_BLOCK`. The same request may be repeated while these conditions hold. |
+
 
 The supervisor grants MAP for DMA only to xHCI drivers. The DMA mapping derives from the
 same revocable assignment as the PCI grant and cannot be transferred. `mem_unmap` removes
@@ -307,14 +309,15 @@ CPU access without releasing the device address or refunding the allocation. Sta
 published backing counts toward both the process quota and the device-class assignment
 quota (2 MiB for xHCI). Exhausting either quota returns `NO_MEMORY`. Assignment retirement revokes CPU access and releases committed buffers only after verified PCIe drain
 and controller reset, or keeps them pinned if retirement fails. This version provisions
-bidirectional direct DMA backing with bus mastering off. Enabling bus mastering and using
-IOMMU-translated addresses require separate kernel support. The write-back CPU mapping
-requires coherent DMA. For PCIe xHCI, handoff clears and verifies the Device Control
-Enable No Snoop bit with bus mastering off. Allocation rechecks the bit. A future
-bus-master enable operation must verify it again before setting Command.BusMaster. Treat the returned device address as opaque.
+bidirectional direct DMA backing. Allocate buffers and map the controller BAR before
+enabling bus mastering. Handoff resets PCIe xHCI before providing the grant and clears
+and verifies the Device Control Enable No Snoop bit. Allocation and syscall 30 recheck
+No Snoop. Activation is serialized with supervisor revocation, and an unverified write
+retires the assignment. DMA is direct and has no IOMMU isolation. Drivers receive no raw
+configuration write access. Treat the returned device address as opaque.
 
 The first implementation grants direct mappings only after verified xHCI
-handoff. It keeps bus mastering disabled. Closing the driver handle
+handoff. Bus mastering starts disabled. Closing the driver handle
 does not unmap its existing BAR mappings. Supervisor revocation and
 driver exit remove both read-only and read/write BAR PTEs and complete
 TLB shootdown. A mapping or in-flight removal holds the assignment

@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 16;
+pub const ABI_MINOR: u64 = 17;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -58,6 +58,8 @@ pub const SYS_PCI_CONFIG_READ: u64 = 27;
 pub const SYS_PCI_MAP_MMIO: u64 = 28;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_DMA_ALLOC_MAP: u64 = 29;
+#[cfg(target_arch = "x86_64")]
+pub const SYS_PCI_ENABLE_BUS_MASTER: u64 = 30;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -116,6 +118,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_PCI_MAP_MMIO => pci_map_mmio(args),
         #[cfg(target_arch = "x86_64")]
         SYS_PCI_DMA_ALLOC_MAP => pci_dma_alloc_map(args),
+        #[cfg(target_arch = "x86_64")]
+        SYS_PCI_ENABLE_BUS_MASTER => pci_enable_bus_master(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -723,5 +727,23 @@ fn pci_dma_alloc_map([handle, addr, len, reserved0, reserved1, reserved2]: [u64;
             drop(staged);
             (crate::ipc::cap_code(error), 0)
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pci_enable_bus_master([handle, a, b, c, d, e]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    if a | b | c | d | e != 0 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    match process.caps().object(handle, rights::MAP) {
+        Ok(Object::PciDevice(device)) => match device.enable_bus_master(process.id) {
+            Ok(()) => (OK, 0),
+            Err(error) => (crate::ipc::cap_code(error), 0),
+        },
+        Ok(_) => (CAP_DENIED, 0),
+        Err(error) => (crate::ipc::cap_code(error), 0),
     }
 }
