@@ -105,6 +105,8 @@ pub struct Function {
     config: u64,
     msix: Result<Option<[MsixRange; 2]>, ()>,
     msix_pages: Option<[(u64, u64); 2]>,
+    bars: [Option<MemoryBar>; 6],
+    unusable: bool,
     assigned: bool,
     root: Option<u32>,
     owner: u64,
@@ -294,6 +296,8 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                         + (u64::from(function) << 12),
                     msix: msix_ranges(|reg| read(device, function, reg), header),
                     msix_pages: None,
+                    bars: [None; 6],
+                    unusable: false,
                     assigned: false,
                     root: None,
                     owner: 0,
@@ -323,6 +327,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
 struct MemoryBar {
     base: u64,
     size: u64,
+    prefetchable: bool,
 }
 
 fn memory_bar(low: u32, high: Option<u32>, mask: u64) -> Option<MemoryBar> {
@@ -334,21 +339,39 @@ fn memory_bar(low: u32, high: Option<u32>, mask: u64) -> Option<MemoryBar> {
         return None;
     }
     base.checked_add(size)?;
-    Some(MemoryBar { base, size })
+    Some(MemoryBar { base, size, prefetchable: low & 8 != 0 })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeError {
+    Unavailable,
+    RestoreCommand,
+    RestoreBar(usize),
+}
+
+fn restore_command(
+    command: &mut impl FnMut(Option<u16>) -> u16,
+    original: u16,
+) -> Result<(), ProbeError> {
+    if command(Some(original)) == original {
+        return Ok(());
+    }
+    command(Some(original & !COMMAND_DECODE));
+    Err(ProbeError::RestoreCommand)
 }
 
 fn probe_bars(
     mut command: impl FnMut(Option<u16>) -> u16,
     mut bar: impl FnMut(usize, Option<u32>) -> u32,
-) -> Option<[Option<MemoryBar>; 6]> {
+) -> Result<[Option<MemoryBar>; 6], ProbeError> {
     let original = command(None);
     if original & COMMAND_MASTER != 0 {
-        return None;
+        return Err(ProbeError::Unavailable);
     }
     let disabled = original & !COMMAND_DECODE;
     if command(Some(disabled)) != disabled {
-        command(Some(original));
-        return None;
+        restore_command(&mut command, original)?;
+        return Err(ProbeError::Unavailable);
     }
     let mut bars = [None; 6];
     let mut slot = 0;
@@ -361,8 +384,8 @@ fn probe_bars(
         }
         let wide = low & 6 == 4;
         if wide && slot + 1 == bars.len() {
-            command(Some(original));
-            return None;
+            restore_command(&mut command, original)?;
+            return Err(ProbeError::Unavailable);
         }
         let high = wide.then(|| bar(slot + 1, None));
         bar(slot, Some(u32::MAX));
@@ -375,12 +398,13 @@ fn probe_bars(
         let restored = bar(slot, Some(low)) == low && high_restored;
         if !restored {
             // Keep decoding off if the original address cannot be restored.
-            return None;
+            return Err(ProbeError::RestoreBar(slot));
         }
         bars[slot] = memory_bar(low, high, (u64::from(mask_high) << 32) | u64::from(mask_low));
         slot += if wide { 2 } else { 1 };
     }
-    (command(Some(original)) == original).then_some(bars)
+    restore_command(&mut command, original)?;
+    Ok(bars)
 }
 
 fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u64, u64)> {
@@ -393,7 +417,7 @@ fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u
     Some((start, end))
 }
 
-fn probe_msix(function: &Function) -> Option<[(u64, u64); 2]> {
+fn probe_msix(function: &mut Function) -> Option<[(u64, u64); 2]> {
     let [table, pba] = function.msix.ok()??;
     // Leave display and USB controllers alone until their firmware ownership
     // can be established. Bridges must keep forwarding during discovery.
@@ -430,8 +454,21 @@ fn probe_msix(function: &Function) -> Option<[(u64, u64); 2]> {
     };
     let bars = probe_bars(command, bar);
     assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(function.config));
-    let bars = bars?;
-    Some([exclusion_pages(table, &bars)?, exclusion_pages(pba, &bars)?])
+    match bars {
+        Ok(bars) => {
+            function.bars = bars;
+            Some([exclusion_pages(table, &bars)?, exclusion_pages(pba, &bars)?])
+        }
+        Err(ProbeError::Unavailable) => None,
+        Err(error) => {
+            function.unusable = true;
+            crate::println!(
+                "PCI: {:04x}:{:02x}:{:02x}.{} unusable after BAR probe: {:?}",
+                function.segment, function.bus, function.device, function.function, error
+            );
+            None
+        }
+    }
 }
 
 pub fn init(mcfg: Mcfg) {
@@ -509,6 +546,7 @@ impl Drop for Device {
 pub enum ClaimError {
     NotFound,
     Busy,
+    Unusable,
     NoMemory,
 }
 
@@ -520,6 +558,9 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
             .enumerate()
             .find(|(_, f)| (f.segment, f.bus, f.device, f.function) == address)
             .ok_or(ClaimError::NotFound)?;
+        if function.unusable {
+            return Err(ClaimError::Unusable);
+        }
         if function.assigned {
             return Err(ClaimError::Busy);
         }
@@ -596,6 +637,7 @@ pub fn list() {
             f.product,
             f.class,
             match f.msix {
+                _ if f.unusable => " unusable (PCI restore failed)",
                 Ok(Some(_)) if f.msix_pages.is_some() => " MSI-X (BAR ranges verified)",
                 Ok(Some(_)) => " MSI-X (BAR ranges unavailable)",
                 Ok(None) => "",
@@ -636,8 +678,8 @@ pub fn test_mcfg() -> bool {
 fn test_bar_probe() -> bool {
     use core::cell::Cell;
 
-    let original = [0x8000_0004, 1, 0x9000_0000, 0x1001, 0, 0];
-    let masks = [0xffff_c004, u32::MAX, 0xffff_f000, 0, 0, 0];
+    let original = [0x8000_000c, 1, 0x9000_0000, 0x1001, 0, 0];
+    let masks = [0xffff_c00c, u32::MAX, 0xffff_f000, 0, 0, 0];
     let values = Cell::new(original);
     let command = Cell::new(COMMAND_DECODE);
     let changed_while_enabled = Cell::new(false);
@@ -658,7 +700,7 @@ fn test_bar_probe() -> bool {
             if current[slot] == u32::MAX { masks[slot] } else { current[slot] }
         },
     );
-    let Some(bars) = result else { return false };
+    let Ok(bars) = result else { return false };
     let active = probe_bars(
         |write| {
             assert!(write.is_none());
@@ -666,15 +708,15 @@ fn test_bar_probe() -> bool {
         },
         |_, _| unreachable!(),
     );
-    active.is_none()
+    active == Err(ProbeError::Unavailable)
         && memory_bar(0, None, 0xffff_f000).is_none() // Implemented but unassigned.
         && !changed_while_enabled.get()
         && command.get() == COMMAND_DECODE
         && values.get() == original
         && bars == [
-            Some(MemoryBar { base: 0x1_8000_0000, size: 0x4000 }),
+            Some(MemoryBar { base: 0x1_8000_0000, size: 0x4000, prefetchable: true }),
             None,
-            Some(MemoryBar { base: 0x9000_0000, size: 0x1000 }),
+            Some(MemoryBar { base: 0x9000_0000, size: 0x1000, prefetchable: false }),
             None,
             None,
             None,
@@ -686,6 +728,49 @@ fn test_bar_probe() -> bool {
         && exclusion_pages(MsixRange { bar: 2, start: 0xff8, end: 0x1008 }, &bars).is_none()
         && exclusion_pages(MsixRange { bar: 1, start: 0, end: 16 }, &bars).is_none()
         && exclusion_pages(MsixRange { bar: 3, start: 0, end: 16 }, &bars).is_none()
+}
+
+#[cfg(feature = "selftest")]
+fn test_probe_restore_failure() -> bool {
+    use core::cell::Cell;
+
+    let command = Cell::new(COMMAND_DECODE);
+    let restored_halves = Cell::new(0);
+    let bar_failure = probe_bars(
+        |write| {
+            if let Some(value) = write {
+                command.set(value);
+            }
+            command.get()
+        },
+        |slot, write| {
+            assert!(slot < 2);
+            match write {
+                None => if slot == 0 { 0x8000_0004 } else { 1 },
+                Some(u32::MAX) => u32::MAX,
+                Some(value) => {
+                    restored_halves.set(restored_halves.get() | (1 << slot));
+                    if slot == 1 { 0 } else { value }
+                }
+            }
+        },
+    );
+    let bar_failed_closed = bar_failure == Err(ProbeError::RestoreBar(0))
+        && command.get() == 0
+        && restored_halves.get() == 3;
+
+    command.set(COMMAND_DECODE);
+    let command_failure = probe_bars(
+        |write| {
+            if let Some(value) = write {
+                // Refuse to restore the complete original value.
+                command.set(value & !1);
+            }
+            command.get()
+        },
+        |_, write| write.unwrap_or(1), // Only I/O BARs.
+    );
+    bar_failed_closed && command_failure == Err(ProbeError::RestoreCommand) && command.get() == 0
 }
 
 #[cfg(feature = "selftest")]
@@ -799,6 +884,7 @@ pub fn test_scan() -> bool {
         })
     });
     test_bar_probe()
+        && test_probe_restore_failure()
         && test_msix_ranges()
         && result.is_some()
         && visited == (1 << 2 | 1 << 3)
@@ -846,6 +932,17 @@ pub fn test_device_grant() -> bool {
         return false;
     };
     let bdf = (f.segment, f.bus, f.device, f.function);
+    let set_unusable = |unusable| {
+        let mut functions = FUNCTIONS.lock();
+        functions.iter_mut().find(|candidate| candidate.config == f.config)
+            .expect("enumerated test function").unusable = unusable;
+    };
+    set_unusable(true);
+    let quarantined = matches!(claim(bdf), Err(ClaimError::Unusable));
+    set_unusable(false);
+    if !quarantined {
+        return false;
+    }
     if !matches!(
         mm::map_phys(f.config, PAGE_SIZE, MapFlags::MMIO),
         Err(mm::MapError::Conflict)
