@@ -187,6 +187,7 @@ kernel lean, not to stop needed work.
 | `ram_per_thread_b` | RAM per kernel thread, with 16 sleeping threads | measured |
 | `irq_latency` | Time from when the timer fires until the handler runs (average, maximum), self-test kernel | informational only |
 | `ipc_roundtrip` | IPC round trip between two user processes, same core and across cores: fastest batch of 200 and mean of 1000 calls, µs (`TEST: ipc_roundtrip_us`); a failed measurement fails `selftest` cases | informational only |
+| `ipc_same_mean_tsc`, `ipc_cross_mean_tsc` | x86 TSC ticks per user IPC round trip averaged over 1,000 calls, recorded in metrics history. TSC reference ticks measure elapsed time and can differ from retired core cycles. TCG results include host scheduling latency. | informational only |
 | `kernel_selftest_kib` | The self-test kernel's image (never shipped; see "Two kernels") | informational only |
 
 The value after the self-test is also logged (`when=after_selftest`). There it is visible that the heap grows to just over
