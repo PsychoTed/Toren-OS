@@ -9,7 +9,7 @@ const BUS_BYTES: u64 = 1 << 20;
 const MAX_REGIONS: usize = 8;
 const MAX_FUNCTIONS: usize = 1024;
 // The heap occupies the lower part of its slot. Reserve the last page
-// for the single PCI configuration alias.
+// for temporary PCI configuration and xHCI register accesses.
 const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
 const COMMAND_DECODE: u16 = 3;
 const COMMAND_MASTER: u16 = 4;
@@ -421,17 +421,17 @@ fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u
     Some((start, end))
 }
 
-fn with_config_alias<T>(config: u64, operation: impl FnOnce() -> T) -> Result<T, ClaimError> {
+fn with_pci_alias<T>(phys: u64, operation: impl FnOnce() -> T) -> Result<T, ClaimError> {
     // Keep ownership through TLB invalidation, including the interval
     // after the leaf is gone but before every CPU has dropped it.
     let probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
-    crate::arch::paging::map(PROBE_VA, config, PAGE_SIZE, MapFlags::MMIO)
+    crate::arch::paging::map(PROBE_VA, phys, PAGE_SIZE, MapFlags::MMIO)
         .map_err(|error| {
-            crate::println!("PCI: temporary config mapping failed: {:?}", error);
+            crate::println!("PCI: temporary PCI mapping failed: {:?}", error);
             ClaimError::ProbeMapping
         })?;
     let result = operation();
-    assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(config));
+    assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(phys));
     drop(probe);
     Ok(result)
 }
@@ -471,7 +471,7 @@ fn probe_resources(function: &mut Function, bootstrap_xhci: bool) -> Result<(), 
             u32::from_le(register.read_volatile())
         }
     };
-    let bars = with_config_alias(function.config, || probe_bars(bootstrap_xhci, probe_command, bar))?;
+    let bars = with_pci_alias(function.config, || probe_bars(bootstrap_xhci, probe_command, bar))?;
     match bars {
         Ok(bars) => {
             function.bars = bars;
@@ -499,6 +499,8 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     if bar.base < 0x10_0000
         || bar.base % PAGE_SIZE != 0
         || bar.size % PAGE_SIZE != 0
+        || mm::hhdm_offset().checked_add(end)
+            .is_none_or(|address| address > mm::slot_base(mm::SLOT_HEAP))
         || ecam_overlaps(bar.base, end)
         || (bar.base < 0xfef0_0000 && 0xfec0_0000 < end)
         || [acpi.ioapic_addr, acpi.hpet.unwrap_or(0)].into_iter().any(|addr| {
@@ -515,37 +517,57 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
         return Err(ClaimError::Handoff);
     }
 
-    // Only map pages containing registers actually visited by the handoff.
-    let mut mapped = None;
+    // Each register access owns a temporary alias through its shootdown.
+    // Firmware and controller waits therefore run without a mapping or lock.
+    let mut mapping_error = None;
     let access = |offset: u64, write: Option<u32>| {
         if offset % 4 != 0 || offset.checked_add(4)? > bar.size {
             return None;
         }
-        let page = offset & !(PAGE_SIZE - 1);
-        let mapping = match mapped {
-            Some((last, pointer)) if last == page => pointer,
-            _ => {
-                let pointer = mm::map_phys(bar.base + page, PAGE_SIZE, MapFlags::MMIO).ok()?;
-                mapped = Some((page, pointer));
-                pointer
+        let page = bar.base + (offset & !(PAGE_SIZE - 1));
+        if crate::arch::paging::mapping(page + mm::hhdm_offset()).is_some() {
+            return None;
+        }
+        let result = with_pci_alias(page, || {
+            let register = core::ptr::without_provenance_mut::<u32>(
+                (PROBE_VA + (offset & (PAGE_SIZE - 1))) as usize,
+            );
+            // SAFETY: the aligned dword lies inside the one mapped page and
+            // the validated controller aperture. The device lease is exclusive.
+            unsafe {
+                if let Some(value) = write {
+                    register.write_volatile(value.to_le());
+                }
+                let value = u32::from_le(register.read_volatile());
+                (value != u32::MAX).then_some(value)
             }
-        };
-        // SAFETY: the register is aligned and lies within this mapped page
-        // and the verified controller aperture. The device lease is exclusive.
-        let register = mapping.wrapping_add((offset - page) as usize).cast::<u32>();
-        unsafe {
-            if let Some(value) = write {
-                register.write_volatile(value.to_le());
+        });
+        match result {
+            Ok(value) => value,
+            Err(error) => {
+                mapping_error = Some(error);
+                None
             }
-            let value = u32::from_le(register.read_volatile());
-            (value != u32::MAX).then_some(value)
         }
     };
-    if let Err(error) = pci_xhci::handoff(bar.size, access, super::monotonic_ns, || crate::sched::sleep_ms(1)) {
+    let result = pci_xhci::handoff(
+        bar.size,
+        access,
+        super::monotonic_ns,
+        || crate::sched::sleep_ms(1),
+        || crate::println!(
+            "PCI warning: {:04x}:{:02x}:{:02x}.{} xHCI BIOS ownership timed out; forcing handoff",
+            function.segment, function.bus, function.device, function.function
+        ),
+    );
+    if let Some(error) = mapping_error {
+        return Err(error);
+    }
+    if let Err(error) = result {
         crate::println!("PCI: xHCI firmware handoff failed: {:?}", error);
         return Err(ClaimError::Handoff);
     }
-    let disabled = with_config_alias(function.config, || {
+    let disabled = with_pci_alias(function.config, || {
         let command = probe_command(None);
         probe_command(Some(command & !COMMAND_MASTER)) & COMMAND_MASTER == 0
     })?;
@@ -1150,6 +1172,16 @@ pub fn test_device_grant() -> bool {
     let Ok(live) = programs::start_pci_module(module, bdf, "pci-revoke") else {
         return false;
     };
+    let bar = FUNCTIONS.lock().iter().find(|entry| entry.config == f.config)
+        .and_then(|entry| entry.bars[0]);
+    let Some(bar) = bar else { return false };
+    if crate::arch::paging::mapping(bar.base + mm::hhdm_offset())
+        .is_some_and(|(_, flags)| flags.write)
+        || crate::arch::paging::mapping(PROBE_VA).is_some()
+    {
+        crate::println!("TEST: xhci_handoff_alias fail");
+        return false;
+    }
     let Ok(handles) = live.caps().list() else {
         return false;
     };

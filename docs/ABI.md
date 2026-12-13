@@ -325,11 +325,15 @@ Display devices and USB controllers other than xHCI are excluded.
 The kernel normally skips devices with bus mastering enabled. For xHCI
 it permits the short BAR0 sizing transaction with bus mastering left as
 firmware configured it. After restoring the PCI registers, the kernel
-checks BAR0 and touches only the pages that contain handoff registers.
-It waits for BIOS ownership to clear, disables legacy SMIs, stops the
-controller, and verifies both HCHalted and bus mastering disabled before
-sizing the remaining BARs and granting the device. Timeouts and invalid
-apertures deny the assignment.
+checks BAR0 and accesses the handoff registers through a temporary
+kernel alias, removed with TLB invalidation after each access. If BIOS
+ownership does not clear within one second, the kernel logs the PCI
+function and force-clears the BIOS ownership bit. It then disables
+legacy SMI sources while preserving reserved fields and acknowledging
+pending SMI status bits. Before writing USBCMD the kernel waits for
+USBSTS.CNR to clear. It verifies both HCHalted and bus mastering
+disabled before sizing the remaining BARs and granting the device.
+Failed readiness, halt, and bus-master checks deny assignment.
 The driver is responsible for controller reset.
 
 ## Process startup
