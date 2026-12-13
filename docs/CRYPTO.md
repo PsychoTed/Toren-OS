@@ -151,6 +151,22 @@ memory encryption (SME/TME), which does not exist yet.
 
 No backdoors and no weakening of locking because it can be abused (principle 1 in DESIGN.md).
 
+## Boot and update trust boundaries
+
+The target design separates repository metadata, verified boot, measured
+boot, and DMA isolation. Repository metadata authenticates releases for
+installation. If Toren adopts TUF, its key roles and thresholds apply to
+repository metadata. The boot chain still verifies the selected system
+volume under the owner's boot trust policy, and the local security-version
+floor still governs boot and recovery. TPM measurements can bind automatic
+unlock to the expected boot state.
+
+Disk encryption and signatures do not restrict device access to plaintext
+in RAM. That requires an active IOMMU with enforced device mappings.
+Toren currently discovers x86 IOMMU tables. The DMA isolation design for
+userspace drivers is described in [MEMORY.md](MEMORY.md), and boot and
+update verification are described in [BOOT.md](BOOT.md).
+
 ## Requirements from day one
 
 1. The first thing Toren OS ever signs uses the signature format above. There is never a
