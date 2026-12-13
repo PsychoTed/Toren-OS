@@ -43,12 +43,39 @@ regions that explicitly support it. They are non-executable and preserve
 [physical W^X](0015-physical-wx.md). Revocation removes the mapping before
 the device or its ranges can be reassigned.
 
-MSI-X table pages stay kernel-owned even when they lie inside a granted
-BAR. The kernel validates the entire table's BAR range, then excludes all
-overlapping pages from direct userspace mappings and rejects aliases.
-If device registers share an excluded page, the kernel may mediate only
-approved register accesses. If that is unavailable, the mapping request
-fails. The IRQ interface programs the table on the driver's behalf.
+### Driver fast path
+
+Submitting and completing I/O must have a userspace fast path with no
+mandatory per-operation kernel transition. Drivers use DMA-backed queues
+and directly mapped doorbells, with interrupts available as a blocking
+wake-up option. Drivers can drain multiple completions after one wake.
+Kernel-filtered register access is for initialization, configuration and
+error handling. The Basic shared-page limitation below is an explicit
+exception for devices whose layout prevents a direct mapping.
+
+### MSI-X mappings by tier
+
+The kernel validates the entire MSI-X table and Pending Bit Array (PBA)
+ranges against their BARs, including every page they overlap.
+
+* **Full, with interrupt remapping active:** the kernel may grant direct
+  mappings of table and PBA pages when it has verified interrupt source
+  isolation for the assigned device. It programs the remapping entries
+  and prevents unremapped delivery. Table writes cannot select a vector or
+  destination outside the device's authorised remapping entries. This
+  follows the direct-mapping model represented by Linux VFIO's
+  `VFIO_REGION_INFO_CAP_MSIX_MAPPABLE`.
+* **Basic, without interrupt remapping:** the kernel excludes all table
+  and PBA pages from direct mappings and rejects aliases. It programs
+  the MSI-X table on the driver's behalf. On a shared page, the kernel
+  filters access to approved non-MSI-X registers. If filtered access is
+  unavailable, the mapping request fails.
+
+If an MSI-X table or PBA page in Basic also contains a fast-path register,
+log the overlap at driver startup and record the filtered path as a known
+performance limit. Measure its cost when the NVMe driver lands and record
+the result in [metrics.tsv](../../tests/metrics.tsv). Make performance
+claims from those measurements.
 
 ### DMA buffer capability
 
@@ -73,7 +100,8 @@ cannot be established.
 ### IRQ capability
 
 The kernel configures MSI or MSI-X where available, with legacy INTx as
-a fallback. The IRQ capability binds a device interrupt to an existing
+a fallback. Direct access to the MSI-X table follows the tier policy
+above. Interrupt remapping entries remain kernel-owned. The IRQ capability binds a device interrupt to an existing
 notification object. The driver uses a single `notify_wait` call to wait
 for interrupt and other notification bits. It drains device completion
 state on wake because notifications can coalesce. The kernel controls
@@ -100,9 +128,11 @@ virtqueues and request data, programs the device with the returned DMA
 addresses, and handles completions through IRQ notifications. Feature
 negotiation and block requests belong to the userspace driver.
 
-**NVMe.** The driver maps the controller BAR for registers and doorbells
-and allocates DMA for admin queues, I/O queues and data buffers or PRP
-lists. It uses MSI-X completion notifications where available. Hardware
+**NVMe.** Submission and completion queues, data buffers and PRP lists
+use DMA memory. The driver accesses doorbells directly in BAR0 starting
+at offset `0x1000`, with byte stride `4 << CAP.DSTRD`. The kernel validates
+the mapped range and applies the Basic shared-page rule where needed.
+The driver uses MSI-X completion notifications where available. Hardware
 bring-up starts with Identify and read operations on an explicitly
 selected namespace. Writes and TFS-backed persistent storage are later
 work.
@@ -150,8 +180,9 @@ a design requirement and is not implemented yet.
 Kernel implementation proceeds in small PRs, in order: PCI
 enumeration, PCI device capabilities, MMIO, DMA, then IRQ capabilities.
 Each stage has self-tests, including out-of-BAR mappings, forbidden BAR
-writes, mappings overlapping MSI-X table pages, DMA access after revoke,
-IRQ use after driver exit, and quota exhaustion. Teardown tests assert
+writes, Basic mappings overlapping MSI-X table or PBA pages, DMA access
+after revoke, IRQ use after driver exit, and quota exhaustion. Teardown
+tests assert
 that pages cannot be reused until the device is quiesced and required
 invalidations have completed.
 
