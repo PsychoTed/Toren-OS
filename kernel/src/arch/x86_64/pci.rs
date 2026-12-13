@@ -9,7 +9,7 @@ const BUS_BYTES: u64 = 1 << 20;
 const MAX_REGIONS: usize = 8;
 const MAX_FUNCTIONS: usize = 1024;
 // The heap occupies the lower part of its slot. Reserve the last page
-// for the single boot-time PCI configuration alias.
+// for the single PCI configuration alias.
 const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
 const COMMAND_DECODE: u16 = 3;
 const COMMAND_MASTER: u16 = 4;
@@ -417,20 +417,23 @@ fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u
     Some((start, end))
 }
 
-fn probe_msix(function: &mut Function) -> Option<[(u64, u64); 2]> {
-    let [table, pba] = function.msix.ok()??;
+fn probe_resources(function: &mut Function) {
     // Leave display and USB controllers alone until their firmware ownership
-    // can be established. Bridges must keep forwarding during discovery.
+    // can be established. Bridges must keep forwarding while in use.
     if matches!(function.class >> 16, 0x03) || function.class >> 8 == 0x0c03 {
-        return None;
+        return;
     }
     let config = function.config + mm::hhdm_offset();
     // SAFETY: scan validated this function's configuration page.
     let header = unsafe { core::ptr::without_provenance::<u8>(config as usize + 0x0e).read_volatile() };
     if header & 0x7f != 0 {
-        return None;
+        return;
     }
-    crate::arch::paging::map(PROBE_VA, function.config, PAGE_SIZE, MapFlags::MMIO).ok()?;
+    // A concurrent probe cannot replace this mapping. Its assignment
+    // remains config-only if the temporary slot is already occupied.
+    if crate::arch::paging::map(PROBE_VA, function.config, PAGE_SIZE, MapFlags::MMIO).is_err() {
+        return;
+    }
     let command = |write| {
         let register = core::ptr::without_provenance_mut::<u16>(PROBE_VA as usize + 4);
         // SAFETY: the single UC alias covers the aligned command register.
@@ -457,16 +460,17 @@ fn probe_msix(function: &mut Function) -> Option<[(u64, u64); 2]> {
     match bars {
         Ok(bars) => {
             function.bars = bars;
-            Some([exclusion_pages(table, &bars)?, exclusion_pages(pba, &bars)?])
+            function.msix_pages = function.msix.ok().flatten().and_then(|[table, pba]| {
+                Some([exclusion_pages(table, &bars)?, exclusion_pages(pba, &bars)?])
+            });
         }
-        Err(ProbeError::Unavailable) => None,
+        Err(ProbeError::Unavailable) => {}
         Err(error) => {
             function.unusable = true;
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} unusable after BAR probe: {:?}",
                 function.segment, function.bus, function.device, function.function, error
             );
-            None
         }
     }
 }
@@ -483,9 +487,6 @@ pub fn init(mcfg: Mcfg) {
             found.truncate(start);
             complete = false;
         }
-    }
-    for function in &mut found {
-        function.msix_pages = probe_msix(function);
     }
     let xhci = found.iter().filter(|f| f.class == 0x0c0330).count();
     crate::println!(
@@ -579,6 +580,22 @@ pub fn assign(
 ) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
     let device = claim(address)?;
     let table = supervisor()?;
+    // Hold the device lease across sizing, but drop the inventory lock
+    // before acquiring paging locks or waiting for TLB invalidation.
+    let mut function = FUNCTIONS.lock()[device.index];
+    function.bars = [None; 6];
+    function.msix_pages = None;
+    probe_resources(&mut function);
+    {
+        let mut functions = FUNCTIONS.lock();
+        let entry = &mut functions[device.index];
+        entry.bars = function.bars;
+        entry.msix_pages = function.msix_pages;
+        entry.unusable = function.unusable;
+    }
+    if function.unusable {
+        return Err(ClaimError::Unusable);
+    }
     let root = table
         .insert_root(
             Object::PciDevice(device.clone()),
@@ -710,6 +727,7 @@ fn test_bar_probe() -> bool {
     );
     active == Err(ProbeError::Unavailable)
         && memory_bar(0, None, 0xffff_f000).is_none() // Implemented but unassigned.
+        && memory_bar(0x9000_0000, None, 0).is_none() // Nonzero base, zero size mask.
         && !changed_while_enabled.get()
         && command.get() == COMMAND_DECODE
         && values.get() == original
@@ -728,6 +746,25 @@ fn test_bar_probe() -> bool {
         && exclusion_pages(MsixRange { bar: 2, start: 0xff8, end: 0x1008 }, &bars).is_none()
         && exclusion_pages(MsixRange { bar: 1, start: 0, end: 16 }, &bars).is_none()
         && exclusion_pages(MsixRange { bar: 3, start: 0, end: 16 }, &bars).is_none()
+}
+
+#[cfg(feature = "selftest")]
+fn test_truncated_64_bit_bar() -> bool {
+    use core::cell::Cell;
+    let command = Cell::new(COMMAND_DECODE);
+    let result = probe_bars(
+        |write| {
+            if let Some(value) = write {
+                command.set(value);
+            }
+            command.get()
+        },
+        |slot, write| {
+            assert!(slot < 6 && write.is_none());
+            if slot == 5 { 0x8000_0004 } else { 1 }
+        },
+    );
+    result == Err(ProbeError::Unavailable) && command.get() == COMMAND_DECODE
 }
 
 #[cfg(feature = "selftest")]
@@ -884,6 +921,7 @@ pub fn test_scan() -> bool {
         })
     });
     test_bar_probe()
+        && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
         && test_msix_ranges()
         && result.is_some()
@@ -910,8 +948,17 @@ pub fn test_device_grant() -> bool {
     let command = (endpoint.config + mm::hhdm_offset() + 4) as usize;
     // SAFETY: this is the aligned command register in a validated ECAM page.
     let command = unsafe { u16::from_le(core::ptr::without_provenance::<u16>(command).read_volatile()) };
+    let address = (endpoint.segment, endpoint.bus, endpoint.device, endpoint.function);
+    if endpoint.bars.iter().any(Option::is_some) || endpoint.msix_pages.is_some() {
+        return false;
+    }
+    let Ok((lease, _, root)) = assign(address) else {
+        return false;
+    };
+    let verified = FUNCTIONS.lock()[lease.index].msix_pages.is_some();
+    cancel_assignment(&lease, root);
+    drop(lease);
     let has_msix = matches!(endpoint.msix, Ok(Some(_)));
-    let verified = endpoint.msix_pages.is_some();
     let alias_removed = crate::arch::paging::mapping(PROBE_VA).is_none();
     crate::println!(
         "TEST: pci_bar_fixture command={:#06x} msix={} verified={} alias_removed={}",
