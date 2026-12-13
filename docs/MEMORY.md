@@ -358,7 +358,10 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 
 DMA buffers and IOMMU mappings are planned. The xHCI retirement path
 already removes userspace MMIO, verifies controller halt, and disables
-bus mastering before releasing an assignment (see ROADMAP). Revocation of
+bus mastering before releasing an assignment (see ROADMAP). For PCIe
+xHCI functions it also waits for Transactions Pending to clear. That
+check is one part of DMA retirement and does not replace completion
+requirements for IOMMU invalidation or device translation caches. Revocation of
 DMA capabilities is stated in [CAPABILITIES.md](CAPABILITIES.md). This section describes the buffer itself.
 
 **Ownership:** a DMA buffer is a memory object with exactly one owning capability. The owner is the driver

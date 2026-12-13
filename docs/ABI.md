@@ -308,8 +308,11 @@ TLB shootdown. A mapping or in-flight removal holds the assignment
 until that retirement is safe. After cutting driver register access, the
 kernel stops xHCI and verifies HCHalted, then disables and verifies bus
 mastering. Retirement gives a busy temporary PCI alias up to 100 ms
-to become available. An unverified halt or bus-master disable quarantines
-the function (DOS-080).
+to become available. For PCIe functions, the kernel then waits up to 100 ms
+for Device Status Transactions Pending to clear. An unverified halt,
+bus-master disable, or PCIe drain quarantines the function (DOS-080).
+An xHCI function without a PCIe capability can still retire its MMIO grant
+with bus mastering disabled. That path does not establish DMA completion.
 
 Before DMA is exposed, the kernel must also quiesce outstanding transactions
 and remove DMA mappings and complete IOTLB invalidation where an IOMMU is
