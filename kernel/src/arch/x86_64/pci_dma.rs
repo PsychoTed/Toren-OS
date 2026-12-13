@@ -46,11 +46,15 @@ enum Owner {
 struct Charge {
     counter: Arc<AtomicU64>,
     pages: u64,
+    assignment: Option<TryArc<AtomicU64>>,
 }
 
 impl Drop for Charge {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.pages, Ordering::AcqRel);
+        if let Some(assignment) = &self.assignment {
+            assignment.fetch_sub(self.pages, Ordering::AcqRel);
+        }
     }
 }
 
@@ -111,13 +115,21 @@ pub(crate) struct Staged {
 
 pub(super) fn stage(
     address: Address, order: usize, counter: &Arc<AtomicU64>, limit: u64,
+    assignment: Option<(&TryArc<AtomicU64>, u64)>,
 ) -> Option<Staged> {
     let pages = 1u64.checked_shl(u32::try_from(order).ok()?)?;
-    counter.try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
-        before.checked_add(pages).filter(|&after| after <= limit)
-    }).ok()?;
-    let charge = Charge { counter: Arc::clone(counter), pages };
-    let block = frame::alloc_block_below(order, 1 << 32)?;
+    let reserve = |counter: &AtomicU64, limit: u64| {
+        counter.try_update(Ordering::AcqRel, Ordering::Acquire, |before| {
+            before.checked_add(pages).filter(|&after| after <= limit)
+        }).ok()
+    };
+    reserve(counter, limit)?;
+    let mut charge = Charge { counter: Arc::clone(counter), pages, assignment: None };
+    if let Some((counter, limit)) = assignment {
+        reserve(counter, limit)?;
+        charge.assignment = Some(counter.clone());
+    }
+    let block = frame::alloc_dma32(order)?;
     let backing = TryArc::new(Backing { block: Some(block), state: AtomicU8::new(PRIVATE) }).ok()?;
     Some(Staged { address, backing, charge })
 }
@@ -217,7 +229,7 @@ pub(super) fn allocate(
     counter: &Arc<AtomicU64>,
     limit: u64,
 ) -> Option<BufferId> {
-    let Staged { address, backing, charge } = stage(address, order, counter, limit)?;
+    let Staged { address, backing, charge } = stage(address, order, counter, limit, None)?;
     let mut buffers = BUFFERS.lock();
     buffers.try_reserve(1).ok()?;
     let phys = backing.phys();
@@ -252,6 +264,20 @@ pub(super) fn test_drop_records() -> bool {
     // records must remain available for the shell reporting test.
     let address = (u16::MAX, u8::MAX, 31, 7);
     let charge = Arc::new(AtomicU64::new(0));
+    let Ok(assignment) = TryArc::new(AtomicU64::new(0)) else { return false };
+    let failed_backing = stage(address, 40, &charge, u64::MAX, Some((&assignment, u64::MAX))).is_none()
+        && charge.load(Ordering::Acquire) == 0
+        && assignment.load(Ordering::Acquire) == 0;
+    let Some(staged) = stage(address, 0, &charge, 4, Some((&assignment, 1))) else { return false };
+    let full = stage(address, 0, &charge, 4, Some((&assignment, 1))).is_none()
+        && charge.load(Ordering::Acquire) == 1
+        && assignment.load(Ordering::Acquire) == 1;
+    drop(staged);
+    if !failed_backing || !full || charge.load(Ordering::Acquire) != 0
+        || assignment.load(Ordering::Acquire) != 0
+    {
+        return false;
+    }
     let before = orphan_pages();
     let result = (|| {
         let alloc_rollback = allocate(address, 40, false, &charge, u64::MAX).is_none()

@@ -35,6 +35,16 @@ use crate::sync::Mutex;
 
 pub const MAX_ORDER: usize = 10;
 const NONE: u64 = u64::MAX;
+const DMA32_END_PFN: u64 = (1 << 32) / PAGE_SIZE;
+const LOW: usize = 0;
+const HIGH: usize = 1;
+// An aligned buddy block, including one formed by coalescing, cannot
+// straddle this boundary because it is aligned at the largest order.
+const _: () = assert!(DMA32_END_PFN.is_multiple_of(1 << MAX_ORDER));
+
+fn zone(pfn: u64) -> usize {
+    if pfn < DMA32_END_PFN { LOW } else { HIGH }
+}
 // Metadata per sida:
 // 0..=MAX_ORDER        början på ett ledigt block av den storleken
 const ALLOC_HEAD: u8 = 0x40; // | order: början på ett allokerat block
@@ -53,7 +63,7 @@ struct Node {
 struct Buddy {
     meta: *mut u8,
     frames: u64,
-    heads: [u64; MAX_ORDER + 1],
+    heads: [[u64; MAX_ORDER + 1]; 2],
     total: u64,
     free: u64,
 }
@@ -61,7 +71,7 @@ struct Buddy {
 unsafe impl Send for Buddy {}
 
 static BUDDY: Mutex<Buddy> =
-    Mutex::new(Buddy { meta: core::ptr::null_mut(), frames: 0, heads: [NONE; MAX_ORDER + 1], total: 0, free: 0 });
+    Mutex::new(Buddy { meta: core::ptr::null_mut(), frames: 0, heads: [[NONE; MAX_ORDER + 1]; 2], total: 0, free: 0 });
 
 fn node(pfn: u64) -> *mut Node {
     phys_to_virt(pfn * PAGE_SIZE) as *mut Node
@@ -77,14 +87,14 @@ impl Buddy {
     }
 
     fn push(&mut self, order: usize, pfn: u64) {
-        let head = self.heads[order];
+        let head = self.heads[zone(pfn)][order];
         unsafe {
             *node(pfn) = Node { next: head, prev: NONE };
             if head != NONE {
                 (*node(head)).prev = pfn;
             }
         }
-        self.heads[order] = pfn;
+        self.heads[zone(pfn)][order] = pfn;
         self.set_meta(pfn, order as u8);
     }
 
@@ -93,7 +103,7 @@ impl Buddy {
         if prev != NONE {
             unsafe { (*node(prev)).next = next };
         } else {
-            self.heads[order] = next;
+            self.heads[zone(pfn)][order] = next;
         }
         if next != NONE {
             unsafe { (*node(next)).prev = prev };
@@ -109,23 +119,23 @@ impl Buddy {
     }
 
     fn alloc(&mut self, order: usize) -> Option<u64> {
-        let k = (order..=MAX_ORDER).find(|&k| self.heads[k] != NONE)?;
-        Some(self.take_block(self.heads[k], k, order))
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn alloc_below(&mut self, order: usize, end: u64) -> Option<u64> {
         for k in order..=MAX_ORDER {
-            let mut pfn = self.heads[k];
-            while pfn != NONE {
-                if pfn.checked_add(1 << order).is_some_and(|last| last <= end) {
-                    return Some(self.take_block(pfn, k, order));
-                }
-                // SAFETY: pfn is a member of this locked free list.
-                pfn = unsafe { (*node(pfn)).next };
+            let high = self.heads[HIGH][k];
+            if high != NONE {
+                return Some(self.take_block(high, k, order));
+            }
+            let low = self.heads[LOW][k];
+            if low != NONE {
+                return Some(self.take_block(low, k, order));
             }
         }
         None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn alloc_dma32(&mut self, order: usize) -> Option<u64> {
+        let k = (order..=MAX_ORDER).find(|&k| self.heads[LOW][k] != NONE)?;
+        Some(self.take_block(self.heads[LOW][k], k, order))
     }
 
     fn take_block(&mut self, pfn: u64, mut k: usize, order: usize) -> u64 {
@@ -416,13 +426,13 @@ pub fn alloc_block(order: usize) -> Option<PhysicalBlock> {
     Some(PhysicalBlock { phys, order: order as u8 })
 }
 
-/// Allocate a naturally aligned, zeroed block below an exclusive address limit.
+/// Allocate a naturally aligned, zeroed block wholly below 4 GiB.
 #[cfg(target_arch = "x86_64")]
-pub fn alloc_block_below(order: usize, end: u64) -> Option<PhysicalBlock> {
+pub fn alloc_dma32(order: usize) -> Option<PhysicalBlock> {
     if order > MAX_ORDER {
         return None;
     }
-    let pfn = BUDDY.lock().alloc_below(order, end / PAGE_SIZE)?;
+    let pfn = BUDDY.lock().alloc_dma32(order)?;
     let phys = pfn * PAGE_SIZE;
     // SAFETY: the allocator owns the entire block and has not published it.
     unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, (PAGE_SIZE << order) as usize) };
@@ -474,10 +484,12 @@ pub fn free_blocks() -> [u64; MAX_ORDER + 1] {
     let b = BUDDY.lock();
     let mut out = [0; MAX_ORDER + 1];
     for (k, slot) in out.iter_mut().enumerate() {
-        let mut p = b.heads[k];
-        while p != NONE {
-            *slot += 1;
-            p = unsafe { (*node(p)).next };
+        for heads in &b.heads {
+            let mut p = heads[k];
+            while p != NONE {
+                *slot += 1;
+                p = unsafe { (*node(p)).next };
+            }
         }
     }
     out
