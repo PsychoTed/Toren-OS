@@ -209,14 +209,15 @@ fn msix_ranges(
         1 => 2,
         _ => return Err(()),
     };
-    let mut offset = (read(0x34) & 0xff) as usize;
+    // The low two bits of each conventional capability pointer are reserved.
+    let mut offset = (read(0x34) & 0xfc) as usize;
     if offset == 0 {
         return Err(());
     }
     let mut visited = 0u64;
     let mut ranges = None;
     while offset != 0 {
-        if !(0x40..=0xfc).contains(&offset) || offset % 4 != 0 {
+        if !(0x40..=0xfc).contains(&offset) {
             return Err(());
         }
         let bit = 1u64 << (offset / 4);
@@ -235,7 +236,7 @@ fn msix_ranges(
                 MsixRange::decode(read(offset + 8), vectors.div_ceil(64) * 8, bar_count)?,
             ]);
         }
-        offset = ((capability >> 8) & 0xff) as usize;
+        offset = ((capability >> 8) & 0xfc) as usize;
     }
     Ok(ranges)
 }
@@ -529,6 +530,27 @@ fn test_msix_ranges() -> bool {
     if parse(&config) != Ok(Some(expected)) {
         return false;
     }
+    // Both the list head and each link carry reserved low bits.
+    config[0x34 / 4] = 0x43;
+    config[0x40 / 4] |= 0x6300;
+    config[0x60 / 4] = 0x01;
+    if parse(&config) != Ok(Some(expected)) {
+        return false;
+    }
+    config[0x60 / 4] = 0x4301; // Cycle with different low bits.
+    if parse(&config).is_ok() {
+        return false;
+    }
+    config[0x60 / 4] = 0x3f01; // Link masks to below the valid range.
+    if parse(&config).is_ok() {
+        return false;
+    }
+    config[0x60 / 4] = 0x11; // Duplicate MSI-X capability.
+    if parse(&config).is_ok() {
+        return false;
+    }
+    config[0x34 / 4] = 0x40;
+    config[0x40 / 4] = 0x0040_0011;
     config[0x48 / 4] = 0x2006;
     if parse(&config).is_ok() {
         return false;

@@ -305,6 +305,15 @@ invalidation where an IOMMU is active before reusing the pinned pages or
 reassigning the function. If teardown cannot be completed, the function and
 affected pages must remain unavailable for reuse (DOS-080).
 
+Before direct BAR mapping is enabled, resolve both MSI-X BIRs against
+the function's verified BAR resources. Each BIR must select an implemented
+memory BAR, and each byte interval must fit within that BAR's verified
+size. Reject an I/O BAR, an unimplemented slot, or the upper dword of a
+64-bit BAR. In Basic, round each validated physical interval outward to
+whole 4 KiB pages and deny mappings that overlap those pages. Deny direct
+mapping if any required BAR information or interval cannot be validated
+(DOS-082).
+
 ## Process startup
 
 *Since 0.5 (ABI 0.6).* Programs are static ELF files that Limine loads as boot modules (`module_path`
