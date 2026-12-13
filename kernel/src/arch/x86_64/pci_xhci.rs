@@ -8,6 +8,7 @@ const LEGACY_RSVDP: u32 = (0b111 << 1) | (0xff << 5) | (0b111 << 17);
 const LEGACY_EVENTS: u32 = 0b111 << 29;
 const CONTROLLER_NOT_READY: u32 = 1 << 11;
 const RUN: u32 = 1;
+const HOST_CONTROLLER_RESET: u32 = 1 << 1;
 const INTERRUPT_ENABLES: u32 = (1 << 2) | (1 << 3);
 const HALTED: u32 = 1;
 const TIMEOUT_NS: u64 = 1_000_000_000;
@@ -19,6 +20,8 @@ pub(super) enum Error {
     ReadyTimeout,
     LegacySmi,
     HaltTimeout,
+    ResetTimeout,
+    NotHalted,
 }
 
 fn operational_base(
@@ -136,6 +139,84 @@ fn stop_at(
     }
 }
 
+/// Reset a stopped controller after the caller has disabled bus mastering
+/// and verified that outstanding PCIe transactions have drained.
+pub(super) fn reset(
+    size: u64,
+    mut access: impl FnMut(u64, Option<u32>) -> Option<u32>,
+    mut now: impl FnMut() -> u64,
+    mut wait: impl FnMut(),
+) -> Result<(), Error> {
+    let base = operational_base(size, &mut access)?;
+    let status = access(base + 4, None).ok_or(Error::Register)?;
+    let command = access(base, None).ok_or(Error::Register)?;
+    if status & (HALTED | CONTROLLER_NOT_READY) != HALTED
+        || command & (RUN | HOST_CONTROLLER_RESET) != 0
+    {
+        return Err(Error::NotHalted);
+    }
+    access(base, Some((command & !INTERRUPT_ENABLES) | HOST_CONTROLLER_RESET))
+        .ok_or(Error::Register)?;
+    let deadline = now().saturating_add(TIMEOUT_NS);
+    loop {
+        let command = access(base, None).ok_or(Error::Register)?;
+        let status = access(base + 4, None).ok_or(Error::Register)?;
+        if command & HOST_CONTROLLER_RESET == 0 && status & CONTROLLER_NOT_READY == 0 {
+            return if status & HALTED != 0 && command & RUN == 0 {
+                Ok(())
+            } else {
+                Err(Error::NotHalted)
+            };
+        }
+        if now() >= deadline {
+            return Err(Error::ResetTimeout);
+        }
+        wait();
+    }
+}
+
+#[cfg(feature = "selftest")]
+fn test_reset() -> bool {
+    use core::cell::Cell;
+
+    let run = |initial, command_delay, ready_delay, final_status| {
+        let polls = Cell::new(0);
+        let written = Cell::new(false);
+        let result = reset(
+            0x100,
+            |offset, write| match (offset, write) {
+                (0, None) => Some(0x20),
+                (0x20, Some(value)) => {
+                    assert_eq!(value, HOST_CONTROLLER_RESET);
+                    written.set(true);
+                    Some(value)
+                }
+                (0x20, None) => Some(if written.get() && polls.get() < command_delay {
+                    HOST_CONTROLLER_RESET
+                } else {
+                    0
+                }),
+                (0x24, None) => Some(if !written.get() {
+                    initial
+                } else if polls.get() < ready_delay {
+                    CONTROLLER_NOT_READY
+                } else {
+                    final_status
+                }),
+                _ => None,
+            },
+            || polls.get() * (TIMEOUT_NS / 4),
+            || polls.set(polls.get() + 1),
+        );
+        (result, written.get(), polls.get())
+    };
+    run(HALTED, 2, 3, HALTED) == (Ok(()), true, 3)
+        && run(HALTED, 5, 0, HALTED) == (Err(Error::ResetTimeout), true, 4)
+        && run(HALTED, 0, 5, HALTED) == (Err(Error::ResetTimeout), true, 4)
+        && run(HALTED, 0, 0, 0) == (Err(Error::NotHalted), true, 0)
+        && run(CONTROLLER_NOT_READY, 0, 0, HALTED) == (Err(Error::NotHalted), false, 0)
+}
+
 #[cfg(feature = "selftest")]
 fn test_stop() -> bool {
     use core::cell::Cell;
@@ -230,7 +311,7 @@ pub(super) fn test() -> bool {
         );
         (result, touched.get(), regs.get().2, forced.get())
     };
-    test_stop() && run(true, true, 1, 0x100) == (Ok(()), true, 0, 0)
+    test_reset() && test_stop() && run(true, true, 1, 0x100) == (Ok(()), true, 0, 0)
         && run(false, true, 0, 0x100) == (Ok(()), true, 0, 1)
         && run(false, false, 0, 0x100) == (Err(Error::HaltTimeout), true, 0, 1)
         && run(true, false, 0, 0x100) == (Err(Error::HaltTimeout), true, 0, 0)

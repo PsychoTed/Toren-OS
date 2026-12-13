@@ -64,7 +64,6 @@ struct Buffer {
     // Only private pages retain the allocator's owning token. Publishing
     // consumes it. Removing exposed metadata cannot free the underlying pages.
     private: Option<PhysicalBlock>,
-    #[cfg(feature = "selftest")]
     phys: u64,
     owner: Owner,
 }
@@ -104,6 +103,36 @@ pub(super) fn retire(address: Address, reason: RetentionReason) -> bool {
         }
     });
     retained
+}
+
+pub(super) fn needs_reset(address: Address) -> bool {
+    BUFFERS.lock().iter().any(|buffer| buffer.address == address && buffer.private.is_none())
+}
+
+pub(super) fn reclaim(reset: super::pci::VerifiedDmaReset) {
+    let address = reset.address();
+    loop {
+        let buffer = {
+            let mut buffers = BUFFERS.lock();
+            let Some(index) = buffers.iter().position(|buffer| buffer.address == address) else {
+                break;
+            };
+            buffers.swap_remove(index)
+        };
+        if buffer.private.is_none() {
+            let order = buffer.pages.trailing_zeros() as usize;
+            // SAFETY: this record alone owns the block left allocated by
+            // pin(). The reset proves the function has forgotten its DMA
+            // addresses and has no translations or transactions outstanding.
+            // Driver access was revoked before the reset. The record was
+            // removed under the lock, so it cannot be reclaimed twice.
+            unsafe {
+                core::ptr::write_bytes(crate::mm::phys_to_virt(buffer.phys), 0,
+                    (crate::mm::PAGE_SIZE << order) as usize);
+                frame::free_raw(buffer.phys, order);
+            }
+        }
+    }
 }
 
 pub(crate) fn orphan_pages() -> u64 {
