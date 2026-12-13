@@ -13,6 +13,7 @@ const MAX_FUNCTIONS: usize = 1024;
 const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
 const COMMAND_DECODE: u16 = 3;
 const COMMAND_MASTER: u16 = 4;
+const XHCI_CLASS: u32 = 0x0c0330;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Region {
@@ -362,11 +363,12 @@ fn restore_command(
 }
 
 fn probe_bars(
+    bootstrap_xhci: bool,
     mut command: impl FnMut(Option<u16>) -> u16,
     mut bar: impl FnMut(usize, Option<u32>) -> u32,
 ) -> Result<[Option<MemoryBar>; 6], ProbeError> {
     let original = command(None);
-    if original & COMMAND_MASTER != 0 {
+    if !bootstrap_xhci && original & COMMAND_MASTER != 0 {
         return Err(ProbeError::Unavailable);
     }
     let disabled = original & !COMMAND_DECODE;
@@ -377,7 +379,8 @@ fn probe_bars(
     let mut bars = [None; 6];
     let mut slot = 0;
 
-    while slot < bars.len() {
+    let limit = if bootstrap_xhci { 1 } else { bars.len() };
+    while slot < limit {
         let low = bar(slot, None);
         if low & 1 != 0 || matches!(low & 6, 2 | 6) {
             slot += 1;
@@ -418,37 +421,46 @@ fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u
     Some((start, end))
 }
 
-fn probe_resources(function: &mut Function) -> Result<(), ClaimError> {
-    // Leave display and USB controllers alone until their firmware ownership
-    // can be established. Bridges must keep forwarding while in use.
-    if matches!(function.class >> 16, 0x03) || function.class >> 8 == 0x0c03 {
+fn with_config_alias<T>(config: u64, operation: impl FnOnce() -> T) -> Result<T, ClaimError> {
+    // Keep ownership through TLB invalidation, including the interval
+    // after the leaf is gone but before every CPU has dropped it.
+    let probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
+    crate::arch::paging::map(PROBE_VA, config, PAGE_SIZE, MapFlags::MMIO)
+        .map_err(|error| {
+            crate::println!("PCI: temporary config mapping failed: {:?}", error);
+            ClaimError::ProbeMapping
+        })?;
+    let result = operation();
+    assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(config));
+    drop(probe);
+    Ok(result)
+}
+
+fn probe_command(write: Option<u16>) -> u16 {
+    let register = core::ptr::without_provenance_mut::<u16>(PROBE_VA as usize + 4);
+    // SAFETY: callers hold the alias for this function. Access is confined
+    // to the Command halfword, leaving PCI Status untouched.
+    unsafe {
+        if let Some(value) = write {
+            register.write_volatile(value.to_le());
+        }
+        u16::from_le(register.read_volatile())
+    }
+}
+
+fn probe_resources(function: &mut Function, bootstrap_xhci: bool) -> Result<(), ClaimError> {
+    let xhci = function.class == XHCI_CLASS;
+    // Leave display and other USB controllers alone. Bridges must keep
+    // forwarding while in use.
+    if function.class >> 16 == 0x03 || (function.class >> 8 == 0x0c03 && !xhci) {
         return Ok(());
     }
     let config = function.config + mm::hhdm_offset();
     // SAFETY: scan validated this function's configuration page.
     let header = unsafe { core::ptr::without_provenance::<u8>(config as usize + 0x0e).read_volatile() };
     if header & 0x7f != 0 {
-        return Ok(());
+        return if xhci { Err(ClaimError::Handoff) } else { Ok(()) };
     }
-    // Keep ownership through TLB invalidation, including the interval
-    // after the leaf is gone but before every CPU has dropped it.
-    let probe = PROBE_SLOT.try_lock().ok_or(ClaimError::Busy)?;
-    crate::arch::paging::map(PROBE_VA, function.config, PAGE_SIZE, MapFlags::MMIO)
-        .map_err(|error| {
-            crate::println!("PCI: temporary config mapping failed: {:?}", error);
-            ClaimError::ProbeMapping
-        })?;
-    let command = |write| {
-        let register = core::ptr::without_provenance_mut::<u16>(PROBE_VA as usize + 4);
-        // SAFETY: the single UC alias covers the aligned command register.
-        // Using a u16 leaves the write-one-to-clear status register alone.
-        unsafe {
-            if let Some(value) = write {
-                register.write_volatile(u16::to_le(value));
-            }
-            u16::from_le(register.read_volatile())
-        }
-    };
     let bar = |slot, write| {
         let register = core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + 0x10 + 4 * slot);
         // SAFETY: probe_bars only accesses the six endpoint BAR dwords.
@@ -459,9 +471,7 @@ fn probe_resources(function: &mut Function) -> Result<(), ClaimError> {
             u32::from_le(register.read_volatile())
         }
     };
-    let bars = probe_bars(command, bar);
-    assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(function.config));
-    drop(probe);
+    let bars = with_config_alias(function.config, || probe_bars(bootstrap_xhci, probe_command, bar))?;
     match bars {
         Ok(bars) => {
             function.bars = bars;
@@ -477,6 +487,70 @@ fn probe_resources(function: &mut Function) -> Result<(), ClaimError> {
                 function.segment, function.bus, function.device, function.function, error
             );
         }
+    }
+    Ok(())
+}
+
+fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
+    use super::pci_xhci;
+    let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
+    let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
+    let acpi = crate::acpi::info();
+    if bar.base < 0x10_0000
+        || bar.base % PAGE_SIZE != 0
+        || bar.size % PAGE_SIZE != 0
+        || ecam_overlaps(bar.base, end)
+        || (bar.base < 0xfef0_0000 && 0xfec0_0000 < end)
+        || [acpi.ioapic_addr, acpi.hpet.unwrap_or(0)].into_iter().any(|addr| {
+            let page = addr & !(PAGE_SIZE - 1);
+            page < end && bar.base < page.saturating_add(PAGE_SIZE)
+        })
+        || crate::limine::memmap().iter().any(|entry| {
+            entry.kind != crate::limine::MEMMAP_RESERVED
+                && entry.length != 0
+                && entry.base < end
+                && bar.base < entry.base.saturating_add(entry.length)
+        })
+    {
+        return Err(ClaimError::Handoff);
+    }
+
+    // Only map pages containing registers actually visited by the handoff.
+    let mut mapped = None;
+    let access = |offset: u64, write: Option<u32>| {
+        if offset % 4 != 0 || offset.checked_add(4)? > bar.size {
+            return None;
+        }
+        let page = offset & !(PAGE_SIZE - 1);
+        let mapping = match mapped {
+            Some((last, pointer)) if last == page => pointer,
+            _ => {
+                let pointer = mm::map_phys(bar.base + page, PAGE_SIZE, MapFlags::MMIO).ok()?;
+                mapped = Some((page, pointer));
+                pointer
+            }
+        };
+        // SAFETY: the register is aligned and lies within this mapped page
+        // and the verified controller aperture. The device lease is exclusive.
+        let register = mapping.wrapping_add((offset - page) as usize).cast::<u32>();
+        unsafe {
+            if let Some(value) = write {
+                register.write_volatile(value.to_le());
+            }
+            let value = u32::from_le(register.read_volatile());
+            (value != u32::MAX).then_some(value)
+        }
+    };
+    if let Err(error) = pci_xhci::handoff(bar.size, access, super::monotonic_ns, || crate::sched::sleep_ms(1)) {
+        crate::println!("PCI: xHCI firmware handoff failed: {:?}", error);
+        return Err(ClaimError::Handoff);
+    }
+    let disabled = with_config_alias(function.config, || {
+        let command = probe_command(None);
+        probe_command(Some(command & !COMMAND_MASTER)) & COMMAND_MASTER == 0
+    })?;
+    if !disabled {
+        return Err(ClaimError::Handoff);
     }
     Ok(())
 }
@@ -555,6 +629,7 @@ pub enum ClaimError {
     Busy,
     Unusable,
     ProbeMapping,
+    Handoff,
     NoMemory,
 }
 
@@ -592,16 +667,43 @@ pub fn assign(
     let mut function = FUNCTIONS.lock()[device.index];
     function.bars = [None; 6];
     function.msix_pages = None;
-    probe_resources(&mut function)?;
+    let xhci = function.class == XHCI_CLASS;
+    let prepared = probe_resources(&mut function, xhci).and_then(|()| {
+        if xhci && !function.unusable {
+            prepare_xhci(&function)?;
+            let bootstrap_bar = function.bars[0];
+            function.bars = [None; 6];
+            function.msix_pages = None;
+            probe_resources(&mut function, false)?;
+            if function.bars[0] != bootstrap_bar {
+                return Err(ClaimError::Handoff);
+            }
+        }
+        Ok(())
+    });
     {
         let mut functions = FUNCTIONS.lock();
         let entry = &mut functions[device.index];
-        entry.bars = function.bars;
-        entry.msix_pages = function.msix_pages;
+        if prepared.is_ok() && !function.unusable {
+            entry.bars = function.bars;
+            entry.msix_pages = function.msix_pages;
+        } else {
+            entry.bars = [None; 6];
+            entry.msix_pages = None;
+        }
         entry.unusable = function.unusable;
     }
     if function.unusable {
         return Err(ClaimError::Unusable);
+    }
+    if let Err(error) = prepared {
+        if xhci {
+            crate::println!(
+                "PCI: {:04x}:{:02x}:{:02x}.{} xHCI assignment denied: {:?}",
+                function.segment, function.bus, function.device, function.function, error
+            );
+        }
+        return Err(error);
     }
     let root = table
         .insert_root(
@@ -708,6 +810,7 @@ fn test_bar_probe() -> bool {
     let command = Cell::new(COMMAND_DECODE);
     let changed_while_enabled = Cell::new(false);
     let result = probe_bars(
+        false,
         |write| {
             if let Some(value) = write {
                 command.set(value);
@@ -726,6 +829,7 @@ fn test_bar_probe() -> bool {
     );
     let Ok(bars) = result else { return false };
     let active = probe_bars(
+        false,
         |write| {
             assert!(write.is_none());
             COMMAND_MASTER | COMMAND_DECODE
@@ -760,6 +864,7 @@ fn test_truncated_64_bit_bar() -> bool {
     use core::cell::Cell;
     let command = Cell::new(COMMAND_DECODE);
     let result = probe_bars(
+        false,
         |write| {
             if let Some(value) = write {
                 command.set(value);
@@ -781,6 +886,7 @@ fn test_probe_restore_failure() -> bool {
     let command = Cell::new(COMMAND_DECODE);
     let restored_halves = Cell::new(0);
     let bar_failure = probe_bars(
+        false,
         |write| {
             if let Some(value) = write {
                 command.set(value);
@@ -805,6 +911,7 @@ fn test_probe_restore_failure() -> bool {
 
     command.set(COMMAND_DECODE);
     let command_failure = probe_bars(
+        false,
         |write| {
             if let Some(value) = write {
                 // Refuse to restore the complete original value.
@@ -927,7 +1034,8 @@ pub fn test_scan() -> bool {
             }
         })
     });
-    test_bar_probe()
+    super::pci_xhci::test()
+        && test_bar_probe()
         && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
         && test_msix_ranges()
@@ -1056,12 +1164,14 @@ pub fn test_device_grant() -> bool {
     };
     let expected_id = u32::from(f.vendor) | (u32::from(f.product) << 16);
     let read_before_revoke = reference.read_config(0) == Some(expected_id);
+    let xhci_master_off = reference.read_config(4)
+        .is_some_and(|command| command as u16 & COMMAND_MASTER == 0);
     let live_revoked = live.status().is_none() && revoke_assignment(bdf);
     let handle_revoked = matches!(live.caps().object(handle, rights::READ), Err(CapError::Revoked));
     // Keep an in-flight reference alive across revocation and reassignment.
     let still_busy = matches!(claim(bdf), Err(ClaimError::Busy));
     drop(reference);
     let driver_exited = live.wait(10_000) == Some(ExitStatus::Exited(0));
-    read_before_revoke && live_revoked && handle_revoked && still_busy && driver_exited
+    read_before_revoke && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
         && claim(bdf).is_ok()
 }

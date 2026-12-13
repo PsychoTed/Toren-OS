@@ -14,6 +14,7 @@ mod keyboard;
 pub mod paging;
 pub mod smp;
 pub(crate) mod pci;
+mod pci_xhci;
 mod port;
 mod ring;
 mod serial;
