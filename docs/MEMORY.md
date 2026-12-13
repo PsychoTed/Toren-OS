@@ -391,10 +391,11 @@ device domain.
 - **No shared pages:** a buffer occupies whole pages. A device granted access to a page sees everything
   on it, so other data must not reside on the same page.
 - **Crashed driver:** the device may still have I/O in flight. The kernel disables the device's
-  bus master function as part of stopping the device. On process exit, the
-  kernel transfers the charge for any pages still pinned to the system's
-  `orphaned DMA` account. With DMA buffers implemented, `ps` will show its
-  page count and `security` will show the count, PCI function and reason.
+  bus master function as part of stopping the device. **Planned with DMA
+  buffers:** on process exit, the kernel will transfer the charge for any
+  pages still pinned to the system's `orphaned DMA` account. The `ps` command
+  will show its page count, and `security` will show the count, PCI function
+  and reason. This accounting and both command outputs are pending.
   Keep each allocation owned by the kernel until completion is verified.
   A missing PCIe capability is not evidence that DMA has drained. If
   completion cannot be verified, the associated pages are never returned

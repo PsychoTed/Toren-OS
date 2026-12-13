@@ -4,6 +4,8 @@ use crate::cap::{Object, Table, rights};
 use crate::mm::{self, MapFlags, PAGE_SIZE, tryarc::TryArc};
 use crate::sync::Mutex;
 use alloc::vec::Vec;
+#[cfg(feature = "selftest")]
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const BUS_BYTES: u64 = 1 << 20;
 const MAX_REGIONS: usize = 8;
@@ -1147,41 +1149,27 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             );
             Some(Quarantine::Retirement)
         } else {
-            let pending_register = drain_register(|reg| read_ecam(function.config, reg as u64))
-                .and_then(|register| match register {
-                    Some(reg) if transactions_pending(read_ecam(function.config, reg as u64))? => {
-                        Ok(Some(reg))
-                    }
-                    _ => Ok(None),
-                });
+            let pending_register = pending_drain_register(function.config);
             match pending_register {
                 Ok(None) => None,
                 Ok(Some(reg)) => {
                     // Retirement can start in a fault handler. Sleep in a
                     // kernel thread and keep the root until draining finishes.
-                    let config = function.config;
                     if crate::sched::spawn("pci-drain", move || {
                         let result = wait_for_drain(
-                            || read_ecam(config, reg as u64),
+                            || read_drain_status(function.config, reg),
                             crate::sched::sleep_ms,
                         );
-                        finish_retire(table, root, config, result.err().map(|error| {
-                            crate::println!("PCI: config {:#x} transaction drain failed: {:?}", config, error);
-                            Quarantine::PcieDrain
-                        }));
+                        let quarantine = result.err().map(|error| {
+                            log_drain_error(&function, format_args!("{:?}", error))
+                        });
+                        finish_retire(table, root, function.config, quarantine);
                     }).is_ok() {
                         return true;
                     }
-                    crate::println!("PCI: config {:#x} could not start transaction drain worker", config);
-                    Some(Quarantine::PcieDrain)
+                    Some(log_drain_error(&function, format_args!("could not start worker")))
                 }
-                Err(error) => {
-                    crate::println!(
-                        "PCI: {:04x}:{:02x}:{:02x}.{} PCIe transaction drain failed: {:?}",
-                        function.segment, function.bus, function.device, function.function, error
-                    );
-                    Some(Quarantine::PcieDrain)
-                }
+                Err(error) => Some(log_drain_error(&function, format_args!("{:?}", error))),
             }
         };
         finish_retire(table, root, function.config, quarantine);
@@ -1189,6 +1177,40 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
         let _ = table.close(root);
     }
     true
+}
+
+fn pending_drain_register(config: u64) -> Result<Option<usize>, DrainError> {
+    #[cfg(feature = "selftest")]
+    if DRAIN_FIXTURE_CONFIG.load(Ordering::Acquire) == config {
+        DRAIN_FIXTURE_IRQ_OFF.store(!super::interrupts_enabled(), Ordering::Release);
+        return Ok(Some(0x48));
+    }
+
+    match drain_register(|reg| read_ecam(config, reg as u64))? {
+        Some(reg) if transactions_pending(read_drain_status(config, reg))? => Ok(Some(reg)),
+        _ => Ok(None),
+    }
+}
+
+fn read_drain_status(config: u64, reg: usize) -> u32 {
+    #[cfg(feature = "selftest")]
+    if DRAIN_FIXTURE_CONFIG.load(Ordering::Acquire) == config {
+        return if DRAIN_FIXTURE_PENDING.load(Ordering::Acquire) {
+            PCIE_TRANSACTIONS_PENDING
+        } else {
+            0
+        };
+    }
+
+    read_ecam(config, reg as u64)
+}
+
+fn log_drain_error(function: &Function, detail: core::fmt::Arguments<'_>) -> Quarantine {
+    crate::println!(
+        "PCI: {:04x}:{:02x}:{:02x}.{} PCIe transaction drain failed: {}",
+        function.segment, function.bus, function.device, function.function, detail
+    );
+    Quarantine::PcieDrain
 }
 
 fn finish_retire(table: &crate::cap::Table, root: u32, config: u64, quarantine: Option<Quarantine>) {
@@ -1257,6 +1279,83 @@ fn revoke_under_alias_contention(address: (u16, u8, u8, u8)) -> bool {
     let observed = ALIAS_CONTENDED.load(Ordering::Acquire);
     crate::println!("TEST: pci_retire_alias contention={} revoked={}", observed, revoked);
     held && observed && revoked && FINISHED.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "selftest")]
+static DRAIN_FIXTURE_CONFIG: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "selftest")]
+static DRAIN_FIXTURE_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+static DRAIN_FIXTURE_IRQ_OFF: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+fn test_drain_worker(function: Function, module: &'static crate::limine::Module) -> bool {
+    use crate::process::ExitStatus;
+
+    let address = (function.segment, function.bus, function.device, function.function);
+    DRAIN_FIXTURE_PENDING.store(true, Ordering::Release);
+    DRAIN_FIXTURE_IRQ_OFF.store(false, Ordering::Release);
+    DRAIN_FIXTURE_CONFIG.store(function.config, Ordering::Release);
+    let ok = (|| {
+        let Ok(driver) = crate::programs::start_pci_module(module, address, "pci-fault") else {
+            return false;
+        };
+        let faulted = driver.wait(5_000) == Some(ExitStatus::Faulted(6));
+        let irq_off = DRAIN_FIXTURE_IRQ_OFF.load(Ordering::Acquire);
+        let busy = matches!(claim(address), Err(ClaimError::Busy));
+        DRAIN_FIXTURE_PENDING.store(false, Ordering::Release);
+
+        let wait_for_release = || {
+            let deadline = crate::sched::deadline_after_ms(2_000);
+            loop {
+                let state = FUNCTIONS.lock().iter().find(|f| f.config == function.config).copied();
+                if let Some(state) = state && !state.assigned {
+                    return Some(state);
+                }
+                if crate::time::ticks() >= deadline {
+                    return None;
+                }
+                crate::sched::sleep_ms(1);
+            }
+        };
+        let released = wait_for_release().is_some_and(|f| f.quarantine.is_none() && f.root.is_none());
+        crate::println!("TEST: pci_drain_fault faulted={} irq_off={} busy={} released={}",
+            faulted, irq_off, busy, released);
+        if !(faulted && irq_off && busy && released) {
+            return false;
+        }
+
+        for fail_alloc in [false, true] {
+            DRAIN_FIXTURE_PENDING.store(true, Ordering::Release);
+            let Ok((device, _, root)) = assign(address) else { return false };
+            if fail_alloc {
+                crate::mm::stack::inject_failure_at(1);
+            }
+            cancel_assignment(&device, root);
+            drop(device);
+            // Allocation failure must close the root synchronously. A
+            // running worker must retain it until timeout.
+            let immediate = if fail_alloc {
+                matches!(claim(address), Err(ClaimError::Unusable))
+            } else {
+                matches!(claim(address), Err(ClaimError::Busy))
+            };
+            let quarantined = wait_for_release().is_some_and(|f| {
+                f.quarantine == Some(Quarantine::PcieDrain) && f.root.is_none()
+            });
+            crate::println!("TEST: pci_drain_worker fail_alloc={} immediate={} quarantined={}",
+                fail_alloc, immediate, quarantined);
+            if !(immediate && quarantined) {
+                return false;
+            }
+            if let Some(f) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
+                f.quarantine = None;
+            }
+        }
+        true
+    })();
+    DRAIN_FIXTURE_CONFIG.store(0, Ordering::Release);
+    ok
 }
 
 #[cfg(feature = "selftest")]
@@ -1927,6 +2026,9 @@ pub fn test_device_grant() -> bool {
             xhci_master_off, live_revoked, handle_revoked, still_busy, driver_exited, reassigned,
         );
         crate::println!("TEST: pci_mmio_layout msix={:?} bars={:?}", function.msix, function.bars);
+    }
+    if ok && !test_drain_worker(f, module) {
+        return false;
     }
     if ok && !test_retirement_quarantine(bdf) {
         crate::println!("TEST: pci_retire_quarantine fail");
