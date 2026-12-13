@@ -417,6 +417,7 @@ fn run_extended(guest: &mut X86Vcpu<Host>, host_controls: (u64, u64)) -> X86Vcpu
                         options(nostack, preserves_flags)
                     );
                 }
+                let expected_cr4 = Control::Cr4.read();
                 let exit = guest.run();
                 unsafe {
                     core::arch::asm!(
@@ -429,6 +430,13 @@ fn run_extended(guest: &mut X86Vcpu<Host>, host_controls: (u64, u64)) -> X86Vcpu
                         options(nostack, preserves_flags)
                     );
                 }
+                let exit = exit.and_then(|exit| {
+                    let actual_cr4 = check_stage("vmx_host_cr4_read", guest.read_host_cr4_probe())?;
+                    if actual_cr4.is_some_and(|cr4| cr4 != expected_cr4) {
+                        return check_stage("vmx_host_cr4_mismatch", Err(X86VcpuError::BadState));
+                    }
+                    Ok(exit)
+                });
                 (exit, actual.st0_matches(0, 0))
             });
             (exit, crate::time::ticks() != ticks, host_ok)

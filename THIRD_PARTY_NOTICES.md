@@ -48,4 +48,5 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/runtime.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Add feature-gated hooks for a fixed guest test. Start the fixture with OSXSAVE and XCR0 limited to x87/SSE, keep XSETBV trapped, and advance past the instruction only after confirming the XSETBV exit. The fixture then reads XCR0 back inside the guest. |
 | `src/vmx/percpu.rs`, `src/svm/percpu.rs`, `src/xstate.rs` | Leave host OSXSAVE policy to Toren, which scopes it to vCPU setup and entry using the pinned-control API (DOS-061). |
 | `src/vmx/vcpu.rs` | Refresh the VMCS host CR0 and CR4 fields before every VMX entry (DOS-062). |
+| `src/vmx/vcpu.rs`, `src/runtime.rs` | Refresh VMCS host controls before pending-event injection. Expose a feature-gated HOST_CR4 readback for the extended guest test (DOS-063). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
