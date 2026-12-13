@@ -813,6 +813,16 @@ fn cmd_security(_: &str) {
         }
         None => status_line(t(Msg::SecMemEnc), false, t(Msg::SecMemEncNone)),
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::arch::pci_dma::{for_each_orphan, orphan_pages};
+        let pages = orphan_pages();
+        println!("orphaned DMA: {} pages", pages);
+        for_each_orphan(|(segment, bus, device, function), pages, reason| {
+            println!("  {:04x}:{:02x}:{:02x}.{}: {} pages ({})",
+                segment, bus, device, function, pages, reason);
+        });
+    }
 }
 
 fn cmd_acpi(_: &str) {
@@ -1127,6 +1137,22 @@ fn json_security(_: &str) {
             Some(name) => j.str(name),
             None => j.null(),
         };
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::arch::pci_dma::for_each_orphan;
+            j.key("orphaned_dma").begin_arr();
+            for_each_orphan(|(segment, bus, device, function), pages, reason| {
+                j.begin_obj()
+                    .field_u64("segment", u64::from(segment))
+                    .field_u64("bus", u64::from(bus))
+                    .field_u64("device", u64::from(device))
+                    .field_u64("function", u64::from(function))
+                    .field_u64("pages", pages)
+                    .field_str("reason", reason)
+                    .end_obj();
+            });
+            j.end_arr();
+        }
         j.end_obj();
     });
 }
@@ -1170,6 +1196,8 @@ fn personality_code(p: crate::process::Personality) -> &'static str {
 }
 
 fn cmd_ps(_: &str) {
+    #[cfg(target_arch = "x86_64")]
+    println!("orphaned DMA: {} pages", crate::arch::pci_dma::orphan_pages());
     let procs = crate::sched::processes();
     if !procs.is_empty() {
         cprint!(Color::Dim, "{:>4}  {:<12} {:<7} {:>7} {:>9}\n", "PID", t(Msg::PsName), "ABI", t(Msg::PsThreadCount), t(Msg::PsMemory));
@@ -1225,7 +1253,10 @@ fn json_ps(_: &str) {
                 .field_u64("stack_kib", th.stack_kib)
                 .end_obj();
         }
-        j.end_arr().field_u64("switches", crate::sched::switches()).end_obj();
+        j.end_arr().field_u64("switches", crate::sched::switches());
+        #[cfg(target_arch = "x86_64")]
+        j.field_u64("orphaned_dma_pages", crate::arch::pci_dma::orphan_pages());
+        j.end_obj();
     });
 }
 
