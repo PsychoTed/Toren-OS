@@ -119,7 +119,7 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
@@ -298,7 +298,7 @@ grants neither an ECAM mapping nor a configuration write operation.
 
 | # | Name | Arguments → result |
 |---|---|---|
-| 28 | `pci_map_mmio` (ABI 0.14, x86-64) | `handle`, `bar`, `offset`, `addr`, `len`, `flags` → number of mapped pages. Requires a PCI device handle with READ. Use BAR index 0–5, a page-aligned byte offset and user address, and a nonzero page-multiple byte length. Flag 0 maps read-only and flag 1 maps read/write. All mappings are uncached and non-executable. Other flags or invalid ranges return `INVALID_ARGUMENT`. Unverified ownership, aliases, and protected MSI-X pages return `CAP_DENIED`. |
+| 28 | `pci_map_mmio` (ABI 0.14, x86-64) | `handle`, `bar`, `offset`, `addr`, `len`, `flags` → number of mapped pages. Requires a PCI device handle with READ. Use BAR index 0–5, a page-aligned byte offset and user address, and a nonzero page-multiple byte length. Flag 0 maps read-only and flag 1 maps read/write. All mappings are uncached and non-executable. Other flags or invalid ranges return `INVALID_ARGUMENT`. Unverified ownership, aliases, and protected MSI-X pages return `CAP_DENIED`. A busy PCI probe returns `WOULD_BLOCK` (ABI 0.15). |
 
 The first implementation grants direct mappings only after verified xHCI
 handoff. It keeps bus mastering disabled. Closing the driver handle
@@ -321,25 +321,26 @@ whole 4 KiB pages and deny mappings that overlap those pages. Deny direct
 mapping if any required BAR information or interval cannot be validated
 (DOS-082).
 
-During assignment the kernel can measure eligible endpoint BARs through
-a temporary, uncached, kernel-only alias of one configuration page. The
-read-only ECAM mapping remains in place. A concurrent assignment that
-needs the temporary mapping returns Busy and can be retried after the
-current probe finishes. The kernel disables I/O and memory decoding
-during sizing and restores BAR contents before restoring decoding.
-Display devices and USB controllers other than xHCI are excluded.
+During PCI discovery the kernel measures memory BARs and enabled expansion
+ROMs through a temporary, uncached, kernel-only alias of one configuration
+page. It disables I/O and memory decoding during sizing and restores the
+original address and Command registers. PCI bus mastering is left as
+firmware configured it during the short measurement. The console is locked
+while sizing a display function. The read-only ECAM mapping remains in
+place. Assignments and MMIO mapping requests can be retried if another
+operation owns the temporary slot.
 
-The kernel normally skips devices with bus mastering enabled. For xHCI
-it permits the short BAR0 sizing transaction with bus mastering left as
-firmware configured it. After restoring the PCI registers, the kernel
-checks BAR0 and accesses the handoff registers through a temporary
+The boot inventory records exact resource intervals for overlap checks.
+An enabled function with unknown resources prevents granting an ambiguous
+BAR. Assignment does not resize BARs. For xHCI, after measuring BAR0 at
+boot, the kernel checks BAR0 and accesses the handoff registers through a temporary
 kernel alias, removed with TLB invalidation after each access. If BIOS
 ownership does not clear within one second, the kernel logs the PCI
 function and force-clears the BIOS ownership bit. It then disables
 legacy SMI sources while preserving reserved fields and acknowledging
 pending SMI status bits. Before writing USBCMD the kernel waits for
 USBSTS.CNR to clear. It verifies both HCHalted and bus mastering
-disabled before sizing the remaining BARs and granting the device.
+disabled before granting the device.
 Failed readiness, halt, and bus-master checks deny assignment.
 The driver is responsible for controller reset.
 

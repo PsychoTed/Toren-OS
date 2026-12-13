@@ -238,6 +238,9 @@ pub enum CapError {
     InvalidHandle,
     /// The handle lacks the right, or derivation would add rights.
     Denied,
+    /// A nonblocking capability operation can be retried.
+    #[cfg(target_arch = "x86_64")]
+    Busy,
     /// The capability was revoked.
     Revoked,
     /// Budget, table or depth limit reached, or no kernel memory.

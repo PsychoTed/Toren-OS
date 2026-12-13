@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 14;
+pub const ABI_MINOR: u64 = 15;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -175,6 +175,8 @@ fn cap_error(e: crate::cap::CapError) -> (u64, u64) {
     let code = match e {
         CapError::InvalidHandle => INVALID_HANDLE,
         CapError::Denied => CAP_DENIED,
+        #[cfg(target_arch = "x86_64")]
+        CapError::Busy => WOULD_BLOCK,
         CapError::Revoked => CAP_REVOKED,
         CapError::NoMemory => NO_MEMORY,
         CapError::InvalidArgument => INVALID_ARGUMENT,
