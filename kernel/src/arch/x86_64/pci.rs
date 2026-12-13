@@ -667,6 +667,7 @@ fn test_bar_probe() -> bool {
         |_, _| unreachable!(),
     );
     active.is_none()
+        && memory_bar(0, None, 0xffff_f000).is_none() // Implemented but unassigned.
         && !changed_while_enabled.get()
         && command.get() == COMMAND_DECODE
         && values.get() == original
@@ -813,17 +814,24 @@ pub fn test_device_grant() -> bool {
     use crate::cap::{CapError, Kind};
     use crate::process::ExitStatus;
     use crate::programs::{self, StartError};
-    // OVMF may enable bus mastering even on an unused emulated endpoint.
-    // Check that enumeration leaves such a device unprobed.
+    // OVMF may leave BARs unassigned or enable bus mastering. The
+    // register fixture tests successful sizing with assigned BARs.
     let balloon = FUNCTIONS.lock().iter().find(|f| f.vendor == 0x1af4 && f.product == 0x1045).copied();
-    let Some(balloon) = balloon else { return false };
+    let Some(balloon) = balloon else {
+        crate::println!("TEST: pci_bar_fixture missing");
+        return false;
+    };
     let command = (balloon.config + mm::hhdm_offset() + 4) as usize;
     // SAFETY: this is the aligned command register in a validated ECAM page.
     let command = unsafe { u16::from_le(core::ptr::without_provenance::<u16>(command).read_volatile()) };
-    if !matches!(balloon.msix, Ok(Some(_)))
-        || balloon.msix_pages.is_some() != (command & COMMAND_MASTER == 0)
-        || crate::arch::paging::mapping(PROBE_VA).is_some()
-    {
+    let has_msix = matches!(balloon.msix, Ok(Some(_)));
+    let verified = balloon.msix_pages.is_some();
+    let alias_removed = crate::arch::paging::mapping(PROBE_VA).is_none();
+    crate::println!(
+        "TEST: pci_bar_fixture command={:#06x} msix={} verified={} alias_removed={}",
+        command, has_msix, verified, alias_removed
+    );
+    if !has_msix || (verified && command & COMMAND_MASTER != 0) || !alias_removed {
         return false;
     }
     let Some(f) = FUNCTIONS

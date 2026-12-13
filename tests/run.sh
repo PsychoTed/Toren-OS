@@ -140,7 +140,7 @@ run_case() {
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=()
     [[ "$name" = pci-ecam || "$name" = pci-device ]] && devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
-    [[ "$name" = pci-device ]] && devices+=(-device virtio-balloon-pci,disable-legacy=on)
+    [[ "$name" = pci-device ]] && devices+=(-device virtio-balloon-pci,disable-legacy=on,vectors=2)
     [ "$VIRTUAL_GUEST" = 1 ] && accelerator=(-accel kvm)
     # Timer cases (DOS-057): guest time from the instruction count, not the
     # host clock. Under TCG the TSC, LAPIC timer, ACPI PM timer, HPET and PIT
