@@ -416,6 +416,17 @@ impl MemoryBar {
         }
         Some(self.base.checked_add(offset)?..self.base.checked_add(end)?)
     }
+
+    /// Reject the whole BAR if any part aliases configuration space.
+    fn mmio_interval(self, offset: u64, length: u64) -> Result<core::ops::Range<u64>, crate::cap::CapError> {
+        use crate::cap::CapError;
+        let interval = self.interval(offset, length).ok_or(CapError::InvalidArgument)?;
+        let end = self.base.checked_add(self.size).ok_or(CapError::Denied)?;
+        if ecam_overlaps(self.base, end) {
+            return Err(CapError::Denied);
+        }
+        Ok(interval)
+    }
 }
 
 /// Check a handoff register against BAR0 and any MSI-X structures that
@@ -1114,7 +1125,7 @@ impl Device {
         if !self.bar_matches(slot, bar) || !bridge_path_contains(&functions, function, bar) {
             return Err(CapError::Denied);
         }
-        let interval = bar.interval(offset, len).ok_or(CapError::InvalidArgument)?;
+        let interval = bar.mmio_interval(offset, len)?;
         let msix = match function.msix {
             Ok(None) => None,
             Ok(Some(_)) => Some(function.msix_pages.ok_or(CapError::Denied)?),
@@ -2173,10 +2184,31 @@ pub fn test_scan() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_mmio_ecam_guard() -> bool {
+    use crate::cap::CapError;
+
+    let mcfg = crate::acpi::info().mcfg;
+    let Some(region) = mcfg.regions[..mcfg.count].first() else { return false };
+    let (base, end) = region.extent();
+    let Some(before) = base.checked_sub(PAGE_SIZE) else { return false };
+    let bar = |base, size| MemoryBar { base, size, prefetchable: false };
+    // These are synthetic BAR descriptors. The test never writes PCI
+    // configuration or attempts to install a mapping.
+    bar(base, PAGE_SIZE).mmio_interval(0, PAGE_SIZE) == Err(CapError::Denied)
+        && bar(before, 2 * PAGE_SIZE).mmio_interval(0, PAGE_SIZE) == Err(CapError::Denied)
+        && bar(end - PAGE_SIZE, 2 * PAGE_SIZE).mmio_interval(PAGE_SIZE, PAGE_SIZE) == Err(CapError::Denied)
+        && bar(before, PAGE_SIZE).mmio_interval(0, PAGE_SIZE) == Ok(before..base)
+}
+
+#[cfg(feature = "selftest")]
 pub fn test_device_grant() -> bool {
     use crate::cap::{CapError, Kind};
     use crate::process::ExitStatus;
     use crate::programs::{self, StartError};
+    if !test_mmio_ecam_guard() {
+        crate::println!("TEST: pci_mmio_ecam_guard fail");
+        return false;
+    }
     // OVMF may leave BARs unassigned or enable bus mastering. The
     // register fixture tests successful sizing with assigned BARs.
     let endpoint = FUNCTIONS.lock().iter().rev().find(|f| f.vendor == 0x8086 && f.product == 0x10d3).copied();
