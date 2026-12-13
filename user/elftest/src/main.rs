@@ -280,6 +280,12 @@ fn pci_dma_probe(handle: u64) -> ! {
     if alloc(TEMP, 4096, 0) != (NO_MEMORY, 0) {
         fail(78, b"unmap refunded pinned DMA quota");
     }
+    let (status, read_only) = syscall(SYS_CAP_DERIVE, handle, RIGHT_READ, 0);
+    if status != 0 || enable(read_only) != (CAP_DENIED, 0)
+        || syscall(SYS_CAP_CLOSE, read_only, 0, 0) != (0, 0)
+    {
+        fail(79, b"bus master request without MAP");
+    }
     let (status, command) = syscall(SYS_PCI_CONFIG_READ, handle, 4, 0);
     match enable(handle) {
         (0, 0) => {}
