@@ -359,7 +359,9 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 DMA buffers and IOMMU mappings are planned. The xHCI retirement path
 already removes userspace MMIO, verifies controller halt, and disables
 bus mastering before releasing an assignment (see ROADMAP). For PCIe
-xHCI functions it also waits for Transactions Pending to clear. That
+xHCI functions it also checks Transactions Pending. If transactions are
+pending, a kernel worker rechecks after waits of 100, 200 and 400 ms. The
+assignment remains busy until retirement finishes. That
 check is one part of DMA retirement and does not replace completion
 requirements for IOMMU invalidation or device translation caches. Revocation of
 DMA capabilities is stated in [CAPABILITIES.md](CAPABILITIES.md). This section describes the buffer itself.
@@ -389,8 +391,14 @@ device domain.
 - **No shared pages:** a buffer occupies whole pages. A device granted access to a page sees everything
   on it, so other data must not reside on the same page.
 - **Crashed driver:** the device may still have I/O in flight. The kernel disables the device's
-  bus master function as part of stopping the device. Pages remain pinned and charged
-  until outstanding transactions have drained and invalidation has completed.
+  bus master function as part of stopping the device. On process exit, the
+  kernel transfers the charge for any pages still pinned to the system's
+  `orphaned DMA` account. With DMA buffers implemented, `ps` will show its
+  page count and `security` will show the count, PCI function and reason.
+  Keep each allocation owned by the kernel until completion is verified.
+  A missing PCIe capability is not evidence that DMA has drained. If
+  completion cannot be verified, the associated pages are never returned
+  to the allocator automatically.
   Lack of FLR alone does not quarantine a function. An unverified controller
   stop or transactions that fail to drain keep the pages and function quarantined.
 - **Plaintext:** buffers that contained decrypted data (e.g. file contents or framebuffers)
