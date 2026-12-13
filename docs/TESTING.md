@@ -157,6 +157,10 @@ with 2, 4, 5, 16 and 64 GiB of RAM, one VM at a time. The sparse case uses
 16 GiB and reserves 2 MiB at both 4 GiB and 8 GiB in a self-test fixture.
 It checks that those holes are unmanaged and absent from the kernel direct
 map, and that RAM immediately after each hole remains writable.
+On Linux hosts with limited RAM, QEMU's transparent huge pages can make
+the large fixtures consume several GiB of host memory. The DOS-114 reference
+run disabled transparent huge pages for the QEMU process
+(`PR_SET_THP_DISABLE`), while leaving the guest mappings unchanged.
 
 The serial logs report `boot_memory` counters. Buddy metadata is measured in
 allocated bytes and scales with the highest managed frame number, including
