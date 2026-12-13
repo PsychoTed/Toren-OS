@@ -64,7 +64,7 @@ The first version of the architecture documents was too categorical in several p
 ## Hardware security tiers
 
 The owner selected two tiers on 2026-12-13. Their driver-side design is
-proposed in [ADR-0026](adr/0026-user-space-driver-abi.md).
+defined in [ADR-0026](adr/0026-user-space-driver-abi.md).
 
 * **Full** requires active DMA remapping with enforced device isolation
   (VT-d or AMD-Vi), active interrupt remapping, TPM 2.0 and enabled

@@ -1,6 +1,6 @@
 # ADR-0026: User-space driver ABI
 
-* **Status:** Proposal
+* **Status:** Decided
 * **Type:** Architecture
 * **Supplements:** [ADR-0022](0022-driver-strategy.md), [ADR-0023](0023-capabilities-and-ipc-implementation.md), [ADR-0025](0025-secure-attention-key-and-display-path.md)
 * **Date:** 2026-12-13
@@ -13,7 +13,7 @@ need the same PCI, MMIO, DMA and interrupt primitives. The supervisor owns
 device assignment. The kernel enforces the assignments, owns resource
 configuration and handles teardown when a driver cannot cooperate.
 
-## Proposed decision
+## Decision
 
 ### PCI device capability
 
@@ -147,7 +147,7 @@ a design requirement and is not implemented yet.
 
 ## Consequences and accepted drawbacks
 
-Kernel implementation follows this review in small PRs, in order: PCI
+Kernel implementation proceeds in small PRs, in order: PCI
 enumeration, PCI device capabilities, MMIO, DMA, then IRQ capabilities.
 Each stage has self-tests, including out-of-BAR mappings, forbidden BAR
 writes, mappings overlapping MSI-X table pages, DMA access after revoke,

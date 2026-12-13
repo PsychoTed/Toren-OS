@@ -57,4 +57,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0023](0023-capabilities-and-ipc-implementation.md) | Capabilities and IPC in 0.5: handles, budget, derivation tree, revocation, synchronous endpoints | Implementation | Proposal |
 | [0024](0024-window-decorations.md) | Window decorations: server-side by default, a trust border the client cannot cover | Architecture | Decided, supplemented by [0025](0025-secure-attention-key-and-display-path.md) |
 | [0025](0025-secure-attention-key-and-display-path.md) | Secure attention key, write-only framebuffer and a minimal input path | Security policy | Decided |
-| [0026](0026-user-space-driver-abi.md) | User-space driver ABI | Architecture | Proposal |
+| [0026](0026-user-space-driver-abi.md) | User-space driver ABI | Architecture | Decided |
