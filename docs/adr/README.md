@@ -58,3 +58,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0024](0024-window-decorations.md) | Window decorations: server-side by default, a trust border the client cannot cover | Architecture | Decided, supplemented by [0025](0025-secure-attention-key-and-display-path.md) |
 | [0025](0025-secure-attention-key-and-display-path.md) | Secure attention key, write-only framebuffer and a minimal input path | Security policy | Decided |
 | [0026](0026-user-space-driver-abi.md) | User-space driver ABI | Architecture | Decided |
+| [0027](0027-app-sandboxing-policy.md) | App sandboxing policy: every program in its own box | Security policy | Proposal |
