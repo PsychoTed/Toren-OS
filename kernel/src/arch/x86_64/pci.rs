@@ -1,5 +1,6 @@
 //! Read-only PCI enumeration through ACPI MCFG and PCIe ECAM.
 
+use crate::cap::{Object, Table, rights};
 use crate::mm::{self, MapFlags, PAGE_SIZE, tryarc::TryArc};
 use crate::sync::Mutex;
 use alloc::vec::Vec;
@@ -98,9 +99,23 @@ pub struct Function {
     pub class: u32,
     config: u64,
     assigned: bool,
+    root: Option<u32>,
+    owner: u64,
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
+static SUPERVISOR: Mutex<Option<&'static Table>> = Mutex::new(None);
+
+fn supervisor() -> Result<&'static Table, ClaimError> {
+    let mut slot = SUPERVISOR.lock();
+    if let Some(table) = *slot {
+        return Ok(table);
+    }
+    let table = Table::with_owner(0).map_err(|_| ClaimError::NoMemory)?;
+    let table = alloc::boxed::Box::leak(mm::try_box(table).map_err(|_| ClaimError::NoMemory)?);
+    *slot = Some(table);
+    Ok(table)
+}
 
 fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
     let (start, end) = region.extent();
@@ -124,6 +139,14 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
                 ..MapFlags::MMIO
             },
         )
+        .inspect_err(|error| {
+            crate::println!(
+                "PCI: ECAM mapping rejected for segment {:04x} bus {:02x}: {:?}",
+                region.segment,
+                bus,
+                error
+            );
+        })
         .ok()?;
         // map_phys permits a read-only request to reuse a writable mapping.
         // ECAM imposes the stronger rule for every page, including aliases
@@ -132,6 +155,11 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
             if crate::arch::paging::mapping(base + offset + mm::hhdm_offset())
                 .is_none_or(|(_, flags)| flags.write)
             {
+                crate::println!(
+                    "PCI: ECAM mapping is missing or writable for segment {:04x} bus {:02x}",
+                    region.segment,
+                    bus
+                );
                 return None;
             }
         }
@@ -190,6 +218,8 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                         + (u64::from(device) << 15)
                         + (u64::from(function) << 12),
                     assigned: false,
+                    root: None,
+                    owner: 0,
                 });
                 if header & 0x7f == 1 && class >> 8 == 0x0604 {
                     let numbers = read(device, function, 0x18);
@@ -257,6 +287,10 @@ impl Device {
         self.index as u64 + 1
     }
 
+    pub fn bind(&self, pid: u64) {
+        FUNCTIONS.lock()[self.index].owner = pid;
+    }
+
     pub fn read_config(&self, offset: u64) -> Option<u32> {
         if offset >= PAGE_SIZE || offset % 4 != 0 {
             return None;
@@ -301,6 +335,57 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
         }
     };
     TryArc::new(device).map_err(|_| ClaimError::NoMemory)
+}
+
+/// Mint a supervisor-owned root. Drivers only receive a derived grant.
+pub fn assign(
+    address: (u16, u8, u8, u8),
+) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
+    let device = claim(address)?;
+    let table = supervisor()?;
+    let root = table
+        .insert_root(
+            Object::PciDevice(device.clone()),
+            rights::READ | rights::REVOKE,
+            0,
+        )
+        .map_err(|_| ClaimError::NoMemory)?;
+    FUNCTIONS.lock()[device.index].root = Some(root);
+    Ok((device, table, root))
+}
+
+fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
+    let Some(table) = *SUPERVISOR.lock() else {
+        return false;
+    };
+    let root = {
+        let mut functions = FUNCTIONS.lock();
+        let Some(function) = functions
+            .iter_mut()
+            .find(|f| f.root.is_some() && matches(f))
+        else {
+            return false;
+        };
+        function.owner = 0;
+        function.root.take().expect("assigned PCI root")
+    };
+    // Revocation and drops can acquire other locks, including FUNCTIONS
+    // through Device::drop. The lease stays held until the last reference dies.
+    let _ = table.revoke(root);
+    let _ = table.close(root);
+    true
+}
+
+pub fn cancel_assignment(device: &Device, root: u32) {
+    retire(|f| f.config == device.config && f.root == Some(root));
+}
+
+pub fn process_gone(pid: u64) {
+    retire(|f| f.owner == pid);
+}
+
+pub fn revoke_assignment(address: (u16, u8, u8, u8)) -> bool {
+    retire(|f| f.owner != 0 && (f.segment, f.bus, f.device, f.function) == address)
 }
 
 /// Print the snapshot without touching configuration space.
@@ -432,5 +517,23 @@ pub fn test_device_grant() -> bool {
     let Ok(driver) = programs::start_pci_driver(target, bdf) else {
         return false;
     };
-    exclusive && driver.wait(10_000) == Some(ExitStatus::Exited(0)) && claim(bdf).is_ok()
+    if !exclusive || driver.wait(10_000) != Some(ExitStatus::Exited(0)) {
+        return false;
+    }
+
+    let programs::Target::Module(module) = target else {
+        return false;
+    };
+    let oversized = "x".repeat(PAGE_SIZE as usize);
+    if !matches!(
+        programs::start_pci_module(module, bdf, &oversized),
+        Err(StartError::TooLong)
+    ) {
+        return false;
+    }
+    let Ok(live) = programs::start_pci_module(module, bdf, "pci-revoke") else {
+        return false;
+    };
+    let live_revoked = live.status().is_none() && revoke_assignment(bdf);
+    live_revoked && live.wait(10_000) == Some(ExitStatus::Exited(0)) && claim(bdf).is_ok()
 }

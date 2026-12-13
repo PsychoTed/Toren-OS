@@ -283,8 +283,11 @@ each client has its own endpoint, the compositor knows who called without trusti
 function to one driver at a time. The bootstrap shell exposes that action
 as `driver <segment:bus:device.function> <module>`, using the hex address
 listed by `acpi`. The module gets a non-transferable `pci-device` handle
-with READ (kind 5). A second assignment fails while the grant or any
-derived reference exists.
+with READ (kind 5). The kernel supervisor holds a revocation root above
+the driver's grant. `driver revoke <segment:bus:device.function>` revokes
+it while the driver is still running. Reads through the retired grant
+return `CAP_REVOKED`. Driver exit retires the root automatically. A new
+assignment is rejected until any in-flight references to the old one are gone.
 
 | # | Name | Arguments → result |
 |---|---|---|

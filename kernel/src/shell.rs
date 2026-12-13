@@ -55,7 +55,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
     Command { names: &["pair"], usage: Usage::Arg(Msg::ArgPair), help: Msg::HelpPair, run: cmd_pair, json: None },
     #[cfg(target_arch = "x86_64")]
-    Command { names: &["driver"], usage: Usage::Lit("<segment:bus:device.function> <module>"), help: Msg::HelpDriver, run: cmd_driver, json: None },
+    Command { names: &["driver"], usage: Usage::Lit("<segment:bus:device.function> <module> | revoke <segment:bus:device.function>"), help: Msg::HelpDriver, run: cmd_driver, json: None },
     Command { names: &["display"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpDisplay, run: cmd_display, json: None },
     Command { names: &["session"], usage: Usage::Arg(Msg::ArgSession), help: Msg::HelpSession, run: cmd_session, json: None },
     Command { names: &["cap"], usage: Usage::Lit("list [pid]"), help: Msg::HelpCap, run: cmd_cap, json: Some(json_cap) },
@@ -1428,9 +1428,17 @@ fn cmd_driver(args: &str) {
 
     let mut args = args.split_whitespace();
     let (Some(bdf), Some(module), None) = (args.next(), args.next(), args.next()) else {
-        println!("Usage: driver <segment:bus:device.function> <module>");
+        println!("Usage: driver <segment:bus:device.function> <module> | revoke <segment:bus:device.function>");
         return;
     };
+    if bdf == "revoke" {
+        match address(module) {
+            Some(bdf) if crate::arch::pci::revoke_assignment(bdf) => println!("PCI device revoked"),
+            Some(_) => println!("No active PCI assignment"),
+            None => println!("Invalid PCI address"),
+        }
+        return;
+    }
     let Some(bdf) = address(bdf) else {
         println!("Invalid PCI address");
         return;

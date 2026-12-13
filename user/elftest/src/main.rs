@@ -182,7 +182,7 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
         let e = &block[32 + i * 32..64 + i * 32];
         let len = e[..24].iter().position(|&b| b == 0).unwrap_or(24);
         if &e[..len] == b"pci-device" {
-            pci_probe(u64::from(u32_at(e, 24)));
+            pci_probe(u64::from(u32_at(e, 24)), args == b"pci-revoke");
         }
         if &e[..len] == b"gui" {
             let (st, info) = syscall(SYS_CAP_INFO, u64::from(u32_at(e, 24)), 0, 0);
@@ -213,7 +213,24 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     }
 }
 
-fn pci_probe(handle: u64) -> ! {
+fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
+    if wait_for_revoke {
+        let start = syscall(7, 0, 0, 0).1;
+        loop {
+            match syscall(SYS_PCI_CONFIG_READ, handle, 0, 0).0 {
+                3 => {
+                    write(b"elftest: PCI revoked\n");
+                    exit(0);
+                }
+                0 => {}
+                _ => fail(69, b"unexpected PCI revoke status"),
+            }
+            if syscall(7, 0, 0, 0).1.saturating_sub(start) > 5_000_000_000 {
+                fail(69, b"PCI grant was not revoked");
+            }
+            syscall(2, 0, 0, 0);
+        }
+    }
     if syscall(SYS_CAP_INFO, handle, 0, 0) != (0, (5 << 40) | RIGHT_READ) {
         fail(65, b"PCI grant kind and rights");
     }
