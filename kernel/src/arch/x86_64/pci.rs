@@ -1402,11 +1402,16 @@ pub fn test_device_grant() -> bool {
     if !leaves_removed {
         crate::println!("TEST: pci_mmio_revoke_leaves fail");
     }
-    let handle_revoked = matches!(live.caps().object(handle, rights::READ), Err(CapError::Revoked));
+    let handle_state = live.caps().object(handle, rights::READ).err();
     // Keep an in-flight reference alive across revocation and reassignment.
     let still_busy = matches!(claim(bdf), Err(ClaimError::Busy));
     drop(reference);
     let driver_exited = live.wait(10_000) == Some(ExitStatus::Exited(0));
+    // On another CPU the driver can observe CAP_REVOKED, verify that MMIO
+    // remapping is denied, and close its handles on exit before our lookup.
+    // The test program exits successfully only after both checks passed.
+    let handle_revoked = handle_state == Some(CapError::Revoked)
+        || (handle_state == Some(CapError::InvalidHandle) && driver_exited);
     let reassigned = claim(bdf).is_ok();
     let ok = msix_denied && correct_mapping && leaves_removed && read_before_revoke
         && xhci_master_off && live_revoked && handle_revoked && still_busy && driver_exited
