@@ -215,27 +215,30 @@ impl MsixRange {
     }
 }
 
-/// Read the conventional capability list without touching extended config
-/// space. Invalid lists cannot establish that a function has no MSI-X.
-fn msix_ranges(
-    mut read: impl FnMut(usize) -> u32,
+/// Find one capability in the conventional PCI list. Validate the
+/// whole chain, including links after the requested entry.
+fn conventional_capability(
+    read: &mut impl FnMut(usize) -> u32,
     header: u8,
-) -> Result<Option<[MsixRange; 2]>, ()> {
-    if read(4) & (1 << 20) == 0 {
+    id: u8,
+) -> Result<Option<usize>, ()> {
+    let command_status = read(4);
+    if command_status == u32::MAX {
+        return Err(());
+    }
+    if command_status & (1 << 20) == 0 {
         return Ok(None);
     }
-    let bar_count = match header & 0x7f {
-        0 => 6,
-        1 => 2,
-        _ => return Err(()),
-    };
+    if header & 0x7f > 1 {
+        return Err(());
+    }
     // The low two bits of each conventional capability pointer are reserved.
     let mut offset = (read(0x34) & 0xfc) as usize;
     if offset == 0 {
         return Err(());
     }
     let mut visited = 0u64;
-    let mut ranges = None;
+    let mut found = None;
     while offset != 0 {
         if !(0x40..=0xfc).contains(&offset) {
             return Err(());
@@ -246,19 +249,79 @@ fn msix_ranges(
         }
         visited |= bit;
         let capability = read(offset);
-        if capability as u8 == 0x11 {
-            if ranges.is_some() || offset > 0xf4 {
-                return Err(());
-            }
-            let vectors = u64::from((capability >> 16) & 0x7ff) + 1;
-            ranges = Some([
-                MsixRange::decode(read(offset + 4), vectors * 16, bar_count)?,
-                MsixRange::decode(read(offset + 8), vectors.div_ceil(64) * 8, bar_count)?,
-            ]);
+        if capability == u32::MAX {
+            return Err(());
+        }
+        if capability as u8 == id && found.replace(offset).is_some() {
+            return Err(());
         }
         offset = ((capability >> 8) & 0xfc) as usize;
     }
-    Ok(ranges)
+    Ok(found)
+}
+
+fn msix_ranges(
+    mut read: impl FnMut(usize) -> u32,
+    header: u8,
+) -> Result<Option<[MsixRange; 2]>, ()> {
+    let Some(offset) = conventional_capability(&mut read, header, 0x11)? else {
+        return Ok(None);
+    };
+    if offset > 0xf4 {
+        return Err(());
+    }
+    let bar_count = if header & 0x7f == 0 { 6 } else { 2 };
+    let vectors = u64::from((read(offset) >> 16) & 0x7ff) + 1;
+    Ok(Some([
+        MsixRange::decode(read(offset + 4), vectors * 16, bar_count)?,
+        MsixRange::decode(read(offset + 8), vectors.div_ceil(64) * 8, bar_count)?,
+    ]))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainError {
+    ConfigUnavailable,
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainStatus {
+    Clear,
+    NotPcie,
+}
+
+const PCIE_DRAIN_NS: u64 = 100_000_000;
+// Device Status occupies the high halfword of Device Control/Status.
+const PCIE_TRANSACTIONS_PENDING: u32 = 1 << (16 + 5);
+
+fn drain_transactions(
+    mut read: impl FnMut(usize) -> u32,
+    mut now: impl FnMut() -> u64,
+    mut poll: impl FnMut(),
+) -> Result<DrainStatus, DrainError> {
+    let header = (read(0x0c) >> 16) as u8;
+    let Some(cap) = conventional_capability(&mut read, header, 0x10)
+        .map_err(|()| DrainError::ConfigUnavailable)?
+    else {
+        return Ok(DrainStatus::NotPcie);
+    };
+    if cap > 0xf4 || (read(cap) >> 16) & 0xf == 0 {
+        return Err(DrainError::ConfigUnavailable);
+    }
+    let deadline = now().saturating_add(PCIE_DRAIN_NS);
+    loop {
+        let control_status = read(cap + 8);
+        if control_status == u32::MAX {
+            return Err(DrainError::ConfigUnavailable);
+        }
+        if control_status & PCIE_TRANSACTIONS_PENDING == 0 {
+            return Ok(DrainStatus::Clear);
+        }
+        if now() >= deadline {
+            return Err(DrainError::Timeout);
+        }
+        poll();
+    }
 }
 
 fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
@@ -971,6 +1034,7 @@ impl Drop for Device {
 enum Quarantine {
     BarRestore,
     Retirement,
+    PcieDrain,
 }
 
 impl Quarantine {
@@ -978,6 +1042,7 @@ impl Quarantine {
         match self {
             Self::BarRestore => " unusable (PCI BAR restore failed)",
             Self::Retirement => " unusable (xHCI retirement failed)",
+            Self::PcieDrain => " unusable (PCIe transaction drain failed)",
         }
     }
 }
@@ -1077,15 +1142,39 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
         };
         // Even if halting failed, attempt to block new bus-master requests.
         let master_off = disable_bus_master(function.config, access).is_ok();
-        if !halted || !master_off {
-            if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
-                entry.quarantine = Some(Quarantine::Retirement);
-            }
+        let quarantine = if !halted || !master_off {
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} xHCI quarantined: halted={} bus_master_off={}",
                 function.segment, function.bus, function.device, function.function,
                 halted, master_off
             );
+            Some(Quarantine::Retirement)
+        } else {
+            // The grant is still held. Device Status is read-only and
+            // polling also works when retirement began in a fault handler.
+            let drained = drain_transactions(
+                |reg| read_ecam(function.config, reg as u64),
+                super::monotonic_ns,
+                || {
+                    super::smp_poll();
+                    core::hint::spin_loop();
+                },
+            );
+            match drained {
+                Ok(DrainStatus::Clear | DrainStatus::NotPcie) => None,
+                Err(error) => {
+                    crate::println!(
+                        "PCI: {:04x}:{:02x}:{:02x}.{} PCIe transaction drain failed: {:?}",
+                        function.segment, function.bus, function.device, function.function, error
+                    );
+                    Some(Quarantine::PcieDrain)
+                }
+            }
+        };
+        if let Some(reason) = quarantine {
+            if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
+                entry.quarantine = Some(reason);
+            }
         }
     }
     let _ = table.close(root);
@@ -1513,6 +1602,39 @@ fn test_msix_ranges() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_pcie_drain() -> bool {
+    use core::cell::Cell;
+
+    let run = |first: u8, capability: u32, status| {
+        let polls = Cell::new(0);
+        let result = drain_transactions(
+            |reg| match reg {
+                4 => 1 << 20,
+                0x0c => 0,
+                0x34 => u32::from(first),
+                0x40 | 0xf8 => capability,
+                0x48 => match status {
+                    0 if polls.get() >= 2 => 0,
+                    2 => u32::MAX,
+                    _ => PCIE_TRANSACTIONS_PENDING,
+                },
+                _ => panic!("read outside the test PCIe capability"),
+            },
+            || polls.get() * (PCIE_DRAIN_NS / 4),
+            || polls.set(polls.get() + 1),
+        );
+        (result, polls.get())
+    };
+    let pcie = 0x0002_0010; // PCIe v2, no next capability.
+    run(0x43, pcie, 0) == (Ok(DrainStatus::Clear), 2)
+        && run(0x40, pcie, 1) == (Err(DrainError::Timeout), 4)
+        && run(0x40, pcie, 2) == (Err(DrainError::ConfigUnavailable), 0)
+        && run(0xf8, pcie, 0) == (Err(DrainError::ConfigUnavailable), 0)
+        && run(0x40, pcie | 0x4000, 0) == (Err(DrainError::ConfigUnavailable), 0)
+        && run(0x40, 0x01, 0) == (Ok(DrainStatus::NotPcie), 0)
+}
+
+#[cfg(feature = "selftest")]
 pub fn test_scan() -> bool {
     let region = Region {
         base: 0x8000_0000,
@@ -1562,6 +1684,7 @@ pub fn test_scan() -> bool {
         && test_boot_bridge_inventory()
         && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
+        && test_pcie_drain()
         && test_msix_ranges()
         && result.is_some()
         && visited == (1 << 2 | 1 << 3)
