@@ -98,6 +98,7 @@ pub struct Function {
     /// Class, subclass and programming interface, packed most significant first.
     pub class: u32,
     config: u64,
+    msix: Result<Option<[MsixRange; 2]>, ()>,
     assigned: bool,
     root: Option<u32>,
     owner: u64,
@@ -172,6 +173,73 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MsixRange {
+    bar: u8,
+    start: u64,
+    end: u64,
+}
+
+impl MsixRange {
+    fn decode(value: u32, length: u64, bar_count: u8) -> Result<Self, ()> {
+        let bar = (value & 7) as u8;
+        if bar >= bar_count {
+            return Err(());
+        }
+        let start = u64::from(value & !7);
+        Ok(Self {
+            bar,
+            start,
+            end: start + length,
+        })
+    }
+}
+
+/// Read the conventional capability list without touching extended config
+/// space. Invalid lists cannot establish that a function has no MSI-X.
+fn msix_ranges(
+    mut read: impl FnMut(usize) -> u32,
+    header: u8,
+) -> Result<Option<[MsixRange; 2]>, ()> {
+    if read(4) & (1 << 20) == 0 {
+        return Ok(None);
+    }
+    let bar_count = match header & 0x7f {
+        0 => 6,
+        1 => 2,
+        _ => return Err(()),
+    };
+    let mut offset = (read(0x34) & 0xff) as usize;
+    if offset == 0 {
+        return Err(());
+    }
+    let mut visited = 0u64;
+    let mut ranges = None;
+    while offset != 0 {
+        if !(0x40..=0xfc).contains(&offset) || offset % 4 != 0 {
+            return Err(());
+        }
+        let bit = 1u64 << (offset / 4);
+        if visited & bit != 0 {
+            return Err(());
+        }
+        visited |= bit;
+        let capability = read(offset);
+        if capability as u8 == 0x11 {
+            if ranges.is_some() || offset > 0xf4 {
+                return Err(());
+            }
+            let vectors = u64::from((capability >> 16) & 0x7ff) + 1;
+            ranges = Some([
+                MsixRange::decode(read(offset + 4), vectors * 16, bar_count)?,
+                MsixRange::decode(read(offset + 8), vectors.div_ceil(64) * 8, bar_count)?,
+            ]);
+        }
+        offset = ((capability >> 8) & 0xff) as usize;
+    }
+    Ok(ranges)
+}
+
 fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
     region: Region,
     found: &mut Vec<Function>,
@@ -217,6 +285,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     config: region.bus_base(bus)
                         + (u64::from(device) << 15)
                         + (u64::from(function) << 12),
+                    msix: msix_ranges(|reg| read(device, function, reg), header),
                     assigned: false,
                     root: None,
                     owner: 0,
@@ -392,14 +461,19 @@ pub fn revoke_assignment(address: (u16, u8, u8, u8)) -> bool {
 pub fn list() {
     for f in FUNCTIONS.lock().iter() {
         crate::println!(
-            "{:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:06x}",
+            "{:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:06x}{}",
             f.segment,
             f.bus,
             f.device,
             f.function,
             f.vendor,
             f.product,
-            f.class
+            f.class,
+            match f.msix {
+                Ok(Some(_)) => " MSI-X",
+                Ok(None) => "",
+                Err(()) => " invalid PCI capability list",
+            }
         );
     }
 }
@@ -429,6 +503,52 @@ pub fn test_mcfg() -> bool {
     table[44..60].copy_from_slice(&entry(u64::MAX & !(BUS_BYTES - 1), 0, 0, 2));
     let overflow = parse_mcfg(&table[..60]).is_none();
     correct && truncated && physical_alias && duplicate_bus && reversed && overflow
+}
+
+#[cfg(feature = "selftest")]
+fn test_msix_ranges() -> bool {
+    let mut config = [0u32; 64];
+    config[1] = 1 << 20;
+    config[0x34 / 4] = 0x40;
+    config[0x40 / 4] = 0x0040_0011; // 65 vectors.
+    config[0x44 / 4] = 0xff8;
+    config[0x48 / 4] = 0x2002;
+    let expected = [
+        MsixRange {
+            bar: 0,
+            start: 0xff8,
+            end: 0x1408,
+        },
+        MsixRange {
+            bar: 2,
+            start: 0x2000,
+            end: 0x2010,
+        },
+    ];
+    let parse = |config: &[u32; 64]| msix_ranges(|offset| config[offset / 4], 0);
+    if parse(&config) != Ok(Some(expected)) {
+        return false;
+    }
+    config[0x48 / 4] = 0x2006;
+    if parse(&config).is_ok() {
+        return false;
+    }
+    config[0x48 / 4] = 0x2002;
+    config[0x40 / 4] |= 0x4000; // Self-loop after the MSI-X record.
+    if parse(&config).is_ok() {
+        return false;
+    }
+    config[0x34 / 4] = 0xfc;
+    config[0xfc / 4] = 0x11; // Truncated single record.
+    if parse(&config).is_ok() {
+        return false;
+    }
+    config[0x34 / 4] = 0;
+    if parse(&config).is_ok() {
+        return false;
+    }
+    config[1] = 0;
+    parse(&config) == Ok(None)
 }
 
 #[cfg(feature = "selftest")]
@@ -474,7 +594,8 @@ pub fn test_scan() -> bool {
             }
         })
     });
-    result.is_some()
+    test_msix_ranges()
+        && result.is_some()
         && visited == (1 << 2 | 1 << 3)
         && found.len() == 7
         && !found.iter().any(|f| f.product == 0x2222)
