@@ -239,6 +239,24 @@ impl InputQueue {
 impl Inner {
     /// Queue `e` (or count it lost); the notification to raise, if any.
     fn push(&mut self, e: Event) -> Option<(TryArc<Notification>, u64)> {
+        if e.kind == KIND_MOVE {
+            // PS/2 reports X and Y separately. Search the trailing pair of
+            // axes, stopping at a key or button to preserve its ordering.
+            for offset in 0..self.len.min(2) {
+                let previous = &mut self.events[(self.head + self.len - 1 - offset) % QUEUE_EVENTS];
+                if previous.kind != KIND_MOVE {
+                    break;
+                }
+                if previous.code == e.code {
+                    if let Some(value) = previous.value.checked_add(e.value) {
+                        previous.value = value;
+                        previous.time_ms = e.time_ms;
+                        return self.notify.clone();
+                    }
+                    break;
+                }
+            }
+        }
         if self.len == QUEUE_EVENTS {
             self.lost += 1;
         } else {
@@ -313,6 +331,24 @@ pub fn test_input() -> bool {
             q.feed_mouse(b);
         }
         check("release", q.read(&mut out) == 1 && ev(&out, 0) == (KIND_BUTTON, BUTTON_LEFT, 0));
+        // A burst of diagonal packets occupies one event per axis.
+        for _ in 0..8_000 {
+            for b in [0x08, 0x01, 0x02] {
+                q.feed_mouse(b);
+            }
+        }
+        q.feed_key(0x1E);
+        for b in [0x09, 0x03, 0x04] {
+            q.feed_mouse(b);
+        }
+        let got = q.read(&mut out);
+        check("motion burst", got == 6
+            && ev(&out, 0) == (KIND_MOVE, AXIS_X, 8_000)
+            && ev(&out, 1) == (KIND_MOVE, AXIS_Y, -16_000)
+            && ev(&out, 2) == (KIND_KEY, 0x1E, 1)
+            && ev(&out, 3) == (KIND_MOVE, AXIS_X, 3)
+            && ev(&out, 4) == (KIND_MOVE, AXIS_Y, -4)
+            && ev(&out, 5) == (KIND_BUTTON, BUTTON_LEFT, 1));
         // Overflow: QUEUE_EVENTS + 5 keys, 5 lost, reported once.
         for _ in 0..QUEUE_EVENTS + 5 {
             q.feed_key(0x1E);
