@@ -341,6 +341,11 @@ messages! {
     SecRandomWeak { en: "missing, using timer (weak)", sv: "saknas, använder timer (svagt)" }
     SecIommu { en: "IOMMU (protection against DMA)", sv: "IOMMU (skydd mot DMA)" }
     SecIommuFound { en: "found, not used yet", sv: "finns, används inte än" }
+    DmaOrphan { en: "orphaned DMA", sv: "kvarhållen DMA" }
+    DmaOrphanPages { en: "pages", sv: "sidor" }
+    DmaOrphanDrain { en: "PCIe transaction drain failed", sv: "PCIe-transaktionerna kunde inte tömmas" }
+    DmaOrphanQuiescence { en: "device quiescence not verified", sv: "enhetens stopp kunde inte verifieras" }
+    DmaOrphanReset { en: "DMA reset and invalidation not verified", sv: "DMA-återställning och invalidering kunde inte verifieras" }
     SecIommuNone { en: "not found", sv: "saknas" }
     SecMemEnc { en: "Memory encryption", sv: "Minneskryptering" }
     SecMemEncSupported { en: "supported by CPU, not enabled yet", sv: "stöds av CPU:n, inte påslagen än" }

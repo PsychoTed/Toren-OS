@@ -1217,10 +1217,11 @@ fn log_drain_error(function: &Function, detail: core::fmt::Arguments<'_>) -> Qua
 
 fn finish_retire(table: &Table, root: u32, function: &Function, mut quarantine: Option<Quarantine>) {
     let address = (function.segment, function.bus, function.device, function.function);
+    use super::pci_dma::RetentionReason;
     let reason = match quarantine {
-        Some(Quarantine::PcieDrain) => "PCIe transaction drain failed",
-        Some(Quarantine::Retirement) => "device quiescence not verified",
-        _ => "DMA reset and invalidation not verified",
+        Some(Quarantine::PcieDrain) => RetentionReason::Drain,
+        Some(Quarantine::Retirement) => RetentionReason::Quiescence,
+        _ => RetentionReason::Reset,
     };
     if super::pci_dma::retire(address, reason) && quarantine.is_none() {
         quarantine = Some(Quarantine::DmaRetained);
@@ -1376,12 +1377,15 @@ fn test_retirement_quarantine(address: (u16, u8, u8, u8)) -> bool {
     // retirement failure without enabling DMA or writing device registers.
     use crate::mm::frame::{page_state, PageState};
     use alloc::sync::Arc;
-    use super::pci_dma::{allocate, for_each_orphan, orphan_pages};
+    use super::pci_dma::{RetentionReason, allocate, for_each_orphan, orphan_pages, publish, test_phys};
 
     let charge = Arc::new(AtomicU64::new(0));
     let before = orphan_pages();
-    let prepared = allocate(address, 0, false, &charge, 3);
-    let exposed = allocate(address, 1, true, &charge, 3);
+    let bus_mastering_or_unknown = device.read_config(4)
+        .is_none_or(|command| command as u16 & COMMAND_MASTER != 0);
+    let prepared = allocate(address, 0, bus_mastering_or_unknown, &charge, 3);
+    let exposed = allocate(address, 1, bus_mastering_or_unknown, &charge, 3)
+        .and_then(|id| publish(&id));
     let (Some(prepared), Some(exposed)) = (prepared, exposed) else {
         cancel_assignment(&device, root);
         return false;
@@ -1401,13 +1405,13 @@ fn test_retirement_quarantine(address: (u16, u8, u8, u8)) -> bool {
     drop(device);
     let mut attributed = 0;
     for_each_orphan(|bdf, pages, reason| {
-        if bdf == address && reason == "device quiescence not verified" {
+        if bdf == address && reason == RetentionReason::Quiescence {
             attributed += pages;
         }
     });
     let pinned = page_state(exposed) == PageState::Allocated
         && page_state(exposed + PAGE_SIZE) == PageState::Allocated;
-    let released = page_state(prepared) == PageState::Free;
+    let released = page_state(test_phys(&prepared)) == PageState::Free;
     let uncharged = charge.load(Ordering::Acquire) == 0;
     let transferred = orphan_pages() == before + 2 && attributed == 2;
     crate::println!(
@@ -2069,6 +2073,9 @@ pub fn test_device_grant() -> bool {
         crate::println!("TEST: pci_mmio_layout msix={:?} bars={:?}", function.msix, function.bars);
     }
     if ok && !test_drain_worker(f, module) {
+        return false;
+    }
+    if ok && !super::pci_dma::test_drop_records() {
         return false;
     }
     if ok && !test_retirement_quarantine(bdf) {
