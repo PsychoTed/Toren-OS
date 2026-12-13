@@ -14,6 +14,8 @@ const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
 const COMMAND_DECODE: u16 = 3;
 const COMMAND_MASTER: u16 = 4;
 const XHCI_CLASS: u32 = 0x0c0330;
+const HOST_BRIDGE: u32 = 0x0600;
+const PCI_BRIDGE: u32 = 0x0604;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Region {
@@ -104,6 +106,7 @@ pub struct Function {
     /// Class, subclass and programming interface, packed most significant first.
     pub class: u32,
     config: u64,
+    root_bus: u8,
     msix: Result<Option<[MsixRange; 2]>, ()>,
     msix_pages: Option<[(u64, u64); 2]>,
     bars: [Option<MemoryBar>; 6],
@@ -299,6 +302,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     config: region.bus_base(bus)
                         + (u64::from(device) << 15)
                         + (u64::from(function) << 12),
+                    root_bus: region.first_bus,
                     msix: msix_ranges(|reg| read(device, function, reg), header),
                     msix_pages: None,
                     bars: [None; 6],
@@ -309,7 +313,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     root: None,
                     owner: 0,
                 });
-                if header & 0x7f == 1 && class >> 8 == 0x0604 {
+                if header & 0x7f == 1 && class >> 8 == PCI_BRIDGE {
                     let numbers = read(device, function, 0x18);
                     let secondary = (numbers >> 8) as u8;
                     let subordinate = (numbers >> 16) as u8;
@@ -514,14 +518,35 @@ fn probe_command(write: Option<u16>) -> u16 {
     }
 }
 
+fn read_ecam(config: u64, offset: u64) -> u32 {
+    let address = config + mm::hhdm_offset() + offset;
+    // SAFETY: callers use aligned dwords within a validated ECAM function.
+    unsafe { u32::from_le(core::ptr::without_provenance::<u32>(address as usize).read_volatile()) }
+}
+
+fn probe_layout(class: u32, header: u8) -> Option<(usize, usize)> {
+    if class >> 8 == HOST_BRIDGE {
+        return None;
+    }
+    match header & 0x7f {
+        0 => Some((6, 0x30)),
+        1 => Some((2, 0x38)),
+        _ => None,
+    }
+}
+
 fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
-    let config = function.config + mm::hhdm_offset();
-    // SAFETY: scan validated this function's configuration page.
-    let header = unsafe { core::ptr::without_provenance::<u8>(config as usize + 0x0e).read_volatile() };
-    let (slots, rom_offset) = match header & 0x7f {
-        0 => (6, 0x30),
-        1 => (2, 0x38),
-        _ => return Ok(()),
+    let header = (read_ecam(function.config, 0x0c) >> 16) as u8;
+    let Some((slots, rom_offset)) = probe_layout(function.class, header) else {
+        // Host bridges may require continuous decode. A host bridge with
+        // no programmed BARs needs no sizing. If it advertises resources
+        // of its own, keep them unknown and deny ambiguous device access.
+        if function.class >> 8 == HOST_BRIDGE && header & 0x7f == 0 {
+            function.inventory_complete = (0x10..=0x24).step_by(4)
+                .all(|reg| read_ecam(function.config, reg) == 0)
+                && read_ecam(function.config, 0x30) & 1 == 0;
+        }
+        return Ok(());
     };
     let bar = |slot, write| {
         let offset = if slot == 6 { rom_offset } else { 0x10 + 4 * slot };
@@ -535,8 +560,10 @@ fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
         }
     };
     let result = with_pci_alias(function.config, || {
-        // Keep framebuffer drawing out of the brief VGA decode-off window.
-        let console = (function.class >> 16 == 3).then(|| crate::console::CONSOLE.lock());
+        // The framebuffer may sit downstream of a PCI bridge. Prevent
+        // drawing during either a display function or a bridge probe.
+        let console = (function.class >> 16 == 3 || slots == 2)
+            .then(|| crate::console::CONSOLE.lock());
         let result = probe_bars(true, slots, probe_command, bar);
         if console.is_some() && matches!(result, Err(ProbeError::RestoreCommand | ProbeError::RestoreBar(_) | ProbeError::RestoreRom)) {
             crate::console::pause();
@@ -586,11 +613,68 @@ fn platform_mmio(base: u64, end: u64) -> bool {
     )
 }
 
+fn bridge_memory_window(
+    word: u32, upper_base: u32, upper_limit: u32, prefetchable: bool,
+) -> Option<core::ops::Range<u64>> {
+    let base_kind = word & 0xf;
+    let limit_kind = (word >> 16) & 0xf;
+    if base_kind != limit_kind || base_kind > u32::from(prefetchable) {
+        return None;
+    }
+    let mut base = u64::from(word & 0xfff0) << 16;
+    let mut limit = u64::from(word & 0xfff0_0000);
+    if base_kind == 1 {
+        base |= u64::from(upper_base) << 32;
+        limit |= u64::from(upper_limit) << 32;
+    }
+    (base <= limit).then_some(base..limit.checked_add(0x10_0000)?)
+}
+
+fn bridge_forwards(
+    mut read: impl FnMut(u64) -> u32, bar: MemoryBar, start: u64, end: u64,
+) -> bool {
+    if read(4) & 2 == 0 {
+        return false;
+    }
+    let covers = |window: Option<core::ops::Range<u64>>| {
+        window.is_some_and(|window| window.start <= start && end <= window.end)
+    };
+    covers(bridge_memory_window(read(0x20), 0, 0, false))
+        || (bar.prefetchable
+            && covers(bridge_memory_window(read(0x24), read(0x28), read(0x2c), true)))
+}
+
+fn bridge_path_contains(functions: &[Function], endpoint: &Function, bar: MemoryBar) -> bool {
+    let Some(end) = bar.base.checked_add(bar.size) else { return false };
+    let mut bus = endpoint.bus;
+    while bus != endpoint.root_bus {
+        let mut parents = functions.iter().filter(|bridge| {
+            if bridge.segment != endpoint.segment || bridge.root_bus != endpoint.root_bus
+                || bridge.bus >= bus || bridge.class >> 8 != PCI_BRIDGE
+                || (read_ecam(bridge.config, 0x0c) >> 16) & 0x7f != 1
+            {
+                return false;
+            }
+            let numbers = read_ecam(bridge.config, 0x18);
+            numbers as u8 == bridge.bus && (numbers >> 8) as u8 == bus
+                && (numbers >> 16) as u8 >= endpoint.bus
+        });
+        let Some(parent) = parents.next() else { return false };
+        if parents.next().is_some()
+            || !bridge_forwards(|reg| read_ecam(parent.config, reg), bar, bar.base, end)
+        {
+            return false;
+        }
+        bus = parent.bus;
+    }
+    true
+}
+
 fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     use super::pci_xhci;
     let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
     let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
-    if !platform_mmio(bar.base, end) {
+    if !platform_mmio(bar.base, end) || !bridge_path_contains(&FUNCTIONS.lock(), function, bar) {
         return Err(ClaimError::Handoff);
     }
 
@@ -783,7 +867,7 @@ impl Device {
         }
         let slot = usize::try_from(bar).map_err(|_| CapError::InvalidArgument)?;
         let bar = function.bars.get(slot).copied().flatten().ok_or(CapError::InvalidArgument)?;
-        if !self.bar_matches(slot, bar) {
+        if !self.bar_matches(slot, bar) || !bridge_path_contains(&functions, function, bar) {
             return Err(CapError::Denied);
         }
         let interval = bar.interval(offset, len).ok_or(CapError::InvalidArgument)?;
@@ -1072,6 +1156,35 @@ fn test_bar_probe() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_bridge_windows() -> bool {
+    let mmio = MemoryBar { base: 0x8000_0000, size: 0x10_0000, prefetchable: false };
+    let high = MemoryBar { base: 0x2_8000_0000, prefetchable: true, ..mmio };
+    let forwards = |command, memory, prefetch, bar: MemoryBar| {
+        bridge_forwards(
+            |reg| match reg {
+                4 => command,
+                0x20 => memory,
+                0x24 => prefetch,
+                0x28 | 0x2c => 2,
+                _ => unreachable!(),
+            },
+            bar, bar.base, bar.base + bar.size,
+        )
+    };
+    probe_layout(0x060000, 0).is_none()
+        && probe_layout(0x060001, 0).is_none()
+        && probe_layout(0x060400, 1) == Some((2, 0x38))
+        && forwards(2, 0x8000_8000, 0, mmio)
+        && !forwards(0, 0x8000_8000, 0, mmio)
+        && !forwards(2, 0x8000_8000, 0, MemoryBar { size: 0x10_1000, ..mmio })
+        && !forwards(2, 0x7ff0_8000, 0, mmio)
+        && forwards(2, 0, 0x8001_8001, high)
+        && !forwards(2, 0, 0x8001_8001, MemoryBar { prefetchable: false, ..high })
+        && bridge_memory_window(0xfff1_fff1, u32::MAX, u32::MAX, true).is_none()
+        && bridge_memory_window(0x8000_8001, 0, 0, true).is_none()
+}
+
+#[cfg(feature = "selftest")]
 fn test_boot_bridge_inventory() -> bool {
     use core::cell::Cell;
 
@@ -1300,6 +1413,7 @@ pub fn test_scan() -> bool {
     super::pci_xhci::test()
         && test_xhci_register_bounds()
         && test_bar_probe()
+        && test_bridge_windows()
         && test_boot_bridge_inventory()
         && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
@@ -1352,6 +1466,9 @@ pub fn test_device_grant() -> bool {
         return false;
     };
     let verified = FUNCTIONS.lock()[lease.index].msix_pages.is_some();
+    let master_unchanged = lease.read_config(4).is_some_and(|after| {
+        after as u16 & COMMAND_MASTER == command & COMMAND_MASTER
+    });
     cancel_assignment(&lease, root);
     drop(lease);
     let has_msix = matches!(endpoint.msix, Ok(Some(_)));
@@ -1360,7 +1477,7 @@ pub fn test_device_grant() -> bool {
         "TEST: pci_bar_fixture command={:#06x} msix={} verified={} alias_removed={}",
         command, has_msix, verified, alias_removed
     );
-    if !has_msix || verified != endpoint.msix_pages.is_some() || !alias_removed {
+    if !has_msix || verified != endpoint.msix_pages.is_some() || !master_unchanged || !alias_removed {
         return false;
     }
     let Some(f) = FUNCTIONS
