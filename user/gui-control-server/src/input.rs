@@ -91,20 +91,19 @@ pub fn drain_batch(
     keyboard: &mut Keyboard,
     read: impl FnOnce(&mut [[u8; 16]; INPUT_BATCH]) -> Result<usize, Error>,
     mut report: impl FnMut(Update) -> Result<(), Error>,
-    reschedule: impl FnOnce() -> Result<(), Error>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let mut events = [[0; 16]; INPUT_BATCH];
     let count = read(&mut events)?;
     if count == 0 {
         if keyboard.drained() {
             report(Update::Resynchronized)?;
         }
-        return Ok(());
+        return Ok(false);
     }
     for event in events.get(..count).ok_or(Error::InvalidArgument)? {
         report(keyboard.update(event))?;
     }
-    reschedule()
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -138,7 +137,7 @@ mod tests {
                 let ready = pending.replace(0);
                 assert_ne!(ready, 0, "test notifications must wake the loop");
                 if ready & INPUT_READY != 0 {
-                    drain_batch(
+                    if drain_batch(
                         &mut keyboard,
                         |events| {
                             let count = queued.get().min(events.len());
@@ -156,11 +155,9 @@ mod tests {
                             }
                             Ok(())
                         },
-                        || {
-                            pending.set(INPUT_READY);
-                            Ok(())
-                        },
-                    )?;
+                    )? {
+                        pending.set(INPUT_READY);
+                    }
                     if pending.get() == 0 {
                         pending.set(1);
                     }
