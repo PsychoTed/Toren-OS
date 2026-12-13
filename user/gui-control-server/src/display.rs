@@ -104,6 +104,38 @@ impl Display {
         self.output
     }
 
+    pub fn present_secure_attention(&self) {
+        // ADR-0016 background and cyan. Entire output is system-owned until
+        // a real trusted view implements an explicit return to the desktop.
+        let background = self.encode_rgb([0x10, 0x14, 0x1c]);
+        let marker = self.encode_rgb([0x56, 0xc8, 0xe8]);
+        for row in 0..self.output.height as usize {
+            let color = if row < 8 { &marker } else { &background };
+            let start = ADDRESS + row * self.pitch;
+            for x in 0..self.output.width as usize {
+                let destination = start + x * self.bytes_per_pixel;
+                for (offset, value) in color[..self.bytes_per_pixel].iter().enumerate() {
+                    // SAFETY: Display::map checked pitch, width and mapped
+                    // extent. This writes only visible pixel bytes.
+                    unsafe {
+                        core::ptr::without_provenance_mut::<u8>(destination + offset)
+                            .write_volatile(*value)
+                    };
+                }
+            }
+        }
+        Self::flush();
+    }
+
+    fn encode_rgb(&self, rgb: [u8; 3]) -> [u8; 4] {
+        let mut encoded = 0u32;
+        for (value, (shift, bits)) in rgb.into_iter().zip(self.channels) {
+            let scaled = (u32::from(value) * ((1 << bits) - 1) + 127) / 255;
+            encoded |= scaled << shift;
+        }
+        encoded.to_le_bytes()
+    }
+
     pub fn present(&self, client: usize, snapshot: &[u8; BYTES]) -> Result<(), Error> {
         let row = client / self.columns;
         if row >= self.rows {
@@ -125,17 +157,9 @@ impl Display {
                 continue;
             }
             for (column, pixel) in source.as_chunks::<4>().0.iter().enumerate() {
-                let rgb = [pixel[2], pixel[1], pixel[0]];
-                let mut encoded = 0u32;
-                for (value, (shift, bits)) in rgb.into_iter().zip(self.channels) {
-                    let scaled = (u32::from(value) * ((1 << bits) - 1) + 127) / 255;
-                    encoded |= scaled << shift;
-                }
+                let encoded = self.encode_rgb([pixel[2], pixel[1], pixel[0]]);
                 let destination = start + column * self.bytes_per_pixel;
-                for (byte, value) in encoded.to_le_bytes()[..self.bytes_per_pixel]
-                    .iter()
-                    .enumerate()
-                {
+                for (byte, value) in encoded[..self.bytes_per_pixel].iter().enumerate() {
                     // SAFETY: The grid and pitch were checked against the
                     // mapped extent. The framebuffer is write-only here.
                     unsafe {
@@ -145,11 +169,15 @@ impl Display {
                 }
             }
         }
+        Self::flush();
+        Ok(())
+    }
+
+    fn flush() {
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: Drain write-combining stores before publishing Presented.
+        // SAFETY: Drain write-combining stores before reporting completion.
         unsafe {
             core::arch::x86_64::_mm_sfence()
         };
-        Ok(())
     }
 }

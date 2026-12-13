@@ -101,8 +101,7 @@ build is tested for the absence of both trace messages.
 
 A display session requires a working input capability. A missing
 capability or a bind or read failure exits the server with code 2.
-On overflow the server clears all pressed keys, discards the queued backlog
-until an empty read, then accepts fresh input. It drains input readiness
+On overflow the server clears its key and modifier state and exits with code 2. It drains input readiness
 before dispatching frame requests in the same notification pass. Each pass
 reads at most 32 input records. A nonempty read schedules another pass on
 the same notification, so queued input keeps progressing alongside frames.
@@ -116,6 +115,10 @@ The trace build also accepts F11 to inject an overflow and F12 to inject an
 input failure for the boot test. That test confirms that another process can
 claim the display after the compositor exits. The injection is compiled out of the standard build.
 
-When input is routed to windows, overflow recovery must track mouse buttons
-as well as keys and send releases to the clients that got the original
-presses, even if focus has since changed.
+The secure attention filter passes ordinary modifiers, Escape and Delete
+to the client input path. It consumes only a chord's completing key and
+its repeats and release. On activation it emits releases for keys already
+pressed on that path, then replaces all client pixels with a
+compositor-owned placeholder.
+The placeholder remains active until the compositor exits. A full trusted
+view and client input routing are future work.

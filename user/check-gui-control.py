@@ -105,6 +105,20 @@ def check_windows(monitor, expected_frames):
     print("Both windows: all 30,720 framebuffer pixels matched")
 
 
+
+def check_secure_attention(monitor):
+    filename = Path(monitor).with_name("secure-attention.ppm")
+    qmp(monitor, "screendump", {"filename": str(filename), "format": "ppm"})
+    magic, size, maximum, pixels = filename.read_bytes().split(b"\n", 3)
+    width, height = (int(value) for value in size.split())
+    if magic != b"P6" or maximum != b"255" or width < 416 or height < 96:
+        raise ValueError("unexpected secure attention framebuffer geometry")
+    marker = bytes.fromhex("56c8e8") * width * 8
+    background = bytes.fromhex("10141c") * width * (height - 8)
+    if pixels != marker + background:
+        raise ValueError("secure attention did not replace the entire framebuffer")
+    print("Secure attention: entire framebuffer contains only trusted pixels")
+
 def check_guest(args, idle, monitor, input_failure):
     with subprocess.Popen(
         [
@@ -125,7 +139,8 @@ def check_guest(args, idle, monitor, input_failure):
         second_sample_sent = False
         input_after = None
         recovery_after = None
-        recovered_input_after = None
+        sak_requested = False
+        overflow_requested = False
         def send(command):
             qemu.stdin.write(command + b"\r")
             qemu.stdin.flush()
@@ -188,20 +203,27 @@ def check_guest(args, idle, monitor, input_failure):
                             print(f"Idle compositor: {metric} over at least one second "
                                   "with two blocked clients")
                             if args.test_trace:
-                                inject_key(monitor, "f12" if input_failure else "f11")
-                if (args.test_trace and not input_failure and input_after is not None
-                        and recovered_input_after is None):
-                    after_overflow = transcript[input_after:]
-                    if (b"gui-control-server: input overflow; keys released" in after_overflow
-                            and b"gui-control-server: input resynchronized" in after_overflow):
-                        recovered_input_after = len(transcript)
-                        inject_key(monitor, "a")
-                if input_failure and input_after is not None:
+                                inject_key(monitor, "f12" if input_failure else "a")
+                if args.test_trace and not input_failure and input_after is not None:
+                    after_input = transcript[input_after:]
+                    if not sak_requested and b"gui-control-server: input key" in after_input:
+                        sak_requested = True
+                        qmp(monitor, "send-key", {"keys": [
+                            {"type": "qcode", "data": key} for key in ("meta_l", "esc")
+                        ]})
+                    if (sak_requested and not overflow_requested
+                            and b"gui-control-server: secure attention shown" in after_input):
+                        check_secure_attention(monitor)
+                        overflow_requested = True
+                        inject_key(monitor, "f11")
+                if args.test_trace and input_after is not None:
                     after_input = transcript[input_after:]
                     if b"gui-control-server: input unbind failed" in after_input:
                         raise ValueError("the live input source could not be unbound")
                     if (recovery_after is None
                             and b"gui-control-server: input failure (exit 2)" in after_input
+                            and (input_failure or (overflow_requested
+                                and b"gui-control-server: input overflow; keys released" in after_input))
                             and transcript.count(b"gui-control: OK") == 2):
                         recovery_after = len(transcript)
                         send(b"display elftest")
@@ -218,11 +240,7 @@ def check_guest(args, idle, monitor, input_failure):
                         raise ValueError("unexpected test tracing in the standard build")
                     if not idle:
                         return True
-                    return input_after is not None and (
-                        not args.test_trace
-                        or (recovered_input_after is not None
-                            and b"gui-control-server: input key" in transcript[recovered_input_after:])
-                    )
+                    return input_after is not None and not args.test_trace
             return False
         finally:
             sys.stdout.write(transcript.decode("utf-8", errors="replace"))

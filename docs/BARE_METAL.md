@@ -43,5 +43,5 @@ screen returns to the console if recovery fails. The policy belongs with
 the session launcher and follows [ADR-0020](adr/0020-surface-contract-lifecycle-and-recovery.md).
 
 Secure attention input follows [ADR-0025](adr/0025-secure-attention-key-and-display-path.md)
-once that proposal is accepted. Measure physical mouse queue occupancy
+with the initial detector inside the compositor. Measure physical mouse queue occupancy
 and loss separately from synthetic event bursts.
