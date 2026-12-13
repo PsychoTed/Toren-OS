@@ -145,6 +145,10 @@ pub fn map_phys(phys: u64, len: u64, flags: MapFlags) -> Result<*mut u8, MapErro
     if hhdm_offset().checked_add(end).is_none_or(|v| v > slot_base(SLOT_HEAP)) {
         return Err(MapError::InvalidRange);
     }
+    #[cfg(target_arch = "x86_64")]
+    if flags.write && arch::pci::ecam_overlaps(start, end) {
+        return Err(MapError::Conflict);
+    }
     let pages = (end - start) / PAGE_SIZE;
     // Vilka sidor det här anropet mappat (för återställning vid fel).
     let mut ours: Vec<u64> = Vec::new();

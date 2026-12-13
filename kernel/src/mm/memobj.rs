@@ -208,6 +208,10 @@ impl MemObject {
         if phys % super::PAGE_SIZE != 0 || pages == 0 {
             return None;
         }
+        #[cfg(target_arch = "x86_64")]
+        if crate::arch::pci::ecam_overlaps(phys, phys.checked_add(pages.checked_mul(super::PAGE_SIZE)?)?) {
+            return None;
+        }
         let mut frames = Vec::new();
         frames.try_reserve_exact(pages as usize).ok()?;
         let mut sorted = Vec::new();

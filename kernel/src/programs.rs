@@ -189,6 +189,8 @@ pub enum StartError {
     NotModule,
     /// `display`: no screen, or another program owns it.
     Display(crate::display::ClaimError),
+    #[cfg(target_arch = "x86_64")]
+    Pci(crate::arch::pci::ClaimError),
 }
 
 /// The startup block's magic, "TSB1" little-endian.
@@ -313,6 +315,18 @@ pub fn start_pair(service: &str, server: Target, client: Target) -> Result<(Arc<
 pub const DISPLAY_CAP: &str = "display";
 /// The name of the keyboard and mouse capability that comes with it.
 pub const INPUT_CAP: &str = "input";
+
+#[cfg(target_arch = "x86_64")]
+pub fn start_pci_driver(target: Target, address: (u16, u8, u8, u8)) -> Result<Arc<Process>, StartError> {
+    let Target::Module(module) = target else { return Err(StartError::NotModule) };
+    let device = crate::arch::pci::claim(address).map_err(StartError::Pci)?;
+    start_module(module, "", &[Grant {
+        name: "pci-device",
+        object: Object::PciDevice(device),
+        rights: crate::cap::rights::READ,
+        under: None,
+    }])
+}
 
 /// Start `target` (a module) with `args` and the screen (`display`): the
 /// console pauses until the program ends.

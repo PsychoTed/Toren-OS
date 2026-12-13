@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.12 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.13 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -138,7 +138,7 @@ never a fault in the kernel.
 | 10 | `cap_derive` | `handle`, `rights`, `flags` → new handle. `rights` must be a subset of the handle's (`CAP_DENIED` otherwise); `TRANSFERABLE` may be dropped but not added, `ONCE` may be added. Derivation from an `ONCE` handle returns `CAP_DENIED`. Unknown bits, also above bit 31: `INVALID_ARGUMENT`. Full table, empty budget, depth 64 reached or no kernel memory: `NO_MEMORY`. The new capability is charged to the caller (creator pays) |
 | 11 | `cap_revoke` | `handle` (needs `REVOKE`) → number of capabilities freed. Frees every capability derived from it, in any process, but not the handle itself. When the call returns, none of them works (`CAP_REVOKED`) and nothing can be derived below the handle while it runs |
 | 12 | `cap_close` | `handle` → 0. Releases the handle (also a revoked one). The capabilities derived from it stay and move up to its parent, so a revocation further up still reaches them |
-| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint, 2 = notification, 3 = memory object |
+| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint, 2 = notification, 3 = memory object, 4 = input, 5 = PCI device |
 | 14 | `endpoint_create` | → handle to a new endpoint with `SEND`, `RECEIVE`, `GRANT` and `REVOKE`, `TRANSFERABLE` |
 | 15 | `ipc_call` | `handle` (needs `SEND`, and `GRANT` to carry capabilities), `msg` (descriptor, see below), `deadline` → 0. Sends `len` bytes and up to 4 capabilities and waits for the reply, which replaces the message: `len`, `caps` and `cap_count` are written back, at most `capacity` bytes. The capabilities sent must be `TRANSFERABLE` and are moved (gone from the caller even if the call later fails; derive first to keep one). `PEER_DEAD` if no capability that can receive exists, or the receiving process ended before replying. `INVALID_ARGUMENT` if the receiver accepts fewer bytes than `len` |
 | 16 | `ipc_recv` | `handle` (needs `RECEIVE`), `msg` (`len` and `cap_count` must be 0), `deadline` → token for `ipc_reply`. Takes the oldest waiting message; `reply_capacity` is set to the longest reply the caller accepts. Needs 4 free table entries (`NO_MEMORY`) and at most 16 unanswered calls per process. `PEER_DEAD` when the queue is empty and no capability that can send exists |
@@ -278,6 +278,20 @@ notification with another bit (`input_bind`).
 with `display` and `input`, plus one new endpoint per client named `client1`, `client2`, ... with
 `RECEIVE`. Then it starts each client with its endpoint, named `gui`, with `SEND` and `GRANT`. Because
 each client has its own endpoint, the compositor knows who called without trusting the message.
+
+**PCI device (ABI 0.13, x86-64).** The supervisor can assign an enumerated
+function to one driver at a time. The bootstrap shell exposes that action
+as `driver <segment:bus:device.function> <module>`, using the hex address
+listed by `acpi`. The module gets a non-transferable `pci-device` handle
+with READ (kind 5). A second assignment fails while the grant or any
+derived reference exists.
+
+| # | Name | Arguments → result |
+|---|---|---|
+| 27 | `pci_config_read` | `handle`, aligned byte `offset` in 0–4092 → one little-endian configuration dword. Out-of-range or misaligned offsets give `INVALID_ARGUMENT`. The handle must name a PCI device with READ. |
+
+The kernel mediates reads from its read-only ECAM mapping. The capability
+grants neither an ECAM mapping nor a configuration write operation.
 
 ## Process startup
 

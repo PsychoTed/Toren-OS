@@ -191,6 +191,7 @@ messages! {
     HelpRun { en: "Start a program in user mode", sv: "Startar ett program i användarläge" }
     ArgProgram { en: "<program> [arguments]", sv: "<program> [argument]" }
     HelpPair { en: "Start two programs sharing a new endpoint", sv: "Startar två program som delar en ny endpoint" }
+    HelpDriver { en: "Start a module with a PCI device capability", sv: "Start a module with a PCI device capability" }
     HelpDisplay { en: "Start a program that owns the screen until it ends", sv: "Startar ett program som äger skärmen tills det avslutas" }
     HelpSession { en: "Start a compositor with the screen and its clients, one endpoint each", sv: "Startar en compositor med skärmen och dess klienter, en endpoint var" }
     ArgSession { en: "<compositor> <client>...", sv: "<compositor> <klient>..." }

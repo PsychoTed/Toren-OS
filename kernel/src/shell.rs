@@ -54,6 +54,8 @@ static COMMANDS: &[Command] = &[
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
     Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
     Command { names: &["pair"], usage: Usage::Arg(Msg::ArgPair), help: Msg::HelpPair, run: cmd_pair, json: None },
+    #[cfg(target_arch = "x86_64")]
+    Command { names: &["driver"], usage: Usage::Lit("<segment:bus:device.function> <module>"), help: Msg::HelpDriver, run: cmd_driver, json: None },
     Command { names: &["display"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpDisplay, run: cmd_display, json: None },
     Command { names: &["session"], usage: Usage::Arg(Msg::ArgSession), help: Msg::HelpSession, run: cmd_session, json: None },
     Command { names: &["cap"], usage: Usage::Lit("list [pid]"), help: Msg::HelpCap, run: cmd_cap, json: Some(json_cap) },
@@ -1414,6 +1416,35 @@ fn cmd_run(args: &str) {
 /// `display <program> [args]`: start a program from a boot module with the
 /// screen (`display` in its startup block). The console stops drawing
 /// until the program ends; the shell keeps reading the keyboard.
+#[cfg(target_arch = "x86_64")]
+fn cmd_driver(args: &str) {
+    fn address(s: &str) -> Option<(u16, u8, u8, u8)> {
+        let (segment, rest) = s.split_once(':')?;
+        let (bus, rest) = rest.split_once(':')?;
+        let (device, function) = rest.split_once('.')?;
+        Some((u16::from_str_radix(segment, 16).ok()?, u8::from_str_radix(bus, 16).ok()?,
+            u8::from_str_radix(device, 16).ok()?, u8::from_str_radix(function, 16).ok()?))
+    }
+
+    let mut args = args.split_whitespace();
+    let (Some(bdf), Some(module), None) = (args.next(), args.next(), args.next()) else {
+        println!("Usage: driver <segment:bus:device.function> <module>");
+        return;
+    };
+    let Some(bdf) = address(bdf) else {
+        println!("Invalid PCI address");
+        return;
+    };
+    let Some(target) = crate::programs::find_any(module) else {
+        println!("Unknown module: {}", module);
+        return;
+    };
+    match crate::programs::start_pci_driver(target, bdf) {
+        Ok(p) => println!("Started process {} ({})", p.id, p.name()),
+        Err(error) => run_failed(&error),
+    }
+}
+
 fn cmd_display(args: &str) {
     let (name, rest) = program_and_args(args);
     let Some(program) = crate::programs::find_any(name).filter(|_| !name.is_empty()) else {
