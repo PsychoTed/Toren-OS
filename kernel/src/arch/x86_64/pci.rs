@@ -1,4 +1,4 @@
-//! Read-only PCI enumeration through ACPI MCFG and PCIe ECAM.
+//! PCI enumeration through ACPI MCFG and PCIe ECAM.
 
 use crate::cap::{Object, Table, rights};
 use crate::mm::{self, MapFlags, PAGE_SIZE, tryarc::TryArc};
@@ -8,6 +8,11 @@ use alloc::vec::Vec;
 const BUS_BYTES: u64 = 1 << 20;
 const MAX_REGIONS: usize = 8;
 const MAX_FUNCTIONS: usize = 1024;
+// The heap occupies the lower part of its slot. Reserve the last page
+// for the single boot-time PCI configuration alias.
+const PROBE_VA: u64 = mm::slot_base(mm::SLOT_STACKS) - PAGE_SIZE;
+const COMMAND_DECODE: u16 = 3;
+const COMMAND_MASTER: u16 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Region {
@@ -99,6 +104,7 @@ pub struct Function {
     pub class: u32,
     config: u64,
     msix: Result<Option<[MsixRange; 2]>, ()>,
+    msix_pages: Option<[(u64, u64); 2]>,
     assigned: bool,
     root: Option<u32>,
     owner: u64,
@@ -287,6 +293,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                         + (u64::from(device) << 15)
                         + (u64::from(function) << 12),
                     msix: msix_ranges(|reg| read(device, function, reg), header),
+                    msix_pages: None,
                     assigned: false,
                     root: None,
                     owner: 0,
@@ -312,6 +319,121 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
     Some(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemoryBar {
+    base: u64,
+    size: u64,
+}
+
+fn memory_bar(low: u32, high: Option<u32>, mask: u64) -> Option<MemoryBar> {
+    let width = if high.is_some() { u64::MAX } else { u64::from(u32::MAX) };
+    let mask = mask & !15;
+    let size = (width ^ mask).checked_add(1)?;
+    let base = (u64::from(high.unwrap_or(0)) << 32) | u64::from(low & !15);
+    if mask == 0 || !size.is_power_of_two() || base == 0 || base & (size - 1) != 0 {
+        return None;
+    }
+    base.checked_add(size)?;
+    Some(MemoryBar { base, size })
+}
+
+fn probe_bars(
+    mut command: impl FnMut(Option<u16>) -> u16,
+    mut bar: impl FnMut(usize, Option<u32>) -> u32,
+) -> Option<[Option<MemoryBar>; 6]> {
+    let original = command(None);
+    if original & COMMAND_MASTER != 0 {
+        return None;
+    }
+    let disabled = original & !COMMAND_DECODE;
+    if command(Some(disabled)) != disabled {
+        command(Some(original));
+        return None;
+    }
+    let mut bars = [None; 6];
+    let mut slot = 0;
+
+    while slot < bars.len() {
+        let low = bar(slot, None);
+        if low & 1 != 0 || matches!(low & 6, 2 | 6) {
+            slot += 1;
+            continue;
+        }
+        let wide = low & 6 == 4;
+        if wide && slot + 1 == bars.len() {
+            command(Some(original));
+            return None;
+        }
+        let high = wide.then(|| bar(slot + 1, None));
+        bar(slot, Some(u32::MAX));
+        if wide {
+            bar(slot + 1, Some(u32::MAX));
+        }
+        let mask_low = bar(slot, None);
+        let mask_high = if wide { bar(slot + 1, None) } else { 0 };
+        let high_restored = high.is_none_or(|value| bar(slot + 1, Some(value)) == value);
+        let restored = bar(slot, Some(low)) == low && high_restored;
+        if !restored {
+            // Keep decoding off if the original address cannot be restored.
+            return None;
+        }
+        bars[slot] = memory_bar(low, high, (u64::from(mask_high) << 32) | u64::from(mask_low));
+        slot += if wide { 2 } else { 1 };
+    }
+    (command(Some(original)) == original).then_some(bars)
+}
+
+fn exclusion_pages(range: MsixRange, bars: &[Option<MemoryBar>; 6]) -> Option<(u64, u64)> {
+    let bar = bars[usize::from(range.bar)]?;
+    if range.start >= range.end || range.end > bar.size {
+        return None;
+    }
+    let start = bar.base.checked_add(range.start)? & !(PAGE_SIZE - 1);
+    let end = bar.base.checked_add(range.end)?.checked_next_multiple_of(PAGE_SIZE)?;
+    Some((start, end))
+}
+
+fn probe_msix(function: &Function) -> Option<[(u64, u64); 2]> {
+    let [table, pba] = function.msix.ok()??;
+    // Leave display and USB controllers alone until their firmware ownership
+    // can be established. Bridges must keep forwarding during discovery.
+    if matches!(function.class >> 16, 0x03) || function.class >> 8 == 0x0c03 {
+        return None;
+    }
+    let config = function.config + mm::hhdm_offset();
+    // SAFETY: scan validated this function's configuration page.
+    let header = unsafe { core::ptr::without_provenance::<u8>(config as usize + 0x0e).read_volatile() };
+    if header & 0x7f != 0 {
+        return None;
+    }
+    crate::arch::paging::map(PROBE_VA, function.config, PAGE_SIZE, MapFlags::MMIO).ok()?;
+    let command = |write| {
+        let register = core::ptr::without_provenance_mut::<u16>(PROBE_VA as usize + 4);
+        // SAFETY: the single UC alias covers the aligned command register.
+        // Using a u16 leaves the write-one-to-clear status register alone.
+        unsafe {
+            if let Some(value) = write {
+                register.write_volatile(u16::to_le(value));
+            }
+            u16::from_le(register.read_volatile())
+        }
+    };
+    let bar = |slot, write| {
+        let register = core::ptr::without_provenance_mut::<u32>(PROBE_VA as usize + 0x10 + 4 * slot);
+        // SAFETY: probe_bars only accesses the six endpoint BAR dwords.
+        unsafe {
+            if let Some(value) = write {
+                register.write_volatile(u32::to_le(value));
+            }
+            u32::from_le(register.read_volatile())
+        }
+    };
+    let bars = probe_bars(command, bar);
+    assert_eq!(crate::arch::paging::unmap(PROBE_VA), Some(function.config));
+    let bars = bars?;
+    Some([exclusion_pages(table, &bars)?, exclusion_pages(pba, &bars)?])
+}
+
 pub fn init(mcfg: Mcfg) {
     if mcfg.count == 0 {
         return;
@@ -324,6 +446,9 @@ pub fn init(mcfg: Mcfg) {
             found.truncate(start);
             complete = false;
         }
+    }
+    for function in &mut found {
+        function.msix_pages = probe_msix(function);
     }
     let xhci = found.iter().filter(|f| f.class == 0x0c0330).count();
     crate::println!(
@@ -471,7 +596,8 @@ pub fn list() {
             f.product,
             f.class,
             match f.msix {
-                Ok(Some(_)) => " MSI-X",
+                Ok(Some(_)) if f.msix_pages.is_some() => " MSI-X (BAR ranges verified)",
+                Ok(Some(_)) => " MSI-X (BAR ranges unavailable)",
                 Ok(None) => "",
                 Err(()) => " invalid PCI capability list",
             }
@@ -504,6 +630,61 @@ pub fn test_mcfg() -> bool {
     table[44..60].copy_from_slice(&entry(u64::MAX & !(BUS_BYTES - 1), 0, 0, 2));
     let overflow = parse_mcfg(&table[..60]).is_none();
     correct && truncated && physical_alias && duplicate_bus && reversed && overflow
+}
+
+#[cfg(feature = "selftest")]
+fn test_bar_probe() -> bool {
+    use core::cell::Cell;
+
+    let original = [0x8000_0004, 1, 0x9000_0000, 0x1001, 0, 0];
+    let masks = [0xffff_c004, u32::MAX, 0xffff_f000, 0, 0, 0];
+    let values = Cell::new(original);
+    let command = Cell::new(COMMAND_DECODE);
+    let changed_while_enabled = Cell::new(false);
+    let result = probe_bars(
+        |write| {
+            if let Some(value) = write {
+                command.set(value);
+            }
+            command.get()
+        },
+        |slot, write| {
+            let mut current = values.get();
+            if let Some(value) = write {
+                changed_while_enabled.set(changed_while_enabled.get() || command.get() != 0);
+                current[slot] = value;
+                values.set(current);
+            }
+            if current[slot] == u32::MAX { masks[slot] } else { current[slot] }
+        },
+    );
+    let Some(bars) = result else { return false };
+    let active = probe_bars(
+        |write| {
+            assert!(write.is_none());
+            COMMAND_MASTER | COMMAND_DECODE
+        },
+        |_, _| unreachable!(),
+    );
+    active.is_none()
+        && !changed_while_enabled.get()
+        && command.get() == COMMAND_DECODE
+        && values.get() == original
+        && bars == [
+            Some(MemoryBar { base: 0x1_8000_0000, size: 0x4000 }),
+            None,
+            Some(MemoryBar { base: 0x9000_0000, size: 0x1000 }),
+            None,
+            None,
+            None,
+        ]
+        && exclusion_pages(MsixRange { bar: 0, start: 0xff8, end: 0x1008 }, &bars)
+            == Some((0x1_8000_0000, 0x1_8000_2000))
+        && exclusion_pages(MsixRange { bar: 2, start: 0xff8, end: 0x1000 }, &bars)
+            == Some((0x9000_0000, 0x9000_1000))
+        && exclusion_pages(MsixRange { bar: 2, start: 0xff8, end: 0x1008 }, &bars).is_none()
+        && exclusion_pages(MsixRange { bar: 1, start: 0, end: 16 }, &bars).is_none()
+        && exclusion_pages(MsixRange { bar: 3, start: 0, end: 16 }, &bars).is_none()
 }
 
 #[cfg(feature = "selftest")]
@@ -616,7 +797,8 @@ pub fn test_scan() -> bool {
             }
         })
     });
-    test_msix_ranges()
+    test_bar_probe()
+        && test_msix_ranges()
         && result.is_some()
         && visited == (1 << 2 | 1 << 3)
         && found.len() == 7
@@ -631,6 +813,19 @@ pub fn test_device_grant() -> bool {
     use crate::cap::{CapError, Kind};
     use crate::process::ExitStatus;
     use crate::programs::{self, StartError};
+    // OVMF may enable bus mastering even on an unused emulated endpoint.
+    // Check that enumeration leaves such a device unprobed.
+    let balloon = FUNCTIONS.lock().iter().find(|f| f.vendor == 0x1af4 && f.product == 0x1045).copied();
+    let Some(balloon) = balloon else { return false };
+    let command = (balloon.config + mm::hhdm_offset() + 4) as usize;
+    // SAFETY: this is the aligned command register in a validated ECAM page.
+    let command = unsafe { u16::from_le(core::ptr::without_provenance::<u16>(command).read_volatile()) };
+    if !matches!(balloon.msix, Ok(Some(_)))
+        || balloon.msix_pages.is_some() != (command & COMMAND_MASTER == 0)
+        || crate::arch::paging::mapping(PROBE_VA).is_some()
+    {
+        return false;
+    }
     let Some(f) = FUNCTIONS
         .lock()
         .iter()
