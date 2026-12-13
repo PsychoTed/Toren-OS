@@ -296,6 +296,15 @@ assignment is rejected until any in-flight references to the old one are gone.
 The kernel mediates reads from its read-only ECAM mapping. The capability
 grants neither an ECAM mapping nor a configuration write operation.
 
+Before the driver ABI exposes BAR or DMA mappings, revocation must prevent
+new access and remove existing BAR mappings from the driver's address space.
+The kernel must clear the PTEs and complete the TLB shootdown before releasing
+the function. For a DMA-capable assignment, it must disable bus mastering,
+quiesce outstanding transactions, and remove DMA mappings and complete IOTLB
+invalidation where an IOMMU is active before reusing the pinned pages or
+reassigning the function. If teardown cannot be completed, the function and
+affected pages must remain unavailable for reuse (DOS-080).
+
 ## Process startup
 
 *Since 0.5 (ABI 0.6).* Programs are static ELF files that Limine loads as boot modules (`module_path`
