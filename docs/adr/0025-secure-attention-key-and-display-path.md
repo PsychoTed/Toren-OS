@@ -1,6 +1,6 @@
 # ADR-0025: Secure attention key, write-only framebuffer and a minimal input path
 
-* **Status:** Proposal
+* **Status:** Decided
 * **Type:** Security policy
 * **Supplements:** [ADR-0024](0024-window-decorations.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0020](0020-surface-contract-lifecycle-and-recovery.md)
 * **Date:** 2026-12-12
@@ -23,7 +23,7 @@ hardware, even if it looks fine in QEMU.
 * Every component that sees raw keystrokes can log them. The input path is part of the trusted
 computing base for passwords and should stay small.
 
-Everything below is design requirements. None of it exists in the prototype yet.
+The prototype implements the compositor detector and a minimal trusted placeholder. The full view and independent input guard are future work.
 
 ## Decision
 
@@ -110,6 +110,10 @@ mapping and is reviewed as usual (UNSAFE.md).
 ## Open questions
 
 * What exactly the SAK view contains, and how it looks. That belongs to the theme and GUI.md section 8.
-* Whether the SAK detector sits in the compositor or in a separate small process in front of it.
+* **Detector location (decided for now):** an isolated module inside the compositor.
+  Before 1.0, move the detector to a separate input-guard process between kernel input and
+  the compositor. It signals the supervisor so the SAK can work even if the compositor hangs,
+  crashes or is compromised. This depends on compositor restart, including an exclusive session
+  reservation and client reconnect.
 * How the SAK maps onto a future Wayland bridge and onto programs running in the Linux driver VM
 (ADR-0022): host-side detection must always come first.

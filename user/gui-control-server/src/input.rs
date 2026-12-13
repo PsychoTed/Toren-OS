@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::sak::{Detector, KeyEvent, SakEvent};
 use libtoren::Error;
 
 const INPUT_BATCH: usize = 32;
@@ -20,6 +21,7 @@ const F12_SCANCODE: u16 = 0x58;
 pub enum Update {
     Ignored,
     KeyChanged,
+    SecureAttention(SakEvent),
     Overflow,
     Resynchronized,
     #[cfg(feature = "test-trace")]
@@ -30,9 +32,15 @@ pub enum Update {
 pub struct Keyboard {
     pressed: [u64; 4],
     discarding: bool,
+    sak: Detector,
 }
 
 impl Keyboard {
+    pub fn reset_focus(&mut self) {
+        self.pressed.fill(0);
+        self.sak.reset();
+    }
+
     pub fn update(&mut self, event: &[u8; 16]) -> Update {
         let kind = event[0];
         let code = u16::from_le_bytes([event[2], event[3]]);
@@ -44,7 +52,7 @@ impl Keyboard {
             kind
         };
         if kind == KIND_OVERFLOW {
-            self.pressed.fill(0);
+            self.reset_focus();
             let first = !self.discarding;
             self.discarding = true;
             return if first {
@@ -64,6 +72,17 @@ impl Keyboard {
         if code & !(EXTENDED_KEY | SCANCODE_MASK) != 0
             || !matches!(value, KEY_RELEASED | KEY_PRESSED)
         {
+            return Update::Ignored;
+        }
+        let key = KeyEvent {
+            scancode: code as u16,
+            pressed: value == KEY_PRESSED,
+        };
+        if key.reserved() {
+            if let Some(event) = self.sak.feed(key) {
+                self.reset_focus();
+                return Update::SecureAttention(event);
+            }
             return Update::Ignored;
         }
         let index = (code & SCANCODE_MASK) + usize::from(code & EXTENDED_KEY != 0) * 128;
@@ -116,6 +135,44 @@ mod tests {
         event[2..4].copy_from_slice(&code.to_le_bytes());
         event[4..8].copy_from_slice(&value.to_le_bytes());
         event
+    }
+
+    #[test]
+    fn client_route_never_receives_secure_attention_keys() {
+        let mut keyboard = Keyboard::default();
+        let mut forwarded = 0;
+        let mut activations = 0;
+        let events = [
+            key(0x1d, KEY_PRESSED),
+            key(0x38, KEY_PRESSED),
+            key(0x153, KEY_PRESSED),
+            key(0x153, KEY_RELEASED),
+            key(0x38, KEY_RELEASED),
+            key(0x1d, KEY_RELEASED),
+            key(0x15b, KEY_PRESSED),
+            key(0x01, KEY_PRESSED),
+            key(0x01, KEY_RELEASED),
+            key(0x15b, KEY_RELEASED),
+            key(0x1e, KEY_PRESSED),
+        ];
+        drain_batch(
+            &mut keyboard,
+            |out| {
+                out[..events.len()].copy_from_slice(&events);
+                Ok(events.len())
+            },
+            |update| {
+                forwarded += usize::from(update == Update::KeyChanged);
+                activations += usize::from(matches!(update, Update::SecureAttention(_)));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(activations, 2);
+        assert_eq!(
+            forwarded, 1,
+            "only the ordinary key may reach the client route"
+        );
     }
 
     #[test]
@@ -184,17 +241,17 @@ mod tests {
     #[test]
     fn overflow_clears_keys_and_ignores_stale_presses_until_empty() {
         let mut keyboard = Keyboard::default();
-        for code in [0x1d, 0x11d] {
+        for code in [0x1e, 0x14d] {
             assert_eq!(keyboard.update(&key(code, KEY_PRESSED)), Update::KeyChanged);
         }
         let mut overflow = [0; 16];
         overflow[0] = KIND_OVERFLOW;
         assert_eq!(keyboard.update(&overflow), Update::Overflow);
         assert_eq!(keyboard.update(&overflow), Update::Ignored);
-        assert_eq!(keyboard.update(&key(0x1d, KEY_PRESSED)), Update::Ignored);
+        assert_eq!(keyboard.update(&key(0x1e, KEY_PRESSED)), Update::Ignored);
         assert!(keyboard.drained());
         assert!(!keyboard.drained());
-        for code in [0x1d, 0x11d] {
+        for code in [0x1e, 0x14d] {
             assert_eq!(keyboard.update(&key(code, KEY_RELEASED)), Update::Ignored);
             assert_eq!(keyboard.update(&key(code, KEY_PRESSED)), Update::KeyChanged);
         }

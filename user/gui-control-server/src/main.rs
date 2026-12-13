@@ -24,6 +24,9 @@ mod connections;
 #[cfg(any(target_os = "none", test))]
 mod input;
 
+#[cfg(any(target_os = "none", test))]
+mod sak;
+
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
@@ -34,6 +37,7 @@ mod target {
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
     use super::pixels::{BYTES, DAMAGE, Pixels};
+    use core::cell::Cell;
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
         debug_write, input_bind, input_read, rights, startup::Startup,
@@ -131,6 +135,8 @@ mod target {
         let mut compositor = Compositor::new(DAMAGE);
         let mut storage = [0; MAX_ENCODED];
         let mut keyboard = Keyboard::default();
+        let trusted = Cell::new(false);
+        let displays = pixels.displays;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(connection) = connection {
                 connection
@@ -168,16 +174,23 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
-                    let more =
-                        drain_input(handle, &mut keyboard).map_err(|_| input_failure(handle))?;
+                    let more = drain_input(handle, &mut keyboard, displays, &trusted)
+                        .map_err(|_| input_failure(handle))?;
                     // Carry work into the next pass even with no new kernel events.
                     if more {
                         notification.signal(INPUT_READY)?;
                     }
                 }
-                Ok(bits & !INPUT_READY)
+                Ok(if trusted.get() {
+                    0
+                } else {
+                    bits & !INPUT_READY
+                })
             },
             |connection, compositor| {
+                if trusted.get() {
+                    return Ok(ConnectionStatus::Idle);
+                }
                 receive(connection, compositor, &mut storage, pixels).map_err(SessionError::from)
             },
             |connection, compositor| {
@@ -258,7 +271,12 @@ mod target {
         SessionError::Input
     }
 
-    fn drain_input(input: Handle, keyboard: &mut Keyboard) -> Result<bool, Error> {
+    fn drain_input(
+        input: Handle,
+        keyboard: &mut Keyboard,
+        displays: &[Display],
+        trusted: &Cell<bool>,
+    ) -> Result<bool, Error> {
         drain_batch(
             keyboard,
             |events| input_read(input, events),
@@ -266,6 +284,16 @@ mod target {
                 match update {
                     Update::Overflow => {
                         let _ = debug_write("gui-control-server: input overflow; keys released\n");
+                        return Err(Error::InvalidArgument);
+                    }
+                    Update::SecureAttention(_) => {
+                        if !trusted.replace(true) {
+                            for display in displays {
+                                display.present_secure_attention();
+                            }
+                            #[cfg(feature = "test-trace")]
+                            let _ = debug_write("gui-control-server: secure attention shown\n");
+                        }
                     }
                     Update::Resynchronized => {
                         #[cfg(feature = "test-trace")]
