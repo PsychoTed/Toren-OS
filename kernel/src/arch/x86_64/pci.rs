@@ -1034,6 +1034,7 @@ enum Quarantine {
     BarRestore,
     Retirement,
     PcieDrain,
+    DmaRetained,
 }
 
 impl Quarantine {
@@ -1042,6 +1043,7 @@ impl Quarantine {
             Self::BarRestore => " unusable (PCI BAR restore failed)",
             Self::Retirement => " unusable (xHCI retirement failed)",
             Self::PcieDrain => " unusable (PCIe transaction drain failed)",
+            Self::DmaRetained => " unusable (DMA reset not verified)",
         }
     }
 }
@@ -1163,7 +1165,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                         let quarantine = result.err().map(|error| {
                             log_drain_error(&function, format_args!("{:?}", error))
                         });
-                        finish_retire(table, root, function.config, quarantine);
+                        finish_retire(table, root, &function, quarantine);
                     }).is_ok() {
                         return true;
                     }
@@ -1172,9 +1174,9 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                 Err(error) => Some(log_drain_error(&function, format_args!("{:?}", error))),
             }
         };
-        finish_retire(table, root, function.config, quarantine);
+        finish_retire(table, root, &function, quarantine);
     } else {
-        let _ = table.close(root);
+        finish_retire(table, root, &function, None);
     }
     true
 }
@@ -1213,9 +1215,18 @@ fn log_drain_error(function: &Function, detail: core::fmt::Arguments<'_>) -> Qua
     Quarantine::PcieDrain
 }
 
-fn finish_retire(table: &crate::cap::Table, root: u32, config: u64, quarantine: Option<Quarantine>) {
+fn finish_retire(table: &Table, root: u32, function: &Function, mut quarantine: Option<Quarantine>) {
+    let address = (function.segment, function.bus, function.device, function.function);
+    let reason = match quarantine {
+        Some(Quarantine::PcieDrain) => "PCIe transaction drain failed",
+        Some(Quarantine::Retirement) => "device quiescence not verified",
+        _ => "DMA reset and invalidation not verified",
+    };
+    if super::pci_dma::retire(address, reason) && quarantine.is_none() {
+        quarantine = Some(Quarantine::DmaRetained);
+    }
     if let Some(reason) = quarantine {
-        if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == config) {
+        if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
             entry.quarantine = Some(reason);
         }
     }
@@ -1363,6 +1374,20 @@ fn test_retirement_quarantine(address: (u16, u8, u8, u8)) -> bool {
     let Ok((device, _, root)) = assign(address) else { return false };
     // Inject unavailable controller registers after handoff. This tests
     // retirement failure without enabling DMA or writing device registers.
+    use crate::mm::frame::{page_state, PageState};
+    use alloc::sync::Arc;
+    use super::pci_dma::{allocate, for_each_orphan, orphan_pages};
+
+    let charge = Arc::new(AtomicU64::new(0));
+    let before = orphan_pages();
+    let prepared = allocate(address, 0, false, &charge, 3);
+    let exposed = allocate(address, 1, true, &charge, 3);
+    let (Some(prepared), Some(exposed)) = (prepared, exposed) else {
+        cancel_assignment(&device, root);
+        return false;
+    };
+    let charged = charge.load(Ordering::Acquire) == 3;
+    let quota_denied = allocate(address, 0, false, &charge, 3).is_none();
     let bar = FUNCTIONS.lock()[device.index].bars[0].take();
     cancel_assignment(&device, root);
     let quarantined = {
@@ -1374,7 +1399,23 @@ fn test_retirement_quarantine(address: (u16, u8, u8, u8)) -> bool {
         })
     };
     drop(device);
+    let mut attributed = 0;
+    for_each_orphan(|bdf, pages, reason| {
+        if bdf == address && reason == "device quiescence not verified" {
+            attributed += pages;
+        }
+    });
+    let pinned = page_state(exposed) == PageState::Allocated
+        && page_state(exposed + PAGE_SIZE) == PageState::Allocated;
+    let released = page_state(prepared) == PageState::Free;
+    let uncharged = charge.load(Ordering::Acquire) == 0;
+    let transferred = orphan_pages() == before + 2 && attributed == 2;
+    crate::println!(
+        "TEST: pci_dma quota={} charged={} released={} pinned={} uncharged={} transferred={}",
+        quota_denied, charged, released, pinned, uncharged, transferred
+    );
     quarantined && matches!(claim(address), Err(ClaimError::Unusable))
+        && quota_denied && charged && released && pinned && uncharged && transferred
 }
 
 /// Print the snapshot without touching configuration space.

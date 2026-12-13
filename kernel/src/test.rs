@@ -218,6 +218,10 @@ pub fn run() -> ! {
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
     if case == CASE_PCI_DEVICE {
         let ok = arch::pci::test_device_grant();
+        if ok {
+            crate::shell::execute("ps --json");
+            crate::shell::execute("security --json");
+        }
         line(format_args!("pci_device {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }

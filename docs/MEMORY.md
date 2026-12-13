@@ -356,7 +356,9 @@ chooses pool. Open question: how is "preferably" (requirement vs. preference) ex
 
 ## DMA buffers: ownership and lifecycle (ahead of user-mode drivers)
 
-DMA buffers and IOMMU mappings are planned. The xHCI retirement path
+DMA backing and orphan accounting are exercised by kernel self-tests.
+Driver allocation, device-visible addresses and IOMMU mappings are planned.
+The xHCI retirement path
 already removes userspace MMIO, verifies controller halt, and disables
 bus mastering before releasing an assignment (see ROADMAP). For PCIe
 xHCI functions it also checks Transactions Pending. If transactions are
@@ -391,11 +393,11 @@ device domain.
 - **No shared pages:** a buffer occupies whole pages. A device granted access to a page sees everything
   on it, so other data must not reside on the same page.
 - **Crashed driver:** the device may still have I/O in flight. The kernel disables the device's
-  bus master function as part of stopping the device. **Planned with DMA
-  buffers:** on process exit, the kernel will transfer the charge for any
-  pages still pinned to the system's `orphaned DMA` account. The `ps` command
-  will show its page count, and `security` will show the count, PCI function
-  and reason. This accounting and both command outputs are pending.
+  bus master function as part of stopping the device. At assignment retirement,
+  the kernel releases unpublished buffers and transfers potentially exposed
+  pages to the system's `orphaned DMA` account. The x86 `ps` command reports
+  the page count, and `security` reports the PCI function, page count and
+  reason. The transfer requires no additional allocation.
   Keep each allocation owned by the kernel until completion is verified.
   A missing PCIe capability is not evidence that DMA has drained. If
   completion cannot be verified, the associated pages are never returned
