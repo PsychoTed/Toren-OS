@@ -161,6 +161,10 @@ passes (resolution one timer tick, never early). A thread blocked in IPC leaves 
 ends its process. Messages are copied through the kernel (no kernel queue beyond the blocked caller:
 [ADR-0023](adr/0023-capabilities-and-ipc-implementation.md)).
 
+For IPC, the declared data range must fit in user space before the operation starts.
+Its length is `max(len, capacity)` for `ipc_call`, `capacity` for `ipc_recv`,
+and `len` for `ipc_reply`. A zero-length range needs no data pointer.
+
 | No. | Name | Arguments → value |
 |---|---|---|
 | 18 | `notify_create` | → handle to a new notification with `SEND`, `RECEIVE` and `REVOKE`, `TRANSFERABLE` |
@@ -216,6 +220,8 @@ screen. A kernel panic draws over the program regardless.
 | No. | Name | Arguments → value |
 |---|---|---|
 | 23 | `display_info` | `handle` (the screen, needs `READ`), `buf`, `len` (at least 24, else `INVALID_ARGUMENT`) → 24, the bytes written: `width` u32, `height` u32, `pitch` u32 (bytes per row), `bpp` u8 (24 or 32), then shift and size in bits of red, green and blue (u8 each), 5 bytes 0. Any other object, a memory object included: `CAP_DENIED` |
+
+The full declared `display_info` buffer range must fit in user space. The call writes 24 bytes.
 
 The program maps the screen with `mem_map_object(display, addr, MAP_WRITE, 0, 0)`; the page count
 covers `pitch × height` bytes. Pixel `(x, y)` is at `addr + y × pitch + x × bpp / 8`.

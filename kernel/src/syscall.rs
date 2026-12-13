@@ -109,10 +109,15 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
     }
 }
 
+/// Validate the bounds of a user buffer before allocating or starting the operation.
+fn user_buffer(addr: u64, len: u64) -> bool {
+    len == 0 || crate::mm::addrspace::user_range_end(addr, len).is_some()
+}
+
 /// `debug_write(ptr, len)`: skriv UTF-8-text till konsolen. Tillfälligt
 /// (docs/ABI.md): försvinner när konsolen blir en tjänst. Värde: antal byte.
 fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
-    if len as usize > DEBUG_WRITE_MAX || len > DEBUG_WRITE_MAX as u64 {
+    if len > DEBUG_WRITE_MAX as u64 || !user_buffer(ptr, len) {
         return (INVALID_ARGUMENT, 0);
     }
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
@@ -282,8 +287,10 @@ fn write_back(space: &crate::mm::addrspace::AddressSpace, at: u64, d: &MsgDesc, 
     b[24..28].copy_from_slice(&(count as u32).to_le_bytes());
     b[28..32].copy_from_slice(&reply_capacity.to_le_bytes());
     // `len` at 8; `capacity` (12..16) is left as the program wrote it.
-    space.copy_to_user(at + 8, &b[0..4]).map_err(|_| INVALID_ARGUMENT)?;
-    space.copy_to_user(at + 16, &b[8..32]).map_err(|_| INVALID_ARGUMENT)
+    let len_at = at.checked_add(8).ok_or(INVALID_ARGUMENT)?;
+    let caps_at = at.checked_add(16).ok_or(INVALID_ARGUMENT)?;
+    space.copy_to_user(len_at, &b[0..4]).map_err(|_| INVALID_ARGUMENT)?;
+    space.copy_to_user(caps_at, &b[8..32]).map_err(|_| INVALID_ARGUMENT)
 }
 
 /// The data `d` points at, copied into a fallibly allocated buffer.
@@ -307,6 +314,14 @@ fn ipc(nr: u64, args: [u64; 6]) -> (u64, u64) {
     let killed = || p.status().is_some();
     let r = (|| -> Result<u64, u64> {
         let d = read_desc(space, args[1])?;
+        let buffer_len = match nr {
+            SYS_IPC_CALL => d.len.max(d.capacity),
+            SYS_IPC_RECV => d.capacity,
+            _ => d.len,
+        };
+        if !user_buffer(d.data, u64::from(buffer_len)) {
+            return Err(INVALID_ARGUMENT);
+        }
         match nr {
             SYS_IPC_CALL => {
                 let h = handle_arg(args[0]).map_err(ipc::cap_code)?;
@@ -351,9 +366,7 @@ fn user_pages(addr: u64, len: u64, max_pages: u64) -> Option<(u64, u64)> {
         return None;
     }
     let pages = len / PAGE_SIZE;
-    let end = addr.checked_add(len)?;
-    (pages <= max_pages && addr >= crate::mm::addrspace::USER_MIN && end <= crate::arch::paging::USER_END)
-        .then_some((addr, pages))
+    (pages <= max_pages && user_buffer(addr, len)).then_some((addr, pages))
 }
 
 /// `mem_map(addr, len, flags)`: nollställt minne på en fast, sidjusterad
@@ -476,7 +489,7 @@ fn mem_map_object(handle: u64, addr: u64, flags: u64, notify: u64, bits: u64) ->
 fn display_info(handle: u64, buf: u64, len: u64) -> (u64, u64) {
     use crate::cap::{Object, rights};
     use crate::display::INFO_SIZE;
-    if len < INFO_SIZE as u64 {
+    if len < INFO_SIZE as u64 || !user_buffer(buf, len) {
         return (INVALID_ARGUMENT, 0);
     }
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
