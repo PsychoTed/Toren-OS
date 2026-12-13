@@ -326,3 +326,20 @@ boot chain, CPU bugs and microcode, closed firmware in GPU/Wi-Fi/SSD/Intel ME/AM
 lab attacks, and a user who gives away their recovery key. See
 [THREAT\_MODEL.md](THREAT_MODEL.md).
 
+
+
+## x86-64 speculation barriers
+
+Each CPU checks its own CPUID features during initialization. On Intel CPUs
+that advertise IBRS/IBPB and AMD CPUs that advertise IBPB, the scheduler
+issues IBPB before entering a different user address space. A kernel or idle
+thread leaves the last user domain recorded. Threads sharing an address space
+do not cause a barrier.
+
+Intel CPUs use memory-operand VERW before the first entry to user mode,
+before SYSRET, and before returning from an IRQ to user mode. The selection
+uses MD_CLEAR and the MDS_NO, TAA_NO and TSX_CTRL capability bits. The
+TAA-only path needs active TSX and the architectural TSX control capability.
+AMD does not use this Intel MDS/TAA mechanism. Selection depends on the CPU
+and microcode exposing their mitigation features. This does not cover
+simultaneous sibling-thread attacks, retpoline or CET.

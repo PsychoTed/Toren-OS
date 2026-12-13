@@ -40,12 +40,16 @@ pub struct PerCpu {
     pub kernel_rsp: AtomicU64,
     /// Användarens `rsp` under systemanropets första instruktioner (`gs:[16]`).
     pub user_rsp: AtomicU64,
+    clear_user_buffers: AtomicBool,
+    ibpb: AtomicBool,
+    last_user: AtomicU64,
     pub irqs: [AtomicU64; IRQ_KINDS.len()],
 }
 
 /// Fältens platser, som systemanropets ingång (`user.rs`) läser via `gs`.
 pub const PERCPU_KERNEL_RSP: usize = 8;
 pub const PERCPU_USER_RSP: usize = 16;
+pub(crate) const PERCPU_CLEAR_USER_BUFFERS: usize = core::mem::offset_of!(PerCpu, clear_user_buffers);
 const _: () = assert!(core::mem::offset_of!(PerCpu, index) == 0);
 const _: () = assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == PERCPU_KERNEL_RSP);
 const _: () = assert!(core::mem::offset_of!(PerCpu, user_rsp) == PERCPU_USER_RSP);
@@ -57,6 +61,9 @@ impl PerCpu {
             online: AtomicBool::new(false),
             kernel_rsp: AtomicU64::new(0),
             user_rsp: AtomicU64::new(0),
+            clear_user_buffers: AtomicBool::new(false),
+            ibpb: AtomicBool::new(false),
+            last_user: AtomicU64::new(0),
             irqs: [const { AtomicU64::new(0) }; IRQ_KINDS.len()],
         }
     }
@@ -112,6 +119,37 @@ pub fn cpu_index() -> usize {
 
 pub fn this_cpu() -> &'static PerCpu {
     &PERCPU[cpu_index()]
+}
+
+pub(crate) fn init_user_speculation() {
+    let (ibpb, clear) = cpu::user_speculation_policy();
+    let local = this_cpu();
+    local.ibpb.store(ibpb, Ordering::Relaxed);
+    local.clear_user_buffers.store(clear, Ordering::Relaxed);
+}
+
+const fn user_domain_changed(previous: u64, next: u64) -> bool {
+    previous != 0 && previous != next
+}
+
+#[cfg(feature = "selftest")]
+const _: () = {
+    assert!(!user_domain_changed(0, 1));
+    assert!(!user_domain_changed(1, 1));
+    assert!(user_domain_changed(1, 2));
+};
+
+/// Called by the scheduler with interrupts off. An intervening kernel or idle
+/// thread leaves the last user domain recorded on this CPU.
+pub(crate) fn switch_user_domain(pid: u64) {
+    let local = this_cpu();
+    if local.ibpb.load(Ordering::Relaxed) {
+        let previous = local.last_user.load(Ordering::Relaxed);
+        if user_domain_changed(previous, pid) {
+            cpu::ibpb();
+        }
+        local.last_user.store(pid, Ordering::Relaxed);
+    }
 }
 
 pub fn count_irq(kind: usize) {

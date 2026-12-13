@@ -84,7 +84,10 @@ global_asm!(
     // Från och med här är rsp användarens; ett NMI eller #MC hamnar på sin
     // egen IST-stack (gdt), och undantagsstubben ser användarens GS-bas.
     "mov rsp, [rsp + 24]",
-    "swapgs",
+    "cmp byte ptr gs:[{clear_buffers}], 0",
+    "je 5f",
+    "verw word ptr [rip + {verw_selector}]",
+    "5: swapgs",
     "sysretq",
     "",
     // Första hoppet till användarläge. rdi = ingång, rsi = stack, rdx =
@@ -103,8 +106,13 @@ global_asm!(
     "xor esi, esi", "xor ebp, ebp",
     "xor r8d, r8d", "xor r9d, r9d", "xor r10d, r10d", "xor r11d, r11d",
     "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d",
-    "swapgs",
+    "cmp byte ptr gs:[{clear_buffers}], 0",
+    "je 6f",
+    "verw word ptr [rip + {verw_selector}]",
+    "6: swapgs",
     "iretq",
+    clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
+    verw_selector = sym super::cpu::VERW_SELECTOR,
     user_rsp = const PERCPU_USER_RSP,
     kernel_rsp = const PERCPU_KERNEL_RSP,
     user_ds = const USER_DS as u64,
@@ -122,6 +130,7 @@ unsafe extern "C" {
 /// Systemanropen på den här kärnan: MSR:erna för `syscall`, och användarens
 /// GS-bas (0). Anropas en gång per kärna, efter GDT:n.
 pub fn init_cpu() {
+    super::smp::init_user_speculation();
     // STAR: kärnans CS (och SS = CS + 8) för `syscall`; för `sysret` i
     // 64-bitarsläge CS = bas + 16 och SS = bas + 8, med RPL 3.
     let sysret_base = (USER_CS32 & !3) as u64;
