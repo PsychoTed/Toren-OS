@@ -12,6 +12,7 @@ const RESET_CHANGE: u32 = 1 << 21;
 const WARM_RESET_CHANGE: u32 = 1 << 19;
 const DEBOUNCE_NS: u64 = 100_000_000;
 const RESET_TIMEOUT_NS: u64 = 200_000_000;
+const RESET_RECOVERY_NS: u64 = 10_000_000;
 const PORT_RW_STATE: u32 = (0xf << 5) | PORT_POWER | (3 << 14) | (7 << 25);
 const SUPPORTED_PROTOCOL: u32 = 2;
 const USB_PROTOCOL_NAME: u32 = u32::from_le_bytes(*b"USB ");
@@ -29,6 +30,24 @@ pub fn acknowledge(status: u32) -> Option<u32> {
     (status & CHANGE_FLAGS != 0).then_some(status & (PORT_RW_STATE | CHANGE_FLAGS))
 }
 
+/// Read back after acknowledgement to collect changes raised meanwhile.
+pub fn drain_status(mut access: impl FnMut(Option<u32>) -> u32) -> Result<u32, &'static str> {
+    let mut changes = 0;
+    for _ in 0..32 {
+        let status = access(None);
+        if status == u32::MAX {
+            return Err("root port status unavailable");
+        }
+        if let Some(write) = acknowledge(status) {
+            changes |= status & CHANGE_FLAGS;
+            access(Some(write));
+        } else {
+            return Ok(status | changes);
+        }
+    }
+    Err("root port changes did not settle")
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     None,
@@ -44,6 +63,7 @@ pub enum PortState {
     Debounce(u64),
     Link(u64),
     Reset { deadline: u64, warm: bool },
+    Recover(u64),
     Ready,
     Failed,
 }
@@ -51,7 +71,10 @@ pub enum PortState {
 impl PortState {
     pub fn deadline(self) -> Option<u64> {
         match self {
-            Self::Debounce(at) | Self::Link(at) | Self::Reset { deadline: at, .. } => Some(at),
+            Self::Debounce(at)
+            | Self::Link(at)
+            | Self::Reset { deadline: at, .. }
+            | Self::Recover(at) => Some(at),
             _ => None,
         }
     }
@@ -78,6 +101,18 @@ impl PortState {
             }
             Self::Debounce(at) if now >= at => false,
             Self::Link(at) if now >= at => true,
+            Self::Recover(at) if now >= at => {
+                *self = if link_ready {
+                    Self::Ready
+                } else {
+                    Self::Failed
+                };
+                return if link_ready {
+                    Action::None
+                } else {
+                    Action::Timeout
+                };
+            }
             Self::Reset { deadline, warm } => {
                 let (strobe, change) = if warm {
                     (WARM_RESET, WARM_RESET_CHANGE)
@@ -85,7 +120,7 @@ impl PortState {
                     (RESET, RESET_CHANGE)
                 };
                 if event && link_ready && status & (strobe | change) == change {
-                    *self = Self::Ready;
+                    *self = Self::Recover(now.saturating_add(RESET_RECOVERY_NS));
                     return Action::ResetComplete;
                 }
                 if now >= deadline {
@@ -185,6 +220,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_port_changes_raised_during_acknowledgement() {
+        let mut status = PORT_POWER | CONNECTED | RESET_CHANGE;
+        let mut writes = 0;
+        let drained = drain_status(|write| {
+            if let Some(write) = write {
+                status &= !(write & CHANGE_FLAGS);
+                writes += 1;
+                if writes == 1 {
+                    status = PORT_POWER | CONNECTION_CHANGE;
+                }
+            }
+            status
+        });
+        assert_eq!(writes, 2);
+        assert_eq!(drained, Ok(PORT_POWER | RESET_CHANGE | CONNECTION_CHANGE));
+        assert!(drain_status(|_| CONNECTION_CHANGE).is_err());
+    }
+
+    #[test]
     fn usb2_debounces_and_requires_reset_event() {
         let mut state = PortState::Detached;
         let connected = CONNECTED | PORT_POWER;
@@ -217,7 +271,19 @@ mod tests {
             state.observe(2, complete, reset + 2, true),
             Action::ResetComplete
         );
-        assert_eq!(state.observe(2, 0, reset + 3, true), Action::None);
+        let ready_at = reset + 2 + RESET_RECOVERY_NS;
+        assert_eq!(state.deadline(), Some(ready_at));
+        assert_eq!(
+            state.observe(2, connected | ENABLED, ready_at - 1, false),
+            Action::None
+        );
+        assert!(matches!(state, PortState::Recover(_)));
+        assert_eq!(
+            state.observe(2, connected | ENABLED, ready_at, false),
+            Action::None
+        );
+        assert!(matches!(state, PortState::Ready));
+        assert_eq!(state.observe(2, 0, ready_at + 1, true), Action::None);
         assert!(matches!(state, PortState::Detached));
     }
 

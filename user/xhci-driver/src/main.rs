@@ -20,7 +20,7 @@ mod target {
     };
     use crate::ports::{
         Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
-        acknowledge, power_write, protocols,
+        drain_status, power_write, protocols,
     };
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
@@ -324,7 +324,14 @@ mod target {
         let result = (|| {
             wait_halted(&regs, op, false)?;
             for _ in 0..PROBE_COMMANDS {
-                rings.issue(&interrupts, &ports, doorbell, 0, NO_OP_COMMAND << 10)?;
+                rings.issue(
+                    &interrupts,
+                    &mut ports,
+                    doorbell,
+                    0,
+                    NO_OP_COMMAND << 10,
+                    None,
+                )?;
             }
             if !rings.command.wrapped || !rings.event.wrapped {
                 return Err("ring wrap was not observed");
@@ -358,6 +365,7 @@ mod target {
         start: u64,
         count: u64,
         protocols: [Protocol; MAX_PORTS],
+        states: [PortState; MAX_PORTS],
     }
 
     impl RootPorts {
@@ -366,6 +374,7 @@ mod target {
                 start: op + PORT_REGISTERS,
                 count: count as u64,
                 protocols: [Protocol::UNKNOWN; MAX_PORTS],
+                states: [PortState::Detached; MAX_PORTS],
             }
         }
 
@@ -419,32 +428,26 @@ mod target {
             Ok(())
         }
 
-        fn sample(&self, regs: &Registers, port: usize) -> Result<u32, &'static str> {
+        fn advance(
+            &mut self,
+            regs: &Registers,
+            port: usize,
+            event: bool,
+        ) -> Result<u32, &'static str> {
             if port == 0 || port as u64 > self.count {
                 return Err("invalid port status change event");
             }
             let offset = self.start + (port as u64 - 1) * PORT_STRIDE;
-            let status = regs.read(offset);
-            if status == u32::MAX {
-                return Err("root port status unavailable");
-            }
-            if let Some(value) = acknowledge(status) {
-                regs.write(offset, value);
-            }
-            Ok(status)
-        }
-
-        fn advance(
-            &self,
-            regs: &Registers,
-            port: usize,
-            state: &mut PortState,
-            event: bool,
-        ) -> Result<(), &'static str> {
-            let status = self.sample(regs, port)?;
+            let status = drain_status(|write| match write {
+                Some(value) => {
+                    regs.write(offset, value);
+                    0
+                }
+                None => regs.read(offset),
+            })?;
             let now = clock_get().map_err(|_| "clock")?;
             let major = self.protocols[port - 1].major;
-            match state.observe(major, status, now, event) {
+            match self.states[port - 1].observe(major, status, now, event) {
                 Action::None => {}
                 Action::Reset(value) => {
                     regs.write(self.start + (port as u64 - 1) * PORT_STRIDE, value)
@@ -459,19 +462,18 @@ mod target {
                     "xhci-driver: root port {port} USB {major} reset timed out\n"
                 )),
             }
-            Ok(())
+            Ok(status)
         }
 
         fn discover(
-            &self,
+            &mut self,
             io: &EventRegisters<'_>,
             rings: &mut Rings,
             endpoint: &Endpoint0,
         ) -> Result<(), &'static str> {
-            let mut states = [PortState::Detached; MAX_PORTS];
-            let states = &mut states[..self.count as usize];
-            for (index, state) in states.iter_mut().enumerate() {
-                self.advance(io.regs, index + 1, state, false)?;
+            let count = self.count as usize;
+            for port in 1..=count {
+                self.advance(io.regs, port, false)?;
             }
             debug_write("xhci-driver: root port observation started\n")
                 .map_err(|_| "root port log failed")?;
@@ -487,35 +489,28 @@ mod target {
                     break;
                 }
                 let mut next = end;
-                for (index, state) in states.iter_mut().enumerate() {
-                    if state.deadline().is_some_and(|at| now >= at) {
-                        self.advance(io.regs, index + 1, state, false)?;
+                for port in 1..=count {
+                    if self.states[port - 1].deadline().is_some_and(|at| now >= at) {
+                        self.advance(io.regs, port, false)?;
                     }
-                    if let Some(at) = state.deadline() {
+                    if let Some(at) = self.states[port - 1].deadline() {
                         next = next.min(at);
                     }
                 }
                 if let Some(event) = rings.next_event(io, next)? {
-                    let port = event.port()?;
-                    let state = states
-                        .get_mut(port.wrapping_sub(1))
-                        .ok_or("invalid root port event")?;
-                    self.advance(io.regs, port, state, true)?;
+                    self.advance(io.regs, event.port()?, true)?;
                 }
             }
 
-            for ((port, offset), state) in self.addresses().zip(states) {
-                let status = io.regs.read(offset);
-                if status == u32::MAX {
-                    return Err("root port status unavailable");
-                }
-                if matches!(state, PortState::Ready) && status & CONNECTED != 0 {
+            for port in 1..=count {
+                let status = self.advance(io.regs, port, false)?;
+                if matches!(self.states[port - 1], PortState::Ready) && status & CONNECTED != 0 {
                     let speed = (status >> 10) & 0x0f;
-                    let major = self.protocols[port as usize - 1].major;
+                    let major = self.protocols[port - 1].major;
                     report(format_args!(
                         "xhci-driver: root port {port} connected usb_major={major} speed_id={speed}\n"
                     ));
-                    endpoint.enumerate(io, rings, self, port, speed)?;
+                    endpoint.enumerate(io, rings, self, port as u64, speed)?;
                 }
             }
             debug_write("xhci-driver: root port scan complete\n")
@@ -591,10 +586,11 @@ mod target {
         fn issue(
             &mut self,
             io: &EventRegisters<'_>,
-            ports: &RootPorts,
+            ports: &mut RootPorts,
             doorbell: u64,
             parameter: u64,
             control: u32,
+            retiring_ep0: Option<u64>,
         ) -> Result<u32, &'static str> {
             let offset = COMMAND_RING + self.command.index * TRB_SIZE;
             if self.command.index + 1 == COMMAND_SLOTS {
@@ -612,7 +608,7 @@ mod target {
             fence(Ordering::SeqCst);
             io.regs.write(doorbell, 0);
             self.command.advance(COMMAND_SLOTS);
-            self.complete(io, ports, self.dma + offset)
+            self.complete(io, ports, self.dma + offset, retiring_ep0)
         }
 
         fn next_event(
@@ -669,8 +665,9 @@ mod target {
         fn complete(
             &mut self,
             io: &EventRegisters<'_>,
-            ports: &RootPorts,
+            ports: &mut RootPorts,
             command: u64,
+            retiring_ep0: Option<u64>,
         ) -> Result<u32, &'static str> {
             let end = deadline()?;
             while clock_get().map_err(|_| "clock")? < end {
@@ -687,7 +684,15 @@ mod target {
                     ));
                     return Err("unexpected xHCI completion");
                 }
-                ports.sample(io.regs, event.port()?)?;
+                if retiring_ep0.is_some_and(|first| endpoint0::is_retiring_transfer(&event, first))
+                {
+                    report(format_args!(
+                        "xhci-driver: drained late EP0 transfer during Disable Slot, code={}\n",
+                        event.code
+                    ));
+                    continue;
+                }
+                ports.advance(io.regs, event.port()?, true)?;
             }
             Err("MSI command completion timed out")
         }

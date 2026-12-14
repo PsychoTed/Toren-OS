@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::{
-    DCBAA, EventRegisters, PAGE, Rings, RootPorts, SUCCESS, TRB_SIZE, deadline, dma_read,
+    DCBAA, Event, EventRegisters, PAGE, Rings, RootPorts, SUCCESS, TRB_SIZE, deadline, dma_read,
     dma_write, dma_write_pair, report,
 };
 use crate::descriptor::{DEVICE_DESCRIPTOR_SIZE, device_ids, ep0_max_packet};
+use crate::ports::PortState;
 use core::sync::atomic::{Ordering, fence};
 
 pub(super) const DMA_OFFSET: u64 = 0x40_0000;
@@ -30,6 +31,14 @@ const ISP: u32 = 1 << 2;
 const IN: u32 = 1 << 16;
 const EP0: u32 = 1;
 
+pub(super) fn is_retiring_transfer(event: &Event, first: u64) -> bool {
+    event.kind == TRANSFER_EVENT
+        && event.slot == 1
+        && event.endpoint == EP0
+        && (first..first + 6 * TRB_SIZE).contains(&event.pointer)
+        && event.pointer.is_multiple_of(TRB_SIZE)
+}
+
 pub(super) struct Endpoint0 {
     pub dma: u64,
     pub doorbell: u64,
@@ -41,18 +50,24 @@ impl Endpoint0 {
         &self,
         io: &EventRegisters<'_>,
         rings: &mut Rings,
-        ports: &RootPorts,
+        ports: &mut RootPorts,
         port: u64,
         speed: u32,
     ) -> Result<(), &'static str> {
         let protocol = ports.protocols[port as usize - 1];
-        let initial = ep0_max_packet(protocol.major, speed, None).ok_or("unsupported EP0 speed")?;
+        let Some(initial) = ep0_max_packet(protocol.major, speed, None) else {
+            report(format_args!(
+                "xhci-driver: root port {port} skipped: unsupported EP0 speed\n"
+            ));
+            return Ok(());
+        };
         let slot = rings.issue(
             io,
             ports,
             self.doorbell,
             0,
             (ENABLE_SLOT << 10) | (u32::from(protocol.slot_type) << 16),
+            None,
         )?;
         // CONFIG.MaxSlotsEn is one. No other output context is installed.
         if slot != 1 {
@@ -75,12 +90,19 @@ impl Endpoint0 {
         dma_write(endpoint + 16, 8); // Average TRB length.
 
         let result = (|| {
+            let status = ports.advance(io.regs, port as usize, false)?;
+            if !matches!(ports.states[port as usize - 1], PortState::Ready)
+                || (status >> 10) & 0x0f != speed
+            {
+                return Err("device changed before addressing");
+            }
             if rings.issue(
                 io,
                 ports,
                 self.doorbell,
                 self.dma + INPUT,
                 (ADDRESS_DEVICE << 10) | (slot << 24),
+                None,
             )? != slot
             {
                 return Err("address completion for wrong slot");
@@ -100,6 +122,7 @@ impl Endpoint0 {
                     self.doorbell,
                     self.dma + INPUT,
                     (EVALUATE_CONTEXT << 10) | (slot << 24),
+                    None,
                 )? != slot
                 {
                     return Err("evaluate completion for wrong slot");
@@ -116,6 +139,12 @@ impl Endpoint0 {
             Ok(())
         })();
 
+        if let Err(error) = result {
+            report(format_args!(
+                "xhci-driver: root port {port} enumeration failed: {error}\n"
+            ));
+        }
+
         // Even a failed control transfer can leave an addressed device and
         // live DMA pointers. Disable the slot before clearing or reusing it.
         if rings.issue(
@@ -124,19 +153,20 @@ impl Endpoint0 {
             self.doorbell,
             0,
             (DISABLE_SLOT << 10) | (slot << 24),
+            Some(self.dma + TRANSFER_RING),
         )? != slot
         {
             return Err("disable completion for wrong slot");
         }
         dma_write_pair(DCBAA + 8, 0);
-        result
+        Ok(())
     }
 
     fn read_descriptor(
         &self,
         io: &EventRegisters<'_>,
         rings: &mut Rings,
-        ports: &RootPorts,
+        ports: &mut RootPorts,
         transfer: u64,
         length: usize,
     ) -> Result<[u8; DEVICE_DESCRIPTOR_SIZE], &'static str> {
@@ -169,7 +199,7 @@ impl Endpoint0 {
                 break;
             };
             if event.kind != TRANSFER_EVENT {
-                ports.sample(io.regs, event.port()?)?;
+                ports.advance(io.regs, event.port()?, true)?;
                 continue;
             }
             if event.slot != 1
