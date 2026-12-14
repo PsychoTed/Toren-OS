@@ -427,6 +427,16 @@ while read -r name _; do
     if [ "$verdict" != OK ]; then
         fail=1
         { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
+        case "$name" in
+            xhci-driver*)
+                echo "      -- xHCI driver serial output --"
+                grep -a '^xhci-driver:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                if [ -s "$OUT/$name.input" ]; then
+                    echo "      -- xHCI input fixture --"
+                    sed 's/^/      /' "$OUT/$name.input"
+                fi
+                ;;
+        esac
         # No test line at all (e.g. triple fault: QEMU code 0 with -no-reboot):
         # show the end of the serial console and QEMU's own log (resets with
         # register dump, guest errors), so the failure can be understood

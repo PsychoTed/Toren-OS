@@ -2676,7 +2676,11 @@ pub fn test_xhci_driver(wrap: bool) -> bool {
     let orphans = super::pci_dma::orphan_pages();
     let args = if wrap { "ep0-wrap-probe" } else { "hid-probe" };
     let Ok(driver) = programs::start_pci_module(module, address, args) else { return false };
-    let completed = driver.wait(8_000) == Some(ExitStatus::Exited(0));
+    let status = driver.wait(8_000);
+    let completed = status == Some(ExitStatus::Exited(0));
+    if !completed {
+        crate::println!("TEST: xhci_driver exit={status:?}");
+    }
     let deadline = crate::sched::deadline_after_ms(3_000);
     let retired = loop {
         match claim(address) {

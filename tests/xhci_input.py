@@ -25,8 +25,14 @@ def main():
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
-        connection.sendall(b"mouse_move 5 -3\n")
-        wait_for_marker(log, b"mouse recovery wait injected")
+        # Wait for the guest acknowledgement. The first move can be lost
+        # while QEMU is switching to the USB mouse as its input handler.
+        deadline = time.monotonic() + 3
+        while b"mouse recovery wait injected" not in log.read_bytes():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("USB mouse input did not start the recovery probe")
+            connection.sendall(b"mouse_move 5 -3\n")
+            time.sleep(0.02)
         for _ in range(10):
             connection.sendall(b"sendkey a 20\n")
             time.sleep(0.06)
