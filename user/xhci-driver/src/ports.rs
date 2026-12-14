@@ -79,7 +79,11 @@ impl PortState {
         }
     }
 
-    pub fn observe(&mut self, major: u8, status: u32, now: u64, event: bool) -> Action {
+    pub fn recovery_pending(self) -> bool {
+        matches!(self, Self::Recover(_))
+    }
+
+    pub fn observe(&mut self, major: u8, status: u32, now: u64) -> Action {
         if status & CONNECTED == 0 {
             *self = Self::Detached;
             return Action::None;
@@ -119,7 +123,9 @@ impl PortState {
                 } else {
                     (RESET, RESET_CHANGE)
                 };
-                if event && link_ready && status & (strobe | change) == change {
+                // The status has already been acknowledged. Preserve reset
+                // completion even if this read raced its interrupt.
+                if link_ready && status & (strobe | change) == change {
                     *self = Self::Recover(now.saturating_add(RESET_RECOVERY_NS));
                     return Action::ResetComplete;
                 }
@@ -239,51 +245,46 @@ mod tests {
     }
 
     #[test]
-    fn usb2_debounces_and_requires_reset_event() {
+    fn usb2_debounces_and_accepts_polled_reset_completion() {
         let mut state = PortState::Detached;
         let connected = CONNECTED | PORT_POWER;
         let attached = 500_000_000;
-        assert_eq!(state.observe(2, 0, 0, false), Action::None);
+        assert_eq!(state.observe(2, 0, 0), Action::None);
         assert_eq!(state.deadline(), None);
-        assert_eq!(state.observe(2, connected, attached, true), Action::None);
+        assert_eq!(state.observe(2, connected, attached), Action::None);
         assert_eq!(state.deadline(), Some(attached + DEBOUNCE_NS));
         assert_eq!(
-            state.observe(
-                2,
-                connected | CONNECTION_CHANGE,
-                attached + DEBOUNCE_NS - 1,
-                true
-            ),
+            state.observe(2, connected | CONNECTION_CHANGE, attached + DEBOUNCE_NS - 1),
             Action::None
         );
         assert_eq!(
-            state.observe(2, connected, attached + DEBOUNCE_NS, false),
+            state.observe(2, connected, attached + DEBOUNCE_NS),
             Action::None
         );
         let reset = attached + 2 * DEBOUNCE_NS - 1;
         assert_eq!(
-            state.observe(2, connected, reset, false),
+            state.observe(2, connected, reset),
             Action::Reset(PORT_POWER | RESET)
         );
         let complete = connected | ENABLED | RESET_CHANGE;
-        assert_eq!(state.observe(2, complete, reset + 1, false), Action::None);
-        assert_eq!(
-            state.observe(2, complete, reset + 2, true),
-            Action::ResetComplete
-        );
-        let ready_at = reset + 2 + RESET_RECOVERY_NS;
+        // A timer samples PRC at the deadline, before the queued PSC.
+        let finished = reset + RESET_TIMEOUT_NS;
+        assert_eq!(state.observe(2, complete, finished), Action::ResetComplete);
+        let ready_at = finished + RESET_RECOVERY_NS;
         assert_eq!(state.deadline(), Some(ready_at));
         assert_eq!(
-            state.observe(2, connected | ENABLED, ready_at - 1, false),
+            state.observe(2, connected | ENABLED, ready_at - 1),
             Action::None
         );
         assert!(matches!(state, PortState::Recover(_)));
+        assert!(state.recovery_pending());
         assert_eq!(
-            state.observe(2, connected | ENABLED, ready_at, false),
+            state.observe(2, connected | ENABLED, ready_at),
             Action::None
         );
         assert!(matches!(state, PortState::Ready));
-        assert_eq!(state.observe(2, 0, ready_at + 1, true), Action::None);
+        assert!(!state.recovery_pending());
+        assert_eq!(state.observe(2, 0, ready_at + 1), Action::None);
         assert!(matches!(state, PortState::Detached));
     }
 
@@ -291,31 +292,23 @@ mod tests {
     fn usb3_accepts_trained_link_or_warm_resets_once() {
         let mut state = PortState::Detached;
         let connected = CONNECTED | PORT_POWER;
-        assert_eq!(
-            state.observe(3, connected | ENABLED, 0, false),
-            Action::Ready
-        );
+        assert_eq!(state.observe(3, connected | ENABLED, 0), Action::Ready);
         let mut state = PortState::Detached;
-        assert_eq!(state.observe(3, connected, 0, false), Action::None);
+        assert_eq!(state.observe(3, connected, 0), Action::None);
         assert_eq!(
-            state.observe(3, connected, DEBOUNCE_NS, false),
+            state.observe(3, connected, DEBOUNCE_NS),
             Action::Reset(PORT_POWER | WARM_RESET)
         );
         let mut completed = state;
         assert_eq!(
-            completed.observe(
-                3,
-                connected | ENABLED | WARM_RESET_CHANGE,
-                DEBOUNCE_NS + 1,
-                true
-            ),
+            completed.observe(3, connected | ENABLED | WARM_RESET_CHANGE, DEBOUNCE_NS + 1),
             Action::ResetComplete
         );
         assert_eq!(
-            state.observe(3, connected, DEBOUNCE_NS + RESET_TIMEOUT_NS, false),
+            state.observe(3, connected, DEBOUNCE_NS + RESET_TIMEOUT_NS),
             Action::Timeout
         );
-        assert_eq!(state.observe(3, connected, u64::MAX, false), Action::None);
+        assert_eq!(state.observe(3, connected, u64::MAX), Action::None);
         assert_eq!(
             acknowledge(connected | ENABLED | CONNECTION_CHANGE),
             Some(PORT_POWER | CONNECTION_CHANGE)
