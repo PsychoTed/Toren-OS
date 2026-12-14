@@ -70,6 +70,7 @@ pci-ecam                 uefi max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
 xhci-driver              uefi max     2 xhci_driver     selftest
+xhci-driver-empty        uefi max     2 xhci_driver     selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
@@ -175,9 +176,12 @@ run_case() {
             -device pcie-root-port,id=pci-storm-port,chassis=3
             -device nec-usb-xhci,bus=pci-storm-port,msi=on)
     fi
-    if [[ "$name" = xhci-driver ]]; then
-        devices=(-device pcie-root-port,id=xhci-port -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on
-            -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
+    if [[ "$name" = xhci-driver* ]]; then
+        devices=(-device pcie-root-port,id=xhci-port
+            -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on,p2=4,p3=0)
+        if [[ "$name" = xhci-driver ]]; then
+            devices+=(-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=3)
+        fi
     fi
     if [[ "$name" = ram-* ]]; then
         machine+=,memory-backend=matrix-ram
@@ -255,13 +259,22 @@ run_case() {
             ! grep -aqF '"iommu_present":true' "$OUT/$name.log"; then
             verdict="FAIL (DMAR table not observed)"
         fi
-        if [ "$name" = xhci-driver ] &&
+        if [[ "$name" = xhci-driver* ]] &&
             ! grep -aqF 'xhci-driver: command completion via MSI OK' "$OUT/$name.log"; then
             verdict="FAIL (xHCI command completion not observed)"
         fi
-        if [ "$name" = xhci-driver ] &&
+        if [[ "$name" = xhci-driver* ]] &&
             ! grep -aqF 'xhci-driver: both rings wrapped; controller halted' "$OUT/$name.log"; then
             verdict="FAIL (xHCI ring wrap and halt not observed)"
+        fi
+        if [[ "$name" = xhci-driver* ]]; then
+            local expected_ports="" observed_ports
+            [[ "$name" = xhci-driver ]] && expected_ports="1 3"
+            observed_ports=$(sed -nE 's/^xhci-driver: root port ([0-9]+) connected speed_id=[0-9]+[[:space:]]*$/\1/p'                 "$OUT/$name.log" | paste -sd ' ' -)
+            if [[ "$observed_ports" != "$expected_ports" ]] ||
+                ! grep -aqF 'xhci-driver: root port scan complete' "$OUT/$name.log"; then
+                verdict="FAIL (root ports: '$observed_ports', expected '$expected_ports')"
+            fi
         fi
         local source=
         case "$value" in

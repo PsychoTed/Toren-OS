@@ -35,6 +35,7 @@ mod target {
     const LINK_TRB: u64 = COMMAND_RING + COMMAND_SLOTS * TRB_SIZE;
     const PROBE_COMMANDS: u64 = 40;
     const IRQ_BIT: u64 = 1;
+    const _: () = assert!(PROBE_COMMANDS >= COMMAND_ENTRIES && PROBE_COMMANDS >= EVENT_ENTRIES);
 
     const USBCMD: u64 = 0x00;
     const USBSTS: u64 = 0x04;
@@ -42,6 +43,9 @@ mod target {
     const CRCR: u64 = 0x18;
     const DCBAAP: u64 = 0x30;
     const CONFIG: u64 = 0x38;
+    const PORT_REGISTERS: u64 = 0x400;
+    const PORT_STRIDE: u64 = 0x10;
+    const PORT_CONNECTED: u32 = 1;
     const RUN: u32 = 1;
     const INTERRUPT_ENABLE: u32 = 1 << 2;
     const HALTED: u32 = 1;
@@ -207,6 +211,8 @@ mod target {
         let mut regs = Registers { device, mapped: 0 };
         regs.map_register(0)?;
         let op = u64::from(regs.read(0) & 0xff);
+        let structural = regs.read(4);
+        let ports = RootPorts::new(op, u64::from(structural >> 24));
         let doorbell = u64::from(regs.read(0x14) & !3);
         let runtime = u64::from(regs.read(0x18) & !31);
         let intr = runtime + 0x20;
@@ -215,13 +221,16 @@ mod target {
             || doorbell < op + CONFIG + 4
             || runtime < op + CONFIG + 4
             || (runtime..intr + ERDP + 8).contains(&doorbell)
+            || ports.overlaps(doorbell, doorbell + 4)
+            || ports.overlaps(runtime, intr + ERDP + 8)
         {
             return Err("invalid controller layout");
         }
         for offset in [op + CONFIG, doorbell, intr + IMAN, intr + ERDP + 4] {
             regs.map_register(offset)?;
         }
-        if regs.read(4) & 0xff == 0
+        ports.map(&mut regs)?;
+        if structural & 0xff == 0
             || regs.read(op + PAGESIZE) & 1 == 0
             || regs.read(op + USBSTS) & (HALTED | CONTROLLER_NOT_READY | CONTROLLER_ERROR) != HALTED
         {
@@ -263,7 +272,10 @@ mod target {
                 let command = rings.submit_noop(&regs, doorbell);
                 rings.complete(&regs, op, intr, irq, command)?;
             }
-            Ok(())
+            if !rings.command.wrapped || !rings.event.wrapped {
+                return Err("ring wrap was not observed");
+            }
+            ports.discover(&regs)
         })();
 
         if result.is_err() {
@@ -285,6 +297,53 @@ mod target {
             let _ = debug_write("xhci-driver: controller halted after probe failure\n");
         }
         result.and(halted)
+    }
+
+    struct RootPorts {
+        start: u64,
+        count: u64,
+    }
+
+    impl RootPorts {
+        fn new(op: u64, count: u64) -> Self {
+            Self {
+                start: op + PORT_REGISTERS,
+                count,
+            }
+        }
+
+        fn overlaps(&self, start: u64, end: u64) -> bool {
+            self.count != 0 && start < self.start + self.count * PORT_STRIDE && self.start < end
+        }
+
+        fn addresses(&self) -> impl Iterator<Item = (u64, u64)> {
+            (0..self.count).map(|index| (index + 1, self.start + index * PORT_STRIDE))
+        }
+
+        fn map(&self, regs: &mut Registers) -> Result<(), &'static str> {
+            for (_, offset) in self.addresses() {
+                regs.map_register(offset)?;
+            }
+            Ok(())
+        }
+
+        fn discover(&self, regs: &Registers) -> Result<(), &'static str> {
+            for (port, offset) in self.addresses() {
+                let status = regs.read(offset);
+                if status == u32::MAX {
+                    return Err("root port status unavailable");
+                }
+                if status & PORT_CONNECTED != 0 {
+                    let speed = (status >> 10) & 0x0f;
+                    report(format_args!(
+                        "xhci-driver: root port {port} connected speed_id={speed}\n"
+                    ));
+                }
+            }
+            debug_write("xhci-driver: root port scan complete\n")
+                .map(|_| ())
+                .map_err(|_| "root port log failed")
+        }
     }
 
     fn deadline() -> Result<u64, &'static str> {
