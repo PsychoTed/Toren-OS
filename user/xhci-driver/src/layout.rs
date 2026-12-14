@@ -11,9 +11,38 @@ pub fn scratchpad_count(hcsparams2: u32) -> u32 {
     (((hcsparams2 >> 21) & 0x1f) << 5) | ((hcsparams2 >> 27) & 0x1f)
 }
 
-pub fn scratchpads_fit(count: u32) -> bool {
-    // Command/event structures, scratchpad address array and two EP0 pages.
-    count <= DMA_PAGE_QUOTA - 4
+pub const SLOT_DMA_PAGES: u32 = 2;
+
+pub fn slots_for_dma(scratchpads: u32, requested: u32) -> u32 {
+    // One command/event page and, if needed, the scratchpad address array.
+    let overhead = 1 + u32::from(scratchpads != 0);
+    requested.min(
+        DMA_PAGE_QUOTA
+            .saturating_sub(overhead)
+            .saturating_sub(scratchpads)
+            / SLOT_DMA_PAGES,
+    )
+}
+
+#[derive(Default)]
+pub struct RecoveryBudget {
+    start: u64,
+    attempts: u8,
+}
+
+impl RecoveryBudget {
+    pub fn allow(&mut self, now: u64) -> bool {
+        const WINDOW_NS: u64 = 10_000_000_000;
+        if self.attempts == 0 || now.saturating_sub(self.start) >= WINDOW_NS {
+            self.start = now;
+            self.attempts = 0;
+        }
+        if self.attempts == 3 {
+            return false;
+        }
+        self.attempts += 1;
+        true
+    }
 }
 
 pub fn scratchpad_chunk(remaining: u32) -> u32 {
@@ -51,11 +80,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_is_limited_across_endpoints_until_the_window_expires() {
+        let mut slot = RecoveryBudget::default();
+        let mut other_slot = RecoveryBudget::default();
+        assert!(slot.allow(1));
+        assert!(slot.allow(2));
+        assert!(slot.allow(3));
+        assert!(!slot.allow(10_000_000_000));
+        assert!(other_slot.allow(4));
+        assert!(slot.allow(10_000_000_001));
+    }
+
+    #[test]
     fn split_scratchpad_field_and_mapping_limit() {
         assert_eq!(scratchpad_count((3 << 21) | (7 << 27) | (1 << 26)), 103);
         assert_eq!(scratchpad_count((31 << 21) | (31 << 27)), 1023);
-        assert!(scratchpads_fit(508));
-        assert!(!scratchpads_fit(509));
+        for (pads, slots) in [
+            (502, 4),
+            (503, 3),
+            (504, 3),
+            (505, 2),
+            (506, 2),
+            (507, 1),
+            (508, 1),
+            (509, 0),
+            (1023, 0),
+        ] {
+            assert_eq!(slots_for_dma(pads, 4), slots);
+        }
+        assert_eq!(slots_for_dma(0, 2), 2);
         let mut pages = 510;
         for chunk in [256, 128, 64, 32, 16, 8, 4, 2] {
             assert_eq!(scratchpad_chunk(pages), chunk);
