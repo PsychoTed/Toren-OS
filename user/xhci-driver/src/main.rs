@@ -5,8 +5,15 @@
 #[cfg(not(target_os = "none"))]
 fn main() {}
 
+#[cfg(any(test, target_os = "none"))]
+mod layout;
+
 #[cfg(target_os = "none")]
 mod target {
+    use crate::layout::{
+        COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, scratchpads_fit,
+    };
+    use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
@@ -21,7 +28,12 @@ mod target {
     const COMMAND_RING: u64 = 64;
     const EVENT_RING: u64 = 512;
     const ERST: u64 = 1024;
-    const EVENT_COUNT: u64 = 16;
+    const SCRATCHPAD_ARRAY: u64 = PAGE;
+    const SCRATCHPAD_PAGES: u64 = 2 * PAGE;
+    const TRB_SIZE: u64 = 16;
+    const COMMAND_SLOTS: u64 = COMMAND_ENTRIES - 1;
+    const LINK_TRB: u64 = COMMAND_RING + COMMAND_SLOTS * TRB_SIZE;
+    const PROBE_COMMANDS: u64 = 40;
     const IRQ_BIT: u64 = 1;
 
     const USBCMD: u64 = 0x00;
@@ -44,6 +56,8 @@ mod target {
     const ERDP: u64 = 0x18;
     const EVENT_HANDLER_BUSY: u64 = 1 << 3;
 
+    const LINK: u32 = 6;
+    const TOGGLE_CYCLE: u32 = 1 << 1;
     const NO_OP_COMMAND: u32 = 23;
     const COMMAND_COMPLETION: u32 = 33;
     const PORT_STATUS_CHANGE: u32 = 34;
@@ -97,12 +111,67 @@ mod target {
     }
 
     fn dma_write(offset: u64, value: u32) {
-        assert!(offset.is_multiple_of(4) && offset < PAGE);
-        // SAFETY: initialized once through a reserved, writable DMA page.
+        assert!(offset.is_multiple_of(4) && offset < 2 * PAGE);
+        // SAFETY: the caller initializes the mapped DMA structures and
+        // publishes shared entries with their cycle bits.
         unsafe {
             core::ptr::without_provenance_mut::<u32>((DMA_VA + offset) as usize)
                 .write_volatile(value)
         };
+    }
+
+    fn dma_write_pair(offset: u64, value: u64) {
+        dma_write(offset, value as u32);
+        dma_write(offset + 4, (value >> 32) as u32);
+    }
+
+    fn map_dma(device: Handle, offset: u64, pages: u32) -> Result<u64, &'static str> {
+        // SAFETY: these non-overlapping ranges are reserved for DMA. Device
+        // addresses are published only after initialization.
+        unsafe { libtoren::pci_dma_alloc_map(device, DMA_VA + offset, u64::from(pages) * PAGE) }
+            .map_err(|error| {
+                report(format_args!(
+                    "xhci-driver: DMA allocation error {error:?} for {pages} pages\n"
+                ));
+                "DMA allocation"
+            })
+    }
+
+    fn prepare_scratchpads(device: Handle, count: u32) -> Result<(), &'static str> {
+        if count == 0 {
+            return Ok(());
+        }
+        if !scratchpads_fit(count) {
+            report(format_args!(
+                "xhci-driver: scratchpad count {count} exceeds DMA quota\n"
+            ));
+            return Err("unsupported scratchpad count");
+        }
+        let array = map_dma(device, SCRATCHPAD_ARRAY, 1)?;
+        let mut index = 0;
+        while index < count {
+            let pages = scratchpad_chunk(count - index);
+            let dma = map_dma(device, SCRATCHPAD_PAGES + u64::from(index) * PAGE, pages)?;
+            for page in 0..pages {
+                dma_write_pair(
+                    SCRATCHPAD_ARRAY + 8 * u64::from(index + page),
+                    dma + u64::from(page) * PAGE,
+                );
+            }
+            index += pages;
+        }
+        dma_write_pair(DCBAA, array);
+        Ok(())
+    }
+
+    fn report(args: fmt::Arguments<'_>) {
+        struct Serial;
+        impl Write for Serial {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                debug_write(text).map(|_| ()).map_err(|_| fmt::Error)
+            }
+        }
+        let _ = Serial.write_fmt(args);
     }
 
     fn dma_read(offset: u64) -> u32 {
@@ -119,6 +188,7 @@ mod target {
         {
             Ok(()) => {
                 let _ = debug_write("xhci-driver: command completion via MSI OK\n");
+                let _ = debug_write("xhci-driver: both rings wrapped; controller halted\n");
                 0
             }
             Err(error) => {
@@ -151,23 +221,18 @@ mod target {
         for offset in [op + CONFIG, doorbell, intr + IMAN, intr + ERDP + 4] {
             regs.map_register(offset)?;
         }
-        // This initial probe supports controllers without scratchpads.
-        if regs.read(8) & 0xffe0_0000 != 0
-            || regs.read(4) & 0xff == 0
+        if regs.read(4) & 0xff == 0
             || regs.read(op + PAGESIZE) & 1 == 0
             || regs.read(op + USBSTS) & (HALTED | CONTROLLER_NOT_READY | CONTROLLER_ERROR) != HALTED
         {
             return Err("unsupported controller state");
         }
 
-        // SAFETY: the process owns this fixed page and coordinates access via
-        // ring cycle bits. No device addresses are used until initialization.
-        let dma = unsafe { libtoren::pci_dma_alloc_map(device, DMA_VA, PAGE) }
-            .map_err(|_| "DMA allocation")?;
-        dma_write(ERST, (dma + EVENT_RING) as u32);
-        dma_write(ERST + 4, ((dma + EVENT_RING) >> 32) as u32);
-        dma_write(ERST + 8, EVENT_COUNT as u32);
-        dma_write(COMMAND_RING + 12, (NO_OP_COMMAND << 10) | 1);
+        let dma = map_dma(device, 0, 1)?;
+        prepare_scratchpads(device, scratchpad_count(regs.read(8)))?;
+        dma_write_pair(ERST, dma + EVENT_RING);
+        dma_write(ERST + 8, EVENT_ENTRIES as u32);
+        dma_write_pair(LINK_TRB, dma + COMMAND_RING);
         fence(Ordering::SeqCst);
 
         // The controller can fetch the event segment table as soon as ERSTBA is set.
@@ -187,58 +252,143 @@ mod target {
         regs.write(intr + IMAN, 2);
         regs.write(op + USBCMD, RUN | INTERRUPT_ENABLE);
 
-        let end = clock_get()
-            .map_err(|_| "clock")?
-            .saturating_add(2_000_000_000);
-        while regs.read(op + USBSTS) & HALTED != 0 {
-            if clock_get().map_err(|_| "clock")? >= end {
-                return Err("controller did not start");
+        let mut rings = Rings {
+            command: Cursor::new(),
+            event: Cursor::new(),
+            dma,
+        };
+        let result = (|| {
+            wait_halted(&regs, op, false)?;
+            for _ in 0..PROBE_COMMANDS {
+                let command = rings.submit_noop(&regs, doorbell);
+                rings.complete(&regs, op, intr, irq, command)?;
             }
-            yield_now().map_err(|_| "startup yield")?;
+            Ok(())
+        })();
+
+        if result.is_err() {
+            report(format_args!(
+                "xhci-driver: USBSTS={:#010x} before halt\n",
+                regs.read(op + USBSTS)
+            ));
         }
-        regs.write(doorbell, 0);
-        completion(&regs, op, intr, irq, dma, end)
+        regs.write(op + USBCMD, 0);
+        regs.write(intr + IMAN, 1);
+        let halted = wait_halted(&regs, op, true);
+        if let Err(error) = halted {
+            report(format_args!(
+                "xhci-driver: {error}; USBSTS={:#010x}\n",
+                regs.read(op + USBSTS)
+            ));
+        }
+        if result.is_err() && halted.is_ok() {
+            let _ = debug_write("xhci-driver: controller halted after probe failure\n");
+        }
+        result.and(halted)
     }
 
-    fn completion(
-        regs: &Registers,
-        op: u64,
-        intr: u64,
-        irq: Notification,
-        dma: u64,
-        end: u64,
-    ) -> Result<(), &'static str> {
-        let mut index = 0;
+    fn deadline() -> Result<u64, &'static str> {
+        Ok(clock_get()
+            .map_err(|_| "clock")?
+            .saturating_add(2_000_000_000))
+    }
+
+    fn wait_halted(regs: &Registers, op: u64, halted: bool) -> Result<(), &'static str> {
+        let end = deadline()?;
         loop {
-            if irq.wait(Deadline::At(end)).map_err(|_| "MSI timeout")? & IRQ_BIT == 0 {
-                return Err("unexpected notification");
+            let status = regs.read(op + USBSTS);
+            if (status & HALTED != 0) == halted {
+                return Ok(());
             }
-            if regs.read(op + USBSTS) & CONTROLLER_ERROR != 0 {
-                return Err("controller error");
+            if !halted && status & CONTROLLER_ERROR != 0 {
+                return Err("controller error during start");
             }
-            regs.write(op + USBSTS, EVENT_INTERRUPT);
-            regs.write(intr + IMAN, 3);
-            while index < EVENT_COUNT {
-                let event = EVENT_RING + index * 16;
-                let control = dma_read(event + 12);
-                if control & 1 == 0 {
-                    break;
+            if clock_get().map_err(|_| "clock")? >= end {
+                return Err(if halted {
+                    "controller did not halt"
+                } else {
+                    "controller did not start"
+                });
+            }
+            yield_now().map_err(|_| "controller wait yield")?;
+        }
+    }
+
+    struct Rings {
+        command: Cursor,
+        event: Cursor,
+        dma: u64,
+    }
+
+    impl Rings {
+        fn submit_noop(&mut self, regs: &Registers, doorbell: u64) -> u64 {
+            let offset = COMMAND_RING + self.command.index * TRB_SIZE;
+            if self.command.index + 1 == COMMAND_SLOTS {
+                // Publish the link before the preceding command. The link
+                // returns the controller to slot zero with the opposite cycle.
+                dma_write(
+                    LINK_TRB + 12,
+                    (LINK << 10) | TOGGLE_CYCLE | self.command.cycle,
+                );
+            }
+            fence(Ordering::Release);
+            dma_write(offset + 12, (NO_OP_COMMAND << 10) | self.command.cycle);
+            fence(Ordering::SeqCst);
+            regs.write(doorbell, 0);
+            self.command.advance(COMMAND_SLOTS);
+            self.dma + offset
+        }
+
+        fn complete(
+            &mut self,
+            regs: &Registers,
+            op: u64,
+            intr: u64,
+            irq: Notification,
+            command: u64,
+        ) -> Result<(), &'static str> {
+            let end = deadline()?;
+            loop {
+                let bits = irq.wait(Deadline::At(end)).map_err(|error| {
+                    report(format_args!("xhci-driver: MSI wait error {error:?}\n"));
+                    "MSI wait failed"
+                })?;
+                if bits & IRQ_BIT == 0 {
+                    return Err("unexpected notification");
                 }
-                fence(Ordering::Acquire);
-                let kind = (control >> 10) & 0x3f;
-                let command = u64::from(dma_read(event)) | (u64::from(dma_read(event + 4)) << 32);
-                let valid = dma_read(event + 8) >> 24 == SUCCESS;
-                index += 1;
-                let next = dma + EVENT_RING + (index % EVENT_COUNT) * 16;
-                regs.write_pair(intr + ERDP, next | EVENT_HANDLER_BUSY);
-                match kind {
-                    COMMAND_COMPLETION if valid && command == dma + COMMAND_RING => return Ok(()),
-                    PORT_STATUS_CHANGE => {}
-                    _ => return Err("unexpected xHCI event"),
+                if regs.read(op + USBSTS) & CONTROLLER_ERROR != 0 {
+                    return Err("controller error");
                 }
-            }
-            if index == EVENT_COUNT {
-                return Err("event ring exhausted");
+                regs.write(op + USBSTS, EVENT_INTERRUPT);
+                regs.write(intr + IMAN, 3);
+                // Bound draining even if hardware keeps producing port events.
+                for _ in 0..EVENT_ENTRIES {
+                    let event = EVENT_RING + self.event.index * TRB_SIZE;
+                    let control = dma_read(event + 12);
+                    if control & 1 != self.event.cycle {
+                        break;
+                    }
+                    fence(Ordering::Acquire);
+                    let kind = (control >> 10) & 0x3f;
+                    let pointer =
+                        u64::from(dma_read(event)) | (u64::from(dma_read(event + 4)) << 32);
+                    let code = dma_read(event + 8) >> 24;
+                    self.event.advance(EVENT_ENTRIES);
+                    let next = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
+                    regs.write_pair(intr + ERDP, next | EVENT_HANDLER_BUSY);
+                    match kind {
+                        COMMAND_COMPLETION if code == SUCCESS && pointer == command => {
+                            return Ok(());
+                        }
+                        PORT_STATUS_CHANGE => {}
+                        _ => {
+                            report(format_args!(
+                                "xhci-driver: event type={kind} completion={code} pointer={pointer:#x} expected={command:#x}\n",
+                            ));
+                            return Err("unexpected xHCI event");
+                        }
+                    }
+                }
             }
         }
     }

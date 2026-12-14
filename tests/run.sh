@@ -259,6 +259,10 @@ run_case() {
             ! grep -aqF 'xhci-driver: command completion via MSI OK' "$OUT/$name.log"; then
             verdict="FAIL (xHCI command completion not observed)"
         fi
+        if [ "$name" = xhci-driver ] &&
+            ! grep -aqF 'xhci-driver: both rings wrapped; controller halted' "$OUT/$name.log"; then
+            verdict="FAIL (xHCI ring wrap and halt not observed)"
+        fi
         local source=
         case "$value" in
             timer_cpuid|timer_cpuid_delayed) source=cpuid ;;
