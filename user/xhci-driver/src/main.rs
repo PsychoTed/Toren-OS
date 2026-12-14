@@ -386,6 +386,32 @@ mod target {
                 report(format_args!(
                     "xhci-driver: pending command timeout, abort and restart verified\n"
                 ));
+
+                // Hold the stop event in the event ring and force the
+                // watchdog clock forward once CRR actually clears.
+                rings.abort_command(&interrupts)?;
+                let end = deadline()?;
+                while regs.read(op + CRCR) & CRCR_RUNNING != 0 {
+                    if clock_get().map_err(|_| "clock")? >= end {
+                        return Err("watchdog probe could not stop command ring");
+                    }
+                    yield_now().map_err(|_| "watchdog probe yield")?;
+                }
+                let expired = rings
+                    .abort_deadline
+                    .ok_or("watchdog probe deadline missing")?;
+                rings.check_abort_with(&interrupts, || Ok(expired), || regs.read(op + CRCR))?;
+                rings.issue(
+                    &interrupts,
+                    &mut ports,
+                    doorbell,
+                    0,
+                    NO_OP_COMMAND << 10,
+                    None,
+                )?;
+                report(format_args!(
+                    "xhci-driver: abort watchdog restart verified\n"
+                ));
             }
             ports.power_up(&regs, hccparams1)?;
             let mut slots = ports.discover(&interrupts, &mut rings, &endpoint, slots_enabled)?;
@@ -394,7 +420,20 @@ mod target {
                 &mut rings,
                 &mut slots,
                 matches!(args, "hid-probe" | "ep0-wrap-probe"),
-            )
+            )?;
+            if endpoint.wrap_probe {
+                let expired = clock_get().map_err(|_| "clock")?;
+                rings.abort_deadline = Some(expired);
+                let result = rings.check_abort_with(&interrupts, || Ok(expired), || CRCR_RUNNING);
+                if result != Err("xHCI command abort did not stop the ring")
+                    || regs.read(op + USBCMD) != 0
+                {
+                    return Err("abort watchdog did not clear USBCMD");
+                }
+                wait_halted(&regs, op, true)?;
+                report(format_args!("xhci-driver: abort watchdog halt verified\n"));
+            }
+            Ok(())
         })();
 
         if result.is_err() {
@@ -957,18 +996,27 @@ mod target {
         }
 
         fn check_abort(&mut self, io: &EventRegisters<'_>) -> Result<(), &'static str> {
+            self.check_abort_with(
+                io,
+                || clock_get().map_err(|_| "clock"),
+                || io.regs.read(io.op + CRCR),
+            )
+        }
+
+        fn check_abort_with(
+            &mut self,
+            io: &EventRegisters<'_>,
+            now: impl FnOnce() -> Result<u64, &'static str>,
+            crcr: impl FnOnce() -> u32,
+        ) -> Result<(), &'static str> {
             let Some(end) = self.abort_deadline else {
                 return Ok(());
             };
-            let now = clock_get().map_err(|_| "clock")?;
+            let now = now()?;
             if now < end {
                 return Ok(());
             }
-            match crate::layout::abort_timeout(
-                now,
-                end,
-                io.regs.read(io.op + CRCR) & CRCR_RUNNING != 0,
-            ) {
+            match crate::layout::abort_timeout(now, end, crcr() & CRCR_RUNNING != 0) {
                 crate::layout::AbortTimeout::Wait => {}
                 crate::layout::AbortTimeout::Restart => {
                     report(format_args!(
@@ -977,8 +1025,8 @@ mod target {
                     self.restart_command_ring(io);
                 }
                 crate::layout::AbortTimeout::Halt => {
-                    // The caller leaves the receive loop and halts the controller.
-                    // DMA remains pinned until hardware can no longer use it.
+                    io.regs.write(io.op + USBCMD, 0);
+                    // The caller confirms halted status before cleanup.
                     return Err("xHCI command abort did not stop the ring");
                 }
             }
