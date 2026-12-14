@@ -2665,7 +2665,7 @@ fn test_mmio_ecam_guard() -> bool {
 }
 
 #[cfg(feature = "selftest")]
-pub fn test_xhci_driver() -> bool {
+pub fn test_xhci_driver(wrap: bool) -> bool {
     use crate::process::ExitStatus;
     use crate::programs;
 
@@ -2674,7 +2674,8 @@ pub fn test_xhci_driver() -> bool {
     let address = (function.segment, function.bus, function.device, function.function);
     let Some(programs::Target::Module(module)) = programs::find_any("xhci-driver") else { return false };
     let orphans = super::pci_dma::orphan_pages();
-    let Ok(driver) = programs::start_pci_module(module, address, "ep0-wrap-probe") else { return false };
+    let args = if wrap { "ep0-wrap-probe" } else { "" };
+    let Ok(driver) = programs::start_pci_module(module, address, args) else { return false };
     let completed = driver.wait(8_000) == Some(ExitStatus::Exited(0));
     let deadline = crate::sched::deadline_after_ms(3_000);
     let retired = loop {

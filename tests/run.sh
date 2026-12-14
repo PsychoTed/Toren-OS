@@ -70,6 +70,7 @@ pci-ecam                 uefi max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
 xhci-driver              uefi max     2 xhci_driver     selftest
+xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
@@ -179,7 +180,7 @@ run_case() {
     if [[ "$name" = xhci-driver* ]]; then
         devices=(-device pcie-root-port,id=xhci-port
             -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on,p2=4,p3=2)
-        if [[ "$name" = xhci-driver ]]; then
+        if [[ "$name" = xhci-driver || "$name" = xhci-driver-wrap ]]; then
             local usb_disk="$OUT/$name-usb.raw"
             truncate -s 1M "$usb_disk" || return 1
             devices+=(-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=3
@@ -273,7 +274,7 @@ run_case() {
         fi
         if [[ "$name" = xhci-driver* ]]; then
             local expected_ports="" observed_ports
-            [[ "$name" = xhci-driver ]] && expected_ports="2:3 3:2 5:2"
+            [[ "$name" = xhci-driver || "$name" = xhci-driver-wrap ]] && expected_ports="2:3 3:2 5:2"
             observed_ports=$(sed -nE                 's/^xhci-driver: root port ([0-9]+) connected usb_major=([0-9]+) speed_id=[0-9]+[[:space:]]*$/\1:\2/p'                 "$OUT/$name.log" | paste -sd ' ' -)
             if [[ "$observed_ports" != "$expected_ports" ]] ||
                 ! grep -aqF 'xhci-driver: root port scan complete' "$OUT/$name.log"; then
@@ -282,18 +283,22 @@ run_case() {
         fi
         if [[ "$name" = xhci-driver* ]]; then
             local expected_descriptors="" observed_descriptors
-            [[ "$name" = xhci-driver ]] && expected_descriptors="2:46f4:0001 3:0627:0001 5:0627:0001"
+            [[ "$name" = xhci-driver || "$name" = xhci-driver-wrap ]] && expected_descriptors="2:46f4:0001 3:0627:0001 5:0627:0001"
             observed_descriptors=$(sed -nE                 's/^xhci-driver: root port ([0-9]+) device descriptor vid=([0-9a-f]{4}) pid=([0-9a-f]{4})[[:space:]]*$/\1:\2:\3/p'                 "$OUT/$name.log" | paste -sd ' ' -)
             if [[ "$observed_descriptors" != "$expected_descriptors" ]]; then
                 verdict="FAIL (device descriptors: '$observed_descriptors', expected '$expected_descriptors')"
             fi
         fi
-        if [[ "$name" = xhci-driver ]]; then
-            if ! grep -aqF 'xhci-driver: EP0 control transfer crossed unchained Link TRB' "$OUT/$name.log"; then
-                verdict="FAIL (EP0 wrap not observed)"
+        if [[ "$name" = xhci-driver || "$name" = xhci-driver-wrap ]]; then
+            if [[ "$name" = xhci-driver-wrap ]]; then
+                if ! grep -aqF 'xhci-driver: EP0 control transfer crossed unchained Link TRB' "$OUT/$name.log"; then
+                    verdict="FAIL (EP0 wrap not observed)"
+                fi
+            elif [[ $(grep -acF 'xhci-driver: EP0 initial dequeue index=0' "$OUT/$name.log") != 3 ]]; then
+                verdict="FAIL (EP0 normal start did not use dequeue index zero)"
             fi
-            if ! grep -aqE '^xhci-driver: root port 3 boot keyboard interface=[0-9]+ endpoint=0x81 ' "$OUT/$name.log" ||
-                ! grep -aqE '^xhci-driver: root port 5 boot mouse interface=[0-9]+ endpoint=0x81 ' "$OUT/$name.log"; then
+            if ! grep -aqE '^xhci-driver: root port 3 boot keyboard interface=[0-9]+ endpoint=0x81 max_packet=8 interval=6[[:space:]]*$' "$OUT/$name.log" ||
+                ! grep -aqE '^xhci-driver: root port 5 boot mouse interface=[0-9]+ endpoint=0x81 max_packet=4 interval=6[[:space:]]*$' "$OUT/$name.log"; then
                 verdict="FAIL (boot HID interrupt IN endpoints missing)"
             fi
             for port in 2 3 5; do
