@@ -665,15 +665,30 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
     }
     let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
     let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
+    let mut denial = None;
     let (node, object) = match process.caps().derive_mapping_with(handle, rights::READ, |object| {
         let Object::PciDevice(lease) = object else { return Err(CapError::Denied) };
-        let interval = lease.mmio_range(bar, offset, len)?;
+        let interval = lease.mmio_range_checked(bar, offset, len).map_err(|(error, detail)| {
+            denial = Some(detail);
+            error
+        })?;
         MemObject::pci_device(interval.start, len / crate::mm::PAGE_SIZE, lease)
             .map(Object::Memory).ok_or(CapError::NoMemory)
     }) {
         Ok((node, Object::Memory(object))) => (node, object),
         Ok(_) => unreachable!("PCI mapping constructor returns a memory object"),
-        Err(error) => return (crate::ipc::cap_code(error), 0),
+        Err(error) => {
+            // Console output must run after releasing the capability and PCI locks.
+            if crate::arch::pci::BOOT_USB_MMIO_TRACE.load(core::sync::atomic::Ordering::Acquire)
+                && let Some(detail) = denial
+            {
+                crate::println!("USB probe: BAR{bar} offset={offset:#x}: {}", detail.reason);
+                if let Some((segment, bus, device, function)) = detail.conflict {
+                    crate::println!("USB probe: conflicting PCI function {segment:04x}:{bus:02x}:{device:02x}.{function}");
+                }
+            }
+            return (crate::ipc::cap_code(error), 0);
+        }
     };
     match MemObject::map_through(
         &object, node, process.space(), addr, flags & MAP_WRITE != 0, process.id, None,

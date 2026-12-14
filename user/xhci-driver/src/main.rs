@@ -103,7 +103,13 @@ mod target {
                 unsafe {
                     libtoren::pci_map_mmio(self.device, 0, page * PAGE, BAR_VA + page * PAGE, PAGE)
                 }
-                .map_err(|_| "BAR mapping denied")?;
+                .map_err(|error| {
+                    report(format_args!(
+                        "xhci-driver: BAR0 offset={:#x} mapping failed: {error:?}\n",
+                        page * PAGE
+                    ));
+                    "BAR mapping denied"
+                })?;
                 self.mapped |= 1 << page;
             }
             Ok(())
