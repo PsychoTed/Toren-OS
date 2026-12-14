@@ -607,7 +607,7 @@ mod target {
             doorbell: u64,
             parameter: u64,
             control: u32,
-            retiring_ep0: Option<u64>,
+            retiring_ep0: Option<endpoint0::RetiringTransfers>,
         ) -> Result<u32, &'static str> {
             let offset = COMMAND_RING + self.command.index * TRB_SIZE;
             if self.command.index + 1 == COMMAND_SLOTS {
@@ -686,7 +686,7 @@ mod target {
             io: &EventRegisters<'_>,
             ports: &mut RootPorts,
             command: u64,
-            retiring_ep0: Option<u64>,
+            retiring_ep0: Option<endpoint0::RetiringTransfers>,
         ) -> Result<u32, &'static str> {
             let end = deadline()?;
             while clock_get().map_err(|_| "clock")? < end {
@@ -706,7 +706,7 @@ mod target {
                 if retiring_ep0.is_some_and(|first| endpoint0::is_retiring_transfer(&event, first))
                 {
                     report(format_args!(
-                        "xhci-driver: drained late EP0 transfer during Disable Slot, code={}\n",
+                        "xhci-driver: drained late transfer during Disable Slot, code={}\n",
                         event.code
                     ));
                     continue;

@@ -226,8 +226,17 @@ run_case() {
         fi
     ) &
     local wpid=$!
+    local input_pid=""
+    if [[ "$name" = xhci-driver ]]; then
+        python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+        input_pid=$!
+    fi
     wait "$qpid"
     local rc=$?
+    local input_rc=0
+    if [[ -n "$input_pid" ]]; then
+        wait "$input_pid" || input_rc=$?
+    fi
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
     local secs=$((SECONDS - start)) verdict
@@ -237,6 +246,13 @@ run_case() {
         124) verdict="TIMEOUT (${TIMEOUT} s)" ;;
         *) verdict="FAIL (QEMU code $rc)" ;;
     esac
+    if [[ "$name" = xhci-driver && "$verdict" = OK ]]; then
+        if [[ "$input_rc" != 0 ]] ||
+            ! grep -aqE 'root port 3 DCI=3 reports received=(1[6-9]|[2-9][0-9]|[1-9][0-9]{2,}) input=true' "$OUT/$name.log" ||
+            ! grep -aqE 'root port 5 DCI=3 reports received=[1-9][0-9]* input=true' "$OUT/$name.log"; then
+            verdict="FAIL (HID reports or transfer ring wrap missing)"
+        fi
+    fi
     # The right kernel, and (self-test kernel) every self-test in it: a
     # self-test lost to a wrong `cfg` or a mixed-up ISO fails the case.
     if [ "$verdict" = OK ]; then
@@ -312,6 +328,9 @@ run_case() {
             activated=2
             if [[ "$name" = xhci-driver-wrap ]]; then
                 keyboard_status="endpoint disabled"
+                if grep -aqF "root port 3 report ring armed" "$OUT/$name.log"; then
+                    verdict="FAIL (skipped keyboard endpoint was armed)"
+                fi
                 if ! grep -aqF "root port 3 keyboard endpoint disabled DCI=3 context_entries=1" "$OUT/$name.log"; then
                     verdict="FAIL (EP0 context entry missing after endpoint drop)"
                 fi
