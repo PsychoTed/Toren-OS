@@ -40,7 +40,7 @@ pub mod smp {
     pub fn online_count() -> usize {
         1
     }
-    pub fn start_aps() -> usize {
+    pub fn start_aps(_single_cpu: bool) -> usize {
         // Affinitetsfälten Aff3..Aff0 ur MPIDR_EL1 (bit 39:32 och 23:0).
         let mpidr: u64;
         // SAFETY: läser bara ett identitetsregister.

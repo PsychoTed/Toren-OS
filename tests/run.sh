@@ -110,6 +110,9 @@ timer-no-source          bios max     1 timer_failure  selftest
 release-boot-bios-smp1   bios max     1 boot            release
 release-boot-bios        bios max     4 boot            release
 release-boot-uefi        uefi max     4 boot            release
+boot-diag-pci            uefi max     2 boot_diag_pci   release
+boot-diag-pci-off        uefi max     2 boot_diag_pci_off release
+boot-diag-nosmp          uefi max     2 boot_diag_nosmp release
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 release-crash-wx         bios max     2 crash:wx        release
@@ -136,11 +139,17 @@ fi
 # Build one ISO per kernel and test value (only limine.conf differs).
 make_iso() {
     local value=$1 kernel=$2 dir="$OUT/iso-$2-${1//:/-}" root=$ISO_ROOT
+    local cmdline="test=$value"
+    case "$value" in
+        boot_diag_pci) cmdline="test=boot boottrace" ;;
+        boot_diag_pci_off) cmdline="test=boot boottrace pci=off" ;;
+        boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
+    esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
     cp -r "$root" "$dir"
-    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=%s\n' \
-        "$value" > "$dir/boot/limine/limine.conf"
+    printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
+        "$cmdline" > "$dir/boot/limine/limine.conf"
     # The same boot modules (user programs) as limine.conf.
     for m in "$dir"/boot/user/*; do
         [ -f "$m" ] && printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$dir/boot/limine/limine.conf"
@@ -272,6 +281,30 @@ run_case() {
             ! grep -aqF 'Boot direct map mismatch: skipping physical range 0x4000000..0x4001000' "$OUT/$name.log"; then
             verdict="FAIL (bootstrap HHDM rejection was not logged)"
         fi
+        case "$name" in
+            boot-diag-pci)
+                if ! grep -aqF 'Boot: PCI begin' "$OUT/$name.log" ||
+                    ! grep -aqF 'PCI trace: MCFG segment=' "$OUT/$name.log" ||
+                    ! grep -aqF 'PCI trace: ECAM read ' "$OUT/$name.log" ||
+                    ! grep -aqF 'PCI trace: BAR probe ' "$OUT/$name.log" ||
+                    ! grep -aqF 'Boot: PCI done' "$OUT/$name.log"; then
+                    verdict="FAIL (missing PCI boot trace)"
+                fi
+                ;;
+            boot-diag-pci-off)
+                if ! grep -aqF 'Boot: PCI skipped (pci=off)' "$OUT/$name.log" ||
+                    grep -aqE '^PCI: ECAM functions=|^PCI trace:' "$OUT/$name.log"; then
+                    verdict="FAIL (PCI was not bypassed)"
+                fi
+                ;;
+            boot-diag-nosmp)
+                if ! grep -aqF 'Boot: AP startup done cpus=1 nosmp=true' "$OUT/$name.log" ||
+                    ! grep -aqF 'Boot: bootloader memory reclaim done retained=true' "$OUT/$name.log" ||
+                    ! grep -aqF 'Boot: PCI done' "$OUT/$name.log"; then
+                    verdict="FAIL (BSP-only boot was not observed)"
+                fi
+                ;;
+        esac
         if [ "$name" = pci-ecam ] &&
             ! grep -aqE '^PCI: ECAM functions=[1-9][0-9]* xhci=[1-9][0-9]* complete=true[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (PCI ECAM did not enumerate the xHCI device)"

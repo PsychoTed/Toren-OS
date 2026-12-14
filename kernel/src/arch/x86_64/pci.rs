@@ -143,7 +143,7 @@ fn supervisor() -> Result<&'static Table, ClaimError> {
     Ok(table)
 }
 
-fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
+fn scan(region: Region, found: &mut Vec<Function>, trace: bool) -> Option<()> {
     let (start, end) = region.extent();
     // An ECAM window may be omitted from the memory map or marked reserved.
     // Reject overlap with anything firmware describes as owned memory.
@@ -157,6 +157,9 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
     }
     scan_with(region, found, |bus| {
         let base = region.bus_base(bus);
+        if trace {
+            crate::println!("PCI trace: segment={:04x} bus={bus:02x} map base={base:#x}", region.segment);
+        }
         let config = mm::map_phys(
             base,
             BUS_BYTES,
@@ -189,7 +192,13 @@ fn scan(region: Region, found: &mut Vec<Function>) -> Option<()> {
                 return None;
             }
         }
+        if trace {
+            crate::println!("PCI trace: segment={:04x} bus={bus:02x} mapped", region.segment);
+        }
         Some(move |device: u8, function: u8, reg: usize| {
+            if trace && reg == 0 {
+                crate::println!("PCI trace: ECAM read {:04x}:{bus:02x}:{device:02x}.{function}", region.segment);
+            }
             let offset = usize::from(device) * (1 << 15) + usize::from(function) * (1 << 12);
             // SAFETY: the ECAM bus is mapped read-only and uncached. The
             // scanner supplies aligned offsets within the selected function.
@@ -1038,7 +1047,7 @@ fn stop_assigned_xhci(
     })
 }
 
-pub fn init(mcfg: Mcfg) {
+pub fn init(mcfg: Mcfg, trace: bool) {
     if mcfg.count == 0 {
         return;
     }
@@ -1046,12 +1055,24 @@ pub fn init(mcfg: Mcfg) {
     let mut complete = true;
     for &region in &mcfg.regions[..mcfg.count] {
         let start = found.len();
-        if scan(region, &mut found).is_none() {
+        if trace {
+            let (base, _) = region.extent();
+            crate::println!("PCI trace: MCFG segment={:04x} bus={:02x}-{:02x} base={base:#x}",
+                region.segment, region.first_bus, region.last_bus);
+        }
+        if scan(region, &mut found, trace).is_none() {
             found.truncate(start);
             complete = false;
         }
     }
+    if trace {
+        crate::println!("PCI trace: enumeration done functions={} complete={complete}", found.len());
+    }
     for function in &mut found {
+        if trace {
+            crate::println!("PCI trace: BAR probe {:04x}:{:02x}:{:02x}.{} class={:06x}",
+                function.segment, function.bus, function.device, function.function, function.class);
+        }
         if let Err(error) = probe_boot_resources(function) {
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} BAR inventory unavailable: {:?}",

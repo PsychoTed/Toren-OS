@@ -187,7 +187,7 @@ pub fn cpus() -> impl Iterator<Item = (usize, [u64; IRQ_KINDS.len()])> {
 
 /// Starta alla övriga kärnor och vänta (högst ~1 s) tills de lämnat
 /// bootladdarens minne. Returnerar antal kärnor som är igång.
-pub fn start_aps() -> usize {
+pub fn start_aps(single_cpu: bool) -> usize {
     // CpuInfo registreras av BSP innan kärnan startas (se crate::cpu).
     // Registrering kan bara misslyckas vid fel index eller dubbel
     // registrering, och index delas ut här i ordning.
@@ -199,7 +199,7 @@ pub fn start_aps() -> usize {
         if info.lapic_id == mp.bsp_lapic_id {
             continue;
         }
-        if next >= MAX_CPUS {
+        if single_cpu || next >= MAX_CPUS {
             park(info);
             continue;
         }
@@ -255,21 +255,30 @@ pub fn start_aps() -> usize {
         started += 1;
     }
     // Vänta tills alla lämnat bootladdarens minne.
-    let deadline = crate::time::ticks() + crate::time::HZ;
-    while LEFT_BOOTLOADER.load(Ordering::Acquire) < started && crate::time::ticks() < deadline {
+    // This wait must expire even if timer interrupts stop arriving.
+    let deadline = super::monotonic_ns().saturating_add(1_000_000_000);
+    while LEFT_BOOTLOADER.load(Ordering::Acquire) < started && super::monotonic_ns() < deadline {
         core::hint::spin_loop();
     }
     // Parkerade kärnor står kvar på Limines stack, GDT och IDT (DOS-015), och
     // ett NMI kan använda dem trots `cli`. Då återtas inget av bootladdarens
     // minne (alternativ B i granskningen).
+    let departed = LEFT_BOOTLOADER.load(Ordering::Acquire);
+    if departed < started {
+        crate::println!("Boot: AP bootloader exit timed out: {departed}/{started}");
+    }
     let parked = PARKED.load(Ordering::Acquire);
     BOOTLOADER_UNUSED.store(LEFT_BOOTLOADER.load(Ordering::Acquire) >= started && parked == 0, Ordering::Release);
     // Och tills de som startade är klara (uppstarten ska vara avslutad när
     // `BOOT_COMPLETE` loggas och testerna mäter minnet). Jämför med antalet vi
     // startade, inte med `ONLINE`: en AP kan ha lämnat bootladdaren men ännu
     // inte räknat upp `ONLINE`, och då skulle vi sluta vänta för tidigt.
-    while IN_SCHED.load(Ordering::Acquire) < started && crate::time::ticks() < deadline {
+    while IN_SCHED.load(Ordering::Acquire) < started && super::monotonic_ns() < deadline {
         core::hint::spin_loop();
+    }
+    let ready = IN_SCHED.load(Ordering::Acquire);
+    if ready < started {
+        crate::println!("Boot: AP scheduler entry timed out: {ready}/{started}");
     }
     online_count()
 }
