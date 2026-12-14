@@ -301,6 +301,12 @@ run_case() {
                 ! grep -aqE '^xhci-driver: root port 5 boot mouse interface=[0-9]+ endpoint=0x81 max_packet=4 interval=6[[:space:]]*$' "$OUT/$name.log"; then
                 verdict="FAIL (boot HID interrupt IN endpoints missing)"
             fi
+            if ! grep -aqF "root port 3 keyboard SET_IDLE(0) accepted" "$OUT/$name.log"; then
+                verdict="FAIL (keyboard idle policy missing)"
+            fi
+            if [[ "$name" = xhci-driver-wrap ]] && [[ $(grep -acF "EP0 recovered from test STALL" "$OUT/$name.log") != 2 ]]; then
+                verdict="FAIL (EP0 STALL recovery missing)"
+            fi
             if ! grep -aqF "root port 3 keyboard boot protocol verified DCI=3" "$OUT/$name.log" ||
                 ! grep -aqF "root port 5 mouse boot protocol verified DCI=3" "$OUT/$name.log" ||
                 [[ $(grep -acF "boot protocol verified" "$OUT/$name.log") != 2 ]]; then
