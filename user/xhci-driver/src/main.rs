@@ -8,6 +8,8 @@ fn main() {}
 #[cfg(any(test, target_os = "none"))]
 mod descriptor;
 #[cfg(any(test, target_os = "none"))]
+mod hid;
+#[cfg(any(test, target_os = "none"))]
 mod layout;
 #[cfg(any(test, target_os = "none"))]
 mod ports;

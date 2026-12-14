@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+const SET_BOOT_PROTOCOL: u64 = 0x0b21;
+const GET_PROTOCOL: u64 = 0x03a1;
+const SETUP_STAGE: u32 = 2;
+const DATA_STAGE: u32 = 3;
+const STATUS_STAGE: u32 = 4;
+const IOC: u32 = 1 << 5;
+const IDT: u32 = 1 << 6;
+const ISP: u32 = 1 << 2;
+const IN: u32 = 1 << 16;
+
+const SET_IDLE_ZERO: u64 = 0x0a21;
+
+pub fn context(interval: u8, packet: u16, ring: u64) -> [u32; 5] {
+    let packet = u32::from(packet);
+    // Interrupt IN, three retries, one packet per service interval.
+    [
+        u32::from(interval) << 16,
+        (packet << 16) | (7 << 3) | (3 << 1),
+        ring as u32 | 1,
+        (ring >> 32) as u32,
+        (packet << 16) | packet,
+    ]
+}
+
+type Stage = (u64, u32, u32);
+
+pub fn stages(setup: u64, length: usize, data: u64) -> [Option<Stage>; 3] {
+    let request = ((length as u64) << 48) | setup;
+    let (trt, direction) = if length == 0 { (0, IN) } else { (3 << 16, 0) };
+
+    [
+        Some((request, 8, (SETUP_STAGE << 10) | IDT | trt)),
+        (length != 0).then_some((data, length as u32, (DATA_STAGE << 10) | IN | ISP)),
+        Some((0, 0, (STATUS_STAGE << 10) | IOC | direction)),
+    ]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mode {
+    Skip,
+    Unverified,
+    Verified,
+}
+
+/// None from control means a recovered STALL. Transport failures still
+/// abort this slot because EP0 may no longer be safe to reuse.
+pub fn activate(
+    keyboard: bool,
+    interface: u8,
+    mut control: impl FnMut(u64, &mut [u8]) -> Result<Option<usize>, &'static str>,
+) -> Result<(Mode, Option<bool>), &'static str> {
+    let index = u64::from(interface) << 32;
+    if control(SET_BOOT_PROTOCOL | index, &mut [])?.is_none() {
+        return Ok((Mode::Skip, None));
+    }
+    let mut protocol = [0xff];
+    let mode = match control(GET_PROTOCOL | index, &mut protocol)? {
+        None => Mode::Unverified,
+        Some(1) if protocol == [0] => Mode::Verified,
+        _ => return Ok((Mode::Skip, None)),
+    };
+    let idle = if keyboard {
+        Some(control(SET_IDLE_ZERO | index, &mut [])?.is_some())
+    } else {
+        None
+    };
+    Ok((mode, idle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupt_context_preserves_high_address_and_sets_dcs() {
+        assert_eq!(
+            context(6, 8, 0x1_0000_0e00),
+            [6 << 16, 0x8003e, 0xe01, 1, 0x80008]
+        );
+    }
+
+    #[test]
+    fn no_data_has_only_setup_and_in_status() {
+        assert_eq!(
+            stages(0x0003_0000_0a21, 0, 0),
+            [
+                Some((0x0003_0000_0a21, 8, 0x840)),
+                None,
+                Some((0, 0, 0x11020))
+            ]
+        );
+    }
+
+    #[test]
+    fn recovered_stalls_are_request_specific() {
+        for (stall, expected) in [(0, Mode::Skip), (1, Mode::Unverified), (2, Mode::Verified)] {
+            let mut calls = vec![];
+            let result = activate(true, 3, |request, buf| {
+                calls.push(request);
+                buf.fill(0);
+                Ok((calls.len() != stall + 1).then_some(buf.len()))
+            })
+            .unwrap();
+            assert_eq!(
+                result,
+                (expected, if stall == 0 { None } else { Some(stall != 2) })
+            );
+            assert_eq!(
+                calls,
+                [0x3_0000_0b21, 0x3_0000_03a1, 0x3_0000_0a21][..if stall == 0 { 1 } else { 3 }]
+            );
+        }
+        assert!(activate(false, 0, |_, _| Err("reset failed")).is_err());
+    }
+}
