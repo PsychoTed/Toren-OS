@@ -683,8 +683,15 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
                 && let Some(detail) = denial
             {
                 crate::println!("USB probe: BAR{bar} offset={offset:#x}: {}", detail.reason);
-                if let Some((segment, bus, device, function)) = detail.conflict {
-                    crate::println!("USB probe: conflicting PCI function {segment:04x}:{bus:02x}:{device:02x}.{function}");
+                if let Some(conflict) = detail.conflict {
+                    let (segment, bus, device, function) = conflict.address;
+                    crate::println!(
+                        "USB probe: conflicting PCI function {segment:04x}:{bus:02x}:{device:02x}.{function} id={:04x}:{:04x} class={:06x}",
+                        conflict.vendor, conflict.product, conflict.class
+                    );
+                    if let Some(error) = conflict.inventory_error {
+                        crate::println!("USB probe: conflicting BAR inventory: {error:?}");
+                    }
                 }
             }
             return (crate::ipc::cap_code(error), 0);

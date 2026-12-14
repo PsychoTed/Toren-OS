@@ -120,6 +120,7 @@ pub struct Function {
     bars: [Option<MemoryBar>; 6],
     rom: Option<MemoryBar>,
     inventory_complete: bool,
+    inventory_error: Option<ProbeError>,
     quarantine: Option<Quarantine>,
     assigned: bool,
     returning_usb_ports: bool,
@@ -386,6 +387,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     bars: [None; 6],
                     rom: None,
                     inventory_complete: false,
+                    inventory_error: None,
                     quarantine: None,
                     assigned: false,
                     returning_usb_ports: false,
@@ -476,8 +478,14 @@ fn memory_bar(low: u32, high: Option<u32>, mask: u64) -> Option<MemoryBar> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProbeError {
+pub(crate) enum ProbeError {
     Unavailable,
+    DecodeReadback { requested: u16, actual: u16 },
+    UnsupportedBar { slot: usize, value: u32 },
+    InvalidBarSize { slot: usize, base: u64, mask: u64 },
+    InvalidRom { original: u32, mask: u32 },
+    UnsizedHeader(u8),
+    AliasUnavailable,
     RestoreCommand,
     RestoreBar(usize),
     RestoreRom,
@@ -511,9 +519,12 @@ fn probe_bars(
         return Err(ProbeError::Unavailable);
     }
     let disabled = original & !COMMAND_DECODE;
-    if command(Some(disabled)) != disabled {
+    let actual = command(Some(disabled));
+    // Only memory BARs and the ROM are sized. A fixed I/O-enable bit
+    // can remain set, provided it was already set and memory decode is off.
+    if actual != disabled && actual != (disabled | (original & 1)) {
         restore_command(&mut command, original)?;
-        return Err(ProbeError::Unavailable);
+        return Err(ProbeError::DecodeReadback { requested: disabled, actual });
     }
     let mut bars = [None; 6];
     let mut slot = 0;
@@ -526,7 +537,7 @@ fn probe_bars(
         let wide = low & 6 == 4;
         if matches!(low & 6, 2 | 6) || (wide && slot + 1 == slots) {
             restore_command(&mut command, original)?;
-            return Err(ProbeError::Unavailable);
+            return Err(ProbeError::UnsupportedBar { slot, value: low });
         }
         let high = wide.then(|| bar(slot + 1, None));
         bar(slot, Some(u32::MAX));
@@ -546,7 +557,7 @@ fn probe_bars(
         bars[slot] = memory_bar(low, high, mask);
         if base != 0 && bars[slot].is_none() {
             restore_command(&mut command, original)?;
-            return Err(ProbeError::Unavailable);
+            return Err(ProbeError::InvalidBarSize { slot, base, mask });
         }
         slot += if wide { 2 } else { 1 };
     }
@@ -565,7 +576,7 @@ fn probe_bars(
             rom = memory_bar(old & ROM_MASK, None, u64::from(mask));
             if rom.is_none() {
                 restore_command(&mut command, original)?;
-                return Err(ProbeError::Unavailable);
+                return Err(ProbeError::InvalidRom { original: old, mask });
             }
         }
     }
@@ -706,6 +717,9 @@ fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
                 .all(|reg| read_ecam(function.config, reg) == 0)
                 && read_ecam(function.config, 0x30) & 1 == 0;
         }
+        if !function.inventory_complete {
+            function.inventory_error = Some(ProbeError::UnsizedHeader(header));
+        }
         return Ok(());
     };
     let bar = |slot, write| {
@@ -729,6 +743,8 @@ fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
             crate::console::pause();
         }
         result
+    }).inspect_err(|_| {
+        function.inventory_error = Some(ProbeError::AliasUnavailable);
     })?;
     match result {
         Ok(BarInventory { bars, rom }) => {
@@ -739,8 +755,11 @@ fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
                 Some([exclusion_pages(table, &bars)?, exclusion_pages(pba, &bars)?])
             });
         }
-        Err(ProbeError::Unavailable) => {}
         Err(error) => {
+            function.inventory_error = Some(error);
+            if !matches!(error, ProbeError::RestoreCommand | ProbeError::RestoreBar(_) | ProbeError::RestoreRom) {
+                return Ok(());
+            }
             function.quarantine = Some(Quarantine::BarRestore);
             crate::println!(
                 "PCI: {:04x}:{:02x}:{:02x}.{} unusable after BAR probe: {:?}",
@@ -1337,9 +1356,17 @@ fn bar_conflicts(function: &Function, start: u64, end: u64) -> bool {
     })
 }
 
+pub(crate) struct MmioConflict {
+    pub(crate) address: (u16, u8, u8, u8),
+    pub(crate) vendor: u16,
+    pub(crate) product: u16,
+    pub(crate) class: u32,
+    pub(crate) inventory_error: Option<ProbeError>,
+}
+
 pub(crate) struct MmioDenial {
     pub(crate) reason: &'static str,
-    pub(crate) conflict: Option<(u16, u8, u8, u8)>,
+    pub(crate) conflict: Option<MmioConflict>,
 }
 
 pub(crate) static BOOT_USB_MMIO_TRACE: core::sync::atomic::AtomicBool =
@@ -1434,7 +1461,11 @@ impl Device {
                 "another function has memory decode enabled and incomplete BAR inventory"
             };
             return Err((CapError::Denied, MmioDenial {
-                reason, conflict: Some((other.segment, other.bus, other.device, other.function)),
+                reason, conflict: Some(MmioConflict {
+                    address: (other.segment, other.bus, other.device, other.function),
+                    vendor: other.vendor, product: other.product, class: other.class,
+                    inventory_error: other.inventory_error,
+                }),
             }));
         }
         drop(functions);
@@ -2407,7 +2438,32 @@ fn test_truncated_64_bit_bar() -> bool {
             if slot == 5 { 0x8000_0004 } else { 1 }
         },
     );
-    result == Err(ProbeError::Unavailable) && command.get() == COMMAND_DECODE
+    result == Err(ProbeError::UnsupportedBar { slot: 5, value: 0x8000_0004 }) && command.get() == COMMAND_DECODE
+}
+
+#[cfg(feature = "selftest")]
+fn test_fixed_decode_bits() -> bool {
+    use core::cell::Cell;
+    let command = Cell::new(COMMAND_DECODE);
+    let touches = Cell::new(0);
+    let run = |fixed| {
+        probe_bars(
+            true, 6,
+            |write| {
+                if let Some(value) = write { command.set(value | fixed); }
+                command.get()
+            },
+            |_, write| {
+                touches.set(touches.get() + usize::from(write.is_some()));
+                0
+            },
+        )
+    };
+    let io_ok = run(1).is_ok() && command.get() == COMMAND_DECODE && touches.get() != 0;
+    touches.set(0);
+    let memory_denied = run(2) == Err(ProbeError::DecodeReadback { requested: 0, actual: 2 })
+        && command.get() == COMMAND_DECODE && touches.get() == 0;
+    io_ok && memory_denied
 }
 
 #[cfg(feature = "selftest")]
@@ -2699,6 +2755,7 @@ pub fn test_scan() -> bool {
         && test_bridge_windows()
         && test_boot_bridge_inventory()
         && test_truncated_64_bit_bar()
+        && test_fixed_decode_bits()
         && test_probe_restore_failure()
         && test_pcie_drain()
         && test_usb_port_return_deadline()
