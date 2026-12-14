@@ -752,25 +752,35 @@ fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
 }
 
 fn platform_mmio(base: u64, end: u64) -> bool {
+    platform_mmio_denial(base, end).is_none()
+}
+
+fn platform_mmio_denial(base: u64, end: u64) -> Option<&'static str> {
     let acpi = crate::acpi::info();
-    !(base < 0x10_0000
-        || base % PAGE_SIZE != 0
-        || end % PAGE_SIZE != 0
+    if base < 0x10_0000 || base % PAGE_SIZE != 0 || end % PAGE_SIZE != 0
         || mm::hhdm_offset().checked_add(end)
             .is_none_or(|address| address > mm::slot_base(mm::SLOT_HEAP))
-        || ecam_overlaps(base, end)
-        || (base < 0xfef0_0000 && 0xfec0_0000 < end)
+    {
+        Some("outside the platform MMIO window")
+    } else if ecam_overlaps(base, end) {
+        Some("overlaps PCI ECAM")
+    } else if (base < 0xfef0_0000 && 0xfec0_0000 < end)
         || [acpi.ioapic_addr, acpi.hpet.unwrap_or(0)].into_iter().any(|addr| {
             let page = addr & !(PAGE_SIZE - 1);
             page < end && base < page.saturating_add(PAGE_SIZE)
         })
-        || crate::limine::memmap().iter().any(|entry| {
-            entry.kind != crate::limine::MEMMAP_RESERVED
-                && entry.length != 0
-                && entry.base < end
-                && base < entry.base.saturating_add(entry.length)
-        })
-    )
+    {
+        Some("overlaps a platform interrupt controller or timer")
+    } else if crate::limine::memmap().iter().any(|entry| {
+        entry.kind != crate::limine::MEMMAP_RESERVED
+            && entry.length != 0
+            && entry.base < end
+            && base < entry.base.saturating_add(entry.length)
+    }) {
+        Some("overlaps firmware-owned memory")
+    } else {
+        None
+    }
 }
 
 fn bridge_memory_window(
@@ -1327,6 +1337,14 @@ fn bar_conflicts(function: &Function, start: u64, end: u64) -> bool {
     })
 }
 
+pub(crate) struct MmioDenial {
+    pub(crate) reason: &'static str,
+    pub(crate) conflict: Option<(u16, u8, u8, u8)>,
+}
+
+pub(crate) static BOOT_USB_MMIO_TRACE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 impl Device {
     fn bar_matches(&self, slot: usize, measured: MemoryBar) -> bool {
         let reg = 0x10 + 4 * slot as u64;
@@ -1347,52 +1365,83 @@ impl Device {
             && (low & 8 != 0) == measured.prefetchable
     }
 
-    pub(crate) fn mmio_range(
+    #[cfg(feature = "selftest")]
+    fn mmio_range(
         &self, bar: u64, offset: u64, len: u64,
     ) -> Result<core::ops::Range<u64>, crate::cap::CapError> {
+        self.mmio_range_checked(bar, offset, len).map_err(|(error, _)| error)
+    }
+
+    pub(crate) fn mmio_range_checked(
+        &self, bar: u64, offset: u64, len: u64,
+    ) -> Result<core::ops::Range<u64>, (crate::cap::CapError, MmioDenial)> {
         use crate::cap::CapError;
+        let failure = |error, reason| (error, MmioDenial { reason, conflict: None });
         if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0
             || len / PAGE_SIZE > crate::process::MAX_PAGES_PER_PROCESS
         {
-            return Err(CapError::InvalidArgument);
+            return Err(failure(CapError::InvalidArgument, "invalid mapping alignment or length"));
         }
         // A BAR sizing transaction temporarily changes decode and BAR
         // contents. Never use that transient state to authorize a mapping.
-        let _probe = PROBE_SLOT.try_lock().ok_or(CapError::Busy)?;
+        let _probe = PROBE_SLOT.try_lock().ok_or_else(|| failure(CapError::Busy, "BAR probe lock busy"))?;
         let functions = FUNCTIONS.lock();
         let function = &functions[self.index];
         // xHCI is the only controller whose handoff and stopped state
         // are currently verified. The ABI is shared by future drivers.
-        if !SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire)
-            || function.class != XHCI_CLASS || function.quarantine.is_some() || !function.inventory_complete
-            || self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0)
-        {
-            return Err(CapError::Denied);
+        let deny = |reason| failure(CapError::Denied, reason);
+        if !SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(deny("PCI enumeration incomplete"));
         }
-        let slot = usize::try_from(bar).map_err(|_| CapError::InvalidArgument)?;
-        let bar = function.bars.get(slot).copied().flatten().ok_or(CapError::InvalidArgument)?;
-        if !self.bar_matches(slot, bar) || !bridge_path_contains(&functions, function, bar) {
-            return Err(CapError::Denied);
+        if function.class != XHCI_CLASS || function.quarantine.is_some() {
+            return Err(deny("controller class unsupported or quarantined"));
         }
-        let interval = bar.mmio_interval(offset, len)?;
+        if !function.inventory_complete {
+            return Err(deny("controller BAR inventory incomplete"));
+        }
+        if self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0) {
+            return Err(deny("bus mastering is enabled or command register unavailable"));
+        }
+        let slot = usize::try_from(bar)
+            .map_err(|_| failure(CapError::InvalidArgument, "invalid BAR number"))?;
+        let bar = function.bars.get(slot).copied().flatten()
+            .ok_or_else(|| failure(CapError::InvalidArgument, "no measured memory BAR at this index"))?;
+        if !self.bar_matches(slot, bar) {
+            return Err(deny("BAR changed since boot inventory"));
+        }
+        if !bridge_path_contains(&functions, function, bar) {
+            return Err(deny("BAR outside an upstream bridge window"));
+        }
+        let interval = bar.mmio_interval(offset, len)
+            .map_err(|error| failure(error, "request outside the measured BAR"))?;
         let msix = match function.msix {
             Ok(None) => None,
-            Ok(Some(_)) => Some(function.msix_pages.ok_or(CapError::Denied)?),
-            Err(()) => return Err(CapError::Denied),
+            Ok(Some(_)) => Some(function.msix_pages.ok_or_else(|| deny("MSI-X page inventory unavailable"))?),
+            Err(()) => return Err(deny("malformed MSI-X capability")),
         };
-        if !platform_mmio(interval.start, interval.end)
-            || msix.into_iter().flatten().any(|(start, end)| interval.start < end && start < interval.end)
-            || functions.iter().enumerate().any(|(index, other)| {
-                index != self.index && bar_conflicts(other, interval.start, interval.end)
-            })
-        {
-            return Err(CapError::Denied);
+        if let Some(reason) = platform_mmio_denial(interval.start, interval.end) {
+            return Err(deny(reason));
+        }
+        if msix.into_iter().flatten().any(|(start, end)| interval.start < end && start < interval.end) {
+            return Err(deny("page contains MSI-X table or pending bits"));
+        }
+        if let Some((_, other)) = functions.iter().enumerate().find(|(index, other)|
+            *index != self.index && bar_conflicts(other, interval.start, interval.end)
+        ) {
+            let reason = if other.inventory_complete {
+                "overlaps another PCI function's BAR"
+            } else {
+                "another function has memory decode enabled and incomplete BAR inventory"
+            };
+            return Err((CapError::Denied, MmioDenial {
+                reason, conflict: Some((other.segment, other.bus, other.device, other.function)),
+            }));
         }
         drop(functions);
         if interval.clone().step_by(PAGE_SIZE as usize).any(|phys| {
             crate::arch::paging::mapping(phys + mm::hhdm_offset()).is_some()
         }) {
-            return Err(CapError::Denied);
+            return Err(deny("physical page already mapped in the direct map"));
         }
         Ok(interval)
     }
@@ -2699,7 +2748,8 @@ pub fn boot_keyboard_probe() -> bool {
         return false;
     };
     crate::println!("USB probe: starting xHCI at {:04x}:{:02x}:{:02x}.{}", address.0, address.1, address.2, address.3);
-    match programs::start_pci_module(module, address, "keyboard-boot-probe") {
+    BOOT_USB_MMIO_TRACE.store(true, core::sync::atomic::Ordering::Release);
+    let result = match programs::start_pci_module(module, address, "keyboard-boot-probe") {
         Ok(driver) => match driver.wait(25_000) {
             Some(ExitStatus::Exited(0)) => {
                 crate::println!("USB probe: keyboard input confirmed");
@@ -2718,7 +2768,9 @@ pub fn boot_keyboard_probe() -> bool {
             crate::println!("USB probe: could not start driver: {error:?}");
             false
         }
-    }
+    };
+    BOOT_USB_MMIO_TRACE.store(false, core::sync::atomic::Ordering::Release);
+    result
 }
 
 #[cfg(feature = "selftest")]
@@ -2928,9 +2980,9 @@ pub fn test_device_grant() -> bool {
         _ => false,
     };
     let occupied = PROBE_SLOT.lock();
-    let contended_mmio = reference.mmio_range(0, 0, PAGE_SIZE);
+    let contended_mmio = reference.mmio_range_checked(0, 0, PAGE_SIZE);
     drop(occupied);
-    let mmio_busy = matches!(contended_mmio, Err(CapError::Busy))
+    let mmio_busy = matches!(contended_mmio, Err((CapError::Busy, MmioDenial { reason: "BAR probe lock busy", .. })))
         && crate::ipc::cap_code(CapError::Busy) == crate::syscall::WOULD_BLOCK;
     if !mmio_busy {
         crate::println!("TEST: pci_mmio_contention fail");
