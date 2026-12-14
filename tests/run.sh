@@ -280,6 +280,16 @@ run_case() {
                 verdict="FAIL (root ports: '$observed_ports', expected '$expected_ports')"
             fi
         fi
+        if [[ "$name" = xhci-driver ]]; then
+            for port in 3 5; do
+                if ! grep -aqF "xhci-driver: root port $port USB 2 reset complete via Port Status Change" "$OUT/$name.log"; then
+                    verdict="FAIL (USB 2 port $port reset event missing)"
+                fi
+            done
+            if ! grep -aqF 'xhci-driver: root port 2 USB 3 link ready' "$OUT/$name.log"; then
+                verdict="FAIL (SuperSpeed link not ready)"
+            fi
+        fi
         local source=
         case "$value" in
             timer_cpuid|timer_cpuid_delayed) source=cpuid ;;

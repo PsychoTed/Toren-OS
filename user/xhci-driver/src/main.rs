@@ -15,7 +15,10 @@ mod target {
     use crate::layout::{
         COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, scratchpads_fit,
     };
-    use crate::ports::{MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, power_write, protocols};
+    use crate::ports::{
+        Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, acknowledge,
+        power_write, protocols,
+    };
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use libtoren::startup::Startup;
@@ -48,7 +51,7 @@ mod target {
     const CONFIG: u64 = 0x38;
     const PORT_REGISTERS: u64 = 0x400;
     const PORT_STRIDE: u64 = 0x10;
-    const PORT_CONNECTED: u32 = 1;
+    const DISCOVERY_NS: u64 = 750_000_000;
     const POWER_SETTLE_NS: u64 = 20_000_000;
     const RUN: u32 = 1;
     const INTERRUPT_ENABLE: u32 = 1 << 2;
@@ -289,18 +292,25 @@ mod target {
             command: Cursor::new(),
             event: Cursor::new(),
             dma,
+            draining: false,
+        };
+        let interrupts = EventRegisters {
+            regs: &regs,
+            op,
+            intr,
+            irq,
         };
         let result = (|| {
             wait_halted(&regs, op, false)?;
             for _ in 0..PROBE_COMMANDS {
                 let command = rings.submit_noop(&regs, doorbell);
-                rings.complete(&regs, op, intr, irq, command)?;
+                rings.complete(&interrupts, &ports, command)?;
             }
             if !rings.command.wrapped || !rings.event.wrapped {
                 return Err("ring wrap was not observed");
             }
             ports.power_up(&regs, hccparams1)?;
-            ports.discover(&regs)
+            ports.discover(&interrupts, &mut rings)
         })();
 
         if result.is_err() {
@@ -389,15 +399,92 @@ mod target {
             Ok(())
         }
 
-        // This probe takes a snapshot. Debouncing and later arrivals will
-        // use Port Status Change events in the persistent driver.
-        fn discover(&self, regs: &Registers) -> Result<(), &'static str> {
-            for (port, offset) in self.addresses() {
-                let status = regs.read(offset);
+        fn sample(&self, regs: &Registers, port: usize) -> Result<u32, &'static str> {
+            if port == 0 || port as u64 > self.count {
+                return Err("invalid port status change event");
+            }
+            let offset = self.start + (port as u64 - 1) * PORT_STRIDE;
+            let status = regs.read(offset);
+            if status == u32::MAX {
+                return Err("root port status unavailable");
+            }
+            if let Some(value) = acknowledge(status) {
+                regs.write(offset, value);
+            }
+            Ok(status)
+        }
+
+        fn advance(
+            &self,
+            regs: &Registers,
+            port: usize,
+            state: &mut PortState,
+            event: bool,
+        ) -> Result<(), &'static str> {
+            let status = self.sample(regs, port)?;
+            let now = clock_get().map_err(|_| "clock")?;
+            let major = self.major[port - 1];
+            match state.observe(major, status, now, event) {
+                Action::None => {}
+                Action::Reset(value) => {
+                    regs.write(self.start + (port as u64 - 1) * PORT_STRIDE, value)
+                }
+                Action::Ready => report(format_args!(
+                    "xhci-driver: root port {port} USB {major} link ready\n"
+                )),
+                Action::ResetComplete => report(format_args!(
+                    "xhci-driver: root port {port} USB {major} reset complete via Port Status Change\n"
+                )),
+                Action::Timeout => report(format_args!(
+                    "xhci-driver: root port {port} USB {major} reset timed out\n"
+                )),
+            }
+            Ok(())
+        }
+
+        fn discover(&self, io: &EventRegisters<'_>, rings: &mut Rings) -> Result<(), &'static str> {
+            let mut states = [PortState::Detached; MAX_PORTS];
+            let states = &mut states[..self.count as usize];
+            for (index, state) in states.iter_mut().enumerate() {
+                self.advance(io.regs, index + 1, state, false)?;
+            }
+            debug_write("xhci-driver: root port observation started\n")
+                .map_err(|_| "root port log failed")?;
+
+            // Keep this probe bounded. A persistent driver will keep the
+            // same event path active after publishing discovered devices.
+            let end = clock_get()
+                .map_err(|_| "clock")?
+                .saturating_add(DISCOVERY_NS);
+            loop {
+                let now = clock_get().map_err(|_| "clock")?;
+                if now >= end {
+                    break;
+                }
+                let mut next = end;
+                for (index, state) in states.iter_mut().enumerate() {
+                    if state.deadline().is_some_and(|at| now >= at) {
+                        self.advance(io.regs, index + 1, state, false)?;
+                    }
+                    if let Some(at) = state.deadline() {
+                        next = next.min(at);
+                    }
+                }
+                if let Some(event) = rings.next_event(io, next)? {
+                    let port = event.port()?;
+                    let state = states
+                        .get_mut(port.wrapping_sub(1))
+                        .ok_or("invalid root port event")?;
+                    self.advance(io.regs, port, state, true)?;
+                }
+            }
+
+            for ((port, offset), state) in self.addresses().zip(states) {
+                let status = io.regs.read(offset);
                 if status == u32::MAX {
                     return Err("root port status unavailable");
                 }
-                if status & PORT_CONNECTED != 0 {
+                if matches!(state, PortState::Ready) && status & CONNECTED != 0 {
                     let speed = (status >> 10) & 0x0f;
                     let major = self.major[port as usize - 1];
                     report(format_args!(
@@ -438,10 +525,38 @@ mod target {
         }
     }
 
+    struct EventRegisters<'a> {
+        regs: &'a Registers,
+        op: u64,
+        intr: u64,
+        irq: Notification,
+    }
+
+    struct Event {
+        kind: u32,
+        pointer: u64,
+        code: u32,
+    }
+
+    impl Event {
+        fn port(&self) -> Result<usize, &'static str> {
+            if self.kind == PORT_STATUS_CHANGE && self.code == SUCCESS {
+                Ok(((self.pointer >> 24) & 0xff) as usize)
+            } else {
+                report(format_args!(
+                    "xhci-driver: event type={} completion={} pointer={:#x}\n",
+                    self.kind, self.code, self.pointer,
+                ));
+                Err("unexpected xHCI event")
+            }
+        }
+    }
+
     struct Rings {
         command: Cursor,
         event: Cursor,
         dma: u64,
+        draining: bool,
     }
 
     impl Rings {
@@ -463,57 +578,79 @@ mod target {
             self.dma + offset
         }
 
-        fn complete(
+        fn next_event(
             &mut self,
-            regs: &Registers,
-            op: u64,
-            intr: u64,
-            irq: Notification,
-            command: u64,
-        ) -> Result<(), &'static str> {
-            let end = deadline()?;
+            io: &EventRegisters<'_>,
+            end: u64,
+        ) -> Result<Option<Event>, &'static str> {
             loop {
-                let bits = irq.wait(Deadline::At(end)).map_err(|error| {
-                    report(format_args!("xhci-driver: MSI wait error {error:?}\n"));
-                    "MSI wait failed"
-                })?;
+                if self.draining {
+                    let event = EVENT_RING + self.event.index * TRB_SIZE;
+                    let control = dma_read(event + 12);
+                    if control & 1 == self.event.cycle {
+                        fence(Ordering::Acquire);
+                        let event = Event {
+                            kind: (control >> 10) & 0x3f,
+                            pointer: u64::from(dma_read(event))
+                                | (u64::from(dma_read(event + 4)) << 32),
+                            code: dma_read(event + 8) >> 24,
+                        };
+                        self.event.advance(EVENT_ENTRIES);
+                        let next = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
+                        io.regs
+                            .write_pair(io.intr + ERDP, next | EVENT_HANDLER_BUSY);
+                        return Ok(Some(event));
+                    }
+                    self.draining = false;
+                }
+
+                if clock_get().map_err(|_| "clock")? >= end {
+                    return Ok(None);
+                }
+                let bits = match io.irq.wait(Deadline::At(end)) {
+                    Ok(bits) => bits,
+                    Err(libtoren::Error::TimedOut) => return Ok(None),
+                    Err(error) => {
+                        report(format_args!("xhci-driver: MSI wait error {error:?}\n"));
+                        return Err("MSI wait failed");
+                    }
+                };
                 if bits & IRQ_BIT == 0 {
                     return Err("unexpected notification");
                 }
-                if regs.read(op + USBSTS) & CONTROLLER_ERROR != 0 {
+                if io.regs.read(io.op + USBSTS) & CONTROLLER_ERROR != 0 {
                     return Err("controller error");
                 }
-                regs.write(op + USBSTS, EVENT_INTERRUPT);
-                regs.write(intr + IMAN, 3);
-                // Bound draining even if hardware keeps producing port events.
-                for _ in 0..EVENT_ENTRIES {
-                    let event = EVENT_RING + self.event.index * TRB_SIZE;
-                    let control = dma_read(event + 12);
-                    if control & 1 != self.event.cycle {
-                        break;
-                    }
-                    fence(Ordering::Acquire);
-                    let kind = (control >> 10) & 0x3f;
-                    let pointer =
-                        u64::from(dma_read(event)) | (u64::from(dma_read(event + 4)) << 32);
-                    let code = dma_read(event + 8) >> 24;
-                    self.event.advance(EVENT_ENTRIES);
-                    let next = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
-                    regs.write_pair(intr + ERDP, next | EVENT_HANDLER_BUSY);
-                    match kind {
-                        COMMAND_COMPLETION if code == SUCCESS && pointer == command => {
-                            return Ok(());
-                        }
-                        PORT_STATUS_CHANGE => {}
-                        _ => {
-                            report(format_args!(
-                                "xhci-driver: event type={kind} completion={code} pointer={pointer:#x} expected={command:#x}\n",
-                            ));
-                            return Err("unexpected xHCI event");
-                        }
-                    }
-                }
+                io.regs.write(io.op + USBSTS, EVENT_INTERRUPT);
+                io.regs.write(io.intr + IMAN, 3);
+                self.draining = true;
             }
+        }
+
+        fn complete(
+            &mut self,
+            io: &EventRegisters<'_>,
+            ports: &RootPorts,
+            command: u64,
+        ) -> Result<(), &'static str> {
+            let end = deadline()?;
+            while clock_get().map_err(|_| "clock")? < end {
+                let Some(event) = self.next_event(io, end)? else {
+                    break;
+                };
+                if event.kind == COMMAND_COMPLETION {
+                    if event.code == SUCCESS && event.pointer == command {
+                        return Ok(());
+                    }
+                    report(format_args!(
+                        "xhci-driver: command completion={} pointer={:#x} expected={command:#x}\n",
+                        event.code, event.pointer,
+                    ));
+                    return Err("unexpected xHCI completion");
+                }
+                ports.sample(io.regs, event.port()?)?;
+            }
+            Err("MSI command completion timed out")
         }
     }
 }
