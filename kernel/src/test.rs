@@ -57,6 +57,8 @@ const CASE_BOOT: u8 = 253;
 #[cfg(target_arch = "x86_64")]
 const CASE_USB_KEYBOARD_BOOT: u8 = 240;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_PCI_DEVICE_LEGACY: u8 = 239;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_TIMER_FAILURE: u8 = 247;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_AMD_RSB_FILL: u8 = 246;
@@ -113,6 +115,8 @@ pub fn set(value: &str) {
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "pci_device" => CASE_PCI_DEVICE,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "pci_device_legacy" => CASE_PCI_DEVICE_LEGACY,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "xhci_driver" => CASE_XHCI_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -269,6 +273,12 @@ pub fn run() -> ! {
         };
         line(format_args!("amd_rsb_fill pass mode={mode}"));
         exit(true);
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_PCI_DEVICE_LEGACY {
+        let ok = arch::pci::test_legacy_dma();
+        line(format_args!("pci_device_legacy {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
     }
     #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
     if case == CASE_PCI_DEVICE {
