@@ -570,6 +570,7 @@ mod target {
         kind: u32,
         pointer: u64,
         code: u32,
+        residual: u32,
         slot: u32,
         endpoint: u32,
     }
@@ -635,11 +636,13 @@ mod target {
                     let control = dma_read(event + 12);
                     if control & 1 == self.event.cycle {
                         fence(Ordering::Acquire);
+                        let status = dma_read(event + 8);
                         let event = Event {
                             kind: (control >> 10) & 0x3f,
                             pointer: u64::from(dma_read(event))
                                 | (u64::from(dma_read(event + 4)) << 32),
-                            code: dma_read(event + 8) >> 24,
+                            code: status >> 24,
+                            residual: status & 0x00ff_ffff,
                             slot: control >> 24,
                             endpoint: (control >> 16) & 0x1f,
                         };

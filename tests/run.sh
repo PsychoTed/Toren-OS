@@ -289,6 +289,15 @@ run_case() {
             fi
         fi
         if [[ "$name" = xhci-driver ]]; then
+            for port in 2 3 5; do
+                if ! grep -aqE "^xhci-driver: root port $port configuration value=1 bytes=[0-9]+" "$OUT/$name.log"; then
+                    verdict="FAIL (USB port $port configuration descriptor missing)"
+                fi
+            done
+            if ! grep -aqF 'xhci-driver: root port 3 boot HID keyboards=1 mice=0' "$OUT/$name.log" ||
+                ! grep -aqF 'xhci-driver: root port 5 boot HID keyboards=0 mice=1' "$OUT/$name.log"; then
+                verdict="FAIL (USB boot HID interfaces missing)"
+            fi
             for port in 3 5; do
                 if ! grep -aqF "xhci-driver: root port $port USB 2 reset complete via Port Status Change" "$OUT/$name.log"; then
                     verdict="FAIL (USB 2 port $port reset event missing)"

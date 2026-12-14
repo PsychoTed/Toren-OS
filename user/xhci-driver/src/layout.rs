@@ -2,6 +2,8 @@
 
 pub const COMMAND_ENTRIES: u64 = 16;
 pub const EVENT_ENTRIES: u64 = 16;
+pub const TRANSFER_ENTRIES: u64 = 16;
+pub const TRANSFER_SLOTS: u64 = TRANSFER_ENTRIES - 1;
 const DMA_PAGE_QUOTA: u32 = 512;
 const MAX_DMA_MAPPING_PAGES: u32 = 256;
 
@@ -64,7 +66,7 @@ mod tests {
 
     #[test]
     fn ring_limits_and_cycle_bits() {
-        for entries in [COMMAND_ENTRIES - 1, EVENT_ENTRIES] {
+        for entries in [COMMAND_ENTRIES - 1, EVENT_ENTRIES, TRANSFER_SLOTS] {
             let mut cursor = Cursor::new();
             for step in 0..=entries * 3 {
                 assert_eq!(cursor.index, step % entries);
