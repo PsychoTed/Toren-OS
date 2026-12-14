@@ -280,6 +280,14 @@ run_case() {
                 verdict="FAIL (root ports: '$observed_ports', expected '$expected_ports')"
             fi
         fi
+        if [[ "$name" = xhci-driver* ]]; then
+            local expected_descriptors="" observed_descriptors
+            [[ "$name" = xhci-driver ]] && expected_descriptors="2:46f4:0001 3:0627:0001 5:0627:0001"
+            observed_descriptors=$(sed -nE                 's/^xhci-driver: root port ([0-9]+) device descriptor vid=([0-9a-f]{4}) pid=([0-9a-f]{4})[[:space:]]*$/\1:\2:\3/p'                 "$OUT/$name.log" | paste -sd ' ' -)
+            if [[ "$observed_descriptors" != "$expected_descriptors" ]]; then
+                verdict="FAIL (device descriptors: '$observed_descriptors', expected '$expected_descriptors')"
+            fi
+        fi
         if [[ "$name" = xhci-driver ]]; then
             for port in 3 5; do
                 if ! grep -aqF "xhci-driver: root port $port USB 2 reset complete via Port Status Change" "$OUT/$name.log"; then

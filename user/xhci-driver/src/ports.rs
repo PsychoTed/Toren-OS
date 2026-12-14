@@ -104,18 +104,31 @@ impl PortState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Protocol {
+    pub major: u8,
+    pub slot_type: u8,
+}
+
+impl Protocol {
+    pub const UNKNOWN: Self = Self {
+        major: 0,
+        slot_type: 0,
+    };
+}
+
 pub fn protocols(
     mut offset: u64,
     port_count: usize,
     mut read: impl FnMut(u64) -> Result<u32, &'static str>,
-) -> Result<[u8; MAX_PORTS], &'static str> {
+) -> Result<[Protocol; MAX_PORTS], &'static str> {
     if port_count > MAX_PORTS {
         return Err("invalid root port count");
     }
-    let mut major_by_port = [0; MAX_PORTS];
+    let mut protocols = [Protocol::UNKNOWN; MAX_PORTS];
     for _ in 0..MAX_CAPABILITIES {
         if offset == 0 {
-            return Ok(major_by_port);
+            return Ok(protocols);
         }
         let header = read(offset)?;
         let next = u64::from((header >> 8) & 0xff) * 4;
@@ -133,17 +146,18 @@ pub fn protocols(
                     if major == 0 || first == 0 || first - 1 + count > port_count {
                         return Err("invalid Supported Protocol port range");
                     }
-                    for entry in &mut major_by_port[first - 1..first - 1 + count] {
-                        if *entry != 0 {
+                    let slot_type = (read(offset + 12)? & 0x1f) as u8;
+                    for entry in &mut protocols[first - 1..first - 1 + count] {
+                        if entry.major != 0 {
                             return Err("overlapping Supported Protocol port ranges");
                         }
-                        *entry = major;
+                        *entry = Protocol { major, slot_type };
                     }
                 }
             }
         }
         if next == 0 {
-            return Ok(major_by_port);
+            return Ok(protocols);
         }
         offset += next;
     }
@@ -260,7 +274,18 @@ mod tests {
                 .copied()
                 .ok_or("out of range")
         };
-        assert_eq!(protocols(0x100, 4, read).unwrap()[..4], [3, 3, 2, 2]);
+        let result = protocols(0x100, 4, read).unwrap();
+        assert_eq!(
+            [
+                result[0].major,
+                result[1].major,
+                result[2].major,
+                result[3].major
+            ],
+            [3, 3, 2, 2]
+        );
+        let with_slot_type = |offset| if offset == 0x11c { Ok(7) } else { read(offset) };
+        assert_eq!(protocols(0x100, 4, with_slot_type).unwrap()[0].slot_type, 7);
         assert!(protocols(0x100, 3, read).is_err());
         let overlap = |offset| {
             if offset == 0x118 {
