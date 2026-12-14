@@ -432,7 +432,7 @@ impl Endpoint0 {
                             return Err("skipped HID endpoint did not stop");
                         }
                         add &= !(1 << dci);
-                        last = self.drop_interrupt(io, rings, ports, dci, add)?;
+                        last = self.drop_interrupt(io, rings, ports, dci, add, deadline()?)?;
                         report(format_args!(
                             "xhci-driver: root port {port} {kind} endpoint disabled DCI={dci} context_entries={last}\n"
                         ));
@@ -487,7 +487,7 @@ impl Endpoint0 {
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Some(active));
         }
-        active.disable(io, rings, ports)?;
+        active.disable(io, rings, ports, deadline()?)?;
         Ok(None)
     }
 
@@ -498,6 +498,7 @@ impl Endpoint0 {
         ports: &mut RootPorts,
         dci: u32,
         remaining: u32,
+        end: u64,
     ) -> Result<u32, &'static str> {
         let last = hid::context_entries(remaining);
         let input = self.offset + INPUT;
@@ -515,13 +516,14 @@ impl Endpoint0 {
         dma_write(slot_context + 12, 0);
         dma_write(input, 1 << dci);
         dma_write(input + 4, 1);
-        if rings.issue(
+        if rings.issue_until(
             io,
             ports,
             self.doorbell,
             self.dma + INPUT,
             (CONFIGURE_ENDPOINT << 10) | (self.slot << 24),
             None,
+            end,
         )? != self.slot
             || dma_read(output) >> 27 != last
             || (dci <= last && dma_read(output + u64::from(dci) * self.context_size) & 7 != 0)
@@ -630,6 +632,23 @@ impl Endpoint0 {
         setup: u64,
         descriptor: &mut [u8],
     ) -> Result<Option<usize>, &'static str> {
+        self.control_until(io, rings, ports, cursor, setup, descriptor, deadline()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn control_until(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        cursor: &mut Cursor,
+        setup: u64,
+        descriptor: &mut [u8],
+        end: u64,
+    ) -> Result<Option<usize>, &'static str> {
+        if libtoren::clock_get().map_err(|_| "clock")? >= end {
+            return Err("EP0 deadline expired");
+        }
         let length = descriptor.len();
         if length > MAX_CONFIG_SIZE || (length != 0) != (setup & 0x80 != 0) {
             return Err("invalid EP0 request length");
@@ -639,7 +658,6 @@ impl Endpoint0 {
         io.regs.write(self.doorbell + u64::from(self.slot) * 4, EP0);
 
         let mut short = None;
-        let end = deadline()?;
         while libtoren::clock_get().map_err(|_| "clock")? < end {
             let Some(event) = rings.next_event(io, end)? else {
                 break;
@@ -673,13 +691,14 @@ impl Endpoint0 {
                     let next = (self.dma + TRANSFER_RING + cursor.index * TRB_SIZE)
                         | u64::from(cursor.cycle);
                     for (command, parameter) in [(RESET_ENDPOINT, 0), (SET_DEQUEUE, next)] {
-                        if rings.issue(
+                        if rings.issue_until(
                             io,
                             ports,
                             self.doorbell,
                             parameter,
                             (self.slot << 24) | (EP0 << 16) | (command << 10),
                             None,
+                            end,
                         )? != self.slot
                         {
                             return Err("wrong slot during EP0 recovery");
@@ -750,6 +769,7 @@ impl ActiveSlot {
         rings: &mut Rings,
         ports: &mut RootPorts,
         event: Event,
+        end: u64,
     ) -> Result<(), &'static str> {
         let Some((index, receiver)) =
             self.receivers
@@ -784,7 +804,7 @@ impl ActiveSlot {
                     .flatten()
                     .fold(1, |mask, receiver| mask | (1 << receiver.dci));
                 self.endpoint
-                    .drop_interrupt(io, rings, ports, dci, remaining)?;
+                    .drop_interrupt(io, rings, ports, dci, remaining, end)?;
                 report(format_args!(
                     "xhci-driver: root port {} DCI={dci} disabled after recovery retry limit\n",
                     self.port
@@ -798,13 +818,14 @@ impl ActiveSlot {
                 + u64::from(receiver.dci) * self.endpoint.context_size;
             match dma_read(context) & 7 {
                 2 => {
-                    if rings.issue(
+                    if rings.issue_until(
                         io,
                         ports,
                         self.endpoint.doorbell,
                         0,
                         target | (RESET_ENDPOINT << 10),
                         None,
+                        end,
                     )? != slot
                     {
                         return Err("HID reset completion for wrong slot");
@@ -812,13 +833,14 @@ impl ActiveSlot {
                 }
                 3 => {} // Already stopped.
                 1 if event.code == TRANSACTION_ERROR => {
-                    if rings.issue(
+                    if rings.issue_until(
                         io,
                         ports,
                         self.endpoint.doorbell,
                         0,
                         target | (STOP_ENDPOINT << 10),
                         None,
+                        end,
                     )? != slot
                     {
                         return Err("HID stop completion for wrong slot");
@@ -829,13 +851,14 @@ impl ActiveSlot {
             if event.code == STALL {
                 let address = 0x80 | u64::from(receiver.dci / 2);
                 self.endpoint
-                    .control(
+                    .control_until(
                         io,
                         rings,
                         ports,
                         &mut self.transfer,
                         0x0102 | (address << 32),
                         &mut [],
+                        end,
                     )?
                     .ok_or("HID CLEAR_FEATURE(ENDPOINT_HALT) stalled")?;
             }
@@ -844,13 +867,14 @@ impl ActiveSlot {
                 + index as u64 * RING_BYTES
                 + receiver.cursor.index * TRB_SIZE)
                 | u64::from(receiver.cursor.cycle);
-            if rings.issue(
+            if rings.issue_until(
                 io,
                 ports,
                 self.endpoint.doorbell,
                 next,
                 target | (SET_DEQUEUE << 10),
                 None,
+                end,
             )? != slot
             {
                 return Err("HID dequeue completion for wrong slot");
@@ -901,6 +925,7 @@ impl ActiveSlot {
         io: &EventRegisters<'_>,
         rings: &mut Rings,
         ports: &mut RootPorts,
+        end: u64,
     ) -> Result<(), &'static str> {
         let slot = self.endpoint.slot;
         for receiver in self.receivers.iter().flatten() {
@@ -909,13 +934,14 @@ impl ActiveSlot {
                 self.port, receiver.dci, receiver.reports, receiver.input_seen
             ));
         }
-        if rings.issue(
+        if rings.issue_until(
             io,
             ports,
             self.endpoint.doorbell,
             0,
             (DISABLE_SLOT << 10) | (slot << 24),
             Some(self.retiring),
+            end,
         )? != slot
         {
             return Err("disable completion for wrong slot");
