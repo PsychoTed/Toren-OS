@@ -14,6 +14,7 @@ use core::sync::atomic::{Ordering, fence};
 
 pub(super) const DMA_OFFSET: u64 = 0x40_0000;
 pub(super) const DMA_PAGES: u32 = 2;
+pub(super) const MAX_SLOTS: usize = 4;
 const INPUT: u64 = 0;
 const OUTPUT: u64 = PAGE;
 const TRANSFER_RING: u64 = 2304;
@@ -44,7 +45,10 @@ const STOP_ENDPOINT: u32 = 15;
 const RESET_ENDPOINT: u32 = 14;
 const SET_DEQUEUE: u32 = 16;
 const STALL: u32 = 6;
-const TRANSFER_EVENT: u32 = 32;
+const BABBLE: u32 = 3;
+const TRANSACTION_ERROR: u32 = 4;
+const MAX_RECOVERY_ATTEMPTS: u8 = 3;
+pub(super) const TRANSFER_EVENT: u32 = 32;
 const SHORT_PACKET: u32 = 13;
 const CHAIN: u32 = 1 << 4;
 const DEVICE_DESCRIPTOR: u8 = 1;
@@ -54,11 +58,15 @@ const EP0: u32 = 1;
 #[derive(Clone, Copy)]
 pub(super) struct RetiringTransfers {
     pub(super) ep0: u64,
+    slot: u32,
     interrupt: [Option<u32>; 2],
 }
 
 pub(super) fn is_retiring_transfer(event: &Event, retiring: RetiringTransfers) -> bool {
-    if event.kind != TRANSFER_EVENT || event.slot != 1 || !event.pointer.is_multiple_of(TRB_SIZE) {
+    if event.kind != TRANSFER_EVENT
+        || event.slot != retiring.slot
+        || !event.pointer.is_multiple_of(TRB_SIZE)
+    {
         return false;
     }
     if event.endpoint == EP0 {
@@ -82,9 +90,21 @@ struct ReceiveEndpoint {
     pending: u64,
     reports: u32,
     input_seen: bool,
+    recovery_attempts: u8,
 }
 
+pub(super) struct ActiveSlot {
+    endpoint: Endpoint0,
+    port: u64,
+    transfer: Cursor,
+    receivers: [Option<ReceiveEndpoint>; 2],
+    retiring: RetiringTransfers,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Endpoint0 {
+    pub slot: u32,
+    pub offset: u64,
     pub dma: u64,
     pub doorbell: u64,
     pub context_size: u64,
@@ -99,13 +119,13 @@ impl Endpoint0 {
         ports: &mut RootPorts,
         port: u64,
         speed: u32,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Option<ActiveSlot>, &'static str> {
         let protocol = ports.protocols[port as usize - 1];
         let Some(initial) = ep0_max_packet(protocol.major, speed, None) else {
             report(format_args!(
                 "xhci-driver: root port {port} skipped: unsupported EP0 speed\n"
             ));
-            return Ok(());
+            return Ok(None);
         };
         let slot = rings.issue(
             io,
@@ -115,17 +135,35 @@ impl Endpoint0 {
             (ENABLE_SLOT << 10) | (u32::from(protocol.slot_type) << 16),
             None,
         )?;
-        // CONFIG.MaxSlotsEn is one. No other output context is installed.
-        if slot != 1 {
+        if slot == 0 || slot as usize > MAX_SLOTS {
             return Err("invalid enabled slot");
         }
+        let offset = u64::from(slot - 1) * u64::from(DMA_PAGES) * PAGE;
+        let endpoint = Self {
+            slot,
+            offset: self.offset + offset,
+            dma: self.dma + offset,
+            ..*self
+        };
+        endpoint.configure(io, rings, ports, port, speed, initial)
+    }
 
-        // A previous device's slot was disabled before reaching this point.
-        for offset in (DMA_OFFSET..DMA_OFFSET + u64::from(DMA_PAGES) * PAGE).step_by(4) {
+    fn configure(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        port: u64,
+        speed: u32,
+        initial: u32,
+    ) -> Result<Option<ActiveSlot>, &'static str> {
+        let slot = self.slot;
+        let protocol = ports.protocols[port as usize - 1];
+        for offset in (self.offset..self.offset + u64::from(DMA_PAGES) * PAGE).step_by(4) {
             dma_write(offset, 0);
         }
-        dma_write_pair(DCBAA + 8, self.dma + OUTPUT);
-        let input = DMA_OFFSET + INPUT;
+        dma_write_pair(DCBAA + 8 * u64::from(slot), self.dma + OUTPUT);
+        let input = self.offset + INPUT;
         let slot_context = input + self.context_size;
         let endpoint = slot_context + self.context_size;
         dma_write(input + 4, 0b11); // Add slot and EP0.
@@ -138,7 +176,7 @@ impl Endpoint0 {
             // entries with the old cycle so they are inactive after wrap.
             transfer.index = TRANSFER_SLOTS - 2;
             for index in 0..transfer.index {
-                dma_write(DMA_OFFSET + TRANSFER_RING + index * TRB_SIZE + 12, 1);
+                dma_write(self.offset + TRANSFER_RING + index * TRB_SIZE + 12, 1);
             }
         }
         report(format_args!(
@@ -149,10 +187,12 @@ impl Endpoint0 {
         dma_write_pair(endpoint + 8, dequeue | 1);
         dma_write(endpoint + 16, 8); // Average TRB length.
 
-        let mut retiring = RetiringTransfers {
+        let retiring = RetiringTransfers {
+            slot,
             ep0: self.dma + TRANSFER_RING,
             interrupt: [None; 2],
         };
+        let mut receivers = [None, None];
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
             if !matches!(ports.states[port as usize - 1], PortState::Ready)
@@ -185,7 +225,7 @@ impl Endpoint0 {
             }
             if self.wrap_probe {
                 let link_control =
-                    dma_read(DMA_OFFSET + TRANSFER_RING + TRANSFER_SLOTS * TRB_SIZE + 12);
+                    dma_read(self.offset + TRANSFER_RING + TRANSFER_SLOTS * TRB_SIZE + 12);
                 if !transfer.wrapped || link_control & CHAIN != 0 {
                     return Err("EP0 wrap probe did not cross an unchained Link TRB");
                 }
@@ -339,11 +379,10 @@ impl Endpoint0 {
                 &mut [],
             )?
             .ok_or("SET_CONFIGURATION stalled")?;
-            let mut receivers = [None, None];
             for (index, (kind, candidate)) in candidates.into_iter().enumerate() {
                 let Some(ep) = candidate else { continue };
                 let dci = u32::from(ep.address & 15) * 2 + 1;
-                let state = dma_read(DMA_OFFSET + OUTPUT + u64::from(dci) * self.context_size) & 7;
+                let state = dma_read(self.offset + OUTPUT + u64::from(dci) * self.context_size) & 7;
                 if state != 1 {
                     return Err("interrupt IN endpoint not running");
                 }
@@ -379,12 +418,8 @@ impl Endpoint0 {
                     })?;
                 let status = match mode {
                     Mode::Skip => {
-                        // Remove the rejected endpoint before any report ring
-                        // can be armed. The Configure Endpoint drop flag
-                        // disables the context without disturbing EP0.
-                        // Confirm the endpoint is stopped while its output
-                        // context is still within the slot's Context Entries.
-                        let output = DMA_OFFSET + OUTPUT;
+                        // Stop while the output endpoint context is still visible.
+                        let output = self.offset + OUTPUT;
                         if rings.issue(
                             io,
                             ports,
@@ -397,30 +432,8 @@ impl Endpoint0 {
                         {
                             return Err("skipped HID endpoint did not stop");
                         }
-                        let mask = 1 << dci;
-                        add &= !mask;
-                        last = hid::context_entries(add);
-                        // After shrinking the slot, only endpoint contexts
-                        // within Context Entries are used for state readback.
-                        dma_write(input, mask);
-                        dma_write(input + 4, 1);
-                        dma_write(slot_context, (last << 27) | (speed << 20));
-                        if rings.issue(
-                            io,
-                            ports,
-                            self.doorbell,
-                            self.dma + INPUT,
-                            (CONFIGURE_ENDPOINT << 10) | (slot << 24),
-                            None,
-                        )? != slot
-                            || dma_read(output) >> 27 != last
-                            || (dci <= last
-                                && dma_read(output + u64::from(dci) * self.context_size) & 7 != 0)
-                        {
-                            return Err(
-                                "skipped HID endpoint drop was not reflected in output context",
-                            );
-                        }
+                        add &= !(1 << dci);
+                        last = self.drop_interrupt(io, rings, ports, dci, add)?;
                         report(format_args!(
                             "xhci-driver: root port {port} {kind} endpoint disabled DCI={dci} context_entries={last}\n"
                         ));
@@ -443,6 +456,7 @@ impl Endpoint0 {
                     pending: 0,
                     reports: 0,
                     input_seen: false,
+                    recovery_attempts: 0,
                 });
                 if let Some(ok) = idle {
                     let result = if ok {
@@ -455,7 +469,7 @@ impl Endpoint0 {
                     ));
                 }
             }
-            self.receive(io, rings, ports, port, &mut receivers, &mut retiring)
+            Ok(())
         })();
 
         if let Err(error) = result {
@@ -464,21 +478,58 @@ impl Endpoint0 {
             ));
         }
 
-        // Even a failed control transfer can leave an addressed device and
-        // live DMA pointers. Disable the slot before clearing or reusing it.
+        let active = ActiveSlot {
+            endpoint: *self,
+            port,
+            transfer,
+            receivers,
+            retiring,
+        };
+        if result.is_ok() && active.receivers.iter().any(Option::is_some) {
+            return Ok(Some(active));
+        }
+        active.disable(io, rings, ports)?;
+        Ok(None)
+    }
+
+    fn drop_interrupt(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        dci: u32,
+        remaining: u32,
+    ) -> Result<u32, &'static str> {
+        let last = hid::context_entries(remaining);
+        let input = self.offset + INPUT;
+        let slot_context = input + self.context_size;
+        let output = self.offset + OUTPUT;
+        // Preserve the controller's live Slot Context fields, changing
+        // only Context Entries in the copied input slot context.
+        for offset in (0..self.context_size).step_by(4) {
+            dma_write(slot_context + offset, dma_read(output + offset));
+        }
+        dma_write(
+            slot_context,
+            (dma_read(output) & ((1 << 27) - 1)) | (last << 27),
+        );
+        dma_write(slot_context + 12, 0);
+        dma_write(input, 1 << dci);
+        dma_write(input + 4, 1);
         if rings.issue(
             io,
             ports,
             self.doorbell,
-            0,
-            (DISABLE_SLOT << 10) | (slot << 24),
-            Some(retiring),
-        )? != slot
+            self.dma + INPUT,
+            (CONFIGURE_ENDPOINT << 10) | (self.slot << 24),
+            None,
+        )? != self.slot
+            || dma_read(output) >> 27 != last
+            || (dci <= last && dma_read(output + u64::from(dci) * self.context_size) & 7 != 0)
         {
-            return Err("disable completion for wrong slot");
+            return Err("HID endpoint drop was not reflected in output context");
         }
-        dma_write_pair(DCBAA + 8, 0);
-        Ok(())
+        Ok(last)
     }
 
     fn arm_report(&self, io: &EventRegisters<'_>, index: usize, receiver: &mut ReceiveEndpoint) {
@@ -486,120 +537,26 @@ impl Endpoint0 {
         let offset = ring + receiver.cursor.index * TRB_SIZE;
         let cycle = receiver.cursor.cycle;
         if receiver.cursor.index + 1 == TRANSFER_SLOTS {
-            let link = DMA_OFFSET + ring + TRANSFER_SLOTS * TRB_SIZE;
+            let link = self.offset + ring + TRANSFER_SLOTS * TRB_SIZE;
             dma_write_pair(link, self.dma + ring);
             dma_write(link + 8, 0);
             dma_write(link + 12, (super::LINK << 10) | super::TOGGLE_CYCLE | cycle);
         }
         dma_write_pair(
-            DMA_OFFSET + offset,
+            self.offset + offset,
             self.dma + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES,
         );
-        dma_write(DMA_OFFSET + offset + 8, u32::from(receiver.packet));
+        dma_write(self.offset + offset + 8, u32::from(receiver.packet));
         receiver.pending = self.dma + offset;
         receiver.cursor.advance(TRANSFER_SLOTS);
         fence(Ordering::Release);
-        dma_write(DMA_OFFSET + offset + 12, (NORMAL << 10) | IOC | ISP | cycle);
+        dma_write(
+            self.offset + offset + 12,
+            (NORMAL << 10) | IOC | ISP | cycle,
+        );
         fence(Ordering::SeqCst);
-        io.regs.write(self.doorbell + 4, receiver.dci);
-    }
-
-    fn receive(
-        &self,
-        io: &EventRegisters<'_>,
-        rings: &mut Rings,
-        ports: &mut RootPorts,
-        port: u64,
-        receivers: &mut [Option<ReceiveEndpoint>; 2],
-        retiring: &mut RetiringTransfers,
-    ) -> Result<(), &'static str> {
-        if receivers.iter().all(Option::is_none) {
-            return Ok(());
-        }
-        let end = deadline()?;
-        for (index, receiver) in receivers.iter_mut().enumerate() {
-            if let Some(receiver) = receiver {
-                retiring.interrupt[index] = Some(receiver.dci);
-                self.arm_report(io, index, receiver);
-                report(format_args!(
-                    "xhci-driver: root port {port} report ring armed DCI={}\n",
-                    receiver.dci
-                ));
-            }
-        }
-        // The enumeration probe owns one slot at a time. Bound the receive
-        // window so other ports are still probed and the slot can be retired.
-        while libtoren::clock_get().map_err(|_| "clock")? < end {
-            let Some(event) = rings.next_event(io, end)? else {
-                break;
-            };
-            if event.kind != TRANSFER_EVENT && event.kind != super::PORT_STATUS_CHANGE {
-                report(format_args!(
-                    "xhci-driver: ignoring event type {} during HID reception\n",
-                    event.kind
-                ));
-                continue;
-            }
-            if event.kind != TRANSFER_EVENT {
-                ports.advance(io.regs, event.port()?, true)?;
-                if !matches!(ports.states[port as usize - 1], PortState::Ready) {
-                    break;
-                }
-                continue;
-            }
-            let Some((index, receiver)) =
-                receivers.iter_mut().enumerate().find_map(|(index, entry)| {
-                    let receiver = entry.as_mut()?;
-                    (event.slot == 1
-                        && event.endpoint == receiver.dci
-                        && event.pointer == receiver.pending)
-                        .then_some((index, receiver))
-                })
-            else {
-                return Err("unexpected HID transfer completion");
-            };
-            if !matches!(event.code, SUCCESS | SHORT_PACKET) {
-                return Err("HID interrupt transfer failed");
-            }
-            let length = hid::interrupt_length(usize::from(receiver.packet), event.residual)
-                .ok_or("invalid HID interrupt residual")?;
-            if event.code == SUCCESS && event.residual != 0 {
-                report(format_args!(
-                    "xhci-driver: HID success with residual {} treated as short packet\n",
-                    event.residual
-                ));
-            }
-            let buffer = DMA_OFFSET + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
-            let input = match (index, length) {
-                (0, 8) => {
-                    let first = dma_read(buffer).to_le_bytes();
-                    let second = dma_read(buffer + 4).to_le_bytes();
-                    hid::keyboard_report([
-                        first[0], first[1], first[2], first[3], second[0], second[1], second[2],
-                        second[3],
-                    ])
-                    .map(|report| report.modifiers != 0 || report.keys != [0; 6])
-                }
-                (1, 3..) => {
-                    let [buttons, x, y, _] = dma_read(buffer).to_le_bytes();
-                    let report = hid::mouse_report([buttons, x, y]);
-                    Some(report.buttons != 0 || report.x != 0 || report.y != 0)
-                }
-                _ => None,
-            };
-            if let Some(input) = input {
-                receiver.input_seen |= input;
-                receiver.reports = receiver.reports.saturating_add(1);
-            }
-            self.arm_report(io, index, receiver);
-        }
-        for receiver in receivers.iter().flatten() {
-            report(format_args!(
-                "xhci-driver: root port {port} DCI={} reports received={} input={}\n",
-                receiver.dci, receiver.reports, receiver.input_seen
-            ));
-        }
-        Ok(())
+        io.regs
+            .write(self.doorbell + u64::from(self.slot) * 4, receiver.dci);
     }
 
     /// Publish a control read or a no-data request. The Setup TRB's cycle is committed last,
@@ -617,16 +574,16 @@ impl Endpoint0 {
             let offset = TRANSFER_RING + cursor.index * TRB_SIZE;
             addresses[index] = offset;
             let control = flags | cursor.cycle;
-            dma_write_pair(DMA_OFFSET + offset, parameter);
-            dma_write(DMA_OFFSET + offset + 8, status);
+            dma_write_pair(self.offset + offset, parameter);
+            dma_write(self.offset + offset + 8, status);
             if index == 0 {
                 setup_control = control;
             } else {
-                dma_write(DMA_OFFSET + offset + 12, control);
+                dma_write(self.offset + offset + 12, control);
             }
 
             if cursor.index + 1 == TRANSFER_SLOTS {
-                let link = DMA_OFFSET + TRANSFER_RING + TRANSFER_SLOTS * TRB_SIZE;
+                let link = self.offset + TRANSFER_RING + TRANSFER_SLOTS * TRB_SIZE;
                 // A Link TRB inherits CH from the preceding stage, which
                 // is unchained for each TRB of this control transfer.
                 let chain = control & CHAIN;
@@ -640,7 +597,7 @@ impl Endpoint0 {
             cursor.advance(TRANSFER_SLOTS);
         }
         fence(Ordering::Release);
-        dma_write(DMA_OFFSET + addresses[0] + 12, setup_control);
+        dma_write(self.offset + addresses[0] + 12, setup_control);
         fence(Ordering::SeqCst);
         (self.dma + addresses[1], self.dma + addresses[2])
     }
@@ -680,7 +637,7 @@ impl Endpoint0 {
         }
         let first = self.dma + TRANSFER_RING + cursor.index * TRB_SIZE;
         let (data, status) = self.enqueue_control(cursor, setup, length);
-        io.regs.write(self.doorbell + 4, EP0); // Slot 1, endpoint zero.
+        io.regs.write(self.doorbell + u64::from(self.slot) * 4, EP0);
 
         let mut short = None;
         let end = deadline()?;
@@ -689,10 +646,21 @@ impl Endpoint0 {
                 break;
             };
             if event.kind != TRANSFER_EVENT {
-                ports.advance(io.regs, event.port()?, true)?;
+                if event.kind == super::PORT_STATUS_CHANGE {
+                    ports.advance(io.regs, event.port()?, true)?;
+                } else {
+                    report(format_args!(
+                        "xhci-driver: ignoring event type {} during EP0\n",
+                        event.kind
+                    ));
+                }
                 continue;
             }
-            if event.slot == 1 && event.endpoint == EP0 {
+            if event.endpoint != EP0 {
+                rings.defer_transfer(event)?;
+                continue;
+            }
+            if event.slot == self.slot && event.endpoint == EP0 {
                 if event.code == STALL
                     && hid::owns_control_trb(
                         event.pointer,
@@ -711,9 +679,9 @@ impl Endpoint0 {
                             ports,
                             self.doorbell,
                             parameter,
-                            (1 << 24) | (EP0 << 16) | (command << 10),
+                            (self.slot << 24) | (EP0 << 16) | (command << 10),
                             None,
-                        )? != 1
+                        )? != self.slot
                         {
                             return Err("wrong slot during EP0 recovery");
                         }
@@ -740,7 +708,7 @@ impl Endpoint0 {
                 if event.pointer == status && event.code == SUCCESS && event.residual == 0 {
                     let actual = short.unwrap_or(length);
                     for (index, chunk) in descriptor[..actual].chunks_mut(4).enumerate() {
-                        let word = dma_read(DMA_OFFSET + DATA + index as u64 * 4).to_le_bytes();
+                        let word = dma_read(self.offset + DATA + index as u64 * 4).to_le_bytes();
                         chunk.copy_from_slice(&word[..chunk.len()]);
                     }
                     return Ok(Some(actual));
@@ -753,5 +721,201 @@ impl Endpoint0 {
             return Err("EP0 transfer failed");
         }
         Err("EP0 transfer timed out")
+    }
+}
+
+impl ActiveSlot {
+    pub(super) fn arm(&mut self, io: &EventRegisters<'_>) {
+        for (index, receiver) in self.receivers.iter_mut().enumerate() {
+            if let Some(receiver) = receiver {
+                self.retiring.interrupt[index] = Some(receiver.dci);
+                self.endpoint.arm_report(io, index, receiver);
+                report(format_args!(
+                    "xhci-driver: root port {} report ring armed DCI={} slot={}\n",
+                    self.port, receiver.dci, self.endpoint.slot
+                ));
+            }
+        }
+    }
+
+    pub(super) fn slot(&self) -> usize {
+        self.endpoint.slot as usize
+    }
+    pub(super) fn port(&self) -> usize {
+        self.port as usize
+    }
+
+    pub(super) fn complete_report(
+        &mut self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        event: Event,
+    ) -> Result<(), &'static str> {
+        let Some((index, receiver)) =
+            self.receivers
+                .iter_mut()
+                .enumerate()
+                .find_map(|(index, entry)| {
+                    let receiver = entry.as_mut()?;
+                    (event.slot == self.endpoint.slot
+                        && event.endpoint == receiver.dci
+                        && event.pointer == receiver.pending)
+                        .then_some((index, receiver))
+                })
+        else {
+            return Err("unexpected HID transfer completion");
+        };
+        if matches!(event.code, STALL | BABBLE | TRANSACTION_ERROR) {
+            if receiver.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
+                let dci = receiver.dci;
+                self.receivers[index] = None;
+                let remaining = self
+                    .receivers
+                    .iter()
+                    .flatten()
+                    .fold(1, |mask, receiver| mask | (1 << receiver.dci));
+                self.endpoint
+                    .drop_interrupt(io, rings, ports, dci, remaining)?;
+                report(format_args!(
+                    "xhci-driver: root port {} DCI={dci} disabled after recovery retry limit\n",
+                    self.port
+                ));
+                return Ok(());
+            }
+            receiver.recovery_attempts += 1;
+            let slot = self.endpoint.slot;
+            let target = (slot << 24) | (receiver.dci << 16);
+            let context = self.endpoint.offset
+                + OUTPUT
+                + u64::from(receiver.dci) * self.endpoint.context_size;
+            match dma_read(context) & 7 {
+                2 => {
+                    if rings.issue(
+                        io,
+                        ports,
+                        self.endpoint.doorbell,
+                        0,
+                        target | (RESET_ENDPOINT << 10),
+                        None,
+                    )? != slot
+                    {
+                        return Err("HID reset completion for wrong slot");
+                    }
+                }
+                3 => {} // Already stopped.
+                1 if event.code == TRANSACTION_ERROR => {
+                    if rings.issue(
+                        io,
+                        ports,
+                        self.endpoint.doorbell,
+                        0,
+                        target | (STOP_ENDPOINT << 10),
+                        None,
+                    )? != slot
+                    {
+                        return Err("HID stop completion for wrong slot");
+                    }
+                }
+                _ => return Err("HID endpoint state does not permit recovery"),
+            }
+            if event.code == STALL {
+                let address = 0x80 | u64::from(receiver.dci / 2);
+                self.endpoint
+                    .control(
+                        io,
+                        rings,
+                        ports,
+                        &mut self.transfer,
+                        0x0102 | (address << 32),
+                        &mut [],
+                    )?
+                    .ok_or("HID CLEAR_FEATURE(ENDPOINT_HALT) stalled")?;
+            }
+            let next = (self.endpoint.dma
+                + INTERRUPT_RING
+                + index as u64 * RING_BYTES
+                + receiver.cursor.index * TRB_SIZE)
+                | u64::from(receiver.cursor.cycle);
+            if rings.issue(
+                io,
+                ports,
+                self.endpoint.doorbell,
+                next,
+                target | (SET_DEQUEUE << 10),
+                None,
+            )? != slot
+            {
+                return Err("HID dequeue completion for wrong slot");
+            }
+            self.endpoint.arm_report(io, index, receiver);
+            return Ok(());
+        }
+        if !matches!(event.code, SUCCESS | SHORT_PACKET) {
+            return Err("HID interrupt transfer failed");
+        }
+        receiver.recovery_attempts = 0;
+        let length = hid::interrupt_length(usize::from(receiver.packet), event.residual)
+            .ok_or("invalid HID interrupt residual")?;
+        if event.code == SUCCESS && event.residual != 0 {
+            report(format_args!(
+                "xhci-driver: HID success with residual {} treated as short packet\n",
+                event.residual
+            ));
+        }
+        let buffer = self.endpoint.offset + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
+        let input = match (index, length) {
+            (0, 8) => {
+                let first = dma_read(buffer).to_le_bytes();
+                let second = dma_read(buffer + 4).to_le_bytes();
+                hid::keyboard_report([
+                    first[0], first[1], first[2], first[3], second[0], second[1], second[2],
+                    second[3],
+                ])
+                .map(|report| report.modifiers != 0 || report.keys != [0; 6])
+            }
+            (1, 3..) => {
+                let [buttons, x, y, _] = dma_read(buffer).to_le_bytes();
+                let report = hid::mouse_report([buttons, x, y]);
+                Some(report.buttons != 0 || report.x != 0 || report.y != 0)
+            }
+            _ => None,
+        };
+        if let Some(input) = input {
+            receiver.input_seen |= input;
+            receiver.reports = receiver.reports.saturating_add(1);
+        }
+        self.endpoint.arm_report(io, index, receiver);
+
+        Ok(())
+    }
+
+    pub(super) fn disable(
+        self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+    ) -> Result<(), &'static str> {
+        let slot = self.endpoint.slot;
+        for receiver in self.receivers.iter().flatten() {
+            report(format_args!(
+                "xhci-driver: root port {} DCI={} reports received={} input={}\n",
+                self.port, receiver.dci, receiver.reports, receiver.input_seen
+            ));
+        }
+        if rings.issue(
+            io,
+            ports,
+            self.endpoint.doorbell,
+            0,
+            (DISABLE_SLOT << 10) | (slot << 24),
+            Some(self.retiring),
+        )? != slot
+        {
+            return Err("disable completion for wrong slot");
+        }
+        rings.discard_slot_transfers(slot);
+        dma_write_pair(DCBAA + 8 * u64::from(slot), 0);
+        Ok(())
     }
 }
