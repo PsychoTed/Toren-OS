@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""Send input to the xHCI fixture after each interrupt ring is armed."""
+import socket
+import sys
+import time
+from pathlib import Path
+
+
+def wait_for_ring(log, port):
+    marker = f"root port {port} report ring armed".encode()
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if log.exists() and marker in log.read_bytes():
+            return
+        time.sleep(0.01)
+    raise TimeoutError(f"port {port} did not arm a report ring")
+
+
+def main():
+    monitor, log = sys.argv[1:]
+    log = Path(log)
+    wait_for_ring(log, 3)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(3)
+        connection.connect(monitor)
+        for _ in range(10):
+            connection.sendall(b"sendkey a 20\n")
+            time.sleep(0.06)
+        wait_for_ring(log, 5)
+        for _ in range(4):
+            connection.sendall(b"mouse_move 5 -3\n")
+            time.sleep(0.06)
+
+
+if __name__ == "__main__":
+    main()
