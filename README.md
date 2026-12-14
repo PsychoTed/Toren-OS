@@ -201,6 +201,6 @@ Sharing is caring.
 Unless explicitly stated otherwise, contributions to the project are licensed under the same two
 licenses, without additional terms.
 
-Third-party code and licenses: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Third-party code and licenses: see [THIRD\_PARTY\_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Status: early-stage — x86_64 is the target; aarch64 compiles but doesn't boot yet.
