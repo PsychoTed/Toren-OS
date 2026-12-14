@@ -533,6 +533,13 @@ impl Endpoint0 {
             let Some(event) = rings.next_event(io, end)? else {
                 break;
             };
+            if event.kind != TRANSFER_EVENT && event.kind != super::PORT_STATUS_CHANGE {
+                report(format_args!(
+                    "xhci-driver: ignoring event type {} during HID reception\n",
+                    event.kind
+                ));
+                continue;
+            }
             if event.kind != TRANSFER_EVENT {
                 ports.advance(io.regs, event.port()?, true)?;
                 if !matches!(ports.states[port as usize - 1], PortState::Ready) {
@@ -551,23 +558,37 @@ impl Endpoint0 {
             else {
                 return Err("unexpected HID transfer completion");
             };
-            let packet = usize::from(receiver.packet);
-            let length = match event.code {
-                SUCCESS if event.residual == 0 => Some(packet),
-                SHORT_PACKET => short_packet_length(packet, event.residual),
-                _ => None,
+            if !matches!(event.code, SUCCESS | SHORT_PACKET) {
+                return Err("HID interrupt transfer failed");
             }
-            .ok_or("HID interrupt transfer failed")?;
-            let minimum = if index == 0 { 8 } else { 3 };
-            if length >= minimum {
-                let buffer = DMA_OFFSET + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
-                // Inspect the boot report without recording key codes or motion.
-                let first = dma_read(buffer);
-                receiver.input_seen |= if index == 0 {
-                    first & 0xffff_00ff != 0 || dma_read(buffer + 4) != 0
-                } else {
-                    first & 0x00ff_ffff != 0
-                };
+            let length = hid::interrupt_length(usize::from(receiver.packet), event.residual)
+                .ok_or("invalid HID interrupt residual")?;
+            if event.code == SUCCESS && event.residual != 0 {
+                report(format_args!(
+                    "xhci-driver: HID success with residual {} treated as short packet\n",
+                    event.residual
+                ));
+            }
+            let buffer = DMA_OFFSET + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
+            let input = match (index, length) {
+                (0, 8) => {
+                    let first = dma_read(buffer).to_le_bytes();
+                    let second = dma_read(buffer + 4).to_le_bytes();
+                    hid::keyboard_report([
+                        first[0], first[1], first[2], first[3], second[0], second[1], second[2],
+                        second[3],
+                    ])
+                    .map(|report| report.modifiers != 0 || report.keys != [0; 6])
+                }
+                (1, 3..) => {
+                    let [buttons, x, y, _] = dma_read(buffer).to_le_bytes();
+                    let report = hid::mouse_report([buttons, x, y]);
+                    Some(report.buttons != 0 || report.x != 0 || report.y != 0)
+                }
+                _ => None,
+            };
+            if let Some(input) = input {
+                receiver.input_seen |= input;
                 receiver.reports = receiver.reports.saturating_add(1);
             }
             self.arm_report(io, index, receiver);
