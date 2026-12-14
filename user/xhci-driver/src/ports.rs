@@ -2,6 +2,16 @@
 
 pub const PORT_POWER_CONTROL: u32 = 1 << 3;
 pub const PORT_POWER: u32 = 1 << 9;
+pub const CONNECTED: u32 = 1;
+const ENABLED: u32 = 1 << 1;
+pub const CONNECTION_CHANGE: u32 = 1 << 17;
+pub const CHANGE_FLAGS: u32 = 0x7f << 17;
+const RESET: u32 = 1 << 4;
+const WARM_RESET: u32 = 1 << 31;
+const RESET_CHANGE: u32 = 1 << 21;
+const WARM_RESET_CHANGE: u32 = 1 << 19;
+const DEBOUNCE_NS: u64 = 100_000_000;
+const RESET_TIMEOUT_NS: u64 = 200_000_000;
 const PORT_RW_STATE: u32 = (0xf << 5) | PORT_POWER | (3 << 14) | (7 << 25);
 const SUPPORTED_PROTOCOL: u32 = 2;
 const USB_PROTOCOL_NAME: u32 = u32::from_le_bytes(*b"USB ");
@@ -13,6 +23,85 @@ pub fn power_write(hccparams1: u32, portsc: u32) -> Option<u32> {
     // change flags would clear state, and reset/link strobes must stay zero.
     (hccparams1 & PORT_POWER_CONTROL != 0 && portsc & PORT_POWER == 0)
         .then_some((portsc & PORT_RW_STATE) | PORT_POWER)
+}
+
+pub fn acknowledge(status: u32) -> Option<u32> {
+    (status & CHANGE_FLAGS != 0).then_some(status & (PORT_RW_STATE | CHANGE_FLAGS))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Action {
+    None,
+    Reset(u32),
+    Ready,
+    ResetComplete,
+    Timeout,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PortState {
+    Detached,
+    Debounce(u64),
+    Link(u64),
+    Reset { deadline: u64, warm: bool },
+    Ready,
+    Failed,
+}
+
+impl PortState {
+    pub fn deadline(self) -> Option<u64> {
+        match self {
+            Self::Debounce(at) | Self::Link(at) | Self::Reset { deadline: at, .. } => Some(at),
+            _ => None,
+        }
+    }
+
+    pub fn observe(&mut self, major: u8, status: u32, now: u64, event: bool) -> Action {
+        if status & CONNECTED == 0 {
+            *self = Self::Detached;
+            return Action::None;
+        }
+        if matches!(self, Self::Detached) || status & CONNECTION_CHANGE != 0 {
+            let until = now.saturating_add(DEBOUNCE_NS);
+            *self = match major {
+                2 => Self::Debounce(until),
+                3 => Self::Link(until),
+                _ => Self::Failed,
+            };
+        }
+
+        let link_ready = status & (ENABLED | (0xf << 5)) == ENABLED;
+        let warm = match *self {
+            Self::Link(_) if link_ready => {
+                *self = Self::Ready;
+                return Action::Ready;
+            }
+            Self::Debounce(at) if now >= at => false,
+            Self::Link(at) if now >= at => true,
+            Self::Reset { deadline, warm } => {
+                let (strobe, change) = if warm {
+                    (WARM_RESET, WARM_RESET_CHANGE)
+                } else {
+                    (RESET, RESET_CHANGE)
+                };
+                if event && link_ready && status & (strobe | change) == change {
+                    *self = Self::Ready;
+                    return Action::ResetComplete;
+                }
+                if now >= deadline {
+                    *self = Self::Failed;
+                    return Action::Timeout;
+                }
+                return Action::None;
+            }
+            _ => return Action::None,
+        };
+        *self = Self::Reset {
+            deadline: now.saturating_add(RESET_TIMEOUT_NS),
+            warm,
+        };
+        Action::Reset((status & PORT_RW_STATE) | if warm { WARM_RESET } else { RESET })
+    }
 }
 
 pub fn protocols(
@@ -79,6 +168,78 @@ mod tests {
         );
         assert_eq!(power_write(0, state), None);
         assert_eq!(power_write(PORT_POWER_CONTROL, state | PORT_POWER), None);
+    }
+
+    #[test]
+    fn usb2_debounces_and_requires_reset_event() {
+        let mut state = PortState::Detached;
+        let connected = CONNECTED | PORT_POWER;
+        let attached = 500_000_000;
+        assert_eq!(state.observe(2, 0, 0, false), Action::None);
+        assert_eq!(state.deadline(), None);
+        assert_eq!(state.observe(2, connected, attached, true), Action::None);
+        assert_eq!(state.deadline(), Some(attached + DEBOUNCE_NS));
+        assert_eq!(
+            state.observe(
+                2,
+                connected | CONNECTION_CHANGE,
+                attached + DEBOUNCE_NS - 1,
+                true
+            ),
+            Action::None
+        );
+        assert_eq!(
+            state.observe(2, connected, attached + DEBOUNCE_NS, false),
+            Action::None
+        );
+        let reset = attached + 2 * DEBOUNCE_NS - 1;
+        assert_eq!(
+            state.observe(2, connected, reset, false),
+            Action::Reset(PORT_POWER | RESET)
+        );
+        let complete = connected | ENABLED | RESET_CHANGE;
+        assert_eq!(state.observe(2, complete, reset + 1, false), Action::None);
+        assert_eq!(
+            state.observe(2, complete, reset + 2, true),
+            Action::ResetComplete
+        );
+        assert_eq!(state.observe(2, 0, reset + 3, true), Action::None);
+        assert!(matches!(state, PortState::Detached));
+    }
+
+    #[test]
+    fn usb3_accepts_trained_link_or_warm_resets_once() {
+        let mut state = PortState::Detached;
+        let connected = CONNECTED | PORT_POWER;
+        assert_eq!(
+            state.observe(3, connected | ENABLED, 0, false),
+            Action::Ready
+        );
+        let mut state = PortState::Detached;
+        assert_eq!(state.observe(3, connected, 0, false), Action::None);
+        assert_eq!(
+            state.observe(3, connected, DEBOUNCE_NS, false),
+            Action::Reset(PORT_POWER | WARM_RESET)
+        );
+        let mut completed = state;
+        assert_eq!(
+            completed.observe(
+                3,
+                connected | ENABLED | WARM_RESET_CHANGE,
+                DEBOUNCE_NS + 1,
+                true
+            ),
+            Action::ResetComplete
+        );
+        assert_eq!(
+            state.observe(3, connected, DEBOUNCE_NS + RESET_TIMEOUT_NS, false),
+            Action::Timeout
+        );
+        assert_eq!(state.observe(3, connected, u64::MAX, false), Action::None);
+        assert_eq!(
+            acknowledge(connected | ENABLED | CONNECTION_CHANGE),
+            Some(PORT_POWER | CONNECTION_CHANGE)
+        );
     }
 
     #[test]
