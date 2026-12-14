@@ -51,7 +51,33 @@ pub struct Configuration {
     pub mouse: Option<InterruptIn>,
 }
 
-pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
+/// Endpoint-context Interval is an exponent in microframes.
+fn interrupt_parameters(major: u8, speed: u32, interval: u8, packet: u16) -> Option<(u8, u16)> {
+    let packet = packet & 0x07ff;
+    let (interval, max_packet) = match (major, speed, interval) {
+        (2, 1 | 2, 1..=255) => {
+            let interval = ((u32::from(interval) * 8).ilog2() as u8).clamp(3, 10);
+            (interval, if speed == 2 { 8 } else { 64 })
+        }
+        (2, 3, 1..=16) | (3, 1..=15, 1..=16) => (interval - 1, 1024),
+        _ => return None,
+    };
+    (packet <= max_packet).then_some((interval, packet))
+}
+
+struct Interface {
+    number: u8,
+    alternate: u8,
+    declared: u8,
+    found: usize,
+}
+
+pub fn configuration(
+    bytes: &[u8],
+    major: u8,
+    speed: u32,
+    mut warn_endpoint_count: impl FnMut(u8, u8, u8, usize),
+) -> Option<Configuration> {
     if configuration_length(bytes)? != bytes.len() {
         return None;
     }
@@ -63,7 +89,17 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
         mouse: None,
     };
     let mut boot_interface = None;
-    let mut endpoints_left = 0;
+    let mut current: Option<Interface> = None;
+    let mut finish_interface = |interface: Interface| {
+        if usize::from(interface.declared) != interface.found {
+            warn_endpoint_count(
+                interface.number,
+                interface.alternate,
+                interface.declared,
+                interface.found,
+            );
+        }
+    };
     let mut descriptors = &bytes[CONFIG_HEADER_SIZE..];
     while !descriptors.is_empty() {
         let length = usize::from(*descriptors.first()?);
@@ -74,11 +110,15 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
         match descriptor[1] {
             2 => return None,
             4 => {
-                if endpoints_left != 0 {
-                    return None;
-                }
                 let interface = descriptor.get(..9)?;
-                endpoints_left = interface[4];
+                if let Some(previous) = current.replace(Interface {
+                    number: interface[2],
+                    alternate: interface[3],
+                    declared: interface[4],
+                    found: 0,
+                }) {
+                    finish_interface(previous);
+                }
                 boot_interface = (interface[3] == 0
                     && interface[5..7] == [3, 1]
                     && matches!(interface[7], 1 | 2))
@@ -86,21 +126,22 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
             }
             5 => {
                 let endpoint = descriptor.get(..7)?;
-                endpoints_left = endpoints_left.checked_sub(1)?;
+                current.as_mut()?.found += 1;
                 let address = endpoint[2];
-                let packet = u16::from_le_bytes([endpoint[4], endpoint[5]]);
+                let raw_packet = u16::from_le_bytes([endpoint[4], endpoint[5]]);
                 if let Some((interface, protocol)) = boot_interface
                     && address & 0xf0 == 0x80
                     && address & 0x0f != 0
                     && endpoint[3] & 3 == 3
-                    && endpoint[6] != 0
-                    && ((if protocol == 1 { 8 } else { 3 })..=1024).contains(&packet)
+                    && let Some((interval, packet)) =
+                        interrupt_parameters(major, speed, endpoint[6], raw_packet)
+                    && packet >= if protocol == 1 { 8 } else { 3 }
                 {
                     let entry = InterruptIn {
                         interface,
                         address,
                         max_packet: packet,
-                        interval: endpoint[6],
+                        interval,
                     };
                     if protocol == 1 {
                         configuration.keyboards += 1;
@@ -117,7 +158,10 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
         }
         descriptors = next;
     }
-    (endpoints_left == 0).then_some(configuration)
+    if let Some(previous) = current {
+        finish_interface(previous);
+    }
+    Some(configuration)
 }
 
 pub fn short_packet_length(requested: usize, residual: u32) -> Option<usize> {
@@ -128,6 +172,10 @@ pub fn short_packet_length(requested: usize, residual: u32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn high_speed_configuration(bytes: &[u8]) -> Option<Configuration> {
+        configuration(bytes, 2, 3, |_, _, _, _| {})
+    }
 
     #[test]
     fn validates_device_descriptor_and_packet_sizes() {
@@ -150,7 +198,7 @@ mod tests {
             9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 10,
         ];
         assert_eq!(
-            configuration(&bytes),
+            high_speed_configuration(&bytes),
             Some(Configuration {
                 value: 1,
                 keyboards: 1,
@@ -159,14 +207,14 @@ mod tests {
                     interface: 0,
                     address: 0x81,
                     max_packet: 8,
-                    interval: 10
+                    interval: 9
                 }),
                 mouse: None,
             })
         );
-        assert_eq!(configuration(&bytes[..24]), None);
+        assert_eq!(high_speed_configuration(&bytes[..24]), None);
         bytes[9] = 0;
-        assert_eq!(configuration(&bytes), None);
+        assert_eq!(high_speed_configuration(&bytes), None);
         bytes[3] = 0xff;
         assert_eq!(configuration_length(&bytes), None);
         bytes[2] = 0;
@@ -179,11 +227,11 @@ mod tests {
         let base = [
             9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 10,
         ];
-        for (index, value) in [(9, 17), (9, 8), (18, 6), (10, 2), (13, 0), (13, 2)] {
+        for (index, value) in [(9, 17), (9, 8), (18, 6), (10, 2)] {
             let mut bytes = base;
             bytes[index] = value;
             assert!(
-                configuration(&bytes).is_none(),
+                high_speed_configuration(&bytes).is_none(),
                 "accepted byte {index}={value}"
             );
         }
@@ -195,14 +243,44 @@ mod tests {
             9, 2, 41, 0, 2, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x01, 3, 8, 0, 10, 9,
             4, 1, 0, 1, 3, 1, 2, 0, 7, 5, 0x82, 3, 4, 0, 10,
         ];
-        let cfg = configuration(&bytes).unwrap();
+        let cfg = high_speed_configuration(&bytes).unwrap();
         assert_eq!(cfg.keyboard, None);
         assert_eq!(cfg.mouse.unwrap().interface, 1);
         bytes[28] = 1; // Nondefault alternate setting of interface 1.
-        assert_eq!(configuration(&bytes).unwrap().mouse, None);
+        assert_eq!(high_speed_configuration(&bytes).unwrap().mouse, None);
         bytes[28] = 0;
         bytes[37] = 2; // Bulk IN, not interrupt IN.
-        assert_eq!(configuration(&bytes).unwrap().mouse, None);
+        assert_eq!(high_speed_configuration(&bytes).unwrap().mouse, None);
+    }
+
+    #[test]
+    fn reports_endpoint_count_mismatch_and_keeps_boot_interfaces() {
+        let bytes = [
+            9, 2, 41, 0, 2, 1, 0, 0x80, 50, 9, 4, 3, 0, 0, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0x10, 7,
+            9, 4, 4, 0, 2, 3, 1, 2, 0, 7, 5, 0x82, 3, 4, 0, 7,
+        ];
+        let mut warnings = Vec::new();
+        let cfg = configuration(&bytes, 2, 3, |i, alt, declared, found| {
+            warnings.push((i, alt, declared, found))
+        })
+        .unwrap();
+        assert_eq!(warnings, [(3, 0, 0, 1), (4, 0, 2, 1)]);
+        assert_eq!(cfg.keyboard.unwrap().max_packet, 8);
+        assert_eq!(cfg.mouse.unwrap().interval, 6);
+    }
+
+    #[test]
+    fn converts_interrupt_parameters_by_speed() {
+        assert_eq!(interrupt_parameters(2, 1, 1, 64), Some((3, 64)));
+        assert_eq!(interrupt_parameters(2, 1, 3, 64), Some((4, 64)));
+        assert_eq!(interrupt_parameters(2, 2, 255, 8), Some((10, 8)));
+        assert_eq!(interrupt_parameters(2, 2, 1, 9), None);
+        assert_eq!(interrupt_parameters(2, 1, 0, 64), None);
+        assert_eq!(interrupt_parameters(2, 3, 1, 0x1400), Some((0, 1024)));
+        assert_eq!(interrupt_parameters(2, 3, 16, 64), Some((15, 64)));
+        assert_eq!(interrupt_parameters(2, 3, 17, 64), None);
+        assert_eq!(interrupt_parameters(3, 4, 4, 64), Some((3, 64)));
+        assert_eq!(interrupt_parameters(3, 4, 0, 64), None);
     }
 
     #[test]

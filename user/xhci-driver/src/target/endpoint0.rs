@@ -105,6 +105,10 @@ impl Endpoint0 {
                 dma_write(DMA_OFFSET + TRANSFER_RING + index * TRB_SIZE + 12, 1);
             }
         }
+        report(format_args!(
+            "xhci-driver: EP0 initial dequeue index={}\n",
+            transfer.index
+        ));
         let dequeue = self.dma + TRANSFER_RING + transfer.index * TRB_SIZE;
         dma_write_pair(endpoint + 8, dequeue | 1);
         dma_write(endpoint + 16, 8); // Average TRB length.
@@ -216,8 +220,13 @@ impl Endpoint0 {
             if actual != total || configuration_bytes[..CONFIG_HEADER_SIZE] != header {
                 return Err("configuration descriptor length or header changed");
             }
-            let config = configuration(&configuration_bytes[..actual])
-                .ok_or("malformed configuration descriptor")?;
+            let config = configuration(
+                &configuration_bytes[..actual], protocol.major, speed, |interface, alternate, declared, found| {
+                    report(format_args!(
+                        "xhci-driver: root port {port} interface {interface} alternate {alternate} endpoint count mismatch: declared={declared} found={found}\n",
+                    ));
+                },
+            ).ok_or("malformed configuration descriptor")?;
             report(format_args!(
                 "xhci-driver: root port {port} configuration value={} bytes={actual}\n",
                 config.value,
