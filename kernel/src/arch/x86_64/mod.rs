@@ -266,6 +266,7 @@ pub fn reboot() -> ! {
 }
 
 pub fn poweroff() -> ! {
+    pci::shutdown_xhci();
     unsafe {
         port::outw(0x604, 0x2000); // QEMU (q35 / nyare i440fx)
         port::outw(0xB004, 0x2000); // äldre QEMU/Bochs

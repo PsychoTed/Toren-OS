@@ -122,6 +122,7 @@ pub struct Function {
     inventory_complete: bool,
     quarantine: Option<Quarantine>,
     assigned: bool,
+    returning_usb_ports: bool,
     root: Option<u32>,
     owner: u64,
 }
@@ -378,6 +379,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     inventory_complete: false,
                     quarantine: None,
                     assigned: false,
+                    returning_usb_ports: false,
                     root: None,
                     owner: 0,
                 });
@@ -947,7 +949,7 @@ fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
     Ok(())
 }
 
-fn route_shared_xhci_ports(function: &Function) -> Result<(), ClaimError> {
+fn route_shared_xhci_ports(function: &Function, to_xhci: bool, access: AliasAccess) -> Result<(), ClaimError> {
     const EHCI_CLASS: u32 = 0x0c0320;
     let config = function.config;
     if !super::pci_xhci::intel_shared_ports(function.vendor, function.product, read_ecam(config, 0x2c))
@@ -959,8 +961,8 @@ fn route_shared_xhci_ports(function: &Function) -> Result<(), ClaimError> {
         return Ok(());
     }
 
-    let routed = with_pci_alias(config, AliasAccess::Immediate, || {
-        super::pci_xhci::route_intel_ports(|offset, value| {
+    let routed = with_pci_alias(config, access, || {
+        super::pci_xhci::route_intel_ports(to_xhci, |offset, value| {
             if let Some(value) = value {
                 probe_config_dword(offset as usize, value);
             }
@@ -969,10 +971,10 @@ fn route_shared_xhci_ports(function: &Function) -> Result<(), ClaimError> {
     })?;
     if !routed {
         crate::println!(
-            "PCI: {:04x}:{:02x}:{:02x}.{} Intel USB port routing could not be verified",
-            function.segment, function.bus, function.device, function.function
+            "PCI warning: {:04x}:{:02x}:{:02x}.{} Intel USB port routing to {} could not be verified",
+            function.segment, function.bus, function.device, function.function,
+            if to_xhci { "xHCI" } else { "EHCI" }
         );
-        return Err(ClaimError::Handoff);
     }
     Ok(())
 }
@@ -1003,8 +1005,7 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
             super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
         })?;
     }
-    prepare_coherent_dma(function.config)?;
-    route_shared_xhci_ports(function)
+    prepare_coherent_dma(function.config)
 }
 
 fn disable_bus_master(config: u64, access: AliasAccess) -> Result<(), ClaimError> {
@@ -1471,8 +1472,36 @@ pub fn assign(
             0,
         )
         .map_err(|_| ClaimError::NoMemory)?;
+    // Route only once a supervisor root exists. Before publishing the root,
+    // no driver can access the controller and the assignment is exclusive.
+    if function.class == XHCI_CLASS
+        && let Err(error) = route_shared_xhci_ports(&function, true, AliasAccess::Immediate)
+    {
+        let _ = table.close(root);
+        return Err(error);
+    }
     FUNCTIONS.lock()[device.index].root = Some(root);
     Ok((device, table, root))
+}
+
+fn returns_usb_ports(function: &Function) -> bool {
+    function.class == XHCI_CLASS
+        && super::pci_xhci::intel_ports_return_to_ehci(function.vendor, function.product)
+}
+
+/// Retire live assignments on controllers affected by the Intel reboot
+/// erratum. Allow a retirement worker to finish draining and resetting
+/// before the platform power-off request.
+pub(super) fn shutdown_xhci() {
+    while retire(returns_usb_ports) {}
+    let deadline = super::monotonic_ns().saturating_add(3_000_000_000);
+    while FUNCTIONS.lock().iter().any(|function| function.returning_usb_ports) {
+        if super::monotonic_ns() >= deadline {
+            crate::println!("PCI warning: timed out waiting for Intel USB port return before power-off");
+            break;
+        }
+        crate::sched::sleep_ms(1);
+    }
 }
 
 fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
@@ -1488,6 +1517,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             return false;
         };
         function.owner = 0;
+        function.returning_usb_ports = returns_usb_ports(function);
         (function.root.take().expect("assigned PCI root"), *function)
     };
     // Cut userspace register access first. Keep the supervisor root live
@@ -1645,10 +1675,28 @@ fn finish_retire(table: &Table, root: u32, function: &Function, mut quarantine: 
     if super::pci_dma::retire(address, reason) && quarantine.is_none() {
         quarantine = Some(Quarantine::DmaRetained);
     }
-    if let Some(reason) = quarantine {
-        if let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config) {
+    if function.returning_usb_ports {
+        if quarantine.is_none() {
+            if let Err(error) = route_shared_xhci_ports(function, false, AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS)) {
+                crate::println!(
+                    "PCI warning: {:04x}:{:02x}:{:02x}.{} Intel USB port return failed: {:?}",
+                    function.segment, function.bus, function.device, function.function, error
+                );
+            }
+        } else {
+            crate::println!(
+                "PCI warning: {:04x}:{:02x}:{:02x}.{} Intel USB port return skipped after failed retirement",
+                function.segment, function.bus, function.device, function.function
+            );
+        }
+    }
+    if (function.returning_usb_ports || quarantine.is_some())
+        && let Some(entry) = FUNCTIONS.lock().iter_mut().find(|f| f.config == function.config)
+    {
+        if let Some(reason) = quarantine {
             entry.quarantine = Some(reason);
         }
+        entry.returning_usb_ports = false;
     }
     let _ = table.close(root);
 }
