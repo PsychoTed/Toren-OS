@@ -334,12 +334,12 @@ pub unsafe fn reclaim_acpi() -> u64 {
 /// `free == true` står ingen annan kärna kvar i bootladdarens minne
 /// (`arch::smp::bootloader_memory_unused`). Övriga kärnor måste alltså ha
 /// startats först (SMP via Limine väntar i bootladdarens minne).
-pub unsafe fn reclaim_bootloader(free: bool) -> u64 {
+pub unsafe fn reclaim_bootloader(free: bool, retain_for_diagnostics: bool) -> u64 {
     crate::limine::keep_and_release();
     // SAFETY: enligt villkoren ovan, och svaren är kopierade.
     let pages = if free { unsafe { frame::reclaim_bootloader() } } else { 0 };
     use crate::event::{Event, EventId, Key, Severity};
-    let severity = if free { Severity::Info } else { Severity::Warning };
+    let severity = if free || retain_for_diagnostics { Severity::Info } else { Severity::Warning };
     Event::new(EventId::MemoryReclaimed, severity).with(Key::ReclaimedKib, pages * PAGE_SIZE / 1024).emit();
     RECLAIMED_BYTES.store(pages * PAGE_SIZE, Ordering::Relaxed);
     pages * PAGE_SIZE

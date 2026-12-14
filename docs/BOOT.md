@@ -223,3 +223,23 @@ other cores and taken ownership of the console.
 | Lime (`#88cc00`) | Scheduler and secondary cores |
 | Green (`#00b45a`) | Boot complete |
 | Red (`#ff2020`) | Early panic or CPU exception |
+
+### Diagnosing an x86 boot stall
+
+The Limine menu includes **boot trace**, **boot trace, PCI off** and
+**boot trace, BSP only**. These entries boot the built-in console without
+loading the optional user program modules. Use the full trace first and
+record the last line, then try the relevant bypass independently.
+
+- `boottrace` prints progress on either side of the early initialization
+  stages. PCI tracing reports MCFG ranges, each bus mapping, the first
+  config-space access for a BDF and the BAR inventory of each function.
+- `pci=off` skips enumeration and BAR inventory. Devices are unavailable
+  through the PCI driver interface in this mode.
+- `nosmp` leaves secondary CPUs parked and keeps Limine memory they may
+  still use. The BSP still uses its local APIC and timer.
+
+AP startup waits use the calibrated TSC so they can expire even if timer
+interrupts stop arriving. A CPU stalled inside a synchronous PCI MMIO
+transaction may be unable to execute a software timeout. The last trace
+line and the PCI bypass help diagnose that case on the affected machine.

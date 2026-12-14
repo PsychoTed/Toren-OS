@@ -436,7 +436,8 @@ pub fn test_timer_consensus() -> bool {
     cpuid.tsc_hz = 10_200;
     let boundary_accepted = cpuid_agrees(cpuid, reference);
     cpuid.tsc_hz = 10_201;
-    test_counter_snapshots()
+    super::test_tsc_conversion()
+        && test_counter_snapshots()
         && consensus(good, AGREEMENT_PERCENT) == Some((10_045, 20_060))
         && consensus(too_few, AGREEMENT_PERCENT).is_none()
         && consensus(pit, AGREEMENT_PERCENT).is_none()

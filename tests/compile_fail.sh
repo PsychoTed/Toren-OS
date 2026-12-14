@@ -38,7 +38,7 @@ irq_copy|E0382|let s = unsafe { crate::sync::save_for_switch() }; unsafe { crate
 irq_old_api|E0425|crate::sync::restore(todo!());
 frame_add_free|E0425|crate::mm::frame::add_free(0, 1 << 20);
 frame_reclaim_safe|E0133|crate::mm::frame::reclaim_bootloader();
-mm_reclaim_safe|E0133|crate::mm::reclaim_bootloader(true);
+mm_reclaim_safe|E0133|crate::mm::reclaim_bootloader(true, false);
 '
 
 fail=0

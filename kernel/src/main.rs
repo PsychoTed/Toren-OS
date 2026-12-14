@@ -82,18 +82,45 @@ extern "C" fn kmain() -> ! {
 }
 
 extern "C" fn kmain2() -> ! {
+    let cmdline = limine::CMDLINE.response().map_or("", |response| response.cmdline());
+    let has = |flag| cmdline.split_whitespace().any(|option| option == flag);
+    let trace = has("boottrace");
+    let single_cpu = has("nosmp");
+    #[cfg(target_arch = "x86_64")]
+    let skip_pci = has("pci=off");
+    let mark = |stage| {
+        if trace {
+            crate::println!("Boot: {stage}");
+        }
+    };
+    mark("ACPI begin");
     boot_stage(BootStage::Acpi);
     let acpi = acpi::init();
+    mark("ACPI done");
+    mark("timer and platform begin");
     boot_stage(BootStage::Timer);
     arch::init_late(&acpi);
+    mark("timer and platform done");
+    mark("scheduler begin");
     boot_stage(BootStage::Scheduler);
     sched::init(KERNEL_STACK_PAGES);
     // Övriga kärnor väntar i bootladdarens minne: starta dem före återtagningen.
-    let cpus = arch::smp::start_aps();
+    mark("scheduler done");
+    mark("AP startup begin");
+    let cpus = arch::smp::start_aps(single_cpu);
+    if trace || single_cpu {
+        crate::println!("Boot: AP startup done cpus={cpus} nosmp={single_cpu}");
+    }
+    mark("bootloader memory reclaim begin");
     // Sist: efter detta får Limines svar inte läsas (se mm::reclaim_bootloader).
     // SAFETY: egna sidtabeller och egen stack sedan länge, och övriga kärnor
     // har startats; `bootloader_memory_unused` säger om någon står kvar där.
-    unsafe { mm::reclaim_bootloader(arch::smp::bootloader_memory_unused()) };
+    let reclaim_bootloader = arch::smp::bootloader_memory_unused();
+    unsafe { mm::reclaim_bootloader(reclaim_bootloader, single_cpu) };
+    if trace {
+        crate::println!("Boot: bootloader memory reclaim done retained={}", !reclaim_bootloader);
+    }
+    mark("ACPI memory reclaim begin");
     // SAFETY: ACPI discovery and late platform setup are complete. All
     // retained ACPI data is owned by the kernel, as is the copied Limine map.
     let acpi_reclaimed = unsafe { mm::reclaim_acpi() };
@@ -101,11 +128,18 @@ extern "C" fn kmain2() -> ! {
     test::record_acpi_reclaim(acpi, acpi_reclaimed);
     #[cfg(not(feature = "selftest"))]
     let _ = acpi_reclaimed;
+    mark("ACPI memory reclaim done");
     #[cfg(target_arch = "x86_64")]
-    arch::pci::init(acpi.mcfg);
+    if skip_pci {
+        crate::println!("Boot: PCI skipped (pci=off)");
+    } else {
+        mark("PCI begin");
+        arch::pci::init(acpi.mcfg, trace);
+        mark("PCI done");
+    }
     boot_stage(BootStage::Ready);
     console::finish_boot_diagnostics();
-    boot_events(cpus);
+    boot_events(cpus, single_cpu);
     banner();
     if test::active() {
         test::run()
@@ -138,7 +172,7 @@ fn apply_boot_settings() {
 }
 
 /// Händelser när uppstarten är klar (se `event.rs`).
-fn boot_events(cpus: usize) {
+fn boot_events(cpus: usize, single_cpu: bool) {
     use event::{Event, EventId, Key, Severity};
     let audit = arch::paging::audit();
     if !audit.ok() {
@@ -148,7 +182,7 @@ fn boot_events(cpus: usize) {
     }
     // Varning om inte alla kärnor startade (fler än 16, eller ingen stack).
     let expected = crate::acpi::info().cpus as u64;
-    let severity = if (cpus as u64) < expected { Severity::Warning } else { Severity::Info };
+    let severity = if !single_cpu && (cpus as u64) < expected { Severity::Warning } else { Severity::Info };
     Event::new(EventId::SmpStarted, severity).with(Key::Cpus, cpus as u64).with(Key::Expected, expected).emit();
     Event::new(EventId::BootComplete, Severity::Info)
         .with(Key::Version, OS_VERSION)
