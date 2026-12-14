@@ -225,6 +225,8 @@ mod target {
         }
     }
 
+    // Keep enumeration and dispatch frames within the fixed user stack.
+    #[inline(never)]
     fn probe(device: Handle, args: &str) -> Result<(), &'static str> {
         if libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8 != 0x0c0330 {
             return Err("expected xHCI");
@@ -336,6 +338,7 @@ mod target {
             draining: false,
             quarantined: 0,
             command_available: true,
+            runtime_command: None,
             command_base: COMMAND_RING,
             abort_deadline: None,
             deferred: [const { None }; endpoint0::MAX_SLOTS * 2],
@@ -419,12 +422,20 @@ mod target {
                 ));
             }
             ports.power_up(&regs, hccparams1)?;
-            let mut slots = ports.discover(&interrupts, &mut rings, &endpoint, slots_enabled)?;
+            let mut slots = [const { None }; endpoint0::MAX_SLOTS];
+            ports.discover(
+                &interrupts,
+                &mut rings,
+                &endpoint,
+                slots_enabled,
+                &mut slots,
+            )?;
             ports.receive(
                 &interrupts,
                 &mut rings,
                 &mut slots,
                 matches!(args, "hid-probe" | "ep0-wrap-probe"),
+                args == "hid-probe",
             )?;
             if endpoint.wrap_probe {
                 let expired = clock_get().map_err(|_| "clock")?;
@@ -580,7 +591,8 @@ mod target {
             rings: &mut Rings,
             endpoint: &Endpoint0,
             slots_enabled: u32,
-        ) -> Result<[Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS], &'static str> {
+            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+        ) -> Result<(), &'static str> {
             let count = self.count as usize;
             for port in 1..=count {
                 self.advance(io.regs, port, false)?;
@@ -612,7 +624,6 @@ mod target {
                 }
             }
 
-            let mut slots = [const { None }; endpoint0::MAX_SLOTS];
             for port in 1..=count {
                 let status = self.advance(io.regs, port, false)?;
                 if self.states[port - 1].recovery_pending() {
@@ -640,7 +651,7 @@ mod target {
             }
             debug_write("xhci-driver: root port scan complete\n")
                 .map_err(|_| "root port log failed")?;
-            Ok(slots)
+            Ok(())
         }
 
         fn handle_port_event(&mut self, io: &EventRegisters<'_>, event: Event) {
@@ -655,56 +666,108 @@ mod target {
             }
         }
 
-        fn retire_slot(
-            &mut self,
-            io: &EventRegisters<'_>,
-            rings: &mut Rings,
-            slot: endpoint0::ActiveSlot,
-            end: u64,
-        ) {
+        fn quarantine_slot(rings: &mut Rings, slot: endpoint0::ActiveSlot, reason: &str) {
             let id = slot.slot() as u32;
-            if let Err(error) = slot.disable(io, rings, self, end) {
-                // Keep the slot's DMA and DCBAA entry pinned until controller
-                // shutdown. Ignore its completions and never reuse the slot.
-                rings.quarantined |= 1 << id;
-                rings.discard_slot_transfers(id);
-                report(format_args!(
-                    "xhci-driver: slot {id} quarantined: {error}\n"
-                ));
-            }
+            // Retain the DMA mapping and DCBAA entry until controller shutdown.
+            rings.quarantined |= 1 << id;
+            rings.discard_slot_transfers(id);
+            report(format_args!(
+                "xhci-driver: slot {id} quarantined: {reason}\n"
+            ));
         }
 
+        #[inline(never)]
         fn receive(
             &mut self,
             io: &EventRegisters<'_>,
             rings: &mut Rings,
             slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
             probe: bool,
+            exercise_timeout: bool,
         ) -> Result<(), &'static str> {
             if probe && slots.iter().all(Option::is_none) {
                 return Ok(());
             }
+            let exercise_timeout = exercise_timeout
+                && slots.iter().flatten().any(|slot| slot.port() == 3)
+                && slots.iter().flatten().any(|slot| slot.port() == 5);
             let end = if probe { deadline()? } else { u64::MAX };
             for slot in slots.iter_mut().flatten() {
                 slot.arm(io);
             }
-            while clock_get().map_err(|_| "clock")? < end {
+            let mut isolation_verified = false;
+            loop {
+                let now = clock_get().map_err(|_| "clock")?;
                 rings.check_abort(io)?;
-                // Command waits can also process port changes while a slot
-                // is being recovered or retired.
-                for entry in slots.iter_mut() {
-                    if entry.as_ref().is_some_and(|slot| {
-                        !matches!(self.states[slot.port() - 1], PortState::Ready)
-                    }) {
-                        self.retire_slot(io, rings, entry.take().unwrap(), hid_deadline()?);
+                if let Some(command) = rings.runtime_command
+                    && now >= command.end
+                {
+                    rings.runtime_command = None;
+                    rings.abort_command(io)?;
+                    if let Some(entry) = slots.get_mut(command.slot as usize - 1) {
+                        if command.disable {
+                            if let Some(slot) = entry.take() {
+                                Self::quarantine_slot(rings, slot, "Disable Slot timed out");
+                            }
+                        } else if let Some(slot) = entry.as_mut() {
+                            slot.queue_retirement(hid_deadline()?);
+                        }
                     }
+                }
+
+                let mut wake = if now < end { end } else { u64::MAX };
+                for entry in slots.iter_mut() {
+                    let Some(slot) = entry.as_mut() else { continue };
+                    if now >= end || !matches!(self.states[slot.port() - 1], PortState::Ready) {
+                        slot.queue_retirement(hid_deadline()?);
+                    }
+                    if slot.next_recovery_deadline().is_some_and(|end| now >= end) {
+                        if slot.held_probe() {
+                            report(format_args!(
+                                "xhci-driver: injected mouse recovery expired\n"
+                            ));
+                        }
+                        slot.queue_retirement(hid_deadline()?);
+                    }
+                    if let Some(end) = slot.retirement_deadline() {
+                        if now >= end {
+                            Self::quarantine_slot(
+                                rings,
+                                entry.take().unwrap(),
+                                "retirement deadline expired",
+                            );
+                        } else {
+                            wake = wake.min(end);
+                            if rings.runtime_command_ready() {
+                                slot.submit_disable(io, rings, end)?;
+                            }
+                        }
+                    } else if let Err(error) = slot.advance_recovery(io, rings, self) {
+                        report(format_args!("xhci-driver: HID recovery failed: {error}\n"));
+                        let end = hid_deadline()?;
+                        slot.queue_retirement(end);
+                        wake = wake.min(end);
+                    } else if let Some(end) = slot.next_recovery_deadline() {
+                        wake = wake.min(end);
+                    }
+                }
+
+                if probe && slots.iter().all(Option::is_none) {
+                    if exercise_timeout && !isolation_verified {
+                        return Err("keyboard did not progress during mouse recovery");
+                    }
+                    return Ok(());
+                }
+                if let Some(command) = rings.runtime_command {
+                    wake = wake.min(command.end);
+                }
+                if let Some(abort) = rings.abort_deadline {
+                    wake = wake.min(abort);
                 }
                 let event = if let Some(event) = rings.take_deferred() {
                     event
                 } else {
-                    let wake = rings.abort_deadline.map_or(end, |abort| abort.min(end));
                     let Some(event) = rings.next_event(io, wake)? else {
-                        rings.check_abort(io)?;
                         continue;
                     };
                     event
@@ -718,30 +781,65 @@ mod target {
                         else {
                             continue;
                         };
-                        let recovery_end = hid_deadline()?;
-                        if let Some(slot) = entry.as_mut()
-                            && let Err(error) =
-                                slot.complete_report(io, rings, self, event, recovery_end)
-                        {
-                            report(format_args!("xhci-driver: HID reception failed: {error}\n"));
-                            self.retire_slot(io, rings, entry.take().unwrap(), hid_deadline()?);
+                        let Some(slot) = entry.as_mut() else { continue };
+                        match slot.complete_report(io, event, exercise_timeout) {
+                            Ok(true)
+                                if exercise_timeout && slot.port() == 3 && !isolation_verified =>
+                            {
+                                if slots
+                                    .iter()
+                                    .flatten()
+                                    .any(endpoint0::ActiveSlot::held_probe)
+                                {
+                                    isolation_verified = true;
+                                    report(format_args!(
+                                        "xhci-driver: keyboard progressed during mouse recovery\n"
+                                    ));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                report(format_args!(
+                                    "xhci-driver: HID reception failed: {error}\n"
+                                ));
+                                slot.queue_retirement(hid_deadline()?);
+                            }
                         }
                     }
-                    PORT_STATUS_CHANGE => {
-                        self.handle_port_event(io, event);
-                    }
+                    PORT_STATUS_CHANGE => self.handle_port_event(io, event),
                     COMMAND_COMPLETION => {
                         rings.observe_abort(io, &event);
+                        let Some(command) = rings.finish_runtime(&event) else {
+                            continue;
+                        };
+                        let entry = &mut slots[command.slot as usize - 1];
+                        if event.slot != command.slot || event.code != SUCCESS {
+                            if command.disable {
+                                if let Some(slot) = entry.take() {
+                                    Self::quarantine_slot(rings, slot, "Disable Slot failed");
+                                }
+                            } else if let Some(slot) = entry.as_mut() {
+                                slot.queue_retirement(hid_deadline()?);
+                            }
+                        } else if command.disable {
+                            if let Some(slot) = entry.take() {
+                                slot.retired(rings);
+                            }
+                        } else if let Some(slot) = entry.as_mut()
+                            && slot.retirement_deadline().is_none()
+                            && let Err(error) = slot.recovery_command_complete(io)
+                        {
+                            report(format_args!(
+                                "xhci-driver: HID recovery completion failed: {error}\n"
+                            ));
+                            slot.queue_retirement(hid_deadline()?);
+                        }
                     }
                     kind => report(format_args!(
                         "xhci-driver: ignoring event type {kind} during HID reception\n"
                     )),
                 }
             }
-            for slot in slots.iter_mut().filter_map(Option::take) {
-                self.retire_slot(io, rings, slot, hid_deadline()?);
-            }
-            Ok(())
         }
     }
 
@@ -808,6 +906,14 @@ mod target {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct RuntimeCommand {
+        pointer: u64,
+        slot: u32,
+        end: u64,
+        disable: bool,
+    }
+
     struct Rings {
         command: Cursor,
         event: Cursor,
@@ -815,6 +921,7 @@ mod target {
         draining: bool,
         quarantined: u32,
         command_available: bool,
+        runtime_command: Option<RuntimeCommand>,
         command_base: u64,
         abort_deadline: Option<u64>,
         deferred: [Option<Event>; endpoint0::MAX_SLOTS * 2],
@@ -892,6 +999,40 @@ mod target {
             }
             let command = self.publish_command(io, doorbell, parameter, control)?;
             self.complete(io, ports, command, retiring_ep0, end)
+        }
+
+        fn runtime_command_ready(&self) -> bool {
+            self.runtime_command.is_none() && self.command_available
+        }
+
+        fn submit_runtime(
+            &mut self,
+            io: &EventRegisters<'_>,
+            doorbell: u64,
+            slot: u32,
+            parameter: u64,
+            control: u32,
+            end: u64,
+        ) -> Result<(), &'static str> {
+            let pointer = self.publish_command(io, doorbell, parameter, control)?;
+            self.runtime_command = Some(RuntimeCommand {
+                pointer,
+                slot,
+                end,
+                disable: (control >> 10) & 0x3f == endpoint0::DISABLE_SLOT,
+            });
+            Ok(())
+        }
+
+        fn finish_runtime(&mut self, event: &Event) -> Option<RuntimeCommand> {
+            let command = self.runtime_command?;
+            if event.pointer != command.pointer
+                || matches!(event.code, COMMAND_ABORTED | COMMAND_RING_STOPPED)
+            {
+                return None;
+            }
+            self.command_available = true;
+            self.runtime_command.take()
         }
 
         fn publish_command(

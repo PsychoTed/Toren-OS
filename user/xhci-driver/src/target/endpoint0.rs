@@ -24,7 +24,7 @@ const _: () =
 const _: () = assert!(DATA + MAX_CONFIG_SIZE as u64 <= OUTPUT && 32 * 64 <= PAGE);
 
 const ENABLE_SLOT: u32 = 9;
-const DISABLE_SLOT: u32 = 10;
+pub(super) const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
 const CONFIGURE_ENDPOINT: u32 = 12;
 const INTERRUPT_RING: u64 = 3584;
@@ -82,6 +82,34 @@ pub(super) fn is_retiring_transfer(event: &Event, retiring: RetiringTransfers) -
         })
 }
 
+#[derive(Clone, Copy)]
+enum RecoveryStep {
+    Start {
+        code: u32,
+    },
+    Prepared {
+        clear_halt: bool,
+    },
+    WaitStop {
+        clear_halt: bool,
+    },
+    WaitClear {
+        setup: u64,
+        status: u64,
+        hold_for_probe: bool,
+    },
+    WaitDequeue,
+    WaitDrop {
+        entries: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Recovery {
+    end: u64,
+    step: RecoveryStep,
+}
+
 struct ReceiveEndpoint {
     dci: u32,
     packet: u16,
@@ -89,6 +117,7 @@ struct ReceiveEndpoint {
     pending: u64,
     reports: u32,
     input_seen: bool,
+    repair: Option<Recovery>,
 }
 
 pub(super) struct ActiveSlot {
@@ -98,6 +127,8 @@ pub(super) struct ActiveSlot {
     recovery: crate::layout::RecoveryBudget,
     receivers: [Option<ReceiveEndpoint>; 2],
     retiring: RetiringTransfers,
+    repair_index: Option<usize>,
+    retire_at: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -455,6 +486,7 @@ impl Endpoint0 {
                     pending: 0,
                     reports: 0,
                     input_seen: false,
+                    repair: None,
                 });
                 if let Some(ok) = idle {
                     let result = if ok {
@@ -483,6 +515,8 @@ impl Endpoint0 {
             recovery: Default::default(),
             receivers,
             retiring,
+            repair_index: None,
+            retire_at: None,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Some(active));
@@ -500,6 +534,24 @@ impl Endpoint0 {
         remaining: u32,
         end: u64,
     ) -> Result<u32, &'static str> {
+        let last = self.prepare_drop(dci, remaining);
+        if rings.issue_until(
+            io,
+            ports,
+            self.doorbell,
+            self.dma + INPUT,
+            (CONFIGURE_ENDPOINT << 10) | (self.slot << 24),
+            None,
+            end,
+        )? != self.slot
+            || !self.drop_reflected(dci, last)
+        {
+            return Err("HID endpoint drop was not reflected in output context");
+        }
+        Ok(last)
+    }
+
+    fn prepare_drop(&self, dci: u32, remaining: u32) -> u32 {
         let last = hid::context_entries(remaining);
         let input = self.offset + INPUT;
         let slot_context = input + self.context_size;
@@ -516,21 +568,13 @@ impl Endpoint0 {
         dma_write(slot_context + 12, 0);
         dma_write(input, 1 << dci);
         dma_write(input + 4, 1);
-        if rings.issue_until(
-            io,
-            ports,
-            self.doorbell,
-            self.dma + INPUT,
-            (CONFIGURE_ENDPOINT << 10) | (self.slot << 24),
-            None,
-            end,
-        )? != self.slot
-            || dma_read(output) >> 27 != last
-            || (dci <= last && dma_read(output + u64::from(dci) * self.context_size) & 7 != 0)
-        {
-            return Err("HID endpoint drop was not reflected in output context");
-        }
-        Ok(last)
+        last
+    }
+
+    fn drop_reflected(&self, dci: u32, last: u32) -> bool {
+        let output = self.offset + OUTPUT;
+        dma_read(output) >> 27 == last
+            && (dci > last || dma_read(output + u64::from(dci) * self.context_size) & 7 == 0)
     }
 
     fn arm_report(&self, io: &EventRegisters<'_>, index: usize, receiver: &mut ReceiveEndpoint) {
@@ -633,6 +677,19 @@ impl Endpoint0 {
         descriptor: &mut [u8],
     ) -> Result<Option<usize>, &'static str> {
         self.control_until(io, rings, ports, cursor, setup, descriptor, deadline()?)
+    }
+
+    fn start_clear_halt(
+        &self,
+        io: &EventRegisters<'_>,
+        cursor: &mut Cursor,
+        dci: u32,
+    ) -> (u64, u64) {
+        let address = 0x80 | u64::from(dci / 2);
+        let setup = self.dma + TRANSFER_RING + cursor.index * TRB_SIZE;
+        let (_, status) = self.enqueue_control(cursor, 0x0102 | (address << 32), 0);
+        io.regs.write(self.doorbell + u64::from(self.slot) * 4, EP0);
+        (setup, status)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -766,121 +823,36 @@ impl ActiveSlot {
     pub(super) fn complete_report(
         &mut self,
         io: &EventRegisters<'_>,
-        rings: &mut Rings,
-        ports: &mut RootPorts,
         event: Event,
-        end: u64,
-    ) -> Result<(), &'static str> {
+        exercise_timeout: bool,
+    ) -> Result<bool, &'static str> {
+        if self.retire_at.is_some() {
+            return Ok(false);
+        }
+        if event.endpoint == EP0 {
+            self.complete_recovery_control(event)?;
+            return Ok(false);
+        }
         let Some((index, receiver)) =
             self.receivers
                 .iter_mut()
                 .enumerate()
                 .find_map(|(index, entry)| {
                     let receiver = entry.as_mut()?;
-                    (event.slot == self.endpoint.slot
-                        && event.endpoint == receiver.dci
-                        && event.pointer == receiver.pending)
-                        .then_some((index, receiver))
+                    (event.endpoint == receiver.dci
+                        && event.pointer == receiver.pending
+                        && receiver.repair.is_none())
+                    .then_some((index, receiver))
                 })
         else {
             return Err("unexpected HID transfer completion");
         };
         if matches!(event.code, STALL | BABBLE | TRANSACTION_ERROR) {
-            let port = self.port as usize;
-            let status = ports.advance(io.regs, port, false)?;
-            if status & super::CONNECTED == 0 || !matches!(ports.states[port - 1], PortState::Ready)
-            {
-                return Err("HID port is no longer ready");
-            }
-            if !self
-                .recovery
-                .allow(libtoren::clock_get().map_err(|_| "clock")?)
-            {
-                let dci = receiver.dci;
-                self.receivers[index] = None;
-                let remaining = self
-                    .receivers
-                    .iter()
-                    .flatten()
-                    .fold(1, |mask, receiver| mask | (1 << receiver.dci));
-                self.endpoint
-                    .drop_interrupt(io, rings, ports, dci, remaining, end)?;
-                report(format_args!(
-                    "xhci-driver: root port {} DCI={dci} disabled after recovery retry limit\n",
-                    self.port
-                ));
-                return Ok(());
-            }
-            let slot = self.endpoint.slot;
-            let target = (slot << 24) | (receiver.dci << 16);
-            let context = self.endpoint.offset
-                + OUTPUT
-                + u64::from(receiver.dci) * self.endpoint.context_size;
-            match dma_read(context) & 7 {
-                2 => {
-                    if rings.issue_until(
-                        io,
-                        ports,
-                        self.endpoint.doorbell,
-                        0,
-                        target | (RESET_ENDPOINT << 10),
-                        None,
-                        end,
-                    )? != slot
-                    {
-                        return Err("HID reset completion for wrong slot");
-                    }
-                }
-                3 => {} // Already stopped.
-                1 if event.code == TRANSACTION_ERROR => {
-                    if rings.issue_until(
-                        io,
-                        ports,
-                        self.endpoint.doorbell,
-                        0,
-                        target | (STOP_ENDPOINT << 10),
-                        None,
-                        end,
-                    )? != slot
-                    {
-                        return Err("HID stop completion for wrong slot");
-                    }
-                }
-                _ => return Err("HID endpoint state does not permit recovery"),
-            }
-            if event.code == STALL {
-                let address = 0x80 | u64::from(receiver.dci / 2);
-                self.endpoint
-                    .control_until(
-                        io,
-                        rings,
-                        ports,
-                        &mut self.transfer,
-                        0x0102 | (address << 32),
-                        &mut [],
-                        end,
-                    )?
-                    .ok_or("HID CLEAR_FEATURE(ENDPOINT_HALT) stalled")?;
-            }
-            let next = (self.endpoint.dma
-                + INTERRUPT_RING
-                + index as u64 * RING_BYTES
-                + receiver.cursor.index * TRB_SIZE)
-                | u64::from(receiver.cursor.cycle);
-            if rings.issue_until(
-                io,
-                ports,
-                self.endpoint.doorbell,
-                next,
-                target | (SET_DEQUEUE << 10),
-                None,
-                end,
-            )? != slot
-            {
-                return Err("HID dequeue completion for wrong slot");
-            }
-            self.endpoint.arm_report(io, index, receiver);
-            return Ok(());
+            receiver.repair = Some(Recovery {
+                end: super::hid_deadline()?,
+                step: RecoveryStep::Start { code: event.code },
+            });
+            return Ok(false);
         }
         if !matches!(event.code, SUCCESS | SHORT_PACKET) {
             return Err("HID interrupt transfer failed");
@@ -915,9 +887,262 @@ impl ActiveSlot {
             receiver.input_seen |= input;
             receiver.reports = receiver.reports.saturating_add(1);
         }
-        self.endpoint.arm_report(io, index, receiver);
+        if exercise_timeout && self.port == 5 && index == 1 && input == Some(true) {
+            // The fixture leaves one real EP0 request logically pending.
+            // Its completion is consumed but held from the state machine.
+            let end = super::hid_deadline()?;
+            let (setup, status) =
+                self.endpoint
+                    .start_clear_halt(io, &mut self.transfer, receiver.dci);
+            receiver.repair = Some(Recovery {
+                end,
+                step: RecoveryStep::WaitClear {
+                    setup,
+                    status,
+                    hold_for_probe: true,
+                },
+            });
+            self.repair_index = Some(index);
+            report(format_args!("xhci-driver: mouse recovery wait injected\n"));
+        } else {
+            self.endpoint.arm_report(io, index, receiver);
+        }
+        Ok(input == Some(true))
+    }
 
+    fn complete_recovery_control(&mut self, event: Event) -> Result<(), &'static str> {
+        let repair = self
+            .repair_index
+            .and_then(|index| self.receivers[index].as_mut())
+            .and_then(|receiver| receiver.repair.as_mut())
+            .ok_or("unexpected recovery EP0 event")?;
+        let RecoveryStep::WaitClear {
+            setup,
+            status,
+            hold_for_probe,
+        } = repair.step
+        else {
+            return Err("unexpected recovery control stage");
+        };
+        if hold_for_probe && (event.pointer == setup || event.pointer == status) {
+            return Ok(());
+        }
+        if event.pointer != status || event.code != SUCCESS || event.residual != 0 {
+            return Err("HID CLEAR_FEATURE(ENDPOINT_HALT) failed");
+        }
+        repair.step = RecoveryStep::Prepared { clear_halt: false };
         Ok(())
+    }
+
+    pub(super) fn queue_retirement(&mut self, end: u64) {
+        if self.retire_at.is_none() {
+            self.retire_at = Some(end);
+        }
+    }
+
+    pub(super) fn retirement_deadline(&self) -> Option<u64> {
+        self.retire_at
+    }
+
+    pub(super) fn held_probe(&self) -> bool {
+        self.receivers.iter().flatten().any(|receiver| {
+            matches!(
+                receiver.repair,
+                Some(Recovery {
+                    step: RecoveryStep::WaitClear {
+                        hold_for_probe: true,
+                        ..
+                    },
+                    ..
+                })
+            )
+        })
+    }
+
+    pub(super) fn next_recovery_deadline(&self) -> Option<u64> {
+        if self.retire_at.is_some() {
+            return None;
+        }
+        self.receivers
+            .iter()
+            .flatten()
+            .filter_map(|receiver| receiver.repair.map(|repair| repair.end))
+            .min()
+    }
+
+    pub(super) fn advance_recovery(
+        &mut self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+    ) -> Result<(), &'static str> {
+        let Some(index) = self.repair_index.or_else(|| {
+            self.receivers.iter().position(|receiver| {
+                receiver
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.repair.is_some())
+            })
+        }) else {
+            return Ok(());
+        };
+        self.repair_index = Some(index);
+        let remaining = self
+            .receivers
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .filter_map(|(_, receiver)| receiver.as_ref())
+            .fold(1, |mask, receiver| mask | (1 << receiver.dci));
+        let receiver = self.receivers[index]
+            .as_mut()
+            .ok_or("missing HID receiver during recovery")?;
+        let repair = receiver
+            .repair
+            .as_mut()
+            .ok_or("missing HID recovery state")?;
+        let target = (self.endpoint.slot << 24) | (receiver.dci << 16);
+        if let RecoveryStep::Start { code } = repair.step {
+            if !rings.runtime_command_ready() {
+                return Ok(());
+            }
+            let port = self.port as usize;
+            let status = ports.advance(io.regs, port, false)?;
+            if status & super::CONNECTED == 0 || !matches!(ports.states[port - 1], PortState::Ready)
+            {
+                return Err("HID port is no longer ready");
+            }
+            if !self
+                .recovery
+                .allow(libtoren::clock_get().map_err(|_| "clock")?)
+            {
+                let entries = self.endpoint.prepare_drop(receiver.dci, remaining);
+                rings.submit_runtime(
+                    io,
+                    self.endpoint.doorbell,
+                    self.endpoint.slot,
+                    self.endpoint.dma + INPUT,
+                    (CONFIGURE_ENDPOINT << 10) | (self.endpoint.slot << 24),
+                    repair.end,
+                )?;
+                repair.step = RecoveryStep::WaitDrop { entries };
+                return Ok(());
+            }
+            let context = self.endpoint.offset
+                + OUTPUT
+                + u64::from(receiver.dci) * self.endpoint.context_size;
+            let command = match dma_read(context) & 7 {
+                2 => Some(RESET_ENDPOINT),
+                3 => None,
+                1 if code == TRANSACTION_ERROR => Some(STOP_ENDPOINT),
+                _ => return Err("HID endpoint state does not permit recovery"),
+            };
+            let clear_halt = code == STALL;
+            if let Some(command) = command {
+                rings.submit_runtime(
+                    io,
+                    self.endpoint.doorbell,
+                    self.endpoint.slot,
+                    0,
+                    target | (command << 10),
+                    repair.end,
+                )?;
+                repair.step = RecoveryStep::WaitStop { clear_halt };
+                return Ok(());
+            }
+            repair.step = RecoveryStep::Prepared { clear_halt };
+        }
+        if let RecoveryStep::Prepared { clear_halt } = repair.step {
+            if clear_halt {
+                let (setup, status) =
+                    self.endpoint
+                        .start_clear_halt(io, &mut self.transfer, receiver.dci);
+                repair.step = RecoveryStep::WaitClear {
+                    setup,
+                    status,
+                    hold_for_probe: false,
+                };
+            } else if rings.runtime_command_ready() {
+                let next = (self.endpoint.dma
+                    + INTERRUPT_RING
+                    + index as u64 * RING_BYTES
+                    + receiver.cursor.index * TRB_SIZE)
+                    | u64::from(receiver.cursor.cycle);
+                rings.submit_runtime(
+                    io,
+                    self.endpoint.doorbell,
+                    self.endpoint.slot,
+                    next,
+                    target | (SET_DEQUEUE << 10),
+                    repair.end,
+                )?;
+                repair.step = RecoveryStep::WaitDequeue;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn recovery_command_complete(
+        &mut self,
+        io: &EventRegisters<'_>,
+    ) -> Result<(), &'static str> {
+        let index = self.repair_index.ok_or("missing recovery command owner")?;
+        let receiver = self.receivers[index]
+            .as_mut()
+            .ok_or("missing recovery receiver")?;
+        let repair = receiver
+            .repair
+            .as_mut()
+            .ok_or("missing recovery command state")?;
+        match repair.step {
+            RecoveryStep::WaitStop { clear_halt } => {
+                repair.step = RecoveryStep::Prepared { clear_halt }
+            }
+            RecoveryStep::WaitDequeue => {
+                receiver.repair = None;
+                self.repair_index = None;
+                self.endpoint.arm_report(io, index, receiver);
+            }
+            RecoveryStep::WaitDrop { entries } => {
+                if !self.endpoint.drop_reflected(receiver.dci, entries) {
+                    return Err("HID endpoint drop was not reflected in output context");
+                }
+                self.receivers[index] = None;
+                self.repair_index = None;
+            }
+            _ => return Err("unexpected HID recovery command completion"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_disable(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        end: u64,
+    ) -> Result<(), &'static str> {
+        rings.submit_runtime(
+            io,
+            self.endpoint.doorbell,
+            self.endpoint.slot,
+            0,
+            (DISABLE_SLOT << 10) | (self.endpoint.slot << 24),
+            end,
+        )
+    }
+
+    pub(super) fn retired(self, rings: &mut Rings) {
+        self.report_totals();
+        rings.discard_slot_transfers(self.endpoint.slot);
+        dma_write_pair(DCBAA + 8 * u64::from(self.endpoint.slot), 0);
+    }
+
+    fn report_totals(&self) {
+        for receiver in self.receivers.iter().flatten() {
+            report(format_args!(
+                "xhci-driver: root port {} DCI={} reports received={} input={}\n",
+                self.port, receiver.dci, receiver.reports, receiver.input_seen
+            ));
+        }
     }
 
     pub(super) fn disable(
@@ -928,12 +1153,7 @@ impl ActiveSlot {
         end: u64,
     ) -> Result<(), &'static str> {
         let slot = self.endpoint.slot;
-        for receiver in self.receivers.iter().flatten() {
-            report(format_args!(
-                "xhci-driver: root port {} DCI={} reports received={} input={}\n",
-                self.port, receiver.dci, receiver.reports, receiver.input_seen
-            ));
-        }
+        self.report_totals();
         if rings.issue_until(
             io,
             ports,
