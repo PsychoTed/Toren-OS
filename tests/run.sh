@@ -178,9 +178,13 @@ run_case() {
     fi
     if [[ "$name" = xhci-driver* ]]; then
         devices=(-device pcie-root-port,id=xhci-port
-            -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on,p2=4,p3=0)
+            -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on,p2=4,p3=2)
         if [[ "$name" = xhci-driver ]]; then
-            devices+=(-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=3)
+            local usb_disk="$OUT/$name-usb.raw"
+            truncate -s 1M "$usb_disk" || return 1
+            devices+=(-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=3
+                -drive "if=none,id=usb-test-disk,format=raw,file=$usb_disk"
+                -device usb-storage,bus=xhci.0,port=2,drive=usb-test-disk)
         fi
     fi
     if [[ "$name" = ram-* ]]; then
@@ -269,8 +273,8 @@ run_case() {
         fi
         if [[ "$name" = xhci-driver* ]]; then
             local expected_ports="" observed_ports
-            [[ "$name" = xhci-driver ]] && expected_ports="1 3"
-            observed_ports=$(sed -nE 's/^xhci-driver: root port ([0-9]+) connected speed_id=[0-9]+[[:space:]]*$/\1/p'                 "$OUT/$name.log" | paste -sd ' ' -)
+            [[ "$name" = xhci-driver ]] && expected_ports="2:3 3:2 5:2"
+            observed_ports=$(sed -nE                 's/^xhci-driver: root port ([0-9]+) connected usb_major=([0-9]+) speed_id=[0-9]+[[:space:]]*$/\1:\2/p'                 "$OUT/$name.log" | paste -sd ' ' -)
             if [[ "$observed_ports" != "$expected_ports" ]] ||
                 ! grep -aqF 'xhci-driver: root port scan complete' "$OUT/$name.log"; then
                 verdict="FAIL (root ports: '$observed_ports', expected '$expected_ports')"
