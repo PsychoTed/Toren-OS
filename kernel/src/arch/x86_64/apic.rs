@@ -207,7 +207,7 @@ fn route(info: &acpi::Info, irq: u8, vector: u8, dest: u32) {
     ioapic_write(reg, low);
 }
 
-pub fn init(info: &acpi::Info) {
+pub fn init(info: &acpi::Info, trace: bool) {
     disable_pic();
 
     let phys = rdmsr(0x1B) & 0x000f_ffff_ffff_f000;
@@ -226,18 +226,29 @@ pub fn init(info: &acpi::Info) {
     TSC_HZ.store(result.tsc_hz, Ordering::Release);
     *CALIBRATION.lock() = Some(result);
     crate::println!("Timer: {} TSC={} Hz LAPIC/16={} Hz", result.source, result.tsc_hz, result.lapic_hz);
+    if trace { crate::println!("Boot: LAPIC timer programming begin"); }
     TIMER_COUNT.store(per_10ms as u64, Ordering::Relaxed);
     lapic_write(LAPIC_TIMER_DIV, 0x3);
     lapic_write(LAPIC_LVT_TIMER, VEC_TIMER as u32 | (1 << 17));
     lapic_write(LAPIC_TIMER_INIT, per_10ms);
 
+    if trace { crate::println!("Boot: LAPIC timer programming done"); }
     // Externa avbrott via I/O APIC till den här processorn.
     if info.ioapic_addr != 0 {
+        if trace { crate::println!("Boot: I/O APIC mapping begin addr={:#x}", info.ioapic_addr); }
         let ioapic = mm::map_phys(info.ioapic_addr, 4096, MapFlags::MMIO).expect("I/O APIC cannot be mapped uncached");
         IOAPIC.store(ioapic as u64, Ordering::Relaxed);
         let me = lapic_read(LAPIC_ID) >> 24;
-        route(info, 1, VEC_KEYBOARD, me);
+        if trace { crate::println!("Boot: I/O APIC serial route begin"); }
         route(info, 4, VEC_COM1, me);
+        if trace { crate::println!("Boot: I/O APIC serial route done"); }
+    }
+}
+
+pub fn route_ps2(info: &acpi::Info) {
+    if IOAPIC.load(Ordering::Relaxed) != 0 {
+        let me = lapic_read(LAPIC_ID) >> 24;
+        route(info, 1, VEC_KEYBOARD, me);
         route(info, 12, VEC_MOUSE, me);
     }
 }

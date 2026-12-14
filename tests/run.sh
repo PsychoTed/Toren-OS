@@ -113,6 +113,8 @@ release-boot-uefi        uefi max     4 boot            release
 boot-diag-pci            uefi max     2 boot_diag_pci   release
 boot-diag-pci-off        uefi max     2 boot_diag_pci_off release
 boot-diag-nosmp          uefi max     2 boot_diag_nosmp release
+boot-diag-no-i8042       uefi max     2 boot_diag_no_i8042 release
+boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 release-crash-wx         bios max     2 crash:wx        release
@@ -144,6 +146,8 @@ make_iso() {
         boot_diag_pci) cmdline="test=boot boottrace" ;;
         boot_diag_pci_off) cmdline="test=boot boottrace pci=off" ;;
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
+        boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
+        boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
     esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
@@ -165,7 +169,9 @@ run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
-    if [[ "$name" = high-memory ]]; then
+    if [[ "$name" = boot-diag-no-i8042 ]]; then
+        machine=q35,i8042=off
+    elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
         memory=5G
     elif [[ "$name" = ram-sparse ]]; then
@@ -282,6 +288,19 @@ run_case() {
             verdict="FAIL (bootstrap HHDM rejection was not logged)"
         fi
         case "$name" in
+            boot-diag-no-i8042)
+                if ! grep -aqF 'Boot: PS/2 disabled: controller absent (status 0xff)' "$OUT/$name.log" ||
+                    ! grep -aqF 'Boot: interrupts enabled' "$OUT/$name.log"; then
+                    verdict="FAIL (missing i8042 was not handled)"
+                fi
+                ;;
+            boot-diag-nops2)
+                if ! grep -aqF 'Boot: PS/2 skipped (nops2)' "$OUT/$name.log" ||
+                    grep -aqF 'Boot: PS/2 setup begin' "$OUT/$name.log" ||
+                    ! grep -aqF 'Boot: interrupts enabled' "$OUT/$name.log"; then
+                    verdict="FAIL (PS/2 was not bypassed)"
+                fi
+                ;;
             boot-diag-pci)
                 if ! grep -aqF 'Boot: PCI begin' "$OUT/$name.log" ||
                     ! grep -aqF 'PCI trace: MCFG segment=' "$OUT/$name.log" ||

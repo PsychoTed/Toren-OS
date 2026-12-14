@@ -93,7 +93,7 @@ pub mod context {
     pub fn enable_interrupts() {}
 }
 
-pub fn init_late(_acpi: &crate::acpi::Info) {}
+pub fn init_late(_acpi: &crate::acpi::Info, _trace: bool, _skip_ps2: bool) {}
 
 pub fn serial_write(_byte: u8) {}
 

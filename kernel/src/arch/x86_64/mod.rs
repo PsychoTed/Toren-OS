@@ -38,7 +38,7 @@ pub fn init() {
 
 /// Sen init, när minneshanteringen finns: egen stack för dubbelfel,
 /// APIC, timer och avbrott från tangentbord och seriell port.
-pub fn init_late(acpi: &crate::acpi::Info) {
+pub fn init_late(acpi: &crate::acpi::Info, trace: bool, skip_ps2: bool) {
     let ist = core::array::from_fn(|_| {
         crate::mm::stack::alloc(smp::IST_PAGES).expect("no IST stack (double fault, NMI, machine check)").leak()
     });
@@ -46,10 +46,30 @@ pub fn init_late(acpi: &crate::acpi::Info) {
     idt::use_ist();
     user::init_cpu();
     irq::install();
-    apic::init(acpi);
-    keyboard::enable_irq();
+    apic::init(acpi, trace);
+    if skip_ps2 {
+        keyboard::disable();
+        crate::println!("Boot: PS/2 skipped (nops2)");
+    } else {
+        if trace { crate::println!("Boot: PS/2 setup begin"); }
+        match keyboard::enable_irq() {
+            Ok(()) => {
+                if trace { crate::println!("Boot: I/O APIC PS/2 routes begin"); }
+                apic::route_ps2(acpi);
+                if trace { crate::println!("Boot: I/O APIC PS/2 routes done"); }
+            }
+            Err(error) => {
+                keyboard::disable();
+                crate::println!("Boot: PS/2 disabled: {error}");
+            }
+        }
+        if trace { crate::println!("Boot: PS/2 setup done"); }
+    }
+    if trace { crate::println!("Boot: serial IRQ setup begin"); }
     serial::enable_irq();
+    if trace { crate::println!("Boot: enabling interrupts"); }
     unsafe { core::arch::asm!("sti") };
+    if trace { crate::println!("Boot: interrupts enabled"); }
 }
 
 /// Kärnstacken för avbrott och systemanrop i användarläge (schemaläggaren,
