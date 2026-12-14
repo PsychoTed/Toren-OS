@@ -23,32 +23,40 @@ pub(super) fn intel_shared_ports(vendor: u16, product: u16, subsystem: u32) -> b
     vendor == INTEL && matches!(product, 0x1e31 | 0x8c31 | 0x9c31) && subsystem != SONY_VAIO_T
 }
 
-/// Enable switchable SuperSpeed terminations before routing USB 2 ports.
-pub(super) fn route_intel_ports(mut config: impl FnMut(u64, Option<u32>) -> u32) -> bool {
-    let usb3_mask = config(USB3_ENABLE_MASK, None);
-    let usb2_mask = config(USB2_ROUTE_MASK, None);
-    if usb3_mask == u32::MAX || usb2_mask == u32::MAX {
-        return false;
-    }
+/// Panther Point and Lynx Point LP may restart instead of powering off
+/// if their shared ports still belong to xHCI.
+pub(super) fn intel_ports_return_to_ehci(vendor: u16, product: u16) -> bool {
+    vendor == 0x8086 && matches!(product, 0x1e31 | 0x9c31)
+}
 
-    for (register, mask) in [(USB3_ENABLE, usb3_mask), (USB2_ROUTE, usb2_mask)] {
+pub(super) fn route_intel_ports(to_xhci: bool, mut config: impl FnMut(u64, Option<u32>) -> u32) -> bool {
+    let mut registers = [(USB3_ENABLE, USB3_ENABLE_MASK), (USB2_ROUTE, USB2_ROUTE_MASK)];
+    if !to_xhci {
+        registers.reverse();
+    }
+    let mut verified = true;
+    for (register, mask_register) in registers {
+        let mask = config(mask_register, None);
+        if mask == u32::MAX {
+            verified = false;
+            continue;
+        }
         if mask == 0 {
             continue;
         }
         let current = config(register, None);
         if current == u32::MAX {
-            return false;
+            verified = false;
+            continue;
         }
-        if current & mask != mask {
-            let applied = config(register, Some(current | mask));
-            if applied == u32::MAX || applied & mask != mask {
-                return false;
-            }
+        let desired = if to_xhci { current | mask } else { current & !mask };
+        if current != desired {
+            let applied = config(register, Some(desired));
+            verified &= applied != u32::MAX && applied & mask == desired & mask;
         }
     }
-    true
+    verified
 }
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -300,28 +308,40 @@ fn test_stop() -> bool {
 
 #[cfg(feature = "selftest")]
 fn test_intel_port_routing() -> bool {
-    let mut calls = 0;
-    let routed = route_intel_ports(|register, value| {
-        calls += 1;
-        match (calls, register, value) {
-            (1, USB3_ENABLE_MASK, None) => 0b0101,
-            (2, USB2_ROUTE_MASK, None) => 0b1010,
-            (3, USB3_ENABLE, None) => 0b1000,
-            (4, USB3_ENABLE, Some(0b1101)) => 0b1101,
-            (5, USB2_ROUTE, None) => 0b0001,
-            (6, USB2_ROUTE, Some(0b1011)) => 0b1011,
-            _ => u32::MAX,
-        }
+    let plans = [
+        (true, [(USB3_ENABLE_MASK, USB3_ENABLE, 0b1000, 0b1101),
+                (USB2_ROUTE_MASK, USB2_ROUTE, 0b0001, 0b1011)]),
+        (false, [(USB2_ROUTE_MASK, USB2_ROUTE, 0b1011, 0b0001),
+                 (USB3_ENABLE_MASK, USB3_ENABLE, 0b1101, 0b1000)]),
+    ];
+    let ordered = plans.into_iter().all(|(to_xhci, steps)| {
+        let mut calls = 0;
+        let routed = route_intel_ports(to_xhci, |register, write| {
+            let (mask, control, current, desired) = steps[calls / 3];
+            let expected = match calls % 3 {
+                0 => (mask, None, current ^ desired),
+                1 => (control, None, current),
+                _ => (control, Some(desired), desired),
+            };
+            calls += 1;
+            if (register, write) == (expected.0, expected.1) { expected.2 } else { u32::MAX }
+        });
+        routed && calls == 6
     });
     let mut wrote_usb2 = false;
-    let rejected = !route_intel_ports(|register, value| {
+    let rejected = !route_intel_ports(true, |register, value| {
         wrote_usb2 |= register == USB2_ROUTE && value.is_some();
         match register {
             USB3_ENABLE_MASK | USB2_ROUTE_MASK => 1,
+            USB2_ROUTE => value.unwrap_or(0),
             _ => 0,
         }
     });
-    routed && calls == 6 && rejected && !wrote_usb2
+    ordered && rejected && wrote_usb2
+        && intel_ports_return_to_ehci(0x8086, 0x1e31)
+        && intel_ports_return_to_ehci(0x8086, 0x9c31)
+        && !intel_ports_return_to_ehci(0x8086, 0x8c31)
+        && !intel_ports_return_to_ehci(0x1033, 0x1e31)
         && intel_shared_ports(0x8086, 0x1e31, 0)
         && intel_shared_ports(0x8086, 0x8c31, 0)
         && intel_shared_ports(0x8086, 0x9c31, 0)
