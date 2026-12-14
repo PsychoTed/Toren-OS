@@ -86,6 +86,7 @@ extern "C" fn kmain2() -> ! {
     let has = |flag| cmdline.split_whitespace().any(|option| option == flag);
     let trace = has("boottrace");
     let single_cpu = has("nosmp");
+    let skip_ps2 = has("nops2");
     #[cfg(target_arch = "x86_64")]
     let skip_pci = has("pci=off");
     let mark = |stage| {
@@ -99,7 +100,7 @@ extern "C" fn kmain2() -> ! {
     mark("ACPI done");
     mark("timer and platform begin");
     boot_stage(BootStage::Timer);
-    arch::init_late(&acpi);
+    arch::init_late(&acpi, trace, skip_ps2);
     mark("timer and platform done");
     mark("scheduler begin");
     boot_stage(BootStage::Scheduler);

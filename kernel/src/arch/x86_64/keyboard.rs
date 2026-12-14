@@ -24,16 +24,18 @@ pub fn keymap() -> Keymap {
 static QUEUE: Ring = Ring::new();
 /// Bytes from the PS/2 mouse (aux port), for `crate::input`.
 static MOUSE_QUEUE: Ring = Ring::new();
+static DISABLED: AtomicBool = AtomicBool::new(false);
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
 
 /// From the keyboard and mouse interrupts (IRQ 1 and 12): put the byte in
 /// the keyboard's or the mouse's queue, nothing more.
 pub fn irq() {
+    if DISABLED.load(Ordering::Relaxed) { return; }
     // SAFETY: the i8042 ports; reading 0x60 only after status says a byte
     // is there.
     unsafe {
         let status = inb(0x64);
-        if status & 1 == 0 {
+        if status == u8::MAX || status & 1 == 0 {
             return;
         }
         let byte = inb(0x60);
@@ -54,6 +56,7 @@ pub fn inject(raw: crate::arch::RawInput) {
 /// One raw byte from the keyboard or the mouse, keyboard first.
 pub fn raw_input() -> Option<crate::arch::RawInput> {
     use crate::arch::RawInput;
+    if DISABLED.load(Ordering::Relaxed) { return None; }
     if IRQ_MODE.load(Ordering::Relaxed) {
         QUEUE.pop().map(RawInput::Key).or_else(|| MOUSE_QUEUE.pop().map(RawInput::Mouse))
     } else {
@@ -66,9 +69,9 @@ pub fn raw_input() -> Option<crate::arch::RawInput> {
 fn mouse_command(cmd: u8) -> bool {
     // SAFETY: the i8042 ports.
     unsafe {
-        wait_write();
+        if !wait_write() { return false; }
         outb(0x64, 0xD4);
-        wait_write();
+        if !wait_write() { return false; }
         outb(0x60, cmd);
         wait_read() && inb(0x60) == 0xFA
     }
@@ -79,63 +82,70 @@ fn mouse_command(cmd: u8) -> bool {
 fn enable_mouse(cfg: u8) {
     // SAFETY: the i8042 ports.
     unsafe {
-        wait_write();
-        outb(0x64, 0xA8); // enable the aux port
-        if !(mouse_command(0xF6) && mouse_command(0xF4)) {
-            return;
-        }
-        wait_write();
+        if !wait_write() { return; }
+        outb(0x64, 0xA8);
+        if !(mouse_command(0xF6) && mouse_command(0xF4) && wait_write()) { return; }
         outb(0x64, 0x60);
-        wait_write();
-        // IRQ 12 on, aux clock on.
+        if !wait_write() { return; }
         outb(0x60, (cfg | 0x02) & !0x20);
     }
 }
 
-fn wait_write() {
+fn wait_write() -> bool {
     for _ in 0..100_000 {
-        if unsafe { inb(0x64) } & 2 == 0 {
-            return;
-        }
-    }
-}
-
-fn wait_read() -> bool {
-    for _ in 0..100_000 {
-        if unsafe { inb(0x64) } & 1 != 0 {
-            return true;
-        }
+        let status = unsafe { inb(0x64) };
+        if status == u8::MAX { return false; }
+        if status & 2 == 0 { return true; }
     }
     false
 }
 
-/// Se till att tangentbordskretsen skickar avbrott (IRQ1). Vissa
-/// UEFI-firmware stänger av det.
-pub fn enable_irq() {
+fn wait_read() -> bool {
+    for _ in 0..100_000 {
+        let status = unsafe { inb(0x64) };
+        if status == u8::MAX { return false; }
+        if status & 1 != 0 { return true; }
+    }
+    false
+}
+
+pub fn disable() {
+    DISABLED.store(true, Ordering::Relaxed);
+}
+
+fn drain_pending() -> Result<(), &'static str> {
+    for _ in 0..256 {
+        let status = unsafe { inb(0x64) };
+        if status == u8::MAX { return Err("controller absent (status 0xff)"); }
+        if status & 1 == 0 { return Ok(()); }
+        unsafe { inb(0x60); }
+    }
+    Err("output buffer did not drain")
+}
+
+/// Enable keyboard interrupts on firmware that leaves IRQ1 disabled.
+pub fn enable_irq() -> Result<(), &'static str> {
+    drain_pending()?;
     unsafe {
-        while inb(0x64) & 1 != 0 {
-            inb(0x60);
-        }
-        wait_write();
-        outb(0x64, 0x20); // läs konfigurationsbyte
-        if !wait_read() {
-            return;
-        }
+        if !wait_write() { return Err("config read command timed out"); }
+        outb(0x64, 0x20);
+        if !wait_read() { return Err("config read response timed out"); }
         let cfg = inb(0x60) | 0x01;
-        wait_write();
-        outb(0x64, 0x60); // skriv konfigurationsbyte
-        wait_write();
+        if !wait_write() { return Err("config write command timed out"); }
+        outb(0x64, 0x60);
+        if !wait_write() { return Err("config write data timed out"); }
         outb(0x60, cfg);
         enable_mouse(cfg);
     }
     IRQ_MODE.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Läser en scancode om en finns (och den kommer från tangentbordet, inte musen).
 fn read_scancode() -> Option<u8> {
     unsafe {
         let status = inb(0x64);
-        if status & 1 == 0 {
+        if status == u8::MAX || status & 1 == 0 {
             return None;
         }
         let code = inb(0x60);

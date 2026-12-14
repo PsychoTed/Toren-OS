@@ -243,3 +243,9 @@ AP startup waits use the calibrated TSC so they can expire even if timer
 interrupts stop arriving. A CPU stalled inside a synchronous PCI MMIO
 transaction may be unable to execute a software timeout. The last trace
 line and the PCI bypass help diagnose that case on the affected machine.
+
+If the trace stops between timer calibration and the scheduler, the
+LAPIC, I/O APIC, PS/2, serial IRQ and interrupt-enable markers narrow that
+interval. **Boot trace, PS/2 off** sets `nops2`, which skips i8042
+access and PS/2 IRQ setup. The console may require a serial terminal
+when PS/2 is disabled.
