@@ -115,6 +115,7 @@ boot-diag-pci-off        uefi max     2 boot_diag_pci_off release
 boot-diag-nosmp          uefi max     2 boot_diag_nosmp release
 boot-diag-no-i8042       uefi max     2 boot_diag_no_i8042 release
 boot-diag-nops2          uefi max     2 boot_diag_nops2 release
+usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 release-crash-wx         bios max     2 crash:wx        release
@@ -181,7 +182,11 @@ run_case() {
         machine=q35,max-ram-below-4g=2G
         memory=${name#ram-}
     fi
-    if [[ "$name" = pci-ecam ]]; then
+    if [[ "$name" = usb-keyboard-boot ]]; then
+        devices=(-device pcie-root-port,id=pci-test-port
+            -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
+            -device usb-kbd,bus=xhci.0)
+    elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-device* ]]; then
         # Older QEMU exposes the MSI option on the NEC model only.
@@ -242,8 +247,8 @@ run_case() {
     ) &
     local wpid=$!
     local input_pid=""
-    if [[ "$name" = xhci-driver ]]; then
-        python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" >"$OUT/$name.input" 2>&1 &
+    if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot ]]; then
+        python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
     wait "$qpid"
@@ -266,6 +271,12 @@ run_case() {
             ! grep -aqE 'root port 3 DCI=3 reports received=(1[6-9]|[2-9][0-9]|[1-9][0-9]{2,}) input=true' "$OUT/$name.log" ||
             ! grep -aqE 'root port 5 DCI=3 reports received=[1-9][0-9]* input=true' "$OUT/$name.log"; then
             verdict="FAIL (HID reports or transfer ring wrap missing)"
+        fi
+    fi
+    if [[ "$name" = usb-keyboard-boot && "$verdict" = OK ]]; then
+        if [[ "$input_rc" != 0 ]] ||
+            ! grep -aqF 'USB probe: keyboard input confirmed' "$OUT/$name.log"; then
+            verdict="FAIL (automatic USB keyboard probe did not receive a key)"
         fi
     fi
     # The right kernel, and (self-test kernel) every self-test in it: a
@@ -480,9 +491,9 @@ while read -r name _; do
         fail=1
         { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
         case "$name" in
-            xhci-driver*)
+            xhci-driver*|usb-keyboard-boot)
                 echo "      -- xHCI driver serial output --"
-                grep -a '^xhci-driver:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                grep -aE '^(xhci-driver:|USB probe:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then
                     echo "      -- xHCI input fixture --"
                     sed 's/^/      /' "$OUT/$name.input"

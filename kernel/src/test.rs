@@ -54,6 +54,8 @@ const CASE_CRASH: u8 = 5;
 const CASE_BOOT_MAP: u8 = 255;
 const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
+#[cfg(target_arch = "x86_64")]
+const CASE_USB_KEYBOARD_BOOT: u8 = 240;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_TIMER_FAILURE: u8 = 247;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -122,6 +124,8 @@ pub fn set(value: &str) {
         "boot_map_fail" => CASE_BOOT_MAP,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
+        #[cfg(target_arch = "x86_64")]
+        "usb_keyboard_boot" => CASE_USB_KEYBOARD_BOOT,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "timer_cpuid" | "timer_cpuid_delayed" | "timer_cpuid_mismatch" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_pit_retry" | "timer_failure" => {
             let source = match value {
@@ -217,6 +221,12 @@ pub fn run() -> ! {
         line(format_args!("boot_memory kernel_boot_ms={ms}"));
     }
     let case = CASE.load(Ordering::Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    if case == CASE_USB_KEYBOARD_BOOT {
+        let ok = arch::pci::boot_keyboard_probe();
+        line(format_args!("usb_keyboard_boot {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
     let needs_selftests = matches!(case, CASE_SELFTEST | CASE_PARKED | CASE_AP_ALLOC);
     if needs_selftests && !crate::selftest::BUILT_IN {
         // Never an empty pass: the case would otherwise run zero tests.

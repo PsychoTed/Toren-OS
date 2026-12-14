@@ -89,6 +89,8 @@ extern "C" fn kmain2() -> ! {
     let skip_ps2 = has("nops2");
     #[cfg(target_arch = "x86_64")]
     let skip_pci = has("pci=off");
+    #[cfg(target_arch = "x86_64")]
+    let usb_probe = has("usb-keyboard-probe");
     let mark = |stage| {
         if trace {
             crate::println!("Boot: {stage}");
@@ -142,6 +144,10 @@ extern "C" fn kmain2() -> ! {
     console::finish_boot_diagnostics();
     boot_events(cpus, single_cpu);
     banner();
+    #[cfg(target_arch = "x86_64")]
+    if usb_probe {
+        arch::pci::boot_keyboard_probe();
+    }
     if test::active() {
         test::run()
     }

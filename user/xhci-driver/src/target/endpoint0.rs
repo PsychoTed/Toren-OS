@@ -807,6 +807,16 @@ impl ActiveSlot {
         self.port as usize
     }
 
+    pub(super) fn has_keyboard(&self) -> bool {
+        self.receivers[0].is_some()
+    }
+
+    pub(super) fn keyboard_endpoint(&self, dci: u32) -> bool {
+        self.receivers[0]
+            .as_ref()
+            .is_some_and(|receiver| receiver.dci == dci)
+    }
+
     pub(super) fn complete_report(
         &mut self,
         io: &EventRegisters<'_>,
