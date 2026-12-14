@@ -193,13 +193,17 @@ pub fn start_aps(single_cpu: bool) -> usize {
     // registrering, och index delas ut här i ordning.
     let _ = crate::cpu::register(crate::cpu::CpuInfo::new(0, apic::lapic_id() as u64));
     let Some(mp) = crate::limine::MP.request.response() else { return 1 };
+    let clock_available = apic::tsc_per_ms() != 0;
+    if !clock_available && !single_cpu {
+        crate::println!("Boot: AP startup skipped because the TSC is uncalibrated");
+    }
     let mut started = 0u32;
     let mut next = 1usize;
     for info in mp.cpus() {
         if info.lapic_id == mp.bsp_lapic_id {
             continue;
         }
-        if single_cpu || next >= MAX_CPUS {
+        if single_cpu || !clock_available || next >= MAX_CPUS {
             park(info);
             continue;
         }

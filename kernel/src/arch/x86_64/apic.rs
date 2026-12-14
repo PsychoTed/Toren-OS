@@ -13,8 +13,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 static LAPIC: AtomicU64 = AtomicU64::new(0);
 static IOAPIC: AtomicU64 = AtomicU64::new(0);
 static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
-/// TSC ticks per millisecond, established at boot (0 before calibration).
-static TSC_PER_MS: AtomicU64 = AtomicU64::new(0);
+/// Calibrated TSC frequency in Hz (0 before calibration).
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 /// TSC när kalibreringen var klar: nollpunkten för `monotonic_ns`.
 static TSC_ZERO: AtomicU64 = AtomicU64::new(0);
 /// Största tid som lämnats ut, så att tiden aldrig går bakåt mellan kärnor.
@@ -32,19 +32,36 @@ pub use calibration::{set_test_source, test_cpuid_reference, test_timer_consensu
 /// Monoton tid i nanosekunder sedan kalibreringen (TSC). Aldrig mindre än
 /// ett tidigare svar, på någon kärna. 0 innan TSC mätts.
 pub fn monotonic_ns() -> u64 {
-    let per_ms = TSC_PER_MS.load(Ordering::Relaxed);
-    if per_ms == 0 {
+    let hz = TSC_HZ.load(Ordering::Acquire);
+    if hz == 0 {
         return 0;
     }
-    let d = super::cpu::rdtsc().saturating_sub(TSC_ZERO.load(Ordering::Relaxed));
-    let ns = (d as u128 * 1_000_000 / per_ms as u128).min(u64::MAX as u128) as u64;
+    let elapsed = super::cpu::rdtsc().saturating_sub(TSC_ZERO.load(Ordering::Relaxed));
+    let ns = elapsed_tsc_ns(elapsed, hz);
     LAST_NS.fetch_max(ns, Ordering::AcqRel).max(ns)
+}
+
+fn elapsed_tsc_ns(ticks: u64, hz: u64) -> u64 {
+    // Preserve fractional ticks per millisecond, including rates below 1 kHz.
+    u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(hz)).unwrap_or(u64::MAX)
+}
+
+#[cfg(feature = "selftest")]
+pub(super) fn test_tsc_conversion() -> bool {
+    [1, 999, 1000, 1001, 2_500_000_000].into_iter().all(|hz| {
+        elapsed_tsc_ns(0, hz) == 0
+            && elapsed_tsc_ns(hz - 1, hz) < 1_000_000_000
+            && elapsed_tsc_ns(hz, hz) == 1_000_000_000
+    }) && elapsed_tsc_ns(u64::MAX, 1) == u64::MAX
 }
 
 /// TSC-tick per millisekund, eller 0 om det inte mätts än. För tidsgränser
 /// som måste fungera med avbrott avstängda (där timerns tick inte räknas).
 pub fn tsc_per_ms() -> u64 {
-    TSC_PER_MS.load(Ordering::Relaxed)
+    match TSC_HZ.load(Ordering::Acquire) {
+        0 => 0,
+        hz => (hz / 1000).max(1),
+    }
 }
 
 const LAPIC_ID: u32 = 0x20;
@@ -206,7 +223,7 @@ pub fn init(info: &acpi::Info) {
     });
     let per_10ms = u32::try_from(result.lapic_hz / 100).expect("validated LAPIC frequency");
     TSC_ZERO.store(super::cpu::rdtsc(), Ordering::Relaxed);
-    TSC_PER_MS.store(result.tsc_hz / 1000, Ordering::Relaxed);
+    TSC_HZ.store(result.tsc_hz, Ordering::Release);
     *CALIBRATION.lock() = Some(result);
     crate::println!("Timer: {} TSC={} Hz LAPIC/16={} Hz", result.source, result.tsc_hz, result.lapic_hz);
     TIMER_COUNT.store(per_10ms as u64, Ordering::Relaxed);
