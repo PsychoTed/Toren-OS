@@ -704,13 +704,10 @@ mod target {
                 {
                     rings.runtime_command = None;
                     rings.abort_command(io)?;
-                    if let Some(entry) = slots.get_mut(command.slot as usize - 1) {
+                    if let Some(slot) = slots[command.slot as usize - 1].as_mut() {
+                        slot.queue_retirement();
                         if command.disable {
-                            if let Some(slot) = entry.take() {
-                                Self::quarantine_slot(rings, slot, "Disable Slot timed out");
-                            }
-                        } else if let Some(slot) = entry.as_mut() {
-                            slot.queue_retirement(hid_deadline()?);
+                            slot.note_disable_timeout();
                         }
                     }
                 }
@@ -719,7 +716,7 @@ mod target {
                 for entry in slots.iter_mut() {
                     let Some(slot) = entry.as_mut() else { continue };
                     if now >= end || !matches!(self.states[slot.port() - 1], PortState::Ready) {
-                        slot.queue_retirement(hid_deadline()?);
+                        slot.queue_retirement();
                     }
                     if slot.next_recovery_deadline().is_some_and(|end| now >= end) {
                         if slot.held_probe() {
@@ -727,26 +724,27 @@ mod target {
                                 "xhci-driver: injected mouse recovery expired\n"
                             ));
                         }
-                        slot.queue_retirement(hid_deadline()?);
+                        slot.queue_retirement();
                     }
-                    if let Some(end) = slot.retirement_deadline() {
-                        if now >= end {
-                            Self::quarantine_slot(
-                                rings,
-                                entry.take().unwrap(),
-                                "retirement deadline expired",
-                            );
-                        } else {
-                            wake = wake.min(end);
-                            if rings.runtime_command_ready() {
-                                slot.submit_disable(io, rings, end)?;
+                    if slot.retiring() {
+                        // Queued retirement gets its deadline only upon submission.
+                        // Keep DMA pinned while a previous command abort is pending.
+                        if rings.runtime_command_ready() {
+                            if slot.disable_exhausted() {
+                                Self::quarantine_slot(
+                                    rings,
+                                    entry.take().unwrap(),
+                                    "Disable Slot timed out twice",
+                                );
+                            } else {
+                                slot.submit_disable(io, rings, hid_deadline()?)?;
                             }
                         }
                     } else if let Err(error) = slot.advance_recovery(io, rings, self) {
                         report(format_args!("xhci-driver: HID recovery failed: {error}\n"));
-                        let end = hid_deadline()?;
-                        slot.queue_retirement(end);
-                        wake = wake.min(end);
+                        slot.queue_retirement();
+                        // Revisit this entry to submit retirement before sleeping.
+                        wake = wake.min(now);
                     } else if let Some(end) = slot.next_recovery_deadline() {
                         wake = wake.min(end);
                     }
@@ -802,7 +800,7 @@ mod target {
                                 report(format_args!(
                                     "xhci-driver: HID reception failed: {error}\n"
                                 ));
-                                slot.queue_retirement(hid_deadline()?);
+                                slot.queue_retirement();
                             }
                         }
                     }
@@ -819,20 +817,20 @@ mod target {
                                     Self::quarantine_slot(rings, slot, "Disable Slot failed");
                                 }
                             } else if let Some(slot) = entry.as_mut() {
-                                slot.queue_retirement(hid_deadline()?);
+                                slot.queue_retirement();
                             }
                         } else if command.disable {
                             if let Some(slot) = entry.take() {
                                 slot.retired(rings);
                             }
                         } else if let Some(slot) = entry.as_mut()
-                            && slot.retirement_deadline().is_none()
+                            && !slot.retiring()
                             && let Err(error) = slot.recovery_command_complete(io)
                         {
                             report(format_args!(
                                 "xhci-driver: HID recovery completion failed: {error}\n"
                             ));
-                            slot.queue_retirement(hid_deadline()?);
+                            slot.queue_retirement();
                         }
                     }
                     kind => report(format_args!(

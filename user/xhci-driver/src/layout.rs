@@ -155,3 +155,135 @@ mod tests {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryStep {
+    Start {
+        code: u32,
+    },
+    Prepared {
+        clear_halt: bool,
+    },
+    WaitStop {
+        clear_halt: bool,
+    },
+    WaitClear {
+        setup: u64,
+        status: u64,
+        hold_for_probe: bool,
+    },
+    WaitDequeue,
+    WaitDrop {
+        entries: u32,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CommandProgress {
+    Continue(RecoveryStep),
+    Rearm,
+    Drop { entries: u32 },
+}
+
+impl RecoveryStep {
+    pub fn active_deadline(self, deadline: Option<u64>) -> Option<u64> {
+        match self {
+            Self::Start { .. } | Self::Prepared { .. } => None,
+            _ => deadline,
+        }
+    }
+
+    pub fn on_command(self) -> Option<CommandProgress> {
+        match self {
+            Self::WaitStop { clear_halt } => {
+                Some(CommandProgress::Continue(Self::Prepared { clear_halt }))
+            }
+            Self::WaitDequeue => Some(CommandProgress::Rearm),
+            Self::WaitDrop { entries } => Some(CommandProgress::Drop { entries }),
+            _ => None,
+        }
+    }
+
+    pub fn on_control(self, pointer: u64, code: u32, residual: u32) -> Option<Self> {
+        let Self::WaitClear {
+            setup,
+            status,
+            hold_for_probe,
+        } = self
+        else {
+            return None;
+        };
+        if hold_for_probe && (pointer == setup || pointer == status) {
+            return Some(self);
+        }
+        (pointer == status && code == 1 && residual == 0)
+            .then_some(Self::Prepared { clear_halt: false })
+    }
+}
+
+pub fn stopped_transfer(pending: Option<u64>, pointer: u64, code: u32) -> bool {
+    matches!(code, 26 | 27) && pending == Some(pointer)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn queued_recovery_has_no_hardware_deadline() {
+        let queued = RecoveryStep::Start { code: 6 };
+        assert_eq!(queued.active_deadline(Some(150)), None);
+        assert_eq!(
+            RecoveryStep::Prepared { clear_halt: false }.active_deadline(Some(150)),
+            None
+        );
+        assert_eq!(
+            RecoveryStep::WaitStop { clear_halt: true }.active_deadline(Some(150)),
+            Some(150)
+        );
+        assert_eq!(
+            RecoveryStep::WaitDequeue.active_deadline(Some(300)),
+            Some(300)
+        );
+    }
+
+    #[test]
+    fn recovery_completions_clear_halt_then_rearm_or_drop() {
+        assert_eq!(
+            RecoveryStep::WaitStop { clear_halt: true }.on_command(),
+            Some(CommandProgress::Continue(RecoveryStep::Prepared {
+                clear_halt: true
+            }))
+        );
+        let clear = RecoveryStep::WaitClear {
+            setup: 0x100,
+            status: 0x110,
+            hold_for_probe: false,
+        };
+        assert_eq!(clear.on_control(0x100, 1, 0), None);
+        assert_eq!(clear.on_control(0x110, 6, 0), None);
+        assert_eq!(
+            clear.on_control(0x110, 1, 0),
+            Some(RecoveryStep::Prepared { clear_halt: false })
+        );
+        assert_eq!(
+            RecoveryStep::WaitDequeue.on_command(),
+            Some(CommandProgress::Rearm)
+        );
+        assert_eq!(
+            RecoveryStep::WaitDrop { entries: 3 }.on_command(),
+            Some(CommandProgress::Drop { entries: 3 })
+        );
+        assert_eq!(clear.on_command(), None);
+    }
+
+    #[test]
+    fn stop_accepts_only_expected_transfer_pointer_and_codes() {
+        for code in [26, 27] {
+            assert!(stopped_transfer(Some(0x100), 0x100, code));
+        }
+        assert!(!stopped_transfer(Some(0x100), 0x110, 26));
+        assert!(!stopped_transfer(Some(0x100), 0x100, 1));
+        assert!(!stopped_transfer(None, 0x100, 26));
+    }
+}
