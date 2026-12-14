@@ -327,7 +327,7 @@ run_case() {
             mouse_status="verified"
             activated=2
             if [[ "$name" = xhci-driver-wrap ]]; then
-                if ! grep -aqF 'xhci-driver: command abort and restart verified' "$OUT/$name.log"; then
+                if ! grep -aqF 'xhci-driver: pending command timeout, abort and restart verified' "$OUT/$name.log"; then
                     verdict="FAIL (xHCI command abort/restart missing)"
                 fi
                 keyboard_status="endpoint disabled"
