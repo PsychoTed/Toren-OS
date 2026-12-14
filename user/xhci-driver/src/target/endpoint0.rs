@@ -330,10 +330,44 @@ impl Endpoint0 {
                 }
                 let (mode, idle) =
                     hid::activate(kind == "keyboard", ep.interface, |request, buf| {
+                        let request = if self.wrap_probe
+                            && ((kind == "keyboard" && request & 0xffff == 0x0b21)
+                                || (kind == "mouse" && !buf.is_empty()))
+                        {
+                            (request & !0xff00) | 0xff00
+                        } else {
+                            request
+                        };
                         self.control(io, rings, ports, &mut transfer, request, buf)
                     })?;
                 let status = match mode {
                     Mode::Skip => {
+                        // Remove the rejected endpoint before any report ring
+                        // can be armed. The Configure Endpoint drop flag
+                        // disables the context without disturbing EP0.
+                        let mask = 1 << dci;
+                        add &= !mask;
+                        last = u32::BITS - 1 - add.leading_zeros();
+                        dma_write(input, mask);
+                        dma_write(input + 4, 1);
+                        dma_write(slot_context, (last << 27) | (speed << 20));
+                        if rings.issue(
+                            io,
+                            ports,
+                            self.doorbell,
+                            self.dma + INPUT,
+                            (CONFIGURE_ENDPOINT << 10) | (slot << 24),
+                            None,
+                        )? != slot
+                            || dma_read(DMA_OFFSET + OUTPUT + u64::from(dci) * self.context_size)
+                                & 7
+                                != 0
+                        {
+                            return Err("skipped HID endpoint still enabled");
+                        }
+                        report(format_args!(
+                            "xhci-driver: root port {port} {kind} endpoint disabled DCI={dci}\n"
+                        ));
                         report(format_args!(
                             "xhci-driver: root port {port} {kind} interface {} skipped after protocol failure\n",
                             ep.interface
@@ -475,9 +509,12 @@ impl Endpoint0 {
             }
             if event.slot == 1 && event.endpoint == EP0 {
                 if event.code == STALL
-                    && (event.pointer == first
-                        || event.pointer == status
-                        || (length != 0 && event.pointer == data))
+                    && hid::owns_control_trb(
+                        event.pointer,
+                        first,
+                        (length != 0).then_some(data),
+                        status,
+                    )
                 {
                     // Only one request is outstanding. Skip every remaining
                     // stage of the failed request, including across a link.
@@ -495,6 +532,12 @@ impl Endpoint0 {
                         {
                             return Err("wrong slot during EP0 recovery");
                         }
+                    }
+                    if self.wrap_probe && length != 0 {
+                        report(format_args!(
+                            "xhci-driver: EP0 recovered from IN request STALL at data={}\n",
+                            event.pointer == data
+                        ));
                     }
                     return Ok(None);
                 }
