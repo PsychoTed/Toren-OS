@@ -324,6 +324,12 @@ run_case() {
                 verdict="FAIL (EP0 STALL recovery missing)"
             fi
             keyboard_status="boot protocol verified"
+            if [[ "$name" = xhci-driver ]]; then
+                if ! grep -aqF 'xhci-driver: keyboard progressed during mouse recovery' "$OUT/$name.log" ||
+                    ! grep -aqF 'xhci-driver: injected mouse recovery expired' "$OUT/$name.log"; then
+                    verdict="FAIL (HID recovery did not isolate the keyboard)"
+                fi
+            fi
             mouse_status="verified"
             activated=2
             if [[ "$name" = xhci-driver-wrap ]]; then
