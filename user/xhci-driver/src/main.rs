@@ -128,7 +128,9 @@ mod target {
     }
 
     fn endpoint_dma_offset(offset: u64) -> bool {
-        (endpoint0::DMA_OFFSET..endpoint0::DMA_OFFSET + u64::from(endpoint0::DMA_PAGES) * PAGE)
+        (endpoint0::DMA_OFFSET
+            ..endpoint0::DMA_OFFSET
+                + u64::from(endpoint0::DMA_PAGES) * PAGE * endpoint0::MAX_SLOTS as u64)
             .contains(&offset)
     }
 
@@ -206,7 +208,7 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| probe(device, start.args() == "ep0-wrap-probe"))
+            .and_then(|device| probe(device, start.args()))
         {
             Ok(()) => {
                 let _ = debug_write("xhci-driver: command completion via MSI OK\n");
@@ -222,7 +224,7 @@ mod target {
         }
     }
 
-    fn probe(device: Handle, ep0_wrap_probe: bool) -> Result<(), &'static str> {
+    fn probe(device: Handle, args: &str) -> Result<(), &'static str> {
         if libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8 != 0x0c0330 {
             return Err("expected xHCI");
         }
@@ -284,11 +286,18 @@ mod target {
 
         let dma = map_dma(device, 0, 1)?;
         prepare_scratchpads(device, scratchpad_count(regs.read(8)))?;
+        let slots_enabled = (structural & 0xff).min(endpoint0::MAX_SLOTS as u32);
         let endpoint = Endpoint0 {
-            dma: map_dma(device, endpoint0::DMA_OFFSET, endpoint0::DMA_PAGES)?,
+            slot: 0,
+            offset: endpoint0::DMA_OFFSET,
+            dma: map_dma(
+                device,
+                endpoint0::DMA_OFFSET,
+                endpoint0::DMA_PAGES * slots_enabled,
+            )?,
             doorbell,
             context_size: if hccparams1 & (1 << 2) != 0 { 64 } else { 32 },
-            wrap_probe: ep0_wrap_probe,
+            wrap_probe: args == "ep0-wrap-probe",
         };
         dma_write_pair(ERST, dma + EVENT_RING);
         dma_write(ERST + 8, EVENT_ENTRIES as u32);
@@ -301,7 +310,7 @@ mod target {
         libtoren::pci_irq_bind(device, irq, IRQ_BIT).map_err(|_| "MSI binding")?;
         libtoren::pci_enable_bus_master(device).map_err(|_| "bus mastering")?;
 
-        regs.write(op + CONFIG, 1);
+        regs.write(op + CONFIG, slots_enabled);
         regs.write_pair(op + DCBAAP, dma + DCBAA);
         regs.write_pair(op + CRCR, (dma + COMMAND_RING) | 1);
         regs.write(intr + IMOD, 0);
@@ -317,6 +326,7 @@ mod target {
             event: Cursor::new(),
             dma,
             draining: false,
+            deferred: [const { None }; endpoint0::MAX_SLOTS * 2],
         };
         let interrupts = EventRegisters {
             regs: &regs,
@@ -340,7 +350,13 @@ mod target {
                 return Err("ring wrap was not observed");
             }
             ports.power_up(&regs, hccparams1)?;
-            ports.discover(&interrupts, &mut rings, &endpoint)
+            let mut slots = ports.discover(&interrupts, &mut rings, &endpoint, slots_enabled)?;
+            ports.receive(
+                &interrupts,
+                &mut rings,
+                &mut slots,
+                matches!(args, "hid-probe" | "ep0-wrap-probe"),
+            )
         })();
 
         if result.is_err() {
@@ -481,7 +497,8 @@ mod target {
             io: &EventRegisters<'_>,
             rings: &mut Rings,
             endpoint: &Endpoint0,
-        ) -> Result<(), &'static str> {
+            slots_enabled: u32,
+        ) -> Result<[Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS], &'static str> {
             let count = self.count as usize;
             for port in 1..=count {
                 self.advance(io.regs, port, false)?;
@@ -513,6 +530,7 @@ mod target {
                 }
             }
 
+            let mut slots = [const { None }; endpoint0::MAX_SLOTS];
             for port in 1..=count {
                 let status = self.advance(io.regs, port, false)?;
                 if self.states[port - 1].recovery_pending() {
@@ -526,12 +544,84 @@ mod target {
                     report(format_args!(
                         "xhci-driver: root port {port} connected usb_major={major} speed_id={speed}\n"
                     ));
-                    endpoint.enumerate(io, rings, self, port as u64, speed)?;
+                    if slots.iter().flatten().count() >= slots_enabled as usize {
+                        report(format_args!(
+                            "xhci-driver: no available slot for root port {port}\n"
+                        ));
+                        continue;
+                    }
+                    if let Some(active) = endpoint.enumerate(io, rings, self, port as u64, speed)? {
+                        let index = active.slot() - 1;
+                        slots[index] = Some(active);
+                    }
                 }
             }
             debug_write("xhci-driver: root port scan complete\n")
-                .map(|_| ())
-                .map_err(|_| "root port log failed")
+                .map_err(|_| "root port log failed")?;
+            Ok(slots)
+        }
+
+        fn receive(
+            &mut self,
+            io: &EventRegisters<'_>,
+            rings: &mut Rings,
+            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+            probe: bool,
+        ) -> Result<(), &'static str> {
+            if probe && slots.iter().all(Option::is_none) {
+                return Ok(());
+            }
+            let end = if probe { deadline()? } else { u64::MAX };
+            for slot in slots.iter_mut().flatten() {
+                slot.arm(io);
+            }
+            while clock_get().map_err(|_| "clock")? < end {
+                // Command waits can also process port changes while a slot
+                // is being recovered or retired.
+                for entry in slots.iter_mut() {
+                    if entry.as_ref().is_some_and(|slot| {
+                        !matches!(self.states[slot.port() - 1], PortState::Ready)
+                    }) {
+                        entry.take().unwrap().disable(io, rings, self)?;
+                    }
+                }
+                let event = if let Some(event) = rings.take_deferred() {
+                    event
+                } else {
+                    let Some(event) = rings.next_event(io, end)? else {
+                        break;
+                    };
+                    event
+                };
+                match event.kind {
+                    endpoint0::TRANSFER_EVENT => {
+                        let Some(entry) = event
+                            .slot
+                            .checked_sub(1)
+                            .and_then(|index| slots.get_mut(index as usize))
+                        else {
+                            continue;
+                        };
+                        if let Some(slot) = entry.as_mut()
+                            && let Err(error) = slot.complete_report(io, rings, self, event)
+                        {
+                            report(format_args!("xhci-driver: HID reception failed: {error}\n"));
+                            entry.take().unwrap().disable(io, rings, self)?;
+                        }
+                    }
+                    PORT_STATUS_CHANGE => {
+                        let port = event.port()?;
+                        self.advance(io.regs, port, true)?;
+                    }
+                    kind => report(format_args!(
+                        "xhci-driver: ignoring event type {kind} during HID reception\n"
+                    )),
+                }
+            }
+            for slot in slots.iter_mut().filter_map(Option::take) {
+                slot.disable(io, rings, self)?;
+            }
+            Ok(())
         }
     }
 
@@ -597,9 +687,41 @@ mod target {
         event: Cursor,
         dma: u64,
         draining: bool,
+        deferred: [Option<Event>; endpoint0::MAX_SLOTS * 2],
     }
 
     impl Rings {
+        fn defer_transfer(&mut self, event: Event) -> Result<(), &'static str> {
+            let entry = self
+                .deferred
+                .iter_mut()
+                .find(|entry| entry.is_none())
+                .ok_or("pending HID transfer queue full")?;
+            *entry = Some(event);
+            Ok(())
+        }
+
+        fn discard_slot_transfers(&mut self, slot: u32) {
+            let pending = core::mem::replace(
+                &mut self.deferred,
+                [const { None }; endpoint0::MAX_SLOTS * 2],
+            );
+            for (entry, event) in self.deferred.iter_mut().zip(
+                pending
+                    .into_iter()
+                    .flatten()
+                    .filter(|event| event.slot != slot),
+            ) {
+                *entry = Some(event);
+            }
+        }
+
+        fn take_deferred(&mut self) -> Option<Event> {
+            let event = self.deferred[0].take()?;
+            self.deferred.rotate_left(1);
+            Some(event)
+        }
+
         fn issue(
             &mut self,
             io: &EventRegisters<'_>,
@@ -661,7 +783,12 @@ mod target {
                 if clock_get().map_err(|_| "clock")? >= end {
                     return Ok(None);
                 }
-                let bits = match io.irq.wait(Deadline::At(end)) {
+                let wait = if end == u64::MAX {
+                    Deadline::Never
+                } else {
+                    Deadline::At(end)
+                };
+                let bits = match io.irq.wait(wait) {
                     Ok(bits) => bits,
                     Err(libtoren::Error::TimedOut) => return Ok(None),
                     Err(error) => {
@@ -711,7 +838,15 @@ mod target {
                     ));
                     continue;
                 }
-                ports.advance(io.regs, event.port()?, true)?;
+                match event.kind {
+                    endpoint0::TRANSFER_EVENT => self.defer_transfer(event)?,
+                    PORT_STATUS_CHANGE => {
+                        ports.advance(io.regs, event.port()?, true)?;
+                    }
+                    kind => report(format_args!(
+                        "xhci-driver: ignoring event type {kind} during command\n"
+                    )),
+                }
             }
             Err("MSI command completion timed out")
         }

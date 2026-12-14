@@ -76,9 +76,70 @@ pub fn owns_control_trb(pointer: u64, setup: u64, data: Option<u64>, status: u64
     pointer == setup || data == Some(pointer) || pointer == status
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeyboardReport {
+    pub modifiers: u8,
+    pub keys: [u8; 6],
+}
+
+pub fn keyboard_report(bytes: [u8; 8]) -> Option<KeyboardReport> {
+    let [modifiers, _, a, b, c, d, e, f] = bytes;
+    let keys = [a, b, c, d, e, f];
+    // The HID error usages invalidate the entire key array.
+    (!keys.iter().any(|key| (1..=3).contains(key))).then_some(KeyboardReport { modifiers, keys })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MouseReport {
+    pub buttons: u8,
+    pub x: i8,
+    pub y: i8,
+}
+
+pub fn mouse_report(bytes: [u8; 3]) -> MouseReport {
+    MouseReport {
+        buttons: bytes[0] & 7,
+        x: bytes[1] as i8,
+        y: bytes[2] as i8,
+    }
+}
+
+pub fn interrupt_length(packet: usize, residual: u32) -> Option<usize> {
+    packet.checked_sub(residual as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boot_reports_reject_keyboard_errors_and_keep_signed_mouse_motion() {
+        for error in 1..=3 {
+            assert_eq!(keyboard_report([2, 0, 4, error, 0, 0, 0, 0]), None);
+        }
+        assert_eq!(
+            keyboard_report([2, 0, 4, 0, 0, 0, 0, 0]),
+            Some(KeyboardReport {
+                modifiers: 2,
+                keys: [4, 0, 0, 0, 0, 0]
+            })
+        );
+        assert_eq!(
+            mouse_report([0xf9, 0xfd, 4]),
+            MouseReport {
+                buttons: 1,
+                x: -3,
+                y: 4
+            }
+        );
+    }
+
+    #[test]
+    fn interrupt_residual_is_bounded_by_the_buffer() {
+        assert_eq!(interrupt_length(8, 0), Some(8));
+        assert_eq!(interrupt_length(8, 3), Some(5));
+        assert_eq!(interrupt_length(8, 9), None);
+    }
 
     #[test]
     fn slot_without_interrupt_endpoints_retains_ep0() {

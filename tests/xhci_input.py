@@ -19,16 +19,17 @@ def wait_for_ring(log, port):
 def main():
     monitor, log = sys.argv[1:]
     log = Path(log)
+    # Require both live slots before sending any input. A driver that
+    # listens on one device at a time misses the keyboard input.
     wait_for_ring(log, 3)
+    wait_for_ring(log, 5)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
-        for _ in range(10):
+        for index in range(10):
             connection.sendall(b"sendkey a 20\n")
-            time.sleep(0.06)
-        wait_for_ring(log, 5)
-        for _ in range(4):
-            connection.sendall(b"mouse_move 5 -3\n")
+            if index < 4:
+                connection.sendall(b"mouse_move 5 -3\n")
             time.sleep(0.06)
 
 
