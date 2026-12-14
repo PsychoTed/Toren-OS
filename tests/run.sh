@@ -301,6 +301,11 @@ run_case() {
                 ! grep -aqE '^xhci-driver: root port 5 boot mouse interface=[0-9]+ endpoint=0x81 max_packet=4 interval=6[[:space:]]*$' "$OUT/$name.log"; then
                 verdict="FAIL (boot HID interrupt IN endpoints missing)"
             fi
+            if ! grep -aqF "root port 3 keyboard boot protocol verified DCI=3" "$OUT/$name.log" ||
+                ! grep -aqF "root port 5 mouse boot protocol verified DCI=3" "$OUT/$name.log" ||
+                [[ $(grep -acF "boot protocol verified" "$OUT/$name.log") != 2 ]]; then
+                verdict="FAIL (HID activation missing or unexpected)"
+            fi
             for port in 2 3 5; do
                 if ! grep -aqE "^xhci-driver: root port $port configuration value=1 bytes=[0-9]+" "$OUT/$name.log"; then
                     verdict="FAIL (USB port $port configuration descriptor missing)"

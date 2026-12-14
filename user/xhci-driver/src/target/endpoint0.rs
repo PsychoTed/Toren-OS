@@ -25,6 +25,15 @@ const _: () = assert!(DATA + MAX_CONFIG_SIZE as u64 <= OUTPUT && 32 * 64 <= PAGE
 const ENABLE_SLOT: u32 = 9;
 const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
+const CONFIGURE_ENDPOINT: u32 = 12;
+const INTERRUPT_RING: u64 = 3584;
+const RING_BYTES: u64 = TRANSFER_ENTRIES * TRB_SIZE;
+const _: () = assert!(
+    DATA + MAX_CONFIG_SIZE as u64 <= INTERRUPT_RING && INTERRUPT_RING + 2 * RING_BYTES <= OUTPUT
+);
+const SET_CONFIGURATION: u64 = 0x0900;
+const SET_BOOT_PROTOCOL: u64 = 0x0b21;
+const GET_PROTOCOL: u64 = 0x03a1;
 const EVALUATE_CONTEXT: u32 = 13;
 const TRANSFER_EVENT: u32 = 32;
 const SETUP_STAGE: u32 = 2;
@@ -246,6 +255,93 @@ impl Endpoint0 {
                     ));
                 }
             }
+            if config.keyboard.is_none() && config.mouse.is_none() {
+                return Ok(());
+            }
+            if let (Some(k), Some(m)) = (config.keyboard, config.mouse)
+                && (k.address == m.address || k.interface == m.interface)
+            {
+                return Err("conflicting HID interfaces");
+            }
+
+            // Rebuild the input context without changing the live EP0 ring.
+            for offset in (input..input + 33 * self.context_size).step_by(4) {
+                dma_write(offset, 0);
+            }
+            let candidates = [("keyboard", config.keyboard), ("mouse", config.mouse)];
+            let mut add = 1u32;
+            let mut last = 1;
+            for (index, (_, candidate)) in candidates.iter().enumerate() {
+                let Some(ep) = candidate else { continue };
+                let dci = u32::from(ep.address & 15) * 2 + 1;
+                add |= 1 << dci;
+                last = last.max(dci);
+                let ctx = slot_context + u64::from(dci) * self.context_size;
+                let packet = u32::from(ep.max_packet);
+                dma_write(ctx, u32::from(ep.interval) << 16);
+                // Interrupt IN, three retries, one packet per service interval.
+                dma_write(ctx + 4, (packet << 16) | (7 << 3) | (3 << 1));
+                dma_write_pair(
+                    ctx + 8,
+                    (self.dma + INTERRUPT_RING + index as u64 * RING_BYTES) | 1,
+                );
+                dma_write(ctx + 16, (packet << 16) | packet);
+            }
+            dma_write(input + 4, add);
+            dma_write(slot_context, (last << 27) | (speed << 20));
+            dma_write(slot_context + 4, (port as u32) << 16);
+            if rings.issue(
+                io,
+                ports,
+                self.doorbell,
+                self.dma + INPUT,
+                (CONFIGURE_ENDPOINT << 10) | (slot << 24),
+                None,
+            )? != slot
+            {
+                return Err("configure completion for wrong slot");
+            }
+            self.control(
+                io,
+                rings,
+                ports,
+                &mut transfer,
+                SET_CONFIGURATION | (u64::from(config.value) << 16),
+                &mut [],
+            )?;
+            for (kind, candidate) in candidates {
+                let Some(ep) = candidate else { continue };
+                let dci = u32::from(ep.address & 15) * 2 + 1;
+                let state = dma_read(DMA_OFFSET + OUTPUT + u64::from(dci) * self.context_size) & 7;
+                if state != 1 {
+                    return Err("interrupt IN endpoint not running");
+                }
+                let interface = u64::from(ep.interface) << 32;
+                self.control(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    SET_BOOT_PROTOCOL | interface,
+                    &mut [],
+                )?;
+                let mut protocol = [0xff];
+                if self.control(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    GET_PROTOCOL | interface,
+                    &mut protocol,
+                )? != 1
+                    || protocol != [0]
+                {
+                    return Err("HID boot protocol readback failed");
+                }
+                report(format_args!(
+                    "xhci-driver: root port {port} {kind} boot protocol verified DCI={dci}\n"
+                ));
+            }
             Ok(())
         })();
 
@@ -272,22 +368,26 @@ impl Endpoint0 {
         Ok(())
     }
 
-    /// Publish one control read TD. The Setup TRB's cycle is committed last,
+    /// Publish a control read or a no-data request. The Setup TRB's cycle is committed last,
     /// so the controller cannot fetch a partially written TD across the link.
-    fn enqueue_read(&self, cursor: &mut Cursor, kind: u8, length: usize) -> (u64, u64) {
+    fn enqueue_control(&self, cursor: &mut Cursor, setup: u64, length: usize) -> (u64, u64) {
         let mut addresses = [0; 3];
         let mut setup_control = 0;
-        let request = ((length as u64) << 48) | (u64::from(kind) << 24) | 0x0680;
+        let request = ((length as u64) << 48) | setup;
+        let (trt, direction) = if length == 0 { (0, IN) } else { (3 << 16, 0) };
         let stages = [
-            (request, 8, (SETUP_STAGE << 10) | IDT | (3 << 16)),
+            (request, 8, (SETUP_STAGE << 10) | IDT | trt),
             (
                 self.dma + DATA,
                 length as u32,
                 (DATA_STAGE << 10) | IN | ISP,
             ),
-            (0, 0, (STATUS_STAGE << 10) | IOC),
+            (0, 0, (STATUS_STAGE << 10) | IOC | direction),
         ];
         for (index, (parameter, status, flags)) in stages.into_iter().enumerate() {
+            if length == 0 && index == 1 {
+                continue;
+            }
             let offset = TRANSFER_RING + cursor.index * TRB_SIZE;
             addresses[index] = offset;
             let control = flags | cursor.cycle;
@@ -328,11 +428,30 @@ impl Endpoint0 {
         kind: u8,
         descriptor: &mut [u8],
     ) -> Result<usize, &'static str> {
+        self.control(
+            io,
+            rings,
+            ports,
+            cursor,
+            (u64::from(kind) << 24) | 0x0680,
+            descriptor,
+        )
+    }
+
+    fn control(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        cursor: &mut Cursor,
+        setup: u64,
+        descriptor: &mut [u8],
+    ) -> Result<usize, &'static str> {
         let length = descriptor.len();
-        if length == 0 || length > MAX_CONFIG_SIZE {
+        if length > MAX_CONFIG_SIZE || (length != 0) != (setup & 0x80 != 0) {
             return Err("invalid EP0 request length");
         }
-        let (data, status) = self.enqueue_read(cursor, kind, length);
+        let (data, status) = self.enqueue_control(cursor, setup, length);
         io.regs.write(self.doorbell + 4, EP0); // Slot 1, endpoint zero.
 
         let mut short = None;
@@ -346,7 +465,11 @@ impl Endpoint0 {
                 continue;
             }
             if event.slot == 1 && event.endpoint == EP0 {
-                if event.pointer == data && event.code == SHORT_PACKET && short.is_none() {
+                if length != 0
+                    && event.pointer == data
+                    && event.code == SHORT_PACKET
+                    && short.is_none()
+                {
                     short = Some(
                         short_packet_length(length, event.residual)
                             .ok_or("invalid EP0 residual length")?,
