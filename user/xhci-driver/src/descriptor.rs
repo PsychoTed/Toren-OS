@@ -34,11 +34,21 @@ pub fn configuration_length(bytes: &[u8]) -> Option<usize> {
     .then_some(total)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InterruptIn {
+    pub interface: u8,
+    pub address: u8,
+    pub max_packet: u16,
+    pub interval: u8,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct Configuration {
     pub value: u8,
     pub keyboards: u8,
     pub mice: u8,
+    pub keyboard: Option<InterruptIn>,
+    pub mouse: Option<InterruptIn>,
 }
 
 pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
@@ -49,7 +59,11 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
         value: bytes[5],
         keyboards: 0,
         mice: 0,
+        keyboard: None,
+        mouse: None,
     };
+    let mut boot_interface = None;
+    let mut endpoints_left = 0;
     let mut descriptors = &bytes[CONFIG_HEADER_SIZE..];
     while !descriptors.is_empty() {
         let length = usize::from(*descriptors.first()?);
@@ -60,21 +74,50 @@ pub fn configuration(bytes: &[u8]) -> Option<Configuration> {
         match descriptor[1] {
             2 => return None,
             4 => {
+                if endpoints_left != 0 {
+                    return None;
+                }
                 let interface = descriptor.get(..9)?;
-                if interface[3] == 0 && interface[5..7] == [3, 1] {
-                    match interface[7] {
-                        1 => configuration.keyboards += 1,
-                        2 => configuration.mice += 1,
-                        _ => {}
+                endpoints_left = interface[4];
+                boot_interface = (interface[3] == 0
+                    && interface[5..7] == [3, 1]
+                    && matches!(interface[7], 1 | 2))
+                .then_some((interface[2], interface[7]));
+            }
+            5 => {
+                let endpoint = descriptor.get(..7)?;
+                endpoints_left = endpoints_left.checked_sub(1)?;
+                let address = endpoint[2];
+                let packet = u16::from_le_bytes([endpoint[4], endpoint[5]]);
+                if let Some((interface, protocol)) = boot_interface
+                    && address & 0xf0 == 0x80
+                    && address & 0x0f != 0
+                    && endpoint[3] & 3 == 3
+                    && endpoint[6] != 0
+                    && ((if protocol == 1 { 8 } else { 3 })..=1024).contains(&packet)
+                {
+                    let entry = InterruptIn {
+                        interface,
+                        address,
+                        max_packet: packet,
+                        interval: endpoint[6],
+                    };
+                    if protocol == 1 {
+                        configuration.keyboards += 1;
+                        configuration.keyboard.get_or_insert(entry);
+                    } else {
+                        configuration.mice += 1;
+                        configuration.mouse.get_or_insert(entry);
                     }
+                    // Count at most one endpoint per boot interface.
+                    boot_interface = None;
                 }
             }
-            5 if length < 7 => return None,
             _ => {}
         }
         descriptors = next;
     }
-    Some(configuration)
+    (endpoints_left == 0).then_some(configuration)
 }
 
 pub fn short_packet_length(requested: usize, residual: u32) -> Option<usize> {
@@ -103,16 +146,25 @@ mod tests {
 
     #[test]
     fn rejects_unbounded_and_truncated_configurations() {
-        let mut bytes = [9, 2, 18, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0];
+        let mut bytes = [
+            9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 10,
+        ];
         assert_eq!(
             configuration(&bytes),
             Some(Configuration {
                 value: 1,
                 keyboards: 1,
-                mice: 0
+                mice: 0,
+                keyboard: Some(InterruptIn {
+                    interface: 0,
+                    address: 0x81,
+                    max_packet: 8,
+                    interval: 10
+                }),
+                mouse: None,
             })
         );
-        assert_eq!(configuration(&bytes[..17]), None);
+        assert_eq!(configuration(&bytes[..24]), None);
         bytes[9] = 0;
         assert_eq!(configuration(&bytes), None);
         bytes[3] = 0xff;
@@ -120,6 +172,37 @@ mod tests {
         bytes[2] = 0;
         bytes[3] = 4;
         assert_eq!(configuration_length(&bytes), Some(MAX_CONFIG_SIZE));
+    }
+
+    #[test]
+    fn rejects_malformed_subdescriptors() {
+        let base = [
+            9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 10,
+        ];
+        for (index, value) in [(9, 17), (9, 8), (18, 6), (10, 2), (13, 0), (13, 2)] {
+            let mut bytes = base;
+            bytes[index] = value;
+            assert!(
+                configuration(&bytes).is_none(),
+                "accepted byte {index}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn boot_hid_requires_interrupt_in_on_the_same_default_interface() {
+        let mut bytes = [
+            9, 2, 41, 0, 2, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x01, 3, 8, 0, 10, 9,
+            4, 1, 0, 1, 3, 1, 2, 0, 7, 5, 0x82, 3, 4, 0, 10,
+        ];
+        let cfg = configuration(&bytes).unwrap();
+        assert_eq!(cfg.keyboard, None);
+        assert_eq!(cfg.mouse.unwrap().interface, 1);
+        bytes[28] = 1; // Nondefault alternate setting of interface 1.
+        assert_eq!(configuration(&bytes).unwrap().mouse, None);
+        bytes[28] = 0;
+        bytes[37] = 2; // Bulk IN, not interrupt IN.
+        assert_eq!(configuration(&bytes).unwrap().mouse, None);
     }
 
     #[test]

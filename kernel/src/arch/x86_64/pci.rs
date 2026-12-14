@@ -2672,9 +2672,9 @@ pub fn test_xhci_driver() -> bool {
     let Some(function) = FUNCTIONS.lock().iter().find(|f| f.class == XHCI_CLASS).copied()
     else { return false };
     let address = (function.segment, function.bus, function.device, function.function);
-    let Some(target) = programs::find_any("xhci-driver") else { return false };
+    let Some(programs::Target::Module(module)) = programs::find_any("xhci-driver") else { return false };
     let orphans = super::pci_dma::orphan_pages();
-    let Ok(driver) = programs::start_pci_driver(target, address) else { return false };
+    let Ok(driver) = programs::start_pci_module(module, address, "ep0-wrap-probe") else { return false };
     let completed = driver.wait(8_000) == Some(ExitStatus::Exited(0));
     let deadline = crate::sched::deadline_after_ms(3_000);
     let retired = loop {
