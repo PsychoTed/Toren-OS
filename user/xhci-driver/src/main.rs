@@ -45,6 +45,7 @@ mod target {
     const TRB_SIZE: u64 = 16;
     const COMMAND_SLOTS: u64 = COMMAND_ENTRIES - 1;
     const COMMAND_RING_ALTERNATE: u64 = 1088;
+    const ABORT_TIMEOUT_NS: u64 = 5_000_000_000;
     const CRCR_ABORT: u32 = 1 << 2;
     const CRCR_RUNNING: u32 = 1 << 3;
     const COMMAND_RING_STOPPED: u32 = 24;
@@ -336,7 +337,7 @@ mod target {
             quarantined: 0,
             command_available: true,
             command_base: COMMAND_RING,
-            abort_pending: false,
+            abort_deadline: None,
             deferred: [const { None }; endpoint0::MAX_SLOTS * 2],
         };
         let interrupts = EventRegisters {
@@ -361,12 +362,15 @@ mod target {
                 return Err("ring wrap was not observed");
             }
             if endpoint.wrap_probe {
-                // Force the completion deadline to expire on the running ring.
+                // Publish a real command and leave its completion unconsumed.
+                // QEMU may already have executed it when we force the timeout.
+                let command =
+                    rings.publish_command(&interrupts, doorbell, 0, NO_OP_COMMAND << 10)?;
                 let expired = clock_get().map_err(|_| "clock")?;
                 if rings
-                    .complete(&interrupts, &mut ports, 0, None, expired)
+                    .complete(&interrupts, &mut ports, command, None, expired)
                     .is_ok()
-                    || !rings.abort_pending
+                    || rings.abort_deadline.is_none()
                 {
                     return Err("command timeout probe did not initiate abort");
                 }
@@ -380,7 +384,7 @@ mod target {
                     None,
                 )?;
                 report(format_args!(
-                    "xhci-driver: command abort and restart verified\n"
+                    "xhci-driver: pending command timeout, abort and restart verified\n"
                 ));
             }
             ports.power_up(&regs, hccparams1)?;
@@ -641,6 +645,7 @@ mod target {
                 slot.arm(io);
             }
             while clock_get().map_err(|_| "clock")? < end {
+                rings.check_abort(io)?;
                 // Command waits can also process port changes while a slot
                 // is being recovered or retired.
                 for entry in slots.iter_mut() {
@@ -653,8 +658,10 @@ mod target {
                 let event = if let Some(event) = rings.take_deferred() {
                     event
                 } else {
-                    let Some(event) = rings.next_event(io, end)? else {
-                        break;
+                    let wake = rings.abort_deadline.map_or(end, |abort| abort.min(end));
+                    let Some(event) = rings.next_event(io, wake)? else {
+                        rings.check_abort(io)?;
+                        continue;
                     };
                     event
                 };
@@ -673,7 +680,7 @@ mod target {
                                 slot.complete_report(io, rings, self, event, recovery_end)
                         {
                             report(format_args!("xhci-driver: HID reception failed: {error}\n"));
-                            self.retire_slot(io, rings, entry.take().unwrap(), recovery_end);
+                            self.retire_slot(io, rings, entry.take().unwrap(), hid_deadline()?);
                         }
                     }
                     PORT_STATUS_CHANGE => {
@@ -765,7 +772,7 @@ mod target {
         quarantined: u32,
         command_available: bool,
         command_base: u64,
-        abort_pending: bool,
+        abort_deadline: Option<u64>,
         deferred: [Option<Event>; endpoint0::MAX_SLOTS * 2],
     }
 
@@ -839,6 +846,17 @@ mod target {
             if clock_get().map_err(|_| "clock")? >= end {
                 return Err("xHCI command deadline expired");
             }
+            let command = self.publish_command(io, doorbell, parameter, control)?;
+            self.complete(io, ports, command, retiring_ep0, end)
+        }
+
+        fn publish_command(
+            &mut self,
+            io: &EventRegisters<'_>,
+            doorbell: u64,
+            parameter: u64,
+            control: u32,
+        ) -> Result<u64, &'static str> {
             if !self.command_available {
                 return Err("xHCI command ring unavailable");
             }
@@ -861,7 +879,7 @@ mod target {
             self.command_available = false;
             io.regs.write(doorbell, 0);
             self.command.advance(COMMAND_SLOTS);
-            self.complete(io, ports, self.dma + offset, retiring_ep0, end)
+            Ok(self.dma + offset)
         }
 
         fn next_event(
@@ -922,24 +940,62 @@ mod target {
             }
         }
 
-        fn abort_command(&mut self, io: &EventRegisters<'_>) {
+        fn abort_command(&mut self, io: &EventRegisters<'_>) -> Result<(), &'static str> {
             self.command_available = false;
-            self.abort_pending = true;
+            self.abort_deadline = Some(
+                clock_get()
+                    .map_err(|_| "clock")?
+                    .saturating_add(ABORT_TIMEOUT_NS),
+            );
             // The pointer and RCS are ignored while CRR is set. Write the
             // current segment address as well for split-register controllers.
             io.regs.write_pair(
                 io.op + CRCR,
                 (self.dma + self.command_base) | u64::from(CRCR_ABORT),
             );
+            Ok(())
+        }
+
+        fn check_abort(&mut self, io: &EventRegisters<'_>) -> Result<(), &'static str> {
+            let Some(end) = self.abort_deadline else {
+                return Ok(());
+            };
+            let now = clock_get().map_err(|_| "clock")?;
+            if now < end {
+                return Ok(());
+            }
+            match crate::layout::abort_timeout(
+                now,
+                end,
+                io.regs.read(io.op + CRCR) & CRCR_RUNNING != 0,
+            ) {
+                crate::layout::AbortTimeout::Wait => {}
+                crate::layout::AbortTimeout::Restart => {
+                    report(format_args!(
+                        "xhci-driver: command ring stopped without completion event\n"
+                    ));
+                    self.restart_command_ring(io);
+                }
+                crate::layout::AbortTimeout::Halt => {
+                    // The caller leaves the receive loop and halts the controller.
+                    // DMA remains pinned until hardware can no longer use it.
+                    return Err("xHCI command abort did not stop the ring");
+                }
+            }
+            Ok(())
         }
 
         fn observe_abort(&mut self, io: &EventRegisters<'_>, event: &Event) {
-            if !self.abort_pending
+            if self.abort_deadline.is_none()
                 || event.code != COMMAND_RING_STOPPED
                 || io.regs.read(io.op + CRCR) & CRCR_RUNNING != 0
             {
                 return;
             }
+            self.restart_command_ring(io);
+        }
+
+        fn restart_command_ring(&mut self, io: &EventRegisters<'_>) {
             // The stop event fences the old ring. Use another segment so
             // any delayed completion has a different command TRB address.
             self.command_base = if self.command_base == COMMAND_RING {
@@ -961,7 +1017,7 @@ mod target {
             io.regs
                 .write_pair(io.op + CRCR, (self.dma + self.command_base) | 1);
             self.command_available = true;
-            self.abort_pending = false;
+            self.abort_deadline = None;
         }
 
         fn await_abort(
@@ -970,8 +1026,13 @@ mod target {
             ports: &mut RootPorts,
             end: u64,
         ) -> Result<(), &'static str> {
-            while self.abort_pending && clock_get().map_err(|_| "clock")? < end {
-                let Some(event) = self.next_event(io, end)? else {
+            self.check_abort(io)?;
+            while let Some(abort) = self.abort_deadline {
+                let wake = end.min(abort);
+                if clock_get().map_err(|_| "clock")? >= wake {
+                    break;
+                }
+                let Some(event) = self.next_event(io, wake)? else {
                     break;
                 };
                 match event.kind {
@@ -981,7 +1042,8 @@ mod target {
                     _ => {}
                 }
             }
-            if self.abort_pending {
+            self.check_abort(io)?;
+            if self.abort_deadline.is_some() {
                 Err("xHCI command abort pending")
             } else {
                 Ok(())
@@ -1036,7 +1098,7 @@ mod target {
                     )),
                 }
             }
-            self.abort_command(io);
+            self.abort_command(io)?;
             Err("MSI command completion timed out")
         }
     }

@@ -7,6 +7,23 @@ pub const TRANSFER_SLOTS: u64 = TRANSFER_ENTRIES - 1;
 const DMA_PAGE_QUOTA: u32 = 512;
 const MAX_DMA_MAPPING_PAGES: u32 = 256;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AbortTimeout {
+    Wait,
+    Restart,
+    Halt,
+}
+
+pub fn abort_timeout(now: u64, deadline: u64, running: bool) -> AbortTimeout {
+    if now < deadline {
+        AbortTimeout::Wait
+    } else if running {
+        AbortTimeout::Halt
+    } else {
+        AbortTimeout::Restart
+    }
+}
+
 pub fn scratchpad_count(hcsparams2: u32) -> u32 {
     (((hcsparams2 >> 21) & 0x1f) << 5) | ((hcsparams2 >> 27) & 0x1f)
 }
@@ -78,6 +95,14 @@ impl Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abort_watchdog_handles_stuck_running_and_missing_stop_event() {
+        assert_eq!(abort_timeout(4, 5, true), AbortTimeout::Wait);
+        assert_eq!(abort_timeout(4, 5, false), AbortTimeout::Wait);
+        assert_eq!(abort_timeout(5, 5, true), AbortTimeout::Halt);
+        assert_eq!(abort_timeout(5, 5, false), AbortTimeout::Restart);
+    }
 
     #[test]
     fn recovery_is_limited_across_endpoints_until_the_window_expires() {
