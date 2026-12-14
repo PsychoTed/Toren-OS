@@ -330,6 +330,10 @@ run_case() {
                 if ! grep -aqF 'xhci-driver: pending command timeout, abort and restart verified' "$OUT/$name.log"; then
                     verdict="FAIL (xHCI command abort/restart missing)"
                 fi
+                if ! grep -aqF 'xhci-driver: abort watchdog restart verified' "$OUT/$name.log" ||
+                    ! grep -aqF 'xhci-driver: abort watchdog halt verified' "$OUT/$name.log"; then
+                    verdict="FAIL (xHCI abort watchdog action missing)"
+                fi
                 keyboard_status="endpoint disabled"
                 if grep -aqF "root port 3 report ring armed" "$OUT/$name.log"; then
                     verdict="FAIL (skipped keyboard endpoint was armed)"
