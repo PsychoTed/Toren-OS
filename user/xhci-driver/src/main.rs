@@ -434,8 +434,9 @@ mod target {
                 &interrupts,
                 &mut rings,
                 &mut slots,
-                matches!(args, "hid-probe" | "ep0-wrap-probe"),
+                matches!(args, "hid-probe" | "ep0-wrap-probe" | "keyboard-boot-probe"),
                 args == "hid-probe",
+                args == "keyboard-boot-probe",
             )?;
             if endpoint.wrap_probe {
                 let expired = clock_get().map_err(|_| "clock")?;
@@ -677,6 +678,7 @@ mod target {
         }
 
         #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
         fn receive(
             &mut self,
             io: &EventRegisters<'_>,
@@ -684,17 +686,43 @@ mod target {
             slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
             probe: bool,
             exercise_timeout: bool,
+            keyboard_probe: bool,
         ) -> Result<(), &'static str> {
+            if keyboard_probe
+                && !slots
+                    .iter()
+                    .flatten()
+                    .any(endpoint0::ActiveSlot::has_keyboard)
+            {
+                for slot in slots.iter_mut().filter_map(Option::take) {
+                    slot.disable(io, rings, self, hid_deadline()?)?;
+                }
+                return Err("no boot keyboard endpoint found");
+            }
             if probe && slots.iter().all(Option::is_none) {
                 return Ok(());
             }
             let exercise_timeout = exercise_timeout
                 && slots.iter().flatten().any(|slot| slot.port() == 3)
                 && slots.iter().flatten().any(|slot| slot.port() == 5);
-            let end = if probe { deadline()? } else { u64::MAX };
+            let end = if keyboard_probe {
+                clock_get()
+                    .map_err(|_| "clock")?
+                    .saturating_add(10_000_000_000)
+            } else if probe {
+                deadline()?
+            } else {
+                u64::MAX
+            };
             for slot in slots.iter_mut().flatten() {
                 slot.arm(io);
             }
+            if keyboard_probe {
+                report(format_args!(
+                    "USB probe: press and release a key now (10 seconds)\n"
+                ));
+            }
+            let mut key_seen = false;
             let mut isolation_verified = false;
             loop {
                 let now = clock_get().map_err(|_| "clock")?;
@@ -751,6 +779,9 @@ mod target {
                 }
 
                 if probe && slots.iter().all(Option::is_none) {
+                    if keyboard_probe && !key_seen {
+                        return Err("no keyboard input received");
+                    }
                     if exercise_timeout && !isolation_verified {
                         return Err("keyboard did not progress during mouse recovery");
                     }
@@ -780,7 +811,14 @@ mod target {
                             continue;
                         };
                         let Some(slot) = entry.as_mut() else { continue };
+                        let keyboard = keyboard_probe && slot.keyboard_endpoint(event.endpoint);
                         match slot.complete_report(io, event, exercise_timeout) {
+                            Ok(true) if keyboard => {
+                                if !key_seen {
+                                    report(format_args!("USB probe: keyboard report received\n"));
+                                }
+                                key_seen = true;
+                            }
                             Ok(true)
                                 if exercise_timeout && slot.port() == 3 && !isolation_verified =>
                             {

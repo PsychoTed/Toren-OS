@@ -2685,6 +2685,42 @@ fn test_mmio_ecam_guard() -> bool {
         && bar(before, PAGE_SIZE).mmio_interval(0, PAGE_SIZE) == Ok(before..base)
 }
 
+pub fn boot_keyboard_probe() -> bool {
+    use crate::{process::ExitStatus, programs};
+
+    let address = FUNCTIONS.lock().iter().find(|f| f.class == XHCI_CLASS)
+        .map(|f| (f.segment, f.bus, f.device, f.function));
+    let Some(address) = address else {
+        crate::println!("USB probe: no xHCI controller found");
+        return false;
+    };
+    let Some(programs::Target::Module(module)) = programs::find_any("xhci-driver") else {
+        crate::println!("USB probe: xhci-driver module missing");
+        return false;
+    };
+    crate::println!("USB probe: starting xHCI at {:04x}:{:02x}:{:02x}.{}", address.0, address.1, address.2, address.3);
+    match programs::start_pci_module(module, address, "keyboard-boot-probe") {
+        Ok(driver) => match driver.wait(25_000) {
+            Some(ExitStatus::Exited(0)) => {
+                crate::println!("USB probe: keyboard input confirmed");
+                true
+            }
+            Some(status) => {
+                crate::println!("USB probe: driver ended with {status:?}");
+                false
+            }
+            None => {
+                crate::println!("USB probe: driver did not finish in 25 seconds");
+                false
+            }
+        },
+        Err(error) => {
+            crate::println!("USB probe: could not start driver: {error:?}");
+            false
+        }
+    }
+}
+
 #[cfg(feature = "selftest")]
 pub fn test_xhci_driver(wrap: bool) -> bool {
     use crate::process::ExitStatus;

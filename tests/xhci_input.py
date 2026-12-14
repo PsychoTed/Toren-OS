@@ -16,8 +16,17 @@ def wait_for_marker(log, marker):
 
 
 def main():
-    monitor, log = sys.argv[1:]
+    monitor, log, mode = sys.argv[1:]
     log = Path(log)
+    if mode == "usb-keyboard-boot":
+        wait_for_marker(log, b"USB probe: press and release a key now")
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(3)
+            connection.connect(monitor)
+            for _ in range(3):
+                connection.sendall(b"sendkey a 20\n")
+                time.sleep(0.06)
+        return
     # Require both live slots before sending any input. A driver that
     # listens on one device at a time misses the keyboard input.
     wait_for_marker(log, b"root port 3 report ring armed")

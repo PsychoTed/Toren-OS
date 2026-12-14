@@ -249,3 +249,13 @@ LAPIC, I/O APIC, PS/2, serial IRQ and interrupt-enable markers narrow that
 interval. **Boot trace, PS/2 off** sets `nops2`, which skips i8042
 access and PS/2 IRQ setup. The console may require a serial terminal
 when PS/2 is disabled.
+
+### USB keyboard boot probe
+
+On x86, choose **Toren OS (USB keyboard test)** with the USB receiver
+connected before power-on. When Toren displays **press and release a key
+now**, use the keyboard during the ten-second window. **USB probe:
+keyboard input confirmed** verifies a boot keyboard report through the
+first enumerated xHCI controller. The probe prints device and endpoint
+diagnostics and does not print key contents. Normal console input is
+separate. Photograph the final lines if the probe fails.
