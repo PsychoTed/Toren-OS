@@ -6,21 +6,25 @@
 fn main() {}
 
 #[cfg(any(test, target_os = "none"))]
+mod descriptor;
+#[cfg(any(test, target_os = "none"))]
 mod layout;
 #[cfg(any(test, target_os = "none"))]
 mod ports;
 
 #[cfg(target_os = "none")]
 mod target {
+    mod endpoint0;
     use crate::layout::{
         COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, scratchpads_fit,
     };
     use crate::ports::{
-        Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, acknowledge,
-        power_write, protocols,
+        Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
+        acknowledge, power_write, protocols,
     };
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
+    use endpoint0::Endpoint0;
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
 
@@ -121,8 +125,13 @@ mod target {
         }
     }
 
+    fn endpoint_dma_offset(offset: u64) -> bool {
+        (endpoint0::DMA_OFFSET..endpoint0::DMA_OFFSET + u64::from(endpoint0::DMA_PAGES) * PAGE)
+            .contains(&offset)
+    }
+
     fn dma_write(offset: u64, value: u32) {
-        assert!(offset.is_multiple_of(4) && offset < 2 * PAGE);
+        assert!(offset.is_multiple_of(4) && (offset < 2 * PAGE || endpoint_dma_offset(offset)));
         // SAFETY: the caller initializes the mapped DMA structures and
         // publishes shared entries with their cycle bits.
         unsafe {
@@ -186,7 +195,7 @@ mod target {
     }
 
     fn dma_read(offset: u64) -> u32 {
-        assert!(offset.is_multiple_of(4) && offset < PAGE);
+        assert!(offset.is_multiple_of(4) && (offset < PAGE || endpoint_dma_offset(offset)));
         // SAFETY: aligned read of the shared DMA page. No references are formed.
         unsafe { core::ptr::without_provenance::<u32>((DMA_VA + offset) as usize).read_volatile() }
     }
@@ -230,22 +239,29 @@ mod target {
             || doorbell < op + CONFIG + 4
             || runtime < op + CONFIG + 4
             || (runtime..intr + ERDP + 8).contains(&doorbell)
-            || ports.overlaps(doorbell, doorbell + 4)
+            || ports.overlaps(doorbell, doorbell + 8)
+            || (runtime..intr + ERDP + 8).contains(&(doorbell + 4))
             || ports.overlaps(runtime, intr + ERDP + 8)
         {
             return Err("invalid controller layout");
         }
-        for offset in [op + CONFIG, doorbell, intr + IMAN, intr + ERDP + 4] {
+        for offset in [
+            op + CONFIG,
+            doorbell,
+            doorbell + 4,
+            intr + IMAN,
+            intr + ERDP + 4,
+        ] {
             regs.map_register(offset)?;
         }
-        ports.major = protocols(u64::from(hccparams1 >> 16) * 4, port_count, |offset| {
+        ports.protocols = protocols(u64::from(hccparams1 >> 16) * 4, port_count, |offset| {
             // Read only capability space, including capabilities placed
             // after the operational and runtime register blocks.
             if offset < 0x20
                 || (op..op + CONFIG + 4).contains(&offset)
                 || ports.overlaps(offset, offset + 4)
                 || (runtime..intr + ERDP + 8).contains(&offset)
-                || (doorbell..doorbell + 4).contains(&offset)
+                || (doorbell..doorbell + 8).contains(&offset)
             {
                 return Err("extended capability overlaps controller registers");
             }
@@ -266,6 +282,11 @@ mod target {
 
         let dma = map_dma(device, 0, 1)?;
         prepare_scratchpads(device, scratchpad_count(regs.read(8)))?;
+        let endpoint = Endpoint0 {
+            dma: map_dma(device, endpoint0::DMA_OFFSET, endpoint0::DMA_PAGES)?,
+            doorbell,
+            context_size: if hccparams1 & (1 << 2) != 0 { 64 } else { 32 },
+        };
         dma_write_pair(ERST, dma + EVENT_RING);
         dma_write(ERST + 8, EVENT_ENTRIES as u32);
         dma_write_pair(LINK_TRB, dma + COMMAND_RING);
@@ -303,14 +324,13 @@ mod target {
         let result = (|| {
             wait_halted(&regs, op, false)?;
             for _ in 0..PROBE_COMMANDS {
-                let command = rings.submit_noop(&regs, doorbell);
-                rings.complete(&interrupts, &ports, command)?;
+                rings.issue(&interrupts, &ports, doorbell, 0, NO_OP_COMMAND << 10)?;
             }
             if !rings.command.wrapped || !rings.event.wrapped {
                 return Err("ring wrap was not observed");
             }
             ports.power_up(&regs, hccparams1)?;
-            ports.discover(&interrupts, &mut rings)
+            ports.discover(&interrupts, &mut rings, &endpoint)
         })();
 
         if result.is_err() {
@@ -337,7 +357,7 @@ mod target {
     struct RootPorts {
         start: u64,
         count: u64,
-        major: [u8; MAX_PORTS],
+        protocols: [Protocol; MAX_PORTS],
     }
 
     impl RootPorts {
@@ -345,7 +365,7 @@ mod target {
             Self {
                 start: op + PORT_REGISTERS,
                 count: count as u64,
-                major: [0; MAX_PORTS],
+                protocols: [Protocol::UNKNOWN; MAX_PORTS],
             }
         }
 
@@ -423,7 +443,7 @@ mod target {
         ) -> Result<(), &'static str> {
             let status = self.sample(regs, port)?;
             let now = clock_get().map_err(|_| "clock")?;
-            let major = self.major[port - 1];
+            let major = self.protocols[port - 1].major;
             match state.observe(major, status, now, event) {
                 Action::None => {}
                 Action::Reset(value) => {
@@ -442,7 +462,12 @@ mod target {
             Ok(())
         }
 
-        fn discover(&self, io: &EventRegisters<'_>, rings: &mut Rings) -> Result<(), &'static str> {
+        fn discover(
+            &self,
+            io: &EventRegisters<'_>,
+            rings: &mut Rings,
+            endpoint: &Endpoint0,
+        ) -> Result<(), &'static str> {
             let mut states = [PortState::Detached; MAX_PORTS];
             let states = &mut states[..self.count as usize];
             for (index, state) in states.iter_mut().enumerate() {
@@ -486,10 +511,11 @@ mod target {
                 }
                 if matches!(state, PortState::Ready) && status & CONNECTED != 0 {
                     let speed = (status >> 10) & 0x0f;
-                    let major = self.major[port as usize - 1];
+                    let major = self.protocols[port as usize - 1].major;
                     report(format_args!(
                         "xhci-driver: root port {port} connected usb_major={major} speed_id={speed}\n"
                     ));
+                    endpoint.enumerate(io, rings, self, port, speed)?;
                 }
             }
             debug_write("xhci-driver: root port scan complete\n")
@@ -536,6 +562,8 @@ mod target {
         kind: u32,
         pointer: u64,
         code: u32,
+        slot: u32,
+        endpoint: u32,
     }
 
     impl Event {
@@ -560,7 +588,14 @@ mod target {
     }
 
     impl Rings {
-        fn submit_noop(&mut self, regs: &Registers, doorbell: u64) -> u64 {
+        fn issue(
+            &mut self,
+            io: &EventRegisters<'_>,
+            ports: &RootPorts,
+            doorbell: u64,
+            parameter: u64,
+            control: u32,
+        ) -> Result<u32, &'static str> {
             let offset = COMMAND_RING + self.command.index * TRB_SIZE;
             if self.command.index + 1 == COMMAND_SLOTS {
                 // Publish the link before the preceding command. The link
@@ -570,12 +605,14 @@ mod target {
                     (LINK << 10) | TOGGLE_CYCLE | self.command.cycle,
                 );
             }
+            dma_write_pair(offset, parameter);
+            dma_write(offset + 8, 0);
             fence(Ordering::Release);
-            dma_write(offset + 12, (NO_OP_COMMAND << 10) | self.command.cycle);
+            dma_write(offset + 12, control | self.command.cycle);
             fence(Ordering::SeqCst);
-            regs.write(doorbell, 0);
+            io.regs.write(doorbell, 0);
             self.command.advance(COMMAND_SLOTS);
-            self.dma + offset
+            self.complete(io, ports, self.dma + offset)
         }
 
         fn next_event(
@@ -594,6 +631,8 @@ mod target {
                             pointer: u64::from(dma_read(event))
                                 | (u64::from(dma_read(event + 4)) << 32),
                             code: dma_read(event + 8) >> 24,
+                            slot: control >> 24,
+                            endpoint: (control >> 16) & 0x1f,
                         };
                         self.event.advance(EVENT_ENTRIES);
                         let next = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
@@ -632,7 +671,7 @@ mod target {
             io: &EventRegisters<'_>,
             ports: &RootPorts,
             command: u64,
-        ) -> Result<(), &'static str> {
+        ) -> Result<u32, &'static str> {
             let end = deadline()?;
             while clock_get().map_err(|_| "clock")? < end {
                 let Some(event) = self.next_event(io, end)? else {
@@ -640,7 +679,7 @@ mod target {
                 };
                 if event.kind == COMMAND_COMPLETION {
                     if event.code == SUCCESS && event.pointer == command {
-                        return Ok(());
+                        return Ok(event.slot);
                     }
                     report(format_args!(
                         "xhci-driver: command completion={} pointer={:#x} expected={command:#x}\n",

@@ -10,8 +10,8 @@ pub fn scratchpad_count(hcsparams2: u32) -> u32 {
 }
 
 pub fn scratchpads_fit(count: u32) -> bool {
-    // One page each for the command/event structures and the address array.
-    count <= DMA_PAGE_QUOTA - 2
+    // Command/event structures, scratchpad address array and two EP0 pages.
+    count <= DMA_PAGE_QUOTA - 4
 }
 
 pub fn scratchpad_chunk(remaining: u32) -> u32 {
@@ -52,8 +52,8 @@ mod tests {
     fn split_scratchpad_field_and_mapping_limit() {
         assert_eq!(scratchpad_count((3 << 21) | (7 << 27) | (1 << 26)), 103);
         assert_eq!(scratchpad_count((31 << 21) | (31 << 27)), 1023);
-        assert!(scratchpads_fit(510));
-        assert!(!scratchpads_fit(511));
+        assert!(scratchpads_fit(508));
+        assert!(!scratchpads_fit(509));
         let mut pages = 510;
         for chunk in [256, 128, 64, 32, 16, 8, 4, 2] {
             assert_eq!(scratchpad_chunk(pages), chunk);
