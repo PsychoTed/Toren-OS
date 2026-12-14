@@ -447,7 +447,7 @@ mod target {
             })?;
             let now = clock_get().map_err(|_| "clock")?;
             let major = self.protocols[port - 1].major;
-            match self.states[port - 1].observe(major, status, now, event) {
+            match self.states[port - 1].observe(major, status, now) {
                 Action::None => {}
                 Action::Reset(value) => {
                     regs.write(self.start + (port as u64 - 1) * PORT_STRIDE, value)
@@ -455,9 +455,17 @@ mod target {
                 Action::Ready => report(format_args!(
                     "xhci-driver: root port {port} USB {major} link ready\n"
                 )),
-                Action::ResetComplete => report(format_args!(
-                    "xhci-driver: root port {port} USB {major} reset complete via Port Status Change\n"
-                )),
+                Action::ResetComplete => {
+                    let source = if event {
+                        "Port Status Change"
+                    } else {
+                        "PORTSC read"
+                    };
+                    report(format_args!(
+                        "xhci-driver: root port {port} USB {major} reset complete via {source}\n"
+                    ));
+                }
+
                 Action::Timeout => report(format_args!(
                     "xhci-driver: root port {port} USB {major} reset timed out\n"
                 )),
@@ -504,6 +512,11 @@ mod target {
 
             for port in 1..=count {
                 let status = self.advance(io.regs, port, false)?;
+                if self.states[port - 1].recovery_pending() {
+                    report(format_args!(
+                        "xhci-driver: root port {port} deferred at end of scan: reset recovery pending\n"
+                    ));
+                }
                 if matches!(self.states[port - 1], PortState::Ready) && status & CONNECTED != 0 {
                     let speed = (status >> 10) & 0x0f;
                     let major = self.protocols[port - 1].major;
