@@ -400,15 +400,20 @@ mod target {
                 let expired = rings
                     .abort_deadline
                     .ok_or("watchdog probe deadline missing")?;
+                let replacement = if rings.command_base == COMMAND_RING {
+                    COMMAND_RING_ALTERNATE
+                } else {
+                    COMMAND_RING
+                };
                 rings.check_abort_with(&interrupts, || Ok(expired), || regs.read(op + CRCR))?;
-                rings.issue(
-                    &interrupts,
-                    &mut ports,
-                    doorbell,
-                    0,
-                    NO_OP_COMMAND << 10,
-                    None,
-                )?;
+                let command =
+                    rings.publish_command(&interrupts, doorbell, 0, NO_OP_COMMAND << 10)?;
+                // A doorbell can resume the stopped ring at its old dequeue.
+                // Require completion of the first TRB in the opposite segment.
+                if command != rings.dma + replacement {
+                    return Err("abort watchdog did not switch command ring segment");
+                }
+                rings.complete(&interrupts, &mut ports, command, None, deadline()?)?;
                 report(format_args!(
                     "xhci-driver: abort watchdog restart verified\n"
                 ));
