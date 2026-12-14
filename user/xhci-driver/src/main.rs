@@ -204,7 +204,7 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(probe)
+            .and_then(|device| probe(device, start.args() == "ep0-wrap-probe"))
         {
             Ok(()) => {
                 let _ = debug_write("xhci-driver: command completion via MSI OK\n");
@@ -220,7 +220,7 @@ mod target {
         }
     }
 
-    fn probe(device: Handle) -> Result<(), &'static str> {
+    fn probe(device: Handle, ep0_wrap_probe: bool) -> Result<(), &'static str> {
         if libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8 != 0x0c0330 {
             return Err("expected xHCI");
         }
@@ -286,6 +286,7 @@ mod target {
             dma: map_dma(device, endpoint0::DMA_OFFSET, endpoint0::DMA_PAGES)?,
             doorbell,
             context_size: if hccparams1 & (1 << 2) != 0 { 64 } else { 32 },
+            wrap_probe: ep0_wrap_probe,
         };
         dma_write_pair(ERST, dma + EVENT_RING);
         dma_write(ERST + 8, EVENT_ENTRIES as u32);

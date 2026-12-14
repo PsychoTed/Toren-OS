@@ -52,6 +52,7 @@ pub(super) struct Endpoint0 {
     pub dma: u64,
     pub doorbell: u64,
     pub context_size: u64,
+    pub wrap_probe: bool,
 }
 
 impl Endpoint0 {
@@ -95,7 +96,17 @@ impl Endpoint0 {
         dma_write(slot_context, (1 << 27) | (speed << 20)); // One context entry after the slot.
         dma_write(slot_context + 4, (port as u32) << 16);
         dma_write(endpoint + 4, (initial << 16) | (4 << 3) | (3 << 1)); // Control, CErr=3.
-        dma_write_pair(endpoint + 8, (self.dma + TRANSFER_RING) | 1);
+        let mut transfer = Cursor::new();
+        if self.wrap_probe {
+            // Start a test TD two entries before the link. Seed skipped
+            // entries with the old cycle so they are inactive after wrap.
+            transfer.index = TRANSFER_SLOTS - 2;
+            for index in 0..transfer.index {
+                dma_write(DMA_OFFSET + TRANSFER_RING + index * TRB_SIZE + 12, 1);
+            }
+        }
+        let dequeue = self.dma + TRANSFER_RING + transfer.index * TRB_SIZE;
+        dma_write_pair(endpoint + 8, dequeue | 1);
         dma_write(endpoint + 16, 8); // Average TRB length.
 
         let result = (|| {
@@ -116,7 +127,6 @@ impl Endpoint0 {
             {
                 return Err("address completion for wrong slot");
             }
-            let mut transfer = Cursor::new();
             let mut prefix = [0; 8];
             if self.read_descriptor(
                 io,
@@ -128,6 +138,16 @@ impl Endpoint0 {
             )? != prefix.len()
             {
                 return Err("short device descriptor header");
+            }
+            if self.wrap_probe {
+                let link_control =
+                    dma_read(DMA_OFFSET + TRANSFER_RING + TRANSFER_SLOTS * TRB_SIZE + 12);
+                if !transfer.wrapped || link_control & CHAIN != 0 {
+                    return Err("EP0 wrap probe did not cross an unchained Link TRB");
+                }
+                report(format_args!(
+                    "xhci-driver: EP0 control transfer crossed unchained Link TRB\n"
+                ));
             }
             if prefix[0] != DEVICE_DESCRIPTOR_SIZE as u8 || prefix[1] != 1 {
                 return Err("invalid device descriptor header");
@@ -206,6 +226,17 @@ impl Endpoint0 {
                 "xhci-driver: root port {port} boot HID keyboards={} mice={}\n",
                 config.keyboards, config.mice,
             ));
+            for (kind, candidate) in [("keyboard", config.keyboard), ("mouse", config.mouse)] {
+                if let Some(endpoint) = candidate {
+                    report(format_args!(
+                        "xhci-driver: root port {port} boot {kind} interface={} endpoint={:#04x} max_packet={} interval={}\n",
+                        endpoint.interface,
+                        endpoint.address,
+                        endpoint.max_packet,
+                        endpoint.interval,
+                    ));
+                }
+            }
             Ok(())
         })();
 
@@ -261,7 +292,9 @@ impl Endpoint0 {
 
             if cursor.index + 1 == TRANSFER_SLOTS {
                 let link = DMA_OFFSET + TRANSFER_RING + TRANSFER_SLOTS * TRB_SIZE;
-                let chain = if index < 2 { CHAIN } else { 0 };
+                // A Link TRB inherits CH from the preceding stage, which
+                // is unchained for each TRB of this control transfer.
+                let chain = control & CHAIN;
                 dma_write_pair(link, self.dma + TRANSFER_RING);
                 dma_write(link + 8, 0);
                 dma_write(

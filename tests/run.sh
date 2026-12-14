@@ -289,6 +289,13 @@ run_case() {
             fi
         fi
         if [[ "$name" = xhci-driver ]]; then
+            if ! grep -aqF 'xhci-driver: EP0 control transfer crossed unchained Link TRB' "$OUT/$name.log"; then
+                verdict="FAIL (EP0 wrap not observed)"
+            fi
+            if ! grep -aqE '^xhci-driver: root port 3 boot keyboard interface=[0-9]+ endpoint=0x81 ' "$OUT/$name.log" ||
+                ! grep -aqE '^xhci-driver: root port 5 boot mouse interface=[0-9]+ endpoint=0x81 ' "$OUT/$name.log"; then
+                verdict="FAIL (boot HID interrupt IN endpoints missing)"
+            fi
             for port in 2 3 5; do
                 if ! grep -aqE "^xhci-driver: root port $port configuration value=1 bytes=[0-9]+" "$OUT/$name.log"; then
                     verdict="FAIL (USB port $port configuration descriptor missing)"
