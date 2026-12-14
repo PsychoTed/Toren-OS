@@ -13,7 +13,7 @@ use crate::ports::PortState;
 use core::sync::atomic::{Ordering, fence};
 
 pub(super) const DMA_OFFSET: u64 = 0x40_0000;
-pub(super) const DMA_PAGES: u32 = 2;
+pub(super) const DMA_PAGES: u32 = crate::layout::SLOT_DMA_PAGES;
 pub(super) const MAX_SLOTS: usize = 4;
 const INPUT: u64 = 0;
 const OUTPUT: u64 = PAGE;
@@ -47,7 +47,6 @@ const SET_DEQUEUE: u32 = 16;
 const STALL: u32 = 6;
 const BABBLE: u32 = 3;
 const TRANSACTION_ERROR: u32 = 4;
-const MAX_RECOVERY_ATTEMPTS: u8 = 3;
 pub(super) const TRANSFER_EVENT: u32 = 32;
 const SHORT_PACKET: u32 = 13;
 const CHAIN: u32 = 1 << 4;
@@ -90,13 +89,13 @@ struct ReceiveEndpoint {
     pending: u64,
     reports: u32,
     input_seen: bool,
-    recovery_attempts: u8,
 }
 
 pub(super) struct ActiveSlot {
     endpoint: Endpoint0,
     port: u64,
     transfer: Cursor,
+    recovery: crate::layout::RecoveryBudget,
     receivers: [Option<ReceiveEndpoint>; 2],
     retiring: RetiringTransfers,
 }
@@ -456,7 +455,6 @@ impl Endpoint0 {
                     pending: 0,
                     reports: 0,
                     input_seen: false,
-                    recovery_attempts: 0,
                 });
                 if let Some(ok) = idle {
                     let result = if ok {
@@ -482,6 +480,7 @@ impl Endpoint0 {
             endpoint: *self,
             port,
             transfer,
+            recovery: Default::default(),
             receivers,
             retiring,
         };
@@ -767,7 +766,16 @@ impl ActiveSlot {
             return Err("unexpected HID transfer completion");
         };
         if matches!(event.code, STALL | BABBLE | TRANSACTION_ERROR) {
-            if receiver.recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
+            let port = self.port as usize;
+            let status = ports.advance(io.regs, port, false)?;
+            if status & super::CONNECTED == 0 || !matches!(ports.states[port - 1], PortState::Ready)
+            {
+                return Err("HID port is no longer ready");
+            }
+            if !self
+                .recovery
+                .allow(libtoren::clock_get().map_err(|_| "clock")?)
+            {
                 let dci = receiver.dci;
                 self.receivers[index] = None;
                 let remaining = self
@@ -783,7 +791,6 @@ impl ActiveSlot {
                 ));
                 return Ok(());
             }
-            receiver.recovery_attempts += 1;
             let slot = self.endpoint.slot;
             let target = (slot << 24) | (receiver.dci << 16);
             let context = self.endpoint.offset
@@ -854,7 +861,6 @@ impl ActiveSlot {
         if !matches!(event.code, SUCCESS | SHORT_PACKET) {
             return Err("HID interrupt transfer failed");
         }
-        receiver.recovery_attempts = 0;
         let length = hid::interrupt_length(usize::from(receiver.packet), event.residual)
             .ok_or("invalid HID interrupt residual")?;
         if event.code == SUCCESS && event.residual != 0 {

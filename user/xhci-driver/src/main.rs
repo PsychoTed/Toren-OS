@@ -18,7 +18,7 @@ mod ports;
 mod target {
     mod endpoint0;
     use crate::layout::{
-        COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, scratchpads_fit,
+        COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, slots_for_dma,
     };
     use crate::ports::{
         Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
@@ -165,12 +165,6 @@ mod target {
         if count == 0 {
             return Ok(());
         }
-        if !scratchpads_fit(count) {
-            report(format_args!(
-                "xhci-driver: scratchpad count {count} exceeds DMA quota\n"
-            ));
-            return Err("unsupported scratchpad count");
-        }
         let array = map_dma(device, SCRATCHPAD_ARRAY, 1)?;
         let mut index = 0;
         while index < count {
@@ -284,9 +278,16 @@ mod target {
             return Err("unsupported controller state");
         }
 
+        let scratchpads = scratchpad_count(regs.read(8));
+        let slots_enabled = slots_for_dma(
+            scratchpads,
+            (structural & 0xff).min(endpoint0::MAX_SLOTS as u32),
+        );
+        if slots_enabled == 0 {
+            return Err("scratchpads leave no DMA quota for an xHCI slot");
+        }
         let dma = map_dma(device, 0, 1)?;
-        prepare_scratchpads(device, scratchpad_count(regs.read(8)))?;
-        let slots_enabled = (structural & 0xff).min(endpoint0::MAX_SLOTS as u32);
+        prepare_scratchpads(device, scratchpads)?;
         let endpoint = Endpoint0 {
             slot: 0,
             offset: endpoint0::DMA_OFFSET,
@@ -326,6 +327,8 @@ mod target {
             event: Cursor::new(),
             dma,
             draining: false,
+            quarantined: 0,
+            command_available: true,
             deferred: [const { None }; endpoint0::MAX_SLOTS * 2],
         };
         let interrupts = EventRegisters {
@@ -561,6 +564,36 @@ mod target {
             Ok(slots)
         }
 
+        fn handle_port_event(&mut self, io: &EventRegisters<'_>, event: Event) {
+            let Ok(port) = event.port() else { return };
+            if let Err(error) = self.advance(io.regs, port, true) {
+                report(format_args!(
+                    "xhci-driver: root port {port} change failed: {error}\n"
+                ));
+                if port != 0 && port as u64 <= self.count {
+                    self.states[port - 1] = PortState::Failed;
+                }
+            }
+        }
+
+        fn retire_slot(
+            &mut self,
+            io: &EventRegisters<'_>,
+            rings: &mut Rings,
+            slot: endpoint0::ActiveSlot,
+        ) {
+            let id = slot.slot() as u32;
+            if let Err(error) = slot.disable(io, rings, self) {
+                // Keep the slot's DMA and DCBAA entry pinned until controller
+                // shutdown. Ignore its completions and never reuse the slot.
+                rings.quarantined |= 1 << id;
+                rings.discard_slot_transfers(id);
+                report(format_args!(
+                    "xhci-driver: slot {id} quarantined: {error}\n"
+                ));
+            }
+        }
+
         fn receive(
             &mut self,
             io: &EventRegisters<'_>,
@@ -582,7 +615,7 @@ mod target {
                     if entry.as_ref().is_some_and(|slot| {
                         !matches!(self.states[slot.port() - 1], PortState::Ready)
                     }) {
-                        entry.take().unwrap().disable(io, rings, self)?;
+                        self.retire_slot(io, rings, entry.take().unwrap());
                     }
                 }
                 let event = if let Some(event) = rings.take_deferred() {
@@ -606,12 +639,11 @@ mod target {
                             && let Err(error) = slot.complete_report(io, rings, self, event)
                         {
                             report(format_args!("xhci-driver: HID reception failed: {error}\n"));
-                            entry.take().unwrap().disable(io, rings, self)?;
+                            self.retire_slot(io, rings, entry.take().unwrap());
                         }
                     }
                     PORT_STATUS_CHANGE => {
-                        let port = event.port()?;
-                        self.advance(io.regs, port, true)?;
+                        self.handle_port_event(io, event);
                     }
                     kind => report(format_args!(
                         "xhci-driver: ignoring event type {kind} during HID reception\n"
@@ -619,7 +651,7 @@ mod target {
                 }
             }
             for slot in slots.iter_mut().filter_map(Option::take) {
-                slot.disable(io, rings, self)?;
+                self.retire_slot(io, rings, slot);
             }
             Ok(())
         }
@@ -687,11 +719,16 @@ mod target {
         event: Cursor,
         dma: u64,
         draining: bool,
+        quarantined: u32,
+        command_available: bool,
         deferred: [Option<Event>; endpoint0::MAX_SLOTS * 2],
     }
 
     impl Rings {
         fn defer_transfer(&mut self, event: Event) -> Result<(), &'static str> {
+            if self.quarantined.checked_shr(event.slot).unwrap_or(0) & 1 != 0 {
+                return Ok(());
+            }
             let entry = self
                 .deferred
                 .iter_mut()
@@ -731,6 +768,9 @@ mod target {
             control: u32,
             retiring_ep0: Option<endpoint0::RetiringTransfers>,
         ) -> Result<u32, &'static str> {
+            if !self.command_available {
+                return Err("xHCI command ring unavailable");
+            }
             let offset = COMMAND_RING + self.command.index * TRB_SIZE;
             if self.command.index + 1 == COMMAND_SLOTS {
                 // Publish the link before the preceding command. The link
@@ -745,6 +785,9 @@ mod target {
             fence(Ordering::Release);
             dma_write(offset + 12, control | self.command.cycle);
             fence(Ordering::SeqCst);
+            // Reuse the command ring only after a matched completion.
+            // A timeout or transport error can leave the last TRB live.
+            self.command_available = false;
             io.regs.write(doorbell, 0);
             self.command.advance(COMMAND_SLOTS);
             self.complete(io, ports, self.dma + offset, retiring_ep0)
@@ -821,8 +864,11 @@ mod target {
                     break;
                 };
                 if event.kind == COMMAND_COMPLETION {
-                    if event.code == SUCCESS && event.pointer == command {
-                        return Ok(event.slot);
+                    if event.pointer == command {
+                        self.command_available = true;
+                        if event.code == SUCCESS {
+                            return Ok(event.slot);
+                        }
                     }
                     report(format_args!(
                         "xhci-driver: command completion={} pointer={:#x} expected={command:#x}\n",
@@ -841,7 +887,7 @@ mod target {
                 match event.kind {
                     endpoint0::TRANSFER_EVENT => self.defer_transfer(event)?,
                     PORT_STATUS_CHANGE => {
-                        ports.advance(io.regs, event.port()?, true)?;
+                        ports.handle_port_event(io, event);
                     }
                     kind => report(format_args!(
                         "xhci-driver: ignoring event type {kind} during command\n"
