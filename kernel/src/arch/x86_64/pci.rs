@@ -1489,18 +1489,36 @@ fn returns_usb_ports(function: &Function) -> bool {
         && super::pci_xhci::intel_ports_return_to_ehci(function.vendor, function.product)
 }
 
+fn usb_port_returns_pending() -> bool {
+    FUNCTIONS.lock().iter().any(|function| function.returning_usb_ports)
+}
+
+fn wait_for_usb_port_returns(
+    mut pending: impl FnMut() -> bool,
+    mut now: impl FnMut() -> u64,
+    mut wait: impl FnMut(),
+) -> bool {
+    const TIMEOUT_NS: u64 = 3_000_000_000;
+    let deadline = now().saturating_add(TIMEOUT_NS);
+    while pending() {
+        if now() >= deadline {
+            return false;
+        }
+        wait();
+    }
+    true
+}
+
 /// Retire live assignments on controllers affected by the Intel reboot
 /// erratum. Allow a retirement worker to finish draining and resetting
 /// before the platform power-off request.
 pub(super) fn shutdown_xhci() {
+    assert!(crate::sched::started() && super::interrupts_enabled(),
+        "xHCI shutdown requires scheduler thread context with interrupts enabled");
+    crate::sync::assert_may_schedule();
     while retire(returns_usb_ports) {}
-    let deadline = super::monotonic_ns().saturating_add(3_000_000_000);
-    while FUNCTIONS.lock().iter().any(|function| function.returning_usb_ports) {
-        if super::monotonic_ns() >= deadline {
-            crate::println!("PCI warning: timed out waiting for Intel USB port return before power-off");
-            break;
-        }
-        crate::sched::sleep_ms(1);
+    if !wait_for_usb_port_returns(usb_port_returns_pending, super::monotonic_ns, || crate::sched::sleep_ms(1)) {
+        crate::println!("PCI warning: timed out waiting for Intel USB port return before power-off");
     }
 }
 
@@ -1518,6 +1536,12 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
         };
         function.owner = 0;
         function.returning_usb_ports = returns_usb_ports(function);
+        #[cfg(feature = "selftest")]
+        if DRAIN_FIXTURE_CONFIG.load(Ordering::Acquire) == function.config {
+            // Exercise retirement bookkeeping on the emulated controller.
+            // Its real PCI identity still excludes Intel register writes.
+            function.returning_usb_ports = true;
+        }
         (function.root.take().expect("assigned PCI root"), *function)
     };
     // Cut userspace register access first. Keep the supervisor root live
@@ -1812,7 +1836,9 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
         let faulted = driver.wait(5_000) == Some(ExitStatus::Faulted(6));
         let irq_off = DRAIN_FIXTURE_IRQ_OFF.load(Ordering::Acquire);
         let busy = matches!(claim(address), Err(ClaimError::Busy));
+        let return_pending = usb_port_returns_pending();
         DRAIN_FIXTURE_PENDING.store(false, Ordering::Release);
+        let returned = wait_for_usb_port_returns(usb_port_returns_pending, super::monotonic_ns, || crate::sched::sleep_ms(1));
 
         let wait_for_release = || {
             let deadline = crate::sched::deadline_after_ms(2_000);
@@ -1828,9 +1854,9 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
             }
         };
         let released = wait_for_release().is_some_and(|f| f.quarantine.is_none() && f.root.is_none());
-        crate::println!("TEST: pci_drain_fault faulted={} irq_off={} busy={} released={}",
-            faulted, irq_off, busy, released);
-        if !(faulted && irq_off && busy && released) {
+        crate::println!("TEST: pci_drain_fault faulted={} irq_off={} busy={} released={} return_pending={} returned={}",
+            faulted, irq_off, busy, released, return_pending, returned);
+        if !(faulted && irq_off && busy && released && return_pending && returned) {
             return false;
         }
 
@@ -1850,7 +1876,7 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
                 matches!(claim(address), Err(ClaimError::Busy))
             };
             let quarantined = wait_for_release().is_some_and(|f| {
-                f.quarantine == Some(Quarantine::PcieDrain) && f.root.is_none()
+                f.quarantine == Some(Quarantine::PcieDrain) && f.root.is_none() && !f.returning_usb_ports
             });
             crate::println!("TEST: pci_drain_worker fail_alloc={} immediate={} quarantined={}",
                 fail_alloc, immediate, quarantined);
@@ -2500,6 +2526,24 @@ fn test_no_snoop() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_usb_port_return_deadline() -> bool {
+    let waits = core::cell::Cell::new(0u64);
+    let run = |release_after| {
+        waits.set(0);
+        let finished = wait_for_usb_port_returns(
+            || waits.get() < release_after,
+            || 5_000_000_000 + waits.get() * 1_000_000_000,
+            || waits.set(waits.get() + 1),
+        );
+        (finished, waits.get())
+    };
+    run(0) == (true, 0)
+        && run(2) == (true, 2)
+        && run(3) == (true, 3)
+        && run(4) == (false, 3)
+}
+
+#[cfg(feature = "selftest")]
 fn test_pcie_drain() -> bool {
     use core::cell::Cell;
 
@@ -2587,6 +2631,7 @@ pub fn test_scan() -> bool {
         && test_truncated_64_bit_bar()
         && test_probe_restore_failure()
         && test_pcie_drain()
+        && test_usb_port_return_deadline()
         && test_no_snoop()
         && test_activation_failures()
         && test_msi_preconditions()

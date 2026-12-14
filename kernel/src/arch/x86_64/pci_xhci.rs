@@ -30,10 +30,9 @@ pub(super) fn intel_ports_return_to_ehci(vendor: u16, product: u16) -> bool {
 }
 
 pub(super) fn route_intel_ports(to_xhci: bool, mut config: impl FnMut(u64, Option<u32>) -> u32) -> bool {
-    let mut registers = [(USB3_ENABLE, USB3_ENABLE_MASK), (USB2_ROUTE, USB2_ROUTE_MASK)];
-    if !to_xhci {
-        registers.reverse();
-    }
+    // Follow the chipset shutdown ordering used by Linux as well as the
+    // enable ordering: SuperSpeed terminations before USB 2 routing.
+    let registers = [(USB3_ENABLE, USB3_ENABLE_MASK), (USB2_ROUTE, USB2_ROUTE_MASK)];
     let mut verified = true;
     for (register, mask_register) in registers {
         let mask = config(mask_register, None);
@@ -311,8 +310,8 @@ fn test_intel_port_routing() -> bool {
     let plans = [
         (true, [(USB3_ENABLE_MASK, USB3_ENABLE, 0b1000, 0b1101),
                 (USB2_ROUTE_MASK, USB2_ROUTE, 0b0001, 0b1011)]),
-        (false, [(USB2_ROUTE_MASK, USB2_ROUTE, 0b1011, 0b0001),
-                 (USB3_ENABLE_MASK, USB3_ENABLE, 0b1101, 0b1000)]),
+        (false, [(USB3_ENABLE_MASK, USB3_ENABLE, 0b1101, 0b1000),
+                 (USB2_ROUTE_MASK, USB2_ROUTE, 0b1011, 0b0001)]),
     ];
     let ordered = plans.into_iter().all(|(to_xhci, steps)| {
         let mut calls = 0;
