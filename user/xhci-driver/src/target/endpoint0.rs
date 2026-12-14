@@ -347,7 +347,7 @@ impl Endpoint0 {
                         // disables the context without disturbing EP0.
                         let mask = 1 << dci;
                         add &= !mask;
-                        last = u32::BITS - 1 - add.leading_zeros();
+                        last = hid::context_entries(add);
                         dma_write(input, mask);
                         dma_write(input + 4, 1);
                         dma_write(slot_context, (last << 27) | (speed << 20));
@@ -366,7 +366,7 @@ impl Endpoint0 {
                             return Err("skipped HID endpoint still enabled");
                         }
                         report(format_args!(
-                            "xhci-driver: root port {port} {kind} endpoint disabled DCI={dci}\n"
+                            "xhci-driver: root port {port} {kind} endpoint disabled DCI={dci} context_entries={last}\n"
                         ));
                         report(format_args!(
                             "xhci-driver: root port {port} {kind} interface {} skipped after protocol failure\n",

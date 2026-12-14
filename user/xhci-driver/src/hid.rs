@@ -68,6 +68,10 @@ pub fn activate(
     Ok((mode, idle))
 }
 
+pub fn context_entries(add: u32) -> u32 {
+    (u32::BITS - add.leading_zeros()).saturating_sub(1).max(1)
+}
+
 pub fn owns_control_trb(pointer: u64, setup: u64, data: Option<u64>, status: u64) -> bool {
     pointer == setup || data == Some(pointer) || pointer == status
 }
@@ -75,6 +79,13 @@ pub fn owns_control_trb(pointer: u64, setup: u64, data: Option<u64>, status: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_without_interrupt_endpoints_retains_ep0() {
+        assert_eq!(context_entries(1), 1);
+        assert_eq!(context_entries(1 | (1 << 3)), 3);
+        assert_eq!(context_entries(1 | (1 << 31)), 31);
+    }
 
     #[test]
     fn stall_on_data_trb_belongs_to_pending_in_request() {

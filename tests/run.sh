@@ -312,6 +312,9 @@ run_case() {
             activated=2
             if [[ "$name" = xhci-driver-wrap ]]; then
                 keyboard_status="endpoint disabled"
+                if ! grep -aqF "root port 3 keyboard endpoint disabled DCI=3 context_entries=1" "$OUT/$name.log"; then
+                    verdict="FAIL (EP0 context entry missing after endpoint drop)"
+                fi
                 activated=1
                 mouse_status="unverified (GET_PROTOCOL stalled)"
                 if ! grep -aqF 'EP0 recovered from IN request STALL' "$OUT/$name.log"; then
