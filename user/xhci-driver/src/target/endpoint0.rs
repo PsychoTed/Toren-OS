@@ -82,31 +82,11 @@ pub(super) fn is_retiring_transfer(event: &Event, retiring: RetiringTransfers) -
         })
 }
 
-#[derive(Clone, Copy)]
-enum RecoveryStep {
-    Start {
-        code: u32,
-    },
-    Prepared {
-        clear_halt: bool,
-    },
-    WaitStop {
-        clear_halt: bool,
-    },
-    WaitClear {
-        setup: u64,
-        status: u64,
-        hold_for_probe: bool,
-    },
-    WaitDequeue,
-    WaitDrop {
-        entries: u32,
-    },
-}
+use crate::layout::{CommandProgress, RecoveryStep, stopped_transfer};
 
 #[derive(Clone, Copy)]
 struct Recovery {
-    end: u64,
+    end: Option<u64>,
     step: RecoveryStep,
 }
 
@@ -115,6 +95,7 @@ struct ReceiveEndpoint {
     packet: u16,
     cursor: Cursor,
     pending: u64,
+    stopped_pending: Option<u64>,
     reports: u32,
     input_seen: bool,
     repair: Option<Recovery>,
@@ -128,7 +109,8 @@ pub(super) struct ActiveSlot {
     receivers: [Option<ReceiveEndpoint>; 2],
     retiring: RetiringTransfers,
     repair_index: Option<usize>,
-    retire_at: Option<u64>,
+    retiring_requested: bool,
+    disable_timeouts: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -484,6 +466,7 @@ impl Endpoint0 {
                     packet: ep.max_packet,
                     cursor: Cursor::new(),
                     pending: 0,
+                    stopped_pending: None,
                     reports: 0,
                     input_seen: false,
                     repair: None,
@@ -516,7 +499,8 @@ impl Endpoint0 {
             receivers,
             retiring,
             repair_index: None,
-            retire_at: None,
+            retiring_requested: false,
+            disable_timeouts: 0,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Some(active));
@@ -593,6 +577,9 @@ impl Endpoint0 {
         );
         dma_write(self.offset + offset + 8, u32::from(receiver.packet));
         receiver.pending = self.dma + offset;
+        if receiver.stopped_pending == Some(receiver.pending) {
+            receiver.stopped_pending = None;
+        }
         receiver.cursor.advance(TRANSFER_SLOTS);
         fence(Ordering::Release);
         dma_write(
@@ -826,11 +813,18 @@ impl ActiveSlot {
         event: Event,
         exercise_timeout: bool,
     ) -> Result<bool, &'static str> {
-        if self.retire_at.is_some() {
+        if self.retiring_requested {
             return Ok(false);
         }
         if event.endpoint == EP0 {
             self.complete_recovery_control(event)?;
+            return Ok(false);
+        }
+        if let Some(receiver) = self.receivers.iter_mut().flatten().find(|receiver| {
+            receiver.dci == event.endpoint
+                && stopped_transfer(receiver.stopped_pending, event.pointer, event.code)
+        }) {
+            receiver.stopped_pending = None;
             return Ok(false);
         }
         let Some((index, receiver)) =
@@ -849,7 +843,7 @@ impl ActiveSlot {
         };
         if matches!(event.code, STALL | BABBLE | TRANSACTION_ERROR) {
             receiver.repair = Some(Recovery {
-                end: super::hid_deadline()?,
+                end: None,
                 step: RecoveryStep::Start { code: event.code },
             });
             return Ok(false);
@@ -895,7 +889,7 @@ impl ActiveSlot {
                 self.endpoint
                     .start_clear_halt(io, &mut self.transfer, receiver.dci);
             receiver.repair = Some(Recovery {
-                end,
+                end: Some(end),
                 step: RecoveryStep::WaitClear {
                     setup,
                     status,
@@ -916,32 +910,30 @@ impl ActiveSlot {
             .and_then(|index| self.receivers[index].as_mut())
             .and_then(|receiver| receiver.repair.as_mut())
             .ok_or("unexpected recovery EP0 event")?;
-        let RecoveryStep::WaitClear {
-            setup,
-            status,
-            hold_for_probe,
-        } = repair.step
-        else {
-            return Err("unexpected recovery control stage");
-        };
-        if hold_for_probe && (event.pointer == setup || event.pointer == status) {
-            return Ok(());
+        repair.step = repair
+            .step
+            .on_control(event.pointer, event.code, event.residual)
+            .ok_or("HID CLEAR_FEATURE(ENDPOINT_HALT) failed")?;
+        if matches!(repair.step, RecoveryStep::Prepared { .. }) {
+            repair.end = None;
         }
-        if event.pointer != status || event.code != SUCCESS || event.residual != 0 {
-            return Err("HID CLEAR_FEATURE(ENDPOINT_HALT) failed");
-        }
-        repair.step = RecoveryStep::Prepared { clear_halt: false };
         Ok(())
     }
 
-    pub(super) fn queue_retirement(&mut self, end: u64) {
-        if self.retire_at.is_none() {
-            self.retire_at = Some(end);
-        }
+    pub(super) fn queue_retirement(&mut self) {
+        self.retiring_requested = true;
     }
 
-    pub(super) fn retirement_deadline(&self) -> Option<u64> {
-        self.retire_at
+    pub(super) fn retiring(&self) -> bool {
+        self.retiring_requested
+    }
+
+    pub(super) fn note_disable_timeout(&mut self) {
+        self.disable_timeouts = self.disable_timeouts.saturating_add(1);
+    }
+
+    pub(super) fn disable_exhausted(&self) -> bool {
+        self.disable_timeouts >= 2
     }
 
     pub(super) fn held_probe(&self) -> bool {
@@ -960,13 +952,17 @@ impl ActiveSlot {
     }
 
     pub(super) fn next_recovery_deadline(&self) -> Option<u64> {
-        if self.retire_at.is_some() {
+        if self.retiring_requested {
             return None;
         }
         self.receivers
             .iter()
             .flatten()
-            .filter_map(|receiver| receiver.repair.map(|repair| repair.end))
+            .filter_map(|receiver| {
+                receiver
+                    .repair
+                    .and_then(|repair| repair.step.active_deadline(repair.end))
+            })
             .min()
     }
 
@@ -1016,14 +1012,16 @@ impl ActiveSlot {
                 .allow(libtoren::clock_get().map_err(|_| "clock")?)
             {
                 let entries = self.endpoint.prepare_drop(receiver.dci, remaining);
+                let end = super::hid_deadline()?;
                 rings.submit_runtime(
                     io,
                     self.endpoint.doorbell,
                     self.endpoint.slot,
                     self.endpoint.dma + INPUT,
                     (CONFIGURE_ENDPOINT << 10) | (self.endpoint.slot << 24),
-                    repair.end,
+                    end,
                 )?;
+                repair.end = Some(end);
                 repair.step = RecoveryStep::WaitDrop { entries };
                 return Ok(());
             }
@@ -1038,14 +1036,19 @@ impl ActiveSlot {
             };
             let clear_halt = code == STALL;
             if let Some(command) = command {
+                let end = super::hid_deadline()?;
                 rings.submit_runtime(
                     io,
                     self.endpoint.doorbell,
                     self.endpoint.slot,
                     0,
                     target | (command << 10),
-                    repair.end,
+                    end,
                 )?;
+                if command == STOP_ENDPOINT {
+                    receiver.stopped_pending = Some(receiver.pending);
+                }
+                repair.end = Some(end);
                 repair.step = RecoveryStep::WaitStop { clear_halt };
                 return Ok(());
             }
@@ -1053,6 +1056,7 @@ impl ActiveSlot {
         }
         if let RecoveryStep::Prepared { clear_halt } = repair.step {
             if clear_halt {
+                repair.end = Some(super::hid_deadline()?);
                 let (setup, status) =
                     self.endpoint
                         .start_clear_halt(io, &mut self.transfer, receiver.dci);
@@ -1067,14 +1071,16 @@ impl ActiveSlot {
                     + index as u64 * RING_BYTES
                     + receiver.cursor.index * TRB_SIZE)
                     | u64::from(receiver.cursor.cycle);
+                let end = super::hid_deadline()?;
                 rings.submit_runtime(
                     io,
                     self.endpoint.doorbell,
                     self.endpoint.slot,
                     next,
                     target | (SET_DEQUEUE << 10),
-                    repair.end,
+                    end,
                 )?;
+                repair.end = Some(end);
                 repair.step = RecoveryStep::WaitDequeue;
             }
         }
@@ -1093,23 +1099,27 @@ impl ActiveSlot {
             .repair
             .as_mut()
             .ok_or("missing recovery command state")?;
-        match repair.step {
-            RecoveryStep::WaitStop { clear_halt } => {
-                repair.step = RecoveryStep::Prepared { clear_halt }
+        match repair
+            .step
+            .on_command()
+            .ok_or("unexpected HID recovery command completion")?
+        {
+            CommandProgress::Continue(step) => {
+                repair.step = step;
+                repair.end = None;
             }
-            RecoveryStep::WaitDequeue => {
+            CommandProgress::Rearm => {
                 receiver.repair = None;
                 self.repair_index = None;
                 self.endpoint.arm_report(io, index, receiver);
             }
-            RecoveryStep::WaitDrop { entries } => {
+            CommandProgress::Drop { entries } => {
                 if !self.endpoint.drop_reflected(receiver.dci, entries) {
                     return Err("HID endpoint drop was not reflected in output context");
                 }
                 self.receivers[index] = None;
                 self.repair_index = None;
             }
-            _ => return Err("unexpected HID recovery command completion"),
         }
         Ok(())
     }
