@@ -68,9 +68,32 @@ pub fn activate(
     Ok((mode, idle))
 }
 
+pub fn context_entries(add: u32) -> u32 {
+    (u32::BITS - add.leading_zeros()).saturating_sub(1).max(1)
+}
+
+pub fn owns_control_trb(pointer: u64, setup: u64, data: Option<u64>, status: u64) -> bool {
+    pointer == setup || data == Some(pointer) || pointer == status
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_without_interrupt_endpoints_retains_ep0() {
+        assert_eq!(context_entries(1), 1);
+        assert_eq!(context_entries(1 | (1 << 3)), 3);
+        assert_eq!(context_entries(1 | (1 << 31)), 31);
+    }
+
+    #[test]
+    fn stall_on_data_trb_belongs_to_pending_in_request() {
+        // Setup sits before the link and the remaining stages wrap to slot zero.
+        assert!(owns_control_trb(0x1000, 0x10e0, Some(0x1000), 0x1010));
+        assert!(!owns_control_trb(0x1000, 0x10e0, None, 0x1010));
+        assert!(!owns_control_trb(0x10f0, 0x10e0, Some(0x1000), 0x1010));
+    }
 
     #[test]
     fn interrupt_context_preserves_high_address_and_sets_dcs() {

@@ -34,6 +34,7 @@ const _: () = assert!(
 const SET_CONFIGURATION: u64 = 0x0900;
 use crate::hid::{self, Mode};
 const EVALUATE_CONTEXT: u32 = 13;
+const STOP_ENDPOINT: u32 = 15;
 const RESET_ENDPOINT: u32 = 14;
 const SET_DEQUEUE: u32 = 16;
 const STALL: u32 = 6;
@@ -330,10 +331,63 @@ impl Endpoint0 {
                 }
                 let (mode, idle) =
                     hid::activate(kind == "keyboard", ep.interface, |request, buf| {
+                        let request = if self.wrap_probe
+                            && ((kind == "keyboard" && request & 0xffff == 0x0b21)
+                                || (kind == "mouse" && !buf.is_empty()))
+                        {
+                            (request & !0xff00) | 0xff00
+                        } else {
+                            request
+                        };
                         self.control(io, rings, ports, &mut transfer, request, buf)
                     })?;
                 let status = match mode {
                     Mode::Skip => {
+                        // Remove the rejected endpoint before any report ring
+                        // can be armed. The Configure Endpoint drop flag
+                        // disables the context without disturbing EP0.
+                        // Confirm the endpoint is stopped while its output
+                        // context is still within the slot's Context Entries.
+                        let output = DMA_OFFSET + OUTPUT;
+                        if rings.issue(
+                            io,
+                            ports,
+                            self.doorbell,
+                            0,
+                            (STOP_ENDPOINT << 10) | (dci << 16) | (slot << 24),
+                            None,
+                        )? != slot
+                            || dma_read(output + u64::from(dci) * self.context_size) & 7 != 3
+                        {
+                            return Err("skipped HID endpoint did not stop");
+                        }
+                        let mask = 1 << dci;
+                        add &= !mask;
+                        last = hid::context_entries(add);
+                        // After shrinking the slot, only endpoint contexts
+                        // within Context Entries are used for state readback.
+                        dma_write(input, mask);
+                        dma_write(input + 4, 1);
+                        dma_write(slot_context, (last << 27) | (speed << 20));
+                        if rings.issue(
+                            io,
+                            ports,
+                            self.doorbell,
+                            self.dma + INPUT,
+                            (CONFIGURE_ENDPOINT << 10) | (slot << 24),
+                            None,
+                        )? != slot
+                            || dma_read(output) >> 27 != last
+                            || (dci <= last
+                                && dma_read(output + u64::from(dci) * self.context_size) & 7 != 0)
+                        {
+                            return Err(
+                                "skipped HID endpoint drop was not reflected in output context",
+                            );
+                        }
+                        report(format_args!(
+                            "xhci-driver: root port {port} {kind} endpoint disabled DCI={dci} context_entries={last}\n"
+                        ));
                         report(format_args!(
                             "xhci-driver: root port {port} {kind} interface {} skipped after protocol failure\n",
                             ep.interface
@@ -475,9 +529,12 @@ impl Endpoint0 {
             }
             if event.slot == 1 && event.endpoint == EP0 {
                 if event.code == STALL
-                    && (event.pointer == first
-                        || event.pointer == status
-                        || (length != 0 && event.pointer == data))
+                    && hid::owns_control_trb(
+                        event.pointer,
+                        first,
+                        (length != 0).then_some(data),
+                        status,
+                    )
                 {
                     // Only one request is outstanding. Skip every remaining
                     // stage of the failed request, including across a link.
@@ -495,6 +552,12 @@ impl Endpoint0 {
                         {
                             return Err("wrong slot during EP0 recovery");
                         }
+                    }
+                    if self.wrap_probe && length != 0 {
+                        report(format_args!(
+                            "xhci-driver: EP0 recovered from IN request STALL at data={}\n",
+                            event.pointer == data
+                        ));
                     }
                     return Ok(None);
                 }

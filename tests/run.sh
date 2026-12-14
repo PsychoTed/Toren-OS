@@ -301,15 +301,29 @@ run_case() {
                 ! grep -aqE '^xhci-driver: root port 5 boot mouse interface=[0-9]+ endpoint=0x81 max_packet=4 interval=6[[:space:]]*$' "$OUT/$name.log"; then
                 verdict="FAIL (boot HID interrupt IN endpoints missing)"
             fi
-            if ! grep -aqF "root port 3 keyboard SET_IDLE(0) accepted" "$OUT/$name.log"; then
+            if [[ "$name" = xhci-driver ]] && ! grep -aqF "root port 3 keyboard SET_IDLE(0) accepted" "$OUT/$name.log"; then
                 verdict="FAIL (keyboard idle policy missing)"
             fi
             if [[ "$name" = xhci-driver-wrap ]] && [[ $(grep -acF "EP0 recovered from test STALL" "$OUT/$name.log") != 2 ]]; then
                 verdict="FAIL (EP0 STALL recovery missing)"
             fi
-            if ! grep -aqF "root port 3 keyboard boot protocol verified DCI=3" "$OUT/$name.log" ||
-                ! grep -aqF "root port 5 mouse boot protocol verified DCI=3" "$OUT/$name.log" ||
-                [[ $(grep -acF "boot protocol verified" "$OUT/$name.log") != 2 ]]; then
+            keyboard_status="boot protocol verified"
+            mouse_status="verified"
+            activated=2
+            if [[ "$name" = xhci-driver-wrap ]]; then
+                keyboard_status="endpoint disabled"
+                if ! grep -aqF "root port 3 keyboard endpoint disabled DCI=3 context_entries=1" "$OUT/$name.log"; then
+                    verdict="FAIL (EP0 context entry missing after endpoint drop)"
+                fi
+                activated=1
+                mouse_status="unverified (GET_PROTOCOL stalled)"
+                if ! grep -aqF 'EP0 recovered from IN request STALL' "$OUT/$name.log"; then
+                    verdict="FAIL (EP0 IN request STALL recovery missing)"
+                fi
+            fi
+            if ! grep -aqF "root port 3 keyboard $keyboard_status DCI=3" "$OUT/$name.log" ||
+                ! grep -aqF "root port 5 mouse boot protocol $mouse_status DCI=3" "$OUT/$name.log" ||
+                [[ $(grep -acE 'boot protocol (verified|unverified)' "$OUT/$name.log") != "$activated" ]]; then
                 verdict="FAIL (HID activation missing or unexpected)"
             fi
             for port in 2 3 5; do
