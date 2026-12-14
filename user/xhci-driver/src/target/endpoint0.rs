@@ -4,7 +4,11 @@ use super::{
     DCBAA, Event, EventRegisters, PAGE, Rings, RootPorts, SUCCESS, TRB_SIZE, deadline, dma_read,
     dma_write, dma_write_pair, report,
 };
-use crate::descriptor::{DEVICE_DESCRIPTOR_SIZE, device_ids, ep0_max_packet};
+use crate::descriptor::{
+    CONFIG_HEADER_SIZE, DEVICE_DESCRIPTOR_SIZE, MAX_CONFIG_SIZE, configuration,
+    configuration_length, device_ids, ep0_max_packet, short_packet_length,
+};
+use crate::layout::{Cursor, TRANSFER_ENTRIES, TRANSFER_SLOTS};
 use crate::ports::PortState;
 use core::sync::atomic::{Ordering, fence};
 
@@ -14,8 +18,9 @@ const INPUT: u64 = 0;
 const OUTPUT: u64 = PAGE;
 const TRANSFER_RING: u64 = 2304;
 const DATA: u64 = 2560;
-const _: () = assert!(33 * 64 <= TRANSFER_RING && TRANSFER_RING + 6 * TRB_SIZE <= DATA);
-const _: () = assert!(DATA + DEVICE_DESCRIPTOR_SIZE as u64 <= OUTPUT && 32 * 64 <= PAGE);
+const _: () =
+    assert!(33 * 64 <= TRANSFER_RING && TRANSFER_RING + TRANSFER_ENTRIES * TRB_SIZE <= DATA);
+const _: () = assert!(DATA + MAX_CONFIG_SIZE as u64 <= OUTPUT && 32 * 64 <= PAGE);
 
 const ENABLE_SLOT: u32 = 9;
 const DISABLE_SLOT: u32 = 10;
@@ -29,13 +34,17 @@ const IOC: u32 = 1 << 5;
 const IDT: u32 = 1 << 6;
 const ISP: u32 = 1 << 2;
 const IN: u32 = 1 << 16;
+const SHORT_PACKET: u32 = 13;
+const CHAIN: u32 = 1 << 4;
+const DEVICE_DESCRIPTOR: u8 = 1;
+const CONFIG_DESCRIPTOR: u8 = 2;
 const EP0: u32 = 1;
 
 pub(super) fn is_retiring_transfer(event: &Event, first: u64) -> bool {
     event.kind == TRANSFER_EVENT
         && event.slot == 1
         && event.endpoint == EP0
-        && (first..first + 6 * TRB_SIZE).contains(&event.pointer)
+        && (first..first + TRANSFER_SLOTS * TRB_SIZE).contains(&event.pointer)
         && event.pointer.is_multiple_of(TRB_SIZE)
 }
 
@@ -107,7 +116,19 @@ impl Endpoint0 {
             {
                 return Err("address completion for wrong slot");
             }
-            let prefix = self.read_descriptor(io, rings, ports, 0, 8)?;
+            let mut transfer = Cursor::new();
+            let mut prefix = [0; 8];
+            if self.read_descriptor(
+                io,
+                rings,
+                ports,
+                &mut transfer,
+                DEVICE_DESCRIPTOR,
+                &mut prefix,
+            )? != prefix.len()
+            {
+                return Err("short device descriptor header");
+            }
             if prefix[0] != DEVICE_DESCRIPTOR_SIZE as u8 || prefix[1] != 1 {
                 return Err("invalid device descriptor header");
             }
@@ -128,13 +149,62 @@ impl Endpoint0 {
                     return Err("evaluate completion for wrong slot");
                 }
             }
-            let descriptor = self.read_descriptor(io, rings, ports, 1, DEVICE_DESCRIPTOR_SIZE)?;
-            if descriptor[..8] != prefix[..8] {
+            // Request a larger buffer than the fixed-length descriptor.
+            // The data TRB will report a short packet before status completes.
+            let mut descriptor = [0; 64];
+            let actual = self.read_descriptor(
+                io,
+                rings,
+                ports,
+                &mut transfer,
+                DEVICE_DESCRIPTOR,
+                &mut descriptor,
+            )?;
+            let descriptor: &[u8; DEVICE_DESCRIPTOR_SIZE] = descriptor[..actual]
+                .try_into()
+                .map_err(|_| "wrong device descriptor length")?;
+            if descriptor[..8] != prefix {
                 return Err("device descriptor changed between reads");
             }
-            let (vid, pid) = device_ids(&descriptor).ok_or("invalid device descriptor")?;
+            let (vid, pid) = device_ids(descriptor).ok_or("invalid device descriptor")?;
             report(format_args!(
                 "xhci-driver: root port {port} device descriptor vid={vid:04x} pid={pid:04x}\n"
+            ));
+            let mut header = [0; CONFIG_HEADER_SIZE];
+            if self.read_descriptor(
+                io,
+                rings,
+                ports,
+                &mut transfer,
+                CONFIG_DESCRIPTOR,
+                &mut header,
+            )? != header.len()
+            {
+                return Err("short configuration descriptor header");
+            }
+            let total =
+                configuration_length(&header).ok_or("invalid configuration wTotalLength")?;
+            let mut configuration_bytes = [0; MAX_CONFIG_SIZE];
+            let actual = self.read_descriptor(
+                io,
+                rings,
+                ports,
+                &mut transfer,
+                CONFIG_DESCRIPTOR,
+                &mut configuration_bytes[..total],
+            )?;
+            if actual != total || configuration_bytes[..CONFIG_HEADER_SIZE] != header {
+                return Err("configuration descriptor length or header changed");
+            }
+            let config = configuration(&configuration_bytes[..actual])
+                .ok_or("malformed configuration descriptor")?;
+            report(format_args!(
+                "xhci-driver: root port {port} configuration value={} bytes={actual}\n",
+                config.value,
+            ));
+            report(format_args!(
+                "xhci-driver: root port {port} boot HID keyboards={} mice={}\n",
+                config.keyboards, config.mice,
             ));
             Ok(())
         })();
@@ -162,37 +232,68 @@ impl Endpoint0 {
         Ok(())
     }
 
+    /// Publish one control read TD. The Setup TRB's cycle is committed last,
+    /// so the controller cannot fetch a partially written TD across the link.
+    fn enqueue_read(&self, cursor: &mut Cursor, kind: u8, length: usize) -> (u64, u64) {
+        let mut addresses = [0; 3];
+        let mut setup_control = 0;
+        let request = ((length as u64) << 48) | (u64::from(kind) << 24) | 0x0680;
+        let stages = [
+            (request, 8, (SETUP_STAGE << 10) | IDT | (3 << 16)),
+            (
+                self.dma + DATA,
+                length as u32,
+                (DATA_STAGE << 10) | IN | ISP,
+            ),
+            (0, 0, (STATUS_STAGE << 10) | IOC),
+        ];
+        for (index, (parameter, status, flags)) in stages.into_iter().enumerate() {
+            let offset = TRANSFER_RING + cursor.index * TRB_SIZE;
+            addresses[index] = offset;
+            let control = flags | cursor.cycle;
+            dma_write_pair(DMA_OFFSET + offset, parameter);
+            dma_write(DMA_OFFSET + offset + 8, status);
+            if index == 0 {
+                setup_control = control;
+            } else {
+                dma_write(DMA_OFFSET + offset + 12, control);
+            }
+
+            if cursor.index + 1 == TRANSFER_SLOTS {
+                let link = DMA_OFFSET + TRANSFER_RING + TRANSFER_SLOTS * TRB_SIZE;
+                let chain = if index < 2 { CHAIN } else { 0 };
+                dma_write_pair(link, self.dma + TRANSFER_RING);
+                dma_write(link + 8, 0);
+                dma_write(
+                    link + 12,
+                    (super::LINK << 10) | super::TOGGLE_CYCLE | chain | cursor.cycle,
+                );
+            }
+            cursor.advance(TRANSFER_SLOTS);
+        }
+        fence(Ordering::Release);
+        dma_write(DMA_OFFSET + addresses[0] + 12, setup_control);
+        fence(Ordering::SeqCst);
+        (self.dma + addresses[1], self.dma + addresses[2])
+    }
+
     fn read_descriptor(
         &self,
         io: &EventRegisters<'_>,
         rings: &mut Rings,
         ports: &mut RootPorts,
-        transfer: u64,
-        length: usize,
-    ) -> Result<[u8; DEVICE_DESCRIPTOR_SIZE], &'static str> {
-        let setup = TRANSFER_RING + transfer * 3 * TRB_SIZE;
-        let data = setup + TRB_SIZE;
-        let status = data + TRB_SIZE;
-        let buffer = self.dma + DATA;
-        for offset in (DATA..DATA + DEVICE_DESCRIPTOR_SIZE as u64).step_by(4) {
-            dma_write(DMA_OFFSET + offset, 0);
+        cursor: &mut Cursor,
+        kind: u8,
+        descriptor: &mut [u8],
+    ) -> Result<usize, &'static str> {
+        let length = descriptor.len();
+        if length == 0 || length > MAX_CONFIG_SIZE {
+            return Err("invalid EP0 request length");
         }
-        dma_write_pair(DMA_OFFSET + data, buffer);
-        dma_write(DMA_OFFSET + data + 8, length as u32);
-        dma_write(DMA_OFFSET + data + 12, (DATA_STAGE << 10) | IN | ISP | 1);
-        dma_write(DMA_OFFSET + status + 8, 0);
-        dma_write(DMA_OFFSET + status + 12, (STATUS_STAGE << 10) | IOC | 1);
-        // Publish setup last after the rest of the TD has been initialized.
-        dma_write_pair(DMA_OFFSET + setup, ((length as u64) << 48) | 0x0100_0680);
-        dma_write(DMA_OFFSET + setup + 8, 8);
-        fence(Ordering::Release);
-        dma_write(
-            DMA_OFFSET + setup + 12,
-            (SETUP_STAGE << 10) | IDT | (3 << 16) | 1,
-        );
-        fence(Ordering::SeqCst);
+        let (data, status) = self.enqueue_read(cursor, kind, length);
         io.regs.write(self.doorbell + 4, EP0); // Slot 1, endpoint zero.
 
+        let mut short = None;
         let end = deadline()?;
         while libtoren::clock_get().map_err(|_| "clock")? < end {
             let Some(event) = rings.next_event(io, end)? else {
@@ -202,23 +303,28 @@ impl Endpoint0 {
                 ports.advance(io.regs, event.port()?, true)?;
                 continue;
             }
-            if event.slot != 1
-                || event.endpoint != EP0
-                || event.code != SUCCESS
-                || event.pointer != self.dma + status
-            {
-                report(format_args!(
-                    "xhci-driver: EP0 transfer failed: slot={} endpoint={} code={} pointer={:#x}\n",
-                    event.slot, event.endpoint, event.code, event.pointer
-                ));
-                return Err("EP0 transfer failed");
+            if event.slot == 1 && event.endpoint == EP0 {
+                if event.pointer == data && event.code == SHORT_PACKET && short.is_none() {
+                    short = Some(
+                        short_packet_length(length, event.residual)
+                            .ok_or("invalid EP0 residual length")?,
+                    );
+                    continue;
+                }
+                if event.pointer == status && event.code == SUCCESS && event.residual == 0 {
+                    let actual = short.unwrap_or(length);
+                    for (index, chunk) in descriptor[..actual].chunks_mut(4).enumerate() {
+                        let word = dma_read(DMA_OFFSET + DATA + index as u64 * 4).to_le_bytes();
+                        chunk.copy_from_slice(&word[..chunk.len()]);
+                    }
+                    return Ok(actual);
+                }
             }
-            let mut descriptor = [0; DEVICE_DESCRIPTOR_SIZE];
-            for (index, chunk) in descriptor[..length].chunks_mut(4).enumerate() {
-                let word = dma_read(DMA_OFFSET + DATA + index as u64 * 4).to_le_bytes();
-                chunk.copy_from_slice(&word[..chunk.len()]);
-            }
-            return Ok(descriptor);
+            report(format_args!(
+                "xhci-driver: EP0 transfer failed: slot={} endpoint={} code={} residual={} pointer={:#x}\n",
+                event.slot, event.endpoint, event.code, event.residual, event.pointer,
+            ));
+            return Err("EP0 transfer failed");
         }
         Err("EP0 transfer timed out")
     }
