@@ -12,6 +12,43 @@ const HOST_CONTROLLER_RESET: u32 = 1 << 1;
 const INTERRUPT_ENABLES: u32 = (1 << 2) | (1 << 3);
 const HALTED: u32 = 1;
 const TIMEOUT_NS: u64 = 1_000_000_000;
+const USB2_ROUTE: u64 = 0xd0;
+const USB2_ROUTE_MASK: u64 = 0xd4;
+const USB3_ENABLE: u64 = 0xd8;
+const USB3_ENABLE_MASK: u64 = 0xdc;
+
+pub(super) fn intel_shared_ports(vendor: u16, product: u16, subsystem: u32) -> bool {
+    const INTEL: u16 = 0x8086;
+    const SONY_VAIO_T: u32 = 0x90a8_104d;
+    vendor == INTEL && matches!(product, 0x1e31 | 0x8c31 | 0x9c31) && subsystem != SONY_VAIO_T
+}
+
+/// Enable switchable SuperSpeed terminations before routing USB 2 ports.
+pub(super) fn route_intel_ports(mut config: impl FnMut(u64, Option<u32>) -> u32) -> bool {
+    let usb3_mask = config(USB3_ENABLE_MASK, None);
+    let usb2_mask = config(USB2_ROUTE_MASK, None);
+    if usb3_mask == u32::MAX || usb2_mask == u32::MAX {
+        return false;
+    }
+
+    for (register, mask) in [(USB3_ENABLE, usb3_mask), (USB2_ROUTE, usb2_mask)] {
+        if mask == 0 {
+            continue;
+        }
+        let current = config(register, None);
+        if current == u32::MAX {
+            return false;
+        }
+        if current & mask != mask {
+            let applied = config(register, Some(current | mask));
+            if applied == u32::MAX || applied & mask != mask {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -262,7 +299,40 @@ fn test_stop() -> bool {
 }
 
 #[cfg(feature = "selftest")]
+fn test_intel_port_routing() -> bool {
+    let mut calls = 0;
+    let routed = route_intel_ports(|register, value| {
+        calls += 1;
+        match (calls, register, value) {
+            (1, USB3_ENABLE_MASK, None) => 0b0101,
+            (2, USB2_ROUTE_MASK, None) => 0b1010,
+            (3, USB3_ENABLE, None) => 0b1000,
+            (4, USB3_ENABLE, Some(0b1101)) => 0b1101,
+            (5, USB2_ROUTE, None) => 0b0001,
+            (6, USB2_ROUTE, Some(0b1011)) => 0b1011,
+            _ => u32::MAX,
+        }
+    });
+    let mut wrote_usb2 = false;
+    let rejected = !route_intel_ports(|register, value| {
+        wrote_usb2 |= register == USB2_ROUTE && value.is_some();
+        match register {
+            USB3_ENABLE_MASK | USB2_ROUTE_MASK => 1,
+            _ => 0,
+        }
+    });
+    routed && calls == 6 && rejected && !wrote_usb2
+        && intel_shared_ports(0x8086, 0x1e31, 0)
+        && intel_shared_ports(0x8086, 0x8c31, 0)
+        && intel_shared_ports(0x8086, 0x9c31, 0)
+        && !intel_shared_ports(0x8086, 0x1e31, 0x90a8_104d)
+        && !intel_shared_ports(0x8086, 0x9d2f, 0)
+        && !intel_shared_ports(0x1033, 0x1e31, 0)
+}
+
+#[cfg(feature = "selftest")]
 pub(super) fn test() -> bool {
+    if !test_intel_port_routing() { return false; }
     use core::cell::Cell;
     let run = |bios_releases, halt, ready_after, size| {
         let regs = Cell::new((BIOS_OWNED | 1, LEGACY_ENABLES | LEGACY_EVENTS | LEGACY_RSVDP, RUN | INTERRUPT_ENABLES));

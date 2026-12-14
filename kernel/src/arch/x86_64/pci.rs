@@ -947,6 +947,36 @@ fn prepare_coherent_dma(config: u64) -> Result<(), ClaimError> {
     Ok(())
 }
 
+fn route_shared_xhci_ports(function: &Function) -> Result<(), ClaimError> {
+    const EHCI_CLASS: u32 = 0x0c0320;
+    let config = function.config;
+    if !super::pci_xhci::intel_shared_ports(function.vendor, function.product, read_ecam(config, 0x2c))
+        || !FUNCTIONS.lock().iter().any(|companion| {
+            companion.segment == function.segment && companion.class == EHCI_CLASS
+                && companion.vendor == function.vendor
+        })
+    {
+        return Ok(());
+    }
+
+    let routed = with_pci_alias(config, AliasAccess::Immediate, || {
+        super::pci_xhci::route_intel_ports(|offset, value| {
+            if let Some(value) = value {
+                probe_config_dword(offset as usize, value);
+            }
+            read_ecam(config, offset)
+        })
+    })?;
+    if !routed {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} Intel USB port routing could not be verified",
+            function.segment, function.bus, function.device, function.function
+        );
+        return Err(ClaimError::Handoff);
+    }
+    Ok(())
+}
+
 fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     xhci_registers(function, AliasAccess::Immediate, XhciWrite::ReadBack, |size, access| {
         super::pci_xhci::handoff(
@@ -973,7 +1003,8 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
             super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
         })?;
     }
-    prepare_coherent_dma(function.config)
+    prepare_coherent_dma(function.config)?;
+    route_shared_xhci_ports(function)
 }
 
 fn disable_bus_master(config: u64, access: AliasAccess) -> Result<(), ClaimError> {

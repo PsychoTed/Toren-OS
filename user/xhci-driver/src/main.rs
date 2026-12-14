@@ -7,12 +7,15 @@ fn main() {}
 
 #[cfg(any(test, target_os = "none"))]
 mod layout;
+#[cfg(any(test, target_os = "none"))]
+mod ports;
 
 #[cfg(target_os = "none")]
 mod target {
     use crate::layout::{
         COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, scratchpads_fit,
     };
+    use crate::ports::{MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, power_write, protocols};
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use libtoren::startup::Startup;
@@ -46,6 +49,7 @@ mod target {
     const PORT_REGISTERS: u64 = 0x400;
     const PORT_STRIDE: u64 = 0x10;
     const PORT_CONNECTED: u32 = 1;
+    const POWER_SETTLE_NS: u64 = 20_000_000;
     const RUN: u32 = 1;
     const INTERRUPT_ENABLE: u32 = 1 << 2;
     const HALTED: u32 = 1;
@@ -212,7 +216,9 @@ mod target {
         regs.map_register(0)?;
         let op = u64::from(regs.read(0) & 0xff);
         let structural = regs.read(4);
-        let ports = RootPorts::new(op, u64::from(structural >> 24));
+        let port_count = (structural >> 24) as usize;
+        let hccparams1 = regs.read(0x10);
+        let mut ports = RootPorts::new(op, port_count);
         let doorbell = u64::from(regs.read(0x14) & !3);
         let runtime = u64::from(regs.read(0x18) & !31);
         let intr = runtime + 0x20;
@@ -229,6 +235,24 @@ mod target {
         for offset in [op + CONFIG, doorbell, intr + IMAN, intr + ERDP + 4] {
             regs.map_register(offset)?;
         }
+        ports.major = protocols(u64::from(hccparams1 >> 16) * 4, port_count, |offset| {
+            // Read only capability space, including capabilities placed
+            // after the operational and runtime register blocks.
+            if offset < 0x20
+                || (op..op + CONFIG + 4).contains(&offset)
+                || ports.overlaps(offset, offset + 4)
+                || (runtime..intr + ERDP + 8).contains(&offset)
+                || (doorbell..doorbell + 4).contains(&offset)
+            {
+                return Err("extended capability overlaps controller registers");
+            }
+            regs.map_register(offset)?;
+            let value = regs.read(offset);
+            if value == u32::MAX {
+                return Err("extended capability read failed");
+            }
+            Ok(value)
+        })?;
         ports.map(&mut regs)?;
         if structural & 0xff == 0
             || regs.read(op + PAGESIZE) & 1 == 0
@@ -275,6 +299,7 @@ mod target {
             if !rings.command.wrapped || !rings.event.wrapped {
                 return Err("ring wrap was not observed");
             }
+            ports.power_up(&regs, hccparams1)?;
             ports.discover(&regs)
         })();
 
@@ -302,13 +327,15 @@ mod target {
     struct RootPorts {
         start: u64,
         count: u64,
+        major: [u8; MAX_PORTS],
     }
 
     impl RootPorts {
-        fn new(op: u64, count: u64) -> Self {
+        fn new(op: u64, count: usize) -> Self {
             Self {
                 start: op + PORT_REGISTERS,
-                count,
+                count: count as u64,
+                major: [0; MAX_PORTS],
             }
         }
 
@@ -327,6 +354,43 @@ mod target {
             Ok(())
         }
 
+        fn power_up(&self, regs: &Registers, hccparams1: u32) -> Result<(), &'static str> {
+            if hccparams1 & PORT_POWER_CONTROL == 0 {
+                return Ok(());
+            }
+
+            let mut changed = false;
+            for (_, offset) in self.addresses() {
+                let status = regs.read(offset);
+                if status == u32::MAX {
+                    return Err("root port status unavailable");
+                }
+                if let Some(value) = power_write(hccparams1, status) {
+                    regs.write(offset, value);
+                    // Flush the posted write before starting the settle delay.
+                    let _ = regs.read(offset);
+                    changed = true;
+                }
+            }
+            if changed {
+                let end = clock_get()
+                    .map_err(|_| "clock")?
+                    .saturating_add(POWER_SETTLE_NS);
+                while clock_get().map_err(|_| "clock")? < end {
+                    yield_now().map_err(|_| "port power wait yield")?;
+                }
+                for (_, offset) in self.addresses() {
+                    let status = regs.read(offset);
+                    if status == u32::MAX || status & PORT_POWER == 0 {
+                        return Err("could not enable root port power");
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        // This probe takes a snapshot. Debouncing and later arrivals will
+        // use Port Status Change events in the persistent driver.
         fn discover(&self, regs: &Registers) -> Result<(), &'static str> {
             for (port, offset) in self.addresses() {
                 let status = regs.read(offset);
@@ -335,8 +399,9 @@ mod target {
                 }
                 if status & PORT_CONNECTED != 0 {
                     let speed = (status >> 10) & 0x0f;
+                    let major = self.major[port as usize - 1];
                     report(format_args!(
-                        "xhci-driver: root port {port} connected speed_id={speed}\n"
+                        "xhci-driver: root port {port} connected usb_major={major} speed_id={speed}\n"
                     ));
                 }
             }
