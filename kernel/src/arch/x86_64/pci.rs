@@ -23,6 +23,7 @@ const XHCI_CLASS: u32 = 0x0c0330;
 const XHCI_RETIRE_TIMEOUT_NS: u64 = 20_000_000;
 const RETIRE_ALIAS_TIMEOUT_NS: u64 = 100_000_000;
 const HOST_BRIDGE: u32 = 0x0600;
+const ISA_BRIDGE: u32 = 0x0601;
 const PCI_BRIDGE: u32 = 0x0604;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -485,6 +486,7 @@ pub(crate) enum ProbeError {
     InvalidBarSize { slot: usize, base: u64, mask: u64 },
     InvalidRom { original: u32, mask: u32 },
     UnsizedHeader(u8),
+    BridgeRequiresContinuousDecode,
     AliasUnavailable,
     RestoreCommand,
     RestoreBar(usize),
@@ -695,10 +697,7 @@ fn read_ecam(config: u64, offset: u64) -> u32 {
     unsafe { u32::from_le(core::ptr::without_provenance::<u32>(address as usize).read_volatile()) }
 }
 
-fn probe_layout(class: u32, header: u8) -> Option<(usize, usize)> {
-    if class >> 8 == HOST_BRIDGE {
-        return None;
-    }
+fn bar_layout(header: u8) -> Option<(usize, usize)> {
     match header & 0x7f {
         0 => Some((6, 0x30)),
         1 => Some((2, 0x38)),
@@ -706,20 +705,34 @@ fn probe_layout(class: u32, header: u8) -> Option<(usize, usize)> {
     }
 }
 
+fn probe_layout(class: u32, header: u8) -> Option<(usize, usize)> {
+    // Chipset and LPC functions can service firmware accesses during SMI.
+    // Leave their Command and BAR registers untouched.
+    if matches!(class >> 8, HOST_BRIDGE | ISA_BRIDGE) {
+        return None;
+    }
+    bar_layout(header)
+}
+
+/// This check covers conventional PCI BARs and the ROM only. Platform
+/// reservations and PCI bridge forwarding are checked independently.
+fn no_programmed_bars(header: u8, mut read: impl FnMut(usize) -> u32) -> bool {
+    let Some((slots, rom)) = bar_layout(header) else { return false };
+    (0..slots).all(|slot| read(0x10 + 4 * slot) == 0) && read(rom) & 1 == 0
+}
+
 fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
     let header = (read_ecam(function.config, 0x0c) >> 16) as u8;
+    if no_programmed_bars(header, |offset| read_ecam(function.config, offset as u64)) {
+        function.inventory_complete = true;
+        return Ok(());
+    }
     let Some((slots, rom_offset)) = probe_layout(function.class, header) else {
-        // Host bridges may require continuous decode. A host bridge with
-        // no programmed BARs needs no sizing. If it advertises resources
-        // of its own, keep them unknown and deny ambiguous device access.
-        if function.class >> 8 == HOST_BRIDGE && header & 0x7f == 0 {
-            function.inventory_complete = (0x10..=0x24).step_by(4)
-                .all(|reg| read_ecam(function.config, reg) == 0)
-                && read_ecam(function.config, 0x30) & 1 == 0;
-        }
-        if !function.inventory_complete {
-            function.inventory_error = Some(ProbeError::UnsizedHeader(header));
-        }
+        function.inventory_error = Some(if matches!(function.class >> 8, HOST_BRIDGE | ISA_BRIDGE) {
+            ProbeError::BridgeRequiresContinuousDecode
+        } else {
+            ProbeError::UnsizedHeader(header)
+        });
         return Ok(());
     };
     let bar = |slot, write| {
@@ -2361,6 +2374,17 @@ fn test_bridge_windows() -> bool {
     };
     probe_layout(0x060000, 0).is_none()
         && probe_layout(0x060001, 0).is_none()
+        && probe_layout(0x060100, 0).is_none()
+        && probe_layout(0x060100, 1).is_none()
+        && no_programmed_bars(0x80, |_| 0)
+        && no_programmed_bars(1, |offset| match offset {
+            0x10 | 0x14 | 0x38 => 0,
+            _ => panic!("read-only inventory touched a bridge routing register"),
+        })
+        && !no_programmed_bars(0, |offset| u32::from(offset == 0x14))
+        && !no_programmed_bars(0, |offset| u32::from(offset == 0x30))
+        && !no_programmed_bars(2, |_| 0)
+        && !no_programmed_bars(0, |_| u32::MAX)
         && probe_layout(0x060400, 1) == Some((2, 0x38))
         && forwards(2, 0x8000_8000, 0, mmio)
         && !forwards(0, 0x8000_8000, 0, mmio)
