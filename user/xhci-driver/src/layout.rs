@@ -22,11 +22,16 @@ pub fn scratchpad_chunk(remaining: u32) -> u32 {
 pub struct Cursor {
     pub index: u64,
     pub cycle: u32,
+    pub wrapped: bool,
 }
 
 impl Cursor {
     pub const fn new() -> Self {
-        Self { index: 0, cycle: 1 }
+        Self {
+            index: 0,
+            cycle: 1,
+            wrapped: false,
+        }
     }
 
     pub fn advance(&mut self, entries: u64) {
@@ -34,6 +39,7 @@ impl Cursor {
         if self.index == entries {
             self.index = 0;
             self.cycle ^= 1;
+            self.wrapped = true;
         }
     }
 }
@@ -63,6 +69,7 @@ mod tests {
             for step in 0..=entries * 3 {
                 assert_eq!(cursor.index, step % entries);
                 assert_eq!(cursor.cycle, 1 ^ ((step / entries) % 2) as u32);
+                assert_eq!(cursor.wrapped, step >= entries);
                 cursor.advance(entries);
             }
         }
