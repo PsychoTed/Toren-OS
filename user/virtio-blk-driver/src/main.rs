@@ -7,6 +7,10 @@
 //! addresses the kernel returned. One request is in flight at a time and
 //! completion is polled: the kernel routes single-message MSI only, and
 //! virtio-pci interrupts are MSI-X (DOS-168).
+//!
+//! Modes (the startup arguments): `serve` serves the disk to one client over
+//! the block service endpoint `block` (protocol 4, `../block-protocol.rs`);
+//! `selftest` and `selftest-abort` are the QEMU driver tests.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -17,6 +21,14 @@ fn main() {}
 mod layout;
 
 #[cfg(target_os = "none")]
+#[path = "../../block-protocol.rs"]
+#[allow(dead_code)] // shared with the client
+mod protocol;
+
+#[cfg(target_os = "none")]
+mod serve;
+
+#[cfg(target_os = "none")]
 mod target {
     use crate::layout::{
         self, AVAIL, DATA, DESCRIPTORS, DMA_PAGES, HEADER, MAX_SECTORS, PAGE, QUEUE_SIZE, Region,
@@ -25,7 +37,7 @@ mod target {
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use libtoren::startup::Startup;
-    use libtoren::{Handle, clock_get, debug_write, yield_now};
+    use libtoren::{Endpoint, Handle, clock_get, debug_write, yield_now};
 
     libtoren::entry!(run);
 
@@ -198,7 +210,7 @@ mod target {
         unsafe { dma_ptr::<T>(offset).read_volatile() }
     }
 
-    struct Disk {
+    pub(crate) struct Disk {
         common: Mmio,
         notify: Mmio,
         notify_offset: u64,
@@ -211,12 +223,89 @@ mod target {
     }
 
     impl Disk {
+        pub(crate) fn sectors(&self) -> u64 {
+            self.capacity
+        }
+
+        pub(crate) fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        pub(crate) fn can_flush(&self) -> bool {
+            self.features & layout::F_FLUSH != 0
+        }
+
+        /// Read `count` sectors from `sector` into raw memory at `to`, in
+        /// bounce-buffer-sized pieces. The memory is shared with the client,
+        /// so it is only accessed through raw pointers.
+        ///
+        /// # Safety
+        /// `to..to + count * SECTOR` must be mapped and writable.
+        pub(crate) unsafe fn read_raw(
+            &mut self,
+            sector: u64,
+            count: u64,
+            to: *mut u8,
+        ) -> Result<(), &'static str> {
+            let mut done = 0;
+            while done < count {
+                let part = (count - done).min(MAX_SECTORS);
+                let at = sector.checked_add(done).ok_or("request beyond disk end")?;
+                layout::check_request(self.capacity, at, part)?;
+                self.request(REQUEST_IN, at, part)?;
+                // SAFETY: the device finished with the bounce buffer; the
+                // caller guarantees the destination.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        dma_ptr::<u8>(DATA),
+                        to.add((done * SECTOR) as usize),
+                        (part * SECTOR) as usize,
+                    )
+                };
+                done += part;
+            }
+            Ok(())
+        }
+
+        /// Write `count` sectors from raw memory at `from` (see `read_raw`).
+        ///
+        /// # Safety
+        /// `from..from + count * SECTOR` must be mapped and readable.
+        pub(crate) unsafe fn write_raw(
+            &mut self,
+            sector: u64,
+            count: u64,
+            from: *const u8,
+        ) -> Result<(), &'static str> {
+            if self.read_only {
+                return Err("device is read-only");
+            }
+            let mut done = 0;
+            while done < count {
+                let part = (count - done).min(MAX_SECTORS);
+                let at = sector.checked_add(done).ok_or("request beyond disk end")?;
+                layout::check_request(self.capacity, at, part)?;
+                // SAFETY: the device owns no buffer between requests; the
+                // caller guarantees the source.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        from.add((done * SECTOR) as usize),
+                        dma_ptr::<u8>(DATA),
+                        (part * SECTOR) as usize,
+                    )
+                };
+                self.request(REQUEST_OUT, at, part)?;
+                done += part;
+            }
+            Ok(())
+        }
+
         fn status(&self) -> u8 {
             self.common.read8(DEVICE_STATUS)
         }
 
         /// Reset and wait for `device_status` to read 0 (virtio 1.2, 2.4).
-        fn reset(&self) -> Result<(), &'static str> {
+        pub(crate) fn reset(&self) -> Result<(), &'static str> {
             self.common.write8(DEVICE_STATUS, 0);
             let deadline = clock_get().map_err(|_| "clock")? + 100_000_000;
             while self.status() != 0 {
@@ -228,7 +317,7 @@ mod target {
             Ok(())
         }
 
-        fn fail(&self) {
+        pub(crate) fn fail(&self) {
             self.common.write8(DEVICE_STATUS, self.status() | FAILED);
         }
 
@@ -320,7 +409,7 @@ mod target {
             self.request(REQUEST_OUT, sector, count)
         }
 
-        fn flush(&mut self) -> Result<(), &'static str> {
+        pub(crate) fn flush(&mut self) -> Result<(), &'static str> {
             if self.features & layout::F_FLUSH == 0 {
                 return Ok(());
             }
@@ -340,9 +429,9 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| probe(device, start.args()))
+            .and_then(|device| probe(device, start.args(), start.capability("block")))
         {
-            Ok(Mode::Selftest) => 0,
+            Ok(Mode::Selftest | Mode::Serve) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(error) => {
                 report(format_args!("virtio-blk: FAIL {error}\n"));
@@ -359,14 +448,21 @@ mod target {
     enum Mode {
         Selftest,
         Abort,
+        Serve,
     }
 
     #[inline(never)]
-    fn probe(device: Handle, args: &str) -> Result<Mode, &'static str> {
+    fn probe(device: Handle, args: &str, block: Option<Handle>) -> Result<Mode, &'static str> {
         let mode = match args {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
-            _ => return Err("unknown mode (only the QEMU self-test modes exist yet)"),
+            "serve" => Mode::Serve,
+            _ => return Err("unknown mode"),
+        };
+        let block = match (mode, block) {
+            (Mode::Serve, None) => return Err("serve without a block endpoint"),
+            (Mode::Serve, Some(block)) => Some(Endpoint(block)),
+            _ => None,
         };
         let id = libtoren::pci_config_read(device, 0).map_err(|_| "PCI identity")?;
         if id != 0x1042_1af4 {
@@ -406,14 +502,19 @@ mod target {
             report(format_args!("virtio-blk: exiting with the device live\n"));
             return Ok(mode);
         }
-        let result = start(&mut disk, &mut bars, notify, config).and_then(|()| selftest(&mut disk));
+        let result = start(&mut disk, &mut bars, notify, config).and_then(|()| match block {
+            Some(endpoint) => crate::serve::serve(&mut disk, endpoint),
+            None => selftest(&mut disk),
+        });
         if result.is_err() {
             disk.fail();
         }
         // Leave the device stopped; the kernel resets it again on exit.
         let stopped = disk.reset();
         result.and(stopped)?;
-        report(format_args!("virtio-blk: device reset after test\n"));
+        if mode == Mode::Selftest {
+            report(format_args!("virtio-blk: device reset after test\n"));
+        }
         Ok(mode)
     }
 
@@ -543,7 +644,7 @@ mod target {
     }
 
     /// One console write per message.
-    fn report(args: fmt::Arguments<'_>) {
+    pub(crate) fn report(args: fmt::Arguments<'_>) {
         struct Line {
             bytes: [u8; 192],
             len: usize,

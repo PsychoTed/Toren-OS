@@ -79,8 +79,11 @@ never forms Rust references to the shared bytes.
 
 ## TFS file service
 
-`tfs-server` owns one TFS pool on an 8 MiB RAM device (about 4 MiB for file data) with the volume
-`home`. Its startup block holds the endpoint `tfs` with RECEIVE; the kernel starts it at boot and
+`tfs-server` owns one TFS pool with the volume `home`: on the virtio-blk disk when there is one it
+may use, otherwise on an 8 MiB RAM device (about 4 MiB for file data). Which disks it formats or
+mounts: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md), "Which disk the file service uses".
+Its startup block holds the endpoint `tfs` with RECEIVE, and `block` (SEND + GRANT to the disk
+driver's block service, protocol 4 in `block-protocol.rs`) when there is a disk; the kernel starts it at boot and
 keeps the only SEND capability, so the server never sees "no sender". It maps a 16 MiB heap at
 `0x2000_0000` and serves from a second thread on a 256 KiB stack at `0x3000_1000` (the startup
 stack is too small for TFS). `tfs-client` runs one command (`ls [--json] [path]`, `cat <path>`,
@@ -100,9 +103,9 @@ keeps no per-client state. Integers are little-endian.
 | 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal |
 
 A request that carries capabilities is malformed. Each changing request is one TFS transaction:
-committed on success; on any error the server mounts the RAM device again at the last commit.
-The directory-hash salt and pool UUIDs come from the clock: acceptable for a RAM volume only. A
-disk pool (0.6) must take them from the kernel's key source.
+committed on success; on any error the server drops the change in memory, and mounts the device
+again at the last commit if that fails too. The directory-hash salt and pool UUIDs come from
+RDRAND (where the CPU has it) mixed with the clock, not yet from a kernel key source (TFS-026, #284).
 
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml -p tfs-server
@@ -110,6 +113,6 @@ cargo test --locked --manifest-path user/Cargo.toml -p tfs-server
 
 ## virtio-blk driver
 
-`virtio-blk-driver` is the first storage driver (0.6 "Own disk"). It runs
-only in the QEMU test case `virtio-blk-driver` for now. Design, limits and
-the planned block service for `tfs-server`: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md).
+`virtio-blk-driver` is the first storage driver. At boot it serves the first virtio-blk disk to
+`tfs-server` (`serve` mode); the QEMU test case `virtio-blk-driver` runs its self-test modes.
+Design, limits and the block service: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md).

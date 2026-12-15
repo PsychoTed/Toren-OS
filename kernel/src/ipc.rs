@@ -110,6 +110,12 @@ impl Queue {
         Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0, bound: None }
     }
 
+    /// Whether a thread is blocked in `recv` on this endpoint: the server
+    /// is ready for its first call.
+    pub(crate) fn has_receiver(&self) -> bool {
+        self.waiting > 0
+    }
+
     fn push(&mut self, c: TryArc<Call>) -> Result<(), TryArc<Call>> {
         if self.len == QUEUE {
             return Err(c);

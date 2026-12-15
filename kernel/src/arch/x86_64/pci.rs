@@ -3041,6 +3041,13 @@ fn test_mmio_ecam_guard() -> bool {
         && bar(before, PAGE_SIZE).mmio_interval(0, PAGE_SIZE) == Ok(before..base)
 }
 
+/// The first modern virtio-blk function, for the file service's disk.
+pub fn first_virtio_block() -> Option<(u16, u8, u8, u8)> {
+    FUNCTIONS.lock().iter()
+        .find(|f| driver_class(f) == Some(DriverClass::VirtioBlock))
+        .map(|f| (f.segment, f.bus, f.device, f.function))
+}
+
 /// Default boot: one persistent USB host driver per xHCI controller, so a
 /// USB keyboard works where there is no PS/2 (and next to it). The driver
 /// keeps running, follows hotplug and feeds boot keyboard reports into the

@@ -161,7 +161,7 @@ extern "C" fn kmain2() -> ! {
     // The test cases start the file service themselves where they use it,
     // so it never counts in their idle RAM.
     match fs::start() {
-        Ok(()) => crate::println!("Boot: TFS volume 'home' in RAM, served by {}", fs::SERVER),
+        Ok(()) => crate::println!("Boot: file service started ({})", fs::SERVER),
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
     if has("gui-demo") {
