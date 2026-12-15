@@ -81,6 +81,9 @@ fn a_failed_call_never_becomes_partly_durable() {
                         match fs.commit() {
                             Err(FsError::Aborted) => {
                                 assert_ne!(which, 0, "a write aborted: {what}");
+                                // Dropped in memory, without a mount.
+                                fs.discard().unwrap();
+                                assert_eq!(scan(&mut fs), before, "discard: {what}");
                                 before.clone()
                             }
                             Ok(_) => {
@@ -146,6 +149,9 @@ fn a_call_failing_half_way_leaves_nothing() {
                     Err(FsError::Aborted) => {
                         assert!(![0, 7, 8].contains(&which), "a write aborted: {what}");
                         aborted += 1;
+                        fs.discard().unwrap();
+                        assert_eq!(scan(&mut fs), before, "discard: {what}");
+                        fs.commit().unwrap();
                         before.clone()
                     }
                     Ok(_) => {
@@ -282,6 +288,9 @@ fn pool_level_calls_failing_half_way_leave_nothing() {
                 Err(_) => match fs.commit() {
                     Err(FsError::Aborted) => {
                         n_failed += 1;
+                        fs.discard().unwrap();
+                        assert_eq!(all(&mut fs), before, "discard: {what}");
+                        fs.commit().unwrap();
                         before.clone()
                     }
                     Ok(_) => {

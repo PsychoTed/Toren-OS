@@ -141,6 +141,9 @@ pub struct Pool<D> {
     newest_mode: MountMode,
     mode: MountMode,
     failed: bool,
+    /// A superblock write failed: the disk may hold that transaction or not, so only a mount
+    /// can tell which state is durable ([`recover`](Self::recover) refuses).
+    unsure: bool,
 }
 
 impl<D: BlockDevice> Pool<D> {
@@ -206,6 +209,7 @@ impl<D: BlockDevice> Pool<D> {
             newest_mode: MountMode::ReadWrite,
             mode: MountMode::ReadWrite,
             failed: false,
+            unsure: false,
         };
         pool.commit(None)?;
         Ok(pool)
@@ -322,6 +326,7 @@ impl<D: BlockDevice> Pool<D> {
                 newest_mode: mode,
                 mode,
                 failed: false,
+                unsure: false,
             },
             report,
         ))
@@ -363,6 +368,7 @@ impl<D: BlockDevice> Pool<D> {
             }
             Err(e) => {
                 self.failed = true;
+                self.unsure = true;
                 Err(PoolError::Io(e))
             }
         }
@@ -425,6 +431,18 @@ impl<D: BlockDevice> Pool<D> {
     /// när trädets noder inte kunde skrivas. Inga fler skrivningar förrän ommontering.
     pub(crate) fn mark_failed(&mut self) {
         self.failed = true;
+    }
+
+    /// Allows writes again after a failure that happened before any superblock write: the
+    /// superblocks on disk still name the last commit, and nothing written since is reachable
+    /// from them. Refused with [`PoolError::Failed`] after a failed superblock write (mount
+    /// again then).
+    pub(crate) fn recover(&mut self) -> Result<(), PoolError> {
+        if self.unsure {
+            return Err(PoolError::Failed);
+        }
+        self.failed = false;
+        Ok(())
     }
 
     /// Numret som nästa bekräftade transaktion får.
