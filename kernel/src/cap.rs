@@ -98,7 +98,7 @@ pub enum Kind {
     Input = 4,
     #[cfg(target_arch = "x86_64")]
     PciDevice = 5,
-    KeySource = 6,
+    InputSource = 6,
 }
 
 impl Kind {
@@ -111,7 +111,7 @@ impl Kind {
             Kind::Input => "input",
             #[cfg(target_arch = "x86_64")]
             Kind::PciDevice => "pci-device",
-            Kind::KeySource => "key-source",
+            Kind::InputSource => "input-source",
         }
     }
 }
@@ -206,7 +206,7 @@ pub enum Object {
     Input(TryArc<crate::input::InputQueue>),
     #[cfg(target_arch = "x86_64")]
     PciDevice(TryArc<crate::arch::pci::Device>),
-    KeySource(TryArc<crate::input::KeySource>),
+    InputSource(TryArc<crate::input::InputSource>),
 }
 
 impl Object {
@@ -218,7 +218,7 @@ impl Object {
             Object::Input(_) => Kind::Input,
             #[cfg(target_arch = "x86_64")]
             Object::PciDevice(_) => Kind::PciDevice,
-            Object::KeySource(_) => Kind::KeySource,
+            Object::InputSource(_) => Kind::InputSource,
         }
     }
 
@@ -232,7 +232,7 @@ impl Object {
             Object::Input(q) => q.id,
             #[cfg(target_arch = "x86_64")]
             Object::PciDevice(d) => d.id(),
-            Object::KeySource(k) => k.id,
+            Object::InputSource(k) => k.id,
         }
     }
 }
@@ -374,7 +374,7 @@ impl Arena {
         match &node.object {
             Some(Object::Endpoint(e)) => e.holder_added(node.rights),
             Some(Object::Notification(n)) => n.holder_added(node.rights),
-            Some(Object::Memory(_) | Object::Input(_) | Object::KeySource(_)) | None => {}
+            Some(Object::Memory(_) | Object::Input(_) | Object::InputSource(_)) | None => {}
             #[cfg(target_arch = "x86_64")]
             Some(Object::PciDevice(_)) => {}
         }
@@ -477,7 +477,7 @@ impl Drop for Freed {
             Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
             Some(Object::Notification(n)) => n.holder_gone(self.rights),
             Some(Object::Memory(m)) => m.node_gone(MappingNode { node: self.node, generation: self.generation }),
-            Some(Object::Input(_) | Object::KeySource(_)) | None => {}
+            Some(Object::Input(_) | Object::InputSource(_)) | None => {}
             #[cfg(target_arch = "x86_64")]
             Some(Object::PciDevice(_)) => {}
         }
@@ -1200,7 +1200,7 @@ fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
-        Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::KeySource(_) => None,
+        Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::InputSource(_) => None,
         #[cfg(target_arch = "x86_64")]
         Object::PciDevice(_) => None,
     }

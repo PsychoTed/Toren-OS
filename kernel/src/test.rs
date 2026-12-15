@@ -668,7 +668,9 @@ pub(crate) fn line(args: fmt::Arguments) {
 /// The default-boot USB keyboard: start the persistent driver as a normal
 /// boot does, then read console keys the way the shell does until Enter.
 /// tests/xhci_input.py types "toren", Shift+a, holds k (key repeat),
-/// unplugs and plugs the keyboard back in, then types "ok" and Enter.
+/// unplugs and plugs the keyboard back in, then types "ok" and Enter. Then
+/// the test takes the screen, as the compositor would, and the script
+/// moves the USB mouse and clicks: pointer events reach the owner's queue.
 #[cfg(target_arch = "x86_64")]
 fn usb_keyboard_shell() -> bool {
     use crate::arch::Key;
@@ -702,6 +704,45 @@ fn usb_keyboard_shell() -> bool {
     // for a slow CI host.
     let pass = done && repeats >= 5;
     line(format_args!("usb_keyboard_shell {} typed={typed} held={repeats}", if pass { "pass" } else { "fail" }));
+    pass && usb_pointer()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn usb_pointer() -> bool {
+    use crate::input::{AXIS_X, AXIS_Y, BUTTON_LEFT, Event, KIND_BUTTON, KIND_MOVE};
+    let Ok(_claimed) = crate::display::claim() else {
+        line(format_args!("usb_pointer fail claim"));
+        return false;
+    };
+    // A pid no process has: the test thread itself reads the queue.
+    crate::display::bind(u64::MAX >> 1);
+    let Some(queue) = crate::display::input_owner() else { return false };
+    line(format_args!("usb_pointer ready"));
+    let deadline = crate::sched::deadline_after_ms(30_000);
+    let (mut x, mut y, mut pressed, mut released) = (0i64, 0i64, false, false);
+    let mut announced = false;
+    let mut events = [Event { kind: 0, code: 0, value: 0, time_ms: 0 }; 16];
+    while !(released && x > 0 && y > 0) && crate::time::ticks() < deadline {
+        let n = queue.read(&mut events);
+        for e in &events[..n] {
+            match (e.kind, e.code) {
+                (KIND_MOVE, AXIS_X) => x += i64::from(e.value),
+                (KIND_MOVE, AXIS_Y) => y += i64::from(e.value),
+                (KIND_BUTTON, BUTTON_LEFT) if e.value == 1 => pressed = true,
+                (KIND_BUTTON, BUTTON_LEFT) if pressed => released = true,
+                _ => {}
+            }
+        }
+        if !announced && x > 0 && y > 0 {
+            announced = true;
+            line(format_args!("usb_pointer moved"));
+        }
+        if n == 0 {
+            crate::sched::sleep_ms(1);
+        }
+    }
+    let pass = released && x > 0 && y > 0;
+    line(format_args!("usb_pointer {} x={x} y={y} pressed={pressed} released={released}", if pass { "pass" } else { "fail" }));
     pass
 }
 

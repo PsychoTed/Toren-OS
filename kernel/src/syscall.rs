@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 19;
+pub const ABI_MINOR: u64 = 20;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -63,6 +63,7 @@ pub const SYS_PCI_ENABLE_BUS_MASTER: u64 = 30;
 #[cfg(target_arch = "x86_64")]
 pub const SYS_PCI_IRQ_BIND: u64 = 31;
 pub const SYS_INPUT_PUSH: u64 = 32;
+pub const SYS_POINTER_PUSH: u64 = 33;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -126,6 +127,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         #[cfg(target_arch = "x86_64")]
         SYS_PCI_IRQ_BIND => pci_irq_bind(args),
         SYS_INPUT_PUSH => input_push(args[0], args[1], args[2]),
+        SYS_POINTER_PUSH => pointer_push(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -575,7 +577,7 @@ fn input_read(handle: u64, buf: u64, max: u64) -> (u64, u64) {
 /// `input_push(handle, keys, count)`: add `count` (1 to 32) whole keys,
 /// little-endian u16 each (bits 0-6 the set-1 code, bit 7 released, bit 8
 /// the `0xE0` prefix, other bits 0), to the keyboard input, as a keyboard
-/// would. Needs a `key-source` capability with `SEND`, which only the
+/// would. Needs a `input-source` capability with `SEND`, which only the
 /// kernel's own keyboard drivers get. All keys or none: `WOULD_BLOCK` when
 /// the queue lacks room. Value: 0.
 fn input_push(handle: u64, keys: u64, count: u64) -> (u64, u64) {
@@ -587,7 +589,7 @@ fn input_push(handle: u64, keys: u64, count: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let Ok(h) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
     match p.caps().object(h, rights::SEND) {
-        Ok(Object::KeySource(_)) => {}
+        Ok(Object::InputSource(_)) => {}
         Ok(_) => return (CAP_DENIED, 0),
         Err(e) => return (crate::ipc::cap_code(e), 0),
     }
@@ -603,6 +605,36 @@ fn input_push(handle: u64, keys: u64, count: u64) -> (u64, u64) {
         }
     }
     if push_keys(&entries[..count]) { (OK, 0) } else { (WOULD_BLOCK, 0) }
+}
+
+/// `pointer_push(handle, dx, dy, wheel, buttons)`: pointer motion (x
+/// right, y down) and wheel (positive up), each a sign-extended i32, then
+/// button changes: `buttons` bits 0-2 = which of left, right, middle
+/// changed, bits 8-10 = their new state (1 down), other bits 0. Needs SEND
+/// on an `input-source` capability. Goes only to the program that owns
+/// the screen (the console has no pointer); dropped when nobody does.
+/// Value: 0.
+fn pointer_push(args: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{Object, rights};
+    let axis = |v: u64| i32::try_from(v as i64).ok();
+    let (Some(dx), Some(dy), Some(wheel)) = (axis(args[1]), axis(args[2]), axis(args[3])) else {
+        return (INVALID_ARGUMENT, 0);
+    };
+    let buttons = args[4];
+    if buttons & !0x707 != 0 || args[5] != 0 {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let Ok(h) = handle_arg(args[0]) else { return (INVALID_HANDLE, 0) };
+    match p.caps().object(h, rights::SEND) {
+        Ok(Object::InputSource(_)) => {}
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(e) => return (crate::ipc::cap_code(e), 0),
+    }
+    if let Some(q) = crate::display::input_owner() {
+        q.feed_pointer(dx, dy, wheel, buttons as u8, (buttons >> 8) as u8);
+    }
+    (OK, 0)
 }
 
 /// `input_bind(handle, notify, bits)`: raise `bits` in notification

@@ -270,6 +270,32 @@ pub fn input_push(handle: Handle, keys: &[u16]) -> Result<(), Error> {
     .map(|_| ())
 }
 
+/// Pointer motion (x right, y down), wheel (positive up) and button changes
+/// (`changed` bits 0-2 left, right, middle; `down` their new state) for the
+/// screen owner (`input-source` capability, ABI 0.20).
+pub fn pointer_push(
+    handle: Handle,
+    dx: i32,
+    dy: i32,
+    wheel: i32,
+    changed: u8,
+    down: u8,
+) -> Result<(), Error> {
+    let buttons = u64::from(changed & 7) | (u64::from(down & changed & 7) << 8);
+    call(
+        33,
+        [
+            handle.raw().into(),
+            dx as i64 as u64,
+            dy as i64 as u64,
+            wheel as i64 as u64,
+            buttons,
+            0,
+        ],
+    )
+    .map(|_| ())
+}
+
 /// Read fixed-size input records into a batch without blocking.
 pub fn input_read(handle: Handle, events: &mut [[u8; 16]; 32]) -> Result<usize, Error> {
     let count = call(
