@@ -224,6 +224,7 @@ fn zero_damage_acks_a_state_only_configure() {
 
     // Zero damage for a size-changing configure is rejected: the app
     // must draw a frame at the new size.
+    client.clear();
     let serial2 = comp
         .send_configure(id, 1024, 768, WindowState::Normal)
         .expect("window");
