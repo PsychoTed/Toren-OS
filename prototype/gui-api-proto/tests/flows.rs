@@ -142,9 +142,9 @@ fn unanswered_close_then_second_close_reaches_the_prompt() {
 }
 
 #[test]
-fn wait_choice_dismisses_prompt_and_late_answer_is_ignored() {
-    // GUI-049: the prompt has a "wait" choice. Choosing it dismisses the
-    // prompt, withdraws the outstanding close, and keeps the window.
+fn wait_dismisses_prompt_and_keeps_the_serial_outstanding() {
+    // GUI-049 + GUI-051: "wait" only hides the prompt. The outstanding
+    // close request stays, so the app's later answer still lands.
     let mut comp = Compositor::new();
     let id = WindowId(1);
     comp.open_window(id, 640, 480);
@@ -161,17 +161,38 @@ fn wait_choice_dismisses_prompt_and_late_answer_is_ignored() {
     client2.sync(&mut comp);
     assert!(!comp.not_responding_prompt(id));
     assert!(comp.window(id).unwrap().alive);
-    assert_eq!(comp.window(id).unwrap().pending_close, None);
+    // The serial is kept, not withdrawn (GUI-051).
+    assert_eq!(comp.window(id).unwrap().pending_close, Some(serial));
     assert!(client2.events().is_empty());
 
-    // Confirming after dismissal is a no-op.
-    comp.confirm_not_responding(id);
-    assert!(comp.window(id).unwrap().alive);
-
-    // A late answer to the withdrawn serial is stale and ignored.
+    // The app finishes its unsaved-changes dialog and answers Close on
+    // the still-outstanding serial: that lands as a normal teardown.
     comp.send(id, ClientMessage::AnswerClose { serial, decision: CloseDecision::Close });
     comp.pump();
-    assert!(comp.window(id).unwrap().alive);
+    client2.sync(&mut comp);
+    assert_eq!(client2.events(), &[ClientEvent::SurfaceClosed]);
+    assert!(!comp.window(id).unwrap().alive);
+}
+
+#[test]
+fn second_close_after_wait_re_shows_the_prompt() {
+    // GUI-051: after "wait", a second user close shows the prompt again.
+    let mut comp = Compositor::new();
+    let id = WindowId(1);
+    comp.open_window(id, 640, 480);
+    comp.request_close(id);
+    let mut client = Client::new();
+    client.sync(&mut comp);
+
+    comp.request_close(id);
+    assert!(comp.not_responding_prompt(id));
+    comp.choose_wait(id);
+    assert!(!comp.not_responding_prompt(id));
+
+    comp.request_close(id);
+    client.sync(&mut comp);
+    assert!(client.events().is_empty());
+    assert!(comp.not_responding_prompt(id));
 }
 
 #[test]
@@ -325,9 +346,9 @@ fn zero_damage_acks_a_state_only_configure() {
     assert_eq!(comp.pending_configure(id), None);
     assert_eq!(comp.window(id).unwrap().state, WindowState::Maximized);
 
-    // GUI-050: zero damage with a stale serial is rejected, exactly like
-    // zero damage without any serial: a stale serial does not ack, so
-    // there is no matching configure to state-only-ack.
+    // GUI-050: zero damage with a stale serial is IGNORED, not rejected:
+    // a stale serial never acks, so the submit is a no-op with no ack
+    // and no state change, like every other stale-serial race.
     let serial2 = comp
         .send_configure(id, 640, 480, WindowState::Tiled)
         .expect("window");
@@ -343,11 +364,12 @@ fn zero_damage_acks_a_state_only_configure() {
     );
     comp.pump();
     client.sync(&mut comp);
-    assert_eq!(client.events(), &[ClientEvent::Rejected(Rejection::Malformed)]);
+    assert!(client.events().is_empty());
     assert_eq!(comp.pending_configure(id), Some(serial2));
     assert_eq!(comp.window(id).unwrap().state, WindowState::Maximized);
 
-    // Zero damage without any serial is rejected too.
+    // Zero damage with no serial at all is rejected (today's codec
+    // requires non-zero damage).
     comp.send(
         id,
         ClientMessage::Submit { frame: 3, buffer: 1, damage: None, configure_serial: None },
@@ -356,8 +378,8 @@ fn zero_damage_acks_a_state_only_configure() {
     client.sync(&mut comp);
     assert_eq!(client.events(), &[ClientEvent::Rejected(Rejection::Malformed)]);
 
-    // Zero damage for a size-changing configure is rejected: the app
-    // must draw a frame at the new size.
+    // Zero damage for a size-changing configure is rejected even with a
+    // matching serial: the app must draw a frame at the new size.
     let serial3 = comp
         .send_configure(id, 1024, 768, WindowState::Normal)
         .expect("window");
