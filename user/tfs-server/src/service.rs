@@ -95,10 +95,9 @@ impl Service {
         device_uuid.copy_from_slice(&seed[16..]);
         let mut volume_uuid = pool_uuid;
         volume_uuid[15] ^= 1;
-        let mut salt = [0; SALT_SIZE];
-        for (i, s) in salt.iter_mut().enumerate() {
-            *s = seed[i % seed.len()].rotate_left(i as u32 % 8) ^ i as u8;
-        }
+        // Derived from `seed` only (no fixed bytes): see `seed()` in main.rs for where it comes from.
+        let salt: [u8; SALT_SIZE] =
+            core::array::from_fn(|i| seed[i % seed.len()].rotate_left(i as u32 % 8) ^ i as u8);
         let mut fs = Fs::create(MemDevice::new(blocks), pool_uuid, device_uuid, false)?;
         fs.set_time(now_ns);
         let vol = fs.create_volume(VOLUME, volume_uuid, salt)?;
