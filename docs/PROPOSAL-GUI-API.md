@@ -25,9 +25,12 @@ verify is marked **(unverified)**.
 3. **Honor the surface contract by construction.** Double-buffered state,
    atomic commit, damage in buffer coordinates, explicit sync, backpressure
    with `WOULD_BLOCK` that names the wake condition (ADR-0019 §3, ADR-0020 §3).
-4. **Reuse what exists.** The wire protocol already implements most of the
-   frame loop; the API should need no new protocol opcodes for the first
-   version.
+4. **Reuse what exists, and specify the protocol extensions we need.** The
+   wire protocol already implements most of the frame loop. Two flows are not
+   covered by protocol 2/v3 and need new wire formats: the close request
+   (GUI-040, new opcodes, section 3) and the resize flow (GUI-041, `Configure`
+   extended with a serial and window state). Everything else reuses existing
+   opcodes unchanged.
 5. **Security model preserved.** No focus without user action, no injected
    input, decorations and trust border owned by the compositor, powerbox for
    file access (ADR-0019 §3, ADR-0024, ADR-0027).
@@ -119,8 +122,18 @@ use 0% CPU", ADR-0019 §3). `Demo::surface_event` and `Demo::draw_scheduled`
 are the reference scheduler and should be extracted into the toolkit core, not
 left in the demo (see Q1).
 
-**Proposal: add a richer input event enum at layer 3; keep lifecycle events
-as they are.**
+**Proposal:** layer 3 adds a richer input event enum plus two lifecycle
+events the current enum does not carry (review GUI-040, GUI-041):
+
+* `Event::Configure { size, state }` — the compositor decided new geometry.
+  The existing `Configure` wire message (op 3) is only reachable today as a
+  one-shot at connect; the toolkit turns it into an event so an app can react
+  to resizes, maximize/restore and state changes (section 2.3).
+* `Event::CloseRequested { serial }` — the user (or the system) asked to
+  close the window. The app may refuse or delay (e.g. unsaved-changes
+  dialog) and then answers with the same serial (section 2.3). Closing is a
+  request, not a command: the compositor owns the window, but silently
+  dropping unsaved work is not acceptable.
 
 ### 2.3 Layer 3: application API (the proposal)
 
@@ -137,13 +150,14 @@ Connection                    -- endpoint + generation tracking + reconnect
   .shutdown()
 
 Window
-  .config()        -> WindowConfig      -- width/height from Configure
-  .set_title(Message)                  -- compositor draws it (ADR-0024)
-  .request_close()                      -- request only; compositor decides
-  .request_activation(token)            -- one-time token per user action
-                                           (xdg-activation analogue)
-  .request_csd(mode)                    -- opt-in per ADR-0024 §5
-  .semantic_tree() -> SemanticTree      -- role/name/state per widget
+  .config()          -> WindowConfig        -- last known size/state
+  .set_title(title)                        -- bounded, pre-localized string
+                                               (not a message ID, see below)
+  .answer_close(serial, keep_open: bool)   -- reply to Event::CloseRequested
+  .request_activation(token)               -- one-time token per user action
+                                               (xdg-activation analogue)
+  .request_csd(mode)                       -- opt-in per ADR-0024 §5
+  .semantic_tree() -> SemanticTree         -- role/name/state per widget
 
 Surface (layer 1)  -- reachable from Window for custom drawing
 ```
@@ -151,7 +165,7 @@ Surface (layer 1)  -- reachable from Window for custom drawing
 Design decisions:
 
 * **Widgets: yes, but a small retained-mode core only.** Buttons, labels,
-  text fields, lists — each a `Widget` implementing `render(&Frame)`,
+  text fields, lists — each a `Widget` implementing `render(&mut Frame)`,
   `handle_input(Event)`, and `semantic_node()`. No CSS, no scriptable
   properties. Rationale: ADR-0019 §5 puts "layout, widgets, text and
   rendering in the program's own buffer" in the toolkit, and ADR-0020 §6
@@ -162,7 +176,48 @@ Design decisions:
   from the theme later.
 * **Text by message ID** (ADR-0006): the existing `Message`/`Locale` enum in
   `gui/src/ui.rs` is the pattern; the toolkit grows one message table, no
-  hardcoded strings.
+  hardcoded strings. **Exception: the window title.** The compositor draws it
+  (ADR-0024 §1) but cannot resolve the app's message IDs — message tables live
+  in each program's own address space, and message IDs are per-app numbers
+  with no cross-process registry. `set_title` therefore takes a **bounded,
+  already-localized string**: at most 128 bytes of UTF-8 (truncation at a
+  character boundary; longer titles are the app's problem, e.g. shortened by
+  the app itself). The compositor treats it as untrusted display text,
+  exactly like pixels: render, never interpret (review GUI-042).
+* **Close flow (GUI-040).** The user closes the window (title-bar control,
+  shortcut, task list). The compositor sends `CloseRequested { serial }`; the
+  app answers `answer_close(serial, keep_open)` after any UI it needs. On
+  accept, the toolkit destroys the surface and the compositor removes it
+  (normal teardown, buffers released per ADR-0020 §2). If the app never
+  answers or dies, the compositor eventually force-closes the surface — a
+  hanging app must not be able to hold a closed window open forever. The
+  wire format is new: opcodes 20 and 21 (section 3).
+* **Resize flow (GUI-041).** On `Event::Configure { size, state }` the app
+  reallocates, because "a shared buffer object **cannot be shrunk** while the
+  compositor has it mapped" (ADR-0019 §3) — and cannot be grown either, for
+  the same reason. The flow:
+  1. The app allocates a **new** memory object sized `width × stride ×
+     height` and registers it with `RegisterBuffer` (subject to the client
+     budget; if the budget is full it waits on `ClientBudgetAvailable`).
+  2. It draws one frame at the new size and `Submit`s it with the new buffer
+     id. That submission is the acknowledgement of the configure serial:
+     the compositor tracks, per surface, the serial of the latest `Configure`
+     and the first `Submit` carrying a buffer registered at the configured
+     size acks it.
+  3. Meanwhile the compositor **keeps showing the last frame** of the old
+     buffer, clipped or scaled to the new geometry — it never shows a
+     half-resized window and never reads a buffer at the wrong size. The old
+     buffer is not special: it gets its normal `Released` (or stays
+     registered for reuse at the old size, the app's choice; `cancel` returns
+     it without submitting).
+  4. If no configure-acking submission arrives within a timeout, the
+     compositor re-sends the `Configure` (same serial). The serial makes
+     re-sends idempotent and lets a stale commit from the previous geometry
+     be recognized and rejected.
+  Wire format: opcode 3 `Configure` extended in the next protocol version
+  with `serial u64` and `state u32` (normal / maximized / fullscreen /
+  tiled). Clients and compositors must use the same protocol version, so
+  this is a version bump, not a mid-session change.
 * **Input events** delivered to widgets, in surface coordinates:
   `Key { key, modifiers }`, `PointerDown/Up/Motion { x, y, button }`,
   `FocusGained/FocusLost`, `ScaleChanged`. The current protocol only carries
@@ -199,16 +254,21 @@ carries the whole frame loop. Mapping:
 | Toolkit concept | Protocol message (quoted from `gui/proto/README.md`) |
 | --- | --- |
 | Connect + generation | `1 Connect` / `2 Connected`; "The first eight payload bytes carry the connection generation." |
-| Configure (size) | `3 Configure` — "width and height as u32" → `Window::config()` |
+| Configure (size, state) | `3 Configure` — "width and height as u32"; **extended** in the next protocol version with `serial u64` and `state u32` (GUI-041, section 2.3) → `Event::Configure` |
 | Pacing | `4 DrawNext`, `5 Hidden` → `Event::DrawNext`, `Event::Hidden` |
 | Buffer registration | `16 RegisterBuffer` — "buffer u64 and one memory-object capability in IPC slot zero"; "The receiver validates that the memory-object capability has only READ and MAP." |
-| Commit with damage | `6 Submit` — "frame u64, buffer u64, reserved u64, damage x/y/width/height as four u32, reserved u64" → `Surface::commit` |
+| Commit with damage | `6 Submit` — "frame u64, buffer u64, reserved u64, damage x/y/width/height as four u32, reserved u64" → `Surface::commit`; the first `Submit` at the configured size acks the configure serial |
 | Frame outcomes | `7 Presented` / `8 Discarded` / `9 Released` → `Event::Presented/Discarded/Released`, exactly the ADR-0020 §2 table |
 | Budget backpressure | `13 ClientBudgetAvailable` + `Rejected(BufferBudget)` → `Error::WouldBlock(WakeOn::ClientBudget)` |
 | Inputs | `10 Input` (Tab/ShiftTab/Enter/Space today) |
 | Outputs/displays | `18 GetOutput` / `19 Output` (v3) |
+| **Close request (new, GUI-040)** | **`20 CloseRequested`** (compositor to client): `serial u64`, reserved u32. **`21 CloseAnswer`** (client to compositor): `serial u64`, `keep_open u32` (0 = close, 1 = keep). Unknown serials are rejected (`Rejected(Malformed)`), like every other message-shape violation. |
 | Peer loss / reconnect | "Peer loss comes from the kernel IPC status. Reconnection is a local transition after the supervisor supplies a replacement endpoint." (README) — maps to `Event::PeerDead` then `Event::Connected` with a higher generation, as `Demo::surface_event` already models |
 | Reconnect channel | The `gui-reconnect` endpoint: "returns a fresh GUI capability on recovery" (README) |
+
+Opcodes 11 and 12 are reserved and rejected in both directions today
+(`gui/proto/README.md`); the close opcodes therefore start at 20 to leave the
+reserved pair untouched.
 
 Capability mapping (ADR-0019 §3, ADR-0027):
 
@@ -317,6 +377,18 @@ seams (separate endpoints, capability replies) are fixed.
 **Q7 — Naming.** ADR-0019 §5: "The name is decided in the first PR." This
 document deliberately says "toolkit"; crate naming is John's call.
 
+**Q8 — Semantic tree path to assistive technology (GUI-043).** The toolkit
+builds a semantic tree per window (role, name, state; ADR-0019 §5 requires
+"each widget has a semantic tree (role, name, state) that an assistive
+service can read via capability"), but this proposal does not specify *how*
+an assistive service (screen reader) reaches it: which endpoint carries the
+tree, how the grant is expressed in the manifest (ADR-0027 decision 1), how
+the tree stays live across resizes and reconnects, and whether the service
+pulls (query) or the app pushes (notifications on change). ADR-0019 already
+lists this as an open question ("Protocol for assistive technologies
+(semantic trees between program and assistive service)"); this document
+inherits it unresolved rather than inventing a wire format here.
+
 ### Could not verify
 
 * `gui/src/compositor.rs` and `gui/src/headless.rs` exist but I did not read
@@ -330,4 +402,4 @@ document deliberately says "toolkit"; crate naming is John's call.
 * ADR-0023 (capabilities implementation) and ADR-0017 (memory objects, wait
   objects) not read in full; G1/G3 requirements quoted from ADR-0019 §4.
 * I cannot compile or run anything; all "existing" claims are about code
-  text only.
+  text.
