@@ -42,8 +42,11 @@ read-only and copies the frame into private scratch memory for verification.
 The server unmaps the object before replying with `Released`, after which
 the client can overwrite and resubmit it.
 
-Select **Toren OS (GUI demo)** in Limine to launch the same demo at boot.
-The other boot entries still start the shell normally.
+Select **Toren OS (GUI)** in Limine for a terminal and a demo window.
+The terminal uses a fixed-size window with US-layout input. It runs `help`, `ls`, `cat`,
+`write`, `mkdir` and `rm`. Use the arrow keys, Home, End, Backspace and
+Delete to edit a command. Page Up and Page Down browse scrollback. F9
+selects the next window. The standard boot entry starts the console.
 
 In Toren, run `session gui-control-server gui-control-client gui-control-client-alt`
 to see two fixed 192 × 80 client windows. The compositor paints each copied

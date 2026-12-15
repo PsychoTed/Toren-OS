@@ -153,17 +153,19 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     None
 }
 
+/// Derive a send-only grant from the live file service.
+pub fn client_grant() -> Result<Grant<'static>, Error> {
+    start()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name: CAP, object: Object::Endpoint(service.endpoint.clone()), rights: rights::SEND, under: Some((service.holder, service.send)) })
+}
+
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,
 /// starting the service first if needed. The client prints its output and
 /// errors; the result is its exit status (0 = success).
 pub fn run(command: &str) -> Result<ExitStatus, Error> {
-    start()?;
-    let (endpoint, holder, send) = {
-        let guard = SERVICE.lock();
-        let s = guard.as_ref().ok_or(Error::NoMemory)?;
-        (s.endpoint.clone(), s.holder, s.send)
-    };
-    let grant = Grant { name: CAP, object: Object::Endpoint(endpoint), rights: rights::SEND, under: Some((holder, send)) };
+    let grant = client_grant()?;
     let client = crate::programs::start_module(module(CLIENT)?, command, &[grant]).map_err(Error::Start)?;
     client.wait(CLIENT_WAIT_MS).ok_or(Error::TimedOut)
 }

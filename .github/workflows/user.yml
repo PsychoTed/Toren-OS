@@ -45,7 +45,7 @@ jobs:
           cargo clippy --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none -- -D warnings
           cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/proto/Cargo.toml --all-features --target x86_64-unknown-none
-          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/gui-control-client-alt
+          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client
       - name: Run GUI control IPC in Toren
         run: |
           sudo apt-get update
@@ -55,16 +55,19 @@ jobs:
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close
           { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf
           make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
-          python3 user/check-gui-control.py build/toren-gui.iso --test-boot-entry
-          sed -i '/gui-control-client-alt/d' build/limine-gui.conf
-          make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
+          python3 user/check-gui-control.py build/toren-gui.iso --gui-boot
+          sed '/gui-control-client-alt/d' build/limine-gui.conf > build/limine-gui-missing.conf
+          make iso LIMINE_CONFIG=build/limine-gui-missing.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --test-boot-fallback
+          sed -i 's/gui-terminal$/gui-demo/' build/limine-gui.conf
+          make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
+          python3 user/check-gui-control.py build/toren-gui.iso --test-boot-entry
           make iso USER_FEATURES=gui-control-client/test-resize
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-resize
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close-resize
           make iso USER_FEATURES=gui-control-server/test-trace
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-trace
-          { echo 'default_entry: 3'; sed 's/gui-demo$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
+          { echo 'default_entry: 3'; sed 's/gui-terminal$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
           make iso USER_FEATURES=gui-control-server/test-trace LIMINE_CONFIG=build/limine-gui-usb.conf ISO=build/toren-gui-usb.iso
           python3 user/check-gui-control.py build/toren-gui-usb.iso --test-boot-usb
           make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget
