@@ -1109,6 +1109,24 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
     prepare_coherent_dma(function.config)
 }
 
+/// Firmware may have left a virtio device running with live queues and
+/// bus mastering on. Stop it, turn bus mastering off, wait for no pending
+/// transactions, and reset again so the driver starts from a clean device
+/// (the same steps as `prepare_xhci`).
+fn prepare_virtio(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    reset_virtio(Some(device), function, AliasAccess::Immediate)?;
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
+        .map_err(|_| ClaimError::Handoff)?
+    {
+        if transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false) {
+            return Err(ClaimError::Handoff);
+        }
+        reset_virtio(Some(device), function, AliasAccess::Immediate)?;
+    }
+    prepare_coherent_dma(function.config)
+}
+
 fn disable_bus_master(config: u64, access: AliasAccess) -> Result<(), ClaimError> {
     if read_ecam(config, 4) as u16 & COMMAND_MASTER == 0 {
         return Ok(());
@@ -1136,6 +1154,74 @@ fn stop_assigned_xhci(
             super::smp_poll();
             core::hint::spin_loop();
         }, XHCI_RETIRE_TIMEOUT_NS)
+    })
+}
+
+/// Reset a modern virtio function through `device_status` in its common
+/// configuration structure (8-bit access, as virtio requires). The register
+/// must lie in a decoded memory BAR outside any MSI-X table or PBA.
+fn reset_virtio(device: Option<&Device>, function: &Function, access: AliasAccess) -> Result<(), ClaimError> {
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    let mut offsets = [0usize; 8];
+    let mut found = 0;
+    walk_capabilities(&mut read, header, |offset, id| {
+        if id == super::pci_virtio::VENDOR_CAPABILITY && found < offsets.len() {
+            offsets[found] = offset;
+            found += 1;
+        }
+        Ok(())
+    }).map_err(|_| ClaimError::Handoff)?;
+    let caps = offsets[..found].iter().filter(|&&offset| offset <= 0xf0).map(|&offset| {
+        [0, 4, 8, 12].map(|delta| read(offset + delta))
+    });
+    let (slot, offset) = super::pci_virtio::status_register(caps).ok_or(ClaimError::Handoff)?;
+    let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
+    if device.is_some_and(|device| !device.bar_matches(slot, bar)) {
+        return Err(ClaimError::Handoff);
+    }
+    let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
+    let register = bar.interval(offset, 1).ok_or(ClaimError::Handoff)?;
+    let protected = function.msix.map_err(|_| ClaimError::Handoff)?;
+    let overlaps_msix = protected.into_iter().flatten().filter(|range| usize::from(range.bar) == slot).any(|range| {
+        range.end.checked_sub(range.start).and_then(|length| bar.interval(range.start, length))
+            .is_none_or(|range| register.start < range.end && range.start < register.end)
+    });
+    if overlaps_msix || !platform_mmio(bar.base, end) || !bridge_path_contains(&FUNCTIONS.lock(), function, bar) {
+        return Err(ClaimError::Handoff);
+    }
+    let page = register.start & !(PAGE_SIZE - 1);
+    if crate::arch::paging::mapping(page + mm::hhdm_offset()).is_some() {
+        return Err(ClaimError::Handoff);
+    }
+    let mut mapping_error = None;
+    let status = |write: Option<u8>| {
+        let result = with_pci_alias(page, access, || {
+            let register = core::ptr::without_provenance_mut::<u8>((PROBE_VA + (register.start - page)) as usize);
+            // SAFETY: the byte lies inside the one mapped page of a validated
+            // BAR, outside MSI-X structures. The device lease is exclusive.
+            unsafe {
+                if let Some(value) = write {
+                    register.write_volatile(value);
+                }
+                register.read_volatile()
+            }
+        });
+        result.map_err(|error| mapping_error = Some(error)).ok()
+    };
+    let result = super::pci_virtio::reset(status, super::monotonic_ns, || {
+        super::smp_poll();
+        core::hint::spin_loop();
+    }, super::pci_virtio::RESET_TIMEOUT_NS);
+    if let Some(error) = mapping_error {
+        return Err(error);
+    }
+    result.map_err(|error| {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} virtio reset failed: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
+        ClaimError::Handoff
     })
 }
 
@@ -1201,11 +1287,30 @@ pub struct Device {
     dma_pages: TryArc<core::sync::atomic::AtomicU64>,
 }
 
+/// Functions a user-space driver may be assigned with MMIO, DMA and bus
+/// mastering: the kernel knows how to stop and reset each of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriverClass {
+    Xhci,
+    VirtioBlock,
+}
+
+fn driver_class(function: &Function) -> Option<DriverClass> {
+    if function.class == XHCI_CLASS {
+        Some(DriverClass::Xhci)
+    } else if super::pci_virtio::is_block(function.vendor, function.product) {
+        Some(DriverClass::VirtioBlock)
+    } else {
+        None
+    }
+}
+
 /// Maximum pinned backing per assignment, selected by device class.
-fn dma_page_limit(class: u32) -> u64 {
-    match class {
-        XHCI_CLASS => (2 * 1024 * 1024) / PAGE_SIZE,
-        _ => 0,
+fn dma_page_limit(function: &Function) -> u64 {
+    match driver_class(function) {
+        Some(DriverClass::Xhci) => (2 * 1024 * 1024) / PAGE_SIZE,
+        Some(DriverClass::VirtioBlock) => (1024 * 1024) / PAGE_SIZE,
+        None => 0,
     }
 }
 
@@ -1219,7 +1324,7 @@ impl Device {
     }
 
     pub(crate) fn driver_rights(&self) -> u32 {
-        rights::READ | if FUNCTIONS.lock()[self.index].class == XHCI_CLASS { rights::MAP } else { 0 }
+        rights::READ | if driver_class(&FUNCTIONS.lock()[self.index]).is_some() { rights::MAP } else { 0 }
     }
 
     pub(crate) fn stage_dma(
@@ -1231,7 +1336,7 @@ impl Device {
         let limit = crate::process::MAX_PAGES_PER_PROCESS.saturating_sub(used);
         super::pci_dma::stage(
             (function.segment, function.bus, function.device, function.function), order, charge, limit,
-            Some((&self.dma_pages, dma_page_limit(function.class))),
+            Some((&self.dma_pages, dma_page_limit(&function))),
         ).ok_or(CapError::NoMemory)
     }
 
@@ -1240,7 +1345,7 @@ impl Device {
         if function.root.is_none() || function.owner != pid {
             return Err(CapError::Revoked);
         }
-        if function.class != XHCI_CLASS || function.quarantine.is_some()
+        if driver_class(function).is_none() || function.quarantine.is_some()
             || self.read_config(4).is_none_or(|command| command as u16 & COMMAND_MASTER != 0)
             || !match pcie_device_control(|reg| read_ecam(self.config, reg as u64)) {
                 Ok(Some(offset)) => no_snoop_disabled(read_ecam(self.config, offset as u64) as u16),
@@ -1283,7 +1388,7 @@ impl Device {
             if function.owner != pid || function.root.is_none() {
                 return Err(CapError::Revoked);
             }
-            if function.class != XHCI_CLASS || function.quarantine.is_some() {
+            if driver_class(function).is_none() || function.quarantine.is_some() {
                 return Err(CapError::Denied);
             }
             let address = (function.segment, function.bus, function.device, function.function);
@@ -1334,7 +1439,7 @@ impl Device {
             if function.owner != pid || function.root.is_none() {
                 return Err(CapError::Revoked);
             }
-            if function.class != XHCI_CLASS || function.quarantine.is_some() {
+            if driver_class(function).is_none() || function.quarantine.is_some() {
                 return Err(CapError::Denied);
             }
             let mut read = |reg| read_ecam(self.config, reg as u64);
@@ -1487,13 +1592,13 @@ impl Device {
         let _probe = PROBE_SLOT.try_lock().ok_or_else(|| failure(CapError::Busy, "BAR probe lock busy"))?;
         let functions = FUNCTIONS.lock();
         let function = &functions[self.index];
-        // xHCI is the only controller whose handoff and stopped state
-        // are currently verified. The ABI is shared by future drivers.
+        // Only classes whose stop and reset the kernel performs itself
+        // (`DriverClass`) get MMIO. The ABI is shared by future drivers.
         let deny = |reason| failure(CapError::Denied, reason);
         if !SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire) {
             return Err(deny("PCI enumeration incomplete"));
         }
-        if function.class != XHCI_CLASS || function.quarantine.is_some() {
+        if driver_class(function).is_none() || function.quarantine.is_some() {
             return Err(deny("controller class unsupported or quarantined"));
         }
         if !function.inventory_complete {
@@ -1639,6 +1744,15 @@ pub fn assign(
             return Err(error);
         }
     }
+    if driver_class(&function) == Some(DriverClass::VirtioBlock)
+        && let Err(error) = prepare_virtio(&device, &function)
+    {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} virtio assignment denied: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
+        return Err(error);
+    }
     let root = table
         .insert_root(
             Object::PciDevice(device.clone()),
@@ -1722,7 +1836,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     // while stopping the controller, so the assignment cannot be reused.
     let irq_control = super::pci_irq::unbind(function.config);
     let _ = table.revoke(root);
-    if function.class == XHCI_CLASS {
+    if let Some(class) = driver_class(&function) {
         let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
         let irq_off = irq_control.is_none_or(|offset| {
             with_pci_alias(function.config, access, || {
@@ -1735,15 +1849,18 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             }).is_ok_and(|off| off)
         });
         let halted = match table.object(root, rights::READ) {
-            Ok(Object::PciDevice(device)) => stop_assigned_xhci(&device, &function, access).is_ok(),
+            Ok(Object::PciDevice(device)) => match class {
+                DriverClass::Xhci => stop_assigned_xhci(&device, &function, access).is_ok(),
+                DriverClass::VirtioBlock => reset_virtio(Some(&device), &function, access).is_ok(),
+            },
             _ => false,
         };
         // Even if halting failed, attempt to block new bus-master requests.
         let master_off = disable_bus_master(function.config, access).is_ok();
         let quarantine = if !halted || !master_off || !irq_off {
             crate::println!(
-                "PCI: {:04x}:{:02x}:{:02x}.{} xHCI quarantined: halted={} bus_master_off={} irq_off={}",
-                function.segment, function.bus, function.device, function.function,
+                "PCI: {:04x}:{:02x}:{:02x}.{} {:?} quarantined: halted={} bus_master_off={} irq_off={}",
+                function.segment, function.bus, function.device, function.function, class,
                 halted, master_off, irq_off
             );
             Some(Quarantine::Retirement)
@@ -1764,7 +1881,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             None
                         };
                         let quarantine = if quarantine.is_none() && reset_needed {
-                            match reset_xhci_dma(&function, status.map(|(reg, _)| reg)) {
+                            match reset_device_dma(class, &function, status.map(|(reg, _)| reg)) {
                                 Ok(reset) => {
                                     super::pci_dma::reclaim(reset);
                                     None
@@ -1813,7 +1930,9 @@ impl VerifiedDirectDmaReset {
     }
 }
 
-fn reset_xhci_dma(function: &Function, status_reg: Option<usize>) -> Result<VerifiedDirectDmaReset, ()> {
+fn reset_device_dma(
+    class: DriverClass, function: &Function, status_reg: Option<usize>,
+) -> Result<VerifiedDirectDmaReset, ()> {
     // The DMA backing registry only owns direct physical allocations.
     // Toren does not install DMA translations. Firmware table presence
     // does not imply that these allocations have Toren-managed mappings.
@@ -1829,9 +1948,12 @@ fn reset_xhci_dma(function: &Function, status_reg: Option<usize>) -> Result<Veri
             ).is_ok() {
                 return Err(());
             }
-            xhci_registers(function, alias, XhciWrite::NoReadBack, |size, access| {
-                super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
-            }).map_err(|_| ())
+            match class {
+                DriverClass::Xhci => xhci_registers(function, alias, XhciWrite::NoReadBack, |size, access| {
+                    super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
+                }).map_err(|_| ()),
+                DriverClass::VirtioBlock => reset_virtio(None, function, alias).map_err(|_| ()),
+            }
         },
     )?;
 
@@ -2159,7 +2281,7 @@ fn test_driver_dma_mapping(function: Function, module: &'static crate::limine::M
     let contiguous = driver.space().translate(VA + PAGE_SIZE)
         .is_some_and(|(next, _)| next == phys + PAGE_SIZE);
     let before = flags.user && flags.write && !flags.exec && flags.cache == mm::CacheMode::WriteBack
-        && contiguous && driver.space().object_charge().1.load(Ordering::Acquire) == dma_page_limit(function.class);
+        && contiguous && driver.space().object_charge().1.load(Ordering::Acquire) == dma_page_limit(&function);
     let master_enabled = read_ecam(function.config, 4) as u16 & COMMAND_MASTER != 0;
     let revoked = revoke_assignment(address);
     let command = read_ecam(function.config, 4);
@@ -3043,6 +3165,54 @@ pub fn test_xhci_driver(wrap: bool) -> bool {
         && super::pci_irq::test_route(function.config).is_none();
     crate::println!("TEST: xhci_driver completed={} retired={} clean={}", completed, retired, clean);
     completed && retired && clean
+}
+
+/// Run the virtio-blk driver's own test against the first modern virtio-blk
+/// function, then check that retirement reset the device, cleared bus
+/// mastering and left no DMA pages behind.
+#[cfg(feature = "selftest")]
+pub fn test_virtio_blk_driver() -> bool {
+    use crate::process::ExitStatus;
+    use crate::programs;
+
+    let Some(function) = FUNCTIONS.lock().iter()
+        .find(|f| driver_class(f) == Some(DriverClass::VirtioBlock)).copied()
+    else {
+        crate::println!("TEST: virtio_blk_driver no modern virtio-blk function");
+        return false;
+    };
+    let address = (function.segment, function.bus, function.device, function.function);
+    let Some(programs::Target::Module(module)) = programs::find_any("virtio-blk-driver") else { return false };
+    let orphans = super::pci_dma::orphan_pages();
+    // First a driver that exits with the queue live and bus mastering on:
+    // retirement must reset the device and reclaim its DMA without
+    // quarantine. Then the full test on the same, reassigned function.
+    let mut ok = true;
+    for (args, code) in [("selftest-abort", 3), ("selftest", 0)] {
+        let Ok(driver) = programs::start_pci_module(module, address, args) else { return false };
+        let status = driver.wait(8_000);
+        let completed = status == Some(ExitStatus::Exited(code));
+        if !completed {
+            crate::println!("TEST: virtio_blk_driver {args} exit={status:?}");
+        }
+        let deadline = crate::sched::deadline_after_ms(3_000);
+        let retired = loop {
+            match claim(address) {
+                Ok(_) => break true,
+                Err(ClaimError::Busy) if crate::time::ticks() < deadline => crate::sched::sleep_ms(1),
+                _ => break false,
+            }
+        };
+        let command = read_ecam(function.config, 4) as u16;
+        let entry = FUNCTIONS.lock().iter().find(|f| f.config == function.config).copied();
+        let clean = command != u16::MAX && command & COMMAND_MASTER == 0
+            && super::pci_dma::orphan_pages() == orphans
+            && !super::pci_dma::needs_reset(address)
+            && entry.is_some_and(|f| f.quarantine.is_none());
+        crate::println!("TEST: virtio_blk_driver {args} completed={completed} retired={retired} clean={clean}");
+        ok &= completed && retired && clean;
+    }
+    ok
 }
 
 #[cfg(feature = "selftest")]

@@ -76,6 +76,8 @@ const CASE_HIGH_MEMORY: u8 = 243;
 const CASE_SPARSE_MEMORY: u8 = 242;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_XHCI_DRIVER_WRAP: u8 = 241;
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_VIRTIO_BLK_DRIVER: u8 = 236;
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub static BOOT_START_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -125,6 +127,8 @@ pub fn set(value: &str) {
         "xhci_driver" => CASE_XHCI_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "xhci_driver_wrap" => CASE_XHCI_DRIVER_WRAP,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "virtio_blk_driver" => CASE_VIRTIO_BLK_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "high_memory" => CASE_HIGH_MEMORY,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -305,6 +309,12 @@ pub fn run() -> ! {
     if matches!(case, CASE_XHCI_DRIVER | CASE_XHCI_DRIVER_WRAP) {
         let ok = arch::pci::test_xhci_driver(case == CASE_XHCI_DRIVER_WRAP);
         line(format_args!("xhci_driver {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_VIRTIO_BLK_DRIVER {
+        let ok = arch::pci::test_virtio_blk_driver();
+        line(format_args!("virtio_blk_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     let sec = arch::security();
