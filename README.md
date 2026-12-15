@@ -178,8 +178,9 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 
 Toren OS is an early prototype. Do not use it for real data.
 
-* No storage: there are no disk, USB or network drivers yet. TFS works as a standalone library, but the
-kernel does not mount it, so the "files" and the programs `run` can start are baked into the kernel.
+* No storage: there are no disk or network drivers yet. The shell's files live on a TFS volume in RAM,
+served by the user-mode `tfs-server`, and are lost at restart; the programs `run` can start are boot
+modules or baked into the kernel.
 * Capabilities and IPC exist, but the shell and the device input pump still run in the kernel, and the
 guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully apply yet.
 * The compositor and GUI toolkit are prototypes (two client windows, CPU rendering on the framebuffer).

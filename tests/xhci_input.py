@@ -15,9 +15,65 @@ def wait_for_marker(log, marker):
     raise TimeoutError(f"missing xHCI marker {marker!r}")
 
 
+def count(log, marker):
+    return log.read_bytes().count(marker) if log.exists() else 0
+
+
+def wait_for_count(log, marker, n):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if count(log, marker) >= n:
+            return
+        time.sleep(0.01)
+    raise TimeoutError(f"missing xHCI marker {marker!r} x{n}")
+
+
+def type_into_shell(monitor, log):
+    """Default-boot keyboard: type, hold a key, replug, type again."""
+    armed = b"report ring armed"
+    wait_for_marker(log, b"xhci-driver: keyboard input active")
+    # Keyboard and mouse rings.
+    wait_for_count(log, armed, 2)
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(3)
+        connection.connect(monitor)
+
+        def send(command, pause=0.15):
+            connection.sendall(command + b"\n")
+            time.sleep(pause)
+
+        for key in b"toren":
+            send(b"sendkey " + bytes([key]) + b" 40")
+        send(b"sendkey shift-a 40")
+        # Held 1.5 s: the driver repeats k like PS/2 typematic.
+        send(b"sendkey k 1500", 2.0)
+        # Unplug, then plug a keyboard back in; the driver must find it.
+        send(b"device_del usbkbd", 1.0)
+        send(b"device_add usb-kbd,bus=xhci.0,port=1,id=usbkbd2")
+        wait_for_marker(log, b"(hotplug)")
+        wait_for_count(log, armed, 3)
+        for key in b"ok":
+            send(b"sendkey " + bytes([key]) + b" 40")
+        send(b"sendkey ret 40")
+
+        # The test now owns the screen. QEMU switches its pointer input
+        # to the USB mouse on first use: move until the guest sees it.
+        wait_for_marker(log, b"TEST: usb_pointer ready")
+        deadline = time.monotonic() + 10
+        while b"TEST: usb_pointer moved" not in log.read_bytes():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("USB mouse motion did not arrive")
+            send(b"mouse_move 7 5", 0.05)
+        send(b"mouse_button 1", 0.2)
+        send(b"mouse_button 0", 0.2)
+
+
 def main():
     monitor, log, mode = sys.argv[1:]
     log = Path(log)
+    if mode == "usb-keyboard-shell":
+        type_into_shell(monitor, log)
+        return
     if mode == "usb-keyboard-boot":
         wait_for_marker(log, b"USB probe: press and release a key now")
         with socket.socket(socket.AF_UNIX) as connection:

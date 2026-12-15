@@ -245,6 +245,57 @@ pub fn input_bind(handle: Handle, binding: Option<(Notification, u64)>) -> Resul
     call(25, [handle.raw().into(), notify, bits, 0, 0, 0]).map(|_| ())
 }
 
+/// Add whole keys to the keyboard input (`key-source` capability, ABI 0.19):
+/// bits 0-6 set-1 code, bit 7 released, bit 8 the `0xE0` prefix. All or none;
+/// `WouldBlock` when the kernel queue lacks room.
+pub fn input_push(handle: Handle, keys: &[u16]) -> Result<(), Error> {
+    if keys.is_empty() || keys.len() > 32 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut bytes = [0u8; 64];
+    for (pair, key) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(keys) {
+        *pair = key.to_le_bytes();
+    }
+    call(
+        32,
+        [
+            handle.raw().into(),
+            bytes.as_ptr() as u64,
+            keys.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Pointer motion (x right, y down), wheel (positive up) and button changes
+/// (`changed` bits 0-2 left, right, middle; `down` their new state) for the
+/// screen owner (`input-source` capability, ABI 0.20).
+pub fn pointer_push(
+    handle: Handle,
+    dx: i32,
+    dy: i32,
+    wheel: i32,
+    changed: u8,
+    down: u8,
+) -> Result<(), Error> {
+    let buttons = u64::from(changed & 7) | (u64::from(down & changed & 7) << 8);
+    call(
+        33,
+        [
+            handle.raw().into(),
+            dx as i64 as u64,
+            dy as i64 as u64,
+            wheel as i64 as u64,
+            buttons,
+            0,
+        ],
+    )
+    .map(|_| ())
+}
+
 /// Read fixed-size input records into a batch without blocking.
 pub fn input_read(handle: Handle, events: &mut [[u8; 16]; 32]) -> Result<usize, Error> {
     let count = call(

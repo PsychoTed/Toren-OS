@@ -91,6 +91,8 @@ extern "C" fn kmain2() -> ! {
     let skip_pci = has("pci=off");
     #[cfg(target_arch = "x86_64")]
     let usb_probe = has("usb-keyboard-probe");
+    #[cfg(target_arch = "x86_64")]
+    let usb_input = !usb_probe && !skip_pci && !has("nousb");
     let mark = |stage| {
         if trace {
             crate::println!("Boot: {stage}");
@@ -148,8 +150,19 @@ extern "C" fn kmain2() -> ! {
     if usb_probe {
         arch::pci::boot_keyboard_probe();
     }
+    // Test cases claim the controllers themselves.
+    #[cfg(target_arch = "x86_64")]
+    if usb_input && !test::active() {
+        arch::pci::start_usb_input();
+    }
     if test::active() {
         test::run()
+    }
+    // The test cases start the file service themselves where they use it,
+    // so it never counts in their idle RAM.
+    match fs::start() {
+        Ok(()) => crate::println!("Boot: TFS volume 'home' in RAM, served by {}", fs::SERVER),
+        Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
     shell::run()
 }

@@ -8,6 +8,7 @@
 //! - `init()`                   tidig init (seriell port, avbrottstabell, ...)
 //! - `serial_write(u8)`         skriv en byte till seriekonsolen
 //! - `raw_input() -> Option<RawInput>`, `decode_key(u8) -> Option<Key>`,
+//!   `decode_key_event(bool, u8) -> Option<Key>` (a whole key, no prefix state),
 //!   `poll_serial_key() -> Option<Key>`  indata utan att blockera (routas av `crate::input`)
 //! - `halt() -> !`              stoppa CPU:n för gott
 //! - `reboot() -> !`, `poweroff() -> !`

@@ -32,8 +32,11 @@ static COMMANDS: &[Command] = &[
     Command { names: &["help", "?", "man"], usage: Usage::None, help: Msg::HelpHelp, run: cmd_help, json: None },
     Command { names: &["clear", "cls"], usage: Usage::None, help: Msg::HelpClear, run: cmd_clear, json: None },
     Command { names: &["echo"], usage: Usage::Arg(Msg::ArgText), help: Msg::HelpEcho, run: cmd_echo, json: None },
-    Command { names: &["ls", "dir"], usage: Usage::None, help: Msg::HelpLs, run: cmd_ls, json: Some(json_ls) },
-    Command { names: &["cat", "type"], usage: Usage::Arg(Msg::ArgFile), help: Msg::HelpCat, run: cmd_cat, json: None },
+    Command { names: &["ls", "dir"], usage: Usage::Lit("[path]"), help: Msg::HelpLs, run: cmd_ls, json: Some(json_ls) },
+    Command { names: &["cat", "type"], usage: Usage::Arg(Msg::ArgPath), help: Msg::HelpCat, run: cmd_cat, json: None },
+    Command { names: &["write"], usage: Usage::Arg(Msg::ArgPathText), help: Msg::HelpWrite, run: cmd_write, json: None },
+    Command { names: &["mkdir", "md"], usage: Usage::Arg(Msg::ArgPath), help: Msg::HelpMkdir, run: cmd_mkdir, json: None },
+    Command { names: &["rm", "del", "rmdir"], usage: Usage::Arg(Msg::ArgPath), help: Msg::HelpRm, run: cmd_rm, json: None },
     Command { names: &["ver", "uname"], usage: Usage::Lit("[-a]"), help: Msg::HelpVer, run: cmd_ver, json: Some(json_ver) },
     Command { names: &["mem", "free"], usage: Usage::Lit("[-v]"), help: Msg::HelpMem, run: cmd_mem, json: Some(json_mem) },
     Command { names: &["cpu", "lscpu"], usage: Usage::None, help: Msg::HelpCpu, run: cmd_cpu, json: Some(json_cpu) },
@@ -161,11 +164,22 @@ static REDRAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// Whether the last background output ended a line.
 static OUTPUT_ENDED_LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-/// Called before a program's output is printed on the console: if the
-/// shell is at the prompt, erase the prompt and the line (redrawn by
-/// `read_line` when it next wakes). Cosmetic only: a race with typing can
-/// at worst leave a stray character on screen.
-pub fn before_program_output() {
+/// Serializes program output with the prompt: without it a program on
+/// another core could erase the prompt between the shell's redraw and its
+/// `SHOWN` update, and the next erase would eat the program's own text.
+static PROMPT_TURN: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
+/// Print a program's output (`debug_write`) on the console: if the shell is
+/// at the prompt, erase the prompt and the line first (redrawn by
+/// `read_line` when it next wakes).
+pub fn program_output(text: &str) {
+    let _turn = PROMPT_TURN.lock();
+    before_program_output();
+    print!("{}", text);
+    after_program_output(text);
+}
+
+fn before_program_output() {
     use core::sync::atomic::Ordering;
     let n = SHOWN.swap(0, Ordering::AcqRel);
     if n > 0 {
@@ -174,8 +188,7 @@ pub fn before_program_output() {
     }
 }
 
-/// Called after a program's output is printed.
-pub fn after_program_output(text: &str) {
+fn after_program_output(text: &str) {
     use core::sync::atomic::Ordering;
     if !text.is_empty() {
         OUTPUT_ENDED_LINE.store(text.ends_with('\n'), Ordering::Release);
@@ -191,18 +204,24 @@ fn read_line() -> Line {
     let mut line = Line::EMPTY;
     let mut hist_pos = HIST.lock().count;
     loop {
-        if REDRAW.swap(false, Ordering::AcqRel) {
-            if !OUTPUT_ENDED_LINE.swap(true, Ordering::AcqRel) {
-                println!();
+        {
+            let _turn = PROMPT_TURN.lock();
+            if REDRAW.swap(false, Ordering::AcqRel) {
+                if !OUTPUT_ENDED_LINE.swap(true, Ordering::AcqRel) {
+                    println!();
+                }
+                prompt();
+                print!("{}", line.as_str());
             }
-            prompt();
-            print!("{}", line.as_str());
+            shown(&line);
         }
-        shown(&line);
         let Some(key) = crate::input::poll_console() else {
             crate::sched::wait(); // sov tills en tangent eller timern väcker oss (andra trådar kör under tiden)
             continue;
         };
+        // Echo and edits, also the screen clear, never interleave with
+        // program output.
+        let _turn = PROMPT_TURN.lock();
         match key {
             Key::Enter => {
                 SHOWN.store(0, Ordering::Release);
@@ -398,26 +417,52 @@ fn cmd_echo(args: &str) {
     println!("{}", args);
 }
 
-fn cmd_ls(_: &str) {
-    let mut total = 0;
-    for f in fs::FILES {
-        println!("{:>8}  {}", f.data.len(), f.name);
-        total += f.data.len();
+/// Run a file command through the file service (`fs.rs`). The client prints
+/// the result and its own errors; only a missing service is reported here.
+fn file_command(cmd: &str, args: &str) {
+    let result = file_line(cmd, args).ok_or(fs::Error::NoMemory).and_then(|line| fs::run(&line));
+    if let Err(e) = result {
+        cprint!(Color::Red, "{}: {:?}\n", t(Msg::FsUnavailable), e);
     }
-    cprint!(Color::Dim, "{} {}, {} {}\n", fs::FILES.len(), t(Msg::FilesWord), total, t(Msg::BytesWord));
+}
+
+/// `cmd args`, or `None` without memory for it.
+fn file_line(cmd: &str, args: &str) -> Option<alloc::string::String> {
+    let mut line = alloc::string::String::new();
+    line.try_reserve_exact(cmd.len() + 1 + args.len()).ok()?;
+    line.push_str(cmd);
+    line.push(' ');
+    line.push_str(args);
+    Some(line)
+}
+
+/// `cmd <path>`: the usage line if the path is missing.
+fn file_command_with_path(cmd: &str, args: &str, usage: Msg) {
+    if args.is_empty() {
+        println!("{} {} {}", t(Msg::Usage), cmd, t(usage));
+        return;
+    }
+    file_command(cmd, args);
+}
+
+fn cmd_ls(args: &str) {
+    file_command("ls", args);
 }
 
 fn cmd_cat(args: &str) {
-    if args.is_empty() {
-        println!("{} cat {}", t(Msg::Usage), t(Msg::ArgFile));
-        return;
-    }
-    for name in args.split_whitespace() {
-        match fs::find(name) {
-            Some(f) => print!("{}", f.data),
-            None => cprint!(Color::Red, "{} {}\n", t(Msg::NoSuchFile), name),
-        }
-    }
+    file_command_with_path("cat", args, Msg::ArgPath);
+}
+
+fn cmd_write(args: &str) {
+    file_command_with_path("write", args, Msg::ArgPathText);
+}
+
+fn cmd_mkdir(args: &str) {
+    file_command_with_path("mkdir", args, Msg::ArgPath);
+}
+
+fn cmd_rm(args: &str) {
+    file_command_with_path("rm", args, Msg::ArgPath);
 }
 
 fn cmd_ver(args: &str) {
@@ -1069,14 +1114,21 @@ fn json_locale(_: &str) {
     });
 }
 
-fn json_ls(_: &str) {
-    crate::json::print(&mut |j| {
-        j.begin_obj().key("files").begin_arr();
-        for f in fs::FILES {
-            j.begin_obj().field_str("name", f.name).field_u64("size", f.data.len() as u64).end_obj();
+/// `ls --json [path]`: `tfs-client` prints the object itself; the kernel
+/// passes it on, or reports why there is none.
+fn json_ls(args: &str) {
+    // Started outside the capture, so nothing the server prints can mix in.
+    let started = fs::start().and_then(|()| file_line("ls --json", args).ok_or(fs::Error::NoMemory));
+    let mut result = None;
+    let output = crate::syscall::capture_debug_write(|| result = Some(started.and_then(|line| fs::run(&line))));
+    match result {
+        Some(Ok(crate::process::ExitStatus::Exited(0))) if output.first() == Some(&b'{') => {
+            print!("{}", alloc::string::String::from_utf8_lossy(&output));
         }
-        j.end_arr().end_obj();
-    });
+        _ => crate::json::print(&mut |j| {
+            j.begin_obj().field_bool("ok", false).field_str("error", "file_service").end_obj();
+        }),
+    }
 }
 
 fn json_pools(_: &str) {

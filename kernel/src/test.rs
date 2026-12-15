@@ -56,6 +56,10 @@ const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
 #[cfg(target_arch = "x86_64")]
 const CASE_USB_KEYBOARD_BOOT: u8 = 240;
+#[cfg(target_arch = "x86_64")]
+const CASE_USB_KEYBOARD_SHELL: u8 = 238;
+/// The file service: TFS in RAM through `tfs-server` and `tfs-client`.
+const CASE_TFS: u8 = 237;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -126,10 +130,13 @@ pub fn set(value: &str) {
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "sparse_memory" => CASE_SPARSE_MEMORY,
         "boot_map_fail" => CASE_BOOT_MAP,
+        "tfs" => CASE_TFS,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
         #[cfg(target_arch = "x86_64")]
         "usb_keyboard_boot" => CASE_USB_KEYBOARD_BOOT,
+        #[cfg(target_arch = "x86_64")]
+        "usb_keyboard_shell" => CASE_USB_KEYBOARD_SHELL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "timer_cpuid" | "timer_cpuid_delayed" | "timer_cpuid_mismatch" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_pit_retry" | "timer_failure" => {
             let source = match value {
@@ -231,6 +238,10 @@ pub fn run() -> ! {
         line(format_args!("usb_keyboard_boot {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
+    #[cfg(target_arch = "x86_64")]
+    if case == CASE_USB_KEYBOARD_SHELL {
+        exit(usb_keyboard_shell());
+    }
     let needs_selftests = matches!(case, CASE_SELFTEST | CASE_PARKED | CASE_AP_ALLOC);
     if needs_selftests && !crate::selftest::BUILT_IN {
         // Never an empty pass: the case would otherwise run zero tests.
@@ -323,6 +334,9 @@ pub fn run() -> ! {
         // Hit ska vi aldrig komma: felet stoppades inte.
         line(format_args!("result fail reason=no_exception"));
         exit(false);
+    }
+    if case == CASE_TFS {
+        exit(tfs_case());
     }
     if CASE.load(Ordering::Relaxed) == CASE_JSON {
         // Utdata går till konsolen (och serieporten). Skriptet plockar ut
@@ -655,6 +669,125 @@ impl Write for Serial {
 /// En maskinläsbar rad, utan färgkoder, alltid på en egen rad.
 pub(crate) fn line(args: fmt::Arguments) {
     let _ = write!(Serial, "\r\nTEST: {}\r\n", args);
+}
+
+/// The default-boot USB keyboard: start the persistent driver as a normal
+/// boot does, then read console keys the way the shell does until Enter.
+/// tests/xhci_input.py types "toren", Shift+a, holds k (key repeat),
+/// unplugs and plugs the keyboard back in, then types "ok" and Enter. Then
+/// the test takes the screen, as the compositor would, and the script
+/// moves the USB mouse and clicks: pointer events reach the owner's queue.
+#[cfg(target_arch = "x86_64")]
+fn usb_keyboard_shell() -> bool {
+    use crate::arch::Key;
+    if arch::pci::start_usb_input() == 0 {
+        line(format_args!("usb_keyboard_shell fail no_driver"));
+        return false;
+    }
+    let deadline = crate::sched::deadline_after_ms(60_000);
+    let mut typed = [0u8; 64];
+    let mut len = 0;
+    let done = loop {
+        if crate::time::ticks() >= deadline {
+            break false;
+        }
+        match crate::input::poll_console() {
+            Some(Key::Enter) => break true,
+            Some(Key::Char(c)) if c.is_ascii() && len < typed.len() => {
+                typed[len] = c as u8;
+                len += 1;
+            }
+            Some(_) => {}
+            None => crate::sched::sleep_ms(1),
+        }
+    };
+    let typed = core::str::from_utf8(&typed[..len]).unwrap_or("");
+    let repeats = typed.strip_prefix("torenA").and_then(|rest| rest.strip_suffix("ok"))
+        .filter(|held| held.bytes().all(|b| b == b'k'))
+        .map_or(0, str::len);
+    // Holding k for 1.5 s: one press, then about 10 repeats (500 ms delay,
+    // 92 ms period). Five or more (a press and four repeats) leaves room
+    // for a slow CI host.
+    let pass = done && repeats >= 5;
+    line(format_args!("usb_keyboard_shell {} typed={typed} held={repeats}", if pass { "pass" } else { "fail" }));
+    pass && usb_pointer()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn usb_pointer() -> bool {
+    use crate::input::{AXIS_X, AXIS_Y, BUTTON_LEFT, Event, KIND_BUTTON, KIND_MOVE};
+    let Ok(_claimed) = crate::display::claim() else {
+        line(format_args!("usb_pointer fail claim"));
+        return false;
+    };
+    // A pid no process has: the test thread itself reads the queue.
+    crate::display::bind(u64::MAX >> 1);
+    let Some(queue) = crate::display::input_owner() else { return false };
+    line(format_args!("usb_pointer ready"));
+    let deadline = crate::sched::deadline_after_ms(30_000);
+    let (mut x, mut y, mut pressed, mut released) = (0i64, 0i64, false, false);
+    let mut announced = false;
+    let mut events = [Event { kind: 0, code: 0, value: 0, time_ms: 0 }; 16];
+    while !(released && x > 0 && y > 0) && crate::time::ticks() < deadline {
+        let n = queue.read(&mut events);
+        for e in &events[..n] {
+            match (e.kind, e.code) {
+                (KIND_MOVE, AXIS_X) => x += i64::from(e.value),
+                (KIND_MOVE, AXIS_Y) => y += i64::from(e.value),
+                (KIND_BUTTON, BUTTON_LEFT) if e.value == 1 => pressed = true,
+                (KIND_BUTTON, BUTTON_LEFT) if pressed => released = true,
+                _ => {}
+            }
+        }
+        if !announced && x > 0 && y > 0 {
+            announced = true;
+            line(format_args!("usb_pointer moved"));
+        }
+        if n == 0 {
+            crate::sched::sleep_ms(1);
+        }
+    }
+    let pass = released && x > 0 && y > 0;
+    line(format_args!("usb_pointer {} x={x} y={y} pressed={pressed} released={released}", if pass { "pass" } else { "fail" }));
+    pass
+}
+
+/// `test=tfs`: the shell's file commands against the RAM volume, each run
+/// through `tfs-client` as the shell does: (command, exit code, text the
+/// output must contain). Ends with a failed request, then checks that the
+/// volume still works after it (the server remounts on errors).
+fn tfs_case() -> bool {
+    const STEPS: &[(&str, u32, &str)] = &[
+        ("ls /", 0, "readme.txt"),
+        ("cat /readme.txt", 0, "Welcome to Toren OS"),
+        ("mkdir /docs", 0, ""),
+        ("mkdir /docs", 1, "already exists"),
+        ("write /docs/a.txt hello from tfs", 0, ""),
+        ("cat docs/a.txt", 0, "hello from tfs\n"),
+        ("ls /docs", 0, "a.txt"),
+        ("ls --json /docs", 0, "{\"path\":\"/docs\",\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":15}]}"),
+        ("rm /docs", 1, "not empty"),
+        ("rm /docs/a.txt", 0, ""),
+        ("rm /docs", 0, ""),
+        ("cat /docs/a.txt", 1, "no such file"),
+        ("write /readme.txt/x y", 1, "not a directory"),
+        ("ls /", 0, "1 file(s), 0 dir(s)"),
+    ];
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("tfs fail start {:?}", e));
+        return false;
+    }
+    let mut pass = true;
+    for &(cmd, want_code, want) in STEPS {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
+        let output = alloc::string::String::from_utf8_lossy(&output);
+        let ok = matches!(result, Some(Ok(crate::process::ExitStatus::Exited(c))) if c == want_code) && output.contains(want);
+        line(format_args!("tfs {} {cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
+        pass &= ok;
+    }
+    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
+    pass
 }
 
 fn exit(pass: bool) -> ! {

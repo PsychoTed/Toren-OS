@@ -26,6 +26,19 @@ const _: () = assert!(DATA + MAX_CONFIG_SIZE as u64 <= OUTPUT && 32 * 64 <= PAGE
 const ENABLE_SLOT: u32 = 9;
 pub(super) const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
+const BLOCK_SET_ADDRESS: u32 = 1 << 9;
+const ADDRESS_TIMEOUT_NS: u64 = 5_000_000_000;
+const ADDRESS_ATTEMPTS: u32 = 3;
+
+// Returned by value like the former Option<ActiveSlot>; no allocator here.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Configured {
+    Active(ActiveSlot),
+    /// Disabled again: not a device this driver uses, or it failed later.
+    Skipped,
+    /// Disabled again after addressing failed: worth a port reset and retry.
+    AddressFailed,
+}
 const CONFIGURE_ENDPOINT: u32 = 12;
 const INTERRUPT_RING: u64 = 3584;
 const RING_BYTES: u64 = TRANSFER_ENTRIES * TRB_SIZE;
@@ -111,6 +124,10 @@ pub(super) struct ActiveSlot {
     repair_index: Option<usize>,
     retiring_requested: bool,
     disable_timeouts: u8,
+    /// The newest valid keyboard report, for the persistent driver.
+    keyboard_report: Option<hid::KeyboardReport>,
+    /// The newest mouse report and its wheel byte (0 without one).
+    mouse_report: Option<(hid::MouseReport, i8)>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,36 +147,114 @@ impl Endpoint0 {
         rings: &mut Rings,
         ports: &mut RootPorts,
         port: u64,
-        speed: u32,
+        mut speed: u32,
     ) -> Result<Option<ActiveSlot>, &'static str> {
         let protocol = ports.protocols[port as usize - 1];
-        let Some(initial) = ep0_max_packet(protocol.major, speed, None) else {
-            report(format_args!(
-                "xhci-driver: root port {port} skipped: unsupported EP0 speed\n"
-            ));
-            return Ok(None);
-        };
-        let slot = rings.issue(
-            io,
-            ports,
-            self.doorbell,
-            0,
-            (ENABLE_SLOT << 10) | (u32::from(protocol.slot_type) << 16),
-            None,
-        )?;
-        if slot == 0 || slot as usize > MAX_SLOTS {
-            return Err("invalid enabled slot");
+        // Like Linux hub_port_init: a device that fails addressing gets a
+        // new slot after another port reset, a few times.
+        for attempt in 0..ADDRESS_ATTEMPTS {
+            if attempt > 0 {
+                report(format_args!(
+                    "xhci-driver: root port {port} address attempt {}: resetting port\n",
+                    attempt + 1
+                ));
+                let Some(again) = ports.reset_port(io, rings, port as usize)? else {
+                    report(format_args!(
+                        "xhci-driver: root port {port} skipped: no device after port reset\n"
+                    ));
+                    return Ok(None);
+                };
+                speed = again;
+            }
+            let Some(initial) = ep0_max_packet(protocol.major, speed, None) else {
+                report(format_args!(
+                    "xhci-driver: root port {port} skipped: unsupported EP0 speed\n"
+                ));
+                return Ok(None);
+            };
+            let slot = rings.issue(
+                io,
+                ports,
+                self.doorbell,
+                0,
+                (ENABLE_SLOT << 10) | (u32::from(protocol.slot_type) << 16),
+                None,
+            )?;
+            if slot == 0 || slot as usize > MAX_SLOTS {
+                return Err("invalid enabled slot");
+            }
+            let offset = u64::from(slot - 1) * u64::from(DMA_PAGES) * PAGE;
+            let endpoint = Self {
+                slot,
+                offset: self.offset + offset,
+                dma: self.dma + offset,
+                ..*self
+            };
+            match endpoint.configure(io, rings, ports, port, speed, initial, attempt)? {
+                Configured::Active(active) => return Ok(Some(active)),
+                Configured::Skipped => return Ok(None),
+                Configured::AddressFailed => {}
+            }
         }
-        let offset = u64::from(slot - 1) * u64::from(DMA_PAGES) * PAGE;
-        let endpoint = Self {
-            slot,
-            offset: self.offset + offset,
-            dma: self.dma + offset,
-            ..*self
-        };
-        endpoint.configure(io, rings, ports, port, speed, initial)
+        report(format_args!(
+            "xhci-driver: root port {port} skipped: addressing failed {ADDRESS_ATTEMPTS} times\n"
+        ));
+        Ok(None)
     }
 
+    /// Address Device, with BSR (no SET_ADDRESS, slot to Default) or
+    /// without. SET_ADDRESS to a silent device can hold the command for
+    /// seconds, so the deadline is Linux's 5 s command timeout.
+    #[allow(clippy::too_many_arguments)]
+    fn address(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        port: u64,
+        block_set_address: bool,
+        force_timeout: bool,
+    ) -> Result<(), &'static str> {
+        let control = (ADDRESS_DEVICE << 10)
+            | (self.slot << 24)
+            | if block_set_address {
+                BLOCK_SET_ADDRESS
+            } else {
+                0
+            };
+        let now = libtoren::clock_get().map_err(|_| "clock")?;
+        let completed = if force_timeout {
+            // Test fixture: treat the real command as timed out at once.
+            rings
+                .await_abort(io, ports, now.saturating_add(ADDRESS_TIMEOUT_NS))
+                .and_then(|()| rings.publish_command(io, self.doorbell, self.dma + INPUT, control))
+                .and_then(|command| rings.complete(io, ports, command, None, now))
+        } else {
+            rings.issue_until(
+                io,
+                ports,
+                self.doorbell,
+                self.dma + INPUT,
+                control,
+                None,
+                now.saturating_add(ADDRESS_TIMEOUT_NS),
+            )
+        };
+        match completed {
+            Ok(slot) if slot == self.slot => Ok(()),
+            Ok(_) => Err("address completion for wrong slot"),
+            Err(error) => {
+                report(format_args!(
+                    "xhci-driver: root port {port} Address Device BSR={} failed: {error}; PORTSC={:#010x}\n",
+                    u32::from(block_set_address),
+                    ports.status(io.regs, port as usize),
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn configure(
         &self,
         io: &EventRegisters<'_>,
@@ -168,7 +263,8 @@ impl Endpoint0 {
         port: u64,
         speed: u32,
         initial: u32,
-    ) -> Result<Option<ActiveSlot>, &'static str> {
+        attempt: u32,
+    ) -> Result<Configured, &'static str> {
         let slot = self.slot;
         let protocol = ports.protocols[port as usize - 1];
         for offset in (self.offset..self.offset + u64::from(DMA_PAGES) * PAGE).step_by(4) {
@@ -205,6 +301,7 @@ impl Endpoint0 {
             interrupt: [None; 2],
         };
         let mut receivers = [None, None];
+        let mut address_failed = false;
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
             if !matches!(ports.states[port as usize - 1], PortState::Ready)
@@ -212,26 +309,23 @@ impl Endpoint0 {
             {
                 return Err("device changed before addressing");
             }
-            if rings.issue(
-                io,
-                ports,
-                self.doorbell,
-                self.dma + INPUT,
-                (ADDRESS_DEVICE << 10) | (slot << 24),
-                None,
-            )? != slot
-            {
-                return Err("address completion for wrong slot");
-            }
+            // Linux and Windows order: enable EP0 without SET_ADDRESS, read
+            // the descriptor header at address 0, then SET_ADDRESS. Some
+            // devices do not answer a SET_ADDRESS that comes first (DOS-164).
+            self.address(io, rings, ports, port, true, false)
+                .inspect_err(|_| address_failed = true)?;
             let mut prefix = [0; 8];
-            if self.read_descriptor(
-                io,
-                rings,
-                ports,
-                &mut transfer,
-                DEVICE_DESCRIPTOR,
-                &mut prefix,
-            )? != prefix.len()
+            if self
+                .read_descriptor(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    DEVICE_DESCRIPTOR,
+                    &mut prefix,
+                )
+                .inspect_err(|_| address_failed = true)?
+                != prefix.len()
             {
                 return Err("short device descriptor header");
             }
@@ -264,6 +358,21 @@ impl Endpoint0 {
                 {
                     return Err("evaluate completion for wrong slot");
                 }
+            }
+            // SET_ADDRESS. Address Device reloads EP0 from the input
+            // context: point it at the ring's current enqueue position.
+            dma_write(input + 4, 0b11);
+            dma_write_pair(
+                endpoint + 8,
+                (self.dma + TRANSFER_RING + transfer.index * TRB_SIZE) | u64::from(transfer.cycle),
+            );
+            // CI fixture only (`ep0-wrap-probe` argument, QEMU port 2 holds a
+            // USB stick): one forced SET_ADDRESS timeout exercises the retry.
+            let force_timeout = self.wrap_probe && port == 2 && attempt == 0;
+            self.address(io, rings, ports, port, false, force_timeout)
+                .inspect_err(|_| address_failed = true)?;
+            if force_timeout {
+                return Err("forced Address Device timeout did not fail");
             }
             // Request a larger buffer than the fixed-length descriptor.
             // The data TRB will report a short packet before status completes.
@@ -501,12 +610,24 @@ impl Endpoint0 {
             repair_index: None,
             retiring_requested: false,
             disable_timeouts: 0,
+            keyboard_report: None,
+            mouse_report: None,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
-            return Ok(Some(active));
+            return Ok(Configured::Active(active));
         }
-        active.disable(io, rings, ports, deadline()?)?;
-        Ok(None)
+        // A timed-out command leaves an abort pending: give it its own
+        // deadline before Disable Slot, so one silent device does not stop
+        // enumeration of the other ports.
+        let end = rings
+            .abort_deadline
+            .map_or(deadline()?, |abort| abort.max(deadline().unwrap_or(abort)));
+        active.disable(io, rings, ports, end)?;
+        Ok(if address_failed {
+            Configured::AddressFailed
+        } else {
+            Configured::Skipped
+        })
     }
 
     fn drop_interrupt(
@@ -874,15 +995,22 @@ impl ActiveSlot {
             (0, 8) => {
                 let first = dma_read(buffer).to_le_bytes();
                 let second = dma_read(buffer + 4).to_le_bytes();
-                hid::keyboard_report([
+                let report = hid::keyboard_report([
                     first[0], first[1], first[2], first[3], second[0], second[1], second[2],
                     second[3],
-                ])
-                .map(|report| report.modifiers != 0 || report.keys != [0; 6])
+                ]);
+                // ErrorRollOver keeps the previous key state (HID 1.11, 8.4).
+                if report.is_some() {
+                    self.keyboard_report = report;
+                }
+                report.map(|report| report.modifiers != 0 || report.keys != [0; 6])
             }
             (1, 3..) => {
-                let [buttons, x, y, _] = dma_read(buffer).to_le_bytes();
+                let [buttons, x, y, wheel] = dma_read(buffer).to_le_bytes();
                 let report = hid::mouse_report([buttons, x, y]);
+                // Boot mice may append a wheel byte (as Linux usbmouse reads).
+                let wheel = if length >= 4 { wheel as i8 } else { 0 };
+                self.mouse_report = Some((report, wheel));
                 Some(report.buttons != 0 || report.x != 0 || report.y != 0)
             }
             _ => None,
@@ -928,6 +1056,14 @@ impl ActiveSlot {
             repair.end = None;
         }
         Ok(())
+    }
+
+    pub(super) fn take_keyboard_report(&mut self) -> Option<hid::KeyboardReport> {
+        self.keyboard_report.take()
+    }
+
+    pub(super) fn take_mouse_report(&mut self) -> Option<(hid::MouseReport, i8)> {
+        self.mouse_report.take()
     }
 
     pub(super) fn queue_retirement(&mut self) {

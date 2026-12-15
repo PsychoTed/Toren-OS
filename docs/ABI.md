@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.13 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.20 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -138,7 +138,7 @@ never a fault in the kernel.
 | 10 | `cap_derive` | `handle`, `rights`, `flags` → new handle. `rights` must be a subset of the handle's (`CAP_DENIED` otherwise); `TRANSFERABLE` may be dropped but not added, `ONCE` may be added. Derivation from an `ONCE` handle returns `CAP_DENIED`. Unknown bits, also above bit 31: `INVALID_ARGUMENT`. Full table, empty budget, depth 64 reached or no kernel memory: `NO_MEMORY`. The new capability is charged to the caller (creator pays) |
 | 11 | `cap_revoke` | `handle` (needs `REVOKE`) → number of capabilities freed. Frees every capability derived from it, in any process, but not the handle itself. When the call returns, none of them works (`CAP_REVOKED`) and nothing can be derived below the handle while it runs |
 | 12 | `cap_close` | `handle` → 0. Releases the handle (also a revoked one). The capabilities derived from it stay and move up to its parent, so a revocation further up still reaches them |
-| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint, 2 = notification, 3 = memory object, 4 = input, 5 = PCI device |
+| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint, 2 = notification, 3 = memory object, 4 = input, 5 = PCI device, 6 = key source |
 | 14 | `endpoint_create` | → handle to a new endpoint with `SEND`, `RECEIVE`, `GRANT` and `REVOKE`, `TRANSFERABLE` |
 | 15 | `ipc_call` | `handle` (needs `SEND`, and `GRANT` to carry capabilities), `msg` (descriptor, see below), `deadline` → 0. Sends `len` bytes and up to 4 capabilities and waits for the reply, which replaces the message: `len`, `caps` and `cap_count` are written back, at most `capacity` bytes. The capabilities sent must be `TRANSFERABLE` and are moved (gone from the caller even if the call later fails; derive first to keep one). `PEER_DEAD` if no capability that can receive exists, or the receiving process ended before replying. `INVALID_ARGUMENT` if the receiver accepts fewer bytes than `len` |
 | 16 | `ipc_recv` | `handle` (needs `RECEIVE`), `msg` (`len` and `cap_count` must be 0), `deadline` → token for `ipc_reply`. Takes the oldest waiting message; `reply_capacity` is set to the longest reply the caller accepts. Needs 4 free table entries (`NO_MEMORY`) and at most 16 unanswered calls per process. `PEER_DEAD` when the queue is empty and no capability that can send exists |
@@ -243,7 +243,7 @@ An event: `kind` u8, 0 u8, `code` u16, `value` i32, `time_ms` u64 (since boot), 
 | `kind` | `code` | `value` |
 |---|---|---|
 | 1 key | scancode set 1 (`0x01`–`0x7F`), plus `0x100` for keys sent with the `0xE0` prefix | 1 pressed, 0 released |
-| 2 move | 0 x, 1 y | change in mouse units; x grows to the right, y grows downwards |
+| 2 move | 0 x, 1 y, 2 wheel (ABI 0.20) | change in mouse units; x grows to the right, y grows downwards; wheel positive = up (away from the user), in detents |
 | 3 button | 0 left, 1 right, 2 middle | 1 pressed, 0 released |
 | 4 overflow | 0 | events lost |
 
@@ -302,6 +302,8 @@ grants neither an ECAM mapping nor a configuration write operation.
 | 29 | `pci_dma_alloc_map` (ABI 0.16, x86-64) | `handle`, `addr`, `len`, 0, 0, 0 → device address. Requires MAP on the caller's live xHCI device grant and bus mastering off. Maps zeroed contiguous RAM writable, write-back and non-executable at a page-aligned user address. Length is a power of two in pages, from one to 256 pages. The returned range is naturally aligned and below 4 GiB. Malformed or overlapping ranges return `INVALID_ARGUMENT`. Exhausted quota or backing returns `NO_MEMORY`. |
 | 30 | `pci_enable_bus_master` (ABI 0.17, x86-64) | `handle`, 0, 0, 0, 0, 0 → 0. Requires MAP on the caller's live PCIe xHCI assignment, memory decoding enabled, committed DMA backing and verified No Snoop disabled. Enables only Command.BusMaster. A busy temporary alias returns `WOULD_BLOCK`. The same request may be repeated while these conditions hold. |
 | 31 | `pci_irq_bind` (ABI 0.18, x86-64) | `device`, `notification`, `bits`, 0, 0, 0 → 0. Requires MAP on the live xHCI PCI assignment and SEND on a notification. Binds a single MSI vector. Bits must be nonzero. The kernel programs the MSI address and data and raises the supplied bits upon interrupt. |
+| 32 | `input_push` (ABI 0.19) | `handle`, `keys`, `count` (1 to 32), 0, 0, 0 → 0. Requires SEND on an `input-source` capability (kind 6), which the kernel gives only to input drivers it starts itself (the USB host driver at boot); no syscall creates one. `keys` holds `count` little-endian u16 key entries: bits 0–6 the set-1 scancode (nonzero), bit 7 released, bit 8 the `0xE0` prefix, other bits 0 (`INVALID_ARGUMENT` otherwise). The keys enter the same path as PS/2 keys: the console, or the `input` queue of the program that owns the screen (secure attention key included). All or none: `WOULD_BLOCK` when the kernel's 256-entry queue lacks room. The driver does key repeat itself (USB keyboards have no typematic). |
+| 33 | `pointer_push` (ABI 0.20) | `handle`, `dx`, `dy`, `wheel`, `buttons`, 0 → 0. Requires SEND on an `input-source` capability. `dx`/`dy` (x right, y down) and `wheel` (positive = up, away from the user) are sign-extended i32 values; `buttons` bits 0–2 say which of left, right and middle changed and bits 8–10 give their new state (1 = down); other bits 0 (`INVALID_ARGUMENT` otherwise). The events go to the `input` queue of the program that owns the screen as `move` (axis 0 x, 1 y, 2 wheel) and `button` events, merged with PS/2 mouse input; with no screen owner they are dropped. |
 
 The binding lasts until assignment retirement. The kernel masks INTx before enabling MSI
 and leaves it masked at retirement. Physical APIC destinations 0–254 are supported.

@@ -2919,6 +2919,38 @@ fn test_mmio_ecam_guard() -> bool {
         && bar(before, PAGE_SIZE).mmio_interval(0, PAGE_SIZE) == Ok(before..base)
 }
 
+/// Default boot: one persistent USB host driver per xHCI controller, so a
+/// USB keyboard works where there is no PS/2 (and next to it). The driver
+/// keeps running, follows hotplug and feeds boot keyboard reports into the
+/// same input path as PS/2. Returns how many drivers started.
+pub fn start_usb_input() -> usize {
+    use crate::programs;
+
+    let Some(programs::Target::Module(module)) = programs::find_any("xhci-driver") else {
+        crate::println!("USB: xhci-driver module missing, no USB keyboard");
+        return 0;
+    };
+    let mut started = 0;
+    let mut index = 0;
+    loop {
+        let entry = FUNCTIONS.lock().get(index).copied();
+        let Some(function) = entry else { break };
+        index += 1;
+        if function.class != XHCI_CLASS { continue; }
+        let address = (function.segment, function.bus, function.device, function.function);
+        match programs::start_pci_keyboard(module, address) {
+            Ok(_driver) => {
+                crate::println!("USB: keyboard driver started for xHCI {:04x}:{:02x}:{:02x}.{}",
+                    address.0, address.1, address.2, address.3);
+                started += 1;
+            }
+            Err(error) => crate::println!("USB: xHCI {:04x}:{:02x}:{:02x}.{} not started: {error:?}",
+                address.0, address.1, address.2, address.3),
+        }
+    }
+    started
+}
+
 pub fn boot_keyboard_probe() -> bool {
     use crate::{process::ExitStatus, programs};
 
