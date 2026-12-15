@@ -34,7 +34,7 @@ mod target {
                 if let Some(handle) = session {
                     if crate::FIRST_FRAME == 1 {
                         check_resize(Endpoint(handle))?;
-                        return wait_idle();
+                        return wait_for_test_shutdown();
                     }
                     return check_keep_open(Endpoint(handle));
                 }
@@ -91,15 +91,14 @@ mod target {
         let timer = Notification::create().map_err(|_| "close timer")?;
         let _ = debug_write("gui-control: idle\n");
         let mut window = toren_gui_proto::toolkit::WindowEndpoint::new(endpoint, 0);
-        let mut answered = false;
-        for _ in 0..120 {
+        loop {
             match request(endpoint, ClientEvent::NextEvent)? {
-                CompositorEvent::CloseRequested { serial } if !answered && serial != 0 => {
+                CompositorEvent::CloseRequested { serial } if serial != 0 => {
                     if window.answer_close(serial, toren_gui::CloseDecision::KeepOpen) != Ok(None) {
                         return Err("keep-open answer rejected");
                     }
-                    answered = true;
                     let _ = debug_write("gui-control: keep-open answered\n");
+                    return wait_for_test_shutdown();
                 }
                 CompositorEvent::Rejected(Rejection::NoEvent) => {}
                 _ => return Err("unexpected event on keep-open window"),
@@ -111,7 +110,14 @@ mod target {
                 return Err("close timer wake");
             }
         }
-        Ok(())
+    }
+
+    #[cfg(feature = "test-resize")]
+    fn wait_for_test_shutdown() -> Result<(), &'static str> {
+        // The QEMU harness owns the test deadline and tears down the guest.
+        let idle = Notification::create().map_err(|_| "create test idle notification")?;
+        let _ = Notification(idle.handle()).wait(Deadline::Never);
+        Err("test idle wait returned")
     }
 
     #[cfg(feature = "test-resize")]
