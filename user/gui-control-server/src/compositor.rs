@@ -8,7 +8,7 @@ use super::{
 use libtoren::Error;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, Rejection,
-    WindowState,
+    Title, WindowState,
     control::{Request, Session},
 };
 
@@ -70,6 +70,7 @@ pub struct Reply<T> {
     pub message: CompositorMessage,
     pub empty: bool,
     close_answer: Option<CloseDecision>,
+    title: Option<Title>,
     client_id: u64,
     registration: Option<(u64, Registered<T>)>,
     used: Option<u64>,
@@ -86,6 +87,7 @@ struct Registered<T> {
 
 pub trait PixelTransport<T> {
     fn output(&self, index: usize) -> Option<Output>;
+    fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error>;
     fn validate(&self, memory: &T, area: Damage) -> Result<bool, Error>;
     /// Stage a validated frame privately. The server handles a single reply
     /// at a time and calls present only after delivering that reply.
@@ -150,6 +152,7 @@ impl<T> Compositor<T> {
         let mut reply = Reply {
             empty: false,
             close_answer: None,
+            title: None,
             client_id: client.id,
             message: client
                 .session
@@ -193,6 +196,10 @@ impl<T> Compositor<T> {
             _ if client.closed() => client
                 .session
                 .response(CompositorEvent::Rejected(Rejection::Session)),
+            Request::SetTitle(title) => {
+                reply.title = Some(super::title::sanitize(title));
+                client.session.response(CompositorEvent::TitleSet)
+            }
             Request::GetOutput { index } => client.session.response(CompositorEvent::Output {
                 index,
                 output: transport.output(index as usize),
@@ -291,6 +298,9 @@ impl<T> Compositor<T> {
         }
         if reply.empty {
             return Ok(());
+        }
+        if let Some(title) = reply.title {
+            transport.set_title(client.id, title)?;
         }
         client.close.delivered(reply.message.event);
         if let Some((id, memory)) = reply.registration {
@@ -402,11 +412,21 @@ mod tests {
         Unavailable,
     }
 
-    struct HostPixels(Cell<Option<u8>>, [Output; 2], Option<u8>);
+    struct HostPixels(
+        Cell<Option<u8>>,
+        [Output; 2],
+        Option<u8>,
+        Option<(u64, Title)>,
+    );
 
     impl PixelTransport<Buffer> for HostPixels {
         fn output(&self, index: usize) -> Option<Output> {
             self.1.get(index).copied()
+        }
+
+        fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {
+            self.3 = Some((client, title));
+            Ok(())
         }
 
         fn validate(&self, memory: &Buffer, _: Damage) -> Result<bool, Error> {
@@ -462,6 +482,7 @@ mod tests {
                             height: 720,
                         },
                     ],
+                    None,
                     None,
                 ),
             }
@@ -959,6 +980,31 @@ mod tests {
             host.call(&mut client, ClientEvent::NextEvent, None),
             CompositorEvent::Rejected(Rejection::NoEvent)
         );
+    }
+
+    #[test]
+    fn title_is_sanitized_scoped_and_applied_only_after_delivery() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 1);
+        let title = Title::new("a\u{202e}b\u{2029}👩\u{200d}💻\0").unwrap();
+        let event = ClientEvent::SetTitle(title);
+        let _lost = host.prepare(&client, event, None);
+        assert!(host.transport.3.is_none());
+        assert_eq!(
+            host.call(&mut client, event, None),
+            CompositorEvent::TitleSet
+        );
+        let (id, applied) = host.transport.3.unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(applied.as_str(), "ab👩\u{200d}💻");
+        client.request_close(1, 1);
+        client.request_close(2, 2);
+        host.compositor.confirm_close(&mut client);
+        assert_eq!(
+            host.call(&mut client, event, None),
+            CompositorEvent::Rejected(Rejection::Session)
+        );
+        assert_eq!(host.transport.3, Some((id, applied)));
     }
 
     #[test]

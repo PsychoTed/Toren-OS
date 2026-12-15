@@ -3,7 +3,7 @@
 
 use crate::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
-    Rejection, WindowState,
+    Rejection, Title, WindowState,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +19,7 @@ enum Startup {
 pub enum Request {
     Reply(CompositorMessage),
     Poll,
+    SetTitle(Title),
     CloseAnswer {
         serial: u64,
         decision: CloseDecision,
@@ -73,6 +74,9 @@ impl Session {
                     state: WindowState::Normal,
                 },
                 (Startup::DrawNext, ClientEvent::NextEvent) => CompositorEvent::DrawNext,
+                (Startup::Ready, ClientEvent::SetTitle(title)) => {
+                    return Request::SetTitle(title);
+                }
                 (Startup::Ready, ClientEvent::GetOutput { index }) => {
                     return Request::GetOutput { index };
                 }

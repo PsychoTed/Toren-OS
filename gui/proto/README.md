@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 6, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 7, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -26,6 +26,8 @@ bytes carry the connection generation.
 | 20 | Compositor to client | CloseRequested | serial u64, reserved u64 |
 | 21 | Client to compositor | CloseAnswer | serial u64, decision u32 (Close 0, KeepOpen 1, Pending 2), reserved u32 |
 | 22 | Compositor to client | SurfaceClosed | Empty |
+| 23 | Client to compositor | SetTitle | 0–128 UTF-8 bytes |
+| 24 | Compositor to client | TitleSet | Empty |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -98,6 +100,16 @@ after a size-changing Submit commits. The active size stays registered
 while the next size is pending, including same-size state changes. A
 buffer retired this way can be registered again for the current size.
 UnknownBuffer describes a missing registration for the requested size epoch.
+
+Version 7 adds SetTitle and TitleSet. SetTitle carries exactly the UTF-8
+bytes after the generation word. It carries no terminator, padding or
+attachments. The toolkit truncates at a character boundary at 128 bytes.
+The compositor rejects invalid UTF-8 and titles over 128 bytes as
+Malformed, removes Unicode Cc, Bidi_Control, Zl and Zp, and preserves ZWJ
+and ZWNJ. Title changes are scoped to the live window endpoint and applied
+after the reply is delivered. The native prototype paints the title in a
+separate compositor-owned strip above the client pixels. Its bitmap font
+uses a fallback glyph when a character is unavailable.
 
 ## Native IPC demo
 

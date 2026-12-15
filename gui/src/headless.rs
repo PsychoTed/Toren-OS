@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! In-memory surface. The test driver explicitly controls presentation and release.
 
-use alloc::vec::Vec;
+use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Damage, Error, Event, Frame, FrameId, Size, Surface, WakeOn};
+use crate::{
+    CloseDecision, Damage, Error, Event, Frame, FrameId, Size, Surface, WakeOn, WindowControl,
+    WindowTitle,
+};
 
 static NEXT_FRAME: AtomicU64 = AtomicU64::new(1);
 
@@ -46,6 +49,9 @@ pub struct Headless {
     generation: u64,
     connected: bool,
     visible: bool,
+    last_close_serial: u64,
+    pending_close: Option<u64>,
+    title: String,
 }
 
 impl Headless {
@@ -58,6 +64,9 @@ impl Headless {
             generation: 0,
             connected: true,
             visible: true,
+            last_close_serial: 0,
+            pending_close: None,
+            title: String::new(),
         })
     }
 
@@ -174,9 +183,34 @@ impl Headless {
         Ok(&buffer.pixels)
     }
 
+    /// Generate one close request. A repeated request keeps its serial
+    /// until the app answers or the headless driver retires the surface.
+    pub fn request_close(&mut self) -> Result<Event, Error> {
+        self.check_connection()?;
+        let serial = match self.pending_close {
+            Some(serial) => serial,
+            None => {
+                let serial = self
+                    .last_close_serial
+                    .checked_add(1)
+                    .ok_or(Error::InvalidFrame)?;
+                self.last_close_serial = serial;
+                self.pending_close = Some(serial);
+                serial
+            }
+        };
+        Ok(Event::CloseRequested { serial })
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
     pub fn disconnect(&mut self) -> Result<Event, Error> {
         self.check_connection()?;
         self.connected = false;
+        self.pending_close = None;
+        self.title.clear();
         self.copied.clear();
         for buffer in &mut self.buffers {
             buffer.state = State::Free;
@@ -192,6 +226,43 @@ impl Headless {
         self.connected = true;
         self.visible = true;
         Ok(Event::Connected)
+    }
+}
+
+impl WindowControl for Headless {
+    type Error = Error;
+
+    fn answer_close(
+        &mut self,
+        serial: u64,
+        decision: CloseDecision,
+    ) -> Result<Option<Event>, Error> {
+        self.check_connection()?;
+        if self.pending_close != Some(serial) {
+            return Ok(None);
+        }
+        match decision {
+            CloseDecision::Close => {
+                self.disconnect()?;
+                Ok(Some(Event::SurfaceClosed))
+            }
+            CloseDecision::KeepOpen => {
+                self.pending_close = None;
+                Ok(None)
+            }
+            CloseDecision::Pending => Ok(None),
+        }
+    }
+
+    fn apply_title(&mut self, title: WindowTitle<'_>) -> Result<(), Error> {
+        self.check_connection()?;
+        let title = title.as_str();
+        self.title
+            .try_reserve(title.len().saturating_sub(self.title.len()))
+            .map_err(|_| Error::OutOfMemory)?;
+        self.title.clear();
+        self.title.push_str(title);
+        Ok(())
     }
 }
 

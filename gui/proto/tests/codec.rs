@@ -34,7 +34,7 @@ proptest! {
             }
         }
         for event in [
-            CompositorEvent::Connected, CompositorEvent::SurfaceClosed, CompositorEvent::DrawNext,
+            CompositorEvent::Connected, CompositorEvent::SurfaceClosed, CompositorEvent::TitleSet, CompositorEvent::DrawNext,
             CompositorEvent::CloseRequested { serial: frame },
             CompositorEvent::Configure { width, height, serial: 0, state: WindowState::Normal },
             CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Maximized },
@@ -63,7 +63,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 23u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 25u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());
@@ -107,7 +107,7 @@ fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
 }
 
 #[test]
-fn output_enumeration_requires_protocol_version_six() {
+fn output_enumeration_requires_protocol_version_seven() {
     let request = ClientMessage {
         generation: 1,
         event: ClientEvent::GetOutput { index: 0 },
@@ -121,8 +121,8 @@ fn output_enumeration_requires_protocol_version_six() {
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = request.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &6u16.to_le_bytes());
-    for old in [2u16, 3, 4, 5] {
+    assert_eq!(&bytes[6..8], &7u16.to_le_bytes());
+    for old in [2u16, 3, 4, 5, 6] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             ClientMessage::decode(&bytes[..len]),
@@ -130,8 +130,8 @@ fn output_enumeration_requires_protocol_version_six() {
         );
     }
     let len = reply.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &6u16.to_le_bytes());
-    for old in [2u16, 3, 4, 5] {
+    assert_eq!(&bytes[6..8], &7u16.to_le_bytes());
+    for old in [2u16, 3, 4, 5, 6] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             CompositorMessage::decode(&bytes[..len]),
@@ -210,4 +210,34 @@ fn configure_rejects_unknown_state_and_padding() {
             Err(DecodeError::Value)
         );
     }
+}
+
+#[test]
+fn title_wire_has_one_exact_utf8_payload_and_rejects_oversize() {
+    use libtoren::wire::{HEADER_SIZE, header};
+    use toren_gui_proto::{MAX_TITLE_BYTES, PROTOCOL, Title, VERSION};
+
+    let mut bytes = [0; MAX_ENCODED + 1];
+    for text in ["", "سلام 👩\u{200d}💻", &"é".repeat(MAX_TITLE_BYTES / 2)] {
+        let message = ClientMessage {
+            generation: 17,
+            event: ClientEvent::SetTitle(Title::new(text).unwrap()),
+        };
+        let len = message.encode(&mut bytes).unwrap();
+        assert_eq!(len, HEADER_SIZE + 8 + text.len());
+        assert_eq!(ClientMessage::decode(&bytes[..len]), Ok(message));
+        assert_eq!(
+            CompositorMessage::decode(&bytes[..len]),
+            Err(DecodeError::Operation)
+        );
+    }
+    for (count, byte) in [(1, 0xff), (MAX_TITLE_BYTES + 1, b'a')] {
+        let size = header(&mut bytes, PROTOCOL, VERSION, 23, 0, 8 + count).unwrap();
+        bytes[HEADER_SIZE + 8..size].fill(byte);
+        assert_eq!(
+            ClientMessage::decode(&bytes[..size]),
+            Err(DecodeError::Value)
+        );
+    }
+    assert!(Title::new(&"x".repeat(MAX_TITLE_BYTES + 1)).is_err());
 }

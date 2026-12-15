@@ -137,16 +137,72 @@ impl Display {
     }
 
     pub fn present(&self, client: usize, snapshot: &[u8; BYTES]) -> Result<(), Error> {
+        let (x, y) = self.window_origin(client)?;
+        self.write_rows(x, y, snapshot);
+        Ok(())
+    }
+
+    fn window_origin(&self, client: usize) -> Result<(usize, usize), Error> {
         let row = client / self.columns;
         if row >= self.rows {
             return Err(Error::InvalidArgument);
         }
-        // Both coordinates are now in the grid computed from the mapped
-        // width and height. In particular a huge client ID cannot wrap y.
-        let x = GAP + client % self.columns * (DAMAGE.width as usize + GAP);
-        let y = GAP + row * (DAMAGE.height as usize + GAP);
+        Ok((
+            GAP + client % self.columns * (DAMAGE.width as usize + GAP),
+            GAP + row * (DAMAGE.height as usize + GAP),
+        ))
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn present_title(
+        &self,
+        client: usize,
+        title: Option<&str>,
+        scratch: &mut [u8; BYTES],
+    ) -> Result<(), Error> {
+        use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
+
+        const HEIGHT: usize = 16;
+        const _: () = assert!(HEIGHT <= GAP && HEIGHT * ROW <= BYTES);
+        let (x, y) = self.window_origin(client)?;
+        let pixels = &mut scratch[..HEIGHT * ROW];
+        pixels.fill(0);
+        if let Some(title) = title {
+            // A dedicated compositor-owned text strip, outside client pixels.
+            const BG: [u8; 4] = [0x30, 0x24, 0x1c, 0];
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                *pixel = BG;
+            }
+            let mut left = 4;
+            for ch in title.chars() {
+                let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
+                    .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
+                    .expect("basic Latin includes the fallback glyph");
+                if left + glyph.width() > DAMAGE.width as usize - 4 {
+                    break;
+                }
+                for (dy, row) in glyph.rows().enumerate() {
+                    for (dx, &alpha) in row.iter().enumerate() {
+                        let offset = dy * ROW + (left + dx) * 4;
+                        for channel in 0..3 {
+                            pixels[offset + channel] = ((u16::from(BG[channel])
+                                * u16::from(255 - alpha)
+                                + 235 * u16::from(alpha)
+                                + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
+                left += glyph.width();
+            }
+        }
+        self.write_rows(x, y - HEIGHT, pixels);
+        Ok(())
+    }
+
+    fn write_rows(&self, x: usize, y: usize, pixels: &[u8]) {
         let direct = self.bytes_per_pixel == 4 && self.channels == [(16, 8), (8, 8), (0, 8)];
-        for (row, source) in snapshot.as_chunks::<ROW>().0.iter().enumerate() {
+        for (row, source) in pixels.as_chunks::<ROW>().0.iter().enumerate() {
             let start = ADDRESS + (y + row) * self.pitch + x * self.bytes_per_pixel;
             if direct {
                 // SAFETY: The whole scanline segment lies inside the validated
@@ -170,7 +226,6 @@ impl Display {
             }
         }
         Self::flush();
-        Ok(())
     }
 
     fn flush() {

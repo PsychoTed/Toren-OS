@@ -92,3 +92,14 @@ In the desktop example, F2 toggles app 1 and F3 toggles app 2. Closing the
 focused app hands focus to the remaining app. Reopening creates a fresh
 client and brings its surface to the front. These shortcuts simulate the
 surface lifecycle of connecting and disconnecting clients.
+
+### Window commands
+
+Backends expose `WindowControl::answer_close` and `set_title`. The title
+takes localized UTF-8 and truncates it at a complete scalar within 128
+bytes. `CloseRequested` carries the serial to answer. `Configure` carries
+the size, state, and wire serial used by the backend for acknowledgments.
+`SurfaceClosed` ends drawing and releases app-side state. The Toren control
+adapter in `gui/proto` filters window events by connection generation and
+does not own the pixel buffer lifecycle. The allocation-free toolkit build
+disables the default `headless` feature.

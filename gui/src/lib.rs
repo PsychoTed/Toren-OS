@@ -2,13 +2,17 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "headless")]
 extern crate alloc;
 
 pub mod compositor;
+#[cfg(feature = "headless")]
 pub mod headless;
 mod ui;
+mod window;
 
 pub use ui::{Action, Demo, Key, Locale, Message, SemanticNode, SemanticWindow, Theme};
+pub use window::{CloseDecision, MAX_TITLE_BYTES, WindowControl, WindowState, WindowTitle};
 
 /// Opaque, process-unique identifier for one buffer submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,6 +66,7 @@ pub struct Damage {
     pub size: Size,
 }
 
+#[cfg(feature = "headless")]
 impl Damage {
     fn fits(self, bounds: Size) -> bool {
         self.size.pixel_count().is_ok()
@@ -87,6 +92,15 @@ pub struct Frame<'a> {
 pub enum Event {
     /// A replacement surface is ready after peer loss.
     Connected,
+    CloseRequested {
+        serial: u64,
+    },
+    Configure {
+        size: Size,
+        serial: u64,
+        state: WindowState,
+    },
+    SurfaceClosed,
     /// The backend emits an initial request when a connection is established
     /// and another when a hidden surface becomes visible, without a prior commit.
     DrawNext,

@@ -9,7 +9,10 @@ use sdl2::{
     pixels::PixelFormatEnum,
     render::{Texture, WindowCanvas},
 };
-use toren_gui::{Action, Demo, FrameId, Key, Locale, Message, Size, Theme, headless::Headless};
+use toren_gui::{
+    Action, CloseDecision, Demo, FrameId, Key, Locale, Message, Size, Theme, WindowControl,
+    WindowTitle, headless::Headless,
+};
 
 const WIDTH: u32 = 192;
 const HEIGHT: u32 = 80;
@@ -23,7 +26,11 @@ fn main() -> io::Result<()> {
     let sdl = sdl2::init().map_err(host_error)?;
     let video = sdl.video().map_err(host_error)?;
     let window = video
-        .window(Message::WindowTitle.text(locale), WIDTH, HEIGHT)
+        .window(
+            WindowTitle::new(Message::WindowTitle.text(locale)).as_str(),
+            WIDTH,
+            HEIGHT,
+        )
         .position_centered()
         .build()
         .map_err(host_error)?;
@@ -62,11 +69,18 @@ fn handle(
     mut on_action: impl FnMut(Action),
 ) -> bool {
     match event {
-        Event::Quit { .. }
-        | Event::Window {
+        Event::Quit { .. } => return false,
+        Event::Window {
             win_event: WindowEvent::Close,
             ..
-        } => return false,
+        } => {
+            if let Ok(toren_gui::Event::CloseRequested { serial }) = surface.request_close()
+                && let Ok(Some(event)) = surface.answer_close(serial, CloseDecision::Close)
+            {
+                demo.surface_event(surface.generation(), event);
+                return false;
+            }
+        }
         Event::Window {
             win_event: WindowEvent::Hidden | WindowEvent::Minimized,
             ..

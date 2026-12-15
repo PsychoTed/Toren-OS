@@ -224,7 +224,7 @@ impl Demo {
             Event::Presented { id, .. } if self.latest_submission == Some(id) => {
                 self.latest_submission = None;
             }
-            Event::PeerDead => self.lose_surface(),
+            Event::PeerDead | Event::SurfaceClosed => self.lose_surface(),
             _ => {}
         }
     }

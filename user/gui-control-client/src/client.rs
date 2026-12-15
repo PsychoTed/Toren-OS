@@ -13,6 +13,8 @@ mod target {
         ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, MAX_ENCODED, Rejection,
     };
 
+    use toren_gui::WindowControl;
+
     libtoren::entry!(run);
 
     fn run(start: Startup<'_>) -> u32 {
@@ -394,6 +396,37 @@ mod target {
             CompositorEvent::Rejected(Rejection::NoEvent),
             "duplicate draw request",
         )?;
+        let now = clock_get().map_err(|_| "title clock")?;
+        let deadline = Deadline::At(now.saturating_add(5_000_000_000).min(u64::MAX - 1));
+        toren_gui_proto::toolkit::WindowEndpoint::new(endpoint, 0)
+            .set_title("Document")
+            .map_err(|_| "set toolkit title")?;
+
+        // Bypass the toolkit's truncation to check rejection over real IPC.
+        let mut oversized = [0; MAX_ENCODED + 1];
+        let len = libtoren::wire::header(
+            &mut oversized,
+            toren_gui_proto::PROTOCOL,
+            toren_gui_proto::VERSION,
+            23,
+            0,
+            8 + toren_gui_proto::MAX_TITLE_BYTES + 1,
+        )
+        .map_err(|_| "oversized title header")?;
+        oversized[libtoren::wire::HEADER_SIZE + 8..len].fill(b'x');
+        let mut raw_title = Message::new(&mut oversized).map_err(|_| "raw title message")?;
+        raw_title.set_len(len).map_err(|_| "raw title length")?;
+        endpoint
+            .call(&mut raw_title, deadline)
+            .map_err(|_| "raw title call")?;
+        if CompositorMessage::read_ipc(&raw_title)
+            .map_err(|_| "raw title reply")?
+            .event
+            != CompositorEvent::Rejected(Rejection::Malformed)
+        {
+            return Err("accepted oversized title");
+        }
+
         let mut stale_storage = [0; MAX_ENCODED];
         let mut stale = Message::new(&mut stale_storage).map_err(|_| "stale configure")?;
         ClientMessage {

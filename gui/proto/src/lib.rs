@@ -3,12 +3,16 @@
 #![forbid(unsafe_code)]
 
 pub mod control;
+mod title;
+pub use title::{MAX_TITLE_BYTES, Title};
+#[cfg(feature = "toolkit")]
+pub mod toolkit;
 
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 6;
-pub const MAX_ENCODED: usize = HEADER_SIZE + 7 * 8;
+pub const VERSION: u16 = 7;
+pub const MAX_ENCODED: usize = HEADER_SIZE + 8 + MAX_TITLE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Damage {
@@ -75,6 +79,7 @@ pub struct Output {
 pub enum ClientEvent {
     Connect,
     NextEvent,
+    SetTitle(Title),
     GetOutput {
         index: u32,
     },
@@ -97,6 +102,7 @@ pub enum ClientEvent {
 pub enum CompositorEvent {
     Connected,
     SurfaceClosed,
+    TitleSet,
     Configure {
         width: u32,
         height: u32,
@@ -161,6 +167,13 @@ impl ClientMessage {
         match self.event {
             ClientEvent::Connect => encode_words(output, 1, &[generation]),
             ClientEvent::NextEvent => encode_words(output, 14, &[generation]),
+            ClientEvent::SetTitle(title) => {
+                let text = title.as_str().as_bytes();
+                let len = header(output, PROTOCOL, VERSION, 23, 0, 8 + text.len())?;
+                output[HEADER_SIZE..HEADER_SIZE + 8].copy_from_slice(&generation.to_le_bytes());
+                output[HEADER_SIZE + 8..len].copy_from_slice(text);
+                Ok(len)
+            }
             ClientEvent::GetOutput { index } => {
                 encode_words(output, 18, &[generation, u64::from(index)])
             }
@@ -237,6 +250,18 @@ impl ClientMessage {
                         serial: nonzero(serial)?,
                         decision,
                     },
+                })
+            }
+            23 => {
+                let (prefix, bytes) = packet
+                    .payload
+                    .split_at_checked(8)
+                    .ok_or(DecodeError::Length)?;
+                let [generation] = decode_words(prefix)?;
+                let text = core::str::from_utf8(bytes).map_err(|_| DecodeError::Value)?;
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::SetTitle(Title::new(text)?),
                 })
             }
             6 => {
@@ -319,6 +344,7 @@ impl CompositorMessage {
         let g = self.generation;
         match self.event {
             CompositorEvent::Connected => encode_words(output, 2, &[g]),
+            CompositorEvent::TitleSet => encode_words(output, 24, &[g]),
             CompositorEvent::SurfaceClosed => encode_words(output, 22, &[g]),
             CompositorEvent::Configure {
                 width,
@@ -365,13 +391,14 @@ impl CompositorMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         let (generation, event) = match packet.op {
-            2 | 4 | 5 | 13 | 22 => {
+            2 | 4 | 5 | 13 | 22 | 24 => {
                 let [g] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     2 => CompositorEvent::Connected,
                     4 => CompositorEvent::DrawNext,
                     5 => CompositorEvent::Hidden,
                     22 => CompositorEvent::SurfaceClosed,
+                    24 => CompositorEvent::TitleSet,
                     _ => CompositorEvent::ClientBudgetAvailable,
                 };
                 (g, event)
