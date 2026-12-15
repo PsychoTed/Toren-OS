@@ -6,10 +6,14 @@
 //! Models:
 //! * `CloseRequested` + `answer_close(Close/KeepOpen/Pending)`, including
 //!   the GUI-047 rule (a second user close on a Pending window goes
-//!   straight to the "not responding" prompt) and GUI-044 (the surface is
-//!   only destroyed after the user confirms that prompt).
+//!   straight to the "not responding" prompt), GUI-048 (the same for an
+//!   unanswered request, so a silent app cannot hold a window open
+//!   forever), GUI-044 (the surface is only destroyed after the user
+//!   confirms that prompt) and GUI-049 (the prompt has a "wait" choice,
+//!   and a later KeepOpen answer dismisses it).
 //! * `Configure` with an explicit `configure_serial` ack on `Submit`,
-//!   including the zero-damage state-only ack (GUI-041, GUI-045).
+//!   including the zero-damage state-only ack (GUI-041, GUI-045) and
+//!   GUI-050 (zero damage without a matching ack is always rejected).
 //! * Title sanitization by Unicode property (GUI-046).
 //!
 //! Reuses `toren_gui_proto::Rejection` from `gui/proto` so the rejection
@@ -37,7 +41,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use toren_gui_proto::Rejection;
 
@@ -124,26 +128,14 @@ pub struct Window {
     pub height: u32,
     pub state: WindowState,
     pub alive: bool,
-    pub pending_close: Option<PendingClose>,
+    /// Serial of the outstanding CloseRequested, if any. The proposal
+    /// distinguishes "Awaiting" from "Pending"; GUI-047 and GUI-048 make
+    /// the two behave identically (a second user close reaches the prompt
+    /// either way, and an answer on the serial is accepted either way),
+    /// so this model collapses them into one state.
+    pub pending_close: Option<Serial>,
     pending_configure: Option<PendingConfigure>,
     prompt_shown: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PendingClose {
-    /// First CloseRequested sent, the app has not answered yet.
-    Awaiting(Serial),
-    /// The app answered Pending; the timer stops once (GUI-047). A second
-    /// user close goes straight to the "not responding" prompt.
-    Pending(Serial),
-}
-
-impl PendingClose {
-    fn serial(self) -> Serial {
-        match self {
-            PendingClose::Awaiting(s) | PendingClose::Pending(s) => s,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,8 +151,8 @@ struct PendingConfigure {
 pub struct Compositor {
     next_serial: u64,
     windows: HashMap<WindowId, Window>,
-    to_client: VecDeque<ClientEvent>,
-    from_client: VecDeque<(WindowId, ClientMessage)>,
+    to_client: Vec<ClientEvent>,
+    from_client: Vec<(WindowId, ClientMessage)>,
 }
 
 impl Compositor {
@@ -194,7 +186,7 @@ impl Compositor {
     /// the client as `ClientEvent::Rejected`, mirroring the real server,
     /// where "malformed requests receive a rejection".
     pub fn pump(&mut self) {
-        while let Some((id, message)) = self.from_client.pop_front() {
+        for (id, message) in std::mem::take(&mut self.from_client) {
             if let Err(reason) = self.apply(id, message) {
                 self.to_client.push_back(ClientEvent::Rejected(reason));
             }
@@ -204,18 +196,15 @@ impl Compositor {
     fn apply(&mut self, id: WindowId, message: ClientMessage) -> Result<(), Rejection> {
         // Unknown or dead window: ignore. The real server scopes failures
         // to one client instead of failing globally.
-        let Some(window) = self.windows.get_mut(&id) else {
+        let Some(window) = self.windows.get_mut(&id).filter(|w| w.alive) else {
             return Ok(());
         };
-        if !window.alive {
-            return Ok(());
-        }
         match message {
             ClientMessage::AnswerClose { serial, decision } => {
                 // Stale or unknown serial: ignore, not reject (GUI-045).
                 // The app answered a request that raced with a state
                 // change; that is a race, not a protocol violation.
-                if window.pending_close.map(PendingClose::serial) != Some(serial) {
+                if window.pending_close != Some(serial) {
                     return Ok(());
                 }
                 match decision {
@@ -225,12 +214,15 @@ impl Compositor {
                         self.to_client.push_back(ClientEvent::SurfaceClosed);
                     }
                     CloseDecision::KeepOpen => {
+                        // The window lives; the prompt comes down too
+                        // (GUI-049).
                         window.pending_close = None;
+                        window.prompt_shown = false;
                     }
                     CloseDecision::Pending => {
                         // Stops the not-responding handling once (GUI-047);
                         // a second user close then goes to the prompt.
-                        window.pending_close = Some(PendingClose::Pending(serial));
+                        window.pending_close = Some(serial);
                     }
                 }
                 Ok(())
@@ -252,33 +244,31 @@ impl Compositor {
                     }
                 }
                 // Configure ack: only on a matching serial (GUI-045).
-                // Stale or unknown serials are ignored; the frame itself
-                // is still accepted.
-                if let Some(serial) = configure_serial {
-                    if window
-                        .pending_configure
-                        .is_some_and(|pc| pc.serial == serial)
+                // Stale or unknown serials do not ack; a frame with
+                // non-zero damage is still accepted.
+                let matching = window
+                    .pending_configure
+                    .filter(|pc| configure_serial.is_some_and(|s| pc.serial == s));
+                if let Some(pc) = matching {
+                    // Zero damage is only legal as a state-only ack:
+                    // the size did not change, so there is nothing
+                    // new to draw (proposal section 2.3 step 5). A
+                    // size change requires a frame at the new size.
+                    if damage.is_none()
+                        && (pc.width != window.width || pc.height != window.height)
                     {
-                        let pc = window
-                            .pending_configure
-                            .expect("checked by is_some_and above");
-                        // Zero damage is only legal as a state-only ack:
-                        // the size did not change, so there is nothing
-                        // new to draw (proposal section 2.3 step 5). A
-                        // size change requires a frame at the new size.
-                        if damage.is_none()
-                            && (pc.width != window.width || pc.height != window.height)
-                        {
-                            return Err(Rejection::Malformed);
-                        }
-                        window.pending_configure = None;
-                        window.width = pc.width;
-                        window.height = pc.height;
-                        window.state = pc.state;
+                        return Err(Rejection::Malformed);
                     }
+                    window.pending_configure = None;
+                    window.width = pc.width;
+                    window.height = pc.height;
+                    window.state = pc.state;
                 } else if damage.is_none() {
-                    // Zero damage without an ack: today's codec rejects
-                    // it (`Damage::valid` requires non-zero dimensions).
+                    // Zero damage without a matching ack: rejected.
+                    // Today's codec requires non-zero damage
+                    // (`Damage::valid`), and a stale serial does not
+                    // make zero damage legal either (GUI-050): the two
+                    // cases behave the same way.
                     return Err(Rejection::Malformed);
                 }
                 Ok(())
@@ -299,40 +289,49 @@ impl Compositor {
     /// The user closes the window (title-bar control, shortcut, task
     /// list).
     pub fn request_close(&mut self, id: WindowId) {
-        let Some(window) = self.windows.get_mut(&id) else {
+        let Some(window) = self.windows.get_mut(&id).filter(|w| w.alive) else {
             return;
         };
-        if !window.alive {
-            return;
-        }
-        match window.pending_close {
-            // GUI-047: a second user close on a Pending window goes
-            // straight to the compositor-drawn "not responding - close
-            // anyway / wait" prompt. No second CloseRequested, no waiting
-            // for another app answer.
-            Some(PendingClose::Pending(_)) => {
-                window.prompt_shown = true;
-            }
-            // A close is already outstanding and unanswered; ignore.
-            Some(PendingClose::Awaiting(_)) => {}
-            None => {
-                self.next_serial += 1;
-                let serial = Serial(self.next_serial);
-                window.pending_close = Some(PendingClose::Awaiting(serial));
-                self.to_client.push_back(ClientEvent::CloseRequested { serial });
-            }
+        if window.pending_close.is_some() {
+            // A close request is already outstanding and unanswered.
+            // GUI-047 and GUI-048: a second user close goes straight to
+            // the compositor-drawn "not responding - close anyway /
+            // wait" prompt, whether the app answered Pending or nothing
+            // at all. No second CloseRequested is sent, and a silent app
+            // cannot hold a closed window open forever.
+            window.prompt_shown = true;
+        } else {
+            self.next_serial += 1;
+            let serial = Serial(self.next_serial);
+            window.pending_close = Some(serial);
+            self.to_client.push_back(ClientEvent::CloseRequested { serial });
         }
     }
 
     /// The user confirmed the "not responding" prompt (GUI-044): only
-    /// this, or an accepted `Close` answer, destroys the surface.
+    /// this, or an accepted `Close` answer, destroys the surface. A
+    /// no-op once the prompt is dismissed (GUI-049).
     pub fn confirm_not_responding(&mut self, id: WindowId) {
-        let Some(window) = self.windows.get_mut(&id) else {
+        let Some(window) = self.windows.get_mut(&id).filter(|w| w.alive) else {
             return;
         };
-        if window.prompt_shown && window.alive {
+        if window.prompt_shown {
             window.alive = false;
             self.to_client.push_back(ClientEvent::SurfaceClosed);
+        }
+    }
+
+    /// The user chose "wait" on the "not responding" prompt (GUI-049):
+    /// the prompt is dismissed, the outstanding close request is
+    /// withdrawn, and the window lives. A late answer to the old serial
+    /// is stale and ignored.
+    pub fn choose_wait(&mut self, id: WindowId) {
+        let Some(window) = self.windows.get_mut(&id).filter(|w| w.alive) else {
+            return;
+        };
+        if window.prompt_shown {
+            window.prompt_shown = false;
+            window.pending_close = None;
         }
     }
 
@@ -345,12 +344,9 @@ impl Compositor {
         height: u32,
         state: WindowState,
     ) -> Option<Serial> {
-        let Some(window) = self.windows.get_mut(&id) else {
+        let Some(window) = self.windows.get_mut(&id).filter(|w| w.alive) else {
             return None;
         };
-        if !window.alive {
-            return None;
-        }
         self.next_serial += 1;
         let serial = Serial(self.next_serial);
         window.pending_configure = Some(PendingConfigure {
@@ -385,7 +381,7 @@ impl Compositor {
 
     /// Move everything the compositor sent out, like one IPC turn.
     pub fn take_events(&mut self) -> Vec<ClientEvent> {
-        self.to_client.drain(..).collect()
+        std::mem::take(&mut self.to_client)
     }
 }
 
@@ -394,7 +390,7 @@ impl Compositor {
 /// and submit through `Compositor::send` + `Compositor::pump`.
 #[derive(Debug, Default)]
 pub struct Client {
-    inbox: VecDeque<ClientEvent>,
+    inbox: Vec<ClientEvent>,
 }
 
 impl Client {
@@ -402,7 +398,12 @@ impl Client {
         Self::default()
     }
 
+    /// Take semantics: the inbox is replaced by everything the compositor
+    /// sent since the last sync, mirroring one delivery turn. Call
+    /// `clear` first if you want to discard events you have not asserted
+    /// on yet.
     pub fn sync(&mut self, compositor: &mut Compositor) {
+        self.inbox.clear();
         self.inbox.extend(compositor.take_events());
     }
 
