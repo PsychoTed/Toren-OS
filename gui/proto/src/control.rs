@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Initial GUI session for a dedicated client endpoint.
 
-use crate::{ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, Rejection};
+use crate::{
+    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, Rejection, WindowState,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Startup {
@@ -25,6 +27,7 @@ pub enum Request {
     Submit {
         frame: u64,
         buffer: u64,
+        configure_serial: u64,
         damage: Damage,
     },
 }
@@ -61,6 +64,8 @@ impl Session {
                 (Startup::Configure, ClientEvent::NextEvent) => CompositorEvent::Configure {
                     width: self.width,
                     height: self.height,
+                    serial: 0,
+                    state: WindowState::Normal,
                 },
                 (Startup::DrawNext, ClientEvent::NextEvent) => CompositorEvent::DrawNext,
                 (Startup::Ready, ClientEvent::GetOutput { index }) => {
@@ -77,12 +82,14 @@ impl Session {
                     ClientEvent::Submit {
                         frame,
                         buffer,
+                        configure_serial,
                         damage,
                     },
                 ) => {
                     return Request::Submit {
                         frame,
                         buffer,
+                        configure_serial,
                         damage,
                     };
                 }

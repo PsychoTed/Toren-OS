@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 3, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 4, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -8,10 +8,10 @@ bytes carry the connection generation.
 | --- | --- | --- | --- |
 | 1 | Client to compositor | Connect | Empty |
 | 2 | Compositor to client | Connected | Empty |
-| 3 | Compositor to client | Configure | width and height as u32 |
+| 3 | Compositor to client | Configure | width and height as u32, serial u64, state u32, reserved u32 |
 | 4 | Compositor to client | DrawNext | Empty |
 | 5 | Compositor to client | Hidden | Empty |
-| 6 | Client to compositor | Submit | frame u64, buffer u64, reserved u64, damage x/y/width/height as four u32, reserved u64 |
+| 6 | Client to compositor | Submit | frame u64, buffer u64, configure serial u64, damage x/y/width/height as four u32, reserved u64 |
 | 7 | Compositor to client | Presented | frame u64, monotonic timestamp u64 |
 | 8 | Compositor to client | Discarded | frame u64 |
 | 9 | Compositor to client | Released | frame u64 |
@@ -23,6 +23,8 @@ bytes carry the connection generation.
 | 17 | Compositor to client | BufferRegistered | buffer u64 |
 | 18 | Client to compositor | GetOutput | index u32, reserved u32 |
 | 19 | Compositor to client | Output | index u32, reserved u32, ID u64, x/y as two i32, width/height as two u32 |
+| 20 | Compositor to client | CloseRequested | serial u64, reserved u64 |
+| 21 | Client to compositor | CloseAnswer | serial u64, decision u32 (Close 0, KeepOpen 1, Pending 2), reserved u32 |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -30,8 +32,7 @@ the current generation. Peer loss comes from the kernel IPC status. Reconnection
 transition after the supervisor supplies a replacement endpoint. Opcodes
 11 and 12 are reserved and rejected in both directions.
 Version 2 transfers a capability during RegisterBuffer. Submit refers to a
-buffer id scoped to its session. Its former attachment field is reserved and
-must be zero. All messages except RegisterBuffer reject attachments. The
+buffer id scoped to its session. All messages except RegisterBuffer reject attachments. The
 receiver validates that the memory-object capability has only READ and MAP.
 
 Version 3 adds output enumeration. After startup, request indexes from zero.
@@ -39,6 +40,14 @@ An all-zero ID, position and size ends the list. Clients and compositors must
 use the same protocol version. The list is fixed for the current prototype.
 The snapshot, geometry checks and ID lifetime required before hotplug are
 tracked in [GUI-034](https://github.com/PsychoTed/Toren-OS/issues/156).
+
+Version 4 adds the close messages, each with 16 bytes of fields following the
+common generation word. Configure carries a serial and state (Normal 0,
+Maximized 1, Fullscreen 2, Tiled 3). The startup Configure uses serial zero.
+Submit uses zero for a normal frame or the configure serial for an
+acknowledgment. A zero-sized damage rectangle requires a nonzero serial.
+Only the compositor can decide whether the serial and buffer identify a
+pending state-only configure.
 
 ## Native IPC demo
 

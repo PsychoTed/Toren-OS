@@ -7,7 +7,7 @@ pub mod control;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 7 * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +19,14 @@ pub struct Damage {
 }
 
 impl Damage {
+    pub fn is_empty(self) -> bool {
+        self.width == 0 && self.height == 0
+    }
+
+    fn valid_for_submit(self, configure_serial: u64) -> bool {
+        self.valid() || (configure_serial != 0 && self.is_empty())
+    }
+
     fn valid(self) -> bool {
         self.width != 0
             && self.height != 0
@@ -34,6 +42,23 @@ pub enum Key {
     ShiftTab = 2,
     Enter = 3,
     Space = 4,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum CloseDecision {
+    Close = 0,
+    KeepOpen = 1,
+    Pending = 2,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum WindowState {
+    Normal = 0,
+    Maximized = 1,
+    Fullscreen = 2,
+    Tiled = 3,
 }
 
 /// A screen in compositor desktop coordinates.
@@ -59,23 +84,48 @@ pub enum ClientEvent {
     Submit {
         frame: u64,
         buffer: u64,
+        configure_serial: u64,
         damage: Damage,
+    },
+    CloseAnswer {
+        serial: u64,
+        decision: CloseDecision,
     },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompositorEvent {
     Connected,
-    Configure { width: u32, height: u32 },
+    Configure {
+        width: u32,
+        height: u32,
+        serial: u64,
+        state: WindowState,
+    },
+    CloseRequested {
+        serial: u64,
+    },
     DrawNext,
     Hidden,
-    Presented { frame: u64, monotonic_ns: u64 },
-    Discarded { frame: u64 },
-    Released { frame: u64 },
+    Presented {
+        frame: u64,
+        monotonic_ns: u64,
+    },
+    Discarded {
+        frame: u64,
+    },
+    Released {
+        frame: u64,
+    },
     Input(Key),
     ClientBudgetAvailable,
-    BufferRegistered { buffer: u64 },
-    Output { index: u32, output: Option<Output> },
+    BufferRegistered {
+        buffer: u64,
+    },
+    Output {
+        index: u32,
+        output: Option<Output>,
+    },
     Rejected(Rejection),
 }
 
@@ -115,11 +165,15 @@ impl ClientMessage {
             ClientEvent::RegisterBuffer { buffer } => {
                 encode_words(output, 16, &[generation, nonzero(buffer)?])
             }
+            ClientEvent::CloseAnswer { serial, decision } => {
+                encode_words(output, 21, &[generation, nonzero(serial)?, decision as u64])
+            }
             ClientEvent::Submit {
                 frame,
                 buffer,
+                configure_serial,
                 damage,
-            } if frame != 0 && buffer != 0 && damage.valid() => {
+            } if frame != 0 && buffer != 0 && damage.valid_for_submit(configure_serial) => {
                 encode_words(
                     output,
                     6,
@@ -127,7 +181,7 @@ impl ClientMessage {
                         generation,
                         frame,
                         buffer,
-                        0, // Reserved.
+                        configure_serial,
                         pair(damage.x, damage.y),
                         pair(damage.width, damage.height),
                         0,
@@ -167,12 +221,28 @@ impl ClientMessage {
                     },
                 })
             }
+            21 => {
+                let [generation, serial, decision] = decode_words(packet.payload)?;
+                let decision = match decision {
+                    0 => CloseDecision::Close,
+                    1 => CloseDecision::KeepOpen,
+                    2 => CloseDecision::Pending,
+                    _ => return Err(DecodeError::Value),
+                };
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::CloseAnswer {
+                        serial: nonzero(serial)?,
+                        decision,
+                    },
+                })
+            }
             6 => {
                 let [
                     generation,
                     frame,
                     buffer,
-                    memory_object_attachment,
+                    configure_serial,
                     position,
                     size,
                     padding,
@@ -185,7 +255,7 @@ impl ClientMessage {
                     width,
                     height,
                 };
-                if memory_object_attachment != 0 || padding != 0 || !damage.valid() {
+                if padding != 0 || !damage.valid_for_submit(configure_serial) {
                     return Err(DecodeError::Value);
                 }
                 Ok(Self {
@@ -193,6 +263,7 @@ impl ClientMessage {
                     event: ClientEvent::Submit {
                         frame: nonzero(frame)?,
                         buffer: nonzero(buffer)?,
+                        configure_serial,
                         damage,
                     },
                 })
@@ -246,8 +317,16 @@ impl CompositorMessage {
         let g = self.generation;
         match self.event {
             CompositorEvent::Connected => encode_words(output, 2, &[g]),
-            CompositorEvent::Configure { width, height } if width != 0 && height != 0 => {
-                encode_words(output, 3, &[g, pair(width, height)])
+            CompositorEvent::Configure {
+                width,
+                height,
+                serial,
+                state,
+            } if width != 0 && height != 0 => {
+                encode_words(output, 3, &[g, pair(width, height), serial, state as u64])
+            }
+            CompositorEvent::CloseRequested { serial } => {
+                encode_words(output, 20, &[g, nonzero(serial)?, 0])
             }
             CompositorEvent::DrawNext => encode_words(output, 4, &[g]),
             CompositorEvent::Hidden => encode_words(output, 5, &[g]),
@@ -294,12 +373,39 @@ impl CompositorMessage {
                 (g, event)
             }
             3 => {
-                let [g, size] = decode_words(packet.payload)?;
+                let [g, size, serial, state] = decode_words(packet.payload)?;
                 let (width, height) = split(size);
                 if width == 0 || height == 0 {
                     return Err(DecodeError::Value);
                 }
-                (g, CompositorEvent::Configure { width, height })
+                let state = match state {
+                    0 => WindowState::Normal,
+                    1 => WindowState::Maximized,
+                    2 => WindowState::Fullscreen,
+                    3 => WindowState::Tiled,
+                    _ => return Err(DecodeError::Value),
+                };
+                (
+                    g,
+                    CompositorEvent::Configure {
+                        width,
+                        height,
+                        serial,
+                        state,
+                    },
+                )
+            }
+            20 => {
+                let [g, serial, reserved] = decode_words(packet.payload)?;
+                if reserved != 0 {
+                    return Err(DecodeError::Value);
+                }
+                (
+                    g,
+                    CompositorEvent::CloseRequested {
+                        serial: nonzero(serial)?,
+                    },
+                )
             }
             7 => {
                 let [g, frame, monotonic_ns] = decode_words(packet.payload)?;
