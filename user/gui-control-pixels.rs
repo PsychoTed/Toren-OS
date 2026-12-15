@@ -78,8 +78,31 @@ impl Pixels {
         Ok(())
     }
 
+    #[allow(dead_code)] // Demo clients generate their pixels in fill().
+    pub fn upload(&mut self, pixels: &[u8]) -> Result<(), Error> {
+        if !self.writable || pixels.len() != self.length {
+            return Err(Error::InvalidArgument);
+        }
+        for (offset, &byte) in pixels.iter().enumerate() {
+            // SAFETY: Each byte is in the writable mapping, outside Rust allocations.
+            unsafe {
+                core::ptr::without_provenance_mut::<u8>(ADDRESS as usize + offset)
+                    .write_volatile(byte)
+            };
+        }
+        Ok(())
+    }
+
     #[allow(dead_code)] // Only the server reads.
     pub fn copy_and_check(&self, frame: u64, snapshot: &mut [u8]) -> bool {
+        self.copy(snapshot)
+            && snapshot
+                .iter()
+                .enumerate()
+                .all(|(offset, &byte)| byte == pattern(frame, offset))
+    }
+
+    pub fn copy(&self, snapshot: &mut [u8]) -> bool {
         if snapshot.len() != self.length {
             return false;
         }
@@ -90,10 +113,7 @@ impl Pixels {
                 core::ptr::without_provenance::<u8>(ADDRESS as usize + offset).read_volatile()
             };
         }
-        snapshot
-            .iter()
-            .enumerate()
-            .all(|(offset, &byte)| byte == pattern(frame, offset))
+        true
     }
 }
 

@@ -7,6 +7,31 @@ use toren_gui_proto::{
     MAX_ENCODED, Output, Rejection, WindowState,
 };
 
+#[test]
+fn keyboard_events_roundtrip_and_reject_invalid_codes_and_flags() {
+    let mut bytes = [0; MAX_ENCODED];
+    for (code, pressed) in [(0x1e, true), (0x14b, false), (0, false)] {
+        let message = CompositorMessage {
+            generation: 1,
+            event: CompositorEvent::KeyInput { code, pressed },
+        };
+        let len = message.encode(&mut bytes).unwrap();
+        assert_eq!(CompositorMessage::decode(&bytes[..len]), Ok(message));
+        bytes[len - 8] = 2;
+        assert_eq!(
+            CompositorMessage::decode(&bytes[..len]),
+            Err(DecodeError::Value)
+        );
+    }
+    for (code, pressed) in [(0, true), (0x100, false), (0x80, false)] {
+        let message = CompositorMessage {
+            generation: 1,
+            event: CompositorEvent::KeyInput { code, pressed },
+        };
+        assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
+    }
+}
+
 proptest! {
     #[test]
     fn all_operations_roundtrip_and_reject_every_truncation(
@@ -15,7 +40,7 @@ proptest! {
         width in 1u32..10_000, height in 1u32..10_000,
     ) {
         for event in [
-            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
             ClientEvent::Submit { frame, buffer, configure_serial: 0, damage: Damage { x, y, width, height } },
             ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width, height } },
@@ -107,7 +132,7 @@ fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
 }
 
 #[test]
-fn output_enumeration_requires_protocol_version_seven() {
+fn output_enumeration_requires_protocol_version_eight() {
     let request = ClientMessage {
         generation: 1,
         event: ClientEvent::GetOutput { index: 0 },
@@ -121,8 +146,8 @@ fn output_enumeration_requires_protocol_version_seven() {
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = request.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &7u16.to_le_bytes());
-    for old in [2u16, 3, 4, 5, 6] {
+    assert_eq!(&bytes[6..8], &8u16.to_le_bytes());
+    for old in [2u16, 3, 4, 5, 6, 7] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             ClientMessage::decode(&bytes[..len]),
@@ -130,8 +155,8 @@ fn output_enumeration_requires_protocol_version_seven() {
         );
     }
     let len = reply.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &7u16.to_le_bytes());
-    for old in [2u16, 3, 4, 5, 6] {
+    assert_eq!(&bytes[6..8], &8u16.to_le_bytes());
+    for old in [2u16, 3, 4, 5, 6, 7] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             CompositorMessage::decode(&bytes[..len]),

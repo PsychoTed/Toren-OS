@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 7, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 8, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -28,6 +28,9 @@ bytes carry the connection generation.
 | 22 | Compositor to client | SurfaceClosed | Empty |
 | 23 | Client to compositor | SetTitle | 0–128 UTF-8 bytes |
 | 24 | Compositor to client | TitleSet | Empty |
+| 25 | Client to compositor | ReadKey | Empty |
+| 26 | Compositor to client | KeyInput | set-1 code u64, pressed u64 (0 or 1) |
+| 27 | Client to compositor | WaitEvent | Empty |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -200,3 +203,15 @@ pressed on that path, then replaces all client pixels with a
 compositor-owned placeholder.
 The placeholder remains active until the compositor exits. A full trusted
 view and client input routing are future work.
+
+Version 8 adds ReadKey (25), with the generation word only, and KeyInput
+(26), with generation, the set-1 scancode including the bit-8 E0 marker,
+and a canonical boolean press flag. Reading opts the endpoint in to a
+bounded queue for the selected window. NoEvent means it is empty. Code
+zero with a false press flag resets client input after overflow or focus
+change. The compositor consumes secure-attention and window-management
+keys before delivery. Frames for visible sessions can carry arbitrary
+packed BGRX pixels. After opting in, WaitEvent (27) can hold a single
+reply per connection until a keyboard or window event is available. Callers
+provide a reply buffer of at least MAX_ENCODED bytes. It uses the same
+generation-only payload as ReadKey. Ordinary NextEvent remains nonblocking.
