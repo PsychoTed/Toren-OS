@@ -249,6 +249,7 @@ def check_guest(args, idle, monitor, input_failure):
         boot_frame = None
         mouse_at = 0.0
         mouse_pressed = False
+        mouse_release_at = None
         def send(command):
             qemu.stdin.write(command + b"\r")
             qemu.stdin.flush()
@@ -404,24 +405,30 @@ def check_guest(args, idle, monitor, input_failure):
                 if args.test_trace and not input_failure and input_after is not None:
                     after_input = transcript[input_after:]
                     if args.test_boot_usb and not sak_requested:
-                        if b"gui-control-server: pointer motion" not in after_input:
-                            if time.monotonic() - mouse_at >= 0.2:
+                        # ABI: axis X and left button each have code 0.
+                        if not mouse_pressed:
+                            if b"gui-control-server: pointer motion code=0 value=7\r\n" in after_input:
+                                qmp(monitor, "input-send-event", {"events": [
+                                    {"type": "btn", "data": {"button": "left", "down": True}},
+                                ]})
+                                mouse_pressed = True
+                            elif time.monotonic() - mouse_at >= 0.2:
                                 qmp(monitor, "input-send-event", {"events": [
                                     {"type": "rel", "data": {"axis": "x", "value": 7}},
                                 ]})
                                 mouse_at = time.monotonic()
-                        elif not mouse_pressed:
-                            qmp(monitor, "input-send-event", {"events": [
-                                {"type": "btn", "data": {"button": "left", "down": True}},
-                            ]})
-                            mouse_pressed = True
-                    input_marker = (b"gui-control-server: pointer button" if args.test_boot_usb
-                                    else b"gui-control-server: input key")
-                    if not sak_requested and input_marker in after_input:
-                        if args.test_boot_usb:
+                        elif (mouse_release_at is None
+                              and b"gui-control-server: pointer button code=0 value=1\r\n" in after_input):
+                            mouse_release_at = len(transcript)
                             qmp(monitor, "input-send-event", {"events": [
                                 {"type": "btn", "data": {"button": "left", "down": False}},
                             ]})
+                    if args.test_boot_usb:
+                        release = b"gui-control-server: pointer button code=0 value=0\r\n"
+                        input_seen = mouse_release_at is not None and release in transcript[mouse_release_at:]
+                    else:
+                        input_seen = b"gui-control-server: input key" in after_input
+                    if not sak_requested and input_seen:
                         sak_requested = True
                         qmp(monitor, "send-key", {"keys": [
                             {"type": "qcode", "data": key} for key in ("meta_l", "esc")

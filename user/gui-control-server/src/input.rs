@@ -126,15 +126,7 @@ pub fn drain_batch(
     }
     for event in events.get(..count).ok_or(Error::InvalidArgument)? {
         #[cfg(feature = "test-trace")]
-        match event[0] {
-            KIND_MOVE => {
-                let _ = libtoren::debug_write("gui-control-server: pointer motion\n");
-            }
-            KIND_BUTTON => {
-                let _ = libtoren::debug_write("gui-control-server: pointer button\n");
-            }
-            _ => {}
-        }
+        trace_pointer(event);
         let update = keyboard.update(event);
         if matches!(update, Update::SecureAttention(_)) {
             // Release keys already delivered to the client before switching
@@ -157,6 +149,50 @@ pub fn drain_batch(
         report(update)?;
     }
     Ok(true)
+}
+
+#[cfg(feature = "test-trace")]
+fn trace_pointer(event: &[u8; 16]) {
+    use core::fmt::{self, Write};
+
+    let kind = match event[0] {
+        KIND_MOVE => "motion",
+        KIND_BUTTON => "button",
+        _ => return,
+    };
+    let code = u16::from_le_bytes([event[2], event[3]]);
+    let value = i32::from_le_bytes([event[4], event[5], event[6], event[7]]);
+
+    // Keep each record in one console write so other output cannot split it.
+    struct Line {
+        bytes: [u8; 80],
+        len: usize,
+    }
+    impl Write for Line {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let end = self.len + text.len();
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    let mut line = Line {
+        bytes: [0; 80],
+        len: 0,
+    };
+    if writeln!(
+        line,
+        "gui-control-server: pointer {kind} code={code} value={value}"
+    )
+    .is_ok()
+        && let Ok(text) = core::str::from_utf8(&line.bytes[..line.len])
+    {
+        let _ = libtoren::debug_write(text);
+    }
 }
 
 #[cfg(test)]

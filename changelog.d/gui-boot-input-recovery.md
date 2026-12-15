@@ -1,6 +1,7 @@
 ### Tests
 
-- DOS-166, GUI-059: Check USB mouse input, secure attention, framebuffer ownership and recovery after the compositor exhausts its restart allowance during GUI boot.
+- DOS-167, GUI-059: Check USB mouse input, secure attention, framebuffer ownership and recovery after the compositor exhausts its restart allowance during GUI boot.
+- GUI-060: Assert the exact USB pointer movement and both left-button transitions.
 
 ### Fixed
 
