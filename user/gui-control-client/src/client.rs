@@ -275,6 +275,33 @@ mod target {
             CompositorEvent::Rejected(Rejection::NoEvent),
             "duplicate draw request",
         )?;
+        let mut stale_storage = [0; MAX_ENCODED];
+        let mut stale = Message::new(&mut stale_storage).map_err(|_| "stale configure")?;
+        ClientMessage {
+            generation: 0,
+            event: ClientEvent::Submit {
+                frame: 1,
+                buffer: u64::MAX,
+                configure_serial: 7,
+                damage: DAMAGE,
+            },
+        }
+        .write_ipc(&mut stale)
+        .map_err(|_| "encode stale configure")?;
+        endpoint
+            .call(
+                &mut stale,
+                Deadline::At(
+                    clock_get()
+                        .map_err(|_| "stale configure clock")?
+                        .saturating_add(5_000_000_000)
+                        .min(u64::MAX - 1),
+                ),
+            )
+            .map_err(|_| "stale configure call")?;
+        if !stale.bytes().is_empty() {
+            return Err("stale configure got a protocol acknowledgment");
+        }
         let registration = |buffer, memory| {
             let message = ClientMessage {
                 generation: 0,

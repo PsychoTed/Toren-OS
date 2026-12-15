@@ -78,7 +78,7 @@ def inject_key(path, key):
     qmp(path, "send-key", {"keys": [{"type": "qcode", "data": key}]})
 
 
-def check_windows(monitor, expected_frames):
+def read_framebuffer(monitor):
     filename = Path(monitor).with_name("windows.ppm")
     qmp(monitor, "screendump", {"filename": str(filename), "format": "ppm"})
     magic, size, maximum, pixels = filename.read_bytes().split(b"\n", 3)
@@ -86,11 +86,22 @@ def check_windows(monitor, expected_frames):
     if magic != b"P6" or maximum != b"255" or width < 416 or height < 96:
         raise ValueError(f"unexpected framebuffer dump: {(magic, size, maximum)}")
 
+    return width, pixels
+
+
+def check_windows(monitor, expected_frames):
+    width, pixels = read_framebuffer(monitor)
     # The normal BIOS/UEFI test modes have room for both windows in row 0.
     # Check every pixel, including scanlines that cross shared page boundaries.
     for window, left in enumerate((16, 224), start=1):
         frame = pixels[(16 * width + left) * 3 + 2]
         expected_frame = expected_frames[window - 1]
+        if expected_frame is None:
+            for row in range(80):
+                start = ((16 + row) * width + left) * 3
+                if pixels[start:start + 192 * 3] != bytes(192 * 3):
+                    raise ValueError(f"window {window}, scanline {row}: not cleared")
+            continue
         if frame != expected_frame:
             raise ValueError(f"window {window}: expected frame {expected_frame}, got {frame}")
         for row in range(80):
@@ -104,6 +115,43 @@ def check_windows(monitor, expected_frames):
                 raise ValueError(f"window {window}, scanline {row}: wrong framebuffer pixels")
     print("Both windows: all 30,720 framebuffer pixels matched")
 
+
+
+def check_close_flow(monitor):
+    def wait_pixel(expected):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            width, pixels = read_framebuffer(monitor)
+            start = (16 * width + 16) * 3
+            if pixels[start:start + 3] == expected:
+                return
+            time.sleep(0.05)
+        raise ValueError(f"close flow did not show pixel {expected.hex()}")
+
+    def key(name):
+        inject_key(monitor, name)
+        time.sleep(0.2)
+
+    key("c")
+    check_windows(monitor, [3, 19])
+    key("f10")
+    check_windows(monitor, [3, 19])
+    key("f10")
+    wait_pixel(bytes.fromhex("10141c"))
+    width, pixels = read_framebuffer(monitor)
+    prompt_rows = [pixels[((16 + row) * width + 16) * 3:
+                          ((16 + row) * width + 208) * 3] for row in range(80)]
+    if any(bytes.fromhex("56c8e8") not in b"".join(prompt_rows[start:start + 16])
+           for start in (8, 30, 52)):
+        raise ValueError("close prompt labels did not appear")
+    key("w")
+    check_windows(monitor, [3, 19])
+    key("f10")
+    wait_pixel(bytes.fromhex("10141c"))
+    key("c")
+    wait_pixel(bytes(3))
+    check_windows(monitor, [None, 19])
+    print("Close prompt: second request, Wait, and confirmed teardown verified")
 
 
 def check_secure_attention(monitor):
@@ -181,6 +229,9 @@ def check_guest(args, idle, monitor, input_failure):
                                 raise ValueError("two clients did not jointly fill the three-buffer limit")
                             print("Shared buffer budget: three registrations accepted, fourth rejected")
                         check_windows(monitor, [1, 17] if args.test_budget else [3, 19])
+                        if args.test_close:
+                            check_close_flow(monitor)
+                            return True
                         idle_since = time.monotonic()
                     if (idle_since is not None and not first_sample_sent
                             and time.monotonic() - idle_since >= 0.1):
@@ -287,6 +338,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
+    mode.add_argument("--test-close", action="store_true")
     args = parser.parse_args()
     if ((not args.test_budget and not check(args)) or not check(args, idle=True)
             or (args.test_trace and not check(args, idle=True, input_failure=True))):

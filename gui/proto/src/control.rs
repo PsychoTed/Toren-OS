@@ -2,7 +2,8 @@
 //! Initial GUI session for a dedicated client endpoint.
 
 use crate::{
-    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, Rejection, WindowState,
+    ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
+    Rejection, WindowState,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +19,10 @@ enum Startup {
 pub enum Request {
     Reply(CompositorMessage),
     Poll,
+    CloseAnswer {
+        serial: u64,
+        decision: CloseDecision,
+    },
     GetOutput {
         index: u32,
     },
@@ -74,6 +79,9 @@ impl Session {
                 (Startup::Ready, ClientEvent::RegisterBuffer { buffer }) => {
                     return Request::RegisterBuffer { buffer };
                 }
+                (Startup::Ready, ClientEvent::CloseAnswer { serial, decision }) => {
+                    return Request::CloseAnswer { serial, decision };
+                }
                 (Startup::Ready, ClientEvent::NextEvent) => {
                     return Request::Poll;
                 }
@@ -97,6 +105,10 @@ impl Session {
             },
         };
         Request::Reply(self.response(event))
+    }
+
+    pub fn ready(&self) -> bool {
+        self.startup == Startup::Ready
     }
 
     pub fn response(&self, event: CompositorEvent) -> CompositorMessage {

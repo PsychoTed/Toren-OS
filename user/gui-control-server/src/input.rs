@@ -261,7 +261,7 @@ mod tests {
         serve_connections(
             &mut slots,
             &mut (),
-            |_| {
+            |_, _, _| {
                 let ready = pending.replace(0);
                 assert_ne!(ready, 0, "test notifications must wake the loop");
                 if ready & INPUT_READY != 0 {

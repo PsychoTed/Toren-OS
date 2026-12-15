@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::buffers::Buffers;
+use super::{buffers::Buffers, close::Close};
 use libtoren::Error;
 use toren_gui_proto::{
-    ClientMessage, CompositorEvent, CompositorMessage, Damage, Output, Rejection,
+    ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, Rejection,
     control::{Request, Session},
 };
 
@@ -11,6 +11,7 @@ pub struct Client {
     id: u64,
     session: Session,
     follow_up: FollowUp,
+    close: Close,
 }
 
 impl Client {
@@ -19,7 +20,31 @@ impl Client {
             id,
             session: Session::new(generation, width, height)?,
             follow_up: FollowUp::Idle,
+            close: Close::default(),
         })
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn request_close(&mut self, serial: u64, now: u64) {
+        if self.session.ready() {
+            self.close.request(serial, now);
+        }
+    }
+    pub fn deadline(&self) -> Option<u64> {
+        self.close.deadline()
+    }
+    pub fn expire(&mut self, now: u64) {
+        self.close.expire(now);
+    }
+    pub fn prompt(&self) -> bool {
+        self.close.prompt()
+    }
+    pub fn closed(&self) -> bool {
+        self.close.closed()
+    }
+    pub fn wait_close(&mut self) {
+        self.close.wait();
     }
 }
 
@@ -27,6 +52,8 @@ impl Client {
 /// donated capability and leaves the previous registration in place.
 pub struct Reply<T> {
     pub message: CompositorMessage,
+    pub empty: bool,
+    close_answer: Option<CloseDecision>,
     client_id: u64,
     registration: Option<(u64, T)>,
     used: Option<u64>,
@@ -55,7 +82,7 @@ pub struct Compositor<T> {
 }
 
 impl<T> Compositor<T> {
-    pub fn new(damage: Damage) -> Self {
+    pub const fn new(damage: Damage) -> Self {
         Self {
             buffers: Buffers::new(),
             damage,
@@ -71,6 +98,8 @@ impl<T> Compositor<T> {
         transport: &mut impl PixelTransport<T>,
     ) -> Result<Reply<T>, Error> {
         let mut reply = Reply {
+            empty: false,
+            close_answer: None,
             client_id: client.id,
             message: client
                 .session
@@ -82,7 +111,35 @@ impl<T> Compositor<T> {
         };
         reply.message = match client.session.route(request) {
             Request::Reply(message) => message,
-            Request::Poll => client.session.response(client.follow_up.event()),
+            Request::Poll => client.session.response(
+                client
+                    .close
+                    .event()
+                    .unwrap_or_else(|| client.follow_up.event()),
+            ),
+            Request::CloseAnswer { serial, decision } => {
+                if client.close.accepts(serial) {
+                    reply.close_answer = Some(decision);
+                    if decision == CloseDecision::Close {
+                        client.session.response(CompositorEvent::SurfaceClosed)
+                    } else {
+                        reply.empty = true;
+                        reply.message
+                    }
+                } else {
+                    reply.empty = true;
+                    reply.message
+                }
+            }
+            Request::Submit {
+                configure_serial, ..
+            } if configure_serial != 0 => {
+                reply.empty = true;
+                reply.message
+            }
+            _ if client.closed() => client
+                .session
+                .response(CompositorEvent::Rejected(Rejection::Session)),
             Request::GetOutput { index } => client.session.response(CompositorEvent::Output {
                 index,
                 output: transport.output(index as usize),
@@ -105,12 +162,14 @@ impl<T> Compositor<T> {
             Request::Submit {
                 frame,
                 buffer,
-                configure_serial,
                 damage,
+                ..
             } => {
-                let event = if client.follow_up != FollowUp::Idle {
+                let event = if damage.width == 0 || damage.height == 0 {
+                    CompositorEvent::Rejected(Rejection::Malformed)
+                } else if client.follow_up != FollowUp::Idle {
                     CompositorEvent::Rejected(Rejection::Session)
-                } else if configure_serial != 0 || damage != self.damage {
+                } else if damage != self.damage {
                     CompositorEvent::Rejected(Rejection::Malformed)
                 } else if let Some(memory) = self.buffers.get(client.id, buffer) {
                     match transport.copy_and_check(client.id, memory, frame)? {
@@ -145,6 +204,16 @@ impl<T> Compositor<T> {
         if client.id != reply.client_id {
             return Err(Error::InvalidArgument);
         }
+        if let Some(decision) = reply.close_answer {
+            client.close.answer(decision);
+            if client.closed() {
+                self.remove_surface(client);
+            }
+        }
+        if reply.empty {
+            return Ok(());
+        }
+        client.close.delivered(reply.message.event);
         if let Some((id, memory)) = reply.registration {
             self.buffers
                 .insert(client.id, id, reply.now, memory)
@@ -158,6 +227,17 @@ impl<T> Compositor<T> {
             .follow_up
             .delivered(reply.message.event, reply.presented);
         Ok(())
+    }
+
+    pub fn confirm_close(&mut self, client: &mut Client) {
+        if client.close.confirm() {
+            self.remove_surface(client);
+        }
+    }
+
+    fn remove_surface(&mut self, client: &mut Client) {
+        self.buffers.disconnect(client.id);
+        client.follow_up = FollowUp::Idle;
     }
 
     pub fn disconnect(&mut self, client: Client) {
@@ -320,6 +400,168 @@ mod tests {
         configure_serial: 0,
         damage: DAMAGE,
     };
+
+    fn ready(host: &mut Harness, id: u64) -> Client {
+        let mut client = Client::new(id, 0, 192, 80).unwrap();
+        host.call(&mut client, ClientEvent::Connect, None);
+        for _ in 0..2 {
+            host.call(&mut client, ClientEvent::NextEvent, None);
+        }
+        client
+    }
+
+    #[test]
+    fn stale_configure_is_silent_even_with_an_outstanding_frame() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        host.call(&mut client, REGISTER, Some(Buffer::Valid(11)));
+        assert_eq!(
+            host.call(&mut client, SUBMIT, None),
+            CompositorEvent::Released { frame: 1 },
+        );
+        let empty = Damage {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        for damage in [DAMAGE, empty] {
+            let reply = host.prepare(
+                &client,
+                ClientEvent::Submit {
+                    frame: 2,
+                    buffer: u64::MAX,
+                    configure_serial: 99,
+                    damage,
+                },
+                None,
+            );
+            assert!(reply.empty);
+            host.compositor.delivered(&mut client, reply).unwrap();
+        }
+        let zero_serial = ClientEvent::Submit {
+            frame: 2,
+            buffer: 1,
+            configure_serial: 0,
+            damage: empty,
+        };
+        assert_eq!(
+            host.call(&mut client, zero_serial, None),
+            CompositorEvent::Rejected(Rejection::Malformed)
+        );
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::Discarded { frame: 1 }
+        );
+        assert_eq!(host.transport.0.get(), Some(11));
+    }
+
+    #[test]
+    fn wait_keeps_the_same_serial_and_late_keep_open_cancels_it() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        client.request_close(1, 20);
+        assert_eq!(client.id(), 0);
+        assert!(client.deadline().is_some());
+        let poll = ClientEvent::NextEvent;
+        assert_eq!(
+            host.call(&mut client, poll, None),
+            CompositorEvent::CloseRequested { serial: 1 }
+        );
+        client.request_close(2, 21);
+        assert!(client.prompt() && !client.closed());
+        client.wait_close();
+        assert!(!client.prompt());
+        client.expire(u64::MAX);
+        assert!(!client.prompt());
+        for serial in [2, 1] {
+            let reply = host.prepare(
+                &client,
+                ClientEvent::CloseAnswer {
+                    serial,
+                    decision: CloseDecision::KeepOpen,
+                },
+                None,
+            );
+            assert!(reply.empty);
+            host.compositor.delivered(&mut client, reply).unwrap();
+            assert_eq!(client.close.accepts(1), serial != 1);
+        }
+        client.request_close(3, 22);
+        assert_eq!(
+            host.call(&mut client, poll, None),
+            CompositorEvent::CloseRequested { serial: 3 }
+        );
+    }
+
+    #[test]
+    fn pending_stops_timer_second_close_prompts_and_only_confirmation_forces_teardown() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        let mut other = ready(&mut host, 1);
+        host.call(&mut client, REGISTER, Some(Buffer::Valid(11)));
+        host.call(&mut other, REGISTER, Some(Buffer::Valid(12)));
+        host.compositor.confirm_close(&mut client);
+        assert!(!client.closed());
+        client.request_close(1, 1);
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        let pending = ClientEvent::CloseAnswer {
+            serial: 1,
+            decision: CloseDecision::Pending,
+        };
+        host.call(&mut client, pending, None);
+        assert_eq!(client.deadline(), None);
+        client.expire(u64::MAX);
+        assert!(!client.prompt());
+        client.request_close(2, 2);
+        assert!(client.prompt() && !client.closed());
+        host.call(&mut client, pending, None);
+        assert!(!client.prompt() && !client.closed());
+        client.request_close(3, 3);
+        host.compositor.confirm_close(&mut client);
+        assert!(client.closed());
+        assert!(host.compositor.buffers.get(0, 1).is_none());
+        assert!(host.compositor.buffers.get(1, 1).is_some());
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::SurfaceClosed
+        );
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::Rejected(Rejection::NoEvent)
+        );
+    }
+
+    #[test]
+    fn timed_out_prompt_waits_for_user_or_a_delivered_app_close() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        client.request_close(1, 1);
+        let poll = ClientEvent::NextEvent;
+        let _undelivered = host.prepare(&client, poll, None);
+        assert_eq!(
+            host.call(&mut client, poll, None),
+            CompositorEvent::CloseRequested { serial: 1 }
+        );
+        let deadline = client.deadline().unwrap();
+        client.expire(deadline - 1);
+        assert!(!client.prompt());
+        client.expire(deadline);
+        assert!(client.prompt() && !client.closed());
+        client.wait_close();
+        let close = ClientEvent::CloseAnswer {
+            serial: 1,
+            decision: CloseDecision::Close,
+        };
+        let lost = host.prepare(&client, close, None);
+        assert_eq!(lost.message.event, CompositorEvent::SurfaceClosed);
+        assert!(!client.closed());
+        assert_eq!(
+            host.call(&mut client, close, None),
+            CompositorEvent::SurfaceClosed
+        );
+        assert!(client.closed());
+    }
 
     #[test]
     fn output_enumeration_checks_session_and_preserves_startup() {
