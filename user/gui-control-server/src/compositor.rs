@@ -986,7 +986,7 @@ mod tests {
     fn title_is_sanitized_scoped_and_applied_only_after_delivery() {
         let mut host = Harness::new();
         let mut client = ready(&mut host, 1);
-        let title = Title::new("a\u{202e}b\u{2029}👩\u{200d}💻\0").unwrap();
+        let title = Title::new("a\u{202e}\u{200b}b\u{2029}\u{feff}👩\u{200d}💻\0").unwrap();
         let event = ClientEvent::SetTitle(title);
         let _lost = host.prepare(&client, event, None);
         assert!(host.transport.3.is_none());
