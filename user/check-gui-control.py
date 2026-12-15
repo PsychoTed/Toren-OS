@@ -212,12 +212,18 @@ def check_secure_attention(monitor):
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
 def check_guest(args, idle, monitor, input_failure):
+    usb_devices = [
+        "-device", "pcie-root-port,id=pci-test-port",
+        "-device", "nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on",
+        "-device", "usb-kbd,bus=xhci.0,port=1",
+        "-device", "usb-mouse,bus=xhci.0,port=2",
+    ] if args.test_boot_usb else []
     with subprocess.Popen(
         [
             args.qemu,
-            "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", "2",
+            "-M", "q35,i8042=off" if args.test_boot_usb else "q35", "-cpu", "max", "-m", "512M", "-smp", "2",
             "-nic", "none", "-cdrom", args.iso, "-display", "none",
-            "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
+            *usb_devices, "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
         ],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as qemu, selectors.DefaultSelector() as selector:
@@ -240,6 +246,10 @@ def check_guest(args, idle, monitor, input_failure):
         recovery_key_sent = False
         sak_requested = False
         overflow_requested = False
+        boot_frame = None
+        mouse_at = 0.0
+        mouse_pressed = False
+        mouse_release_at = None
         def send(command):
             qemu.stdin.write(command + b"\r")
             qemu.stdin.flush()
@@ -280,6 +290,10 @@ def check_guest(args, idle, monitor, input_failure):
                                   rb'"status":"exited","code":([0-9]+),', transcript)
                 if input_failure and probe is not None and probe[1] != b"2":
                     raise ValueError(f"input failure exit status: {probe[1]!r}")
+                if args.test_boot_usb and b"toren:/>" in transcript and not sent:
+                    if not re.search(rb"Started process [0-9]+ \(gui-control-server\)", transcript):
+                        raise ValueError("the boot entry did not start the compositor")
+                    sent = True
                 if (not sent and b"toren:/>" in transcript
                         and (not input_failure or probe is not None)):
                     if idle:
@@ -311,6 +325,8 @@ def check_guest(args, idle, monitor, input_failure):
                         if args.test_close_resize:
                             inject_key(monitor, "f9")
                             inject_key(monitor, "f10")
+                        if args.test_boot_usb:
+                            boot_frame = read_framebuffer(monitor)
                         idle_since = time.monotonic()
                     if args.test_close_resize:
                         if keep_open_at is None and b"gui-control: keep-open answered" in transcript:
@@ -351,7 +367,10 @@ def check_guest(args, idle, monitor, input_failure):
                             return True
                         continue
                     if (idle_since is not None and not first_sample_sent
-                            and time.monotonic() - idle_since >= 0.1):
+                            and time.monotonic() - idle_since >= 0.1
+                            and (not args.test_boot_usb or (
+                                b"xhci-driver: keyboard input active" in transcript
+                                and transcript.count(b"report ring armed") >= 2))):
                         send(b"ps --json")
                         first_sample_sent = True
                     if first_sample_sent and input_after is None:
@@ -369,21 +388,47 @@ def check_guest(args, idle, monitor, input_failure):
                                 raise ValueError(f"idle compositor woke: {samples}")
                             if samples[0][:2] != samples[1][:2]:
                                 raise ValueError(f"idle compositor CPU advanced: {samples}")
+                            if boot_frame is not None and read_framebuffer(monitor) != boot_frame:
+                                raise ValueError("serial output changed the compositor framebuffer")
                             input_after = len(transcript)
                             metric = "0 wakes and 0 ms CPU delta" if args.test_trace else "0 ms CPU delta"
                             seconds = 6 if input_failure else 1
                             print(f"Idle compositor: {metric} over at least {seconds} second(s) "
                                   "with two blocked clients")
-                            if args.test_trace:
+                            if args.test_trace and not args.test_boot_usb:
                                 inject_key(monitor, "f12" if input_failure else "a")
-                            elif not args.test_budget:
+                            elif not args.test_budget and not args.test_boot_usb:
                                 if b"test buffer budget=" in transcript or b"gui-control-server: wake" in transcript or b"gui-control-server: input key" in transcript:
                                     raise ValueError("unexpected test configuration in the standard build")
                                 # A regular session stays alive waiting for a future restart.
                                 return True
                 if args.test_trace and not input_failure and input_after is not None:
                     after_input = transcript[input_after:]
-                    if not sak_requested and b"gui-control-server: input key" in after_input:
+                    if args.test_boot_usb and not sak_requested:
+                        # ABI: axis X and left button each have code 0.
+                        if not mouse_pressed:
+                            if b"gui-control-server: pointer motion code=0 value=7\r\n" in after_input:
+                                qmp(monitor, "input-send-event", {"events": [
+                                    {"type": "btn", "data": {"button": "left", "down": True}},
+                                ]})
+                                mouse_pressed = True
+                            elif time.monotonic() - mouse_at >= 0.2:
+                                qmp(monitor, "input-send-event", {"events": [
+                                    {"type": "rel", "data": {"axis": "x", "value": 7}},
+                                ]})
+                                mouse_at = time.monotonic()
+                        elif (mouse_release_at is None
+                              and b"gui-control-server: pointer button code=0 value=1\r\n" in after_input):
+                            mouse_release_at = len(transcript)
+                            qmp(monitor, "input-send-event", {"events": [
+                                {"type": "btn", "data": {"button": "left", "down": False}},
+                            ]})
+                    if args.test_boot_usb:
+                        release = b"gui-control-server: pointer button code=0 value=0\r\n"
+                        input_seen = mouse_release_at is not None and release in transcript[mouse_release_at:]
+                    else:
+                        input_seen = b"gui-control-server: input key" in after_input
+                    if not sak_requested and input_seen:
                         sak_requested = True
                         qmp(monitor, "send-key", {"keys": [
                             {"type": "qcode", "data": key} for key in ("meta_l", "esc")
@@ -460,7 +505,11 @@ if __name__ == "__main__":
     mode.add_argument("--test-close-resize", action="store_true")
     mode.add_argument("--test-boot-entry", action="store_true")
     mode.add_argument("--test-boot-fallback", action="store_true")
+    parser.add_argument("--test-boot-usb", action="store_true")
     args = parser.parse_args()
+    if args.test_boot_usb:
+        args.test_trace = True
+        sys.exit(0 if check(args, idle=True) else "GUI USB boot test failed")
     if args.test_boot_entry or args.test_boot_fallback:
         sys.exit(0 if check(args) else "GUI boot entry test failed")
     if ((not args.test_budget and not check(args)) or not check(args, idle=True)

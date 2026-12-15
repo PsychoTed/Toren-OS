@@ -127,6 +127,8 @@ pub fn screen() -> Option<ScreenInfo> {
 
 /// Stop drawing on the screen (a program owns it now).
 pub fn pause() {
+    // Wait for any in-progress framebuffer writes before granting ownership.
+    let _console = CONSOLE.lock();
     PAUSED.store(true, core::sync::atomic::Ordering::Release);
 }
 
