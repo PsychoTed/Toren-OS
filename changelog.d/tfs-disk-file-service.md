@@ -16,3 +16,5 @@
   and `tfs-disk-foreign` (a disk with an MBR signature stays byte-identical); host tests for disk
   classification, remount, the protocol range check and the heap of a disk pool (68 KiB peak at
   64 MiB and at 4 GiB).
+- Fix DOS-169 (#286): the kernel read the `gui-demo` boot flag from bootloader memory after
+  reclaiming it; it is now read with the other flags before the reclaim.
