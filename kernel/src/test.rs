@@ -58,6 +58,8 @@ const CASE_BOOT: u8 = 253;
 const CASE_USB_KEYBOARD_BOOT: u8 = 240;
 #[cfg(target_arch = "x86_64")]
 const CASE_USB_KEYBOARD_SHELL: u8 = 238;
+/// The file service: TFS in RAM through `tfs-server` and `tfs-client`.
+const CASE_TFS: u8 = 237;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -128,6 +130,7 @@ pub fn set(value: &str) {
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "sparse_memory" => CASE_SPARSE_MEMORY,
         "boot_map_fail" => CASE_BOOT_MAP,
+        "tfs" => CASE_TFS,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
         #[cfg(target_arch = "x86_64")]
@@ -331,6 +334,9 @@ pub fn run() -> ! {
         // Hit ska vi aldrig komma: felet stoppades inte.
         line(format_args!("result fail reason=no_exception"));
         exit(false);
+    }
+    if case == CASE_TFS {
+        exit(tfs_case());
     }
     if CASE.load(Ordering::Relaxed) == CASE_JSON {
         // Utdata går till konsolen (och serieporten). Skriptet plockar ut
@@ -743,6 +749,44 @@ fn usb_pointer() -> bool {
     }
     let pass = released && x > 0 && y > 0;
     line(format_args!("usb_pointer {} x={x} y={y} pressed={pressed} released={released}", if pass { "pass" } else { "fail" }));
+    pass
+}
+
+/// `test=tfs`: the shell's file commands against the RAM volume, each run
+/// through `tfs-client` as the shell does: (command, exit code, text the
+/// output must contain). Ends with a failed request, then checks that the
+/// volume still works after it (the server remounts on errors).
+fn tfs_case() -> bool {
+    const STEPS: &[(&str, u32, &str)] = &[
+        ("ls /", 0, "readme.txt"),
+        ("cat /readme.txt", 0, "Welcome to Toren OS"),
+        ("mkdir /docs", 0, ""),
+        ("mkdir /docs", 1, "already exists"),
+        ("write /docs/a.txt hello from tfs", 0, ""),
+        ("cat docs/a.txt", 0, "hello from tfs\n"),
+        ("ls /docs", 0, "a.txt"),
+        ("ls --json /docs", 0, "{\"path\":\"/docs\",\"entries\":[{\"name\":\"a.txt\",\"kind\":\"file\",\"size\":15}]}"),
+        ("rm /docs", 1, "not empty"),
+        ("rm /docs/a.txt", 0, ""),
+        ("rm /docs", 0, ""),
+        ("cat /docs/a.txt", 1, "no such file"),
+        ("write /readme.txt/x y", 1, "not a directory"),
+        ("ls /", 0, "1 file(s), 0 dir(s)"),
+    ];
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("tfs fail start {:?}", e));
+        return false;
+    }
+    let mut pass = true;
+    for &(cmd, want_code, want) in STEPS {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
+        let output = alloc::string::String::from_utf8_lossy(&output);
+        let ok = matches!(result, Some(Ok(crate::process::ExitStatus::Exited(c))) if c == want_code) && output.contains(want);
+        line(format_args!("tfs {} {cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
+        pass &= ok;
+    }
+    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }
 

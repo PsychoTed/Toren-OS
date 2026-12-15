@@ -6,6 +6,8 @@ members = [
     "gui-control-client",
     "gui-control-server",
     "xhci-driver",
+    "tfs-server",
+    "tfs-client",
 ]
 resolver = "3"
 
