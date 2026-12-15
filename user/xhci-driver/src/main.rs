@@ -693,15 +693,79 @@ mod target {
                         ));
                         continue;
                     }
-                    if let Some(active) = endpoint.enumerate(io, rings, self, port as u64, speed)? {
-                        let index = active.slot() - 1;
-                        slots[index] = Some(active);
+                    match endpoint.enumerate(io, rings, self, port as u64, speed) {
+                        Ok(Some(active)) => {
+                            let index = active.slot() - 1;
+                            slots[index] = Some(active);
+                        }
+                        Ok(None) => {}
+                        // One port must not stop the scan of the others.
+                        // Controller failures surface again on the next
+                        // command or event.
+                        Err(error) => report(format_args!(
+                            "xhci-driver: root port {port} enumeration aborted: {error}\n"
+                        )),
                     }
                 }
             }
             debug_write("xhci-driver: root port scan complete\n")
                 .map_err(|_| "root port log failed")?;
             Ok(())
+        }
+
+        fn status(&self, regs: &Registers, port: usize) -> u32 {
+            if port == 0 || port as u64 > self.count {
+                return u32::MAX;
+            }
+            regs.read(self.start + (port as u64 - 1) * PORT_STRIDE)
+        }
+
+        /// Reset `port` again and wait until it is ready, at most 1 s.
+        /// Returns the device speed, or `None` when the port did not come
+        /// back (detached, failed or timed out).
+        fn reset_port(
+            &mut self,
+            io: &EventRegisters<'_>,
+            rings: &mut Rings,
+            port: usize,
+        ) -> Result<Option<u32>, &'static str> {
+            let now = clock_get().map_err(|_| "clock")?;
+            let end = now.saturating_add(1_000_000_000);
+            self.states[port - 1] = match self.protocols[port - 1].major {
+                3 => PortState::Link(now),
+                _ => PortState::Debounce(now),
+            };
+            loop {
+                let now = clock_get().map_err(|_| "clock")?;
+                if self.states[port - 1].deadline().is_some_and(|at| now >= at) {
+                    let status = self.advance(io.regs, port, false)?;
+                    if matches!(self.states[port - 1], PortState::Ready) {
+                        return Ok(Some((status >> 10) & 0x0f));
+                    }
+                }
+                match self.states[port - 1] {
+                    PortState::Ready => {
+                        let status = self.advance(io.regs, port, false)?;
+                        return Ok(Some((status >> 10) & 0x0f));
+                    }
+                    PortState::Detached | PortState::Failed => return Ok(None),
+                    _ if now >= end => return Ok(None),
+                    _ => {}
+                }
+                let next = self.states[port - 1]
+                    .deadline()
+                    .map_or(end, |at| at.min(end));
+                if let Some(event) = rings.next_event(io, next)? {
+                    match event.kind {
+                        PORT_STATUS_CHANGE => self.handle_port_event(io, event),
+                        endpoint0::TRANSFER_EVENT => rings.defer_transfer(event)?,
+                        COMMAND_COMPLETION => rings.observe_abort(io, &event),
+                        kind => report(format_args!(
+                            "xhci-driver: ignoring event type {kind} during port reset\n"
+                        )),
+                    }
+                }
+            }
         }
 
         fn handle_port_event(&mut self, io: &EventRegisters<'_>, event: Event) {
@@ -1535,6 +1599,17 @@ mod target {
                     )),
                 }
             }
+            // DOS-164: say which command, and whether its event sits in
+            // the ring without an interrupt.
+            let control = dma_read(command.wrapping_sub(self.dma).wrapping_add(12));
+            let next = EVENT_RING + self.event.index * TRB_SIZE;
+            let waiting = dma_read(next + 12) & 1 == self.event.cycle;
+            report(format_args!(
+                "xhci-driver: command type={} slot={} timed out; event waiting without MSI={waiting}; USBSTS={:#010x}\n",
+                (control >> 10) & 0x3f,
+                control >> 24,
+                io.regs.read(io.op + USBSTS),
+            ));
             self.abort_command(io)?;
             Err("MSI command completion timed out")
         }

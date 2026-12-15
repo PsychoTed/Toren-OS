@@ -422,6 +422,13 @@ run_case() {
                 if ! grep -aqF 'xhci-driver: pending command timeout, abort and restart verified' "$OUT/$name.log"; then
                     verdict="FAIL (xHCI command abort/restart missing)"
                 fi
+                # DOS-164: a timed-out SET_ADDRESS on port 2 is aborted,
+                # the port reset and the device enumerated on a new slot.
+                if ! grep -aqE '^xhci-driver: command type=11 slot=[0-9]+ timed out; event waiting without MSI=(true|false); USBSTS=' "$OUT/$name.log" ||
+                    ! grep -aqF 'xhci-driver: root port 2 Address Device BSR=0 failed: MSI command completion timed out' "$OUT/$name.log" ||
+                    ! grep -aqF 'xhci-driver: root port 2 address attempt 2: resetting port' "$OUT/$name.log"; then
+                    verdict="FAIL (xHCI Address Device retry missing)"
+                fi
                 if ! grep -aqF 'xhci-driver: abort watchdog restart verified' "$OUT/$name.log" ||
                     ! grep -aqF 'xhci-driver: abort watchdog halt verified' "$OUT/$name.log"; then
                     verdict="FAIL (xHCI abort watchdog action missing)"
