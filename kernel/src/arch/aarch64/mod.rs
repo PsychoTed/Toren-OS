@@ -108,6 +108,10 @@ pub fn decode_key(_code: u8) -> Option<Key> {
     None
 }
 
+pub fn decode_key_event(_extended: bool, _code: u8) -> Option<Key> {
+    None
+}
+
 pub fn poll_serial_key() -> Option<Key> {
     None
 }

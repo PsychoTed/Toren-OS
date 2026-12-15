@@ -91,6 +91,8 @@ extern "C" fn kmain2() -> ! {
     let skip_pci = has("pci=off");
     #[cfg(target_arch = "x86_64")]
     let usb_probe = has("usb-keyboard-probe");
+    #[cfg(target_arch = "x86_64")]
+    let usb_input = !usb_probe && !skip_pci && !has("nousb");
     let mark = |stage| {
         if trace {
             crate::println!("Boot: {stage}");
@@ -147,6 +149,11 @@ extern "C" fn kmain2() -> ! {
     #[cfg(target_arch = "x86_64")]
     if usb_probe {
         arch::pci::boot_keyboard_probe();
+    }
+    // Test cases claim the controllers themselves.
+    #[cfg(target_arch = "x86_64")]
+    if usb_input && !test::active() {
+        arch::pci::start_usb_input();
     }
     if test::active() {
         test::run()

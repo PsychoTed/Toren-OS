@@ -56,6 +56,8 @@ const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
 #[cfg(target_arch = "x86_64")]
 const CASE_USB_KEYBOARD_BOOT: u8 = 240;
+#[cfg(target_arch = "x86_64")]
+const CASE_USB_KEYBOARD_SHELL: u8 = 238;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -130,6 +132,8 @@ pub fn set(value: &str) {
         "boot" => CASE_BOOT,
         #[cfg(target_arch = "x86_64")]
         "usb_keyboard_boot" => CASE_USB_KEYBOARD_BOOT,
+        #[cfg(target_arch = "x86_64")]
+        "usb_keyboard_shell" => CASE_USB_KEYBOARD_SHELL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "timer_cpuid" | "timer_cpuid_delayed" | "timer_cpuid_mismatch" | "timer_pm" | "timer_hpet" | "timer_pit" | "timer_pit_retry" | "timer_failure" => {
             let source = match value {
@@ -230,6 +234,10 @@ pub fn run() -> ! {
         let ok = arch::pci::boot_keyboard_probe();
         line(format_args!("usb_keyboard_boot {}", if ok { "pass" } else { "fail" }));
         exit(ok);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if case == CASE_USB_KEYBOARD_SHELL {
+        exit(usb_keyboard_shell());
     }
     let needs_selftests = matches!(case, CASE_SELFTEST | CASE_PARKED | CASE_AP_ALLOC);
     if needs_selftests && !crate::selftest::BUILT_IN {
@@ -655,6 +663,46 @@ impl Write for Serial {
 /// En maskinläsbar rad, utan färgkoder, alltid på en egen rad.
 pub(crate) fn line(args: fmt::Arguments) {
     let _ = write!(Serial, "\r\nTEST: {}\r\n", args);
+}
+
+/// The default-boot USB keyboard: start the persistent driver as a normal
+/// boot does, then read console keys the way the shell does until Enter.
+/// tests/xhci_input.py types "toren", Shift+a, holds k (key repeat),
+/// unplugs and plugs the keyboard back in, then types "ok" and Enter.
+#[cfg(target_arch = "x86_64")]
+fn usb_keyboard_shell() -> bool {
+    use crate::arch::Key;
+    if arch::pci::start_usb_input() == 0 {
+        line(format_args!("usb_keyboard_shell fail no_driver"));
+        return false;
+    }
+    let deadline = crate::sched::deadline_after_ms(60_000);
+    let mut typed = [0u8; 64];
+    let mut len = 0;
+    let done = loop {
+        if crate::time::ticks() >= deadline {
+            break false;
+        }
+        match crate::input::poll_console() {
+            Some(Key::Enter) => break true,
+            Some(Key::Char(c)) if c.is_ascii() && len < typed.len() => {
+                typed[len] = c as u8;
+                len += 1;
+            }
+            Some(_) => {}
+            None => crate::sched::sleep_ms(1),
+        }
+    };
+    let typed = core::str::from_utf8(&typed[..len]).unwrap_or("");
+    let repeats = typed.strip_prefix("torenA").and_then(|rest| rest.strip_suffix("ok"))
+        .filter(|held| held.bytes().all(|b| b == b'k'))
+        .map_or(0, str::len);
+    // Holding k for 1.5 s: one press, then about 10 repeats (500 ms delay,
+    // 92 ms period). Five or more (a press and four repeats) leaves room
+    // for a slow CI host.
+    let pass = done && repeats >= 5;
+    line(format_args!("usb_keyboard_shell {} typed={typed} held={repeats}", if pass { "pass" } else { "fail" }));
+    pass
 }
 
 fn exit(pass: bool) -> ! {

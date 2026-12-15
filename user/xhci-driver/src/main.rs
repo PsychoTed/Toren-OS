@@ -10,6 +10,8 @@ mod descriptor;
 #[cfg(any(test, target_os = "none"))]
 mod hid;
 #[cfg(any(test, target_os = "none"))]
+mod keys;
+#[cfg(any(test, target_os = "none"))]
 mod layout;
 #[cfg(any(test, target_os = "none"))]
 mod ports;
@@ -17,6 +19,7 @@ mod ports;
 #[cfg(target_os = "none")]
 mod target {
     mod endpoint0;
+    use crate::keys::{Backlog, Keyboard};
     use crate::layout::{
         COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, slots_for_dma,
     };
@@ -215,7 +218,7 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| probe(device, start.args()))
+            .and_then(|device| probe(device, start.args(), start.capability("keyboard")))
         {
             Ok(()) => {
                 let _ = debug_write("xhci-driver: command completion via MSI OK\n");
@@ -233,7 +236,14 @@ mod target {
 
     // Keep enumeration and dispatch frames within the fixed user stack.
     #[inline(never)]
-    fn probe(device: Handle, args: &str) -> Result<(), &'static str> {
+    fn probe(device: Handle, args: &str, keyboard: Option<Handle>) -> Result<(), &'static str> {
+        // `keyboard`: stay running after enumeration and feed boot keyboard
+        // reports into the kernel's keyboard input (default boot).
+        let persistent = match (args, keyboard) {
+            ("keyboard", Some(keys)) => Some(keys),
+            ("keyboard", None) => return Err("keyboard mode needs the keyboard capability"),
+            _ => None,
+        };
         if libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8 != 0x0c0330 {
             return Err("expected xHCI");
         }
@@ -436,6 +446,9 @@ mod target {
                 slots_enabled,
                 &mut slots,
             )?;
+            if persistent.is_some() {
+                report(format_args!("xhci-driver: keyboard input active\n"));
+            }
             ports.receive(
                 &interrupts,
                 &mut rings,
@@ -443,6 +456,11 @@ mod target {
                 matches!(args, "hid-probe" | "ep0-wrap-probe" | "keyboard-boot-probe"),
                 args == "hid-probe",
                 args == "keyboard-boot-probe",
+                persistent.map(|keys| Persistent {
+                    endpoint: &endpoint,
+                    slots_enabled,
+                    keys,
+                }),
             )?;
             if endpoint.wrap_probe {
                 let expired = clock_get().map_err(|_| "clock")?;
@@ -478,6 +496,31 @@ mod target {
             let _ = debug_write("xhci-driver: controller halted after probe failure\n");
         }
         result.and(halted)
+    }
+
+    /// The default-boot driver: hotplug and keyboard input (`probe`).
+    struct Persistent<'a> {
+        endpoint: &'a Endpoint0,
+        slots_enabled: u32,
+        keys: Handle,
+    }
+
+    /// How long a full kernel key queue waits before the next try.
+    const KEY_RETRY_NS: u64 = 20_000_000;
+
+    fn push_keys(keys: Handle, backlog: &mut Backlog) -> bool {
+        match backlog.flush(
+            |batch| libtoren::input_push(keys, batch),
+            |error| *error == libtoren::Error::WouldBlock,
+        ) {
+            Ok(remaining) => remaining,
+            Err(error) => {
+                report(format_args!(
+                    "xhci-driver: keyboard input refused: {error:?}\n"
+                ));
+                false
+            }
+        }
     }
 
     struct RootPorts {
@@ -673,6 +716,94 @@ mod target {
             }
         }
 
+        /// Advance port timers and enumerate devices that arrived after the
+        /// boot scan (or came back). One device at a time, and only while
+        /// the command ring is idle.
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn hotplug(
+            &mut self,
+            io: &EventRegisters<'_>,
+            rings: &mut Rings,
+            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+            persistent: &Persistent<'_>,
+            attempted: &mut [bool; MAX_PORTS],
+            keyboards: &mut [Keyboard; endpoint0::MAX_SLOTS],
+            now: u64,
+            wake: &mut u64,
+        ) {
+            for port in 1..=self.count as usize {
+                if self.states[port - 1].deadline().is_some_and(|at| now >= at)
+                    && let Err(error) = self.advance(io.regs, port, false)
+                {
+                    report(format_args!(
+                        "xhci-driver: root port {port} change failed: {error}\n"
+                    ));
+                    self.states[port - 1] = PortState::Failed;
+                }
+                if let Some(at) = self.states[port - 1].deadline() {
+                    *wake = (*wake).min(at);
+                }
+                if !matches!(self.states[port - 1], PortState::Ready) {
+                    attempted[port - 1] = false;
+                }
+            }
+            if !rings.runtime_command_ready() || rings.abort_deadline.is_some() {
+                return;
+            }
+            let Some(port) = (1..=self.count as usize).find(|&port| {
+                !attempted[port - 1]
+                    && matches!(self.states[port - 1], PortState::Ready)
+                    && !slots.iter().flatten().any(|slot| slot.port() == port)
+            }) else {
+                return;
+            };
+            attempted[port - 1] = true;
+            if slots.iter().flatten().count() >= persistent.slots_enabled as usize {
+                report(format_args!(
+                    "xhci-driver: no available slot for root port {port}\n"
+                ));
+                return;
+            }
+            let status = match self.advance(io.regs, port, false) {
+                Ok(status) => status,
+                Err(error) => {
+                    report(format_args!(
+                        "xhci-driver: root port {port} change failed: {error}\n"
+                    ));
+                    self.states[port - 1] = PortState::Failed;
+                    return;
+                }
+            };
+            if !matches!(self.states[port - 1], PortState::Ready) || status & CONNECTED == 0 {
+                return;
+            }
+            let speed = (status >> 10) & 0x0f;
+            let major = self.protocols[port - 1].major;
+            report(format_args!(
+                "xhci-driver: root port {port} connected usb_major={major} speed_id={speed} (hotplug)\n"
+            ));
+            match persistent
+                .endpoint
+                .enumerate(io, rings, self, port as u64, speed)
+            {
+                Ok(Some(mut active)) => {
+                    let index = active.slot() - 1;
+                    active.arm(io);
+                    keyboards[index] = Keyboard::default();
+                    slots[index] = Some(active);
+                }
+                Ok(None) => {}
+                // A device that cannot be set up must not take the others
+                // down; controller failures surface again in the main loop.
+                Err(error) => report(format_args!(
+                    "xhci-driver: root port {port} hotplug failed: {error}\n"
+                )),
+            }
+            // Re-evaluate timers and slots before sleeping.
+            *wake = now;
+        }
+
         fn quarantine_slot(rings: &mut Rings, slot: endpoint0::ActiveSlot, reason: &str) {
             let id = slot.slot() as u32;
             // Retain the DMA mapping and DCBAA entry until controller shutdown.
@@ -693,6 +824,7 @@ mod target {
             probe: bool,
             exercise_timeout: bool,
             keyboard_probe: bool,
+            persistent: Option<Persistent<'_>>,
         ) -> Result<(), &'static str> {
             if keyboard_probe
                 && !slots
@@ -730,6 +862,14 @@ mod target {
             }
             let mut key_seen = false;
             let mut isolation_verified = false;
+            let mut keyboards: [Keyboard; endpoint0::MAX_SLOTS] = Default::default();
+            let mut backlog = Backlog::default();
+            let mut backlog_retry = None;
+            // Ports already enumerated (or tried) while their device stays.
+            let mut attempted = [false; MAX_PORTS];
+            for (port, state) in self.states[..self.count as usize].iter().enumerate() {
+                attempted[port] = matches!(state, PortState::Ready);
+            }
             loop {
                 let now = clock_get().map_err(|_| "clock")?;
                 rings.check_abort(io)?;
@@ -784,6 +924,48 @@ mod target {
                     }
                 }
 
+                if let Some(persistent) = &persistent {
+                    self.hotplug(
+                        io,
+                        rings,
+                        slots,
+                        persistent,
+                        &mut attempted,
+                        &mut keyboards,
+                        now,
+                        &mut wake,
+                    );
+                    for (index, keyboard) in keyboards.iter_mut().enumerate() {
+                        let live = slots[index].as_ref().is_some_and(|slot| !slot.retiring());
+                        if !live {
+                            if keyboard.holding() && !backlog.add(keyboard.release_all().as_slice())
+                            {
+                                report(format_args!(
+                                    "xhci-driver: key backlog full, releases dropped\n"
+                                ));
+                            }
+                            continue;
+                        }
+                        // Repeat only when the kernel keeps up, as a held key
+                        // must not fill its queue.
+                        if let Some(key) = keyboard.repeat_due(now)
+                            && backlog.is_empty()
+                        {
+                            backlog.add(&[key]);
+                        }
+                        if let Some(at) = keyboard.next_repeat() {
+                            wake = wake.min(at);
+                        }
+                    }
+                    if !backlog.is_empty() && backlog_retry.is_none_or(|at| now >= at) {
+                        backlog_retry = push_keys(persistent.keys, &mut backlog)
+                            .then(|| now.saturating_add(KEY_RETRY_NS));
+                    }
+                    if let Some(at) = backlog_retry {
+                        wake = wake.min(at);
+                    }
+                }
+
                 if probe && slots.iter().all(Option::is_none) {
                     if keyboard_probe && !key_seen {
                         return Err("no keyboard input received");
@@ -818,7 +1000,26 @@ mod target {
                         };
                         let Some(slot) = entry.as_mut() else { continue };
                         let keyboard = keyboard_probe && slot.keyboard_endpoint(event.endpoint);
-                        match slot.complete_report(io, event, exercise_timeout) {
+                        let index = slot.slot() - 1;
+                        let result = slot.complete_report(io, event, exercise_timeout);
+                        if let Some(state) = slot.take_keyboard_report()
+                            && let Some(persistent) = &persistent
+                        {
+                            let now = clock_get().map_err(|_| "clock")?;
+                            let batch = keyboards[index].report(&state, now);
+                            if !batch.is_empty() {
+                                if !backlog.add(batch.as_slice()) {
+                                    report(format_args!(
+                                        "xhci-driver: key backlog full, report dropped\n"
+                                    ));
+                                }
+                                if backlog_retry.is_none() {
+                                    backlog_retry = push_keys(persistent.keys, &mut backlog)
+                                        .then(|| now.saturating_add(KEY_RETRY_NS));
+                                }
+                            }
+                        }
+                        match result {
                             Ok(true) if keyboard => {
                                 if !key_seen {
                                     report(format_args!("USB probe: keyboard report received\n"));
