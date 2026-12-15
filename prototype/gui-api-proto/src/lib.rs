@@ -9,11 +9,14 @@
 //!   straight to the "not responding" prompt), GUI-048 (the same for an
 //!   unanswered request, so a silent app cannot hold a window open
 //!   forever), GUI-044 (the surface is only destroyed after the user
-//!   confirms that prompt) and GUI-049 (the prompt has a "wait" choice,
-//!   and a later KeepOpen answer dismisses it).
+//!   confirms that prompt), GUI-049 (the prompt has a "wait" choice,
+//!   and a later KeepOpen answer dismisses it) and GUI-051 ("wait"
+//!   only hides the prompt; the outstanding close request stays so the
+//!   app's later answer still lands).
 //! * `Configure` with an explicit `configure_serial` ack on `Submit`,
 //!   including the zero-damage state-only ack (GUI-041, GUI-045) and
-//!   GUI-050 (zero damage without a matching ack is always rejected).
+//!   GUI-050 (zero damage with no serial is rejected; zero damage with
+//!   a stale serial is ignored as a race, like every stale serial).
 //! * Title sanitization by Unicode property (GUI-046).
 //!
 //! Reuses `toren_gui_proto::Rejection` from `gui/proto` so the rejection
@@ -129,10 +132,13 @@ pub struct Window {
     pub state: WindowState,
     pub alive: bool,
     /// Serial of the outstanding CloseRequested, if any. The proposal
-    /// distinguishes "Awaiting" from "Pending"; GUI-047 and GUI-048 make
-    /// the two behave identically (a second user close reaches the prompt
-    /// either way, and an answer on the serial is accepted either way),
-    /// so this model collapses them into one state.
+    /// distinguishes "Awaiting" (sent, no answer yet) from "Pending"
+    /// (the app answered Pending); while no timer is modeled the two
+    /// behave identically (a second user close reaches the prompt either
+    /// way, and an answer on the serial is accepted either way), so this
+    /// model collapses them into one state. They diverge once a timeout
+    /// exists: Pending stops the timer once (GUI-047), while Awaiting
+    /// runs until it fires.
     pub pending_close: Option<Serial>,
     pending_configure: Option<PendingConfigure>,
     prompt_shown: bool,
@@ -179,7 +185,7 @@ impl Compositor {
     /// Queue a client message; `pump` processes it, like the real
     /// notification-driven receive loop.
     pub fn send(&mut self, id: WindowId, message: ClientMessage) {
-        self.from_client.push_back((id, message));
+        self.from_client.push((id, message));
     }
 
     /// Process all queued client messages. Rejections are delivered to
@@ -188,7 +194,7 @@ impl Compositor {
     pub fn pump(&mut self) {
         for (id, message) in std::mem::take(&mut self.from_client) {
             if let Err(reason) = self.apply(id, message) {
-                self.to_client.push_back(ClientEvent::Rejected(reason));
+                self.to_client.push(ClientEvent::Rejected(reason));
             }
         }
     }
@@ -211,7 +217,7 @@ impl Compositor {
                     CloseDecision::Close => {
                         window.alive = false;
                         window.pending_close = None;
-                        self.to_client.push_back(ClientEvent::SurfaceClosed);
+                        self.to_client.push(ClientEvent::SurfaceClosed);
                     }
                     CloseDecision::KeepOpen => {
                         // The window lives; the prompt comes down too
@@ -244,8 +250,6 @@ impl Compositor {
                     }
                 }
                 // Configure ack: only on a matching serial (GUI-045).
-                // Stale or unknown serials do not ack; a frame with
-                // non-zero damage is still accepted.
                 let matching = window
                     .pending_configure
                     .filter(|pc| configure_serial.is_some_and(|s| pc.serial == s));
@@ -263,14 +267,19 @@ impl Compositor {
                     window.width = pc.width;
                     window.height = pc.height;
                     window.state = pc.state;
-                } else if damage.is_none() {
-                    // Zero damage without a matching ack: rejected.
+                } else if configure_serial.is_none() && damage.is_none() {
+                    // Zero damage with no serial at all: rejected.
                     // Today's codec requires non-zero damage
-                    // (`Damage::valid`), and a stale serial does not
-                    // make zero damage legal either (GUI-050): the two
-                    // cases behave the same way.
+                    // (`Damage::valid`). A stale or unknown serial is a
+                    // different case: the message is ignored as a race
+                    // from a correct client (GUI-050), like every other
+                    // stale serial.
                     return Err(Rejection::Malformed);
                 }
+                // Otherwise: non-zero damage is a normal frame (a stale
+                // serial never acks but the frame stands), and zero
+                // damage with a stale serial is an ignored no-op with no
+                // ack and no state change (GUI-050).
                 Ok(())
             }
             ClientMessage::SetTitle { title } => {
@@ -304,7 +313,7 @@ impl Compositor {
             self.next_serial += 1;
             let serial = Serial(self.next_serial);
             window.pending_close = Some(serial);
-            self.to_client.push_back(ClientEvent::CloseRequested { serial });
+            self.to_client.push(ClientEvent::CloseRequested { serial });
         }
     }
 
@@ -317,21 +326,22 @@ impl Compositor {
         };
         if window.prompt_shown {
             window.alive = false;
-            self.to_client.push_back(ClientEvent::SurfaceClosed);
+            self.to_client.push(ClientEvent::SurfaceClosed);
         }
     }
 
     /// The user chose "wait" on the "not responding" prompt (GUI-049):
-    /// the prompt is dismissed, the outstanding close request is
-    /// withdrawn, and the window lives. A late answer to the old serial
-    /// is stale and ignored.
+    /// the prompt is dismissed and the window lives. The outstanding
+    /// close request is **kept** (GUI-051): the app may still be showing
+    /// its unsaved-changes dialog, and its later `Close` or `KeepOpen`
+    /// answer on the serial must land, not be dropped as stale. A second
+    /// user close re-shows the prompt.
     pub fn choose_wait(&mut self, id: WindowId) {
         let Some(window) = self.windows.get_mut(&id).filter(|w| w.alive) else {
             return;
         };
         if window.prompt_shown {
             window.prompt_shown = false;
-            window.pending_close = None;
         }
     }
 
@@ -344,9 +354,7 @@ impl Compositor {
         height: u32,
         state: WindowState,
     ) -> Option<Serial> {
-        let Some(window) = self.windows.get_mut(&id).filter(|w| w.alive) else {
-            return None;
-        };
+        let window = self.windows.get_mut(&id).filter(|w| w.alive)?;
         self.next_serial += 1;
         let serial = Serial(self.next_serial);
         window.pending_configure = Some(PendingConfigure {
@@ -356,7 +364,7 @@ impl Compositor {
             state,
         });
         self.to_client
-            .push_back(ClientEvent::Configure { serial, width, height, state });
+            .push(ClientEvent::Configure { serial, width, height, state });
         Some(serial)
     }
 
