@@ -105,8 +105,9 @@ Version 7 adds SetTitle and TitleSet. SetTitle carries exactly the UTF-8
 bytes after the generation word. It carries no terminator, padding or
 attachments. The toolkit truncates at a character boundary at 128 bytes.
 The compositor rejects invalid UTF-8 and titles over 128 bytes as
-Malformed, removes Unicode Cc, Bidi_Control, Zl and Zp, and preserves ZWJ
-and ZWNJ. Title changes are scoped to the live window endpoint and applied
+Malformed. It removes Unicode Cc, Bidi_Control, Zl, Zp, U+200B (ZERO WIDTH
+SPACE) and U+FEFF (ZERO WIDTH NO-BREAK SPACE), and preserves ZWJ and ZWNJ.
+Title changes are scoped to the live window endpoint and applied
 after the reply is delivered. The native prototype paints the title in a
 separate compositor-owned strip above the client pixels. Its bitmap font
 uses a fallback glyph when a character is unavailable.
