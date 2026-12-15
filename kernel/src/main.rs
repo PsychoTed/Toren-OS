@@ -164,6 +164,9 @@ extern "C" fn kmain2() -> ! {
         Ok(()) => crate::println!("Boot: TFS volume 'home' in RAM, served by {}", fs::SERVER),
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
+    if has("gui-demo") {
+        shell::execute("session gui-control-server gui-control-client gui-control-client-alt");
+    }
     shell::run()
 }
 

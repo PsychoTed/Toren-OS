@@ -59,12 +59,14 @@ kernel-selftest:
 $(LIMINE_DIR):
 	git clone --depth 1 -b $(LIMINE_TAG) https://github.com/limine-bootloader/limine.git $(LIMINE_DIR)
 
+LIMINE_CONFIG ?= limine.conf
+
 # make_iso <kernel> <iso root directory> <ISO file>
 define make_iso
 	rm -rf $(2)
 	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
 	cp $(1) $(2)/boot/kernel
-	cp limine.conf $(2)/boot/limine/
+	cp "$(LIMINE_CONFIG)" $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
