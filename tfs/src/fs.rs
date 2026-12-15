@@ -183,9 +183,9 @@ pub enum FsError {
     PoolFull,
     /// A reservation larger than the quota.
     InvalidLimits,
-    /// A change failed after it had changed part of the pending transaction (for example on
-    /// a read error), so the transaction is aborted: commits and changes fail until the pool
-    /// is mounted again, and the pending transaction is lost (TFS-014).
+    /// A change or a commit failed after it had changed part of the pending transaction (for
+    /// example on a read error or a full pool), so the transaction is aborted: commits and
+    /// changes fail until [`Fs::discard`] (or a mount) drops it (TFS-014).
     Aborted,
     /// [`VolumeOptions::system`] with [`VolumeOptions::encryption_off`]: the system volume is
     /// always encrypted (John, 2026-12-11).
@@ -750,6 +750,13 @@ impl<D: BlockDevice> Fs<D> {
             next_handle: SNAPSHOT_HANDLE_BASE,
             aborted: false,
         };
+        fs.load_volumes()?;
+        Ok((fs, report))
+    }
+
+    /// Per volume, what a mount derives from the committed tree: keep marks and plain owners.
+    fn load_volumes(&mut self) -> Result<(), FsError> {
+        let fs = self;
         // Which blocks each volume shares with its snapshots is not stored: it follows from
         // the snapshots that exist.
         let keys = fs
@@ -779,7 +786,29 @@ impl<D: BlockDevice> Fs<D> {
                 }
             }
         }
-        Ok((fs, report))
+        Ok(())
+    }
+
+    /// Drops every change since the last commit and continues from it without a mount (see
+    /// [`Tree::discard`]): after [`FsError::Aborted`], after a failed [`commit`](Self::commit)
+    /// (for example `PoolFull` or a node write error), or to undo pending changes. Open
+    /// snapshot handles stay valid. Error `Pool(Failed)` if a superblock write failed: mount
+    /// again then.
+    pub fn discard(&mut self) -> Result<(), FsError> {
+        self.aborted = true;
+        self.tree.discard()?;
+        let raw = self.tree.get(POOL_META_KEY)?.ok_or(FsError::InvalidMeta)?;
+        let next_vol = decode_pool_meta(&raw).ok_or(FsError::InvalidMeta)?;
+        if next_vol > SNAPSHOT_HANDLE_BASE {
+            return Err(FsError::InvalidMeta);
+        }
+        self.next_vol = next_vol;
+        // Volumes are read again when first used; snapshot handles name committed snapshots,
+        // which a discard never removes.
+        self.vols.retain(|_, st| st.snap.is_some());
+        self.load_volumes()?;
+        self.aborted = false;
+        Ok(())
     }
 
     /// Creates a volume with an empty file system (a root directory). `salt` is the volume's
@@ -1217,7 +1246,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Runs a change on `vol`'s file system. TFS-014: if it fails after it has changed part of
     /// the pending transaction, the transaction is aborted: [`commit`](Self::commit) and every
     /// further change fail with [`FsError::Aborted`], so no part of a failed call can become
-    /// durable. Mount again to continue (the pending transaction is lost). Changes that read
+    /// durable. [`discard`](Self::discard) (or a mount) drops the pending transaction to continue. Changes that read
     /// everything first (such as [`write`](Self::write)) leave nothing behind and never abort.
     fn guarded<T>(
         &mut self,
@@ -1366,6 +1395,16 @@ impl<D: BlockDevice> Fs<D> {
         if self.aborted {
             return Err(FsError::Aborted);
         }
+        let r = self.commit_inner();
+        // The entries written above may now be in the pending transaction; committing it
+        // again would count its space twice. Drop it with [`discard`](Self::discard).
+        if r.is_err() {
+            self.aborted = true;
+        }
+        r
+    }
+
+    fn commit_inner(&mut self) -> Result<u64, FsError> {
         for st in self.vols.values_mut() {
             if st.meta_dirty {
                 self.tree

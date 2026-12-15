@@ -250,15 +250,17 @@ impl Service {
     }
 
     /// Every changing request is one transaction: commit it, or on any error drop what it
-    /// changed by mounting the device again at the last commit. TFS refuses further changes
-    /// after a change failed half-way (TFS-014) and further writes after a failed commit, so
-    /// remounting is also what keeps the service usable after, say, a full pool.
+    /// changed in memory ([`Fs::discard`]), so the service keeps working after, say, a full
+    /// pool. Only a failed superblock write (which a `MemDevice` never gives) leaves the
+    /// durable state unknown; then the device is mounted again.
     fn finish(&mut self, result: Result<(), FsError>) -> Result<usize, Code> {
         let (fs, _) = self.fs()?;
         match result.and_then(|()| fs.commit().map(drop)) {
             Ok(()) => Ok(0),
             Err(e) => {
-                self.remount();
+                if fs.discard().is_err() {
+                    self.remount();
+                }
                 Err(code(e))
             }
         }
@@ -455,6 +457,10 @@ mod tests {
             }
         }
         assert_eq!(code, ERR_NO_SPACE);
+        // The failed request was dropped in memory: earlier files are intact.
+        let (op, r) = call(&mut s, READ, &with_u64(0, b"/fill"));
+        assert_eq!(op, READ);
+        assert_eq!(&r[8..3008], &chunk[..]);
         assert_eq!(call(&mut s, REMOVE, b"/fill"), (REMOVE, Vec::new()));
         assert_eq!(write(&mut s, 0, b"/after", b"ok").0, WRITE);
     }

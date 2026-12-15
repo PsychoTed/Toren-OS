@@ -516,6 +516,10 @@ fn space_entry_layout_and_counting() {
             Err(FsError::InvalidVolume { vol: v }),
             "byte {i}"
         );
+        // A failed commit aborts the transaction until it is dropped.
+        assert_eq!(fs.write(v, f, 0, b"z"), Err(FsError::Aborted), "byte {i}");
+        fs.discard().unwrap();
+        assert_eq!(fs.tree().get(k).unwrap().unwrap(), raw, "byte {i}");
     }
     let mut short = raw.clone();
     short.pop();

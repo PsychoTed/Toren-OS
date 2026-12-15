@@ -1381,6 +1381,12 @@ pub struct Tree<D> {
     /// The unlocked key area of a pool opened with a secret ([`Tree::open_sealed`]).
     keystore: Option<Keystore>,
     pending_volume_keys: bool,
+    /// Volume key generations staged since the last commit and not yet handed to a key-area
+    /// write: [`discard`](Self::discard) drops them.
+    staged_gens: Vec<u32>,
+    /// A commit tried to write the key area and failed afterwards: the staged keys may be on
+    /// disk, so they stay and the area is written again with the next commit.
+    key_area_retry: bool,
 }
 
 impl<D: BlockDevice> Tree<D> {
@@ -1461,6 +1467,8 @@ impl<D: BlockDevice> Tree<D> {
             changes: 0,
             keystore: None,
             pending_volume_keys: false,
+            staged_gens: Vec::new(),
+            key_area_retry: false,
             stats: Reads {
                 stats: TreeStats::default(),
                 repair: true,
@@ -1638,6 +1646,8 @@ impl<D: BlockDevice> Tree<D> {
             changes: 0,
             keystore,
             pending_volume_keys: false,
+            staged_gens: Vec::new(),
+            key_area_retry: false,
         };
         Ok((
             tree,
@@ -1722,6 +1732,7 @@ impl<D: BlockDevice> Tree<D> {
             return Err(err);
         }
         self.pending_volume_keys = true;
+        self.staged_gens.push(key_gen);
         Ok(())
     }
 
@@ -2206,7 +2217,8 @@ impl<D: BlockDevice> Tree<D> {
     }
 
     /// How many plain values have been inserted, replaced or removed since the tree was
-    /// opened (touches and subtree operations not counted). A caller compares it before and
+    /// opened, plus one per [`discard`](Self::discard) (touches and subtree operations not
+    /// counted). A caller compares it before and
     /// after a change made of several steps to see whether a failed change left part of
     /// itself behind.
     pub fn changes(&self) -> u64 {
@@ -2331,8 +2343,9 @@ impl<D: BlockDevice> Tree<D> {
     ///
     /// Skrivrätten prövas innan något skrivs (DFS-006): en skrivskyddad eller trasig pool ger
     /// fel utan en enda skrivning. Ett fel efter att skrivningarna börjat gör poolen trasig
-    /// ([`PoolError::Failed`]) tills den monteras om, eftersom det inte går att veta vad som
-    /// nådde disken och allokatorns tillstånd inte längre stämmer.
+    /// ([`PoolError::Failed`]): every write is refused until [`discard`](Self::discard) drops
+    /// the transaction (when the failure came before the superblock writes) or the pool is
+    /// mounted again.
     pub fn commit(&mut self) -> Result<u64, TreeError> {
         self.pool.check_writable()?;
         let txg = self.pool.next_txg();
@@ -2342,6 +2355,34 @@ impl<D: BlockDevice> Tree<D> {
             self.stats.repair = false;
         }
         r
+    }
+
+    /// Drops every change since the last commit and continues from it, in memory, without a
+    /// mount: also after a failed [`commit`](Self::commit), as long as the failure came before
+    /// the superblock writes (a full pool, a node write error, a failing entropy source). The
+    /// disk is already safe: blocks written by the failed commit are reachable from no
+    /// superblock and become free again. Volume keys staged since the last commit are dropped,
+    /// unless a failed commit had started writing the key area: then they stay (unused) and the
+    /// area is written again with the next commit. Subtree keep marks are not touched.
+    ///
+    /// Error [`PoolError::Failed`] if a superblock write failed: whether that transaction is
+    /// durable is unknown, so mount again.
+    pub fn discard(&mut self) -> Result<(), TreeError> {
+        self.pool.recover()?;
+        if let Some(ks) = self.keystore.as_mut() {
+            for g in core::mem::take(&mut self.staged_gens).into_iter().rev() {
+                ks.discard_unpublished_key(g);
+            }
+            self.rebuild_ring()?;
+        }
+        self.pending_volume_keys = self.key_area_retry;
+        self.space.discard_pending();
+        self.root = self.pool.root().map(Child::Clean);
+        self.to_free.clear();
+        self.clones.clear();
+        self.changes = self.changes.wrapping_add(1);
+        self.stats.repair = self.pool.check_writable().is_ok();
+        Ok(())
     }
 
     fn commit_inner(&mut self, txg: u64) -> Result<u64, TreeError> {
@@ -2403,12 +2444,15 @@ impl<D: BlockDevice> Tree<D> {
         // Publish the keys after the tree writes have succeeded and before
         // a superblock can make blocks sealed with those keys reachable.
         if self.pending_volume_keys {
+            self.staged_gens.clear();
+            self.key_area_retry = true;
             self.write_key_area()?;
         }
         // TODO(TFS-024, #147): Reclaim unused volume keys left by a crash
         // after the key area was flushed and before the superblock was published.
         let committed = self.pool.commit(root_ptr)?;
         self.pending_volume_keys = false;
+        self.key_area_retry = false;
         debug_assert_eq!(committed, txg);
         for (src, dst) in clones {
             for k in [src, dst] {

@@ -129,6 +129,8 @@ pub struct Allocator {
     free_blocks: u64,
     /// Senaste bekräftade transaktion som allokatorn känner till.
     committed_txg: u64,
+    /// Extents allocated since the last commit, for [`discard_pending`](Self::discard_pending).
+    uncommitted: Vec<(u64, u64)>,
 }
 
 impl Allocator {
@@ -149,6 +151,7 @@ impl Allocator {
             ditto_cursor: region.start + region.len / 2,
             free_blocks: region.len,
             committed_txg,
+            uncommitted: Vec::new(),
         }
     }
 
@@ -216,6 +219,7 @@ impl Allocator {
             });
         };
         self.take_free(start, len);
+        self.uncommitted.push((start, len));
         Ok(Extent { start, len })
     }
 
@@ -248,8 +252,21 @@ impl Allocator {
             return Err(AllocError::TxgOrder);
         }
         self.committed_txg = txg;
+        self.uncommitted.clear();
         self.release_due();
         Ok(())
+    }
+
+    /// Undoes everything since the last [`txg_committed`](Self::txg_committed): extents
+    /// allocated since then are free again and frees in transactions not yet committed are
+    /// dropped (their blocks stay allocated). For a transaction that failed before its
+    /// superblock was written: nothing it wrote is reachable from the disk's superblocks.
+    pub fn discard_pending(&mut self) {
+        let committed = self.committed_txg;
+        self.deferred.retain(|&t, _| t <= committed);
+        for (s, l) in core::mem::take(&mut self.uncommitted) {
+            self.insert_free(s, l);
+        }
     }
 
     /// Hämtar områden som ska kastas (TRIM). De blir allokerbara i och med detta anrop, så

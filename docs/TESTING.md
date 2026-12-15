@@ -592,12 +592,12 @@ keeps. Every bug fails at least one test.
 - TFS-014: a failed call never becomes partly durable. A write reads everything first (the
   partial first and last chunks, and `touch` of the path to every key it changes), so an error
   leaves the file as it was; every other change that fails after it has changed part of the
-  pending transaction aborts it (`FsError::Aborted`: commits and changes refused until a
-  remount), and an object number taken by a failed call is given back. Tested with read errors
+  pending transaction aborts it (`FsError::Aborted`: commits and changes refused until
+  `Fs::discard` or a remount), and an object number taken by a failed call is given back. Tested with read errors
   on one block or on every block from one on, and with a disk that fails after `n` reads for
   every `n` until the call succeeds (`FaultDevice::fail_reads_after`): after a failure the
-  commit carries nothing of it or is refused, a remount shows the state before the call, and a
-  write is never aborted. Also for volume, snapshot and limit calls.
+  commit carries nothing of it or is refused, `discard` and a remount both show the state before
+  the call, and a write is never aborted. Also for volume, snapshot and limit calls.
 - TFS-015: an empty write changes neither size nor times.
 - TFS-016: `.` and a trailing `/` after a file give `NotADirectory`, as in Unix.
 
@@ -606,6 +606,26 @@ commit ignoring it, plain-value changes not counted (insert or remove), the obje
 given back, the empty-write case and the directory check removed); every one fails a test. The
 pool-level calls read everything before they change anything, so none fails half-way today; the
 abort rule there guards later changes and no intentional bug can show it yet.
+
+**Discard after a failed commit** (`tfs/tests/discard.rs`): a failed commit (or `Aborted`) is
+dropped in memory by `Fs::discard` / `Tree::discard`, without a mount.
+
+- A commit failing on a write error at every block of the data region (one block, or every block
+  from it on, so part of the commit reaches the disk first) is discarded: tree and free/pending
+  space equal the last commit, the same change then commits, a remount shows it and a scrub
+  finds no bad copy. 200 failed commits in a row keep the free space exact.
+- A failed superblock write leaves the durable state unknown: `discard` refuses
+  (`PoolError::Failed`) and a mount shows the last commit.
+- A volume key staged by a discarded transaction leaves the key table and the ring; if the failed
+  commit had started writing the key area the key stays (unused, as after a crash, TFS-024) and
+  the next commit writes the area again. A discarded snapshot or clone is never made; a
+  discarded snapshot removal restores the snapshot and its keep marks.
+
+Verified with 18 intentional bugs in the new code (allocations not given back or not logged,
+uncommitted frees kept, the log not cleared at commit, superblock failure treated as
+recoverable, failure not cleared, staged keys or ring kept, the key-area retry lost, root,
+pending frees or clones not reset, a failed commit not aborting, handles, keep marks or the
+next volume number not reloaded); every one fails a test.
 
 **Encryption** (crypto step 1, format v0.10, `tfs/tests/crypto.rs` and unit tests in
 `tfs/src/crypto.rs`):
