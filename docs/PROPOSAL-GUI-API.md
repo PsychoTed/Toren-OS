@@ -30,8 +30,8 @@ verify is marked **(unverified)**.
    covered by protocol 2/v3 and need new wire formats: the close request
    (GUI-040, new opcodes 20/21, section 3) and the resize flow (GUI-041,
    `Configure` extended with a serial and window state; `Submit` carries the
-   configure serial in a reserved field). Everything else reuses existing
-   opcodes unchanged.
+   configure serial in its first reserved field). Everything else reuses
+   existing opcodes unchanged.
 5. **Security model preserved.** No focus without user action, no injected
    input, decorations and trust border owned by the compositor, powerbox for
    file access (ADR-0019 §3, ADR-0024, ADR-0027).
@@ -123,8 +123,8 @@ use 0% CPU", ADR-0019 §3). `Demo::surface_event` and `Demo::draw_scheduled`
 are the reference scheduler and should be extracted into the toolkit core, not
 left in the demo (see Q1).
 
-**Proposal:** layer 3 adds a richer input event enum plus two lifecycle
-events the current enum does not carry (review GUI-040, GUI-041):
+**Proposal:** layer 3 adds a richer input event enum plus three lifecycle
+events the current enum does not carry (review GUI-040, GUI-041, GUI-045):
 
 * `Event::Configure { size, state }` — the compositor decided new geometry.
   The existing `Configure` wire message (op 3) is only reachable today as a
@@ -135,6 +135,12 @@ events the current enum does not carry (review GUI-040, GUI-041):
   dialog) and then answers with the same serial (section 2.3). Closing is
   a request, not a command: the compositor owns the window, but silently
   dropping unsaved work is not acceptable.
+* `Event::SurfaceClosed` — **generic** teardown notification, sent for *any*
+  reason the surface goes away: accepted close, compositor force-close after
+  the user confirmed the "not responding" prompt, surface destruction by the
+  app, or peer loss. It exists so an app with an open close dialog (or any
+  per-surface UI state) can clean up when the surface is gone, without a
+  close-specific error path (GUI-045 orphaned-dialog case).
 
 ### 2.3 Layer 3: application API (the proposal)
 
@@ -184,39 +190,49 @@ Design decisions:
   already-localized string**: at most 128 bytes of UTF-8. The **toolkit
   truncates** at a character boundary; the compositor independently **rejects**
   anything over 128 bytes (`Rejected(Malformed)`), so a client that bypasses
-  the toolkit cannot smuggle a longer title. The **compositor sanitizes**: it
-  drops control characters (C0, C1, DEL) and bidi-override characters
-  (LRO/RLO/LRE/RLE/PDF and the isolate forms), and it renders the title with
-  the same trusted title-bar styling as system text, so a client title can
-  never be drawn to look like an ADR-0024 trust-zone label, icon or border
-  (those are compositor-drawn from trusted sources only). The compositor
-  treats the title as untrusted display text, exactly like pixels: render,
-  never interpret (review GUI-042, GUI-046).
-* **Close flow (GUI-040).** The user closes the window (title-bar control,
-  shortcut, task list). The compositor sends `CloseRequested { serial }`; the
-  app answers `answer_close(serial, decision)` after any UI it needs, with
+  the toolkit cannot smuggle a longer title. The **compositor sanitizes** by
+  Unicode property, not by a hand-maintained list: it drops code points with
+  general category **Cc** (control), the **Bidi_Control** property (LRO, RLO,
+  LRE, RLE, PDF, LRI, RLI, FSI, PDI), and separator characters **Zl** (line
+  separator) and **Zp** (paragraph separator). It does **not** drop all **Cf**
+  (format) characters: ZWJ and ZWNJ are required for emoji sequences and for
+  Arabic and Indic scripts, so dropping Cf would break i18n. A script
+  allowlist is rejected for the same reason. Spoofing of trust-zone labels is
+  prevented by the compositor's own styling and layout of the title (a client
+  string is always rendered as title text in the trusted title bar, never as
+  a zone icon, border or marker), not by character filtering (review GUI-042,
+  GUI-046).
+* **Close flow (GUI-040, GUI-044, GUI-047).** The user closes the window
+  (title-bar control, shortcut, task list). The compositor sends
+  `CloseRequested { serial }`; the app answers `answer_close(serial,
+  decision)` after any UI it needs, with
   `CloseDecision::{Close, KeepOpen, Pending}`.
   * `Close` — the toolkit destroys the surface; normal teardown, buffers
     released per ADR-0020 §2.
   * `KeepOpen` — the user changed their mind (or the app decided the window
-    must stay); the compositor **stops its not-responding timer for this
-    serial** and the window lives on.
+    must stay); the compositor stops its not-responding handling for this
+    serial and the window lives on.
   * `Pending` — the app is still showing its own dialog (unsaved changes);
-    this also **stops the timer**. The app must send `Close` or `KeepOpen`
-    later with the same serial.
-  * **Force-close (GUI-044):** if *no answer at all* arrives within a
-    timeout, the compositor does not drop the window silently. It marks the
-    client "not responding" (the same state ADR-0020 §2 defines for a
-    hanging commit) and shows its own **compositor-drawn** prompt ("not
-    responding — close anyway / wait"). The surface is only destroyed after
-    the user confirms that prompt. A hanging app must not be able to hold a
-    closed window open forever, but user work must not be dropped without
-    the user's confirmation either. The wire format is new: opcodes 20 and
-    21 (section 3).
+    this stops the timer **once**, not forever. The app must send `Close` or
+    `KeepOpen` later with the same serial.
+  * **Second user close on a Pending window (GUI-047):** if the user closes
+    the window again while a `Pending` answer is outstanding, the compositor
+    goes **straight to its "not responding — close anyway / wait" prompt**,
+    without sending another `CloseRequested` and without waiting for another
+    app answer. A hung app that parked on `Pending` therefore cannot hold a
+    closed window open indefinitely.
+  * **Force-close (GUI-044):** the surface is destroyed only after the user
+    confirms the compositor-drawn prompt. The client is marked "not
+    responding" — the same state ADR-0020 §2 defines for a hanging commit —
+    and receives `Event::SurfaceClosed`. A hanging app must not be able to
+    hold a closed window open forever, but user work must not be dropped
+    without the user's confirmation either. The wire format is new: opcodes
+    20 and 21 (section 3).
   * A `CloseAnswer` whose serial the compositor does not know (the window
     was already force-closed or replaced) is **ignored**, not rejected: the
     app answered a request that raced with a state change, which is a race,
-    not a protocol violation (GUI-045).
+    not a protocol violation (GUI-045). The app learns the surface is gone
+    from the generic `Event::SurfaceClosed`, not from an error reply.
 * **Resize flow (GUI-041).** On `Event::Configure { size, state }` the app
   reallocates, because "a shared buffer object **cannot be shrunk** while the
   compositor has it mapped" (ADR-0019 §3) — and cannot be grown either, for
@@ -227,11 +243,15 @@ Design decisions:
      the new size and registers it with `RegisterBuffer` (subject to the
      client budget; if the budget is full it waits on `ClientBudgetAvailable`).
   2. It draws one frame at the new size and `Submit`s it with the new buffer
-     id and the **configure serial in `Submit`'s reserved field** (the field
-     is named in the wire table, section 3). That explicit serial acks the
-     configure; the ack is never inferred from the buffer's byte size, since
-     different sizes can share a byte count and inference would be ambiguous
-     (GUI-045).
+     id and the **configure serial in `Submit`'s first reserved u64** — the
+     field directly after `buffer`, which today's codec names
+     `memory_object_attachment` in `gui/proto/src/lib.rs` and documents as
+     "reserved u64" in `gui/proto/README.md`, and which v3 requires to be
+     zero. In the next protocol version that field becomes `configure_serial`:
+     0 for a normal commit, otherwise the serial from the latest `Configure`
+     this frame acks. The ack is explicit, never inferred from the buffer's
+     byte size, since different sizes can share a byte count and inference
+     would be ambiguous (GUI-045).
   3. Meanwhile the compositor **keeps showing the last frame** of the old
      buffer, clipped or scaled to the new geometry — it never shows a
      half-resized window and never reads a buffer at the wrong size. The old
@@ -241,7 +261,18 @@ Design decisions:
   4. If no configure-acking `Submit` arrives within a timeout, the compositor
      re-sends the `Configure` (same serial). The serial makes re-sends
      idempotent and lets a stale commit from the previous geometry be
-     recognized and ignored.
+     recognized and ignored. **The resize timeout never marks the client "not
+     responding"** — that state is reserved for the close flow (GUI-044) and
+     for hanging commits (ADR-0020 §2); a slow app is simply re-pinged.
+  5. A configure that changes **only the state, not the size** (e.g.
+     maximize without new pixel dimensions) is acked by a **zero-damage
+     `Submit`** of the existing buffer with the configure serial set. This
+     requires the protocol version bump to allow zero damage: today's codec
+     rejects it, since `Damage::valid` requires `self.width != 0 &&
+     self.height != 0` and the `Submit` encode guard is `if frame != 0 &&
+     buffer != 0 && damage.valid()` (`gui/proto/src/lib.rs`). Zero damage
+     means "no pixels changed"; the compositor applies the state change and
+     the ack, and reads nothing from the buffer.
   Wire format: opcode 3 `Configure` extended in the next protocol version
   with `serial u64` and `state u32` (normal / maximized / fullscreen /
   tiled). Clients and compositors must use the same protocol version, so
@@ -285,12 +316,12 @@ carries the whole frame loop. Mapping:
 | Configure (size, state) | `3 Configure` — "width and height as u32"; **extended** in the next protocol version with `serial u64` and `state u32` (GUI-041, section 2.3) → `Event::Configure` |
 | Pacing | `4 DrawNext`, `5 Hidden` → `Event::DrawNext`, `Event::Hidden` |
 | Buffer registration | `16 RegisterBuffer` — "buffer u64 and one memory-object capability in IPC slot zero"; "The receiver validates that the memory-object capability has only READ and MAP." |
-| Commit with damage | `6 Submit` — "frame u64, buffer u64, reserved u64, damage x/y/width/height as four u32, reserved u64" → `Surface::commit`; the reserved u64 is renamed **configure_serial**: 0 for a normal commit, otherwise the serial from the latest `Configure` this frame acks (GUI-045). The existing decoder already requires this field to be zero (`memory_object_attachment != 0 ... return Err`), so existing v3 clients keep working unchanged; only the receiver's meaning of a nonzero value is new. |
+| Commit with damage | `6 Submit` — "frame u64, buffer u64, reserved u64, damage x/y/width/height as four u32, reserved u64" → `Surface::commit`; the **first** reserved u64 (directly after `buffer`, today decoded as `memory_object_attachment` and required to be zero in v3) becomes `configure_serial`: 0 for a normal commit, otherwise the serial from the latest `Configure` this frame acks (GUI-045). Zero damage is allowed only for state-only acks (section 2.3 step 5), which today's codec rejects and the version bump must permit. |
 | Frame outcomes | `7 Presented` / `8 Discarded` / `9 Released` → `Event::Presented/Discarded/Released`, exactly the ADR-0020 §2 table |
 | Budget backpressure | `13 ClientBudgetAvailable` + `Rejected(BufferBudget)` → `Error::WouldBlock(WakeOn::ClientBudget)` |
 | Inputs | `10 Input` (Tab/ShiftTab/Enter/Space today) |
 | Outputs/displays | `18 GetOutput` / `19 Output` (v3) |
-| **Close request (new, GUI-040)** | **`20 CloseRequested`** (compositor to client), 16-byte payload like every other message: `serial u64`, reserved u64 (zero). **`21 CloseAnswer`** (client to compositor), 16-byte payload: `serial u64`, `decision u32` (0 = Close, 1 = KeepOpen, 2 = Pending), reserved u32 (zero). `decision > 2` is rejected (`Rejected(Malformed)`). An answer with an unknown serial is ignored, not rejected (GUI-045). |
+| **Close request (new, GUI-040)** | **`20 CloseRequested`** (compositor to client), 16-byte payload like every other message: `serial u64`, reserved u64 (zero). **`21 CloseAnswer`** (client to compositor), 16-byte payload: `serial u64`, `decision u32` (0 = Close, 1 = KeepOpen, 2 = Pending), reserved u32 (zero). `decision > 2` is rejected (`Rejected(Malformed)`). An answer with an unknown serial is ignored, not rejected (GUI-045); the app learns via `Event::SurfaceClosed`. |
 | Peer loss / reconnect | "Peer loss comes from the kernel IPC status. Reconnection is a local transition after the supervisor supplies a replacement endpoint." (README) — maps to `Event::PeerDead` then `Event::Connected` with a higher generation, as `Demo::surface_event` already models |
 | Reconnect channel | The `gui-reconnect` endpoint: "returns a fresh GUI capability on recovery" (README) |
 
