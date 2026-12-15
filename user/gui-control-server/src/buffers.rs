@@ -25,7 +25,7 @@ pub struct Buffers<T> {
 }
 
 impl<T> Buffers<T> {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             entries: [const { None }; TOTAL],
         }

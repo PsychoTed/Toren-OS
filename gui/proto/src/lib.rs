@@ -7,7 +7,7 @@ pub mod control;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 7 * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,7 +20,7 @@ pub struct Damage {
 
 impl Damage {
     pub fn is_empty(self) -> bool {
-        self.width == 0 && self.height == 0
+        self.x == 0 && self.y == 0 && self.width == 0 && self.height == 0
     }
 
     fn valid_for_submit(self, configure_serial: u64) -> bool {
@@ -96,6 +96,7 @@ pub enum ClientEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompositorEvent {
     Connected,
+    SurfaceClosed,
     Configure {
         width: u32,
         height: u32,
@@ -317,6 +318,7 @@ impl CompositorMessage {
         let g = self.generation;
         match self.event {
             CompositorEvent::Connected => encode_words(output, 2, &[g]),
+            CompositorEvent::SurfaceClosed => encode_words(output, 22, &[g]),
             CompositorEvent::Configure {
                 width,
                 height,
@@ -362,12 +364,13 @@ impl CompositorMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         let (generation, event) = match packet.op {
-            2 | 4 | 5 | 13 => {
+            2 | 4 | 5 | 13 | 22 => {
                 let [g] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     2 => CompositorEvent::Connected,
                     4 => CompositorEvent::DrawNext,
                     5 => CompositorEvent::Hidden,
+                    22 => CompositorEvent::SurfaceClosed,
                     _ => CompositorEvent::ClientBudgetAvailable,
                 };
                 (g, event)

@@ -19,7 +19,7 @@ proptest! {
             ClientEvent::GetOutput { index: x },
             ClientEvent::Submit { frame, buffer, configure_serial: 0, damage: Damage { x, y, width, height } },
             ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width, height } },
-            ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width: 0, height: 0 } },
+            ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x: 0, y: 0, width: 0, height: 0 } },
             ClientEvent::CloseAnswer { serial: frame, decision: CloseDecision::Close },
             ClientEvent::CloseAnswer { serial: frame, decision: CloseDecision::KeepOpen },
             ClientEvent::CloseAnswer { serial: frame, decision: CloseDecision::Pending },
@@ -34,7 +34,7 @@ proptest! {
             }
         }
         for event in [
-            CompositorEvent::Connected, CompositorEvent::DrawNext,
+            CompositorEvent::Connected, CompositorEvent::SurfaceClosed, CompositorEvent::DrawNext,
             CompositorEvent::CloseRequested { serial: frame },
             CompositorEvent::Configure { width, height, serial: 0, state: WindowState::Normal },
             CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Maximized },
@@ -63,7 +63,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 22u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 23u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());
@@ -88,7 +88,7 @@ fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
             configure_serial: 42,
             damage: Damage {
                 x: 0,
-                y: 1,
+                y: 0,
                 width: 0,
                 height: 0,
             },
@@ -96,7 +96,7 @@ fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = message.encode(&mut bytes).unwrap();
-    for (offset, value) in [(40, 0), (56, 1), (64, 1)] {
+    for (offset, value) in [(40, 0), (48, 1), (52, 1), (56, 1), (64, 1)] {
         let mut damaged = bytes;
         damaged[offset] = value;
         assert_eq!(
@@ -107,7 +107,7 @@ fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
 }
 
 #[test]
-fn output_enumeration_requires_protocol_version_four() {
+fn output_enumeration_requires_protocol_version_five() {
     let request = ClientMessage {
         generation: 1,
         event: ClientEvent::GetOutput { index: 0 },
@@ -121,8 +121,8 @@ fn output_enumeration_requires_protocol_version_four() {
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = request.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &4u16.to_le_bytes());
-    for old in [2u16, 3] {
+    assert_eq!(&bytes[6..8], &5u16.to_le_bytes());
+    for old in [2u16, 3, 4] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             ClientMessage::decode(&bytes[..len]),
@@ -130,8 +130,8 @@ fn output_enumeration_requires_protocol_version_four() {
         );
     }
     let len = reply.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &4u16.to_le_bytes());
-    for old in [2u16, 3] {
+    assert_eq!(&bytes[6..8], &5u16.to_le_bytes());
+    for old in [2u16, 3, 4] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             CompositorMessage::decode(&bytes[..len]),

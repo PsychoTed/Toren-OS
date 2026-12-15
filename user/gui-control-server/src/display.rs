@@ -181,3 +181,38 @@ impl Display {
         };
     }
 }
+
+/// The prompt pixels come from trusted compositor code, never from a client.
+#[cfg(target_os = "none")]
+pub fn draw_close_prompt(snapshot: &mut [u8; BYTES]) {
+    use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
+
+    let background = [0x1c, 0x14, 0x10, 0];
+    let foreground: [u8; 4] = [0xe8, 0xc8, 0x56, 0];
+    for pixel in snapshot.as_chunks_mut::<4>().0 {
+        *pixel = background;
+    }
+    for (y, text) in [
+        (8, "Not responding"),
+        (30, "C: Close anyway"),
+        (52, "W: Wait"),
+    ] {
+        let mut x = 8;
+        for ch in text.chars() {
+            let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16).unwrap();
+            for (dy, line) in glyph.rows().enumerate() {
+                for (dx, &alpha) in line.iter().enumerate() {
+                    let offset = (y + dy) * ROW + (x + dx) * 4;
+                    for channel in 0..3 {
+                        snapshot[offset + channel] = ((u16::from(background[channel])
+                            * u16::from(255 - alpha)
+                            + u16::from(foreground[channel]) * u16::from(alpha)
+                            + 127)
+                            / 255) as u8;
+                    }
+                }
+            }
+            x += glyph.width();
+        }
+    }
+}

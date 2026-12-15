@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 4, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 5, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -25,6 +25,7 @@ bytes carry the connection generation.
 | 19 | Compositor to client | Output | index u32, reserved u32, ID u64, x/y as two i32, width/height as two u32 |
 | 20 | Compositor to client | CloseRequested | serial u64, reserved u64 |
 | 21 | Client to compositor | CloseAnswer | serial u64, decision u32 (Close 0, KeepOpen 1, Pending 2), reserved u32 |
+| 22 | Compositor to client | SurfaceClosed | Empty |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -48,6 +49,23 @@ Submit uses zero for a normal frame or the configure serial for an
 acknowledgment. A zero-sized damage rectangle requires a nonzero serial.
 Only the compositor can decide whether the serial and buffer identify a
 pending state-only configure.
+
+Version 5 adds the generic SurfaceClosed event. The compositor returns it
+on a delivered Close answer, or on the next event poll after a confirmed
+force-close. A lost endpoint signals peer loss to the client locally. Its
+former surface has no live endpoint for event delivery.
+
+Each IPC call still needs a transport reply. An ignored CloseAnswer or Submit
+with a stale configure serial gets zero bytes and no protocol acknowledgment.
+The same empty reply completes a valid Pending or KeepOpen answer. Submit
+with zero damage requires a nonzero configure serial and x=y=0.
+
+The native session exposes F9 to select the next window and F10 to request
+closing it. A second F10 on an outstanding request, or expiry of the
+five-second unanswered request, shows a compositor-owned prompt. Wait (W)
+dismisses the prompt while retaining the original serial. Close anyway (C)
+only applies to an already visible prompt. A Pending answer stops the timer,
+and a subsequent F10 can still raise the prompt immediately.
 
 ## Native IPC demo
 

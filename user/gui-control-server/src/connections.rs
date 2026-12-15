@@ -74,7 +74,7 @@ pub fn finish_reply(
 pub fn serve_connections<C, S, E: From<Error>>(
     connections: &mut [Option<C>],
     service: &mut S,
-    mut wait: impl FnMut(bool) -> Result<u64, E>,
+    mut wait: impl FnMut(bool, &mut [Option<C>], &mut S) -> Result<u64, E>,
     mut receive: impl FnMut(&mut C, &mut S) -> Result<ConnectionStatus, E>,
     mut disconnect: impl FnMut(C, &mut S),
 ) -> Result<(), E> {
@@ -91,7 +91,7 @@ pub fn serve_connections<C, S, E: From<Error>>(
     while active != 0 {
         // While draining busy endpoints, also pick up readiness that arrived
         // since the previous pass. Without this a busy peer can monopolize us.
-        ready |= wait(ready == 0)? & active;
+        ready |= wait(ready == 0, connections, service)? & active;
         for (index, slot) in connections.iter_mut().enumerate() {
             let bit = 1 << index;
             if ready & bit == 0 {
@@ -132,7 +132,7 @@ mod tests {
         let result = serve_connections(
             &mut slots,
             &mut (),
-            |_| Err(SessionError::Input),
+            |_, _, _| Err(SessionError::Input),
             |_, _| panic!("dispatch after input failure"),
             |_, _| {},
         );
@@ -155,7 +155,7 @@ mod tests {
             serve_connections(
                 &mut active,
                 &mut cleaned,
-                |_| Ok(0b11),
+                |_, _, _| Ok(0b11),
                 |connection, cleaned| {
                     if *connection == 0 {
                         return receive_error(error);
@@ -185,7 +185,7 @@ mod tests {
         serve_connections(
             &mut slots,
             &mut visits,
-            |blocking| {
+            |blocking, _, _| {
                 let (expected, ready) = wakes.next().expect("wait only when no endpoint is ready");
                 assert_eq!(blocking, expected);
                 Ok::<_, Error>(ready)
@@ -214,7 +214,7 @@ mod tests {
         serve_connections(
             &mut slots,
             &mut closed,
-            |_| Ok(0b11),
+            |_, _, _| Ok(0b11),
             |id, closed| {
                 let sent = match *id {
                     0 => Err(Error::InvalidArgument),
