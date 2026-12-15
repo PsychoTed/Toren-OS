@@ -322,6 +322,56 @@ sequentially, keep a file's blocks close together and coalesce fragmented files 
 Defragmentation rewrites data, so it is done only on rotational devices, never on flash.
 The device type (rotational or flash) selects the allocation policy and can be set manually.
 
+## Disk-backed pools (0.6): media-aware design notes
+
+Design notes and open questions for when TFS moves from the RAM pool to real disks (John's HDD/NVMe
+notes, 2026-12-15). **Nothing here is a guarantee or an invariant yet**: each point becomes one only
+when it is implemented and tested.
+
+* **Write amplification from whole chunks.** A file is stored in fixed chunks (`chunk_log2`, default
+128 KiB), and copy-on-write rewrites a changed chunk whole. A 3000-byte append with one commit
+each therefore rewrites up to 128 KiB. tfs-server uses 16 KiB chunks since PR 265; on the 8 MiB RAM
+pool that raised the share of the pool small appends can fill from 48 % to 76 %. Fixed chunks suit
+hard drives (predictable, sequential); on flash they should not be larger than needed for small
+files. Possible next step, like ZFS: a file smaller than the record size is stored as one block of
+its own size, and only larger files use full chunks. Keep a minimum allocation unit of 4 KiB
+(`BLOCK_SIZE`, like ZFS `ashift=12`) so no write is smaller than a flash page or a 4K sector, which
+would force the device into its own read-modify-write.
+* **Small files inline (checked in code).** A chunk whose stored length (trailing zeros dropped) is at
+most `MAX_VALUE` = 1024 bytes is already stored inline in the B-tree leaf, not in a data block of
+its own (`View::store_chunk`). A tiny file therefore costs no extra block or extra read on any medium.
+B-tree nodes are 4 KiB (`BLOCK_SIZE`) and an inline value is at most a quarter of that, so a node
+always holds several entries. Like Btrfs inline extents, the data then shares a leaf with the file's
+other keys (often its inode). Whether the threshold should be tuned against the node size (larger
+nodes would allow larger inline files) is open. ZFS goes further with `embedded_data` (up to 112
+bytes inside the block pointer); not planned.
+* **Ditto copies.** Today the second copy of every node is allocated from a separate cursor that
+starts in the middle of the data region, far from the first copy. On a hard drive that means a seek
+between the copies on every commit: keep the copy in the same zone (a few MB away) instead. On flash,
+distinct logical addresses give **no** guarantee of distinct NAND dies (the controller's mapping is
+not visible); a second copy protects against a bad page or block, not against losing the
+controller or the device. Since an extra metadata block costs little on flash, one placement
+strategy for all media (the hard-drive one, or allocation groups to keep the code simple) is
+acceptable.
+* **TRIM after the deferral.** Already in place: with `trim` on, blocks freed by a commit go to a TRIM
+queue once the deferral has passed, and are discarded before they are reused
+(`Allocator::take_trim`, `Tree::commit`). **Open question:** TFS defers frees for 32 commits (the
+whole superblock ring, so every transaction in the ring stays mountable). OpenZFS defers for
+`TXG_DEFER_SIZE` = 2 transaction groups \[9], so rewinding further back there is best effort. On the
+8 MiB RAM pool, frees waiting out the 32 commits held up to 45 % of the pool. Either justify 32
+(recovery depth) or lower it: candidates are 4-8 commits, or a deferral that adapts to free space.
+On flash, earlier TRIM also gives the controller more spare area, which lowers its internal write
+amplification.
+* **Media detection without Linux.** TFS cannot read Linux's `rotational` flag. Candidates: an NVMe
+device is flash; for SATA, IDENTIFY DEVICE word 217 (nominal media rotation rate) is 1 for a
+non-rotating device \[10]; SCSI, SAS and many USB bridges report it in VPD page 0xB1 (Block Device
+Characteristics), bytes 4-5, where 1 means non-rotating \[12]. SD cards, eMMC, virtio and anything
+unknown get the flash policy by default, with TRIM only when the device supports discard. A manual
+setting always wins.
+* **Commit interval per medium.** Longer transaction groups collect more changes (fewer seeks on a
+hard drive), shorter ones lose less on a crash. It should be a tunable with a per-medium default,
+not a hard-coded value (OpenZFS: `zfs_txg_timeout`, default 5 s \[11]).
+
 ## Speed
 
 * **Requirement before kernel integration (John, 2026-12-11): the block path scales across
@@ -441,4 +491,7 @@ deciding whether a dead list (a format change) is worth it.
 6. RFC 8452, AES-GCM-SIV, https://www.rfc-editor.org/rfc/rfc8452
 7. OpenZFS, `zfsprops(7)`, `copies` and `redundant\_metadata`, https://man.freebsd.org/zfsprops
 8. Samsung, 990 PRO datasheet (TBW per capacity), https://download.semiconductor.samsung.com/resources/data-sheet/Samsung\_NVMe\_SSD\_990\_PRO\_Datasheet\_Rev.1.0\_10129514072296.pdf
-
+9. OpenZFS, `include/sys/txg.h` (`TXG_DEFER_SIZE`), https://github.com/openzfs/zfs/blob/master/include/sys/txg.h
+10. Linux, `include/linux/ata.h` (`ATA_ID_ROT_SPEED` = 217, `ata_id_is_ssd`), https://github.com/torvalds/linux/blob/master/include/linux/ata.h
+11. OpenZFS, `module/zfs/txg.c` (`zfs_txg_timeout`), https://github.com/openzfs/zfs/blob/master/module/zfs/txg.c
+12. Linux, `drivers/scsi/sd.c` (`sd_read_block_characteristics`, VPD page 0xB1), https://github.com/torvalds/linux/blob/master/drivers/scsi/sd.c
