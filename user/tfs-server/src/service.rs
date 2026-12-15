@@ -14,6 +14,12 @@ use tfs::fs::{Fs, FsError, ObjKind, SALT_SIZE, VolId};
 /// TFS's fixed areas and reserve (measured 2026-12-15: 4 MiB pools hold only about 1 MiB).
 pub const POOL_BLOCKS: u64 = 2048;
 
+/// Chunk size of the files the service creates: 16 KiB. Every write rewrites its chunks whole
+/// (copy-on-write) and freed blocks wait 32 commits, so with one commit per request small
+/// appends fill an 8 MiB pool at 48% of it with 128 KiB chunks and at 76% with 16 KiB
+/// (John's choice, 2026-12-15; reports/tfs-capacity-8mib.md in the project files).
+const CHUNK_LOG2: u8 = 14;
+
 /// The volume the service creates and serves.
 pub const VOLUME: &[u8] = b"home";
 
@@ -210,7 +216,7 @@ impl Service {
                     return Err(FsError::IsADirectory { obj: e.obj });
                 }
                 Some(e) => e.obj,
-                None if offset == 0 => fs.create_at(vol, dir, name, None)?,
+                None if offset == 0 => fs.create_at(vol, dir, name, Some(CHUNK_LOG2))?,
                 None => return Err(FsError::NoSuchName),
             };
             if offset == 0 {
@@ -442,6 +448,19 @@ mod tests {
         short.push(b'/');
         assert_eq!(call(&mut s, WRITE, &short), failure(ERR_MALFORMED));
         assert_eq!(call(&mut s, 99, b"/"), failure(ERR_MALFORMED));
+    }
+
+    /// With 16 KiB chunks, small appends (one commit each) fill most of the real 8 MiB pool:
+    /// 128 KiB chunks stopped at about 3.7 MiB.
+    #[test]
+    fn small_appends_use_most_of_the_pool() {
+        let mut s = Service::new(POOL_BLOCKS, [7; 32], 1).unwrap();
+        let chunk = [0xaa; 3000];
+        let mut n = 0u64;
+        while write(&mut s, n * 3000, b"/fill", &chunk).0 == WRITE {
+            n += 1;
+        }
+        assert!(n * 3000 > 5 << 20, "{n}");
     }
 
     #[test]
