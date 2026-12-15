@@ -1,0 +1,15 @@
+[package]
+name = "toren-gui-api-proto"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# This prototype is deliberately NOT a member of the root workspace
+# (task scope: no changes to any existing file). The empty [workspace]
+# table keeps cargo from pulling it into the root workspace, which the
+# root Cargo.toml does not list.
+[workspace]
+
+[dependencies]
+# The real protocol crate, for its Rejection vocabulary.
+toren-gui-proto = { path = "../../gui/proto" }
