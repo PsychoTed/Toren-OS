@@ -56,6 +56,9 @@ jobs:
           { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf
           make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --gui-boot
+          sed '/\/tfs-server$/d' build/limine-gui.conf > build/limine-gui-no-tfs.conf
+          make iso LIMINE_CONFIG=build/limine-gui-no-tfs.conf ISO=build/toren-gui.iso
+          python3 user/check-gui-control.py build/toren-gui.iso --gui-boot-no-tfs
           sed '/gui-control-client-alt/d' build/limine-gui.conf > build/limine-gui-missing.conf
           make iso LIMINE_CONFIG=build/limine-gui-missing.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --test-boot-fallback

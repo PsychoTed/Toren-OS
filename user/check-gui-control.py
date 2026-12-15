@@ -308,11 +308,16 @@ def check_guest(args, idle, monitor, input_failure):
                     if not chunk:
                         break
                     transcript.extend(chunk)
-                if args.gui_boot:
+                if args.gui_boot or args.gui_boot_no_tfs:
                     if b"gui-terminal: FAIL" in transcript:
                         return False
                     if b"gui-terminal: ready" in transcript:
-                        check_terminal(monitor)
+                        if args.gui_boot_no_tfs:
+                            if b"Session file service unavailable:" not in transcript:
+                                raise ValueError("the missing file service was not reported")
+                            check_title_strip(monitor, 16, visible=True)
+                        else:
+                            check_terminal(monitor)
                         return True
                     continue
                 if args.test_boot_entry or args.test_boot_fallback:
@@ -558,6 +563,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-resize", action="store_true")
     mode.add_argument("--test-close-resize", action="store_true")
     mode.add_argument("--gui-boot", action="store_true")
+    mode.add_argument("--gui-boot-no-tfs", action="store_true")
     mode.add_argument("--test-boot-entry", action="store_true")
     mode.add_argument("--test-boot-fallback", action="store_true")
     parser.add_argument("--test-boot-usb", action="store_true")
@@ -565,7 +571,7 @@ if __name__ == "__main__":
     if args.test_boot_usb:
         args.test_trace = True
         sys.exit(0 if check(args, idle=True) else "GUI USB boot test failed")
-    if args.gui_boot or args.test_boot_entry or args.test_boot_fallback:
+    if args.gui_boot or args.gui_boot_no_tfs or args.test_boot_entry or args.test_boot_fallback:
         sys.exit(0 if check(args) else "GUI boot entry test failed")
     if ((not args.test_budget and not check(args)) or not check(args, idle=True)
             or (args.test_trace and not check(args, idle=True, input_failure=True))):

@@ -15,6 +15,7 @@ pub struct Editor {
     column: usize,
     scroll: usize,
     shifts: u8,
+    controls: u8,
 }
 
 impl Editor {
@@ -29,6 +30,7 @@ impl Editor {
             column: 0,
             scroll: 0,
             shifts: 0,
+            controls: 0,
         }
     }
 
@@ -36,6 +38,7 @@ impl Editor {
         match code {
             0 => {
                 self.shifts = 0;
+                self.controls = 0;
                 self.clear_line();
             }
             0x2a | 0x36 => {
@@ -47,7 +50,18 @@ impl Editor {
                 }
                 return false;
             }
+            0x1d | 0x11d => {
+                let mask = if code == 0x1d { 1 } else { 2 };
+                if pressed {
+                    self.controls |= mask;
+                } else {
+                    self.controls &= !mask;
+                }
+                return false;
+            }
             _ if !pressed => return false,
+            0x2e if self.controls != 0 => self.clear_line(),
+            _ if self.controls != 0 => return false,
             0x1c | 0x11c => return true,
             0x14b => self.cursor = self.cursor.saturating_sub(1),
             0x14d => self.cursor = self.len.min(self.cursor + 1),
@@ -114,7 +128,7 @@ impl Editor {
                 if self.column == COLS {
                     self.newline();
                 }
-                self.history[self.tail][self.column] = if ch.is_control() { '?' } else { ch };
+                self.history[self.tail][self.column] = display_char(ch);
                 self.column += 1;
             }
         }
@@ -151,6 +165,26 @@ impl Editor {
             screen,
             (self.scroll == 0).then_some(self.cursor + 2 - start),
         )
+    }
+}
+
+// Unicode general categories Cf, Zl and Zp. Keep the two shaping joiners.
+fn display_char(ch: char) -> char {
+    if ch.is_control()
+        || matches!(
+            ch,
+            '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
+                | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+                | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}'
+        )
+    {
+        '?'
+    } else {
+        ch
     }
 }
 
@@ -210,6 +244,54 @@ mod tests {
         editor.key(0, false);
         editor.key(0x1e, true);
         assert_eq!(editor.take_line(&mut [0; LINE]), "a");
+    }
+
+    #[test]
+    fn file_output_removes_controls_independently_of_the_font() {
+        let mut editor = Editor::new();
+        editor.output(
+            "a\x1b\u{0085}\u{202e}\u{200b}\u{2066}\u{00ad}\u{e0061}\u{2029}\u{200c}\u{200d}\nb",
+        );
+        editor.finish_output();
+        let (screen, _) = editor.screen();
+        assert_eq!(
+            &screen[ROWS - 3][..11],
+            &[
+                'a', '?', '?', '?', '?', '?', '?', '?', '?', '\u{200c}', '\u{200d}'
+            ]
+        );
+        assert_eq!(screen[ROWS - 2][0], 'b');
+    }
+
+    #[test]
+    fn full_input_scrolls_horizontally_and_ignores_unmapped_scancodes() {
+        let mut editor = Editor::new();
+        for _ in 0..LINE {
+            editor.key(0x1e, true);
+        }
+        editor.key(0x130, true);
+        editor.key(0x30, true);
+        let (screen, cursor) = editor.screen();
+        assert_eq!(cursor, Some(COLS - 1));
+        assert_eq!(&screen[ROWS - 1][..COLS - 1], &['a'; COLS - 1]);
+        editor.key(0x147, true);
+        let (screen, cursor) = editor.screen();
+        assert_eq!(cursor, Some(2));
+        assert_eq!(&screen[ROWS - 1][..3], &['$', ' ', 'a']);
+        assert_eq!(editor.take_line(&mut [0; LINE]).as_bytes(), &[b'a'; LINE]);
+    }
+
+    #[test]
+    fn ctrl_c_cancels_the_line_and_other_ctrl_combinations_are_ignored() {
+        let mut editor = Editor::new();
+        editor.key(0x1e, true);
+        editor.key(0x11d, true);
+        editor.key(0x2e, true);
+        editor.key(0x20, true);
+        assert!(!editor.key(0x1c, true));
+        editor.key(0x11d, false);
+        editor.key(0x30, true);
+        assert_eq!(editor.take_line(&mut [0; LINE]), "b");
     }
 
     #[test]

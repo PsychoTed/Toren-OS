@@ -189,7 +189,6 @@ pub enum StartError {
     NotModule,
     /// `display`: no screen, or another program owns it.
     Display(crate::display::ClaimError),
-    FileService,
     #[cfg(target_arch = "x86_64")]
     Pci(crate::arch::pci::ClaimError),
 }
@@ -429,10 +428,13 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
         return Err(StartError::NotModule);
     }
     let file_service = if clients.iter().any(|client| client.name() == crate::fs::CLIENT) {
-        Some(crate::fs::client_grant().map_err(|error| {
-            crate::println!("Session file service unavailable: {:?}", error);
-            StartError::FileService
-        })?)
+        match crate::fs::client_grant() {
+            Ok(grant) => Some(grant),
+            Err(error) => {
+                crate::println!("Session file service unavailable: {:?}", error);
+                None
+            }
+        }
     } else {
         None
     };
