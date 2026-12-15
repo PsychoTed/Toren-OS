@@ -102,8 +102,14 @@ console lines come before the shell. The server reads the first and last
 
 The ends cover partition tables (MBR, GPT and its backup) and the
 signatures of common file systems. A disk with data only in the middle
-and zeros at both ends counts as empty: in QEMU that means a fresh image;
-before real disks (AHCI, NVMe) the installer must ask first. A failed
+and zeros at both ends counts as empty: in QEMU that means a fresh image.
+
+**Requirement for real hardware:** the "blank ends" rule is for QEMU and
+virtio-blk only. On real disks (AHCI, NVMe and any later driver) Toren
+never formats a disk on its own, however empty it looks. It formats only
+after the installer has shown the disk by model and size and the user
+has explicitly confirmed formatting that disk. The `TOREN-SCRATCH-DISK`
+marker is likewise a test aid and is not honoured on real hardware. A failed
 format leaves a disk that is no longer empty and has no label, so it is
 then left alone. Not yet done: encryption (0.6), the kernel entropy
 source for the pool's UUIDs and directory-hash salt (TFS-026, RDRAND and
