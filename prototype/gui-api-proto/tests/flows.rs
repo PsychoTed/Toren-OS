@@ -35,7 +35,7 @@ fn close_decision_close_tears_down_and_notifies() {
     client.sync(&mut comp);
 
     assert_eq!(client.events(), &[ClientEvent::SurfaceClosed]);
-    assert!(!comp.window(id].unwrap().alive);
+    assert!(!comp.window(id).unwrap().alive);
 }
 
 #[test]
@@ -153,7 +153,9 @@ fn resize_ack_requires_the_matching_serial() {
     let mut comp = Compositor::new();
     let id = WindowId(1);
     comp.open_window(id, 640, 480);
-    let serial = comp.send_configure(id, 800, 600, WindowState::Normal).expect("window");
+    let serial = comp
+        .send_configure(id, 800, 600, WindowState::Normal)
+        .expect("window");
 
     // A submit carrying a stale serial does not ack.
     comp.send(
@@ -191,7 +193,9 @@ fn zero_damage_acks_a_state_only_configure() {
     let id = WindowId(1);
     comp.open_window(id, 640, 480);
     // State-only configure: same size, new state.
-    let serial = comp.send_configure(id, 640, 480, WindowState::Maximized).expect("window");
+    let serial = comp
+        .send_configure(id, 640, 480, WindowState::Maximized)
+        .expect("window");
 
     // Zero damage with the matching serial acks and applies the state.
     comp.send(
@@ -220,7 +224,9 @@ fn zero_damage_acks_a_state_only_configure() {
 
     // Zero damage for a size-changing configure is rejected: the app
     // must draw a frame at the new size.
-    let serial2 = comp.send_configure(id, 1024, 768, WindowState::Normal).expect("window");
+    let serial2 = comp
+        .send_configure(id, 1024, 768, WindowState::Normal)
+        .expect("window");
     comp.send(
         id,
         ClientMessage::Submit {
