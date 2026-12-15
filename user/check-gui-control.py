@@ -118,11 +118,11 @@ def check_windows(monitor, expected_frames):
 
 
 def check_close_flow(monitor):
-    def wait_pixel(expected):
+    def wait_pixel(expected, left=16):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             width, pixels = read_framebuffer(monitor)
-            start = (16 * width + 16) * 3
+            start = (16 * width + left) * 3
             if pixels[start:start + 3] == expected:
                 return
             time.sleep(0.05)
@@ -144,14 +144,45 @@ def check_close_flow(monitor):
     if any(bytes.fromhex("56c8e8") not in b"".join(prompt_rows[start:start + 16])
            for start in (8, 30, 52)):
         raise ValueError("close prompt labels did not appear")
-    key("w")
-    check_windows(monitor, [3, 19])
+    # Put a prompt on the right while the left prompt is still visible.
+    key("f9")
     key("f10")
+    key("f10")
+    wait_pixel(bytes.fromhex("10141c"), left=224)
+    key("w")
+    wait_pixel(bytes((21, 20, 19)), left=224)
     wait_pixel(bytes.fromhex("10141c"))
+    key("f10")
+    wait_pixel(bytes.fromhex("10141c"), left=224)
     key("c")
-    wait_pixel(bytes(3))
-    check_windows(monitor, [None, 19])
-    print("Close prompt: second request, Wait, and confirmed teardown verified")
+    wait_pixel(bytes(3), left=224)
+    wait_pixel(bytes.fromhex("10141c"))
+    key("f9")
+    key("w")
+    check_windows(monitor, [3, None])
+    print("Close prompts: Wait and confirmed teardown followed the selected window")
+
+
+def check_resized(monitor):
+    width, pixels = read_framebuffer(monitor)
+    for y in range(80):
+        for x in range(192):
+            pos = ((16 + y) * width + 16 + x) * 3
+            if x < 160 and y < 64:
+                offset = (y * 160 + x) * 4
+                expected = bytes((byte + byte // 4096 + 7) & 255
+                                 for byte in (offset + 2, offset + 1, offset))
+            else:
+                expected = bytes(3)
+            if pixels[pos:pos + 3] != expected:
+                raise ValueError(f"resized frame pixel differs at {x},{y}")
+            pos = ((16 + y) * width + 224 + x) * 3
+            offset = (y * 192 + x) * 4
+            expected = bytes((byte + byte // 4096 + 19) & 255
+                             for byte in (offset + 2, offset + 1, offset))
+            if pixels[pos:pos + 3] != expected:
+                raise ValueError(f"other window changed at {x},{y}")
+    print("Resize: original frame preserved through retry; new geometry and neighbor verified")
 
 
 def check_secure_attention(monitor):
@@ -182,6 +213,8 @@ def check_guest(args, idle, monitor, input_failure):
         sent = False
         exit_probe_sent = False
         idle_since = None
+        resize_started = False
+        old_frame_checked = False
         first_sample_sent = False
         first_sample_at = None
         second_sample_sent = False
@@ -217,7 +250,7 @@ def check_guest(args, idle, monitor, input_failure):
                     else:
                         send(b"pair gui-control gui-control-server gui-control-client")
                     sent = True
-                if b"gui-control: FAIL" in transcript or b"gui-control-server: FAIL" in transcript:
+                if re.search(rb"gui-control(?:-server)?: FAIL[^\r\n]*[\r\n]", transcript):
                     break
                 if idle:
                     if idle_since is None and transcript.count(b"gui-control: idle") == 2:
@@ -232,7 +265,20 @@ def check_guest(args, idle, monitor, input_failure):
                         if args.test_close:
                             check_close_flow(monitor)
                             return True
+                        if args.test_resize:
+                            inject_key(monitor, "f8")
+                            resize_started = True
                         idle_since = time.monotonic()
+                    if resize_started:
+                        if not old_frame_checked and b"gui-control: resize pending" in transcript:
+                            check_windows(monitor, [3, 19])
+                            old_frame_checked = True
+                        if b"gui-control: resized" in transcript:
+                            if not old_frame_checked:
+                                raise ValueError("resize committed before the old frame was checked")
+                            check_resized(monitor)
+                            return True
+                        continue
                     if (idle_since is not None and not first_sample_sent
                             and time.monotonic() - idle_since >= 0.1):
                         send(b"ps --json")
@@ -339,6 +385,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
     mode.add_argument("--test-close", action="store_true")
+    mode.add_argument("--test-resize", action="store_true")
     args = parser.parse_args()
     if ((not args.test_budget and not check(args)) or not check(args, idle=True)
             or (args.test_trace and not check(args, idle=True, input_failure=True))):

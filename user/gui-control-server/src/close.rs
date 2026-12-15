@@ -2,11 +2,13 @@
 
 use toren_gui_proto::{CloseDecision, CompositorEvent};
 
+const REOPEN_PROMPT_NS: u64 = 5_000_000_000;
 const TIMEOUT_NS: u64 = 5_000_000_000;
 
 #[derive(Default)]
 pub struct Close {
     outstanding: Option<Outstanding>,
+    keep_open_at: Option<u64>,
     closed: bool,
     notified: bool,
 }
@@ -24,11 +26,15 @@ impl Close {
             request.prompt = true;
             request.deadline = None;
         } else if !self.closed {
+            let prompt = self
+                .keep_open_at
+                .take()
+                .is_some_and(|at| now.saturating_sub(at) < REOPEN_PROMPT_NS);
             self.outstanding = Some(Outstanding {
                 serial,
-                deadline: Some(now.saturating_add(TIMEOUT_NS).min(u64::MAX - 1)),
+                deadline: (!prompt).then(|| now.saturating_add(TIMEOUT_NS).min(u64::MAX - 1)),
                 delivered: false,
-                prompt: false,
+                prompt,
             });
         }
     }
@@ -76,14 +82,18 @@ impl Close {
             .is_some_and(|request| request.serial == serial && request.delivered)
     }
 
-    pub fn answer(&mut self, decision: CloseDecision) {
+    pub fn answer(&mut self, decision: CloseDecision, now: u64) {
         match decision {
             CloseDecision::Close => self.finish(),
-            CloseDecision::KeepOpen => self.outstanding = None,
+            CloseDecision::KeepOpen if !self.prompt() => {
+                self.outstanding = None;
+                self.keep_open_at = Some(now);
+            }
+            CloseDecision::KeepOpen => {}
+
             CloseDecision::Pending => {
                 if let Some(request) = &mut self.outstanding {
                     request.deadline = None;
-                    request.prompt = false;
                 }
             }
         }

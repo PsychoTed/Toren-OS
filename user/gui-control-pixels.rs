@@ -18,31 +18,45 @@ const ADDRESS: u64 = 0x1000_0000;
 pub const MAPPING_END: u64 = ADDRESS + 4096 * PAGE;
 const LENGTH: u64 = (ROW * DAMAGE.height as usize) as u64;
 pub const BYTES: usize = LENGTH as usize;
+#[allow(dead_code)] // The server validates a geometry-specific extent.
 pub const PAGES: u64 = LENGTH.div_ceil(PAGE);
 
 pub struct Pixels {
     writable: bool,
+    length: usize,
 }
 
 impl Pixels {
     /// # Safety
     /// The process must reserve the fixed arena from ADDRESS to MAPPING_END
     /// and keep it reserved until the mapping is closed.
+    #[allow(dead_code)] // The server uses map_length for variable geometry.
     pub unsafe fn map(handle: Handle, writable: bool) -> Result<Self, Error> {
+        // SAFETY: Same range ownership as this method.
+        unsafe { Self::map_length(handle, writable, BYTES) }
+    }
+
+    /// # Safety
+    /// Same arena reservation as `map`. The checked length bounds every pixel access.
+    pub unsafe fn map_length(handle: Handle, writable: bool, length: usize) -> Result<Self, Error> {
+        if length == 0 || length > BYTES {
+            return Err(Error::InvalidArgument);
+        }
         // SAFETY: The caller reserves the entire possible mapping range.
         let pages = unsafe { mem_map_object(handle, ADDRESS, writable) }?;
-        if pages != PAGES {
+        if pages != (length as u64).div_ceil(PAGE) {
             // SAFETY: The successful map returned the actual range to remove.
             unsafe { mem_unmap(ADDRESS, pages * PAGE) }?;
             return Err(Error::InvalidArgument);
         }
-        Ok(Self { writable })
+        Ok(Self { writable, length })
     }
 
     pub fn close(self) -> Result<(), Error> {
         // SAFETY: This consumes the mapping and no shared references exist.
-        let removed = unsafe { mem_unmap(ADDRESS, PAGES * PAGE) }?;
-        if removed != PAGES {
+        let pages = (self.length as u64).div_ceil(PAGE);
+        let removed = unsafe { mem_unmap(ADDRESS, pages * PAGE) }?;
+        if removed != pages {
             return Err(Error::InvalidArgument);
         }
         Ok(())
@@ -53,7 +67,7 @@ impl Pixels {
         if !self.writable {
             return Err(Error::CapDenied);
         }
-        for offset in 0..LENGTH as usize {
+        for offset in 0..self.length {
             // SAFETY: The address is within the live, writable mapping,
             // outside Rust allocations. No reference to shared bytes is formed.
             unsafe {
@@ -65,7 +79,10 @@ impl Pixels {
     }
 
     #[allow(dead_code)] // Only the server reads.
-    pub fn copy_and_check(&self, frame: u64, snapshot: &mut [u8; BYTES]) -> bool {
+    pub fn copy_and_check(&self, frame: u64, snapshot: &mut [u8]) -> bool {
+        if snapshot.len() != self.length {
+            return false;
+        }
         for (offset, byte) in snapshot.iter_mut().enumerate() {
             // SAFETY: Each byte is in the live mapping. The snapshot is
             // private, so further writes by the client cannot affect it.

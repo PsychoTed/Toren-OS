@@ -65,7 +65,23 @@ closing it. A second F10 on an outstanding request, or expiry of the
 five-second unanswered request, shows a compositor-owned prompt. Wait (W)
 dismisses the prompt while retaining the original serial. Close anyway (C)
 only applies to an already visible prompt. A Pending answer stops the timer,
-and a subsequent F10 can still raise the prompt immediately.
+and a subsequent F10 can still raise the prompt immediately. Pending and
+KeepOpen leave a visible prompt in place. A new close within five seconds
+of an accepted KeepOpen raises the prompt immediately. W and C apply to
+the selected window only, even when other windows have open prompts.
+
+F8 requests a resize for the selected window, toggling its size between
+192 × 80 and 160 × 64 within the fixed prototype tile. Existing pixels
+remain visible until a matching resize frame is accepted and its reply is
+delivered. A size change requires a buffer registered for that configure.
+The prototype uses tightly packed BGRA rows and requires full damage for a
+pixel frame. Any area of the tile outside the new rectangle is cleared.
+A same-size state change can be acknowledged with canonical zero damage
+and a registered buffer from the active size, without reading or displaying
+pixels. It returns Released for the serial-bearing Submit and does not
+schedule a frame outcome. A stale serial gets an empty transport reply.
+A one-second retry queues the same Configure and serial for the next poll.
+It does not set the close prompt.
 
 ## Native IPC demo
 
