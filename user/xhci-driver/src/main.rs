@@ -1459,6 +1459,14 @@ mod target {
                         return Ok(Some(event));
                     }
                     self.draining = false;
+                    // DOS-165: an event can be consumed by this drain before
+                    // the controller sets IP and EHB for it. Its MSI then
+                    // wakes a drain that finds nothing, and EHB stays set, so
+                    // the interrupter never fires again. Clear EHB whenever a
+                    // drain ends, as Linux does after every interrupt. If an
+                    // event arrived meanwhile, ERDP != enqueue re-raises IP.
+                    let current = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
+                    io.regs.write_pair(io.intr + ERDP, current | EVENT_HANDLER_BUSY);
                 }
 
                 if clock_get().map_err(|_| "clock")? >= end {
