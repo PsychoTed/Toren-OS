@@ -20,6 +20,13 @@ const DEV: [u8; 16] = [0x72; 16];
 const V: VolId = VolId(1);
 const RECOVERY: [u8; 32] = [0x73; 32];
 
+/// A test salt drawn from a seeded generator (a real volume's salt comes from a secure
+/// random source).
+fn salt(seed: u64) -> [u8; SALT_SIZE] {
+    let mut r = SimRng::new(seed);
+    core::array::from_fn(|_| r.next_u64() as u8)
+}
+
 fn scan<D: BlockDevice>(fs: &mut Fs<D>, v: VolId) -> Vec<(Key, Vec<u8>)> {
     fs.volume_tree(v).scan().unwrap()
 }
@@ -33,7 +40,7 @@ fn space<D: BlockDevice>(fs: &mut Fs<D>) -> (u64, u64) {
 /// A committed pool with one volume and a few files.
 fn base() -> MemDevice {
     let mut fs = Fs::create(MemDevice::new(512), POOL, DEV, false).unwrap();
-    assert_eq!(fs.create_volume(b"v", [1; 16], [2; SALT_SIZE]).unwrap(), V);
+    assert_eq!(fs.create_volume(b"v", [1; 16], salt(2)).unwrap(), V);
     let d = fs.mkdir(V, ROOT_OBJ, b"d").unwrap();
     let f = fs.create_at(V, d, b"f", Some(12)).unwrap();
     fs.write(V, f, 0, &[0x11; 4 * 4096]).unwrap();
@@ -193,7 +200,7 @@ fn gens<D: BlockDevice>(fs: &mut Fs<D>) -> Vec<u32> {
 fn a_discarded_volume_key_is_never_published() {
     let mut fs = sealed(81);
     let before = gens(&mut fs);
-    let v = fs.create_volume(b"a", [3; 16], [4; SALT_SIZE]).unwrap();
+    let v = fs.create_volume(b"a", [3; 16], salt(4)).unwrap();
     assert_eq!(gens(&mut fs).len(), before.len() + 1);
     let data = fs.tree().space().region();
     fail_data_writes(&mut fs, data.start, data.end());
@@ -205,7 +212,7 @@ fn a_discarded_volume_key_is_never_published() {
     assert_eq!(fs.tree().keys_mut().unwrap().key_gens(), before);
     assert_eq!(fs.volumes().unwrap(), vec![]);
     fs.tree().pool().device_mut().unwrap().clear();
-    assert_eq!(fs.create_volume(b"b", [5; 16], [6; SALT_SIZE]).unwrap(), v);
+    assert_eq!(fs.create_volume(b"b", [5; 16], salt(6)).unwrap(), v);
     let f = fs.create_at(v, ROOT_OBJ, b"f", None).unwrap();
     fs.write(v, f, 0, b"sealed").unwrap();
     fs.commit().unwrap();
@@ -225,7 +232,7 @@ fn a_discarded_volume_key_is_never_published() {
 fn a_key_area_write_failure_keeps_the_staged_key() {
     let mut fs = sealed(82);
     let before = gens(&mut fs);
-    fs.create_volume(b"a", [3; 16], [4; SALT_SIZE]).unwrap();
+    fs.create_volume(b"a", [3; 16], salt(4)).unwrap();
     let staged = gens(&mut fs);
     let ks = fs.tree().pool().label().geometry.keyslots_a;
     fail_data_writes(&mut fs, ks.start, ks.end());
@@ -239,7 +246,7 @@ fn a_key_area_write_failure_keeps_the_staged_key() {
     fs.commit().unwrap();
     let mut fs = reopen(fs.into_device().into_inner());
     assert_eq!(gens(&mut fs), staged);
-    let v = fs.create_volume(b"b", [5; 16], [6; SALT_SIZE]).unwrap();
+    let v = fs.create_volume(b"b", [5; 16], salt(6)).unwrap();
     fs.commit().unwrap();
     let committed = gens(&mut fs);
     assert_eq!(committed.len(), before.len() + 2);
