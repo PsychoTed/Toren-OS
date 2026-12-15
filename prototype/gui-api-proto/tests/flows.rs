@@ -1,8 +1,8 @@
 //! Unit tests for the close and resize flows and title sanitization.
 
 use toren_gui_api_proto::{
-    Client, ClientEvent, ClientMessage, CloseDecision, Compositor, PendingClose, Rect,
-    Serial, WindowId, WindowState, sanitize_title, toolkit_set_title, MAX_TITLE_BYTES,
+    Client, ClientEvent, ClientMessage, CloseDecision, Compositor, Rect, Serial, WindowId,
+    WindowState, sanitize_title, toolkit_set_title, MAX_TITLE_BYTES,
 };
 use toren_gui_proto::Rejection;
 
@@ -103,6 +103,103 @@ fn pending_then_second_close_goes_straight_to_the_prompt() {
 }
 
 #[test]
+fn unanswered_close_then_second_close_reaches_the_prompt() {
+    // GUI-048: an app that never answers must not hold a closed window
+    // open forever. A second user close on an Awaiting request reaches
+    // the prompt the same way a Pending window does.
+    let mut comp = Compositor::new();
+    let id = WindowId(1);
+    comp.open_window(id, 640, 480);
+    comp.request_close(id);
+    let mut client = Client::new();
+    client.sync(&mut comp);
+    let serial = only_serial(&client.events()[0]);
+
+    // No answer at all. The first close stays pending.
+    assert!(!comp.not_responding_prompt(id));
+    assert_eq!(comp.window(id).unwrap().pending_close, Some(serial));
+
+    // The second user close goes straight to the prompt; no second
+    // CloseRequested is sent.
+    comp.request_close(id);
+    client.sync(&mut comp);
+    assert!(client.events().is_empty());
+    assert!(comp.not_responding_prompt(id));
+
+    // GUI-044: destruction still requires the user's confirmation.
+    comp.confirm_not_responding(id);
+    client.sync(&mut comp);
+    assert_eq!(client.events(), &[ClientEvent::SurfaceClosed]);
+    assert!(!comp.window(id).unwrap().alive);
+}
+
+#[test]
+fn wait_choice_dismisses_prompt_and_late_answer_is_ignored() {
+    // GUI-049: the prompt has a "wait" choice. Choosing it dismisses the
+    // prompt, withdraws the outstanding close, and keeps the window.
+    let mut comp = Compositor::new();
+    let id = WindowId(1);
+    comp.open_window(id, 640, 480);
+    comp.request_close(id);
+    let mut client = Client::new();
+    client.sync(&mut comp);
+    let serial = only_serial(&client.events()[0]);
+
+    comp.request_close(id);
+    assert!(comp.not_responding_prompt(id));
+
+    comp.choose_wait(id);
+    let mut client2 = Client::new();
+    client2.sync(&mut comp);
+    assert!(!comp.not_responding_prompt(id));
+    assert!(comp.window(id).unwrap().alive);
+    assert_eq!(comp.window(id).unwrap().pending_close, None);
+    assert!(client2.events().is_empty());
+
+    // Confirming after dismissal is a no-op.
+    comp.confirm_not_responding(id);
+    assert!(comp.window(id).unwrap().alive);
+
+    // A late answer to the withdrawn serial is stale and ignored.
+    comp.send(id, ClientMessage::AnswerClose { serial, decision: CloseDecision::Close });
+    comp.pump();
+    assert!(comp.window(id).unwrap().alive);
+}
+
+#[test]
+fn keepopen_after_prompt_dismisses_it() {
+    // GUI-049: an app that answers KeepOpen while the prompt is up
+    // dismisses the prompt, and confirmation afterwards is a no-op.
+    let mut comp = Compositor::new();
+    let id = WindowId(1);
+    comp.open_window(id, 640, 480);
+    comp.request_close(id);
+    let mut client = Client::new();
+    client.sync(&mut comp);
+    let serial = only_serial(&client.events()[0]);
+
+    comp.request_close(id);
+    assert!(comp.not_responding_prompt(id));
+
+    comp.send(
+        id,
+        ClientMessage::AnswerClose { serial, decision: CloseDecision::KeepOpen },
+    );
+    comp.pump();
+    client.sync(&mut comp);
+
+    assert!(!comp.not_responding_prompt(id));
+    assert!(comp.window(id).unwrap().alive);
+    assert_eq!(comp.window(id).unwrap().pending_close, None);
+    assert!(client.events().is_empty());
+
+    // The old bug: confirmation must not destroy a window whose prompt
+    // was dismissed by a KeepOpen answer.
+    comp.confirm_not_responding(id);
+    assert!(comp.window(id).unwrap().alive);
+}
+
+#[test]
 fn confirm_without_prompt_does_nothing() {
     let mut comp = Compositor::new();
     let id = WindowId(1);
@@ -136,10 +233,7 @@ fn stale_close_serial_is_ignored_not_rejected() {
     comp.pump();
     client.sync(&mut comp);
     assert!(client.events().is_empty());
-    assert_eq!(
-        comp.window(id).unwrap().pending_close,
-        Some(PendingClose::Awaiting(serial))
-    );
+    assert_eq!(comp.window(id).unwrap().pending_close, Some(serial));
 
     // The correct answer still works afterwards.
     comp.send(id, ClientMessage::AnswerClose { serial, decision: CloseDecision::Close });
@@ -156,6 +250,8 @@ fn resize_ack_requires_the_matching_serial() {
     let serial = comp
         .send_configure(id, 800, 600, WindowState::Normal)
         .expect("window");
+    let mut client = Client::new();
+    client.sync(&mut comp);
 
     // A submit carrying a stale serial does not ack.
     comp.send(
@@ -168,6 +264,7 @@ fn resize_ack_requires_the_matching_serial() {
         },
     );
     comp.pump();
+    client.clear();
     assert_eq!(comp.pending_configure(id), Some(serial));
     assert_eq!(comp.window(id).unwrap().width, 640);
 
@@ -182,6 +279,8 @@ fn resize_ack_requires_the_matching_serial() {
         },
     );
     comp.pump();
+    client.sync(&mut comp);
+    assert!(client.events().is_empty());
     assert_eq!(comp.pending_configure(id), None);
     let window = comp.window(id).unwrap();
     assert_eq!((window.width, window.height), (800, 600));
@@ -196,6 +295,9 @@ fn zero_damage_acks_a_state_only_configure() {
     let serial = comp
         .send_configure(id, 640, 480, WindowState::Maximized)
         .expect("window");
+    let mut client = Client::new();
+    client.sync(&mut comp);
+    client.clear();
 
     // Zero damage with the matching serial acks and applies the state.
     comp.send(
@@ -208,39 +310,63 @@ fn zero_damage_acks_a_state_only_configure() {
         },
     );
     comp.pump();
+    client.sync(&mut comp);
+    assert!(client.events().is_empty());
     assert_eq!(comp.pending_configure(id), None);
     assert_eq!(comp.window(id).unwrap().state, WindowState::Maximized);
 
-    // Zero damage without an ack is rejected (today's codec requires
-    // non-zero damage).
-    comp.send(
-        id,
-        ClientMessage::Submit { frame: 2, buffer: 1, damage: None, configure_serial: None },
-    );
-    comp.pump();
-    let mut client = Client::new();
-    client.sync(&mut comp);
-    assert_eq!(client.events(), &[ClientEvent::Rejected(Rejection::Malformed)]);
-
-    // Zero damage for a size-changing configure is rejected: the app
-    // must draw a frame at the new size.
-    client.clear();
+    // GUI-050: zero damage with a stale serial is rejected, exactly like
+    // zero damage without any serial: a stale serial does not ack, so
+    // there is no matching configure to state-only-ack.
     let serial2 = comp
-        .send_configure(id, 1024, 768, WindowState::Normal)
+        .send_configure(id, 640, 480, WindowState::Tiled)
         .expect("window");
+    client.clear();
     comp.send(
         id,
         ClientMessage::Submit {
-            frame: 3,
+            frame: 2,
             buffer: 1,
             damage: None,
-            configure_serial: Some(serial2),
+            configure_serial: Some(Serial(serial.0 + 99)),
         },
     );
     comp.pump();
     client.sync(&mut comp);
     assert_eq!(client.events(), &[ClientEvent::Rejected(Rejection::Malformed)]);
     assert_eq!(comp.pending_configure(id), Some(serial2));
+    assert_eq!(comp.window(id).unwrap().state, WindowState::Maximized);
+
+    // Zero damage without any serial is rejected too.
+    client.clear();
+    comp.send(
+        id,
+        ClientMessage::Submit { frame: 3, buffer: 1, damage: None, configure_serial: None },
+    );
+    comp.pump();
+    client.sync(&mut comp);
+    assert_eq!(client.events(), &[ClientEvent::Rejected(Rejection::Malformed)]);
+
+    // Zero damage for a size-changing configure is rejected: the app
+    // must draw a frame at the new size.
+    client.clear();
+    let serial3 = comp
+        .send_configure(id, 1024, 768, WindowState::Normal)
+        .expect("window");
+    client.clear();
+    comp.send(
+        id,
+        ClientMessage::Submit {
+            frame: 4,
+            buffer: 1,
+            damage: None,
+            configure_serial: Some(serial3),
+        },
+    );
+    comp.pump();
+    client.sync(&mut comp);
+    assert_eq!(client.events(), &[ClientEvent::Rejected(Rejection::Malformed)]);
+    assert_eq!(comp.pending_configure(id), Some(serial3));
 }
 
 #[test]
