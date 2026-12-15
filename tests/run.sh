@@ -73,6 +73,7 @@ pci-device-legacy        uefi max     2 pci_device_legacy selftest
 xhci-driver              uefi max     2 xhci_driver     selftest
 xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
+virtio-blk-driver        uefi max     2 virtio_blk_driver selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
@@ -221,6 +222,16 @@ run_case() {
                 -device usb-storage,bus=xhci.0,port=2,drive=usb-test-disk)
         fi
     fi
+    if [[ "$name" = virtio-blk-driver ]]; then
+        # Modern-only virtio-blk on its own PCIe port, backed by a scratch
+        # image whose sector 0 holds the marker the driver checks.
+        local blk_disk="$OUT/$name-disk.raw"
+        truncate -s 1M "$blk_disk" || return 1
+        printf 'TOREN-VIRTIO-BLK-TEST' | dd of="$blk_disk" conv=notrunc status=none || return 1
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=virtio-test-disk,format=raw,file=$blk_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=virtio-test-disk,disable-legacy=on,disable-modern=off)
+    fi
     if [[ "$name" = ram-* ]]; then
         machine+=,memory-backend=matrix-ram
         devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
@@ -284,6 +295,24 @@ run_case() {
             ! grep -aqE 'root port 3 DCI=3 reports received=(1[6-9]|[2-9][0-9]|[1-9][0-9]{2,}) input=true' "$OUT/$name.log" ||
             ! grep -aqE 'root port 5 DCI=3 reports received=[1-9][0-9]* input=true' "$OUT/$name.log"; then
             verdict="FAIL (HID reports or transfer ring wrap missing)"
+        fi
+    fi
+    if [[ "$name" = virtio-blk-driver && "$verdict" = OK ]]; then
+        # The writes must have reached the image file: sectors 1..=4 and the
+        # last sector hold the driver's pattern, sector 0 keeps the marker.
+        if ! grep -aqF 'virtio-blk: write and read back OK' "$OUT/$name.log" ||
+            ! grep -aqF 'virtio-blk: out-of-range requests refused' "$OUT/$name.log" ||
+            ! python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+def pattern(sector):
+    return bytes((((sector & 0xff) * 31) ^ i ^ 0x5a) & 0xff for i in range(512))
+last = len(data) // 512 - 1
+ok = data.startswith(b"TOREN-VIRTIO-BLK-TEST") and all(
+    data[s * 512:(s + 1) * 512] == pattern(s) for s in (1, 2, 3, 4, last))
+sys.exit(0 if ok else 1)
+' "$OUT/$name-disk.raw"; then
+            verdict="FAIL (virtio-blk writes missing from the disk image)"
         fi
     fi
     if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then

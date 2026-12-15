@@ -16,6 +16,7 @@ pub mod smp;
 pub(crate) mod pci;
 pub(crate) mod pci_dma;
 mod pci_irq;
+mod pci_virtio;
 mod pci_xhci;
 mod port;
 mod ring;

@@ -107,3 +107,9 @@ disk pool (0.6) must take them from the kernel's key source.
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml -p tfs-server
 ```
+
+## virtio-blk driver
+
+`virtio-blk-driver` is the first storage driver (0.6 "Own disk"). It runs
+only in the QEMU test case `virtio-blk-driver` for now. Design, limits and
+the planned block service for `tfs-server`: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md).
