@@ -182,7 +182,7 @@ def check_resized(monitor):
                              for byte in (offset + 2, offset + 1, offset))
             if pixels[pos:pos + 3] != expected:
                 raise ValueError(f"other window changed at {x},{y}")
-    print("Resize: original frame preserved through retry; new geometry and neighbor verified")
+    print("Resize: prior frame, prompt deferral, retry and neighboring pixels verified")
 
 
 def check_secure_attention(monitor):
@@ -215,6 +215,7 @@ def check_guest(args, idle, monitor, input_failure):
         idle_since = None
         resize_started = False
         old_frame_checked = False
+        deferred_checked = False
         first_sample_sent = False
         first_sample_at = None
         second_sample_sent = False
@@ -273,9 +274,19 @@ def check_guest(args, idle, monitor, input_failure):
                         if not old_frame_checked and b"gui-control: resize pending" in transcript:
                             check_windows(monitor, [3, 19])
                             old_frame_checked = True
+                            inject_key(monitor, "f10")
+                            time.sleep(0.2)
+                            inject_key(monitor, "f10")
+                        if not deferred_checked and b"gui-control: resize deferred" in transcript:
+                            width, pixels = read_framebuffer(monitor)
+                            start = (16 * width + 16) * 3
+                            if pixels[start:start + 3] != bytes.fromhex("10141c"):
+                                raise ValueError("deferred resize replaced the trusted close prompt")
+                            deferred_checked = True
+                            inject_key(monitor, "w")
                         if b"gui-control: resized" in transcript:
-                            if not old_frame_checked:
-                                raise ValueError("resize committed before the old frame was checked")
+                            if not old_frame_checked or not deferred_checked:
+                                raise ValueError("resize committed without verifying the old frame and deferral")
                             check_resized(monitor)
                             return True
                         continue

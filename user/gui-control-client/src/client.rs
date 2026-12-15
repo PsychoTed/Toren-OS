@@ -122,10 +122,19 @@ mod target {
             return Err("no resize configure");
         };
         let _ = debug_write("gui-control: resize pending\n");
+        let wait_for_retry = || {
+            for _ in 0..40 {
+                match request(endpoint, ClientEvent::NextEvent)? {
+                    reply if reply == event => return Ok(()),
+                    CompositorEvent::CloseRequested { .. }
+                    | CompositorEvent::Rejected(Rejection::NoEvent) => pause(100_000_000)?,
+                    _ => return Err("resize configure retry changed"),
+                }
+            }
+            Err("resize configure retry missing")
+        };
         pause(1_250_000_000)?;
-        if request(endpoint, ClientEvent::NextEvent)? != event {
-            return Err("resize configure retry changed");
-        }
+        wait_for_retry()?;
         let length = (width * height * 4) as usize;
         let memory = mem_create((length as u64).div_ceil(4096)).map_err(|_| "resize memory")?;
         // SAFETY: The previous client mapping was closed by check().
@@ -157,20 +166,26 @@ mod target {
         if reply != (CompositorEvent::BufferRegistered { buffer: 8 }) {
             return Err("resize registration rejected");
         }
-        if request(
-            endpoint,
-            ClientEvent::Submit {
-                frame: 7,
-                buffer: 8,
-                configure_serial: serial,
-                damage: toren_gui_proto::Damage {
-                    width,
-                    height,
-                    ..DAMAGE
-                },
+        let submit = ClientEvent::Submit {
+            frame: 7,
+            buffer: 8,
+            configure_serial: serial,
+            damage: toren_gui_proto::Damage {
+                width,
+                height,
+                ..DAMAGE
             },
-        )? != (CompositorEvent::Released { frame: 7 })
-        {
+        };
+        let mut reply = request(endpoint, submit)?;
+        for _ in 0..4 {
+            if reply != CompositorEvent::Rejected(Rejection::ResizeDeferred) {
+                break;
+            }
+            let _ = debug_write("gui-control: resize deferred\n");
+            wait_for_retry()?;
+            reply = request(endpoint, submit)?;
+        }
+        if reply != (CompositorEvent::Released { frame: 7 }) {
             return Err("resize submit rejected");
         }
         check_outcome(endpoint, 7, true)?;

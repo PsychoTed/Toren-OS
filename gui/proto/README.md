@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 5, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 6, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -83,6 +83,22 @@ schedule a frame outcome. A stale serial gets an empty transport reply.
 A one-second retry queues the same Configure and serial for the next poll.
 It does not set the close prompt.
 
+Version 6 adds the non-fatal `Rejected(ResizeDeferred)` reply. It means a
+pixel-bearing Submit for the current configure and a matching registration
+was deferred by compositor UI. The compositor has not read the pixels,
+consumed the frame or draw credit, or acknowledged the serial. The buffer
+stays registered under the normal budget policy. The client can retry that
+Submit on the next delivery of the same Configure, after draining any
+pending frame outcome. A newer Configure supersedes the retry. A state-only
+acknowledgment can still complete while the prompt is visible.
+
+The compositor releases buffers registered for a superseded pending size
+when that configure is replaced. It releases the old size's registrations
+after a size-changing Submit commits. The active size stays registered
+while the next size is pending, including same-size state changes. A
+buffer retired this way can be registered again for the current size.
+UnknownBuffer describes a missing registration for the requested size epoch.
+
 ## Native IPC demo
 
 Start a dedicated endpoint and both ELF processes from the Toren shell:
@@ -94,7 +110,8 @@ pair gui-control gui-control-server gui-control-client
 The client expects `gui-control: OK`. Connect returns Connected. Two
 NextEvent calls receive Configure and DrawNext. Further calls get Rejected
 with NoEvent. Rejection codes are Malformed (1), Session (2), NoEvent (3),
-PixelTransportUnavailable (4), BufferBudget (5), and UnknownBuffer (6).
+PixelTransportUnavailable (4), BufferBudget (5), UnknownBuffer (6), and
+ResizeDeferred (7).
 
 The existing shell launcher supplies one dedicated endpoint. The demo uses
 fixed 192 × 80, four-byte pixels, at most two registered buffers per client

@@ -61,6 +61,13 @@ impl Resize {
         });
     }
 
+    pub fn keeps_epoch(&self, epoch: u64) -> bool {
+        epoch == self.active.epoch
+            || self
+                .pending
+                .is_some_and(|pending| pending.geometry.epoch == epoch)
+    }
+
     pub fn registration(&self) -> Geometry {
         self.pending
             .filter(|p| p.sent)
