@@ -101,15 +101,19 @@ messages! {
     UnknownCommand { en: "Unknown command:", sv: "Okänt kommando:" }
     TryHelp { en: "(type 'help')", sv: "(skriv 'help')" }
     Usage { en: "Usage:", sv: "Användning:" }
-    ArgFile { en: "<file>", sv: "<fil>" }
+    ArgPath { en: "<path>", sv: "<sökväg>" }
+    ArgPathText { en: "<path> <text>", sv: "<sökväg> <text>" }
     ArgText { en: "<text>", sv: "<text>" }
 
     // ---- Help texts ----
     HelpHelp { en: "Show this list", sv: "Visar den här listan" }
     HelpClear { en: "Clear the screen (also Ctrl+L)", sv: "Rensar skärmen (även Ctrl+L)" }
     HelpEcho { en: "Print text", sv: "Skriver ut text" }
-    HelpLs { en: "List files", sv: "Listar filer" }
+    HelpLs { en: "List files (TFS volume in RAM)", sv: "Listar filer (TFS-volym i RAM)" }
     HelpCat { en: "Show the contents of a file", sv: "Visar innehållet i en fil" }
+    HelpWrite { en: "Write a line of text to a file (replaces it)", sv: "Skriver en textrad till en fil (ersätter den)" }
+    HelpMkdir { en: "Create a directory", sv: "Skapar en katalog" }
+    HelpRm { en: "Remove a file or an empty directory", sv: "Tar bort en fil eller en tom katalog" }
     HelpVer { en: "Show system version", sv: "Visar systemversion" }
     HelpMem { en: "Show memory (-v: all regions)", sv: "Visar minne (-v: alla regioner)" }
     HelpCpu { en: "Show processor", sv: "Visar processor" }
@@ -124,9 +128,7 @@ messages! {
     HelpCrash { en: "Cause a fault on purpose (tests protection)", sv: "Orsakar ett fel med flit (testar skydden)" }
 
     // ---- Files ----
-    NoSuchFile { en: "No such file:", sv: "Filen finns inte:" }
-    FilesWord { en: "file(s)", sv: "fil(er)" }
-    BytesWord { en: "bytes", sv: "byte" }
+    FsUnavailable { en: "File service unavailable", sv: "Filtjänsten är inte tillgänglig" }
 
     // ---- ver ----
     Version { en: "version", sv: "version" }

@@ -67,3 +67,34 @@ at `0x1000_0000` free for pixel objects, outside the ELF image and stack.
 This is a demo address-layout convention. The range is mapped only on demand
 and the kernel rejects a map that overlaps existing pages. Pixel access uses raw volatile byte operations on the OS mapping and
 never forms Rust references to the shared bytes.
+
+## TFS file service
+
+`tfs-server` owns one TFS pool on an 8 MiB RAM device (about 4 MiB for file data) with the volume
+`home`. Its startup block holds the endpoint `tfs` with RECEIVE; the kernel starts it at boot and
+keeps the only SEND capability, so the server never sees "no sender". It maps a 16 MiB heap at
+`0x2000_0000` and serves from a second thread on a 256 KiB stack at `0x3000_1000` (the startup
+stack is too small for TFS). `tfs-client` runs one command (`ls [--json] [path]`, `cat <path>`,
+`write <path> <text>`, `mkdir <path>`, `rm <path>`) with a SEND capability derived from the
+kernel's and prints the result; the shell starts it for its file commands.
+
+Protocol 3, version 1, in `tfs-protocol.rs`. Every request names an absolute path, so the server
+keeps no per-client state. Integers are little-endian.
+
+| Op | Request | Reply |
+| --- | --- | --- |
+| 1 `LIST` | `u32` start index, path | `u32` total, then entries from the start while they fit: `u8` kind (1 file, 2 directory), `u8` name length, `u64` size, name. Sorted by name |
+| 2 `READ` | `u64` offset, path | `u64` file size, then bytes from the offset while they fit |
+| 3 `WRITE` | `u64` offset, `u16` path length, path, data | Empty. Offset 0 creates the file if needed and truncates it first |
+| 4 `MKDIR` | path | Empty |
+| 5 `REMOVE` | path of a file or an empty directory | Empty |
+| 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal |
+
+A request that carries capabilities is malformed. Each changing request is one TFS transaction:
+committed on success; on any error the server mounts the RAM device again at the last commit.
+The directory-hash salt and pool UUIDs come from the clock: acceptable for a RAM volume only. A
+disk pool (0.6) must take them from the kernel's key source.
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p tfs-server
+```
