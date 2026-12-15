@@ -54,6 +54,12 @@ and run the script with `--test-budget`. This build allows three registrations
 total and two per client. Both clients stay connected while the fourth
 registration is rejected.
 
+For the combined close and resize test, build with
+`make iso USER_FEATURES=gui-control-client/test-resize` and run the script
+with `--test-close-resize`. The second client answers a close request with
+`KeepOpen`. QEMU checks both windows before the first client acknowledges
+its resize, then verifies the resized pixels and the unchanged second window.
+
 After startup, GUI control clients can enumerate the output list with
 `GetOutput { index }` (opcode 18), starting at zero. Each reply uses opcode 19
 and gives a nonzero output ID, signed desktop position, and pixel dimensions.
