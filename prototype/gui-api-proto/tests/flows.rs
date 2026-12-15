@@ -17,6 +17,14 @@ fn only_serial(event: &ClientEvent) -> Serial {
     }
 }
 
+/// Move everything the compositor sent into the inbox and discard it.
+/// Use after actions that queue events (like `send_configure`) whose
+/// arrival is asserted elsewhere or irrelevant to what follows.
+fn drain_client(client: &mut Client, comp: &mut Compositor) {
+    client.sync(comp);
+    client.clear();
+}
+
 #[test]
 fn close_decision_close_tears_down_and_notifies() {
     let mut comp = Compositor::new();
@@ -105,7 +113,7 @@ fn pending_then_second_close_goes_straight_to_the_prompt() {
 #[test]
 fn unanswered_close_then_second_close_reaches_the_prompt() {
     // GUI-048: an app that never answers must not hold a closed window
-    // open forever. A second user close on an Awaiting request reaches
+    // open forever. A second user close on an unanswered request reaches
     // the prompt the same way a Pending window does.
     let mut comp = Compositor::new();
     let id = WindowId(1);
@@ -252,6 +260,8 @@ fn resize_ack_requires_the_matching_serial() {
         .expect("window");
     let mut client = Client::new();
     client.sync(&mut comp);
+    // The Configure event itself is not what this test asserts on.
+    client.clear();
 
     // A submit carrying a stale serial does not ack.
     comp.send(
@@ -264,7 +274,8 @@ fn resize_ack_requires_the_matching_serial() {
         },
     );
     comp.pump();
-    client.clear();
+    client.sync(&mut comp);
+    assert!(client.events().is_empty());
     assert_eq!(comp.pending_configure(id), Some(serial));
     assert_eq!(comp.window(id).unwrap().width, 640);
 
@@ -296,8 +307,7 @@ fn zero_damage_acks_a_state_only_configure() {
         .send_configure(id, 640, 480, WindowState::Maximized)
         .expect("window");
     let mut client = Client::new();
-    client.sync(&mut comp);
-    client.clear();
+    drain_client(&mut client, &mut comp);
 
     // Zero damage with the matching serial acks and applies the state.
     comp.send(
@@ -321,7 +331,7 @@ fn zero_damage_acks_a_state_only_configure() {
     let serial2 = comp
         .send_configure(id, 640, 480, WindowState::Tiled)
         .expect("window");
-    client.clear();
+    drain_client(&mut client, &mut comp);
     comp.send(
         id,
         ClientMessage::Submit {
@@ -338,7 +348,6 @@ fn zero_damage_acks_a_state_only_configure() {
     assert_eq!(comp.window(id).unwrap().state, WindowState::Maximized);
 
     // Zero damage without any serial is rejected too.
-    client.clear();
     comp.send(
         id,
         ClientMessage::Submit { frame: 3, buffer: 1, damage: None, configure_serial: None },
@@ -349,11 +358,10 @@ fn zero_damage_acks_a_state_only_configure() {
 
     // Zero damage for a size-changing configure is rejected: the app
     // must draw a frame at the new size.
-    client.clear();
     let serial3 = comp
         .send_configure(id, 1024, 768, WindowState::Normal)
         .expect("window");
-    client.clear();
+    drain_client(&mut client, &mut comp);
     comp.send(
         id,
         ClientMessage::Submit {
