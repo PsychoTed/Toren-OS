@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-# This prototype is deliberately NOT a member of the root workspace
-# (task scope: no changes to any existing file). The empty [workspace]
-# table keeps cargo from pulling it into the root workspace, which the
-# root Cargo.toml does not list.
+# The empty [workspace] table keeps cargo from treating this crate as a
+# member of a parent workspace, so it stays standalone. (The root
+# repository has no Cargo.toml; this table isolates the prototype
+# regardless of what sits above it.)
 [workspace]
 
 [dependencies]
