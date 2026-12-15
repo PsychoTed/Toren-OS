@@ -6,7 +6,7 @@
 //! bounce buffer through the DMA grant, and gives the device only the
 //! addresses the kernel returned. One request is in flight at a time and
 //! completion is polled: the kernel routes single-message MSI only, and
-//! virtio-pci interrupts are MSI-X (DOS-167).
+//! virtio-pci interrupts are MSI-X (DOS-168).
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 

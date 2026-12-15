@@ -30,7 +30,7 @@ service between a driver and `tfs-server`.
   bounce-buffer copies.
 * Known limits: one request in flight; completion is polled with
   `yield_now`, because the kernel routes single-message MSI only and
-  virtio-pci uses MSI-X (DOS-167). Only the QEMU self-test modes
+  virtio-pci uses MSI-X (DOS-168). Only the QEMU self-test modes
   (`selftest`, `selftest-abort`) exist; no boot path starts the driver yet.
 * Test: `virtio-blk-driver` in tests/run.sh. The driver reads a marker the
   host wrote in sector 0, writes and reads back sectors 1..=4 and the last
