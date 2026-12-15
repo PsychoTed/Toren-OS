@@ -197,6 +197,22 @@ impl InputQueue {
         }
     }
 
+    /// A complete key from a keyboard driver in user space (`push_keys`):
+    /// no `0xE0` prefix state, so it cannot split a PS/2 sequence.
+    fn feed_key_entry(&self, entry: u16) {
+        let raise = {
+            let mut q = self.inner.lock();
+            if !q.active {
+                return;
+            }
+            let key = (entry & 0x7F) | (entry & EXTENDED);
+            q.push(Event { kind: KIND_KEY, code: key, value: i32::from(entry & KEY_RELEASE == 0), time_ms: crate::time::uptime_ms() })
+        };
+        if let Some((n, bits)) = raise {
+            n.raise(bits);
+        }
+    }
+
     /// A PS/2 mouse packet byte (3-byte packets: buttons and signs, dx, dy).
     pub fn feed_mouse(&self, byte: u8) {
         let raise = {
@@ -277,6 +293,71 @@ impl Inner {
     }
 }
 
+/// Bit 7 of a pushed key entry: the key was released (as in set 1).
+pub const KEY_RELEASE: u16 = 0x80;
+/// Key entries one `input_push` call may carry.
+pub const PUSH_MAX: usize = 32;
+const PUSHED_KEYS: usize = 256;
+
+/// The right to add keys to the console and the screen owner's input, as a
+/// keyboard does (`input_push`, syscall 32). The kernel gives it only to
+/// the keyboard drivers it starts itself (the USB host driver at boot); it
+/// carries no right to read input.
+pub struct KeySource {
+    /// For `cap list`.
+    pub id: u64,
+}
+
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+
+impl KeySource {
+    pub fn create() -> Option<TryArc<KeySource>> {
+        TryArc::new(KeySource { id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed) }).ok()
+    }
+}
+
+/// Keys from user-space keyboard drivers, as whole entries: bits 0-6 the
+/// set-1 code, bit 7 `KEY_RELEASE`, bit 8 `EXTENDED` (the `0xE0` prefix).
+struct Pushed {
+    keys: [u16; PUSHED_KEYS],
+    head: usize,
+    len: usize,
+}
+
+static PUSHED: Mutex<Pushed> = Mutex::new(Pushed { keys: [0; PUSHED_KEYS], head: 0, len: 0 });
+
+/// Whether `entry` is a key entry `push_keys` accepts.
+pub fn valid_key_entry(entry: u16) -> bool {
+    entry & !(EXTENDED | KEY_RELEASE | 0x7F) == 0 && entry & 0x7F != 0
+}
+
+/// Queue whole key entries from a keyboard driver, all or none (`false`:
+/// no room, nothing queued). The shell's input loop routes them like PS/2
+/// keys: to the console, or to the program that owns the screen.
+pub fn push_keys(keys: &[u16]) -> bool {
+    let mut p = PUSHED.lock();
+    if PUSHED_KEYS - p.len < keys.len() {
+        return false;
+    }
+    for &key in keys {
+        let at = (p.head + p.len) % PUSHED_KEYS;
+        p.keys[at] = key;
+        p.len += 1;
+    }
+    true
+}
+
+fn pop_pushed() -> Option<u16> {
+    let mut p = PUSHED.lock();
+    if p.len == 0 {
+        return None;
+    }
+    let key = p.keys[p.head];
+    p.head = (p.head + 1) % PUSHED_KEYS;
+    p.len -= 1;
+    Some(key)
+}
+
 // Keep the raw rings single-consumer when the display changes owner on
 // another CPU while the shell is pumping input.
 static ROUTING: Mutex<()> = Mutex::new(());
@@ -287,6 +368,11 @@ pub(crate) fn activate_display(queue: &InputQueue) {
     // arriving while the owner changes.
     for _ in 0..512 {
         if crate::arch::raw_input().is_none() {
+            break;
+        }
+    }
+    for _ in 0..PUSHED_KEYS {
+        if pop_pushed().is_none() {
             break;
         }
     }
@@ -311,6 +397,16 @@ pub fn poll_console() -> Option<crate::arch::Key> {
                 }
             }
             (RawInput::Mouse(_), None) => {}
+        }
+    }
+    while let Some(entry) = pop_pushed() {
+        match crate::display::input_owner() {
+            Some(q) => q.feed_key_entry(entry),
+            None => {
+                if let Some(k) = crate::arch::decode_key_event(entry & EXTENDED != 0, (entry & 0xFF) as u8) {
+                    return Some(k);
+                }
+            }
         }
     }
     crate::arch::poll_serial_key()
@@ -390,6 +486,20 @@ pub fn test_input() -> bool {
         q.bind(Some((n.clone(), 0x2)));
         check("bind_pending", n.take_bits() == 0x2);
         q.bind(None);
+        // Whole entries from a keyboard driver: no prefix state shared with
+        // PS/2, release bit 7, extended bit 8.
+        q.reset(true);
+        q.feed_key(0xE0);
+        q.feed_key_entry(0x1E);
+        q.feed_key_entry(0x4D | EXTENDED | KEY_RELEASE);
+        q.feed_key(0x4D);
+        let got = q.read(&mut out);
+        check("pushed", got == 3
+            && ev(&out, 0) == (KIND_KEY, 0x1E, 1)
+            && ev(&out, 1) == (KIND_KEY, 0x4D | EXTENDED, 0)
+            && ev(&out, 2) == (KIND_KEY, 0x4D | EXTENDED, 1));
+        check("entries", valid_key_entry(0x1E) && valid_key_entry(0x1CD)
+            && !valid_key_entry(0) && !valid_key_entry(KEY_RELEASE) && !valid_key_entry(0x200));
     }
     check("leaks", crate::ipc::live_notifications() == notes);
     ok

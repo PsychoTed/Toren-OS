@@ -76,7 +76,7 @@ pub fn owns_control_trb(pointer: u64, setup: u64, data: Option<u64>, status: u64
     pointer == setup || data == Some(pointer) || pointer == status
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyboardReport {
     pub modifiers: u8,
     pub keys: [u8; 6],

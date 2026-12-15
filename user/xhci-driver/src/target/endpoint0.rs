@@ -111,6 +111,8 @@ pub(super) struct ActiveSlot {
     repair_index: Option<usize>,
     retiring_requested: bool,
     disable_timeouts: u8,
+    /// The newest valid keyboard report, for the persistent driver.
+    keyboard_report: Option<hid::KeyboardReport>,
 }
 
 #[derive(Clone, Copy)]
@@ -501,6 +503,7 @@ impl Endpoint0 {
             repair_index: None,
             retiring_requested: false,
             disable_timeouts: 0,
+            keyboard_report: None,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Some(active));
@@ -874,11 +877,15 @@ impl ActiveSlot {
             (0, 8) => {
                 let first = dma_read(buffer).to_le_bytes();
                 let second = dma_read(buffer + 4).to_le_bytes();
-                hid::keyboard_report([
+                let report = hid::keyboard_report([
                     first[0], first[1], first[2], first[3], second[0], second[1], second[2],
                     second[3],
-                ])
-                .map(|report| report.modifiers != 0 || report.keys != [0; 6])
+                ]);
+                // ErrorRollOver keeps the previous key state (HID 1.11, 8.4).
+                if report.is_some() {
+                    self.keyboard_report = report;
+                }
+                report.map(|report| report.modifiers != 0 || report.keys != [0; 6])
             }
             (1, 3..) => {
                 let [buttons, x, y, _] = dma_read(buffer).to_le_bytes();
@@ -928,6 +935,10 @@ impl ActiveSlot {
             repair.end = None;
         }
         Ok(())
+    }
+
+    pub(super) fn take_keyboard_report(&mut self) -> Option<hid::KeyboardReport> {
+        self.keyboard_report.take()
     }
 
     pub(super) fn queue_retirement(&mut self) {

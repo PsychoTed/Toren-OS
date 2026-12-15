@@ -345,6 +345,25 @@ pub(crate) fn start_pci_module(
     result
 }
 
+/// `start_pci_module` for the boot USB host driver: also a `keyboard`
+/// capability (`key-source`, SEND only, not transferable), so the keys it
+/// reads reach the console and the screen owner like PS/2 keys.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn start_pci_keyboard(
+    module: &'static Module, address: (u16, u8, u8, u8),
+) -> Result<Arc<Process>, StartError> {
+    let source = crate::input::KeySource::create().ok_or(StartError::NoMemory)?;
+    let (device, table, root) = crate::arch::pci::assign(address).map_err(StartError::Pci)?;
+    let result = start_module(module, "keyboard", &[
+        Grant { name: "pci-device", object: Object::PciDevice(device.clone()), rights: device.driver_rights(), under: Some((table, root)) },
+        Grant { name: "keyboard", object: Object::KeySource(source), rights: crate::cap::rights::SEND, under: None },
+    ]);
+    if result.is_err() {
+        crate::arch::pci::cancel_assignment(&device, root);
+    }
+    result
+}
+
 /// Start `target` (a module) with `args` and the screen (`display`): the
 /// console pauses until the program ends.
 pub fn start_display(target: Target, args: &str) -> Result<Arc<Process>, StartError> {

@@ -248,6 +248,11 @@ pub fn decode_key(code: u8) -> Option<Key> {
     keyboard::decode(code)
 }
 
+/// A complete key from a keyboard driver in user space (see `decode_key`).
+pub fn decode_key_event(extended: bool, code: u8) -> Option<Key> {
+    keyboard::decode_event(extended, code)
+}
+
 /// A key from the serial console.
 pub fn poll_serial_key() -> Option<Key> {
     poll_serial()

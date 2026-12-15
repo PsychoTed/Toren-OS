@@ -117,6 +117,7 @@ boot-diag-nosmp          uefi max     2 boot_diag_nosmp release
 boot-diag-no-i8042       uefi max     2 boot_diag_no_i8042 release
 boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
+usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 release-crash-wx         bios max     2 crash:wx        release
@@ -171,7 +172,7 @@ run_case() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
-    if [[ "$name" = boot-diag-no-i8042 ]]; then
+    if [[ "$name" = boot-diag-no-i8042 || "$name" = usb-keyboard-shell ]]; then
         machine=q35,i8042=off
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
@@ -187,6 +188,11 @@ run_case() {
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
             -device usb-kbd,bus=xhci.0)
+    elif [[ "$name" = usb-keyboard-shell ]]; then
+        # No PS/2 at all: every key must come through the USB driver.
+        devices=(-device pcie-root-port,id=pci-test-port
+            -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
+            -device usb-kbd,bus=xhci.0,port=1,id=usbkbd)
     elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-device-legacy ]]; then
@@ -252,7 +258,7 @@ run_case() {
     ) &
     local wpid=$!
     local input_pid=""
-    if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot ]]; then
+    if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot || "$name" = usb-keyboard-shell ]]; then
         python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
@@ -276,6 +282,14 @@ run_case() {
             ! grep -aqE 'root port 3 DCI=3 reports received=(1[6-9]|[2-9][0-9]|[1-9][0-9]{2,}) input=true' "$OUT/$name.log" ||
             ! grep -aqE 'root port 5 DCI=3 reports received=[1-9][0-9]* input=true' "$OUT/$name.log"; then
             verdict="FAIL (HID reports or transfer ring wrap missing)"
+        fi
+    fi
+    if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then
+        if [[ "$input_rc" != 0 ]] ||
+            ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqF 'xhci-driver: keyboard input active' "$OUT/$name.log" ||
+            ! grep -aqE '^xhci-driver: root port [0-9]+ connected usb_major=2 speed_id=[0-9]+ \(hotplug\)' "$OUT/$name.log"; then
+            verdict="FAIL (USB keyboard did not reach the console across replug)"
         fi
     fi
     if [[ "$name" = usb-keyboard-boot && "$verdict" = OK ]]; then
@@ -500,7 +514,7 @@ while read -r name _; do
         fail=1
         { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
         case "$name" in
-            xhci-driver*|usb-keyboard-boot)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(xhci-driver:|USB probe:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then

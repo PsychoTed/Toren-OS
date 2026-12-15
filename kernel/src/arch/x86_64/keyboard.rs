@@ -163,6 +163,13 @@ pub fn decode(code: u8) -> Option<Key> {
         return None;
     }
     let extended = EXTENDED.swap(false, Ordering::Relaxed);
+    decode_event(extended, code)
+}
+
+/// A complete set-1 key (`extended` = sent after `0xE0`, bit 7 of `code` =
+/// release) as a console key. Leaves the PS/2 prefix state alone, so keys
+/// from a USB keyboard cannot split a PS/2 `0xE0` sequence.
+pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
     let released = code & 0x80 != 0;
     let code = code & 0x7F;
 
