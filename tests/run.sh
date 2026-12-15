@@ -427,7 +427,9 @@ run_case() {
                 fi
                 # DOS-164: a timed-out SET_ADDRESS on port 2 is aborted,
                 # the port reset and the device enumerated on a new slot.
-                if ! grep -aqE '^xhci-driver: command type=11 slot=[0-9]+ timed out; event waiting without MSI=(true|false); USBSTS=' "$OUT/$name.log" ||
+                if ! grep -aqE '^xhci-driver: command type=11 slot=[0-9]+ timed out[[:space:]]*$' "$OUT/$name.log" ||
+                    ! grep -aqE '^xhci-driver: event waiting=(true|false) USBSTS=0x[0-9a-f]{8}[[:space:]]*$' "$OUT/$name.log" ||
+                    ! grep -aqE '^xhci-driver: timeout state IMAN=0x[0-9a-f]+ CRCR=0x[0-9a-f]+ TRB=0x[0-9a-f]{8} cycle=[01] irq_bits=0x[0-9a-f]+ late_ms=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
                     ! grep -aqF 'xhci-driver: root port 2 Address Device BSR=0 failed: MSI command completion timed out' "$OUT/$name.log" ||
                     ! grep -aqF 'xhci-driver: root port 2 address attempt 2: resetting port' "$OUT/$name.log"; then
                     verdict="FAIL (xHCI Address Device retry missing)"

@@ -1459,6 +1459,15 @@ mod target {
                         return Ok(Some(event));
                     }
                     self.draining = false;
+                    // DOS-165: an event can be consumed by this drain before
+                    // the controller sets IP and EHB for it. Its MSI then
+                    // wakes a drain that finds nothing, and EHB stays set, so
+                    // the interrupter never fires again. Clear EHB whenever a
+                    // drain ends, as Linux does after every interrupt. If an
+                    // event arrived meanwhile, ERDP != enqueue re-raises IP.
+                    let current = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
+                    io.regs
+                        .write_pair(io.intr + ERDP, current | EVENT_HANDLER_BUSY);
                 }
 
                 if clock_get().map_err(|_| "clock")? >= end {
@@ -1662,10 +1671,21 @@ mod target {
             let next = EVENT_RING + self.event.index * TRB_SIZE;
             let waiting = dma_read(next + 12) & 1 == self.event.cycle;
             report(format_args!(
-                "xhci-driver: command type={} slot={} timed out; event waiting without MSI={waiting}; USBSTS={:#010x}\n",
+                "xhci-driver: command type={} slot={} timed out\nxhci-driver: event waiting={waiting} USBSTS={:#010x}\n",
                 (control >> 10) & 0x3f,
                 control >> 24,
                 io.regs.read(io.op + USBSTS),
+            ));
+            // Tell a lost interrupt from a command the controller never ran
+            // and from a driver that was not scheduled in time.
+            let late_ms = clock_get().map_or(0, |now| now.saturating_sub(end) / 1_000_000);
+            let pending = io.irq.wait(Deadline::Now).unwrap_or(0);
+            report(format_args!(
+                "xhci-driver: timeout state IMAN={:#x} CRCR={:#x} TRB={:#010x} cycle={} irq_bits={pending:#x} late_ms={late_ms}\n",
+                io.regs.read(io.intr + IMAN),
+                io.regs.read(io.op + CRCR),
+                control,
+                self.command.cycle,
             ));
             self.abort_command(io)?;
             Err("MSI command completion timed out")
