@@ -13,6 +13,9 @@ mod pixels;
 mod display;
 
 #[cfg(any(target_os = "none", test))]
+mod desktop;
+
+#[cfg(any(target_os = "none", test))]
 mod buffers;
 
 #[cfg(any(target_os = "none", test))]
@@ -69,6 +72,9 @@ mod target {
     }
 
     fn run_session(start: Startup<'_>) -> Result<(), SessionError> {
+        if start.args() == "--desktop" {
+            return run_desktop(start);
+        }
         #[cfg(feature = "test-budget")]
         let _ = debug_write("gui-control-server: test buffer budget=3\n");
         let mut connections = [const { None }; 8];
@@ -120,6 +126,47 @@ mod target {
             visible: [WindowView::Normal; 8],
         };
         serve(&mut connections, input, &mut pixels)
+    }
+
+    fn run_desktop(start: Startup<'_>) -> Result<(), SessionError> {
+        let input = start.capability("input").ok_or(SessionError::Input)?;
+        let screen = start.capability("display").ok_or(Error::InvalidArgument)?;
+        let display = Display::map(screen, 0)?;
+        let notification = Notification::create()?;
+        let ready = Notification(notification.handle());
+        require_input(input, input_bind(input, Some((ready, INPUT_READY))))?;
+
+        let mut desktop = super::desktop::Desktop::new(&display)?;
+        let scratch = &raw mut SNAPSHOT;
+        // SAFETY: This entry owns the staging buffer for the lifetime of the desktop.
+        let scratch = unsafe { &mut *scratch };
+        let trusted = Cell::new(false);
+        let mut keyboard = Keyboard::default();
+        let _ = debug_write("gui-desktop: ready\n");
+        loop {
+            let deadline = if trusted.get() {
+                Deadline::Never
+            } else {
+                Deadline::At(desktop.refresh_clock(&display, clock_get()?, scratch)?)
+            };
+            match ready.wait(deadline) {
+                Ok(bits) if bits & INPUT_READY != 0 => {
+                    let more = drain_input(
+                        input,
+                        &mut keyboard,
+                        core::slice::from_ref(&display),
+                        &trusted,
+                        |_| Ok(()),
+                    )
+                    .map_err(|_| input_failure(input))?;
+                    if more {
+                        ready.signal(INPUT_READY)?;
+                    }
+                }
+                Ok(_) | Err(Error::TimedOut) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     struct Connection {

@@ -198,6 +198,46 @@ def check_resized(monitor):
     print("Resize: resized frame and neighboring pixels matched")
 
 
+def check_desktop_panel(monitor):
+    def sample():
+        width, pixels = read_framebuffer(monitor)
+        panel = len(pixels) - width * 24 * 3
+        if pixels[:3] != bytes.fromhex("10141c") or pixels[panel:panel + 3] != bytes.fromhex("1c2430"):
+            return None
+        clock = b"".join(pixels[row - 192 * 3:row] for row in
+                         range(panel + 5 * width * 3, panel + 21 * width * 3, width * 3))
+        if clock == bytes.fromhex("1c2430") * (192 * 16):
+            return None
+        return clock
+
+    deadline = time.monotonic() + 5
+    first = None
+    while time.monotonic() < deadline:
+        clock = sample()
+        if clock is not None:
+            if first is not None and clock != first:
+                break
+            first = clock
+        time.sleep(0.1)
+    else:
+        raise ValueError("the desktop clock did not draw and advance")
+
+    qmp(monitor, "send-key", {
+        "keys": [{"type": "qcode", "data": key} for key in ("meta_l", "esc")],
+    })
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        _, pixels = read_framebuffer(monitor)
+        if pixels[:3] == bytes.fromhex("56c8e8"):
+            check_secure_attention(monitor)
+            # A subsequent panel clock deadline must not repaint the trusted view.
+            time.sleep(1.2)
+            check_secure_attention(monitor)
+            return
+        time.sleep(0.1)
+    raise ValueError("secure attention did not take over the desktop")
+
+
 def check_secure_attention(monitor):
     filename = Path(monitor).with_name("secure-attention.ppm")
     qmp(monitor, "screendump", {"filename": str(filename), "format": "ppm"})
@@ -281,6 +321,16 @@ def check_guest(args, idle, monitor, input_failure):
                         inject_key(monitor, "a")
                         recovery_key_sent = True
                     elif recovery_key_sent and b"elftest: display OK" in transcript:
+                        return True
+                    continue
+                if args.test_desktop_panel:
+                    if b"gui-control-server: FAIL" in transcript:
+                        return False
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"display gui-control-server --desktop")
+                        sent = True
+                    if b"gui-desktop: ready" in transcript:
+                        check_desktop_panel(monitor)
                         return True
                     continue
                 if input_failure and not exit_probe_sent and b"toren:/>" in transcript:
@@ -498,6 +548,7 @@ if __name__ == "__main__":
     parser.add_argument("iso")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test-desktop-panel", action="store_true")
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
     mode.add_argument("--test-close", action="store_true")
@@ -507,6 +558,8 @@ if __name__ == "__main__":
     mode.add_argument("--test-boot-fallback", action="store_true")
     parser.add_argument("--test-boot-usb", action="store_true")
     args = parser.parse_args()
+    if args.test_desktop_panel:
+        sys.exit(0 if check(args) else "desktop panel test failed")
     if args.test_boot_usb:
         args.test_trace = True
         sys.exit(0 if check(args, idle=True) else "GUI USB boot test failed")
