@@ -4,6 +4,7 @@
 //! that a full pool can always remove files and snapshots. See TFS_FORMAT.md "Volumes" and
 //! TESTING.md.
 
+use tfs::dev::sim::SimRng;
 use tfs::dev::*;
 use tfs::fs::*;
 use tfs::space::DEFER_TXGS;
@@ -12,8 +13,11 @@ use tfs::tree::Key;
 const POOL: [u8; 16] = [0x51; 16];
 const DEV: [u8; 16] = [0x52; 16];
 
+/// A test salt drawn from a seeded generator (a real volume's salt comes from a secure
+/// random source).
 fn salt(i: u8) -> [u8; SALT_SIZE] {
-    [i; SALT_SIZE]
+    let mut r = SimRng::new(u64::from(i));
+    core::array::from_fn(|_| r.next_u64() as u8)
 }
 
 fn name(i: u32) -> Vec<u8> {
