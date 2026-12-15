@@ -550,6 +550,20 @@ replacing a subtree. Every bug fails at least one test.
   bugs (no reserve, no quota or pool check, other reservations or pending writes ignored, the
   reservation shortcut always taken, no limit validation, data size not counted, the pending
   count stored); every one fails a test.
+- Admission counts copy-on-write (`tfs/tests/limits.rs`): appends of 700 B to 64 KiB with
+  4 KiB, 64 KiB and 128 KiB chunks, one commit each, on 4 and 8 MiB pools, are refused with
+  `PoolFull` before they change anything and never fail a commit; a one-byte append to a 100 KB
+  chunk is charged the whole chunk against a quota; the charge is compared between changes
+  (inline values take no data block, a changed chunk costs the same wherever the change lies,
+  nodes count for the volume and the pool tree's paths only for the pool); on a fragmented pool
+  one large uncommitted transaction of 128 KiB values is refused before its commit could run out
+  of contiguous room; a commit that still runs out reports `PoolFull` and is discarded. Both new
+  admission tests fail on the code before this change. Verified with 17 intentional bugs
+  (places not counted by length, contiguity check off, value blocks, sizes or node copies not
+  counted, subtrees not walked, height off by one, chunk charged by the bytes written only,
+  inline values charged, leaves not counted, nodes left out of the quota or of the pool check,
+  pending values or pending blocks ignored, `NoSpace` not mapped, pool-tree paths left out);
+  every one fails a test.
 
 Verified with intentional bugs: hash without the salt, removing a volume without its subtree, no
 uniqueness check, the next volume number not stored, reserved record bytes not checked, and a

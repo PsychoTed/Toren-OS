@@ -47,7 +47,10 @@ use crate::crypto::Entropy;
 use crate::dev::BlockDevice;
 use crate::format::{BLOCK_SIZE, Uuid, sha384};
 use crate::keys::{Keystore, Secret, UnlockLimits};
-use crate::tree::{Key, MAX_DATA, MAX_VALUE, Subtree, Tree, TreeError, TreeOpenReport};
+use crate::space::AllocError;
+use crate::tree::{
+    Key, MAX_DATA, MAX_VALUE, PendingWrites, Subtree, Tree, TreeError, TreeOpenReport,
+};
 use alloc::boxed::Box;
 
 /// Objektnummer för filsystemets egen metadata.
@@ -508,6 +511,10 @@ fn decode_pool_meta(b: &[u8]) -> Option<u64> {
 fn vol_record_key(v: VolId) -> Key {
     Key::new(v.0, KIND_VOL_RECORD, 0)
 }
+
+/// Leaves a change that adds a name may touch (see `Fs::admit`): the directory entry, the
+/// object's inode and the directory's inode.
+const NAME_LEAVES: u64 = 3;
 
 fn vol_root_key(v: VolId) -> Key {
     Key::new(v.0, KIND_VOL_ROOT, 0)
@@ -1290,7 +1297,7 @@ impl<D: BlockDevice> Fs<D> {
     /// eller skapa den med [`create_at`](Self::create_at).
     pub fn create_file(&mut self, vol: VolId, chunk_log2: Option<u8>) -> Result<u64, FsError> {
         self.view_mut(vol)?;
-        self.admit(vol, 1)?;
+        self.admit(vol, PendingWrites::default(), 1)?;
         self.guarded(vol, |v| v.create_file(chunk_log2))
     }
     /// Inoden för `obj`.
@@ -1305,7 +1312,10 @@ impl<D: BlockDevice> Fs<D> {
     /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
     pub fn write(&mut self, vol: VolId, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
         self.view_mut(vol)?;
-        self.admit(vol, data.len().div_ceil(BLOCK_SIZE) as u64)?;
+        let (need, chunks) = self.view(vol)?.write_cost(obj, pos, data.len())?;
+        // The inode's leaf and those of the chunks (many to a leaf when they are blocks).
+        let leaves = 1 + chunks.div_ceil(16);
+        self.admit(vol, need, leaves)?;
         self.guarded(vol, |v| v.write(obj, pos, data))
     }
     /// Ändrar filens storlek. Krymper den tas allt efter den nya storleken bort (och kommer inte
@@ -1339,19 +1349,19 @@ impl<D: BlockDevice> Fs<D> {
         chunk_log2: Option<u8>,
     ) -> Result<u64, FsError> {
         self.view_mut(vol)?;
-        self.admit(vol, 1)?;
+        self.admit(vol, PendingWrites::default(), NAME_LEAVES)?;
         self.guarded(vol, |v| v.create_at(dir, name, chunk_log2))
     }
     /// Skapar en tom katalog med namnet `name` i `dir`. Returnerar objektnumret.
     pub fn mkdir(&mut self, vol: VolId, dir: u64, name: &[u8]) -> Result<u64, FsError> {
         self.view_mut(vol)?;
-        self.admit(vol, 1)?;
+        self.admit(vol, PendingWrites::default(), NAME_LEAVES)?;
         self.guarded(vol, |v| v.mkdir(dir, name))
     }
     /// Ger filen `file` ytterligare ett namn (hård länk). Kataloger kan inte länkas.
     pub fn link(&mut self, vol: VolId, dir: u64, name: &[u8], file: u64) -> Result<(), FsError> {
         self.view_mut(vol)?;
-        self.admit(vol, 1)?;
+        self.admit(vol, PendingWrites::default(), NAME_LEAVES)?;
         self.guarded(vol, |v| v.link(dir, name, file))
     }
     /// Tar bort namnet `name` (en fil) ur `dir`. Filen tas bort när dess sista namn försvinner.
@@ -1395,7 +1405,12 @@ impl<D: BlockDevice> Fs<D> {
         if self.aborted {
             return Err(FsError::Aborted);
         }
-        let r = self.commit_inner();
+        let r = self.commit_inner().map_err(|e| match e {
+            // Admission estimates; when the free space still runs out (see `admit`) the
+            // caller gets the same error as an admission would give.
+            FsError::Tree(TreeError::Space(AllocError::NoSpace { .. })) => FsError::PoolFull,
+            e => e,
+        });
         // The entries written above may now be in the pending transaction; committing it
         // again would count its space twice. Drop it with [`discard`](Self::discard).
         if r.is_err() {
@@ -1531,7 +1546,8 @@ impl<D: BlockDevice> Fs<D> {
         let mut sp = self.volume_space(vol)?;
         // The unused part of a reservation is held from the free space.
         if reservation > sp.reservation
-            && self.pool_room(vol)? < reservation.saturating_sub(sp.used)
+            && self.pool_room(vol, self.tree.pending_writes().blocks)?
+                < reservation.saturating_sub(sp.used)
         {
             return Err(FsError::PoolFull);
         }
@@ -1551,11 +1567,11 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Free blocks `vol` may still take: the allocator's free blocks less what the next commit
-    /// writes, the pool reserve, and the unused part of every other volume's reservation.
-    fn pool_room(&mut self, vol: VolId) -> Result<u64, FsError> {
-        let pending = self.tree.pending_space();
-        let written: u64 = pending.values().map(|w| w.0).sum();
-        let mut held = written.saturating_add(self.pool_reserve());
+    /// writes (`pending`, the pool's own tree included), the pool reserve, and the unused part
+    /// of every other volume's reservation.
+    fn pool_room(&mut self, vol: VolId, pending: u64) -> Result<u64, FsError> {
+        let by_owner = self.tree.pending_space();
+        let mut held = pending.saturating_add(self.pool_reserve());
         let keys = self
             .tree
             .range_keys(Key::new(1, 0, 0), Key::MAX, usize::MAX)?;
@@ -1567,7 +1583,7 @@ impl<D: BlockDevice> Fs<D> {
             let raw = self.tree.get(k)?.ok_or(FsError::InvalidVolume { vol: w })?;
             let sp = decode_vol_space(&raw).ok_or(FsError::InvalidVolume { vol: w })?;
             if sp.reservation > 0 {
-                let (a, f) = pending.get(&k.obj).copied().unwrap_or_default();
+                let (a, f) = by_owner.get(&k.obj).copied().unwrap_or_default();
                 let used = (sp.used + a).saturating_sub(f);
                 held = held.saturating_add(sp.reservation.saturating_sub(used));
             }
@@ -1575,25 +1591,51 @@ impl<D: BlockDevice> Fs<D> {
         Ok(self.tree.space().free_blocks().saturating_sub(held))
     }
 
-    /// Admits a change to `vol` that adds about `add` blocks: error `QuotaExceeded` if the
-    /// volume would go over its quota, `PoolFull` if the pool has no room outside its reserve
-    /// and other volumes' reservations. The check is made before the change with the size of
-    /// its data; the nodes a change rewrites are not estimated, so a volume can end up over
-    /// its quota by the metadata of one change (a few blocks), like ZFS.
-    fn admit(&mut self, vol: VolId, add: u64) -> Result<(), FsError> {
+    /// Admits a change to `vol` before it is made: error `QuotaExceeded` if the volume would go
+    /// over its quota, `PoolFull` if the pool has no room for it outside its reserve and other
+    /// volumes' reservations, or if the free space is too fragmented for the data values the
+    /// next commit writes (each needs contiguous blocks). `data` is what the change stores as
+    /// data values: one allocation per value, a changed chunk whole (copy-on-write writes it
+    /// anew, not only the changed bytes). `leaves` is how many leaves of the volume's tree it
+    /// may change.
+    ///
+    /// What the pending transaction already holds is counted exactly
+    /// ([`Tree::pending_writes`], the pool's own tree included). The change's nodes are an
+    /// estimate: per leaf its path in the volume's tree, one path in the pool's tree per volume
+    /// the commit updates (its super and space entries), and one split per level in each
+    /// tree, two copies each. Blocks a commit frees come back only after
+    /// [`DEFER_TXGS`](crate::space::DEFER_TXGS) commits and do not count as free. The check is
+    /// not a guarantee: placement of the many one-block node copies is not modelled, so on a
+    /// nearly full, fragmented pool a commit can still fail with `PoolFull`; drop it with
+    /// [`discard`](Self::discard). Removals are never refused: the pool reserve keeps room for
+    /// them.
+    fn admit(&mut self, vol: VolId, data: PendingWrites, leaves: u64) -> Result<(), FsError> {
         if vol.0 >= SNAPSHOT_HANDLE_BASE {
             // Snapshot handles refuse every change (`view_mut`).
             return Ok(());
         }
+        let root = self.view(vol)?.st.root;
+        let h_vol = u64::from(self.tree.height(Some(root))?);
+        let h_pool = u64::from(self.tree.height(None)?);
+        let pending = self.tree.pending_writes();
+        let by_owner = self.tree.pending_space();
+        let vols = by_owner.len() as u64 + u64::from(!by_owner.contains_key(&vol.0));
+        let vol_nodes = leaves.saturating_mul(h_vol).saturating_add(h_vol + 1);
+        let pool_nodes = vols.saturating_mul(h_pool).saturating_add(h_pool + 1);
+        let to_vol = data.blocks.saturating_add(2 * vol_nodes);
+        let change = data.blocks.saturating_add(2 * (vol_nodes + pool_nodes));
         let sp = self.volume_space(vol)?;
-        if sp.quota > 0 && sp.used.saturating_add(add) > sp.quota {
+        if sp.quota > 0 && sp.used.saturating_add(to_vol) > sp.quota {
             return Err(FsError::QuotaExceeded { vol });
         }
-        // Inside its own reservation a volume needs nothing from the pool.
-        if sp.used.saturating_add(add) <= sp.reservation {
-            return Ok(());
+        // Inside its own reservation a volume needs no room from the pool.
+        if sp.used.saturating_add(to_vol) > sp.reservation
+            && self.pool_room(vol, pending.blocks)? < change
+        {
+            return Err(FsError::PoolFull);
         }
-        if self.pool_room(vol)? < add.max(1) {
+        let all = pending.plus(data);
+        if !self.tree.space().has_places(all.values, all.largest) {
             return Err(FsError::PoolFull);
         }
         Ok(())
@@ -1742,6 +1784,40 @@ impl<D: BlockDevice> View<'_, D> {
     }
 
     /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
+    /// What [`write`](Self::write) of `len` bytes at `pos` stores as data values, from the
+    /// inode alone (no chunk is read): every chunk it touches is written whole, as long as the
+    /// chunk is after the write (copy-on-write), unless it fits inline in its leaf. An upper
+    /// estimate: trailing zeros are not stored. Also returns how many chunks it touches.
+    fn write_cost(
+        &mut self,
+        obj: u64,
+        pos: u64,
+        len: usize,
+    ) -> Result<(PendingWrites, u64), FsError> {
+        let ino = self.file(obj)?;
+        let mut out = PendingWrites::default();
+        let mut chunks = 0;
+        let Some(end) = pos.checked_add(len as u64).filter(|_| len > 0) else {
+            return Ok((out, chunks));
+        };
+        let cs = ino.chunk();
+        let mut c = pos & !(cs - 1);
+        while c < end {
+            let to = end.min(c + cs) - c;
+            let had = ino.size.saturating_sub(c).min(cs);
+            let n = to.max(had);
+            chunks += 1;
+            if n > MAX_VALUE as u64 {
+                out.add_value(n.div_ceil(BLOCK_SIZE as u64));
+            }
+            c = match c.checked_add(cs) {
+                Some(c) => c,
+                None => break,
+            };
+        }
+        Ok((out, chunks))
+    }
+
     fn write(&mut self, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
         let mut ino = self.file(obj)?;
         let end = pos
