@@ -251,6 +251,28 @@ def check_guest(args, idle, monitor, input_failure):
                     if not chunk:
                         break
                     transcript.extend(chunk)
+                if args.test_boot_entry or args.test_boot_fallback:
+                    if b"gui-control: FAIL" in transcript or b"gui-control-server: FAIL" in transcript:
+                        return False
+                    if args.test_boot_entry:
+                        if b"toren:/>" in transcript and not re.search(
+                                rb"Started process [0-9]+ \(gui-control-server\)", transcript):
+                            return False
+                        if transcript.count(b"gui-control: idle") == 2:
+                            check_windows(monitor, [3, 19])
+                            check_title_strip(monitor, 16, visible=True)
+                            check_title_strip(monitor, 224, visible=True)
+                            return True
+                    elif not sent and b"gui-control-client-alt" in transcript and b"toren:/>" in transcript:
+                        send(b"display elftest")
+                        sent = True
+                    elif sent and not recovery_key_sent and re.search(
+                            rb"Started process [0-9]+ \(elftest\)", transcript):
+                        inject_key(monitor, "a")
+                        recovery_key_sent = True
+                    elif recovery_key_sent and b"elftest: display OK" in transcript:
+                        return True
+                    continue
                 if input_failure and not exit_probe_sent and b"toren:/>" in transcript:
                     send(b"run --json gui-control-server")
                     exit_probe_sent = True
@@ -436,7 +458,11 @@ if __name__ == "__main__":
     mode.add_argument("--test-close", action="store_true")
     mode.add_argument("--test-resize", action="store_true")
     mode.add_argument("--test-close-resize", action="store_true")
+    mode.add_argument("--test-boot-entry", action="store_true")
+    mode.add_argument("--test-boot-fallback", action="store_true")
     args = parser.parse_args()
+    if args.test_boot_entry or args.test_boot_fallback:
+        sys.exit(0 if check(args) else "GUI boot entry test failed")
     if ((not args.test_budget and not check(args)) or not check(args, idle=True)
             or (args.test_trace and not check(args, idle=True, input_failure=True))):
         sys.exit("GUI control IPC smoke test failed")

@@ -53,6 +53,12 @@ jobs:
           make iso
           python3 user/check-gui-control.py build/toren-x86_64.iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close
+          { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf
+          make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
+          python3 user/check-gui-control.py build/toren-gui.iso --test-boot-entry
+          sed -i '/gui-control-client-alt/d' build/limine-gui.conf
+          make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
+          python3 user/check-gui-control.py build/toren-gui.iso --test-boot-fallback
           make iso USER_FEATURES=gui-control-client/test-resize
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-resize
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close-resize
