@@ -44,7 +44,9 @@ fn startup_advances_only_when_each_reply_is_delivered() {
         response.event,
         CompositorEvent::Configure {
             width: 192,
-            height: 80
+            height: 80,
+            serial: 0,
+            state: toren_gui_proto::WindowState::Normal,
         }
     );
     assert_eq!(reply(&session, next), response);
@@ -61,6 +63,7 @@ fn startup_advances_only_when_each_reply_is_delivered() {
         ClientEvent::Submit {
             frame: 1,
             buffer: 1,
+            configure_serial: 0,
             damage: Damage {
                 x: 0,
                 y: 0,
@@ -74,6 +77,7 @@ fn startup_advances_only_when_each_reply_is_delivered() {
         Request::Submit {
             frame: 1,
             buffer: 1,
+            configure_serial: 0,
             damage: Damage {
                 x: 0,
                 y: 0,

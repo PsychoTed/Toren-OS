@@ -105,11 +105,12 @@ impl<T> Compositor<T> {
             Request::Submit {
                 frame,
                 buffer,
+                configure_serial,
                 damage,
             } => {
                 let event = if client.follow_up != FollowUp::Idle {
                     CompositorEvent::Rejected(Rejection::Session)
-                } else if damage != self.damage {
+                } else if configure_serial != 0 || damage != self.damage {
                     CompositorEvent::Rejected(Rejection::Malformed)
                 } else if let Some(memory) = self.buffers.get(client.id, buffer) {
                     match transport.copy_and_check(client.id, memory, frame)? {
@@ -316,6 +317,7 @@ mod tests {
     const SUBMIT: ClientEvent = ClientEvent::Submit {
         buffer: 1,
         frame: 1,
+        configure_serial: 0,
         damage: DAMAGE,
     };
 
@@ -371,7 +373,9 @@ mod tests {
                 host.call(client, ClientEvent::NextEvent, None),
                 CompositorEvent::Configure {
                     width: 192,
-                    height: 80
+                    height: 80,
+                    serial: 0,
+                    state: toren_gui_proto::WindowState::Normal,
                 }
             );
             assert_eq!(

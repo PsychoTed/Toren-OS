@@ -160,6 +160,8 @@ mod target {
             != (CompositorEvent::Configure {
                 width: DAMAGE.width,
                 height: DAMAGE.height,
+                serial: 0,
+                state: toren_gui_proto::WindowState::Normal,
             })
             || request(endpoint, ClientEvent::NextEvent)? != CompositorEvent::DrawNext
         {
@@ -205,6 +207,7 @@ mod target {
             ClientEvent::Submit {
                 frame,
                 buffer: 1,
+                configure_serial: 0,
                 damage: DAMAGE,
             },
         )? != (CompositorEvent::Released { frame })
@@ -255,6 +258,8 @@ mod target {
             CompositorEvent::Configure {
                 width: 192,
                 height: 80,
+                serial: 0,
+                state: toren_gui_proto::WindowState::Normal,
             },
             "configure",
         )?;
@@ -324,6 +329,7 @@ mod target {
                 event: ClientEvent::Submit {
                     frame,
                     buffer: 1,
+                    configure_serial: 0,
                     damage: DAMAGE,
                 },
             };
@@ -359,6 +365,7 @@ mod target {
                 ClientEvent::Submit {
                     frame: last_frame,
                     buffer,
+                    configure_serial: 0,
                     damage: DAMAGE,
                 },
                 CompositorEvent::Rejected(Rejection::UnknownBuffer),
@@ -380,6 +387,7 @@ mod target {
             ClientEvent::Submit {
                 frame: last_frame,
                 buffer: 3,
+                configure_serial: 0,
                 damage: DAMAGE,
             },
             CompositorEvent::Released { frame: last_frame },

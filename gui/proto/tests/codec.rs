@@ -3,8 +3,8 @@
 use libtoren::wire::DecodeError;
 use proptest::prelude::*;
 use toren_gui_proto::{
-    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, Key, MAX_ENCODED,
-    Output, Rejection,
+    ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Key,
+    MAX_ENCODED, Output, Rejection, WindowState,
 };
 
 proptest! {
@@ -17,7 +17,12 @@ proptest! {
         for event in [
             ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
-            ClientEvent::Submit { frame, buffer, damage: Damage { x, y, width, height } },
+            ClientEvent::Submit { frame, buffer, configure_serial: 0, damage: Damage { x, y, width, height } },
+            ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width, height } },
+            ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width: 0, height: 0 } },
+            ClientEvent::CloseAnswer { serial: frame, decision: CloseDecision::Close },
+            ClientEvent::CloseAnswer { serial: frame, decision: CloseDecision::KeepOpen },
+            ClientEvent::CloseAnswer { serial: frame, decision: CloseDecision::Pending },
         ] {
             let message = ClientMessage { generation, event };
             let mut bytes = [0; MAX_ENCODED];
@@ -29,7 +34,12 @@ proptest! {
             }
         }
         for event in [
-            CompositorEvent::Connected, CompositorEvent::Configure { width, height }, CompositorEvent::DrawNext,
+            CompositorEvent::Connected, CompositorEvent::DrawNext,
+            CompositorEvent::CloseRequested { serial: frame },
+            CompositorEvent::Configure { width, height, serial: 0, state: WindowState::Normal },
+            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Maximized },
+            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Fullscreen },
+            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Tiled },
             CompositorEvent::Output { index: x, output: Some(Output { id: buffer, x: -(x as i32), y: y as i32, width, height }) },
             CompositorEvent::Output { index: x, output: None },
             CompositorEvent::Hidden, CompositorEvent::Presented { frame, monotonic_ns: time },
@@ -53,7 +63,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 18u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 22u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());
@@ -69,25 +79,26 @@ proptest! {
 }
 
 #[test]
-fn submit_rejects_reserved_attachment_and_padding() {
+fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
     let message = ClientMessage {
         generation: 3,
         event: ClientEvent::Submit {
             frame: 4,
             buffer: 5,
+            configure_serial: 42,
             damage: Damage {
                 x: 0,
                 y: 1,
-                width: 2,
-                height: 3,
+                width: 0,
+                height: 0,
             },
         },
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = message.encode(&mut bytes).unwrap();
-    for offset in [40, 64] {
+    for (offset, value) in [(40, 0), (56, 1), (64, 1)] {
         let mut damaged = bytes;
-        damaged[offset] = 1;
+        damaged[offset] = value;
         assert_eq!(
             ClientMessage::decode(&damaged[..len]),
             Err(DecodeError::Value)
@@ -96,7 +107,7 @@ fn submit_rejects_reserved_attachment_and_padding() {
 }
 
 #[test]
-fn output_enumeration_requires_protocol_version_three() {
+fn output_enumeration_requires_protocol_version_four() {
     let request = ClientMessage {
         generation: 1,
         event: ClientEvent::GetOutput { index: 0 },
@@ -110,17 +121,93 @@ fn output_enumeration_requires_protocol_version_three() {
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = request.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &3u16.to_le_bytes());
-    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
-    assert_eq!(
-        ClientMessage::decode(&bytes[..len]),
-        Err(DecodeError::Version)
-    );
+    assert_eq!(&bytes[6..8], &4u16.to_le_bytes());
+    for old in [2u16, 3] {
+        bytes[6..8].copy_from_slice(&old.to_le_bytes());
+        assert_eq!(
+            ClientMessage::decode(&bytes[..len]),
+            Err(DecodeError::Version)
+        );
+    }
     let len = reply.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &3u16.to_le_bytes());
-    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    assert_eq!(&bytes[6..8], &4u16.to_le_bytes());
+    for old in [2u16, 3] {
+        bytes[6..8].copy_from_slice(&old.to_le_bytes());
+        assert_eq!(
+            CompositorMessage::decode(&bytes[..len]),
+            Err(DecodeError::Version)
+        );
+    }
+}
+
+#[test]
+fn close_wire_layout_and_validation() {
+    let mut bytes = [0; MAX_ENCODED];
+    let request = CompositorMessage {
+        generation: 2,
+        event: CompositorEvent::CloseRequested { serial: 17 },
+    };
+    let length = request.encode(&mut bytes).unwrap();
+    assert_eq!(length, 40);
+    assert_eq!(&bytes[8..12], &20u32.to_le_bytes());
+    assert_eq!(&bytes[16..24], &2u64.to_le_bytes());
+    assert_eq!(&bytes[24..32], &17u64.to_le_bytes());
+    assert_eq!(&bytes[32..40], &[0; 8]);
+    bytes[32] = 1;
     assert_eq!(
-        CompositorMessage::decode(&bytes[..len]),
-        Err(DecodeError::Version)
+        CompositorMessage::decode(&bytes[..length]),
+        Err(DecodeError::Value)
     );
+    bytes[32] = 0;
+    bytes[24] = 0;
+    assert_eq!(
+        CompositorMessage::decode(&bytes[..length]),
+        Err(DecodeError::Value)
+    );
+
+    let answer = ClientMessage {
+        generation: 2,
+        event: ClientEvent::CloseAnswer {
+            serial: 17,
+            decision: CloseDecision::Pending,
+        },
+    };
+    let length = answer.encode(&mut bytes).unwrap();
+    assert_eq!(length, 40);
+    assert_eq!(&bytes[8..12], &21u32.to_le_bytes());
+    assert_eq!(&bytes[24..32], &17u64.to_le_bytes());
+    assert_eq!(&bytes[32..36], &2u32.to_le_bytes());
+    assert_eq!(&bytes[36..40], &[0; 4]);
+    for (offset, invalid_byte) in [(24, 0), (32, 3), (36, 1)] {
+        let mut invalid = bytes;
+        invalid[offset] = invalid_byte;
+        assert_eq!(
+            ClientMessage::decode(&invalid[..length]),
+            Err(DecodeError::Value)
+        );
+    }
+}
+
+#[test]
+fn configure_rejects_unknown_state_and_padding() {
+    let mut bytes = [0; MAX_ENCODED];
+    let message = CompositorMessage {
+        generation: 2,
+        event: CompositorEvent::Configure {
+            width: 640,
+            height: 480,
+            serial: 11,
+            state: WindowState::Tiled,
+        },
+    };
+    let length = message.encode(&mut bytes).unwrap();
+    assert_eq!(&bytes[32..40], &11u64.to_le_bytes());
+    for (offset, invalid_byte) in [(40, 4), (44, 1)] {
+        let mut invalid = bytes;
+        invalid[offset] = invalid_byte;
+        assert_eq!(
+            CompositorMessage::decode(&invalid[..length]),
+            Err(DecodeError::Value)
+        );
+    }
 }
