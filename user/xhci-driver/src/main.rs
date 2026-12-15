@@ -198,14 +198,41 @@ mod target {
         Ok(())
     }
 
+    /// One console write per message, so a line is never split by the
+    /// shell's prompt or another program's output.
     fn report(args: fmt::Arguments<'_>) {
-        struct Serial;
-        impl Write for Serial {
-            fn write_str(&mut self, text: &str) -> fmt::Result {
-                debug_write(text).map(|_| ()).map_err(|_| fmt::Error)
+        struct Line {
+            bytes: [u8; 256],
+            len: usize,
+        }
+        impl Line {
+            fn flush(&mut self) {
+                if let Ok(text) = core::str::from_utf8(&self.bytes[..self.len]) {
+                    let _ = debug_write(text);
+                }
+                self.len = 0;
             }
         }
-        let _ = Serial.write_fmt(args);
+        impl Write for Line {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                for c in text.chars() {
+                    let mut utf8 = [0; 4];
+                    let c = c.encode_utf8(&mut utf8).as_bytes();
+                    if self.len + c.len() > self.bytes.len() {
+                        self.flush();
+                    }
+                    self.bytes[self.len..self.len + c.len()].copy_from_slice(c);
+                    self.len += c.len();
+                }
+                Ok(())
+            }
+        }
+        let mut line = Line {
+            bytes: [0; 256],
+            len: 0,
+        };
+        let _ = line.write_fmt(args);
+        line.flush();
     }
 
     fn dma_read(offset: u64) -> u32 {
@@ -226,9 +253,7 @@ mod target {
                 0
             }
             Err(error) => {
-                let _ = debug_write("xhci-driver: FAIL ");
-                let _ = debug_write(error);
-                let _ = debug_write("\n");
+                report(format_args!("xhci-driver: FAIL {error}\n"));
                 1
             }
         }

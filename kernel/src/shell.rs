@@ -161,11 +161,22 @@ static REDRAW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// Whether the last background output ended a line.
 static OUTPUT_ENDED_LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-/// Called before a program's output is printed on the console: if the
-/// shell is at the prompt, erase the prompt and the line (redrawn by
-/// `read_line` when it next wakes). Cosmetic only: a race with typing can
-/// at worst leave a stray character on screen.
-pub fn before_program_output() {
+/// Serializes program output with the prompt: without it a program on
+/// another core could erase the prompt between the shell's redraw and its
+/// `SHOWN` update, and the next erase would eat the program's own text.
+static PROMPT_TURN: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
+/// Print a program's output (`debug_write`) on the console: if the shell is
+/// at the prompt, erase the prompt and the line first (redrawn by
+/// `read_line` when it next wakes).
+pub fn program_output(text: &str) {
+    let _turn = PROMPT_TURN.lock();
+    before_program_output();
+    print!("{}", text);
+    after_program_output(text);
+}
+
+fn before_program_output() {
     use core::sync::atomic::Ordering;
     let n = SHOWN.swap(0, Ordering::AcqRel);
     if n > 0 {
@@ -174,8 +185,7 @@ pub fn before_program_output() {
     }
 }
 
-/// Called after a program's output is printed.
-pub fn after_program_output(text: &str) {
+fn after_program_output(text: &str) {
     use core::sync::atomic::Ordering;
     if !text.is_empty() {
         OUTPUT_ENDED_LINE.store(text.ends_with('\n'), Ordering::Release);
@@ -191,18 +201,24 @@ fn read_line() -> Line {
     let mut line = Line::EMPTY;
     let mut hist_pos = HIST.lock().count;
     loop {
-        if REDRAW.swap(false, Ordering::AcqRel) {
-            if !OUTPUT_ENDED_LINE.swap(true, Ordering::AcqRel) {
-                println!();
+        {
+            let _turn = PROMPT_TURN.lock();
+            if REDRAW.swap(false, Ordering::AcqRel) {
+                if !OUTPUT_ENDED_LINE.swap(true, Ordering::AcqRel) {
+                    println!();
+                }
+                prompt();
+                print!("{}", line.as_str());
             }
-            prompt();
-            print!("{}", line.as_str());
+            shown(&line);
         }
-        shown(&line);
         let Some(key) = crate::input::poll_console() else {
             crate::sched::wait(); // sov tills en tangent eller timern väcker oss (andra trådar kör under tiden)
             continue;
         };
+        // Echo and edits, also the screen clear, never interleave with
+        // program output.
+        let _turn = PROMPT_TURN.lock();
         match key {
             Key::Enter => {
                 SHOWN.store(0, Ordering::Release);
