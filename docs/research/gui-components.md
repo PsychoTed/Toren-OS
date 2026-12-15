@@ -1,38 +1,48 @@
 # CPU toolkit component spike
 
-**Recommendation.** Adopt tiny-skia for vector rasterization and Taffy for
-flex layout. Use Cosmic Text with Swash as a reference until the locked text
-graph meets the license policy. Use AccessKit's core schema as a reference
+**Recommendation.** Adopt tiny-skia for vector rasterization, Taffy for
+flex layout, and Cosmic Text with Swash for text shaping and glyph
+rasterization. Use AccessKit's core schema as a reference
 for GUI-043 until Toren has a security and transport contract for semantic
 tree updates. The benchmark crate is standalone.
 
 ## Results
 
 Each row changes one part of a complete 800 × 600 headless frame. The
-baseline clears the surface, paints three opaque rectangular cards, and draws
-one English line with the toolkit's current bitmap font. Layout rebuilds a
-four-node flex tree. Accessibility builds a four-node update with labels,
-bounds and focus, alongside baseline painting. The text variant shapes the
-same line at 24 px and rasterizes it with Swash, with a warm glyph cache and
-fresh layout per frame. Font loading is outside the timer.
+light scene clears the surface, paints three opaque cards, and draws one
+English line. The page paints 200 opaque rectangles and draws 26 lines of
+English text. The baseline uses the toolkit's bitmap font. Cosmic Text
+shapes the same strings with a fresh layout each frame and Swash uses a
+warm glyph cache. Font loading is outside the timer.
 
-| Variant and version | Stripped ELF | Added vs baseline | Median frame | p95 frame | Recommendation |
-| --- | ---: | ---: | ---: | ---: | --- |
-| Baseline | 374,400 B | — | 25.09 µs | 32.40 µs | Reference |
-| tiny-skia 0.11.4 | 631,272 B | 256,872 B | 26.52 µs | 27.70 µs | **Adopt** for paths and AA. Keep the existing simple fill path for opaque rectangles. |
-| Cosmic Text 0.19.0 + Swash 0.2.9 | 3,059,360 B | 2,684,960 B | 38.95 µs | 52.80 µs | **Reference only** under the strict allowlist. The size and font working set also merit a separate review. |
-| Taffy 0.9.2 | 454,584 B | 80,184 B | 26.89 µs | 31.57 µs | **Adopt** with the flex-only features measured here. |
-| AccessKit 0.21.1 | 381,440 B | 7,040 B | 25.51 µs | 30.94 µs | **Reference only** for semantic node design. Revisit adopting the core when the transport and client isolation rules are defined. |
-| Combined | 3,387,128 B | 3,012,728 B | 43.50 µs | 61.65 µs | Measurement only |
+The Taffy variant computes one flex row for the repeated rectangles.
+AccessKit builds and labels a node for each rectangle. The page includes
+one 1,920,000-byte RGBA copy after presentation into a preallocated buffer.
+Each page run also measures that copy in isolation. The light scene keeps
+the original no-copy presentation path.
 
-One Linux x86-64 run on an AMD EPYC 9V45, pinned to one logical CPU, with
-rustc 1.100.1 and stripped release builds. The sample is 300 frames after
-30 warmups, including headless acquire, commit, present and release.
-Microsecond differences on this host are indicative. The simple rects are
-pixel-aligned, so this timing does not characterize complex paths,
-fractional AA edges, cold font caches, accessibility adapters, or Toren
-IPC. File sizes measure these Linux executables, including the measurement
-code. Font files are external to the ELF.
+| Variant | Stripped ELF | Added bytes | Light median / p95 | Page median / p95 | Copy-only median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 395,744 B | — | 25.30 / 46.35 µs | 0.629 / 0.797 ms | 33.30 µs |
+| tiny-skia 0.11.4 | 650,688 B | 254,944 B | 26.95 / 41.48 µs | 0.659 / 0.767 ms | 33.17 µs |
+| Cosmic Text 0.19.0 + Swash 0.2.9 | 3,067,352 B | 2,671,608 B | 38.68 / 70.92 µs | 1.189 / 1.456 ms | 28.21 µs |
+| Taffy 0.9.2 | 475,272 B | 79,528 B | 26.99 / 40.90 µs | 0.608 / 0.697 ms | 32.48 µs |
+| AccessKit 0.21.1 | 401,960 B | 6,216 B | 25.77 / 47.45 µs | 0.626 / 0.852 ms | 33.34 µs |
+| Combined | 3,394,280 B | 2,998,536 B | 41.90 / 61.83 µs | 1.295 / 1.556 ms | 33.23 µs |
+
+The text variant adds about 0.56 ms to the median page frame. The isolated
+copy takes 28–34 µs across the runs. The page exposes the text cost clearly.
+Retain the bitmap path for simple boot or diagnostic text, and measure
+cold-cache and multilingual workloads before setting a toolkit performance
+budget. The small differences for raster, layout and accessibility are
+within the spread of this host run.
+
+Linux x86-64 with rustc 1.100.1 on an AMD EPYC 9V45, pinned to one logical
+CPU. Each measurement uses 300 frames after 30 warmups. The frame timings
+include acquire, commit, present and release. The rectangles are
+pixel-aligned. Complex paths, fractional antialiasing, accessibility
+adapters and Toren IPC are outside this measurement. ELF sizes are for the
+stripped Linux harness, with external font files.
 
 ## Freestanding support and licenses
 
@@ -43,18 +53,16 @@ clock, font file reads and image output.
 | Candidate | Allocator and platform requirements | Locked license result |
 | --- | --- | --- |
 | tiny-skia | `no_std` + `alloc` with `no-std-float`. Default PNG I/O and SIMD features disabled. Draws directly into the headless buffer. | BSD-3-Clause, selected graph passes. |
-| Cosmic Text + Swash | `no_std` + `alloc` with `no_std,swash`. Application supplies font bytes and a locale. Host discovery, fontconfig and memory-mapped fonts are default/std features and were disabled. For comparison, older Cosmic Text 0.14.2 failed the freestanding render build with missing `Box` imports. | Core MIT/Apache. The locked renderer enables a host-side derive that depends on `unicode-ident` and mandates Unicode-3.0, which fails the requested allowlist. Select Apache-2.0 for dual-licensed `self_cell`. |
+| Cosmic Text + Swash | `no_std` + `alloc` with `no_std,swash`. Application supplies font bytes and a locale. Host discovery, fontconfig and memory-mapped fonts are default/std features and were disabled. For comparison, older Cosmic Text 0.14.2 failed the freestanding render build with missing `Box` imports. | Core MIT/Apache. Selected graph passes. The locked renderer enables a host-side derive that depends on `unicode-ident` and mandates Unicode-3.0, which is now on the allowlist. Select Apache-2.0 for dual-licensed `self_cell`. |
 | Taffy | `no_std` + `alloc` with `alloc,flexbox,taffy_tree`. No host calls in the selected layout path. | MIT, selected graph passes, including Zlib for `slotmap`. |
 | AccessKit | Core `no_std` + `alloc` with default features disabled. The sample measures building a tree update. Desktop adapters, OS accessibility IPC and serialization are outside the build. | MIT/Apache core and Chromium BSD portions. Selected graph passes. |
 
-No required GPL, LGPL or MPL license appeared in the measured graphs.
-`self_cell` advertises GPL as an alternative to Apache-2.0, documented in
-[THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES.md). The strict allowlist and
-resolved versions are in the spike directory. Repository CI accepts Zlib for
-`slotmap` and already has a Unicode-3.0 exception for `unicode-ident`. The
-spike uses its stricter adoption check separately. The baseline bitmap asset
-and external fixture fonts use SIL OFL 1.1, separately from the Rust
-dependency licenses.
+The four locked graphs pass the spike's license check. No required GPL,
+LGPL or MPL license appeared. Unicode-3.0 is an OSI-approved permissive
+license and is allowed by both the repository and spike policies. See
+[THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES.md) for the Unicode and
+dual-license details. The baseline bitmap asset and external fixture
+fonts use SIL OFL 1.1, separately from the Rust dependency licenses.
 
 ## Golden and reproduction
 
@@ -84,7 +92,6 @@ sha256sum /tmp/gui-components-golden.ppm
 The PPM SHA-256 is
 `94278103f35c509bb8842972c0499431c13a4a2fc012e5efe3628ffba7b73bab`.
 Use any available CPU in place of CPU 0. ImageMagick 6 uses `convert`.
-The strict license check is expected to fail for the text feature.
 
 Fixture inputs from Debian `fonts-noto-core` 20201225-2 and
 `fonts-noto-color-emoji` 2.051-0+deb13u1:

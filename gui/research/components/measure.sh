@@ -21,4 +21,6 @@ for variant in baseline raster text layout accessibility all; do
     else
         "$binary"
     fi
+    printf "%s page " "$variant"
+    "$binary" --page
 done

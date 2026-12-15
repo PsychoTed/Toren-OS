@@ -64,9 +64,11 @@ Its lockfile records archive SHA-256 checksums and the full dependency graph.
 | [AccessKit](https://crates.io/crates/accesskit/0.21.1) | 0.21.1 | MIT OR Apache-2.0, with [Chromium BSD terms](https://github.com/AccessKit/accesskit/blob/0b6901a8c8e6fb1cb5a2dc7c19dc7bee1cc5ad09/LICENSE.chromium) | Core accessibility tree schema |
 
 The text experiment selects Apache-2.0 for `self_cell` 1.3.0, which also
-offers GPL-2.0-only as a separate license option. Its build dependency
-`unicode-ident` 1.0.27 additionally requires Unicode-3.0, outside the spike's
-adoption allowlist. The text feature is research-only. No GPL, LGPL, or MPL
+offers GPL-2.0-only as a separate license option. The host build dependency
+`unicode-ident` 1.0.27 declares `(MIT OR Apache-2.0) AND Unicode-3.0`.
+[Unicode-3.0](https://opensource.org/license/unicode-license-v3) is an
+OSI-approved, MIT-like permissive license for Unicode data and software.
+It is allowed in the repository and spike policies. No GPL, LGPL, or MPL
 license is needed for the measured build.
 
 The text fixture loads external Noto Sans, Noto Sans Arabic and Noto Color
