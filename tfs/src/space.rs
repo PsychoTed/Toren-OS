@@ -300,6 +300,26 @@ impl Allocator {
         self.free.values().copied().max().unwrap_or(0)
     }
 
+    /// Whether the free extents have `n` separate places of `len` contiguous blocks
+    /// (`l / len` in an extent of length `l`). Allocations take blocks from the start of an
+    /// extent, so each allocation of at most `len` blocks uses up at most one place: `n`
+    /// allocations of up to `len` blocks then all find an extent, as long as nothing else is
+    /// allocated in between. Walks the free extents only until enough are found (on a pool that
+    /// is not nearly full, the first one).
+    pub fn has_places(&self, n: u64, len: u64) -> bool {
+        if n == 0 || len == 0 {
+            return true;
+        }
+        let mut places = 0u64;
+        for &l in self.free.values() {
+            places += l / len;
+            if places >= n {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Lediga områden i ordning (för tester och diagnostik).
     pub fn free_extents(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.free.iter().map(|(&s, &l)| (s, l))
