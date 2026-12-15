@@ -100,7 +100,11 @@ impl<T> Buffers<T> {
     }
 
     pub fn disconnect(&mut self, client: u64) {
-        self.retain(|entry| entry.client != client);
+        self.retain_client(client, |_| false);
+    }
+
+    pub fn retain_client(&mut self, client: u64, keep: impl Fn(&T) -> bool) {
+        self.retain(|entry| entry.client != client || keep(&entry.value));
     }
 
     fn retain(&mut self, keep: impl Fn(&Entry<T>) -> bool) {

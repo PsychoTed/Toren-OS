@@ -7,7 +7,7 @@ pub mod control;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 7 * 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,6 +140,7 @@ pub enum Rejection {
     PixelTransportUnavailable = 4,
     BufferBudget = 5,
     UnknownBuffer = 6,
+    ResizeDeferred = 7,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -480,6 +481,7 @@ impl CompositorMessage {
                     4 => Rejection::PixelTransportUnavailable,
                     5 => Rejection::BufferBudget,
                     6 => Rejection::UnknownBuffer,
+                    7 => Rejection::ResizeDeferred,
                     _ => return Err(DecodeError::Value),
                 };
                 (g, CompositorEvent::Rejected(reason))

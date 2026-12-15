@@ -49,7 +49,7 @@ proptest! {
             CompositorEvent::ClientBudgetAvailable, CompositorEvent::BufferRegistered { buffer },
             CompositorEvent::Rejected(Rejection::Malformed), CompositorEvent::Rejected(Rejection::Session),
             CompositorEvent::Rejected(Rejection::BufferBudget), CompositorEvent::Rejected(Rejection::UnknownBuffer),
-            CompositorEvent::Rejected(Rejection::NoEvent), CompositorEvent::Rejected(Rejection::PixelTransportUnavailable),
+            CompositorEvent::Rejected(Rejection::NoEvent), CompositorEvent::Rejected(Rejection::ResizeDeferred), CompositorEvent::Rejected(Rejection::PixelTransportUnavailable),
         ] {
             let message = CompositorMessage { generation, event };
             let mut bytes = [0; MAX_ENCODED];
@@ -107,7 +107,7 @@ fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
 }
 
 #[test]
-fn output_enumeration_requires_protocol_version_five() {
+fn output_enumeration_requires_protocol_version_six() {
     let request = ClientMessage {
         generation: 1,
         event: ClientEvent::GetOutput { index: 0 },
@@ -121,8 +121,8 @@ fn output_enumeration_requires_protocol_version_five() {
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = request.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &5u16.to_le_bytes());
-    for old in [2u16, 3, 4] {
+    assert_eq!(&bytes[6..8], &6u16.to_le_bytes());
+    for old in [2u16, 3, 4, 5] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             ClientMessage::decode(&bytes[..len]),
@@ -130,8 +130,8 @@ fn output_enumeration_requires_protocol_version_five() {
         );
     }
     let len = reply.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &5u16.to_le_bytes());
-    for old in [2u16, 3, 4] {
+    assert_eq!(&bytes[6..8], &6u16.to_le_bytes());
+    for old in [2u16, 3, 4, 5] {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             CompositorMessage::decode(&bytes[..len]),

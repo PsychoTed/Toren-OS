@@ -19,6 +19,8 @@ mod buffers;
 mod close;
 #[cfg(any(target_os = "none", test))]
 mod compositor;
+#[cfg(any(target_os = "none", test))]
+mod resize;
 
 #[cfg(any(target_os = "none", test))]
 mod connections;
@@ -38,14 +40,14 @@ mod target {
     };
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
-    use super::pixels::{BYTES, DAMAGE, Pixels};
+    use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::sak::KeyEvent;
     use core::cell::Cell;
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
         debug_write, input_bind, input_read, rights, startup::Startup,
     };
-    use toren_gui_proto::{ClientMessage, MAX_ENCODED, Output};
+    use toren_gui_proto::{ClientMessage, Damage, MAX_ENCODED, Output, WindowState};
 
     libtoren::entry!(run);
 
@@ -98,6 +100,8 @@ mod target {
         // access to the private staging buffer.
         let snapshot = &raw mut SNAPSHOT;
         let windows = &raw mut WINDOWS;
+        // SAFETY: This sole entry invocation owns all cached window pixels.
+        let windows = unsafe { &mut *windows };
         let snapshot = unsafe { &mut *snapshot };
         #[cfg(feature = "test-budget")]
         if let Some(display) = &display {
@@ -109,7 +113,7 @@ mod target {
         let mut pixels = NativePixels {
             displays: display.as_slice(),
             snapshot,
-            windows: unsafe { &mut *windows },
+            windows,
             visible: [WindowView::Normal; 8],
         };
         serve(&mut connections, input, &mut pixels)
@@ -142,7 +146,7 @@ mod target {
         // lifetime of the process. Keep it off the four-page user stack.
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
-        let mut close_serial = 0u64;
+        let mut window_serial = 0u64;
         let mut selected = 0;
         let mut storage = [0; MAX_ENCODED];
         let mut keyboard = Keyboard::default();
@@ -197,11 +201,11 @@ mod target {
                     // requests, including frame submissions, in this pass.
                     let mut shown = pixels.visible;
                     let more = drain_input(handle, &mut keyboard, displays, &trusted, |key| {
-                        close_key(
+                        window_key(
                             slots,
                             compositor,
                             &mut selected,
-                            &mut close_serial,
+                            &mut window_serial,
                             key,
                             &mut shown,
                         )
@@ -294,7 +298,7 @@ mod target {
             },
             || {
                 if fits {
-                    compositor.delivered(&mut connection.client, reply)?;
+                    compositor.delivered(&mut connection.client, reply, pixels)?;
                 }
                 Ok(())
             },
@@ -357,7 +361,7 @@ mod target {
         )
     }
 
-    fn close_key(
+    fn window_key(
         slots: &mut [Option<Connection>],
         compositor: &mut Compositor<OwnedHandle>,
         selected: &mut usize,
@@ -367,22 +371,27 @@ mod target {
     ) -> Result<(), Error> {
         const NEXT_WINDOW: u16 = 0x43; // F9
         const REQUEST_CLOSE: u16 = 0x44; // F10
+        const REQUEST_RESIZE: u16 = 0x42; // F8
         const WAIT: u16 = 0x11; // W
         const CLOSE_ANYWAY: u16 = 0x2e; // C
         if !key.pressed {
             return Ok(());
         }
-        if let Some(connection) = slots.iter_mut().flatten().find(|c| c.client.prompt()) {
-            if shown[connection.client.id() as usize] != WindowView::Prompt {
+        if matches!(key.scancode, WAIT | CLOSE_ANYWAY) {
+            let Some(connection) = slots
+                .get_mut(*selected)
+                .and_then(Option::as_mut)
+                .filter(|c| c.client.prompt())
+            else {
                 return Ok(());
-            }
-            match key.scancode {
-                WAIT => {
-                    shown[connection.client.id() as usize] = WindowView::Normal;
+            };
+            if shown[*selected] == WindowView::Prompt {
+                shown[*selected] = WindowView::Normal;
+                if key.scancode == WAIT {
                     connection.client.wait_close();
+                } else {
+                    compositor.confirm_close(&mut connection.client);
                 }
-                CLOSE_ANYWAY => compositor.confirm_close(&mut connection.client),
-                _ => {}
             }
             return Ok(());
         }
@@ -394,11 +403,25 @@ mod target {
             return Ok(());
         };
         *selected = index;
-        if key.scancode == REQUEST_CLOSE
-            && let Some(connection) = &mut slots[index]
+        if let Some(connection) = &mut slots[index]
+            && matches!(key.scancode, REQUEST_CLOSE | REQUEST_RESIZE)
         {
             *serial = serial.checked_add(1).ok_or(Error::InvalidArgument)?;
-            connection.client.request_close(*serial, clock_get()?);
+            if key.scancode == REQUEST_CLOSE {
+                connection.client.request_close(*serial, clock_get()?);
+            } else if !connection.client.prompt() {
+                let current = connection.client.geometry();
+                let area = if current.area == DAMAGE {
+                    Damage {
+                        width: 160,
+                        height: 64,
+                        ..DAMAGE
+                    }
+                } else {
+                    DAMAGE
+                };
+                compositor.configure(&mut connection.client, *serial, area, WindowState::Normal);
+            }
         }
         Ok(())
     }
@@ -462,7 +485,7 @@ mod target {
             self.displays.get(index).map(Display::output)
         }
 
-        fn validate(&self, memory: &OwnedHandle) -> Result<bool, Error> {
+        fn validate(&self, memory: &OwnedHandle, area: Damage) -> Result<bool, Error> {
             let handle = memory.handle();
             let Ok(info) = handle.info() else {
                 return Ok(false);
@@ -470,7 +493,7 @@ mod target {
             if info.kind != 3 || info.rights != rights::READ | rights::MAP {
                 return Ok(false);
             }
-            let Ok(pixels) = map_read_only(handle) else {
+            let Ok(pixels) = map_read_only(handle, byte_length(area)) else {
                 return Ok(false);
             };
             pixels.close()?;
@@ -479,38 +502,56 @@ mod target {
 
         fn copy_and_check(
             &mut self,
-            client: u64,
             memory: &OwnedHandle,
             frame: u64,
+            area: Damage,
         ) -> Result<CopyResult, Error> {
-            let pixels = match map_read_only(memory.handle()) {
+            let length = byte_length(area);
+            let pixels = match map_read_only(memory.handle(), length) {
                 Ok(pixels) => pixels,
                 Err(Error::CapRevoked | Error::InvalidHandle) => return Ok(CopyResult::Revoked),
                 Err(_) => return Ok(CopyResult::Unavailable),
             };
-            let valid = pixels.copy_and_check(frame, self.snapshot);
+            let valid = pixels.copy_and_check(frame, &mut self.snapshot[..length]);
             pixels.close()?;
-            if !valid {
-                return Ok(CopyResult::InvalidPixels);
-            }
-            if let Some(display) = self.displays.first() {
-                let slot = client as usize;
-                if self.visible[slot] == WindowView::Prompt {
-                    Ok(CopyResult::Copied)
-                } else {
-                    self.windows[slot].copy_from_slice(self.snapshot);
-                    display.present(slot, self.snapshot)?;
-                    Ok(CopyResult::Presented(clock_get()?))
-                }
+            Ok(if valid {
+                CopyResult::Copied
             } else {
-                Ok(CopyResult::Copied)
+                CopyResult::InvalidPixels
+            })
+        }
+
+        fn present(&mut self, client: u64, area: Damage) -> Result<Option<u64>, Error> {
+            let Some(display) = self.displays.first() else {
+                return Ok(None);
+            };
+            let slot = client as usize;
+            if self.visible[slot] == WindowView::Prompt {
+                return Ok(None);
             }
+            let row_bytes = area.width as usize * 4;
+            let window = &mut self.windows[slot];
+            for (y, dest) in window.as_chunks_mut::<ROW>().0.iter_mut().enumerate() {
+                if y < area.height as usize {
+                    let start = y * row_bytes;
+                    dest[..row_bytes].copy_from_slice(&self.snapshot[start..start + row_bytes]);
+                    dest[row_bytes..].fill(0);
+                } else {
+                    dest.fill(0);
+                }
+            }
+            display.present(slot, window)?;
+            Ok(Some(clock_get()?))
         }
     }
 
-    fn map_read_only(handle: Handle) -> Result<Pixels, Error> {
+    fn byte_length(area: Damage) -> usize {
+        area.width as usize * area.height as usize * 4
+    }
+
+    fn map_read_only(handle: Handle, length: usize) -> Result<Pixels, Error> {
         // SAFETY: The static single-threaded server uses the fixed arena for
         // one mapping at a time and closes it before accepting another.
-        unsafe { Pixels::map(handle, false) }
+        unsafe { Pixels::map_length(handle, false, length) }
     }
 }

@@ -28,6 +28,14 @@ mod target {
                 check(Endpoint(handle), session.is_some())
             })
             .and_then(|()| {
+                #[cfg(feature = "test-resize")]
+                if let Some(handle) = session
+                    && crate::FIRST_FRAME == 1
+                {
+                    check_resize(Endpoint(handle))?;
+                    return wait_idle();
+                }
+
                 if cfg!(feature = "test-budget") && session.is_some() {
                     return wait_idle();
                 }
@@ -73,6 +81,117 @@ mod target {
                 1
             }
         }
+    }
+
+    #[cfg(feature = "test-resize")]
+    fn check_resize(endpoint: Endpoint) -> Result<(), &'static str> {
+        let _ = debug_write("gui-control: idle\n");
+        let idle = Notification::create().map_err(|_| "resize timer")?;
+        let pause = |duration| {
+            let deadline = clock_get().map_err(|_| "resize clock")? + duration;
+            match Notification(idle.handle()).wait(Deadline::At(deadline)) {
+                Err(Error::TimedOut) => Ok(()),
+                _ => Err("resize timer wake"),
+            }
+        };
+        let mut configure = None;
+        for _ in 0..40 {
+            match request(endpoint, ClientEvent::NextEvent)? {
+                event @ CompositorEvent::Configure {
+                    width: 160,
+                    height: 64,
+                    serial,
+                    ..
+                } if serial != 0 => {
+                    configure = Some(event);
+                    break;
+                }
+                CompositorEvent::Rejected(Rejection::NoEvent) => pause(100_000_000)?,
+                _ => return Err("unexpected resize event"),
+            }
+        }
+        let Some(
+            event @ CompositorEvent::Configure {
+                width,
+                height,
+                serial,
+                ..
+            },
+        ) = configure
+        else {
+            return Err("no resize configure");
+        };
+        let _ = debug_write("gui-control: resize pending\n");
+        let wait_for_retry = || {
+            for _ in 0..40 {
+                match request(endpoint, ClientEvent::NextEvent)? {
+                    reply if reply == event => return Ok(()),
+                    CompositorEvent::CloseRequested { .. }
+                    | CompositorEvent::Rejected(Rejection::NoEvent) => pause(100_000_000)?,
+                    _ => return Err("resize configure retry changed"),
+                }
+            }
+            Err("resize configure retry missing")
+        };
+        pause(1_250_000_000)?;
+        wait_for_retry()?;
+        let length = (width * height * 4) as usize;
+        let memory = mem_create((length as u64).div_ceil(4096)).map_err(|_| "resize memory")?;
+        // SAFETY: The previous client mapping was closed by check().
+        let mut pixels = unsafe { Pixels::map_length(memory.handle(), true, length) }
+            .map_err(|_| "map resize memory")?;
+        pixels.fill(7).map_err(|_| "paint resized frame")?;
+        let register = || {
+            let readable = memory
+                .handle()
+                .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)
+                .map_err(|_| "derive resize buffer")?;
+            let registration = ClientMessage {
+                generation: 0,
+                event: ClientEvent::RegisterBuffer { buffer: 8 },
+            };
+            exchange(
+                endpoint,
+                |out| registration.write_registration(out, readable.handle()),
+                "register resize",
+            )
+        };
+        let mut reply = register()?;
+        if reply == CompositorEvent::Rejected(Rejection::BufferBudget) {
+            // The fixed-budget fixture has both old slots in use. Wait
+            // past their retention period before trying the registration again.
+            pause(1_000_000_000)?;
+            reply = register()?;
+        }
+        if reply != (CompositorEvent::BufferRegistered { buffer: 8 }) {
+            return Err("resize registration rejected");
+        }
+        let submit = ClientEvent::Submit {
+            frame: 7,
+            buffer: 8,
+            configure_serial: serial,
+            damage: toren_gui_proto::Damage {
+                width,
+                height,
+                ..DAMAGE
+            },
+        };
+        let mut reply = request(endpoint, submit)?;
+        for _ in 0..4 {
+            if reply != CompositorEvent::Rejected(Rejection::ResizeDeferred) {
+                break;
+            }
+            let _ = debug_write("gui-control: resize deferred\n");
+            wait_for_retry()?;
+            reply = request(endpoint, submit)?;
+        }
+        if reply != (CompositorEvent::Released { frame: 7 }) {
+            return Err("resize submit rejected");
+        }
+        check_outcome(endpoint, 7, true)?;
+        pixels.close().map_err(|_| "unmap resize pixels")?;
+        let _ = debug_write("gui-control: resized\n");
+        Ok(())
     }
 
     fn wait_for_reconnect(recovery: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {

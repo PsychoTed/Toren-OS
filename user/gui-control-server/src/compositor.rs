@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::{buffers::Buffers, close::Close};
+use super::{
+    buffers::Buffers,
+    close::Close,
+    resize::{Geometry, Resize},
+};
 use libtoren::Error;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, Rejection,
+    WindowState,
     control::{Request, Session},
 };
 
@@ -12,6 +17,7 @@ pub struct Client {
     session: Session,
     follow_up: FollowUp,
     close: Close,
+    resize: Resize,
 }
 
 impl Client {
@@ -21,6 +27,7 @@ impl Client {
             session: Session::new(generation, width, height)?,
             follow_up: FollowUp::Idle,
             close: Close::default(),
+            resize: Resize::new(width, height),
         })
     }
     pub fn id(&self) -> u64 {
@@ -32,11 +39,20 @@ impl Client {
         }
     }
     pub fn deadline(&self) -> Option<u64> {
-        self.close.deadline()
+        self.close
+            .deadline()
+            .into_iter()
+            .chain(self.resize.deadline())
+            .min()
     }
     pub fn expire(&mut self, now: u64) {
         self.close.expire(now);
+        self.resize.expire(now);
     }
+    pub fn geometry(&self) -> Geometry {
+        self.resize.active
+    }
+
     pub fn prompt(&self) -> bool {
         self.close.prompt()
     }
@@ -55,29 +71,39 @@ pub struct Reply<T> {
     pub empty: bool,
     close_answer: Option<CloseDecision>,
     client_id: u64,
-    registration: Option<(u64, T)>,
+    registration: Option<(u64, Registered<T>)>,
     used: Option<u64>,
-    presented: Option<u64>,
+    staged: Option<Damage>,
+    resized: Option<Geometry>,
+    state_only: bool,
     now: u64,
+}
+
+struct Registered<T> {
+    memory: T,
+    epoch: u64,
 }
 
 pub trait PixelTransport<T> {
     fn output(&self, index: usize) -> Option<Output>;
-    fn validate(&self, memory: &T) -> Result<bool, Error>;
-    fn copy_and_check(&mut self, client: u64, memory: &T, frame: u64) -> Result<CopyResult, Error>;
+    fn validate(&self, memory: &T, area: Damage) -> Result<bool, Error>;
+    /// Stage a validated frame privately. The server handles a single reply
+    /// at a time and calls present only after delivering that reply.
+    fn copy_and_check(&mut self, memory: &T, frame: u64, area: Damage)
+    -> Result<CopyResult, Error>;
+    fn present(&mut self, client: u64, area: Damage) -> Result<Option<u64>, Error>;
 }
 
 #[cfg_attr(test, allow(dead_code))]
 pub enum CopyResult {
     Copied,
-    Presented(u64),
     Revoked,
     InvalidPixels,
     Unavailable,
 }
 
 pub struct Compositor<T> {
-    buffers: Buffers<T>,
+    buffers: Buffers<Registered<T>>,
     damage: Damage,
 }
 
@@ -87,6 +113,30 @@ impl<T> Compositor<T> {
             buffers: Buffers::new(),
             damage,
         }
+    }
+
+    pub fn configure(
+        &mut self,
+        client: &mut Client,
+        serial: u64,
+        area: Damage,
+        state: WindowState,
+    ) -> bool {
+        if !client.session.ready()
+            || client.closed()
+            || serial == 0
+            || area.x != 0
+            || area.y != 0
+            || area.width == 0
+            || area.height == 0
+            || area.width > self.damage.width
+            || area.height > self.damage.height
+        {
+            return false;
+        }
+        client.resize.configure(serial, area, state);
+        self.retire_old_buffers(client);
+        true
     }
 
     pub fn prepare(
@@ -106,7 +156,9 @@ impl<T> Compositor<T> {
                 .response(CompositorEvent::Rejected(Rejection::Malformed)),
             registration: None,
             used: None,
-            presented: None,
+            staged: None,
+            resized: None,
+            state_only: false,
             now,
         };
         reply.message = match client.session.route(request) {
@@ -115,6 +167,7 @@ impl<T> Compositor<T> {
                 client
                     .close
                     .event()
+                    .or_else(|| client.resize.event())
                     .unwrap_or_else(|| client.follow_up.event()),
             ),
             Request::CloseAnswer { serial, decision } => {
@@ -133,7 +186,7 @@ impl<T> Compositor<T> {
             }
             Request::Submit {
                 configure_serial, ..
-            } if configure_serial != 0 => {
+            } if configure_serial != 0 && client.resize.ack(configure_serial).is_none() => {
                 reply.empty = true;
                 reply.message
             }
@@ -146,10 +199,17 @@ impl<T> Compositor<T> {
             }),
             Request::RegisterBuffer { buffer } => {
                 if let Some(memory) = donated {
+                    let geometry = client.resize.registration();
                     let event = match self.buffers.check_capacity(client.id, buffer, now) {
                         Err(reason) => CompositorEvent::Rejected(reason),
-                        Ok(()) if transport.validate(&memory)? => {
-                            reply.registration = Some((buffer, memory));
+                        Ok(()) if transport.validate(&memory, geometry.area)? => {
+                            reply.registration = Some((
+                                buffer,
+                                Registered {
+                                    memory,
+                                    epoch: geometry.epoch,
+                                },
+                            ));
                             CompositorEvent::BufferRegistered { buffer }
                         }
                         Ok(()) => CompositorEvent::Rejected(Rejection::Malformed),
@@ -163,20 +223,34 @@ impl<T> Compositor<T> {
                 frame,
                 buffer,
                 damage,
-                ..
+                configure_serial,
             } => {
-                let event = if damage.width == 0 || damage.height == 0 {
+                let ack = client.resize.ack(configure_serial);
+                let geometry = ack.unwrap_or(client.geometry());
+                let state_only =
+                    damage.is_empty() && ack.is_some() && geometry.area == client.geometry().area;
+                let deferred = !state_only && ack.is_some() && client.prompt();
+                let registration = self
+                    .buffers
+                    .get(client.id, buffer)
+                    .filter(|entry| entry.epoch == geometry.epoch);
+                let event = if !state_only && damage != geometry.area {
                     CompositorEvent::Rejected(Rejection::Malformed)
-                } else if client.follow_up != FollowUp::Idle {
+                } else if !state_only && !deferred && client.follow_up != FollowUp::Idle {
                     CompositorEvent::Rejected(Rejection::Session)
-                } else if damage != self.damage {
-                    CompositorEvent::Rejected(Rejection::Malformed)
-                } else if let Some(memory) = self.buffers.get(client.id, buffer) {
-                    match transport.copy_and_check(client.id, memory, frame)? {
-                        result @ (CopyResult::Copied | CopyResult::Presented(_)) => {
-                            if let CopyResult::Presented(time) = result {
-                                reply.presented = Some(time);
-                            }
+                } else if deferred && registration.is_some() {
+                    CompositorEvent::Rejected(Rejection::ResizeDeferred)
+                } else if let Some(registration) = registration {
+                    let copied = if state_only {
+                        CopyResult::Copied
+                    } else {
+                        transport.copy_and_check(&registration.memory, frame, geometry.area)?
+                    };
+                    match copied {
+                        CopyResult::Copied => {
+                            reply.staged = (!state_only).then_some(geometry.area);
+                            reply.state_only = state_only;
+                            reply.resized = ack;
                             reply.used = Some(buffer);
                             CompositorEvent::Released { frame }
                         }
@@ -200,12 +274,17 @@ impl<T> Compositor<T> {
         Ok(reply)
     }
 
-    pub fn delivered(&mut self, client: &mut Client, reply: Reply<T>) -> Result<(), Error> {
+    pub fn delivered(
+        &mut self,
+        client: &mut Client,
+        reply: Reply<T>,
+        transport: &mut impl PixelTransport<T>,
+    ) -> Result<(), Error> {
         if client.id != reply.client_id {
             return Err(Error::InvalidArgument);
         }
         if let Some(decision) = reply.close_answer {
-            client.close.answer(decision);
+            client.close.answer(decision, reply.now);
             if client.closed() {
                 self.remove_surface(client);
             }
@@ -222,11 +301,28 @@ impl<T> Compositor<T> {
         if let Some(id) = reply.used {
             self.buffers.refresh(client.id, id, reply.now);
         }
+        let presented = match reply.staged {
+            Some(area) => transport.present(client.id, area)?,
+            None => None,
+        };
+        if let Some(geometry) = reply.resized {
+            client.resize.commit(geometry);
+            self.retire_old_buffers(client);
+        }
+        client.resize.delivered(reply.message.event, reply.now);
         client.session.delivered(reply.message);
-        client
-            .follow_up
-            .delivered(reply.message.event, reply.presented);
+        if !reply.state_only {
+            client.follow_up.delivered(reply.message.event, presented);
+        }
         Ok(())
+    }
+
+    /// Submissions finish copying and unmapping before reply delivery.
+    /// The displayed frame lives in private memory, so neither it nor a
+    /// queued frame outcome needs a retired registration.
+    fn retire_old_buffers(&mut self, client: &Client) {
+        self.buffers
+            .retain_client(client.id, |entry| client.resize.keeps_epoch(entry.epoch));
     }
 
     pub fn confirm_close(&mut self, client: &mut Client) {
@@ -238,6 +334,7 @@ impl<T> Compositor<T> {
     fn remove_surface(&mut self, client: &mut Client) {
         self.buffers.disconnect(client.id);
         client.follow_up = FollowUp::Idle;
+        client.resize.cancel();
     }
 
     pub fn disconnect(&mut self, client: Client) {
@@ -305,27 +402,36 @@ mod tests {
         Unavailable,
     }
 
-    struct HostPixels(Cell<Option<u8>>, [Output; 2]);
+    struct HostPixels(Cell<Option<u8>>, [Output; 2], Option<u8>);
 
     impl PixelTransport<Buffer> for HostPixels {
         fn output(&self, index: usize) -> Option<Output> {
             self.1.get(index).copied()
         }
 
-        fn validate(&self, memory: &Buffer) -> Result<bool, Error> {
+        fn validate(&self, memory: &Buffer, _: Damage) -> Result<bool, Error> {
             Ok(!matches!(memory, Buffer::Invalid))
         }
 
-        fn copy_and_check(&mut self, _: u64, memory: &Buffer, _: u64) -> Result<CopyResult, Error> {
+        fn copy_and_check(
+            &mut self,
+            memory: &Buffer,
+            _: u64,
+            _: Damage,
+        ) -> Result<CopyResult, Error> {
             Ok(match memory {
                 Buffer::Valid(pixel) => {
-                    self.0.set(Some(*pixel));
+                    self.2 = Some(*pixel);
                     CopyResult::Copied
                 }
                 Buffer::Revoked => CopyResult::Revoked,
                 Buffer::Invalid => CopyResult::InvalidPixels,
                 Buffer::Unavailable => CopyResult::Unavailable,
             })
+        }
+        fn present(&mut self, _: u64, _: Damage) -> Result<Option<u64>, Error> {
+            self.0.set(self.2.take());
+            Ok(None)
         }
     }
 
@@ -356,6 +462,7 @@ mod tests {
                             height: 720,
                         },
                     ],
+                    None,
                 ),
             }
         }
@@ -368,7 +475,9 @@ mod tests {
         ) -> CompositorEvent {
             let reply = self.prepare(client, event, cap);
             let event = reply.message.event;
-            self.compositor.delivered(client, reply).unwrap();
+            self.compositor
+                .delivered(client, reply, &mut self.transport)
+                .unwrap();
             event
         }
 
@@ -437,7 +546,9 @@ mod tests {
                 None,
             );
             assert!(reply.empty);
-            host.compositor.delivered(&mut client, reply).unwrap();
+            host.compositor
+                .delivered(&mut client, reply, &mut host.transport)
+                .unwrap();
         }
         let zero_serial = ClientEvent::Submit {
             frame: 2,
@@ -484,7 +595,9 @@ mod tests {
                 None,
             );
             assert!(reply.empty);
-            host.compositor.delivered(&mut client, reply).unwrap();
+            host.compositor
+                .delivered(&mut client, reply, &mut host.transport)
+                .unwrap();
             assert_eq!(client.close.accepts(1), serial != 1);
         }
         client.request_close(3, 22);
@@ -516,7 +629,7 @@ mod tests {
         client.request_close(2, 2);
         assert!(client.prompt() && !client.closed());
         host.call(&mut client, pending, None);
-        assert!(!client.prompt() && !client.closed());
+        assert!(client.prompt() && !client.closed());
         client.request_close(3, 3);
         host.compositor.confirm_close(&mut client);
         assert!(client.closed());
@@ -561,6 +674,291 @@ mod tests {
             CompositorEvent::SurfaceClosed
         );
         assert!(client.closed());
+    }
+
+    #[test]
+    fn active_prompt_survives_app_answers_and_rapid_keep_open_escalates() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        client.request_close(11, 0);
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        host.call(
+            &mut client,
+            ClientEvent::CloseAnswer {
+                serial: 11,
+                decision: CloseDecision::KeepOpen,
+            },
+            None,
+        );
+        client.request_close(12, 4_999_999_999);
+        assert!(client.prompt());
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        for decision in [CloseDecision::Pending, CloseDecision::KeepOpen] {
+            host.call(
+                &mut client,
+                ClientEvent::CloseAnswer {
+                    serial: 12,
+                    decision,
+                },
+                None,
+            );
+            assert!(client.prompt());
+            assert!(client.close.accepts(12));
+        }
+        client.wait_close();
+        host.call(
+            &mut client,
+            ClientEvent::CloseAnswer {
+                serial: 12,
+                decision: CloseDecision::KeepOpen,
+            },
+            None,
+        );
+        client.request_close(13, 5_000_000_000);
+        assert!(!client.prompt());
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::CloseRequested { serial: 13 }
+        );
+    }
+
+    #[test]
+    fn resize_retries_without_prompt_and_promotes_only_the_delivered_frame() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        host.call(&mut client, REGISTER, Some(Buffer::Valid(11)));
+        host.call(&mut client, SUBMIT, None);
+        for _ in 0..2 {
+            host.call(&mut client, ClientEvent::NextEvent, None);
+        }
+        let smaller = Damage {
+            width: 160,
+            height: 64,
+            ..DAMAGE
+        };
+        assert!(
+            host.compositor
+                .configure(&mut client, 5, smaller, WindowState::Normal)
+        );
+        let submit = |buffer, configure_serial| ClientEvent::Submit {
+            frame: 2,
+            buffer,
+            configure_serial,
+            damage: smaller,
+        };
+        assert!(host.prepare(&client, submit(1, 5), None).empty);
+        let configuration = CompositorEvent::Configure {
+            width: 160,
+            height: 64,
+            serial: 5,
+            state: WindowState::Normal,
+        };
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            configuration
+        );
+        let deadline = client.deadline().unwrap();
+        client.expire(deadline);
+        assert!(!client.prompt());
+        assert_eq!(client.deadline(), None);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            configuration
+        );
+        assert_eq!(
+            host.call(&mut client, submit(1, 5), None),
+            CompositorEvent::Rejected(Rejection::UnknownBuffer)
+        );
+        host.call(
+            &mut client,
+            ClientEvent::RegisterBuffer { buffer: 2 },
+            Some(Buffer::Valid(20)),
+        );
+        let _undelivered = host.prepare(&client, submit(2, 5), None);
+        assert_eq!(client.geometry().area, DAMAGE);
+        assert_eq!(host.transport.0.get(), Some(11));
+        assert_eq!(
+            host.call(&mut client, submit(2, 5), None),
+            CompositorEvent::Released { frame: 2 }
+        );
+        assert_eq!(client.geometry().area, smaller);
+        assert_eq!(host.transport.0.get(), Some(20));
+        assert!(host.prepare(&client, submit(2, 5), None).empty);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::Discarded { frame: 2 }
+        );
+    }
+
+    #[test]
+    fn resize_ack_defers_without_reading_or_consuming_frame_during_close_prompt() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        host.call(&mut client, REGISTER, Some(Buffer::Valid(11)));
+        host.call(&mut client, SUBMIT, None);
+        let smaller = Damage {
+            width: 160,
+            height: 64,
+            ..DAMAGE
+        };
+        assert!(
+            host.compositor
+                .configure(&mut client, 5, smaller, WindowState::Normal)
+        );
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        host.call(
+            &mut client,
+            ClientEvent::RegisterBuffer { buffer: 2 },
+            Some(Buffer::Valid(20)),
+        );
+        client.request_close(6, 1);
+        client.request_close(7, 2);
+        let deadline = client.deadline().unwrap();
+        let submit = |buffer, configure_serial| ClientEvent::Submit {
+            frame: 2,
+            buffer,
+            configure_serial,
+            damage: smaller,
+        };
+        assert!(host.prepare(&client, submit(2, 4), None).empty);
+        assert_eq!(
+            host.call(&mut client, submit(1, 5), None),
+            CompositorEvent::Rejected(Rejection::UnknownBuffer)
+        );
+        assert_eq!(
+            host.call(&mut client, submit(2, 5), None),
+            CompositorEvent::Rejected(Rejection::ResizeDeferred)
+        );
+        assert!(client.prompt());
+        assert_eq!(client.deadline(), Some(deadline));
+        assert_eq!(client.geometry().area, DAMAGE);
+        assert_eq!(host.transport.0.get(), Some(11));
+        assert_eq!(host.transport.2, None);
+        assert!(host.compositor.buffers.get(0, 2).is_some());
+
+        client.wait_close();
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::CloseRequested { serial: 6 }
+        );
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::Discarded { frame: 1 }
+        );
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::DrawNext
+        );
+        assert_eq!(
+            host.call(&mut client, submit(2, 5), None),
+            CompositorEvent::Released { frame: 2 }
+        );
+        assert_eq!(client.geometry().area, smaller);
+        assert_eq!(host.transport.0.get(), Some(20));
+    }
+
+    #[test]
+    fn obsolete_epochs_release_budget_without_evicting_active_or_other_client_buffers() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        let mut neighbor = ready(&mut host, 1);
+        host.call(&mut client, REGISTER, Some(Buffer::Valid(11)));
+        host.call(&mut neighbor, REGISTER, Some(Buffer::Valid(12)));
+        let smaller = Damage {
+            width: 160,
+            height: 64,
+            ..DAMAGE
+        };
+        let smallest = Damage {
+            width: 144,
+            height: 60,
+            ..DAMAGE
+        };
+        let register = |buffer| ClientEvent::RegisterBuffer { buffer };
+
+        assert!(
+            host.compositor
+                .configure(&mut client, 5, smaller, WindowState::Normal)
+        );
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        host.call(&mut client, register(2), Some(Buffer::Valid(20)));
+        assert_eq!(
+            host.call(&mut client, register(3), Some(Buffer::Valid(30))),
+            CompositorEvent::Rejected(Rejection::BufferBudget)
+        );
+
+        assert!(
+            host.compositor
+                .configure(&mut client, 6, smallest, WindowState::Normal)
+        );
+        assert!(host.compositor.buffers.get(0, 2).is_none());
+        assert!(host.compositor.buffers.get(0, 1).is_some());
+        assert!(host.compositor.buffers.get(1, 1).is_some());
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        assert_eq!(
+            host.call(&mut client, register(3), Some(Buffer::Valid(30))),
+            CompositorEvent::BufferRegistered { buffer: 3 }
+        );
+
+        let submit = ClientEvent::Submit {
+            frame: 3,
+            buffer: 3,
+            configure_serial: 6,
+            damage: smallest,
+        };
+        let _undelivered = host.prepare(&client, submit, None);
+        assert!(host.compositor.buffers.get(0, 1).is_some());
+        assert_eq!(
+            host.call(&mut client, submit, None),
+            CompositorEvent::Released { frame: 3 }
+        );
+        assert!(host.compositor.buffers.get(0, 1).is_none());
+        assert!(host.compositor.buffers.get(0, 3).is_some());
+        assert!(host.compositor.buffers.get(1, 1).is_some());
+        assert_eq!(
+            host.call(&mut client, register(1), Some(Buffer::Valid(31))),
+            CompositorEvent::BufferRegistered { buffer: 1 }
+        );
+    }
+
+    #[test]
+    fn state_only_ack_keeps_pixels_and_ignores_superseded_empty_ack() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        host.call(&mut client, REGISTER, Some(Buffer::Revoked));
+        assert!(
+            host.compositor
+                .configure(&mut client, 5, DAMAGE, WindowState::Maximized)
+        );
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        assert!(
+            host.compositor
+                .configure(&mut client, 6, DAMAGE, WindowState::Tiled)
+        );
+        host.call(&mut client, ClientEvent::NextEvent, None);
+        let ack = |configure_serial| ClientEvent::Submit {
+            frame: 2,
+            buffer: 1,
+            configure_serial,
+            damage: Damage {
+                width: 0,
+                height: 0,
+                ..DAMAGE
+            },
+        };
+        assert!(host.prepare(&client, ack(5), None).empty);
+        assert_eq!(client.geometry().state, WindowState::Normal);
+        assert_eq!(
+            host.call(&mut client, ack(6), None),
+            CompositorEvent::Released { frame: 2 }
+        );
+        assert_eq!(client.geometry().state, WindowState::Tiled);
+        assert!(host.compositor.buffers.get(0, 1).is_some());
+        assert_eq!(host.transport.0.get(), None);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::NextEvent, None),
+            CompositorEvent::Rejected(Rejection::NoEvent)
+        );
     }
 
     #[test]
@@ -635,7 +1033,8 @@ mod tests {
         }
         let wrong_endpoint = host.prepare(&first, REGISTER, Some(Buffer::Valid(10)));
         assert_eq!(
-            host.compositor.delivered(&mut second, wrong_endpoint),
+            host.compositor
+                .delivered(&mut second, wrong_endpoint, &mut host.transport),
             Err(Error::InvalidArgument)
         );
         assert_eq!(

@@ -53,6 +53,8 @@ jobs:
           make iso
           python3 user/check-gui-control.py build/toren-x86_64.iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close
+          make iso USER_FEATURES=gui-control-client/test-resize
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-resize
           make iso USER_FEATURES=gui-control-server/test-trace
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-trace
           make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget
