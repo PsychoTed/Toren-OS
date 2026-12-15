@@ -50,3 +50,26 @@ patch and rerun the Intel and AMD guest tests when updating this dependency.
 | `src/vmx/vcpu.rs` | Refresh the VMCS host CR0 and CR4 fields before every VMX entry (DOS-062). |
 | `src/vmx/vcpu.rs`, `src/runtime.rs` | Refresh VMCS host controls before pending-event injection. Expose a feature-gated HOST_CR4 readback for the extended guest test (DOS-063). |
 | `src/host.rs`, `src/vmx/vcpu.rs`, `src/svm/vcpu.rs` | Require a host protection check after VM exit and before restoring interrupts or dispatching the exit (DOS-054). |
+
+## GUI component research spike
+
+The standalone `gui/research/components` crate measures these dependencies.
+Its lockfile records archive SHA-256 checksums and the full dependency graph.
+
+| Component | Version | License used or evaluated | Spike role |
+| --- | --- | --- | --- |
+| [tiny-skia](https://crates.io/crates/tiny-skia/0.11.4) and tiny-skia-path | 0.11.4 | BSD-3-Clause | CPU rasterization |
+| [Cosmic Text](https://crates.io/crates/cosmic-text/0.19.0) and [Swash](https://crates.io/crates/swash/0.2.9) | 0.19.0, 0.2.9 | MIT OR Apache-2.0 | Text shaping and glyph rendering |
+| [Taffy](https://crates.io/crates/taffy/0.9.2) | 0.9.2 | MIT | Flex layout |
+| [AccessKit](https://crates.io/crates/accesskit/0.21.1) | 0.21.1 | MIT OR Apache-2.0, with [Chromium BSD terms](https://github.com/AccessKit/accesskit/blob/0b6901a8c8e6fb1cb5a2dc7c19dc7bee1cc5ad09/LICENSE.chromium) | Core accessibility tree schema |
+
+The text experiment selects Apache-2.0 for `self_cell` 1.3.0, which also
+offers GPL-2.0-only as a separate license option. Its build dependency
+`unicode-ident` 1.0.27 additionally requires Unicode-3.0, outside the spike's
+adoption allowlist. The text feature is research-only. No GPL, LGPL, or MPL
+license is needed for the measured build.
+
+The text fixture loads external Noto Sans, Noto Sans Arabic and Noto Color
+Emoji fonts under SIL OFL 1.1. The checked-in golden is a rendered image.
+Font files are supplied locally for reproduction. See the
+[component report](docs/research/gui-components.md) for exact fixture hashes.
