@@ -50,7 +50,9 @@ clock, font file reads and image output.
 No required GPL, LGPL or MPL license appeared in the measured graphs.
 `self_cell` advertises GPL as an alternative to Apache-2.0, documented in
 [THIRD_PARTY_NOTICES](../../THIRD_PARTY_NOTICES.md). The strict allowlist and
-resolved versions are in the spike directory. The baseline bitmap asset
+resolved versions are in the spike directory. Repository CI accepts Zlib for
+`slotmap` and already has a Unicode-3.0 exception for `unicode-ident`. The
+spike uses its stricter adoption check separately. The baseline bitmap asset
 and external fixture fonts use SIL OFL 1.1, separately from the Rust
 dependency licenses.
 

@@ -13,6 +13,11 @@ allow = ["OFL-1.1"]
 name = "sdl2-sys"
 allow = ["Zlib"]
 
+# The standalone GUI component spike uses this Zlib-licensed crate.
+[[licenses.exceptions]]
+name = "slotmap"
+allow = ["Zlib"]
+
 # Fuzz-only dependencies carry additional permissive licenses.
 [[licenses.exceptions]]
 name = "libfuzzer-sys"
