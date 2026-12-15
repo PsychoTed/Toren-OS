@@ -6,6 +6,10 @@ use libtoren::Error;
 const INPUT_BATCH: usize = 32;
 
 const KIND_KEY: u8 = 1;
+#[cfg(feature = "test-trace")]
+const KIND_MOVE: u8 = 2;
+#[cfg(feature = "test-trace")]
+const KIND_BUTTON: u8 = 3;
 const KIND_OVERFLOW: u8 = 4;
 const KEY_RELEASED: i32 = 0;
 const KEY_PRESSED: i32 = 1;
@@ -121,6 +125,16 @@ pub fn drain_batch(
         return Ok(false);
     }
     for event in events.get(..count).ok_or(Error::InvalidArgument)? {
+        #[cfg(feature = "test-trace")]
+        match event[0] {
+            KIND_MOVE => {
+                let _ = libtoren::debug_write("gui-control-server: pointer motion\n");
+            }
+            KIND_BUTTON => {
+                let _ = libtoren::debug_write("gui-control-server: pointer button\n");
+            }
+            _ => {}
+        }
         let update = keyboard.update(event);
         if matches!(update, Update::SecureAttention(_)) {
             // Release keys already delivered to the client before switching
