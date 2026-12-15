@@ -14,6 +14,8 @@ mod keys;
 #[cfg(any(test, target_os = "none"))]
 mod layout;
 #[cfg(any(test, target_os = "none"))]
+mod pointer;
+#[cfg(any(test, target_os = "none"))]
 mod ports;
 
 #[cfg(target_os = "none")]
@@ -23,6 +25,7 @@ mod target {
     use crate::layout::{
         COMMAND_ENTRIES, Cursor, EVENT_ENTRIES, scratchpad_chunk, scratchpad_count, slots_for_dma,
     };
+    use crate::pointer::Pointer;
     use crate::ports::{
         Action, CONNECTED, MAX_PORTS, PORT_POWER, PORT_POWER_CONTROL, PortState, Protocol,
         drain_status, power_write, protocols,
@@ -245,7 +248,7 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| probe(device, start.args(), start.capability("keyboard")))
+            .and_then(|device| probe(device, start.args(), start.capability("input-source")))
         {
             Ok(()) => {
                 let _ = debug_write("xhci-driver: command completion via MSI OK\n");
@@ -266,7 +269,7 @@ mod target {
         // reports into the kernel's keyboard input (default boot).
         let persistent = match (args, keyboard) {
             ("keyboard", Some(keys)) => Some(keys),
-            ("keyboard", None) => return Err("keyboard mode needs the keyboard capability"),
+            ("keyboard", None) => return Err("keyboard mode needs the input-source capability"),
             _ => None,
         };
         if libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8 != 0x0c0330 {
@@ -545,6 +548,17 @@ mod target {
                 ));
                 false
             }
+        }
+    }
+
+    fn push_pointer(source: Handle, dx: i32, dy: i32, wheel: i32, changed: u8, down: u8) {
+        if (dx, dy, wheel, changed) == (0, 0, 0, 0) {
+            return;
+        }
+        if let Err(error) = libtoren::pointer_push(source, dx, dy, wheel, changed, down) {
+            report(format_args!(
+                "xhci-driver: pointer input refused: {error:?}\n"
+            ));
         }
     }
 
@@ -952,6 +966,7 @@ mod target {
             let mut key_seen = false;
             let mut isolation_verified = false;
             let mut keyboards: [Keyboard; endpoint0::MAX_SLOTS] = Default::default();
+            let mut pointer = Pointer::<{ endpoint0::MAX_SLOTS }>::default();
             let mut backlog = Backlog::default();
             let mut backlog_retry = None;
             // Ports already enumerated (or tried) while their device stays.
@@ -1026,6 +1041,10 @@ mod target {
                     );
                     for (index, keyboard) in keyboards.iter_mut().enumerate() {
                         let live = slots[index].as_ref().is_some_and(|slot| !slot.retiring());
+                        if !live && pointer.holding(index) {
+                            let (changed, down) = pointer.set(index, None);
+                            push_pointer(persistent.keys, 0, 0, 0, changed, down);
+                        }
                         if !live {
                             if keyboard.holding() && !backlog.add(keyboard.release_all().as_slice())
                             {
@@ -1107,6 +1126,19 @@ mod target {
                                         .then(|| now.saturating_add(KEY_RETRY_NS));
                                 }
                             }
+                        }
+                        if let Some((mouse, wheel)) = slot.take_mouse_report()
+                            && let Some(persistent) = &persistent
+                        {
+                            let (changed, down) = pointer.set(index, Some(mouse.buttons));
+                            push_pointer(
+                                persistent.keys,
+                                i32::from(mouse.x),
+                                i32::from(mouse.y),
+                                i32::from(wheel),
+                                changed,
+                                down,
+                            );
                         }
                         match result {
                             Ok(true) if keyboard => {

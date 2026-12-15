@@ -126,6 +126,8 @@ pub(super) struct ActiveSlot {
     disable_timeouts: u8,
     /// The newest valid keyboard report, for the persistent driver.
     keyboard_report: Option<hid::KeyboardReport>,
+    /// The newest mouse report and its wheel byte (0 without one).
+    mouse_report: Option<(hid::MouseReport, i8)>,
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +611,7 @@ impl Endpoint0 {
             retiring_requested: false,
             disable_timeouts: 0,
             keyboard_report: None,
+            mouse_report: None,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Configured::Active(active));
@@ -1003,8 +1006,11 @@ impl ActiveSlot {
                 report.map(|report| report.modifiers != 0 || report.keys != [0; 6])
             }
             (1, 3..) => {
-                let [buttons, x, y, _] = dma_read(buffer).to_le_bytes();
+                let [buttons, x, y, wheel] = dma_read(buffer).to_le_bytes();
                 let report = hid::mouse_report([buttons, x, y]);
+                // Boot mice may append a wheel byte (as Linux usbmouse reads).
+                let wheel = if length >= 4 { wheel as i8 } else { 0 };
+                self.mouse_report = Some((report, wheel));
                 Some(report.buttons != 0 || report.x != 0 || report.y != 0)
             }
             _ => None,
@@ -1054,6 +1060,10 @@ impl ActiveSlot {
 
     pub(super) fn take_keyboard_report(&mut self) -> Option<hid::KeyboardReport> {
         self.keyboard_report.take()
+    }
+
+    pub(super) fn take_mouse_report(&mut self) -> Option<(hid::MouseReport, i8)> {
+        self.mouse_report.take()
     }
 
     pub(super) fn queue_retirement(&mut self) {

@@ -192,7 +192,8 @@ run_case() {
         # No PS/2 at all: every key must come through the USB driver.
         devices=(-device pcie-root-port,id=pci-test-port
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
-            -device usb-kbd,bus=xhci.0,port=1,id=usbkbd)
+            -device usb-kbd,bus=xhci.0,port=1,id=usbkbd
+            -device usb-mouse,bus=xhci.0,port=2)
     elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-device-legacy ]]; then
@@ -287,9 +288,10 @@ run_case() {
     if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then
         if [[ "$input_rc" != 0 ]] ||
             ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: usb_pointer pass x=[1-9][0-9]* y=[1-9][0-9]* pressed=true released=true[[:space:]]*$' "$OUT/$name.log" ||
             ! grep -aqF 'xhci-driver: keyboard input active' "$OUT/$name.log" ||
             ! grep -aqE '^xhci-driver: root port [0-9]+ connected usb_major=2 speed_id=[0-9]+ \(hotplug\)' "$OUT/$name.log"; then
-            verdict="FAIL (USB keyboard did not reach the console across replug)"
+            verdict="FAIL (USB keyboard or mouse input did not arrive)"
         fi
     fi
     if [[ "$name" = usb-keyboard-boot && "$verdict" = OK ]]; then

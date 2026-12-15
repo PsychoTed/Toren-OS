@@ -89,7 +89,7 @@ pub fn keyboard_report(bytes: [u8; 8]) -> Option<KeyboardReport> {
     (!keys.iter().any(|key| (1..=3).contains(key))).then_some(KeyboardReport { modifiers, keys })
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MouseReport {
     pub buttons: u8,
     pub x: i8,

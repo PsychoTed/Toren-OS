@@ -33,6 +33,8 @@ pub const EXTENDED: u16 = 0x100;
 /// Move codes and button codes.
 pub const AXIS_X: u16 = 0;
 pub const AXIS_Y: u16 = 1;
+/// Scroll wheel: positive = away from the user (up), as in HID.
+pub const AXIS_WHEEL: u16 = 2;
 pub const BUTTON_LEFT: u16 = 0;
 pub const BUTTON_RIGHT: u16 = 1;
 pub const BUTTON_MIDDLE: u16 = 2;
@@ -213,6 +215,34 @@ impl InputQueue {
         }
     }
 
+    /// Pointer input from a mouse driver in user space (`pointer_push`):
+    /// motion (x right, y down), wheel, then the buttons in `changed`
+    /// (bits 0-2: left, right, middle) with their new state in `down`.
+    pub fn feed_pointer(&self, dx: i32, dy: i32, wheel: i32, changed: u8, down: u8) {
+        let raise = {
+            let mut q = self.inner.lock();
+            if !q.active {
+                return;
+            }
+            let now = crate::time::uptime_ms();
+            let mut raise = None;
+            for (code, value) in [(AXIS_X, dx), (AXIS_Y, dy), (AXIS_WHEEL, wheel)] {
+                if value != 0 {
+                    raise = q.push(Event { kind: KIND_MOVE, code, value, time_ms: now }).or(raise);
+                }
+            }
+            for (bit, code) in [(1u8, BUTTON_LEFT), (2, BUTTON_RIGHT), (4, BUTTON_MIDDLE)] {
+                if changed & bit != 0 {
+                    raise = q.push(Event { kind: KIND_BUTTON, code, value: i32::from(down & bit != 0), time_ms: now }).or(raise);
+                }
+            }
+            raise
+        };
+        if let Some((n, bits)) = raise {
+            n.raise(bits);
+        }
+    }
+
     /// A PS/2 mouse packet byte (3-byte packets: buttons and signs, dx, dy).
     pub fn feed_mouse(&self, byte: u8) {
         let raise = {
@@ -300,19 +330,20 @@ pub const PUSH_MAX: usize = 32;
 const PUSHED_KEYS: usize = 256;
 
 /// The right to add keys to the console and the screen owner's input, as a
-/// keyboard does (`input_push`, syscall 32). The kernel gives it only to
-/// the keyboard drivers it starts itself (the USB host driver at boot); it
-/// carries no right to read input.
-pub struct KeySource {
+/// keyboard does (`input_push`, syscall 32), and pointer motion and buttons,
+/// as a mouse does (`pointer_push`, 33). The kernel gives it only to the
+/// input drivers it starts itself (the USB host driver at boot); it carries
+/// no right to read input.
+pub struct InputSource {
     /// For `cap list`.
     pub id: u64,
 }
 
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
-impl KeySource {
-    pub fn create() -> Option<TryArc<KeySource>> {
-        TryArc::new(KeySource { id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed) }).ok()
+impl InputSource {
+    pub fn create() -> Option<TryArc<InputSource>> {
+        TryArc::new(InputSource { id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed) }).ok()
     }
 }
 
@@ -498,6 +529,14 @@ pub fn test_input() -> bool {
             && ev(&out, 0) == (KIND_KEY, 0x1E, 1)
             && ev(&out, 1) == (KIND_KEY, 0x4D | EXTENDED, 0)
             && ev(&out, 2) == (KIND_KEY, 0x4D | EXTENDED, 1));
+        q.feed_pointer(-3, 2, 1, 0b101, 0b001);
+        let got = q.read(&mut out);
+        check("pointer", got == 5
+            && ev(&out, 0) == (KIND_MOVE, AXIS_X, -3)
+            && ev(&out, 1) == (KIND_MOVE, AXIS_Y, 2)
+            && ev(&out, 2) == (KIND_MOVE, AXIS_WHEEL, 1)
+            && ev(&out, 3) == (KIND_BUTTON, BUTTON_LEFT, 1)
+            && ev(&out, 4) == (KIND_BUTTON, BUTTON_MIDDLE, 0));
         check("entries", valid_key_entry(0x1E) && valid_key_entry(0x1CD)
             && !valid_key_entry(0) && !valid_key_entry(KEY_RELEASE) && !valid_key_entry(0x200));
     }
