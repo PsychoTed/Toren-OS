@@ -69,6 +69,7 @@ high-memory              uefi max     2 high_memory     selftest
 pci-ecam                 uefi max     1 boot            release
 pci-device               uefi max     2 pci_device      selftest
 pci-device-dmar          uefi max     2 pci_device      selftest
+pci-device-legacy        uefi max     2 pci_device_legacy selftest
 xhci-driver              uefi max     2 xhci_driver     selftest
 xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
@@ -188,6 +189,10 @@ run_case() {
             -device usb-kbd,bus=xhci.0)
     elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
+    elif [[ "$name" = pci-device-legacy ]]; then
+        devices=(-device pcie-root-port,id=pci-test-port
+            -device pcie-pci-bridge,bus=pci-test-port,id=legacy-pci
+            -device nec-usb-xhci,bus=legacy-pci,msi=on)
     elif [[ "$name" = pci-device* ]]; then
         # Older QEMU exposes the MSI option on the NEC model only.
         devices=(-device pcie-root-port,id=pci-test-port
@@ -338,6 +343,10 @@ run_case() {
         if [ "$name" = pci-ecam ] &&
             ! grep -aqE '^PCI: ECAM functions=[1-9][0-9]* xhci=[1-9][0-9]* complete=true[[:space:]]*$' "$OUT/$name.log"; then
             verdict="FAIL (PCI ECAM did not enumerate the xHCI device)"
+        fi
+        if [ "$name" = pci-device-legacy ] &&
+            ! grep -aqF 'PCIe capability absent; no No Snoop control' "$OUT/$name.log"; then
+            verdict="FAIL (conventional PCI xHCI activation not observed)"
         fi
         if [ "$name" = pci-device-dmar ] &&
             ! grep -aqF '"iommu_present":true' "$OUT/$name.log"; then

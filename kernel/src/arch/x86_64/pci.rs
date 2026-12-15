@@ -121,6 +121,7 @@ pub struct Function {
     bars: [Option<MemoryBar>; 6],
     rom: Option<MemoryBar>,
     inventory_complete: bool,
+    logged_no_pcie: bool,
     inventory_error: Option<ProbeError>,
     quarantine: Option<Quarantine>,
     assigned: bool,
@@ -238,12 +239,25 @@ fn conventional_capability(
     header: u8,
     id: u8,
 ) -> Result<Option<usize>, ()> {
+    let mut found = None;
+    walk_capabilities(read, header, |offset, capability| {
+        if capability == id && found.replace(offset).is_some() { return Err(()); }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+fn walk_capabilities(
+    read: &mut impl FnMut(usize) -> u32,
+    header: u8,
+    mut visit: impl FnMut(usize, u8) -> Result<(), ()>,
+) -> Result<(), ()> {
     let command_status = read(4);
     if command_status == u32::MAX {
         return Err(());
     }
     if command_status & (1 << 20) == 0 {
-        return Ok(None);
+        return Ok(());
     }
     if header & 0x7f > 1 {
         return Err(());
@@ -254,7 +268,6 @@ fn conventional_capability(
         return Err(());
     }
     let mut visited = 0u64;
-    let mut found = None;
     while offset != 0 {
         if !(0x40..=0xfc).contains(&offset) {
             return Err(());
@@ -268,12 +281,10 @@ fn conventional_capability(
         if capability == u32::MAX {
             return Err(());
         }
-        if capability as u8 == id && found.replace(offset).is_some() {
-            return Err(());
-        }
+        visit(offset, capability as u8)?;
         offset = ((capability >> 8) & 0xfc) as usize;
     }
-    Ok(found)
+    Ok(())
 }
 
 fn msix_ranges(
@@ -388,6 +399,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     bars: [None; 6],
                     rom: None,
                     inventory_complete: false,
+                    logged_no_pcie: false,
                     inventory_error: None,
                     quarantine: None,
                     assigned: false,
@@ -718,22 +730,60 @@ fn probe_layout(class: u32, header: u8) -> Option<(usize, usize)> {
 /// reservations and PCI bridge forwarding are checked independently.
 fn no_programmed_bars(header: u8, mut read: impl FnMut(usize) -> u32) -> bool {
     let Some((slots, rom)) = bar_layout(header) else { return false };
-    (0..slots).all(|slot| read(0x10 + 4 * slot) == 0) && read(rom) & 1 == 0
+    let mut slot = 0;
+    while slot < slots {
+        let low = read(0x10 + 4 * slot);
+        slot += 1;
+        if low & 1 != 0 {
+            if low != 1 { return false; }
+            continue;
+        }
+        if low & !15 != 0 { return false; }
+        match low & 6 {
+            0 => {}
+            4 if slot < slots => {
+                if read(0x10 + 4 * slot) != 0 { return false; }
+                slot += 1;
+            }
+            _ => return false,
+        }
+    }
+    read(rom) & 1 == 0
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BootBarPlan {
+    Empty,
+    Size { slots: usize, rom_offset: usize },
+    ReadOnly(ProbeError),
+}
+
+fn boot_bar_plan(class: u32, header: u8, read: impl FnMut(usize) -> u32) -> BootBarPlan {
+    if no_programmed_bars(header, read) {
+        BootBarPlan::Empty
+    } else if let Some((slots, rom_offset)) = probe_layout(class, header) {
+        BootBarPlan::Size { slots, rom_offset }
+    } else if matches!(class >> 8, HOST_BRIDGE | ISA_BRIDGE) {
+        BootBarPlan::ReadOnly(ProbeError::BridgeRequiresContinuousDecode)
+    } else {
+        BootBarPlan::ReadOnly(ProbeError::UnsizedHeader(header))
+    }
 }
 
 fn probe_boot_resources(function: &mut Function) -> Result<(), ClaimError> {
     let header = (read_ecam(function.config, 0x0c) >> 16) as u8;
-    if no_programmed_bars(header, |offset| read_ecam(function.config, offset as u64)) {
-        function.inventory_complete = true;
-        return Ok(());
-    }
-    let Some((slots, rom_offset)) = probe_layout(function.class, header) else {
-        function.inventory_error = Some(if matches!(function.class >> 8, HOST_BRIDGE | ISA_BRIDGE) {
-            ProbeError::BridgeRequiresContinuousDecode
-        } else {
-            ProbeError::UnsizedHeader(header)
-        });
-        return Ok(());
+    let (slots, rom_offset) = match boot_bar_plan(function.class, header, |offset| {
+        read_ecam(function.config, offset as u64)
+    }) {
+        BootBarPlan::Empty => {
+            function.inventory_complete = true;
+            return Ok(());
+        }
+        BootBarPlan::ReadOnly(error) => {
+            function.inventory_error = Some(error);
+            return Ok(());
+        }
+        BootBarPlan::Size { slots, rom_offset } => (slots, rom_offset),
     };
     let bar = |slot, write| {
         let offset = if slot == 6 { rom_offset } else { 0x10 + 4 * slot };
@@ -965,10 +1015,10 @@ enum BusMasterError {
 }
 
 fn arm_bus_master(
-    command: u16, control: u16, has_backing: bool, write: impl FnOnce(u16) -> u16,
+    command: u16, control: Option<u16>, has_backing: bool, write: impl FnOnce(u16) -> u16,
 ) -> Result<(), BusMasterError> {
     if command == u16::MAX || command & COMMAND_MEMORY == 0
-        || !has_backing || !no_snoop_disabled(control)
+        || !has_backing || control.is_some_and(|control| !no_snoop_disabled(control))
     {
         return Err(BusMasterError::Preconditions);
     }
@@ -1224,6 +1274,7 @@ impl Device {
     pub(crate) fn enable_bus_master(&self, pid: u64) -> Result<(), crate::cap::CapError> {
         use crate::cap::CapError;
         let mut unverified_write = false;
+        let mut log_no_pcie = None;
         let result = with_pci_alias(self.config, AliasAccess::Immediate, || {
             // Alias lock precedes FUNCTIONS, matching the BAR mapping path.
             // Retirement cannot take the root between the check and the write.
@@ -1237,10 +1288,14 @@ impl Device {
             }
             let address = (function.segment, function.bus, function.device, function.function);
             let reg = pcie_device_control(|reg| read_ecam(self.config, reg as u64))
-                .map_err(|_| CapError::Denied)?.ok_or(CapError::Denied)?;
+                .map_err(|_| CapError::Denied)?;
+            if reg.is_none() && !function.logged_no_pcie {
+                function.logged_no_pcie = true;
+                log_no_pcie = Some(address);
+            }
             let result = arm_bus_master(
                 probe_command(None),
-                probe_config_halfword(reg, None),
+                reg.map(|reg| probe_config_halfword(reg, None)),
                 super::pci_dma::needs_reset(address),
                 |command| probe_command(Some(command)),
             );
@@ -1254,6 +1309,11 @@ impl Device {
             ClaimError::ProbeMapping => CapError::NoMemory,
             _ => CapError::Denied,
         })?;
+        if let Some((segment, bus, device, function)) = log_no_pcie {
+            crate::println!(
+                "PCI: {segment:04x}:{bus:02x}:{device:02x}.{function} PCIe capability absent; no No Snoop control"
+            );
+        }
         if unverified_write {
             // A write with uncertain readback must take the retirement path.
             // That path disables mastering or quarantines the function.
@@ -1691,11 +1751,11 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             let address = (function.segment, function.bus, function.device, function.function);
             let reset_needed = super::pci_dma::needs_reset(address);
             match drain_status(function.config) {
-                Ok(Some((reg, pending))) if pending || reset_needed => {
+                Ok(status) if status.is_some_and(|(_, pending)| pending) || reset_needed => {
                     // Retirement can start in a fault handler. Sleep in a
                     // kernel thread and keep the root through reset and reuse.
                     if crate::sched::spawn("pci-drain", move || {
-                        let quarantine = if pending {
+                        let quarantine = if let Some((reg, true)) = status {
                             wait_for_drain(
                                 || read_drain_status(function.config, reg),
                                 crate::sched::sleep_ms,
@@ -1704,7 +1764,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             None
                         };
                         let quarantine = if quarantine.is_none() && reset_needed {
-                            match reset_xhci_dma(&function, reg) {
+                            match reset_xhci_dma(&function, status.map(|(reg, _)| reg)) {
                                 Ok(reset) => {
                                     super::pci_dma::reclaim(reset);
                                     None
@@ -1719,9 +1779,6 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                         return true;
                     }
                     Some(log_drain_error(&function, format_args!("could not start worker")))
-                }
-                Ok(None) if reset_needed => {
-                    Some(log_drain_error(&function, format_args!("PCIe transaction status unavailable")))
                 }
                 Ok(_) => None,
                 Err(error) => Some(log_drain_error(&function, format_args!("{:?}", error))),
@@ -1756,26 +1813,44 @@ impl VerifiedDirectDmaReset {
     }
 }
 
-fn reset_xhci_dma(function: &Function, status_reg: usize) -> Result<VerifiedDirectDmaReset, ()> {
+fn reset_xhci_dma(function: &Function, status_reg: Option<usize>) -> Result<VerifiedDirectDmaReset, ()> {
     // The DMA backing registry only owns direct physical allocations.
     // Toren does not install DMA translations. Firmware table presence
     // does not imply that these allocations have Toren-managed mappings.
-    let idle = || {
-        read_ecam(function.config, 4) as u16 & COMMAND_MASTER == 0
-            && transactions_pending(read_drain_status(function.config, status_reg)) == Ok(false)
-    };
-    if !idle() {
-        return Err(());
-    }
     let alias = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
-    xhci_registers(function, alias, XhciWrite::NoReadBack, |size, access| {
-        super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
-    }).map_err(|_| ())?;
-    if !idle() {
-        return Err(());
-    }
+    verify_dma_reset(
+        status_reg,
+        || read_ecam(function.config, 4) as u16,
+        |reg| read_drain_status(function.config, reg),
+        || {
+            #[cfg(feature = "selftest")]
+            if RESET_FAIL_FIXTURE.compare_exchange(
+                function.config, 0, Ordering::AcqRel, Ordering::Acquire,
+            ).is_ok() {
+                return Err(());
+            }
+            xhci_registers(function, alias, XhciWrite::NoReadBack, |size, access| {
+                super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
+            }).map_err(|_| ())
+        },
+    )?;
 
     Ok(VerifiedDirectDmaReset((function.segment, function.bus, function.device, function.function)))
+}
+
+fn verify_dma_reset(
+    status_reg: Option<usize>,
+    mut read_command: impl FnMut() -> u16,
+    mut read_status: impl FnMut(usize) -> u32,
+    reset: impl FnOnce() -> Result<(), ()>,
+) -> Result<(), ()> {
+    let mut idle = || {
+        read_command() & COMMAND_MASTER == 0
+            && status_reg.is_none_or(|reg| transactions_pending(read_status(reg)) == Ok(false))
+    };
+    if !idle() { return Err(()); }
+    reset()?;
+    idle().then_some(()).ok_or(())
 }
 
 fn read_drain_status(config: u64, reg: usize) -> u32 {
@@ -2381,7 +2456,13 @@ fn test_bridge_windows() -> bool {
             0x10 | 0x14 | 0x38 => 0,
             _ => panic!("read-only inventory touched a bridge routing register"),
         })
-        && !no_programmed_bars(0, |offset| u32::from(offset == 0x14))
+        && no_programmed_bars(0, |offset| match offset {
+            0x10 => 4, 0x18 => 0xc, 0x20 => 1, _ => 0,
+        })
+        && !no_programmed_bars(0, |offset| match offset { 0x10 => 4, 0x14 => 1, _ => 0 })
+        && !no_programmed_bars(0, |offset| if offset == 0x24 { 4 } else { 0 })
+        && boot_bar_plan(0x060100, 0, |offset| if offset == 0x10 { 0x8000_0000 } else { 0 })
+            == BootBarPlan::ReadOnly(ProbeError::BridgeRequiresContinuousDecode)
         && !no_programmed_bars(0, |offset| u32::from(offset == 0x30))
         && !no_programmed_bars(2, |_| 0)
         && !no_programmed_bars(0, |_| u32::MAX)
@@ -2630,17 +2711,39 @@ fn test_msi_preconditions() -> bool {
 #[cfg(feature = "selftest")]
 fn test_activation_failures() -> bool {
     let command = COMMAND_MEMORY | 1;
-    let preconditions = arm_bus_master(command, ENABLE_NO_SNOOP, true, |_| {
+    let preconditions = arm_bus_master(command, Some(ENABLE_NO_SNOOP), true, |_| {
         panic!("No Snoop must prevent the Command write")
     });
-    let missing_bit = arm_bus_master(command, 0, true, |value| {
+    let missing_bit = arm_bus_master(command, Some(0), true, |value| {
         assert_eq!(value, command | COMMAND_MASTER);
         command
     });
-    let unavailable = arm_bus_master(command, 0, true, |_| u16::MAX);
-    preconditions == Err(BusMasterError::Preconditions)
+    let unavailable = arm_bus_master(command, Some(0), true, |_| u16::MAX);
+    let without_pcie = pcie_device_control(|_| 0).ok() == Some(None)
+        && arm_bus_master(command, None, true, |value| value).is_ok();
+    let malformed = pcie_device_control(|reg| if reg == 4 { 1 << 20 } else { 0 }).is_err();
+    without_pcie && malformed && preconditions == Err(BusMasterError::Preconditions)
         && missing_bit == Err(BusMasterError::Readback)
         && unavailable == Err(BusMasterError::Readback)
+}
+
+#[cfg(feature = "selftest")]
+fn test_reset_without_pcie_status() -> bool {
+    use core::cell::Cell;
+    let calls = Cell::new(0);
+    let no_read = |_| panic!("a device without PCIe must not read a TP register");
+    let success = verify_dma_reset(None, || COMMAND_MEMORY, no_read, || {
+        calls.set(calls.get() + 1);
+        Ok(())
+    });
+    let failure = verify_dma_reset(None, || COMMAND_MEMORY, no_read, || {
+        calls.set(calls.get() + 1);
+        Err(())
+    });
+    let still_master = verify_dma_reset(None, || COMMAND_MASTER, no_read, || {
+        panic!("reset issued with bus mastering enabled")
+    });
+    success == Ok(()) && failure == Err(()) && still_master == Err(()) && calls.get() == 2
 }
 
 #[cfg(feature = "selftest")]
@@ -2785,6 +2888,7 @@ pub fn test_scan() -> bool {
         && test_usb_port_return_deadline()
         && test_no_snoop()
         && test_activation_failures()
+        && test_reset_without_pcie_status()
         && test_msi_preconditions()
         && super::pci_irq::test_interrupt_budget()
         && test_alias_deadlines()
@@ -2818,12 +2922,33 @@ fn test_mmio_ecam_guard() -> bool {
 pub fn boot_keyboard_probe() -> bool {
     use crate::{process::ExitStatus, programs};
 
-    let address = FUNCTIONS.lock().iter().find(|f| f.class == XHCI_CLASS)
-        .map(|f| (f.segment, f.bus, f.device, f.function));
-    let Some(address) = address else {
+    let first = FUNCTIONS.lock().iter().find(|f| f.class == XHCI_CLASS).copied();
+    let Some(first) = first else {
         crate::println!("USB probe: no xHCI controller found");
         return false;
     };
+    let mut index = 0;
+    loop {
+        let entry = FUNCTIONS.lock().get(index).copied();
+        let Some(function) = entry else { break };
+        index += 1;
+        if function.class != XHCI_CLASS { continue; }
+        crate::println!("USB probe: xHCI {:04x}:{:02x}:{:02x}.{} id={:04x}:{:04x} PCI capabilities",
+            function.segment, function.bus, function.device, function.function, function.vendor, function.product);
+        let mut read = |reg| read_ecam(function.config, reg as u64);
+        let header = (read(0x0c) >> 16) as u8;
+        let mut any = false;
+        if walk_capabilities(&mut read, header, |offset, id| {
+            any = true;
+            crate::println!("USB probe: PCI cap offset={offset:#04x} id={id:#04x}");
+            Ok(())
+        }).is_err() {
+            crate::println!("USB probe: PCI capability list malformed");
+        } else if !any {
+            crate::println!("USB probe: PCI capability list empty");
+        }
+    }
+    let address = (first.segment, first.bus, first.device, first.function);
     let Some(programs::Target::Module(module)) = programs::find_any("xhci-driver") else {
         crate::println!("USB probe: xhci-driver module missing");
         return false;
@@ -2886,6 +3011,54 @@ pub fn test_xhci_driver(wrap: bool) -> bool {
         && super::pci_irq::test_route(function.config).is_none();
     crate::println!("TEST: xhci_driver completed={} retired={} clean={}", completed, retired, clean);
     completed && retired && clean
+}
+
+#[cfg(feature = "selftest")]
+static RESET_FAIL_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "selftest")]
+fn test_legacy_reset_failure(function: Function) -> bool {
+    use crate::mm::frame::{PageState, page_state};
+    use super::pci_dma::{allocate, orphan_pages, publish};
+
+    let address = (function.segment, function.bus, function.device, function.function);
+    let Ok((device, _, root)) = assign(address) else { return false };
+    let charge = alloc::sync::Arc::new(AtomicU64::new(0));
+    let before = orphan_pages();
+    let Some(phys) = allocate(address, 0, false, &charge, 1).and_then(|id| publish(&id)) else {
+        cancel_assignment(&device, root);
+        return false;
+    };
+    RESET_FAIL_FIXTURE.store(function.config, Ordering::Release);
+    cancel_assignment(&device, root);
+    drop(device);
+
+    let deadline = crate::sched::deadline_after_ms(3_000);
+    let quarantined = loop {
+        let entry = FUNCTIONS.lock().iter().find(|f| f.config == function.config).copied();
+        if let Some(entry) = entry && !entry.assigned {
+            break entry.quarantine == Some(Quarantine::DmaRetained);
+        }
+        if crate::time::ticks() >= deadline { break false; }
+        crate::sched::sleep_ms(1);
+    };
+    let reset_attempted = RESET_FAIL_FIXTURE.swap(0, Ordering::AcqRel) == 0;
+    let pinned = page_state(phys) == PageState::Allocated && orphan_pages() == before + 1
+        && charge.load(Ordering::Acquire) == 0;
+    crate::println!("TEST: pci_legacy_reset_failure attempted={reset_attempted} quarantined={quarantined} pinned={pinned}");
+    reset_attempted && quarantined && pinned
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_legacy_dma() -> bool {
+    use crate::programs::{self, Target};
+
+    let function = FUNCTIONS.lock().iter().find(|f| f.class == XHCI_CLASS).copied();
+    let Some(function) = function else { return false };
+    let Some(Target::Module(module)) = programs::find_any("elftest") else { return false };
+    matches!(drain_status(function.config), Ok(None))
+        && test_driver_dma_mapping(function, module)
+        && test_legacy_reset_failure(function)
 }
 
 #[cfg(feature = "selftest")]
