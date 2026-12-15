@@ -31,6 +31,9 @@ mod input;
 #[cfg(any(target_os = "none", test))]
 mod sak;
 
+#[cfg(any(target_os = "none", test))]
+mod title;
+
 #[cfg(target_os = "none")]
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
@@ -47,7 +50,7 @@ mod target {
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
         debug_write, input_bind, input_read, rights, startup::Startup,
     };
-    use toren_gui_proto::{ClientMessage, Damage, MAX_ENCODED, Output, WindowState};
+    use toren_gui_proto::{ClientMessage, Damage, Output, Title, WindowState};
 
     libtoren::entry!(run);
 
@@ -148,7 +151,9 @@ mod target {
         let mut service = (unsafe { &mut *compositor }, pixels);
         let mut window_serial = 0u64;
         let mut selected = 0;
-        let mut storage = [0; MAX_ENCODED];
+        // The codec rejects oversized titles with Malformed, so receive
+        // the entire ABI-bounded message before applying the protocol limit.
+        let mut storage = [0; libtoren::wire::MAX_MESSAGE];
         let mut keyboard = Keyboard::default();
         let trusted = Cell::new(false);
         let displays = service.1.displays;
@@ -472,6 +477,7 @@ mod target {
                 WindowView::Closed => {
                     self.windows[slot].fill(0);
                     display.present(slot, &self.windows[slot])?;
+                    display.present_title(slot, None, self.snapshot)?;
                 }
                 WindowView::Normal => display.present(slot, &self.windows[slot])?,
             }
@@ -483,6 +489,13 @@ mod target {
     impl PixelTransport<OwnedHandle> for NativePixels<'_> {
         fn output(&self, index: usize) -> Option<Output> {
             self.displays.get(index).map(Display::output)
+        }
+
+        fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {
+            if let Some(display) = self.displays.first() {
+                display.present_title(client as usize, Some(title.as_str()), self.snapshot)?;
+            }
+            Ok(())
         }
 
         fn validate(&self, memory: &OwnedHandle, area: Damage) -> Result<bool, Error> {

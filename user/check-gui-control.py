@@ -117,6 +117,17 @@ def check_windows(monitor, expected_frames):
 
 
 
+def check_title_strip(monitor, left, visible):
+    width, pixels = read_framebuffer(monitor)
+    title = b"".join(pixels[(y * width + left) * 3:(y * width + left + 192) * 3]
+                     for y in range(16))
+    if visible:
+        if bytes.fromhex("1c2430") not in title or bytes.fromhex("ebebeb") not in title:
+            raise ValueError("compositor-owned title strip is missing")
+    elif title != bytes(192 * 16 * 3):
+        raise ValueError("closed window retained title pixels")
+
+
 def check_close_flow(monitor):
     def wait_pixel(expected, left=16):
         deadline = time.monotonic() + 3
@@ -160,6 +171,8 @@ def check_close_flow(monitor):
     key("f9")
     key("w")
     check_windows(monitor, [3, None])
+    check_title_strip(monitor, 16, visible=True)
+    check_title_strip(monitor, 224, visible=False)
     print("Close prompts: Wait and confirmed teardown followed the selected window")
 
 
@@ -263,6 +276,9 @@ def check_guest(args, idle, monitor, input_failure):
                                 raise ValueError("two clients did not jointly fill the three-buffer limit")
                             print("Shared buffer budget: three registrations accepted, fourth rejected")
                         check_windows(monitor, [1, 17] if args.test_budget else [3, 19])
+                        if not args.test_budget:
+                            check_title_strip(monitor, 16, visible=True)
+                            check_title_strip(monitor, 224, visible=True)
                         if args.test_close:
                             check_close_flow(monitor)
                             return True

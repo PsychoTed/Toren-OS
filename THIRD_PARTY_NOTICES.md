@@ -75,3 +75,7 @@ The text fixture loads external Noto Sans, Noto Sans Arabic and Noto Color
 Emoji fonts under SIL OFL 1.1. The checked-in golden is a rendered image.
 Font files are supplied locally for reproduction. See the
 [component report](docs/research/gui-components.md) for exact fixture hashes.
+
+The compositor's Bidi_Control ranges are derived from Unicode 17.0.0
+[PropList.txt](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt)
+under Unicode-3.0.

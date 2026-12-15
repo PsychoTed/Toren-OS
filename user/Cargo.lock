@@ -244,6 +244,7 @@ name = "gui-control-client"
 version = "0.1.0"
 dependencies = [
  "libtoren",
+ "toren-gui",
  "toren-gui-proto",
 ]
 
@@ -476,10 +477,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "toren-gui"
+version = "0.1.0"
+dependencies = [
+ "noto-sans-mono-bitmap",
+]
+
+[[package]]
 name = "toren-gui-proto"
 version = "0.1.0"
 dependencies = [
  "libtoren",
+ "toren-gui",
 ]
 
 [[package]]

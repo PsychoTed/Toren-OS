@@ -11,4 +11,5 @@ test-resize = []
 
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
-toren-gui-proto = { path = "../../gui/proto" }
+toren-gui-proto = { path = "../../gui/proto", features = ["toolkit"] }
+toren-gui = { path = "../../gui", default-features = false }

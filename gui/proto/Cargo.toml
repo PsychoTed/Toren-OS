@@ -13,3 +13,11 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [profile.release]
 overflow-checks = true
+
+[features]
+toolkit = ["dep:toren-gui"]
+
+[dependencies.toren-gui]
+path = ".."
+default-features = false
+optional = true
