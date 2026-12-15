@@ -1466,7 +1466,8 @@ mod target {
                     // drain ends, as Linux does after every interrupt. If an
                     // event arrived meanwhile, ERDP != enqueue re-raises IP.
                     let current = self.dma + EVENT_RING + self.event.index * TRB_SIZE;
-                    io.regs.write_pair(io.intr + ERDP, current | EVENT_HANDLER_BUSY);
+                    io.regs
+                        .write_pair(io.intr + ERDP, current | EVENT_HANDLER_BUSY);
                 }
 
                 if clock_get().map_err(|_| "clock")? >= end {
