@@ -195,7 +195,7 @@ def check_resized(monitor):
                              for byte in (offset + 2, offset + 1, offset))
             if pixels[pos:pos + 3] != expected:
                 raise ValueError(f"other window changed at {x},{y}")
-    print("Resize: prior frame, prompt deferral, retry and neighboring pixels verified")
+    print("Resize: resized frame and neighboring pixels matched")
 
 
 def check_secure_attention(monitor):
@@ -226,6 +226,7 @@ def check_guest(args, idle, monitor, input_failure):
         sent = False
         exit_probe_sent = False
         idle_since = None
+        keep_open_seen = False
         resize_started = False
         old_frame_checked = False
         deferred_checked = False
@@ -285,7 +286,26 @@ def check_guest(args, idle, monitor, input_failure):
                         if args.test_resize:
                             inject_key(monitor, "f8")
                             resize_started = True
+                        if args.test_close_resize:
+                            inject_key(monitor, "f9")
+                            inject_key(monitor, "f10")
                         idle_since = time.monotonic()
+                    if args.test_close_resize:
+                        if not keep_open_seen and b"gui-control: keep-open answered" in transcript:
+                            check_windows(monitor, [3, 19])
+                            keep_open_seen = True
+                            inject_key(monitor, "f9")
+                            inject_key(monitor, "f8")
+                        if keep_open_seen and not old_frame_checked and b"gui-control: resize pending" in transcript:
+                            check_windows(monitor, [3, 19])
+                            old_frame_checked = True
+                        if b"gui-control: resized" in transcript:
+                            if not old_frame_checked or b"gui-control: resize deferred" in transcript:
+                                raise ValueError("two-window flow did not preserve the old frame before resize")
+                            check_resized(monitor)
+                            check_title_strip(monitor, 224, visible=True)
+                            return True
+                        continue
                     if resize_started:
                         if not old_frame_checked and b"gui-control: resize pending" in transcript:
                             check_windows(monitor, [3, 19])
@@ -413,6 +433,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-budget", action="store_true")
     mode.add_argument("--test-close", action="store_true")
     mode.add_argument("--test-resize", action="store_true")
+    mode.add_argument("--test-close-resize", action="store_true")
     args = parser.parse_args()
     if ((not args.test_budget and not check(args)) or not check(args, idle=True)
             or (args.test_trace and not check(args, idle=True, input_failure=True))):

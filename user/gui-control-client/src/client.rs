@@ -31,11 +31,12 @@ mod target {
             })
             .and_then(|()| {
                 #[cfg(feature = "test-resize")]
-                if let Some(handle) = session
-                    && crate::FIRST_FRAME == 1
-                {
-                    check_resize(Endpoint(handle))?;
-                    return wait_idle();
+                if let Some(handle) = session {
+                    if crate::FIRST_FRAME == 1 {
+                        check_resize(Endpoint(handle))?;
+                        return wait_idle();
+                    }
+                    return check_keep_open(Endpoint(handle));
                 }
 
                 if cfg!(feature = "test-budget") && session.is_some() {
@@ -83,6 +84,34 @@ mod target {
                 1
             }
         }
+    }
+
+    #[cfg(feature = "test-resize")]
+    fn check_keep_open(endpoint: Endpoint) -> Result<(), &'static str> {
+        let timer = Notification::create().map_err(|_| "close timer")?;
+        let _ = debug_write("gui-control: idle\n");
+        let mut window = toren_gui_proto::toolkit::WindowEndpoint::new(endpoint, 0);
+        let mut answered = false;
+        for _ in 0..120 {
+            match request(endpoint, ClientEvent::NextEvent)? {
+                CompositorEvent::CloseRequested { serial } if !answered && serial != 0 => {
+                    if window.answer_close(serial, toren_gui::CloseDecision::KeepOpen) != Ok(None) {
+                        return Err("keep-open answer rejected");
+                    }
+                    answered = true;
+                    let _ = debug_write("gui-control: keep-open answered\n");
+                }
+                CompositorEvent::Rejected(Rejection::NoEvent) => {}
+                _ => return Err("unexpected event on keep-open window"),
+            }
+            let deadline = clock_get()
+                .map_err(|_| "close clock")?
+                .saturating_add(100_000_000);
+            if Notification(timer.handle()).wait(Deadline::At(deadline)) != Err(Error::TimedOut) {
+                return Err("close timer wake");
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "test-resize")]

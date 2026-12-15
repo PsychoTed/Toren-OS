@@ -541,6 +541,88 @@ mod tests {
     }
 
     #[test]
+    fn keep_open_and_resize_are_independent_across_two_windows() {
+        let mut host = Harness::new();
+        let mut resizing = ready(&mut host, 0);
+        let mut staying = ready(&mut host, 1);
+        for (client, page) in [(&mut resizing, 11), (&mut staying, 12)] {
+            host.call(client, REGISTER, Some(Buffer::Valid(page)));
+            assert_eq!(
+                host.call(client, SUBMIT, None),
+                CompositorEvent::Released { frame: 1 }
+            );
+            host.call(client, ClientEvent::NextEvent, None);
+            assert_eq!(
+                host.call(client, ClientEvent::NextEvent, None),
+                CompositorEvent::DrawNext
+            );
+        }
+
+        staying.request_close(3, 10);
+        let area = Damage {
+            width: 160,
+            height: 64,
+            ..DAMAGE
+        };
+        assert!(
+            host.compositor
+                .configure(&mut resizing, 4, area, WindowState::Normal)
+        );
+        assert_eq!(
+            host.call(&mut staying, ClientEvent::NextEvent, None),
+            CompositorEvent::CloseRequested { serial: 3 }
+        );
+        host.call(
+            &mut staying,
+            ClientEvent::CloseAnswer {
+                serial: 3,
+                decision: CloseDecision::KeepOpen,
+            },
+            None,
+        );
+        assert_eq!(staying.deadline(), None);
+        assert!(!staying.close.accepts(3));
+        staying.expire(u64::MAX);
+        assert!(!staying.prompt() && !staying.closed());
+
+        assert_eq!(
+            host.call(&mut resizing, ClientEvent::NextEvent, None),
+            CompositorEvent::Configure {
+                width: 160,
+                height: 64,
+                serial: 4,
+                state: WindowState::Normal,
+            }
+        );
+        assert_eq!(resizing.geometry().area, DAMAGE);
+        host.call(
+            &mut resizing,
+            ClientEvent::RegisterBuffer { buffer: 2 },
+            Some(Buffer::Valid(13)),
+        );
+        assert_eq!(
+            host.call(
+                &mut resizing,
+                ClientEvent::Submit {
+                    frame: 2,
+                    buffer: 2,
+                    configure_serial: 4,
+                    damage: area,
+                },
+                None
+            ),
+            CompositorEvent::Released { frame: 2 }
+        );
+        assert_eq!(resizing.geometry().area, area);
+        assert_eq!(host.transport.0.get(), Some(13));
+        assert_eq!(staying.geometry().area, DAMAGE);
+        assert_eq!(
+            host.call(&mut staying, ClientEvent::NextEvent, None),
+            CompositorEvent::Rejected(Rejection::NoEvent)
+        );
+    }
+
+    #[test]
     fn stale_configure_is_silent_even_with_an_outstanding_frame() {
         let mut host = Harness::new();
         let mut client = ready(&mut host, 0);
