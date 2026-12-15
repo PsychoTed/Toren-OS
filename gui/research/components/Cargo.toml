@@ -1,0 +1,24 @@
+[package]
+name = "toren-gui-component-spike"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[features]
+raster = ["dep:tiny-skia"]
+text = ["dep:cosmic-text"]
+layout = ["dep:taffy"]
+accessibility = ["dep:accesskit"]
+
+[dependencies]
+toren-gui = { path = "../.." }
+noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
+tiny-skia = { version = "=0.11.4", optional = true, default-features = false, features = ["no-std-float"] }
+cosmic-text = { version = "=0.19.0", optional = true, default-features = false, features = ["no_std", "swash"] }
+taffy = { version = "=0.9.2", optional = true, default-features = false, features = ["alloc", "flexbox", "taffy_tree"] }
+accesskit = { version = "=0.21.1", optional = true, default-features = false }
+
+[profile.release]
+overflow-checks = true
+strip = true
