@@ -10,6 +10,7 @@ members = [
     "ahci-driver",
     "tfs-server",
     "tfs-client",
+    "installer",
 ]
 resolver = "3"
 
