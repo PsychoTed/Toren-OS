@@ -306,7 +306,7 @@ def check_terminal(monitor, swedish=False):
     await_pixels(lambda: cells(0, 3, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
-def check_window_management(monitor):
+def check_window_management(monitor, launch=False):
     background = bytes.fromhex("10141c")
     inactive_title = bytes.fromhex("1c2430")
     focused_title = bytes.fromhex("304258")
@@ -346,6 +346,12 @@ def check_window_management(monitor):
         button(True)
         button(False)
 
+    if launch:
+        pixels_are([(17, 17, background), (73, -23, focused_title)])
+        inject_key(monitor, "meta_l")
+        pixels_are([(73, -47, focused_title), (17, 17, background)])
+        inject_key(monitor, "ret")
+
     height = pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
     move(24, 22)
     button(True)
@@ -371,6 +377,14 @@ def check_window_management(monitor):
     pixels_are([(65, 47, focused_title)])
     button(False)
     pixels_are([(65, 47, background), (1, -23, inactive_title)])
+    if launch:
+        # A second launch exercises reusing the disconnected client's slot.
+        move(80 - 250, height - 14 - 52)
+        click()
+        pixels_are([(73, -47, focused_title)])
+        move(0, -16)
+        click()
+        pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
     ]})
@@ -463,14 +477,16 @@ def check_guest(args, idle, monitor, input_failure):
                     elif recovery_key_sent and b"elftest: display OK" in transcript:
                         return True
                     continue
-                if args.test_window_management:
+                if args.test_window_management or args.test_launcher:
                     if b"gui-control-server: FAIL" in transcript or b"gui-terminal: FAIL" in transcript:
                         return False
                     if not sent and b"toren:/>" in transcript:
-                        send(b"session --desktop gui-control-server tfs-client")
+                        command = b"session --desktop gui-control-server"
+                        send(command if args.test_launcher else command + b" tfs-client")
                         sent = True
-                    if b"gui-terminal: ready" in transcript:
-                        check_window_management(monitor)
+                    ready = b"gui-launcher: ready" if args.test_launcher else b"gui-terminal: ready"
+                    if ready in transcript:
+                        check_window_management(monitor, launch=args.test_launcher)
                         return True
                     continue
                 if args.test_desktop_panel:
@@ -699,6 +715,7 @@ if __name__ == "__main__":
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
+    mode.add_argument("--test-launcher", action="store_true")
     mode.add_argument("--test-desktop-panel", action="store_true")
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
@@ -714,7 +731,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
-    if args.test_window_management or args.test_desktop_panel:
+    if args.test_window_management or args.test_desktop_panel or args.test_launcher:
         sys.exit(0 if check(args) else "desktop panel test failed")
     if args.test_boot_usb:
         args.test_trace = True

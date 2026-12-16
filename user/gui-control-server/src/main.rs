@@ -18,8 +18,11 @@ mod desktop;
 #[cfg(any(target_os = "none", test))]
 mod placement;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", test))]
 mod rect;
+
+#[cfg(any(target_os = "none", test))]
+mod launcher;
 
 #[cfg(any(target_os = "none", test))]
 mod buffers;
@@ -52,6 +55,7 @@ mod target {
     };
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
+    use super::launcher::{APPS, Menu};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{Action, HEIGHT, Placement, Point, TASK, TITLE, WIDTH};
     use super::rect::Rect;
@@ -87,9 +91,11 @@ mod target {
         }
         #[cfg(feature = "test-budget")]
         let _ = debug_write("gui-control-server: test buffer budget=3\n");
-        let mut connections = [const { None }; 8];
+        // SAFETY: sole compositor entry owns the IPC connection slots.
+        let connections = &raw mut CONNECTIONS;
+        let connections = unsafe { &mut *connections };
         let input = if let Some(handle) = start.capability("gui-control") {
-            connections[0] = Some(Connection::new(handle, 0)?);
+            connections[0] = Some(Connection::new(OwnedHandle::from_received(handle), 0)?);
             None
         } else {
             for (index, name) in [
@@ -100,12 +106,20 @@ mod target {
             .enumerate()
             {
                 if let Some(handle) = start.capability(name) {
-                    connections[index] = Some(Connection::new(handle, index as u64)?);
+                    connections[index] = Some(Connection::new(
+                        OwnedHandle::from_received(handle),
+                        index as u64,
+                    )?);
                 }
             }
             Some(start.capability("input").ok_or(SessionError::Input)?)
         };
-        if connections.iter().all(Option::is_none) {
+        let launcher = if start.args() == "--managed" && connections.iter().all(Option::is_none) {
+            start.capability("session-launcher").map(Endpoint)
+        } else {
+            None
+        };
+        if launcher.is_none() && connections.iter().all(Option::is_none) {
             return Err(Error::InvalidArgument.into());
         }
         let display = if input.is_some() {
@@ -132,11 +146,11 @@ mod target {
         let managed = if start.args() == "--managed" {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
             let output = display.output();
-            let count = connections
-                .iter()
-                .rposition(Option::is_some)
-                .ok_or(Error::InvalidArgument)?
-                + 1;
+            let count = if launcher.is_some() {
+                2 // Slot zero and the app button each occupy one panel entry.
+            } else {
+                connections.iter().rposition(Option::is_some).unwrap_or(0) + 1
+            };
             Some(Managed {
                 layout: Placement::new(output.width, output.height, count)
                     .ok_or(Error::InvalidArgument)?,
@@ -144,6 +158,7 @@ mod target {
                 titles: [None; 8],
                 pending_titles: [None; 8],
                 title_after: [0; 8],
+                menu: launcher.map(|_| Menu::default()),
             })
         } else {
             None
@@ -155,7 +170,13 @@ mod target {
             visible: [WindowView::Normal; 8],
             managed,
         };
-        serve(&mut connections, input, &mut pixels)
+        if let Some(managed) = pixels.managed.as_ref()
+            && managed.menu.is_some()
+        {
+            pixels.repaint_managed(Menu::button_rect(managed.layout.panel_y()))?;
+            let _ = debug_write("gui-launcher: ready\n");
+        }
+        serve(connections, input, launcher, &mut pixels)
     }
 
     fn run_desktop(start: Startup<'_>) -> Result<(), SessionError> {
@@ -200,17 +221,19 @@ mod target {
     }
 
     struct Connection {
+        _handle: OwnedHandle,
         endpoint: Endpoint,
         client: Client,
         waiting: Option<ReplyToken>,
     }
 
     impl Connection {
-        fn new(handle: Handle, id: u64) -> Result<Self, Error> {
+        fn new(handle: OwnedHandle, id: u64) -> Result<Self, Error> {
             let client =
                 Client::new(id, 0, DAMAGE.width, DAMAGE.height).ok_or(Error::InvalidArgument)?;
             Ok(Self {
-                endpoint: Endpoint(handle),
+                endpoint: Endpoint(handle.handle()),
+                _handle: handle,
                 client,
                 waiting: None,
             })
@@ -220,6 +243,7 @@ mod target {
     fn serve(
         connections: &mut [Option<Connection>],
         input: Option<Handle>,
+        launcher: Option<Endpoint>,
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
@@ -236,7 +260,9 @@ mod target {
         };
         // The codec rejects oversized titles with Malformed, so receive
         // the entire ABI-bounded message before applying the protocol limit.
-        let mut storage = [0; libtoren::wire::MAX_MESSAGE];
+        // SAFETY: only this compositor event loop uses the receive buffer.
+        let storage = &raw mut RECEIVE_STORAGE;
+        let storage = unsafe { &mut *storage };
         let mut keyboard = Keyboard::default();
         let trusted = Cell::new(false);
         let displays = service.1.displays;
@@ -323,10 +349,25 @@ mod target {
                             managed.layout.order(),
                         )
                     });
+                    let menu_visible = pixels
+                        .managed
+                        .as_ref()
+                        .and_then(|m| m.menu.as_ref())
+                        .is_some_and(|m| m.visible);
+                    let mut launch_index = None;
                     let mut pointer_changed = false;
                     let more = drain_input(handle, &mut keyboard, displays, &trusted, |event| {
                         match event {
                             Update::KeyChanged(key) => {
+                                if let Some(menu) =
+                                    pixels.managed.as_mut().and_then(|m| m.menu.as_mut())
+                                {
+                                    let (handled, app) = menu.key(key);
+                                    launch_index = launch_index.or(app);
+                                    if handled {
+                                        return Ok(());
+                                    }
+                                }
                                 if pixels.managed.is_none()
                                     || (slots
                                         .get(selected)
@@ -352,6 +393,17 @@ mod target {
                             }
                             Update::PointerButton { pressed } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
+                                    if let Some(menu) = managed.menu.as_mut() {
+                                        let (handled, app) = menu.pointer(
+                                            managed.layout.cursor(),
+                                            managed.layout.panel_y(),
+                                            pressed,
+                                        );
+                                        launch_index = launch_index.or(app);
+                                        if handled {
+                                            return Ok(());
+                                        }
+                                    }
                                     let old_focus = managed.layout.focus();
                                     let action = managed.layout.button(pressed);
                                     let focus = managed.layout.focus();
@@ -387,6 +439,28 @@ mod target {
                     {
                         pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
                     }
+                    if !trusted.get() {
+                        if let Some(managed) = pixels.managed.as_ref()
+                            && let Some(menu) = managed.menu.as_ref()
+                            && menu.visible != menu_visible
+                        {
+                            pixels.repaint_managed(Menu::menu_rect(managed.layout.panel_y()))?;
+                        }
+                        if let (Some(launcher), Some(index), true) =
+                            (launcher, launch_index, slots[0].is_none())
+                        {
+                            match open_app(launcher, index, notification) {
+                                Ok(connection) => {
+                                    pixels.visible[0] = WindowView::Normal;
+                                    slots[0] = Some(connection);
+                                    bits |= endpoint_bit(0)?;
+                                }
+                                Err(_) => {
+                                    let _ = debug_write("gui-launcher: app start unavailable\n");
+                                }
+                            }
+                        }
+                    }
                     // Carry work into the next pass even with no new kernel events.
                     if more {
                         notification.signal(INPUT_READY)?;
@@ -414,7 +488,7 @@ mod target {
                 if trusted.get() {
                     return Ok(ConnectionStatus::Idle);
                 }
-                let status = receive(connection, compositor, &mut storage, pixels)?;
+                let status = receive(connection, compositor, storage, pixels)?;
                 pixels.sync(&connection.client)?;
                 Ok(status)
             },
@@ -426,7 +500,6 @@ mod target {
                     |(compositor, _)| {
                         let _ = connection.endpoint.bind(None);
                         compositor.disconnect(connection.client);
-                        let _ = connection.endpoint.0.close();
                     },
                     |(_, pixels)| {
                         let _ = pixels.show(slot, WindowView::Closed);
@@ -436,6 +509,31 @@ mod target {
         )?;
         let _ = debug_write("gui-control-server: peer closed\n");
         Ok(())
+    }
+
+    fn open_app(
+        launcher: Endpoint,
+        index: u32,
+        notification: Notification,
+    ) -> Result<Connection, Error> {
+        let mut storage = index.to_le_bytes();
+        let mut message = Message::new(&mut storage)?;
+        message.set_len(4)?;
+        launcher.call(
+            &mut message,
+            Deadline::At(clock_get()?.saturating_add(250_000_000)),
+        )?;
+        let mut caps = message.caps().map(OwnedHandle::from_received);
+        let handle = caps.next().ok_or(Error::InvalidArgument)?;
+        if !message.bytes().is_empty() || caps.next().is_some() {
+            for _ in caps {}
+            return Err(Error::InvalidArgument);
+        }
+        let connection = Connection::new(handle, 0)?;
+        connection
+            .endpoint
+            .bind(Some((notification, endpoint_bit(0)?)))?;
+        Ok(connection)
     }
 
     impl Connection {
@@ -701,6 +799,11 @@ mod target {
         Closed,
     }
 
+    // Keep connection state and the ABI-sized message off the four-page
+    // user stack, alongside the framebuffer staging state.
+    static mut CONNECTIONS: [Option<Connection>; 8] = [const { None }; 8];
+    static mut RECEIVE_STORAGE: [u8; libtoren::wire::MAX_MESSAGE] =
+        [0; libtoren::wire::MAX_MESSAGE];
     static mut WINDOWS: [[u8; BYTES]; 8] = [[0; BYTES]; 8];
 
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
@@ -714,6 +817,7 @@ mod target {
         titles: [Option<Title>; 8],
         pending_titles: [Option<Title>; 8],
         title_after: [u64; 8],
+        menu: Option<Menu>,
     }
 
     impl Managed {
@@ -835,6 +939,18 @@ mod target {
                     .is_some()
                 {
                     managed.desktop.paint_clock(display, self.snapshot)?;
+                }
+                if let Some(menu) = managed.menu.as_ref() {
+                    let Rect(x, y, w, h) = Menu::button_rect(panel_y);
+                    display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
+                    display.desktop_text(x + 4, y + 4, w - 8, "Apps")?;
+                    if menu.visible {
+                        let Rect(x, y, w, h) = Menu::menu_rect(panel_y);
+                        display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
+                        for (row, (label, _)) in APPS.iter().enumerate() {
+                            display.desktop_text(x + 4, y + 4 + row as u32 * 24, w - 8, label)?;
+                        }
+                    }
                 }
                 Managed::draw_cursor(display, managed.layout.cursor())
             })

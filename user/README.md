@@ -48,6 +48,15 @@ To try movable windows, start a managed session with
 it, drag its title bar to move it, and use the title bar's minus or close
 button. Click a panel entry to restore and focus that window.
 
+For the app launcher, run `session --desktop gui-control-server` in the
+Toren shell. Tap Super or click **Apps**, then choose **Terminal** with
+Enter or a mouse click. Click the new window or its panel entry to focus it.
+Run the QEMU regression with the launcher test mode.
+
+```sh
+python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher
+```
+
 The terminal uses a fixed-size window and follows the US or Swedish system keymap. It runs `help`, `ls`, `cat`,
 `write`, `mkdir` and `rm`. Use the arrow keys, Home, End, Backspace and
 Delete to edit a command. Page Up and Page Down browse scrollback. F9
