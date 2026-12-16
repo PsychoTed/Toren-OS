@@ -10,6 +10,12 @@ const SLOTS: usize = 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point(pub u32, pub u32);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Close,
+    Minimize,
+}
+
 #[derive(Clone, Copy)]
 struct Window {
     origin: Point,
@@ -30,6 +36,7 @@ pub struct Placement {
     focus: Option<usize>,
     drag: Option<(usize, Point)>,
     left_down: bool,
+    armed: Option<(usize, Control)>,
 }
 
 impl Placement {
@@ -46,6 +53,7 @@ impl Placement {
             focus: None,
             drag: None,
             left_down: false,
+            armed: None,
         })
     }
 
@@ -61,6 +69,9 @@ impl Placement {
 
     pub fn remove(&mut self, slot: usize) {
         self.windows[slot] = None;
+        if self.armed.is_some_and(|(armed, _)| armed == slot) {
+            self.armed = None;
+        }
         if self.focus == Some(slot) {
             self.focus = None;
         }
@@ -124,7 +135,22 @@ impl Placement {
         self.left_down = pressed;
         if !pressed {
             self.drag = None;
-            return Action::None;
+            let Some((slot, control)) = self.armed.take() else {
+                return Action::None;
+            };
+            if self.hit() != Some(slot) || self.control(slot) != Some(control) {
+                return Action::None;
+            }
+            return match control {
+                Control::Close => Action::Close(slot),
+                Control::Minimize => {
+                    if let Some(window) = &mut self.windows[slot] {
+                        window.minimized = true;
+                    }
+                    self.focus = None;
+                    Action::None
+                }
+            };
         }
         let Point(x, y) = self.cursor;
         if y >= self.panel_y() {
@@ -135,32 +161,41 @@ impl Placement {
             }
             return Action::None;
         }
-        let hit = self.order.iter().rev().copied().find(|&slot| {
-            self.origin(slot).is_some_and(|Point(left, top)| {
-                x >= left && x < left + WIDTH && y >= top && y < top + TITLE + HEIGHT
-            })
-        });
-        let Some(slot) = hit else {
+        let Some(slot) = self.hit() else {
             self.focus = None;
             return Action::None;
         };
-        let Some(Point(left, top)) = self.origin(slot) else {
-            return Action::None;
-        };
         self.raise(slot);
-        if y - top < TITLE {
-            match x - left {
-                n if n >= WIDTH - 16 => return Action::Close(slot),
-                n if n >= WIDTH - 32 => {
-                    if let Some(window) = &mut self.windows[slot] {
-                        window.minimized = true;
-                    }
-                    self.focus = None;
-                }
-                _ => self.drag = Some((slot, Point(x - left, y - top))),
-            }
+        if let Some(control) = self.control(slot) {
+            self.armed = Some((slot, control));
+        } else if let Some(Point(left, top)) = self.origin(slot)
+            && y < top + TITLE
+        {
+            self.drag = Some((slot, Point(x - left, y - top)));
         }
         Action::None
+    }
+
+    fn hit(&self) -> Option<usize> {
+        let Point(x, y) = self.cursor;
+        self.order.iter().rev().copied().find(|&slot| {
+            self.origin(slot).is_some_and(|Point(left, top)| {
+                x >= left && x < left + WIDTH && y >= top && y < top + TITLE + HEIGHT
+            })
+        })
+    }
+
+    fn control(&self, slot: usize) -> Option<Control> {
+        let Point(x, y) = self.cursor;
+        let Point(left, top) = self.origin(slot)?;
+        if y >= top + TITLE || x < left + WIDTH - 32 {
+            return None;
+        }
+        Some(if x >= left + WIDTH - 16 {
+            Control::Close
+        } else {
+            Control::Minimize
+        })
     }
 
     fn raise(&mut self, slot: usize) {
@@ -194,6 +229,7 @@ mod tests {
 
         desktop.motion(0, 160);
         desktop.button(true);
+        assert!(desktop.origin(0).is_some());
         desktop.button(false);
         assert_eq!(desktop.origin(0), None);
         assert!(desktop.has_window(0));
@@ -208,7 +244,12 @@ mod tests {
 
         desktop.motion(0, 212);
         desktop.motion(1, -445);
-        assert_eq!(desktop.button(true), Action::Close(0));
+        assert_eq!(desktop.button(true), Action::None);
+        desktop.motion(0, -20);
+        assert_eq!(desktop.button(false), Action::None);
+        desktop.motion(0, 20);
+        assert_eq!(desktop.button(true), Action::None);
+        assert_eq!(desktop.button(false), Action::Close(0));
         assert!(desktop.has_window(0));
         desktop.remove(0);
         assert_eq!(desktop.focus(), None);

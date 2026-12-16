@@ -18,6 +18,9 @@ mod desktop;
 #[cfg(any(target_os = "none", test))]
 mod placement;
 
+#[cfg(target_os = "none")]
+mod rect;
+
 #[cfg(any(target_os = "none", test))]
 mod buffers;
 
@@ -51,6 +54,7 @@ mod target {
     use super::input::{Keyboard, Update, drain_batch};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{Action, HEIGHT, Placement, Point, TASK, TITLE, WIDTH};
+    use super::rect::Rect;
     use super::sak::KeyEvent;
     use core::cell::Cell;
     use libtoren::{
@@ -138,6 +142,8 @@ mod target {
                     .ok_or(Error::InvalidArgument)?,
                 desktop: super::desktop::Desktop::new(display)?,
                 titles: [None; 8],
+                pending_titles: [None; 8],
+                title_after: [0; 8],
             })
         } else {
             None
@@ -253,6 +259,11 @@ mod target {
             keep_desktop,
             &mut service,
             |blocking, slots, (compositor, pixels)| -> Result<u64, SessionError> {
+                let title_deadline = if trusted.get() {
+                    None
+                } else {
+                    pixels.apply_pending_titles()?
+                };
                 let clock_deadline = if !trusted.get()
                     && let (Some(display), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -280,6 +291,7 @@ mod target {
                             .flatten()
                             .filter_map(|c| c.client.deadline())
                             .chain(clock_deadline)
+                            .chain(title_deadline)
                             .min()
                             .map_or(Deadline::Never, Deadline::At)
                     }
@@ -307,6 +319,8 @@ mod target {
                         (
                             managed.layout.cursor(),
                             core::array::from_fn(|slot| managed.layout.origin(slot)),
+                            managed.layout.focus(),
+                            managed.layout.order(),
                         )
                     });
                     let mut pointer_changed = false;
@@ -369,10 +383,9 @@ mod target {
                     .map_err(|_| input_failure(handle))?;
                     if pointer_changed
                         && !trusted.get()
-                        && let Some((cursor, origins)) = previous
+                        && let Some((cursor, origins, focus, order)) = previous
                     {
-                        pixels.erase_managed_damage(cursor, origins)?;
-                        pixels.repaint_managed(false)?;
+                        pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
                     }
                     // Carry work into the next pass even with no new kernel events.
                     if more {
@@ -693,10 +706,14 @@ mod target {
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
 
+    const TITLE_INTERVAL_NS: u64 = 250_000_000;
+
     struct Managed {
         layout: Placement,
         desktop: super::desktop::Desktop,
         titles: [Option<Title>; 8],
+        pending_titles: [Option<Title>; 8],
+        title_after: [u64; 8],
     }
 
     impl Managed {
@@ -722,83 +739,142 @@ mod target {
     }
 
     impl NativePixels<'_> {
-        fn erase_managed_damage(
+        fn repaint_pointer_damage(
             &mut self,
             cursor: Point,
             origins: [Option<Point>; 8],
+            focus: Option<usize>,
+            order: [usize; 8],
         ) -> Result<(), Error> {
-            use super::desktop::{BACKGROUND, PANEL};
-
-            let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
-            else {
+            let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
-            for (slot, old) in origins.into_iter().enumerate() {
-                if let Some(Point(x, y)) = old
-                    && old != managed.layout.origin(slot)
-                {
-                    display.fill_rect(x, y, WIDTH, TITLE + HEIGHT, BACKGROUND)?;
+            let current: [Option<Point>; 8] =
+                core::array::from_fn(|slot| managed.layout.origin(slot));
+            let new_cursor = managed.layout.cursor();
+            let new_focus = managed.layout.focus();
+            let raised = (order != managed.layout.order())
+                .then_some(new_focus)
+                .flatten();
+            for (slot, (old, new)) in origins.into_iter().zip(current).enumerate() {
+                if old != new {
+                    for Point(x, y) in [old, new].into_iter().flatten() {
+                        self.repaint_managed(Rect(x, y, WIDTH, TITLE + HEIGHT))?;
+                    }
+                } else if let Some(Point(x, y)) = new {
+                    if raised == Some(slot) {
+                        self.repaint_managed(Rect(x, y, WIDTH, TITLE + HEIGHT))?;
+                    } else if focus != new_focus && [focus, new_focus].contains(&Some(slot)) {
+                        self.repaint_managed(Rect(x, y, WIDTH, TITLE))?;
+                    }
                 }
             }
-            let Point(x, y) = cursor;
-            let output = display.output();
-            let width = (output.width - x).min(4);
-            let end = (output.height - y).min(4) + y;
-            let panel_y = managed.layout.panel_y();
-            let above = end.min(panel_y);
-            if y < above {
-                display.fill_rect(x, y, width, above - y, BACKGROUND)?;
-            }
-            let below = y.max(panel_y);
-            if below < end {
-                display.fill_rect(x, below, width, end - below, PANEL)?;
-                if x + width > output.width - WIDTH {
-                    managed.desktop.invalidate_clock();
+            if cursor != new_cursor {
+                let output = self.displays[0].output();
+                for Point(x, y) in [cursor, new_cursor] {
+                    self.repaint_managed(Rect(
+                        x,
+                        y,
+                        (output.width - x).min(4),
+                        (output.height - y).min(4),
+                    ))?;
                 }
             }
             Ok(())
         }
 
-        fn repaint_managed(&mut self, clear: bool) -> Result<(), Error> {
+        fn repaint_managed(&mut self, damage: Rect) -> Result<(), Error> {
+            use super::desktop::{BACKGROUND, PANEL};
             let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
             else {
                 return Ok(());
             };
-            if clear {
-                managed.desktop.repaint(display)?;
-            }
-            for slot in managed.layout.order() {
-                let title = managed.titles[slot]
-                    .as_ref()
-                    .map_or("Window", Title::as_str);
-                if let Some(Point(x, y)) = managed.layout.origin(slot) {
-                    let title_bg = if managed.layout.focus() == Some(slot) {
-                        [0x30, 0x42, 0x58]
-                    } else {
-                        [0x1c, 0x24, 0x30]
-                    };
-                    display.fill_rect(x, y, WIDTH, TITLE, title_bg)?;
-                    display.desktop_text(x + 4, y, WIDTH - 36, title)?;
-                    display.desktop_text(x + WIDTH - 28, y, 12, "-")?;
-                    display.desktop_text(x + WIDTH - 12, y, 12, "x")?;
-                    if self.visible[slot] == WindowView::Prompt {
-                        super::display::draw_close_prompt(self.snapshot);
-                        display.present_at(x, y + TITLE, self.snapshot)?;
-                    } else {
-                        display.present_at(x, y + TITLE, &self.windows[slot])?;
+            let output = display.output();
+            let panel_y = managed.layout.panel_y();
+            display.draw_clipped(damage, || {
+                display.fill_rect(0, 0, output.width, panel_y, BACKGROUND)?;
+                display.fill_rect(0, panel_y, output.width, output.height - panel_y, PANEL)?;
+                for slot in managed.layout.order() {
+                    let title = managed.titles[slot]
+                        .as_ref()
+                        .map_or("Window", Title::as_str);
+                    if let Some(Point(x, y)) = managed.layout.origin(slot) {
+                        if damage.intersect(Rect(x, y, WIDTH, TITLE)).is_some() {
+                            let title_bg = if managed.layout.focus() == Some(slot) {
+                                [0x30, 0x42, 0x58]
+                            } else {
+                                [0x1c, 0x24, 0x30]
+                            };
+                            display.fill_rect(x, y, WIDTH, TITLE, title_bg)?;
+                            display.desktop_text(x + 4, y, WIDTH - 36, title)?;
+                            display.desktop_text(x + WIDTH - 28, y, 12, "-")?;
+                            display.desktop_text(x + WIDTH - 12, y, 12, "x")?;
+                        }
+                        if damage
+                            .intersect(Rect(x, y + TITLE, WIDTH, HEIGHT))
+                            .is_some()
+                        {
+                            if self.visible[slot] == WindowView::Prompt {
+                                super::display::draw_close_prompt(self.snapshot);
+                                display.present_at(x, y + TITLE, self.snapshot)?;
+                            } else {
+                                display.present_at(x, y + TITLE, &self.windows[slot])?;
+                            }
+                        }
+                    }
+                    let x = slot as u32 * TASK;
+                    if managed.layout.has_window(slot)
+                        && damage.intersect(Rect(x, panel_y, TASK - 1, 24)).is_some()
+                    {
+                        display.fill_rect(x, panel_y, TASK - 1, 24, [0x30, 0x42, 0x58])?;
+                        display.desktop_text(x + 3, panel_y + 4, TASK - 6, title)?;
                     }
                 }
-                if managed.layout.has_window(slot) {
-                    let x = slot as u32 * TASK;
-                    let y = managed.layout.panel_y();
-                    display.fill_rect(x, y, TASK - 1, 24, [0x30, 0x42, 0x58])?;
-                    display.desktop_text(x + 3, y + 4, TASK - 6, title)?;
+                if damage
+                    .intersect(Rect(output.width - WIDTH, panel_y + 4, WIDTH, 16))
+                    .is_some()
+                {
+                    managed.desktop.paint_clock(display, self.snapshot)?;
+                }
+                Managed::draw_cursor(display, managed.layout.cursor())
+            })
+        }
+
+        fn repaint_title(&mut self, slot: usize) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_ref() else {
+                return Ok(());
+            };
+            let origin = managed.layout.origin(slot);
+            let panel_y = managed.layout.panel_y();
+            if let Some(Point(x, y)) = origin {
+                self.repaint_managed(Rect(x, y, WIDTH, TITLE))?;
+            }
+            self.repaint_managed(Rect(slot as u32 * TASK, panel_y, TASK - 1, 24))
+        }
+
+        fn apply_pending_titles(&mut self) -> Result<Option<u64>, Error> {
+            if self.managed.is_none() {
+                return Ok(None);
+            }
+            let now = clock_get()?;
+            let mut deadline = None;
+            for slot in 0..8 {
+                let Some(managed) = self.managed.as_mut() else {
+                    break;
+                };
+                if managed.pending_titles[slot].is_none() {
+                    continue;
+                }
+                let after = managed.title_after[slot];
+                if now >= after {
+                    managed.titles[slot] = managed.pending_titles[slot].take();
+                    managed.title_after[slot] = now.saturating_add(TITLE_INTERVAL_NS);
+                    self.repaint_title(slot)?;
+                } else {
+                    deadline = Some(deadline.map_or(after, |old: u64| old.min(after)));
                 }
             }
-            managed
-                .desktop
-                .refresh_clock(display, clock_get()?, self.snapshot)?;
-            Managed::draw_cursor(display, managed.layout.cursor())
+            Ok(deadline)
         }
 
         fn sync(&mut self, client: &Client) -> Result<(), Error> {
@@ -820,13 +896,23 @@ mod target {
                 return Ok(());
             }
             if let Some(managed) = self.managed.as_mut() {
+                let origin = managed.layout.origin(slot);
+                let panel_y = managed.layout.panel_y();
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
                     managed.titles[slot] = None;
+                    managed.pending_titles[slot] = None;
+                    managed.title_after[slot] = 0;
                     self.windows[slot].fill(0);
                 }
                 self.visible[slot] = view;
-                return self.repaint_managed(view == WindowView::Closed);
+                if let Some(Point(x, y)) = origin {
+                    self.repaint_managed(Rect(x, y, WIDTH, TITLE + HEIGHT))?;
+                }
+                if view == WindowView::Closed {
+                    self.repaint_managed(Rect(slot as u32 * TASK, panel_y, TASK - 1, 24))?;
+                }
+                return Ok(());
             }
             match view {
                 WindowView::Prompt => {
@@ -853,9 +939,24 @@ mod target {
         fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {
             if let Some(managed) = self.managed.as_mut() {
                 let slot = client as usize;
+                let now = clock_get()?;
+                if managed.titles[slot].as_ref() == Some(&title) {
+                    managed.pending_titles[slot] = None;
+                    return Ok(());
+                }
+                if now < managed.title_after[slot] {
+                    managed.pending_titles[slot] = Some(title);
+                    return Ok(());
+                }
+                managed.pending_titles[slot] = None;
                 managed.titles[slot] = Some(title);
+                managed.title_after[slot] = now.saturating_add(TITLE_INTERVAL_NS);
+                let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
-                return self.repaint_managed(false);
+                if new && let Some(Point(x, y)) = managed.layout.origin(slot) {
+                    self.repaint_managed(Rect(x, y + TITLE, WIDTH, HEIGHT))?;
+                }
+                return self.repaint_title(slot);
             }
             if let Some(display) = self.displays.first() {
                 display.present_title(client as usize, Some(title.as_str()), self.snapshot)?;
@@ -923,11 +1024,15 @@ mod target {
                 }
             }
             if let Some(managed) = self.managed.as_mut() {
+                let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
-                if managed.layout.origin(slot).is_none() {
+                let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
+                };
+                if new {
+                    self.repaint_title(slot)?;
                 }
-                self.repaint_managed(false)?;
+                self.repaint_managed(Rect(x, y + TITLE, WIDTH, HEIGHT))?;
             } else {
                 display.present(slot, window)?;
             }

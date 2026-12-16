@@ -354,6 +354,12 @@ def check_window_management(monitor):
     pixels_are([(17, 17, background), (65, 47, focused_title)])
 
     move(160, 0)
+    button(True)
+    pixels_are([(65, 47, focused_title)])
+    move(-40, 0)
+    button(False)
+    pixels_are([(65, 47, focused_title)])
+    move(40, 0)
     click()
     pixels_are([(65, 47, background), (1, -23, focused_title)])
     move(8 - 232, height - 14 - 52)
@@ -361,7 +367,9 @@ def check_window_management(monitor):
     pixels_are([(65, 47, focused_title)])
 
     move(250 - 8, 52 - (height - 14))
-    click()
+    button(True)
+    pixels_are([(65, 47, focused_title)])
+    button(False)
     pixels_are([(65, 47, background), (1, -23, inactive_title)])
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
