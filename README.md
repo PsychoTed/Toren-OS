@@ -169,6 +169,7 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[TFS](docs/TFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md)|Filesystem, cryptography, boot chain|
 |[IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md)|Ownership, Linux/Wine/emulators|
 |[GUI](docs/GUI.md)|Desktop environment (concept)|
+|[HARDWARE](docs/HARDWARE.md)|Hardware compatibility list and how to report a machine|
 |[HARDWARE\_PORTABILITY](docs/HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in|
 |[TESTING](docs/TESTING.md)|Verification|
 |[adr/](docs/adr/)|Decisions with alternatives and drawbacks|
