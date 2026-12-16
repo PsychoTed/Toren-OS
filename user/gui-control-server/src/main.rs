@@ -44,8 +44,8 @@ mod title;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::connections::{
-        ConnectionStatus, INPUT_READY, SessionError, endpoint_bit, finish_reply, receive_error,
-        serve_connections,
+        ConnectionStatus, INPUT_READY, SessionError, endpoint_bit, finish_disconnect, finish_reply,
+        receive_error, serve_connections,
     };
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
@@ -405,11 +405,20 @@ mod target {
                 pixels.sync(&connection.client)?;
                 Ok(status)
             },
-            |connection, (compositor, pixels)| {
-                let _ = connection.endpoint.bind(None);
-                let _ = pixels.show(connection.client.id() as usize, WindowView::Closed);
-                compositor.disconnect(connection.client);
-                let _ = connection.endpoint.0.close();
+            |connection, service| {
+                let slot = connection.client.id() as usize;
+                finish_disconnect(
+                    service,
+                    trusted.get(),
+                    |(compositor, _)| {
+                        let _ = connection.endpoint.bind(None);
+                        compositor.disconnect(connection.client);
+                        let _ = connection.endpoint.0.close();
+                    },
+                    |(_, pixels)| {
+                        let _ = pixels.show(slot, WindowView::Closed);
+                    },
+                );
             },
         )?;
         let _ = debug_write("gui-control-server: peer closed\n");

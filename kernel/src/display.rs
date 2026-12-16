@@ -370,7 +370,7 @@ pub fn test_display() -> bool {
             let mut caps_ok = false;
             let mut statuses = alloc::vec::Vec::new();
             let out = crate::syscall::capture_debug_write(|| {
-                let Ok((comp, clients)) = crate::programs::start_session(target, &[target, target]) else { return };
+                let Ok((comp, clients)) = crate::programs::start_session(target, &[target, target], false) else { return };
                 let listed = |p: &crate::process::Process| p.caps().list().unwrap_or_default().into_iter().filter_map(|l| l.cap).collect::<alloc::vec::Vec<_>>();
                 let c = listed(&comp);
                 let eps: alloc::vec::Vec<u64> = c.iter().filter(|x| x.kind == Kind::Endpoint && x.rights == RECEIVE).map(|x| x.object).collect();
@@ -399,7 +399,7 @@ pub fn test_display() -> bool {
                 crate::sched::sleep_ms(1);
             }
             check("session_released", holder() == 0);
-            check("session_limits", crate::programs::start_session(target, &[]).is_err() && crate::programs::start_session(target, &[target; 9]).is_err() && holder() == 0);
+            check("session_limits", crate::programs::start_session(target, &[], false).is_err() && crate::programs::start_session(target, &[target; 9], false).is_err() && holder() == 0);
             check("restart_launch_failed", crate::programs::test_failed_restart(target));
         }
         None => check("elftest_module", false),

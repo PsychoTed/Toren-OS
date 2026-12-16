@@ -71,6 +71,19 @@ pub fn finish_reply(
     }
 }
 
+/// Retire the client's resources even when secure attention owns the screen.
+pub fn finish_disconnect<S>(
+    service: &mut S,
+    trusted: bool,
+    retire: impl FnOnce(&mut S),
+    repaint: impl FnOnce(&mut S),
+) {
+    retire(service);
+    if !trusted {
+        repaint(service);
+    }
+}
+
 pub fn serve_connections<C, S, E: From<Error>>(
     connections: &mut [Option<C>],
     keep_desktop: bool,
@@ -117,6 +130,30 @@ pub fn serve_connections<C, S, E: From<Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_preserves_the_trusted_screen_and_retires_the_client() {
+        for trusted in [true, false] {
+            let mut state = (true, "previous framebuffer");
+            finish_disconnect(
+                &mut state,
+                trusted,
+                |state| state.0 = false,
+                |state| state.1 = "desktop",
+            );
+            assert_eq!(
+                state,
+                (
+                    false,
+                    if trusted {
+                        "previous framebuffer"
+                    } else {
+                        "desktop"
+                    }
+                )
+            );
+        }
+    }
 
     #[test]
     fn input_bit_is_separate_from_all_supported_endpoint_bits() {
