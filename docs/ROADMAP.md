@@ -51,15 +51,15 @@ Delivered on `main`:
 * User-mode virtio-blk driver ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md)).
 * Block IPC between `tfs-server` and the storage driver: TFS is mounted from a virtio-blk disk in
   QEMU and persists across reboots.
+* Terminal window in the graphical session, running file commands through TFS.
+* First desktop step: background and an uptime clock in a standalone desktop mode (no windows yet).
 
 Remaining:
 
-* Terminal window in the graphical session (in review).
 * AHCI user-mode driver, so TFS is mounted from a disk on real hardware.
 * Minimal desktop: background, panel/taskbar with a clock, a launcher that starts the terminal and
-  apps, and multiple windows that can be moved, minimized and closed. A first step (background and
-  an uptime clock in a standalone desktop mode, no windows yet) is in review; the panel clock needs
-  wall-clock time (RTC).
+  apps, and multiple windows that can be moved, minimized and closed, in the same session as the
+  windows. The panel clock needs wall-clock time (RTC) instead of uptime.
 
 ### Already delivered beyond 0.4
 
