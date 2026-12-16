@@ -48,13 +48,15 @@ pub(super) enum Error {
 
 /// BIOS/OS handoff (10.6.3) when `CAP2.BOH` is set: request ownership and
 /// wait for the BIOS to release it. On timeout ownership is taken anyway,
-/// with a warning, as for the xHCI handoff.
+/// with a warning that gets the last BOHC value and the time waited (ns),
+/// as for the xHCI handoff. Without `CAP2.BOH` (most Intel PCH SATA) there
+/// is nothing to hand off.
 pub(super) fn handoff(
     size: u64,
     access: &mut dyn FnMut(u64, Option<u32>) -> Option<u32>,
     now: &mut dyn FnMut() -> u64,
     wait: &mut dyn FnMut(),
-    warn: impl FnOnce(),
+    warn: impl FnOnce(u32, u64),
 ) -> Result<(), Error> {
     if size < MIN_SIZE {
         return Err(Error::Aperture);
@@ -69,7 +71,7 @@ pub(super) fn handoff(
     access(BOHC, Some((bohc & !BOHC_OOC) | BOHC_OOS)).ok_or(Error::Access)?;
     let start = now();
     let mut limit = HANDOFF_NS;
-    loop {
+    let (last, elapsed) = loop {
         let bohc = access(BOHC, None).ok_or(Error::Access)?;
         if bohc & BOHC_BOS == 0 {
             return Ok(());
@@ -77,12 +79,13 @@ pub(super) fn handoff(
         if bohc & BOHC_BB != 0 {
             limit = HANDOFF_NS + HANDOFF_BUSY_NS;
         }
-        if now().saturating_sub(start) >= limit {
-            break;
+        let elapsed = now().saturating_sub(start);
+        if elapsed >= limit {
+            break (bohc, elapsed);
         }
         wait();
-    }
-    warn();
+    };
+    warn(last, elapsed);
     access(BOHC, Some(BOHC_OOS)).ok_or(Error::Access)?;
     Ok(())
 }
@@ -151,7 +154,7 @@ pub(super) fn test() -> bool {
             }
         };
         let result = handoff(0x1000, &mut access, &mut || clock.get(), &mut || clock.set(clock.get() + 1_000_000),
-            || warned.set(true));
+            |_, _| warned.set(true));
         (result, bohc.get() & (BOHC_BOS | BOHC_OOS), warned.get(), polls.get())
     };
     let run_reset = |hang: bool| {
@@ -181,7 +184,7 @@ pub(super) fn test() -> bool {
         && run_handoff(true, 100, true) == (Ok(()), BOHC_OOS, false, 101)
         && run_reset(false) == (Ok(()), GHC_AE)
         && run_reset(true).0 == Err(Error::Timeout)
-        && handoff(0x100, &mut |_, _| Some(0), &mut || 0, &mut || {}, || {}) == Err(Error::Aperture)
+        && handoff(0x100, &mut |_, _| Some(0), &mut || 0, &mut || {}, |_, _| {}) == Err(Error::Aperture)
         && reset(0x1000, &mut |_, _| None, &mut || 0, &mut || {}) == Err(Error::Access)
         && other_sata_mode(0x01_01_8a) == Some("IDE")
         && other_sata_mode(0x01_04_00) == Some("RAID")

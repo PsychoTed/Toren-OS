@@ -1016,8 +1016,15 @@ fn bar_registers<E: core::fmt::Debug>(
     operation: impl FnOnce(u64, &mut dyn FnMut(u64, Option<u32>) -> Option<u32>) -> Result<(), E>,
 ) -> Result<(), ClaimError> {
     let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
-    let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
-    if !platform_mmio(bar.base, end) || !bridge_path_contains(&FUNCTIONS.lock(), function, bar) {
+    let span = register_span(bar).ok_or(ClaimError::Handoff)?;
+    let denial = platform_mmio_denial(span.start, span.end).or_else(|| {
+        (!bridge_path_contains(&FUNCTIONS.lock(), function, bar)).then_some("outside an upstream bridge window")
+    });
+    if let Some(reason) = denial {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} BAR{} {:#x}..{:#x} refused for kernel register access: {}",
+            function.segment, function.bus, function.device, function.function, slot, span.start, span.end, reason
+        );
         return Err(ClaimError::Handoff);
     }
 
@@ -1218,39 +1225,56 @@ fn prepare_virtio(device: &Device, function: &Function) -> Result<(), ClaimError
 /// Take an AHCI controller from the firmware: BIOS/OS handoff, bus
 /// mastering off, then an HBA reset, which stops every port and all DMA
 /// (the same steps as `prepare_xhci`). MSI-X stays off until a driver binds.
+#[cold]
+#[inline(never)]
+fn ahci_step_failed(function: &Function, step: &'static str, error: ClaimError) -> ClaimError {
+    crate::println!(
+        "PCI: {:04x}:{:02x}:{:02x}.{} AHCI preparation failed at {}",
+        function.segment, function.bus, function.device, function.function, step
+    );
+    error
+}
+
 fn prepare_ahci(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    // Name the step that refused the controller, so a real-hardware log
+    // says more than "Handoff" (DOS-181).
+    let step = |name, error| ahci_step_failed(function, name, error);
     let slot = super::pci_ahci::ABAR;
-    let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
+    let bar = function.bars[slot].ok_or_else(|| step("ABAR inventory", ClaimError::Handoff))?;
     if !device.bar_matches(slot, bar) {
-        return Err(ClaimError::Handoff);
+        return Err(step("ABAR changed since boot", ClaimError::Handoff));
     }
     let mut read = |reg| read_ecam(function.config, reg as u64);
     let header = (read(0x0c) >> 16) as u8;
-    if let Some(cap) = conventional_capability(&mut read, header, 0x11).map_err(|_| ClaimError::Handoff)?
-        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))?
+    let msix = conventional_capability(&mut read, header, 0x11)
+        .map_err(|_| step("capability list", ClaimError::Handoff))?;
+    if let Some(cap) = msix
+        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))
+            .map_err(|error| step("MSI-X off", error))?
     {
-        return Err(ClaimError::Handoff);
+        return Err(step("MSI-X off", ClaimError::Handoff));
     }
     bar_registers(function, slot, AliasAccess::Immediate, XhciWrite::ReadBack, |size, access| {
-        super::pci_ahci::handoff(size, access, &mut super::monotonic_ns, &mut || crate::sched::sleep_ms(1), || {
+        super::pci_ahci::handoff(size, access, &mut super::monotonic_ns, &mut || crate::sched::sleep_ms(1), |bohc, elapsed| {
             crate::println!(
-                "PCI warning: {:04x}:{:02x}:{:02x}.{} AHCI BIOS ownership timed out; forcing handoff",
-                function.segment, function.bus, function.device, function.function
+                "PCI warning: {:04x}:{:02x}:{:02x}.{} AHCI BIOS ownership timed out (BOHC {:#x} after {} ms); forcing handoff",
+                function.segment, function.bus, function.device, function.function, bohc, elapsed / 1_000_000
             )
         })
-    })?;
-    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    }).map_err(|error| step("BIOS/OS handoff", error))?;
+    disable_bus_master(function.config, AliasAccess::Immediate).map_err(|error| step("bus master off", error))?;
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
-        .map_err(|_| ClaimError::Handoff)?
+        .map_err(|_| step("PCIe capability", ClaimError::Handoff))?
         && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
     {
-        return Err(ClaimError::Handoff);
+        return Err(step("PCIe transactions pending", ClaimError::Handoff));
     }
-    reset_ahci(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))?;
+    reset_ahci(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))
+        .map_err(|error| step("HBA reset", error))?;
     if !device.bar_matches(slot, bar) {
-        return Err(ClaimError::Handoff);
+        return Err(step("ABAR changed by reset", ClaimError::Handoff));
     }
-    prepare_coherent_dma(function.config)
+    prepare_coherent_dma(function.config).map_err(|error| step("No Snoop off", error))
 }
 
 fn reset_ahci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) -> Result<(), ClaimError> {
@@ -1312,14 +1336,14 @@ fn reset_virtio(device: Option<&Device>, function: &Function, access: AliasAcces
     if device.is_some_and(|device| !device.bar_matches(slot, bar)) {
         return Err(ClaimError::Handoff);
     }
-    let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
+    let span = register_span(bar).ok_or(ClaimError::Handoff)?;
     let register = bar.interval(offset, 1).ok_or(ClaimError::Handoff)?;
     let protected = function.msix.map_err(|_| ClaimError::Handoff)?;
     let overlaps_msix = protected.into_iter().flatten().filter(|range| usize::from(range.bar) == slot).any(|range| {
         range.end.checked_sub(range.start).and_then(|length| bar.interval(range.start, length))
             .is_none_or(|range| register.start < range.end && range.start < register.end)
     });
-    if overlaps_msix || !platform_mmio(bar.base, end) || !bridge_path_contains(&FUNCTIONS.lock(), function, bar) {
+    if overlaps_msix || !platform_mmio(span.start, span.end) || !bridge_path_contains(&FUNCTIONS.lock(), function, bar) {
         return Err(ClaimError::Handoff);
     }
     let page = register.start & !(PAGE_SIZE - 1);
@@ -1771,9 +1795,9 @@ impl Device {
         let bar = function.bars.get(slot).copied().flatten()?;
         let length = table.end.checked_sub(table.start)?;
         let interval = bar.interval(table.start, length)?;
-        let end = bar.base.checked_add(bar.size)?;
+        let span = register_span(bar)?;
         if !interval.start.is_multiple_of(MSIX_ENTRY_SIZE) || !self.bar_matches(slot, bar)
-            || !platform_mmio(bar.base, end) || !bridge_path_contains(functions, function, bar)
+            || !platform_mmio(span.start, span.end) || !bridge_path_contains(functions, function, bar)
         {
             return None;
         }
@@ -1956,6 +1980,19 @@ pub(crate) fn log_usb_denial(bar: u64, offset: u64, detail: &MmioDenial) {
 
 /// The page that holds a BAR smaller than a page (DOS-176). A BAR is
 /// aligned to its power-of-two size, so it never crosses a page boundary.
+/// The physical pages behind the kernel's own register accesses to `bar`
+/// (handoff and reset). A BAR smaller than a page (a 2 KiB AHCI ABAR) lies
+/// inside one page, since a BAR is aligned to its size; the platform checks
+/// then apply to that whole page, while `xhci_register` still keeps every
+/// access inside the BAR itself (DOS-181).
+fn register_span(bar: MemoryBar) -> Option<core::ops::Range<u64>> {
+    if bar.size < PAGE_SIZE {
+        Some(subpage_page(bar))
+    } else {
+        Some(bar.base..bar.base.checked_add(bar.size)?)
+    }
+}
+
 fn subpage_page(bar: MemoryBar) -> core::ops::Range<u64> {
     let start = bar.base & !(PAGE_SIZE - 1);
     start..start + PAGE_SIZE
@@ -3010,7 +3047,14 @@ fn test_subpage_bar() -> bool {
         && shares_page(&page, [high].into_iter())
         && shares_page(&page, [bar(0x8fff_f000, 0x2000)].into_iter())
         && !shares_page(&page, [bar(0x9000_1000, 0x1000), bar(0x8fff_f000, 0x1000)].into_iter())
-        && !shares_page(&page, core::iter::empty());
+        && !shares_page(&page, core::iter::empty())
+        // DOS-181: kernel register access to a 2 KiB ABAR checks its whole
+        // page, so the page-granular platform rules can pass; a page-sized
+        // or larger BAR is checked as itself.
+        && register_span(low) == Some(page.clone())
+        && register_span(high) == Some(page.clone())
+        && register_span(bar(0x9000_0000, 0x2000)) == Some(0x9000_0000..0x9000_2000)
+        && register_span(bar(u64::MAX & !0xfff, 0x2000)).is_none();
     if !ok {
         crate::println!("TEST: pci sub-page BAR model failed");
     }
