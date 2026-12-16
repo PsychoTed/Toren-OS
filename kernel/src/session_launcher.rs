@@ -210,7 +210,43 @@ fn start_status(error: StartError) -> u64 {
         )
         | StartError::NotModule
         | StartError::Spawn(SpawnError::NotSupported) => syscall::NOT_SUPPORTED,
-        _ => syscall::INVALID_ARGUMENT,
+        StartError::TooLong
+        | StartError::Elf(
+            ElfError::Truncated
+            | ElfError::BadMagic
+            | ElfError::BadHeader
+            | ElfError::BadSegment
+            | ElfError::Segments
+            | ElfError::Reserved,
+        )
+        | StartError::Spawn(
+            SpawnError::BadSegment
+            | SpawnError::BadRange
+            | SpawnError::Overlap
+            | SpawnError::TooLarge
+            | SpawnError::BadEntry
+            | SpawnError::Map(
+                MapError::AlreadyMapped
+                | MapError::HugePageInTheWay
+                | MapError::Conflict
+                | MapError::InvalidRange
+                | MapError::InvalidFlags
+                | MapError::KernelSlotMissing,
+            )
+            | SpawnError::Thread(sched::SpawnError::Stack(StackError::BadSize)),
+        )
+        | StartError::Display(
+            crate::display::ClaimError::NoDisplay | crate::display::ClaimError::Busy,
+        ) => syscall::INVALID_ARGUMENT,
+        #[cfg(target_arch = "x86_64")]
+        StartError::Pci(
+            crate::arch::pci::ClaimError::NotFound
+            | crate::arch::pci::ClaimError::Busy
+            | crate::arch::pci::ClaimError::Unusable
+            | crate::arch::pci::ClaimError::ProbeMapping
+            | crate::arch::pci::ClaimError::Handoff
+            | crate::arch::pci::ClaimError::NoMemory,
+        ) => syscall::INVALID_ARGUMENT,
     }
 }
 
