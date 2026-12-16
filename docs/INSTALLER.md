@@ -74,7 +74,10 @@ restore default keys, no custom key enrollment
 So Toren on the Surface needs **Secure Boot off** until 0.8 "Secure update" (verified boot) has
 its own answer; the firmware then shows a red startup screen, which is expected. The installer
 shows the Secure Boot state as part of the security tier (ADR-0026: Full needs Secure Boot) and
-never blocks the install because of it.
+never blocks the install because of it. Decided (John, 2026-12-16): the
+first installer is built and tested with Secure Boot off; Secure Boot support (own keys, a
+Microsoft-signed shim, or off on locked firmware) is tracked in issue #324. The TPM can stay on:
+Toren does not use it yet, and it is needed later for the Full tier.
 
 Warning shown in mode B (and before mode A if the user wants to keep a Windows backup): turning
 Secure Boot off changes what the TPM measures, so a Windows volume with BitLocker or device
