@@ -47,17 +47,19 @@ Delivered on `main`:
 * Boot menu with a choice of terminal or graphical session ("Toren OS (GUI)").
 * USB keyboard and mouse through the user-mode xHCI/HID driver.
 * Compositor and toolkit in user mode ([GUI.md](GUI.md)), multiple clients, title bars and close.
-* Terminal window in the graphical session.
 * TFS in RAM through the user-mode `tfs-server`, with rollback of failed commits.
 * User-mode virtio-blk driver ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md)).
+* Block IPC between `tfs-server` and the storage driver: TFS is mounted from a virtio-blk disk in
+  QEMU and persists across reboots.
 
 Remaining:
 
-* Block IPC between `tfs-server` and the storage driver, so TFS is mounted from a real disk
-  (virtio-blk in QEMU).
+* Terminal window in the graphical session (in review).
 * AHCI user-mode driver, so TFS is mounted from a disk on real hardware.
 * Minimal desktop: background, panel/taskbar with a clock, a launcher that starts the terminal and
-  apps, and multiple windows that can be moved, minimized and closed.
+  apps, and multiple windows that can be moved, minimized and closed. A first step (background and
+  an uptime clock in a standalone desktop mode, no windows yet) is in review; the panel clock needs
+  wall-clock time (RTC).
 
 ### Already delivered beyond 0.4
 
