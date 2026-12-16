@@ -5,8 +5,8 @@ use super::{
     dma_write, dma_write_pair, report,
 };
 use crate::descriptor::{
-    CONFIG_HEADER_SIZE, DEVICE_DESCRIPTOR_SIZE, MAX_CONFIG_SIZE, configuration,
-    configuration_length, device_ids, ep0_max_packet, short_packet_length,
+    CONFIG_HEADER_SIZE, Configuration, DEVICE_DESCRIPTOR_SIZE, InterruptIn, MAX_CONFIG_SIZE,
+    configuration, configuration_length, device_ids, ep0_max_packet, short_packet_length,
 };
 use crate::layout::{Cursor, TRANSFER_ENTRIES, TRANSFER_SLOTS};
 use crate::ports::PortState;
@@ -53,6 +53,7 @@ const IOC: u32 = 1 << 5;
 const ISP: u32 = 1 << 2;
 const SET_CONFIGURATION: u64 = 0x0900;
 use crate::hid::{self, Mode};
+use crate::report;
 const EVALUATE_CONTEXT: u32 = 13;
 const STOP_ENDPOINT: u32 = 15;
 const RESET_ENDPOINT: u32 = 14;
@@ -66,6 +67,37 @@ const CHAIN: u32 = 1 << 4;
 const DEVICE_DESCRIPTOR: u8 = 1;
 const CONFIG_DESCRIPTOR: u8 = 2;
 const EP0: u32 = 1;
+const EP0_TRANSACTION_ERROR: &str = "EP0 transaction error";
+const DESCRIPTOR_ATTEMPTS: u32 = 3;
+/// Hex dumps are diagnostics for unknown hardware: keep them to a screen.
+const HEX_DUMP_LIMIT: usize = 256;
+
+#[inline(never)]
+/// Logs descriptor bytes 32 per line, so a photo of the screen is enough
+/// to read a device's descriptors.
+fn hex_dump(port: u64, label: &str, bytes: &[u8]) {
+    let shown = &bytes[..bytes.len().min(HEX_DUMP_LIMIT)];
+    for (line, chunk) in shown.chunks(32).enumerate() {
+        let mut text = [0u8; 32 * 3];
+        for (index, byte) in chunk.iter().enumerate() {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            text[index * 3] = HEX[usize::from(byte >> 4)];
+            text[index * 3 + 1] = HEX[usize::from(byte & 15)];
+            text[index * 3 + 2] = b' ';
+        }
+        let text = core::str::from_utf8(&text[..chunk.len() * 3]).unwrap_or("");
+        report(format_args!(
+            "xhci-driver: root port {port} {label} +{:03x}: {text}\n",
+            line * 32
+        ));
+    }
+    if shown.len() < bytes.len() {
+        report(format_args!(
+            "xhci-driver: root port {port} {label}: {} more bytes not shown\n",
+            bytes.len() - shown.len()
+        ));
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct RetiringTransfers {
@@ -128,6 +160,8 @@ pub(super) struct ActiveSlot {
     keyboard_report: Option<hid::KeyboardReport>,
     /// The newest mouse report and its wheel byte (0 without one).
     mouse_report: Option<(hid::MouseReport, i8)>,
+    /// Set for a report-protocol keyboard (no boot interface).
+    keyboard_layout: Option<report::KeyboardLayout>,
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +335,7 @@ impl Endpoint0 {
             interrupt: [None; 2],
         };
         let mut receivers = [None, None];
+        let mut layout = None;
         let mut address_failed = false;
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
@@ -407,8 +442,21 @@ impl Endpoint0 {
             {
                 return Err("short configuration descriptor header");
             }
-            let total =
-                configuration_length(&header).ok_or("invalid configuration wTotalLength")?;
+            let Some(total) = configuration_length(&header) else {
+                let declared = u16::from_le_bytes([header[2], header[3]]);
+                if header[..2] == [CONFIG_HEADER_SIZE as u8, CONFIG_DESCRIPTOR]
+                    && header[5] != 0
+                    && usize::from(declared) > MAX_CONFIG_SIZE
+                {
+                    // Cameras and audio devices (UVC/UAC) often have several KiB.
+                    report(format_args!(
+                        "xhci-driver: root port {port} configuration is {declared} bytes, over the {MAX_CONFIG_SIZE}-byte limit: device skipped\n"
+                    ));
+                    return Ok(());
+                }
+                hex_dump(port, "configuration header", &header);
+                return Err("invalid configuration descriptor header");
+            };
             let mut configuration_bytes = [0; MAX_CONFIG_SIZE];
             let actual = self.read_descriptor(
                 io,
@@ -447,10 +495,35 @@ impl Endpoint0 {
                     ));
                 }
             }
-            if config.keyboard.is_none() && config.mouse.is_none() {
+            let mut keyboard = config.keyboard;
+            let mouse = config.mouse;
+            let mut configured = false;
+            if keyboard.is_none()
+                && config
+                    .reports
+                    .iter()
+                    .flatten()
+                    .any(|r| mouse.is_none_or(|m| m.interface != r.endpoint.interface))
+            {
+                configured = true;
+                if let Some((ep, found)) = self.report_keyboard(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    port,
+                    &config,
+                    &mut configuration_bytes,
+                    actual,
+                )? {
+                    keyboard = Some(ep);
+                    layout = Some(found);
+                }
+            }
+            if keyboard.is_none() && mouse.is_none() {
                 return Ok(());
             }
-            if let (Some(k), Some(m)) = (config.keyboard, config.mouse)
+            if let (Some(k), Some(m)) = (keyboard, mouse)
                 && (k.address == m.address || k.interface == m.interface)
             {
                 return Err("conflicting HID interfaces");
@@ -460,7 +533,7 @@ impl Endpoint0 {
             for offset in (input..input + 33 * self.context_size).step_by(4) {
                 dma_write(offset, 0);
             }
-            let candidates = [("keyboard", config.keyboard), ("mouse", config.mouse)];
+            let candidates = [("keyboard", keyboard), ("mouse", mouse)];
             let mut add = 1u32;
             let mut last = 1;
             for (index, (_, candidate)) in candidates.iter().enumerate() {
@@ -491,21 +564,55 @@ impl Endpoint0 {
             {
                 return Err("configure completion for wrong slot");
             }
-            self.control(
-                io,
-                rings,
-                ports,
-                &mut transfer,
-                SET_CONFIGURATION | (u64::from(config.value) << 16),
-                &mut [],
-            )?
-            .ok_or("SET_CONFIGURATION stalled")?;
+            if !configured {
+                self.control(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    SET_CONFIGURATION | (u64::from(config.value) << 16),
+                    &mut [],
+                )?
+                .ok_or("SET_CONFIGURATION stalled")?;
+            }
             for (index, (kind, candidate)) in candidates.into_iter().enumerate() {
                 let Some(ep) = candidate else { continue };
                 let dci = u32::from(ep.address & 15) * 2 + 1;
                 let state = dma_read(self.offset + OUTPUT + u64::from(dci) * self.context_size) & 7;
                 if state != 1 {
                     return Err("interrupt IN endpoint not running");
+                }
+                if index == 0 && layout.is_some() {
+                    // Report protocol: no SET_PROTOCOL, only SET_IDLE(0).
+                    let idle = self
+                        .control(
+                            io,
+                            rings,
+                            ports,
+                            &mut transfer,
+                            hid::SET_IDLE_ZERO | (u64::from(ep.interface) << 32),
+                            &mut [],
+                        )?
+                        .is_some();
+                    report(format_args!(
+                        "xhci-driver: root port {port} keyboard report protocol DCI={dci} SET_IDLE(0) {}\n",
+                        if idle {
+                            "accepted"
+                        } else {
+                            "stalled, continuing"
+                        }
+                    ));
+                    receivers[index] = Some(ReceiveEndpoint {
+                        dci,
+                        packet: ep.max_packet,
+                        cursor: Cursor::new(),
+                        pending: 0,
+                        stopped_pending: None,
+                        reports: 0,
+                        input_seen: false,
+                        repair: None,
+                    });
+                    continue;
                 }
                 if self.wrap_probe {
                     // Reserved HID class request on the QEMU fixture. A subsequent
@@ -612,6 +719,7 @@ impl Endpoint0 {
             disable_timeouts: 0,
             keyboard_report: None,
             mouse_report: None,
+            keyboard_layout: layout,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Configured::Active(active));
@@ -628,6 +736,88 @@ impl Endpoint0 {
         } else {
             Configured::Skipped
         })
+    }
+
+    /// No boot keyboard: look for a keyboard input report in the HID
+    /// report descriptors (report protocol, the default after
+    /// SET_CONFIGURATION). Interface requests need the Configured state
+    /// (USB 2.0, 9.4), so this configures the device first; the xHC learns
+    /// the interrupt endpoint afterwards, as for SET_INTERFACE. Out of line
+    /// so the boot-protocol path keeps its stack depth (16 KiB user stack).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn report_keyboard(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        transfer: &mut Cursor,
+        port: u64,
+        config: &Configuration,
+        buffer: &mut [u8; MAX_CONFIG_SIZE],
+        config_length: usize,
+    ) -> Result<Option<(InterruptIn, report::KeyboardLayout)>, &'static str> {
+        self.control(
+            io,
+            rings,
+            ports,
+            transfer,
+            SET_CONFIGURATION | (u64::from(config.value) << 16),
+            &mut [],
+        )?
+        .ok_or("SET_CONFIGURATION stalled")?;
+        // Diagnostics for the next unknown device; the buffer is then
+        // reused for the report descriptors.
+        hex_dump(port, "configuration", &buffer[..config_length]);
+        for candidate in config.reports.iter().flatten() {
+            let ep = candidate.endpoint;
+            if config.mouse.is_some_and(|m| m.interface == ep.interface) {
+                continue;
+            }
+            let wanted = usize::from(candidate.report_length).min(MAX_CONFIG_SIZE);
+            let Some(actual) = self.control(
+                io,
+                rings,
+                ports,
+                transfer,
+                hid::GET_REPORT_DESCRIPTOR | (u64::from(ep.interface) << 32),
+                &mut buffer[..wanted],
+            )?
+            else {
+                report(format_args!(
+                    "xhci-driver: root port {port} interface {} report descriptor request stalled\n",
+                    ep.interface
+                ));
+                continue;
+            };
+            let bytes = &buffer[..actual];
+            match report::keyboard_layout(bytes) {
+                Some(found) if found.bytes <= ep.max_packet => {
+                    report(format_args!(
+                        "xhci-driver: root port {port} report keyboard interface={} endpoint={:#04x} max_packet={} report_id={:?} modifiers_bit={:?} keys_bit={} keys={} bytes={} descriptor={}/{}\n",
+                        ep.interface,
+                        ep.address,
+                        ep.max_packet,
+                        found.id,
+                        found.modifiers,
+                        found.keys,
+                        found.key_count,
+                        found.bytes,
+                        actual,
+                        candidate.report_length,
+                    ));
+                    return Ok(Some((ep, found)));
+                }
+                _ => {
+                    report(format_args!(
+                        "xhci-driver: root port {port} interface {} report descriptor ({actual}/{} bytes) has no usable keyboard input\n",
+                        ep.interface, candidate.report_length,
+                    ));
+                    hex_dump(port, "report descriptor", bytes);
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn drop_interrupt(
@@ -764,15 +954,22 @@ impl Endpoint0 {
         kind: u8,
         descriptor: &mut [u8],
     ) -> Result<usize, &'static str> {
-        self.control(
-            io,
-            rings,
-            ports,
-            cursor,
-            (u64::from(kind) << 24) | 0x0680,
-            descriptor,
-        )?
-        .ok_or("descriptor request stalled")
+        // Like Linux usb_get_descriptor: a transaction error (noise, a
+        // device still settling) is retried; EP0 was reset after it.
+        let mut attempt = 1;
+        loop {
+            match self.control(
+                io,
+                rings,
+                ports,
+                cursor,
+                (u64::from(kind) << 24) | 0x0680,
+                descriptor,
+            ) {
+                Err(EP0_TRANSACTION_ERROR) if attempt < DESCRIPTOR_ATTEMPTS => attempt += 1,
+                result => return result?.ok_or("descriptor request stalled"),
+            }
+        }
     }
 
     fn control(
@@ -843,7 +1040,7 @@ impl Endpoint0 {
                 continue;
             }
             if event.slot == self.slot && event.endpoint == EP0 {
-                if event.code == STALL
+                if matches!(event.code, STALL | TRANSACTION_ERROR)
                     && hid::owns_control_trb(
                         event.pointer,
                         first,
@@ -868,6 +1065,15 @@ impl Endpoint0 {
                         {
                             return Err("wrong slot during EP0 recovery");
                         }
+                    }
+                    if event.code == TRANSACTION_ERROR {
+                        report(format_args!(
+                            "xhci-driver: EP0 transaction error slot={} residual={} at data={}: endpoint reset\n",
+                            self.slot,
+                            event.residual,
+                            event.pointer == data,
+                        ));
+                        return Err(EP0_TRANSACTION_ERROR);
                     }
                     if self.wrap_probe && length != 0 {
                         report(format_args!(
@@ -991,8 +1197,22 @@ impl ActiveSlot {
             ));
         }
         let buffer = self.endpoint.offset + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
-        let input = match (index, length) {
-            (0, 8) => {
+        let input = match (index, length, self.keyboard_layout) {
+            (0, _, Some(layout)) => {
+                let mut bytes = [0; report::MAX_REPORT_BYTES];
+                let length = length.min(bytes.len());
+                for (word, chunk) in bytes[..length].chunks_mut(4).enumerate() {
+                    let value = dma_read(buffer + word as u64 * 4).to_le_bytes();
+                    chunk.copy_from_slice(&value[..chunk.len()]);
+                }
+                // Other report IDs (touchpad, media keys) are not keyboard input.
+                let report = layout.extract(&bytes[..length]);
+                if report.is_some() {
+                    self.keyboard_report = report;
+                }
+                report.map(|report| report.modifiers != 0 || report.keys != [0; 6])
+            }
+            (0, 8, None) => {
                 let first = dma_read(buffer).to_le_bytes();
                 let second = dma_read(buffer + 4).to_le_bytes();
                 let report = hid::keyboard_report([
@@ -1005,7 +1225,7 @@ impl ActiveSlot {
                 }
                 report.map(|report| report.modifiers != 0 || report.keys != [0; 6])
             }
-            (1, 3..) => {
+            (1, 3.., _) => {
                 let [buttons, x, y, wheel] = dma_read(buffer).to_le_bytes();
                 let report = hid::mouse_report([buttons, x, y]);
                 // Boot mice may append a wheel byte (as Linux usbmouse reads).

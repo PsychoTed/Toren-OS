@@ -17,7 +17,13 @@ const PORT_RW_STATE: u32 = (0xf << 5) | PORT_POWER | (3 << 14) | (7 << 25);
 const SUPPORTED_PROTOCOL: u32 = 2;
 const USB_PROTOCOL_NAME: u32 = u32::from_le_bytes(*b"USB ");
 const MAX_CAPABILITIES: usize = 64;
-pub const MAX_PORTS: usize = u8::MAX as usize;
+/// Root ports the driver tracks. MaxPorts may be up to 255, but real
+/// controllers have far fewer (Intel PCHs ~26, AMD ~12); Linux likewise
+/// drives at most 31 ports per root hub and ignores the rest. Keeping the
+/// per-port state small leaves stack headroom on the 16 KiB user stack.
+pub const MAX_PORTS: usize = 64;
+/// The largest MaxPorts value (HCSPARAMS1 bits 31:24).
+pub const MAX_ROOT_PORTS: usize = u8::MAX as usize;
 
 pub fn power_write(hccparams1: u32, portsc: u32) -> Option<u32> {
     // Keep only RWS fields. In particular, writing back PED or the
@@ -163,7 +169,7 @@ pub fn protocols(
     port_count: usize,
     mut read: impl FnMut(u64) -> Result<u32, &'static str>,
 ) -> Result<[Protocol; MAX_PORTS], &'static str> {
-    if port_count > MAX_PORTS {
+    if port_count > MAX_ROOT_PORTS {
         return Err("invalid root port count");
     }
     let mut protocols = [Protocol::UNKNOWN; MAX_PORTS];
@@ -188,7 +194,8 @@ pub fn protocols(
                         return Err("invalid Supported Protocol port range");
                     }
                     let slot_type = (read(offset + 12)? & 0x1f) as u8;
-                    for entry in &mut protocols[first - 1..first - 1 + count] {
+                    let end = (first - 1 + count).min(MAX_PORTS);
+                    for entry in protocols.get_mut(first - 1..end).unwrap_or_default() {
                         if entry.major != 0 {
                             return Err("overlapping Supported Protocol port ranges");
                         }
@@ -346,6 +353,20 @@ mod tests {
         let with_slot_type = |offset| if offset == 0x11c { Ok(7) } else { read(offset) };
         assert_eq!(protocols(0x100, 4, with_slot_type).unwrap()[0].slot_type, 7);
         assert!(protocols(0x100, 3, read).is_err());
+        // Ports past MAX_PORTS are validated but not tracked.
+        let wide = |offset| {
+            Ok(match offset {
+                0x100 => 0x0200_0002,
+                0x104 => USB_PROTOCOL_NAME,
+                0x108 => 0x0000_603d, // Ports 61..=156.
+                _ => 0,
+            })
+        };
+        let result = protocols(0x100, 200, wide).unwrap();
+        assert_eq!(result[59].major, 0);
+        assert_eq!(result[60].major, 2);
+        assert_eq!(result[MAX_PORTS - 1].major, 2);
+        assert!(protocols(0x100, 100, wide).is_err());
         let overlap = |offset| {
             if offset == 0x118 {
                 Ok(0x0202)

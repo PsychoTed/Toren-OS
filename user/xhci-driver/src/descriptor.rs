@@ -42,6 +42,16 @@ pub struct InterruptIn {
     pub interval: u8,
 }
 
+/// A HID interface to try in report protocol when the device has no boot
+/// keyboard: its interrupt IN endpoint and report descriptor length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReportInterface {
+    pub endpoint: InterruptIn,
+    pub report_length: u16,
+}
+
+pub const MAX_REPORT_INTERFACES: usize = 4;
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct Configuration {
     pub value: u8,
@@ -49,6 +59,18 @@ pub struct Configuration {
     pub mice: u8,
     pub keyboard: Option<InterruptIn>,
     pub mouse: Option<InterruptIn>,
+    /// HID interfaces (alternate 0) in descriptor order, boot or not.
+    pub reports: [Option<ReportInterface>; MAX_REPORT_INTERFACES],
+}
+
+/// The report descriptor length a HID class descriptor (HID 1.11, 6.2.1)
+/// lists, if it lists one.
+fn report_descriptor_length(descriptor: &[u8]) -> Option<u16> {
+    let count = usize::from(*descriptor.get(5)?);
+    (0..count).find_map(|index| {
+        let entry = descriptor.get(6 + index * 3..9 + index * 3)?;
+        (entry[0] == 0x22).then(|| u16::from_le_bytes([entry[1], entry[2]]))
+    })
 }
 
 /// Endpoint-context Interval is an exponent in microframes.
@@ -87,8 +109,12 @@ pub fn configuration(
         mice: 0,
         keyboard: None,
         mouse: None,
+        reports: [None; MAX_REPORT_INTERFACES],
     };
     let mut boot_interface = None;
+    // (interface number, report descriptor length once its HID
+    // descriptor is seen) for the current alternate-0 HID interface.
+    let mut hid_interface: Option<(u8, Option<u16>)> = None;
     let mut current: Option<Interface> = None;
     let mut finish_interface = |interface: Interface| {
         if usize::from(interface.declared) != interface.found {
@@ -123,12 +149,40 @@ pub fn configuration(
                     && interface[5..7] == [3, 1]
                     && matches!(interface[7], 1 | 2))
                 .then_some((interface[2], interface[7]));
+                hid_interface =
+                    (interface[3] == 0 && interface[5] == 3).then_some((interface[2], None));
+            }
+            0x21 => {
+                if let Some((_, length @ None)) = hid_interface.as_mut() {
+                    *length = report_descriptor_length(descriptor).filter(|n| *n != 0);
+                }
             }
             5 => {
                 let endpoint = descriptor.get(..7)?;
                 current.as_mut()?.found += 1;
                 let address = endpoint[2];
                 let raw_packet = u16::from_le_bytes([endpoint[4], endpoint[5]]);
+                let interrupt_in =
+                    address & 0xf0 == 0x80 && address & 0x0f != 0 && endpoint[3] & 3 == 3;
+                if let Some((interface, Some(report_length))) = hid_interface
+                    && interrupt_in
+                    && let Some((interval, packet)) =
+                        interrupt_parameters(major, speed, endpoint[6], raw_packet)
+                    && packet != 0
+                {
+                    if let Some(slot) = configuration.reports.iter_mut().find(|r| r.is_none()) {
+                        *slot = Some(ReportInterface {
+                            endpoint: InterruptIn {
+                                interface,
+                                address,
+                                max_packet: packet,
+                                interval,
+                            },
+                            report_length,
+                        });
+                    }
+                    hid_interface = None;
+                }
                 if let Some((interface, protocol)) = boot_interface
                     && address & 0xf0 == 0x80
                     && address & 0x0f != 0
@@ -210,6 +264,7 @@ mod tests {
                     interval: 9
                 }),
                 mouse: None,
+                reports: [None; MAX_REPORT_INTERFACES],
             })
         );
         assert_eq!(high_speed_configuration(&bytes[..24]), None);
@@ -267,6 +322,65 @@ mod tests {
         assert_eq!(warnings, [(3, 0, 0, 1), (4, 0, 2, 1)]);
         assert_eq!(cfg.keyboard.unwrap().max_packet, 8);
         assert_eq!(cfg.mouse.unwrap().interval, 6);
+    }
+
+    /// Shape of the Surface Touch Cover 2 (045e:07a7) configuration: 84
+    /// bytes, three HID interfaces without boot subclass, each with a HID
+    /// descriptor and one interrupt IN endpoint (full speed).
+    fn report_only_configuration() -> Vec<u8> {
+        let mut bytes = vec![9, 2, 84, 0, 3, 1, 0, 0xa0, 50];
+        for (interface, endpoint, length) in
+            [(0u8, 0x81u8, 0x3fu8), (1, 0x82, 0xd1), (2, 0x83, 0x22)]
+        {
+            bytes.extend_from_slice(&[9, 4, interface, 0, 1, 3, 0, 0, 0]);
+            bytes.extend_from_slice(&[9, 0x21, 0x11, 0x01, 0, 1, 0x22, length, 0x01]);
+            bytes.extend_from_slice(&[7, 5, endpoint, 3, 64, 0, 1]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn report_protocol_interfaces_are_listed_with_descriptor_lengths() {
+        let bytes = report_only_configuration();
+        assert_eq!(bytes.len(), 84);
+        let cfg = configuration(&bytes, 2, 1, |_, _, _, _| {}).unwrap();
+        assert_eq!((cfg.keyboards, cfg.mice), (0, 0));
+        let lengths: Vec<_> = cfg
+            .reports
+            .iter()
+            .flatten()
+            .map(|r| r.report_length)
+            .collect();
+        assert_eq!(lengths, [0x13f, 0x1d1, 0x122]);
+        let first = cfg.reports[0].unwrap().endpoint;
+        assert_eq!(
+            (
+                first.interface,
+                first.address,
+                first.max_packet,
+                first.interval
+            ),
+            (0, 0x81, 64, 3)
+        );
+        assert_eq!(cfg.reports[3], None);
+    }
+
+    #[test]
+    fn hid_descriptor_without_report_entry_or_truncated_is_ignored() {
+        let mut bytes = report_only_configuration();
+        bytes[9 + 9 + 6] = 0x23; // Physical descriptor only.
+        bytes[9 + 25 + 9 + 5] = 0; // No class descriptors listed.
+        let cfg = configuration(&bytes, 2, 1, |_, _, _, _| {}).unwrap();
+        assert_eq!(cfg.reports.iter().flatten().count(), 1);
+        assert_eq!(cfg.reports[0].unwrap().endpoint.interface, 2);
+        // bNumDescriptors larger than the descriptor holds.
+        let mut bytes = report_only_configuration();
+        bytes[9 + 9 + 5] = 9;
+        let cfg = configuration(&bytes, 2, 1, |_, _, _, _| {}).unwrap();
+        assert_eq!(cfg.reports[0].unwrap().report_length, 0x13f);
+        bytes[9 + 9 + 6] = 0x23;
+        let cfg = configuration(&bytes, 2, 1, |_, _, _, _| {}).unwrap();
+        assert_eq!(cfg.reports.iter().flatten().count(), 2);
     }
 
     #[test]
