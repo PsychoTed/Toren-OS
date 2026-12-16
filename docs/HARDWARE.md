@@ -26,11 +26,14 @@ only from a real run.
    screen. It shows the Toren version and commit, CPU (brand, family,
    model), RAM, firmware type, security tier, ACPI/IOMMU, the storage,
    USB and display controllers with their PCI address, vendor:device and
-   driver state (running, ended and why, denied, not started), the disk
+   driver state (running, ended and why, crashed with vector and
+   address, denied, not started), the disk
    (driver, model, size, partition table) and the screen. Secure Boot is
    not read by Toren yet: write down what the firmware setup says.
 3. If the boot stops before the shell, take a photo of the boot log,
-   including the last lines before the hang or crash.
+   including the last lines before the hang or crash. A driver that
+   crashes prints one line such as `PCI 0000:00:14.0: xhci-driver
+   (pid 9) faulted: vector 14 rip=0x... addr=0x... (not_mapped)`.
 4. Open an issue (or a PR against this file) with: machine model, the
    entries you tried, the photos, and what you saw working or failing
    (keyboard, mouse, GUI). USB devices behind a controller are not in

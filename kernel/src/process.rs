@@ -119,6 +119,17 @@ pub struct Process {
     caps: crate::cap::Table,
     /// Calls this process received and has not answered (IPC).
     ipc: crate::ipc::Pending,
+    /// Where the fault that ended the process happened (DOS-186), so whoever
+    /// reports the end can say more than the vector.
+    fault: crate::sync::Mutex<Option<Fault>>,
+}
+
+/// The CPU exception that ended a process: instruction pointer and, for a
+/// page fault, the address and its reason code.
+#[derive(Clone, Copy, Debug)]
+pub struct Fault {
+    pub rip: u64,
+    pub address: Option<(u64, &'static str)>,
 }
 
 /// Högst så många trådar per process.
@@ -148,6 +159,11 @@ impl Process {
 
     pub fn space(&self) -> &Arc<AddressSpace> {
         &self.space
+    }
+
+    /// The exception that ended the process, if a fault did.
+    pub fn fault(&self) -> Option<Fault> {
+        *self.fault.lock()
     }
 
     /// `None` så länge processen kör.
@@ -204,7 +220,7 @@ impl Process {
                 self.ipc.fail_all();
                 self.caps.close_all();
                 #[cfg(target_arch = "x86_64")]
-                crate::arch::pci::process_gone(self.id);
+                crate::arch::pci::process_gone(self);
                 crate::display::process_gone(self.id, self.status() == Some(ExitStatus::Exited(2)));
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
@@ -228,10 +244,13 @@ impl Process {
     /// Första avslutet gäller (två trådar kan avsluta samtidigt). Övriga
     /// trådar ser statusen och avslutas vid nästa systemanrop eller avbrott
     /// i användarläge (`check_killed`).
-    fn finish(&self, s: ExitStatus) {
+    fn finish(&self, s: ExitStatus) -> bool {
         if self.status.compare_exchange(0, s.encode(), Ordering::AcqRel, Ordering::Acquire).is_ok() {
             // Threads blocked in the kernel (IPC) must notice and leave.
             crate::sched::wake_process(self);
+            true
+        } else {
+            false
         }
     }
 }
@@ -408,7 +427,7 @@ pub fn spawn_with(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new() });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None) });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)
@@ -520,7 +539,14 @@ pub fn user_fault(vector: u64, rip: u64, address: Option<(u64, &'static str)>) {
         }
         ev.emit();
     }
-    p.finish(ExitStatus::Faulted(vector as u8));
+    // Recorded before this thread leaves, so it is in place when the last
+    // thread reports the end (`pci::process_gone`). Only the fault that set
+    // the status; never waits (interrupts are off here).
+    if p.finish(ExitStatus::Faulted(vector as u8))
+        && let Some(mut slot) = p.fault.try_lock()
+    {
+        *slot = Some(Fault { rip, address });
+    }
     drop(p);
     leave_thread()
 }
