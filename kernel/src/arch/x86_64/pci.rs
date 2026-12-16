@@ -1822,27 +1822,136 @@ fn log_subpage_bars(found: &[Function]) {
 #[inline(never)]
 fn subpage_grant(
     functions: &[Function], function: &Function, slot: usize, bar: MemoryBar, offset: u64, len: u64,
-) -> Result<core::ops::Range<u64>, &'static str> {
-    let deny = |reason| reason;
+) -> Result<core::ops::Range<u64>, (&'static str, Option<DenialDetail>)> {
     if offset != 0 || len != PAGE_SIZE {
-        return Err("a sub-page BAR is mapped only as its whole page");
+        return Err(("a sub-page BAR is mapped only as its whole page", None));
     }
     let page = subpage_page(bar);
-    let mut own = function.bars;
-    own[slot] = function.rom;
-    if shares_page(&page, own.into_iter().flatten()) {
-        return Err(deny("sub-page BAR shares its page with another BAR of this function"));
+    let mut own = [function.bars[0], function.bars[1], function.bars[2], function.bars[3],
+        function.bars[4], function.bars[5], function.rom];
+    own[slot] = None;
+    let whole = MemoryBar { base: page.start, size: PAGE_SIZE, prefetchable: bar.prefetchable };
+    subpage_check(&page, &own, crate::limine::memmap(), || bridge_path_contains(functions, function, whole))
+        .map_err(|(reason, detail)| (reason, Some(detail)))?;
+    Ok(page)
+}
+
+/// The rules of `subpage_grant` without the platform lookups, so a test can
+/// feed them a synthetic memory map. `own` is BAR0..BAR5 and the ROM (slot 6)
+/// of the function, without the BAR being granted. The error names the rule
+/// and what lies in the page (#308).
+#[inline(never)]
+fn subpage_check(
+    page: &core::ops::Range<u64>, own: &[Option<MemoryBar>; 7], memmap: &[crate::limine::MemmapEntry],
+    bridge_ok: impl FnOnce() -> bool,
+) -> Result<(), (&'static str, DenialDetail)> {
+    if let Some((slot, bar)) = own.iter().enumerate().find_map(|(slot, bar)| {
+        bar.filter(|bar| bar.base < page.end && page.start < bar.base.saturating_add(bar.size)).map(|bar| (slot, bar))
+    }) {
+        return Err(("sub-page BAR shares its page with another BAR of this function",
+            DenialDetail::bar(slot, bar)));
     }
-    if crate::limine::memmap().iter().any(|entry| {
+    if let Some(entry) = memmap.iter().find(|entry| {
         entry.length != 0 && entry.base < page.end && page.start < entry.base.saturating_add(entry.length)
     }) {
-        return Err(deny("sub-page BAR shares its page with firmware-described memory"));
+        return Err(("sub-page BAR shares its page with firmware-described memory",
+            DenialDetail::memmap(entry)));
     }
-    let whole = MemoryBar { base: page.start, size: PAGE_SIZE, prefetchable: bar.prefetchable };
-    if !bridge_path_contains(functions, function, whole) {
-        return Err(deny("sub-page BAR's page is outside an upstream bridge window"));
+    if !bridge_ok() {
+        return Err(("sub-page BAR's page is outside an upstream bridge window",
+            DenialDetail { what: "page", start: page.start, end: page.end }));
     }
-    Ok(page)
+    Ok(())
+}
+
+/// What a denied MMIO page holds (DOS-176 follow-up, #308), so a boot log
+/// from real hardware names the cause: a BAR or ROM (of this function, or of
+/// the conflicting one), a firmware memory map entry, an MSI-X page, or the
+/// page an upstream bridge does not forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DenialDetail {
+    what: &'static str,
+    start: u64,
+    end: u64,
+}
+
+const BAR_NAMES: [&str; 7] = ["BAR0", "BAR1", "BAR2", "BAR3", "BAR4", "BAR5", "ROM"];
+
+impl DenialDetail {
+    fn bar(slot: usize, bar: MemoryBar) -> Self {
+        Self { what: BAR_NAMES[slot], start: bar.base, end: bar.base.saturating_add(bar.size) }
+    }
+
+    fn memmap(entry: &crate::limine::MemmapEntry) -> Self {
+        const KINDS: [&str; 8] = ["memmap usable", "memmap reserved", "memmap ACPI reclaimable",
+            "memmap ACPI NVS", "memmap bad memory", "memmap bootloader reclaimable",
+            "memmap kernel and modules", "memmap framebuffer"];
+        let what = KINDS.get(entry.kind as usize).copied().unwrap_or("memmap other");
+        Self { what, start: entry.base, end: entry.base.saturating_add(entry.length) }
+    }
+}
+
+/// A sub-page BAR a driver asked to map, for the log (#308).
+#[derive(Clone, Copy)]
+pub(crate) struct SubpageBar {
+    address: (u16, u8, u8, u8),
+    slot: u8,
+    base: u64,
+    size: u64,
+}
+
+/// The denial as one line of text: the rule, the conflicting function,
+/// then what lies in the page.
+struct DenialText<'a>(&'a MmioDenial);
+
+impl core::fmt::Display for DenialText<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.0.reason)?;
+        if let Some(MmioConflict { address: (s, b, d, func), .. }) = &self.0.conflict {
+            write!(f, " {s:04x}:{b:02x}:{d:02x}.{func}")?;
+        }
+        if let Some(DenialDetail { what, start, end }) = self.0.detail {
+            write!(f, " [{what} {start:#x}..{end:#x}]")?;
+        }
+        Ok(())
+    }
+}
+
+/// Log a sub-page BAR's grant or denial (#308). Called by the map syscall
+/// after it has released the capability and PCI locks.
+#[cold]
+#[inline(never)]
+pub(crate) fn log_subpage(bar: &SubpageBar, denial: Option<&MmioDenial>) {
+    let (s, b, d, f) = bar.address;
+    let page = bar.base & !(PAGE_SIZE - 1);
+    let slot = BAR_NAMES[bar.slot as usize];
+    match denial {
+        None => crate::println!(
+            "PCI: {s:04x}:{b:02x}:{d:02x}.{f} {slot} ({} bytes at {:#x}) granted as page {page:#x}",
+            bar.size, bar.base
+        ),
+        Some(denial) => crate::println!(
+            "PCI: {s:04x}:{b:02x}:{d:02x}.{f} {slot} ({} bytes at {:#x}) page {page:#x} denied: {}",
+            bar.size, bar.base, DenialText(denial)
+        ),
+    }
+}
+
+/// The boot USB probe's trace of a denied mapping.
+#[cold]
+#[inline(never)]
+pub(crate) fn log_usb_denial(bar: u64, offset: u64, detail: &MmioDenial) {
+    crate::println!("USB probe: BAR{bar} offset={offset:#x}: {}", DenialText(detail));
+    if let Some(conflict) = &detail.conflict {
+        let (segment, bus, device, function) = conflict.address;
+        crate::println!(
+            "USB probe: conflicting PCI function {segment:04x}:{bus:02x}:{device:02x}.{function} id={:04x}:{:04x} class={:06x}",
+            conflict.vendor, conflict.product, conflict.class
+        );
+        if let Some(error) = conflict.inventory_error {
+            crate::println!("USB probe: conflicting BAR inventory: {error:?}");
+        }
+    }
 }
 
 /// The page that holds a BAR smaller than a page (DOS-176). A BAR is
@@ -1852,6 +1961,7 @@ fn subpage_page(bar: MemoryBar) -> core::ops::Range<u64> {
     start..start + PAGE_SIZE
 }
 
+#[cfg(feature = "selftest")]
 fn shares_page(page: &core::ops::Range<u64>, mut bars: impl Iterator<Item = MemoryBar>) -> bool {
     bars.any(|bar| bar.base < page.end && page.start < bar.base.saturating_add(bar.size))
 }
@@ -1865,8 +1975,14 @@ fn bar_conflicts(function: &Function, start: u64, end: u64) -> bool {
         };
         return command & 2 != 0;
     }
-    function.bars.iter().flatten().chain(function.rom.iter()).any(|bar| {
-        start < bar.base + bar.size && bar.base < end
+    conflicting_bar(function, start, end).is_some()
+}
+
+/// The first BAR (slot 6: ROM) of `function` inside `start..end`.
+#[inline(never)]
+fn conflicting_bar(function: &Function, start: u64, end: u64) -> Option<(usize, MemoryBar)> {
+    function.bars.iter().chain(core::iter::once(&function.rom)).enumerate().find_map(|(slot, bar)| {
+        bar.filter(|bar| start < bar.base + bar.size && bar.base < end).map(|bar| (slot, bar))
     })
 }
 
@@ -1881,6 +1997,10 @@ pub(crate) struct MmioConflict {
 pub(crate) struct MmioDenial {
     pub(crate) reason: &'static str,
     pub(crate) conflict: Option<MmioConflict>,
+    /// What lies in the denied page, when a rule names it (#308).
+    pub(crate) detail: Option<DenialDetail>,
+    /// Set when the BAR is smaller than a page: the syscall logs the denial.
+    pub(crate) subpage: Option<SubpageBar>,
 }
 
 pub(crate) static BOOT_USB_MMIO_TRACE: core::sync::atomic::AtomicBool =
@@ -1910,14 +2030,16 @@ impl Device {
     fn mmio_range(
         &self, bar: u64, offset: u64, len: u64,
     ) -> Result<core::ops::Range<u64>, crate::cap::CapError> {
-        self.mmio_range_checked(bar, offset, len).map_err(|(error, _)| error)
+        self.mmio_range_checked(bar, offset, len).map(|(interval, _)| interval).map_err(|(error, _)| error)
     }
 
+    /// The physical interval of a BAR mapping, and the BAR when it is
+    /// smaller than a page (the caller logs that grant, #308).
     pub(crate) fn mmio_range_checked(
         &self, bar: u64, offset: u64, len: u64,
-    ) -> Result<core::ops::Range<u64>, (crate::cap::CapError, MmioDenial)> {
+    ) -> Result<(core::ops::Range<u64>, Option<SubpageBar>), (crate::cap::CapError, MmioDenial)> {
         use crate::cap::CapError;
-        let failure = |error, reason| (error, MmioDenial { reason, conflict: None });
+        let failure = |error, reason| (error, MmioDenial { reason, conflict: None, detail: None, subpage: None });
         if offset % PAGE_SIZE != 0 || len % PAGE_SIZE != 0
             || len / PAGE_SIZE > crate::process::MAX_PAGES_PER_PROCESS
         {
@@ -1947,19 +2069,27 @@ impl Device {
             .map_err(|_| failure(CapError::InvalidArgument, "invalid BAR number"))?;
         let bar = function.bars.get(slot).copied().flatten()
             .ok_or_else(|| failure(CapError::InvalidArgument, "no measured memory BAR at this index"))?;
+        // From here on a denial of a sub-page BAR carries the BAR for the log.
+        let subpage = (bar.size < PAGE_SIZE).then_some(SubpageBar {
+            address: (function.segment, function.bus, function.device, function.function),
+            slot: slot as u8, base: bar.base, size: bar.size,
+        });
+        let deny_in = |reason, detail| (CapError::Denied, MmioDenial { reason, conflict: None, detail, subpage });
+        let deny = |reason| deny_in(reason, None);
         if !self.bar_matches(slot, bar) {
             return Err(deny("BAR changed since boot inventory"));
         }
         if !bridge_path_contains(&functions, function, bar) {
             return Err(deny("BAR outside an upstream bridge window"));
         }
-        let interval = if bar.size < PAGE_SIZE {
+        let interval = if subpage.is_some() {
             // DOS-176: a BAR smaller than a page (a 2 KiB AHCI ABAR) is granted
             // as the one page that holds it, and only when nothing else lies in
             // the rest of that page: no other BAR or ROM of this function (other
             // functions are checked below for every mapping), no memory the
             // firmware describes, and the whole page inside the bridge windows.
-            subpage_grant(&functions, function, slot, bar, offset, len).map_err(deny)?
+            subpage_grant(&functions, function, slot, bar, offset, len)
+                .map_err(|(reason, detail)| deny_in(reason, detail))?
         } else {
             bar.mmio_interval(offset, len)
                 .map_err(|error| failure(error, "request outside the measured BAR"))?
@@ -1972,21 +2102,25 @@ impl Device {
         if let Some(reason) = platform_mmio_denial(interval.start, interval.end) {
             return Err(deny(reason));
         }
-        if msix.into_iter().flatten().any(|(start, end)| interval.start < end && start < interval.end) {
-            return Err(deny("page contains MSI-X table or pending bits"));
+        if let Some((start, end)) = msix.into_iter().flatten()
+            .find(|&(start, end)| interval.start < end && start < interval.end)
+        {
+            return Err(deny_in("page contains MSI-X table or pending bits", Some(DenialDetail { what: "MSI-X page", start, end })));
         }
         if let Some((_, other)) = functions.iter().enumerate().find(|(index, other)|
             *index != self.index && bar_conflicts(other, interval.start, interval.end)
         ) {
-            let reason = if other.inventory_complete {
-                "overlaps another PCI function's BAR"
+            let address = (other.segment, other.bus, other.device, other.function);
+            let (reason, detail) = if other.inventory_complete {
+                ("overlaps another PCI function's BAR",
+                    conflicting_bar(other, interval.start, interval.end)
+                        .map(|(slot, bar)| DenialDetail::bar(slot, bar)))
             } else {
-                "another function has memory decode enabled and incomplete BAR inventory"
+                ("another function has memory decode enabled and incomplete BAR inventory", None)
             };
             return Err((CapError::Denied, MmioDenial {
-                reason, conflict: Some(MmioConflict {
-                    address: (other.segment, other.bus, other.device, other.function),
-                    vendor: other.vendor, product: other.product, class: other.class,
+                reason, detail, subpage, conflict: Some(MmioConflict {
+                    address, vendor: other.vendor, product: other.product, class: other.class,
                     inventory_error: other.inventory_error,
                 }),
             }));
@@ -1997,7 +2131,7 @@ impl Device {
         }) {
             return Err(deny("physical page already mapped in the direct map"));
         }
-        Ok(interval)
+        Ok((interval, subpage))
     }
 }
 
@@ -2879,6 +3013,49 @@ fn test_subpage_bar() -> bool {
         && !shares_page(&page, core::iter::empty());
     if !ok {
         crate::println!("TEST: pci sub-page BAR model failed");
+    }
+    ok && test_subpage_denial_text(low, high, page)
+}
+
+/// #308: each sub-page rule names itself and what lies in the page, in the
+/// exact text a real-hardware boot log shows.
+#[cfg(feature = "selftest")]
+fn test_subpage_denial_text(low: MemoryBar, high: MemoryBar, page: core::ops::Range<u64>) -> bool {
+    use crate::limine::{MemmapEntry, MEMMAP_RESERVED};
+    let text = |result: Result<(), (&'static str, DenialDetail)>| match result {
+        Ok(()) => alloc::string::String::from("granted"),
+        Err((reason, detail)) => alloc::format!("{}", DenialText(&MmioDenial {
+            reason, conflict: None, detail: Some(detail), subpage: None,
+        })),
+    };
+    let mut own = [None; 7];
+    let reserved = [MemmapEntry { base: 0x8fff_0000, length: 0x1_0800, kind: MEMMAP_RESERVED }];
+    let elsewhere = [MemmapEntry { base: 0x9000_1000, length: 0x1000, kind: MEMMAP_RESERVED }];
+    let granted = text(subpage_check(&page, &own, &elsewhere, || true));
+    let bridge = text(subpage_check(&page, &own, &[], || false));
+    let memmap = text(subpage_check(&page, &own, &reserved, || true));
+    own[6] = Some(high);
+    let rom = text(subpage_check(&page, &own, &reserved, || true));
+    own[3] = Some(high);
+    let bar3 = text(subpage_check(&page, &own, &reserved, || true));
+    let msix = alloc::format!("{}", DenialText(&MmioDenial {
+        reason: "page contains MSI-X table or pending bits", conflict: None,
+        detail: Some(DenialDetail { what: "MSI-X page", start: low.base, end: page.end }), subpage: None,
+    }));
+    let expected = [
+        (granted.as_str(), "granted"),
+        (bridge.as_str(), "sub-page BAR's page is outside an upstream bridge window [page 0x90000000..0x90001000]"),
+        (memmap.as_str(), "sub-page BAR shares its page with firmware-described memory [memmap reserved 0x8fff0000..0x90000800]"),
+        (rom.as_str(), "sub-page BAR shares its page with another BAR of this function [ROM 0x90000800..0x90001000]"),
+        (bar3.as_str(), "sub-page BAR shares its page with another BAR of this function [BAR3 0x90000800..0x90001000]"),
+        (msix.as_str(), "page contains MSI-X table or pending bits [MSI-X page 0x90000000..0x90001000]"),
+    ];
+    let mut ok = true;
+    for (got, want) in expected {
+        if got != want {
+            crate::println!("TEST: pci sub-page denial text: got \"{got}\", want \"{want}\"");
+            ok = false;
+        }
     }
     ok
 }

@@ -130,7 +130,14 @@ details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
   reserved included), no MSI-X structure, and the whole page inside the
   upstream bridge windows. Otherwise the mapping is denied. The driver reads
   BAR5 to find the ABAR's offset in the page. Boot logs each sub-page BAR of
-  a driver-class function.
+  a driver-class function. The kernel logs every grant or denial of a
+  sub-page BAR, with the rule and what lies in the page (#308), for example
+  `PCI: 0000:00:1f.2 BAR5 (2048 bytes at 0xf7d36000) page 0xf7d36000 denied:
+  sub-page BAR shares its page with firmware-described memory [memmap
+  reserved 0xf7d36800..0xf7d37000]`. `ahci-driver` then ends with one
+  `ahci: result:` line (`OK port N model=... size=...`, `no ATA disk` or
+  `FAIL ...`), and the kernel's `Disk: AHCI <BDF> ...` line names the
+  controller.
 * Not yet: more
   than one disk per controller, NCQ, TRIM, hotplug, error recovery (a
   failed command fails the device closed, as in the block service),
