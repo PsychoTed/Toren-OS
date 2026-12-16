@@ -28,14 +28,38 @@ Status reflects what is merged on `main`, not what is planned.
 |0.2|Buddy allocator, own page tables, W^X, KASLR, guard pages, heap, JIT memory, APIC interrupts and timer. See [MEMORY.md](MEMORY.md)|✅|
 |0.3|**Automated QEMU tests** (BIOS + UEFI, `selftest` with outcome via `isa-debug-exit`), kernel threads and simple scheduler, multiple cores (SMP), reclaim bootloader memory, slab caches, structured event codes and `--json` in the shell, resource budget in the tests (kernel size and idle RAM are measured and compared with the previous version)|✅|
 |0.4|User mode (ring 3), own address spaces per process, minimal syscalls, ABI v0 ([ABI.md](ABI.md))|✅|
-|0.5 "Usable"|**Target 2027-01-01.** Boot menu with a choice of terminal or graphical session. USB keyboard and mouse through the user-mode xHCI/HID driver. Compositor and toolkit in user mode ([GUI.md](GUI.md)) with a terminal window. TFS mounted from RAM. Runs on the test machines (ThinkPad, AMD laptop, Asus) booted from USB|in progress|
-|0.6 "Own disk"|User-mode storage drivers on the same driver ABI: virtio-blk, then AHCI, then NVMe (read-only first). TFS read/write with encryption, key hierarchy and recovery key shown at installation. Fixed installation on the Surface Pro 2, the first dedicated Toren machine. **Release gate:** TFS measured on a real SSD and HDD before release: space efficiency, write amplification and performance (no lost or unavailable space, no needless wear); the open questions in [TFS.md](TFS.md) "Disk-backed pools (0.6)" answered or deferred with a reason||
+|0.5 "Usable"|**Target 2027-01-01.** Usable means two things: (a) TFS mounted from a real disk through a user-mode storage driver (virtio-blk in QEMU, AHCI on real hardware) and (b) a minimal desktop. Runs on the test machines (ThinkPad, AMD laptop, Asus) booted from USB. Delivered so far and what remains: see [0.5 "Usable" checklist](#05-usable-checklist)|in progress|
+|0.6 "Own disk"|NVMe user-mode driver on the same driver ABI (read-only first). MSI-X for the storage drivers (DOS-168). TFS encryption, key hierarchy and recovery key shown at installation. Fixed installation on the Surface Pro 2, the first dedicated Toren machine. **Release gate:** TFS measured on a real SSD and HDD before release: space efficiency, write amplification and performance (no lost or unavailable space, no needless wear); the open questions in [TFS.md](TFS.md) "Disk-backed pools (0.6)" answered or deferred with a reason||
 |0.7 "Apps"|Stable toolkit API for apps, the first apps, Rhai in user mode with resource limits||
 |0.8 "Secure update"|Verified boot, signed updates, A/B with installed/confirmed/minimum version, anti-rollback, signed crypto policy, recovery mode ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md))||
 |0.9|Basic networking (virtio-net, TCP/IP in user mode, TLS with hybrid PQ)||
 |0.10|aarch64 in QEMU `virt`, then Raspberry Pi 5 (V3D graphics)||
 |0.11|Audio (ADR-0018): Toren Audio Service, USB Audio Class 2, USB MIDI, exclusive channel access, shared buffers. Requirement: missed deadlines are measured with 64 samples at 48 kHz on real hardware||
 |later|Linux compatibility (start with a statically linked program) and Proton, advanced graphics, Wine, ASIO bridge for Wine (ADR-0018), bundled emulators||
+
+### 0.5 "Usable" checklist
+
+0.5 is usable as a system, not yet rich in content: there are few apps beyond the terminal until
+0.7 "Apps". That is deliberate.
+
+Delivered on `main`:
+
+* Boot menu with a choice of terminal or graphical session ("Toren OS (GUI)").
+* USB keyboard and mouse through the user-mode xHCI/HID driver.
+* Compositor and toolkit in user mode ([GUI.md](GUI.md)), multiple clients, title bars and close.
+* TFS in RAM through the user-mode `tfs-server`, with rollback of failed commits.
+* User-mode virtio-blk driver ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md)).
+* Block IPC between `tfs-server` and the storage driver: TFS is mounted from a virtio-blk disk in
+  QEMU and persists across reboots.
+* Terminal window in the graphical session, running file commands through TFS.
+* First desktop step: background and an uptime clock in a standalone desktop mode (no windows yet).
+
+Remaining:
+
+* AHCI user-mode driver, so TFS is mounted from a disk on real hardware.
+* Minimal desktop: background, panel/taskbar with a clock, a launcher that starts the terminal and
+  apps, and multiple windows that can be moved, minimized and closed, in the same session as the
+  windows. The panel clock needs wall-clock time (RTC) instead of uptime.
 
 ### Already delivered beyond 0.4
 
