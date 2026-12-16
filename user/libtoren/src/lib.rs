@@ -200,6 +200,25 @@ pub fn pci_config_read(device: Handle, offset: u16) -> Result<u32, Error> {
     call(27, [device.raw().into(), offset.into(), 0, 0, 0, 0]).map(|value| value as u32)
 }
 
+/// The PCI calls report contention on the kernel's shared PCI access window
+/// (another driver being set up at the same time) as `WouldBlock`, with
+/// nothing changed. Retry those for up to 2 s, yielding in between.
+fn pci_call(number: u64, args: [u64; 6]) -> Result<u64, Error> {
+    let mut deadline = None;
+    loop {
+        match call(number, args) {
+            Err(Error::WouldBlock) => {
+                let now = clock_get()?;
+                if now >= *deadline.get_or_insert(now + 2_000_000_000) {
+                    return Err(Error::WouldBlock);
+                }
+                let _ = yield_now();
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Map a writable, non-executable PCI BAR slice (ABI 0.14).
 ///
 /// # Safety
@@ -212,7 +231,7 @@ pub unsafe fn pci_map_mmio(
     address: u64,
     length: u64,
 ) -> Result<u64, Error> {
-    call(28, [device.raw().into(), bar, offset, address, length, 1])
+    pci_call(28, [device.raw().into(), bar, offset, address, length, 1])
 }
 
 /// Map pinned direct DMA backing and return its device address (ABI 0.16).
@@ -221,15 +240,15 @@ pub unsafe fn pci_map_mmio(
 /// Reserve the virtual range for DMA. Synchronize device and CPU access and
 /// account for revocation. Never create Rust references to device-written data.
 pub unsafe fn pci_dma_alloc_map(device: Handle, address: u64, length: u64) -> Result<u64, Error> {
-    call(29, [device.raw().into(), address, length, 0, 0, 0])
+    pci_call(29, [device.raw().into(), address, length, 0, 0, 0])
 }
 
 pub fn pci_enable_bus_master(device: Handle) -> Result<(), Error> {
-    call(30, [device.raw().into(), 0, 0, 0, 0, 0]).map(|_| ())
+    pci_call(30, [device.raw().into(), 0, 0, 0, 0, 0]).map(|_| ())
 }
 
 pub fn pci_irq_bind(device: Handle, notification: Notification, bits: u64) -> Result<(), Error> {
-    call(
+    pci_call(
         31,
         [
             device.raw().into(),

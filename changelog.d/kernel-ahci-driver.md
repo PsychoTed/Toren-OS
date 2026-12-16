@@ -19,3 +19,7 @@
 - Tests: `ahci-driver`, `tfs-disk-ahci`, `tfs-disk-ahci-blank`.
 - Release kernel 504 KiB (main 496, +8 KiB: class, handoff and reset, boot
   start of the driver).
+- libtoren retries the PCI calls (MMIO map, DMA, bus mastering, interrupt
+  binding) for up to 2 s when the kernel reports contention (`WouldBlock`):
+  with the USB and AHCI drivers starting together at boot, the xHCI driver's
+  bus-master call could lose to the AHCI handoff and fail.
