@@ -122,6 +122,8 @@ usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
+tfs-disk                 uefi max     2 tfs_disk        release
+tfs-disk-foreign         uefi max     2 tfs_disk        release
 release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
@@ -232,6 +234,21 @@ run_case() {
             -drive "if=none,id=virtio-test-disk,format=raw,file=$blk_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=virtio-test-disk,disable-legacy=on,disable-modern=off)
     fi
+    if [[ "$name" = tfs-disk* ]]; then
+        # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
+        # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot
+        # signature, so the server must leave it untouched and use RAM.
+        local tfs_disk="$OUT/$name-disk.raw"
+        rm -f "$tfs_disk"
+        truncate -s 64M "$tfs_disk" || return 1
+        if [[ "$name" = tfs-disk-foreign ]]; then
+            printf '\x55\xaa' | dd of="$tfs_disk" bs=1 seek=510 conv=notrunc status=none || return 1
+            sha256sum "$tfs_disk" > "$OUT/$name-disk.sha256"
+        fi
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
+    fi
     if [[ "$name" = ram-* ]]; then
         machine+=,memory-backend=matrix-ram
         devices+=(-object "memory-backend-ram,id=matrix-ram,size=$memory,reserve=off")
@@ -250,6 +267,16 @@ run_case() {
     [ "$fw" = uefi ] && fwflag=(-bios "$OVMF")
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
+    local first_boot=33
+    if [[ "$name" = tfs-disk ]]; then
+        # First boot: format the blank disk and write /a.txt. The case's own
+        # boot below is the second one, which must read the file back.
+        timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" \
+            -cdrom "$iso" "${devices[@]}" -no-reboot -display none \
+            -serial "file:$OUT/$name-boot1.log" \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
+        first_boot=$?
+    fi
     # `ap-alloc-fail` has given sporadic triple faults in CI before the kernel
     # printed anything (DOS-035): also log every interrupt and exception
     # (`int`), so the end of the QEMU log shows the exception chain before the
@@ -313,6 +340,26 @@ ok = data.startswith(b"TOREN-VIRTIO-BLK-TEST") and all(
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (virtio-blk writes missing from the disk image)"
+        fi
+    fi
+    if [[ "$name" = tfs-disk && "$verdict" = OK ]]; then
+        local boot1="$OUT/$name-boot1.log"
+        if [[ "$first_boot" != 33 ]] ||
+            ! grep -aqF 'tfs-server: the disk is empty: formatting it as a new TFS pool' "$boot1" ||
+            ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
+            ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
+            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
+            grep -aqF 'formatting' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name.log"; then
+            verdict="FAIL (TFS on disk did not persist across a reboot; first boot code $first_boot)"
+        fi
+    fi
+    if [[ "$name" = tfs-disk-foreign && "$verdict" = OK ]]; then
+        if ! grep -aqF 'tfs-server: WARNING the disk holds other data' "$OUT/$name.log" ||
+            ! grep -aqF 'tfs-server: WARNING files are kept in RAM' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
+            ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+            verdict="FAIL (a disk with other data was used or changed)"
         fi
     fi
     if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then

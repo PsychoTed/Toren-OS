@@ -60,6 +60,8 @@ const CASE_USB_KEYBOARD_BOOT: u8 = 240;
 const CASE_USB_KEYBOARD_SHELL: u8 = 238;
 /// The file service: TFS in RAM through `tfs-server` and `tfs-client`.
 const CASE_TFS: u8 = 237;
+/// The file service on a virtio-blk disk, across two boots (tests/run.sh).
+const CASE_TFS_DISK: u8 = 235;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -135,6 +137,7 @@ pub fn set(value: &str) {
         "sparse_memory" => CASE_SPARSE_MEMORY,
         "boot_map_fail" => CASE_BOOT_MAP,
         "tfs" => CASE_TFS,
+        "tfs_disk" => CASE_TFS_DISK,
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
         #[cfg(target_arch = "x86_64")]
@@ -347,6 +350,9 @@ pub fn run() -> ! {
     }
     if case == CASE_TFS {
         exit(tfs_case());
+    }
+    if case == CASE_TFS_DISK {
+        exit(tfs_disk_case());
     }
     if CASE.load(Ordering::Relaxed) == CASE_JSON {
         // Utdata går till konsolen (och serieporten). Skriptet plockar ut
@@ -796,6 +802,47 @@ fn tfs_case() -> bool {
         line(format_args!("tfs {} {cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
         pass &= ok;
     }
+    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
+    pass
+}
+
+/// `test=tfs_disk`: boot twice on the same disk image (tests/run.sh). The
+/// first boot finds no `/a.txt` and writes it; the second must read it back.
+/// The script checks which boot did what from the server's console lines, so
+/// a pool that was formatted again on the second boot fails the case.
+fn tfs_disk_case() -> bool {
+    const TEXT: &str = "persisted across reboot";
+    let run = |cmd: &str| {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
+        let code = match result {
+            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
+            _ => None,
+        };
+        (code, alloc::string::String::from_utf8_lossy(&output).into_owned())
+    };
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("tfs_disk fail start {:?}", e));
+        return false;
+    }
+    let (code, output) = run("cat /a.txt");
+    let pass = match code {
+        Some(0) if output.contains(TEXT) => {
+            line(format_args!("tfs_disk phase=read pass"));
+            true
+        }
+        Some(1) if output.contains("no such file") => {
+            let written = run("write /a.txt persisted across reboot").0 == Some(0);
+            let (code, back) = run("cat /a.txt");
+            let pass = written && code == Some(0) && back.contains(TEXT);
+            line(format_args!("tfs_disk phase=write {}", if pass { "pass" } else { "fail" }));
+            pass
+        }
+        _ => {
+            line(format_args!("tfs_disk fail cat {code:?} {output:?}"));
+            false
+        }
+    };
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }

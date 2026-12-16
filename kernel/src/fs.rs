@@ -1,10 +1,12 @@
-//! The file service (roadmap 0.5, "TFS mounted from RAM").
+//! The file service (roadmap 0.5).
 //!
 //! TFS does not run in the kernel: linked in, it would add about 390 KiB of code
 //! (measured 2026-12-15) and a whole file system to ring 0. The boot module
-//! `tfs-server` owns the volume, in RAM until Toren has a disk driver (0.6),
-//! and serves it over an endpoint. The kernel only holds a send capability
-//! to that endpoint. The shell's file commands start the small `tfs-client`
+//! `tfs-server` owns the volume and serves it over an endpoint. The kernel
+//! only holds a send capability to that endpoint. If there is a virtio-blk
+//! disk, the kernel starts `virtio-blk-driver` on it and connects the two
+//! with a second endpoint (`block`, docs/STORAGE_DRIVERS.md): the server then
+//! decides whether it may use the disk, and otherwise keeps the volume in RAM. The shell's file commands start the small `tfs-client`
 //! module with the command as its arguments and a send capability derived
 //! from the kernel's; the client prints the result itself. A shell in user
 //! mode will later call the server directly, with no kernel part.
@@ -24,8 +26,16 @@ pub const SERVER: &str = "tfs-server";
 pub const CLIENT: &str = "tfs-client";
 /// The endpoint's name in both startup blocks.
 const CAP: &str = "tfs";
+/// The disk driver's block service endpoint, in the driver's and the server's
+/// startup blocks.
+const BLOCK_CAP: &str = "block";
+/// The boot module that drives a virtio-blk disk.
+const DISK_DRIVER: &str = "virtio-blk-driver";
 /// How long a file command may take.
 const CLIENT_WAIT_MS: u64 = 10_000;
+/// How long `start` waits for the server to set up its pool (mount or
+/// format a disk) and wait for requests.
+const READY_WAIT_MS: u64 = 20_000;
 
 struct Service {
     endpoint: TryArc<Endpoint>,
@@ -85,10 +95,62 @@ fn create() -> Result<Service, Error> {
     let holder = Table::with_owner(0).map_err(|_| Error::NoMemory)?;
     let send = holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let grant = Grant { name: CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
-    let server = crate::programs::start_module(server, "", &[grant]).map_err(Error::Start)?;
+    // The disk, if any: the server gets SEND (and GRANT, to pass its data
+    // window) on the driver's endpoint. Until the server exists, `disk_holder`
+    // keeps a sender, so the driver never sees "no sender" at its first receive.
+    let disk = start_disk();
+    let server = match &disk {
+        Some((block, _)) => {
+            let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None };
+            crate::programs::start_module(server, "", &[grant, to_disk])
+        }
+        None => crate::programs::start_module(server, "", &[grant]),
+    }
+    .map_err(Error::Start)?;
+    drop(disk);
+    // Wait until the server receives: its console lines about the disk then
+    // come before the boot line, never inside a captured command's output.
+    let deadline = crate::sched::deadline_after_ms(READY_WAIT_MS);
+    while !endpoint.queue.lock().has_receiver() && server.status().is_none() && crate::time::ticks() < deadline {
+        crate::sched::sleep_ms(1);
+    }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
     Ok(Service { endpoint, holder, send, server })
+}
+
+/// Start the virtio-blk driver on the first virtio-blk disk, serving the
+/// block service on a new endpoint. Returns the endpoint and a table holding
+/// a send capability to it, or `None` (with the reason on the console) when
+/// there is no disk or the driver did not start.
+#[cfg(target_arch = "x86_64")]
+fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
+    let address = crate::arch::pci::first_virtio_block()?;
+    let Ok(driver) = module(DISK_DRIVER) else {
+        crate::println!("Disk: {DISK_DRIVER} module missing, files stay in RAM");
+        return None;
+    };
+    let endpoint = Endpoint::create()?;
+    let holder = Table::with_owner(0).ok()?;
+    holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
+    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
+    match crate::programs::start_pci_service(driver, address, "serve", Some(serve)) {
+        Ok(_) => {
+            crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver started",
+                address.0, address.1, address.2, address.3);
+            Some((endpoint, holder))
+        }
+        Err(e) => {
+            crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver not started: {e:?}",
+                address.0, address.1, address.2, address.3);
+            None
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
+    None
 }
 
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,

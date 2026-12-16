@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The request handling of `tfs-server`, free of system calls so that it runs in the host
-//! tests. One TFS pool on a [`MemDevice`] with one volume, `home`, served by path.
+//! tests. One TFS pool with one volume, `home`, served by path: on a disk when there is one
+//! (see [`classify`] for which disks it may use), otherwise on a [`MemDevice`].
 
 use crate::protocol::{
     ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_IS_A_DIRECTORY, ERR_MALFORMED,
     ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE,
     LIST, MKDIR, READ, REMOVE, WRITE,
 };
-use tfs::dev::MemDevice;
+use alloc::vec;
+use tfs::dev::{BlockDevice, IoError, MemDevice};
+use tfs::format::LABEL_MAGIC;
 use tfs::fs::{Fs, FsError, ObjKind, SALT_SIZE, VolId};
 
 /// The RAM pool: 2048 blocks of 4 KiB (8 MiB). About 4 MiB of it holds file data; the rest is
@@ -31,15 +34,67 @@ const SEED: &[(&[u8], &[u8])] = &[(
       This is a kernel written from scratch in Rust.\n\
       No Linux under the hood, no DOS, just your code.\n\
       \n\
-      Files live in TFS, the Toren File System, on a volume in RAM:\n\
-      they are gone after a restart until Toren has its own disk (0.6).\n\
+      Files live in TFS, the Toren File System: on a disk when Toren\n\
+      finds one it may use, otherwise in RAM (gone after a restart).\n\
       Try 'ls', 'cat', 'write', 'mkdir' and 'rm'. 'lang sv' switches to Swedish.\n",
 )];
 
-pub struct Service {
+pub struct Service<D: BlockDevice = MemDevice> {
     /// `None` only if a remount failed: every request then fails.
-    fs: Option<Fs<MemDevice>>,
+    fs: Option<Fs<D>>,
     vol: VolId,
+}
+
+/// The first bytes of block 0 of a disk that its owner has given to Toren to format (a test or
+/// scratch disk). Any other disk is formatted only if it is [`DiskKind::Blank`].
+pub const SCRATCH_MAGIC: &[u8] = b"TOREN-SCRATCH-DISK";
+
+/// The blocks at each end of a disk that [`classify`] reads: 1 MiB. Partition tables (MBR,
+/// GPT and its backup at the disk's end) and the signatures of common file systems (FAT,
+/// NTFS, ext2/3/4, XFS, Btrfs, ISO 9660, ZFS labels, LVM, swap) all lie in the first or last
+/// megabyte.
+pub const PROBE_BLOCKS: u64 = 256;
+
+/// What a disk holds, as far as the service needs to know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskKind {
+    /// A TFS label at either end: mount it, never format it.
+    Tfs,
+    /// Block 0 starts with [`SCRATCH_MAGIC`]: may be formatted.
+    Scratch,
+    /// The first and last [`PROBE_BLOCKS`] are all zero: may be formatted.
+    Blank,
+    /// Anything else (a partition table, another file system, unknown data): left alone.
+    Other,
+}
+
+/// Look at both ends of `dev` and say what it holds. Reads at most 2 × [`PROBE_BLOCKS`]
+/// blocks, one at a time, and writes nothing.
+pub fn classify<D: BlockDevice>(dev: &mut D) -> Result<DiskKind, IoError> {
+    const BLOCK: usize = tfs::format::BLOCK_SIZE;
+    let blocks = dev.block_count();
+    let mut buf = vec![0u8; BLOCK];
+    let mut zero = true;
+    let mut scratch = false;
+    let head = 0..PROBE_BLOCKS.min(blocks);
+    let tail = blocks.saturating_sub(PROBE_BLOCKS).max(head.end)..blocks;
+    for block in head.chain(tail) {
+        dev.read(block, &mut buf)?;
+        if (block == 0 || block == blocks - 1) && buf.starts_with(&LABEL_MAGIC) {
+            return Ok(DiskKind::Tfs);
+        }
+        if block == 0 && buf.starts_with(SCRATCH_MAGIC) {
+            scratch = true;
+        }
+        zero &= buf.iter().all(|&b| b == 0);
+    }
+    Ok(if scratch {
+        DiskKind::Scratch
+    } else if zero && blocks > 0 {
+        DiskKind::Blank
+    } else {
+        DiskKind::Other
+    })
 }
 
 /// An error code for the client (`protocol::ERR_*`).
@@ -91,10 +146,19 @@ fn path(b: &[u8]) -> Result<&[u8], Code> {
     }
 }
 
-impl Service {
-    /// A new pool of `blocks` 4 KiB blocks with the `home` volume and the seed files. `seed`
-    /// gives the pool and volume UUIDs and the directory-hash salt.
+#[cfg(test)]
+impl Service<MemDevice> {
+    /// A new RAM pool of `blocks` 4 KiB blocks (see [`Service::create`]).
     pub fn new(blocks: u64, seed: [u8; 32], now_ns: u64) -> Result<Self, FsError> {
+        Self::create(MemDevice::new(blocks), seed, now_ns)
+    }
+}
+
+impl<D: BlockDevice> Service<D> {
+    /// Format `device` as a new pool with the `home` volume and the seed files. `seed` gives
+    /// the pool and volume UUIDs and the directory-hash salt. Callers check with [`classify`]
+    /// that the device may be formatted.
+    pub fn create(device: D, seed: [u8; 32], now_ns: u64) -> Result<Self, FsError> {
         let mut pool_uuid = [0; 16];
         let mut device_uuid = [0; 16];
         pool_uuid.copy_from_slice(&seed[..16]);
@@ -104,7 +168,7 @@ impl Service {
         // Derived from `seed` only (no fixed bytes): see `seed()` in main.rs for where it comes from.
         let salt: [u8; SALT_SIZE] =
             core::array::from_fn(|i| seed[i % seed.len()].rotate_left(i as u32 % 8) ^ i as u8);
-        let mut fs = Fs::create(MemDevice::new(blocks), pool_uuid, device_uuid, false)?;
+        let mut fs = Fs::create(device, pool_uuid, device_uuid, false)?;
         fs.set_time(now_ns);
         let vol = fs.create_volume(VOLUME, volume_uuid, salt)?;
         fs.commit()?;
@@ -113,6 +177,14 @@ impl Service {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
         }
         Ok(service)
+    }
+
+    /// Mount the pool on `device` and its `home` volume.
+    pub fn mount(device: D, now_ns: u64) -> Result<Self, FsError> {
+        let (mut fs, _) = Fs::open(device, false)?;
+        fs.set_time(now_ns);
+        let vol = fs.volume_by_name(VOLUME)?.ok_or(FsError::NoSuchName)?;
+        Ok(Service { fs: Some(fs), vol })
     }
 
     /// Handle one request (`op`, `payload`) and write the reply payload into `out`. Returns the
@@ -246,7 +318,7 @@ impl Service {
     fn mutate(
         &mut self,
         payload: &[u8],
-        f: impl FnOnce(&mut Fs<MemDevice>, VolId, u64, &[u8]) -> Result<(), FsError>,
+        f: impl FnOnce(&mut Fs<D>, VolId, u64, &[u8]) -> Result<(), FsError>,
     ) -> Result<usize, Code> {
         let (parent, name) = split(path(payload)?)?;
         let (fs, vol) = self.fs()?;
@@ -257,8 +329,9 @@ impl Service {
 
     /// Every changing request is one transaction: commit it, or on any error drop what it
     /// changed in memory ([`Fs::discard`]), so the service keeps working after, say, a full
-    /// pool. Only a failed superblock write (which a `MemDevice` never gives) leaves the
-    /// durable state unknown; then the device is mounted again.
+    /// pool. Only a failed superblock write (which a `MemDevice` never gives, a disk can)
+    /// leaves the durable state unknown; then the device is mounted again. A disk whose driver
+    /// has failed refuses the remount too, and every later request fails (fail closed).
     fn finish(&mut self, result: Result<(), FsError>) -> Result<usize, Code> {
         let (fs, _) = self.fs()?;
         match result.and_then(|()| fs.commit().map(drop)) {
@@ -282,7 +355,7 @@ impl Service {
         }
     }
 
-    fn fs(&mut self) -> Result<(&mut Fs<MemDevice>, VolId), Code> {
+    fn fs(&mut self) -> Result<(&mut Fs<D>, VolId), Code> {
         Ok((self.fs.as_mut().ok_or(ERR_INTERNAL)?, self.vol))
     }
 }
@@ -300,7 +373,7 @@ mod tests {
         Service::new(1024, [7; 32], 1).unwrap()
     }
 
-    fn call(s: &mut Service, op: u32, payload: &[u8]) -> (u32, Vec<u8>) {
+    fn call<D: BlockDevice>(s: &mut Service<D>, op: u32, payload: &[u8]) -> (u32, Vec<u8>) {
         let mut out = [0; MAX_REPLY];
         let (op, len) = s.handle(op, payload, &mut out, 2);
         (op, out[..len].to_vec())
@@ -312,7 +385,12 @@ mod tests {
         p
     }
 
-    fn write(s: &mut Service, offset: u64, path: &[u8], data: &[u8]) -> (u32, Vec<u8>) {
+    fn write<D: BlockDevice>(
+        s: &mut Service<D>,
+        offset: u64,
+        path: &[u8],
+        data: &[u8],
+    ) -> (u32, Vec<u8>) {
         let mut p = offset.to_le_bytes().to_vec();
         p.extend_from_slice(&(path.len() as u16).to_le_bytes());
         p.extend_from_slice(path);
@@ -482,5 +560,111 @@ mod tests {
         assert_eq!(&r[8..3008], &chunk[..]);
         assert_eq!(call(&mut s, REMOVE, b"/fill"), (REMOVE, Vec::new()));
         assert_eq!(write(&mut s, 0, b"/after", b"ok").0, WRITE);
+    }
+
+    fn disk(blocks: u64, at: &[(u64, usize, &[u8])]) -> MemDevice {
+        let mut d = MemDevice::new(blocks);
+        for &(block, offset, bytes) in at {
+            let mut buf = vec![0u8; tfs::format::BLOCK_SIZE];
+            buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+            d.write(block, &buf).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn classify_formats_only_blank_or_marked_disks() {
+        assert_eq!(classify(&mut disk(1024, &[])), Ok(DiskKind::Blank));
+        // Data between the probed ends is not looked at.
+        assert_eq!(
+            classify(&mut disk(1024, &[(512, 0, b"x")])),
+            Ok(DiskKind::Blank)
+        );
+        assert_eq!(
+            classify(&mut disk(1024, &[(0, 0, SCRATCH_MAGIC), (9, 0, b"old")])),
+            Ok(DiskKind::Scratch)
+        );
+        // The marker counts only at the start of block 0.
+        assert_eq!(
+            classify(&mut disk(1024, &[(0, 1, SCRATCH_MAGIC)])),
+            Ok(DiskKind::Other)
+        );
+        assert_eq!(
+            classify(&mut disk(1024, &[(1, 0, SCRATCH_MAGIC)])),
+            Ok(DiskKind::Other)
+        );
+        // MBR boot signature, GPT header (LBA 1 = block 0 byte 512), backup GPT at the end, an
+        // ext4 superblock magic (byte 1080), an ISO 9660 descriptor at 32 KiB.
+        for at in [
+            (0, 510, &[0x55, 0xaa][..]),
+            (0, 512, b"EFI PART"),
+            (1023, 3584, b"EFI PART"),
+            (0, 1080, &[0x53, 0xef]),
+            (8, 1, b"CD001"),
+            (255, 4095, b"z"),
+            (768, 0, b"z"),
+        ] {
+            assert_eq!(
+                classify(&mut disk(1024, &[at])),
+                Ok(DiskKind::Other),
+                "{at:?}"
+            );
+        }
+        // Smaller than both probe ranges together.
+        assert_eq!(classify(&mut disk(100, &[])), Ok(DiskKind::Blank));
+        assert_eq!(
+            classify(&mut disk(100, &[(99, 7, b"q")])),
+            Ok(DiskKind::Other)
+        );
+    }
+
+    #[test]
+    fn pool_on_a_disk_persists_and_is_never_reformatted() {
+        let mut d = disk(1024, &[]);
+        {
+            let mut s = Service::create(&mut d, [3; 32], 1).unwrap();
+            assert_eq!(write(&mut s, 0, b"/a.txt", b"persist").0, WRITE);
+        }
+        assert_eq!(classify(&mut d), Ok(DiskKind::Tfs));
+        let mut s = Service::mount(&mut d, 2).unwrap();
+        let (op, r) = call(&mut s, READ, &with_u64(0, b"/a.txt"));
+        assert_eq!((op, &r[8..]), (READ, &b"persist"[..]));
+        drop(s);
+        // A pool whose first label is gone is still recognised by the second.
+        let mut wiped = disk(1024, &[]);
+        let mut block = vec![0u8; tfs::format::BLOCK_SIZE];
+        for b in 0..1024 {
+            d.read(b, &mut block).unwrap();
+            wiped.write(b, &block).unwrap();
+        }
+        wiped.write(0, &vec![0u8; tfs::format::BLOCK_SIZE]).unwrap();
+        assert_eq!(classify(&mut wiped), Ok(DiskKind::Tfs));
+        // Damaged beyond mounting: refused, not replaced.
+        let mut broken = disk(1024, &[(0, 0, &LABEL_MAGIC)]);
+        assert_eq!(classify(&mut broken), Ok(DiskKind::Tfs));
+        assert!(Service::mount(&mut broken, 3).is_err());
+    }
+
+    #[test]
+    fn block_requests_stay_on_the_disk_and_in_the_window() {
+        use crate::blockproto::{ERR_MALFORMED, ERR_RANGE, WINDOW_BYTES, check};
+        let window = (WINDOW_BYTES / 4096) as u32;
+        assert_eq!(check(100, 0, 1, 0), Ok(()));
+        assert_eq!(check(100, 99, 1, 0), Ok(()));
+        assert_eq!(check(100, 100 - u64::from(window), window, 0), Ok(()));
+        assert_eq!(check(100, 0, 1, (WINDOW_BYTES - 4096) as u32), Ok(()));
+        assert_eq!(check(100, 100, 1, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, 99, 2, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, u64::MAX, 2, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, 0, window + 1, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, 0, 1, WINDOW_BYTES as u32), Err(ERR_RANGE));
+        assert_eq!(
+            check(100, 0, 2, (WINDOW_BYTES - 4096) as u32),
+            Err(ERR_RANGE)
+        );
+        assert_eq!(check(u64::MAX, 0, u32::MAX, 0), Err(ERR_RANGE));
+        assert_eq!(check(100, 0, 1, u32::MAX - 4095), Err(ERR_RANGE));
+        assert_eq!(check(100, 0, 0, 0), Err(ERR_MALFORMED));
+        assert_eq!(check(100, 0, 1, 512), Err(ERR_MALFORMED));
     }
 }

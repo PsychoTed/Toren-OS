@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A TFS [`BlockDevice`] over the block service (protocol 4, `../../block-protocol.rs`): the
+//! disk driver's endpoint plus a 64 KiB window of shared memory that this process creates and
+//! passes to the driver in `OPEN`. Data is copied between TFS's buffers and the window; the
+//! window is only accessed through raw pointers, as the driver writes it too.
+
+use crate::blockproto::{
+    self, BLOCK, DISCARD, FAILURE, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK, OPEN, READ, WINDOW_BYTES,
+    WINDOW_PAGES, WRITE,
+};
+use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
+use libtoren::{
+    Deadline, Endpoint, Handle, Message, OwnedHandle, clock_get, flags, mem_create, rights,
+};
+use tfs::dev::{BlockDevice, IoError, check_blocks, check_range};
+
+/// The window in this process: above the heap (0x2000_0000, 16 MiB) and the serving stack
+/// (0x3000_1000, 256 KiB), with nothing else mapped near it.
+const WINDOW_VA: u64 = 0x3800_0000;
+/// Blocks per request: the whole window.
+const CHUNK: u64 = WINDOW_BYTES / BLOCK;
+/// How long one request may take. The driver times out each device request after 2 s; a
+/// window-sized request is at most 4 of those.
+const REQUEST_TIMEOUT_NS: u64 = 30_000_000_000;
+
+pub struct BlockClient {
+    /// The window's memory object, kept open for as long as the window is used.
+    _window: OwnedHandle,
+    endpoint: Endpoint,
+    blocks: u64,
+    flags: u32,
+    /// Set by the first failed request: the driver has stopped the device (fail closed), so
+    /// every later request fails here without a call.
+    failed: bool,
+}
+
+/// Why the block service could not be opened.
+pub type OpenError = &'static str;
+
+impl BlockClient {
+    /// Create and map the window, pass it to the driver and read the disk's size.
+    pub fn open(endpoint: Handle) -> Result<Self, OpenError> {
+        let memory = mem_create(WINDOW_PAGES).map_err(|_| "no memory for the window")?;
+        // SAFETY: WINDOW_VA.. is reserved for the window; it is accessed through raw
+        // pointers only.
+        let pages = unsafe { libtoren::mem_map_object(memory.handle(), WINDOW_VA, true) }
+            .map_err(|_| "window mapping failed")?;
+        if pages != WINDOW_PAGES {
+            return Err("window has the wrong size");
+        }
+        let shared = memory
+            .handle()
+            .derive(
+                rights::READ | rights::WRITE | rights::MAP,
+                flags::TRANSFERABLE,
+            )
+            .map_err(|_| "window capability")?;
+        let mut client = BlockClient {
+            _window: memory,
+            endpoint: Endpoint(endpoint),
+            blocks: 0,
+            flags: 0,
+            failed: false,
+        };
+        let mut reply = [0u8; 16];
+        let len = client
+            .call(OPEN, &[], Some(shared.handle()), &mut reply)
+            .map_err(|code| match code {
+                blockproto::ERR_BUSY => "the disk has another client",
+                _ => "the driver refused OPEN",
+            })?;
+        let (Some(blocks), Some(size), Some(flags), 16) = (
+            u64_at(&reply, 0),
+            u32_at(&reply, 8),
+            u32_at(&reply, 12),
+            len,
+        ) else {
+            return Err("malformed OPEN reply");
+        };
+        if u64::from(size) != BLOCK {
+            return Err("unexpected block size");
+        }
+        client.blocks = blocks;
+        client.flags = flags;
+        Ok(client)
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.flags & FLAG_READ_ONLY != 0
+    }
+
+    /// One request: `op` with `payload` (and `cap`), the reply payload into `out`. `Err` is
+    /// the driver's error code, or `ERR_IO` when the call itself failed.
+    fn call(
+        &mut self,
+        op: u32,
+        payload: &[u8],
+        cap: Option<Handle>,
+        out: &mut [u8],
+    ) -> Result<usize, u32> {
+        if self.failed {
+            return Err(blockproto::ERR_IO);
+        }
+        let mut buffer = [0u8; MAX_MESSAGE];
+        let len = blockproto::encode(&mut buffer, op, payload.len())
+            .map_err(|_| blockproto::ERR_MALFORMED)?;
+        buffer[HEADER_SIZE..len].copy_from_slice(payload);
+        let mut message = Message::new(&mut buffer).map_err(|_| blockproto::ERR_IO)?;
+        message.set_len(len).map_err(|_| blockproto::ERR_IO)?;
+        if let Some(cap) = cap {
+            message.push_cap(cap).map_err(|_| blockproto::ERR_IO)?;
+        }
+        let deadline = clock_get()
+            .ok()
+            .and_then(|now| now.checked_add(REQUEST_TIMEOUT_NS))
+            .map_or(Deadline::Never, Deadline::At);
+        let result = self
+            .endpoint
+            .call(&mut message, deadline)
+            .map_err(|_| blockproto::ERR_IO)
+            .and_then(|()| {
+                for handle in message.caps() {
+                    let _ = handle.close();
+                }
+                let packet = blockproto::decode(message.bytes()).map_err(|_| blockproto::ERR_IO)?;
+                match packet.op {
+                    OK if packet.payload.len() <= out.len() => {
+                        out[..packet.payload.len()].copy_from_slice(packet.payload);
+                        Ok(packet.payload.len())
+                    }
+                    FAILURE => Err(u32_at(packet.payload, 0).unwrap_or(blockproto::ERR_IO)),
+                    _ => Err(blockproto::ERR_IO),
+                }
+            });
+        if result == Err(blockproto::ERR_IO) {
+            // A device error, a dead driver or a timeout: never trust the disk again in this
+            // run. TFS's last committed state stays on the disk.
+            self.failed = true;
+        }
+        result
+    }
+
+    fn transfer(&mut self, op: u32, block: u64, count: u64) -> Result<(), IoError> {
+        let mut payload = [0u8; 16];
+        payload[..8].copy_from_slice(&block.to_le_bytes());
+        payload[8..12].copy_from_slice(&(count as u32).to_le_bytes());
+        self.call(op, &payload, None, &mut [])
+            .map(|_| ())
+            .map_err(|code| io_error(code, block, count))
+    }
+}
+
+fn io_error(code: u32, block: u64, count: u64) -> IoError {
+    match code {
+        blockproto::ERR_RANGE => IoError::OutOfRange { block, count },
+        _ => IoError::Medium { block },
+    }
+}
+
+impl BlockDevice for BlockClient {
+    fn block_count(&self) -> u64 {
+        self.blocks
+    }
+
+    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        check_range(self.blocks, block, buf.len())?;
+        for (i, part) in buf.chunks_mut(WINDOW_BYTES as usize).enumerate() {
+            let at = block + i as u64 * CHUNK;
+            self.transfer(READ, at, (part.len() as u64) / BLOCK)?;
+            // SAFETY: the window is mapped and `part` fits in it; the driver has finished
+            // writing it (the reply came after its copy).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    WINDOW_VA as *const u8,
+                    part.as_mut_ptr(),
+                    part.len(),
+                )
+            };
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, block: u64, buf: &[u8]) -> Result<(), IoError> {
+        check_range(self.blocks, block, buf.len())?;
+        if self.read_only() {
+            return Err(IoError::Medium { block });
+        }
+        for (i, part) in buf.chunks(WINDOW_BYTES as usize).enumerate() {
+            let at = block + i as u64 * CHUNK;
+            // SAFETY: as in `read`; the driver reads the window only during a request.
+            unsafe {
+                core::ptr::copy_nonoverlapping(part.as_ptr(), WINDOW_VA as *mut u8, part.len())
+            };
+            self.transfer(WRITE, at, (part.len() as u64) / BLOCK)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        if self.flags & FLAG_FLUSH == 0 {
+            // No volatile cache to flush: virtio-blk without VIRTIO_BLK_F_FLUSH completes a
+            // write only once it is durable. A failed earlier request still fails here.
+            return if self.failed {
+                Err(IoError::Medium { block: 0 })
+            } else {
+                Ok(())
+            };
+        }
+        self.call(FLUSH, &[], None, &mut [])
+            .map(|_| ())
+            .map_err(|_| IoError::Medium { block: 0 })
+    }
+
+    fn discard(&mut self, block: u64, count: u64) -> Result<(), IoError> {
+        check_blocks(self.blocks, block, count)?;
+        let mut payload = [0u8; 16];
+        payload[..8].copy_from_slice(&block.to_le_bytes());
+        payload[8..].copy_from_slice(&count.to_le_bytes());
+        self.call(DISCARD, &payload, None, &mut [])
+            .map(|_| ())
+            .map_err(|code| io_error(code, block, count))
+    }
+}
