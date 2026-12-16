@@ -11,6 +11,8 @@ static CTRL: AtomicBool = AtomicBool::new(false);
 static ALTGR: AtomicBool = AtomicBool::new(false);
 static CAPS: AtomicBool = AtomicBool::new(false);
 static EXTENDED: AtomicBool = AtomicBool::new(false);
+/// Bytes left of a PS/2 `0xE1` sequence (Pause: `E1 1D 45 E1 9D C5`).
+static PAUSE_BYTES: AtomicU8 = AtomicU8::new(0);
 static MAP: AtomicU8 = AtomicU8::new(1); // 0 = se, 1 = us (standard tills bootraden säger annat)
 
 pub fn set_keymap(map: Keymap) {
@@ -158,6 +160,18 @@ fn read_scancode() -> Option<u8> {
 
 /// A scancode (set 1) as a console key, keeping modifier state.
 pub fn decode(code: u8) -> Option<Key> {
+    // Pause has no break code and its own prefix: swallow both halves of
+    // the sequence so its 0x1D/0x9D never touch the Ctrl state, and report
+    // the key once, on the make half.
+    if code == 0xE1 {
+        PAUSE_BYTES.store(2, Ordering::Relaxed);
+        return None;
+    }
+    let left = PAUSE_BYTES.load(Ordering::Relaxed);
+    if left > 0 {
+        PAUSE_BYTES.store(left - 1, Ordering::Relaxed);
+        return (code == 0x45).then_some(Key::Freeze);
+    }
     if code == 0xE0 {
         EXTENDED.store(true, Ordering::Relaxed);
         return None;
@@ -199,6 +213,10 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
             0x4B => Some(Key::Left),
             0x4D => Some(Key::Right),
             0x1C => Some(Key::Enter), // Enter på numeriska tangentbordet
+            0x49 => Some(Key::PageUp),
+            0x51 => Some(Key::PageDown),
+            // Ctrl+Pause (Break) in set 1, and Pause from a USB keyboard.
+            0x46 => Some(Key::Freeze),
             _ => None,
         };
     }
@@ -210,6 +228,7 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
         0x1C => return Some(Key::Enter),
         0x0E => return Some(Key::Backspace),
         0x0F => return Some(Key::Tab),
+        0x46 => return Some(Key::Freeze), // Scroll Lock
         0x39 => return Some(Key::Char(' ')),
         _ => {}
     }

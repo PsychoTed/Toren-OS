@@ -414,7 +414,20 @@ pub(crate) fn activate_display(queue: &InputQueue) {
 /// screen owner's queue if a program owns the screen, else keys to the
 /// console (mouse bytes are dropped). The serial console always goes to
 /// the shell.
+///
+/// Page Up/Down and Scroll Lock/Pause never reach the caller: they move or
+/// freeze the console view (`console::scroll_key`). Any other key returns
+/// the view to the live screen first.
 pub fn poll_console() -> Option<crate::arch::Key> {
+    loop {
+        let key = next_console_key()?;
+        if !crate::console::scroll_key(key) {
+            return Some(key);
+        }
+    }
+}
+
+fn next_console_key() -> Option<crate::arch::Key> {
     use crate::arch::RawInput;
     let _routing = ROUTING.lock();
     while let Some(raw) = crate::arch::raw_input() {

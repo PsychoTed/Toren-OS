@@ -97,7 +97,7 @@ messages! {
     // ---- Shell ----
     HelpTitle { en: "Commands", sv: "Kommandon" }
     HelpAliases { en: "(DOS and Linux names both work)", sv: "(DOS- och Linux-namn fungerar båda)" }
-    HelpFooter { en: "Tab completes, Up/Down browse history, Ctrl+C cancels the line.", sv: "Tab kompletterar, pil upp/ned bläddrar i historiken, Ctrl+C avbryter raden." }
+    HelpFooter { en: "Tab completes, Up/Down browse history, Ctrl+C cancels the line.\nPgUp/PgDn scroll back through output, Pause or Scroll Lock freezes the screen.", sv: "Tab kompletterar, pil upp/ned bläddrar i historiken, Ctrl+C avbryter raden.\nPgUp/PgDn bläddrar bakåt i utdata, Pause eller Scroll Lock fryser skärmen." }
     UnknownCommand { en: "Unknown command:", sv: "Okänt kommando:" }
     TryHelp { en: "(type 'help')", sv: "(skriv 'help')" }
     Usage { en: "Usage:", sv: "Användning:" }
@@ -253,6 +253,9 @@ messages! {
     TestMemRevoke { en: "Memory revocation: readers see zeros, writers lose the pages, notification and event", sv: "Återkallat minne: läsare ser nollor, skrivare förlorar sidorna, notifiering och händelse" }
     TestMemStaleRecord { en: "Mapping records follow partial unmaps: a stale writable record never cuts a later read-only mapping", sv: "Mappningsposter följer delvis avmappning: en inaktuell skrivbar post skär aldrig en senare läsmappning" }
     TestDisplay { en: "Screen capability: write-combining mapping of the real pixels, one owner, console back after", sv: "Skärmkapabilitet: write-combining-mappning av riktiga pixlar, en ägare, konsolen tillbaka efteråt" }
+    ConsoleScrollback { en: " History: PgUp/PgDn, any key returns ", sv: " Historik: PgUp/PgDn, valfri tangent går tillbaka " }
+    ConsoleFrozen { en: " Paused: Pause/Scroll Lock or any key resumes ", sv: " Pausad: Pause/Scroll Lock eller valfri tangent fortsätter " }
+    TestConsoleScrollback { en: "Console scrollback: history bounded, Page Up/Down move the view, output keeps a frozen view, any key returns", sv: "Konsolhistorik: begränsad historik, Page Up/Down flyttar vyn, utdata rubbar inte en fryst vy, valfri tangent går tillbaka" }
     TestInput { en: "Input events: scancodes and mouse packets decoded, overflow reported, notification raised", sv: "Indatahändelser: scancodes och muspaket avkodas, överflöd rapporteras, notifiering höjs" }
     TestEndpointBind { en: "Endpoints bound to one notification: calls and disconnects wake a server with many clients", sv: "Endpoints kopplade till en notifiering: anrop och frånkopplingar väcker en server med många klienter" }
     TestPersonality { en: "User mode: personality per process, unknown calls refused", sv: "Användarläge: personlighet per process, okända anrop vägras" }

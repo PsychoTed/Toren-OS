@@ -22,6 +22,13 @@ const LINE_GAP: usize = 2;
 const MARGIN: usize = 8;
 const MAX_COLS: usize = 400;
 const MAX_ROWS: usize = 200;
+/// Scrollback: lines that leave the top of the screen, at most this many
+/// and at most `HISTORY_BYTES` of cells (about 1,300 lines at 1920 px wide).
+/// The ring grows `HISTORY_STEP` lines at a time as lines scroll off, so an
+/// idle system only holds what it has printed.
+const HISTORY_LINES: usize = 2000;
+const HISTORY_BYTES: usize = 1024 * 1024;
+const HISTORY_STEP: usize = 64;
 
 /// Konsolens färgroller. Paletten är fastställd i ADR-0016 (docs/adr/0016-console-palette.md):
 /// ändra inte värdena i `rgb`, `ansi` eller `BACKGROUND` utan en ny ADR.
@@ -136,7 +143,43 @@ pub fn pause() {
 pub fn resume() {
     let mut c = CONSOLE.lock();
     PAUSED.store(false, core::sync::atomic::Ordering::Release);
+    c.view = 0;
+    c.frozen = false;
     c.redraw();
+}
+
+/// Handle a console key that moves the view: Page Up/Down scroll the
+/// history by a page, Scroll Lock/Pause freezes the view (output goes on
+/// in the background) or lets it follow again. Returns `true` if the key
+/// was used. Any other key brings the view back to the live screen, so
+/// typing never happens out of sight.
+pub fn scroll_key(key: crate::arch::Key) -> bool {
+    use crate::arch::Key;
+    let mut c = CONSOLE.lock();
+    let page = c.rows.saturating_sub(1).max(1);
+    match key {
+        Key::PageUp => c.scroll_view(page as isize),
+        Key::PageDown => c.scroll_view(-(page as isize)),
+        Key::Freeze => {
+            c.frozen = !c.frozen;
+            if !c.frozen {
+                c.view = 0;
+            }
+            c.redraw();
+        }
+        _ => {
+            c.follow();
+            return false;
+        }
+    }
+    true
+}
+
+/// Lines the view is scrolled back, and whether it is frozen (self-tests).
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn view_state() -> (usize, bool) {
+    let c = CONSOLE.lock();
+    (c.view, c.frozen)
 }
 
 /// Draw again without taking the lock or redrawing (the panic path: the
@@ -163,6 +206,22 @@ pub struct Console {
     grid: *mut Cell,
     cell_w: usize,
     cell_h: usize,
+    /// Lines scrolled off the top: a ring of `history_cap` lines of `cols`
+    /// cells, `history_len` of them used from `history_start` (the oldest).
+    /// Grows towards `history_max` lines until it first wraps.
+    history: alloc::vec::Vec<Cell>,
+    history_cap: usize,
+    history_max: usize,
+    history_start: usize,
+    history_len: usize,
+    /// Lines the view is scrolled back from the live screen (0 = live).
+    /// While it is above 0 nothing is drawn: output lands in the grid and
+    /// history, and the view keeps showing the same lines.
+    view: usize,
+    /// Scroll Lock/Pause: the view does not follow new lines.
+    frozen: bool,
+    /// Mirror output to the serial port (off only for self-test consoles).
+    serial: bool,
 }
 
 unsafe impl Send for Console {}
@@ -178,6 +237,14 @@ pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
     grid: core::ptr::null_mut(),
     cell_w: 1,
     cell_h: 1,
+    history: alloc::vec::Vec::new(),
+    history_cap: 0,
+    history_max: 0,
+    history_start: 0,
+    history_len: 0,
+    view: 0,
+    frozen: false,
+    serial: true,
 });
 
 pub fn init(fb: Option<&Framebuffer>) {
@@ -317,9 +384,90 @@ pub fn enable_grid() {
     let drawn = (c.cy * c.cols + c.cx).min(n);
     cells[..drawn].fill(UNKNOWN);
     c.grid = alloc::boxed::Box::leak(cells.into_boxed_slice()).as_mut_ptr();
+    c.history_max = (HISTORY_BYTES / (c.cols.max(1) * core::mem::size_of::<Cell>())).min(HISTORY_LINES);
 }
 
 impl Console {
+    /// Make room for `HISTORY_STEP` more lines while the ring has not
+    /// wrapped yet. Never during a panic (the heap lock may be held by the
+    /// code that panicked); without memory the ring just stops growing and
+    /// starts reusing its oldest lines.
+    fn grow_history(&mut self) {
+        let lines = (self.history_cap + HISTORY_STEP).min(self.history_max);
+        if lines <= self.history_cap || crate::panic::in_progress() {
+            return;
+        }
+        let Some(n) = lines.checked_mul(self.cols) else { return };
+        let more = n - self.history.len();
+        if self.history.try_reserve_exact(more).is_ok() {
+            self.history.resize(n, BLANK);
+            self.history_cap = lines;
+        }
+    }
+
+    /// Keep grid row 0 (about to scroll off) as the newest history line.
+    fn push_history(&mut self) {
+        if self.grid.is_null() {
+            return;
+        }
+        if self.history_len == self.history_cap && self.history_start == 0 {
+            self.grow_history();
+        }
+        let (cols, cap) = (self.cols, self.history_cap);
+        if cap == 0 {
+            return;
+        }
+        let at = (self.history_start + self.history_len) % cap;
+        // SAFETY: grid points to cols * rows cells (enable_grid), rows >= 1.
+        let row0 = unsafe { core::slice::from_raw_parts(self.grid, cols) };
+        self.history[at * cols..(at + 1) * cols].copy_from_slice(row0);
+        if self.history_len < cap {
+            self.history_len += 1;
+        } else {
+            self.history_start = (self.history_start + 1) % cap;
+        }
+    }
+
+    /// The cell shown at (col, row) of the current view: history above
+    /// the live grid when scrolled back.
+    fn view_cell(&self, col: usize, row: usize) -> Cell {
+        if row >= self.view {
+            return self.cell(col, row - self.view);
+        }
+        let line = self.history_len - self.view + row;
+        let at = (self.history_start + line) % self.history_cap;
+        self.history[at * self.cols + col]
+    }
+
+    /// Move the view `lines` back (negative: forward), within the history.
+    fn scroll_view(&mut self, lines: isize) {
+        let want = if lines >= 0 {
+            self.view.saturating_add(lines as usize)
+        } else {
+            self.view.saturating_sub(lines.unsigned_abs())
+        };
+        let view = want.min(self.history_len);
+        if view != self.view {
+            self.view = view;
+            self.redraw();
+        }
+    }
+
+    /// Back to the live screen, following new output.
+    fn follow(&mut self) {
+        if self.view != 0 || self.frozen {
+            self.view = 0;
+            self.frozen = false;
+            self.redraw();
+        }
+    }
+
+    fn serial_out(&self, s: &str) {
+        if self.serial {
+            serial_str(s);
+        }
+    }
+
     fn draw_boot_band(&self, rgb: u32) {
         if self.boot_band && let Some(s) = &self.screen {
             for y in 0..MARGIN {
@@ -389,6 +537,12 @@ impl Console {
     }
 
     fn draw(&self, col: usize, row: usize, cell: Cell) {
+        if self.view == 0 {
+            self.draw_at(col, row, cell);
+        }
+    }
+
+    fn draw_at(&self, col: usize, row: usize, cell: Cell) {
         if self.screen.is_none() {
             return;
         }
@@ -406,7 +560,7 @@ impl Console {
     }
 
     fn draw_cursor(&self, visible: bool) {
-        if self.screen.is_none() || self.cy >= self.rows || self.cx >= self.cols {
+        if self.screen.is_none() || self.view != 0 || self.cy >= self.rows || self.cx >= self.cols {
             return;
         }
         if visible {
@@ -422,20 +576,37 @@ impl Console {
         }
     }
 
-    /// Draw the whole screen from the grid (after a program owned it).
+    /// Draw the whole view: the grid, or history and grid when scrolled
+    /// back (after a program owned the screen, or the view moved).
     fn redraw(&mut self) {
         self.fill_screen(BACKGROUND);
         for row in 0..self.rows {
             for col in 0..self.cols {
-                if self.cell(col, row) != BLANK {
-                    self.draw_cell(col, row);
+                let cell = self.view_cell(col, row);
+                if cell != BLANK {
+                    self.draw_at(col, row, cell);
                 }
             }
+        }
+        if self.view != 0 || self.frozen {
+            self.draw_view_banner();
         }
         self.draw_cursor(true);
     }
 
+    /// Say on the top row, right-aligned, that this is not the live screen
+    /// and how to get back.
+    fn draw_view_banner(&self) {
+        let text = crate::i18n::t(if self.frozen { crate::i18n::Msg::ConsoleFrozen } else { crate::i18n::Msg::ConsoleScrollback });
+        let len = text.chars().count().min(self.cols);
+        for (i, ch) in text.chars().take(len).enumerate() {
+            self.draw_at(self.cols - len + i, 0, Cell::new(ch, Color::Yellow));
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.view = 0;
+        self.frozen = false;
         if !self.grid.is_null() {
             // SAFETY: som i `cell`.
             unsafe { core::slice::from_raw_parts_mut(self.grid, self.cols * self.rows).fill(BLANK) };
@@ -444,12 +615,12 @@ impl Console {
         self.cy = 0;
         self.fill_screen(BACKGROUND);
         self.draw_cursor(true);
-        serial_str("\x1b[2J\x1b[H");
+        self.serial_out("\x1b[2J\x1b[H");
     }
 
     pub fn set_color(&mut self, color: Color) {
         self.color = color;
-        serial_str(color.ansi());
+        self.serial_out(color.ansi());
     }
 
     fn scroll(&mut self) {
@@ -457,6 +628,13 @@ impl Console {
             // Inget rutnät än: börja om uppifrån.
             self.fill_screen(BACKGROUND);
             return;
+        }
+        self.push_history();
+        if self.view != 0 || self.frozen {
+            // Keep showing the same lines: one more line back (at most the
+            // whole history; past that the oldest lines are gone and the
+            // picture is stale until the view moves).
+            self.view = (self.view + 1).min(self.history_len);
         }
         for row in 0..self.rows {
             for col in 0..self.cols {
@@ -483,7 +661,7 @@ impl Console {
         match ch {
             '\n' => {
                 self.newline();
-                serial_str("\r\n");
+                self.serial_out("\r\n");
             }
             '\r' => self.cx = 0,
             '\x08' => {
@@ -495,7 +673,7 @@ impl Console {
                 }
                 self.set_cell(self.cx, self.cy, BLANK);
                 self.draw(self.cx, self.cy, BLANK);
-                serial_str("\x08 \x08");
+                self.serial_out("\x08 \x08");
             }
             '\t' => {
                 for _ in 0..(4 - self.cx % 4) {
@@ -511,7 +689,7 @@ impl Console {
                 self.draw(self.cx, self.cy, cell);
                 self.cx += 1;
                 let mut buf = [0u8; 4];
-                serial_str(c.encode_utf8(&mut buf));
+                self.serial_out(c.encode_utf8(&mut buf));
             }
         }
         self.draw_cursor(true);
@@ -571,4 +749,81 @@ macro_rules! cprint {
         $crate::print!($($arg)*);
         $crate::console::set_color($crate::console::Color::Normal);
     }};
+}
+
+/// Self-test: the scrollback keeps at most its capacity, Page Up/Down move
+/// the view within it, output does not move a scrolled-back or frozen view,
+/// and following returns to the live screen (on an off-screen console). Then
+/// the keys: Page Up/Down, Scroll Lock and Pause (PS/2 sequence and USB
+/// entries) are consumed by `input::poll_console`, any other key comes
+/// through and returns the view.
+#[cfg(feature = "selftest")]
+pub fn test_scrollback() -> bool {
+    use alloc::string::String;
+    use fmt::Write;
+    let mut ok = true;
+    let mut check = |name: &str, c: bool| {
+        if !c {
+            crate::test::line(format_args!("console_scrollback {}", name));
+            ok = false;
+        }
+    };
+    let (cols, rows) = (4, 3);
+    let mut grid = alloc::vec![BLANK; cols * rows];
+    let mut c = Console {
+        screen: None, boot_band: false, cols, rows, cx: 0, cy: 0, color: Color::Normal,
+        grid: grid.as_mut_ptr(), cell_w: 1, cell_h: 1,
+        history: alloc::vec::Vec::new(), history_cap: 0, history_max: 5, history_start: 0, history_len: 0,
+        view: 0, frozen: false, serial: false,
+    };
+    let line = |c: &Console, row: usize| -> String {
+        (0..c.cols).map(|col| c.view_cell(col, row).ch()).collect::<String>().trim_end().into()
+    };
+    let view = |c: &Console| [line(c, 0), line(c, 1), line(c, 2)];
+    for i in 0..10 {
+        let _ = writeln!(c, "L{}", i);
+    }
+    check("bounded", c.history_len == 5 && c.history_cap == 5 && c.history.len() == 5 * cols);
+    check("live", view(&c) == ["L8", "L9", ""]);
+    c.scroll_view(2);
+    check("back_2", c.view == 2 && view(&c) == ["L6", "L7", "L8"]);
+    c.scroll_view(100);
+    check("oldest", c.view == 5 && line(&c, 0) == "L3");
+    c.scroll_view(-4);
+    check("forward", c.view == 1 && view(&c) == ["L7", "L8", "L9"]);
+    let _ = writeln!(c, "L10");
+    check("output_keeps_view", c.view == 2 && view(&c) == ["L7", "L8", "L9"]);
+    c.follow();
+    check("follow", c.view == 0 && !c.frozen && view(&c) == ["L9", "L10", ""]);
+    c.frozen = true;
+    let _ = write!(c, "L11\nL12\n");
+    check("frozen", c.view == 2 && view(&c) == ["L9", "L10", "L11"]);
+    c.scroll_view(-10);
+    check("paged_to_live", c.view == 0 && view(&c) == ["L11", "L12", ""]);
+    c.clear();
+    check("clear", c.view == 0 && !c.frozen && c.history_len == 5);
+    drop(c);
+    drop(grid);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::arch::Key;
+        use crate::input::{EXTENDED, KEY_RELEASE, poll_console, push_keys};
+        check("decode_page_up", crate::arch::decode_key_event(true, 0x49) == Some(Key::PageUp));
+        check("decode_page_down", crate::arch::decode_key_event(true, 0x51) == Some(Key::PageDown));
+        check("decode_scroll_lock", crate::arch::decode_key_event(false, 0x46) == Some(Key::Freeze));
+        check("decode_break", crate::arch::decode_key_event(true, 0x46) == Some(Key::Freeze));
+        let pause = [0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5].map(crate::arch::decode_key);
+        check("decode_pause", pause == [None, None, Some(Key::Freeze), None, None, None]);
+        // The sequence's 0x1D must not leave Ctrl held: a plain `a` follows.
+        check("pause_no_ctrl", crate::arch::decode_key(0x1E) == Some(Key::Char('a')) && crate::arch::decode_key(0x9E).is_none());
+        let page_up = [EXTENDED | 0x49, EXTENDED | 0x49 | KEY_RELEASE];
+        let freeze = [0x46, 0x46 | KEY_RELEASE];
+        check("page_up_used", push_keys(&page_up) && poll_console().is_none());
+        check("freeze_used", push_keys(&freeze) && poll_console().is_none() && view_state().1);
+        check("key_returns", push_keys(&[0x1E, 0x1E | KEY_RELEASE]) && poll_console() == Some(Key::Char('a')) && view_state() == (0, false));
+    }
+    // Never leave the real console scrolled back or frozen.
+    scroll_key(crate::arch::Key::Enter);
+    ok
 }

@@ -63,7 +63,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 * PS/2 keyboard with Swedish and US layout (`keymap se` / `keymap us`)
 * Serial console (COM1) mirrors everything, and accepts input: `make run-serial`
 * Fault screen for CPU exceptions instead of silent reboot (`crash` tests it)
-* Shell with line editing, history (up/down arrows), Tab completion, Ctrl+C, Ctrl+L
+* Shell with line editing, history (up/down arrows), Tab completion, Ctrl+C, Ctrl+L; console scrollback (PgUp/PgDn) and freeze (Pause/Scroll Lock)
 * Architecture layer: everything CPU-specific lives in `kernel/src/arch/<arch>/`. aarch64 already compiles (as a skeleton)
 
 ## Commands
