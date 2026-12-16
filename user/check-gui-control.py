@@ -306,6 +306,71 @@ def check_terminal(monitor, swedish=False):
     await_pixels(lambda: cells(0, 3, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
+def check_window_management(monitor):
+    background = bytes.fromhex("10141c")
+    inactive_title = bytes.fromhex("1c2430")
+    focused_title = bytes.fromhex("304258")
+
+    def pixels_are(expected):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            width, pixels = read_framebuffer(monitor)
+            height = len(pixels) // (width * 3)
+            def pixel(x, y):
+                index = (y * width + x) * 3
+                return pixels[index:index + 3]
+            if all(pixel(x, height + y if y < 0 else y) == rgb for x, y, rgb in expected):
+                return height
+            time.sleep(0.05)
+        raise ValueError(f"window manager did not draw expected pixels at {expected}")
+
+    def move(dx, dy):
+        # PS/2 reports signed byte deltas. Keep each injected movement within
+        # that range, including the journey to and from the bottom panel.
+        while dx or dy:
+            sx, sy = max(-100, min(100, dx)), max(-100, min(100, dy))
+            qmp(monitor, "input-send-event", {"events": [
+                {"type": "rel", "data": {"axis": axis, "value": delta}}
+                for axis, delta in (("x", sx), ("y", sy)) if delta
+            ]})
+            dx, dy = dx - sx, dy - sy
+            time.sleep(0.04)
+
+    def button(down):
+        qmp(monitor, "input-send-event", {"events": [
+            {"type": "btn", "data": {"button": "left", "down": down}},
+        ]})
+        time.sleep(0.12)
+
+    def click():
+        button(True)
+        button(False)
+
+    height = pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
+    move(24, 22)
+    button(True)
+    move(48, 30)
+    button(False)
+    pixels_are([(17, 17, background), (65, 47, focused_title)])
+
+    move(160, 0)
+    click()
+    pixels_are([(65, 47, background), (1, -23, focused_title)])
+    move(8 - 232, height - 14 - 52)
+    click()
+    pixels_are([(65, 47, focused_title)])
+
+    move(250 - 8, 52 - (height - 14))
+    click()
+    pixels_are([(65, 47, background), (1, -23, inactive_title)])
+    qmp(monitor, "send-key", {"keys": [
+        {"type": "qcode", "data": key} for key in ("meta_l", "esc")
+    ]})
+    pixels_are([(0, 0, bytes.fromhex("56c8e8"))])
+    check_secure_attention(monitor)
+    print("Managed desktop: dragged, minimized, restored and closed the terminal, then activated SAK")
+
+
 def check_guest(args, idle, monitor, input_failure):
     usb_devices = [
         "-device", "pcie-root-port,id=pci-test-port",
@@ -388,6 +453,16 @@ def check_guest(args, idle, monitor, input_failure):
                         inject_key(monitor, "a")
                         recovery_key_sent = True
                     elif recovery_key_sent and b"elftest: display OK" in transcript:
+                        return True
+                    continue
+                if args.test_window_management:
+                    if b"gui-control-server: FAIL" in transcript or b"gui-terminal: FAIL" in transcript:
+                        return False
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"session --desktop gui-control-server tfs-client")
+                        sent = True
+                    if b"gui-terminal: ready" in transcript:
+                        check_window_management(monitor)
                         return True
                     continue
                 if args.test_desktop_panel:
@@ -615,6 +690,7 @@ if __name__ == "__main__":
     parser.add_argument("iso")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-desktop-panel", action="store_true")
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
@@ -630,7 +706,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
-    if args.test_desktop_panel:
+    if args.test_window_management or args.test_desktop_panel:
         sys.exit(0 if check(args) else "desktop panel test failed")
     if args.test_boot_usb:
         args.test_trace = True

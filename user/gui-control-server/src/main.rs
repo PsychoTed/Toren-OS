@@ -16,6 +16,9 @@ mod display;
 mod desktop;
 
 #[cfg(any(target_os = "none", test))]
+mod placement;
+
+#[cfg(any(target_os = "none", test))]
 mod buffers;
 
 #[cfg(any(target_os = "none", test))]
@@ -47,6 +50,7 @@ mod target {
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
+    use super::placement::{Action, HEIGHT, Placement, Point, TASK, TITLE, WIDTH};
     use super::sak::KeyEvent;
     use core::cell::Cell;
     use libtoren::{
@@ -121,11 +125,29 @@ mod target {
             }
             let _ = debug_write("gui-control-server: out-of-range window rejected\n");
         }
+        let managed = if start.args() == "--managed" {
+            let display = display.as_ref().ok_or(Error::InvalidArgument)?;
+            let output = display.output();
+            let count = connections
+                .iter()
+                .rposition(Option::is_some)
+                .ok_or(Error::InvalidArgument)?
+                + 1;
+            Some(Managed {
+                layout: Placement::new(output.width, output.height, count)
+                    .ok_or(Error::InvalidArgument)?,
+                desktop: super::desktop::Desktop::new(display)?,
+                titles: [None; 8],
+            })
+        } else {
+            None
+        };
         let mut pixels = NativePixels {
             displays: display.as_slice(),
             snapshot,
             windows,
             visible: [WindowView::Normal; 8],
+            managed,
         };
         serve(&mut connections, input, &mut pixels)
     }
@@ -201,7 +223,11 @@ mod target {
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
         let mut window_serial = 0u64;
-        let mut selected = 0;
+        let mut selected = if service.1.managed.is_some() {
+            usize::MAX
+        } else {
+            0
+        };
         // The codec rejects oversized titles with Malformed, so receive
         // the entire ABI-bounded message before applying the protocol limit.
         let mut storage = [0; libtoren::wire::MAX_MESSAGE];
@@ -221,10 +247,30 @@ mod target {
                 input_bind(handle, Some((notification, INPUT_READY))),
             )?;
         }
+        let keep_desktop = service.1.managed.is_some();
         serve_connections(
             connections,
+            keep_desktop,
             &mut service,
             |blocking, slots, (compositor, pixels)| -> Result<u64, SessionError> {
+                let clock_deadline = if !trusted.get()
+                    && let (Some(display), Some(managed)) =
+                        (pixels.displays.first(), pixels.managed.as_mut())
+                {
+                    let deadline =
+                        managed
+                            .desktop
+                            .refresh_clock(display, clock_get()?, pixels.snapshot)?;
+                    let cursor = managed.layout.cursor();
+                    if cursor.0.saturating_add(4) > display.output().width - WIDTH
+                        && cursor.1.saturating_add(4) > managed.layout.panel_y()
+                    {
+                        Managed::draw_cursor(display, cursor)?;
+                    }
+                    Some(deadline)
+                } else {
+                    None
+                };
                 let deadline = if blocking {
                     if trusted.get() {
                         Deadline::Never
@@ -233,6 +279,7 @@ mod target {
                             .iter()
                             .flatten()
                             .filter_map(|c| c.client.deadline())
+                            .chain(clock_deadline)
                             .min()
                             .map_or(Deadline::Never, Deadline::At)
                     }
@@ -256,17 +303,77 @@ mod target {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
                     let mut shown = pixels.visible;
-                    let more = drain_input(handle, &mut keyboard, displays, &trusted, |key| {
-                        window_key(
-                            slots,
-                            compositor,
-                            &mut selected,
-                            &mut window_serial,
-                            key,
-                            &mut shown,
+                    let previous = pixels.managed.as_ref().map(|managed| {
+                        (
+                            managed.layout.cursor(),
+                            core::array::from_fn(|slot| managed.layout.origin(slot)),
                         )
+                    });
+                    let mut pointer_changed = false;
+                    let more = drain_input(handle, &mut keyboard, displays, &trusted, |event| {
+                        match event {
+                            Update::KeyChanged(key) => {
+                                if pixels.managed.is_none()
+                                    || (slots
+                                        .get(selected)
+                                        .and_then(Option::as_ref)
+                                        .is_some_and(|slot| !slot.client.closed())
+                                        && key.scancode != 0x43)
+                                {
+                                    window_key(
+                                        slots,
+                                        compositor,
+                                        &mut selected,
+                                        &mut window_serial,
+                                        key,
+                                        &mut shown,
+                                    )?;
+                                }
+                            }
+                            Update::PointerMove { axis, delta } => {
+                                if let Some(managed) = pixels.managed.as_mut() {
+                                    managed.layout.motion(axis, delta);
+                                    pointer_changed = true;
+                                }
+                            }
+                            Update::PointerButton { pressed } => {
+                                if let Some(managed) = pixels.managed.as_mut() {
+                                    let old_focus = managed.layout.focus();
+                                    let action = managed.layout.button(pressed);
+                                    let focus = managed.layout.focus();
+                                    selected = focus.unwrap_or(usize::MAX);
+                                    if focus != old_focus {
+                                        for slot in [old_focus, focus].into_iter().flatten() {
+                                            if let Some(connection) = &mut slots[slot] {
+                                                connection.client.clear_keys();
+                                            }
+                                        }
+                                    }
+                                    if let Action::Close(slot) = action
+                                        && let Some(connection) = &mut slots[slot]
+                                    {
+                                        window_serial = window_serial
+                                            .checked_add(1)
+                                            .ok_or(Error::InvalidArgument)?;
+                                        connection
+                                            .client
+                                            .request_close(window_serial, clock_get()?);
+                                    }
+                                    pointer_changed = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        Ok(())
                     })
                     .map_err(|_| input_failure(handle))?;
+                    if pointer_changed
+                        && !trusted.get()
+                        && let Some((cursor, origins)) = previous
+                    {
+                        pixels.erase_managed_damage(cursor, origins)?;
+                        pixels.repaint_managed(false)?;
+                    }
                     // Carry work into the next pass even with no new kernel events.
                     if more {
                         notification.signal(INPUT_READY)?;
@@ -436,7 +543,7 @@ mod target {
         keyboard: &mut Keyboard,
         displays: &[Display],
         trusted: &Cell<bool>,
-        mut on_key: impl FnMut(KeyEvent) -> Result<(), Error>,
+        mut on_input: impl FnMut(Update) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         drain_batch(
             keyboard,
@@ -463,11 +570,17 @@ mod target {
                     #[cfg(feature = "test-trace")]
                     Update::InjectFailure => return Err(Error::CapDenied),
                     Update::KeyChanged(key) if !trusted.get() => {
-                        on_key(key)?;
+                        on_input(Update::KeyChanged(key))?;
                         #[cfg(feature = "test-trace")]
                         let _ = debug_write("gui-control-server: input key\n");
                     }
-                    Update::Ignored | Update::KeyChanged(_) => {}
+                    Update::PointerMove { .. } | Update::PointerButton { .. } if !trusted.get() => {
+                        on_input(update)?
+                    }
+                    Update::Ignored
+                    | Update::KeyChanged(_)
+                    | Update::PointerMove { .. }
+                    | Update::PointerButton { .. } => {}
                 }
                 Ok(())
             },
@@ -571,14 +684,114 @@ mod target {
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
 
+    struct Managed {
+        layout: Placement,
+        desktop: super::desktop::Desktop,
+        titles: [Option<Title>; 8],
+    }
+
+    impl Managed {
+        fn draw_cursor(display: &Display, cursor: Point) -> Result<(), Error> {
+            let Point(x, y) = cursor;
+            let output = display.output();
+            display.fill_rect(
+                x,
+                y,
+                (output.width - x).min(4),
+                (output.height - y).min(4),
+                [0xff; 3],
+            )
+        }
+    }
+
     struct NativePixels<'a> {
         displays: &'a [Display],
         snapshot: &'static mut [u8; BYTES],
         windows: &'static mut [[u8; BYTES]; 8],
         visible: [WindowView; 8],
+        managed: Option<Managed>,
     }
 
     impl NativePixels<'_> {
+        fn erase_managed_damage(
+            &mut self,
+            cursor: Point,
+            origins: [Option<Point>; 8],
+        ) -> Result<(), Error> {
+            use super::desktop::{BACKGROUND, PANEL};
+
+            let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
+            else {
+                return Ok(());
+            };
+            for (slot, old) in origins.into_iter().enumerate() {
+                if let Some(Point(x, y)) = old
+                    && old != managed.layout.origin(slot)
+                {
+                    display.fill_rect(x, y, WIDTH, TITLE + HEIGHT, BACKGROUND)?;
+                }
+            }
+            let Point(x, y) = cursor;
+            let output = display.output();
+            let width = (output.width - x).min(4);
+            let end = (output.height - y).min(4) + y;
+            let panel_y = managed.layout.panel_y();
+            let above = end.min(panel_y);
+            if y < above {
+                display.fill_rect(x, y, width, above - y, BACKGROUND)?;
+            }
+            let below = y.max(panel_y);
+            if below < end {
+                display.fill_rect(x, below, width, end - below, PANEL)?;
+                if x + width > output.width - WIDTH {
+                    managed.desktop.invalidate_clock();
+                }
+            }
+            Ok(())
+        }
+
+        fn repaint_managed(&mut self, clear: bool) -> Result<(), Error> {
+            let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
+            else {
+                return Ok(());
+            };
+            if clear {
+                managed.desktop.repaint(display)?;
+            }
+            for slot in managed.layout.order() {
+                let title = managed.titles[slot]
+                    .as_ref()
+                    .map_or("Window", Title::as_str);
+                if let Some(Point(x, y)) = managed.layout.origin(slot) {
+                    let title_bg = if managed.layout.focus() == Some(slot) {
+                        [0x30, 0x42, 0x58]
+                    } else {
+                        [0x1c, 0x24, 0x30]
+                    };
+                    display.fill_rect(x, y, WIDTH, TITLE, title_bg)?;
+                    display.desktop_text(x + 4, y, WIDTH - 36, title)?;
+                    display.desktop_text(x + WIDTH - 28, y, 12, "-")?;
+                    display.desktop_text(x + WIDTH - 12, y, 12, "x")?;
+                    if self.visible[slot] == WindowView::Prompt {
+                        super::display::draw_close_prompt(self.snapshot);
+                        display.present_at(x, y + TITLE, self.snapshot)?;
+                    } else {
+                        display.present_at(x, y + TITLE, &self.windows[slot])?;
+                    }
+                }
+                if managed.layout.has_window(slot) {
+                    let x = slot as u32 * TASK;
+                    let y = managed.layout.panel_y();
+                    display.fill_rect(x, y, TASK - 1, 24, [0x30, 0x42, 0x58])?;
+                    display.desktop_text(x + 3, y + 4, TASK - 6, title)?;
+                }
+            }
+            managed
+                .desktop
+                .refresh_clock(display, clock_get()?, self.snapshot)?;
+            Managed::draw_cursor(display, managed.layout.cursor())
+        }
+
         fn sync(&mut self, client: &Client) -> Result<(), Error> {
             let view = if client.closed() {
                 WindowView::Closed
@@ -596,6 +809,15 @@ mod target {
             };
             if self.visible[slot] == view {
                 return Ok(());
+            }
+            if let Some(managed) = self.managed.as_mut() {
+                if view == WindowView::Closed {
+                    managed.layout.remove(slot);
+                    managed.titles[slot] = None;
+                    self.windows[slot].fill(0);
+                }
+                self.visible[slot] = view;
+                return self.repaint_managed(view == WindowView::Closed);
             }
             match view {
                 WindowView::Prompt => {
@@ -620,6 +842,12 @@ mod target {
         }
 
         fn set_title(&mut self, client: u64, title: Title) -> Result<(), Error> {
+            if let Some(managed) = self.managed.as_mut() {
+                let slot = client as usize;
+                managed.titles[slot] = Some(title);
+                managed.layout.open(slot);
+                return self.repaint_managed(false);
+            }
             if let Some(display) = self.displays.first() {
                 display.present_title(client as usize, Some(title.as_str()), self.snapshot)?;
             }
@@ -685,7 +913,15 @@ mod target {
                     dest.fill(0);
                 }
             }
-            display.present(slot, window)?;
+            if let Some(managed) = self.managed.as_mut() {
+                managed.layout.open(slot);
+                if managed.layout.origin(slot).is_none() {
+                    return Ok(None);
+                }
+                self.repaint_managed(false)?;
+            } else {
+                display.present(slot, window)?;
+            }
             Ok(Some(clock_get()?))
         }
     }

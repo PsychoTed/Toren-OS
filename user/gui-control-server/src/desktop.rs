@@ -28,8 +28,8 @@ mod native {
     use libtoren::Error;
 
     const PANEL_HEIGHT: usize = 24;
-    const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x1c];
-    const PANEL: [u8; 3] = [0x1c, 0x24, 0x30];
+    pub const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x1c];
+    pub const PANEL: [u8; 3] = [0x1c, 0x24, 0x30];
     const TEXT: [u8; 3] = [0xc8, 0xcc, 0xd4];
 
     pub struct Desktop {
@@ -43,13 +43,24 @@ mod native {
             let panel_y = (display.output().height as usize)
                 .checked_sub(PANEL_HEIGHT)
                 .ok_or(Error::InvalidArgument)?;
-            display.fill_band(0, panel_y, BACKGROUND)?;
-            display.fill_band(panel_y, PANEL_HEIGHT, PANEL)?;
-            Ok(Self {
+            let mut desktop = Self {
                 panel_y,
                 clock_second: None,
                 retrying_clock: false,
-            })
+            };
+            desktop.repaint(display)?;
+            Ok(desktop)
+        }
+
+        pub fn repaint(&mut self, display: &Display) -> Result<(), Error> {
+            display.fill_band(0, self.panel_y, BACKGROUND)?;
+            display.fill_band(self.panel_y, PANEL_HEIGHT, PANEL)?;
+            self.clock_second = None;
+            Ok(())
+        }
+
+        pub fn invalidate_clock(&mut self) {
+            self.clock_second = None;
         }
 
         pub fn refresh_clock(
@@ -79,7 +90,7 @@ mod native {
 }
 
 #[cfg(target_os = "none")]
-pub use native::Desktop;
+pub use native::{BACKGROUND, Desktop, PANEL};
 
 #[cfg(test)]
 mod tests {

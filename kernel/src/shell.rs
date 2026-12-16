@@ -1551,7 +1551,11 @@ fn cmd_display(args: &str) {
 /// input and one endpoint per client (`client1`...); each client gets its
 /// endpoint as `gui`. At most `SESSION_MAX_CLIENTS` clients.
 fn cmd_session(args: &str) {
-    let mut names = args.split_whitespace();
+    let mut names = args.split_whitespace().peekable();
+    let managed = names.peek() == Some(&"--desktop");
+    if managed {
+        names.next();
+    }
     let Some(comp) = names.next() else {
         println!("{} session {}", t(Msg::Usage), t(Msg::ArgSession));
         list_programs();
@@ -1569,7 +1573,7 @@ fn cmd_session(args: &str) {
         cprint!(Color::Red, "{}: {}\n", t(Msg::RunUnknown), comp);
         return;
     };
-    match crate::programs::start_session(c, &clients) {
+    match crate::programs::start_session(c, &clients, managed) {
         Ok((p, cs)) => {
             println!("{} {} ({})", t(Msg::RunStarted), p.id, comp);
             for q in cs {
