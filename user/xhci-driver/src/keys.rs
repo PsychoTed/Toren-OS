@@ -70,6 +70,8 @@ pub fn scancode(usage: u8) -> Option<u16> {
         0x45 => 0x58,
         0x46 => EXTENDED | 0x37,
         0x47 => 0x46,
+        // Pause: set 1 has no plain code for it; E0 46 is Ctrl+Pause (Break).
+        0x48 => EXTENDED | 0x46,
         0x49 => EXTENDED | 0x52,
         0x4a => EXTENDED | 0x47,
         0x4b => EXTENDED | 0x49,
@@ -299,7 +301,11 @@ mod tests {
         assert_eq!(scancode(0x62), Some(0x52)); // Keypad 0
         assert_eq!(scancode(0x63), Some(0x53)); // Keypad .
         assert_eq!(scancode(0x64), Some(0x56)); // Non-US \ (< > on Swedish)
-        assert_eq!(scancode(0x48), None); // Pause
+        assert_eq!(scancode(0x47), Some(0x46)); // Scroll Lock
+        assert_eq!(scancode(0x48), Some(EXTENDED | 0x46)); // Pause
+        assert_eq!(scancode(0x4b), Some(EXTENDED | 0x49)); // Page Up
+        assert_eq!(scancode(0x4e), Some(EXTENDED | 0x51)); // Page Down
+        assert_eq!(scancode(0x66), None); // Power
         assert_eq!(scancode(0x00), None);
         assert_eq!(scancode(0xe0), None); // modifiers come from the bit field
     }
@@ -340,7 +346,7 @@ mod tests {
     #[test]
     fn duplicate_and_unknown_usages_are_ignored() {
         let mut keyboard = Keyboard::default();
-        let batch = keyboard.report(&report(0, &[0x04, 0x04, 0x48, 0xff]), 0);
+        let batch = keyboard.report(&report(0, &[0x04, 0x04, 0x66, 0xff]), 0);
         assert_eq!(batch.as_slice(), &[0x1e]);
         let batch = keyboard.report(&report(0, &[]), 0);
         assert_eq!(batch.as_slice(), &[0x1e | RELEASE]);

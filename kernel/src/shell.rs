@@ -275,6 +275,8 @@ fn read_line() -> Line {
                 }
             }
             Key::Left | Key::Right => {} // redigering mitt i raden: kommer senare
+            // The console consumes these (`input::poll_console`).
+            Key::PageUp | Key::PageDown | Key::Freeze => {}
         }
     }
 }

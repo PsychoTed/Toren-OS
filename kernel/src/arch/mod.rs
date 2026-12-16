@@ -63,6 +63,12 @@ pub enum Key {
     Right,
     CtrlC,
     CtrlL,
+    /// Console scrollback (`crate::console::scroll_key`): one page back.
+    PageUp,
+    /// One page forward, towards the live screen.
+    PageDown,
+    /// Scroll Lock or Pause: freeze the console view or let it follow again.
+    Freeze,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
