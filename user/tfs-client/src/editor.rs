@@ -2,8 +2,8 @@
 
 pub const COLS: usize = 24;
 pub const ROWS: usize = 5;
-pub const MAX_COLS: usize = 80;
-pub const MAX_ROWS: usize = 25;
+pub const MAX_COLS: usize = 120;
+pub const MAX_ROWS: usize = 40;
 const HISTORY: usize = 64;
 const LINE: usize = 1024;
 
@@ -12,6 +12,8 @@ pub struct Editor {
     len: usize,
     cursor: usize,
     history: [[char; MAX_COLS]; HISTORY],
+    lengths: [u8; HISTORY],
+    soft: [bool; HISTORY],
     pub cols: usize,
     pub rows: usize,
     tail: usize,
@@ -32,6 +34,8 @@ impl Editor {
             len: 0,
             cursor: 0,
             history: [[' '; MAX_COLS]; HISTORY],
+            lengths: [0; HISTORY],
+            soft: [false; HISTORY],
             cols: COLS,
             rows: ROWS,
             tail: 0,
@@ -101,7 +105,7 @@ impl Editor {
             0x14f => self.cursor = self.len,
             0x149 => {
                 self.scroll = self
-                    .count
+                    .history_rows()
                     .saturating_sub(self.rows - 1)
                     .min(self.scroll + self.rows - 1);
                 return false;
@@ -190,10 +194,10 @@ impl Editor {
     pub fn output(&mut self, text: &str) {
         for ch in text.chars() {
             if ch == '\n' {
-                self.newline();
+                self.newline(false);
             } else {
-                if self.column == self.cols {
-                    self.newline();
+                if self.column == MAX_COLS {
+                    self.newline(true);
                 }
                 self.history[self.tail][self.column] = display_char(ch);
                 self.column += 1;
@@ -201,7 +205,9 @@ impl Editor {
         }
     }
 
-    fn newline(&mut self) {
+    fn newline(&mut self, soft: bool) {
+        self.lengths[self.tail] = self.column as u8;
+        self.soft[self.tail] = soft;
         self.tail = (self.tail + 1) % HISTORY;
         self.count = (self.count + 1).min(HISTORY - 1);
         self.history[self.tail].fill(' ');
@@ -210,17 +216,55 @@ impl Editor {
 
     pub fn finish_output(&mut self) {
         if self.column != 0 {
-            self.newline();
+            self.newline(false);
         }
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.cols = cols;
+        self.rows = rows;
+        self.scroll = self
+            .scroll
+            .min(self.history_rows().saturating_sub(rows - 1));
+    }
+
+    fn history_rows(&self) -> usize {
+        self.visit_history(|_, _, _| {})
+    }
+
+    /// Lay out stored text anew at the current column count. Only explicit
+    /// newlines end logical lines; storage chunks can split them anywhere.
+    fn visit_history(&self, mut cell: impl FnMut(usize, usize, char)) -> usize {
+        let first = (self.tail + HISTORY - self.count) % HISTORY;
+        let (mut row, mut col) = (0, 0);
+        for offset in 0..self.count {
+            let index = (first + offset) % HISTORY;
+            for &ch in &self.history[index][..usize::from(self.lengths[index])] {
+                if col == self.cols {
+                    row += 1;
+                    col = 0;
+                }
+                cell(row, col, ch);
+                col += 1;
+            }
+            if !self.soft[index] || offset + 1 == self.count {
+                row += 1;
+                col = 0;
+            }
+        }
+        row
     }
 
     pub fn screen_into(&self, screen: &mut [[char; MAX_COLS]; MAX_ROWS]) -> Option<usize> {
         screen[..self.rows].fill([' '; MAX_COLS]);
-        let count = (self.count - self.scroll).min(self.rows - 1);
-        for back in 0..count {
-            let index = (self.tail + HISTORY - 1 - self.scroll - back) % HISTORY;
-            screen[self.rows - 2 - back] = self.history[index];
-        }
+        let end = self.history_rows().saturating_sub(self.scroll);
+        let start = end.saturating_sub(self.rows - 1);
+        let padding = (self.rows - 1) - (end - start);
+        self.visit_history(|row, col, ch| {
+            if (start..end).contains(&row) {
+                screen[padding + row - start][col] = ch;
+            }
+        });
 
         let column = self.line()[..self.cursor].chars().count() + 2;
         let start = column.saturating_sub(self.cols - 1);
@@ -333,6 +377,23 @@ fn swedish(code: u16, shift: bool, altgr: bool) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflow_wraps_existing_text_and_preserves_explicit_breaks() {
+        let mut editor = Editor::new();
+        editor.resize(80, 5);
+        let text = "abcdefghijklmnopqrstuvwxyz0123456789";
+        editor.output(text);
+        editor.output("\nnext\n");
+        assert!(editor.screen().0[2][..36].iter().copied().eq(text.chars()));
+        editor.resize(24, 5);
+        let (screen, _) = editor.screen();
+        assert!(screen[1][..24].iter().copied().eq(text[..24].chars()));
+        assert!(screen[2][..12].iter().copied().eq(text[24..].chars()));
+        assert_eq!(&screen[3][..4], &['n', 'e', 'x', 't']);
+        editor.resize(80, 5);
+        assert!(editor.screen().0[2][..36].iter().copied().eq(text.chars()));
+    }
 
     #[test]
     fn wide_terminal_keeps_the_file_listing_on_one_row() {

@@ -6,9 +6,24 @@ pub const TASK: u32 = 72;
 pub const WIDTH: u32 = 192;
 pub const HEIGHT: u32 = 80;
 const SLOTS: usize = 8;
+const GRIP: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point(pub u32, pub u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Frame {
+    pub origin: Point,
+    pub extent: Point,
+}
+
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    cursor: Point,
+    frame: Frame,
+    horizontal: i32,
+    vertical: i32,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -26,11 +41,16 @@ struct Window {
 pub enum Action {
     None,
     Close(usize),
+    Resize(Frame),
 }
 
 pub struct Placement {
     size: Point,
     extent: Point,
+    initial_extent: Point,
+    resize_max: Option<Point>,
+    resizing: Option<ResizeDrag>,
+    pending: Option<Frame>,
     cursor: Point,
     windows: [Option<Window>; SLOTS],
     order: [usize; SLOTS],
@@ -61,6 +81,10 @@ impl Placement {
         Some(Self {
             size: Point(width, height),
             extent,
+            initial_extent: extent,
+            resize_max: None,
+            resizing: None,
+            pending: None,
             cursor: Point(0, 0),
             windows: [None; SLOTS],
             order: core::array::from_fn(|slot| slot),
@@ -75,6 +99,33 @@ impl Placement {
         self.extent
     }
 
+    pub fn enable_resize(&mut self, max: Point) {
+        if max.0 >= self.extent.0
+            && max.1 >= self.extent.1
+            && self.size.0 >= self.extent.0 + 2 * GRIP
+            && self.panel_y() >= self.extent.1 + TITLE + 2 * GRIP
+        {
+            self.resize_max = Some(max);
+        }
+    }
+
+    pub fn pending_resize(&mut self, frame: Frame) {
+        self.pending = Some(frame);
+    }
+
+    pub fn commit_resize(&mut self, extent: Point) -> Option<Frame> {
+        let next = self.pending.filter(|frame| frame.extent == extent)?;
+        let window = self.windows[0].as_mut()?;
+        let old = Frame {
+            origin: window.origin,
+            extent: self.extent,
+        };
+        window.origin = next.origin;
+        self.extent = next.extent;
+        self.pending = None;
+        (!window.minimized).then_some(old)
+    }
+
     pub fn open(&mut self, slot: usize) {
         if self.windows[slot].is_none() {
             let offset = 16 + slot as u32 * 24;
@@ -87,6 +138,11 @@ impl Placement {
 
     pub fn remove(&mut self, slot: usize) {
         self.windows[slot] = None;
+        if slot == 0 && self.resize_max.is_some() {
+            self.extent = self.initial_extent;
+            self.pending = None;
+            self.resizing = None;
+        }
         if self.armed.is_some_and(|(armed, _)| armed == slot) {
             self.armed = None;
         }
@@ -122,9 +178,10 @@ impl Placement {
     }
 
     fn clamp(&self, Point(x, y): Point) -> Point {
+        let inset = if self.resize_max.is_some() { GRIP } else { 0 };
         Point(
-            x.min(self.size.0 - self.extent.0),
-            y.min(self.panel_y() - self.extent.1 - TITLE),
+            x.clamp(inset, self.size.0 - self.extent.0 - inset),
+            y.clamp(inset, self.panel_y() - self.extent.1 - TITLE - inset),
         )
     }
 
@@ -153,6 +210,14 @@ impl Placement {
         self.left_down = pressed;
         if !pressed {
             self.drag = None;
+            if let Some(drag) = self.resizing.take() {
+                let frame = self.resize_frame(drag);
+                return if frame.extent == drag.frame.extent {
+                    Action::None
+                } else {
+                    Action::Resize(frame)
+                };
+            }
             let Some((slot, control)) = self.armed.take() else {
                 return Action::None;
             };
@@ -179,6 +244,11 @@ impl Placement {
             }
             return Action::None;
         }
+        if let Some(drag) = self.resize_handle() {
+            self.raise(0);
+            self.resizing = Some(drag);
+            return Action::None;
+        }
         let Some(slot) = self.hit() else {
             self.focus = None;
             return Action::None;
@@ -186,12 +256,119 @@ impl Placement {
         self.raise(slot);
         if let Some(control) = self.control(slot) {
             self.armed = Some((slot, control));
-        } else if let Some(Point(left, top)) = self.origin(slot)
+        } else if self.pending.is_none()
+            && let Some(Point(left, top)) = self.origin(slot)
             && y < top + TITLE
         {
             self.drag = Some((slot, Point(x - left, y - top)));
         }
         Action::None
+    }
+
+    fn resize_handle(&self) -> Option<ResizeDrag> {
+        self.resize_max?;
+        if self.pending.is_some() {
+            return None;
+        }
+        let origin = self.origin(0)?;
+        let Point(left, top) = origin;
+        let Point(width, height) = self.extent;
+        let (right, bottom) = (left + width, top + TITLE + height);
+        let Point(x, y) = self.cursor;
+        if x < left - GRIP
+            || x >= right + GRIP
+            || y < top - GRIP
+            || y >= bottom + GRIP
+            || (x >= left && x < right && y >= top && y < bottom)
+        {
+            return None;
+        }
+        let horizontal = if x < left {
+            -1
+        } else if x >= right {
+            1
+        } else {
+            0
+        };
+        let vertical = if y < top {
+            -1
+        } else if y >= bottom {
+            1
+        } else {
+            0
+        };
+        Some(ResizeDrag {
+            cursor: self.cursor,
+            frame: Frame {
+                origin,
+                extent: self.extent,
+            },
+            horizontal,
+            vertical,
+        })
+    }
+
+    fn resize_frame(&self, drag: ResizeDrag) -> Frame {
+        fn axis(
+            start: u32,
+            length: u32,
+            delta: i32,
+            edge: i32,
+            limits: (u32, u32, u32),
+            cell: u32,
+        ) -> (u32, u32) {
+            if edge == 0 {
+                return (start, length);
+            }
+            let (limit, minimum, maximum) = limits;
+            let available = if edge < 0 {
+                start + length - GRIP
+            } else {
+                limit - GRIP - start
+            };
+            let max = available.min(maximum) / cell * cell;
+            let size = (length.saturating_add_signed(delta.saturating_mul(edge)) / cell * cell)
+                .clamp(minimum, max);
+            (
+                if edge < 0 {
+                    start + length - size
+                } else {
+                    start
+                },
+                size,
+            )
+        }
+        let Point(max_width, max_height) = self.resize_max.unwrap();
+        let delta = |now: u32, before: u32| (now as i32).saturating_sub(before as i32);
+        let Frame {
+            origin: Point(x, y),
+            extent: Point(width, height),
+        } = drag.frame;
+        let (left, width) = axis(
+            x,
+            width,
+            delta(self.cursor.0, drag.cursor.0),
+            drag.horizontal,
+            (self.size.0, WIDTH, max_width),
+            8,
+        );
+        let (top, outer_height) = axis(
+            y,
+            height + TITLE,
+            delta(self.cursor.1, drag.cursor.1),
+            drag.vertical,
+            (self.panel_y(), HEIGHT + TITLE, max_height + TITLE),
+            16,
+        );
+        Frame {
+            origin: Point(left, top),
+            extent: Point(width, outer_height - TITLE),
+        }
+    }
+
+    pub fn resize_cursor(&self) -> Option<(i32, i32)> {
+        let drag = self.resizing.or_else(|| self.resize_handle())?;
+        Some((drag.horizontal, drag.vertical))
     }
 
     fn hit(&self) -> Option<usize> {
@@ -227,6 +404,72 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outward_resize_stops_before_screen_edge_and_panel() {
+        let mut desktop = Placement::with_extent(800, 600, 2, Point(640, 400)).unwrap();
+        desktop.enable_resize(Point(960, 640));
+        desktop.open(0);
+        desktop.motion(0, 657);
+        desktop.motion(1, 433);
+        desktop.button(true);
+        desktop.motion(0, 1000);
+        desktop.motion(1, 1000);
+        assert_eq!(
+            desktop.button(false),
+            Action::Resize(Frame {
+                origin: Point(16, 16),
+                extent: Point(776, 528),
+            })
+        );
+    }
+
+    #[test]
+    fn all_eight_grips_anchor_the_opposite_edge_until_commit() {
+        for horizontal in -1..=1 {
+            for vertical in -1..=1 {
+                if horizontal == 0 && vertical == 0 {
+                    continue;
+                }
+                let mut desktop = Placement::with_extent(800, 600, 2, Point(640, 400)).unwrap();
+                desktop.enable_resize(Point(960, 640));
+                desktop.open(0);
+                let grip = |axis, start, end| match axis {
+                    -1 => start - 2,
+                    1 => end + 1,
+                    _ => (start + end) / 2,
+                };
+                desktop.motion(0, grip(horizontal, 16, 656));
+                desktop.motion(1, grip(vertical, 16, 432));
+                assert_eq!(desktop.resize_cursor(), Some((horizontal, vertical)));
+                desktop.button(true);
+                desktop.motion(0, -horizontal * 32);
+                desktop.motion(1, -vertical * 32);
+                let Action::Resize(frame) = desktop.button(false) else {
+                    panic!("no resize from edge")
+                };
+                assert_eq!(desktop.origin(0), Some(Point(16, 16)));
+                assert_eq!(desktop.extent(), Point(640, 400));
+                let shift = |edge| if edge < 0 { 32 } else { 0 };
+                let shrink = |edge| if edge != 0 { 32 } else { 0 };
+                assert_eq!(
+                    frame.origin,
+                    Point(16 + shift(horizontal), 16 + shift(vertical))
+                );
+                assert_eq!(
+                    frame.extent,
+                    Point(640 - shrink(horizontal), 400 - shrink(vertical))
+                );
+                desktop.pending_resize(frame);
+                assert!(desktop.commit_resize(Point(640, 400)).is_none());
+                assert_eq!(
+                    desktop.commit_resize(frame.extent).unwrap().origin,
+                    Point(16, 16)
+                );
+                assert_eq!(desktop.origin(0), Some(frame.origin));
+            }
+        }
+    }
 
     #[test]
     fn drag_clamps_using_the_negotiated_window_extent() {

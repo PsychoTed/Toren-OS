@@ -320,7 +320,7 @@ def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
     await_pixels(lambda: cells(0, rows - 2, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
-def check_window_management(monitor, launch=False, check_files=False, swedish=False, missing_fs=False):
+def check_window_management(monitor, launch=False, check_files=False, swedish=False, missing_fs=False, resize=False):
     background = bytes.fromhex("10141c")
     inactive_title = bytes.fromhex("1c2430")
     focused_title = bytes.fromhex("304258")
@@ -377,6 +377,9 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         # negotiated height, independently of the server-drawn title width.
         pixels_are([(right - 1, 17, inactive_title), (right, 17, background),
                     (32, 32 + window_height - 1, bytes.fromhex("ffffff"))])
+    if resize:
+        check_terminal_resize(monitor, pixels_are, move, button, window_width, window_height)
+        return
     if check_files or missing_fs:
         # Focus via the pointer. Park it at the origin while checking text.
         move(24, 24)
@@ -423,6 +426,92 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     pixels_are([(0, 0, bytes.fromhex("56c8e8"))])
     check_secure_attention(monitor)
     print("Managed desktop: dragged, minimized, restored and closed the terminal, then activated SAK")
+
+
+def check_terminal_resize(monitor, pixels_are, move, button, width, height):
+    focused = bytes.fromhex("304258")
+    background = bytes.fromhex("10141c")
+    white = bytes.fromhex("ffffff")
+    cursor = (0, 0)
+    frame = (16, 16, width, height)
+
+    def move_to(x, y):
+        nonlocal cursor
+        move(x - cursor[0], y - cursor[1])
+        cursor = x, y
+
+    def expect(frame):
+        x, y, w, h = frame
+        pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused),
+                    (x + w, y + 6, background), (x + 16, y + 16 + h - 1, white)])
+
+    def drag(horizontal, vertical, dx, dy, expected):
+        nonlocal frame
+        x, y, w, h = frame
+        grip_x = x - 2 if horizontal < 0 else x + w + 1 if horizontal > 0 else x + w // 2
+        grip_y = y - 2 if vertical < 0 else y + 16 + h + 1 if vertical > 0 else y + 16 + h // 2
+        move_to(grip_x, grip_y)
+        button(True)
+        move_to(grip_x + dx, grip_y + dy)
+        expect(frame)
+        button(False)
+        expect(expected)
+        frame = expected
+
+    move_to(24, 48)
+    button(True)
+    button(False)
+    expect(frame)
+
+    for hx, vy in ((-1, 0), (1, 0), (0, -1), (0, 1),
+                   (-1, -1), (1, -1), (-1, 1), (1, 1)):
+        shrunk = (16 + (32 if hx < 0 else 0), 16 + (32 if vy < 0 else 0),
+                  width - (32 if hx else 0), height - (32 if vy else 0))
+        drag(hx, vy, -hx * 32, -vy * 32, shrunk)
+        # Release after the full drag to restore the initial geometry.
+        drag(hx, vy, hx * 32, vy * 32, (16, 16, width, height))
+
+    def type_keys(keys):
+        for key in keys:
+            qmp(monitor, "send-key", {
+                "keys": [{"type": "qcode", "data": key}], "hold-time": 30,
+            })
+            time.sleep(0.08)
+
+    def cell_pixels(row, count, column=0):
+        x, y, _, _ = frame
+        x += column * 8
+        pitch, pixels = read_framebuffer(monitor)
+        top = y + 16 + row * 16
+        return [pixels[(line * pitch + x) * 3:(line * pitch + x + count * 8) * 3]
+                for line in range(top, top + 16)]
+
+    def await_sample(predicate):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.05)
+        raise ValueError("the terminal did not repaint its text after resize")
+
+    text = "abcdefghijklmnopqrstuvwxyzabcdefghij"
+    move_to(0, 0)
+    type_keys(text)
+
+    def input_sample():
+        rows = cell_pixels(height // 16 - 1, len(text), column=2)
+        return rows if any(row[-24:] != background * 8 for row in rows) else None
+
+    text_pixels = await_sample(input_sample)
+    type_keys(["backspace"] * len(text))
+    type_keys([*"write", "spc", "slash", "a", "dot", *"txt", "spc", *text, "ret"])
+    type_keys([*"cat", "spc", "slash", "a", "dot", *"txt", "ret"])
+    await_sample(lambda: cell_pixels(height // 16 - 2, len(text)) == text_pixels)
+    drag(1, 1, -width + 96, -height + 48, (16, 16, 192, 80))
+    await_sample(lambda: cell_pixels(2, 24) == [row[:24 * 8 * 3] for row in text_pixels]
+                 and cell_pixels(3, 12) == [row[24 * 8 * 3:] for row in text_pixels])
+    print("Terminal resize: all eight grips, minimum size and scrollback reflow passed")
 
 
 def check_guest(args, idle, monitor, input_failure):
@@ -552,16 +641,22 @@ def check_guest(args, idle, monitor, input_failure):
                         check_secure_attention(monitor)
                         return True
                     continue
-                if args.test_window_management or args.test_launcher:
+                if args.test_window_management or args.test_launcher or args.test_terminal_resize:
                     if b"gui-control-server: FAIL" in transcript or b"gui-terminal: FAIL" in transcript:
                         return False
                     if not sent and b"toren:/>" in transcript:
                         command = b"session --desktop gui-control-server"
-                        send(command if args.test_launcher else command + b" tfs-client")
+                        send(command if args.test_launcher or args.test_terminal_resize else command + b" tfs-client")
                         sent = True
-                    ready = b"gui-launcher: ready" if args.test_launcher else b"gui-terminal: ready"
+                    launch = args.test_launcher or args.test_terminal_resize
+                    ready = b"gui-launcher: ready" if launch else b"gui-terminal: ready"
                     if ready in transcript:
-                        check_window_management(monitor, launch=args.test_launcher)
+                        try:
+                            check_window_management(monitor, launch=launch, resize=args.test_terminal_resize)
+                        except ValueError:
+                            os.set_blocking(qemu.stdout.fileno(), False)
+                            sys.stderr.buffer.write(qemu.stdout.read() or b"")
+                            raise
                         return True
                     continue
                 if args.test_desktop_panel:
@@ -791,6 +886,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
+    mode.add_argument("--test-terminal-resize", action="store_true")
     mode.add_argument("--test-launcher-sak", action="store_true")
     mode.add_argument("--test-launcher-start-failure", action="store_true")
     mode.add_argument("--test-desktop-panel", action="store_true")
@@ -808,7 +904,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
-    if args.test_window_management or args.test_desktop_panel or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure:
+    if args.test_window_management or args.test_desktop_panel or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True

@@ -159,20 +159,19 @@ mod target {
             };
             let extent = if launcher.is_some() {
                 Point(
-                    output.width.saturating_sub(96).clamp(WIDTH, TERMINAL_WIDTH) / 8 * 8,
-                    output
-                        .height
-                        .saturating_sub(96)
-                        .clamp(HEIGHT, TERMINAL_HEIGHT)
-                        / 16
-                        * 16,
+                    output.width.saturating_sub(96).clamp(WIDTH, 640) / 8 * 8,
+                    output.height.saturating_sub(96).clamp(HEIGHT, 400) / 16 * 16,
                 )
             } else {
                 Point(WIDTH, HEIGHT)
             };
+            let mut layout = Placement::with_extent(output.width, output.height, count, extent)
+                .ok_or(Error::InvalidArgument)?;
+            if launcher.is_some() {
+                layout.enable_resize(Point(TERMINAL_WIDTH, TERMINAL_HEIGHT));
+            }
             Some(Managed {
-                layout: Placement::with_extent(output.width, output.height, count, extent)
-                    .ok_or(Error::InvalidArgument)?,
+                layout,
                 desktop: super::desktop::Desktop::new(display)?,
                 titles: [None; 8],
                 pending_titles: [None; 8],
@@ -295,6 +294,13 @@ mod target {
         // lifetime of the process. Keep it off the four-page user stack.
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
+        if service.1.terminal.is_some() {
+            service.0.set_resize_limit(Damage {
+                width: TERMINAL_WIDTH,
+                height: TERMINAL_HEIGHT,
+                ..DAMAGE
+            });
+        }
         let mut window_serial = 0u64;
         let mut selected = if service.1.managed.is_some() {
             usize::MAX
@@ -345,7 +351,7 @@ mod target {
                     if cursor.0.saturating_add(4) > display.output().width - WIDTH
                         && cursor.1.saturating_add(4) > managed.layout.panel_y()
                     {
-                        Managed::draw_cursor(display, cursor)?;
+                        Managed::draw_cursor(display, cursor, managed.layout.resize_cursor())?;
                     }
                     Some(deadline)
                 } else {
@@ -468,6 +474,27 @@ mod target {
                                         connection
                                             .client
                                             .request_close(window_serial, clock_get()?);
+                                    }
+                                    if let Action::Resize(frame) = action
+                                        && let Some(connection) = &mut slots[0]
+                                        && !connection.client.prompt()
+                                    {
+                                        window_serial = window_serial
+                                            .checked_add(1)
+                                            .ok_or(Error::InvalidArgument)?;
+                                        let Point(width, height) = frame.extent;
+                                        if compositor.configure(
+                                            &mut connection.client,
+                                            window_serial,
+                                            Damage {
+                                                width,
+                                                height,
+                                                ..DAMAGE
+                                            },
+                                            WindowState::Normal,
+                                        ) {
+                                            managed.layout.pending_resize(frame);
+                                        }
                                     }
                                     pointer_changed = true;
                                 }
@@ -860,16 +887,28 @@ mod target {
     }
 
     impl Managed {
-        fn draw_cursor(display: &Display, cursor: Point) -> Result<(), Error> {
+        fn draw_cursor(
+            display: &Display,
+            cursor: Point,
+            resize: Option<(i32, i32)>,
+        ) -> Result<(), Error> {
             let Point(x, y) = cursor;
             let output = display.output();
-            display.fill_rect(
-                x,
-                y,
-                (output.width - x).min(4),
-                (output.height - y).min(4),
-                [0xff; 3],
-            )
+            let width = (output.width - x).min(4);
+            let height = (output.height - y).min(4);
+            let white = [0xff; 3];
+            match resize {
+                Some((_, 0)) => display.fill_rect(x, y, width, 1, white),
+                Some((0, _)) => display.fill_rect(x, y, 1, height, white),
+                Some((horizontal, vertical)) if width == 4 && height == 4 => {
+                    for row in 0..4 {
+                        let column = if horizontal == vertical { row } else { 3 - row };
+                        display.fill_rect(x + column, y + row, 1, 1, white)?;
+                    }
+                    Ok(())
+                }
+                _ => display.fill_rect(x, y, width, height, white),
+            }
         }
     }
 
@@ -914,7 +953,7 @@ mod target {
                     }
                 }
             }
-            if cursor != new_cursor {
+            {
                 let output = self.displays[0].output();
                 for Point(x, y) in [cursor, new_cursor] {
                     self.repaint_managed(Rect(
@@ -1000,7 +1039,11 @@ mod target {
                         }
                     }
                 }
-                Managed::draw_cursor(display, managed.layout.cursor())
+                Managed::draw_cursor(
+                    display,
+                    managed.layout.cursor(),
+                    managed.layout.resize_cursor(),
+                )
             })
         }
 
@@ -1191,13 +1234,30 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
+                // Only the launcher terminal in slot 0 can have a pending resize.
+                let old = if slot == 0 {
+                    managed.layout.commit_resize(Point(area.width, area.height))
+                } else {
+                    None
+                };
                 let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
                 };
-                if new {
-                    self.repaint_title(slot)?;
+                if let Some(old) = old {
+                    let Point(old_x, old_y) = old.origin;
+                    let Point(old_width, old_height) = old.extent;
+                    let left = x.min(old_x);
+                    let top = y.min(old_y);
+                    let right = (x + area.width).max(old_x + old_width);
+                    let bottom = (y + TITLE + area.height).max(old_y + TITLE + old_height);
+                    // Commit the new origin and pixels in one damaged region.
+                    self.repaint_managed(Rect(left, top, right - left, bottom - top))?;
+                } else {
+                    if new {
+                        self.repaint_title(slot)?;
+                    }
+                    self.repaint_managed(Rect(x, y + TITLE, area.width, area.height))?;
                 }
-                self.repaint_managed(Rect(x, y + TITLE, area.width, area.height))?;
                 return Ok(Some(clock_get()?));
             }
             let row_bytes = area.width as usize * 4;
