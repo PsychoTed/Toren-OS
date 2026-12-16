@@ -1,0 +1,211 @@
+# Installer plan (first step: a Toren partition on a real disk)
+
+Status: **plan, no code yet** (2026-12-16). It covers the first installer step: putting an EFI
+system partition and a Toren TFS partition on a real disk (AHCI now, NVMe in 0.6) and making the
+disk boot Toren on its own. The target machine is the Surface Pro 2 (UEFI only, internal SSD on
+SATA/AHCI, possibly still with Windows). Rules from [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md) that
+this plan keeps:
+
+* Real disks are never formatted or partitioned automatically. Only the installer writes to them,
+  and only after the user confirmed the disk by model and size.
+* On real hardware Toren changes nothing it did not create, unless the user confirmed it.
+* The Toren TFS partition type is `74FEEB0D-DC47-4976-8AAB-AE87B2058072`.
+* Encryption and the 24-word recovery key belong to 0.6 (see "Before encryption exists").
+* DOS-180 (#317): GPT parsing moves out of the driver process before 0.6. The installer's write
+  path is designed for that split from the start.
+
+## Install modes
+
+| Mode | What it does | When |
+| --- | --- | --- |
+| **A: whole disk** | Erases the whole disk and writes a new GPT: EFI system partition + Toren TFS partition over the rest | First. The Surface Pro 2 as a dedicated Toren machine |
+| **B: free space** | Adds an EFI system partition (if needed, see below) and a Toren partition in unallocated space of an intact GPT. Never moves, shrinks or rewrites an existing partition | After A works on hardware |
+| **C: shrink** | Shrinks a foreign partition (NTFS) to make room | Not planned. Needs NTFS write support with the same testing as TFS; until then the user shrinks Windows' partition from Windows (Disk Management) and uses B |
+
+Mode B refuses, with a reason, when the GPT is not writable by the partition layer's rules (one
+damaged copy, copies that differ, no protective MBR, backup not at the end of the disk), when the
+disk has an MBR without GPT, or when the largest 1 MiB-aligned free region is smaller than the
+minimum (ESP if needed + 1 GiB TFS). It never offers "repair" in 0.5.
+
+## The EFI system partition
+
+Toren has no FAT32 write support yet, and writing into a foreign file system is the riskiest
+thing an installer can do. So the installer never writes into a FAT file system it did not
+create:
+
+* **The ESP content is built on the build host**, not by Toren: `make esp-image` lays out a FAT32
+  image (Limine `BOOTX64.EFI` as `\EFI\BOOT\BOOTX64.EFI`, `limine.conf`, the kernel and user
+  programs) with host tools (`mtools`; a build tool, not code in the tree). It is stored as a
+  sparse extent list (only non-zero clusters) and loaded as a Limine module of the "Install Toren
+  OS" boot entry. The installer copies it sector by sector into the new partition. No FAT code
+  in Toren, and the same image is what CI checks.
+* **Size:** 256 MiB, FAT32 (room for the A/B slots of 0.8). Start aligned to 1 MiB.
+* **Mode A:** the ESP is new and Toren's own.
+* **Mode B with an existing ESP (Windows):** Toren creates a **second, own ESP** in free space and
+  leaves Windows' ESP untouched. The UEFI specification allows several ESPs. Reusing Windows' ESP
+  (writing `\EFI\toren\` into it) is deferred until Toren has FAT32 write support with crash and
+  fuzz tests.
+
+### Boot entry
+
+Toren does not call UEFI runtime services, so it cannot add a `Boot####` NVRAM entry, and in 0.5
+it does not need to:
+
+* **Mode A** relies on the default path `\EFI\BOOT\BOOTX64.EFI` on the disk's only ESP. Windows'
+  old "Windows Boot Manager" entry stays in NVRAM, pointing at a partition that no longer exists;
+  Toren never deletes or reorders firmware entries. Whether the Surface firmware skips the stale
+  entry and boots the default path is **the first thing the hardware test checks**. Fallbacks if
+  it does not: add the entry once from the UEFI shell (`bcfg boot add`) or a Linux live USB
+  (`efibootmgr`), or give the kernel a narrow, audited `SetVariable` path later (also needed for
+  0.8 A/B updates).
+* **Mode B** needs an NVRAM entry for Toren's own ESP, and on the Surface Pro 2 that is awkward:
+  the firmware shows no boot menu and always boots the first entry, and Windows tends to put its
+  own entry back first ([javispedro, Surface Pro 2 notes](https://javispedro.com/linux/surface-pro-2.html)).
+  A Limine menu entry that chainloads Windows' boot manager is the likely answer; to be verified
+  when B is built.
+
+### Secure Boot
+
+Limine boots under Secure Boot only when its executable is signed with a key the firmware trusts
+(Limine `USAGE.md`). The Surface Pro 2 ships with only Microsoft's own key, without the
+"Microsoft UEFI CA" key, and its firmware settings offer Secure Boot on/off, delete all keys and
+restore default keys, no custom key enrollment
+([Microsoft support](https://support.microsoft.com/en-US/surface/drivers-firmware/how-do-i-use-the-bios-uefi-on-surface-pro-3-and-earlier-devices)).
+So Toren on the Surface needs **Secure Boot off** until 0.8 "Secure update" (verified boot) has
+its own answer; the firmware then shows a red startup screen, which is expected. The installer
+shows the Secure Boot state as part of the security tier (ADR-0026: Full needs Secure Boot) and
+never blocks the install because of it.
+
+Warning shown in mode B (and before mode A if the user wants to keep a Windows backup): turning
+Secure Boot off changes what the TPM measures, so a Windows volume with BitLocker or device
+encryption asks for its recovery key at the next Windows boot. Have that key before switching.
+
+## Confirmation
+
+The installer runs only from its own boot entry, "Install Toren OS" (see "Where it runs"). It
+shows, then asks:
+
+1. **Every disk** found: model, size (GiB and bytes), sector size, transport (AHCI/NVMe), table
+   kind and state, and its partitions as `lsblk` prints them (type name, name, size, recognized
+   file system). Disks that cannot be used are listed with the reason.
+2. **The user picks a disk and a mode.** The screen then says exactly what will happen, in plain
+   words, for example: "Erase SanDisk SD8SBAT128G1002 (119.2 GiB). These 4 partitions and all
+   their data will be destroyed: EFI system 100 MiB, Microsoft reserved 16 MiB, Microsoft basic
+   data (NTFS) 118.5 GiB, Windows recovery 0.5 GiB." For B: "Add 2 partitions in 20.0 GiB of free
+   space. No existing partition is changed."
+3. **Mode A: the user types the disk's model** (case-insensitive, spaces ignored). A yes/no
+   prompt is not enough for erasing a disk; typing the model proves the user read which disk it
+   is, and does not depend on a disk number that could change between boots. Mode B: the user
+   types `install`.
+4. Anything else, or Esc, cancels; nothing has been written. The installer re-reads the disk
+   (model, size, table) right before writing and stops if anything differs from what was shown.
+
+Unencrypted in 0.5: the warning in "Before encryption exists" is part of step 2 and must be
+acknowledged in the same typed confirmation.
+
+## Write order and crash safety
+
+Principle: **the new partitions are fully written before any partition table points at them**, and
+every state a crash can leave is either "old table" or "new table" (or, in mode A, "no table"),
+never a table describing half-written contents. Every step ends with a `FLUSH`.
+
+**Mode A (whole disk):**
+
+1. Overwrite the protective MBR, both GPT headers and both entry arrays with zeros. From here the
+   disk has no table: Toren never uses or formats it on its own, firmware and Windows see an empty
+   disk. A crash leaves exactly that; the user runs the installer again.
+2. Write the ESP image into its range.
+3. Format TFS in its range (the existing TFS format path, through a partition-relative window).
+4. Write the backup entry array and backup header, then the primary array and header, then the
+   protective MBR last (the order `gpt::create` already uses).
+5. Re-read: the partition layer must find a writable table with exactly the two new partitions,
+   the ESP image must read back identical (hash), TFS must mount.
+
+**Mode B (free space):**
+
+1. Re-read and check the table: writable by the partition layer's rules and identical to what was
+   shown at confirmation.
+2. Write the ESP image (if needed) and format TFS into the free region. Nothing references that
+   space yet, so a crash leaves only unused garbage there.
+3. Write the backup entry array and header with the new entries added, then the primary array and
+   header. Existing entries are copied byte for byte; only empty slots are filled; the disk GUID,
+   usable range and entry count stay the same.
+4. Re-read: both copies valid and equal, every old entry byte-identical, new partitions as planned.
+
+A crash between the two copies in step 3 leaves copies that differ. Toren then serves read-only;
+the firmware or Windows may restore one copy from the other. Either result is safe: the old table
+(the space is free again) or the new one (its partitions are complete). The installer can be run
+again and detects its own half-done table ("copies differ, and the only difference is Toren's new
+entries") and finishes or rolls back step 3.
+
+GPT code: the minimal writer in `user/gpt.rs` grows into a general one (add entries to an
+existing table, any entry count and size the reader accepts, 512 and 4096-byte sectors). It stays
+`no_std`, without allocation or `unsafe`, fuzzed, and cross-checked against `sgdisk` in QEMU. It
+moves with the parser into the partition process of DOS-180.
+
+## Where it runs
+
+* A user program, `installer`, started from the boot entry "Install Toren OS" on the USB stick.
+  0.5: a text UI in the terminal session; a graphical one comes with the desktop.
+* **Whole-disk write is a capability, not a mode flag.** Today the block service only serves the
+  Toren partition. For the installer the driver gets a second endpoint with raw, whole-disk
+  access, and the kernel's boot path hands it only to `installer`, only when booted from the
+  install entry. In a normal boot no process can obtain whole-disk write access.
+* The ESP image comes from the install entry's boot modules (RAM), not from the USB stick: Toren
+  has no USB mass-storage driver yet.
+* After DOS-180 the partition process owns both the read and the write side of the table; the
+  installer talks to it, not to the driver.
+
+## Before encryption exists
+
+TFS encryption, the key hierarchy and the recovery key are 0.6. Two ways for 0.5:
+
+1. **Unencrypted test install (recommended).** Allowed, with a loud warning at install ("Data on
+   this disk is NOT encrypted. Anyone with the disk can read it. Do not store personal data.") and
+   a line at every boot. The pool is marked as a test pool, and **0.6 reformats it: no migration**
+   from an unencrypted to an encrypted pool. This gets the Surface running as a real installed
+   system in 0.5 and gives the 0.6 SSD measurements a real installed disk to run on.
+2. Wait for 0.6 and install encrypted from the start. Simpler promise ("Toren data is always
+   encrypted"), but the Surface stays a USB-boot machine until then.
+
+## Tests in QEMU
+
+All with AHCI (`-device ahci` + `ide-hd`) and OVMF, images built by `tests/gpt_disk.py` with
+`sgdisk`:
+
+| Case | Image | Must hold |
+| --- | --- | --- |
+| `install-blank` | Blank 4 GiB disk | Mode A after typed confirmation; then a boot **from the disk alone** (no ISO, fresh OVMF variables, so no NVRAM entry) reaches the shell, TFS mounts, `/a.txt` survives a second boot; `sgdisk -v` clean |
+| `install-windows-full` | Windows-like layout filling the disk: ESP 100 MiB, MSR 16 MiB, basic data with an NTFS signature and random data, recovery 500 MiB at the end | Mode B refuses (no space); mode A erases after confirmation and boots as above |
+| `install-windows-free` | The same with 2 GiB unallocated in the middle and 3 GiB at the end | Mode B uses the largest region; hash of every old partition and of every byte outside the new ranges unchanged; Windows' ESP unchanged |
+| `install-cancel` | Windows-like | Wrong model typed, then Esc: image hash unchanged |
+| `install-refuse` | Backup GPT damaged; copies differ; MBR only | Mode B refuses with the reason; image unchanged |
+| `install-crash` | Windows-like + free space | QEMU stopped at each write step (pause points): the next boot sees the old table, the new table, or (mode A step 1) no table, never a table pointing at half-written data; a rerun completes |
+| `install-4kn` | Blank, `logical_block_size=4096` | Mode A works; table valid by `sgdisk` |
+| `install-not-from-normal-boot` | Blank | A normal boot has no whole-disk endpoint: `installer` started from the shell fails closed |
+
+Plus host tests for the GPT writer (fuzzed: add entries to random valid tables and re-read with
+the parser) and a CI check that `make esp-image` output is a valid FAT32 image (`fsck.fat -n`).
+
+## Hardware test on the Surface Pro 2
+
+0. **Before anything (Windows still there):** note the firmware version; check BitLocker /
+   device encryption (`manage-bde -status`) and save the recovery key if Windows might be needed
+   again; optionally make the Surface recovery USB from Microsoft (needs the serial number).
+1. **Read only:** turn Secure Boot off (red startup screen expected), boot Toren from USB
+   (hold volume-down while powering on). Check: framebuffer, Type Cover keyboard over USB, AHCI
+   finds the SSD, `lsblk` lists Windows' partitions, nothing served. Record model and size. This
+   step writes nothing and can be done today.
+2. **Install** from the "Install Toren OS" entry, mode A.
+3. **Boot without the stick.** If the firmware does not boot the default path, use a fallback
+   from "Boot entry" and record the firmware behaviour in [BARE_METAL.md](BARE_METAL.md).
+4. **Persistence:** write files, reboot five times; cut power during a write (hold the power
+   button) and check that the pool mounts or is refused cleanly, never silently damaged.
+5. The installed system is then the SSD half of the 0.6 TFS measurement gate.
+
+## Open questions
+
+* ESP size (256 MiB proposed) and whether the A/B slots of 0.8 live in one ESP or in two.
+* Whether mode A should also write a small "Toren install record" (version, date, disk GUID) to
+  the ESP for later updates and support.
+* BIOS (non-UEFI) installs for the test machines: not planned for the first step.

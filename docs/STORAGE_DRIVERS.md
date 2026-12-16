@@ -338,9 +338,9 @@ block driver (virtio-blk, AHCI, later NVMe)
   real hardware Toren changes nothing it did not create unless the user
   confirmed it.
 * **Installer:** creates a GPT with an EFI system partition (FAT32, holds
-  Limine and the kernel) and a TFS partition (Toren's own type GUID, to be
-  chosen). Installing next to an existing OS uses free space only;
-  shrinking a foreign partition is out of scope.
+  Limine and the kernel) and a TFS partition (Toren's own type GUID).
+  Installing next to an existing OS uses free space only; shrinking a
+  foreign partition is out of scope. Plan: [INSTALLER.md](INSTALLER.md).
 * **Library:** Toren uses its own parser (option 3 below), because
   `gptman` is still not `no_std` (3.1.1, rechecked on crates.io
   2026-12-16). Cross-checked in the QEMU tests against `sgdisk` (gdisk),
