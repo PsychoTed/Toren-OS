@@ -16,6 +16,7 @@ pub struct Editor {
     scroll: usize,
     shifts: u8,
     controls: u8,
+    alts: u8,
 }
 
 impl Editor {
@@ -31,6 +32,7 @@ impl Editor {
             scroll: 0,
             shifts: 0,
             controls: 0,
+            alts: 0,
         }
     }
 
@@ -39,6 +41,7 @@ impl Editor {
             0 => {
                 self.shifts = 0;
                 self.controls = 0;
+                self.alts = 0;
                 self.clear_line();
             }
             0x2a | 0x36 => {
@@ -59,7 +62,16 @@ impl Editor {
                 }
                 return false;
             }
-            _ if !pressed => return false,
+            0x38 | 0x138 => {
+                let mask = if code == 0x38 { 1 } else { 2 };
+                if pressed {
+                    self.alts |= mask;
+                } else {
+                    self.alts &= !mask;
+                }
+                return false;
+            }
+            _ if !pressed || self.alts != 0 => return false,
             0x2e if self.controls != 0 => self.clear_line(),
             _ if self.controls != 0 => return false,
             0x1c | 0x11c => return true,
@@ -279,6 +291,26 @@ mod tests {
         assert_eq!(cursor, Some(2));
         assert_eq!(&screen[ROWS - 1][..3], &['$', ' ', 'a']);
         assert_eq!(editor.take_line(&mut [0; LINE]).as_bytes(), &[b'a'; LINE]);
+    }
+
+    #[test]
+    fn either_alt_suppresses_text_and_input_reset_clears_both() {
+        let mut editor = Editor::new();
+        editor.key(0x38, true);
+        editor.key(0x1e, true);
+        assert!(!editor.key(0x1c, true));
+        editor.key(0x138, true);
+        editor.key(0x38, false);
+        editor.key(0x30, true);
+        editor.key(0x138, false);
+        editor.key(0x2e, true);
+        assert_eq!(editor.take_line(&mut [0; LINE]), "c");
+
+        editor.key(0x38, true);
+        editor.key(0x138, true);
+        editor.key(0, false);
+        editor.key(0x20, true);
+        assert_eq!(editor.take_line(&mut [0; LINE]), "d");
     }
 
     #[test]
