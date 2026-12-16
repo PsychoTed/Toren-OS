@@ -428,7 +428,7 @@ mod target {
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(Failure::NoDisk) => NO_DISK_EXIT,
             Err(Failure::Error(error)) => {
-                report(format_args!("ahci: FAIL {error}\n"));
+                report(format_args!("ahci: result: FAIL {error}\n"));
                 1
             }
         }
@@ -483,7 +483,7 @@ mod target {
             report(format_args!(
                 "ahci: ABAR mapping failed: {error:?} (an ABAR under 4 KiB is granted only when nothing else shares its page)\n"
             ));
-            "ABAR mapping denied"
+            "ABAR mapping denied (the kernel's PCI: line says why)"
         })?;
         let abar = Mmio {
             base: ABAR_VA + offset,
@@ -519,10 +519,23 @@ mod target {
         ));
 
         let disk = find_disk(abar, cap, pi, dma, irq, mode)?;
+        // One summary line per controller, for real-hardware boot photos
+        // (#308); the kernel's `Disk: AHCI` line names the controller.
         let Some(mut disk) = disk else {
-            report(format_args!("ahci: no ATA disk found\n"));
+            report(format_args!(
+                "ahci: result: no ATA disk (ports={} implemented={pi:#x})\n",
+                (cap & 0x1f) + 1
+            ));
             return Err(Failure::NoDisk);
         };
+        report(format_args!(
+            "ahci: result: OK port {} model=\"{}\" size={} MiB ports={} interrupts={}\n",
+            disk.port_bit.trailing_zeros(),
+            disk.id.model(),
+            disk.id.sectors.saturating_mul(disk.id.sector_size) >> 20,
+            (cap & 0x1f) + 1,
+            if irq.is_some() { "msi" } else { "polling" }
+        ));
         if mode == Mode::Abort {
             let mut sector = [0u8; 512];
             disk.read(0, &mut sector[..disk.id.sector_size.min(512) as usize])?;

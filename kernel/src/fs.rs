@@ -197,7 +197,8 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
                 crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
                 return Some((endpoint, holder));
             }
-            Some(ExitStatus::Exited(AHCI_NO_DISK)) => {}
+            Some(ExitStatus::Exited(AHCI_NO_DISK)) =>
+                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} has no ATA disk"),
             status => crate::println!(
                 "Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not ready: {status:?}"
             ),

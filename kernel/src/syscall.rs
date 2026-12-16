@@ -742,12 +742,14 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
     let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
     let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
     let mut denial = None;
+    let mut subpage = None;
     let (node, object) = match process.caps().derive_mapping_with(handle, rights::READ, |object| {
         let Object::PciDevice(lease) = object else { return Err(CapError::Denied) };
-        let interval = lease.mmio_range_checked(bar, offset, len).map_err(|(error, detail)| {
+        let (interval, small) = lease.mmio_range_checked(bar, offset, len).map_err(|(error, detail)| {
             denial = Some(detail);
             error
         })?;
+        subpage = small;
         MemObject::pci_device(interval.start, len / crate::mm::PAGE_SIZE, lease)
             .map(Object::Memory).ok_or(CapError::NoMemory)
     }) {
@@ -755,19 +757,14 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
         Ok(_) => unreachable!("PCI mapping constructor returns a memory object"),
         Err(error) => {
             // Console output must run after releasing the capability and PCI locks.
-            if crate::arch::pci::BOOT_USB_MMIO_TRACE.load(core::sync::atomic::Ordering::Acquire)
-                && let Some(detail) = denial
-            {
-                crate::println!("USB probe: BAR{bar} offset={offset:#x}: {}", detail.reason);
-                if let Some(conflict) = detail.conflict {
-                    let (segment, bus, device, function) = conflict.address;
-                    crate::println!(
-                        "USB probe: conflicting PCI function {segment:04x}:{bus:02x}:{device:02x}.{function} id={:04x}:{:04x} class={:06x}",
-                        conflict.vendor, conflict.product, conflict.class
-                    );
-                    if let Some(error) = conflict.inventory_error {
-                        crate::println!("USB probe: conflicting BAR inventory: {error:?}");
-                    }
+            if let Some(detail) = denial {
+                // A sub-page BAR's denial is always logged: real hardware
+                // decides it, and the boot log must say why (#308).
+                if let Some(bar) = &detail.subpage {
+                    crate::arch::pci::log_subpage(bar, Some(&detail));
+                }
+                if crate::arch::pci::BOOT_USB_MMIO_TRACE.load(core::sync::atomic::Ordering::Acquire) {
+                    crate::arch::pci::log_usb_denial(bar, offset, &detail);
                 }
             }
             return (crate::ipc::cap_code(error), 0);
@@ -777,7 +774,12 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
         &object, node, process.space(), addr, flags & MAP_WRITE != 0, process.id, None,
         crate::process::MAX_PAGES_PER_PROCESS
     ) {
-        Ok(pages) => (OK, pages),
+        Ok(pages) => {
+            if let Some(bar) = &subpage {
+                crate::arch::pci::log_subpage(bar, None);
+            }
+            (OK, pages)
+        }
         Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => (NO_MEMORY, 0),
         Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => (CAP_REVOKED, 0),
         Err(MapThroughError::Map(MapObjectError::BadRange | MapObjectError::Overlap)) => (INVALID_ARGUMENT, 0),

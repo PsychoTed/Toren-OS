@@ -31,6 +31,7 @@ pub use calibration::{set_test_source, test_cpuid_reference, test_timer_consensu
 
 /// Monoton tid i nanosekunder sedan kalibreringen (TSC). Aldrig mindre än
 /// ett tidigare svar, på någon kärna. 0 innan TSC mätts.
+#[inline(never)]
 pub fn monotonic_ns() -> u64 {
     let hz = TSC_HZ.load(Ordering::Acquire);
     if hz == 0 {
