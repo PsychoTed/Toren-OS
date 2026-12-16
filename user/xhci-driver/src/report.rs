@@ -48,10 +48,22 @@ pub struct MouseLayout {
     pub bytes: u16,
 }
 
+pub const MAX_APPLICATIONS: usize = 8;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Layouts {
     pub keyboard: Option<KeyboardLayout>,
     pub mouse: Option<MouseLayout>,
+    /// Diagnostics: top-level application collections in order, as
+    /// (usage page << 16 | usage, first report ID inside, 0 = none).
+    pub applications: [Option<(u32, u8)>; MAX_APPLICATIONS],
+}
+
+impl Layouts {
+    /// Whether any input is decoded with these layouts (report protocol).
+    pub fn active(&self) -> bool {
+        self.keyboard.is_some() || self.mouse.is_some()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -181,6 +193,8 @@ pub fn layouts(descriptor: &[u8]) -> Option<Layouts> {
     };
     let mut depth = 0u32;
     let mut application = Application::Other;
+    let mut applications = [None; MAX_APPLICATIONS];
+    let mut current_application: Option<usize> = None;
     let mut any_id = false;
     let mut found: Option<Found> = None;
     let mut mouse: Option<MouseFound> = None;
@@ -280,6 +294,11 @@ pub fn layouts(descriptor: &[u8]) -> Option<Layouts> {
                         depth = depth.checked_add(1)?;
                         // Application collection at top level.
                         if depth == 1 && data_value == 1 {
+                            let usage = local.usages[..local.used].first().copied();
+                            current_application = applications.iter().position(Option::is_none);
+                            if let Some(index) = current_application {
+                                applications[index] = Some((usage.unwrap_or(0), 0));
+                            }
                             application = match local.usages[..local.used].first() {
                                 Some(0x0001_0006) => Application::Keyboard,
                                 Some(0x0001_0002) => Application::Mouse,
@@ -291,6 +310,7 @@ pub fn layouts(descriptor: &[u8]) -> Option<Layouts> {
                         depth = depth.checked_sub(1)?;
                         if depth == 0 {
                             application = Application::Other;
+                            current_application = None;
                         }
                     }
                     0x9 | 0xb => {}
@@ -305,6 +325,11 @@ pub fn layouts(descriptor: &[u8]) -> Option<Layouts> {
                 0x8 => {
                     global.id = u8::try_from(data_value).ok().filter(|id| *id != 0)?;
                     any_id = true;
+                    if let Some(Some((_, id @ 0))) =
+                        current_application.map(|index| &mut applications[index])
+                    {
+                        *id = global.id;
+                    }
                 }
                 0x9 => global.count = data_value,
                 0xa => {
@@ -363,7 +388,11 @@ pub fn layouts(descriptor: &[u8]) -> Option<Layouts> {
             bytes: report_bytes(found.id)?,
         })
     });
-    Some(Layouts { keyboard, mouse })
+    Some(Layouts {
+        keyboard,
+        mouse,
+        applications,
+    })
 }
 
 fn bits_at(report: &[u8], offset: u32, width: u32) -> Option<u32> {
@@ -643,6 +672,26 @@ mod tests {
         let mut no_y = TOUCHPAD_MOUSE.to_vec();
         no_y[45] = 0x30;
         assert_eq!(layouts(&no_y).unwrap().mouse, None);
+    }
+
+    #[test]
+    fn application_collections_are_listed_with_their_report_ids() {
+        let found = layouts(&composite()).unwrap();
+        assert_eq!(
+            found.applications[..4],
+            [
+                Some((0x0001_0002, 2)),
+                Some((0x0001_0006, 1)),
+                Some((0x000c_0001, 3)),
+                None
+            ]
+        );
+        assert_eq!(
+            layouts(BOOT).unwrap().applications[0],
+            Some((0x0001_0006, 0))
+        );
+        assert!(layouts(BOOT).unwrap().active());
+        assert!(!layouts(&composite()[..0]).unwrap().active());
     }
 
     #[test]
