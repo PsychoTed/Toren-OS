@@ -276,6 +276,11 @@ def check_terminal(monitor):
     check_title_strip(monitor, 16, visible=True)
     blank_cell = bytes.fromhex("10141c") * (8 * 16)
     # Capture independent reference pixels for both glyphs from keyboard echo.
+    qmp(monitor, "send-key", {
+        "keys": [{"type": "qcode", "data": key} for key in ("alt", "x")],
+        "hold-time": 30,
+    })
+    time.sleep(0.10)
     type_keys(["h", "i"])
     deadline = time.monotonic() + 5
     while True:
