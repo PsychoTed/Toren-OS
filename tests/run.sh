@@ -75,6 +75,7 @@ xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
 virtio-blk-driver        uefi max     2 virtio_blk_driver selftest
 ahci-driver              uefi max     2 ahci_driver     selftest
+session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
