@@ -123,3 +123,72 @@ Host tests in `tfs-server` cover the classification, a pool surviving a
 remount, the protocol's range check and the heap a disk pool needs (68 KiB
 peak for 64 MiB and 4 GiB pools: TFS's memory does not grow with the
 disk).
+
+## Partition layer and foreign file systems
+
+Planned, not implemented. Today the file service uses a whole disk or
+leaves it alone (table above). To share a disk with an EFI system
+partition or with other operating systems, Toren needs a partition layer
+between the block driver and the file system servers:
+
+```
+storage driver (virtio-blk, AHCI, NVMe)
+  -> partition layer (GPT, protective MBR)
+       -> one file system server per partition (tfs-server, later others)
+```
+
+* **No kernel change.** The partition layer is a user-space program that
+  is a client of the driver's block service and itself serves the same
+  block protocol (protocol 4) once per partition. Each partition endpoint
+  exposes only its own range: block numbers are relative to the
+  partition, and the layer range-checks with checked arithmetic before
+  adding the partition offset, so a file system server cannot reach
+  outside its partition. A file system server does not know whether it
+  talks to a driver or to the partition layer.
+* **What it reads:** the protective MBR in LBA 0, the primary GPT header
+  and entry array, and the backup GPT at the end of the disk. Both header
+  and entry-array CRC32s are checked; a damaged primary with a valid
+  backup is reported, and the disk is exposed read-only until the user
+  repairs it in the installer. A plain MBR disk without GPT is recognized
+  and listed but not served in the first version.
+* **Recognition, not use:** each partition is classified by its GPT type
+  GUID and a signature probe (TFS label, FAT boot sector, ext4 and NTFS
+  superblocks, others "unknown"). Recognized foreign partitions are shown
+  to the user, never mounted for writing and never formatted or resized
+  without explicit confirmation in the installer that names the disk
+  (model and size) and the partition. This extends the rule above: on
+  real hardware Toren changes nothing it did not create unless the user
+  confirmed it.
+* **Installer:** creates a GPT with an EFI system partition (FAT32, holds
+  Limine and the kernel) and a TFS partition (Toren's own type GUID, to be
+  chosen). Installing next to an existing OS uses free space only;
+  shrinking a foreign partition is out of scope.
+* **Library:** [`gptman`](https://github.com/rust-disk-partition-management/gptman)
+  3.1.1, checked 2026-12-16 at upstream commit `795ae39`: licence
+  `MIT OR Apache-2.0` (both licence files present), no dependencies apart
+  from `nix`, which is optional but in the default features, so Toren
+  uses it with `default-features = false`. It reads and writes GPT
+  through `std::io::{Read, Write, Seek}` and is not `no_std` yet.
+  Upstream has an open issue (#165) and pull request (#167) for `no_std`
+  with `alloc` through a sans-IO core, the approach its sibling crate
+  `mbrman` (0.7.0) already uses. Plan:
+  1. Use `gptman` now in host tools and tests (building test images,
+     checking what the installer wrote).
+  2. In the partition layer, use the `no_std` version once upstream has
+     released it. If it stalls, help upstream with that pull request
+     rather than fork; a fork is the fallback.
+  3. Acceptable alternative: a small own read-only GPT parser (header,
+     entries, CRC32, backup) for the partition layer, with `gptman`
+     staying in the host tools and the installer's write path. The parser
+     is cross-checked against `gptman` in host tests and fuzzed.
+  New dependencies follow the dependency policy (licence, `unsafe` count,
+  review of the lines Toren uses).
+* **Foreign file systems, in order:** FAT32 first (needed for the EFI
+  system partition and for USB sticks), then ext4 and NTFS read-only.
+  Write support for foreign file systems comes much later and only with
+  the same testing as TFS (crash simulation, fuzzing), because a bug there
+  destroys data that is not Toren's. Each one is its own user-space
+  server behind the partition layer, never kernel code.
+* **Open questions:** Toren's TFS partition type GUID; whether removable
+  USB sticks without a partition table (a bare FAT file system) skip the
+  partition layer; hot-plug of partitions when USB storage arrives.
