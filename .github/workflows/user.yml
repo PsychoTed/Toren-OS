@@ -56,6 +56,7 @@ jobs:
           make iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-desktop-panel
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-window-management
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher
           python3 user/check-gui-control.py build/toren-x86_64.iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close
           { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf

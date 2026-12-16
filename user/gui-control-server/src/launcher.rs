@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use crate::{
+    placement::{Point, TASK},
+    rect::Rect,
+    sak::KeyEvent,
+};
+
+const LEFT_SUPER: u16 = 0x15b;
+const RIGHT_SUPER: u16 = 0x15c;
+const ENTER: u16 = 0x01c;
+const ESCAPE: u16 = 0x001;
+const WIDTH: u32 = 112;
+const ROW_HEIGHT: u32 = 24;
+pub const APPS: [(&str, u32); 1] = [("Terminal", 0)];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Button,
+    App(usize),
+    Outside,
+}
+
+#[derive(Default)]
+pub struct Menu {
+    pub visible: bool,
+    held_super: u8,
+    super_alone: bool,
+    captured_keys: [u64; 8],
+    pressed: Option<Target>,
+}
+
+impl Menu {
+    pub fn button_rect(panel_y: u32) -> Rect {
+        Rect(TASK, panel_y, TASK - 1, ROW_HEIGHT)
+    }
+
+    pub fn menu_rect(panel_y: u32) -> Rect {
+        let height = ROW_HEIGHT * APPS.len() as u32;
+        Rect(TASK, panel_y - height, WIDTH, height)
+    }
+
+    pub fn key(&mut self, event: KeyEvent) -> (bool, Option<u32>) {
+        let super_bit = match event.scancode {
+            LEFT_SUPER => 1,
+            RIGHT_SUPER => 2,
+            _ => 0,
+        };
+        if super_bit != 0 {
+            if event.pressed && self.held_super & super_bit == 0 {
+                self.super_alone = self.held_super == 0;
+                self.held_super |= super_bit;
+            } else if !event.pressed && self.held_super & super_bit != 0 {
+                self.held_super &= !super_bit;
+                if self.held_super == 0 && self.super_alone {
+                    self.visible = !self.visible;
+                }
+            }
+            return (true, None);
+        }
+        let index = usize::from(event.scancode);
+        let Some(word) = self.captured_keys.get_mut(index / 64) else {
+            return (self.visible, None);
+        };
+        let bit = 1u64 << (index % 64);
+        if !event.pressed {
+            let captured = *word & bit != 0;
+            *word &= !bit;
+            return (captured, None);
+        }
+        self.super_alone = false;
+        if *word & bit != 0 {
+            return (true, None);
+        }
+        if !self.visible {
+            return (false, None);
+        }
+        *word |= bit;
+        if matches!(event.scancode, ENTER | ESCAPE) {
+            self.visible = false;
+        }
+        (true, (event.scancode == ENTER).then_some(APPS[0].1))
+    }
+
+    pub fn pointer(&mut self, cursor: Point, panel_y: u32, down: bool) -> (bool, Option<u32>) {
+        let point = Rect(cursor.0, cursor.1, 1, 1);
+        let target = if Self::button_rect(panel_y).intersect(point).is_some() {
+            Target::Button
+        } else if self.visible && Self::menu_rect(panel_y).intersect(point).is_some() {
+            let top = Self::menu_rect(panel_y).1;
+            Target::App(((cursor.1 - top) / ROW_HEIGHT) as usize)
+        } else {
+            Target::Outside
+        };
+        if down {
+            if self.pressed.is_some() {
+                return (true, None);
+            }
+            if self.visible || target == Target::Button {
+                self.pressed = Some(target);
+                return (true, None);
+            }
+        } else if let Some(pressed) = self.pressed.take() {
+            if pressed == target {
+                match target {
+                    Target::Button => self.visible = !self.visible,
+                    Target::Outside => self.visible = false,
+                    Target::App(index) => {
+                        self.visible = false;
+                        return (true, Some(APPS[index].1));
+                    }
+                }
+            }
+            return (true, None);
+        }
+        (false, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_bare_super_tap_toggles_and_activation_consumes_repeat_and_release() {
+        let key = |scancode, pressed| KeyEvent { scancode, pressed };
+        let mut menu = Menu::default();
+        for event in [
+            key(LEFT_SUPER, true),
+            key(ESCAPE, true),
+            key(LEFT_SUPER, false),
+        ] {
+            menu.key(event);
+        }
+        assert!(!menu.visible);
+        menu.key(key(RIGHT_SUPER, true));
+        menu.key(key(RIGHT_SUPER, true));
+        menu.key(key(RIGHT_SUPER, false));
+        assert!(menu.visible);
+        assert_eq!(menu.key(key(ENTER, true)), (true, Some(0)));
+        assert_eq!(menu.key(key(ENTER, true)), (true, None));
+        assert_eq!(menu.key(key(ENTER, false)), (true, None));
+        assert!(!menu.visible);
+    }
+
+    #[test]
+    fn click_requires_release_on_the_same_menu_entry() {
+        let mut menu = Menu::default();
+        let button = Point(TASK + 2, 201);
+        let app = Point(TASK + 2, 190);
+        assert_eq!(menu.pointer(button, 200, true), (true, None));
+        assert_eq!(menu.pointer(button, 200, false), (true, None));
+        assert!(menu.visible);
+        assert_eq!(menu.pointer(app, 200, true), (true, None));
+        assert_eq!(menu.pointer(Point(0, 0), 200, false), (true, None));
+        assert!(menu.visible);
+        assert_eq!(menu.pointer(app, 200, true), (true, None));
+        assert_eq!(menu.pointer(app, 200, false), (true, Some(0)));
+        assert!(!menu.visible);
+    }
+}

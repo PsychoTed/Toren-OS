@@ -95,23 +95,21 @@ pub fn serve_connections<C, S, E: From<Error>>(
     if connections.len() >= u64::BITS as usize {
         return Err(Error::InvalidArgument.into());
     }
-    let mut active = connections
-        .iter()
-        .enumerate()
-        .fold(0, |mask, (index, slot)| {
-            mask | (u64::from(slot.is_some()) << index)
-        });
+    let slot_bits = (1u64 << connections.len()) - 1;
     let mut ready = 0;
-    while active != 0 || keep_desktop {
-        // While draining busy endpoints, also pick up readiness that arrived
-        // since the previous pass. Without this a busy peer can monopolize us.
-        ready |= wait(ready == 0, connections, service)? & active;
+    while keep_desktop || connections.iter().any(Option::is_some) {
+        // Waiting may attach a new client. Match readiness against the
+        // live slots after the wait, including that client's first call.
+        ready |= wait(ready == 0, connections, service)? & slot_bits;
         for (index, slot) in connections.iter_mut().enumerate() {
             let bit = 1 << index;
             if ready & bit == 0 {
                 continue;
             }
-            let connection = slot.as_mut().ok_or(Error::InvalidArgument)?;
+            let Some(connection) = slot.as_mut() else {
+                ready &= !bit;
+                continue;
+            };
             match receive(connection, service)? {
                 ConnectionStatus::Ready => {}
                 ConnectionStatus::Idle => ready &= !bit,
@@ -119,7 +117,6 @@ pub fn serve_connections<C, S, E: From<Error>>(
                     let connection = slot.take().ok_or(Error::InvalidArgument)?;
                     disconnect(connection, service);
                     ready &= !bit;
-                    active &= !bit;
                 }
             }
         }
@@ -130,6 +127,35 @@ pub fn serve_connections<C, S, E: From<Error>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_attached_during_wait_gets_its_first_notification() {
+        let mut connections = [None];
+        let mut processed = false;
+        let mut waited = false;
+        let result = serve_connections(
+            &mut connections,
+            true,
+            &mut processed,
+            |_, slots, processed| {
+                if waited {
+                    assert!(*processed);
+                    return Err(Error::TimedOut);
+                }
+                waited = true;
+                slots[0] = Some(42);
+                Ok(1)
+            },
+            |client, processed| {
+                assert_eq!(*client, 42);
+                *processed = true;
+                Ok(ConnectionStatus::Disconnect)
+            },
+            |_, _| {},
+        );
+        assert_eq!(result, Err(Error::TimedOut));
+        assert_eq!(connections, [None]);
+    }
 
     #[test]
     fn disconnect_preserves_the_trusted_screen_and_retires_the_client() {
