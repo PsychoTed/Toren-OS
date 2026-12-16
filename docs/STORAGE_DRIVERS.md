@@ -28,9 +28,10 @@ service between a driver and `tfs-server`.
   addresses and allocation fails closed. The driver is about 600 lines,
   with `unsafe` limited to volatile MMIO and DMA access and the two
   bounce-buffer copies.
-* Known limits: one request in flight; completion is polled with
-  `yield_now`, because the kernel routes single-message MSI only and
-  virtio-pci uses MSI-X (DOS-168). Modes: `serve` (the block service
+* Known limits: one request in flight. Completion arrives as MSI-X
+  table entry 0 (queue vector 0), which the kernel routes to a
+  notification; the driver blocks on it and does not poll (DOS-168).
+  Configuration-change events stay unmapped. Modes: `serve` (the block service
   below, started at boot) and the QEMU self-test modes `selftest` and
   `selftest-abort`.
 * Test: `virtio-blk-driver` in tests/run.sh. The driver reads a marker the
@@ -146,8 +147,8 @@ client side: `user/tfs-server/src/block.rs`.
   to `tfs-server`, and holds a sender of its own until the server exists.
   The driver never interprets block contents (TFS encrypts them), so a
   compromised driver can lose or corrupt data but not read plaintext.
-* **Open questions:** queue depth above one and MSI-X completion (needed
-  for the 0.6 performance gate); whether the window should become a
+* **Open questions:** queue depth above one (needed for the 0.6
+  performance gate); whether the window should become a
   per-request grant; driver restart and reset after `ERR_IO`; the AHCI
   and NVMe drivers use the same protocol.
 

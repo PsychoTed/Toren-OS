@@ -688,6 +688,12 @@ const MSI_ADDRESS_64: u16 = 1 << 7;
 const MSI_PER_VECTOR_MASK: u16 = 1 << 8;
 const MSI_EXTENDED_DATA_ENABLE: u16 = 1 << 10;
 const MSIX_ENABLE: u32 = 1 << 31;
+/// MSI-X Message Control, as the halfword at capability offset 2.
+const MSIX_CONTROL_ENABLE: u16 = 1 << 15;
+const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+/// MSI-X table entry: address low, address high, data, vector control.
+const MSIX_ENTRY_SIZE: u64 = 16;
+const MSIX_VECTOR_MASKED: u32 = 1;
 
 fn msi_address(apic: u32) -> Option<u32> {
     // xAPIC physical destination 255 is reserved for broadcast.
@@ -701,6 +707,65 @@ fn disable_intx(mut access: impl FnMut(Option<u16>) -> u16) -> bool {
     }
     let expected = command | COMMAND_INTX_DISABLE;
     command == expected || access(Some(expected)) == expected
+}
+
+/// Set the MSI-X Function Mask and clear MSI-X Enable through the config
+/// alias; true when the readback confirms both.
+fn msix_off(control: usize) -> bool {
+    let value = probe_config_halfword(control, None);
+    if value == u16::MAX {
+        return false;
+    }
+    let off = (value | MSIX_FUNCTION_MASK) & !MSIX_CONTROL_ENABLE;
+    let readback = probe_config_halfword(control, Some(off));
+    readback != u16::MAX && readback & (MSIX_FUNCTION_MASK | MSIX_CONTROL_ENABLE) == MSIX_FUNCTION_MASK
+}
+
+/// One MSI-X table entry in the alias page.
+struct MsixEntry(usize);
+
+impl MsixEntry {
+    fn read(&self, dword: usize) -> u32 {
+        // SAFETY: `msix_entries` maps the page holding this whole entry at
+        // the alias for the duration of the callback; dword < 4.
+        unsafe { u32::from_le(core::ptr::without_provenance::<u32>(self.0 + 4 * dword).read_volatile()) }
+    }
+
+    fn write(&self, dword: usize, value: u32) {
+        // SAFETY: as in `read`.
+        unsafe { core::ptr::without_provenance_mut::<u32>(self.0 + 4 * dword).write_volatile(value.to_le()) }
+    }
+}
+
+/// Visit MSI-X table entries `entries` of the table at physical `table`
+/// (16-byte aligned, so no entry crosses a page), one alias per page.
+/// Stops at the first entry whose callback returns false.
+fn msix_entries(
+    table: u64, entries: core::ops::Range<u16>, access: AliasAccess,
+    mut visit: impl FnMut(u16, &MsixEntry) -> bool,
+) -> Result<bool, ClaimError> {
+    debug_assert!(table.is_multiple_of(MSIX_ENTRY_SIZE));
+    let mut index = entries.start;
+    while index < entries.end {
+        let page = (table + MSIX_ENTRY_SIZE * u64::from(index)) & !(PAGE_SIZE - 1);
+        let ok = with_pci_alias(page, access, || {
+            while index < entries.end {
+                let address = table + MSIX_ENTRY_SIZE * u64::from(index);
+                if address & !(PAGE_SIZE - 1) != page {
+                    break;
+                }
+                if !visit(index, &MsixEntry((PROBE_VA + (address - page)) as usize)) {
+                    return false;
+                }
+                index += 1;
+            }
+            true
+        })?;
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn read_ecam(config: u64, offset: u64) -> u32 {
@@ -1114,6 +1179,15 @@ fn prepare_xhci(function: &Function) -> Result<(), ClaimError> {
 /// transactions, and reset again so the driver starts from a clean device
 /// (the same steps as `prepare_xhci`).
 fn prepare_virtio(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    // Leave MSI-X off with the function masked until a driver binds its
+    // one vector (DOS-168); firmware may have left it enabled.
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    if let Some(cap) = conventional_capability(&mut read, header, 0x11).map_err(|_| ClaimError::Handoff)?
+        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))?
+    {
+        return Err(ClaimError::Handoff);
+    }
     reset_virtio(Some(device), function, AliasAccess::Immediate)?;
     disable_bus_master(function.config, AliasAccess::Immediate)?;
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
@@ -1432,6 +1506,13 @@ impl Device {
     ) -> Result<(), crate::cap::CapError> {
         use crate::cap::CapError;
         super::pci_irq::ensure_worker()?;
+        // Prefer MSI where the function has it (xHCI). Functions with only
+        // MSI-X, such as virtio-pci, get a single MSI-X vector.
+        let mut read = |reg| read_ecam(self.config, reg as u64);
+        let header = (read(0x0c) >> 16) as u8;
+        if conventional_capability(&mut read, header, 0x05).map_err(|_| CapError::Denied)?.is_none() {
+            return self.bind_msix(pid, notification, bits);
+        }
         let mut unverified = false;
         let result = with_pci_alias(self.config, AliasAccess::Immediate, || {
             let mut functions = FUNCTIONS.lock();
@@ -1461,7 +1542,7 @@ impl Device {
                 return Err(CapError::Denied);
             }
             let address = msi_address(super::apic::lapic_id()).ok_or(CapError::Denied)?;
-            let result = super::pci_irq::bind(self.config, pid, cap + 2, notification, bits, |vector| {
+            let result = super::pci_irq::bind(self.config, pid, super::pci_irq::Control::Msi(cap + 2), notification, bits, |vector| {
                 if !disable_intx(probe_command) {
                     unverified = true;
                     return false;
@@ -1503,6 +1584,145 @@ impl Device {
             retire(|function| function.config == self.config && function.owner == pid);
         }
         result
+    }
+
+    /// Bind table entry 0 of the function's MSI-X table (DOS-168). Every
+    /// other entry is masked and stays masked: the driver cannot map the
+    /// table, so only the kernel chooses where the function's messages go.
+    /// Three steps, each under its own alias: mask the function and reserve
+    /// the vector, program the table, then enable. Retirement between steps
+    /// removes the reservation, and the last step then refuses to enable.
+    fn bind_msix(
+        &self, pid: u64, notification: TryArc<crate::ipc::Notification>, bits: u64,
+    ) -> Result<(), crate::cap::CapError> {
+        use crate::cap::CapError;
+        use super::pci_irq::{Control, activate, reserve, unbind};
+        let mut unverified = false;
+        let reserved = with_pci_alias(self.config, AliasAccess::Immediate, || {
+            let mut functions = FUNCTIONS.lock();
+            let function = functions[self.index];
+            if function.owner != pid || function.root.is_none() {
+                return Err(CapError::Revoked);
+            }
+            if driver_class(&function).is_none() || function.quarantine.is_some() {
+                return Err(CapError::Denied);
+            }
+            let mut read = |reg| read_ecam(self.config, reg as u64);
+            let header = (read(0x0c) >> 16) as u8;
+            let cap = conventional_capability(&mut read, header, 0x11)
+                .map_err(|_| CapError::Denied)?.ok_or(CapError::Denied)?;
+            let (table, entries) = self.msix_table(&functions, &function).ok_or(CapError::Denied)?;
+            let address = msi_address(super::apic::lapic_id()).ok_or(CapError::Denied)?;
+            let control = probe_config_halfword(cap + 2, None);
+            if control == u16::MAX || control & MSIX_CONTROL_ENABLE != 0 {
+                return Err(CapError::Denied);
+            }
+            if !disable_intx(probe_command) || !msix_off(cap + 2) {
+                unverified = true;
+                functions[self.index].quarantine = Some(Quarantine::Retirement);
+                return Err(CapError::Denied);
+            }
+            let vector = reserve(self.config, pid, Control::MsiX { control: cap + 2, entry: table },
+                notification, bits)?;
+            Ok((cap + 2, table, entries, address, vector))
+        }).map_err(|error| match error {
+            ClaimError::Busy => CapError::Busy,
+            ClaimError::ProbeMapping => CapError::NoMemory,
+            _ => CapError::Denied,
+        }).and_then(|result| result);
+        let (control, table, entries, address, vector) = match reserved {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                if unverified {
+                    retire(|function| function.config == self.config && function.owner == pid);
+                }
+                return Err(error);
+            }
+        };
+        // Program entry 0 while it and the function are masked, then
+        // mask every other entry. Writes are checked by reading back.
+        let programmed = msix_entries(table, 0..entries, AliasAccess::Immediate, |index, entry| {
+            if index != 0 {
+                entry.write(3, entry.read(3) | MSIX_VECTOR_MASKED);
+                return entry.read(3) & MSIX_VECTOR_MASKED != 0;
+            }
+            entry.write(3, entry.read(3) | MSIX_VECTOR_MASKED);
+            entry.write(0, address);
+            entry.write(1, 0);
+            entry.write(2, u32::from(vector));
+            if entry.read(0) != address || entry.read(1) != 0 || entry.read(2) != u32::from(vector) {
+                return false;
+            }
+            entry.write(3, entry.read(3) & !MSIX_VECTOR_MASKED);
+            entry.read(3) & MSIX_VECTOR_MASKED == 0
+        });
+        let enabled = programmed.and_then(|programmed| {
+            with_pci_alias(self.config, AliasAccess::Immediate, || {
+                let mut functions = FUNCTIONS.lock();
+                let function = &mut functions[self.index];
+                if function.owner != pid || function.root.is_none() || !activate(self.config) {
+                    return Err(CapError::Revoked);
+                }
+                if !programmed {
+                    unverified = true;
+                } else {
+                    let value = probe_config_halfword(control, None);
+                    let enable = (value & !MSIX_FUNCTION_MASK) | MSIX_CONTROL_ENABLE;
+                    let readback = probe_config_halfword(control, Some(enable));
+                    unverified = readback == u16::MAX
+                        || readback & (MSIX_CONTROL_ENABLE | MSIX_FUNCTION_MASK) != MSIX_CONTROL_ENABLE;
+                }
+                if unverified {
+                    function.quarantine = Some(Quarantine::Retirement);
+                    return Err(CapError::Denied);
+                }
+                Ok(())
+            })
+        });
+        match enabled {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) if !unverified => Err(error),
+            Ok(Err(error)) => {
+                retire(|function| function.config == self.config && function.owner == pid);
+                Err(error)
+            }
+            Err(error) => {
+                // The alias was busy: nothing was enabled. The function
+                // stays masked with MSI-X off; free the vector for a retry.
+                let _ = unbind(self.config);
+                Err(match error {
+                    ClaimError::Busy => CapError::Busy,
+                    ClaimError::ProbeMapping => CapError::NoMemory,
+                    _ => CapError::Denied,
+                })
+            }
+        }
+    }
+
+    /// The physical address and entry count of the function's MSI-X table,
+    /// checked like a register the kernel resets: inside a verified,
+    /// decoded platform BAR on the bridge path, entries within one page each.
+    fn msix_table(&self, functions: &[Function], function: &Function) -> Option<(u64, u16)> {
+        let [table, _] = function.msix.ok().flatten()?;
+        function.msix_pages?;
+        let slot = usize::from(table.bar);
+        let bar = function.bars.get(slot).copied().flatten()?;
+        let length = table.end.checked_sub(table.start)?;
+        let interval = bar.interval(table.start, length)?;
+        let end = bar.base.checked_add(bar.size)?;
+        if !interval.start.is_multiple_of(MSIX_ENTRY_SIZE) || !self.bar_matches(slot, bar)
+            || !platform_mmio(bar.base, end) || !bridge_path_contains(functions, function, bar)
+        {
+            return None;
+        }
+        let mut page = interval.start & !(PAGE_SIZE - 1);
+        while page < interval.end {
+            if crate::arch::paging::mapping(page + mm::hhdm_offset()).is_some() {
+                return None;
+            }
+            page += PAGE_SIZE;
+        }
+        Some((interval.start, u16::try_from(length / MSIX_ENTRY_SIZE).ok()?))
     }
 
     pub fn read_config(&self, offset: u64) -> Option<u32> {
@@ -1838,15 +2058,23 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     let _ = table.revoke(root);
     if let Some(class) = driver_class(&function) {
         let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
-        let irq_off = irq_control.is_none_or(|offset| {
-            with_pci_alias(function.config, access, || {
+        let irq_off = irq_control.is_none_or(|control| match control {
+            super::pci_irq::Control::Msi(offset) => with_pci_alias(function.config, access, || {
                 let control = probe_config_halfword(offset, None);
                 if control == u16::MAX {
                     return false;
                 }
                 let readback = probe_config_halfword(offset, Some(control & !MSI_ENABLE));
                 readback != u16::MAX && readback & MSI_ENABLE == 0
-            }).is_ok_and(|off| off)
+            }).is_ok_and(|off| off),
+            // Mask the function and disable MSI-X, then mask entry 0 too.
+            super::pci_irq::Control::MsiX { control, entry } => {
+                with_pci_alias(function.config, access, || msix_off(control)).is_ok_and(|off| off)
+                    && msix_entries(entry, 0..1, access, |_, entry| {
+                        entry.write(3, entry.read(3) | MSIX_VECTOR_MASKED);
+                        entry.read(3) & MSIX_VECTOR_MASKED != 0
+                    }).is_ok_and(|masked| masked)
+            }
         });
         let halted = match table.object(root, rights::READ) {
             Ok(Object::PciDevice(device)) => match class {
@@ -3203,23 +3431,44 @@ pub fn test_virtio_blk_driver() -> bool {
             crate::println!("TEST: virtio_blk_driver {args} exit={status:?}");
         }
         let deadline = crate::sched::deadline_after_ms(3_000);
-        let retired = loop {
+        let claimed = loop {
             match claim(address) {
-                Ok(_) => break true,
+                Ok(device) => break Some(device),
                 Err(ClaimError::Busy) if crate::time::ticks() < deadline => crate::sched::sleep_ms(1),
-                _ => break false,
+                _ => break None,
             }
         };
+        let retired = claimed.is_some();
+        // Both drivers bound and unmasked MSI-X entry 0; retirement must
+        // have masked it again and left MSI-X off (DOS-168).
+        let msix_off = claimed.as_deref().is_some_and(test_msix_retired);
+        drop(claimed);
         let command = read_ecam(function.config, 4) as u16;
         let entry = FUNCTIONS.lock().iter().find(|f| f.config == function.config).copied();
         let clean = command != u16::MAX && command & COMMAND_MASTER == 0
             && super::pci_dma::orphan_pages() == orphans
             && !super::pci_dma::needs_reset(address)
+            && super::pci_irq::test_route(function.config).is_none()
             && entry.is_some_and(|f| f.quarantine.is_none());
-        crate::println!("TEST: virtio_blk_driver {args} completed={completed} retired={retired} clean={clean}");
-        ok &= completed && retired && clean;
+        crate::println!("TEST: virtio_blk_driver {args} completed={completed} retired={retired} clean={clean} msix_off={msix_off}");
+        ok &= completed && retired && clean && msix_off;
     }
     ok
+}
+
+/// MSI-X is disabled with the function masked, and table entry 0 masked.
+#[cfg(feature = "selftest")]
+fn test_msix_retired(device: &Device) -> bool {
+    let function = FUNCTIONS.lock()[device.index];
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    let Ok(Some(cap)) = conventional_capability(&mut read, header, 0x11) else { return false };
+    let control = (read(cap) >> 16) as u16;
+    let Some((table, _)) = device.msix_table(&FUNCTIONS.lock(), &function) else { return false };
+    control & (MSIX_CONTROL_ENABLE | MSIX_FUNCTION_MASK) == MSIX_FUNCTION_MASK
+        && matches!(msix_entries(table, 0..1, AliasAccess::Immediate, |_, entry| {
+            entry.read(3) & MSIX_VECTOR_MASKED != 0
+        }), Ok(true))
 }
 
 #[cfg(feature = "selftest")]

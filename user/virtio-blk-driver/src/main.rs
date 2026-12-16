@@ -4,9 +4,9 @@
 //! The kernel grants one `pci-device` capability. The driver maps the
 //! virtio structures from the device's BARs, allocates its virtqueue and
 //! bounce buffer through the DMA grant, and gives the device only the
-//! addresses the kernel returned. One request is in flight at a time and
-//! completion is polled: the kernel routes single-message MSI only, and
-//! virtio-pci interrupts are MSI-X (DOS-168).
+//! addresses the kernel returned. One request is in flight at a time. The
+//! request queue's completion interrupt is MSI-X vector 0, which the kernel
+//! routes to a notification (DOS-168): the driver blocks on it, never polls.
 //!
 //! Modes (the startup arguments): `serve` serves the disk to one client over
 //! the block service endpoint `block` (protocol 4, `../block-protocol.rs`);
@@ -37,7 +37,7 @@ mod target {
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use libtoren::startup::Startup;
-    use libtoren::{Endpoint, Handle, clock_get, debug_write, yield_now};
+    use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, yield_now};
 
     libtoren::entry!(run);
 
@@ -52,6 +52,7 @@ mod target {
     const DEVICE_FEATURE: u64 = 0x04;
     const DRIVER_FEATURE_SELECT: u64 = 0x08;
     const DRIVER_FEATURE: u64 = 0x0c;
+    const CONFIG_MSIX_VECTOR: u64 = 0x10;
     const NUM_QUEUES: u64 = 0x12;
     const DEVICE_STATUS: u64 = 0x14;
     const QUEUE_SELECT: u64 = 0x16;
@@ -64,6 +65,10 @@ mod target {
     const QUEUE_DEVICE: u64 = 0x30;
     const COMMON_LENGTH: u64 = 0x38;
     const NO_VECTOR: u16 = 0xffff;
+    /// The request queue's MSI-X table entry, the one the kernel programs.
+    const QUEUE_VECTOR: u16 = 0;
+    /// Notification bit the kernel raises for the queue interrupt.
+    const IRQ_BIT: u64 = 1;
 
     const ACKNOWLEDGE: u8 = 1;
     const DRIVER: u8 = 2;
@@ -214,6 +219,10 @@ mod target {
         common: Mmio,
         notify: Mmio,
         notify_offset: u64,
+        irq: Option<Notification>,
+        /// Completed requests, and those whose interrupt was seen.
+        requests: u64,
+        interrupts: u64,
         dma: u64,
         capacity: u64,
         features: u64,
@@ -321,7 +330,7 @@ mod target {
             self.common.write8(DEVICE_STATUS, self.status() | FAILED);
         }
 
-        /// Submit one three-descriptor request and poll for its completion.
+        /// Submit one three-descriptor request and wait for its completion.
         fn request(&mut self, kind: u32, sector: u64, count: u64) -> Result<(), &'static str> {
             let bytes = count * SECTOR;
             let data_flags = if kind == REQUEST_IN { DESC_WRITE } else { 0 };
@@ -353,16 +362,34 @@ mod target {
             fence(Ordering::SeqCst);
             self.notify.write16(self.notify_offset, 0);
 
+            // Block on the queue interrupt until the used index moves. A
+            // bit left from an earlier request only causes one recheck.
+            let irq = self.irq.ok_or("no queue interrupt")?;
             let deadline = clock_get().map_err(|_| "clock")? + REQUEST_TIMEOUT_NS;
+            let mut interrupted = false;
             while dma_read::<u16>(USED + 2) == self.used {
                 if self.status() & NEEDS_RESET != 0 {
                     return Err("device needs reset");
                 }
-                if clock_get().map_err(|_| "clock")? >= deadline {
-                    return Err("request timed out");
+                match irq.wait(Deadline::At(deadline)) {
+                    Ok(bits) if bits & IRQ_BIT != 0 => interrupted = true,
+                    Ok(_) => return Err("unexpected notification"),
+                    Err(libtoren::Error::TimedOut) => return Err("request timed out"),
+                    Err(error) => {
+                        report(format_args!("virtio-blk: MSI-X wait error {error:?}\n"));
+                        return Err("MSI-X wait failed");
+                    }
                 }
-                let _ = yield_now();
             }
+            if !interrupted {
+                // The device finished before the first wait. Consume its
+                // interrupt now if it has arrived (it has under QEMU).
+                interrupted = irq
+                    .wait(Deadline::Now)
+                    .is_ok_and(|bits| bits & IRQ_BIT != 0);
+            }
+            self.requests += 1;
+            self.interrupts += u64::from(interrupted);
             fence(Ordering::Acquire);
             let slot = u64::from(self.used % QUEUE_SIZE);
             self.used = self.used.wrapping_add(1);
@@ -488,6 +515,9 @@ mod target {
             common,
             notify: common,
             notify_offset: 0,
+            irq: None,
+            requests: 0,
+            interrupts: 0,
             dma: 0,
             capacity: 0,
             features: 0,
@@ -552,8 +582,23 @@ mod target {
         if max < QUEUE_SIZE || common.read16(QUEUE_ENABLE) != 0 {
             return Err("request queue unavailable");
         }
+        // MSI-X must be enabled before vectors are assigned; config-change
+        // events stay unmapped (virtio 1.2, 4.1.5.1.2).
+        let notify = Notification::create().map_err(|_| "notification")?;
+        let irq = Notification(notify.handle());
+        libtoren::pci_irq_bind(device_of(bars), irq, IRQ_BIT).map_err(|error| {
+            report(format_args!("virtio-blk: MSI-X binding error {error:?}\n"));
+            "MSI-X binding"
+        })?;
+        // The handle stays open for the life of the process.
+        core::mem::forget(notify);
+        disk.irq = Some(irq);
+        common.write16(CONFIG_MSIX_VECTOR, NO_VECTOR);
         common.write16(QUEUE_SIZE_REG, QUEUE_SIZE);
-        common.write16(QUEUE_MSIX_VECTOR, NO_VECTOR);
+        common.write16(QUEUE_MSIX_VECTOR, QUEUE_VECTOR);
+        if common.read16(QUEUE_MSIX_VECTOR) != QUEUE_VECTOR {
+            return Err("device refused the queue MSI-X vector");
+        }
         let notify_off = common.read16(QUEUE_NOTIFY_OFF);
         let offset = layout::notify_offset(notify_region, multiplier, notify_off)
             .ok_or("queue notify register outside its structure")?;
@@ -640,6 +685,15 @@ mod target {
             return Err("request beyond the disk end was accepted");
         }
         report(format_args!("virtio-blk: out-of-range requests refused\n"));
+        // Every request must have completed with its interrupt: proof that
+        // MSI-X delivery works and the driver waits on it (DOS-168).
+        report(format_args!(
+            "virtio-blk: interrupts={} requests={}\n",
+            disk.interrupts, disk.requests
+        ));
+        if disk.requests == 0 || disk.interrupts != disk.requests {
+            return Err("requests completed without their interrupt");
+        }
         Ok(())
     }
 
