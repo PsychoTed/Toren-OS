@@ -5,11 +5,13 @@ on:
     paths:
       - "gui/**"
       - ".github/workflows/gui.yml"
+      - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
   pull_request:
     paths:
       - "gui/**"
       - ".github/workflows/gui.yml"
+      - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
 
 permissions:
@@ -21,6 +23,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+      - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Install Linux window dependencies
         run: |
           sudo apt-get update

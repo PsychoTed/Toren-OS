@@ -6,12 +6,14 @@ on:
       - "user/**"
       - "gui/proto/**"
       - ".github/workflows/user.yml"
+      - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
   pull_request:
     paths:
       - "user/**"
       - "gui/proto/**"
       - ".github/workflows/user.yml"
+      - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
 
 permissions:
@@ -46,6 +48,7 @@ jobs:
           cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/proto/Cargo.toml --all-features --target x86_64-unknown-none
           python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client
+      - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Run GUI control IPC in Toren
         run: |
           sudo apt-get update
