@@ -471,7 +471,7 @@ mod target {
             .ok_or("missing PCI capability")
             .and_then(|device| probe(device, start.args(), start.capability("block")))
         {
-            Ok(Mode::Selftest | Mode::Serve) => 0,
+            Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(error) => {
                 report(format_args!("virtio-blk: FAIL {error}\n"));
@@ -489,6 +489,9 @@ mod target {
         Selftest,
         Abort,
         Serve,
+        /// `serve` for the installer: whole-disk writes after its confirmation (only from the
+        /// kernel's install boot entry).
+        Install,
     }
 
     #[inline(never)]
@@ -497,11 +500,12 @@ mod target {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
             "serve" => Mode::Serve,
+            "install" => Mode::Install,
             _ => return Err("unknown mode"),
         };
         let block = match (mode, block) {
-            (Mode::Serve, None) => return Err("serve without a block endpoint"),
-            (Mode::Serve, Some(block)) => Some(Endpoint(block)),
+            (Mode::Serve | Mode::Install, None) => return Err("serve without a block endpoint"),
+            (Mode::Serve | Mode::Install, Some(block)) => Some(Endpoint(block)),
             _ => None,
         };
         let id = libtoren::pci_config_read(device, 0).map_err(|_| "PCI identity")?;
@@ -546,7 +550,9 @@ mod target {
             return Ok(mode);
         }
         let result = start(&mut disk, &mut bars, notify, config).and_then(|()| match block {
-            Some(endpoint) => crate::serve::serve(&mut disk, endpoint, "virtio-blk"),
+            Some(endpoint) => {
+                crate::serve::serve(&mut disk, endpoint, "virtio-blk", mode == Mode::Install)
+            }
             None => selftest(&mut disk),
         });
         if result.is_err() {

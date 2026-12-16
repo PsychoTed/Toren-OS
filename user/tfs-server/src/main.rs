@@ -170,6 +170,7 @@ mod target {
             }
         };
         let now = clock_get().unwrap_or(0);
+        let disk_is_test = disk.auto_format();
         let kind = match classify(&mut disk) {
             Ok(kind) => kind,
             Err(_) => {
@@ -181,6 +182,13 @@ mod target {
             DiskKind::Tfs => match Service::mount(Device::Disk(disk), now) {
                 Ok(service) => {
                     say("tfs-server: mounted TFS volume 'home' from disk\n");
+                    if !disk_is_test {
+                        // Every pool is unencrypted until 0.6 (docs/INSTALLER.md).
+                        say(
+                            "tfs-server: WARNING this disk is NOT encrypted (test install): \
+                             anyone with the disk can read it\n",
+                        );
+                    }
                     Some(service)
                 }
                 Err(_) => {

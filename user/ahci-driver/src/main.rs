@@ -433,7 +433,7 @@ mod target {
             .ok_or(Failure::Error("missing PCI capability"))
             .and_then(|device| probe(device, start.args(), start.capability("block")))
         {
-            Ok(Mode::Selftest | Mode::Serve) => 0,
+            Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(Failure::NoDisk) => NO_DISK_EXIT,
             Err(Failure::Error(error)) => {
@@ -455,6 +455,9 @@ mod target {
         Selftest,
         Abort,
         Serve,
+        /// `serve` for the installer: whole-disk writes after its confirmation (only from the
+        /// kernel's install boot entry).
+        Install,
     }
 
     enum Failure {
@@ -474,11 +477,14 @@ mod target {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
             "serve" => Mode::Serve,
+            "install" => Mode::Install,
             _ => return Err("unknown mode".into()),
         };
         let block = match (mode, block) {
-            (Mode::Serve, None) => return Err("serve without a block endpoint".into()),
-            (Mode::Serve, Some(block)) => Some(Endpoint(block)),
+            (Mode::Serve | Mode::Install, None) => {
+                return Err("serve without a block endpoint".into());
+            }
+            (Mode::Serve | Mode::Install, Some(block)) => Some(Endpoint(block)),
             _ => None,
         };
         let class = libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8;
@@ -552,7 +558,9 @@ mod target {
             return Ok(mode);
         }
         let result = match block {
-            Some(endpoint) => crate::serve::serve(&mut disk, endpoint, "ahci"),
+            Some(endpoint) => {
+                crate::serve::serve(&mut disk, endpoint, "ahci", mode == Mode::Install)
+            }
             None => selftest(&mut disk),
         };
         let stopped = disk.stop();
@@ -719,7 +727,7 @@ mod target {
             id.physical_sector_size,
             id.sectors.saturating_mul(id.sector_size) >> 20
         ));
-        if mode != Mode::Serve {
+        if !matches!(mode, Mode::Serve | Mode::Install) {
             let mut sector = [0u8; 512];
             let size = (disk.id.sector_size as usize).min(512);
             if disk.id.sector_size != 512

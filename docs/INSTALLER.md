@@ -1,6 +1,7 @@
 # Installer plan (first step: a Toren partition on a real disk)
 
-Status: **plan, no code yet** (2026-12-16). It covers the first installer step: putting an EFI
+Status: **mode A implemented** (2026-12-16, see "Implemented in 0.5" at the end); mode B and the
+rest are plan. It covers the first installer step: putting an EFI
 system partition and a Toren TFS partition on a real disk (AHCI now, NVMe in 0.6) and making the
 disk boot Toren on its own. The target machine is the Surface Pro 2 (UEFI only, internal SSD on
 SATA/AHCI, possibly still with Windows). Rules from [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md) that
@@ -220,3 +221,40 @@ the parser) and a CI check that `make esp-image` output is a valid FAT32 image (
 * Whether mode A should also write a small "Toren install record" (version, date, disk GUID) to
   the ESP for later updates and support.
 * BIOS (non-UEFI) installs for the test machines: not planned for the first step.
+
+## Implemented in 0.5
+
+Mode A (whole disk), unencrypted test install, from the console. Decided (John, 2026-12-16): one
+ISO for everything, no separate installer stick.
+
+* **Boot entry:** "Install Toren OS" in `limine.conf` (never the default; the normal and GUI
+  entries never start the installer). Its `install` boot flag makes the kernel start the disk
+  driver in install mode and keep the driver's endpoint for `installer`; the file service keeps
+  its files in RAM in that boot. In any other boot `installer` gets no disk capability and only
+  explains how to reach the install entry (test `install-refused`).
+* **Which disk:** the one the kernel's driver serves (the first virtio-blk disk, else the first
+  AHCI controller with an ATA disk). Choosing among several disks comes with the partition
+  process (DOS-180).
+* **Confirmation:** `install` lists the disk (model, size, table, partitions), what will be
+  destroyed, the new layout and the "NOT encrypted" warning, and ends with the exact command to
+  type: `install <model>` (case and spaces ignored; a disk without a model, such as virtio-blk,
+  takes the driver's name). The typed text is the confirmation; anything else writes nothing
+  (test `install-cancel`, image hash unchanged). There is no interactive prompt yet: user
+  programs have no console input.
+* **ESP image:** `make esp-image` builds a 256 MiB FAT32 image with mtools (checked with
+  `fsck.fat -n`) and packs it sparse (`tools/esp_sparse.py`); it is built into the `installer`
+  program (not a separate boot module). The ESP's `limine.conf` is the ISO's without the install
+  entry.
+* **Write order:** as in "Mode A" above, each step flushed: erase the table, write the ESP image
+  and compare it byte for byte when read back, format TFS and mount it again, write the table
+  (backup first, protective MBR last), read it back. The driver serves only the two planned
+  partitions, and only after the erase.
+* **Every boot from a disk pool** prints "WARNING this disk is NOT encrypted (test install)". No
+  separate test-pool marker: every pool before 0.6 is unencrypted, so 0.6 reformats any pool it
+  finds without encryption.
+* **Tests:** `install-virtio` (blank disk) and `install-ahci` (Windows-like disk filling a SATA
+  disk): install, `sgdisk -v`, ESP checked from the host, then two boots from the disk alone with
+  OVMF and no ISO (only the ESP's boot line is changed to run the test); the second must read the
+  file the first wrote. `install-cancel`, `install-refused`. Not yet: `install-crash`,
+  `install-4kn`, mode B cases.
+

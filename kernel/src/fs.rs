@@ -41,6 +41,27 @@ const AHCI_NO_DISK: u32 = 4;
 const AHCI_READY_MS: u64 = 15_000;
 /// How long a file command may take.
 const CLIENT_WAIT_MS: u64 = 10_000;
+/// The boot module that installs Toren OS on the disk (docs/INSTALLER.md).
+const INSTALLER: &str = "installer";
+/// How long an install may take (format and checks of a large disk).
+const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
+
+/// Booted from the "Install Toren OS" entry (`install` on the command line,
+/// read before the bootloader's memory is reclaimed). Only then does the
+/// disk driver run in install mode, and only then does `installer` get its
+/// endpoint. In any other boot no process can write outside the Toren
+/// partition.
+static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
+/// The install-mode driver's endpoint, kept for `installer`.
+static INSTALL_DISK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+
+pub fn set_install_boot() {
+    INSTALL_BOOT.store(true, Ordering::Relaxed);
+}
+
+pub fn install_boot() -> bool {
+    INSTALL_BOOT.load(Ordering::Relaxed)
+}
 /// How long `start` waits for the server to set up its pool (mount or
 /// format a disk) and wait for requests.
 const READY_WAIT_MS: u64 = 20_000;
@@ -106,7 +127,16 @@ fn create() -> Result<Service, Error> {
     // The disk, if any: the server gets SEND (and GRANT, to pass its data
     // window) on the driver's endpoint. Until the server exists, `disk_holder`
     // keeps a sender, so the driver never sees "no sender" at its first receive.
-    let disk = start_disk();
+    let mut disk = start_disk();
+    if install_boot() {
+        // The installer, not the file service, is the driver's client: the
+        // service keeps its pool in RAM. The holder stays alive (leaked), so
+        // the driver never sees "no sender".
+        if let Some((block, holder)) = disk.take() {
+            *INSTALL_DISK.lock() = Some(block);
+            core::mem::forget(holder);
+        }
+    }
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None };
@@ -145,7 +175,7 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     let holder = Table::with_owner(0).ok()?;
     holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
     let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
-    match crate::programs::start_pci_service(driver, address, "serve", Some(serve)) {
+    match crate::programs::start_pci_service(driver, address, driver_mode(), Some(serve)) {
         Ok(_) => {
             crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::Serving);
             crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver started",
@@ -179,7 +209,7 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
         let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
         let (s, b, d, f) = address;
-        let process = match crate::programs::start_pci_service(driver, address, "serve", Some(serve)) {
+        let process = match crate::programs::start_pci_service(driver, address, driver_mode(), Some(serve)) {
             Ok(process) => process,
             Err(e) => {
                 crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
@@ -216,6 +246,12 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
     None
 }
 
+/// The block drivers' argument: `install` only in the install boot.
+#[cfg(target_arch = "x86_64")]
+fn driver_mode() -> &'static str {
+    if install_boot() { "install" } else { "serve" }
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     None
@@ -236,4 +272,22 @@ pub fn run(command: &str) -> Result<ExitStatus, Error> {
     let grant = client_grant()?;
     let client = crate::programs::start_module(module(CLIENT)?, command, &[grant]).map_err(Error::Start)?;
     client.wait(CLIENT_WAIT_MS).ok_or(Error::TimedOut)
+}
+
+/// `install [model]`: run `installer` with the typed text. It gets the
+/// install-mode driver's endpoint only in the install boot; otherwise it says
+/// how to get there and writes nothing.
+pub fn install(typed: &str) -> Result<ExitStatus, Error> {
+    let installer = module(INSTALLER)?;
+    start()?;
+    let block = INSTALL_DISK.lock().clone();
+    let process = match block {
+        Some(block) => {
+            let grant = Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None };
+            crate::programs::start_module(installer, typed, &[grant])
+        }
+        None => crate::programs::start_module(installer, typed, &[]),
+    }
+    .map_err(Error::Start)?;
+    process.wait(INSTALL_WAIT_MS).ok_or(Error::TimedOut)
 }

@@ -301,6 +301,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "installer"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "linked_list_allocator",
+ "tfs",
+]
+
+[[package]]
 name = "ipc-demo-client"
 version = "0.1.0"
 dependencies = [

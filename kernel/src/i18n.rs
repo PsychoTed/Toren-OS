@@ -104,6 +104,7 @@ messages! {
     ArgPath { en: "<path>", sv: "<sökväg>" }
     ArgPathText { en: "<path> <text>", sv: "<sökväg> <text>" }
     ArgText { en: "<text>", sv: "<text>" }
+    ArgModel { en: "[disk model]", sv: "[diskmodell]" }
 
     // ---- Help texts ----
     HelpHelp { en: "Show this list", sv: "Visar den här listan" }
@@ -115,6 +116,8 @@ messages! {
     HelpMkdir { en: "Create a directory", sv: "Skapar en katalog" }
     HelpRm { en: "Remove a file or an empty directory", sv: "Tar bort en fil eller en tom katalog" }
     HelpLsblk { en: "List the disk and its partitions", sv: "Listar disken och dess partitioner" }
+    HelpInstall { en: "Install Toren OS on the disk (lists it first; erasing needs its model typed)", sv: "Installerar Toren OS på disken (listar den först; radering kräver att modellen skrivs)" }
+    InstallBoot { en: "Install boot: type 'install' to see the disk and what installing does.", sv: "Installationsstart: skriv 'install' för att se disken och vad installationen gör." }
     HelpVer { en: "Show system version", sv: "Visar systemversion" }
     HelpMem { en: "Show memory (-v: all regions)", sv: "Visar minne (-v: alla regioner)" }
     HelpCpu { en: "Show processor", sv: "Visar processor" }

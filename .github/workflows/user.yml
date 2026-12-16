@@ -52,7 +52,7 @@ jobs:
       - name: Run GUI control IPC in Toren
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools dosfstools
           make iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-desktop-panel
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-window-management

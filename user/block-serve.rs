@@ -10,12 +10,17 @@
 //! against that partition before the offset is added. Other partitions are listed
 //! (`DESCRIBE`), never served. A partition table is written only to a blank virtual test disk
 //! (`Disk::auto_format`); a real disk gets one only from the installer.
+//!
+//! Install mode (the driver's `install` argument, which the kernel gives only when booted from
+//! the "Install Toren OS" entry, docs/INSTALLER.md): nothing is served until the client erases
+//! the partition table (`ERASE`); it then writes the mode A layout's two partitions (`OPEN` with
+//! the partition) and finally the new table (`TABLE`).
 
-use crate::gpt::{self, Kind, Table};
+use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
-    self, BLOCK, DISCARD, ERR_BUSY, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY,
-    FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK, OPEN, READ, WINDOW_BYTES,
-    WINDOW_PAGES, WRITE,
+    self, BLOCK, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
+    ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK,
+    OPEN, PART_ESP, PART_TOREN, READ, TABLE, WINDOW_BYTES, WINDOW_PAGES, WRITE,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
@@ -72,10 +77,19 @@ struct State {
     sectors_per_block: u64,
     open: bool,
     failed: bool,
+    /// Install mode: the layout the installer writes, set by a successful `ERASE`.
+    install: bool,
+    erased: Option<Layout>,
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
-pub fn serve(disk: &mut impl Disk, endpoint: Endpoint, name: &str) -> Result<(), &'static str> {
+/// `install`: install mode (see the module documentation).
+pub fn serve(
+    disk: &mut impl Disk,
+    endpoint: Endpoint,
+    name: &str,
+    install: bool,
+) -> Result<(), &'static str> {
     let sector = disk.sector_size();
     if sector == 0 || !BLOCK.is_multiple_of(sector) || sector > gpt::MAX_SECTOR as u64 {
         return Err("sector size does not divide the 4 KiB block");
@@ -89,6 +103,8 @@ pub fn serve(disk: &mut impl Disk, endpoint: Endpoint, name: &str) -> Result<(),
         sectors_per_block: BLOCK / sector,
         open: false,
         failed: false,
+        install,
+        erased: None,
     };
     // A device error while reading the table: fail closed, but keep answering (with ERR_IO).
     if let Err(error) = probe(disk, &mut state, name) {
@@ -153,6 +169,14 @@ impl<D: Disk> gpt::Sectors for Raw<'_, D> {
 #[inline(never)]
 fn probe(disk: &mut impl Disk, state: &mut State, name: &str) -> Result<(), &'static str> {
     let mut table = gpt::read(&mut Raw(disk))?;
+    if state.install {
+        state.table = table;
+        report(format_args!(
+            "{name}: install mode: the disk is listed, and written only after the installer's \
+             confirmation\n"
+        ));
+        return Ok(());
+    }
     if table.kind == Kind::None && disk.auto_format() && !disk.is_read_only() && blank(disk)? {
         let size = disk.sector_size();
         match gpt::new_partition(size, disk.sectors()) {
@@ -333,8 +357,29 @@ fn random_guid() -> gpt::Guid {
     out
 }
 
+/// The request and reply buffers. Not on the stack: the driver's stack is 16 KiB, and the
+/// install requests read and write the partition table with a sector buffer of their own below
+/// the loop's frame (with both buffers on the stack that overflowed it).
+struct Buffers(
+    core::cell::UnsafeCell<[[u8; MAX_MESSAGE]; 2]>,
+    core::sync::atomic::AtomicBool,
+);
+// SAFETY: handed out at most once (`take`), to the one serving thread.
+unsafe impl Sync for Buffers {}
+static BUFFERS: Buffers = Buffers(
+    core::cell::UnsafeCell::new([[0; MAX_MESSAGE]; 2]),
+    core::sync::atomic::AtomicBool::new(false),
+);
+
+/// The buffers, at most once per process.
+fn take_buffers() -> Option<&'static mut [[u8; MAX_MESSAGE]; 2]> {
+    let taken = BUFFERS.1.swap(true, core::sync::atomic::Ordering::AcqRel);
+    // SAFETY: the flag gives out the buffers only once.
+    (!taken).then(|| unsafe { &mut *BUFFERS.0.get() })
+}
+
 /// The request loop. The request buffer doubles as the sector buffer of `DESCRIBE` once the
-/// request is decoded: the driver's stack is 16 KiB.
+/// request is decoded.
 #[inline(never)]
 fn serve_loop(
     disk: &mut impl Disk,
@@ -342,10 +387,9 @@ fn serve_loop(
     endpoint: Endpoint,
     name: &str,
 ) -> Result<(), &'static str> {
-    let mut request = [0; MAX_MESSAGE];
-    let mut reply = [0; MAX_MESSAGE];
+    let [request, reply] = take_buffers().ok_or("serve buffers in use")?;
     loop {
-        let mut message = Message::new(&mut request).map_err(|_| "message buffer")?;
+        let mut message = Message::new(request).map_err(|_| "message buffer")?;
         let mut token = match endpoint.recv(&mut message, Deadline::Never) {
             Ok(token) => token,
             Err(Error::PeerDead) => return Ok(()),
@@ -377,7 +421,13 @@ fn serve_loop(
                 open(disk, state, window.take(), &payload[..len], out)
             }
             Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
-                describe(disk, state, &payload[..len], &mut request, out, name)
+                describe(disk, state, &payload[..len], request, out, name)
+            }
+            Some((ERASE, payload, len)) if window.is_none() => {
+                erase(disk, state, &payload[..len], name)
+            }
+            Some((TABLE, payload, len)) if window.is_none() => {
+                table(disk, state, &payload[..len], name)
             }
             Some((op, payload, len)) if window.is_none() => {
                 request_op(disk, state, op, &payload[..len], name)
@@ -395,7 +445,7 @@ fn serve_loop(
             }
             Err(_) => (FAILURE, 0),
         };
-        let mut answer = Message::new(&mut reply).map_err(|_| "message buffer")?;
+        let mut answer = Message::new(reply).map_err(|_| "message buffer")?;
         if HEADER_SIZE + len <= token.capacity() {
             let size =
                 protocol::encode(answer.buffer_mut(), op, len).map_err(|_| "reply encoding")?;
@@ -418,15 +468,44 @@ fn open(
     out: &mut [u8],
 ) -> Result<usize, u32> {
     let window = window.ok_or(ERR_MALFORMED)?;
-    if state.blocks == 0 {
+    if state.install {
+        // One of the two new partitions, after `ERASE`. The installer opens them in turn: a
+        // new window replaces the old one.
+        let chosen = match (state.erased, u32_at(payload, 0), payload.len()) {
+            _ if state.failed => Err(ERR_IO),
+            (None, _, _) => Err(ERR_DENIED),
+            (Some(l), Some(PART_ESP), 4) => Ok(l.esp),
+            (Some(l), Some(PART_TOREN), 4) => Ok(l.toren),
+            _ => Err(ERR_MALFORMED),
+        };
+        let (first, last) = match chosen.and_then(|range| {
+            if out.len() >= 16 {
+                Ok(range)
+            } else {
+                Err(ERR_MALFORMED)
+            }
+        }) {
+            Ok(range) => range,
+            Err(e) => {
+                let _ = window.close();
+                return Err(e);
+            }
+        };
+        if state.open {
+            state.open = false;
+            // SAFETY: the window mapped by the previous `OPEN`.
+            let _ = unsafe { mem_unmap(WINDOW_VA, WINDOW_BYTES) };
+        }
+        state.first = first;
+        state.blocks = (last + 1 - first) / state.sectors_per_block;
+        state.read_only = disk.is_read_only();
+    } else if state.blocks == 0 {
         let _ = window.close();
         return Err(if state.failed { ERR_IO } else { ERR_NO_VOLUME });
-    }
-    if state.open {
+    } else if state.open {
         let _ = window.close();
         return Err(ERR_BUSY);
-    }
-    if !payload.is_empty() || out.len() < 16 {
+    } else if !payload.is_empty() || out.len() < 16 {
         let _ = window.close();
         return Err(ERR_MALFORMED);
     }
@@ -652,5 +731,112 @@ fn device(
             ));
             Err(ERR_IO)
         }
+    }
+}
+
+/// `ERASE` (install mode only): `u64` sectors, the disk size the installer showed the user. The
+/// disk must still have that size and room for the mode A layout. Overwrites the partition
+/// table with zeros and flushes: from here on the disk has no table (docs/INSTALLER.md, "Write
+/// order and crash safety", step 1).
+#[inline(never)]
+fn erase(
+    disk: &mut impl Disk,
+    state: &mut State,
+    payload: &[u8],
+    name: &str,
+) -> Result<usize, u32> {
+    let (Some(sectors), 8) = (u64_at(payload, 0), payload.len()) else {
+        return Err(ERR_MALFORMED);
+    };
+    if !state.install {
+        return Err(ERR_DENIED);
+    }
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    if disk.is_read_only() {
+        return Err(ERR_READ_ONLY);
+    }
+    if sectors != disk.sectors() {
+        report(format_args!(
+            "{name}: install: the disk's size changed since it was shown; nothing written\n"
+        ));
+        return Err(ERR_RANGE);
+    }
+    let layout = gpt::install_layout(disk.sector_size(), sectors).ok_or(ERR_RANGE)?;
+    report(format_args!(
+        "{name}: install: erasing the partition table\n"
+    ));
+    let done = gpt::erase(&mut Raw(disk)).and_then(|()| flush(disk));
+    device(disk, state, done, name)?;
+    let read = gpt::read(&mut Raw(disk));
+    device(disk, state, read.map(|_| ()), name)?;
+    state.table = read.unwrap_or(Table::none());
+    state.erased = Some(layout);
+    Ok(0)
+}
+
+/// `TABLE` (install mode only, after `ERASE`): write the new GPT with the EFI system partition
+/// and the Toren partition, flush, and read it back. The installer has written and checked both
+/// partitions' contents before (step 4 of the write order).
+#[inline(never)]
+fn table(
+    disk: &mut impl Disk,
+    state: &mut State,
+    payload: &[u8],
+    name: &str,
+) -> Result<usize, u32> {
+    if !payload.is_empty() {
+        return Err(ERR_MALFORMED);
+    }
+    let Some(layout) = state.erased.filter(|_| state.install) else {
+        return Err(ERR_DENIED);
+    };
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    let entries = [
+        gpt::NewEntry {
+            kind: gpt::EFI_SYSTEM,
+            guid: random_guid(),
+            first: layout.esp.0,
+            last: layout.esp.1,
+            name: "EFI system partition",
+        },
+        gpt::NewEntry {
+            kind: gpt::TOREN_TFS,
+            guid: random_guid(),
+            first: layout.toren.0,
+            last: layout.toren.1,
+            name: "Toren TFS",
+        },
+    ];
+    report(format_args!(
+        "{name}: install: writing the new partition table\n"
+    ));
+    let done = gpt::write_table(&mut Raw(disk), random_guid(), &entries).and_then(|()| flush(disk));
+    device(disk, state, done, name)?;
+    let read = gpt::read(&mut Raw(disk));
+    device(disk, state, read.map(|_| ()), name)?;
+    let table = read.unwrap_or(Table::none());
+    state.table = table;
+    if !table.writable()
+        || table.used != 2
+        || table.toren != Some((1, layout.toren.0, layout.toren.1))
+    {
+        report(format_args!(
+            "{name}: install: FAIL the new partition table does not read back as written\n"
+        ));
+        return Err(ERR_IO);
+    }
+    Ok(0)
+}
+
+/// Flush the disk's write cache, if it has one.
+fn flush(disk: &mut impl Disk) -> Result<(), &'static str> {
+    if disk.can_flush() {
+        disk.flush()
+    } else {
+        Ok(())
     }
 }

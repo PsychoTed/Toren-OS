@@ -3,6 +3,8 @@
 #   make          builds a bootable ISO (BIOS + UEFI) with the release kernel
 #                 (no self-tests built in, see docs/TESTING.md "Two kernels")
 #   make iso-selftest  the same with the self-tests built in (build/toren-x86_64-selftest.iso)
+#   make esp-image   the EFI system partition the installer writes (build/esp.img, FAT32, with
+#                 mtools; packed as build/esp.sparse), see docs/INSTALLER.md
 #   make run      runs in QEMU with a window (BIOS)
 #   make run-selftest  the same with the self-tests built in
 #   make run-uefi runs in QEMU with UEFI firmware (OVMF)
@@ -41,9 +43,13 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 USER_TARGET := x86_64-unknown-none
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
+# The installer (user/installer) carries the ESP image, so it is built after it, on its own.
+INSTALLER := installer
+ESP_IMAGE := build/esp.img
+ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
@@ -53,7 +59,26 @@ kernel:
 
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
-	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+
+# The ESP of an installed disk: Limine, limine.conf without the install entry, the kernel and
+# the user programs (not the installer). 256 MiB FAT32, laid out on the build host.
+esp-image: kernel user $(LIMINE_DIR)
+	mkdir -p build
+	rm -f $(ESP_IMAGE)
+	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
+	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
+	mcopy -i $(ESP_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
+	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" > build/limine-disk.conf
+	mcopy -i $(ESP_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
+	mcopy -i $(ESP_IMAGE) $(KERNEL) ::/boot/kernel
+	for p in $(USER_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	for p in $(USER_WORKSPACE_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	fsck.fat -n $(ESP_IMAGE)
+	python3 -I tools/esp_sparse.py $(ESP_IMAGE) $(ESP_SPARSE)
+
+installer: esp-image
+	TOREN_ESP_IMAGE=$(abspath $(ESP_SPARSE)) RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
 
 kernel-selftest:
 	cd kernel && cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest
@@ -71,7 +96,7 @@ define make_iso
 	cp "$(LIMINE_CONFIG)" $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
-	for p in $(USER_WORKSPACE_PROGRAMS); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
+	for p in $(USER_WORKSPACE_PROGRAMS) $(INSTALLER); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
 	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(2)/EFI/BOOT/
@@ -83,10 +108,10 @@ define make_iso
 	@echo "Done: $(3)"
 endef
 
-iso: kernel user $(LIMINE_DIR)
+iso: kernel user installer $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL),$(ISO_ROOT),$(ISO))
 
-iso-selftest: kernel-selftest user $(LIMINE_DIR)
+iso-selftest: kernel-selftest user installer $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST))
 
 # The internal guest test requires nested KVM.
