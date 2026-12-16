@@ -14,6 +14,14 @@ fn main() {}
 #[allow(dead_code)] // shared with the server
 mod protocol;
 
+#[cfg(any(target_os = "none", test))]
+mod editor;
+#[cfg(target_os = "none")]
+#[path = "../../gui-control-pixels.rs"]
+mod pixels;
+#[cfg(target_os = "none")]
+mod window;
+
 #[cfg(target_os = "none")]
 mod target {
     use crate::protocol::{
@@ -31,16 +39,17 @@ mod target {
     /// Longest path, in bytes.
     const MAX_PATH: usize = 1024;
 
-    /// Console output, sent in pieces of at most one `debug_write`.
-    struct Out {
+    /// UTF-8 output buffered before sending it to the caller’s sink.
+    struct Out<'a> {
+        sink: &'a mut dyn FnMut(&str),
         buf: [u8; 1024],
         len: usize,
     }
 
-    impl Out {
+    impl Out<'_> {
         fn flush(&mut self) {
             if let Ok(s) = core::str::from_utf8(&self.buf[..self.len]) {
-                let _ = debug_write(s);
+                (self.sink)(s);
             }
             self.len = 0;
         }
@@ -92,7 +101,7 @@ mod target {
         }
     }
 
-    impl Write for Out {
+    impl Write for Out<'_> {
         fn write_str(&mut self, mut s: &str) -> core::fmt::Result {
             while !s.is_empty() {
                 if self.len == self.buf.len() {
@@ -125,16 +134,38 @@ mod target {
     }
 
     fn run(start: Startup<'_>) -> u32 {
+        if let Some(gui) = start.capability("gui") {
+            return match crate::window::run(start, gui) {
+                Ok(()) => 0,
+                Err(error) => {
+                    let _ = debug_write("gui-terminal: FAIL ");
+                    let _ = debug_write(error);
+                    let _ = debug_write("\n");
+                    1
+                }
+            };
+        }
+        execute(
+            start.capability("tfs").map(Endpoint),
+            start.args(),
+            &mut |text| {
+                let _ = debug_write(text);
+            },
+        )
+    }
+
+    pub(crate) fn execute(ep: Option<Endpoint>, args: &str, sink: &mut dyn FnMut(&str)) -> u32 {
         let mut out = Out {
+            sink,
             buf: [0; 1024],
             len: 0,
         };
-        let args = start.args().trim();
+        let args = args.trim();
         let (cmd, rest) = args.split_once(' ').unwrap_or((args, ""));
         let rest = rest.trim();
-        let result = match start.capability("tfs") {
+        let result = match ep {
             None => Err(Fail::Ipc),
-            Some(h) => command(Endpoint(h), cmd, rest, &mut out),
+            Some(ep) => command(ep, cmd, rest, &mut out),
         };
         let code = match result {
             Ok(()) => 0,
@@ -168,7 +199,7 @@ mod target {
         Ok(&buf[..len])
     }
 
-    fn command(ep: Endpoint, cmd: &str, rest: &str, out: &mut Out) -> Result<(), Fail> {
+    fn command(ep: Endpoint, cmd: &str, rest: &str, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut path = [0; MAX_PATH];
         match cmd {
             "ls" => {
@@ -260,7 +291,7 @@ mod target {
         Ok(())
     }
 
-    fn cat(ep: Endpoint, path: &[u8], out: &mut Out) -> Result<(), Fail> {
+    fn cat(ep: Endpoint, path: &[u8], out: &mut Out<'_>) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         let mut offset = 0u64;
         let mut carry = ([0u8; 4], 0usize);
@@ -280,7 +311,7 @@ mod target {
     }
 
     /// Print a name: text as UTF-8 (lossy), escaped for JSON if `json`.
-    fn name(out: &mut Out, name: &[u8], json: bool) {
+    fn name(out: &mut Out<'_>, name: &[u8], json: bool) {
         let mut rest = name;
         while !rest.is_empty() {
             let (good, bad) = match core::str::from_utf8(rest) {
@@ -309,7 +340,7 @@ mod target {
         }
     }
 
-    fn list(ep: Endpoint, path: &[u8], json: bool, out: &mut Out) -> Result<(), Fail> {
+    fn list(ep: Endpoint, path: &[u8], json: bool, out: &mut Out<'_>) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         let (mut seen, mut files, mut dirs, mut bytes) = (0u32, 0u32, 0u32, 0u64);
         if json {

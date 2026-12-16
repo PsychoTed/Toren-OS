@@ -47,10 +47,12 @@ mod target {
     use super::sak::KeyEvent;
     use core::cell::Cell;
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get,
-        debug_write, input_bind, input_read, rights, startup::Startup,
+        Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
+        clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
-    use toren_gui_proto::{ClientMessage, Damage, Output, Title, WindowState};
+    use toren_gui_proto::{
+        ClientEvent, ClientMessage, CompositorEvent, Damage, Output, Rejection, Title, WindowState,
+    };
 
     libtoren::entry!(run);
 
@@ -125,6 +127,7 @@ mod target {
     struct Connection {
         endpoint: Endpoint,
         client: Client,
+        waiting: Option<ReplyToken>,
     }
 
     impl Connection {
@@ -134,6 +137,7 @@ mod target {
             Ok(Self {
                 endpoint: Endpoint(handle),
                 client,
+                waiting: None,
             })
         }
     }
@@ -194,7 +198,7 @@ mod target {
                     // Trace every return from a blocking wait, including errors.
                     let _ = debug_write("gui-control-server: wake\n");
                 }
-                let bits = match result {
+                let mut bits = match result {
                     Err(Error::WouldBlock) if !blocking => 0,
                     Err(Error::TimedOut) => 0,
                     result => result?,
@@ -223,9 +227,14 @@ mod target {
                 }
                 if !trusted.get() {
                     let now = clock_get()?;
-                    for connection in slots.iter_mut().flatten() {
-                        connection.client.expire(now);
-                        pixels.sync(&connection.client)?;
+                    for (index, slot) in slots.iter_mut().enumerate() {
+                        if let Some(connection) = slot {
+                            connection.client.expire(now);
+                            pixels.sync(&connection.client)?;
+                            if connection.wait_ready() {
+                                bits |= endpoint_bit(index)?;
+                            }
+                        }
                     }
                 }
                 Ok(if trusted.get() {
@@ -253,21 +262,58 @@ mod target {
         Ok(())
     }
 
+    impl Connection {
+        fn wait_ready(&self) -> bool {
+            self.waiting.is_some()
+                && self.client.waiting_event() != CompositorEvent::Rejected(Rejection::NoEvent)
+        }
+    }
+
     fn receive(
         connection: &mut Connection,
         compositor: &mut Compositor<OwnedHandle>,
         storage: &mut [u8],
         pixels: &mut NativePixels<'_>,
     ) -> Result<ConnectionStatus, Error> {
+        if connection.wait_ready() {
+            let token = connection.waiting.take().ok_or(Error::InvalidArgument)?;
+            let request = ClientMessage {
+                generation: 0,
+                event: ClientEvent::WaitEvent,
+            };
+            let reply = compositor.prepare(
+                &connection.client,
+                Some(request),
+                None,
+                clock_get()?,
+                pixels,
+            )?;
+            return send_reply(token, reply, connection, compositor, storage, pixels);
+        }
         let mut request = Message::new(storage)?;
-        let mut token = match connection.endpoint.recv(&mut request, Deadline::Now) {
+        let token = match connection.endpoint.recv(&mut request, Deadline::Now) {
             Ok(token) => token,
-            Err(error) => return receive_error(error),
+            Err(error) => {
+                let status = receive_error(error)?;
+                if status == ConnectionStatus::Disconnect
+                    && let Some(mut pending) = connection.waiting.take()
+                {
+                    let _ = pending.reply(Message::new(storage)?);
+                }
+                return Ok(status);
+            }
         };
         let decoded = ClientMessage::read_with_attachment(&request).ok();
         let mut received = [const { None }; 4];
         for (slot, handle) in received.iter_mut().zip(request.caps()) {
             *slot = Some(OwnedHandle::from_received(handle));
+        }
+        if connection.waiting.is_some() {
+            // A second caller on the same connection must not displace
+            // the first wait or occupy another kernel reply token.
+            let mut token = token;
+            let _ = token.reply(Message::new(storage)?);
+            return Ok(ConnectionStatus::Ready);
         }
         let donated = decoded
             .and_then(|(_, attachment)| attachment)
@@ -280,6 +326,21 @@ mod target {
             pixels,
         )?;
         drop(received);
+        if reply.wait && token.capacity() >= toren_gui_proto::MAX_ENCODED {
+            connection.waiting = Some(token);
+            return Ok(ConnectionStatus::Ready);
+        }
+        send_reply(token, reply, connection, compositor, storage, pixels)
+    }
+
+    fn send_reply(
+        mut token: ReplyToken,
+        reply: super::compositor::Reply<OwnedHandle>,
+        connection: &mut Connection,
+        compositor: &mut Compositor<OwnedHandle>,
+        storage: &mut [u8],
+        pixels: &mut NativePixels<'_>,
+    ) -> Result<ConnectionStatus, Error> {
         let mut message = Message::new(storage)?;
         if !reply.empty {
             reply
@@ -379,6 +440,19 @@ mod target {
         const REQUEST_RESIZE: u16 = 0x42; // F8
         const WAIT: u16 = 0x11; // W
         const CLOSE_ANYWAY: u16 = 0x2e; // C
+        let global = matches!(key.scancode, NEXT_WINDOW | REQUEST_CLOSE | REQUEST_RESIZE);
+        let prompt = slots
+            .get(*selected)
+            .and_then(Option::as_ref)
+            .is_some_and(|connection| connection.client.prompt());
+        if !global && !(prompt && matches!(key.scancode, WAIT | CLOSE_ANYWAY)) {
+            if let Some(connection) = slots.get_mut(*selected).and_then(Option::as_mut)
+                && !prompt
+            {
+                connection.client.key(key.scancode, key.pressed);
+            }
+            return Ok(());
+        }
         if !key.pressed {
             return Ok(());
         }
@@ -407,6 +481,13 @@ mod target {
         else {
             return Ok(());
         };
+        if *selected != index {
+            for slot in [*selected, index] {
+                if let Some(connection) = &mut slots[slot] {
+                    connection.client.clear_keys();
+                }
+            }
+        }
         *selected = index;
         if let Some(connection) = &mut slots[index]
             && matches!(key.scancode, REQUEST_CLOSE | REQUEST_RESIZE)
@@ -525,7 +606,11 @@ mod target {
                 Err(Error::CapRevoked | Error::InvalidHandle) => return Ok(CopyResult::Revoked),
                 Err(_) => return Ok(CopyResult::Unavailable),
             };
-            let valid = pixels.copy_and_check(frame, &mut self.snapshot[..length]);
+            let valid = if self.displays.is_empty() {
+                pixels.copy_and_check(frame, &mut self.snapshot[..length])
+            } else {
+                pixels.copy(&mut self.snapshot[..length])
+            };
             pixels.close()?;
             Ok(if valid {
                 CopyResult::Copied

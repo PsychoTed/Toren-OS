@@ -18,6 +18,7 @@ pub struct Client {
     follow_up: FollowUp,
     close: Close,
     resize: Resize,
+    keys: Keys,
 }
 
 impl Client {
@@ -28,8 +29,37 @@ impl Client {
             follow_up: FollowUp::Idle,
             close: Close::default(),
             resize: Resize::new(width, height),
+            keys: Keys::new(),
         })
     }
+    pub fn key(&mut self, code: u16, pressed: bool) {
+        if self.keys.enabled && !self.closed() && code & 0x7f != 0 {
+            self.keys.push(code, pressed);
+        }
+    }
+
+    pub fn clear_keys(&mut self) {
+        if self.keys.enabled {
+            self.keys.reset();
+        }
+    }
+
+    pub fn waiting_event(&self) -> CompositorEvent {
+        let event = self.window_event();
+        if event == CompositorEvent::Rejected(Rejection::NoEvent) {
+            self.keys.event()
+        } else {
+            event
+        }
+    }
+
+    fn window_event(&self) -> CompositorEvent {
+        self.close
+            .event()
+            .or_else(|| self.resize.event())
+            .unwrap_or_else(|| self.follow_up.event())
+    }
+
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -64,11 +94,68 @@ impl Client {
     }
 }
 
+const KEY_CAPACITY: usize = 64;
+const KEY_RELEASE: u16 = 0x8000;
+
+struct Keys {
+    events: [u16; KEY_CAPACITY],
+    head: usize,
+    len: usize,
+    enabled: bool,
+}
+
+impl Keys {
+    const fn new() -> Self {
+        Self {
+            events: [0; KEY_CAPACITY],
+            head: 0,
+            len: 0,
+            enabled: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.head = 0;
+        self.len = 1;
+        self.events[0] = KEY_RELEASE;
+    }
+
+    fn push(&mut self, code: u16, pressed: bool) {
+        if self.len == KEY_CAPACITY {
+            self.reset();
+        } else if self.events[self.head] != KEY_RELEASE || self.len == 0 {
+            self.events[(self.head + self.len) % KEY_CAPACITY] =
+                code | if pressed { 0 } else { KEY_RELEASE };
+            self.len += 1;
+        }
+    }
+
+    fn event(&self) -> CompositorEvent {
+        if self.len == 0 {
+            return CompositorEvent::Rejected(Rejection::NoEvent);
+        }
+        let event = self.events[self.head];
+        CompositorEvent::KeyInput {
+            code: event & !KEY_RELEASE,
+            pressed: event & KEY_RELEASE == 0,
+        }
+    }
+
+    fn delivered(&mut self) {
+        self.enabled = true;
+        if self.len != 0 {
+            self.head = (self.head + 1) % KEY_CAPACITY;
+            self.len -= 1;
+        }
+    }
+}
+
 /// A reply and its state changes. Dropping an undelivered reply drops its
 /// donated capability and leaves the previous registration in place.
 pub struct Reply<T> {
     pub message: CompositorMessage,
     pub empty: bool,
+    pub wait: bool,
     close_answer: Option<CloseDecision>,
     title: Option<Title>,
     client_id: u64,
@@ -77,6 +164,7 @@ pub struct Reply<T> {
     staged: Option<Damage>,
     resized: Option<Geometry>,
     state_only: bool,
+    read_key: bool,
     now: u64,
 }
 
@@ -161,18 +249,21 @@ impl<T> Compositor<T> {
             used: None,
             staged: None,
             resized: None,
+            wait: false,
             state_only: false,
+            read_key: false,
             now,
         };
         reply.message = match client.session.route(request) {
             Request::Reply(message) => message,
-            Request::Poll => client.session.response(
-                client
-                    .close
-                    .event()
-                    .or_else(|| client.resize.event())
-                    .unwrap_or_else(|| client.follow_up.event()),
-            ),
+            Request::Poll => client.session.response(client.window_event()),
+            Request::WaitEvent if client.keys.enabled => {
+                let event = client.waiting_event();
+                reply.read_key = matches!(event, CompositorEvent::KeyInput { .. });
+                reply.wait =
+                    !client.closed() && event == CompositorEvent::Rejected(Rejection::NoEvent);
+                client.session.response(event)
+            }
             Request::CloseAnswer { serial, decision } => {
                 if client.close.accepts(serial) {
                     reply.close_answer = Some(decision);
@@ -196,6 +287,13 @@ impl<T> Compositor<T> {
             _ if client.closed() => client
                 .session
                 .response(CompositorEvent::Rejected(Rejection::Session)),
+            Request::WaitEvent => client
+                .session
+                .response(CompositorEvent::Rejected(Rejection::Session)),
+            Request::ReadKey => {
+                reply.read_key = true;
+                client.session.response(client.keys.event())
+            }
             Request::SetTitle(title) => {
                 reply.title = Some(super::title::sanitize(title));
                 client.session.response(CompositorEvent::TitleSet)
@@ -301,6 +399,9 @@ impl<T> Compositor<T> {
         }
         if let Some(title) = reply.title {
             transport.set_title(client.id, title)?;
+        }
+        if reply.read_key {
+            client.keys.delivered();
         }
         client.close.delivered(reply.message.event);
         if let Some((id, memory)) = reply.registration {
@@ -538,6 +639,66 @@ mod tests {
             host.call(&mut client, ClientEvent::NextEvent, None);
         }
         client
+    }
+
+    #[test]
+    fn waiting_client_only_completes_when_it_has_an_event() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        let wait = ClientEvent::WaitEvent;
+        assert_eq!(
+            host.call(&mut client, wait, None),
+            CompositorEvent::Rejected(Rejection::Session)
+        );
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        assert!(host.prepare(&client, wait, None).wait);
+
+        client.key(0x1e, true);
+        client.request_close(1, 0);
+        assert!(!host.prepare(&client, wait, None).wait);
+        assert_eq!(
+            host.call(&mut client, wait, None),
+            CompositorEvent::CloseRequested { serial: 1 }
+        );
+        assert_eq!(
+            host.call(&mut client, wait, None),
+            CompositorEvent::KeyInput {
+                code: 0x1e,
+                pressed: true
+            }
+        );
+        assert!(host.prepare(&client, wait, None).wait);
+    }
+
+    #[test]
+    fn keyboard_read_is_opt_in_and_overflow_discards_pending_keystrokes() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        client.key(0x1e, true);
+        let empty = CompositorEvent::Rejected(Rejection::NoEvent);
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+        let event = CompositorEvent::KeyInput {
+            code: 0x1e,
+            pressed: true,
+        };
+        client.key(0x1e, true);
+        let pending = host.prepare(&client, ClientEvent::ReadKey, None);
+        assert_eq!(pending.message.event, event);
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), event);
+
+        for _ in 0..KEY_CAPACITY + 2 {
+            client.key(0x1c, true);
+        }
+        let reset = CompositorEvent::KeyInput {
+            code: 0,
+            pressed: false,
+        };
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), reset);
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+        client.key(0x1e, true);
+        client.clear_keys();
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), reset);
+        assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
     }
 
     #[test]

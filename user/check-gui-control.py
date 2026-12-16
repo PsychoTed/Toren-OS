@@ -211,6 +211,53 @@ def check_secure_attention(monitor):
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
+def check_terminal(monitor):
+    def cells(column, row, count):
+        width, pixels = read_framebuffer(monitor)
+        x, y = 16 + column * 8, 16 + row * 16
+        return b"".join(pixels[(line * width + x) * 3:(line * width + x + count * 8) * 3]
+                        for line in range(y, y + 16))
+
+    def type_keys(keys):
+        for key in keys:
+            qmp(monitor, "send-key", {
+                "keys": [{"type": "qcode", "data": key}], "hold-time": 30,
+            })
+            time.sleep(0.10)
+
+    def await_pixels(sample, wanted):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if sample() == wanted:
+                return
+            time.sleep(0.08)
+        raise ValueError("terminal did not render the expected text")
+
+    check_title_strip(monitor, 16, visible=True)
+    blank_cell = bytes.fromhex("10141c") * (8 * 16)
+    # Capture independent reference pixels for both glyphs from keyboard echo.
+    type_keys(["h", "i"])
+    deadline = time.monotonic() + 5
+    while True:
+        expected = cells(2, 4, 2)
+        left = b"".join(expected[row:row+24] for row in range(0, len(expected), 48))
+        right = b"".join(expected[row+24:row+48] for row in range(0, len(expected), 48))
+        if left != blank_cell and right != blank_cell and left != right:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError("the two reference glyphs did not render")
+        time.sleep(0.08)
+    type_keys(["backspace", "backspace"])
+    write = [*"write", "spc", "slash", "a", "dot", *"txt", "spc", "h", "x", "backspace", "i"]
+    type_keys(write)
+    await_pixels(lambda: cells(15, 4, 2), expected)
+    type_keys(["ret"])
+    # The previous prompt must move to scrollback before the next command.
+    await_pixels(lambda: cells(15, 3, 2), expected)
+    type_keys([*"cat", "spc", "slash", "a", "dot", *"txt", "ret"])
+    await_pixels(lambda: cells(0, 3, 2), expected)
+    print("GUI terminal rendered the contents of /a.txt")
+
 def check_guest(args, idle, monitor, input_failure):
     usb_devices = [
         "-device", "pcie-root-port,id=pci-test-port",
@@ -261,6 +308,18 @@ def check_guest(args, idle, monitor, input_failure):
                     if not chunk:
                         break
                     transcript.extend(chunk)
+                if args.gui_boot or args.gui_boot_no_tfs:
+                    if b"gui-terminal: FAIL" in transcript:
+                        return False
+                    if b"gui-terminal: ready" in transcript:
+                        if args.gui_boot_no_tfs:
+                            if b"Session file service unavailable:" not in transcript:
+                                raise ValueError("the missing file service was not reported")
+                            check_title_strip(monitor, 16, visible=True)
+                        else:
+                            check_terminal(monitor)
+                        return True
+                    continue
                 if args.test_boot_entry or args.test_boot_fallback:
                     if b"gui-control: FAIL" in transcript or b"gui-control-server: FAIL" in transcript:
                         return False
@@ -503,6 +562,8 @@ if __name__ == "__main__":
     mode.add_argument("--test-close", action="store_true")
     mode.add_argument("--test-resize", action="store_true")
     mode.add_argument("--test-close-resize", action="store_true")
+    mode.add_argument("--gui-boot", action="store_true")
+    mode.add_argument("--gui-boot-no-tfs", action="store_true")
     mode.add_argument("--test-boot-entry", action="store_true")
     mode.add_argument("--test-boot-fallback", action="store_true")
     parser.add_argument("--test-boot-usb", action="store_true")
@@ -510,7 +571,7 @@ if __name__ == "__main__":
     if args.test_boot_usb:
         args.test_trace = True
         sys.exit(0 if check(args, idle=True) else "GUI USB boot test failed")
-    if args.test_boot_entry or args.test_boot_fallback:
+    if args.gui_boot or args.gui_boot_no_tfs or args.test_boot_entry or args.test_boot_fallback:
         sys.exit(0 if check(args) else "GUI boot entry test failed")
     if ((not args.test_budget and not check(args)) or not check(args, idle=True)
             or (args.test_trace and not check(args, idle=True, input_failure=True))):

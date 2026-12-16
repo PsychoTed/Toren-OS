@@ -19,6 +19,8 @@ enum Startup {
 pub enum Request {
     Reply(CompositorMessage),
     Poll,
+    ReadKey,
+    WaitEvent,
     SetTitle(Title),
     CloseAnswer {
         serial: u64,
@@ -86,6 +88,8 @@ impl Session {
                 (Startup::Ready, ClientEvent::CloseAnswer { serial, decision }) => {
                     return Request::CloseAnswer { serial, decision };
                 }
+                (Startup::Ready, ClientEvent::WaitEvent) => return Request::WaitEvent,
+                (Startup::Ready, ClientEvent::ReadKey) => return Request::ReadKey,
                 (Startup::Ready, ClientEvent::NextEvent) => {
                     return Request::Poll;
                 }

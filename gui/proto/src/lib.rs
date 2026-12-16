@@ -11,7 +11,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 8 + MAX_TITLE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +79,8 @@ pub struct Output {
 pub enum ClientEvent {
     Connect,
     NextEvent,
+    ReadKey,
+    WaitEvent,
     SetTitle(Title),
     GetOutput {
         index: u32,
@@ -125,6 +127,10 @@ pub enum CompositorEvent {
         frame: u64,
     },
     Input(Key),
+    KeyInput {
+        code: u16,
+        pressed: bool,
+    },
     ClientBudgetAvailable,
     BufferRegistered {
         buffer: u64,
@@ -167,6 +173,8 @@ impl ClientMessage {
         match self.event {
             ClientEvent::Connect => encode_words(output, 1, &[generation]),
             ClientEvent::NextEvent => encode_words(output, 14, &[generation]),
+            ClientEvent::ReadKey => encode_words(output, 25, &[generation]),
+            ClientEvent::WaitEvent => encode_words(output, 27, &[generation]),
             ClientEvent::SetTitle(title) => {
                 let text = title.as_str().as_bytes();
                 let len = header(output, PROTOCOL, VERSION, 23, 0, 8 + text.len())?;
@@ -210,12 +218,13 @@ impl ClientMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         match packet.op {
-            1 | 14 => {
+            1 | 14 | 25 | 27 => {
                 let [generation] = decode_words(packet.payload)?;
-                let event = if packet.op == 1 {
-                    ClientEvent::Connect
-                } else {
-                    ClientEvent::NextEvent
+                let event = match packet.op {
+                    1 => ClientEvent::Connect,
+                    14 => ClientEvent::NextEvent,
+                    25 => ClientEvent::ReadKey,
+                    _ => ClientEvent::WaitEvent,
                 };
                 Ok(Self { generation, event })
             }
@@ -365,6 +374,9 @@ impl CompositorMessage {
             } => encode_words(output, 7, &[g, nonzero(frame)?, monotonic_ns]),
             CompositorEvent::Discarded { frame } => encode_words(output, 8, &[g, nonzero(frame)?]),
             CompositorEvent::Released { frame } => encode_words(output, 9, &[g, nonzero(frame)?]),
+            CompositorEvent::KeyInput { code, pressed } if valid_key(code, pressed) => {
+                encode_words(output, 26, &[g, u64::from(code), u64::from(pressed)])
+            }
             CompositorEvent::Input(key) => encode_words(output, 10, &[g, key as u64]),
             CompositorEvent::ClientBudgetAvailable => encode_words(output, 13, &[g]),
             CompositorEvent::BufferRegistered { buffer } => {
@@ -423,6 +435,20 @@ impl CompositorMessage {
                         height,
                         serial,
                         state,
+                    },
+                )
+            }
+            26 => {
+                let [g, code, pressed] = decode_words(packet.payload)?;
+                let code = u16::try_from(code).map_err(|_| DecodeError::Value)?;
+                if pressed > 1 || !valid_key(code, pressed == 1) {
+                    return Err(DecodeError::Value);
+                }
+                (
+                    g,
+                    CompositorEvent::KeyInput {
+                        code,
+                        pressed: pressed == 1,
                     },
                 )
             }
@@ -554,6 +580,10 @@ fn encode_words(output: &mut [u8], op: u32, words: &[u64]) -> Result<usize, Deco
         *out = word.to_le_bytes();
     }
     Ok(len)
+}
+
+fn valid_key(code: u16, pressed: bool) -> bool {
+    (code == 0 && !pressed) || (code & !0x17f == 0 && code & 0x7f != 0)
 }
 
 fn decode_packet(bytes: &[u8]) -> Result<Packet<'_>, DecodeError> {

@@ -229,6 +229,7 @@ pub fn startup_block(args: &str, caps: &[(&str, u32)]) -> Result<Vec<u8>, StartE
 
 /// A capability given to a program at start, under `name` in its startup
 /// block.
+#[derive(Clone)]
 pub struct Grant<'a> {
     pub name: &'a str,
     pub object: Object,
@@ -426,6 +427,17 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
     if clients.iter().any(|c| !matches!(c, Target::Module(_))) {
         return Err(StartError::NotModule);
     }
+    let file_service = if clients.iter().any(|client| client.name() == crate::fs::CLIENT) {
+        match crate::fs::client_grant() {
+            Ok(grant) => Some(grant),
+            Err(error) => {
+                crate::println!("Session file service unavailable: {:?}", error);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     let mut links = Vec::new();
     let mut extra = Vec::new();
@@ -448,11 +460,14 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
     let mut receivers = [None; SESSION_MAX_CLIENTS];
     for (index, (client, (gui, reconnect, sender, receiver))) in clients.iter().zip(links).enumerate() {
         let Target::Module(m) = *client else { unreachable!() };
-        let grants = [
-            Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None },
-            Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None },
-        ];
-        match start_module(m, "", &grants) {
+        let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None };
+        let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None };
+        let result = if let Some(file_grant) = file_service.as_ref().filter(|_| client.name() == crate::fs::CLIENT) {
+            start_module(m, "", &[gui_grant, reconnect_grant, file_grant.clone()])
+        } else {
+            start_module(m, "", &[gui_grant, reconnect_grant])
+        };
+        match result {
             Ok(p) => {
                 started.push(p);
                 receivers[index] = Some(receiver);
