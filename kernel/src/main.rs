@@ -96,6 +96,7 @@ extern "C" fn kmain2() -> ! {
     // Every flag is read here: the command line lies in bootloader memory,
     // which is reclaimed below and then reused (DOS-169).
     let gui_demo = has("gui-demo");
+    let gui_desktop = has("gui-desktop");
     let gui_terminal = has("gui-terminal");
     let mark = |stage| {
         if trace {
@@ -168,7 +169,9 @@ extern "C" fn kmain2() -> ! {
         Ok(()) => crate::println!("Boot: file service started ({})", fs::SERVER),
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
-    if gui_terminal {
+    if gui_desktop {
+        shell::execute("session --desktop gui-control-server");
+    } else if gui_terminal {
         shell::execute("session gui-control-server tfs-client gui-control-client-alt");
     } else if gui_demo {
         shell::execute("session gui-control-server gui-control-client gui-control-client-alt");

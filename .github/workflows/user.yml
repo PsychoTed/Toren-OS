@@ -62,16 +62,16 @@ jobs:
           { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf
           make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --gui-boot
-          sed 's/keymap=us gui-terminal/keymap=se gui-terminal/' build/limine-gui.conf > build/limine-gui-se.conf
+          sed 's/keymap=us gui-desktop/keymap=se gui-desktop/' build/limine-gui.conf > build/limine-gui-se.conf
           make iso LIMINE_CONFIG=build/limine-gui-se.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --gui-boot --swedish-keymap
           sed '/\/tfs-server$/d' build/limine-gui.conf > build/limine-gui-no-tfs.conf
           make iso LIMINE_CONFIG=build/limine-gui-no-tfs.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --gui-boot-no-tfs
-          sed '/gui-control-client-alt/d' build/limine-gui.conf > build/limine-gui-missing.conf
+          sed '/\/gui-control-server$/d' build/limine-gui.conf > build/limine-gui-missing.conf
           make iso LIMINE_CONFIG=build/limine-gui-missing.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --test-boot-fallback
-          sed -i 's/gui-terminal$/gui-demo/' build/limine-gui.conf
+          sed -i 's/gui-desktop$/gui-demo/' build/limine-gui.conf
           make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --test-boot-entry
           make iso USER_FEATURES=gui-control-client/test-resize
@@ -79,7 +79,7 @@ jobs:
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close-resize
           make iso USER_FEATURES=gui-control-server/test-trace
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-trace
-          { echo 'default_entry: 3'; sed 's/gui-terminal$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
+          { echo 'default_entry: 3'; sed 's/gui-desktop$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
           make iso USER_FEATURES=gui-control-server/test-trace LIMINE_CONFIG=build/limine-gui-usb.conf ISO=build/toren-gui-usb.iso
           python3 user/check-gui-control.py build/toren-gui-usb.iso --test-boot-usb
           make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget

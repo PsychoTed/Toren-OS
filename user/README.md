@@ -42,7 +42,8 @@ read-only and copies the frame into private scratch memory for verification.
 The server unmaps the object before replying with `Released`, after which
 the client can overwrite and resubmit it.
 
-Select **Toren OS (GUI)** in Limine for a terminal and a demo window.
+Select **Toren OS (GUI)** in Limine to start on an empty desktop. Open the
+terminal from the app launcher.
 To try movable windows, start a managed session with
 `session --desktop gui-control-server tfs-client`. Click a window to focus
 it, drag its title bar to move it, and use the title bar's minus or close
