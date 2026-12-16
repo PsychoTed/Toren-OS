@@ -130,6 +130,10 @@ tfs-disk-ahci            uefi max     2 tfs_disk        release
 tfs-disk-ahci-blank      uefi max     2 tfs_disk        release
 tfs-disk-gpt             uefi max     2 tfs_disk        release
 tfs-disk-gpt-backup      bios max     2 tfs_disk        release
+install-virtio           uefi max     2 install_virtio  release
+install-ahci             uefi max     2 install_ahci    release
+install-cancel           uefi max     2 install_cancel  release
+install-refused          uefi max     2 install_refused release
 release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
@@ -161,6 +165,7 @@ make_iso() {
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
+        install_virtio|install_ahci|install_cancel) cmdline="test=$value install" ;;
     esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
@@ -304,6 +309,26 @@ run_case() {
         devices=(-device pcie-root-port,id=virtio-port
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
+    fi
+    if [[ "$name" = install-* ]]; then
+        # The installer (docs/INSTALLER.md). `install-virtio`: a blank 2 GiB
+        # virtio disk. The others: a SATA disk laid out like a Windows install
+        # filling it; `install-ahci` erases it after the typed model,
+        # `install-cancel` types the wrong model and `install-refused` runs
+        # `install` in a normal boot: neither may change one byte.
+        local inst_disk="$OUT/$name-disk.raw"
+        rm -f "$inst_disk"
+        if [[ "$name" = install-virtio ]]; then
+            truncate -s 2G "$inst_disk" || return 1
+            devices=(-device pcie-root-port,id=virtio-port
+                -drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
+                -device virtio-blk-pci,bus=virtio-port,drive=inst-disk,disable-legacy=on,disable-modern=off)
+        else
+            python3 -I tests/gpt_disk.py windows "$inst_disk" || return 1
+            devices=(-drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
+                -device ide-hd,bus=ide.4,drive=inst-disk)
+        fi
+        sha256sum "$inst_disk" > "$OUT/$name-disk.sha256"
     fi
     if [[ "$name" = ram-* ]]; then
         machine+=,memory-backend=matrix-ram
@@ -495,6 +520,61 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
             ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
             verdict="FAIL (the backup GPT was not used read-only, or the disk changed)"
+        fi
+    fi
+    if [[ ( "$name" = install-virtio || "$name" = install-ahci ) && "$verdict" = OK ]]; then
+        # Installed: the table and the ESP are checked from the host, then the
+        # disk boots twice on its own (no ISO, OVMF without NVRAM entries):
+        # the first boot writes /a.txt into the installed pool, the second
+        # reads it back. Only the ESP's limine.conf is changed for the test
+        # (`test=tfs_disk` on the boot line), after the ESP was checked.
+        local disk="$OUT/$name-disk.raw" esp="$OUT/$name-esp.img" conf="$OUT/$name-limine.conf"
+        local boots_ok=1 n
+        if ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
+            ! grep -aqF 'installer: done.' "$OUT/$name.log" ||
+            ! grep -aqF 'WARNING: Data on this disk will NOT be encrypted' "$OUT/$name.log" ||
+            ! python3 -I tests/gpt_disk.py installed "$disk" ||
+            ! dd if="$disk" of="$esp" bs=1M skip=1 count=256 status=none ||
+            ! fsck.fat -n "$esp" >/dev/null ||
+            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' ||
+            mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' ||
+            ! mtype -i "$esp" ::/EFI/BOOT/BOOTX64.EFI | cmp -s - vendor/limine/BOOTX64.EFI; then
+            boots_ok=0
+        fi
+        if [[ "$boots_ok" = 1 ]]; then
+            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n' > "$conf"
+            for m in $(mdir -b -i "$esp" ::/boot/user); do
+                printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$conf"
+            done
+            mcopy -o -i "$disk@@1M" "$conf" ::/boot/limine/limine.conf || boots_ok=0
+        fi
+        for n in 1 2; do
+            [[ "$boots_ok" = 1 ]] || break
+            timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" \
+                "${devices[@]}" -no-reboot -display none -serial "file:$OUT/$name-disk$n.log" \
+                -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
+            [[ $? = 33 ]] || boots_ok=0
+        done
+        if [[ "$boots_ok" != 1 ]] ||
+            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name-disk1.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name-disk1.log" ||
+            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name-disk2.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
+            grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
+            verdict="FAIL (installed disk: table, ESP, or booting from it alone)"
+        fi
+    fi
+    if [[ "$name" = install-cancel && "$verdict" = OK ]]; then
+        if ! grep -aqF 'is not this disk'"'"'s model ("QEMU HARDDISK"): nothing was written' "$OUT/$name.log" ||
+            ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+            verdict="FAIL (a wrong confirmation changed the disk)"
+        fi
+    fi
+    if [[ "$name" = install-refused && "$verdict" = OK ]]; then
+        if ! grep -aqF 'installer: no disk access.' "$OUT/$name.log" ||
+            grep -aqF 'install mode' "$OUT/$name.log" ||
+            ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+            verdict="FAIL (the installer reached the disk outside the install boot)"
         fi
     fi
     if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then

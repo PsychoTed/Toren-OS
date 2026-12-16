@@ -186,6 +186,14 @@ client side: `user/tfs-server/src/block.rs`.
   * `DISCARD(u64 block, u64 count)` (range-checked no-op `OK` for now:
     virtio-blk `DISCARD` is not negotiated yet, and TRIM is advisory in
     TFS)
+  * Install mode only (the driver's `install` argument, given by the kernel
+    only in the "Install Toren OS" boot, docs/INSTALLER.md): `ERASE(u64
+    sectors)` zeroes the partition table after checking the disk size the
+    user confirmed; then `OPEN(window, u32 part)` serves the new EFI system
+    partition (1) or Toren partition (2) of the mode A layout, and may be
+    repeated; `TABLE` writes the new GPT and reads it back. Outside install
+    mode, or before `ERASE`, they get `ERR_DENIED`. Nothing is served in
+    install mode until `ERASE`.
 * **Checks in the driver (fail closed):** range against the disk with
   checked arithmetic (as `check_range` in TFS), window range, block size a
   whole number of device sectors, writes refused on a read-only device.
