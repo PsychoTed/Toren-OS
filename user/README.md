@@ -43,7 +43,7 @@ The server unmaps the object before replying with `Released`, after which
 the client can overwrite and resubmit it.
 
 Select **Toren OS (GUI)** in Limine for a terminal and a demo window.
-The terminal uses a fixed-size window with US-layout input. It runs `help`, `ls`, `cat`,
+The terminal uses a fixed-size window and follows the US or Swedish system keymap. It runs `help`, `ls`, `cat`,
 `write`, `mkdir` and `rm`. Use the arrow keys, Home, End, Backspace and
 Delete to edit a command. Page Up and Page Down browse scrollback. F9
 selects the next window. The standard boot entry starts the console.

@@ -462,10 +462,12 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
         let Target::Module(m) = *client else { unreachable!() };
         let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None };
         let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None };
-        let result = if let Some(file_grant) = file_service.as_ref().filter(|_| client.name() == crate::fs::CLIENT) {
-            start_module(m, "", &[gui_grant, reconnect_grant, file_grant.clone()])
+        let terminal = client.name() == crate::fs::CLIENT;
+        let args = if terminal { crate::arch::keymap().code() } else { "" };
+        let result = if let Some(file_grant) = file_service.as_ref().filter(|_| terminal) {
+            start_module(m, args, &[gui_grant, reconnect_grant, file_grant.clone()])
         } else {
-            start_module(m, "", &[gui_grant, reconnect_grant])
+            start_module(m, args, &[gui_grant, reconnect_grant])
         };
         match result {
             Ok(p) => {

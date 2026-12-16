@@ -31,6 +31,9 @@ pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
     // SAFETY: Only this entry owns the editor. Its bounded scrollback stays
     // off the four-page user stack so TFS requests retain their stack space.
     let editor = unsafe { &mut *editor };
+    if start.args() == "se" {
+        editor.set_swedish();
+    }
     let mut gui = OwnedHandle::from_received(gui);
     loop {
         match session(

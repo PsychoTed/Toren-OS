@@ -251,7 +251,7 @@ def check_secure_attention(monitor):
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
-def check_terminal(monitor):
+def check_terminal(monitor, swedish=False):
     def cells(column, row, count):
         width, pixels = read_framebuffer(monitor)
         x, y = 16 + column * 8, 16 + row * 16
@@ -260,8 +260,9 @@ def check_terminal(monitor):
 
     def type_keys(keys):
         for key in keys:
+            chord = (key,) if isinstance(key, str) else key
             qmp(monitor, "send-key", {
-                "keys": [{"type": "qcode", "data": key}], "hold-time": 30,
+                "keys": [{"type": "qcode", "data": part} for part in chord], "hold-time": 30,
             })
             time.sleep(0.10)
 
@@ -281,7 +282,9 @@ def check_terminal(monitor):
         "hold-time": 30,
     })
     time.sleep(0.10)
-    type_keys(["h", "i"])
+    first_glyph = ("alt_r", "2") if swedish else "h"
+    slash = ("shift", "7") if swedish else "slash"
+    type_keys([first_glyph, "i"])
     deadline = time.monotonic() + 5
     while True:
         expected = cells(2, 4, 2)
@@ -293,13 +296,13 @@ def check_terminal(monitor):
             raise ValueError("the two reference glyphs did not render")
         time.sleep(0.08)
     type_keys(["backspace", "backspace"])
-    write = [*"write", "spc", "slash", "a", "dot", *"txt", "spc", "h", "x", "backspace", "i"]
+    write = [*"write", "spc", slash, "a", "dot", *"txt", "spc", first_glyph, "x", "backspace", "i"]
     type_keys(write)
     await_pixels(lambda: cells(15, 4, 2), expected)
     type_keys(["ret"])
     # The previous prompt must move to scrollback before the next command.
     await_pixels(lambda: cells(15, 3, 2), expected)
-    type_keys([*"cat", "spc", "slash", "a", "dot", *"txt", "ret"])
+    type_keys([*"cat", "spc", slash, "a", "dot", *"txt", "ret"])
     await_pixels(lambda: cells(0, 3, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
@@ -362,7 +365,7 @@ def check_guest(args, idle, monitor, input_failure):
                                 raise ValueError("the missing file service was not reported")
                             check_title_strip(monitor, 16, visible=True)
                         else:
-                            check_terminal(monitor)
+                            check_terminal(monitor, args.swedish_keymap)
                         return True
                     continue
                 if args.test_boot_entry or args.test_boot_fallback:
@@ -623,7 +626,10 @@ if __name__ == "__main__":
     mode.add_argument("--test-boot-entry", action="store_true")
     mode.add_argument("--test-boot-fallback", action="store_true")
     parser.add_argument("--test-boot-usb", action="store_true")
+    parser.add_argument("--swedish-keymap", action="store_true")
     args = parser.parse_args()
+    if args.swedish_keymap and not args.gui_boot:
+        parser.error("--swedish-keymap requires --gui-boot")
     if args.test_desktop_panel:
         sys.exit(0 if check(args) else "desktop panel test failed")
     if args.test_boot_usb:
