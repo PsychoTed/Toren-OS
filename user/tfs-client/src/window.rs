@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::{
-    editor::{COLS, Editor, ROWS},
-    pixels::{BYTES, DAMAGE, PAGES, Pixels},
+    editor::{Editor, MAX_COLS, MAX_ROWS},
+    pixels::{Pixels, TERMINAL_BYTES},
 };
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, OwnedHandle, flags, mem_create, rights,
@@ -11,19 +11,17 @@ use libtoren::{
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 use toren_gui::{CloseDecision, WindowControl};
 use toren_gui_proto::{
-    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, MAX_ENCODED, Rejection,
+    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED, Rejection,
     toolkit::WindowEndpoint,
 };
 
 static mut EDITOR: Editor = Editor::new();
-static mut FRAME: [u8; BYTES] = [0; BYTES];
+static mut FRAME: [u8; TERMINAL_BYTES] = [0; TERMINAL_BYTES];
+static mut CELLS: [[char; MAX_COLS]; MAX_ROWS] = [[' '; MAX_COLS]; MAX_ROWS];
 
 pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
     let fs = start.capability("tfs").map(Endpoint);
     let recovery = start.capability("gui-reconnect").map(Endpoint);
-    let memory = mem_create(PAGES).map_err(|_| "allocate pixels")?;
-    // SAFETY: The terminal is single-threaded and never uses the fixed pixel arena elsewhere.
-    let mut pixels = unsafe { Pixels::map(memory.handle(), true) }.map_err(|_| "map pixels")?;
     let frame = &raw mut FRAME;
     let editor = &raw mut EDITOR;
     // SAFETY: Only this single-threaded process entry uses its private staging buffer.
@@ -36,14 +34,7 @@ pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
     }
     let mut gui = OwnedHandle::from_received(gui);
     loop {
-        match session(
-            Endpoint(gui.handle()),
-            fs,
-            &memory,
-            &mut pixels,
-            frame,
-            editor,
-        ) {
+        match session(Endpoint(gui.handle()), fs, frame, editor) {
             Ok(()) => break,
             Err(Error::PeerDead) => {
                 let Some(endpoint) = recovery else { break };
@@ -56,7 +47,7 @@ pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
             Err(_) => return Err("window session failed"),
         }
     }
-    pixels.close().map_err(|_| "unmap pixels")
+    Ok(())
 }
 
 fn reconnect(endpoint: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {
@@ -79,19 +70,57 @@ fn reconnect(endpoint: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {
 fn session(
     ep: Endpoint,
     fs: Option<Endpoint>,
-    memory: &OwnedHandle,
-    pixels: &mut Pixels,
-    frame: &mut [u8; BYTES],
+    frame: &mut [u8; TERMINAL_BYTES],
     editor: &mut Editor,
 ) -> Result<(), Error> {
-    if request(ep, ClientEvent::Connect)? != CompositorEvent::Connected
-        || !matches!(request(ep, ClientEvent::NextEvent)?,
-            CompositorEvent::Configure { width, height, serial: 0, .. }
-            if width == DAMAGE.width && height == DAMAGE.height)
+    if request(ep, ClientEvent::Connect)? != CompositorEvent::Connected {
+        return Err(Error::InvalidArgument);
+    }
+    let CompositorEvent::Configure {
+        width,
+        height,
+        serial: 0,
+        ..
+    } = request(ep, ClientEvent::NextEvent)?
+    else {
+        return Err(Error::InvalidArgument);
+    };
+    if width == 0
+        || width as usize > MAX_COLS * 8
+        || width % 8 != 0
+        || height < 32
+        || height as usize > MAX_ROWS * 16
+        || height % 16 != 0
         || request(ep, ClientEvent::NextEvent)? != CompositorEvent::DrawNext
     {
         return Err(Error::InvalidArgument);
     }
+    editor.cols = (width / 8) as usize;
+    editor.rows = (height / 16) as usize;
+    let damage = Damage {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    };
+    let frame = &mut frame[..(width * height * 4) as usize];
+    let memory = mem_create((frame.len() as u64).div_ceil(4096))?;
+    // SAFETY: the single terminal thread reserves the pixel arena.
+    let mut pixels = unsafe { Pixels::map_length(memory.handle(), true, frame.len()) }?;
+    let result = run_window(ep, fs, &memory, &mut pixels, frame, editor, damage);
+    let unmapped = pixels.close();
+    result.and(unmapped)
+}
+
+fn run_window(
+    ep: Endpoint,
+    fs: Option<Endpoint>,
+    memory: &OwnedHandle,
+    pixels: &mut Pixels,
+    frame: &mut [u8],
+    editor: &mut Editor,
+    damage: Damage,
+) -> Result<(), Error> {
     let mut window = WindowEndpoint::new(ep, 0);
     window.set_title("Terminal").map_err(window_error)?;
     register(ep, memory)?;
@@ -149,7 +178,7 @@ fn session(
                 frame: serial,
                 buffer: 1,
                 configure_serial: 0,
-                damage: DAMAGE,
+                damage,
             };
             let mut reply = request(ep, submit)?;
             if reply == CompositorEvent::Rejected(Rejection::UnknownBuffer) {
@@ -236,19 +265,21 @@ fn run_command(editor: &mut Editor, fs: Option<Endpoint>) {
     }
 }
 
-fn render(editor: &Editor, frame: &mut [u8; BYTES]) {
+fn render(editor: &Editor, frame: &mut [u8]) {
     const CELL_W: usize = 8;
     const CELL_H: usize = 16;
-    const WIDTH: usize = DAMAGE.width as usize;
-    const _: () = assert!(COLS * CELL_W == WIDTH && ROWS * CELL_H == DAMAGE.height as usize);
+    let width = editor.cols * CELL_W;
+    let cells = &raw mut CELLS;
+    // SAFETY: this is staging memory owned by the single terminal thread.
+    let cells = unsafe { &mut *cells };
     let theme = toren_gui::Theme::default();
     let [red, green, blue] = theme.background;
     for pixel in frame.as_chunks_mut::<4>().0 {
         *pixel = [blue, green, red, 0];
     }
-    let (screen, cursor) = editor.screen();
-    for (row, cells) in screen.iter().enumerate() {
-        for (column, &ch) in cells.iter().enumerate() {
+    let cursor = editor.screen_into(cells);
+    for (row, cells) in cells[..editor.rows].iter().enumerate() {
+        for (column, &ch) in cells[..editor.cols].iter().enumerate() {
             if ch == ' ' {
                 continue;
             }
@@ -258,7 +289,7 @@ fn render(editor: &Editor, frame: &mut [u8; BYTES]) {
             for y in 0..CELL_H {
                 for x in 0..CELL_W {
                     let ink = glyph.pixel(x, y).unwrap_or(0);
-                    let offset = ((row * CELL_H + y) * WIDTH + column * CELL_W + x) * 4;
+                    let offset = ((row * CELL_H + y) * width + column * CELL_W + x) * 4;
                     for (dst, &bright) in frame[offset..offset + 3]
                         .iter_mut()
                         .zip(theme.normal.iter().rev())
@@ -272,7 +303,7 @@ fn render(editor: &Editor, frame: &mut [u8; BYTES]) {
         }
     }
     if let Some(column) = cursor {
-        let start = ((ROWS * CELL_H - 1) * WIDTH + column * CELL_W) * 4;
+        let start = ((editor.rows * CELL_H - 1) * width + column * CELL_W) * 4;
         for pixel in frame[start..start + CELL_W * 4].as_chunks_mut::<4>().0 {
             *pixel = [0xff, 0xff, 0xff, 0];
         }

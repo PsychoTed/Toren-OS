@@ -18,6 +18,9 @@ const ADDRESS: u64 = 0x1000_0000;
 pub const MAPPING_END: u64 = ADDRESS + 4096 * PAGE;
 const LENGTH: u64 = (ROW * DAMAGE.height as usize) as u64;
 pub const BYTES: usize = LENGTH as usize;
+pub const TERMINAL_WIDTH: u32 = 640;
+pub const TERMINAL_HEIGHT: u32 = 400;
+pub const TERMINAL_BYTES: usize = TERMINAL_WIDTH as usize * TERMINAL_HEIGHT as usize * 4;
 #[allow(dead_code)] // The server validates a geometry-specific extent.
 pub const PAGES: u64 = LENGTH.div_ceil(PAGE);
 
@@ -39,7 +42,7 @@ impl Pixels {
     /// # Safety
     /// Same arena reservation as `map`. The checked length bounds every pixel access.
     pub unsafe fn map_length(handle: Handle, writable: bool, length: usize) -> Result<Self, Error> {
-        if length == 0 || length > BYTES {
+        if length == 0 || length > TERMINAL_BYTES {
             return Err(Error::InvalidArgument);
         }
         // SAFETY: The caller reserves the entire possible mapping range.

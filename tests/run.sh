@@ -841,6 +841,10 @@ while read -r name _; do
         fail=1
         { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
         case "$name" in
+            ahci-driver)
+                echo "      -- AHCI driver serial output --"
+                grep -a '^ahci:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
             xhci-driver*|usb-keyboard-boot|usb-keyboard-shell)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(xhci-driver:|USB probe:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
