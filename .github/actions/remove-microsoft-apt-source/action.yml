@@ -1,0 +1,8 @@
+name: Remove Microsoft APT sources
+description: Remove unused Microsoft APT source files before refreshing the Ubuntu package index.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo rm -f -- /etc/apt/sources.list.d/*microsoft*.list /etc/apt/sources.list.d/*microsoft*.sources
