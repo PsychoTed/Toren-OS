@@ -21,7 +21,8 @@ pub const BLOCK: u64 = 4096;
 pub const WINDOW_PAGES: u64 = 16;
 pub const WINDOW_BYTES: u64 = WINDOW_PAGES * 4096;
 
-/// One capability: the window (READ | WRITE | MAP). Reply: `u64 blocks`, `u32 block_size`,
+/// One capability: the window (READ | WRITE | MAP); empty payload, or in install mode a `u32`
+/// `PART_*`. Reply: `u64 blocks`, `u32 block_size`,
 /// `u32 flags` (`FLAG_*`), for the served partition. One client at a time. `ERR_NO_VOLUME`
 /// when the disk has no partition the driver may serve.
 pub const OPEN: u32 = 1;
@@ -38,6 +39,16 @@ pub const DISCARD: u32 = 5;
 /// without `OPEN`. Reply: a `DESCRIBE_HEADER`-byte header (`D_*` offsets), then up to
 /// `RECORDS_MAX` records of `RECORD` bytes (`R_*` offsets).
 pub const DESCRIBE: u32 = 6;
+/// Install mode only (the driver's `install` argument, docs/INSTALLER.md): `u64` sectors, the
+/// disk size the user confirmed. Overwrites the partition table with zeros and flushes. Only
+/// after it may `OPEN` (with a `PART_*` payload) serve one of the mode A layout's partitions.
+pub const ERASE: u32 = 7;
+/// Install mode only, after `ERASE`: write the new GPT with the EFI system partition and the
+/// Toren partition, flush, and check that it reads back. Empty payload and reply.
+pub const TABLE: u32 = 8;
+/// `OPEN` payload in install mode: which new partition to serve. Another `OPEN` replaces it.
+pub const PART_ESP: u32 = 1;
+pub const PART_TOREN: u32 = 2;
 /// Reply to a successful request.
 pub const OK: u32 = 0;
 /// Reply only: `u32` error code (`ERR_*`).
@@ -63,6 +74,9 @@ pub const ERR_BUSY: u32 = 5;
 /// `OPEN` on a disk without a partition the driver may serve (no Toren partition, an MBR or a
 /// damaged table, a disk without a table). The driver's console line says which.
 pub const ERR_NO_VOLUME: u32 = 6;
+/// The request is not allowed in the driver's mode or state (install requests outside install
+/// mode, or before `ERASE`).
+pub const ERR_DENIED: u32 = 7;
 
 /// `DESCRIBE` reply header: `u64` sectors, `u32` sector size, `u8` table (`TABLE_*`), `u8` table
 /// status (`../gpt.rs` status bits), `u16` served partition number (0: none), `u8` 1 when it is
