@@ -129,24 +129,92 @@ impl Display {
 
     #[cfg(target_os = "none")]
     pub fn fill_band(&self, y: usize, height: usize, rgb: [u8; 3]) -> Result<(), Error> {
-        let end = y.checked_add(height).ok_or(Error::InvalidArgument)?;
-        if end > self.output.height as usize {
-            return Err(Error::InvalidArgument);
-        }
-        let color = self.encode_rgb(rgb);
-        for row in y..end {
-            for x in 0..self.output.width as usize {
-                let address = ADDRESS + row * self.pitch + x * self.bytes_per_pixel;
-                for (offset, &byte) in color[..self.bytes_per_pixel].iter().enumerate() {
-                    // SAFETY: The band is within the checked framebuffer extent.
-                    unsafe {
-                        core::ptr::without_provenance_mut::<u8>(address + offset)
-                            .write_volatile(byte)
-                    };
-                }
+        self.fill_rect(0, y as u32, self.output.width, height as u32, rgb)
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn fill_rect(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        rgb: [u8; 3],
+    ) -> Result<(), Error> {
+        let right = x
+            .checked_add(width)
+            .filter(|end| *end <= self.output.width)
+            .ok_or(Error::InvalidArgument)?;
+        let bottom = y
+            .checked_add(height)
+            .filter(|end| *end <= self.output.height)
+            .ok_or(Error::InvalidArgument)?;
+        let pixel = self.encode_rgb(rgb);
+        for row in y..bottom {
+            for column in x..right {
+                self.write_pixel(column, row, &pixel);
             }
         }
         Self::flush();
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
+        let address = ADDRESS + y as usize * self.pitch + x as usize * self.bytes_per_pixel;
+        for (offset, &byte) in pixel[..self.bytes_per_pixel].iter().enumerate() {
+            // SAFETY: Callers check that x and y are within the mapped output.
+            unsafe {
+                core::ptr::without_provenance_mut::<u8>(address + offset).write_volatile(byte)
+            };
+        }
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn desktop_text(&self, x: u32, y: u32, width: u32, text: &str) -> Result<(), Error> {
+        use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
+        let right = x
+            .checked_add(width)
+            .filter(|end| *end <= self.output.width)
+            .ok_or(Error::InvalidArgument)?;
+        if y.checked_add(16).is_none_or(|end| end > self.output.height) {
+            return Err(Error::InvalidArgument);
+        }
+        let mut left = x;
+        for ch in text.chars() {
+            let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
+                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
+                .ok_or(Error::InvalidArgument)?;
+            if left + glyph.width() as u32 > right {
+                break;
+            }
+            for (dy, row) in glyph.rows().take(16).enumerate() {
+                for (dx, &alpha) in row.iter().enumerate() {
+                    if alpha >= 128 {
+                        self.write_pixel(
+                            left + dx as u32,
+                            y + dy as u32,
+                            &self.encode_rgb([0xc8, 0xcc, 0xd4]),
+                        );
+                    }
+                }
+            }
+            left += glyph.width() as u32;
+        }
+        Self::flush();
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn present_at(&self, x: u32, y: u32, frame: &[u8; BYTES]) -> Result<(), Error> {
+        if x.checked_add(DAMAGE.width)
+            .is_none_or(|right| right > self.output.width)
+            || y.checked_add(DAMAGE.height)
+                .is_none_or(|bottom| bottom > self.output.height)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        self.write_rows(x as usize, y as usize, frame);
         Ok(())
     }
 

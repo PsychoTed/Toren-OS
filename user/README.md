@@ -43,6 +43,11 @@ The server unmaps the object before replying with `Released`, after which
 the client can overwrite and resubmit it.
 
 Select **Toren OS (GUI)** in Limine for a terminal and a demo window.
+To try movable windows, start a managed session with
+`session --desktop gui-control-server tfs-client`. Click a window to focus
+it, drag its title bar to move it, and use the title bar's minus or close
+button. Click a panel entry to restore and focus that window.
+
 The terminal uses a fixed-size window and follows the US or Swedish system keymap. It runs `help`, `ls`, `cat`,
 `write`, `mkdir` and `rm`. Use the arrow keys, Home, End, Backspace and
 Delete to edit a command. Page Up and Page Down browse scrollback. F9

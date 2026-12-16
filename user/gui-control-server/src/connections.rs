@@ -71,8 +71,22 @@ pub fn finish_reply(
     }
 }
 
+/// Retire the client's resources even when secure attention owns the screen.
+pub fn finish_disconnect<S>(
+    service: &mut S,
+    trusted: bool,
+    retire: impl FnOnce(&mut S),
+    repaint: impl FnOnce(&mut S),
+) {
+    retire(service);
+    if !trusted {
+        repaint(service);
+    }
+}
+
 pub fn serve_connections<C, S, E: From<Error>>(
     connections: &mut [Option<C>],
+    keep_desktop: bool,
     service: &mut S,
     mut wait: impl FnMut(bool, &mut [Option<C>], &mut S) -> Result<u64, E>,
     mut receive: impl FnMut(&mut C, &mut S) -> Result<ConnectionStatus, E>,
@@ -88,7 +102,7 @@ pub fn serve_connections<C, S, E: From<Error>>(
             mask | (u64::from(slot.is_some()) << index)
         });
     let mut ready = 0;
-    while active != 0 {
+    while active != 0 || keep_desktop {
         // While draining busy endpoints, also pick up readiness that arrived
         // since the previous pass. Without this a busy peer can monopolize us.
         ready |= wait(ready == 0, connections, service)? & active;
@@ -118,6 +132,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disconnect_preserves_the_trusted_screen_and_retires_the_client() {
+        for trusted in [true, false] {
+            let mut state = (true, "previous framebuffer");
+            finish_disconnect(
+                &mut state,
+                trusted,
+                |state| state.0 = false,
+                |state| state.1 = "desktop",
+            );
+            assert_eq!(
+                state,
+                (
+                    false,
+                    if trusted {
+                        "previous framebuffer"
+                    } else {
+                        "desktop"
+                    }
+                )
+            );
+        }
+    }
+
+    #[test]
     fn input_bit_is_separate_from_all_supported_endpoint_bits() {
         for index in 0..63 {
             assert_eq!(endpoint_bit(index), Ok(1 << index));
@@ -131,6 +169,7 @@ mod tests {
         let mut slots = [Some(())];
         let result = serve_connections(
             &mut slots,
+            false,
             &mut (),
             |_, _, _| Err(SessionError::Input),
             |_, _| panic!("dispatch after input failure"),
@@ -154,6 +193,7 @@ mod tests {
             let mut served = 0;
             serve_connections(
                 &mut active,
+                false,
                 &mut cleaned,
                 |_, _, _| Ok(0b11),
                 |connection, cleaned| {
@@ -184,6 +224,7 @@ mod tests {
         let mut wakes = [(true, 0b10), (false, 0b01), (false, 0), (true, 0b01)].into_iter();
         serve_connections(
             &mut slots,
+            false,
             &mut visits,
             |blocking, _, _| {
                 let (expected, ready) = wakes.next().expect("wait only when no endpoint is ready");
@@ -213,6 +254,7 @@ mod tests {
         let delivered = std::cell::Cell::new(0);
         serve_connections(
             &mut slots,
+            false,
             &mut closed,
             |_, _, _| Ok(0b11),
             |id, closed| {

@@ -418,7 +418,7 @@ pub const SESSION_GUI_CAP: &str = "gui";
 const SESSION_RECONNECT_CAP: &str = "gui-reconnect";
 
 /// Start a compositor and its clients, with a private recovery channel per client.
-pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
+pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
     use crate::cap::{Endpoint, Table, rights};
     let Target::Module(module) = compositor else { return Err(StartError::NotModule) };
     if clients.is_empty() || clients.len() > SESSION_MAX_CLIENTS {
@@ -455,7 +455,8 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
         links.push((gui, reconnect, sender, receiver));
     }
     let claim = crate::display::claim_session().map_err(StartError::Display)?;
-    let comp = launch_display(module, "", claim, &extra)?;
+    let args = if managed { "--managed" } else { "" };
+    let comp = launch_display(module, args, claim, &extra)?;
     let mut first_err = None;
     let mut receivers = [None; SESSION_MAX_CLIENTS];
     for (index, (client, (gui, reconnect, sender, receiver))) in clients.iter().zip(links).enumerate() {
@@ -487,7 +488,7 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
         let reconnect_until = crate::arch::monotonic_ns().saturating_add(5_000_000_000);
         if let Some(claim) = crate::display::take_restart(original.id) {
             drop(original);
-            if let Err(err) = restart_session(module, claim, &holder, &receivers, reconnect_until) {
+            if let Err(err) = restart_session(module, args, claim, &holder, &receivers, reconnect_until) {
                 crate::println!("Session restart failed: {:?}", err);
             }
         }
@@ -503,6 +504,7 @@ pub fn start_session(compositor: Target, clients: &[Target]) -> Result<(Arc<Proc
 
 fn restart_session(
     module: &'static Module,
+    args: &str,
     claim: crate::display::Claimed,
     holder: &crate::cap::Table,
     receivers: &[Option<u32>; SESSION_MAX_CLIENTS],
@@ -533,7 +535,7 @@ fn restart_session(
             return Err(err);
         }
     };
-    let replacement = launch_display(module, "", claim, &grants)?;
+    let replacement = launch_display(module, args, claim, &grants)?;
     crate::println!("Session restarted compositor {}", replacement.id);
     let pending = Pending::new();
     // One deadline for the whole session, so unresponsive clients cannot

@@ -6,9 +6,7 @@ use libtoren::Error;
 const INPUT_BATCH: usize = 32;
 
 const KIND_KEY: u8 = 1;
-#[cfg(feature = "test-trace")]
 const KIND_MOVE: u8 = 2;
-#[cfg(feature = "test-trace")]
 const KIND_BUTTON: u8 = 3;
 const KIND_OVERFLOW: u8 = 4;
 const KEY_RELEASED: i32 = 0;
@@ -25,6 +23,13 @@ const F12_SCANCODE: u16 = 0x58;
 pub enum Update {
     Ignored,
     KeyChanged(KeyEvent),
+    PointerMove {
+        axis: u16,
+        delta: i32,
+    },
+    PointerButton {
+        pressed: bool,
+    },
     SecureAttention(SakEvent),
     Overflow,
     Resynchronized,
@@ -65,8 +70,23 @@ impl Keyboard {
                 Update::Ignored
             };
         }
-        if self.discarding || kind != KIND_KEY {
+        if self.discarding {
             return Update::Ignored;
+        }
+        match kind {
+            KIND_MOVE if code <= 1 => {
+                return Update::PointerMove {
+                    axis: code,
+                    delta: value,
+                };
+            }
+            KIND_BUTTON if code == 0 && matches!(value, 0 | 1) => {
+                return Update::PointerButton {
+                    pressed: value == 1,
+                };
+            }
+            KIND_KEY => {}
+            _ => return Update::Ignored,
         }
         #[cfg(feature = "test-trace")]
         if (code, value) == (F12_SCANCODE, KEY_PRESSED) {
@@ -310,6 +330,7 @@ mod tests {
         let mut recovered = false;
         serve_connections(
             &mut slots,
+            false,
             &mut (),
             |_, _, _| {
                 let ready = pending.replace(0);
