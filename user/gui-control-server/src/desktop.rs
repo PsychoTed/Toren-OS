@@ -35,6 +35,7 @@ mod native {
     pub struct Desktop {
         panel_y: usize,
         clock_second: Option<u64>,
+        retrying_clock: bool,
     }
 
     impl Desktop {
@@ -47,6 +48,7 @@ mod native {
             Ok(Self {
                 panel_y,
                 clock_second: None,
+                retrying_clock: false,
             })
         }
 
@@ -58,7 +60,15 @@ mod native {
         ) -> Result<u64, Error> {
             let second = now / SECOND;
             if self.clock_second != Some(second) {
-                let label = clock_label(libtoren::wall_clock_get().ok());
+                let time = libtoren::wall_clock_get();
+                if time == Err(Error::WouldBlock) && !self.retrying_clock {
+                    // A periodic wake can align with the RTC update window.
+                    // Retry once outside it without flashing the placeholder.
+                    self.retrying_clock = true;
+                    return Ok(now.saturating_add(5_000_000).min(u64::MAX - 1));
+                }
+                self.retrying_clock = false;
+                let label = clock_label(time.ok());
                 let text = core::str::from_utf8(&label).map_err(|_| Error::InvalidArgument)?;
                 display.present_panel_label(self.panel_y + 4, text, PANEL, TEXT, scratch)?;
                 self.clock_second = Some(second);
