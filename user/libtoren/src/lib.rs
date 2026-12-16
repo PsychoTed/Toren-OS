@@ -185,7 +185,7 @@ pub fn clock_get() -> Result<u64, Error> {
     call(7, [0; 6])
 }
 
-/// Seconds since midnight UTC from the platform RTC (ABI 0.21).
+/// Seconds since midnight in the platform RTC (ABI 0.21), with no time-zone conversion.
 pub fn wall_clock_get() -> Result<u64, Error> {
     call(34, [0; 6])
 }
