@@ -2,21 +2,17 @@
 
 const SECOND: u64 = 1_000_000_000;
 
-fn clock_label(seconds: u64) -> [u8; 19] {
+fn clock_label(seconds: Option<u64>) -> [u8; 12] {
+    let Some(seconds) = seconds.filter(|&seconds| seconds < 86_400) else {
+        return *b"--:--:-- UTC";
+    };
     fn digits(value: u64) -> [u8; 2] {
         [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8]
     }
-
-    let mut label = *b"Up 000000d 00:00:00";
-    let mut days = seconds / 86_400;
-    for digit in label[3..9].iter_mut().rev() {
-        *digit = b'0' + (days % 10) as u8;
-        days /= 10;
-    }
-    label[11..13].copy_from_slice(&digits((seconds / 3600) % 24));
-    label[14..16].copy_from_slice(&digits((seconds / 60) % 60));
-    label[17..19].copy_from_slice(&digits(seconds % 60));
-    label
+    let [h1, h2] = digits(seconds / 3600);
+    let [m1, m2] = digits((seconds / 60) % 60);
+    let [s1, s2] = digits(seconds % 60);
+    [h1, h2, b':', m1, m2, b':', s1, s2, b' ', b'U', b'T', b'C']
 }
 
 fn next_tick(now: u64) -> u64 {
@@ -39,6 +35,7 @@ mod native {
     pub struct Desktop {
         panel_y: usize,
         clock_second: Option<u64>,
+        retrying_clock: bool,
     }
 
     impl Desktop {
@@ -51,6 +48,7 @@ mod native {
             Ok(Self {
                 panel_y,
                 clock_second: None,
+                retrying_clock: false,
             })
         }
 
@@ -62,7 +60,15 @@ mod native {
         ) -> Result<u64, Error> {
             let second = now / SECOND;
             if self.clock_second != Some(second) {
-                let label = clock_label(second);
+                let time = libtoren::wall_clock_get();
+                if time == Err(Error::WouldBlock) && !self.retrying_clock {
+                    // A periodic wake can align with the RTC update window.
+                    // Retry once outside it without flashing the placeholder.
+                    self.retrying_clock = true;
+                    return Ok(now.saturating_add(5_000_000).min(u64::MAX - 1));
+                }
+                self.retrying_clock = false;
+                let label = clock_label(time.ok());
                 let text = core::str::from_utf8(&label).map_err(|_| Error::InvalidArgument)?;
                 display.present_panel_label(self.panel_y + 4, text, PANEL, TEXT, scratch)?;
                 self.clock_second = Some(second);
@@ -80,10 +86,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_formats_uptime_and_advances_on_second_boundaries() {
-        assert_eq!(&clock_label(0), b"Up 000000d 00:00:00");
-        assert_eq!(&clock_label(3723), b"Up 000000d 01:02:03");
-        assert_eq!(&clock_label(86_400), b"Up 000001d 00:00:00");
+    fn clock_formats_utc_and_advances_on_monotonic_second_boundaries() {
+        assert_eq!(&clock_label(Some(0)), b"00:00:00 UTC");
+        assert_eq!(&clock_label(Some(3723)), b"01:02:03 UTC");
+        assert_eq!(&clock_label(Some(86_400)), b"--:--:-- UTC");
+        assert_eq!(&clock_label(None), b"--:--:-- UTC");
         assert_eq!(next_tick(SECOND - 1), SECOND);
         assert_eq!(next_tick(SECOND), 2 * SECOND);
         assert_eq!(next_tick(u64::MAX - 2), u64::MAX - 1);

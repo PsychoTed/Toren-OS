@@ -185,6 +185,11 @@ pub fn clock_get() -> Result<u64, Error> {
     call(7, [0; 6])
 }
 
+/// Seconds since midnight UTC from the platform RTC (ABI 0.21).
+pub fn wall_clock_get() -> Result<u64, Error> {
+    call(34, [0; 6])
+}
+
 /// Allocate a shared memory object backed by zeroed pages.
 pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
     OwnedHandle::from_result(call(21, [pages, 0, 0, 0, 0, 0]))
