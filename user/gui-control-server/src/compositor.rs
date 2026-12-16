@@ -205,6 +205,7 @@ impl<T> Compositor<T> {
         }
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn set_resize_limit(&mut self, damage: Damage) {
         self.damage = damage;
     }

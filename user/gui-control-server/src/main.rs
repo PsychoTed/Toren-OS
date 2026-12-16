@@ -1234,7 +1234,12 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
-                let old = managed.layout.commit_resize(Point(area.width, area.height));
+                // Only the launcher terminal in slot 0 can have a pending resize.
+                let old = if slot == 0 {
+                    managed.layout.commit_resize(Point(area.width, area.height))
+                } else {
+                    None
+                };
                 let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
                 };
