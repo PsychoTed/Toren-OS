@@ -27,6 +27,7 @@ pub struct Menu {
     held_super: u8,
     super_alone: bool,
     captured_keys: [u64; 8],
+    forwarded_keys: [u64; 8],
     pressed: Option<Target>,
 }
 
@@ -37,7 +38,12 @@ impl Menu {
 
     pub fn menu_rect(panel_y: u32) -> Rect {
         let height = ROW_HEIGHT * APPS.len() as u32;
-        Rect(TASK, panel_y - height, WIDTH, height)
+        Rect(
+            TASK,
+            panel_y.saturating_sub(height),
+            WIDTH,
+            height.min(panel_y),
+        )
     }
 
     pub fn key(&mut self, event: KeyEvent) -> (bool, Option<u32>) {
@@ -48,7 +54,7 @@ impl Menu {
         };
         if super_bit != 0 {
             if event.pressed && self.held_super & super_bit == 0 {
-                self.super_alone = self.held_super == 0;
+                self.super_alone = self.held_super == 0 && self.forwarded_keys == [0; 8];
                 self.held_super |= super_bit;
             } else if !event.pressed && self.held_super & super_bit != 0 {
                 self.held_super &= !super_bit;
@@ -63,7 +69,9 @@ impl Menu {
             return (self.visible, None);
         };
         let bit = 1u64 << (index % 64);
+        let forwarded = &mut self.forwarded_keys[index / 64];
         if !event.pressed {
+            *forwarded &= !bit;
             let captured = *word & bit != 0;
             *word &= !bit;
             return (captured, None);
@@ -72,8 +80,18 @@ impl Menu {
         if *word & bit != 0 {
             return (true, None);
         }
+        if self.held_super != 0 {
+            if *forwarded & bit == 0 {
+                *word |= bit;
+            }
+            return (true, None);
+        }
         if !self.visible {
+            *forwarded |= bit;
             return (false, None);
+        }
+        if *forwarded & bit != 0 {
+            return (true, None);
         }
         *word |= bit;
         if matches!(event.scancode, ENTER | ESCAPE) {
@@ -120,6 +138,29 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn super_combo_is_consumed_even_when_super_is_released_first() {
+        let key = |scancode, pressed| KeyEvent { scancode, pressed };
+        let mut menu = Menu::default();
+        const L: u16 = 0x26;
+        assert_eq!(menu.key(key(L, true)), (false, None));
+        menu.key(key(LEFT_SUPER, true));
+        assert_eq!(menu.key(key(L, true)), (true, None));
+        // A release belonging to a prior client press must still pass.
+        assert_eq!(menu.key(key(L, false)), (false, None));
+        assert_eq!(menu.key(key(L, true)), (true, None));
+        menu.key(key(LEFT_SUPER, false));
+        assert_eq!(menu.key(key(L, true)), (true, None));
+        assert_eq!(menu.key(key(L, false)), (true, None));
+        assert_eq!(menu.key(key(L, true)), (false, None));
+        assert!(!menu.visible);
+    }
+
+    #[test]
+    fn menu_rect_is_clipped_to_the_space_above_a_short_panel() {
+        assert_eq!(Menu::menu_rect(5), Rect(TASK, 0, WIDTH, 5));
+    }
 
     #[test]
     fn only_a_bare_super_tap_toggles_and_activation_consumes_repeat_and_release() {

@@ -251,7 +251,7 @@ def check_secure_attention(monitor):
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
-def check_terminal(monitor, swedish=False):
+def check_terminal(monitor, swedish=False, missing_fs=False):
     def cells(column, row, count):
         width, pixels = read_framebuffer(monitor)
         x, y = 16 + column * 8, 32 + row * 16
@@ -274,6 +274,21 @@ def check_terminal(monitor, swedish=False):
             time.sleep(0.08)
         raise ValueError("terminal did not render the expected text")
 
+    if missing_fs:
+        def reference(text):
+            type_keys(["spc" if char == " " else char for char in text])
+            pixels = cells(2, 4, len(text))
+            if pixels == bytes.fromhex("10141c") * (8 * 16 * len(text)):
+                raise ValueError("the terminal did not echo the reference text")
+            type_keys(["backspace"] * len(text))
+            return pixels
+
+        missing = reference("file service missing")
+        type_keys(["l", "s", "ret"])
+        await_pixels(lambda: cells(4, 3, 20), missing)
+        print("GUI terminal reported that the file service is missing")
+        return
+
     blank_cell = bytes.fromhex("10141c") * (8 * 16)
     # Capture independent reference pixels for both glyphs from keyboard echo.
     qmp(monitor, "send-key", {
@@ -283,7 +298,7 @@ def check_terminal(monitor, swedish=False):
     time.sleep(0.10)
     first_glyph = ("alt_r", "2") if swedish else "h"
     slash = ("shift", "7") if swedish else "slash"
-    type_keys([first_glyph, "i"])
+    type_keys([("meta_l", "l"), first_glyph, "i"])
     deadline = time.monotonic() + 5
     while True:
         expected = cells(2, 4, 2)
@@ -305,7 +320,7 @@ def check_terminal(monitor, swedish=False):
     await_pixels(lambda: cells(0, 3, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
-def check_window_management(monitor, launch=False, check_files=False, swedish=False):
+def check_window_management(monitor, launch=False, check_files=False, swedish=False, missing_fs=False):
     background = bytes.fromhex("10141c")
     inactive_title = bytes.fromhex("1c2430")
     focused_title = bytes.fromhex("304258")
@@ -352,12 +367,12 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         inject_key(monitor, "ret")
 
     height = pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
-    if check_files:
+    if check_files or missing_fs:
         # Focus via the pointer. Park it at the origin while checking text.
         move(24, 24)
         click()
         move(-24, -24)
-        check_terminal(monitor, swedish)
+        check_terminal(monitor, swedish, missing_fs)
     move(24, 22)
     button(True)
     move(48, 30)
@@ -457,7 +472,7 @@ def check_guest(args, idle, monitor, input_failure):
                         if args.gui_boot_no_tfs and b"Boot: no file service" not in transcript:
                             raise ValueError("the missing file service was not reported")
                         check_window_management(monitor, launch=True, check_files=args.gui_boot,
-                                                swedish=args.swedish_keymap)
+                                                swedish=args.swedish_keymap, missing_fs=args.gui_boot_no_tfs)
                         return True
                     continue
                 if args.test_boot_entry or args.test_boot_fallback:
@@ -481,6 +496,48 @@ def check_guest(args, idle, monitor, input_failure):
                         inject_key(monitor, "a")
                         recovery_key_sent = True
                     elif recovery_key_sent and b"elftest: display OK" in transcript:
+                        return True
+                    continue
+                if args.test_launcher_start_failure:
+                    if b"gui-control-server: FAIL" in transcript or b"gui-launcher: ready" in transcript:
+                        return False
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"session --desktop gui-control-server")
+                        sent = True
+                    if not sak_requested and b"gui-launcher: disabled" in transcript:
+                        width, pixels = read_framebuffer(monitor)
+                        height = len(pixels) // (3 * width)
+                        location = ((height - 23) * width + 73) * 3
+                        if pixels[location:location + 3] != bytes.fromhex("1c2430"):
+                            raise ValueError("the disabled launcher left an Apps button")
+                        qmp(monitor, "send-key", {"keys": [
+                            {"type": "qcode", "data": key} for key in ("meta_l", "esc")
+                        ]})
+                        sak_requested = True
+                    if b"gui-control-server: secure attention shown" in transcript:
+                        check_secure_attention(monitor)
+                        return True
+                    continue
+                if args.test_launcher_sak:
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"session --desktop gui-control-server")
+                        sent = True
+                    if not recovery_key_sent and b"gui-launcher: ready" in transcript:
+                        inject_key(monitor, "meta_l")
+                        time.sleep(0.3)
+                        inject_key(monitor, "ret")
+                        recovery_key_sent = True
+                    if not sak_requested and b"gui-launcher: worker delayed" in transcript:
+                        qmp(monitor, "send-key", {"keys": [
+                            {"type": "qcode", "data": key} for key in ("meta_l", "esc")
+                        ]})
+                        sak_requested = True
+                    if b"gui-launcher: completion discarded in SAK" in transcript:
+                        shown = transcript.find(b"gui-control-server: secure attention shown")
+                        done = transcript.find(b"gui-launcher: worker finished")
+                        if not 0 <= shown < done:
+                            raise ValueError("the launcher worker delayed Secure Attention")
+                        check_secure_attention(monitor)
                         return True
                     continue
                 if args.test_window_management or args.test_launcher:
@@ -722,6 +779,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
+    mode.add_argument("--test-launcher-sak", action="store_true")
+    mode.add_argument("--test-launcher-start-failure", action="store_true")
     mode.add_argument("--test-desktop-panel", action="store_true")
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
@@ -737,8 +796,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
-    if args.test_window_management or args.test_desktop_panel or args.test_launcher:
-        sys.exit(0 if check(args) else "desktop panel test failed")
+    if args.test_window_management or args.test_desktop_panel or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure:
+        sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True
         sys.exit(0 if check(args, idle=True) else "GUI USB boot test failed")

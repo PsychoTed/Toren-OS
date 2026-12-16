@@ -79,6 +79,9 @@ jobs:
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close-resize
           make iso USER_FEATURES=gui-control-server/test-trace
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-trace
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher-sak
+          make iso USER_FEATURES=gui-control-server/test-launcher-start-failure
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher-start-failure
           { echo 'default_entry: 3'; sed 's/gui-desktop$/gui-demo nops2/' limine.conf; } > build/limine-gui-usb.conf
           make iso USER_FEATURES=gui-control-server/test-trace LIMINE_CONFIG=build/limine-gui-usb.conf ISO=build/toren-gui-usb.iso
           python3 user/check-gui-control.py build/toren-gui-usb.iso --test-boot-usb

@@ -3,12 +3,13 @@
 use libtoren::Error;
 
 pub const INPUT_READY: u64 = 1 << (u64::BITS - 1);
+pub const LAUNCH_READY: u64 = 1 << (u64::BITS - 2);
 
 pub fn endpoint_bit(index: usize) -> Result<u64, Error> {
     let bit = 1u64
         .checked_shl(u32::try_from(index).map_err(|_| Error::InvalidArgument)?)
         .ok_or(Error::InvalidArgument)?;
-    (bit != INPUT_READY)
+    (bit & (INPUT_READY | LAUNCH_READY) == 0)
         .then_some(bit)
         .ok_or(Error::InvalidArgument)
 }
@@ -182,10 +183,11 @@ mod tests {
     }
 
     #[test]
-    fn input_bit_is_separate_from_all_supported_endpoint_bits() {
-        for index in 0..63 {
+    fn local_notification_bits_are_separate_from_endpoint_bits() {
+        for index in 0..62 {
             assert_eq!(endpoint_bit(index), Ok(1 << index));
         }
+        assert_eq!(endpoint_bit(62), Err(Error::InvalidArgument));
         assert_eq!(endpoint_bit(63), Err(Error::InvalidArgument));
         assert_eq!(endpoint_bit(64), Err(Error::InvalidArgument));
     }

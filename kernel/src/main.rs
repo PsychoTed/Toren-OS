@@ -97,7 +97,6 @@ extern "C" fn kmain2() -> ! {
     // which is reclaimed below and then reused (DOS-169).
     let gui_demo = has("gui-demo");
     let gui_desktop = has("gui-desktop");
-    let gui_terminal = has("gui-terminal");
     if has("install") {
         fs::set_install_boot();
     }
@@ -177,8 +176,6 @@ extern "C" fn kmain2() -> ! {
     }
     if gui_desktop {
         shell::execute("session --desktop gui-control-server");
-    } else if gui_terminal {
-        shell::execute("session gui-control-server tfs-client gui-control-client-alt");
     } else if gui_demo {
         shell::execute("session gui-control-server gui-control-client gui-control-client-alt");
     }
