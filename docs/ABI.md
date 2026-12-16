@@ -456,16 +456,21 @@ environment or grants.
 Unknown indices or malformed requests give `INVALID_ARGUMENT`. The supervisor
 serializes requests, admits at most one start attempt per 250 ms, and permits
 one launched terminal at a time per session; a request above either limit gives
-`WOULD_BLOCK`. The interval also applies to failed start attempts. An absent
-module gives `NOT_SUPPORTED`. A missing supervisor closes the receive side
+`WOULD_BLOCK`. The interval also applies to failed start attempts. A missing or unsupported
+module gives `NOT_SUPPORTED`; an invalid image gives `INVALID_ARGUMENT`, a W^X
+violation gives `WX_VIOLATION`, and memory exhaustion gives `NO_MEMORY`. A full
+thread or stack table gives `WOULD_BLOCK`. A missing supervisor closes the receive side
 (`PEER_DEAD`). If the caller disappears before receiving the new GUI capability,
 the supervisor drops its receive side and the terminal observes `PEER_DEAD`.
 Window focus remains under the compositor's existing user-action rule.
 
 This is a temporary kernel session service pending the user-space supervisor
-and its ADR-0027 app manifest. A compositor restart gets a fresh launcher
-endpoint. In this empty-session mode the previous terminal exits when it loses
-its GUI endpoint and can be launched again once it has stopped.
+and its ADR-0027 app manifest. An empty managed session gets one compositor
+restart on exit status 2. After 60 seconds of uninterrupted compositor uptime,
+the restart allowance is restored. A second exit status 2 before that interval,
+a failed replacement start, or any other exit returns the display to the
+console. Each replacement gets a fresh launcher endpoint. The previous terminal
+exits when it loses its GUI endpoint and can be launched again once it has stopped.
 
 ## Prepared for personalities (ADR-0017)
 

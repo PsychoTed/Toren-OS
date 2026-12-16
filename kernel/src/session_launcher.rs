@@ -13,6 +13,24 @@ use alloc::sync::{Arc, Weak};
 const CAP: &str = "session-launcher";
 const APPS: [&str; 1] = [fs::CLIENT];
 const INTERVAL_NS: u64 = 250_000_000;
+const STABLE_UPTIME_NS: u64 = 60_000_000_000;
+
+#[derive(Default)]
+struct RestartBudget {
+    used: bool,
+}
+
+impl RestartBudget {
+    fn replacement(&mut self, claim: display::Claimed, uptime: u64) -> Option<display::Claimed> {
+        if self.used && uptime < STABLE_UPTIME_NS {
+            display::abandon();
+            return None;
+        }
+        self.used = true;
+        display::rearm_restart(&claim);
+        Some(claim)
+    }
+}
 
 #[derive(Default)]
 struct Admission {
@@ -53,25 +71,39 @@ pub(super) fn start(module: &'static Module) -> Result<Arc<Process>, StartError>
     let (object, receiver) = endpoint(&table)?;
     let claim = display::claim_session().map_err(StartError::Display)?;
     let compositor = launch_compositor(module, claim, object)?;
+    let started = arch::monotonic_ns();
     let original = compositor.clone();
     if let Err(error) = sched::spawn("session-launcher", move || {
         let mut admission = Admission::default();
-        serve(&table, receiver, &mut admission, &|| {
-            original.status().is_some()
-        });
-        original.wait_for_exit();
-        let claim = display::take_restart(original.id);
-        drop(original);
-        if let Some(claim) = claim {
-            let Ok((object, receiver)) = endpoint(&table) else {
-                display::abandon();
-                return;
+        let mut budget = RestartBudget::default();
+        let (mut current, mut receiver, mut started) = (original, receiver, started);
+        loop {
+            serve(&table, receiver, &mut admission, &|| {
+                current.status().is_some()
+            });
+            current.wait_for_exit();
+            let reservation = display::take_restart_at(current.id);
+            drop(current);
+            let Some((claim, exited_at)) = reservation else {
+                break;
             };
-            if let Ok(replacement) = launch_compositor(module, claim, object) {
-                serve(&table, receiver, &mut admission, &|| {
-                    replacement.status().is_some()
-                });
-                replacement.wait_for_exit();
+            let Some(claim) = budget.replacement(claim, exited_at.saturating_sub(started)) else {
+                break;
+            };
+            let Ok((object, next_receiver)) = endpoint(&table) else {
+                display::abandon();
+                break;
+            };
+            match launch_compositor(module, claim, object) {
+                Ok(replacement) => {
+                    started = arch::monotonic_ns();
+                    current = replacement;
+                    receiver = next_receiver;
+                }
+                Err(error) => {
+                    crate::println!("Session restart failed: {:?}", error);
+                    break;
+                }
             }
         }
     }) {
@@ -148,7 +180,7 @@ fn launch(
             admission.active = Some(Arc::downgrade(&app));
             ipc::reply_with_kernel_grant(table, pending, request.token, gui_receiver)
         }
-        Err(_) => Err(syscall::NO_MEMORY),
+        Err(error) => Err(start_status(error)),
     };
     // A successful reply moved the handle. Otherwise this wakes the terminal
     // with PEER_DEAD, even if the caller cancelled after the spawn.
@@ -156,11 +188,71 @@ fn launch(
     result
 }
 
+fn start_status(error: StartError) -> u64 {
+    use crate::{
+        elf::ElfError,
+        mm::{MapError, stack::StackError},
+    };
+
+    match error {
+        StartError::NoMemory
+        | StartError::Spawn(SpawnError::NoMemory | SpawnError::Map(MapError::OutOfMemory))
+        | StartError::Spawn(SpawnError::Thread(
+            sched::SpawnError::NoMemory | sched::SpawnError::Stack(StackError::OutOfMemory),
+        )) => syscall::NO_MEMORY,
+        StartError::Spawn(SpawnError::Thread(
+            sched::SpawnError::TooManyThreads | sched::SpawnError::Stack(StackError::Full),
+        )) => syscall::WOULD_BLOCK,
+        StartError::Elf(ElfError::WriteExecute)
+        | StartError::Spawn(SpawnError::Map(MapError::WriteAndExecute)) => syscall::WX_VIOLATION,
+        StartError::Elf(
+            ElfError::Dynamic | ElfError::Tls | ElfError::WrongKind | ElfError::NotExecutable,
+        )
+        | StartError::NotModule
+        | StartError::Spawn(SpawnError::NotSupported) => syscall::NOT_SUPPORTED,
+        _ => syscall::INVALID_ARGUMENT,
+    }
+}
+
+#[cfg(feature = "selftest")]
+fn test_restart_budget() -> bool {
+    // Use real display reservations and teardown with a synthetic elapsed
+    // time at the budget boundary. Never hold the display for a minute in CI.
+    let exercise = |stable| -> Option<bool> {
+        let mut budget = RestartBudget::default();
+        display::claim_session().ok()?;
+        display::bind(4242);
+        display::process_gone(4242, true);
+        let (claim, _) = display::take_restart_at(4242)?;
+        let first = budget.replacement(claim, 0).is_some();
+        display::bind(4243);
+        display::process_gone(4243, true);
+        let (claim, _) = display::take_restart_at(4243)?;
+        let second = budget.replacement(claim, stable).is_some();
+        if second {
+            display::bind(4244);
+            display::process_gone(4244, true);
+            let (claim, _) = display::take_restart_at(4244)?;
+            if budget.replacement(claim, 0).is_some() {
+                display::abandon();
+                return Some(false);
+            }
+        }
+        Some(
+            first
+                && second == (stable >= STABLE_UPTIME_NS)
+                && display::holder() == 0
+                && !crate::console::paused(),
+        )
+    };
+    exercise(STABLE_UPTIME_NS - 1) == Some(true) && exercise(STABLE_UPTIME_NS + 1) == Some(true)
+}
+
 #[cfg(feature = "selftest")]
 pub(crate) fn test() -> bool {
     use crate::cap::{Kind, flags};
     use alloc::vec;
-    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     let run = || -> Option<bool> {
         // Check the cooldown independently of a living process.
@@ -182,24 +274,8 @@ pub(crate) fn test() -> bool {
             && info.flags & flags::TRANSFERABLE == 0
             && caller.detach(&[launcher]).is_err();
 
-        // A separate endpoint lets the same request prove failure when the
-        // supervisor no longer holds RECEIVE.
-        let (closed, closed_receiver) = endpoint(&table).ok()?;
-        let closed_sender = caller.insert_root(closed, rights::SEND, 0).ok()?;
-        table.close(closed_receiver).ok()?;
-        let dead = matches!(
-            ipc::call(
-                &caller,
-                closed_sender,
-                vec![0; 4],
-                &[],
-                0,
-                Deadline::from_ns(0),
-                &|| false
-            ),
-            Err(syscall::PEER_DEAD)
-        );
-
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
         let passed = Arc::new(AtomicU32::new(0));
         let result = passed.clone();
         let client = caller.clone();
@@ -238,12 +314,29 @@ pub(crate) fn test() -> bool {
             if unknown && malformed && bounded {
                 result.store(gui, Ordering::Release);
             }
-            let _ = client.close(launcher);
+            stop.store(true, Ordering::Release);
+            // Wake the real service if it is blocked in receive. Keep SEND
+            // live so the test can call this same endpoint after teardown.
+            let _ = call(0);
         })
         .ok()?;
 
         let mut admission = Admission::default();
-        serve(&table, receiver, &mut admission, &|| false);
+        serve(&table, receiver, &mut admission, &|| {
+            stopping.load(Ordering::Acquire)
+        });
+        let dead = matches!(
+            ipc::call(
+                &caller,
+                launcher,
+                vec![0; 4],
+                &[],
+                0,
+                Deadline::from_ns(0),
+                &|| false
+            ),
+            Err(syscall::PEER_DEAD)
+        );
         let gui = passed.load(Ordering::Acquire);
         let gui_info = caller.info(gui).ok()?;
         let gui_object = caller.object(gui, rights::RECEIVE).ok()?.id();
@@ -276,5 +369,14 @@ pub(crate) fn test() -> bool {
         let reaped = app.wait(5_000).is_some();
         Some(rate_limit && restricted && dead && isolated && reaped)
     };
-    run() == Some(true)
+    let errors = start_status(StartError::NoMemory) == syscall::NO_MEMORY
+        && start_status(StartError::Elf(crate::elf::ElfError::BadMagic))
+            == syscall::INVALID_ARGUMENT
+        && start_status(StartError::Elf(crate::elf::ElfError::Dynamic)) == syscall::NOT_SUPPORTED
+        && start_status(StartError::Elf(crate::elf::ElfError::WriteExecute))
+            == syscall::WX_VIOLATION
+        && start_status(StartError::Spawn(SpawnError::Thread(
+            sched::SpawnError::TooManyThreads,
+        ))) == syscall::WOULD_BLOCK;
+    errors && test_restart_budget() && run() == Some(true)
 }

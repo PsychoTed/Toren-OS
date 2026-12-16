@@ -70,6 +70,8 @@ static HOLDER: AtomicU64 = AtomicU64::new(0);
 const CLAIMED: u64 = u64::MAX;
 /// The process eligible for the session's single restart attempt.
 static RESTART: crate::sync::Mutex<Option<u64>> = crate::sync::Mutex::new(None);
+/// Timestamp of the exit that left the current restart reservation.
+static RESTART_AT: AtomicU64 = AtomicU64::new(0);
 
 /// The rights a program gets on the screen.
 pub const GRANT_RIGHTS: u32 = rights::READ | rights::WRITE | rights::MAP;
@@ -186,12 +188,16 @@ pub fn process_gone(pid: u64, input_failure: bool) {
     if pid == 0 || pid == CLAIMED || HOLDER.load(Ordering::Acquire) != pid {
         return;
     }
+    let exited_at = input_failure.then(crate::arch::monotonic_ns);
     // Called by the last thread only. Keep the PID published while revoking
     // mappings so nobody can take the claim and no lock spans a shootdown.
     reset_grants();
     {
         let mut restart = RESTART.lock();
-        if input_failure && *restart == Some(pid) {
+        if let Some(exited_at) = exited_at
+            && *restart == Some(pid)
+        {
+            RESTART_AT.store(exited_at, Ordering::Relaxed);
             HOLDER.store(CLAIMED, Ordering::Release);
             return;
         }
@@ -202,13 +208,22 @@ pub fn process_gone(pid: u64, input_failure: bool) {
 
 /// Consume the reservation left by this exact exiting compositor.
 pub fn take_restart(pid: u64) -> Option<Claimed> {
+    take_restart_at(pid).map(|(claim, _)| claim)
+}
+
+pub(crate) fn take_restart_at(pid: u64) -> Option<(Claimed, u64)> {
     let mut restart = RESTART.lock();
     if *restart != Some(pid) || HOLDER.load(Ordering::Acquire) != CLAIMED {
         return None;
     }
     *restart = None;
     let s = state()?;
-    Some(Claimed { table: &s.table, screen: s.root, input: s.input_root })
+    Some((Claimed { table: &s.table, screen: s.root, input: s.input_root }, RESTART_AT.load(Ordering::Relaxed)))
+}
+
+/// Arm the process that will be bound to the supervisor's retained claim.
+pub(crate) fn rearm_restart(_claim: &Claimed) {
+    *RESTART.lock() = Some(CLAIMED);
 }
 
 /// The launcher could not install a supervisor. Give up any retained claim.
