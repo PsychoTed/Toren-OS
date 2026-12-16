@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use core::cell::Cell;
+
 use super::pixels::{BYTES, DAMAGE, MAPPING_END, ROW};
+use super::rect::Rect;
 use libtoren::{Error, Handle, display_info, mem_map_object, mem_unmap};
 use toren_gui_proto::Output;
 
@@ -20,6 +23,7 @@ pub struct Display {
     channels: [(u8, u8); 3],
     columns: usize,
     rows: usize,
+    clip: Cell<Option<Rect>>,
 }
 
 impl Display {
@@ -97,6 +101,7 @@ impl Display {
             channels,
             columns,
             rows,
+            clip: Cell::new(None),
         })
     }
 
@@ -127,6 +132,31 @@ impl Display {
         Self::flush();
     }
 
+    pub fn draw_clipped(
+        &self,
+        rect: Rect,
+        draw: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        debug_assert!(self.clip.get().is_none());
+        self.clip.set(Some(rect));
+        let result = draw();
+        self.clip.set(None);
+        Self::flush();
+        result
+    }
+
+    fn clipped(&self, rect: Rect) -> Option<Rect> {
+        self.clip
+            .get()
+            .map_or(Some(rect), |clip| rect.intersect(clip))
+    }
+
+    fn flush_if_unclipped(&self) {
+        if self.clip.get().is_none() {
+            Self::flush();
+        }
+    }
+
     #[cfg(target_os = "none")]
     pub fn fill_band(&self, y: usize, height: usize, rgb: [u8; 3]) -> Result<(), Error> {
         self.fill_rect(0, y as u32, self.output.width, height as u32, rgb)
@@ -149,17 +179,19 @@ impl Display {
             .checked_add(height)
             .filter(|end| *end <= self.output.height)
             .ok_or(Error::InvalidArgument)?;
+        let Some(Rect(x, y, w, h)) = self.clipped(Rect(x, y, right - x, bottom - y)) else {
+            return Ok(());
+        };
         let pixel = self.encode_rgb(rgb);
-        for row in y..bottom {
-            for column in x..right {
+        for row in y..y + h {
+            for column in x..x + w {
                 self.write_pixel(column, row, &pixel);
             }
         }
-        Self::flush();
+        self.flush_if_unclipped();
         Ok(())
     }
 
-    #[cfg(target_os = "none")]
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
         let address = ADDRESS + y as usize * self.pitch + x as usize * self.bytes_per_pixel;
         for (offset, &byte) in pixel[..self.bytes_per_pixel].iter().enumerate() {
@@ -180,6 +212,9 @@ impl Display {
         if y.checked_add(16).is_none_or(|end| end > self.output.height) {
             return Err(Error::InvalidArgument);
         }
+        let Some(Rect(cx, cy, cw, clip_height)) = self.clipped(Rect(x, y, width, 16)) else {
+            return Ok(());
+        };
         let mut left = x;
         for ch in text.chars() {
             let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
@@ -190,7 +225,10 @@ impl Display {
             }
             for (dy, row) in glyph.rows().take(16).enumerate() {
                 for (dx, &alpha) in row.iter().enumerate() {
-                    if alpha >= 128 {
+                    if alpha >= 128
+                        && (cx..cx + cw).contains(&(left + dx as u32))
+                        && (cy..cy + clip_height).contains(&(y + dy as u32))
+                    {
                         self.write_pixel(
                             left + dx as u32,
                             y + dy as u32,
@@ -201,7 +239,7 @@ impl Display {
             }
             left += glyph.width() as u32;
         }
-        Self::flush();
+        self.flush_if_unclipped();
         Ok(())
     }
 
@@ -343,31 +381,44 @@ impl Display {
     }
 
     fn write_rows(&self, x: usize, y: usize, pixels: &[u8]) {
+        let Some(Rect(left, top, width, height)) = self.clipped(Rect(
+            x as u32,
+            y as u32,
+            (ROW / 4) as u32,
+            (pixels.len() / ROW) as u32,
+        )) else {
+            return;
+        };
+        let byte_start = (left as usize - x) * 4;
+        let byte_end = byte_start + width as usize * 4;
         let direct = self.bytes_per_pixel == 4 && self.channels == [(16, 8), (8, 8), (0, 8)];
-        for (row, source) in pixels.as_chunks::<ROW>().0.iter().enumerate() {
-            let start = ADDRESS + (y + row) * self.pitch + x * self.bytes_per_pixel;
-            if direct {
-                // SAFETY: The whole scanline segment lies inside the validated
-                // mapping, and the destination is used only for volatile writes.
+        let rows = pixels.as_chunks::<ROW>().0.iter().skip(top as usize - y);
+        for (row, source) in rows.take(height as usize).enumerate() {
+            let start = ADDRESS + (top as usize + row) * self.pitch;
+            if direct && width as usize * 4 == ROW {
+                // SAFETY: The validated scanline segment lies within the output.
                 unsafe {
-                    core::ptr::without_provenance_mut::<[u8; ROW]>(start).write_volatile(*source)
+                    core::ptr::without_provenance_mut::<[u8; ROW]>(start + x * 4)
+                        .write_volatile(*source)
                 };
                 continue;
             }
-            for (column, pixel) in source.as_chunks::<4>().0.iter().enumerate() {
-                let encoded = self.encode_rgb([pixel[2], pixel[1], pixel[0]]);
-                let destination = start + column * self.bytes_per_pixel;
-                for (byte, value) in encoded[..self.bytes_per_pixel].iter().enumerate() {
-                    // SAFETY: The grid and pitch were checked against the
-                    // mapped extent. The framebuffer is write-only here.
-                    unsafe {
-                        core::ptr::without_provenance_mut::<u8>(destination + byte)
-                            .write_volatile(*value)
-                    };
+            for (column, pixel) in source[byte_start..byte_end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let x = left + column as u32;
+                let y = top + row as u32;
+                if direct {
+                    self.write_pixel(x, y, pixel);
+                } else {
+                    self.write_pixel(x, y, &self.encode_rgb([pixel[2], pixel[1], pixel[0]]));
                 }
             }
         }
-        Self::flush();
+        self.flush_if_unclipped();
     }
 
     fn flush() {

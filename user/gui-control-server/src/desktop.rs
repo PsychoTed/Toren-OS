@@ -36,6 +36,7 @@ mod native {
         panel_y: usize,
         clock_second: Option<u64>,
         retrying_clock: bool,
+        label: [u8; 12],
     }
 
     impl Desktop {
@@ -47,6 +48,7 @@ mod native {
                 panel_y,
                 clock_second: None,
                 retrying_clock: false,
+                label: clock_label(None),
             };
             desktop.repaint(display)?;
             Ok(desktop)
@@ -59,8 +61,13 @@ mod native {
             Ok(())
         }
 
-        pub fn invalidate_clock(&mut self) {
-            self.clock_second = None;
+        pub fn paint_clock(
+            &self,
+            display: &Display,
+            scratch: &mut [u8; crate::pixels::BYTES],
+        ) -> Result<(), Error> {
+            let text = core::str::from_utf8(&self.label).map_err(|_| Error::InvalidArgument)?;
+            display.present_panel_label(self.panel_y + 4, text, PANEL, TEXT, scratch)
         }
 
         pub fn refresh_clock(
@@ -79,9 +86,8 @@ mod native {
                     return Ok(now.saturating_add(5_000_000).min(u64::MAX - 1));
                 }
                 self.retrying_clock = false;
-                let label = clock_label(time.ok());
-                let text = core::str::from_utf8(&label).map_err(|_| Error::InvalidArgument)?;
-                display.present_panel_label(self.panel_y + 4, text, PANEL, TEXT, scratch)?;
+                self.label = clock_label(time.ok());
+                self.paint_clock(display, scratch)?;
                 self.clock_second = Some(second);
             }
             Ok(next_tick(now))
