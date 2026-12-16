@@ -57,6 +57,9 @@ jobs:
           { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf
           make iso LIMINE_CONFIG=build/limine-gui.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --gui-boot
+          sed 's/keymap=us gui-terminal/keymap=se gui-terminal/' build/limine-gui.conf > build/limine-gui-se.conf
+          make iso LIMINE_CONFIG=build/limine-gui-se.conf ISO=build/toren-gui.iso
+          python3 user/check-gui-control.py build/toren-gui.iso --gui-boot --swedish-keymap
           sed '/\/tfs-server$/d' build/limine-gui.conf > build/limine-gui-no-tfs.conf
           make iso LIMINE_CONFIG=build/limine-gui-no-tfs.conf ISO=build/toren-gui.iso
           python3 user/check-gui-control.py build/toren-gui.iso --gui-boot-no-tfs

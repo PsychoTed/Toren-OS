@@ -16,7 +16,9 @@ pub struct Editor {
     scroll: usize,
     shifts: u8,
     controls: u8,
-    alts: u8,
+    alt: bool,
+    altgr: bool,
+    swedish: bool,
 }
 
 impl Editor {
@@ -32,7 +34,9 @@ impl Editor {
             scroll: 0,
             shifts: 0,
             controls: 0,
-            alts: 0,
+            alt: false,
+            altgr: false,
+            swedish: false,
         }
     }
 
@@ -41,7 +45,8 @@ impl Editor {
             0 => {
                 self.shifts = 0;
                 self.controls = 0;
-                self.alts = 0;
+                self.alt = false;
+                self.altgr = false;
                 self.clear_line();
             }
             0x2a | 0x36 => {
@@ -62,21 +67,30 @@ impl Editor {
                 }
                 return false;
             }
-            0x38 | 0x138 => {
-                let mask = if code == 0x38 { 1 } else { 2 };
-                if pressed {
-                    self.alts |= mask;
-                } else {
-                    self.alts &= !mask;
+            0x38 => {
+                self.alt = pressed;
+                return false;
+            }
+            0x138 => {
+                self.altgr = pressed;
+                return false;
+            }
+            _ if !pressed || self.alt => return false,
+            _ if self.altgr => {
+                if self.swedish
+                    && self.controls == 0
+                    && let Some(ch) = swedish(code, false, true)
+                {
+                    self.insert(ch);
+                    self.scroll = 0;
                 }
                 return false;
             }
-            _ if !pressed || self.alts != 0 => return false,
             0x2e if self.controls != 0 => self.clear_line(),
             _ if self.controls != 0 => return false,
             0x1c | 0x11c => return true,
-            0x14b => self.cursor = self.cursor.saturating_sub(1),
-            0x14d => self.cursor = self.len.min(self.cursor + 1),
+            0x14b => self.cursor = self.previous_char(),
+            0x14d => self.cursor += self.next_char_len(),
             0x147 => self.cursor = 0,
             0x14f => self.cursor = self.len,
             0x149 => {
@@ -91,19 +105,19 @@ impl Editor {
                 return false;
             }
             0x0e if self.cursor > 0 => {
-                self.cursor -= 1;
+                self.cursor = self.previous_char();
                 self.delete();
             }
             0x153 => self.delete(),
             _ => {
-                if let Some(byte) = ascii(code, self.shifts != 0)
-                    && self.len < LINE
-                {
-                    self.line
-                        .copy_within(self.cursor..self.len, self.cursor + 1);
-                    self.line[self.cursor] = byte;
-                    self.cursor += 1;
-                    self.len += 1;
+                let shifted = self.shifts != 0;
+                let ch = if self.swedish {
+                    swedish(code, shifted, false)
+                } else {
+                    ascii(code, shifted).map(char::from)
+                };
+                if let Some(ch) = ch {
+                    self.insert(ch);
                 }
             }
         }
@@ -111,11 +125,46 @@ impl Editor {
         false
     }
 
-    fn delete(&mut self) {
-        if self.cursor < self.len {
+    pub fn set_swedish(&mut self) {
+        self.swedish = true;
+    }
+
+    fn line(&self) -> &str {
+        core::str::from_utf8(&self.line[..self.len])
+            .expect("the editor inserts complete UTF-8 characters")
+    }
+
+    fn previous_char(&self) -> usize {
+        self.line()[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(offset, _)| offset)
+    }
+
+    fn next_char_len(&self) -> usize {
+        self.line()[self.cursor..]
+            .chars()
+            .next()
+            .map_or(0, char::len_utf8)
+    }
+
+    fn insert(&mut self, ch: char) {
+        let size = ch.len_utf8();
+        if self.len + size <= LINE {
             self.line
-                .copy_within(self.cursor + 1..self.len, self.cursor);
-            self.len -= 1;
+                .copy_within(self.cursor..self.len, self.cursor + size);
+            ch.encode_utf8(&mut self.line[self.cursor..self.cursor + size]);
+            self.cursor += size;
+            self.len += size;
+        }
+    }
+
+    fn delete(&mut self) {
+        let size = self.next_char_len();
+        if size != 0 {
+            self.line
+                .copy_within(self.cursor + size..self.len, self.cursor);
+            self.len -= size;
         }
     }
 
@@ -129,7 +178,7 @@ impl Editor {
         let line = &mut buffer[..self.len];
         line.copy_from_slice(&self.line[..self.len]);
         self.clear_line();
-        core::str::from_utf8(line).expect("input is ASCII")
+        core::str::from_utf8(line).expect("input is UTF-8")
     }
 
     pub fn output(&mut self, text: &str) {
@@ -167,16 +216,13 @@ impl Editor {
             screen[ROWS - 2 - back] = self.history[index];
         }
 
-        let start = (self.cursor + 2).saturating_sub(COLS - 1);
-        let prompt = b"$ ";
-        let text = prompt.iter().chain(&self.line[..self.len]).skip(start);
-        for (cell, &byte) in screen[ROWS - 1].iter_mut().zip(text) {
-            *cell = char::from(byte);
+        let column = self.line()[..self.cursor].chars().count() + 2;
+        let start = column.saturating_sub(COLS - 1);
+        let text = "$ ".chars().chain(self.line().chars()).skip(start);
+        for (cell, ch) in screen[ROWS - 1].iter_mut().zip(text) {
+            *cell = ch;
         }
-        (
-            screen,
-            (self.scroll == 0).then_some(self.cursor + 2 - start),
-        )
+        (screen, (self.scroll == 0).then_some(column - start))
     }
 }
 
@@ -240,6 +286,37 @@ fn ascii(code: u16, shift: bool) -> Option<u8> {
     keys.get(usize::from(code - offset)).copied()
 }
 
+// Set-1 Swedish layout, matching the console keymap.
+fn swedish(code: u16, shift: bool, altgr: bool) -> Option<char> {
+    if altgr {
+        return match code {
+            0x03 => Some('@'),
+            0x04 => Some('£'),
+            0x05 => Some('$'),
+            0x08 => Some('{'),
+            0x09 => Some('['),
+            0x0a => Some(']'),
+            0x0b => Some('}'),
+            0x0c => Some('\\'),
+            0x1b => Some('~'),
+            0x56 => Some('|'),
+            _ => None,
+        };
+    }
+    let (normal, shifted, offset) = match code {
+        0x02..=0x0d => ("1234567890+´", "!\"#¤%&/()=?`", 0x02),
+        0x10..=0x1b => ("qwertyuiopå¨", "QWERTYUIOPÅ^", 0x10),
+        0x1e..=0x29 => ("asdfghjklöä§", "ASDFGHJKLÖÄ½", 0x1e),
+        0x2b..=0x35 => ("'zxcvbnm,.-", "*ZXCVBNM;:_", 0x2b),
+        0x39 => return Some(' '),
+        0x56 => return Some(if shift { '>' } else { '<' }),
+        _ => return None,
+    };
+    (if shift { shifted } else { normal })
+        .chars()
+        .nth(usize::from(code - offset))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +368,31 @@ mod tests {
         assert_eq!(cursor, Some(2));
         assert_eq!(&screen[ROWS - 1][..3], &['$', ' ', 'a']);
         assert_eq!(editor.take_line(&mut [0; LINE]).as_bytes(), &[b'a'; LINE]);
+    }
+
+    #[test]
+    fn swedish_altgr_types_symbols_and_utf8_edits_by_character() {
+        let mut editor = Editor::new();
+        editor.set_swedish();
+        editor.key(0x138, true);
+        for code in [0x03, 0x04, 0x05, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x56, 0x1b] {
+            editor.key(code, true);
+        }
+        editor.key(0x138, false);
+        assert_eq!(editor.take_line(&mut [0; LINE]), "@£${[]}\\|~");
+
+        editor.key(0x1a, true);
+        editor.key(0x27, true);
+        editor.key(0x14b, true);
+        editor.key(0x0e, true);
+        assert_eq!(editor.screen().1, Some(2));
+        assert_eq!(editor.take_line(&mut [0; LINE]), "ö");
+
+        for _ in 0..LINE - 1 {
+            editor.key(0x1e, true);
+        }
+        editor.key(0x1a, true);
+        assert_eq!(editor.take_line(&mut [0; LINE]).len(), LINE - 1);
     }
 
     #[test]
