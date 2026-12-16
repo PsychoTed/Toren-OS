@@ -18,7 +18,7 @@ this plan keeps:
 
 | Mode | What it does | When |
 | --- | --- | --- |
-| **A: whole disk** | Erases the whole disk and writes a new GPT: EFI system partition + Toren TFS partition over the rest | First. The Surface Pro 2 as a dedicated Toren machine (approved by John 2026-12-16: the Surface may be wiped completely) |
+| **A: whole disk** | Erases the whole disk and writes a new GPT: EFI system partition + Toren TFS partition over the rest | First. The Surface Pro 2 as a dedicated Toren machine (Decided, John 2026-12-16: the Surface may be wiped completely) |
 | **B: free space** | Adds an EFI system partition (if needed, see below) and a Toren partition in unallocated space of an intact GPT. Never moves, shrinks or rewrites an existing partition | After A works on hardware |
 | **C: shrink** | Shrinks a foreign partition (NTFS) to make room | Not planned. Needs NTFS write support with the same testing as TFS; until then the user shrinks Windows' partition from Windows (Disk Management) and uses B |
 
@@ -168,13 +168,16 @@ moves with the parser into the partition process of DOS-180.
 
 TFS encryption, the key hierarchy and the recovery key are 0.6. Two ways for 0.5:
 
-1. **Unencrypted test install (recommended).** Allowed, with a loud warning at install ("Data on
+1. **Unencrypted test install. Decided (John, 2026-12-16).** Allowed, with a loud warning at install ("Data on
    this disk is NOT encrypted. Anyone with the disk can read it. Do not store personal data.") and
    a line at every boot. The pool is marked as a test pool, and **0.6 reformats it: no migration**
    from an unencrypted to an encrypted pool. This gets the Surface running as a real installed
    system in 0.5 and gives the 0.6 SSD measurements a real installed disk to run on.
-2. Wait for 0.6 and install encrypted from the start. Simpler promise ("Toren data is always
+2. (Not chosen) Wait for 0.6 and install encrypted from the start. Simpler promise ("Toren data is always
    encrypted"), but the Surface stays a USB-boot machine until then.
+
+Order after the unencrypted install works (John): disk management (the full installer) and
+encryption, in either order.
 
 ## Tests in QEMU
 
