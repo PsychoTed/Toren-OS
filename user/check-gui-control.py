@@ -254,7 +254,7 @@ def check_secure_attention(monitor):
 def check_terminal(monitor, swedish=False):
     def cells(column, row, count):
         width, pixels = read_framebuffer(monitor)
-        x, y = 16 + column * 8, 16 + row * 16
+        x, y = 16 + column * 8, 32 + row * 16
         return b"".join(pixels[(line * width + x) * 3:(line * width + x + count * 8) * 3]
                         for line in range(y, y + 16))
 
@@ -274,7 +274,6 @@ def check_terminal(monitor, swedish=False):
             time.sleep(0.08)
         raise ValueError("terminal did not render the expected text")
 
-    check_title_strip(monitor, 16, visible=True)
     blank_cell = bytes.fromhex("10141c") * (8 * 16)
     # Capture independent reference pixels for both glyphs from keyboard echo.
     qmp(monitor, "send-key", {
@@ -306,7 +305,7 @@ def check_terminal(monitor, swedish=False):
     await_pixels(lambda: cells(0, 3, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
-def check_window_management(monitor, launch=False):
+def check_window_management(monitor, launch=False, check_files=False, swedish=False):
     background = bytes.fromhex("10141c")
     inactive_title = bytes.fromhex("1c2430")
     focused_title = bytes.fromhex("304258")
@@ -347,12 +346,18 @@ def check_window_management(monitor, launch=False):
         button(False)
 
     if launch:
-        pixels_are([(17, 17, background), (73, -23, focused_title)])
+        pixels_are([(17, 17, background), (225, 17, background), (73, -23, focused_title)])
         inject_key(monitor, "meta_l")
         pixels_are([(73, -47, focused_title), (17, 17, background)])
         inject_key(monitor, "ret")
 
     height = pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
+    if check_files:
+        # Focus via the pointer. Park it at the origin while checking text.
+        move(24, 24)
+        click()
+        move(-24, -24)
+        check_terminal(monitor, swedish)
     move(24, 22)
     button(True)
     move(48, 30)
@@ -444,15 +449,15 @@ def check_guest(args, idle, monitor, input_failure):
                         break
                     transcript.extend(chunk)
                 if args.gui_boot or args.gui_boot_no_tfs:
-                    if b"gui-terminal: FAIL" in transcript:
+                    if b"gui-terminal: ready" in transcript and b"gui-launcher: ready" not in transcript:
+                        raise ValueError("the boot entry opened a terminal before the launcher")
+                    if b"gui-terminal: FAIL" in transcript or b"gui-control-server: FAIL" in transcript:
                         return False
-                    if b"gui-terminal: ready" in transcript:
-                        if args.gui_boot_no_tfs:
-                            if b"Session file service unavailable:" not in transcript:
-                                raise ValueError("the missing file service was not reported")
-                            check_title_strip(monitor, 16, visible=True)
-                        else:
-                            check_terminal(monitor, args.swedish_keymap)
+                    if b"gui-launcher: ready" in transcript:
+                        if args.gui_boot_no_tfs and b"Boot: no file service" not in transcript:
+                            raise ValueError("the missing file service was not reported")
+                        check_window_management(monitor, launch=True, check_files=args.gui_boot,
+                                                swedish=args.swedish_keymap)
                         return True
                     continue
                 if args.test_boot_entry or args.test_boot_fallback:
@@ -467,7 +472,8 @@ def check_guest(args, idle, monitor, input_failure):
                             check_title_strip(monitor, 16, visible=True)
                             check_title_strip(monitor, 224, visible=True)
                             return True
-                    elif not sent and b"gui-control-client-alt" in transcript and b"toren:/>" in transcript:
+                    elif (not sent and b"Unknown program: gui-control-server" in transcript
+                          and b"toren:/>" in transcript):
                         send(b"display elftest")
                         sent = True
                     elif sent and not recovery_key_sent and re.search(
