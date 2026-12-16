@@ -210,38 +210,67 @@ At boot the kernel starts `virtio-blk-driver` in `serve` mode on the first
 modern virtio-blk function, if there is one, and then `tfs-server` with the
 `block` endpoint; without one, `ahci-driver` on the first AHCI controller
 with an ATA disk. Boot waits (up to 20 s) until the server is ready, so its
-console lines come before the shell. The server reads the first and last
-1 MiB of the disk (`classify` in `user/tfs-server/src/service.rs`):
+console lines come before the shell.
 
-| Disk | What happens | Console |
+Before it serves, the driver reads the disk's partition table (the
+partition layer, below). TFS lives only in a GPT partition of Toren's own
+type, and the server only ever sees that partition:
+
+| Disk | What happens | Console (driver, then `tfs-server`) |
+| --- | --- | --- |
+| GPT with a Toren TFS partition, table intact | That partition is served | `GPT with N partition(s); serving partition K (Toren TFS, ...)` |
+| The same, but primary or backup GPT damaged, the two differ, or no protective MBR | Served read-only until the table is repaired | `WARNING the partition table is not intact (...)` |
+| GPT without a Toren partition | Not served; files in RAM | `none of them Toren's: not serving the disk` |
+| MBR without GPT | Listed by `lsblk`, not served | `MBR partition table without GPT ...` |
+| Damaged GPT (no valid header with a valid entry array, overlapping entries) | Not served | `WARNING damaged partition table (...)` |
+| No table, first and last 1 MiB zero or block 0 `TOREN-SCRATCH-DISK` (virtio-blk only) | A GPT with one Toren partition is written, then the partition is formatted | `blank virtual test disk: writing a GPT with one Toren partition` |
+| No table on a real disk (AHCI) | Not served, never partitioned | `Toren never writes one to a real disk on its own` |
+| No table and other data (virtio-blk) | Not served | `no partition table, and the disk is not blank` |
+
+Inside the served partition the server then reads its first and last
+1 MiB (`classify` in `user/tfs-server/src/service.rs`):
+
+| Partition | What happens | Console |
 | --- | --- | --- |
 | TFS label in the first or last block | Mounted; never formatted, even if mounting fails | `mounted TFS volume 'home' from disk`, or a warning and RAM |
-| Block 0 starts with `TOREN-SCRATCH-DISK` (virtio-blk only) | Formatted | `the disk is marked as a Toren scratch disk: formatting it` |
 | First and last 1 MiB all zero (virtio-blk only) | Formatted | `the disk is empty: formatting it as a new TFS pool` |
-| Blank or marked, on a real disk (AHCI) | Left untouched; files in RAM | `WARNING the disk looks empty, but Toren never formats a real disk on its own` |
-| Anything else (partition table, file system, unknown data) | Left untouched; files in RAM | `WARNING the disk holds other data ... not using it` |
+| Blank, on a real disk (AHCI) | Left untouched; files in RAM | `WARNING the disk looks empty, but Toren never formats a real disk on its own` |
+| Read-only (damaged table) and blank | Left untouched; files in RAM | `WARNING the disk is empty but read-only` |
+| Anything else | Left untouched; files in RAM | `WARNING the disk holds other data ... not using it` |
 
-The ends cover partition tables (MBR, GPT and its backup) and the
-signatures of common file systems. A disk with data only in the middle
-and zeros at both ends counts as empty: in QEMU that means a fresh image.
+A disk with data only in the middle and zeros at both ends counts as
+empty: in QEMU that means a fresh image.
 
 **Requirement for real hardware:** the "blank ends" rule is for QEMU and
 virtio-blk only. On real disks (AHCI, NVMe and any later driver) Toren
 never formats a disk on its own, however empty it looks. It formats only
 after the installer has shown the disk by model and size and the user
 has explicitly confirmed formatting that disk. The `TOREN-SCRATCH-DISK`
-marker is likewise a test aid and is not honoured on real hardware. This is
-enforced in the protocol: only `virtio-blk-driver` sets `FLAG_AUTO_FORMAT`
-in its `OPEN` reply, and `tfs-server` formats nothing without it. A failed
+marker is likewise a test aid and is not honoured on real hardware. The
+same holds for partition tables: the driver writes one only to a blank
+virtio-blk disk, never to a real one. This is enforced in code:
+`Disk::auto_format` is true only in `virtio-blk-driver`, the block service
+writes a table only when it is, and only `virtio-blk-driver` sets
+`FLAG_AUTO_FORMAT` in its `OPEN` reply, without which `tfs-server` formats
+nothing. A failed
 format leaves a disk that is no longer empty and has no label, so it is
 then left alone. Not yet done: encryption (0.6), the kernel entropy
 source for the pool's UUIDs and directory-hash salt (TFS-026, RDRAND and
 the clock for now), more than one disk.
 
 Tests: `tfs-disk` (QEMU boots twice on one blank 64 MiB image: the first
-formats it and writes `/a.txt`, the second must mount it and read the file
-back without formatting) and `tfs-disk-foreign` (an MBR signature: the
-server must use RAM and the image must be unchanged, checked by hash).
+writes a GPT, formats the Toren partition and writes `/a.txt`, the second
+must mount it and read the file back without formatting; `sgdisk -v` must
+accept the table), `tfs-disk-foreign` (an MBR signature: the server must
+use RAM and the image must be unchanged, checked by hash), `tfs-disk-gpt`
+(an image made by `sgdisk` with an EFI system and a Windows partition full
+of data and an empty Toren partition: two boots as in `tfs-disk`, the
+`lsblk` listing, and not one byte outside the Toren partition may change)
+and `tfs-disk-gpt-backup` (the same image with a damaged primary header:
+the backup is used, the partition is served read-only, the image stays
+unchanged; it boots with BIOS, because OVMF restores a damaged primary GPT
+from the backup itself, as the UEFI specification asks, before Toren
+sees it). `tests/gpt_disk.py` builds and checks these images.
 Host tests in `tfs-server` cover the classification, a pool surviving a
 remount, the protocol's range check and the heap a disk pool needs (68 KiB
 peak for 64 MiB and 4 GiB pools: TFS's memory does not grow with the
@@ -249,31 +278,57 @@ disk).
 
 ## Partition layer and foreign file systems
 
-Planned, not implemented. Today the file service uses a whole disk or
-leaves it alone (table above). To share a disk with an EFI system
-partition or with other operating systems, Toren needs a partition layer
-between the block driver and the file system servers:
+The first version is implemented (2026-12-16); FAT32 and the other file
+system servers are not. Toren needs the layer to share a disk with an EFI
+system partition or with other operating systems:
 
 ```
-storage driver (virtio-blk, AHCI, NVMe)
-  -> partition layer (GPT, protective MBR)
-       -> one file system server per partition (tfs-server, later others)
+block driver (virtio-blk, AHCI, later NVMe)
+  -> partition layer (GPT, protective MBR): user/gpt.rs in the driver's block service
+       -> the file system server of the Toren partition (tfs-server; later one per partition)
 ```
 
-* **No kernel change.** The partition layer is a user-space program that
-  is a client of the driver's block service and itself serves the same
-  block protocol (protocol 4) once per partition. Each partition endpoint
-  exposes only its own range: block numbers are relative to the
-  partition, and the layer range-checks with checked arithmetic before
-  adding the partition offset, so a file system server cannot reach
-  outside its partition. A file system server does not know whether it
-  talks to a driver or to the partition layer.
+* **No kernel change.** The partition layer is user-space code
+  (`user/gpt.rs`, used by `user/block-serve.rs`). Block numbers in the
+  block protocol (version 2) are relative to the served partition: the
+  block service range-checks a request against the partition's size and,
+  after adding the partition's offset with checked arithmetic, against its
+  end again, so a file system server cannot reach outside its partition.
+  A file system server does not know whether a partition layer exists.
+* **Where it runs:** for now inside the driver process, in front of the
+  one block endpoint. That saves a process, a second copy of every block
+  and a change to the kernel's boot code. The cost: the parser of
+  untrusted on-disk bytes runs in the process that holds the DMA grant. It
+  has no `unsafe`, no allocation, one sector of buffer, checked
+  arithmetic, and host tests with hostile headers and random bytes; a
+  panic only stops the driver (fail closed). It moves into its own process
+  when a second file system server needs a second partition endpoint;
+  `gpt.rs` is already shared code for that.
 * **What it reads:** the protective MBR in LBA 0, the primary GPT header
-  and entry array, and the backup GPT at the end of the disk. Both header
-  and entry-array CRC32s are checked; a damaged primary with a valid
-  backup is reported, and the disk is exposed read-only until the user
-  repairs it in the installer. A plain MBR disk without GPT is recognized
-  and listed but not served in the first version.
+  and entry array, and the backup GPT (from the primary's pointer, else the
+  disk's last sector). Both header and entry-array CRC32s are checked, and
+  each header's fields (its own LBA, usable range on the disk, entry array
+  outside the usable range, entry size a power of two from 128 bytes up to
+  the sector, at most 1 MiB of entries, at most 128 used entries, used
+  entries inside the usable range and not overlapping). A table is
+  writable only when the protective MBR and both GPTs are valid and agree;
+  anything less (one damaged copy, copies that differ, no protective MBR,
+  a backup not at the end of the disk) serves the Toren partition
+  read-only until the user repairs it (the installer, later). Nothing
+  valid at all fails closed: nothing is served. A plain MBR disk is
+  listed, not served.
+* **Toren's type GUID:** `74FEEB0D-DC47-4976-8AAB-AE87B2058072` (Toren
+  TFS, a random version 4 GUID chosen 2026-12-16). The served partition is
+  the first one of that type; it must start on a 4 KiB boundary, and only
+  whole 4 KiB blocks of it are used. Further Toren partitions are listed
+  and reported, not served.
+* **Listing:** `DESCRIBE` in the block protocol returns the disk (model,
+  size, sector size, table kind and state) and its partitions, 32 per
+  reply; `tfs-server` passes it on as `DISKS`, and the shell's `lsblk`
+  (alias `disks`) prints it through `tfs-client`: number, type name (or
+  GUID), name, start LBA, size, and which partition the file service
+  uses. Partition names are UTF-16 from the disk: control and invisible
+  format characters are shown as `?`.
 * **Recognition, not use:** each partition is classified by its GPT type
   GUID and a signature probe (TFS label, FAT boot sector, ext4 and NTFS
   superblocks, others "unknown"). Recognized foreign partitions are shown
@@ -286,7 +341,11 @@ storage driver (virtio-blk, AHCI, NVMe)
   Limine and the kernel) and a TFS partition (Toren's own type GUID, to be
   chosen). Installing next to an existing OS uses free space only;
   shrinking a foreign partition is out of scope.
-* **Library:** [`gptman`](https://github.com/rust-disk-partition-management/gptman)
+* **Library:** Toren uses its own parser (option 3 below), because
+  `gptman` is still not `no_std` (3.1.1, rechecked on crates.io
+  2026-12-16). Cross-checked in the QEMU tests against `sgdisk` (gdisk),
+  which writes the test images and verifies the table Toren writes.
+  [`gptman`](https://github.com/rust-disk-partition-management/gptman)
   3.1.1, checked 2026-12-16 at upstream commit `795ae39`: licence
   `MIT OR Apache-2.0` (both licence files present), no dependencies apart
   from `nix`, which is optional but in the default features, so Toren
@@ -304,6 +363,11 @@ storage driver (virtio-blk, AHCI, NVMe)
      entries, CRC32, backup) for the partition layer, with `gptman`
      staying in the host tools and the installer's write path. The parser
      is cross-checked against `gptman` in host tests and fuzzed.
+  Chosen: 3. The parser is fuzzed in host tests and cross-checked
+  against `sgdisk` in QEMU rather than `gptman` (no new dependency for
+  now). `gpt.rs` also has a minimal writer (one Toren partition), used
+  only for blank virtio test disks; whether the installer uses it or
+  `gptman` is decided with the installer.
   New dependencies follow the dependency policy (licence, `unsafe` count,
   review of the lines Toren uses).
 * **Foreign file systems, in order:** FAT32 first (needed for the EFI
@@ -312,6 +376,6 @@ storage driver (virtio-blk, AHCI, NVMe)
   the same testing as TFS (crash simulation, fuzzing), because a bug there
   destroys data that is not Toren's. Each one is its own user-space
   server behind the partition layer, never kernel code.
-* **Open questions:** Toren's TFS partition type GUID; whether removable
+* **Open questions:** whether removable
   USB sticks without a partition table (a bare FAT file system) skip the
   partition layer; hot-plug of partitions when USB storage arrives.

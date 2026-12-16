@@ -4,10 +4,17 @@
 //! (`block-protocol.rs`, docs/STORAGE_DRIVERS.md). Fails closed: after one device error every
 //! later request gets `ERR_IO`, and the driver never touches the device again until it is
 //! restarted.
+//!
+//! The partition layer runs here, before serving (`gpt.rs`): the client sees only the disk's
+//! Toren TFS partition, with block numbers relative to it, and every request is range-checked
+//! against that partition before the offset is added. Other partitions are listed
+//! (`DESCRIBE`), never served. A partition table is written only to a blank virtual test disk
+//! (`Disk::auto_format`); a real disk gets one only from the installer.
 
+use crate::gpt::{self, Kind, Table};
 use crate::protocol::{
-    self, BLOCK, DISCARD, ERR_BUSY, ERR_IO, ERR_MALFORMED, ERR_RANGE, ERR_READ_ONLY, FAILURE,
-    FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK, OPEN, READ, WINDOW_BYTES,
+    self, BLOCK, DISCARD, ERR_BUSY, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME, ERR_RANGE, ERR_READ_ONLY,
+    FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK, OPEN, READ, WINDOW_BYTES,
     WINDOW_PAGES, WRITE,
 };
 use crate::target::report;
@@ -24,6 +31,8 @@ pub trait Disk {
     /// Only a virtual test disk (virtio-blk) may be formatted by the file service's
     /// blank-disk heuristic. Real disks never are (docs/STORAGE_DRIVERS.md).
     fn auto_format(&self) -> bool;
+    /// The disk's model, or "" when the device does not report one.
+    fn model(&self) -> &str;
     /// Read `count` sectors from `sector` into raw memory at `to`.
     ///
     /// # Safety
@@ -50,8 +59,16 @@ pub trait Disk {
 const WINDOW_VA: u64 = 0x3600_0000;
 
 struct State {
-    /// The disk size in protocol blocks (whole 4 KiB blocks only).
+    /// The disk's partition table.
+    table: Table,
+    /// The served partition: its first sector, and its size in protocol blocks (whole 4 KiB
+    /// blocks only). 0 blocks: nothing is served.
+    first: u64,
     blocks: u64,
+    /// GPT slot of the served partition.
+    slot: u32,
+    /// The partition is served read-only (the device is, or the table is not intact).
+    read_only: bool,
     sectors_per_block: u64,
     open: bool,
     failed: bool,
@@ -60,19 +77,271 @@ struct State {
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
 pub fn serve(disk: &mut impl Disk, endpoint: Endpoint, name: &str) -> Result<(), &'static str> {
     let sector = disk.sector_size();
-    if sector == 0 || !BLOCK.is_multiple_of(sector) {
+    if sector == 0 || !BLOCK.is_multiple_of(sector) || sector > gpt::MAX_SECTOR as u64 {
         return Err("sector size does not divide the 4 KiB block");
     }
     let mut state = State {
-        blocks: disk.sectors() / (BLOCK / sector),
+        table: Table::none(),
+        first: 0,
+        blocks: 0,
+        slot: 0,
+        read_only: true,
         sectors_per_block: BLOCK / sector,
         open: false,
         failed: false,
     };
-    report(format_args!(
-        "{name}: serving {} blocks of 4 KiB\n",
-        state.blocks
-    ));
+    // A device error while reading the table: fail closed, but keep answering (with ERR_IO).
+    if let Err(error) = probe(disk, &mut state, name) {
+        state.failed = true;
+        state.blocks = 0;
+        disk.fail();
+        report(format_args!(
+            "{name}: FAIL {error} while reading the partition table; refusing further requests\n"
+        ));
+    }
+    serve_loop(disk, &mut state, endpoint, name)
+}
+
+/// The scratch marker at the start of a virtual test disk (tests/run.sh); the same as
+/// `tfs-server`'s `SCRATCH_MAGIC`.
+const SCRATCH_MAGIC: &[u8] = b"TOREN-SCRATCH-DISK";
+/// A disk counts as blank when its first and last MiB are zero.
+const PROBE_BYTES: u64 = 1 << 20;
+
+/// The disk as the partition table parser sees it.
+struct Raw<'a, D: Disk>(&'a mut D);
+
+impl<D: Disk> Raw<'_, D> {
+    /// Whole sectors in `len` bytes from `lba`, all on the disk.
+    fn count(&self, lba: u64, len: usize) -> Result<u64, &'static str> {
+        let size = self.0.sector_size();
+        let count = len as u64 / size;
+        let inside = lba
+            .checked_add(count)
+            .is_some_and(|end| end <= self.0.sectors());
+        if count == 0 || !(len as u64).is_multiple_of(size) || !inside {
+            return Err("request beyond disk end");
+        }
+        Ok(count)
+    }
+}
+
+impl<D: Disk> gpt::Sectors for Raw<'_, D> {
+    fn sector_size(&self) -> u64 {
+        self.0.sector_size()
+    }
+    fn sectors(&self) -> u64 {
+        self.0.sectors()
+    }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
+        let count = self.count(lba, buf.len())?;
+        // SAFETY: `buf` holds exactly `count` sectors.
+        unsafe { self.0.read_raw(lba, count, buf.as_mut_ptr()) }
+    }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
+        let count = self.count(lba, buf.len())?;
+        if self.0.is_read_only() {
+            return Err("device is read-only");
+        }
+        // SAFETY: `buf` holds exactly `count` sectors.
+        unsafe { self.0.write_raw(lba, count, buf.as_ptr()) }
+    }
+}
+
+/// Read the partition table, write one first if this is a blank virtual test disk, and choose
+/// the partition to serve. `Err`: the device failed.
+#[inline(never)]
+fn probe(disk: &mut impl Disk, state: &mut State, name: &str) -> Result<(), &'static str> {
+    let mut table = gpt::read(&mut Raw(disk))?;
+    if table.kind == Kind::None && disk.auto_format() && !disk.is_read_only() && blank(disk)? {
+        let size = disk.sector_size();
+        match gpt::new_partition(size, disk.sectors()) {
+            Some((first, last)) => {
+                report(format_args!(
+                    "{name}: blank virtual test disk: writing a GPT with one Toren partition\n"
+                ));
+                // The file service formats the partition only when its ends are zero: clear
+                // what a scratch disk may hold there.
+                let end = (last + 1) * size;
+                zero(disk, first * size, PROBE_BYTES)?;
+                zero(
+                    disk,
+                    end.saturating_sub(PROBE_BYTES).max(first * size),
+                    PROBE_BYTES,
+                )?;
+                gpt::create(&mut Raw(disk), random_guid(), random_guid())?;
+                if disk.can_flush() {
+                    disk.flush()?;
+                }
+                table = gpt::read(&mut Raw(disk))?;
+            }
+            None => report(format_args!(
+                "{name}: the disk is too small for a Toren partition: not serving it\n"
+            )),
+        }
+    }
+    state.table = table;
+    let used = table.used;
+    match (table.kind, table.toren) {
+        (Kind::Gpt, Some((slot, first, last))) => {
+            let size = disk.sector_size();
+            let start = first.checked_mul(size).ok_or("partition start overflows")?;
+            let end = last
+                .checked_add(1)
+                .and_then(|end| end.checked_mul(size))
+                .ok_or("partition end overflows")?;
+            if !start.is_multiple_of(BLOCK) || end - start < BLOCK {
+                report(format_args!(
+                    "{name}: WARNING Toren partition {} does not start on a 4 KiB boundary \
+                     or is too small: not serving it\n",
+                    slot + 1
+                ));
+                return Ok(());
+            }
+            state.first = first;
+            state.blocks = (end - start) / BLOCK;
+            state.slot = slot;
+            state.read_only = disk.is_read_only() || !table.writable();
+            report(format_args!(
+                "{name}: GPT with {used} partition(s); serving partition {} (Toren TFS, {} \
+                 blocks of 4 KiB{})\n",
+                slot + 1,
+                state.blocks,
+                if state.read_only { ", read-only" } else { "" }
+            ));
+            if table.status != 0 {
+                report(format_args!(
+                    "{name}: WARNING the partition table is not intact ({}): the Toren \
+                     partition is served read-only until it is repaired\n",
+                    Problems(table.status)
+                ));
+            }
+            if table.toren_count > 1 {
+                report(format_args!(
+                    "{name}: WARNING {} Toren partitions; only the first is served\n",
+                    table.toren_count
+                ));
+            }
+        }
+        (Kind::Gpt, None) => report(format_args!(
+            "{name}: GPT with {used} partition(s), none of them Toren's: not serving the disk\n"
+        )),
+        (Kind::Mbr, _) => report(format_args!(
+            "{name}: MBR partition table without GPT ({used} partition(s)): listed read-only, \
+             not served\n"
+        )),
+        (Kind::Damaged(why), _) => report(format_args!(
+            "{name}: WARNING damaged partition table ({why}): not serving the disk\n"
+        )),
+        (Kind::None, _) if disk.auto_format() => report(format_args!(
+            "{name}: no partition table, and the disk is not blank: not serving it\n"
+        )),
+        (Kind::None, _) => report(format_args!(
+            "{name}: no partition table; Toren never writes one to a real disk on its own \
+             (only the installer, after confirmation): not serving it\n"
+        )),
+    }
+    Ok(())
+}
+
+/// The table status bits, as text.
+struct Problems(u8);
+
+impl core::fmt::Display for Problems {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut first = true;
+        for (bit, text) in [
+            (gpt::PRIMARY_BAD, "primary GPT damaged, using the backup"),
+            (gpt::BACKUP_BAD, "backup GPT damaged"),
+            (gpt::MISMATCH, "primary and backup GPT differ"),
+            (gpt::NO_PROTECTIVE_MBR, "no protective MBR"),
+            (gpt::BACKUP_MOVED, "backup GPT not at the end of the disk"),
+        ] {
+            if self.0 & bit != 0 {
+                if !first {
+                    f.write_str("; ")?;
+                }
+                f.write_str(text)?;
+                first = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The first and last `PROBE_BYTES` of the disk are zero, or sector 0 starts with the scratch
+/// marker.
+fn blank(disk: &mut impl Disk) -> Result<bool, &'static str> {
+    let size = disk.sector_size();
+    let total = disk
+        .sectors()
+        .checked_mul(size)
+        .ok_or("disk size overflows")?;
+    let mut buf = [0u8; gpt::MAX_SECTOR];
+    let step = gpt::MAX_SECTOR as u64;
+    let head = 0..PROBE_BYTES.min(total) / step;
+    let tail = total.saturating_sub(PROBE_BYTES) / step..total / step;
+    for chunk in head.chain(tail) {
+        gpt::Sectors::read(&mut Raw(disk), chunk * step / size, &mut buf)?;
+        if chunk == 0 && buf.starts_with(SCRATCH_MAGIC) {
+            return Ok(true);
+        }
+        if buf.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Write zeros over `len` bytes from byte `at` (both 4 KiB multiples; clipped to the disk).
+fn zero(disk: &mut impl Disk, at: u64, len: u64) -> Result<(), &'static str> {
+    let size = disk.sector_size();
+    let buf = [0u8; gpt::MAX_SECTOR];
+    let step = gpt::MAX_SECTOR as u64;
+    let end = at
+        .saturating_add(len)
+        .min(disk.sectors().saturating_mul(size));
+    let mut pos = at;
+    while pos + step <= end {
+        gpt::Sectors::write(&mut Raw(disk), pos / size, &buf)?;
+        pos += step;
+    }
+    Ok(())
+}
+
+/// A random (version 4) GUID for a new table: RDRAND where the CPU has it, mixed with the
+/// TSC. Not secret; it only has to differ between disks.
+fn random_guid() -> gpt::Guid {
+    let mut out = [0u8; 16];
+    for chunk in out.chunks_mut(8) {
+        // SAFETY: RDTSC exists on every x86_64 CPU.
+        let mut x = unsafe { core::arch::x86_64::_rdtsc() };
+        if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 {
+            let mut value = 0;
+            // SAFETY: the CPU has RDRAND (checked above).
+            if unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } == 1 {
+                x ^= value;
+            }
+        }
+        // splitmix64 finalizer, so TSC-only values still spread.
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        chunk.copy_from_slice(&(x ^ (x >> 31)).to_le_bytes());
+    }
+    out[7] = (out[7] & 0x0f) | 0x40;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    out
+}
+
+/// The request loop. The request buffer doubles as the sector buffer of `DESCRIBE` once the
+/// request is decoded: the driver's stack is 16 KiB.
+#[inline(never)]
+fn serve_loop(
+    disk: &mut impl Disk,
+    state: &mut State,
+    endpoint: Endpoint,
+    name: &str,
+) -> Result<(), &'static str> {
     let mut request = [0; MAX_MESSAGE];
     let mut reply = [0; MAX_MESSAGE];
     loop {
@@ -92,14 +361,26 @@ pub fn serve(disk: &mut impl Disk, endpoint: Endpoint, name: &str) -> Result<(),
                 let _ = handle.close();
             }
         }
+        // Every request payload is at most 16 bytes: copy it out, which frees `request`.
+        let decoded = match protocol::decode(message.bytes()) {
+            Ok(packet) if packet.payload.len() <= 16 => {
+                let mut payload = [0u8; 16];
+                payload[..packet.payload.len()].copy_from_slice(packet.payload);
+                Some((packet.op, payload, packet.payload.len()))
+            }
+            _ => None,
+        };
         let capacity = token.capacity().max(HEADER_SIZE);
         let out = &mut reply[HEADER_SIZE..capacity];
-        let result = match protocol::decode(message.bytes()) {
-            Ok(packet) if packet.op == OPEN && !extra => {
-                open(disk, &mut state, window.take(), packet.payload, out)
+        let result = match decoded {
+            Some((OPEN, payload, len)) if !extra => {
+                open(disk, state, window.take(), &payload[..len], out)
             }
-            Ok(packet) if window.is_none() => {
-                request_op(disk, &mut state, packet.op, packet.payload, name)
+            Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
+                describe(disk, state, &payload[..len], &mut request, out, name)
+            }
+            Some((op, payload, len)) if window.is_none() => {
+                request_op(disk, state, op, &payload[..len], name)
             }
             _ => Err(ERR_MALFORMED),
         };
@@ -137,6 +418,10 @@ fn open(
     out: &mut [u8],
 ) -> Result<usize, u32> {
     let window = window.ok_or(ERR_MALFORMED)?;
+    if state.blocks == 0 {
+        let _ = window.close();
+        return Err(if state.failed { ERR_IO } else { ERR_NO_VOLUME });
+    }
     if state.open {
         let _ = window.close();
         return Err(ERR_BUSY);
@@ -165,7 +450,7 @@ fn open(
     let _ = window.close();
     state.open = true;
     let mut flags = 0;
-    if disk.is_read_only() {
+    if state.read_only {
         flags |= FLAG_READ_ONLY;
     }
     if disk.can_flush() {
@@ -202,15 +487,14 @@ fn request_op(
                 return Err(ERR_MALFORMED);
             };
             protocol::check(state.blocks, block, count, offset)?;
-            if op == WRITE && disk.is_read_only() {
+            if op == WRITE && state.read_only {
                 return Err(ERR_READ_ONLY);
             }
             if state.failed {
                 return Err(ERR_IO);
             }
-            // Cannot overflow: `check` bounds both by the disk and the window.
-            let sector = block * state.sectors_per_block;
             let sectors = u64::from(count) * state.sectors_per_block;
+            let sector = partition_sector(state, block, sectors).ok_or(ERR_RANGE)?;
             let at = WINDOW_VA + u64::from(offset);
             debug_assert!(u64::from(offset) + u64::from(count) * BLOCK <= WINDOW_BYTES);
             // SAFETY: `check` keeps the range inside the mapped window.
@@ -243,6 +527,112 @@ fn request_op(
         }
         _ => Err(ERR_MALFORMED),
     }
+}
+
+/// The disk sector of partition block `block`, for a request of `sectors` sectors: `None`
+/// unless the whole request lies inside the served partition. `protocol::check` has already
+/// bounded the request by the partition's size; this checks again, with checked arithmetic,
+/// after adding the partition's offset, so a request can never reach another partition.
+fn partition_sector(state: &State, block: u64, sectors: u64) -> Option<u64> {
+    let size = state.blocks.checked_mul(state.sectors_per_block)?;
+    let end = state.first.checked_add(size)?;
+    let sector = block
+        .checked_mul(state.sectors_per_block)
+        .and_then(|s| s.checked_add(state.first))?;
+    (sector.checked_add(sectors)? <= end).then_some(sector)
+}
+
+/// `DESCRIBE`: the disk and its partitions from the `from`th on. `scratch` is the sector
+/// buffer for reading the GPT entry array again.
+fn describe(
+    disk: &mut impl Disk,
+    state: &mut State,
+    payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    use crate::protocol::*;
+    let (Some(from), 4) = (u32_at(payload, 0), payload.len()) else {
+        return Err(ERR_MALFORMED);
+    };
+    if out.len() < DESCRIBE_HEADER {
+        return Err(ERR_MALFORMED);
+    }
+    let table = state.table;
+    let head = &mut out[..DESCRIBE_HEADER];
+    head.fill(0);
+    head[D_SECTORS..D_SECTORS + 8].copy_from_slice(&disk.sectors().to_le_bytes());
+    head[D_SECTOR_SIZE..D_SECTOR_SIZE + 4]
+        .copy_from_slice(&(disk.sector_size() as u32).to_le_bytes());
+    head[D_TABLE] = match table.kind {
+        Kind::None => TABLE_NONE,
+        Kind::Gpt => TABLE_GPT,
+        Kind::Mbr => TABLE_MBR,
+        Kind::Damaged(_) => TABLE_DAMAGED,
+    };
+    head[D_STATUS] = table.status;
+    if state.blocks > 0 {
+        let served = (state.slot + 1) as u16;
+        head[D_SERVED..D_SERVED + 2].copy_from_slice(&served.to_le_bytes());
+        head[D_READ_ONLY] = u8::from(state.read_only);
+    }
+    head[D_FAILED] = u8::from(state.failed);
+    head[D_TOTAL..D_TOTAL + 4].copy_from_slice(&table.used.to_le_bytes());
+    let text = |to: &mut [u8], text: &str| {
+        for (d, s) in to.iter_mut().zip(text.bytes().filter(u8::is_ascii)) {
+            *d = s;
+        }
+    };
+    text(&mut head[D_MODEL..D_MODEL + 40], disk.model());
+    text(&mut head[D_DRIVER..D_DRIVER + 12], name);
+    if let Kind::Damaged(why) = table.kind {
+        text(&mut head[D_REASON..D_REASON + 48], why);
+    }
+    let room = ((out.len() - DESCRIBE_HEADER) / RECORD).min(RECORDS_MAX);
+    let mut count = 0usize;
+    let records = &mut out[DESCRIBE_HEADER..];
+    match table.kind {
+        Kind::Mbr => {
+            for (i, m) in table
+                .mbr
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.kind != 0)
+                .skip(from as usize)
+            {
+                if count == room {
+                    break;
+                }
+                let r = &mut records[count * RECORD..(count + 1) * RECORD];
+                r.fill(0);
+                r[R_NUMBER..R_NUMBER + 4].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+                r[R_MBR_TYPE] = m.kind;
+                r[R_FIRST..R_FIRST + 8].copy_from_slice(&m.first.to_le_bytes());
+                let last = (m.first + m.sectors).saturating_sub(1);
+                r[R_LAST..R_LAST + 8].copy_from_slice(&last.to_le_bytes());
+                count += 1;
+            }
+        }
+        Kind::Gpt if !state.failed && room > 0 => {
+            let listed = gpt::entries(&mut Raw(disk), &table, from, scratch, |e| {
+                let r = &mut records[count * RECORD..(count + 1) * RECORD];
+                r.fill(0);
+                r[R_NUMBER..R_NUMBER + 4].copy_from_slice(&(e.slot + 1).to_le_bytes());
+                r[R_TYPE..R_TYPE + 16].copy_from_slice(&e.kind);
+                r[R_FIRST..R_FIRST + 8].copy_from_slice(&e.first.to_le_bytes());
+                r[R_LAST..R_LAST + 8].copy_from_slice(&e.last.to_le_bytes());
+                r[R_ATTRIBUTES..R_ATTRIBUTES + 8].copy_from_slice(&e.attributes.to_le_bytes());
+                r[R_NAME..R_NAME + 72].copy_from_slice(&e.name);
+                count += 1;
+                count < room
+            });
+            device(disk, state, listed, name)?;
+        }
+        _ => {}
+    }
+    out[D_COUNT..D_COUNT + 4].copy_from_slice(&(count as u32).to_le_bytes());
+    Ok(DESCRIBE_HEADER + count * RECORD)
 }
 
 /// A device result: the first error stops the device for good.

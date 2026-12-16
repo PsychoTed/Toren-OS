@@ -14,6 +14,15 @@ fn main() {}
 #[allow(dead_code)] // shared with the server
 mod protocol;
 
+#[cfg(target_os = "none")]
+#[path = "../../block-protocol.rs"]
+#[allow(dead_code)] // shared with the drivers
+mod blockproto;
+#[cfg(target_os = "none")]
+#[path = "../../gpt.rs"]
+#[allow(dead_code)] // only the type names are used here
+mod gpt;
+
 #[cfg(any(target_os = "none", test))]
 mod editor;
 #[cfg(target_os = "none")]
@@ -174,7 +183,7 @@ mod target {
                     Fail::Code(c) => error_text(c),
                     Fail::Ipc => "the file service does not answer",
                     Fail::Usage => {
-                        "usage: ls [--json] [path] | cat <path> | write <path> <text> | mkdir <path> | rm <path>"
+                        "usage: ls [--json] [path] | cat <path> | write <path> <text> | mkdir <path> | rm <path> | lsblk"
                     }
                     Fail::PathTooLong => "path too long",
                 };
@@ -217,8 +226,264 @@ mod target {
             }
             "mkdir" if !rest.is_empty() => simple(ep, MKDIR, absolute(rest, &mut path)?),
             "rm" if !rest.is_empty() => simple(ep, REMOVE, absolute(rest, &mut path)?),
+            "lsblk" if rest.is_empty() => lsblk(ep, out),
             _ => Err(Fail::Usage),
         }
+    }
+
+    /// A size in bytes, with a binary unit.
+    struct Size(u64);
+
+    impl core::fmt::Display for Size {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+            let mut unit = 0;
+            let mut whole = self.0;
+            let mut tenths = 0;
+            while whole >= 1024 && unit + 1 < units.len() {
+                tenths = (whole % 1024) * 10 / 1024;
+                whole /= 1024;
+                unit += 1;
+            }
+            let mut b = [0u8; 24];
+            let mut w = Buf(&mut b, 0);
+            let _ = if unit == 0 {
+                write!(w, "{whole} B")
+            } else {
+                write!(w, "{whole}.{tenths} {}", units[unit])
+            };
+            f.pad(core::str::from_utf8(&w.0[..w.1]).unwrap_or(""))
+        }
+    }
+
+    /// A small text buffer for padded columns.
+    struct Buf<'a>(&'a mut [u8], usize);
+
+    impl Write for Buf<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let end = self.1 + s.len();
+            if end > self.0.len() {
+                return Err(core::fmt::Error);
+            }
+            self.0[self.1..end].copy_from_slice(s.as_bytes());
+            self.1 = end;
+            Ok(())
+        }
+    }
+
+    /// A GPT type GUID in its text form.
+    struct GuidText<'a>(&'a [u8]);
+
+    impl core::fmt::Display for GuidText<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let g = self.0;
+            let mut b = [0u8; 40];
+            let mut w = Buf(&mut b, 0);
+            let _ = write!(
+                w,
+                "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-",
+                u32::from_le_bytes([g[0], g[1], g[2], g[3]]),
+                u16::from_le_bytes([g[4], g[5]]),
+                u16::from_le_bytes([g[6], g[7]]),
+                g[8],
+                g[9]
+            );
+            for x in &g[10..16] {
+                let _ = write!(w, "{x:02X}");
+            }
+            f.pad(core::str::from_utf8(&w.0[..w.1]).unwrap_or(""))
+        }
+    }
+
+    /// Text from the disk (ASCII, zero-padded) without its padding.
+    fn ascii(b: &[u8]) -> &str {
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        core::str::from_utf8(&b[..end]).unwrap_or("?").trim()
+    }
+
+    /// A GPT partition name (UTF-16LE, zero-padded) as printable text: control and format
+    /// characters (bidi overrides, zero-width ones) become `?`, so a hostile name cannot
+    /// rearrange or hide the listing.
+    fn partition_name(raw: &[u8], out: &mut Out<'_>, width: usize) {
+        let units = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .take_while(|&u| u != 0);
+        let mut n = 0;
+        for c in char::decode_utf16(units) {
+            let c = match c {
+                Ok(c)
+                    if !c.is_control()
+                        && !matches!(c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0xfeff | 0xad) =>
+                {
+                    c
+                }
+                _ => '?',
+            };
+            let _ = out.write_char(c);
+            n += 1;
+        }
+        if n == 0 {
+            let _ = out.write_char('-');
+            n = 1;
+        }
+        for _ in n..width {
+            let _ = out.write_char(' ');
+        }
+    }
+
+    /// `lsblk`: the disk behind the file service and its partitions.
+    fn lsblk(ep: Endpoint, out: &mut Out<'_>) -> Result<(), Fail> {
+        use crate::blockproto::*;
+        let mut buf = [0; MAX_MESSAGE];
+        let mut from = 0u32;
+        let mut warning;
+        loop {
+            let reply = call(ep, &mut buf, protocol::DISKS, &[&from.to_le_bytes()])?;
+            if reply.len() < DESCRIBE_HEADER {
+                return Err(Fail::Ipc);
+            }
+            let u32_at = |at: usize| {
+                u32::from_le_bytes([reply[at], reply[at + 1], reply[at + 2], reply[at + 3]])
+            };
+            let u64_at = |at: usize| {
+                let mut v = [0; 8];
+                v.copy_from_slice(&reply[at..at + 8]);
+                u64::from_le_bytes(v)
+            };
+            let sectors = u64_at(D_SECTORS);
+            let sector = u64::from(u32_at(D_SECTOR_SIZE));
+            let table = reply[D_TABLE];
+            warning = reply[D_STATUS];
+            let served = u32::from(u16::from_le_bytes([reply[D_SERVED], reply[D_SERVED + 1]]));
+            let total = u32_at(D_TOTAL);
+            let count = u32_at(D_COUNT) as usize;
+            if reply.len() < DESCRIBE_HEADER + count * RECORD {
+                return Err(Fail::Ipc);
+            }
+            if from == 0 {
+                let model = ascii(&reply[D_MODEL..D_MODEL + 40]);
+                let _ = writeln!(
+                    out,
+                    "disk 0: {}, model {}, {} ({} sectors of {} B), {}",
+                    ascii(&reply[D_DRIVER..D_DRIVER + 12]),
+                    if model.is_empty() { "-" } else { model },
+                    Size(sectors.saturating_mul(sector)),
+                    sectors,
+                    sector,
+                    match table {
+                        TABLE_GPT => "GPT",
+                        TABLE_MBR => "MBR (no GPT): read-only, not used",
+                        TABLE_DAMAGED => "damaged partition table: not used",
+                        _ => "no partition table: not used",
+                    }
+                );
+                if table == TABLE_DAMAGED {
+                    let _ = writeln!(out, "  reason: {}", ascii(&reply[D_REASON..D_REASON + 48]));
+                }
+                if reply[D_FAILED] != 0 {
+                    let _ = writeln!(
+                        out,
+                        "  the disk failed: the driver refuses further requests"
+                    );
+                }
+                if total > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {:>3}  {:<36}  {:<20}  {:>12}  {:>10}",
+                        "#", "TYPE", "NAME", "START LBA", "SIZE"
+                    );
+                }
+            }
+            for r in reply[DESCRIBE_HEADER..DESCRIBE_HEADER + count * RECORD]
+                .as_chunks::<RECORD>()
+                .0
+            {
+                let number = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                let mut v = [0; 8];
+                v.copy_from_slice(&r[R_FIRST..R_FIRST + 8]);
+                let first = u64::from_le_bytes(v);
+                v.copy_from_slice(&r[R_LAST..R_LAST + 8]);
+                let last = u64::from_le_bytes(v);
+                let bytes = last
+                    .saturating_sub(first)
+                    .saturating_add(1)
+                    .saturating_mul(sector);
+                let _ = write!(out, "  {number:>3}  ");
+                if table == TABLE_MBR {
+                    let kind = r[R_MBR_TYPE];
+                    match crate::gpt::mbr_type_name(kind) {
+                        Some(n) => {
+                            let _ = write!(out, "{n:<36}");
+                        }
+                        None => {
+                            let _ = write!(out, "MBR type {kind:02x}{:<24}", "");
+                        }
+                    }
+                    let _ = write!(out, "  {:<20}", "-");
+                } else {
+                    let kind = &r[R_TYPE..R_TYPE + 16];
+                    match <&[u8; 16]>::try_from(kind)
+                        .ok()
+                        .and_then(crate::gpt::type_name)
+                    {
+                        Some(n) => {
+                            let _ = write!(out, "{n:<36}");
+                        }
+                        None => {
+                            let _ = write!(out, "{:<36}", GuidText(kind));
+                        }
+                    }
+                    let _ = write!(out, "  ");
+                    partition_name(&r[R_NAME..R_NAME + 72], out, 20);
+                }
+                let _ = write!(out, "  {first:>12}  {:>10}", Size(bytes));
+                if served != 0 && number == served && table == TABLE_GPT {
+                    let _ = write!(
+                        out,
+                        "  served{}",
+                        if reply[D_READ_ONLY] != 0 {
+                            " (read-only)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                let _ = writeln!(out);
+            }
+            from = from.saturating_add(count as u32);
+            if count == 0 || from >= total {
+                break;
+            }
+        }
+        // The status line comes last, after the table it describes.
+        if warning != 0 {
+            let _ = write!(out, "  warning:");
+            for (bit, text) in [
+                (
+                    crate::gpt::PRIMARY_BAD,
+                    " primary GPT damaged, using the backup;",
+                ),
+                (crate::gpt::BACKUP_BAD, " backup GPT damaged;"),
+                (crate::gpt::MISMATCH, " primary and backup GPT differ;"),
+                (crate::gpt::NO_PROTECTIVE_MBR, " no protective MBR;"),
+                (
+                    crate::gpt::BACKUP_MOVED,
+                    " backup GPT not at the end of the disk;",
+                ),
+            ] {
+                if warning & bit != 0 {
+                    let _ = write!(out, "{text}");
+                }
+            }
+            let _ = writeln!(
+                out,
+                " Toren only reads this disk until the table is repaired"
+            );
+        }
+        Ok(())
     }
 
     /// Send one request: `parts` concatenated as its payload. Returns the reply payload.

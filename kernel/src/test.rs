@@ -870,6 +870,9 @@ fn tfs_disk_case() -> bool {
             false
         }
     };
+    // The disk listing goes straight to the console; tests/run.sh checks it.
+    let listed = matches!(crate::fs::run("lsblk"), Ok(crate::process::ExitStatus::Exited(0)));
+    line(format_args!("tfs_disk lsblk {}", if listed { "pass" } else { "fail" }));
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }

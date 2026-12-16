@@ -128,6 +128,8 @@ tfs-disk                 uefi max     2 tfs_disk        release
 tfs-disk-foreign         uefi max     2 tfs_disk        release
 tfs-disk-ahci            uefi max     2 tfs_disk        release
 tfs-disk-ahci-blank      uefi max     2 tfs_disk        release
+tfs-disk-gpt             uefi max     2 tfs_disk        release
+tfs-disk-gpt-backup      bios max     2 tfs_disk        release
 release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
@@ -268,6 +270,26 @@ run_case() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         devices=(-drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device ide-hd,bus=ide.4,drive=tfs-disk)
+    elif [[ "$name" = tfs-disk-gpt* ]]; then
+        # The partition layer on a disk shared with others (made by sgdisk): an
+        # EFI system and a Windows partition full of data, and an empty Toren
+        # partition. `tfs-disk-gpt` boots twice (format and write, then read)
+        # and no byte outside the Toren partition may change.
+        # `tfs-disk-gpt-backup`: the primary header is damaged, so the backup
+        # is used and the disk is only read (not one byte changes). It boots
+        # with BIOS: OVMF restores a damaged primary GPT from the backup
+        # itself (as the UEFI specification asks), before Toren sees it.
+        local tfs_disk="$OUT/$name-disk.raw"
+        rm -f "$tfs_disk" "$tfs_disk.outside"
+        local corrupt=()
+        [[ "$name" = tfs-disk-gpt-backup ]] && corrupt=(--corrupt-primary)
+        python3 -I tests/gpt_disk.py build "$tfs_disk" "${corrupt[@]}" || return 1
+        sha256sum "$tfs_disk" > "$OUT/$name-disk.sha256"
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
+        # SeaBIOS would boot the disk (its protective MBR has a boot signature).
+        [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
     elif [[ "$name" = tfs-disk* ]]; then
         # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
         # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot
@@ -302,7 +324,7 @@ run_case() {
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
     local first_boot=33
-    if [[ "$name" = tfs-disk || "$name" = tfs-disk-ahci ]]; then
+    if [[ "$name" = tfs-disk || "$name" = tfs-disk-ahci || "$name" = tfs-disk-gpt ]]; then
         # First boot: format the blank disk and write /a.txt. The case's own
         # boot below is the second one, which must read the file back.
         [[ ${#boot1_devices[@]} -eq 0 ]] && boot1_devices=("${devices[@]}")
@@ -413,7 +435,8 @@ sys.exit(0 if ok else 1)
         fi
     fi
     if [[ "$name" = tfs-disk-ahci-blank && "$verdict" = OK ]]; then
-        if ! grep -aqF 'Toren never formats a real disk on its own' "$OUT/$name.log" ||
+        if ! grep -aqF 'ahci: no partition table; Toren never writes one to a real disk on its own' "$OUT/$name.log" ||
+            ! grep -aqF 'no Toren partition to use' "$OUT/$name.log" ||
             ! grep -aqF 'tfs-server: WARNING files are kept in RAM' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
             ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
@@ -423,7 +446,11 @@ sys.exit(0 if ok else 1)
     if [[ "$name" = tfs-disk && "$verdict" = OK ]]; then
         local boot1="$OUT/$name-boot1.log"
         if [[ "$first_boot" != 33 ]] ||
+            ! grep -aqF 'virtio-blk: blank virtual test disk: writing a GPT with one Toren partition' "$boot1" ||
             ! grep -aqF 'tfs-server: the disk is empty: formatting it as a new TFS pool' "$boot1" ||
+            ! python3 -I tests/gpt_disk.py verify "$OUT/$name-disk.raw" ||
+            ! grep -aqE '^ +1  Toren TFS +Toren TFS +2048 +62\.0 MiB  served' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk lsblk pass' "$OUT/$name.log" ||
             ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
             ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
@@ -433,11 +460,41 @@ sys.exit(0 if ok else 1)
         fi
     fi
     if [[ "$name" = tfs-disk-foreign && "$verdict" = OK ]]; then
-        if ! grep -aqF 'tfs-server: WARNING the disk holds other data' "$OUT/$name.log" ||
+        if ! grep -aqF 'virtio-blk: MBR partition table without GPT (0 partition(s)): listed read-only, not served' "$OUT/$name.log" ||
+            ! grep -aqF 'no Toren partition to use' "$OUT/$name.log" ||
+            ! grep -aqF 'MBR (no GPT): read-only, not used' "$OUT/$name.log" ||
             ! grep -aqF 'tfs-server: WARNING files are kept in RAM' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
             ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
             verdict="FAIL (a disk with other data was used or changed)"
+        fi
+    fi
+    if [[ "$name" = tfs-disk-gpt && "$verdict" = OK ]]; then
+        local boot1="$OUT/$name-boot1.log"
+        if [[ "$first_boot" != 33 ]] ||
+            ! grep -aqF 'virtio-blk: GPT with 3 partition(s); serving partition 3 (Toren TFS, 7931 blocks of 4 KiB)' "$boot1" ||
+            ! grep -aqF 'tfs-server: the disk is empty: formatting it as a new TFS pool' "$boot1" ||
+            grep -aqF 'writing a GPT' "$boot1" ||
+            ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
+            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name.log" ||
+            ! grep -aqE '^ +1  EFI system +EFI +2048 +16\.0 MiB[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^ +2  Microsoft basic data +Windows +34816 +16\.0 MiB[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^ +3  Toren TFS +Toren +67584 +30\.9 MiB  served[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk lsblk pass' "$OUT/$name.log" ||
+            ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw"; then
+            verdict="FAIL (TFS in a GPT partition: not persisted, or bytes outside it changed; first boot code $first_boot)"
+        fi
+    fi
+    if [[ "$name" = tfs-disk-gpt-backup && "$verdict" = OK ]]; then
+        if ! grep -aqF 'virtio-blk: GPT with 3 partition(s); serving partition 3 (Toren TFS, 7931 blocks of 4 KiB, read-only)' "$OUT/$name.log" ||
+            ! grep -aqF 'virtio-blk: WARNING the partition table is not intact (primary GPT damaged, using the backup)' "$OUT/$name.log" ||
+            ! grep -aqF 'tfs-server: WARNING the disk is empty but read-only' "$OUT/$name.log" ||
+            ! grep -aqF 'warning: primary GPT damaged, using the backup; Toren only reads this disk' "$OUT/$name.log" ||
+            ! grep -aqE '^ +3  Toren TFS +Toren +67584 +30\.9 MiB  served \(read-only\)[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
+            ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+            verdict="FAIL (the backup GPT was not used read-only, or the disk changed)"
         fi
     fi
     if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then

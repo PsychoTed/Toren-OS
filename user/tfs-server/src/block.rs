@@ -67,6 +67,9 @@ impl BlockClient {
             .call(OPEN, &[], Some(shared.handle()), &mut reply)
             .map_err(|code| match code {
                 blockproto::ERR_BUSY => "the disk has another client",
+                blockproto::ERR_NO_VOLUME => {
+                    "no Toren partition to use (the driver's line above says why)"
+                }
                 _ => "the driver refused OPEN",
             })?;
         let (Some(blocks), Some(size), Some(flags), 16) = (
@@ -107,37 +110,7 @@ impl BlockClient {
         if self.failed {
             return Err(blockproto::ERR_IO);
         }
-        let mut buffer = [0u8; MAX_MESSAGE];
-        let len = blockproto::encode(&mut buffer, op, payload.len())
-            .map_err(|_| blockproto::ERR_MALFORMED)?;
-        buffer[HEADER_SIZE..len].copy_from_slice(payload);
-        let mut message = Message::new(&mut buffer).map_err(|_| blockproto::ERR_IO)?;
-        message.set_len(len).map_err(|_| blockproto::ERR_IO)?;
-        if let Some(cap) = cap {
-            message.push_cap(cap).map_err(|_| blockproto::ERR_IO)?;
-        }
-        let deadline = clock_get()
-            .ok()
-            .and_then(|now| now.checked_add(REQUEST_TIMEOUT_NS))
-            .map_or(Deadline::Never, Deadline::At);
-        let result = self
-            .endpoint
-            .call(&mut message, deadline)
-            .map_err(|_| blockproto::ERR_IO)
-            .and_then(|()| {
-                for handle in message.caps() {
-                    let _ = handle.close();
-                }
-                let packet = blockproto::decode(message.bytes()).map_err(|_| blockproto::ERR_IO)?;
-                match packet.op {
-                    OK if packet.payload.len() <= out.len() => {
-                        out[..packet.payload.len()].copy_from_slice(packet.payload);
-                        Ok(packet.payload.len())
-                    }
-                    FAILURE => Err(u32_at(packet.payload, 0).unwrap_or(blockproto::ERR_IO)),
-                    _ => Err(blockproto::ERR_IO),
-                }
-            });
+        let result = call(&self.endpoint, op, payload, cap, out);
         if result == Err(blockproto::ERR_IO) {
             // A device error, a dead driver or a timeout: never trust the disk again in this
             // run. TFS's last committed state stays on the disk.
@@ -154,6 +127,59 @@ impl BlockClient {
             .map(|_| ())
             .map_err(|code| io_error(code, block, count))
     }
+}
+
+/// One request to the driver: `op` with `payload` (and `cap`), the reply payload into `out`.
+/// `Err` is the driver's error code, or `ERR_IO` when the call itself failed.
+fn call(
+    endpoint: &Endpoint,
+    op: u32,
+    payload: &[u8],
+    cap: Option<Handle>,
+    out: &mut [u8],
+) -> Result<usize, u32> {
+    let mut buffer = [0u8; MAX_MESSAGE];
+    let len = blockproto::encode(&mut buffer, op, payload.len())
+        .map_err(|_| blockproto::ERR_MALFORMED)?;
+    buffer[HEADER_SIZE..len].copy_from_slice(payload);
+    let mut message = Message::new(&mut buffer).map_err(|_| blockproto::ERR_IO)?;
+    message.set_len(len).map_err(|_| blockproto::ERR_IO)?;
+    if let Some(cap) = cap {
+        message.push_cap(cap).map_err(|_| blockproto::ERR_IO)?;
+    }
+    let deadline = clock_get()
+        .ok()
+        .and_then(|now| now.checked_add(REQUEST_TIMEOUT_NS))
+        .map_or(Deadline::Never, Deadline::At);
+    endpoint
+        .call(&mut message, deadline)
+        .map_err(|_| blockproto::ERR_IO)
+        .and_then(|()| {
+            for handle in message.caps() {
+                let _ = handle.close();
+            }
+            let packet = blockproto::decode(message.bytes()).map_err(|_| blockproto::ERR_IO)?;
+            match packet.op {
+                OK if packet.payload.len() <= out.len() => {
+                    out[..packet.payload.len()].copy_from_slice(packet.payload);
+                    Ok(packet.payload.len())
+                }
+                FAILURE => Err(u32_at(packet.payload, 0).unwrap_or(blockproto::ERR_IO)),
+                _ => Err(blockproto::ERR_IO),
+            }
+        })
+}
+
+/// `DESCRIBE` (the disk and its partitions from the `from`th on) for `lsblk`: the driver's
+/// reply payload into `out`. Works whether or not the disk was opened.
+pub fn describe(endpoint: Handle, from: u32, out: &mut [u8]) -> Result<usize, u32> {
+    call(
+        &Endpoint(endpoint),
+        blockproto::DESCRIBE,
+        &from.to_le_bytes(),
+        None,
+        out,
+    )
 }
 
 fn io_error(code: u32, block: u64, count: u64) -> IoError {

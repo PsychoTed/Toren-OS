@@ -20,6 +20,9 @@ pub const WRITE: u32 = 3;
 pub const MKDIR: u32 = 4;
 /// Path of a file or an empty directory. Reply: empty.
 pub const REMOVE: u32 = 5;
+/// `u32 from`: the disk behind the server and its partitions, for `lsblk`. Reply: the disk
+/// driver's `DESCRIBE` reply, unchanged (`../block-protocol.rs`). `ERR_NO_DISK` without a disk.
+pub const DISKS: u32 = 6;
 /// Reply only: `u32` error code (`ERR_*`).
 pub const FAILURE: u32 = 0xffff_ffff;
 
@@ -37,6 +40,9 @@ pub const ERR_NOT_EMPTY: u32 = 6;
 pub const ERR_NO_SPACE: u32 = 7;
 pub const ERR_INVALID_NAME: u32 = 8;
 pub const ERR_INTERNAL: u32 = 9;
+pub const ERR_NO_DISK: u32 = 10;
+/// The disk driver did not answer (`DISKS`).
+pub const ERR_DISK: u32 = 11;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -49,6 +55,8 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_NOT_EMPTY => "directory not empty",
         ERR_NO_SPACE => "no space left",
         ERR_INVALID_NAME => "invalid name",
+        ERR_NO_DISK => "no disk",
+        ERR_DISK => "the disk driver did not answer",
         _ => "internal error",
     }
 }
