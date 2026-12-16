@@ -136,7 +136,9 @@ mod target {
     enum Fail {
         /// The service answered with this code.
         Code(u32),
-        /// No answer (no service, or a malformed reply).
+        /// The session supplied no file-service capability.
+        MissingService,
+        /// No answer or a malformed reply.
         Ipc,
         Usage,
         PathTooLong,
@@ -173,7 +175,7 @@ mod target {
         let (cmd, rest) = args.split_once(' ').unwrap_or((args, ""));
         let rest = rest.trim();
         let result = match ep {
-            None => Err(Fail::Ipc),
+            None => Err(Fail::MissingService),
             Some(ep) => command(ep, cmd, rest, &mut out),
         };
         let code = match result {
@@ -181,6 +183,7 @@ mod target {
             Err(fail) => {
                 let why = match fail {
                     Fail::Code(c) => error_text(c),
+                    Fail::MissingService => "file service missing",
                     Fail::Ipc => "the file service does not answer",
                     Fail::Usage => {
                         "usage: ls [--json] [path] | cat <path> | write <path> <text> | mkdir <path> | rm <path> | lsblk"

@@ -24,6 +24,9 @@ mod rect;
 #[cfg(any(target_os = "none", test))]
 mod launcher;
 
+#[cfg(target_os = "none")]
+mod launch_worker;
+
 #[cfg(any(target_os = "none", test))]
 mod buffers;
 
@@ -50,11 +53,12 @@ mod title;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::connections::{
-        ConnectionStatus, INPUT_READY, SessionError, endpoint_bit, finish_disconnect, finish_reply,
-        receive_error, serve_connections,
+        ConnectionStatus, INPUT_READY, LAUNCH_READY, SessionError, endpoint_bit, finish_disconnect,
+        finish_reply, receive_error, serve_connections,
     };
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
+    use super::launch_worker::Worker;
     use super::launcher::{APPS, Menu};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
     use super::placement::{Action, HEIGHT, Placement, Point, TASK, TITLE, WIDTH};
@@ -170,12 +174,6 @@ mod target {
             visible: [WindowView::Normal; 8],
             managed,
         };
-        if let Some(managed) = pixels.managed.as_ref()
-            && managed.menu.is_some()
-        {
-            pixels.repaint_managed(Menu::button_rect(managed.layout.panel_y()))?;
-            let _ = debug_write("gui-launcher: ready\n");
-        }
         serve(connections, input, launcher, &mut pixels)
     }
 
@@ -248,6 +246,24 @@ mod target {
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
+        let mut worker =
+            launcher.and_then(|endpoint| match Worker::start(endpoint, notification) {
+                Ok(worker) => Some(worker),
+                Err(_) => {
+                    let _ = endpoint.0.close();
+                    if let Some(managed) = pixels.managed.as_mut() {
+                        managed.menu = None;
+                    }
+                    let _ = debug_write("gui-launcher: disabled (worker startup failed)\n");
+                    None
+                }
+            });
+        if let Some(managed) = pixels.managed.as_ref()
+            && managed.menu.is_some()
+        {
+            pixels.repaint_managed(Menu::button_rect(managed.layout.panel_y()))?;
+            let _ = debug_write("gui-launcher: ready\n");
+        }
         // SAFETY: The one server invocation owns this registry for the
         // lifetime of the process. Keep it off the four-page user stack.
         let compositor = &raw mut COMPOSITOR;
@@ -446,24 +462,42 @@ mod target {
                         {
                             pixels.repaint_managed(Menu::menu_rect(managed.layout.panel_y()))?;
                         }
-                        if let (Some(launcher), Some(index), true) =
-                            (launcher, launch_index, slots[0].is_none())
+                        if let (Some(worker), Some(index), true) =
+                            (worker.as_mut(), launch_index, slots[0].is_none())
                         {
-                            match open_app(launcher, index, notification) {
-                                Ok(connection) => {
-                                    pixels.visible[0] = WindowView::Normal;
-                                    slots[0] = Some(connection);
-                                    bits |= endpoint_bit(0)?;
-                                }
-                                Err(_) => {
-                                    let _ = debug_write("gui-launcher: app start unavailable\n");
-                                }
+                            // A pending launch already represents the same action.
+                            match worker.submit(index) {
+                                Ok(()) | Err(Error::WouldBlock) => {}
+                                Err(error) => return Err(error.into()),
                             }
                         }
                     }
                     // Carry work into the next pass even with no new kernel events.
                     if more {
                         notification.signal(INPUT_READY)?;
+                    }
+                }
+                if bits & LAUNCH_READY != 0
+                    && let Some(worker) = worker.as_mut()
+                {
+                    let result = worker.complete();
+                    #[cfg(feature = "test-trace")]
+                    if trusted.get() {
+                        let _ = debug_write("gui-launcher: completion discarded in SAK\n");
+                    }
+                    if !trusted.get() && slots[0].is_none() {
+                        let connection = result.and_then(|handle| {
+                            let connection = Connection::new(handle, 0).ok()?;
+                            connection.endpoint.bind(Some((notification, 1))).ok()?;
+                            Some(connection)
+                        });
+                        if let Some(connection) = connection {
+                            pixels.visible[0] = WindowView::Normal;
+                            slots[0] = Some(connection);
+                            bits |= 1;
+                        } else {
+                            let _ = debug_write("gui-launcher: app start unavailable\n");
+                        }
                     }
                 }
                 if !trusted.get() {
@@ -481,7 +515,7 @@ mod target {
                 Ok(if trusted.get() {
                     0
                 } else {
-                    bits & !INPUT_READY
+                    bits & !(INPUT_READY | LAUNCH_READY)
                 })
             },
             |connection, (compositor, pixels)| {
@@ -509,31 +543,6 @@ mod target {
         )?;
         let _ = debug_write("gui-control-server: peer closed\n");
         Ok(())
-    }
-
-    fn open_app(
-        launcher: Endpoint,
-        index: u32,
-        notification: Notification,
-    ) -> Result<Connection, Error> {
-        let mut storage = index.to_le_bytes();
-        let mut message = Message::new(&mut storage)?;
-        message.set_len(4)?;
-        launcher.call(
-            &mut message,
-            Deadline::At(clock_get()?.saturating_add(250_000_000)),
-        )?;
-        let mut caps = message.caps().map(OwnedHandle::from_received);
-        let handle = caps.next().ok_or(Error::InvalidArgument)?;
-        if !message.bytes().is_empty() || caps.next().is_some() {
-            for _ in caps {}
-            return Err(Error::InvalidArgument);
-        }
-        let connection = Connection::new(handle, 0)?;
-        connection
-            .endpoint
-            .bind(Some((notification, endpoint_bit(0)?)))?;
-        Ok(connection)
     }
 
     impl Connection {

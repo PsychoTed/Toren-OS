@@ -7,6 +7,7 @@ publish = false
 
 [features]
 test-trace = []
+test-launcher-start-failure = ["test-trace"]
 test-budget = []
 
 [dependencies]
