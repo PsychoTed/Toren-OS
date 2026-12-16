@@ -51,6 +51,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso
           make iso
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-desktop-panel
           python3 user/check-gui-control.py build/toren-x86_64.iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-close
           { echo 'default_entry: 3'; cat limine.conf; } > build/limine-gui.conf

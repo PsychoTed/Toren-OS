@@ -127,6 +127,80 @@ impl Display {
         Self::flush();
     }
 
+    #[cfg(target_os = "none")]
+    pub fn fill_band(&self, y: usize, height: usize, rgb: [u8; 3]) -> Result<(), Error> {
+        let end = y.checked_add(height).ok_or(Error::InvalidArgument)?;
+        if end > self.output.height as usize {
+            return Err(Error::InvalidArgument);
+        }
+        let color = self.encode_rgb(rgb);
+        for row in y..end {
+            for x in 0..self.output.width as usize {
+                let address = ADDRESS + row * self.pitch + x * self.bytes_per_pixel;
+                for (offset, &byte) in color[..self.bytes_per_pixel].iter().enumerate() {
+                    // SAFETY: The band is within the checked framebuffer extent.
+                    unsafe {
+                        core::ptr::without_provenance_mut::<u8>(address + offset)
+                            .write_volatile(byte)
+                    };
+                }
+            }
+        }
+        Self::flush();
+        Ok(())
+    }
+
+    #[cfg(target_os = "none")]
+    pub fn present_panel_label(
+        &self,
+        y: usize,
+        label: &str,
+        background: [u8; 3],
+        foreground: [u8; 3],
+        scratch: &mut [u8; BYTES],
+    ) -> Result<(), Error> {
+        use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
+
+        const HEIGHT: usize = 16;
+        let x = (self.output.width as usize)
+            .checked_sub(ROW / 4)
+            .ok_or(Error::InvalidArgument)?;
+        if y.checked_add(HEIGHT)
+            .is_none_or(|end| end > self.output.height as usize)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let [red, green, blue] = background;
+        let bg = [blue, green, red, 0];
+        let pixels = &mut scratch[..HEIGHT * ROW];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            *pixel = bg;
+        }
+        let mut left = 4;
+        for ch in label.chars() {
+            let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
+                .ok_or(Error::InvalidArgument)?;
+            if left + glyph.width() > ROW / 4 {
+                return Err(Error::InvalidArgument);
+            }
+            for (dy, scanline) in glyph.rows().take(HEIGHT).enumerate() {
+                for (dx, &alpha) in scanline.iter().enumerate() {
+                    let offset = dy * ROW + (left + dx) * 4;
+                    for (channel, &front) in foreground.iter().rev().enumerate() {
+                        pixels[offset + channel] = ((u16::from(bg[channel])
+                            * u16::from(255 - alpha)
+                            + u16::from(front) * u16::from(alpha)
+                            + 127)
+                            / 255) as u8;
+                    }
+                }
+            }
+            left += glyph.width();
+        }
+        self.write_rows(x, y, pixels);
+        Ok(())
+    }
+
     fn encode_rgb(&self, rgb: [u8; 3]) -> [u8; 4] {
         let mut encoded = 0u32;
         for (value, (shift, bits)) in rgb.into_iter().zip(self.channels) {
