@@ -363,7 +363,8 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     if launch:
         pixels_are([(17, 17, background), (225, 17, background), (73, -23, focused_title)])
         inject_key(monitor, "meta_l")
-        pixels_are([(73, -47, focused_title), (17, 17, background)])
+        pixels_are([(73, -47, focused_title), (73, -26, background),
+                    (73, -23, focused_title), (17, 17, background)])
         inject_key(monitor, "ret")
 
     height = pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
