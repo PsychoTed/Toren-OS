@@ -4,7 +4,7 @@ const SECOND: u64 = 1_000_000_000;
 
 fn clock_label(seconds: Option<u64>) -> [u8; 12] {
     let Some(seconds) = seconds.filter(|&seconds| seconds < 86_400) else {
-        return *b"--:--:-- UTC";
+        return *b"--:--:-- RTC";
     };
     fn digits(value: u64) -> [u8; 2] {
         [b'0' + (value / 10) as u8, b'0' + (value % 10) as u8]
@@ -12,7 +12,7 @@ fn clock_label(seconds: Option<u64>) -> [u8; 12] {
     let [h1, h2] = digits(seconds / 3600);
     let [m1, m2] = digits((seconds / 60) % 60);
     let [s1, s2] = digits(seconds % 60);
-    [h1, h2, b':', m1, m2, b':', s1, s2, b' ', b'U', b'T', b'C']
+    [h1, h2, b':', m1, m2, b':', s1, s2, b' ', b'R', b'T', b'C']
 }
 
 fn next_tick(now: u64) -> u64 {
@@ -86,11 +86,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_formats_utc_and_advances_on_monotonic_second_boundaries() {
-        assert_eq!(&clock_label(Some(0)), b"00:00:00 UTC");
-        assert_eq!(&clock_label(Some(3723)), b"01:02:03 UTC");
-        assert_eq!(&clock_label(Some(86_400)), b"--:--:-- UTC");
-        assert_eq!(&clock_label(None), b"--:--:-- UTC");
+    fn clock_formats_rtc_and_advances_on_monotonic_second_boundaries() {
+        assert_eq!(&clock_label(Some(0)), b"00:00:00 RTC");
+        assert_eq!(&clock_label(Some(3723)), b"01:02:03 RTC");
+        assert_eq!(&clock_label(Some(86_400)), b"--:--:-- RTC");
+        assert_eq!(&clock_label(None), b"--:--:-- RTC");
         assert_eq!(next_tick(SECOND - 1), SECOND);
         assert_eq!(next_tick(SECOND), 2 * SECOND);
         assert_eq!(next_tick(u64::MAX - 2), u64::MAX - 1);
