@@ -355,6 +355,7 @@ pub(crate) fn start_pci_service(
     };
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
+        crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::StartFailed);
     }
     result
 }
@@ -374,6 +375,7 @@ pub(crate) fn start_pci_keyboard(
     ]);
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
+        crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::StartFailed);
     }
     result
 }

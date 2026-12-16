@@ -128,6 +128,27 @@ pub struct Function {
     returning_usb_ports: bool,
     root: Option<u32>,
     owner: u64,
+    /// The last driver start result, for `hwinfo`.
+    note: Option<DriverNote>,
+}
+
+/// What happened when the kernel last tried to start a driver on a
+/// function. `hwinfo` shows it next to the live state, so a hardware
+/// report says why a controller has no running driver.
+#[derive(Clone, Copy, Debug)]
+pub enum DriverNote {
+    /// The kernel refused the assignment.
+    Denied(ClaimError),
+    /// Assigned, but the driver program did not start.
+    StartFailed,
+    /// Started (the driver may have ended since).
+    Started,
+    /// A storage driver that serves its disk to the file service.
+    Serving,
+    /// A storage driver that found no disk and ended.
+    NoDisk,
+    /// A storage driver that neither served nor reported "no disk" in time.
+    NotReady,
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
@@ -404,6 +425,7 @@ fn scan_with<R: FnMut(u8, u8, usize) -> u32>(
                     quarantine: None,
                     assigned: false,
                     returning_usb_ports: false,
+                    note: None,
                     root: None,
                     owner: 0,
                 });
@@ -2199,7 +2221,7 @@ impl Quarantine {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum ClaimError {
     NotFound,
     Busy,
@@ -2235,8 +2257,30 @@ pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
     TryArc::new(device).map_err(|_| ClaimError::NoMemory)
 }
 
+/// Record a driver start result for `hwinfo`.
+pub fn note_driver(address: (u16, u8, u8, u8), note: DriverNote) {
+    if let Some(f) = FUNCTIONS.lock().iter_mut()
+        .find(|f| (f.segment, f.bus, f.device, f.function) == address)
+    {
+        f.note = Some(note);
+    }
+}
+
 /// Mint a supervisor-owned root. Drivers only receive a derived grant.
 pub fn assign(
+    address: (u16, u8, u8, u8),
+) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
+    let result = assign_root(address);
+    match &result {
+        // A second request for a function in use says nothing about its driver.
+        Err(ClaimError::Busy) => {}
+        Err(error) => note_driver(address, DriverNote::Denied(*error)),
+        Ok(_) => note_driver(address, DriverNote::Started),
+    }
+    result
+}
+
+fn assign_root(
     address: (u16, u8, u8, u8),
 ) -> Result<(TryArc<Device>, &'static Table, u32), ClaimError> {
     let device = claim(address)?;
@@ -3003,6 +3047,48 @@ pub fn list() {
                 (None, Err(())) => " invalid PCI capability list",
             }
         );
+    }
+}
+
+/// `hwinfo`: the storage, USB and display functions, one line each, with
+/// the driver's state. Other functions are only counted.
+#[inline(never)]
+pub fn hwinfo() {
+    let functions = FUNCTIONS.lock();
+    crate::println!("PCI       {} functions{}", functions.len(),
+        if SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire) { "" } else { " (scan incomplete)" });
+    for f in functions.iter() {
+        let kind = match f.class >> 8 {
+            0x0101 => "IDE",
+            0x0104 => "RAID",
+            0x0106 => "SATA",
+            0x0108 => "NVMe",
+            0x0c03 => match f.class & 0xff {
+                0x30 => "USB xHCI",
+                0x20 => "USB EHCI",
+                0x10 => "USB OHCI",
+                0x00 => "USB UHCI",
+                _ => "USB",
+            },
+            c if c >> 8 == 0x01 => "storage",
+            c if c >> 8 == 0x03 => "display",
+            _ => continue,
+        };
+        crate::print!("  {:02x}:{:02x}.{} {:04x}:{:04x} {:<8} ",
+            f.bus, f.device, f.function, f.vendor, f.product, kind);
+        match (f.quarantine, f.root, f.note) {
+            (Some(q), _, _) => crate::println!("{}", q.label().trim_start()),
+            (None, Some(_), Some(DriverNote::Serving)) => crate::println!("driver serves disk (pid {})", f.owner),
+            (None, Some(_), _) => crate::println!("driver running (pid {})", f.owner),
+            (None, None, Some(DriverNote::Denied(e))) => crate::println!("driver denied: {e:?}"),
+            (None, None, Some(DriverNote::StartFailed)) => crate::println!("driver failed to start"),
+            (None, None, Some(DriverNote::NoDisk)) => crate::println!("driver ended: no disk"),
+            (None, None, Some(DriverNote::NotReady)) => crate::println!("driver ended: not ready"),
+            (None, None, Some(DriverNote::Started | DriverNote::Serving)) => crate::println!("driver ended"),
+            (None, None, None) if driver_class(f).is_some() => crate::println!("driver not started"),
+            (None, None, None) if f.class >> 16 == 0x03 => crate::println!("no driver (firmware framebuffer)"),
+            (None, None, None) => crate::println!("no driver"),
+        }
     }
 }
 

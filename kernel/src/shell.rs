@@ -6,7 +6,7 @@
 use crate::arch::{self, Key, Keymap};
 use crate::console::{CONSOLE, Color};
 use crate::i18n::{self, Lang, Msg, t};
-use crate::{OS_NAME, OS_VERSION, cprint, fs, limine, print, println};
+use crate::{OS_COMMIT, OS_NAME, OS_VERSION, cprint, fs, limine, print, println};
 
 const LINE_MAX: usize = 200;
 const HISTORY: usize = 16;
@@ -58,6 +58,8 @@ static COMMANDS: &[Command] = &[
     Command { names: &["ps", "tasklist"], usage: Usage::None, help: Msg::HelpPs, run: cmd_ps, json: Some(json_ps) },
     Command { names: &["run", "start"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpRun, run: cmd_run, json: Some(json_run) },
     Command { names: &["pair"], usage: Usage::Arg(Msg::ArgPair), help: Msg::HelpPair, run: cmd_pair, json: None },
+    #[cfg(target_arch = "x86_64")]
+    Command { names: &["hwinfo"], usage: Usage::None, help: Msg::HelpHwinfo, run: cmd_hwinfo, json: None },
     #[cfg(target_arch = "x86_64")]
     Command { names: &["driver"], usage: Usage::Lit("<segment:bus:device.function> <module> | revoke <segment:bus:device.function>"), help: Msg::HelpDriver, run: cmd_driver, json: None },
     Command { names: &["display"], usage: Usage::Arg(Msg::ArgProgram), help: Msg::HelpDisplay, run: cmd_display, json: None },
@@ -477,7 +479,7 @@ fn cmd_ver(args: &str) {
         return;
     }
     cprint!(Color::Bright, "{} {} {}", OS_NAME, t(Msg::Version), OS_VERSION);
-    println!("  [{}]", arch::NAME);
+    println!(" ({})  [{}]", OS_COMMIT, arch::NAME);
     if let Some((name, version)) = limine::bootloader() {
         println!("{} {} {}", t(Msg::Bootloader), name, version);
     }
@@ -857,6 +859,7 @@ fn cmd_security(_: &str) {
     let acpi = crate::acpi::info();
     let iommu = acpi.has_table(b"DMAR") || acpi.has_table(b"IVRS");
     status_line(t(Msg::SecIommu), iommu, if iommu { t(Msg::SecIommuFound) } else { t(Msg::SecIommuNone) });
+    status_line(t(Msg::SecTier), false, t(security_tier()));
     match sec.mem_encryption {
         Some(name) => {
             detail = alloc::format!("{}: {}", name, t(Msg::SecMemEncSupported));
@@ -872,6 +875,59 @@ fn cmd_security(_: &str) {
         });
         println!("{}: {} {}", t(Msg::DmaOrphan), pages, t(Msg::DmaOrphanPages));
     }
+}
+
+/// The security tier and its reason (ADR-0026). Full needs enforced IOMMU
+/// isolation, TPM 2.0 and Secure Boot; Toren enforces none of them yet, so
+/// every machine is Basic for now and only the reason differs.
+fn security_tier() -> Msg {
+    let acpi = crate::acpi::info();
+    if acpi.has_table(b"DMAR") || acpi.has_table(b"IVRS") { Msg::SecTierNotEnforced } else { Msg::SecTierNoIommu }
+}
+
+/// `hwinfo`: what docs/HARDWARE.md asks for, on one screen, so a hardware
+/// report is one photo. The labels are a report format, like `--json` keys:
+/// English in every locale, so reports read the same.
+#[cfg(target_arch = "x86_64")]
+fn cmd_hwinfo(_: &str) {
+    let (loader, loader_version) = limine::bootloader().unwrap_or(("?", ""));
+    println!("{} {} (commit {})  {}  {} {}", OS_NAME, OS_VERSION, OS_COMMIT, arch::NAME, loader, loader_version);
+    let mut buf = [0u8; 48];
+    println!("CPU       {}", arch::cpu_model(&mut buf));
+    let mut vendor = [0u8; 12];
+    let (vendor, family, model, stepping) = arch::cpu_signature(&mut vendor);
+    println!("          {} family {:#x} model {:#x} stepping {}, {}/{} cores", vendor, family, model,
+        stepping, arch::smp::online_count(), crate::acpi::info().cpus);
+    let st = crate::mm::stats();
+    println!("RAM       {} MiB usable, {} MiB free", st.phys_total >> 20, st.phys_free >> 20);
+    let firmware = match limine::firmware() {
+        Some(limine::Firmware::Uefi64) => "UEFI 64-bit",
+        Some(limine::Firmware::Uefi32) => "UEFI 32-bit",
+        Some(limine::Firmware::Bios) => "BIOS/CSM",
+        _ => "unknown",
+    };
+    // Toren cannot read the SecureBoot variable (no UEFI runtime services).
+    // The ISO's Limine is unsigned: with Secure Boot on, firmware with only
+    // the default keys refuses to start it.
+    println!("Firmware  {}, Secure Boot {}", firmware,
+        if firmware.starts_with("UEFI") { "not read (unsigned ISO: off or own keys)" } else { "n/a" });
+    let sec = arch::security();
+    let on = |p: arch::Protection| if matches!(p, arch::Protection::On) { "+" } else { "-" };
+    let audit_ok = arch::paging::audit().ok();
+    println!("Security  {}; NX{} WP{} SMEP{} SMAP{} UMIP{} RDRAND{} W^X {}", t(security_tier()),
+        on(sec.nx), on(sec.kernel_wp), on(sec.smep), on(sec.smap), on(sec.umip),
+        if sec.hw_random { "+" } else { "-" }, if audit_ok { "ok" } else { "VIOLATED" });
+    let acpi = crate::acpi::info();
+    let iommu = if acpi.has_table(b"DMAR") { "DMAR" } else if acpi.has_table(b"IVRS") { "IVRS" } else { "none" };
+    println!("ACPI      {} tables, IOMMU table: {}", acpi.table_count, iommu);
+    crate::arch::pci::hwinfo();
+    let screen = CONSOLE.lock().resolution();
+    match screen {
+        Some((w, h)) => println!("Screen    {}x{}", w, h),
+        None => println!("Screen    none"),
+    }
+    println!("Disks");
+    file_command("lsblk", "--short");
 }
 
 fn cmd_acpi(_: &str) {

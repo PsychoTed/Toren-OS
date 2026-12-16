@@ -497,6 +497,30 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (the backup GPT was not used read-only, or the disk changed)"
         fi
     fi
+    # `hwinfo`: the hardware report docs/HARDWARE.md asks for.
+    if [[ "$name" = tfs-disk-ahci && "$verdict" = OK ]]; then
+        if ! grep -aqE '^Toren OS [0-9.]+ \(commit [0-9a-f]{12}\)  x86_64  Limine ' "$OUT/$name.log" ||
+            ! grep -aqE '^CPU       [^ ]' "$OUT/$name.log" ||
+            ! grep -aqE '^          [A-Za-z]{12} family 0x[0-9a-f]+ model 0x[0-9a-f]+ stepping [0-9]+, 2/2 cores' "$OUT/$name.log" ||
+            ! grep -aqE '^RAM       [1-9][0-9]* MiB usable, [1-9][0-9]* MiB free' "$OUT/$name.log" ||
+            ! grep -aqF 'Firmware  UEFI 64-bit, Secure Boot not read (unsigned ISO: off or own keys)' "$OUT/$name.log" ||
+            ! grep -aqE '^Security  Basic: no IOMMU; NX\+ WP\+ .* W\^X ok' "$OUT/$name.log" ||
+            ! grep -aqE '^ACPI      [1-9][0-9]* tables, IOMMU table: none' "$OUT/$name.log" ||
+            ! grep -aqE '^PCI       [1-9][0-9]* functions[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^  00:1f\.2 8086:2922 SATA     driver serves disk \(pid [0-9]+\)' "$OUT/$name.log" ||
+            ! grep -aqE '^  00:01\.0 1234:1111 display  no driver \(firmware framebuffer\)' "$OUT/$name.log" ||
+            ! grep -aqE '^disk 0: ahci, model QEMU HARDDISK' "$OUT/$name.log" ||
+            ! grep -aqE '^  1 partition\(s\), one served' "$OUT/$name.log"; then
+            verdict="FAIL (hwinfo report lines missing)"
+        fi
+    fi
+    if [[ "$name" = tfs-disk-gpt-backup && "$verdict" = OK ]]; then
+        if ! grep -aqF 'Firmware  BIOS/CSM, Secure Boot n/a' "$OUT/$name.log" ||
+            ! grep -aqE '^  [0-9a-f]{2}:[0-9a-f]{2}\.0 1af4:1042 storage  driver serves disk \(pid [0-9]+\)' "$OUT/$name.log" ||
+            ! grep -aqE '^  00:1f\.2 8086:2922 SATA     driver not started' "$OUT/$name.log"; then
+            verdict="FAIL (hwinfo report lines missing)"
+        fi
+    fi
     if [[ "$name" = usb-keyboard-shell && "$verdict" = OK ]]; then
         if [[ "$input_rc" != 0 ]] ||
             ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||

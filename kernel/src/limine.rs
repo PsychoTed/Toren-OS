@@ -317,6 +317,27 @@ pub static CMDLINE: Request<CmdlineResponse> =
 #[unsafe(link_section = ".limine_requests")]
 pub static MODULES: Request<ModuleResponse> = Request::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee], 0);
 
+/// BIOS or UEFI: `hwinfo` shows it in hardware reports.
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static FIRMWARE_TYPE: Request<FirmwareTypeResponse> =
+    Request::new([0x8c2f75d90bef28a8, 0x7045a4688eac00c3], 0);
+
+#[repr(C)]
+pub struct FirmwareTypeResponse {
+    pub revision: u64,
+    pub firmware_type: u64,
+}
+
+/// The firmware Limine was started from.
+#[derive(Clone, Copy)]
+pub enum Firmware {
+    Bios,
+    Uefi32,
+    Uefi64,
+    Other,
+}
+
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static END: Marker<2> = Marker([0xadc0e0531bb10d03, 0x9572709f31764c62]);
@@ -329,6 +350,7 @@ struct Kept {
     memmap: alloc::vec::Vec<MemmapEntry>,
     executable: Option<(u64, u64)>,
     modules: alloc::vec::Vec<Module>,
+    firmware: Option<Firmware>,
 }
 
 /// A boot module: a file Limine loaded next to the kernel. Its bytes stay
@@ -385,6 +407,12 @@ pub fn keep_and_release() -> &'static [MemmapEntry] {
         memmap: MEMMAP.response().map(|m| crate::mm::allocator_boot_map(m).collect()).unwrap_or_default(),
         executable: EXECUTABLE_ADDRESS.response().map(|e| (e.physical_base, e.virtual_base)),
         modules: copy_modules(),
+        firmware: FIRMWARE_TYPE.response().map(|f| match f.firmware_type {
+            0 => Firmware::Bios,
+            1 => Firmware::Uefi32,
+            2 => Firmware::Uefi64,
+            _ => Firmware::Other,
+        }),
     });
     KEPT.store(alloc::boxed::Box::leak(k), Ordering::Release);
     RECLAIMED.store(true, Ordering::Release);
@@ -411,6 +439,11 @@ pub fn bootloader() -> Option<(&'static str, &'static str)> {
 /// (fysisk, virtuell) startadress för kärnan.
 pub fn executable_address() -> Option<(u64, u64)> {
     kept()?.executable
+}
+
+/// The firmware type, if the bootloader reported it.
+pub fn firmware() -> Option<Firmware> {
+    kept()?.firmware
 }
 
 /// The boot modules (empty before the bootloader memory is reclaimed).
