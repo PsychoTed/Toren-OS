@@ -99,6 +99,12 @@ fn hex_dump(port: u64, label: &str, bytes: &[u8]) {
     }
 }
 
+#[derive(Default)]
+struct ReportInputs {
+    keyboard: Option<(InterruptIn, report::KeyboardLayout)>,
+    mouse: Option<(InterruptIn, report::MouseLayout)>,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct RetiringTransfers {
     pub(super) ep0: u64,
@@ -161,7 +167,7 @@ pub(super) struct ActiveSlot {
     /// The newest mouse report and its wheel byte (0 without one).
     mouse_report: Option<(hid::MouseReport, i8)>,
     /// Set for a report-protocol keyboard (no boot interface).
-    keyboard_layout: Option<report::KeyboardLayout>,
+    report_layouts: [report::Layouts; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -335,7 +341,8 @@ impl Endpoint0 {
             interrupt: [None; 2],
         };
         let mut receivers = [None, None];
-        let mut layout = None;
+        // Report-protocol layouts per receiver (default = boot protocol).
+        let mut layouts = [report::Layouts::default(); 2];
         let mut address_failed = false;
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
@@ -496,7 +503,7 @@ impl Endpoint0 {
                 }
             }
             let mut keyboard = config.keyboard;
-            let mouse = config.mouse;
+            let mut mouse = config.mouse;
             let mut configured = false;
             if keyboard.is_none()
                 && config
@@ -506,7 +513,7 @@ impl Endpoint0 {
                     .any(|r| mouse.is_none_or(|m| m.interface != r.endpoint.interface))
             {
                 configured = true;
-                if let Some((ep, found)) = self.report_keyboard(
+                let found = self.report_inputs(
                     io,
                     rings,
                     ports,
@@ -515,9 +522,22 @@ impl Endpoint0 {
                     &config,
                     &mut configuration_bytes,
                     actual,
-                )? {
+                )?;
+                if let Some((ep, layout)) = found.keyboard {
                     keyboard = Some(ep);
-                    layout = Some(found);
+                    layouts[0].keyboard = Some(layout);
+                }
+                if let Some((ep, layout)) = found.mouse
+                    && mouse.is_none()
+                {
+                    if keyboard.is_some_and(|k| k.address == ep.address) {
+                        // Same endpoint: the mouse reports arrive on the
+                        // keyboard's ring, told apart by report ID.
+                        layouts[0].mouse = Some(layout);
+                    } else if keyboard.is_none_or(|k| k.interface != ep.interface) {
+                        mouse = Some(ep);
+                        layouts[1].mouse = Some(layout);
+                    }
                 }
             }
             if keyboard.is_none() && mouse.is_none() {
@@ -582,7 +602,7 @@ impl Endpoint0 {
                 if state != 1 {
                     return Err("interrupt IN endpoint not running");
                 }
-                if index == 0 && layout.is_some() {
+                if layouts[index] != report::Layouts::default() {
                     // Report protocol: no SET_PROTOCOL, only SET_IDLE(0).
                     let idle = self
                         .control(
@@ -595,7 +615,8 @@ impl Endpoint0 {
                         )?
                         .is_some();
                     report(format_args!(
-                        "xhci-driver: root port {port} keyboard report protocol DCI={dci} SET_IDLE(0) {}\n",
+                        "xhci-driver: root port {port} {kind} report protocol DCI={dci} mouse_reports={} SET_IDLE(0) {}\n",
+                        layouts[index].mouse.is_some(),
                         if idle {
                             "accepted"
                         } else {
@@ -719,7 +740,7 @@ impl Endpoint0 {
             disable_timeouts: 0,
             keyboard_report: None,
             mouse_report: None,
-            keyboard_layout: layout,
+            report_layouts: layouts,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Configured::Active(active));
@@ -738,15 +759,15 @@ impl Endpoint0 {
         })
     }
 
-    /// No boot keyboard: look for a keyboard input report in the HID
-    /// report descriptors (report protocol, the default after
-    /// SET_CONFIGURATION). Interface requests need the Configured state
-    /// (USB 2.0, 9.4), so this configures the device first; the xHC learns
-    /// the interrupt endpoint afterwards, as for SET_INTERFACE. Out of line
-    /// so the boot-protocol path keeps its stack depth (16 KiB user stack).
+    /// No boot keyboard: look for keyboard and relative-mouse input
+    /// reports in the HID report descriptors (report protocol, the default
+    /// after SET_CONFIGURATION). Interface requests need the Configured
+    /// state (USB 2.0, 9.4), so this configures the device first; the xHC
+    /// learns the interrupt endpoints afterwards, as for SET_INTERFACE. Out
+    /// of line so the boot-protocol path keeps its stack depth.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn report_keyboard(
+    fn report_inputs(
         &self,
         io: &EventRegisters<'_>,
         rings: &mut Rings,
@@ -756,7 +777,7 @@ impl Endpoint0 {
         config: &Configuration,
         buffer: &mut [u8; MAX_CONFIG_SIZE],
         config_length: usize,
-    ) -> Result<Option<(InterruptIn, report::KeyboardLayout)>, &'static str> {
+    ) -> Result<ReportInputs, &'static str> {
         self.control(
             io,
             rings,
@@ -769,7 +790,11 @@ impl Endpoint0 {
         // Diagnostics for the next unknown device; the buffer is then
         // reused for the report descriptors.
         hex_dump(port, "configuration", &buffer[..config_length]);
+        let mut found = ReportInputs::default();
         for candidate in config.reports.iter().flatten() {
+            if found.keyboard.is_some() && found.mouse.is_some() {
+                break;
+            }
             let ep = candidate.endpoint;
             if config.mouse.is_some_and(|m| m.interface == ep.interface) {
                 continue;
@@ -791,33 +816,52 @@ impl Endpoint0 {
                 continue;
             };
             let bytes = &buffer[..actual];
-            match report::keyboard_layout(bytes) {
-                Some(found) if found.bytes <= ep.max_packet => {
-                    report(format_args!(
-                        "xhci-driver: root port {port} report keyboard interface={} endpoint={:#04x} max_packet={} report_id={:?} modifiers_bit={:?} keys_bit={} keys={} bytes={} descriptor={}/{}\n",
-                        ep.interface,
-                        ep.address,
-                        ep.max_packet,
-                        found.id,
-                        found.modifiers,
-                        found.keys,
-                        found.key_count,
-                        found.bytes,
-                        actual,
-                        candidate.report_length,
-                    ));
-                    return Ok(Some((ep, found)));
-                }
-                _ => {
-                    report(format_args!(
-                        "xhci-driver: root port {port} interface {} report descriptor ({actual}/{} bytes) has no usable keyboard input\n",
-                        ep.interface, candidate.report_length,
-                    ));
-                    hex_dump(port, "report descriptor", bytes);
-                }
+            let layouts = report::layouts(bytes).unwrap_or_default();
+            let keyboard = layouts
+                .keyboard
+                .filter(|k| k.bytes <= ep.max_packet && found.keyboard.is_none());
+            let mouse = layouts
+                .mouse
+                .filter(|m| m.bytes <= ep.max_packet && found.mouse.is_none());
+            if let Some(found_keyboard) = keyboard {
+                report(format_args!(
+                    "xhci-driver: root port {port} report keyboard interface={} endpoint={:#04x} max_packet={} report_id={:?} modifiers_bit={:?} keys_bit={} keys={} bytes={} descriptor={}/{}\n",
+                    ep.interface,
+                    ep.address,
+                    ep.max_packet,
+                    found_keyboard.id,
+                    found_keyboard.modifiers,
+                    found_keyboard.keys,
+                    found_keyboard.key_count,
+                    found_keyboard.bytes,
+                    actual,
+                    candidate.report_length,
+                ));
+                found.keyboard = Some((ep, found_keyboard));
+            }
+            if let Some(found_mouse) = mouse {
+                report(format_args!(
+                    "xhci-driver: root port {port} report mouse interface={} endpoint={:#04x} report_id={:?} buttons={:?} x={:?} y={:?} wheel={:?} bytes={}\n",
+                    ep.interface,
+                    ep.address,
+                    found_mouse.id,
+                    found_mouse.buttons,
+                    found_mouse.x,
+                    found_mouse.y,
+                    found_mouse.wheel,
+                    found_mouse.bytes,
+                ));
+                found.mouse = Some((ep, found_mouse));
+            }
+            if keyboard.is_none() && mouse.is_none() {
+                report(format_args!(
+                    "xhci-driver: root port {port} interface {} report descriptor ({actual}/{} bytes) has no usable keyboard or relative mouse input\n",
+                    ep.interface, candidate.report_length,
+                ));
+                hex_dump(port, "report descriptor", bytes);
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     fn drop_interrupt(
@@ -1197,22 +1241,28 @@ impl ActiveSlot {
             ));
         }
         let buffer = self.endpoint.offset + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
-        let input = match (index, length, self.keyboard_layout) {
-            (0, _, Some(layout)) => {
+        let layouts = self.report_layouts[index];
+        let input = match (index, length) {
+            _ if layouts != report::Layouts::default() => {
                 let mut bytes = [0; report::MAX_REPORT_BYTES];
                 let length = length.min(bytes.len());
                 for (word, chunk) in bytes[..length].chunks_mut(4).enumerate() {
                     let value = dma_read(buffer + word as u64 * 4).to_le_bytes();
                     chunk.copy_from_slice(&value[..chunk.len()]);
                 }
-                // Other report IDs (touchpad, media keys) are not keyboard input.
-                let report = layout.extract(&bytes[..length]);
-                if report.is_some() {
-                    self.keyboard_report = report;
+                let bytes = &bytes[..length];
+                // Reports of other IDs (digitizer, media keys) are ignored.
+                if let Some(report) = layouts.keyboard.and_then(|k| k.extract(bytes)) {
+                    self.keyboard_report = Some(report);
+                    Some(report.modifiers != 0 || report.keys != [0; 6])
+                } else if let Some((report, wheel)) = layouts.mouse.and_then(|m| m.extract(bytes)) {
+                    self.mouse_report = Some((report, wheel));
+                    Some(report.buttons != 0 || report.x != 0 || report.y != 0 || wheel != 0)
+                } else {
+                    None
                 }
-                report.map(|report| report.modifiers != 0 || report.keys != [0; 6])
             }
-            (0, 8, None) => {
+            (0, 8) => {
                 let first = dma_read(buffer).to_le_bytes();
                 let second = dma_read(buffer + 4).to_le_bytes();
                 let report = hid::keyboard_report([
@@ -1225,7 +1275,7 @@ impl ActiveSlot {
                 }
                 report.map(|report| report.modifiers != 0 || report.keys != [0; 6])
             }
-            (1, 3.., _) => {
+            (1, 3..) => {
                 let [buttons, x, y, wheel] = dma_read(buffer).to_le_bytes();
                 let report = hid::mouse_report([buttons, x, y]);
                 // Boot mice may append a wheel byte (as Linux usbmouse reads).
