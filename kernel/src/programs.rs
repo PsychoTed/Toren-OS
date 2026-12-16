@@ -408,6 +408,9 @@ fn launch_display(
     r
 }
 
+#[path = "session_launcher.rs"]
+pub(crate) mod session_launcher;
+
 /// At most this many clients in a `session`.
 pub const SESSION_MAX_CLIENTS: usize = 8;
 /// The compositor's capability names for its clients' endpoints.
@@ -421,6 +424,9 @@ const SESSION_RECONNECT_CAP: &str = "gui-reconnect";
 pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
     use crate::cap::{Endpoint, Table, rights};
     let Target::Module(module) = compositor else { return Err(StartError::NotModule) };
+    if managed && clients.is_empty() {
+        return session_launcher::start(module).map(|p| (p, Vec::new()));
+    }
     if clients.is_empty() || clients.len() > SESSION_MAX_CLIENTS {
         return Err(StartError::TooLong);
     }

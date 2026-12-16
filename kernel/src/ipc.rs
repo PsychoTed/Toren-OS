@@ -276,8 +276,12 @@ impl Pending {
 /// Give up a received call without answering: its caller gets
 /// `PEER_DEAD`.
 pub fn abort(pending: &Pending, token: u64) {
+    reject(pending, token, code::PEER_DEAD);
+}
+
+pub(crate) fn reject(pending: &Pending, token: u64, status: u64) {
     if let Some(c) = pending.take(token) {
-        fail(&c, code::PEER_DEAD);
+        fail(&c, status);
     }
 }
 

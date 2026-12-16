@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.22 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.23 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -435,6 +435,37 @@ capabilities). The kernel holds a send capability while it creates the two, so t
 sees `PEER_DEAD` before the client exists.
 
 Built-in programs (`hello`, `ticker`) are assembly in the kernel and get `rdi` = 0.
+
+### Session launcher (ABI 0.23)
+
+An empty managed session (`session --desktop <launcher-aware compositor>`)
+grants its compositor a private, non-transferable, SEND-only endpoint named
+`session-launcher`. The shipped compositor will use this interface when its
+launcher UI is implemented. Existing sessions with prestarted clients keep
+their existing startup and reconnect contract.
+
+Call the endpoint with exactly one little-endian `u32` app index, no
+capabilities, and a zero-byte reply buffer. Index 0 is the terminal
+(`tfs-client`). On success the reply has no bytes and one non-transferable
+RECEIVE capability for a fresh GUI endpoint. The terminal receives the SEND and
+GRANT side as `gui`, the normal file-service grant when available, and the
+session keyboard layout. The app list, executable, arguments and grants are
+owned by the supervisor. The caller cannot supply a path, arguments,
+environment or grants.
+
+Unknown indices or malformed requests give `INVALID_ARGUMENT`. The supervisor
+serializes requests, admits at most one start attempt per 250 ms, and permits
+one launched terminal at a time per session; a request above either limit gives
+`WOULD_BLOCK`. The interval also applies to failed start attempts. An absent
+module gives `NOT_SUPPORTED`. A missing supervisor closes the receive side
+(`PEER_DEAD`). If the caller disappears before receiving the new GUI capability,
+the supervisor drops its receive side and the terminal observes `PEER_DEAD`.
+Window focus remains under the compositor's existing user-action rule.
+
+This is a temporary kernel session service pending the user-space supervisor
+and its ADR-0027 app manifest. A compositor restart gets a fresh launcher
+endpoint. In this empty-session mode the previous terminal exits when it loses
+its GUI endpoint and can be launched again once it has stopped.
 
 ## Prepared for personalities (ADR-0017)
 

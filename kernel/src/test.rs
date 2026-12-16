@@ -83,6 +83,8 @@ const CASE_VIRTIO_BLK_DRIVER: u8 = 236;
 /// The AHCI driver's test on the q35 controller (tests/run.sh).
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_AHCI_DRIVER: u8 = 234;
+#[cfg(feature = "selftest")]
+const CASE_SESSION_LAUNCHER: u8 = 233;
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub static BOOT_START_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -122,6 +124,8 @@ pub fn set(value: &str) {
         "json" => CASE_JSON,
         "stress" => CASE_STRESS,
         "parked" => CASE_PARKED,
+        #[cfg(feature = "selftest")]
+        "session_launcher" => CASE_SESSION_LAUNCHER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -329,6 +333,12 @@ pub fn run() -> ! {
     if case == CASE_AHCI_DRIVER {
         let ok = arch::pci::test_ahci_driver();
         line(format_args!("ahci_driver {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(feature = "selftest")]
+    if case == CASE_SESSION_LAUNCHER {
+        let ok = crate::programs::session_launcher::test();
+        line(format_args!("session_launcher {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     let sec = arch::security();
