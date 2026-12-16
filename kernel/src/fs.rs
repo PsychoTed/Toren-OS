@@ -4,7 +4,8 @@
 //! (measured 2026-12-15) and a whole file system to ring 0. The boot module
 //! `tfs-server` owns the volume and serves it over an endpoint. The kernel
 //! only holds a send capability to that endpoint. If there is a virtio-blk
-//! disk, the kernel starts `virtio-blk-driver` on it and connects the two
+//! disk (else an AHCI controller with an ATA disk), the kernel starts
+//! `virtio-blk-driver` (`ahci-driver`) on it and connects the two
 //! with a second endpoint (`block`, docs/STORAGE_DRIVERS.md): the server then
 //! decides whether it may use the disk, and otherwise keeps the volume in RAM. The shell's file commands start the small `tfs-client`
 //! module with the command as its arguments and a send capability derived
@@ -31,6 +32,13 @@ const CAP: &str = "tfs";
 const BLOCK_CAP: &str = "block";
 /// The boot module that drives a virtio-blk disk.
 const DISK_DRIVER: &str = "virtio-blk-driver";
+/// The boot module that drives an AHCI (SATA) controller's first disk.
+const AHCI_DRIVER: &str = "ahci-driver";
+/// `ahci-driver` exits with this code when its controller has no ATA disk.
+const AHCI_NO_DISK: u32 = 4;
+/// How long an AHCI driver may take to bring up its ports (link detection
+/// and disk spin-up) before it serves.
+const AHCI_READY_MS: u64 = 15_000;
 /// How long a file command may take.
 const CLIENT_WAIT_MS: u64 = 10_000;
 /// How long `start` waits for the server to set up its pool (mount or
@@ -125,7 +133,10 @@ fn create() -> Result<Service, Error> {
 /// there is no disk or the driver did not start.
 #[cfg(target_arch = "x86_64")]
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
-    let address = crate::arch::pci::first_virtio_block()?;
+    crate::arch::pci::sata_mode_hints();
+    let Some(address) = crate::arch::pci::first_virtio_block() else {
+        return start_ahci();
+    };
     let Ok(driver) = module(DISK_DRIVER) else {
         crate::println!("Disk: {DISK_DRIVER} module missing, files stay in RAM");
         return None;
@@ -146,6 +157,53 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
             None
         }
     }
+}
+
+/// Start `ahci-driver` on each AHCI controller in turn until one finds an
+/// ATA disk and serves it. The driver only reads; `tfs-server` never formats
+/// a disk behind it (no `FLAG_AUTO_FORMAT`).
+#[cfg(target_arch = "x86_64")]
+fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
+    let (controllers, count) = crate::arch::pci::ahci_controllers::<4>();
+    if count == 0 {
+        return None;
+    }
+    let Ok(driver) = module(AHCI_DRIVER) else {
+        crate::println!("Disk: {AHCI_DRIVER} module missing, files stay in RAM");
+        return None;
+    };
+    for &address in &controllers[..count] {
+        let endpoint = Endpoint::create()?;
+        let holder = Table::with_owner(0).ok()?;
+        holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
+        let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
+        let (s, b, d, f) = address;
+        let process = match crate::programs::start_pci_service(driver, address, "serve", Some(serve)) {
+            Ok(process) => process,
+            Err(e) => {
+                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
+                continue;
+            }
+        };
+        // Serving means waiting on the endpoint; no disk means an exit.
+        let deadline = crate::sched::deadline_after_ms(AHCI_READY_MS);
+        while !endpoint.queue.lock().has_receiver() && process.status().is_none()
+            && crate::time::ticks() < deadline
+        {
+            crate::sched::sleep_ms(1);
+        }
+        match process.status() {
+            None if endpoint.queue.lock().has_receiver() => {
+                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
+                return Some((endpoint, holder));
+            }
+            Some(ExitStatus::Exited(AHCI_NO_DISK)) => {}
+            status => crate::println!(
+                "Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not ready: {status:?}"
+            ),
+        }
+    }
+    None
 }
 
 #[cfg(not(target_arch = "x86_64"))]

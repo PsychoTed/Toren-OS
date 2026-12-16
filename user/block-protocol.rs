@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The block service protocol (protocol 4, version 1), shared by the block drivers
-//! (`virtio-blk-driver`) and their one client (`tfs-server`). It mirrors TFS's `BlockDevice`:
+//! (`virtio-blk-driver`, `ahci-driver`) and their one client (`tfs-server`). It mirrors TFS's `BlockDevice`:
 //! 4 KiB blocks, and a write is durable only after a successful `FLUSH`.
 //! See docs/STORAGE_DRIVERS.md, "Block service".
 //!
@@ -38,6 +38,10 @@ pub const FAILURE: u32 = 0xffff_ffff;
 pub const FLAG_READ_ONLY: u32 = 1;
 pub const FLAG_FLUSH: u32 = 2;
 pub const FLAG_DISCARD: u32 = 4;
+/// The disk is a virtual test disk (virtio-blk): the file service may format it when it is
+/// blank or carries the scratch marker. Real disks (AHCI, NVMe) never set it and are formatted
+/// only by the installer, after the user has confirmed (docs/STORAGE_DRIVERS.md).
+pub const FLAG_AUTO_FORMAT: u32 = 8;
 
 pub const ERR_MALFORMED: u32 = 1;
 /// The range is outside the disk or the window.

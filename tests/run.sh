@@ -74,6 +74,7 @@ xhci-driver              uefi max     2 xhci_driver     selftest
 xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
 virtio-blk-driver        uefi max     2 virtio_blk_driver selftest
+ahci-driver              uefi max     2 ahci_driver     selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
 stress-bios              bios max     4 stress          selftest
@@ -124,6 +125,8 @@ release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
 tfs-disk                 uefi max     2 tfs_disk        release
 tfs-disk-foreign         uefi max     2 tfs_disk        release
+tfs-disk-ahci            uefi max     2 tfs_disk        release
+tfs-disk-ahci-blank      uefi max     2 tfs_disk        release
 release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
@@ -234,7 +237,37 @@ run_case() {
             -drive "if=none,id=virtio-test-disk,format=raw,file=$blk_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=virtio-test-disk,disable-legacy=on,disable-modern=off)
     fi
-    if [[ "$name" = tfs-disk* ]]; then
+    if [[ "$name" = ahci-driver ]]; then
+        # Two disks on q35's own AHCI controller (the boot CD is ATAPI on it):
+        # first a foreign one (MBR signature), which the driver must not
+        # write, then the scratch disk whose sector 0 holds the test marker.
+        local foreign="$OUT/$name-foreign.raw" scratch="$OUT/$name-disk.raw"
+        rm -f "$foreign" "$scratch"
+        truncate -s 1M "$foreign" "$scratch" || return 1
+        printf '\x55\xaa' | dd of="$foreign" bs=1 seek=510 conv=notrunc status=none || return 1
+        printf 'TOREN-AHCI-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
+        sha256sum "$foreign" > "$OUT/$name-foreign.sha256"
+        devices=(-drive "if=none,id=ahci-foreign,format=raw,file=$foreign"
+            -device ide-hd,bus=ide.4,drive=ahci-foreign
+            -drive "if=none,id=ahci-test,format=raw,file=$scratch"
+            -device ide-hd,bus=ide.5,drive=ahci-test)
+    fi
+    local boot1_devices=()
+    if [[ "$name" = tfs-disk-ahci* ]]; then
+        # The file service on a SATA disk. `tfs-disk-ahci`: the first boot
+        # formats a blank image through virtio-blk (the only disk the file
+        # service may format on its own), the second must mount it through
+        # AHCI. `tfs-disk-ahci-blank`: a blank SATA disk is never formatted.
+        local tfs_disk="$OUT/$name-disk.raw"
+        rm -f "$tfs_disk"
+        truncate -s 64M "$tfs_disk" || return 1
+        sha256sum "$tfs_disk" > "$OUT/$name-disk.sha256"
+        boot1_devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
+        devices=(-drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device ide-hd,bus=ide.4,drive=tfs-disk)
+    elif [[ "$name" = tfs-disk* ]]; then
         # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
         # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot
         # signature, so the server must leave it untouched and use RAM.
@@ -268,11 +301,12 @@ run_case() {
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
     local first_boot=33
-    if [[ "$name" = tfs-disk ]]; then
+    if [[ "$name" = tfs-disk || "$name" = tfs-disk-ahci ]]; then
         # First boot: format the blank disk and write /a.txt. The case's own
         # boot below is the second one, which must read the file back.
+        [[ ${#boot1_devices[@]} -eq 0 ]] && boot1_devices=("${devices[@]}")
         timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" \
-            -cdrom "$iso" "${devices[@]}" -no-reboot -display none \
+            -cdrom "$iso" "${boot1_devices[@]}" -no-reboot -display none \
             -serial "file:$OUT/$name-boot1.log" \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
         first_boot=$?
@@ -342,6 +376,47 @@ ok = data.startswith(b"TOREN-VIRTIO-BLK-TEST") and all(
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (virtio-blk writes, queue interrupts or MSI-X retirement missing)"
+        fi
+    fi
+    if [[ "$name" = ahci-driver && "$verdict" = OK ]]; then
+        # The writes reached the scratch image; the foreign disk is unchanged.
+        if ! grep -aqF 'ahci: write, read back and flush OK' "$OUT/$name.log" ||
+            ! grep -aqF 'ahci: out-of-range requests refused' "$OUT/$name.log" ||
+            ! grep -aqE 'ahci: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
+            ! grep -aqE 'ahci: port [0-9]+: disk model="QEMU HARDDISK" .* size=1 MiB' "$OUT/$name.log" ||
+            ! grep -aqF 'no test marker; not touched' "$OUT/$name.log" ||
+            ! sha256sum --status -c "$OUT/$name-foreign.sha256" ||
+            ! python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+def pattern(sector):
+    return bytes((((sector & 0xff) * 31) ^ i ^ 0x5a) & 0xff for i in range(512))
+last = len(data) // 512 - 1
+ok = data.startswith(b"TOREN-AHCI-TEST") and all(
+    data[s * 512:(s + 1) * 512] == pattern(s) for s in (1, 2, 3, 4, last))
+sys.exit(0 if ok else 1)
+' "$OUT/$name-disk.raw"; then
+            verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
+        fi
+    fi
+    if [[ "$name" = tfs-disk-ahci && "$verdict" = OK ]]; then
+        local boot1="$OUT/$name-boot1.log"
+        if [[ "$first_boot" != 33 ]] ||
+            ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
+            ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
+            ! grep -aqF 'Disk: AHCI' "$OUT/$name.log" ||
+            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
+            grep -aqF 'formatting' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name.log"; then
+            verdict="FAIL (TFS pool not mounted through AHCI; first boot code $first_boot)"
+        fi
+    fi
+    if [[ "$name" = tfs-disk-ahci-blank && "$verdict" = OK ]]; then
+        if ! grep -aqF 'Toren never formats a real disk on its own' "$OUT/$name.log" ||
+            ! grep -aqF 'tfs-server: WARNING files are kept in RAM' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name.log" ||
+            ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+            verdict="FAIL (a blank SATA disk was formatted or changed)"
         fi
     fi
     if [[ "$name" = tfs-disk && "$verdict" = OK ]]; then
