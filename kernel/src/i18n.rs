@@ -114,6 +114,7 @@ messages! {
     HelpWrite { en: "Write a line of text to a file (replaces it)", sv: "Skriver en textrad till en fil (ersätter den)" }
     HelpMkdir { en: "Create a directory", sv: "Skapar en katalog" }
     HelpRm { en: "Remove a file or an empty directory", sv: "Tar bort en fil eller en tom katalog" }
+    HelpLsblk { en: "List the disk and its partitions", sv: "Listar disken och dess partitioner" }
     HelpVer { en: "Show system version", sv: "Visar systemversion" }
     HelpMem { en: "Show memory (-v: all regions)", sv: "Visar minne (-v: alla regioner)" }
     HelpCpu { en: "Show processor", sv: "Visar processor" }

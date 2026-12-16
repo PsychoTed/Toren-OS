@@ -37,6 +37,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["write"], usage: Usage::Arg(Msg::ArgPathText), help: Msg::HelpWrite, run: cmd_write, json: None },
     Command { names: &["mkdir", "md"], usage: Usage::Arg(Msg::ArgPath), help: Msg::HelpMkdir, run: cmd_mkdir, json: None },
     Command { names: &["rm", "del", "rmdir"], usage: Usage::Arg(Msg::ArgPath), help: Msg::HelpRm, run: cmd_rm, json: None },
+    Command { names: &["lsblk", "disks"], usage: Usage::None, help: Msg::HelpLsblk, run: cmd_lsblk, json: None },
     Command { names: &["ver", "uname"], usage: Usage::Lit("[-a]"), help: Msg::HelpVer, run: cmd_ver, json: Some(json_ver) },
     Command { names: &["mem", "free"], usage: Usage::Lit("[-v]"), help: Msg::HelpMem, run: cmd_mem, json: Some(json_mem) },
     Command { names: &["cpu", "lscpu"], usage: Usage::None, help: Msg::HelpCpu, run: cmd_cpu, json: Some(json_cpu) },
@@ -463,6 +464,11 @@ fn cmd_mkdir(args: &str) {
 
 fn cmd_rm(args: &str) {
     file_command_with_path("rm", args, Msg::ArgPath);
+}
+
+/// The disk and its partitions, from the disk driver through the file service.
+fn cmd_lsblk(_: &str) {
+    file_command("lsblk", "");
 }
 
 fn cmd_ver(args: &str) {

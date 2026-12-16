@@ -2,7 +2,10 @@
 //! The block service protocol (protocol 4, version 1), shared by the block drivers
 //! (`virtio-blk-driver`, `ahci-driver`) and their one client (`tfs-server`). It mirrors TFS's `BlockDevice`:
 //! 4 KiB blocks, and a write is durable only after a successful `FLUSH`.
-//! See docs/STORAGE_DRIVERS.md, "Block service".
+//! See docs/STORAGE_DRIVERS.md, "Block service" and "Partition layer".
+//!
+//! Version 2: block numbers are relative to the one partition the driver serves (the disk's
+//! Toren TFS partition, `../gpt.rs`), never to the whole disk, and `DESCRIBE` lists the disk.
 //!
 //! Data never travels in messages: the client creates a shared memory object (the window),
 //! passes it in `OPEN`, and requests name block ranges and window offsets.
@@ -10,7 +13,7 @@
 use libtoren::wire::{DecodeError, Packet, header};
 
 pub const PROTOCOL: u16 = 4;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// Block size of the protocol (TFS's block size).
 pub const BLOCK: u64 = 4096;
@@ -19,7 +22,8 @@ pub const WINDOW_PAGES: u64 = 16;
 pub const WINDOW_BYTES: u64 = WINDOW_PAGES * 4096;
 
 /// One capability: the window (READ | WRITE | MAP). Reply: `u64 blocks`, `u32 block_size`,
-/// `u32 flags` (`FLAG_*`). One client at a time.
+/// `u32 flags` (`FLAG_*`), for the served partition. One client at a time. `ERR_NO_VOLUME`
+/// when the disk has no partition the driver may serve.
 pub const OPEN: u32 = 1;
 /// `u64 block`, `u32 count`, `u32 window_offset`. The driver fills the window. Reply: empty.
 pub const READ: u32 = 2;
@@ -30,6 +34,10 @@ pub const WRITE: u32 = 3;
 pub const FLUSH: u32 = 4;
 /// `u64 block`, `u64 count`. Advisory (TRIM): `OK` also when the device cannot discard.
 pub const DISCARD: u32 = 5;
+/// `u32 from`: the disk and its partitions, from the `from`th partition on. Allowed before and
+/// without `OPEN`. Reply: a `DESCRIBE_HEADER`-byte header (`D_*` offsets), then up to
+/// `RECORDS_MAX` records of `RECORD` bytes (`R_*` offsets).
+pub const DESCRIBE: u32 = 6;
 /// Reply to a successful request.
 pub const OK: u32 = 0;
 /// Reply only: `u32` error code (`ERR_*`).
@@ -52,6 +60,45 @@ pub const ERR_READ_ONLY: u32 = 3;
 pub const ERR_IO: u32 = 4;
 /// `OPEN` while another client has the device, or a request before `OPEN`.
 pub const ERR_BUSY: u32 = 5;
+/// `OPEN` on a disk without a partition the driver may serve (no Toren partition, an MBR or a
+/// damaged table, a disk without a table). The driver's console line says which.
+pub const ERR_NO_VOLUME: u32 = 6;
+
+/// `DESCRIBE` reply header: `u64` sectors, `u32` sector size, `u8` table (`TABLE_*`), `u8` table
+/// status (`../gpt.rs` status bits), `u16` served partition number (0: none), `u8` 1 when it is
+/// served read-only, `u8` 1 after a device error, `u16` 0, `u32` partitions in all, `u32`
+/// records in this reply, model (40 bytes), driver name (12 bytes), a reason when the table is
+/// damaged (48 bytes); text is ASCII, zero-padded.
+pub const DESCRIBE_HEADER: usize = 128;
+pub const D_SECTORS: usize = 0;
+pub const D_SECTOR_SIZE: usize = 8;
+pub const D_TABLE: usize = 12;
+pub const D_STATUS: usize = 13;
+pub const D_SERVED: usize = 14;
+pub const D_READ_ONLY: usize = 16;
+pub const D_FAILED: usize = 17;
+pub const D_TOTAL: usize = 20;
+pub const D_COUNT: usize = 24;
+pub const D_MODEL: usize = 28;
+pub const D_DRIVER: usize = 68;
+pub const D_REASON: usize = 80;
+pub const TABLE_NONE: u8 = 0;
+pub const TABLE_GPT: u8 = 1;
+pub const TABLE_MBR: u8 = 2;
+pub const TABLE_DAMAGED: u8 = 3;
+/// One partition: `u32` number (GPT slot + 1, MBR entry 1-4), `u8` MBR type byte (0 for GPT),
+/// 3 bytes 0, GPT type GUID (16 bytes, zero for MBR), `u64` first LBA, `u64` last LBA, `u64` GPT
+/// attributes, GPT name (72 bytes UTF-16LE).
+pub const RECORD: usize = 120;
+pub const R_NUMBER: usize = 0;
+pub const R_MBR_TYPE: usize = 4;
+pub const R_TYPE: usize = 8;
+pub const R_FIRST: usize = 24;
+pub const R_LAST: usize = 32;
+pub const R_ATTRIBUTES: usize = 40;
+pub const R_NAME: usize = 48;
+/// Records per reply: they and the header fit in one message.
+pub const RECORDS_MAX: usize = 32;
 
 /// The range check of `READ` and `WRITE`, shared by both ends: `count` blocks from `block` lie
 /// on a disk of `blocks` blocks, and `count` blocks from `offset` lie in the window.

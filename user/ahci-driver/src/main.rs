@@ -33,6 +33,11 @@ mod layout;
 mod protocol;
 
 #[cfg(target_os = "none")]
+#[path = "../../gpt.rs"]
+#[allow(dead_code)] // the listing helpers are for tfs-client
+mod gpt;
+
+#[cfg(target_os = "none")]
 #[path = "../../block-serve.rs"]
 mod serve;
 
@@ -331,6 +336,10 @@ mod target {
 
         fn auto_format(&self) -> bool {
             false
+        }
+
+        fn model(&self) -> &str {
+            self.id.model()
         }
 
         unsafe fn read_raw(

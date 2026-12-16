@@ -104,7 +104,7 @@ mod target {
     extern "C" fn serve_main(arg: u64) -> ! {
         let block = Handle::from_raw((arg >> 32) as u32).ok();
         let served =
-            Handle::from_raw(arg as u32).and_then(|h| serve(Endpoint(h), open_pool(block)));
+            Handle::from_raw(arg as u32).and_then(|h| serve(Endpoint(h), open_pool(block), block));
         let code = match served {
             Ok(()) => 0,
             Err(_) => {
@@ -277,7 +277,36 @@ mod target {
         0
     }
 
-    fn serve(endpoint: Endpoint, service: Option<Service<Device>>) -> Result<(), Error> {
+    /// `DISKS`: the driver's `DESCRIBE` reply for `lsblk`.
+    fn disks(block: Option<Handle>, payload: &[u8], out: &mut [u8]) -> (u32, usize) {
+        let failure = |out: &mut [u8], code: u32| {
+            if out.len() < 4 {
+                return (FAILURE, 0);
+            }
+            out[..4].copy_from_slice(&code.to_le_bytes());
+            (FAILURE, 4)
+        };
+        let (Some(block), Ok(from)) = (block, <[u8; 4]>::try_from(payload)) else {
+            return failure(
+                out,
+                if block.is_none() {
+                    protocol::ERR_NO_DISK
+                } else {
+                    ERR_MALFORMED
+                },
+            );
+        };
+        match crate::block::describe(block, u32::from_le_bytes(from), out) {
+            Ok(len) => (protocol::DISKS, len),
+            Err(_) => failure(out, protocol::ERR_DISK),
+        }
+    }
+
+    fn serve(
+        endpoint: Endpoint,
+        service: Option<Service<Device>>,
+        block: Option<Handle>,
+    ) -> Result<(), Error> {
         let now = || clock_get().unwrap_or(0);
         let Some(mut service) = service else {
             let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
@@ -299,6 +328,7 @@ mod target {
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
             let (op, len) = match protocol::decode(message.bytes()) {
+                Ok(p) if !has_caps && p.op == protocol::DISKS => disks(block, p.payload, out),
                 Ok(p) if !has_caps => service.handle(p.op, p.payload, out, now()),
                 _ if out.len() >= 4 => {
                     out[..4].copy_from_slice(&ERR_MALFORMED.to_le_bytes());
