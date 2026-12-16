@@ -24,8 +24,11 @@ const MAX_COLS: usize = 400;
 const MAX_ROWS: usize = 200;
 /// Scrollback: lines that leave the top of the screen, at most this many
 /// and at most `HISTORY_BYTES` of cells (about 1,300 lines at 1920 px wide).
+/// The ring grows `HISTORY_STEP` lines at a time as lines scroll off, so an
+/// idle system only holds what it has printed.
 const HISTORY_LINES: usize = 2000;
 const HISTORY_BYTES: usize = 1024 * 1024;
+const HISTORY_STEP: usize = 64;
 
 /// Konsolens färgroller. Paletten är fastställd i ADR-0016 (docs/adr/0016-console-palette.md):
 /// ändra inte värdena i `rgb`, `ansi` eller `BACKGROUND` utan en ny ADR.
@@ -205,8 +208,10 @@ pub struct Console {
     cell_h: usize,
     /// Lines scrolled off the top: a ring of `history_cap` lines of `cols`
     /// cells, `history_len` of them used from `history_start` (the oldest).
-    history: Option<alloc::boxed::Box<[Cell]>>,
+    /// Grows towards `history_max` lines until it first wraps.
+    history: alloc::vec::Vec<Cell>,
     history_cap: usize,
+    history_max: usize,
     history_start: usize,
     history_len: usize,
     /// Lines the view is scrolled back from the live screen (0 = live).
@@ -232,8 +237,9 @@ pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
     grid: core::ptr::null_mut(),
     cell_w: 1,
     cell_h: 1,
-    history: None,
+    history: alloc::vec::Vec::new(),
     history_cap: 0,
+    history_max: 0,
     history_start: 0,
     history_len: 0,
     view: 0,
@@ -378,38 +384,43 @@ pub fn enable_grid() {
     let drawn = (c.cy * c.cols + c.cx).min(n);
     cells[..drawn].fill(UNKNOWN);
     c.grid = alloc::boxed::Box::leak(cells.into_boxed_slice()).as_mut_ptr();
-    let lines = (HISTORY_BYTES / (c.cols.max(1) * core::mem::size_of::<Cell>())).min(HISTORY_LINES);
-    c.enable_history(lines);
+    c.history_max = (HISTORY_BYTES / (c.cols.max(1) * core::mem::size_of::<Cell>())).min(HISTORY_LINES);
 }
 
 impl Console {
-    /// A ring for `lines` lines of history. Without memory the console
-    /// just has none.
-    fn enable_history(&mut self, lines: usize) {
-        let Some(n) = lines.checked_mul(self.cols).filter(|&n| n > 0) else { return };
-        let mut cells = alloc::vec::Vec::new();
-        if cells.try_reserve_exact(n).is_err() {
+    /// Make room for `HISTORY_STEP` more lines while the ring has not
+    /// wrapped yet. Never during a panic (the heap lock may be held by the
+    /// code that panicked); without memory the ring just stops growing and
+    /// starts reusing its oldest lines.
+    fn grow_history(&mut self) {
+        let lines = (self.history_cap + HISTORY_STEP).min(self.history_max);
+        if lines <= self.history_cap || crate::panic::in_progress() {
             return;
         }
-        cells.resize(n, BLANK);
-        self.history = Some(cells.into_boxed_slice());
-        self.history_cap = lines;
-        self.history_start = 0;
-        self.history_len = 0;
+        let Some(n) = lines.checked_mul(self.cols) else { return };
+        let more = n - self.history.len();
+        if self.history.try_reserve_exact(more).is_ok() {
+            self.history.resize(n, BLANK);
+            self.history_cap = lines;
+        }
     }
 
     /// Keep grid row 0 (about to scroll off) as the newest history line.
     fn push_history(&mut self) {
+        if self.grid.is_null() {
+            return;
+        }
+        if self.history_len == self.history_cap && self.history_start == 0 {
+            self.grow_history();
+        }
         let (cols, cap) = (self.cols, self.history_cap);
-        if cap == 0 || self.grid.is_null() {
+        if cap == 0 {
             return;
         }
         let at = (self.history_start + self.history_len) % cap;
         // SAFETY: grid points to cols * rows cells (enable_grid), rows >= 1.
         let row0 = unsafe { core::slice::from_raw_parts(self.grid, cols) };
-        if let Some(h) = self.history.as_mut() {
-            h[at * cols..(at + 1) * cols].copy_from_slice(row0);
-        }
+        self.history[at * cols..(at + 1) * cols].copy_from_slice(row0);
         if self.history_len < cap {
             self.history_len += 1;
         } else {
@@ -425,7 +436,7 @@ impl Console {
         }
         let line = self.history_len - self.view + row;
         let at = (self.history_start + line) % self.history_cap;
-        self.history.as_ref().map_or(BLANK, |h| h[at * self.cols + col])
+        self.history[at * self.cols + col]
     }
 
     /// Move the view `lines` back (negative: forward), within the history.
@@ -762,9 +773,9 @@ pub fn test_scrollback() -> bool {
     let mut c = Console {
         screen: None, boot_band: false, cols, rows, cx: 0, cy: 0, color: Color::Normal,
         grid: grid.as_mut_ptr(), cell_w: 1, cell_h: 1,
-        history: None, history_cap: 0, history_start: 0, history_len: 0, view: 0, frozen: false, serial: false,
+        history: alloc::vec::Vec::new(), history_cap: 0, history_max: 5, history_start: 0, history_len: 0,
+        view: 0, frozen: false, serial: false,
     };
-    c.enable_history(5);
     let line = |c: &Console, row: usize| -> String {
         (0..c.cols).map(|col| c.view_cell(col, row).ch()).collect::<String>().trim_end().into()
     };
@@ -772,7 +783,7 @@ pub fn test_scrollback() -> bool {
     for i in 0..10 {
         let _ = writeln!(c, "L{}", i);
     }
-    check("bounded", c.history_len == 5 && c.history_cap == 5);
+    check("bounded", c.history_len == 5 && c.history_cap == 5 && c.history.len() == 5 * cols);
     check("live", view(&c) == ["L8", "L9", ""]);
     c.scroll_view(2);
     check("back_2", c.view == 2 && view(&c) == ["L6", "L7", "L8"]);

@@ -116,6 +116,11 @@ static PANIC_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUs
 /// (stoppade, förväntade) kärnor, när den valda kärnan stoppat de andra.
 static STOP_RESULT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Has any core started a panic? (The console then allocates nothing.)
+pub fn in_progress() -> bool {
+    PANIC_CPU.load(core::sync::atomic::Ordering::Acquire) != NO_CPU
+}
+
 /// Har en annan kärna än den här redan panik? (NMI-hanteraren frågar.)
 pub fn other_cpu_panicking() -> bool {
     let p = PANIC_CPU.load(core::sync::atomic::Ordering::Acquire);
