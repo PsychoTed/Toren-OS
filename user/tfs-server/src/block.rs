@@ -40,6 +40,11 @@ pub type OpenError = &'static str;
 impl BlockClient {
     /// Create and map the window, pass it to the driver and read the disk's size.
     pub fn open(endpoint: Handle) -> Result<Self, OpenError> {
+        Self::open_with(endpoint, &[])
+    }
+
+    /// `open` with an `OPEN` payload (the installer names the partition to serve).
+    pub fn open_with(endpoint: Handle, payload: &[u8]) -> Result<Self, OpenError> {
         let memory = mem_create(WINDOW_PAGES).map_err(|_| "no memory for the window")?;
         // SAFETY: WINDOW_VA.. is reserved for the window; it is accessed through raw
         // pointers only.
@@ -64,12 +69,13 @@ impl BlockClient {
         };
         let mut reply = [0u8; 16];
         let len = client
-            .call(OPEN, &[], Some(shared.handle()), &mut reply)
+            .call(OPEN, payload, Some(shared.handle()), &mut reply)
             .map_err(|code| match code {
                 blockproto::ERR_BUSY => "the disk has another client",
                 blockproto::ERR_NO_VOLUME => {
                     "no Toren partition to use (the driver's line above says why)"
                 }
+                blockproto::ERR_DENIED => "the driver does not allow this (install mode)",
                 _ => "the driver refused OPEN",
             })?;
         let (Some(blocks), Some(size), Some(flags), 16) = (
@@ -131,7 +137,7 @@ impl BlockClient {
 
 /// One request to the driver: `op` with `payload` (and `cap`), the reply payload into `out`.
 /// `Err` is the driver's error code, or `ERR_IO` when the call itself failed.
-fn call(
+pub fn call(
     endpoint: &Endpoint,
     op: u32,
     payload: &[u8],
@@ -186,6 +192,15 @@ fn io_error(code: u32, block: u64, count: u64) -> IoError {
     match code {
         blockproto::ERR_RANGE => IoError::OutOfRange { block, count },
         _ => IoError::Medium { block },
+    }
+}
+
+impl Drop for BlockClient {
+    /// Unmap the window, so another client (the installer opens the disk once per partition)
+    /// can map its own at the same address.
+    fn drop(&mut self) {
+        // SAFETY: `open` mapped exactly this range for the window; nothing uses it after this.
+        let _ = unsafe { libtoren::mem_unmap(WINDOW_VA, WINDOW_BYTES) };
     }
 }
 

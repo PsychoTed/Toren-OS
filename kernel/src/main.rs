@@ -98,6 +98,9 @@ extern "C" fn kmain2() -> ! {
     let gui_demo = has("gui-demo");
     let gui_desktop = has("gui-desktop");
     let gui_terminal = has("gui-terminal");
+    if has("install") {
+        fs::set_install_boot();
+    }
     let mark = |stage| {
         if trace {
             crate::println!("Boot: {stage}");
@@ -168,6 +171,9 @@ extern "C" fn kmain2() -> ! {
     match fs::start() {
         Ok(()) => crate::println!("Boot: file service started ({})", fs::SERVER),
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
+    }
+    if fs::install_boot() {
+        cprint!(Color::Bright, "{}\n", t(Msg::InstallBoot));
     }
     if gui_desktop {
         shell::execute("session --desktop gui-control-server");

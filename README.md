@@ -111,7 +111,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 rustup target add x86\_64-unknown-none aarch64-unknown-none
 
 # 2. Tools (Debian/Ubuntu)
-sudo apt install qemu-system-x86 xorriso git make ovmf
+sudo apt install qemu-system-x86 xorriso git make ovmf mtools dosfstools gdisk
 
 # 3. Build and run
 make run          # QEMU window, BIOS boot

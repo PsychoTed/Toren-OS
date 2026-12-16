@@ -617,41 +617,146 @@ pub fn new_partition(size: u64, sectors: u64) -> Option<(u64, u64)> {
 
 /// Write a new GPT with one Toren TFS partition over the whole usable range (1 MiB aligned).
 /// Only for a virtual test disk: the caller has checked that the disk is blank or carries the
-/// scratch marker. Order: backup array and header, primary array and header, protective MBR
-/// last, so a cut-off write leaves no protective MBR pointing at a half-written table.
+/// scratch marker. See [`write_table`] for the write order.
 pub fn create(
     dev: &mut impl Sectors,
     disk_guid: Guid,
     part_guid: Guid,
 ) -> Result<(u64, u64), &'static str> {
     let size = dev.sector_size();
+    let (first, last) =
+        new_partition(size, dev.sectors()).ok_or("disk too small for a partition")?;
+    write_table(
+        dev,
+        disk_guid,
+        &[NewEntry {
+            kind: TOREN_TFS,
+            guid: part_guid,
+            first,
+            last,
+            name: "Toren TFS",
+        }],
+    )?;
+    Ok((first, last))
+}
+
+/// Size of the EFI system partition the installer writes (docs/INSTALLER.md).
+pub const ESP_BYTES: u64 = 256 << 20;
+/// The smallest Toren partition the installer accepts.
+pub const MIN_TOREN_BYTES: u64 = 1 << 30;
+
+/// Where the installer's whole-disk mode (mode A) puts its two partitions: first and last LBA
+/// of each, both 1 MiB aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub esp: (u64, u64),
+    pub toren: (u64, u64),
+}
+
+/// The mode A layout of a disk of `sectors` sectors of `size` bytes: an EFI system partition of
+/// [`ESP_BYTES`] at the first aligned MiB, then the Toren partition over the rest of the usable
+/// range. `None` when the Toren partition would be smaller than [`MIN_TOREN_BYTES`].
+pub fn install_layout(size: u64, sectors: u64) -> Option<Layout> {
+    let (first, last) = new_partition(size, sectors)?;
+    let esp_last = first.checked_add(ESP_BYTES / size)?.checked_sub(1)?;
+    let toren_first = esp_last.checked_add(1)?;
+    let toren_bytes = last
+        .checked_add(1)?
+        .checked_sub(toren_first)?
+        .checked_mul(size)?;
+    (toren_bytes >= MIN_TOREN_BYTES).then_some(Layout {
+        esp: (first, esp_last),
+        toren: (toren_first, last),
+    })
+}
+
+/// Overwrite every place a partition table of this module's shape can be found with zeros: the
+/// protective MBR, the primary header and entry array, and the backup array and header at the
+/// end of the disk. After this the disk has no table (mode A, step 1 of docs/INSTALLER.md).
+pub fn erase(dev: &mut impl Sectors) -> Result<(), &'static str> {
+    let size = dev.sector_size();
     let sectors = dev.sectors();
     let mut buf = [0u8; MAX_SECTOR];
     sector(dev, &mut buf)?;
-    let (first, last) = new_partition(size, sectors).ok_or("disk too small for a partition")?;
+    let array = u64::from(NEW_SLOTS) * ENTRY as u64 / size;
+    let head = 2 + array;
+    if sectors < 2 * head {
+        return Err("disk too small");
+    }
+    let zero = &buf[..size as usize];
+    for lba in (0..head).chain(sectors - head + 1..sectors) {
+        dev.write(lba, zero)?;
+    }
+    Ok(())
+}
+
+/// One entry for [`write_table`].
+#[derive(Clone, Copy, Debug)]
+pub struct NewEntry<'a> {
+    pub kind: Guid,
+    pub guid: Guid,
+    pub first: u64,
+    pub last: u64,
+    /// At most 36 UTF-16 code units.
+    pub name: &'a str,
+}
+
+/// Write a new GPT (128 slots of 128 bytes, the usual) holding `entries` in slots 0, 1, ...
+/// Every entry must lie in the usable range, in order and without overlap. Order: backup array
+/// and header, primary array and header, protective MBR last, so a cut-off write leaves no
+/// protective MBR pointing at a half-written table.
+pub fn write_table(
+    dev: &mut impl Sectors,
+    disk_guid: Guid,
+    entries: &[NewEntry<'_>],
+) -> Result<(), &'static str> {
+    let size = dev.sector_size();
+    let sectors = dev.sectors();
+    let mut buf = [0u8; MAX_SECTOR];
+    sector(dev, &mut buf)?;
     let array = u64::from(NEW_SLOTS) * ENTRY as u64 / size;
     let first_usable = 2 + array;
-    let last_usable = sectors - 2 - array;
-    let mut entry = [0u8; ENTRY];
-    entry[..16].copy_from_slice(&TOREN_TFS);
-    entry[16..32].copy_from_slice(&part_guid);
-    entry[32..40].copy_from_slice(&first.to_le_bytes());
-    entry[40..48].copy_from_slice(&last.to_le_bytes());
-    for (i, unit) in "Toren TFS".encode_utf16().enumerate() {
-        entry[56 + 2 * i..58 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+    let last_usable = sectors
+        .checked_sub(2 + array)
+        .filter(|&l| l >= first_usable)
+        .ok_or("disk too small for a partition")?;
+    if entries.is_empty() || entries.len() > NEW_SLOTS as usize {
+        return Err("bad entry count");
     }
-    let mut entries_crc = crc32_update(!0, &entry);
-    for _ in 1..NEW_SLOTS {
-        entries_crc = crc32_update(entries_crc, &[0; ENTRY]);
+    let mut floor = first_usable;
+    for e in entries {
+        if e.first < floor || e.last < e.first || e.last > last_usable || e.name.len() > 36 {
+            return Err("entry outside the usable range or overlapping");
+        }
+        floor = e.last + 1;
+    }
+    let encode = |e: &NewEntry<'_>| {
+        let mut entry = [0u8; ENTRY];
+        entry[..16].copy_from_slice(&e.kind);
+        entry[16..32].copy_from_slice(&e.guid);
+        entry[32..40].copy_from_slice(&e.first.to_le_bytes());
+        entry[40..48].copy_from_slice(&e.last.to_le_bytes());
+        for (i, unit) in e.name.encode_utf16().take(36).enumerate() {
+            entry[56 + 2 * i..58 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+        }
+        entry
+    };
+    let mut entries_crc = !0;
+    for slot in 0..NEW_SLOTS as usize {
+        let entry = entries.get(slot).map_or([0; ENTRY], encode);
+        entries_crc = crc32_update(entries_crc, &entry);
     }
     let entries_crc = !entries_crc;
+    let per_sector = size as usize / ENTRY;
     let write_array =
         |dev: &mut _, buf: &mut [u8; MAX_SECTOR], at: u64| -> Result<(), &'static str> {
             for i in 0..array {
                 let b = &mut buf[..size as usize];
                 b.fill(0);
-                if i == 0 {
-                    b[..ENTRY].copy_from_slice(&entry);
+                for (j, chunk) in b.chunks_mut(ENTRY).enumerate() {
+                    if let Some(e) = entries.get(i as usize * per_sector + j) {
+                        chunk.copy_from_slice(&encode(e));
+                    }
                 }
                 Sectors::write(dev, at + i, b)?;
             }
@@ -693,7 +798,7 @@ pub fn create(
     b[510] = 0x55;
     b[511] = 0xAA;
     dev.write(0, b)?;
-    Ok((first, last))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1034,5 +1139,96 @@ mod tests {
         assert!(create(&mut img, [1; 16], [2; 16]).is_err());
         assert!(img.data.iter().all(|&b| b == 0));
         assert_eq!(img.reads, 0);
+    }
+
+    #[test]
+    fn install_layout_has_an_esp_and_a_toren_partition() {
+        for size in [512u64, 4096] {
+            let mut img = Image::new(size, 4096 * MIB / size);
+            let l = install_layout(size, img.sectors()).unwrap();
+            assert_eq!(l.esp.0 * size, MIB);
+            assert_eq!((l.esp.1 + 1 - l.esp.0) * size, ESP_BYTES);
+            assert_eq!(l.toren.0, l.esp.1 + 1);
+            assert_eq!((l.toren.1 + 1) * size % MIB, 0);
+            write_table(
+                &mut img,
+                [7; 16],
+                &[
+                    NewEntry {
+                        kind: EFI_SYSTEM,
+                        guid: [8; 16],
+                        first: l.esp.0,
+                        last: l.esp.1,
+                        name: "EFI system",
+                    },
+                    NewEntry {
+                        kind: TOREN_TFS,
+                        guid: [9; 16],
+                        first: l.toren.0,
+                        last: l.toren.1,
+                        name: "Toren TFS",
+                    },
+                ],
+            )
+            .unwrap();
+            let t = read(&mut img).unwrap();
+            assert_eq!(
+                (t.kind, t.status, t.used),
+                (Kind::Gpt, 0, 2),
+                "sector {size}"
+            );
+            assert_eq!(t.toren, Some((1, l.toren.0, l.toren.1)));
+            let e = entry(&mut img, &t, 0).unwrap().unwrap();
+            assert_eq!((e.kind, e.first, e.last), (EFI_SYSTEM, l.esp.0, l.esp.1));
+            // Erasing leaves no table and nothing but zeros where the table was.
+            erase(&mut img).unwrap();
+            assert_eq!(read(&mut img).unwrap().kind, Kind::None);
+            assert!(img.data[..34 * 512].iter().all(|&b| b == 0));
+            let end = img.data.len();
+            assert!(img.data[end - 33 * 512..].iter().all(|&b| b == 0));
+        }
+        // Too small for 256 MiB + 1 GiB.
+        assert_eq!(install_layout(512, 1280 * MIB / 512), None);
+        assert!(install_layout(512, 1300 * MIB / 512).is_some());
+    }
+
+    #[test]
+    fn erase_removes_a_foreign_table() {
+        let mut img = Image::new(512, 64 * MIB / 512);
+        let e = |kind, first, last| NewEntry {
+            kind,
+            guid: [1; 16],
+            first,
+            last,
+            name: "w",
+        };
+        let parts = [e(EFI_SYSTEM, 2048, 4095), e(MS_BASIC_DATA, 4096, 100_000)];
+        write_table(&mut img, [1; 16], &parts).unwrap();
+        assert_eq!(read(&mut img).unwrap().used, 2);
+        erase(&mut img).unwrap();
+        assert_eq!(read(&mut img).unwrap().kind, Kind::None);
+    }
+
+    #[test]
+    fn write_table_refuses_bad_entries() {
+        let mut img = Image::new(512, 64 * MIB / 512);
+        let last = img.sectors() - 34;
+        let e = |first, last| NewEntry {
+            kind: TOREN_TFS,
+            guid: [1; 16],
+            first,
+            last,
+            name: "x",
+        };
+        for bad in [
+            &[e(33, 100)][..],
+            &[e(2048, last + 1)],
+            &[e(4096, 2048)],
+            &[e(2048, 4095), e(4000, 8000)],
+            &[],
+        ] {
+            assert!(write_table(&mut img, [1; 16], bad).is_err());
+        }
+        assert!(img.data.iter().all(|&b| b == 0));
     }
 }

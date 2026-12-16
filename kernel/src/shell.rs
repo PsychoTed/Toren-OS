@@ -38,6 +38,7 @@ static COMMANDS: &[Command] = &[
     Command { names: &["mkdir", "md"], usage: Usage::Arg(Msg::ArgPath), help: Msg::HelpMkdir, run: cmd_mkdir, json: None },
     Command { names: &["rm", "del", "rmdir"], usage: Usage::Arg(Msg::ArgPath), help: Msg::HelpRm, run: cmd_rm, json: None },
     Command { names: &["lsblk", "disks"], usage: Usage::None, help: Msg::HelpLsblk, run: cmd_lsblk, json: None },
+    Command { names: &["install"], usage: Usage::Arg(Msg::ArgModel), help: Msg::HelpInstall, run: cmd_install, json: None },
     Command { names: &["ver", "uname"], usage: Usage::Lit("[-a]"), help: Msg::HelpVer, run: cmd_ver, json: Some(json_ver) },
     Command { names: &["mem", "free"], usage: Usage::Lit("[-v]"), help: Msg::HelpMem, run: cmd_mem, json: Some(json_mem) },
     Command { names: &["cpu", "lscpu"], usage: Usage::None, help: Msg::HelpCpu, run: cmd_cpu, json: Some(json_cpu) },
@@ -469,6 +470,14 @@ fn cmd_rm(args: &str) {
 /// The disk and its partitions, from the disk driver through the file service.
 fn cmd_lsblk(_: &str) {
     file_command("lsblk", "");
+}
+
+/// `install`: list the disk; `install <model>`: install after the typed confirmation. The
+/// installer checks the text itself and prints everything.
+fn cmd_install(args: &str) {
+    if let Err(e) = fs::install(args) {
+        cprint!(Color::Red, "install: {:?}\n", e);
+    }
 }
 
 fn cmd_ver(args: &str) {

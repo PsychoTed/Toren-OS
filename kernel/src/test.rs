@@ -62,6 +62,10 @@ const CASE_USB_KEYBOARD_SHELL: u8 = 238;
 const CASE_TFS: u8 = 237;
 /// The file service on a virtio-blk disk, across two boots (tests/run.sh).
 const CASE_TFS_DISK: u8 = 235;
+const CASE_INSTALL: u8 = 232;
+/// `test=install_*`: the text typed to confirm, and the exit code the
+/// installer must give for it.
+static INSTALL_CASE: crate::sync::Mutex<(&str, u32)> = crate::sync::Mutex::new(("", 0));
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -147,6 +151,16 @@ pub fn set(value: &str) {
         "boot_map_fail" => CASE_BOOT_MAP,
         "tfs" => CASE_TFS,
         "tfs_disk" => CASE_TFS_DISK,
+        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" => {
+            *INSTALL_CASE.lock() = match value {
+                "install_virtio" => ("virtio-blk", 0),
+                // Case and spaces do not matter.
+                "install_ahci" => ("qemu  harddisk", 0),
+                "install_cancel" => ("QEMU HARDDISKS", 2),
+                _ => ("QEMU HARDDISK", 2),
+            };
+            CASE_INSTALL
+        }
         "ap_alloc_fail" => CASE_AP_ALLOC,
         "boot" => CASE_BOOT,
         #[cfg(target_arch = "x86_64")]
@@ -374,6 +388,9 @@ pub fn run() -> ! {
     }
     if case == CASE_TFS_DISK {
         exit(tfs_disk_case());
+    }
+    if case == CASE_INSTALL {
+        exit(install_case());
     }
     if CASE.load(Ordering::Relaxed) == CASE_JSON {
         // Utdata går till konsolen (och serieporten). Skriptet plockar ut
@@ -873,6 +890,25 @@ fn tfs_disk_case() -> bool {
     // The disk listing goes straight to the console; tests/run.sh checks it.
     let listed = matches!(crate::fs::run("lsblk"), Ok(crate::process::ExitStatus::Exited(0)));
     line(format_args!("tfs_disk lsblk {}", if listed { "pass" } else { "fail" }));
+    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
+    pass
+}
+
+/// `test=install_*` (tests/run.sh): `install` lists the disk, then
+/// `install <text>` must give the expected exit code. `install_refused` runs
+/// in a normal boot, where the installer has no disk access at all.
+fn install_case() -> bool {
+    let (typed, want) = *INSTALL_CASE.lock();
+    let list_want = if crate::fs::install_boot() { 0 } else { 2 };
+    let code = |r: Result<crate::process::ExitStatus, crate::fs::Error>| match r {
+        Ok(crate::process::ExitStatus::Exited(c)) => Some(c),
+        _ => None,
+    };
+    let listed = code(crate::fs::install(""));
+    line(format_args!("install list -> {listed:?}"));
+    let done = code(crate::fs::install(typed));
+    line(format_args!("install confirm -> {done:?}"));
+    let pass = listed == Some(list_want) && done == Some(want);
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }
