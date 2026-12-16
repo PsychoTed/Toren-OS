@@ -2296,38 +2296,50 @@ pub fn revoke_assignment(address: (u16, u8, u8, u8)) -> bool {
 fn under_alias_contention(operation: impl FnOnce() -> bool) -> bool {
     use core::sync::atomic::{AtomicBool, Ordering};
     static HELD: AtomicBool = AtomicBool::new(false);
-    static FINISHED: AtomicBool = AtomicBool::new(false);
+    static FINISHED: AtomicBool = AtomicBool::new(true);
     static ABORT: AtomicBool = AtomicBool::new(false);
 
     let cpus = super::smp::online_count();
     if cpus < 2 {
         return operation();
     }
+    // A helper that missed its scheduling deadline may still run later.
+    // Leave its abort signal intact until it has acknowledged completion.
+    if FINISHED.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        crate::println!("TEST: pci_retire_alias previous holder still running");
+        return false;
+    }
     HELD.store(false, Ordering::Relaxed);
-    FINISHED.store(false, Ordering::Relaxed);
     ABORT.store(false, Ordering::Relaxed);
     ALIAS_CONTENDED.store(false, Ordering::Relaxed);
     let cpu = (super::cpu_index() + 1) % cpus;
     if crate::sched::spawn_on(cpu, "pci-probe-holder", || {
-        let guard = PROBE_SLOT.lock();
-        HELD.store(true, Ordering::Release);
-        let deadline = super::monotonic_ns().saturating_add(1_000_000_000);
-        while !ALIAS_CONTENDED.load(Ordering::Acquire) && !ABORT.load(Ordering::Acquire)
-            && super::monotonic_ns() < deadline
-        {
-            super::smp_poll();
-            core::hint::spin_loop();
+        if !ABORT.load(Ordering::Acquire) {
+            let _guard = PROBE_SLOT.lock();
+            HELD.store(true, Ordering::Release);
+            // The actual access acknowledges contention. The caller signals
+            // ABORT on setup failure or when the operation returns.
+            while !ALIAS_CONTENDED.load(Ordering::Acquire) && !ABORT.load(Ordering::Acquire) {
+                super::smp_poll();
+                core::hint::spin_loop();
+            }
         }
-        drop(guard);
         FINISHED.store(true, Ordering::Release);
     }).is_err() {
+        FINISHED.store(true, Ordering::Release);
+        crate::println!("TEST: pci_retire_alias holder spawn failed");
         return false;
     }
-    let deadline = super::monotonic_ns().saturating_add(500_000_000);
+    let deadline = super::monotonic_ns().saturating_add(5_000_000_000);
     while !HELD.load(Ordering::Acquire) && super::monotonic_ns() < deadline {
         crate::sched::sleep_ms(1);
     }
     let held = HELD.load(Ordering::Acquire);
+    if !held {
+        ABORT.store(true, Ordering::Release);
+        crate::println!("TEST: pci_retire_alias holder not scheduled (held=false)");
+        return false;
+    }
     let completed = operation();
     ABORT.store(true, Ordering::Release);
     let deadline = super::monotonic_ns().saturating_add(500_000_000);
@@ -2336,7 +2348,7 @@ fn under_alias_contention(operation: impl FnOnce() -> bool) -> bool {
     }
     let observed = ALIAS_CONTENDED.load(Ordering::Acquire);
     crate::println!("TEST: pci_retire_alias contention={observed} completed={completed} held={held}");
-    held && observed && completed && FINISHED.load(Ordering::Acquire)
+    observed && completed && FINISHED.load(Ordering::Acquire)
 }
 
 #[cfg(feature = "selftest")]
