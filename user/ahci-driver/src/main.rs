@@ -47,9 +47,9 @@ mod target {
 
     libtoren::entry!(run);
 
+    /// The ABAR's first page (ports 0 to 29), or, for an ABAR smaller than
+    /// a page, the page that holds it (DOS-176).
     const ABAR_VA: u64 = 0x3200_0000;
-    /// The mapped part of the ABAR: one page, ports 0 to 29.
-    const ABAR_BYTES: u64 = PAGE;
     const DMA_VA: u64 = 0x3400_0000;
     const REQUEST_TIMEOUT_NS: u64 = 5_000_000_000;
     /// Port stop: `PxCMD.CR` and `FR` clear within 500 ms (AHCI 1.3.1, 10.1.2).
@@ -66,11 +66,13 @@ mod target {
     #[derive(Clone, Copy)]
     struct Mmio {
         base: u64,
+        /// Bytes from `base` to the end of the mapped page.
+        len: u64,
     }
 
     impl Mmio {
         fn address(&self, offset: u64) -> usize {
-            assert!(offset.is_multiple_of(4) && offset + 4 <= ABAR_BYTES);
+            assert!(offset.is_multiple_of(4) && offset + 4 <= self.len);
             (self.base + offset) as usize
         }
         fn read(&self, offset: u64) -> u32 {
@@ -474,14 +476,19 @@ mod target {
         if class != 0x01_06_01 {
             return Err("expected an AHCI controller".into());
         }
+        let bar5 = libtoren::pci_config_read(device, 0x24).map_err(|_| "PCI BAR5")?;
+        let (offset, len) = l::abar_window(bar5);
         // SAFETY: this process reserves the window for the ABAR.
-        unsafe { libtoren::pci_map_mmio(device, 5, 0, ABAR_VA, ABAR_BYTES) }.map_err(|error| {
+        unsafe { libtoren::pci_map_mmio(device, 5, 0, ABAR_VA, PAGE) }.map_err(|error| {
             report(format_args!(
-                "ahci: ABAR mapping failed: {error:?} (an ABAR under 4 KiB cannot be mapped yet, DOS-176)\n"
+                "ahci: ABAR mapping failed: {error:?} (an ABAR under 4 KiB is granted only when nothing else shares its page)\n"
             ));
             "ABAR mapping denied"
         })?;
-        let abar = Mmio { base: ABAR_VA };
+        let abar = Mmio {
+            base: ABAR_VA + offset,
+            len,
+        };
         let cap = abar.read(l::CAP);
         if cap == u32::MAX {
             return Err("controller does not respond".into());
@@ -561,7 +568,7 @@ mod target {
         irq: Option<Notification>,
         mode: Mode,
     ) -> Result<Option<Disk>, &'static str> {
-        let ports = || l::ports(cap, pi, ABAR_BYTES);
+        let ports = || l::ports(cap, pi, abar.len);
         let mut started = 0u32;
         for port in ports() {
             let base = l::port_base(port);

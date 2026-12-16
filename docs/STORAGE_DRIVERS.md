@@ -123,7 +123,15 @@ details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
   `tfs-disk-ahci` (a pool formatted through virtio-blk is mounted through
   AHCI on the next boot) and `tfs-disk-ahci-blank` (a blank SATA disk is
   not formatted and stays unchanged).
-* Not yet: an ABAR smaller than 4 KiB cannot be mapped (DOS-176, #304; common on Intel chipsets), more
+* An ABAR smaller than 4 KiB (2 KiB on many Intel chipsets) is granted as
+  the whole page that holds it, only when nothing else is in the rest of
+  that page (DOS-176, decided by John 2026-12-16): no other BAR or ROM of any
+  PCI function, no memory the firmware describes (any memory-map entry,
+  reserved included), no MSI-X structure, and the whole page inside the
+  upstream bridge windows. Otherwise the mapping is denied. The driver reads
+  BAR5 to find the ABAR's offset in the page. Boot logs each sub-page BAR of
+  a driver-class function.
+* Not yet: more
   than one disk per controller, NCQ, TRIM, hotplug, error recovery (a
   failed command fails the device closed, as in the block service),
   port multipliers and ATAPI.

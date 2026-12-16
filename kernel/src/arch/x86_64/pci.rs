@@ -1390,6 +1390,7 @@ pub fn init(mcfg: Mcfg, trace: bool) {
             );
         }
     }
+    log_subpage_bars(&found);
     let xhci = found.iter().filter(|f| f.class == 0x0c0330).count();
     crate::println!(
         "PCI: ECAM functions={} xhci={} complete={}",
@@ -1801,6 +1802,60 @@ impl Device {
 
 /// The boot probe records exact sizes. An enabled function whose
 /// resources could not be established prevents granting an ambiguous BAR.
+#[cold]
+#[inline(never)]
+fn log_subpage_bars(found: &[Function]) {
+    for f in found.iter().filter(|f| driver_class(f).is_some()) {
+        for (slot, bar) in f.bars.iter().enumerate() {
+            if let Some(bar) = bar.filter(|bar| bar.size < PAGE_SIZE) {
+                crate::println!(
+                    "PCI: {:04x}:{:02x}:{:02x}.{} BAR{slot} is {} bytes at {:#x}: a driver gets its whole page only if nothing else is in it",
+                    f.segment, f.bus, f.device, f.function, bar.size, bar.base
+                );
+            }
+        }
+    }
+}
+
+/// DOS-176: the checks for a sub-page BAR's whole-page grant (see
+/// `mmio_range_checked`). Not inlined: it is rare and cold.
+#[inline(never)]
+fn subpage_grant(
+    functions: &[Function], function: &Function, slot: usize, bar: MemoryBar, offset: u64, len: u64,
+) -> Result<core::ops::Range<u64>, &'static str> {
+    let deny = |reason| reason;
+    if offset != 0 || len != PAGE_SIZE {
+        return Err("a sub-page BAR is mapped only as its whole page");
+    }
+    let page = subpage_page(bar);
+    let mut own = function.bars;
+    own[slot] = function.rom;
+    if shares_page(&page, own.into_iter().flatten()) {
+        return Err(deny("sub-page BAR shares its page with another BAR of this function"));
+    }
+    if crate::limine::memmap().iter().any(|entry| {
+        entry.length != 0 && entry.base < page.end && page.start < entry.base.saturating_add(entry.length)
+    }) {
+        return Err(deny("sub-page BAR shares its page with firmware-described memory"));
+    }
+    let whole = MemoryBar { base: page.start, size: PAGE_SIZE, prefetchable: bar.prefetchable };
+    if !bridge_path_contains(functions, function, whole) {
+        return Err(deny("sub-page BAR's page is outside an upstream bridge window"));
+    }
+    Ok(page)
+}
+
+/// The page that holds a BAR smaller than a page (DOS-176). A BAR is
+/// aligned to its power-of-two size, so it never crosses a page boundary.
+fn subpage_page(bar: MemoryBar) -> core::ops::Range<u64> {
+    let start = bar.base & !(PAGE_SIZE - 1);
+    start..start + PAGE_SIZE
+}
+
+fn shares_page(page: &core::ops::Range<u64>, mut bars: impl Iterator<Item = MemoryBar>) -> bool {
+    bars.any(|bar| bar.base < page.end && page.start < bar.base.saturating_add(bar.size))
+}
+
 fn bar_conflicts(function: &Function, start: u64, end: u64) -> bool {
     if !function.inventory_complete {
         let address = function.config + mm::hhdm_offset() + 4;
@@ -1898,8 +1953,17 @@ impl Device {
         if !bridge_path_contains(&functions, function, bar) {
             return Err(deny("BAR outside an upstream bridge window"));
         }
-        let interval = bar.mmio_interval(offset, len)
-            .map_err(|error| failure(error, "request outside the measured BAR"))?;
+        let interval = if bar.size < PAGE_SIZE {
+            // DOS-176: a BAR smaller than a page (a 2 KiB AHCI ABAR) is granted
+            // as the one page that holds it, and only when nothing else lies in
+            // the rest of that page: no other BAR or ROM of this function (other
+            // functions are checked below for every mapping), no memory the
+            // firmware describes, and the whole page inside the bridge windows.
+            subpage_grant(&functions, function, slot, bar, offset, len).map_err(deny)?
+        } else {
+            bar.mmio_interval(offset, len)
+                .map_err(|error| failure(error, "request outside the measured BAR"))?
+        };
         let msix = match function.msix {
             Ok(None) => None,
             Ok(Some(_)) => Some(function.msix_pages.ok_or_else(|| deny("MSI-X page inventory unavailable"))?),
@@ -2798,6 +2862,27 @@ pub fn test_mcfg() -> bool {
     correct && truncated && physical_alias && duplicate_bus && reversed && overflow
 }
 
+/// DOS-176: the page granted for a sub-page BAR, and what may not share it.
+#[cfg(feature = "selftest")]
+fn test_subpage_bar() -> bool {
+    let bar = |base, size| MemoryBar { base, size, prefetchable: false };
+    let low = bar(0x9000_0000, 0x800);
+    let high = bar(0x9000_0800, 0x800);
+    let page = 0x9000_0000..0x9000_1000;
+    let ok = subpage_page(low) == page
+        && subpage_page(high) == page
+        && subpage_page(bar(0x9000_0c00, 0x400)) == page
+        // Another BAR in the other half shares the page; neighbours do not.
+        && shares_page(&page, [high].into_iter())
+        && shares_page(&page, [bar(0x8fff_f000, 0x2000)].into_iter())
+        && !shares_page(&page, [bar(0x9000_1000, 0x1000), bar(0x8fff_f000, 0x1000)].into_iter())
+        && !shares_page(&page, core::iter::empty());
+    if !ok {
+        crate::println!("TEST: pci sub-page BAR model failed");
+    }
+    ok
+}
+
 #[cfg(feature = "selftest")]
 fn test_xhci_register_bounds() -> bool {
     let bar = MemoryBar { base: 0x9000_0000, size: 0x2000, prefetchable: false };
@@ -3327,6 +3412,7 @@ pub fn test_scan() -> bool {
     super::pci_xhci::test()
         && super::pci_ahci::test()
         && test_xhci_register_bounds()
+        && test_subpage_bar()
         && test_bar_probe()
         && test_bridge_windows()
         && test_boot_bridge_inventory()
