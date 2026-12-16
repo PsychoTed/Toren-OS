@@ -205,6 +205,10 @@ impl<T> Compositor<T> {
         }
     }
 
+    pub fn set_resize_limit(&mut self, damage: Damage) {
+        self.damage = damage;
+    }
+
     pub fn configure(
         &mut self,
         client: &mut Client,

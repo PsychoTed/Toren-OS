@@ -14,17 +14,19 @@ pub const DAMAGE: Damage = Damage {
 pub const ROW: usize = DAMAGE.width as usize * 4;
 const PAGE: u64 = 4096;
 const ADDRESS: u64 = 0x1000_0000;
-#[allow(dead_code)] // Only the compositor has a second window to check.
-pub const MAPPING_END: u64 = ADDRESS + 4096 * PAGE;
+const ARENA_BYTES: u64 = 4096 * PAGE;
+#[allow(dead_code)] // Only the compositor checks adjacency with the display arena.
+pub const MAPPING_END: u64 = ADDRESS + 2 * ARENA_BYTES;
 const LENGTH: u64 = (ROW * DAMAGE.height as usize) as u64;
 pub const BYTES: usize = LENGTH as usize;
-pub const TERMINAL_WIDTH: u32 = 640;
-pub const TERMINAL_HEIGHT: u32 = 400;
+pub const TERMINAL_WIDTH: u32 = 960;
+pub const TERMINAL_HEIGHT: u32 = 640;
 pub const TERMINAL_BYTES: usize = TERMINAL_WIDTH as usize * TERMINAL_HEIGHT as usize * 4;
 #[allow(dead_code)] // The server validates a geometry-specific extent.
 pub const PAGES: u64 = LENGTH.div_ceil(PAGE);
 
 pub struct Pixels {
+    address: u64,
     writable: bool,
     length: usize,
 }
@@ -42,23 +44,45 @@ impl Pixels {
     /// # Safety
     /// Same arena reservation as `map`. The checked length bounds every pixel access.
     pub unsafe fn map_length(handle: Handle, writable: bool, length: usize) -> Result<Self, Error> {
+        // SAFETY: the caller owns the primary arena.
+        unsafe { Self::map_slot(handle, writable, length, false) }
+    }
+
+    /// # Safety
+    /// The caller reserves the selected pixel arena until the mapping closes.
+    /// The second arena lets a resize stage a new buffer beside the active one.
+    pub unsafe fn map_slot(
+        handle: Handle,
+        writable: bool,
+        length: usize,
+        alternate: bool,
+    ) -> Result<Self, Error> {
+        let address = if alternate {
+            ADDRESS + ARENA_BYTES
+        } else {
+            ADDRESS
+        };
         if length == 0 || length > TERMINAL_BYTES {
             return Err(Error::InvalidArgument);
         }
         // SAFETY: The caller reserves the entire possible mapping range.
-        let pages = unsafe { mem_map_object(handle, ADDRESS, writable) }?;
+        let pages = unsafe { mem_map_object(handle, address, writable) }?;
         if pages != (length as u64).div_ceil(PAGE) {
             // SAFETY: The successful map returned the actual range to remove.
-            unsafe { mem_unmap(ADDRESS, pages * PAGE) }?;
+            unsafe { mem_unmap(address, pages * PAGE) }?;
             return Err(Error::InvalidArgument);
         }
-        Ok(Self { writable, length })
+        Ok(Self {
+            address,
+            writable,
+            length,
+        })
     }
 
     pub fn close(self) -> Result<(), Error> {
         // SAFETY: This consumes the mapping and no shared references exist.
         let pages = (self.length as u64).div_ceil(PAGE);
-        let removed = unsafe { mem_unmap(ADDRESS, pages * PAGE) }?;
+        let removed = unsafe { mem_unmap(self.address, pages * PAGE) }?;
         if removed != pages {
             return Err(Error::InvalidArgument);
         }
@@ -74,7 +98,7 @@ impl Pixels {
             // SAFETY: The address is within the live, writable mapping,
             // outside Rust allocations. No reference to shared bytes is formed.
             unsafe {
-                core::ptr::without_provenance_mut::<u8>(ADDRESS as usize + offset)
+                core::ptr::without_provenance_mut::<u8>(self.address as usize + offset)
                     .write_volatile(pattern(frame, offset))
             };
         }
@@ -89,7 +113,7 @@ impl Pixels {
         for (offset, &byte) in pixels.iter().enumerate() {
             // SAFETY: Each byte is in the writable mapping, outside Rust allocations.
             unsafe {
-                core::ptr::without_provenance_mut::<u8>(ADDRESS as usize + offset)
+                core::ptr::without_provenance_mut::<u8>(self.address as usize + offset)
                     .write_volatile(byte)
             };
         }
@@ -113,7 +137,7 @@ impl Pixels {
             // SAFETY: Each byte is in the live mapping. The snapshot is
             // private, so further writes by the client cannot affect it.
             *byte = unsafe {
-                core::ptr::without_provenance::<u8>(ADDRESS as usize + offset).read_volatile()
+                core::ptr::without_provenance::<u8>(self.address as usize + offset).read_volatile()
             };
         }
         true

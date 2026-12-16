@@ -85,50 +85,112 @@ fn session(
     else {
         return Err(Error::InvalidArgument);
     };
-    if width == 0
-        || width as usize > MAX_COLS * 8
-        || width % 8 != 0
-        || height < 32
-        || height as usize > MAX_ROWS * 16
-        || height % 16 != 0
-        || request(ep, ClientEvent::NextEvent)? != CompositorEvent::DrawNext
-    {
+    if request(ep, ClientEvent::NextEvent)? != CompositorEvent::DrawNext {
         return Err(Error::InvalidArgument);
     }
-    editor.cols = (width / 8) as usize;
-    editor.rows = (height / 16) as usize;
-    let damage = Damage {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
-    let frame = &mut frame[..(width * height * 4) as usize];
-    let memory = mem_create((frame.len() as u64).div_ceil(4096))?;
-    // SAFETY: the single terminal thread reserves the pixel arena.
-    let mut pixels = unsafe { Pixels::map_length(memory.handle(), true, frame.len()) }?;
-    let result = run_window(ep, fs, &memory, &mut pixels, frame, editor, damage);
-    let unmapped = pixels.close();
-    result.and(unmapped)
+    let surface = Surface::allocate(width, height, 0, false)?;
+    run_window(ep, fs, surface, frame, editor)
+}
+
+struct Surface {
+    memory: OwnedHandle,
+    pixels: Option<Pixels>,
+    damage: Damage,
+    buffer: u64,
+    configure: u64,
+    alternate: bool,
+}
+
+impl Surface {
+    fn allocate(width: u32, height: u32, configure: u64, alternate: bool) -> Result<Self, Error> {
+        if width < 8
+            || width as usize > MAX_COLS * 8
+            || !width.is_multiple_of(8)
+            || height < 32
+            || height as usize > MAX_ROWS * 16
+            || !height.is_multiple_of(16)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let length = (width * height * 4) as usize;
+        let buffer = configure.checked_add(1).ok_or(Error::InvalidArgument)?;
+        let memory = mem_create((length as u64).div_ceil(4096))?;
+        // SAFETY: this thread owns both arenas, with at most one mapped
+        // buffer per arena. The candidate uses the inactive one.
+        let pixels = unsafe { Pixels::map_slot(memory.handle(), true, length, alternate) }?;
+        Ok(Self {
+            memory,
+            pixels: Some(pixels),
+            damage: Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            buffer,
+            configure,
+            alternate,
+        })
+    }
+
+    fn register(&self, ep: Endpoint) -> Result<(), Error> {
+        let readable = self
+            .memory
+            .handle()
+            .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)?;
+        match exchange(
+            ep,
+            ClientEvent::RegisterBuffer {
+                buffer: self.buffer,
+            },
+            Some(readable.handle()),
+        )? {
+            CompositorEvent::BufferRegistered { buffer } if buffer == self.buffer => Ok(()),
+            CompositorEvent::Rejected(Rejection::BufferBudget) => Err(Error::WouldBlock),
+            _ => Err(Error::InvalidArgument),
+        }
+    }
+
+    fn draw(&mut self, editor: &mut Editor, frame: &mut [u8]) -> Result<(), Error> {
+        let Damage { width, height, .. } = self.damage;
+        if editor.cols != (width / 8) as usize || editor.rows != (height / 16) as usize {
+            editor.resize((width / 8) as usize, (height / 16) as usize);
+        }
+        let frame = &mut frame[..(width * height * 4) as usize];
+        render(editor, frame);
+        self.pixels
+            .as_mut()
+            .ok_or(Error::InvalidArgument)?
+            .upload(frame)
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if let Some(pixels) = self.pixels.take() {
+            let _ = pixels.close();
+        }
+    }
 }
 
 fn run_window(
     ep: Endpoint,
     fs: Option<Endpoint>,
-    memory: &OwnedHandle,
-    pixels: &mut Pixels,
+    mut active: Surface,
     frame: &mut [u8],
     editor: &mut Editor,
-    damage: Damage,
 ) -> Result<(), Error> {
     let mut window = WindowEndpoint::new(ep, 0);
     window.set_title("Terminal").map_err(window_error)?;
-    register(ep, memory)?;
+    active.register(ep)?;
     if request(ep, ClientEvent::ReadKey)? != CompositorEvent::Rejected(Rejection::NoEvent) {
         return Err(Error::InvalidArgument);
     }
 
     let mut pending = None;
+    let mut candidate = None;
+    let mut resizing = false;
+    let mut awaiting_frame = false;
     let mut serial = 1u64;
     let mut dirty = true;
     loop {
@@ -150,10 +212,35 @@ fn run_window(
                 return Ok(());
             }
             CompositorEvent::SurfaceClosed => return Ok(()),
-            CompositorEvent::Configure { .. }
-            | CompositorEvent::DrawNext
-            | CompositorEvent::Presented { .. }
-            | CompositorEvent::Discarded { .. } => continue,
+            CompositorEvent::Configure {
+                width,
+                height,
+                serial,
+                ..
+            } => {
+                if candidate
+                    .as_ref()
+                    .is_none_or(|surface: &Surface| surface.configure != serial)
+                {
+                    candidate = None;
+                    match Surface::allocate(width, height, serial, !active.alternate).and_then(
+                        |surface| {
+                            surface.register(ep)?;
+                            Ok(surface)
+                        },
+                    ) {
+                        Ok(surface) => candidate = Some(surface),
+                        Err(Error::NoMemory | Error::WouldBlock) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                resizing = true;
+                dirty = candidate.is_some();
+            }
+            // The outcome is followed by DrawNext. A new submit is only
+            // allowed once that credit has been delivered.
+            CompositorEvent::Presented { .. } | CompositorEvent::Discarded { .. } => continue,
+            CompositorEvent::DrawNext => awaiting_frame = false,
             CompositorEvent::Rejected(Rejection::NoEvent) => {}
             _ => return Err(Error::InvalidArgument),
         }
@@ -171,23 +258,39 @@ fn run_window(
                 _ => return Err(Error::InvalidArgument),
             }
         }
-        if dirty {
-            render(editor, frame);
-            pixels.upload(frame)?;
+        if dirty && !awaiting_frame && (!resizing || candidate.is_some()) {
+            let target = candidate.as_mut().unwrap_or(&mut active);
+            target.draw(editor, frame)?;
             let submit = ClientEvent::Submit {
                 frame: serial,
-                buffer: 1,
-                configure_serial: 0,
-                damage,
+                buffer: target.buffer,
+                configure_serial: target.configure,
+                damage: target.damage,
             };
             let mut reply = request(ep, submit)?;
             if reply == CompositorEvent::Rejected(Rejection::UnknownBuffer) {
-                register(ep, memory)?;
+                target.register(ep)?;
                 reply = request(ep, submit)?;
+            }
+            if reply == CompositorEvent::Rejected(Rejection::ResizeDeferred) && resizing {
+                // A close prompt keeps the old frame. The compositor will
+                // resend Configure, using the same staged buffer.
+                editor.resize(
+                    (active.damage.width / 8) as usize,
+                    (active.damage.height / 16) as usize,
+                );
+                dirty = false;
+                continue;
             }
             if reply != (CompositorEvent::Released { frame: serial }) {
                 return Err(Error::InvalidArgument);
             }
+            if let Some(mut surface) = candidate.take() {
+                surface.configure = 0;
+                active = surface;
+                resizing = false;
+            }
+            awaiting_frame = true;
             if serial == 1 {
                 let _ = libtoren::debug_write("gui-terminal: ready\n");
             }
@@ -208,21 +311,6 @@ fn window_error(error: toren_gui_proto::toolkit::Error) -> Error {
 
 fn request(ep: Endpoint, event: ClientEvent) -> Result<CompositorEvent, Error> {
     exchange(ep, event, None)
-}
-
-fn register(ep: Endpoint, memory: &OwnedHandle) -> Result<(), Error> {
-    let readable = memory
-        .handle()
-        .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)?;
-    if exchange(
-        ep,
-        ClientEvent::RegisterBuffer { buffer: 1 },
-        Some(readable.handle()),
-    )? != (CompositorEvent::BufferRegistered { buffer: 1 })
-    {
-        return Err(Error::InvalidArgument);
-    }
-    Ok(())
 }
 
 fn exchange(
