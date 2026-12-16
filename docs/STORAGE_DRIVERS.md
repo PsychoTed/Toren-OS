@@ -39,6 +39,72 @@ service between a driver and `tfs-server`.
   host then checks that the image file holds the written pattern. A first
   run exits with the queue live, so retirement is tested too.
 
+## AHCI driver plan
+
+Planned, not implemented. AHCI is the SATA path for real hardware in 0.5
+(TFS on a real disk) and for the Surface Pro 2. Register and command
+details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
+`ahci(4)` are behaviour references only.
+
+* **Own minimal user-space driver** (`user/ahci-driver`), on the
+  [ADR-0026](adr/0026-user-space-driver-abi.md) PCI, MMIO, DMA and
+  MSI capabilities, serving the block protocol above like
+  `virtio-blk-driver`. The kernel admits the function as a third driver
+  class (PCI class `0x01`, subclass `0x06`, prog-if `0x01`). The driver
+  maps the ABAR (BAR5) only through the scoped MMIO capability; bus
+  mastering and DMA arming stay kernel operations.
+* **Bring-up order:**
+  1. BIOS/OS handoff through `BOHC` when `CAP2.BOH` is set (request
+     ownership, wait for the BIOS to release it, with a timeout and a
+     logged warning, as for the xHCI handoff).
+  2. Set `GHC.AE` before touching any other register or port.
+  3. Read `CAP` (port count, command slots, `S64A`) and `PI` (implemented
+     ports); only ports set in `PI` are used.
+  4. Per port: stop it (clear `PxCMD.ST` and `PxCMD.FRE`, wait until
+     `PxCMD.CR` and `PxCMD.FR` read zero, with timeouts), point `PxCLB` at
+     a 1 KiB-aligned command list and `PxFB` at a 256-byte received-FIS
+     area, clear `PxSERR` and `PxIS`, start `FRE` then `ST`.
+  5. A device is present only when `PxSSTS.DET` = 3 and the signature is
+     an ATA disk; ATAPI, port multipliers and empty ports are skipped.
+  6. `IDENTIFY DEVICE` (`0xEC`) for model, serial, size (48-bit LBA
+     required) and logical/physical sector size; the model and size are
+     what the installer shows before it may touch the disk.
+  7. I/O with `READ DMA EXT` (`0x25`) and `WRITE DMA EXT` (`0x35`) through
+     a PRDT in a 128-byte-aligned command table; `FLUSH CACHE EXT`
+     (`0xEA`) for `FLUSH`. NCQ, TRIM (`DATA SET MANAGEMENT`) and more than
+     one command slot come later.
+* **Completion:** polling first (one command in flight, as
+  `virtio-blk-driver`), then the MSI/MSI-X path from DOS-168. Every wait
+  has a timeout; an error or timeout ends in `ERR_IO` and the fail-closed
+  rule of the block service.
+* **DMA addressing:** when `CAP.S64A` is 0 every DMA structure and buffer
+  must lie below 4 GiB. That is the conservative default on old
+  hardware, so the driver asks the DMA capability for 32-bit memory
+  unless `S64A` is set.
+* **ARM later:** cache maintenance and barriers for non-coherent DMA
+  belong in the DMA capability layer, not in the driver; MMIO is mapped
+  Device-nGnRnE.
+* **Crates checked:** `ahci-driver` 0.2.2 and `ax-driver-block` 0.3.14
+  (both Apache-2.0, from rcore-os/tgoskits, ArceOS) are reference only.
+  Their `dma_api` model hands out device addresses for arbitrary buffers
+  and does not fit the kernel-granted DMA capability, the same reason
+  `virtio-drivers` was not used.
+
+### IDE/ATA and RAID mode
+
+Legacy IDE (parallel ATA, or a SATA controller in IDE emulation) is
+deferred and optional ("later, opt-in"). AHCI became the common default
+around 2007-2009, so skipping IDE mainly leaves out machines from before
+about 2008. If a SATA controller runs in IDE/legacy mode (class `0x01`,
+subclass `0x01`) or RAID mode (subclass `0x04`), Toren detects it and
+shows a clear hint: switch the SATA mode to AHCI in the firmware setup.
+The hint also warns that switching can stop an existing Windows
+installation from booting unless Windows is prepared for the switch
+first.
+
+**Open question (for a later discussion with John):** whether IDE support
+is worth adding at all, and if so as a separate opt-in driver or not.
+
 ## Block service
 
 The interface between a storage driver and `tfs-server`, in place of
