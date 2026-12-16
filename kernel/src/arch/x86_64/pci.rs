@@ -149,6 +149,12 @@ pub enum DriverNote {
     NoDisk,
     /// A storage driver that neither served nor reported "no disk" in time.
     NotReady,
+    /// The driver ended with `exit(code)` while it held the function.
+    Exited(u32),
+    /// The driver was stopped by a CPU exception (DOS-186).
+    Faulted { vector: u8, rip: u64, address: Option<u64> },
+    /// The driver was stopped for a bad syscall return address.
+    BadReturn,
 }
 
 static FUNCTIONS: Mutex<Vec<Function>> = Mutex::new(Vec::new());
@@ -2632,7 +2638,54 @@ pub fn cancel_assignment(device: &Device, root: u32) {
     retire(|f| f.config == device.config && f.root == Some(root));
 }
 
-pub fn process_gone(pid: u64) {
+/// The process `p` has ended: report it if it drove a function, then take
+/// the function back. A driver that dies says so once on the console and
+/// in `hwinfo` (DOS-186): on real hardware a photo of the screen is often
+/// the only report.
+pub fn process_gone(p: &crate::process::Process) {
+    use crate::process::ExitStatus;
+    let pid = p.id;
+    let status = p.status();
+    let address = {
+        let mut functions = FUNCTIONS.lock();
+        let Some(f) = functions.iter_mut().find(|f| f.owner == pid && f.root.is_some()) else {
+            return;
+        };
+        match status {
+            Some(ExitStatus::Faulted(vector)) => {
+                let fault = p.fault();
+                f.note = Some(DriverNote::Faulted {
+                    vector,
+                    rip: fault.map_or(0, |x| x.rip),
+                    address: fault.and_then(|x| x.address).map(|(a, _)| a),
+                });
+            }
+            Some(ExitStatus::BadReturnAddress) => f.note = Some(DriverNote::BadReturn),
+            // A storage driver's own result (no disk, not ready) says more.
+            Some(ExitStatus::Exited(code)) if matches!(f.note, Some(DriverNote::Started | DriverNote::Serving)) => {
+                f.note = Some(DriverNote::Exited(code))
+            }
+            _ => {}
+        }
+        (f.segment, f.bus, f.device, f.function)
+    };
+    let (s, b, d, fun) = address;
+    match status {
+        Some(ExitStatus::Faulted(vector)) => {
+            let fault = p.fault();
+            crate::print!("PCI {s:04x}:{b:02x}:{d:02x}.{fun}: {} (pid {pid}) faulted: vector {vector}", p.name());
+            if let Some(fault) = fault {
+                crate::print!(" rip={:#x}", fault.rip);
+                if let Some((addr, reason)) = fault.address {
+                    crate::print!(" addr={addr:#x} ({reason})");
+                }
+            }
+            crate::println!();
+        }
+        Some(ExitStatus::BadReturnAddress) => crate::println!(
+            "PCI {s:04x}:{b:02x}:{d:02x}.{fun}: {} (pid {pid}) stopped: bad return address", p.name()),
+        _ => {}
+    }
     retire(|f| f.owner == pid);
 }
 
@@ -2768,10 +2821,14 @@ fn test_drain_worker(function: Function, module: &'static crate::limine::Module)
                 crate::sched::sleep_ms(1);
             }
         };
-        let released = wait_for_release().is_some_and(|f| f.quarantine.is_none() && f.root.is_none());
-        crate::println!("TEST: pci_drain_fault faulted={} irq_off={} busy={} released={} return_pending={} returned={}",
-            faulted, irq_off, busy, released, return_pending, returned);
-        if !(faulted && irq_off && busy && released && return_pending && returned) {
+        let state = wait_for_release();
+        let released = state.is_some_and(|f| f.quarantine.is_none() && f.root.is_none());
+        // `hwinfo` must say how the driver died, with where (DOS-186).
+        let noted = state.is_some_and(|f| matches!(f.note,
+            Some(DriverNote::Faulted { vector: 6, rip, address: None }) if rip != 0));
+        crate::println!("TEST: pci_drain_fault faulted={} irq_off={} busy={} released={} return_pending={} returned={} noted={}",
+            faulted, irq_off, busy, released, return_pending, returned, noted);
+        if !(faulted && irq_off && busy && released && return_pending && returned && noted) {
             return false;
         }
 
@@ -3084,6 +3141,15 @@ pub fn hwinfo() {
             (None, None, Some(DriverNote::StartFailed)) => crate::println!("driver failed to start"),
             (None, None, Some(DriverNote::NoDisk)) => crate::println!("driver ended: no disk"),
             (None, None, Some(DriverNote::NotReady)) => crate::println!("driver ended: not ready"),
+            (None, None, Some(DriverNote::Exited(code))) => crate::println!("driver exited: code {code}"),
+            (None, None, Some(DriverNote::Faulted { vector, rip, address })) => {
+                crate::print!("driver faulted: vector {vector} rip={rip:#x}");
+                match address {
+                    Some(a) => crate::println!(" addr={a:#x}"),
+                    None => crate::println!(),
+                }
+            }
+            (None, None, Some(DriverNote::BadReturn)) => crate::println!("driver stopped: bad return address"),
             (None, None, Some(DriverNote::Started | DriverNote::Serving)) => crate::println!("driver ended"),
             (None, None, None) if driver_class(f).is_some() => crate::println!("driver not started"),
             (None, None, None) if f.class >> 16 == 0x03 => crate::println!("no driver (firmware framebuffer)"),

@@ -226,11 +226,13 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         use crate::arch::pci::{DriverNote, note_driver};
         let status = process.status();
         let serving = status.is_none() && endpoint.queue.lock().has_receiver();
-        note_driver(address, match status {
-            _ if serving => DriverNote::Serving,
-            Some(ExitStatus::Exited(AHCI_NO_DISK)) => DriverNote::NoDisk,
-            _ => DriverNote::NotReady,
-        });
+        match status {
+            _ if serving => note_driver(address, DriverNote::Serving),
+            Some(ExitStatus::Exited(AHCI_NO_DISK)) => note_driver(address, DriverNote::NoDisk),
+            // The kernel already recorded how the driver died (DOS-186).
+            Some(ExitStatus::Faulted(_) | ExitStatus::BadReturnAddress) => {}
+            _ => note_driver(address, DriverNote::NotReady),
+        }
         match status {
             _ if serving => {
                 crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
