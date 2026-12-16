@@ -329,6 +329,8 @@ run_case() {
         # last sector hold the driver's pattern, sector 0 keeps the marker.
         if ! grep -aqF 'virtio-blk: write and read back OK' "$OUT/$name.log" ||
             ! grep -aqF 'virtio-blk: out-of-range requests refused' "$OUT/$name.log" ||
+            ! grep -aqE 'virtio-blk: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
+            ! grep -aqF 'msix_off=true' "$OUT/$name.log" ||
             ! python3 -I -c '
 import sys
 data = open(sys.argv[1], "rb").read()
@@ -339,7 +341,7 @@ ok = data.startswith(b"TOREN-VIRTIO-BLK-TEST") and all(
     data[s * 512:(s + 1) * 512] == pattern(s) for s in (1, 2, 3, 4, last))
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
-            verdict="FAIL (virtio-blk writes missing from the disk image)"
+            verdict="FAIL (virtio-blk writes, queue interrupts or MSI-X retirement missing)"
         fi
     fi
     if [[ "$name" = tfs-disk && "$verdict" = OK ]]; then
