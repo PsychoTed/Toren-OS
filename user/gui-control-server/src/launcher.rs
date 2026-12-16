@@ -12,6 +12,7 @@ const ENTER: u16 = 0x01c;
 const ESCAPE: u16 = 0x001;
 const WIDTH: u32 = 112;
 const ROW_HEIGHT: u32 = 24;
+const PANEL_GAP: u32 = 4;
 pub const APPS: [(&str, u32); 1] = [("Terminal", 0)];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,13 +38,9 @@ impl Menu {
     }
 
     pub fn menu_rect(panel_y: u32) -> Rect {
-        let height = ROW_HEIGHT * APPS.len() as u32;
-        Rect(
-            TASK,
-            panel_y.saturating_sub(height),
-            WIDTH,
-            height.min(panel_y),
-        )
+        let bottom = panel_y.saturating_sub(PANEL_GAP);
+        let height = (ROW_HEIGHT * APPS.len() as u32).min(bottom);
+        Rect(TASK, bottom - height, WIDTH, height)
     }
 
     pub fn key(&mut self, event: KeyEvent) -> (bool, Option<u32>) {
@@ -158,8 +155,21 @@ mod tests {
     }
 
     #[test]
+    fn menu_leaves_a_gap_before_the_apps_button() {
+        let Rect(_, top, _, height) = Menu::menu_rect(200);
+        assert_eq!(height, ROW_HEIGHT);
+        assert_eq!(top + height, 196);
+        assert!(
+            Menu::menu_rect(200)
+                .intersect(Menu::button_rect(200))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn menu_rect_is_clipped_to_the_space_above_a_short_panel() {
-        assert_eq!(Menu::menu_rect(5), Rect(TASK, 0, WIDTH, 5));
+        assert_eq!(Menu::menu_rect(5), Rect(TASK, 0, WIDTH, 1));
+        assert_eq!(Menu::menu_rect(2), Rect(TASK, 0, WIDTH, 0));
     }
 
     #[test]
