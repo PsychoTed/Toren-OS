@@ -9,7 +9,9 @@ const IDT: u32 = 1 << 6;
 const ISP: u32 = 1 << 2;
 const IN: u32 = 1 << 16;
 
-const SET_IDLE_ZERO: u64 = 0x0a21;
+pub const SET_IDLE_ZERO: u64 = 0x0a21;
+/// GET_DESCRIPTOR(Report) to an interface: bmRequestType 0x81, wValue 0x2200.
+pub const GET_REPORT_DESCRIPTOR: u64 = 0x2200_0681;
 
 pub fn context(interval: u8, packet: u16, ring: u64) -> [u32; 5] {
     let packet = u32::from(packet);
@@ -111,6 +113,16 @@ pub fn interrupt_length(packet: usize, residual: u32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_descriptor_request_is_standard_get_descriptor_to_interface() {
+        let [request_type, request, index, kind, ..] = GET_REPORT_DESCRIPTOR.to_le_bytes();
+        // bmRequestType IN|standard|interface, GET_DESCRIPTOR, Report (0x22) index 0.
+        assert_eq!([request_type, request, index, kind], [0x81, 6, 0, 0x22]);
+        let [first, ..] = stages(GET_REPORT_DESCRIPTOR | (2 << 32), 300, 0);
+        let (setup, _, _) = first.unwrap();
+        assert_eq!(setup.to_le_bytes(), [0x81, 6, 0, 0x22, 2, 0, 0x2c, 0x01]);
+    }
 
     #[test]
     fn boot_reports_reject_keyboard_errors_and_keep_signed_mouse_motion() {

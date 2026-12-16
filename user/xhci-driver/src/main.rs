@@ -17,6 +17,8 @@ mod layout;
 mod pointer;
 #[cfg(any(test, target_os = "none"))]
 mod ports;
+#[cfg(any(test, target_os = "none"))]
+mod report;
 
 #[cfg(target_os = "none")]
 mod target {
@@ -102,6 +104,10 @@ mod target {
         fn map_register(&mut self, offset: u64) -> Result<(), &'static str> {
             let page = offset / PAGE;
             if !offset.is_multiple_of(4) || page >= MMIO_PAGES {
+                report(format_args!(
+                    "xhci-driver: register offset {offset:#x} outside the {} KiB BAR0 window\n",
+                    MMIO_PAGES * PAGE / 1024
+                ));
                 return Err("unsupported register offset");
             }
             if self.mapped & (1 << page) == 0 {
@@ -282,9 +288,22 @@ mod target {
         let port_count = (structural >> 24) as usize;
         let hccparams1 = regs.read(0x10);
         let mut ports = RootPorts::new(op, port_count);
+        if port_count > MAX_PORTS {
+            report(format_args!(
+                "xhci-driver: controller has {port_count} root ports, driving the first {MAX_PORTS}\n"
+            ));
+        }
         let doorbell = u64::from(regs.read(0x14) & !3);
         let runtime = u64::from(regs.read(0x18) & !31);
         let intr = runtime + 0x20;
+        let ids = libtoren::pci_config_read(device, 0).map_err(|_| "PCI id")?;
+        report(format_args!(
+            "xhci-driver: controller {:04x}:{:04x} CAPLENGTH={op:#x} HCIVERSION={:#06x} DBOFF={doorbell:#x} RTSOFF={runtime:#x} xECP={:#x} ports={port_count}\n",
+            ids & 0xffff,
+            ids >> 16,
+            regs.read(0) >> 16,
+            u64::from(hccparams1 >> 16) * 4,
+        ));
         if op < 0x20
             || !op.is_multiple_of(4)
             || doorbell < op + CONFIG + 4
@@ -564,7 +583,10 @@ mod target {
 
     struct RootPorts {
         start: u64,
+        /// Ports driven (at most MAX_PORTS).
         count: u64,
+        /// Port register sets the controller has (MaxPorts), for layout checks.
+        registers: u64,
         protocols: [Protocol; MAX_PORTS],
         states: [PortState; MAX_PORTS],
     }
@@ -573,14 +595,17 @@ mod target {
         fn new(op: u64, count: usize) -> Self {
             Self {
                 start: op + PORT_REGISTERS,
-                count: count as u64,
+                count: count.min(MAX_PORTS) as u64,
+                registers: count as u64,
                 protocols: [Protocol::UNKNOWN; MAX_PORTS],
                 states: [PortState::Detached; MAX_PORTS],
             }
         }
 
         fn overlaps(&self, start: u64, end: u64) -> bool {
-            self.count != 0 && start < self.start + self.count * PORT_STRIDE && self.start < end
+            self.registers != 0
+                && start < self.start + self.registers * PORT_STRIDE
+                && self.start < end
         }
 
         fn addresses(&self) -> impl Iterator<Item = (u64, u64)> {
@@ -635,6 +660,10 @@ mod target {
             port: usize,
             event: bool,
         ) -> Result<u32, &'static str> {
+            if port as u64 > self.count && port as u64 <= self.registers {
+                // An untracked port (beyond MAX_PORTS): nothing to drive.
+                return Ok(0);
+            }
             if port == 0 || port as u64 > self.count {
                 return Err("invalid port status change event");
             }
