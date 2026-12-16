@@ -2107,7 +2107,7 @@ fn under_alias_contention(operation: impl FnOnce() -> bool) -> bool {
         crate::sched::sleep_ms(1);
     }
     let observed = ALIAS_CONTENDED.load(Ordering::Acquire);
-    crate::println!("TEST: pci_retire_alias contention={} completed={}", observed, completed);
+    crate::println!("TEST: pci_retire_alias contention={observed} completed={completed} held={held}");
     held && observed && completed && FINISHED.load(Ordering::Acquire)
 }
 
