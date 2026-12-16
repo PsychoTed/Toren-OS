@@ -58,7 +58,9 @@ Run the QEMU regression with the launcher test mode.
 python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher
 ```
 
-The terminal uses a fixed-size window and follows the US or Swedish system keymap. It runs `help`, `ls`, `cat`,
+The launcher opens the terminal with up to 80 columns and 25 rows, depending
+on the available display. The terminal follows the US or Swedish system keymap
+and runs `help`, `ls`, `cat`,
 `write`, `mkdir` and `rm`. Use the arrow keys, Home, End, Backspace and
 Delete to edit a command. Page Up and Page Down browse scrollback. F9
 selects the next window. The standard boot entry starts the console.

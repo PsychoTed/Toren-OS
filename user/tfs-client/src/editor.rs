@@ -2,6 +2,8 @@
 
 pub const COLS: usize = 24;
 pub const ROWS: usize = 5;
+pub const MAX_COLS: usize = 80;
+pub const MAX_ROWS: usize = 25;
 const HISTORY: usize = 64;
 const LINE: usize = 1024;
 
@@ -9,7 +11,9 @@ pub struct Editor {
     line: [u8; LINE],
     len: usize,
     cursor: usize,
-    history: [[char; COLS]; HISTORY],
+    history: [[char; MAX_COLS]; HISTORY],
+    pub cols: usize,
+    pub rows: usize,
     tail: usize,
     count: usize,
     column: usize,
@@ -27,7 +31,9 @@ impl Editor {
             line: [0; LINE],
             len: 0,
             cursor: 0,
-            history: [[' '; COLS]; HISTORY],
+            history: [[' '; MAX_COLS]; HISTORY],
+            cols: COLS,
+            rows: ROWS,
             tail: 0,
             count: 0,
             column: 0,
@@ -96,12 +102,12 @@ impl Editor {
             0x149 => {
                 self.scroll = self
                     .count
-                    .saturating_sub(ROWS - 1)
-                    .min(self.scroll + ROWS - 1);
+                    .saturating_sub(self.rows - 1)
+                    .min(self.scroll + self.rows - 1);
                 return false;
             }
             0x151 => {
-                self.scroll = self.scroll.saturating_sub(ROWS - 1);
+                self.scroll = self.scroll.saturating_sub(self.rows - 1);
                 return false;
             }
             0x0e if self.cursor > 0 => {
@@ -186,7 +192,7 @@ impl Editor {
             if ch == '\n' {
                 self.newline();
             } else {
-                if self.column == COLS {
+                if self.column == self.cols {
                     self.newline();
                 }
                 self.history[self.tail][self.column] = display_char(ch);
@@ -208,21 +214,28 @@ impl Editor {
         }
     }
 
-    pub fn screen(&self) -> ([[char; COLS]; ROWS], Option<usize>) {
-        let mut screen = [[' '; COLS]; ROWS];
-        let count = (self.count - self.scroll).min(ROWS - 1);
+    pub fn screen_into(&self, screen: &mut [[char; MAX_COLS]; MAX_ROWS]) -> Option<usize> {
+        screen[..self.rows].fill([' '; MAX_COLS]);
+        let count = (self.count - self.scroll).min(self.rows - 1);
         for back in 0..count {
             let index = (self.tail + HISTORY - 1 - self.scroll - back) % HISTORY;
-            screen[ROWS - 2 - back] = self.history[index];
+            screen[self.rows - 2 - back] = self.history[index];
         }
 
         let column = self.line()[..self.cursor].chars().count() + 2;
-        let start = column.saturating_sub(COLS - 1);
+        let start = column.saturating_sub(self.cols - 1);
         let text = "$ ".chars().chain(self.line().chars()).skip(start);
-        for (cell, ch) in screen[ROWS - 1].iter_mut().zip(text) {
+        for (cell, ch) in screen[self.rows - 1][..self.cols].iter_mut().zip(text) {
             *cell = ch;
         }
-        (screen, (self.scroll == 0).then_some(column - start))
+        (self.scroll == 0).then_some(column - start)
+    }
+
+    #[cfg(test)]
+    pub fn screen(&self) -> ([[char; MAX_COLS]; MAX_ROWS], Option<usize>) {
+        let mut screen = [[' '; MAX_COLS]; MAX_ROWS];
+        let cursor = self.screen_into(&mut screen);
+        (screen, cursor)
     }
 }
 
@@ -320,6 +333,25 @@ fn swedish(code: u16, shift: bool, altgr: bool) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_terminal_keeps_the_file_listing_on_one_row() {
+        let mut editor = Editor::new();
+        editor.cols = 80;
+        editor.rows = 25;
+        let listing = "-rw-r--r--  1 user users 4096 Dec 16 long-file-name.txt";
+        editor.output(listing);
+        editor.finish_output();
+        let (screen, cursor) = editor.screen();
+        assert!(
+            screen[23][..listing.len()]
+                .iter()
+                .copied()
+                .eq(listing.chars())
+        );
+        assert_eq!(screen[24][..2], ['$', ' ']);
+        assert_eq!(cursor, Some(2));
+    }
 
     #[test]
     fn inserts_and_deletes_at_the_cursor() {

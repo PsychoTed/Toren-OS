@@ -60,7 +60,9 @@ mod target {
     use super::input::{Keyboard, Update, drain_batch};
     use super::launch_worker::Worker;
     use super::launcher::{APPS, Menu};
-    use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
+    use super::pixels::{
+        BYTES, DAMAGE, Pixels, ROW, TERMINAL_BYTES, TERMINAL_HEIGHT, TERMINAL_WIDTH,
+    };
     use super::placement::{Action, HEIGHT, Placement, Point, TASK, TITLE, WIDTH};
     use super::rect::Rect;
     use super::sak::KeyEvent;
@@ -155,8 +157,21 @@ mod target {
             } else {
                 connections.iter().rposition(Option::is_some).unwrap_or(0) + 1
             };
+            let extent = if launcher.is_some() {
+                Point(
+                    output.width.saturating_sub(96).clamp(WIDTH, TERMINAL_WIDTH) / 8 * 8,
+                    output
+                        .height
+                        .saturating_sub(96)
+                        .clamp(HEIGHT, TERMINAL_HEIGHT)
+                        / 16
+                        * 16,
+                )
+            } else {
+                Point(WIDTH, HEIGHT)
+            };
             Some(Managed {
-                layout: Placement::new(output.width, output.height, count)
+                layout: Placement::with_extent(output.width, output.height, count, extent)
                     .ok_or(Error::InvalidArgument)?,
                 desktop: super::desktop::Desktop::new(display)?,
                 titles: [None; 8],
@@ -173,6 +188,11 @@ mod target {
             windows,
             visible: [WindowView::Normal; 8],
             managed,
+            terminal: launcher.map(|_| {
+                let storage = &raw mut TERMINAL_STORAGE;
+                // SAFETY: the single display loop exclusively owns these two buffers.
+                unsafe { &mut *storage }
+            }),
         };
         serve(connections, input, launcher, &mut pixels)
     }
@@ -227,8 +247,15 @@ mod target {
 
     impl Connection {
         fn new(handle: OwnedHandle, id: u64) -> Result<Self, Error> {
-            let client =
-                Client::new(id, 0, DAMAGE.width, DAMAGE.height).ok_or(Error::InvalidArgument)?;
+            Self::with_extent(handle, id, Point(WIDTH, HEIGHT))
+        }
+
+        fn with_extent(
+            handle: OwnedHandle,
+            id: u64,
+            Point(width, height): Point,
+        ) -> Result<Self, Error> {
+            let client = Client::new(id, 0, width, height).ok_or(Error::InvalidArgument)?;
             Ok(Self {
                 endpoint: Endpoint(handle.handle()),
                 _handle: handle,
@@ -389,7 +416,8 @@ mod target {
                                         .get(selected)
                                         .and_then(Option::as_ref)
                                         .is_some_and(|slot| !slot.client.closed())
-                                        && key.scancode != 0x43)
+                                        && key.scancode != 0x43
+                                        && (pixels.terminal.is_none() || key.scancode != 0x42))
                                 {
                                     window_key(
                                         slots,
@@ -487,7 +515,8 @@ mod target {
                     }
                     if !trusted.get() && slots[0].is_none() {
                         let connection = result.and_then(|handle| {
-                            let connection = Connection::new(handle, 0).ok()?;
+                            let extent = pixels.managed.as_ref()?.layout.extent();
+                            let connection = Connection::with_extent(handle, 0, extent).ok()?;
                             connection.endpoint.bind(Some((notification, 1))).ok()?;
                             Some(connection)
                         });
@@ -816,6 +845,7 @@ mod target {
     static mut WINDOWS: [[u8; BYTES]; 8] = [[0; BYTES]; 8];
 
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
+    static mut TERMINAL_STORAGE: [[u8; TERMINAL_BYTES]; 2] = [[0; TERMINAL_BYTES]; 2];
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
 
     const TITLE_INTERVAL_NS: u64 = 250_000_000;
@@ -849,6 +879,7 @@ mod target {
         windows: &'static mut [[u8; BYTES]; 8],
         visible: [WindowView; 8],
         managed: Option<Managed>,
+        terminal: Option<&'static mut [[u8; TERMINAL_BYTES]; 2]>,
     }
 
     impl NativePixels<'_> {
@@ -862,6 +893,7 @@ mod target {
             let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
+            let Point(width, height) = managed.layout.extent();
             let current: [Option<Point>; 8] =
                 core::array::from_fn(|slot| managed.layout.origin(slot));
             let new_cursor = managed.layout.cursor();
@@ -872,13 +904,13 @@ mod target {
             for (slot, (old, new)) in origins.into_iter().zip(current).enumerate() {
                 if old != new {
                     for Point(x, y) in [old, new].into_iter().flatten() {
-                        self.repaint_managed(Rect(x, y, WIDTH, TITLE + HEIGHT))?;
+                        self.repaint_managed(Rect(x, y, width, TITLE + height))?;
                     }
                 } else if let Some(Point(x, y)) = new {
                     if raised == Some(slot) {
-                        self.repaint_managed(Rect(x, y, WIDTH, TITLE + HEIGHT))?;
+                        self.repaint_managed(Rect(x, y, width, TITLE + height))?;
                     } else if focus != new_focus && [focus, new_focus].contains(&Some(slot)) {
-                        self.repaint_managed(Rect(x, y, WIDTH, TITLE))?;
+                        self.repaint_managed(Rect(x, y, width, TITLE))?;
                     }
                 }
             }
@@ -903,6 +935,7 @@ mod target {
                 return Ok(());
             };
             let output = display.output();
+            let Point(width, height) = managed.layout.extent();
             let panel_y = managed.layout.panel_y();
             display.draw_clipped(damage, || {
                 display.fill_rect(0, 0, output.width, panel_y, BACKGROUND)?;
@@ -912,26 +945,32 @@ mod target {
                         .as_ref()
                         .map_or("Window", Title::as_str);
                     if let Some(Point(x, y)) = managed.layout.origin(slot) {
-                        if damage.intersect(Rect(x, y, WIDTH, TITLE)).is_some() {
+                        if damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                             let title_bg = if managed.layout.focus() == Some(slot) {
                                 [0x30, 0x42, 0x58]
                             } else {
                                 [0x1c, 0x24, 0x30]
                             };
-                            display.fill_rect(x, y, WIDTH, TITLE, title_bg)?;
-                            display.desktop_text(x + 4, y, WIDTH - 36, title)?;
-                            display.desktop_text(x + WIDTH - 28, y, 12, "-")?;
-                            display.desktop_text(x + WIDTH - 12, y, 12, "x")?;
+                            display.fill_rect(x, y, width, TITLE, title_bg)?;
+                            display.desktop_text(x + 4, y, width - 36, title)?;
+                            display.desktop_text(x + width - 28, y, 12, "-")?;
+                            display.desktop_text(x + width - 12, y, 12, "x")?;
                         }
                         if damage
-                            .intersect(Rect(x, y + TITLE, WIDTH, HEIGHT))
+                            .intersect(Rect(x, y + TITLE, width, height))
                             .is_some()
                         {
                             if self.visible[slot] == WindowView::Prompt {
                                 super::display::draw_close_prompt(self.snapshot);
-                                display.present_at(x, y + TITLE, self.snapshot)?;
+                                display.fill_rect(x, y + TITLE, width, height, BACKGROUND)?;
+                                display.present_at(x, y + TITLE, WIDTH, self.snapshot)?;
                             } else {
-                                display.present_at(x, y + TITLE, &self.windows[slot])?;
+                                let frame = if let Some(terminal) = self.terminal.as_ref() {
+                                    &terminal[1][..(width * height * 4) as usize]
+                                } else {
+                                    self.windows[slot].as_slice()
+                                };
+                                display.present_at(x, y + TITLE, width, frame)?;
                             }
                         }
                     }
@@ -970,9 +1009,10 @@ mod target {
                 return Ok(());
             };
             let origin = managed.layout.origin(slot);
+            let Point(width, _) = managed.layout.extent();
             let panel_y = managed.layout.panel_y();
             if let Some(Point(x, y)) = origin {
-                self.repaint_managed(Rect(x, y, WIDTH, TITLE))?;
+                self.repaint_managed(Rect(x, y, width, TITLE))?;
             }
             self.repaint_managed(Rect(slot as u32 * TASK, panel_y, TASK - 1, 24))
         }
@@ -1022,6 +1062,7 @@ mod target {
             }
             if let Some(managed) = self.managed.as_mut() {
                 let origin = managed.layout.origin(slot);
+                let Point(width, height) = managed.layout.extent();
                 let panel_y = managed.layout.panel_y();
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
@@ -1029,10 +1070,13 @@ mod target {
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
                     self.windows[slot].fill(0);
+                    if let Some(terminal) = self.terminal.as_mut() {
+                        terminal[1].fill(0);
+                    }
                 }
                 self.visible[slot] = view;
                 if let Some(Point(x, y)) = origin {
-                    self.repaint_managed(Rect(x, y, WIDTH, TITLE + HEIGHT))?;
+                    self.repaint_managed(Rect(x, y, width, TITLE + height))?;
                 }
                 if view == WindowView::Closed {
                     self.repaint_managed(Rect(slot as u32 * TASK, panel_y, TASK - 1, 24))?;
@@ -1076,10 +1120,11 @@ mod target {
                 managed.pending_titles[slot] = None;
                 managed.titles[slot] = Some(title);
                 managed.title_after[slot] = now.saturating_add(TITLE_INTERVAL_NS);
+                let Point(width, height) = managed.layout.extent();
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
                 if new && let Some(Point(x, y)) = managed.layout.origin(slot) {
-                    self.repaint_managed(Rect(x, y + TITLE, WIDTH, HEIGHT))?;
+                    self.repaint_managed(Rect(x, y + TITLE, width, height))?;
                 }
                 return self.repaint_title(slot);
             }
@@ -1118,6 +1163,8 @@ mod target {
             };
             let valid = if self.displays.is_empty() {
                 pixels.copy_and_check(frame, &mut self.snapshot[..length])
+            } else if let Some(terminal) = self.terminal.as_mut() {
+                pixels.copy(&mut terminal[0][..length])
             } else {
                 pixels.copy(&mut self.snapshot[..length])
             };
@@ -1136,6 +1183,22 @@ mod target {
             let slot = client as usize;
             if self.visible[slot] == WindowView::Prompt {
                 return Ok(None);
+            }
+            if let Some(terminal) = self.terminal.as_mut() {
+                let [staged, visible] = terminal;
+                let length = byte_length(area);
+                visible[..length].copy_from_slice(&staged[..length]);
+                let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
+                let new = !managed.layout.has_window(slot);
+                managed.layout.open(slot);
+                let Some(Point(x, y)) = managed.layout.origin(slot) else {
+                    return Ok(None);
+                };
+                if new {
+                    self.repaint_title(slot)?;
+                }
+                self.repaint_managed(Rect(x, y + TITLE, area.width, area.height))?;
+                return Ok(Some(clock_get()?));
             }
             let row_bytes = area.width as usize * 4;
             let window = &mut self.windows[slot];

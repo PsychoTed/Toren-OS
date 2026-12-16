@@ -244,15 +244,18 @@ impl Display {
     }
 
     #[cfg(target_os = "none")]
-    pub fn present_at(&self, x: u32, y: u32, frame: &[u8; BYTES]) -> Result<(), Error> {
-        if x.checked_add(DAMAGE.width)
-            .is_none_or(|right| right > self.output.width)
-            || y.checked_add(DAMAGE.height)
+    pub fn present_at(&self, x: u32, y: u32, width: u32, frame: &[u8]) -> Result<(), Error> {
+        let row = width as usize * 4;
+        if row == 0
+            || !frame.len().is_multiple_of(row)
+            || x.checked_add(width)
+                .is_none_or(|right| right > self.output.width)
+            || y.checked_add((frame.len() / row) as u32)
                 .is_none_or(|bottom| bottom > self.output.height)
         {
             return Err(Error::InvalidArgument);
         }
-        self.write_rows(x as usize, y as usize, frame);
+        self.write_rows_with_stride(x as usize, y as usize, row, frame);
         Ok(())
     }
 
@@ -381,25 +384,29 @@ impl Display {
     }
 
     fn write_rows(&self, x: usize, y: usize, pixels: &[u8]) {
+        self.write_rows_with_stride(x, y, ROW, pixels);
+    }
+
+    fn write_rows_with_stride(&self, x: usize, y: usize, stride: usize, pixels: &[u8]) {
         let Some(Rect(left, top, width, height)) = self.clipped(Rect(
             x as u32,
             y as u32,
-            (ROW / 4) as u32,
-            (pixels.len() / ROW) as u32,
+            (stride / 4) as u32,
+            (pixels.len() / stride) as u32,
         )) else {
             return;
         };
         let byte_start = (left as usize - x) * 4;
         let byte_end = byte_start + width as usize * 4;
         let direct = self.bytes_per_pixel == 4 && self.channels == [(16, 8), (8, 8), (0, 8)];
-        let rows = pixels.as_chunks::<ROW>().0.iter().skip(top as usize - y);
+        let rows = pixels.chunks_exact(stride).skip(top as usize - y);
         for (row, source) in rows.take(height as usize).enumerate() {
             let start = ADDRESS + (top as usize + row) * self.pitch;
-            if direct && width as usize * 4 == ROW {
+            if direct && stride == ROW && width as usize * 4 == ROW {
                 // SAFETY: The validated scanline segment lies within the output.
                 unsafe {
                     core::ptr::without_provenance_mut::<[u8; ROW]>(start + x * 4)
-                        .write_volatile(*source)
+                        .write_volatile(*source.first_chunk::<ROW>().unwrap())
                 };
                 continue;
             }

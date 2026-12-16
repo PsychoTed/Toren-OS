@@ -251,7 +251,7 @@ def check_secure_attention(monitor):
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
-def check_terminal(monitor, swedish=False, missing_fs=False):
+def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
     def cells(column, row, count):
         width, pixels = read_framebuffer(monitor)
         x, y = 16 + column * 8, 32 + row * 16
@@ -277,7 +277,7 @@ def check_terminal(monitor, swedish=False, missing_fs=False):
     if missing_fs:
         def reference(text):
             type_keys(["spc" if char == " " else char for char in text])
-            pixels = cells(2, 4, len(text))
+            pixels = cells(2, rows - 1, len(text))
             if pixels == bytes.fromhex("10141c") * (8 * 16 * len(text)):
                 raise ValueError("the terminal did not echo the reference text")
             type_keys(["backspace"] * len(text))
@@ -285,7 +285,7 @@ def check_terminal(monitor, swedish=False, missing_fs=False):
 
         missing = reference("file service missing")
         type_keys(["l", "s", "ret"])
-        await_pixels(lambda: cells(4, 3, 20), missing)
+        await_pixels(lambda: cells(4, rows - 2, 20), missing)
         print("GUI terminal reported that the file service is missing")
         return
 
@@ -301,7 +301,7 @@ def check_terminal(monitor, swedish=False, missing_fs=False):
     type_keys([("meta_l", "l"), first_glyph, "i"])
     deadline = time.monotonic() + 5
     while True:
-        expected = cells(2, 4, 2)
+        expected = cells(2, rows - 1, 2)
         left = b"".join(expected[row:row+24] for row in range(0, len(expected), 48))
         right = b"".join(expected[row+24:row+48] for row in range(0, len(expected), 48))
         if left != blank_cell and right != blank_cell and left != right:
@@ -312,12 +312,12 @@ def check_terminal(monitor, swedish=False, missing_fs=False):
     type_keys(["backspace", "backspace"])
     write = [*"write", "spc", slash, "a", "dot", *"txt", "spc", first_glyph, "x", "backspace", "i"]
     type_keys(write)
-    await_pixels(lambda: cells(15, 4, 2), expected)
+    await_pixels(lambda: cells(15, rows - 1, 2), expected)
     type_keys(["ret"])
     # The previous prompt must move to scrollback before the next command.
-    await_pixels(lambda: cells(15, 3, 2), expected)
+    await_pixels(lambda: cells(15, rows - 2, 2), expected)
     type_keys([*"cat", "spc", slash, "a", "dot", *"txt", "ret"])
-    await_pixels(lambda: cells(0, 3, 2), expected)
+    await_pixels(lambda: cells(0, rows - 2, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
 def check_window_management(monitor, launch=False, check_files=False, swedish=False, missing_fs=False):
@@ -368,19 +368,30 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         inject_key(monitor, "ret")
 
     height = pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
+    screen_width, _ = read_framebuffer(monitor)
+    window_width = max(192, min(640, screen_width - 96)) // 8 * 8 if launch else 192
+    window_height = max(80, min(400, height - 96)) // 16 * 16 if launch else 80
+    if launch:
+        right = 16 + window_width
+        # The cursor on the last row proves the terminal painted the full
+        # negotiated height, independently of the server-drawn title width.
+        pixels_are([(right - 1, 17, inactive_title), (right, 17, background),
+                    (32, 32 + window_height - 1, bytes.fromhex("ffffff"))])
     if check_files or missing_fs:
         # Focus via the pointer. Park it at the origin while checking text.
         move(24, 24)
         click()
         move(-24, -24)
-        check_terminal(monitor, swedish, missing_fs)
+        check_terminal(monitor, swedish, missing_fs, window_height // 16)
     move(24, 22)
     button(True)
     move(48, 30)
     button(False)
     pixels_are([(17, 17, background), (65, 47, focused_title)])
 
-    move(160, 0)
+    minimize_x = 64 + window_width - 24
+    close_x = 64 + window_width - 6
+    move(minimize_x - 72, 0)
     button(True)
     pixels_are([(65, 47, focused_title)])
     move(-40, 0)
@@ -389,18 +400,18 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     move(40, 0)
     click()
     pixels_are([(65, 47, background), (1, -23, focused_title)])
-    move(8 - 232, height - 14 - 52)
+    move(8 - minimize_x, height - 14 - 52)
     click()
     pixels_are([(65, 47, focused_title)])
 
-    move(250 - 8, 52 - (height - 14))
+    move(close_x - 8, 52 - (height - 14))
     button(True)
     pixels_are([(65, 47, focused_title)])
     button(False)
     pixels_are([(65, 47, background), (1, -23, inactive_title)])
     if launch:
         # A second launch exercises reusing the disconnected client's slot.
-        move(80 - 250, height - 14 - 52)
+        move(80 - close_x, height - 14 - 52)
         click()
         pixels_are([(73, -47, focused_title)])
         move(0, -16)

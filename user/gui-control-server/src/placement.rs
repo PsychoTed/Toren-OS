@@ -30,6 +30,7 @@ pub enum Action {
 
 pub struct Placement {
     size: Point,
+    extent: Point,
     cursor: Point,
     windows: [Option<Window>; SLOTS],
     order: [usize; SLOTS],
@@ -40,13 +41,26 @@ pub struct Placement {
 }
 
 impl Placement {
+    #[cfg(test)]
     pub fn new(width: u32, height: u32, count: usize) -> Option<Self> {
-        if width < WIDTH || height < HEIGHT + TITLE + PANEL || (count as u32) * TASK + WIDTH > width
+        Self::with_extent(width, height, count, Point(WIDTH, HEIGHT))
+    }
+
+    pub fn with_extent(width: u32, height: u32, count: usize, extent: Point) -> Option<Self> {
+        if extent.0 < WIDTH
+            || extent.1 < HEIGHT
+            || width < extent.0
+            || height
+                .checked_sub(TITLE + PANEL)
+                .is_none_or(|body| body < extent.1)
+            || count > SLOTS
+            || (count as u32) * TASK + WIDTH > width
         {
             return None;
         }
         Some(Self {
             size: Point(width, height),
+            extent,
             cursor: Point(0, 0),
             windows: [None; SLOTS],
             order: core::array::from_fn(|slot| slot),
@@ -55,6 +69,10 @@ impl Placement {
             left_down: false,
             armed: None,
         })
+    }
+
+    pub fn extent(&self) -> Point {
+        self.extent
     }
 
     pub fn open(&mut self, slot: usize) {
@@ -105,8 +123,8 @@ impl Placement {
 
     fn clamp(&self, Point(x, y): Point) -> Point {
         Point(
-            x.min(self.size.0 - WIDTH),
-            y.min(self.panel_y() - HEIGHT - TITLE),
+            x.min(self.size.0 - self.extent.0),
+            y.min(self.panel_y() - self.extent.1 - TITLE),
         )
     }
 
@@ -180,7 +198,7 @@ impl Placement {
         let Point(x, y) = self.cursor;
         self.order.iter().rev().copied().find(|&slot| {
             self.origin(slot).is_some_and(|Point(left, top)| {
-                x >= left && x < left + WIDTH && y >= top && y < top + TITLE + HEIGHT
+                x >= left && x < left + self.extent.0 && y >= top && y < top + TITLE + self.extent.1
             })
         })
     }
@@ -188,10 +206,10 @@ impl Placement {
     fn control(&self, slot: usize) -> Option<Control> {
         let Point(x, y) = self.cursor;
         let Point(left, top) = self.origin(slot)?;
-        if y >= top + TITLE || x < left + WIDTH - 32 {
+        if y >= top + TITLE || x < left + self.extent.0 - 32 {
             return None;
         }
-        Some(if x >= left + WIDTH - 16 {
+        Some(if x >= left + self.extent.0 - 16 {
             Control::Close
         } else {
             Control::Minimize
@@ -209,6 +227,22 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_clamps_using_the_negotiated_window_extent() {
+        let extent = Point(640, 400);
+        let mut desktop = Placement::with_extent(800, 600, 2, extent).unwrap();
+        assert_eq!(desktop.extent(), extent);
+        desktop.open(0);
+        desktop.motion(0, 24);
+        desktop.motion(1, 24);
+        desktop.button(true);
+        desktop.motion(0, 799);
+        desktop.motion(1, 599);
+        desktop.button(false);
+        assert_eq!(desktop.origin(0), Some(Point(160, 160)));
+        assert!(Placement::with_extent(639, 600, 2, extent).is_none());
+    }
 
     #[test]
     fn drag_minimize_restore_and_close_require_user_actions() {
