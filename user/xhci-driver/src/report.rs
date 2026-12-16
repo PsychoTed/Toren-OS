@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! HID report descriptors (HID 1.11, 6.2.2): finds the keyboard input
-//! report of a device that has no boot-protocol keyboard interface, such
-//! as the Surface Touch Cover 2 (045e:07a7). Only the common layout is
-//! accepted: a modifier bitfield (usages E0..E7, one bit each) and a byte
+//! HID report descriptors (HID 1.11, 6.2.2): finds the keyboard and
+//! relative-mouse input reports of a device that has no boot-protocol
+//! interface, such as the Surface Touch Cover 2 (045e:07a7).
+//!
+//! Keyboard: a modifier bitfield (usages E0..E7, one bit each) and a byte
 //! array of key usages, both on page 7 inside a Generic Desktop Keyboard
-//! application collection. Every read is bounds-checked; a truncated or
-//! malformed descriptor yields `None`, never a partial layout.
+//! application collection. Mouse: buttons 1..3 (page 9, one bit each) and
+//! relative X/Y (optionally wheel) inside a Generic Desktop Mouse
+//! application collection; touchpads report through such a collection
+//! until the host switches them to multi-touch mode, which this driver
+//! never does. Every read is bounds-checked; a truncated or malformed
+//! descriptor yields `None`, never a partial layout.
 
-use crate::hid::KeyboardReport;
+use crate::hid::{KeyboardReport, MouseReport};
 
 /// The largest report the driver extracts keys from (full-speed packet).
 pub const MAX_REPORT_BYTES: usize = 64;
@@ -29,6 +34,43 @@ pub struct KeyboardLayout {
     /// Report length in bytes, including the ID byte.
     pub bytes: u16,
 }
+
+/// A relative mouse input report: (bit offset, bit size) per field,
+/// offsets after the ID byte.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MouseLayout {
+    pub id: Option<u8>,
+    pub buttons: [Option<u32>; 3],
+    pub x: (u32, u8),
+    pub y: (u32, u8),
+    pub wheel: Option<(u32, u8)>,
+    /// Report length in bytes, including the ID byte.
+    pub bytes: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Layouts {
+    pub keyboard: Option<KeyboardLayout>,
+    pub mouse: Option<MouseLayout>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Application {
+    Other,
+    Keyboard,
+    Mouse,
+}
+
+#[derive(Clone, Copy)]
+struct MouseFound {
+    id: u8,
+    buttons: [Option<u32>; 3],
+    x: Option<(u32, u8)>,
+    y: Option<(u32, u8)>,
+    wheel: Option<(u32, u8)>,
+}
+
+const MOUSE_FIELDS: u32 = 64;
 
 #[derive(Clone, Copy, Default)]
 struct Global {
@@ -53,6 +95,21 @@ impl Local {
         min: None,
         max: None,
     };
+
+    /// The usage of field `index` of a main item (HID 1.11, 6.2.2.8: the
+    /// last usage repeats for the remaining fields).
+    fn usage_at(&self, index: u32) -> Option<u32> {
+        if let Some(&usage) = self.usages[..self.used].get(index as usize) {
+            return Some(usage);
+        }
+        if let (Some(min), Some(max)) = (self.min, self.max) {
+            return min
+                .checked_add(index)
+                .filter(|usage| *usage <= max)
+                .or(Some(max));
+        }
+        self.usages[..self.used].last().copied()
+    }
 
     /// The extended usage (page << 16 | id) of a local item value.
     fn extended(value: u32, size: usize, page: u16) -> u32 {
@@ -106,7 +163,14 @@ fn value(data: &[u8]) -> u32 {
 }
 
 /// The first keyboard input report layout in a report descriptor.
+#[cfg(test)]
 pub fn keyboard_layout(descriptor: &[u8]) -> Option<KeyboardLayout> {
+    layouts(descriptor)?.keyboard
+}
+
+/// The first keyboard and relative-mouse input layouts in a report
+/// descriptor; `None` if the descriptor is malformed.
+pub fn layouts(descriptor: &[u8]) -> Option<Layouts> {
     let mut global = Global::default();
     let mut stack = [Global::default(); MAX_PUSH];
     let mut pushed = 0;
@@ -116,9 +180,10 @@ pub fn keyboard_layout(descriptor: &[u8]) -> Option<KeyboardLayout> {
         used: 0,
     };
     let mut depth = 0u32;
-    let mut keyboard_collection = false;
+    let mut application = Application::Other;
     let mut any_id = false;
     let mut found: Option<Found> = None;
+    let mut mouse: Option<MouseFound> = None;
     let mut rest = descriptor;
 
     while let Some(&prefix) = rest.first() {
@@ -145,7 +210,45 @@ pub fn keyboard_layout(descriptor: &[u8]) -> Option<KeyboardLayout> {
                         let total = global.size.checked_mul(global.count)?;
                         let constant = data_value & 1 != 0;
                         let variable = data_value & 2 != 0;
-                        if keyboard_collection && !constant && global.page == KEYBOARD_PAGE {
+                        let relative = data_value & 4 != 0;
+                        if application == Application::Mouse && !constant && variable {
+                            let entry = mouse.get_or_insert(MouseFound {
+                                id: global.id,
+                                buttons: [None; 3],
+                                x: None,
+                                y: None,
+                                wheel: None,
+                            });
+                            if entry.id == global.id {
+                                for index in 0..global.count.min(MOUSE_FIELDS) {
+                                    let at = bits.checked_add(global.size.checked_mul(index)?)?;
+                                    let field = Some((at, global.size as u8));
+                                    let sized = (2..=16).contains(&global.size) && relative;
+                                    match local.usage_at(index) {
+                                        Some(usage @ 0x0009_0001..=0x0009_0003)
+                                            if global.size == 1 =>
+                                        {
+                                            let slot = &mut entry.buttons[(usage & 3) as usize - 1];
+                                            slot.get_or_insert(at);
+                                        }
+                                        Some(0x0001_0030) if sized && entry.x.is_none() => {
+                                            entry.x = field
+                                        }
+                                        Some(0x0001_0031) if sized && entry.y.is_none() => {
+                                            entry.y = field
+                                        }
+                                        Some(0x0001_0038) if sized && entry.wheel.is_none() => {
+                                            entry.wheel = field
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        if application == Application::Keyboard
+                            && !constant
+                            && global.page == KEYBOARD_PAGE
+                        {
                             let entry = found.get_or_insert(Found {
                                 id: global.id,
                                 modifiers: None,
@@ -177,14 +280,17 @@ pub fn keyboard_layout(descriptor: &[u8]) -> Option<KeyboardLayout> {
                         depth = depth.checked_add(1)?;
                         // Application collection at top level.
                         if depth == 1 && data_value == 1 {
-                            let usage = local.usages[..local.used].first().copied();
-                            keyboard_collection = usage == Some(0x0001_0006);
+                            application = match local.usages[..local.used].first() {
+                                Some(0x0001_0006) => Application::Keyboard,
+                                Some(0x0001_0002) => Application::Mouse,
+                                _ => Application::Other,
+                            };
                         }
                     }
                     0xc => {
                         depth = depth.checked_sub(1)?;
                         if depth == 0 {
-                            keyboard_collection = false;
+                            application = Application::Other;
                         }
                     }
                     0x9 | 0xb => {}
@@ -229,32 +335,97 @@ pub fn keyboard_layout(descriptor: &[u8]) -> Option<KeyboardLayout> {
             _ => return None,
         }
     }
-    let found = found?;
-    let (keys, key_count) = found.keys?;
-    let id = any_id.then_some(found.id);
-    let bits = offsets.get(found.id);
-    let bytes = bits.div_ceil(8) + u32::from(id.is_some());
-    let bytes = u16::try_from(bytes)
-        .ok()
-        .filter(|bytes| usize::from(*bytes) <= MAX_REPORT_BYTES)?;
-    // Key bytes must be byte aligned so the array reads like a boot report.
-    (keys % 8 == 0).then_some(KeyboardLayout {
-        id,
-        modifiers: found.modifiers,
-        keys,
-        key_count,
-        bytes,
-    })
+    let report_bytes = |id: u8| {
+        let bytes = offsets.get(id).div_ceil(8) + u32::from(any_id);
+        u16::try_from(bytes)
+            .ok()
+            .filter(|bytes| usize::from(*bytes) <= MAX_REPORT_BYTES)
+    };
+    let keyboard = found.and_then(|found| {
+        let (keys, key_count) = found.keys?;
+        // Key bytes must be byte aligned so the array reads like a boot report.
+        (keys % 8 == 0).then_some(())?;
+        Some(KeyboardLayout {
+            id: any_id.then_some(found.id),
+            modifiers: found.modifiers,
+            keys,
+            key_count,
+            bytes: report_bytes(found.id)?,
+        })
+    });
+    let mouse = mouse.and_then(|found| {
+        Some(MouseLayout {
+            id: any_id.then_some(found.id),
+            buttons: found.buttons,
+            x: found.x?,
+            y: found.y?,
+            wheel: found.wheel,
+            bytes: report_bytes(found.id)?,
+        })
+    });
+    Some(Layouts { keyboard, mouse })
 }
 
-fn bits_at(report: &[u8], offset: u32, width: u32) -> Option<u8> {
-    let mut out = 0u8;
+fn bits_at(report: &[u8], offset: u32, width: u32) -> Option<u32> {
+    if width > 16 {
+        return None;
+    }
+    let mut out = 0u32;
     for bit in 0..width {
         let at = offset.checked_add(bit)?;
         let byte = *report.get(usize::try_from(at / 8).ok()?)?;
-        out |= ((byte >> (at % 8)) & 1) << bit;
+        out |= u32::from((byte >> (at % 8)) & 1) << bit;
     }
     Some(out)
+}
+
+/// A two's-complement field of `width` bits (2..=16), sign-extended.
+fn signed_at(report: &[u8], (offset, width): (u32, u8)) -> Option<i32> {
+    let width = u32::from(width);
+    let raw = bits_at(report, offset, width)?;
+    let shift = 32 - width;
+    Some(((raw << shift) as i32) >> shift)
+}
+
+/// The body after a matching report ID byte, if the report is long enough.
+fn body(report: &[u8], id: Option<u8>, bytes: u16) -> Option<&[u8]> {
+    if report.len() < usize::from(bytes) {
+        return None;
+    }
+    match id {
+        Some(id) => report
+            .split_first()
+            .filter(|(first, _)| **first == id)
+            .map(|r| r.1),
+        None => Some(report),
+    }
+}
+
+impl MouseLayout {
+    /// Buttons, motion clamped to the boot report range, and wheel.
+    /// `None` for a report of another ID or a short report.
+    pub fn extract(&self, report: &[u8]) -> Option<(MouseReport, i8)> {
+        let body = body(report, self.id, self.bytes)?;
+        let mut buttons = 0;
+        for (index, offset) in self.buttons.iter().enumerate() {
+            if let Some(offset) = offset {
+                buttons |= (bits_at(body, *offset, 1)? as u8) << index;
+            }
+        }
+        let clamp = |value: i32| value.clamp(-127, 127) as i8;
+        let wheel = match self.wheel {
+            Some(field) => clamp(signed_at(body, field)?),
+            None => 0,
+        };
+        Some((
+            MouseReport {
+                buttons,
+                x: clamp(signed_at(body, self.x)?),
+                y: clamp(signed_at(body, self.y)?),
+            },
+            wheel,
+        ))
+    }
 }
 
 impl KeyboardLayout {
@@ -262,15 +433,9 @@ impl KeyboardLayout {
     /// another ID (a touchpad or consumer key on the same endpoint), a
     /// short report, or the HID error usages (ErrorRollOver etc.).
     pub fn extract(&self, report: &[u8]) -> Option<KeyboardReport> {
-        let body = match self.id {
-            Some(id) => report.split_first().filter(|(first, _)| **first == id)?.1,
-            None => report,
-        };
-        if report.len() < usize::from(self.bytes) {
-            return None;
-        }
+        let body = body(report, self.id, self.bytes)?;
         let modifiers = match self.modifiers {
-            Some(offset) => bits_at(body, offset, 8)?,
+            Some(offset) => bits_at(body, offset, 8)? as u8,
             None => 0,
         };
         let mut keys = [0; 6];
@@ -279,7 +444,7 @@ impl KeyboardLayout {
             .take(usize::from(self.key_count))
             .enumerate()
         {
-            *key = bits_at(body, self.keys + index as u32 * 8, 8)?;
+            *key = bits_at(body, self.keys + index as u32 * 8, 8)? as u8;
         }
         crate::hid::keyboard_report([
             modifiers, 0, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5],
@@ -414,11 +579,82 @@ mod tests {
     }
 
     #[test]
+    fn relative_mouse_in_composite_is_found_next_to_the_keyboard() {
+        let layouts = layouts(&composite()).unwrap();
+        assert_eq!(layouts.keyboard.unwrap().id, Some(1));
+        let mouse = layouts.mouse.unwrap();
+        assert_eq!(
+            mouse,
+            MouseLayout {
+                id: Some(2),
+                buttons: [Some(0), Some(1), Some(2)],
+                x: (8, 8),
+                y: (16, 8),
+                wheel: None,
+                bytes: 4,
+            }
+        );
+        let (report, wheel) = mouse.extract(&[2, 0b101, 0xfb, 0x03]).unwrap();
+        assert_eq!(
+            (report.buttons, report.x, report.y, wheel),
+            (0b101, -5, 3, 0)
+        );
+        // Keyboard and consumer reports are not mouse reports, and the
+        // keyboard layout does not take mouse reports.
+        assert_eq!(mouse.extract(&[1, 0, 0, 4, 0, 0, 0, 0, 0]), None);
+        assert_eq!(mouse.extract(&[3, 0xe9, 0]), None);
+        assert_eq!(layouts.keyboard.unwrap().extract(&[2, 1, 5, 0xfb]), None);
+        assert_eq!(mouse.extract(&[2, 1, 5]), None);
+    }
+
+    /// A touchpad mouse collection like precision touchpads expose before
+    /// multi-touch mode: 2 buttons, 6 pad bits, 16-bit relative X/Y and
+    /// an 8-bit wheel, no report IDs.
+    const TOUCHPAD_MOUSE: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
+        0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03,
+        0x05, 0x01, 0x16, 0x01, 0x80, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x09, 0x30, 0x09,
+        0x31, 0x81, 0x06, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x09, 0x38, 0x81, 0x06,
+        0xc0, 0xc0,
+    ];
+
+    #[test]
+    fn wide_relative_axes_are_sign_extended_and_clamped() {
+        let mouse = layouts(TOUCHPAD_MOUSE).unwrap().mouse.unwrap();
+        assert_eq!(mouse.buttons, [Some(0), Some(1), None]);
+        assert_eq!(
+            (mouse.x, mouse.y, mouse.wheel),
+            ((8, 16), (24, 16), Some((40, 8)))
+        );
+        assert_eq!(mouse.bytes, 6);
+        // X = +300 (clamped), Y = -2, wheel = -1.
+        let (report, wheel) = mouse
+            .extract(&[0b10, 0x2c, 0x01, 0xfe, 0xff, 0xff])
+            .unwrap();
+        assert_eq!(
+            (report.buttons, report.x, report.y, wheel),
+            (0b10, 127, -2, -1)
+        );
+        // Absolute axes (a digitizer-style pointer) are not a relative mouse.
+        let mut absolute = TOUCHPAD_MOUSE.to_vec();
+        absolute[47] = 0x02;
+        assert_eq!(layouts(&absolute).unwrap().mouse, None);
+        // A mouse without Y is not usable.
+        let mut no_y = TOUCHPAD_MOUSE.to_vec();
+        no_y[45] = 0x30;
+        assert_eq!(layouts(&no_y).unwrap().mouse, None);
+    }
+
+    #[test]
     fn deterministic_fuzz_never_panics() {
         let mut state = 0x1234_5678u32;
         let base = composite();
-        for _ in 0..20_000 {
-            let mut d = base.clone();
+        for round in 0..40_000 {
+            let mut d = if round % 2 == 0 {
+                base.clone()
+            } else {
+                TOUCHPAD_MOUSE.to_vec()
+            };
             for _ in 0..4 {
                 state ^= state << 13;
                 state ^= state >> 17;
@@ -427,10 +663,16 @@ mod tests {
                 d[index] = (state >> 8) as u8;
             }
             let cut = (state >> 16) as usize % (d.len() + 1);
-            if let Some(layout) = keyboard_layout(&d[..cut]) {
+            let report = [0x5a; MAX_REPORT_BYTES];
+            let found = layouts(&d[..cut]).unwrap_or_default();
+            if let Some(layout) = found.keyboard {
                 assert!(usize::from(layout.bytes) <= MAX_REPORT_BYTES);
-                let report = [0x5a; MAX_REPORT_BYTES];
                 let _ = layout.extract(&report[..usize::from(layout.bytes)]);
+            }
+            if let Some(layout) = found.mouse {
+                assert!(usize::from(layout.bytes) <= MAX_REPORT_BYTES);
+                let _ = layout.extract(&report[..usize::from(layout.bytes)]);
+                let _ = layout.extract(&report);
             }
         }
     }
