@@ -59,3 +59,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0025](0025-secure-attention-key-and-display-path.md) | Secure attention key, write-only framebuffer and a minimal input path | Security policy | Decided |
 | [0026](0026-user-space-driver-abi.md) | User-space driver ABI | Architecture | Decided |
 | [0027](0027-app-sandboxing-policy.md) | App sandboxing policy: every program in its own box | Security policy | Proposal |
+| [0028](0028-settings-storage-and-themes.md) | Settings in three tiers (boot, system, user) behind a settings service; themes as colour roles, trusted surfaces not themable | Architecture | Proposal |
