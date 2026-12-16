@@ -197,6 +197,7 @@ messages! {
     HelpRun { en: "Start a program in user mode", sv: "Startar ett program i användarläge" }
     ArgProgram { en: "<program> [arguments]", sv: "<program> [argument]" }
     HelpPair { en: "Start two programs sharing a new endpoint", sv: "Startar två program som delar en ny endpoint" }
+    HelpHwinfo { en: "Show a one-screen hardware report (docs/HARDWARE.md)", sv: "Visar en hårdvarurapport på en skärm (docs/HARDWARE.md)" }
     HelpDriver { en: "Assign or revoke a PCI device capability", sv: "Tilldela eller återkalla en PCI-enhetsrättighet" }
     HelpDisplay { en: "Start a program that owns the screen until it ends", sv: "Startar ett program som äger skärmen tills det avslutas" }
     HelpSession { en: "Start a compositor with the screen and its clients, one endpoint each", sv: "Startar en compositor med skärmen och dess klienter, en endpoint var" }
@@ -353,6 +354,9 @@ messages! {
     DmaOrphanQuiescence { en: "device quiescence not verified", sv: "enhetens stopp kunde inte verifieras" }
     DmaOrphanReset { en: "DMA reset and invalidation not verified", sv: "DMA-återställning och invalidering kunde inte verifieras" }
     SecIommuNone { en: "not found", sv: "saknas" }
+    SecTier { en: "Security tier (ADR-0026)", sv: "Säkerhetsnivå (ADR-0026)" }
+    SecTierNoIommu { en: "Basic: no IOMMU", sv: "Basic: ingen IOMMU" }
+    SecTierNotEnforced { en: "Basic: IOMMU found, not enforced yet", sv: "Basic: IOMMU finns, används inte än" }
     SecMemEnc { en: "Memory encryption", sv: "Minneskryptering" }
     SecMemEncSupported { en: "supported by CPU, not enabled yet", sv: "stöds av CPU:n, inte påslagen än" }
     SecMemEncNone { en: "not supported by this CPU", sv: "stöds inte av den här processorn" }

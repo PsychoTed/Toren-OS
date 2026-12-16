@@ -186,7 +186,7 @@ mod target {
                     Fail::MissingService => "file service missing",
                     Fail::Ipc => "the file service does not answer",
                     Fail::Usage => {
-                        "usage: ls [--json] [path] | cat <path> | write <path> <text> | mkdir <path> | rm <path> | lsblk"
+                        "usage: ls [--json] [path] | cat <path> | write <path> <text> | mkdir <path> | rm <path> | lsblk [--short]"
                     }
                     Fail::PathTooLong => "path too long",
                 };
@@ -229,7 +229,8 @@ mod target {
             }
             "mkdir" if !rest.is_empty() => simple(ep, MKDIR, absolute(rest, &mut path)?),
             "rm" if !rest.is_empty() => simple(ep, REMOVE, absolute(rest, &mut path)?),
-            "lsblk" if rest.is_empty() => lsblk(ep, out),
+            "lsblk" if rest.is_empty() => lsblk(ep, out, false),
+            "lsblk" if rest == "--short" => lsblk(ep, out, true),
             _ => Err(Fail::Usage),
         }
     }
@@ -338,7 +339,8 @@ mod target {
     }
 
     /// `lsblk`: the disk behind the file service and its partitions.
-    fn lsblk(ep: Endpoint, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// `short` (`hwinfo`): the disk line with a partition count, no table.
+    fn lsblk(ep: Endpoint, out: &mut Out<'_>, short: bool) -> Result<(), Fail> {
         use crate::blockproto::*;
         let mut buf = [0; MAX_MESSAGE];
         let mut from = 0u32;
@@ -383,6 +385,17 @@ mod target {
                         _ => "no partition table: not used",
                     }
                 );
+                if short {
+                    let _ = writeln!(
+                        out,
+                        "  {total} partition(s), {}",
+                        if served != 0 {
+                            "one served"
+                        } else {
+                            "none served"
+                        }
+                    );
+                }
                 if table == TABLE_DAMAGED {
                     let _ = writeln!(out, "  reason: {}", ascii(&reply[D_REASON..D_REASON + 48]));
                 }
@@ -392,7 +405,7 @@ mod target {
                         "  the disk failed: the driver refuses further requests"
                     );
                 }
-                if total > 0 {
+                if total > 0 && !short {
                     let _ = writeln!(
                         out,
                         "  {:>3}  {:<36}  {:<20}  {:>12}  {:>10}",
@@ -400,7 +413,8 @@ mod target {
                     );
                 }
             }
-            for r in reply[DESCRIBE_HEADER..DESCRIBE_HEADER + count * RECORD]
+            let rows = if short { 0 } else { count };
+            for r in reply[DESCRIBE_HEADER..DESCRIBE_HEADER + rows * RECORD]
                 .as_chunks::<RECORD>()
                 .0
             {
@@ -457,7 +471,7 @@ mod target {
                 let _ = writeln!(out);
             }
             from = from.saturating_add(count as u32);
-            if count == 0 || from >= total {
+            if short || count == 0 || from >= total {
                 break;
             }
         }

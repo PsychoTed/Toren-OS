@@ -327,6 +327,24 @@ pub fn cpu_model(buf: &mut [u8; 48]) -> &str {
     core::str::from_utf8(&buf[..end]).unwrap_or("?").trim()
 }
 
+/// CPUID vendor, family, model and stepping (leaf 1, with the extended
+/// fields folded in as the SDM and APM describe), for hardware reports.
+pub fn cpu_signature(vendor: &mut [u8; 12]) -> (&str, u32, u32, u32) {
+    let r = cpuid(0);
+    for (j, reg) in [r[1], r[3], r[2]].iter().enumerate() {
+        vendor[j * 4..j * 4 + 4].copy_from_slice(&reg.to_le_bytes());
+    }
+    let eax = cpuid(1)[0];
+    let base_family = (eax >> 8) & 0xf;
+    let family = if base_family == 0xf { base_family + ((eax >> 20) & 0xff) } else { base_family };
+    let model = if base_family == 0x6 || base_family == 0xf {
+        ((eax >> 4) & 0xf) | (((eax >> 16) & 0xf) << 4)
+    } else {
+        (eax >> 4) & 0xf
+    };
+    (core::str::from_utf8(vendor).unwrap_or("?"), family, model, eax & 0xf)
+}
+
 pub fn set_keymap(map: Keymap) {
     keyboard::set_keymap(map);
 }

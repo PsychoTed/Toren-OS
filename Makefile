@@ -39,6 +39,8 @@ OVMF       ?= /usr/share/ovmf/OVMF.fd
 # static-executable flags are given here.
 USER_PROGRAMS := elftest
 USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver tfs-server tfs-client
+# The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
+export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 USER_TARGET := x86_64-unknown-none
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.

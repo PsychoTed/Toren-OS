@@ -52,6 +52,12 @@ use i18n::{Msg, t};
 
 pub const OS_NAME: &str = "Toren OS";
 pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The git commit the kernel was built from (`make` sets `TOREN_COMMIT`),
+/// so a hardware report names the exact code. "unknown" for other builds.
+pub const OS_COMMIT: &str = match option_env!("TOREN_COMMIT") {
+    Some(c) if !c.is_empty() => c,
+    _ => "unknown",
+};
 
 /// Kärnstackens storlek (sidor à 4 KiB).
 const KERNEL_STACK_PAGES: u64 = 32;
@@ -230,7 +236,8 @@ fn banner() {
     cprint!(Color::Cyan, " |_   _|__ _ _ ___ _ _\n");
     cprint!(Color::Cyan, "   | |/ _ \\ '_/ -_) ' \\\n");
     cprint!(Color::Cyan, "   |_|\\___/_| \\___|_||_|");
-    cprint!(Color::Bright, "  OS {}\n\n", OS_VERSION);
+    cprint!(Color::Bright, "  OS {}", OS_VERSION);
+    cprint!(Color::Dim, " ({})\n\n", OS_COMMIT);
     let mut buf = [0u8; 48];
     cprint!(Color::Dim, "{} · {} · {}\n", t(Msg::Tagline), arch::NAME, arch::cpu_model(&mut buf));
     let s = mm::stats();

@@ -177,6 +177,7 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
     match crate::programs::start_pci_service(driver, address, driver_mode(), Some(serve)) {
         Ok(_) => {
+            crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::Serving);
             crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver started",
                 address.0, address.1, address.2, address.3);
             Some((endpoint, holder))
@@ -222,8 +223,16 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         {
             crate::sched::sleep_ms(1);
         }
-        match process.status() {
-            None if endpoint.queue.lock().has_receiver() => {
+        use crate::arch::pci::{DriverNote, note_driver};
+        let status = process.status();
+        let serving = status.is_none() && endpoint.queue.lock().has_receiver();
+        note_driver(address, match status {
+            _ if serving => DriverNote::Serving,
+            Some(ExitStatus::Exited(AHCI_NO_DISK)) => DriverNote::NoDisk,
+            _ => DriverNote::NotReady,
+        });
+        match status {
+            _ if serving => {
                 crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
                 return Some((endpoint, holder));
             }
