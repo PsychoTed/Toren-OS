@@ -72,6 +72,14 @@ const _: () = assert!(COMMAND_LIST.is_multiple_of(1024) && COMMAND_LIST + 32 <= 
 const _: () = assert!(RECEIVED_FIS.is_multiple_of(256) && RECEIVED_FIS + 256 <= COMMAND_TABLE);
 const _: () = assert!(COMMAND_TABLE.is_multiple_of(128) && PRDT + 16 <= DATA);
 
+/// Where the ABAR lies in its mapped page, and how many bytes of it are
+/// mapped, from the BAR5 register. An ABAR of 4 KiB or more starts the page;
+/// a smaller one (2 KiB on many Intel chipsets) may start halfway into it.
+pub fn abar_window(bar5: u32) -> (u64, u64) {
+    let offset = u64::from(bar5 & 0xffff_fff0) % PAGE;
+    (offset, PAGE - offset)
+}
+
 pub fn port_base(port: u32) -> u64 {
     PORTS + PORT_SIZE * u64::from(port)
 }
@@ -339,6 +347,10 @@ mod tests {
         assert_eq!(attached(0x113, SIG_ATAPI), Attached::Atapi);
         assert_eq!(attached(0x1, SIG_ATA), Attached::Empty);
         assert_eq!(attached(3, 0x9669_0101), Attached::Other(0x9669_0101));
+        assert_eq!(abar_window(0xfebf_1000), (0, PAGE));
+        assert_eq!(abar_window(0xf7d3_a800), (0x800, 0x800));
+        // A 2 KiB ABAR in the upper half holds ports 0 to 13.
+        assert_eq!(ports(31, u32::MAX, 0x800).count(), 14);
         assert!(check_request(10, 9, 1).is_ok());
         assert!(check_request(10, 9, 2).is_err());
         assert!(check_request(10, 0, 0).is_err());
