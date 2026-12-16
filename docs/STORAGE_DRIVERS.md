@@ -42,8 +42,9 @@ service between a driver and `tfs-server`.
 
 ## AHCI driver plan
 
-Planned, not implemented. AHCI is the SATA path for real hardware in 0.5
-(TFS on a real disk) and for the Surface Pro 2. Register and command
+Implemented as `user/ahci-driver` (status at the end of this section). AHCI
+is the SATA path for real hardware in 0.5 (TFS on a real disk) and for the
+Surface Pro 2. Register and command
 details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
 `ahci(4)` are behaviour references only.
 
@@ -91,6 +92,42 @@ details follow the AHCI 1.3.1 specification; Linux `libahci` and FreeBSD
   and does not fit the kernel-granted DMA capability, the same reason
   `virtio-drivers` was not used.
 
+**Status (implemented):**
+
+* Kernel (`kernel/src/arch/x86_64/pci_ahci.rs`, `DriverClass::Ahci`): at
+  assignment MSI-X is left off, the BIOS/OS handoff runs (25 ms, 2 s more
+  while the BIOS sets `BB`; then ownership is forced with a warning), bus
+  mastering is turned off and the HBA is reset (`GHC.HR`, 1 s). Retirement
+  resets the HBA again, which stops every port and all DMA, before bus
+  mastering goes off. DMA limit 1 MiB per assignment, as for virtio-blk.
+* Driver: steps 2 to 7 above. Ports come up in parallel (1 s for links; a
+  port with no device at all counts as empty after 200 ms); a disk gets up
+  to 10 s to clear BSY after spin-up. Ports other than the one in use are
+  stopped again. Completion is the controller's MSI through
+  `pci_irq_bind`; a controller without MSI or MSI-X is polled. Every
+  command has a 5 s timeout; errors print `PxIS`, `PxTFD` and `PxSERR`.
+  Logical sectors of 512 and 4096 bytes are accepted (IDENTIFY words 106,
+  117-118); `FLUSH CACHE EXT`, or `FLUSH CACHE` when EXT is missing.
+* The driver reports each disk's model, serial and size. It reports no
+  `FLAG_AUTO_FORMAT`, so `tfs-server` never formats an AHCI disk (see
+  below); it mounts an existing TFS pool or keeps files in RAM.
+* Boot: without a virtio-blk disk, the kernel starts the driver in
+  `serve` mode on each AHCI controller in turn (at most four) until one
+  serves a disk; a driver that finds no ATA disk exits with code 4.
+  Storage controllers in IDE or RAID mode get the console hint from the
+  section below.
+* Tests: `ahci-driver` (q35's own AHCI controller with the boot CD on
+  ATAPI, a foreign disk and a marked scratch disk: identify, write, read
+  back, flush, out-of-range refusal, one interrupt per command, the foreign
+  disk's hash unchanged, every port stopped after retirement),
+  `tfs-disk-ahci` (a pool formatted through virtio-blk is mounted through
+  AHCI on the next boot) and `tfs-disk-ahci-blank` (a blank SATA disk is
+  not formatted and stays unchanged).
+* Not yet: an ABAR smaller than 4 KiB cannot be mapped (DOS-176, #304; common on Intel chipsets), more
+  than one disk per controller, NCQ, TRIM, hotplug, error recovery (a
+  failed command fails the device closed, as in the block service),
+  port multipliers and ATAPI.
+
 ### IDE/ATA and RAID mode
 
 Legacy IDE (parallel ATA, or a SATA controller in IDE emulation) is
@@ -112,7 +149,7 @@ The interface between a storage driver and `tfs-server`, in place of
 `MemDevice`. It mirrors TFS's `BlockDevice` trait (`tfs/src/dev/mod.rs`):
 read, write, flush and discard in 4 KiB blocks, and writes are durable
 only after a successful flush. Protocol constants and the shared range
-check: `user/block-protocol.rs`. Driver side: `user/virtio-blk-driver/src/serve.rs`;
+check: `user/block-protocol.rs`. Driver side: `user/block-serve.rs` (shared by the drivers);
 client side: `user/tfs-server/src/block.rs`.
 
 * **Transport:** an IPC endpoint (protocol 4) plus one shared memory object
@@ -156,15 +193,17 @@ client side: `user/tfs-server/src/block.rs`.
 
 At boot the kernel starts `virtio-blk-driver` in `serve` mode on the first
 modern virtio-blk function, if there is one, and then `tfs-server` with the
-`block` endpoint. Boot waits (up to 20 s) until the server is ready, so its
+`block` endpoint; without one, `ahci-driver` on the first AHCI controller
+with an ATA disk. Boot waits (up to 20 s) until the server is ready, so its
 console lines come before the shell. The server reads the first and last
 1 MiB of the disk (`classify` in `user/tfs-server/src/service.rs`):
 
 | Disk | What happens | Console |
 | --- | --- | --- |
 | TFS label in the first or last block | Mounted; never formatted, even if mounting fails | `mounted TFS volume 'home' from disk`, or a warning and RAM |
-| Block 0 starts with `TOREN-SCRATCH-DISK` | Formatted | `the disk is marked as a Toren scratch disk: formatting it` |
-| First and last 1 MiB all zero | Formatted | `the disk is empty: formatting it as a new TFS pool` |
+| Block 0 starts with `TOREN-SCRATCH-DISK` (virtio-blk only) | Formatted | `the disk is marked as a Toren scratch disk: formatting it` |
+| First and last 1 MiB all zero (virtio-blk only) | Formatted | `the disk is empty: formatting it as a new TFS pool` |
+| Blank or marked, on a real disk (AHCI) | Left untouched; files in RAM | `WARNING the disk looks empty, but Toren never formats a real disk on its own` |
 | Anything else (partition table, file system, unknown data) | Left untouched; files in RAM | `WARNING the disk holds other data ... not using it` |
 
 The ends cover partition tables (MBR, GPT and its backup) and the
@@ -176,7 +215,9 @@ virtio-blk only. On real disks (AHCI, NVMe and any later driver) Toren
 never formats a disk on its own, however empty it looks. It formats only
 after the installer has shown the disk by model and size and the user
 has explicitly confirmed formatting that disk. The `TOREN-SCRATCH-DISK`
-marker is likewise a test aid and is not honoured on real hardware. A failed
+marker is likewise a test aid and is not honoured on real hardware. This is
+enforced in the protocol: only `virtio-blk-driver` sets `FLAG_AUTO_FORMAT`
+in its `OPEN` reply, and `tfs-server` formats nothing without it. A failed
 format leaves a disk that is no longer empty and has no label, so it is
 then left alone. Not yet done: encryption (0.6), the kernel entropy
 source for the pool's UUIDs and directory-hash salt (TFS-026, RDRAND and

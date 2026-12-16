@@ -80,6 +80,9 @@ const CASE_SPARSE_MEMORY: u8 = 242;
 const CASE_XHCI_DRIVER_WRAP: u8 = 241;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_VIRTIO_BLK_DRIVER: u8 = 236;
+/// The AHCI driver's test on the q35 controller (tests/run.sh).
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_AHCI_DRIVER: u8 = 234;
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 pub static BOOT_START_TSC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -131,6 +134,8 @@ pub fn set(value: &str) {
         "xhci_driver_wrap" => CASE_XHCI_DRIVER_WRAP,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "virtio_blk_driver" => CASE_VIRTIO_BLK_DRIVER,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "ahci_driver" => CASE_AHCI_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "high_memory" => CASE_HIGH_MEMORY,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -320,6 +325,12 @@ pub fn run() -> ! {
         line(format_args!("virtio_blk_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_AHCI_DRIVER {
+        let ok = arch::pci::test_ahci_driver();
+        line(format_args!("ahci_driver {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
     let sec = arch::security();
     let on = |p| p == arch::Protection::On;
     line(format_args!(
@@ -357,6 +368,12 @@ pub fn run() -> ! {
     if CASE.load(Ordering::Relaxed) == CASE_JSON {
         // Utdata går till konsolen (och serieporten). Skriptet plockar ut
         // texten mellan markörerna och tolkar den som JSON.
+        // Start the file service first, as a normal boot does: its disk
+        // driver's console lines (q35 has an AHCI controller) then come
+        // before the markers, not inside `ls --json`.
+        if let Err(e) = crate::fs::start() {
+            line(format_args!("json file service not started: {e:?}"));
+        }
         for cmd in JSON_COMMANDS {
             line(format_args!("json-begin {}", cmd));
             crate::shell::execute(&alloc::format!("{} --json", cmd));

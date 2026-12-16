@@ -119,3 +119,15 @@ cargo test --locked --manifest-path user/Cargo.toml -p tfs-server
 `virtio-blk-driver` is the first storage driver. At boot it serves the first virtio-blk disk to
 `tfs-server` (`serve` mode); the QEMU test case `virtio-blk-driver` runs its self-test modes.
 Design, limits and the block service: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md).
+
+## AHCI driver
+
+`ahci-driver` drives SATA disks on an AHCI controller. Without a virtio-blk disk, the kernel
+starts it in `serve` mode on each AHCI controller until one has an ATA disk, and serves that
+disk to `tfs-server`. It never formats a disk: the file service mounts an existing TFS pool
+on it and otherwise keeps files in RAM. The QEMU test case `ahci-driver` runs its self-test
+modes, which write only to a disk whose sector 0 carries the test marker.
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
+```

@@ -5,7 +5,8 @@
 //!
 //! Where the pool lives: with a `block` capability (a disk driver's block service,
 //! `../block-protocol.rs`) the pool on that disk is mounted, or a blank or scratch disk is
-//! formatted ([`service::classify`]); any other disk is left alone. Without a disk, or when
+//! formatted ([`service::classify`]) if the driver marks it as a virtual test disk
+//! (`FLAG_AUTO_FORMAT`, virtio-blk only); any other disk is left alone. Without a disk, or when
 //! the disk cannot be used, the pool is in RAM, and the console says so.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -190,6 +191,13 @@ mod target {
                     None
                 }
             },
+            DiskKind::Blank | DiskKind::Scratch if !disk.auto_format() => {
+                say(
+                    "tfs-server: WARNING the disk looks empty, but Toren never formats a real \
+                     disk on its own (only the installer, after confirmation): not using it\n",
+                );
+                None
+            }
             DiskKind::Blank | DiskKind::Scratch if disk.read_only() => {
                 say("tfs-server: WARNING the disk is empty but read-only\n");
                 None

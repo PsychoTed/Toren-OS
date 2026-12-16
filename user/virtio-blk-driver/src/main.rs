@@ -26,6 +26,7 @@ mod layout;
 mod protocol;
 
 #[cfg(target_os = "none")]
+#[path = "../../block-serve.rs"]
 mod serve;
 
 #[cfg(target_os = "none")]
@@ -34,6 +35,7 @@ mod target {
         self, AVAIL, DATA, DESCRIPTORS, DMA_PAGES, HEADER, MAX_SECTORS, PAGE, QUEUE_SIZE, Region,
         SECTOR, STATUS, USED,
     };
+    use crate::serve::Disk as _;
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use libtoren::startup::Startup;
@@ -231,26 +233,30 @@ mod target {
         used: u16,
     }
 
-    impl Disk {
-        pub(crate) fn sectors(&self) -> u64 {
+    impl crate::serve::Disk for Disk {
+        fn sector_size(&self) -> u64 {
+            SECTOR
+        }
+
+        fn sectors(&self) -> u64 {
             self.capacity
         }
 
-        pub(crate) fn is_read_only(&self) -> bool {
+        fn is_read_only(&self) -> bool {
             self.read_only
         }
 
-        pub(crate) fn can_flush(&self) -> bool {
+        fn can_flush(&self) -> bool {
             self.features & layout::F_FLUSH != 0
         }
 
-        /// Read `count` sectors from `sector` into raw memory at `to`, in
-        /// bounce-buffer-sized pieces. The memory is shared with the client,
-        /// so it is only accessed through raw pointers.
-        ///
-        /// # Safety
-        /// `to..to + count * SECTOR` must be mapped and writable.
-        pub(crate) unsafe fn read_raw(
+        fn auto_format(&self) -> bool {
+            true
+        }
+
+        /// Read in bounce-buffer-sized pieces. The memory is shared with the
+        /// client, so it is only accessed through raw pointers.
+        unsafe fn read_raw(
             &mut self,
             sector: u64,
             count: u64,
@@ -276,11 +282,7 @@ mod target {
             Ok(())
         }
 
-        /// Write `count` sectors from raw memory at `from` (see `read_raw`).
-        ///
-        /// # Safety
-        /// `from..from + count * SECTOR` must be mapped and readable.
-        pub(crate) unsafe fn write_raw(
+        unsafe fn write_raw(
             &mut self,
             sector: u64,
             count: u64,
@@ -309,6 +311,19 @@ mod target {
             Ok(())
         }
 
+        fn flush(&mut self) -> Result<(), &'static str> {
+            if self.features & layout::F_FLUSH == 0 {
+                return Ok(());
+            }
+            self.request(REQUEST_FLUSH, 0, 0)
+        }
+
+        fn fail(&self) {
+            self.common.write8(DEVICE_STATUS, self.status() | FAILED);
+        }
+    }
+
+    impl Disk {
         fn status(&self) -> u8 {
             self.common.read8(DEVICE_STATUS)
         }
@@ -324,10 +339,6 @@ mod target {
                 let _ = yield_now();
             }
             Ok(())
-        }
-
-        pub(crate) fn fail(&self) {
-            self.common.write8(DEVICE_STATUS, self.status() | FAILED);
         }
 
         /// Submit one three-descriptor request and wait for its completion.
@@ -435,13 +446,6 @@ mod target {
             };
             self.request(REQUEST_OUT, sector, count)
         }
-
-        pub(crate) fn flush(&mut self) -> Result<(), &'static str> {
-            if self.features & layout::F_FLUSH == 0 {
-                return Ok(());
-            }
-            self.request(REQUEST_FLUSH, 0, 0)
-        }
     }
 
     fn sectors(bytes: usize) -> Result<u64, &'static str> {
@@ -533,7 +537,7 @@ mod target {
             return Ok(mode);
         }
         let result = start(&mut disk, &mut bars, notify, config).and_then(|()| match block {
-            Some(endpoint) => crate::serve::serve(&mut disk, endpoint),
+            Some(endpoint) => crate::serve::serve(&mut disk, endpoint, "virtio-blk"),
             None => selftest(&mut disk),
         });
         if result.is_err() {

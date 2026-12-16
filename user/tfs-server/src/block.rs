@@ -89,6 +89,12 @@ impl BlockClient {
         self.flags & FLAG_READ_ONLY != 0
     }
 
+    /// The driver says this is a virtual test disk that may be formatted when blank
+    /// (`FLAG_AUTO_FORMAT`). Real disks never are.
+    pub fn auto_format(&self) -> bool {
+        self.flags & blockproto::FLAG_AUTO_FORMAT != 0
+    }
+
     /// One request: `op` with `payload` (and `cap`), the reply payload into `out`. `Err` is
     /// the driver's error code, or `ERR_IO` when the call itself failed.
     fn call(

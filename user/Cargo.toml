@@ -7,6 +7,7 @@ members = [
     "gui-control-server",
     "xhci-driver",
     "virtio-blk-driver",
+    "ahci-driver",
     "tfs-server",
     "tfs-client",
 ]

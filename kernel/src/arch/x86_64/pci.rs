@@ -457,11 +457,13 @@ impl MemoryBar {
     }
 }
 
-/// Check a handoff register against BAR0 and any MSI-X structures that
-/// share BAR0. The kernel can access ordinary registers on a shared page,
-/// but must never read or write the table or PBA through this path.
+/// Check a controller register against its BAR (`slot`) and any MSI-X
+/// structures that share that BAR. The kernel can access ordinary registers
+/// on a shared page, but must never read or write the table or PBA through
+/// this path.
 fn xhci_register(
     bar: MemoryBar,
+    slot: u8,
     msix: Result<Option<[MsixRange; 2]>, ()>,
     offset: u64,
 ) -> Option<u64> {
@@ -469,7 +471,7 @@ fn xhci_register(
         return None;
     }
     let register = bar.interval(offset, 4)?;
-    for range in msix.ok()?.into_iter().flatten().filter(|range| range.bar == 0) {
+    for range in msix.ok()?.into_iter().flatten().filter(|range| range.bar == slot) {
         let protected = bar.interval(range.start, range.end.checked_sub(range.start)?)?;
         if register.start < protected.end && protected.start < register.end {
             return None;
@@ -1001,7 +1003,19 @@ fn xhci_registers(
         u64, &mut dyn FnMut(u64, Option<u32>) -> Option<u32>,
     ) -> Result<(), super::pci_xhci::Error>,
 ) -> Result<(), ClaimError> {
-    let bar = function.bars[0].ok_or(ClaimError::Handoff)?;
+    bar_registers(function, 0, alias_access, write_mode, operation)
+}
+
+/// 32-bit register access to a validated controller BAR (`slot`), through
+/// a temporary alias per access.
+fn bar_registers<E: core::fmt::Debug>(
+    function: &Function,
+    slot: usize,
+    alias_access: AliasAccess,
+    write_mode: XhciWrite,
+    operation: impl FnOnce(u64, &mut dyn FnMut(u64, Option<u32>) -> Option<u32>) -> Result<(), E>,
+) -> Result<(), ClaimError> {
+    let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
     let end = bar.base.checked_add(bar.size).ok_or(ClaimError::Handoff)?;
     if !platform_mmio(bar.base, end) || !bridge_path_contains(&FUNCTIONS.lock(), function, bar) {
         return Err(ClaimError::Handoff);
@@ -1011,7 +1025,7 @@ fn xhci_registers(
     // Firmware and controller waits therefore run without a mapping or lock.
     let mut mapping_error = None;
     let mut access = |offset: u64, write: Option<u32>| {
-        let register = xhci_register(bar, function.msix, offset)?;
+        let register = xhci_register(bar, slot as u8, function.msix, offset)?;
         let page = register & !(PAGE_SIZE - 1);
         if crate::arch::paging::mapping(page + mm::hhdm_offset()).is_some() {
             return None;
@@ -1047,7 +1061,7 @@ fn xhci_registers(
     }
     if let Err(error) = result {
         crate::println!(
-            "PCI: {:04x}:{:02x}:{:02x}.{} xHCI register operation failed: {:?}",
+            "PCI: {:04x}:{:02x}:{:02x}.{} controller register operation failed: {:?}",
             function.segment, function.bus, function.device, function.function, error
         );
         return Err(ClaimError::Handoff);
@@ -1199,6 +1213,50 @@ fn prepare_virtio(device: &Device, function: &Function) -> Result<(), ClaimError
         reset_virtio(Some(device), function, AliasAccess::Immediate)?;
     }
     prepare_coherent_dma(function.config)
+}
+
+/// Take an AHCI controller from the firmware: BIOS/OS handoff, bus
+/// mastering off, then an HBA reset, which stops every port and all DMA
+/// (the same steps as `prepare_xhci`). MSI-X stays off until a driver binds.
+fn prepare_ahci(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    let slot = super::pci_ahci::ABAR;
+    let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
+    if !device.bar_matches(slot, bar) {
+        return Err(ClaimError::Handoff);
+    }
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    if let Some(cap) = conventional_capability(&mut read, header, 0x11).map_err(|_| ClaimError::Handoff)?
+        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))?
+    {
+        return Err(ClaimError::Handoff);
+    }
+    bar_registers(function, slot, AliasAccess::Immediate, XhciWrite::ReadBack, |size, access| {
+        super::pci_ahci::handoff(size, access, &mut super::monotonic_ns, &mut || crate::sched::sleep_ms(1), || {
+            crate::println!(
+                "PCI warning: {:04x}:{:02x}:{:02x}.{} AHCI BIOS ownership timed out; forcing handoff",
+                function.segment, function.bus, function.device, function.function
+            )
+        })
+    })?;
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
+        .map_err(|_| ClaimError::Handoff)?
+        && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
+    {
+        return Err(ClaimError::Handoff);
+    }
+    reset_ahci(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))?;
+    if !device.bar_matches(slot, bar) {
+        return Err(ClaimError::Handoff);
+    }
+    prepare_coherent_dma(function.config)
+}
+
+fn reset_ahci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) -> Result<(), ClaimError> {
+    bar_registers(function, super::pci_ahci::ABAR, access, XhciWrite::NoReadBack, |size, access| {
+        super::pci_ahci::reset(size, access, &mut super::monotonic_ns, wait)
+    })
 }
 
 fn disable_bus_master(config: u64, access: AliasAccess) -> Result<(), ClaimError> {
@@ -1367,6 +1425,7 @@ pub struct Device {
 enum DriverClass {
     Xhci,
     VirtioBlock,
+    Ahci,
 }
 
 fn driver_class(function: &Function) -> Option<DriverClass> {
@@ -1374,6 +1433,8 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         Some(DriverClass::Xhci)
     } else if super::pci_virtio::is_block(function.vendor, function.product) {
         Some(DriverClass::VirtioBlock)
+    } else if function.class == super::pci_ahci::CLASS {
+        Some(DriverClass::Ahci)
     } else {
         None
     }
@@ -1383,7 +1444,7 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
 fn dma_page_limit(function: &Function) -> u64 {
     match driver_class(function) {
         Some(DriverClass::Xhci) => (2 * 1024 * 1024) / PAGE_SIZE,
-        Some(DriverClass::VirtioBlock) => (1024 * 1024) / PAGE_SIZE,
+        Some(DriverClass::VirtioBlock | DriverClass::Ahci) => (1024 * 1024) / PAGE_SIZE,
         None => 0,
     }
 }
@@ -1973,6 +2034,15 @@ pub fn assign(
         );
         return Err(error);
     }
+    if driver_class(&function) == Some(DriverClass::Ahci)
+        && let Err(error) = prepare_ahci(&device, &function)
+    {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} AHCI assignment denied: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
+        return Err(error);
+    }
     let root = table
         .insert_root(
             Object::PciDevice(device.clone()),
@@ -2030,6 +2100,23 @@ pub(super) fn shutdown_xhci() {
     }
 }
 
+/// Stop an assigned controller during retirement. Not inlined: `retire` is
+/// instantiated once per caller.
+#[inline(never)]
+fn halt_assigned(class: DriverClass, device: &Device, function: &Function, access: AliasAccess) -> bool {
+    match class {
+        DriverClass::Xhci => stop_assigned_xhci(device, function, access).is_ok(),
+        DriverClass::VirtioBlock => reset_virtio(Some(device), function, access).is_ok(),
+        DriverClass::Ahci => function.bars[super::pci_ahci::ABAR]
+            .is_some_and(|bar| device.bar_matches(super::pci_ahci::ABAR, bar))
+            && reset_ahci(function, access, &mut || {
+                // Service broadcasts even when this teardown came from a fault.
+                super::smp_poll();
+                core::hint::spin_loop();
+            }).is_ok(),
+    }
+}
+
 fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     let Some(table) = *SUPERVISOR.lock() else {
         return false;
@@ -2077,10 +2164,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
             }
         });
         let halted = match table.object(root, rights::READ) {
-            Ok(Object::PciDevice(device)) => match class {
-                DriverClass::Xhci => stop_assigned_xhci(&device, &function, access).is_ok(),
-                DriverClass::VirtioBlock => reset_virtio(Some(&device), &function, access).is_ok(),
-            },
+            Ok(Object::PciDevice(device)) => halt_assigned(class, &device, &function, access),
             _ => false,
         };
         // Even if halting failed, attempt to block new bus-master requests.
@@ -2181,6 +2265,7 @@ fn reset_device_dma(
                     super::pci_xhci::reset(size, access, super::monotonic_ns, || crate::sched::sleep_ms(1))
                 }).map_err(|_| ()),
                 DriverClass::VirtioBlock => reset_virtio(None, function, alias).map_err(|_| ()),
+                DriverClass::Ahci => reset_ahci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
             }
         },
     )?;
@@ -2720,16 +2805,17 @@ fn test_xhci_register_bounds() -> bool {
     let pba = MsixRange { bar: 1, start: 0x100, end: 0x108 };
     let msix = Ok(Some([table, pba]));
     let broken_table = MsixRange { end: 0x2008, ..table };
-    xhci_register(bar, msix, 0x17fc) == Some(0x9000_17fc)
-        && xhci_register(bar, msix, 0x1800).is_none()
-        && xhci_register(bar, msix, 0x180c).is_none()
-        && xhci_register(bar, msix, 0x1810) == Some(0x9000_1810)
-        && xhci_register(bar, msix, 0x100) == Some(0x9000_0100)
-        && xhci_register(bar, msix, 0x1ffc) == Some(0x9000_1ffc)
-        && xhci_register(bar, msix, 0x2000).is_none()
-        && xhci_register(bar, msix, u64::MAX - 3).is_none()
-        && xhci_register(bar, Err(()), 0).is_none()
-        && xhci_register(bar, Ok(Some([broken_table, pba])), 0).is_none()
+    xhci_register(bar, 0, msix, 0x17fc) == Some(0x9000_17fc)
+        && xhci_register(bar, 0, msix, 0x1800).is_none()
+        && xhci_register(bar, 0, msix, 0x180c).is_none()
+        && xhci_register(bar, 0, msix, 0x1810) == Some(0x9000_1810)
+        && xhci_register(bar, 0, msix, 0x100) == Some(0x9000_0100)
+        && xhci_register(bar, 1, msix, 0x100).is_none()
+        && xhci_register(bar, 0, msix, 0x1ffc) == Some(0x9000_1ffc)
+        && xhci_register(bar, 0, msix, 0x2000).is_none()
+        && xhci_register(bar, 0, msix, u64::MAX - 3).is_none()
+        && xhci_register(bar, 0, Err(()), 0).is_none()
+        && xhci_register(bar, 0, Ok(Some([broken_table, pba])), 0).is_none()
 }
 
 #[cfg(feature = "selftest")]
@@ -3239,6 +3325,7 @@ pub fn test_scan() -> bool {
         })
     });
     super::pci_xhci::test()
+        && super::pci_ahci::test()
         && test_xhci_register_bounds()
         && test_bar_probe()
         && test_bridge_windows()
@@ -3286,6 +3373,33 @@ pub fn first_virtio_block() -> Option<(u16, u8, u8, u8)> {
     FUNCTIONS.lock().iter()
         .find(|f| driver_class(f) == Some(DriverClass::VirtioBlock))
         .map(|f| (f.segment, f.bus, f.device, f.function))
+}
+
+/// AHCI controllers, in enumeration order (at most `N`).
+pub fn ahci_controllers<const N: usize>() -> ([(u16, u8, u8, u8); N], usize) {
+    let mut found = [(0, 0, 0, 0); N];
+    let mut count = 0;
+    for f in FUNCTIONS.lock().iter().filter(|f| driver_class(f) == Some(DriverClass::Ahci)).take(N) {
+        found[count] = (f.segment, f.bus, f.device, f.function);
+        count += 1;
+    }
+    (found, count)
+}
+
+/// Print a hint for each storage controller in IDE or RAID mode: Toren
+/// has no driver for those modes, but uses the same SATA controller in
+/// AHCI mode.
+pub fn sata_mode_hints() {
+    for f in FUNCTIONS.lock().iter() {
+        if let Some(mode) = super::pci_ahci::other_sata_mode(f.class) {
+            crate::println!(
+                "Disk: {:04x}:{:02x}:{:02x}.{} storage controller in {mode} mode has no driver. \
+                 If it is a SATA controller, set the SATA mode to AHCI in the firmware setup \
+                 (prepare an installed Windows for the switch first, or it may not boot).",
+                f.segment, f.bus, f.device, f.function
+            );
+        }
+    }
 }
 
 /// Default boot: one persistent USB host driver per xHCI controller, so a
@@ -3419,19 +3533,30 @@ pub fn test_xhci_driver(wrap: bool) -> bool {
 /// mastering and left no DMA pages behind.
 #[cfg(feature = "selftest")]
 pub fn test_virtio_blk_driver() -> bool {
+    test_block_driver(DriverClass::VirtioBlock, "virtio-blk-driver", "virtio_blk_driver")
+}
+
+/// The same for the AHCI driver on the first AHCI controller (MSI).
+#[cfg(feature = "selftest")]
+pub fn test_ahci_driver() -> bool {
+    test_block_driver(DriverClass::Ahci, "ahci-driver", "ahci_driver")
+}
+
+#[cfg(feature = "selftest")]
+fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
     use crate::process::ExitStatus;
     use crate::programs;
 
     let Some(function) = FUNCTIONS.lock().iter()
-        .find(|f| driver_class(f) == Some(DriverClass::VirtioBlock)).copied()
+        .find(|f| driver_class(f) == Some(class)).copied()
     else {
-        crate::println!("TEST: virtio_blk_driver no modern virtio-blk function");
+        crate::println!("TEST: {label} no {class:?} function");
         return false;
     };
     let address = (function.segment, function.bus, function.device, function.function);
-    let Some(programs::Target::Module(module)) = programs::find_any("virtio-blk-driver") else { return false };
+    let Some(programs::Target::Module(module)) = programs::find_any(name) else { return false };
     let orphans = super::pci_dma::orphan_pages();
-    // First a driver that exits with the queue live and bus mastering on:
+    // First a driver that exits with the device live and bus mastering on:
     // retirement must reset the device and reclaim its DMA without
     // quarantine. Then the full test on the same, reassigned function.
     let mut ok = true;
@@ -3440,7 +3565,7 @@ pub fn test_virtio_blk_driver() -> bool {
         let status = driver.wait(8_000);
         let completed = status == Some(ExitStatus::Exited(code));
         if !completed {
-            crate::println!("TEST: virtio_blk_driver {args} exit={status:?}");
+            crate::println!("TEST: {label} {args} exit={status:?}");
         }
         let deadline = crate::sched::deadline_after_ms(3_000);
         let claimed = loop {
@@ -3451,9 +3576,21 @@ pub fn test_virtio_blk_driver() -> bool {
             }
         };
         let retired = claimed.is_some();
-        // Both drivers bound and unmasked MSI-X entry 0; retirement must
-        // have masked it again and left MSI-X off (DOS-168).
-        let msix_off = claimed.as_deref().is_some_and(test_msix_retired);
+        // virtio-blk bound MSI-X entry 0; retirement must have masked it
+        // again and left MSI-X off (DOS-168). AHCI uses MSI, which
+        // retirement turns off (checked through the route below).
+        let msix_off = class != DriverClass::VirtioBlock
+            || claimed.as_deref().is_some_and(test_msix_retired);
+        // AHCI: the HBA reset at retirement stopped every port.
+        let halted = class != DriverClass::Ahci || {
+            let mut idle = false;
+            let _ = bar_registers(&function, super::pci_ahci::ABAR, AliasAccess::Immediate,
+                XhciWrite::ReadBack, |size, access| {
+                    idle = super::pci_ahci::test_idle(size, access);
+                    Ok::<(), ()>(())
+                });
+            idle
+        };
         drop(claimed);
         let command = read_ecam(function.config, 4) as u16;
         let entry = FUNCTIONS.lock().iter().find(|f| f.config == function.config).copied();
@@ -3462,8 +3599,8 @@ pub fn test_virtio_blk_driver() -> bool {
             && !super::pci_dma::needs_reset(address)
             && super::pci_irq::test_route(function.config).is_none()
             && entry.is_some_and(|f| f.quarantine.is_none());
-        crate::println!("TEST: virtio_blk_driver {args} completed={completed} retired={retired} clean={clean} msix_off={msix_off}");
-        ok &= completed && retired && clean && msix_off;
+        crate::println!("TEST: {label} {args} completed={completed} retired={retired} clean={clean} msix_off={msix_off} halted={halted}");
+        ok &= completed && retired && clean && msix_off && halted;
     }
     ok
 }
