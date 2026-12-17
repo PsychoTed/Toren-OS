@@ -190,6 +190,11 @@ the output mode changes. Repaint blits the damaged part of that cache.
   except one read handle to the image file and one memory object for output decodes and scales to the
   output size, and returns raw pixels in shared memory. A decoder bug or a hostile image crashes only
   that process; the compositor then shows the fallback colour.
+- **Bundled files at startup:** a native launcher can give a process selected boot
+  modules as read-only, non-transferable memory capabilities. Selection uses an
+  exact, unique boot-module name and a caller-supplied byte limit. The launcher
+  supplies each exact file length separately; the mapping is page-rounded with
+  zero padding. The same mechanism can provide bundled fonts and icons.
 - **Limits:** source at most 16384 x 16384 pixels and 64 MiB decoded; output buffer one per output
   (a 4K BGRA frame is about 33 MiB, inside the compositor's display arena).
 - **The image is copied** into `/users/<user>/settings/wallpaper/` when chosen. The settings service then

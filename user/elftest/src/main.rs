@@ -193,6 +193,33 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     for i in 0..caps {
         let e = &block[32 + i * 32..64 + i * 32];
         let len = e[..24].iter().position(|&b| b == 0).unwrap_or(24);
+        if &e[..len] == b"boot-file" {
+            let handle = u64::from(u32_at(e, 24));
+            let probe = || {
+                let args = core::str::from_utf8(args.strip_prefix(b"boot-file ")?).ok()?;
+                let (size, checksum) = args.split_once(' ')?;
+                let size: usize = size.parse().ok()?;
+                let checksum: u64 = checksum.parse().ok()?;
+                let pages = size.div_ceil(4096);
+                let (status, info) = syscall(SYS_CAP_INFO, handle, 0, 0);
+                if status != 0 || info & 0xff_ffff_ffff != (RIGHT_READ | RIGHT_MAP)
+                    || syscall(SYS_MEM_MAP_OBJECT, handle, SHARED, MAP_WRITE).0 != CAP_DENIED
+                    || syscall(SYS_MEM_MAP_OBJECT, handle, SHARED, 0) != (0, pages as u64)
+                {
+                    return None;
+                }
+                // SAFETY: map returned precisely this read-only range, with
+                // no writers. It stays mapped through both reads below.
+                let bytes = unsafe { core::slice::from_raw_parts(SHARED as *const u8, pages * 4096) };
+                let actual = bytes[..size].iter().fold(0u64,
+                    |hash, &byte| hash.rotate_left(5) ^ u64::from(byte));
+                (actual == checksum && bytes[size..].iter().all(|&byte| byte == 0)).then_some(())
+            };
+            if probe().is_none() {
+                fail(61, b"boot-file");
+            }
+            exit(0);
+        }
         if &e[..len] == b"pci-device" {
             if args == b"pci-fault" {
                 // SAFETY: deliberately raise #UD in this test process.
@@ -215,6 +242,9 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
             write(b"elftest: gui OK\n");
             exit(0)
         }
+    }
+    if args.starts_with(b"boot-file ") {
+        exit(61);
     }
     let Some(h) = test else {
         write(b"elftest: OK args=");

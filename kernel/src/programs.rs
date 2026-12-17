@@ -239,17 +239,78 @@ pub struct Grant<'a> {
     pub under: Option<(&'a crate::cap::Table, u32)>,
 }
 
+/// An explicitly selected boot file and its name in the recipient's startup
+/// block. Only the kernel-side launcher can select and grant these files.
+pub struct BootModuleGrant<'a> {
+    name: &'a str,
+    bytes: &'static [u8],
+}
+
+#[allow(dead_code)] // The image-decoder launcher will select grants here.
+impl<'a> BootModuleGrant<'a> {
+    /// Match the exact boot-module basename, rejecting ambiguous names.
+    /// Check the caller's byte limit before allocating anything.
+    pub fn find(module_name: &str, name: &'a str, max_bytes: usize) -> Option<Self> {
+        let mut matches = crate::limine::modules().iter()
+            .filter(|module| module.name == module_name);
+        let bytes = matches.next()?.bytes();
+        let capacity = crate::mm::memobj::MAX_OBJECT_PAGES as usize * PAGE_SIZE as usize;
+        if matches.next().is_some() || bytes.is_empty() || bytes.len() > max_bytes.min(capacity) {
+            return None;
+        }
+        Some(Self { name, bytes })
+    }
+
+    /// Exact file length, excluding the zero padding in the mapped object.
+    /// A launcher can pass this along in the existing startup arguments.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn install(&self, process: &Process) -> Result<u32, SpawnError> {
+        use crate::cap::rights;
+        let (used, charge) = process.space().object_charge();
+        let pages = self.bytes.len().div_ceil(PAGE_SIZE as usize) as u64;
+        // Leave space for the startup page and up to three intermediate
+        // page tables. The startup block is installed after its handles.
+        let limit = process::MAX_PAGES_PER_PROCESS - 4;
+        let object = crate::mm::memobj::MemObject::create(pages, charge, used, limit)
+            .map_err(|_| SpawnError::NoMemory)?;
+        for (index, source) in self.bytes.chunks(PAGE_SIZE as usize).enumerate() {
+            let physical = object.frame(index as u64);
+            // SAFETY: create allocated and zeroed a distinct page for this
+            // chunk. No capability or mapping exists yet. Only file bytes
+            // are copied, leaving the last page's padding zero.
+            unsafe {
+                core::ptr::copy_nonoverlapping(source.as_ptr(),
+                    crate::mm::phys_to_virt(physical), source.len());
+            }
+        }
+        process.caps().insert_root(Object::Memory(object), rights::READ | rights::MAP, 0)
+            .map_err(|_| SpawnError::NoMemory)
+    }
+}
+
 /// Start the ELF program in `module` with `args` (UTF-8, shown in its
 /// startup block) and the capabilities in `grants`. The file is parsed and
 /// the whole image checked before anything is allocated for the process;
 /// the startup block is built after the capabilities exist (it holds their
 /// handles) and mapped before the first thread runs.
 pub fn start_module(module: &'static Module, args: &str, grants: &[Grant]) -> Result<Arc<Process>, StartError> {
-    start_image(module.name.as_str(), module.bytes(), args, grants)
+    start_module_with_boot_modules(module, args, grants, &[])
 }
 
-/// `start_module` for any file (the self-test feeds it damaged copies).
-fn start_image(name: &'static str, file: &[u8], args: &str, grants: &[Grant]) -> Result<Arc<Process>, StartError> {
+/// Start any native module with the boot files selected by its launcher.
+pub fn start_module_with_boot_modules(
+    module: &'static Module, args: &str, grants: &[Grant], files: &[BootModuleGrant],
+) -> Result<Arc<Process>, StartError> {
+    start_image(module.name.as_str(), module.bytes(), args, grants, files)
+}
+
+/// Start an ELF image (the self-test also feeds this damaged copies).
+fn start_image(
+    name: &'static str, file: &[u8], args: &str, grants: &[Grant], files: &[BootModuleGrant],
+) -> Result<Arc<Process>, StartError> {
     let image = match elf::parse(file, process::STARTUP_ADDR) {
         None => return Err(StartError::NoMemory),
         Some(r) => r.map_err(StartError::Elf)?,
@@ -262,8 +323,17 @@ fn start_image(name: &'static str, file: &[u8], args: &str, grants: &[Grant]) ->
     }
     // Check the block's size before creating anything (handles are 0 here).
     let mut names: Vec<(&str, u32)> = Vec::new();
-    names.try_reserve_exact(grants.len()).map_err(|_| StartError::NoMemory)?;
+    if grants.len().saturating_add(files.len()) > STARTUP_MAX_CAPS {
+        return Err(StartError::TooLong);
+    }
+    names.try_reserve_exact(grants.len() + files.len()).map_err(|_| StartError::NoMemory)?;
     names.extend(grants.iter().map(|g| (g.name, 0)));
+    for file in files {
+        if file.name.as_bytes().contains(&0) || names.iter().any(|&(name, _)| name == file.name) {
+            return Err(StartError::TooLong);
+        }
+        names.push((file.name, 0));
+    }
     drop(startup_block(args, &names)?);
     let init = |p: &Process| {
         let mut names = names.clone();
@@ -273,6 +343,9 @@ fn start_image(name: &'static str, file: &[u8], args: &str, grants: &[Grant]) ->
                 None => p.caps().insert_root(g.object.clone(), g.rights, 0),
             }
             .map_err(|_| SpawnError::NoMemory)?;
+        }
+        for (slot, file) in names[grants.len()..].iter_mut().zip(files) {
+            slot.1 = file.install(p)?;
         }
         let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
         let arg = process::map_startup(p, &block)?;
@@ -735,7 +808,7 @@ pub fn test_elf_load() -> bool {
         let mut f = file.to_vec();
         let at = if matches!(name, "interp" | "dynamic" | "tls") { ph(other) } else { ph(load) };
         change(&mut f, phoff, at, ph(exec));
-        let got = start_image("elf-damaged", &f, "", &[]);
+        let got = start_image("elf-damaged", &f, "", &[], &[]);
         if !matches!(got, Err(StartError::Elf(e)) if e == want) {
             ok &= fail(name);
             crate::test::line(format_args!("elf_load {} got={:?}", name, got.map(|p| p.id)));
@@ -776,6 +849,33 @@ pub fn test_elf_load() -> bool {
     if status != Some(ExitStatus::Exited(0)) || out != b"elftest: OK args=a b\n" {
         ok &= fail("run");
         crate::test::line(format_args!("elf_load run status={:?} out={}", status, alloc::string::String::from_utf8_lossy(&out)));
+    }
+
+    // An ordinary module gets the selected file as a read-only, local memory
+    // capability. elftest checks the contents, zero padding and write denial.
+    let grant = BootModuleGrant::find("elftest", "boot-file", file.len());
+    if let Some(grant) = grant {
+        let mut checksum = 0u64;
+        for &byte in file {
+            checksum = checksum.rotate_left(5) ^ u64::from(byte);
+        }
+        let args = alloc::format!("boot-file {} {}", grant.len(), checksum);
+        let result = start_module_with_boot_modules(module, &args, &[], &[grant])
+            .ok().and_then(|p| p.wait(10_000));
+        if result != Some(ExitStatus::Exited(0)) {
+            ok &= fail("boot-file mapping");
+        }
+        let ungranted = start_module(module, &args, &[]).ok().and_then(|p| p.wait(10_000));
+        if ungranted != Some(ExitStatus::Exited(61)) {
+            ok &= fail("boot-file ungranted");
+        }
+    } else {
+        ok &= fail("boot-file selection");
+    }
+    if BootModuleGrant::find("elftest", "boot-file", file.len() - 1).is_some()
+        || BootModuleGrant::find("missing-boot-file", "boot-file", usize::MAX).is_some()
+    {
+        ok &= fail("boot-file limit or lookup");
     }
 
     // The startup page is read-only.
