@@ -1,6 +1,6 @@
 # Boot, updates and recovery
 
-Status: design (planned for v0.9). Current Toren boots through Limine without
+Status: design (planned for 0.8 "Secure update", [ROADMAP.md](ROADMAP.md)). Current Toren boots through Limine without
 an enforced verified boot chain.
 The signature format is stated in [CRYPTO.md](CRYPTO.md), the guarantees in [SECURITY_MODEL.md](SECURITY_MODEL.md).
 

@@ -14,11 +14,13 @@ not yet built must state so explicitly ("plan", "target state").
 1. **Read the principles** in [docs/DESIGN.md](docs/DESIGN.md). A proposal that violates a principle
 needs an ADR (see [docs/adr/](docs/adr/)).
 2. **No loadable modules in ring 0.** No exceptions.
-3. **Tests first:** a change in the kernel must have tests running in QEMU (`make test`, from 0.3).
+3. **Tests first:** a change in the kernel must have tests running in QEMU (`make test`, see
+[docs/TESTING.md](docs/TESTING.md)). Never loosen a test to make CI green.
 Security-relevant code must have a test attempting to break the corresponding invariant in
 [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md).
-4. **`unsafe`** only in modules listed in `docs/UNSAFE.md` (the list is created in v0.3), and
-each block with a `// SAFETY:` comment.
+4. **`unsafe`** only where it is needed, each block with a `// SAFETY:` comment. A list of the
+modules that use `unsafe` (`docs/UNSAFE.md`) is planned but does not exist yet; new safe-only
+modules should start with `#![forbid(unsafe_code)]`.
 5. **No new dependencies** without justification. No GPL dependencies (the license is MIT OR Apache-2.0).
 6. **No hardcoded text** in the user interface. Everything via message IDs (see DESIGN.md, i18n).
 New messages need English text. Swedish and other languages are welcome to be added.
@@ -33,6 +35,8 @@ graphical user interface (toolkit, compositor, display driver; see
 [ADR-0019](docs/adr/0019-gui-in-user-mode.md)). Numbers are never reused. TFS was called DFS before
 the rename to Toren OS: findings DFS-001–012 keep their IDs, and new TFS findings continue from TFS-013.
 A PR fixing findings specifies them in the title or description and accounts for each ID separately.
+Every open finding has a GitHub issue titled `<ID>: summary` with the label `finding` and an area label
+(`kernel`, `gui`, `tfs`, `usb`); the PR that fixes it closes the issue.
 
 ## Language
 
