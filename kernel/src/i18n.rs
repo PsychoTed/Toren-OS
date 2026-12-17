@@ -249,6 +249,7 @@ messages! {
     TestPrograms { en: "Programs: run starts a process, ps lists it, exact output", sv: "Program: run startar en process, ps listar den, exakt utdata" }
     TestElfLoad { en: "ELF loader: boot module runs, damaged files refused, pair over IPC", sv: "ELF-laddare: bootmodul körs, skadade filer avvisas, par över IPC" }
     TestIpcDemo { en: "IPC demo: libtoren server and client run as a pair", sv: "IPC-demo: libtoren-server och -klient körs som par" }
+    TestSpawn { en: "Process creation: spawner, grants, kill, budget (ADR-0030)", sv: "Processtart: spawner, rättigheter, kill, budget (ADR-0030)" }
     TestMemObjects { en: "Memory objects: shared between spaces, rights per mapping, quota, freed last", sv: "Minnesobjekt: delas mellan rymder, rättigheter per mappning, kvot, frigörs sist" }
     TestMemRevoke { en: "Memory revocation: readers see zeros, writers lose the pages, notification and event", sv: "Återkallat minne: läsare ser nollor, skrivare förlorar sidorna, notifiering och händelse" }
     TestMemStaleRecord { en: "Mapping records follow partial unmaps: a stale writable record never cuts a later read-only mapping", sv: "Mappningsposter följer delvis avmappning: en inaktuell skrivbar post skär aldrig en senare läsmappning" }

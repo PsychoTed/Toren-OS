@@ -536,6 +536,8 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
 
 #[path = "session_launcher.rs"]
 pub(crate) mod session_launcher;
+#[path = "spawn.rs"]
+pub(crate) mod spawn;
 
 /// At most this many clients in a `session`.
 pub const SESSION_MAX_CLIENTS: usize = 8;

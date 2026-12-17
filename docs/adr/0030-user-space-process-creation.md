@@ -65,8 +65,9 @@ call's arguments leave room (a flags word).
 
 The request lists at most 16 grants: name (`[u8; 24]`, the startup-block name), handle in the
 caller's table, rights mask and flags. For each, the kernel requires that the caller's capability
-is `TRANSFERABLE`, that the rights mask is a subset of its rights and that the flags are a subset
-of its flags, with the same `ONCE` rules as an IPC transfer. The child gets a capability
+is `TRANSFERABLE` and not single-use (`ONCE`; pass such a capability over IPC after the start),
+and that the rights mask is a subset of its rights. As with `cap_derive`, `TRANSFERABLE` may be
+kept or dropped and `ONCE` added. The child gets a capability
 **derived under the caller's**, so the caller (and anyone above it) can revoke what it gave.
 Nothing else is inherited: no environment, no working directory, no standard streams. A grant
 that fails any rule fails the whole call with `CAP_DENIED` or `INVALID_ARGUMENT` and no process
@@ -80,7 +81,7 @@ On success the caller gets a new `process` capability (kind 9) for the child, wi
 `process_ctl(handle, op, a, b)`, works on it:
 
 * `status`: needs `READ`; running, or the exit status (`Exited(code)`, `Killed`,
-  `Fault(vector)`) and, for a fault, the instruction and fault address (DOS-186);
+  `Fault(vector)`). Fault addresses stay in the kernel log (DOS-186) for now;
 * `kill`: needs `WRITE`; ends the child through the normal teardown path, like a fault;
 * `bind(notify, bits)`: raise `bits` in a notification when the child has fully ended, so a
   parent waits with `notify_wait` (and later the ADR-0029 wait set) instead of a blocking
@@ -89,6 +90,10 @@ On success the caller gets a new `process` capability (kind 9) for the child, wi
 A spawn flag `KILL_ON_CLOSE` ends the child when the last capability to its process handle
 closes (a shell's foreground job dies with the shell). Without it a child outlives its parent,
 like a started service.
+
+Every spawned process is named `spawned` in process lists. The caller does not choose the name:
+some kernel code still recognizes programs by name (the session launcher's terminal), and a caller
+must not be able to pose as one.
 
 A process handle is the only way to see or act on another process. It shows nothing about the
 child's own capabilities or memory. This is the ADR-0027 requirement 6 rule: a program sees
@@ -134,8 +139,9 @@ creates the endpoint with `endpoint_create` and grants each side).
 ## Consequences and accepted drawbacks
 
 * Two syscalls and two capability kinds in the kernel; the spawner budget and the copy-in are new
-  failure paths to test (selftests for: budget exhaustion and return, grant subset rules,
-  `ONCE`, header change during spawn, `KILL_ON_CLOSE`, out-of-memory at each allocation).
+  failure paths to test. The `process_spawn` self-test covers a full start and exit, grant
+  rules, refusals, kill, `KILL_ON_CLOSE` with a derived copy, and budget exhaustion and return.
+  Still to add: out-of-memory injection at each allocation, and a header change while a spawn runs.
 * Each spawn copies the image once (a 1 MiB program costs 1 MiB of copying); there is no
   page sharing between processes running the same program until copy-on-write objects exist
   (ADR-0029 gap 9).

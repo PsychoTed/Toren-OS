@@ -1727,6 +1727,7 @@ fn json_run(args: &str) {
                     Some(crate::process::ExitStatus::Exited(c)) => j.field_str("status", "exited").field_u64("code", *c as u64),
                     Some(crate::process::ExitStatus::Faulted(v)) => j.field_str("status", "faulted").field_u64("vector", *v as u64),
                     Some(crate::process::ExitStatus::BadReturnAddress) => j.field_str("status", "bad_return_address"),
+                    Some(crate::process::ExitStatus::Killed) => j.field_str("status", "killed"),
                 };
                 j.field_str("output", &output);
             }

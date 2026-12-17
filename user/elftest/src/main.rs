@@ -40,6 +40,11 @@ const SYS_CAP_DERIVE: u64 = 10;
 const SYS_CAP_REVOKE: u64 = 11;
 const SYS_CAP_CLOSE: u64 = 12;
 const SYS_ABI_VERSION: u64 = 0;
+const SYS_YIELD: u64 = 2;
+const SYS_PROCESS_SPAWN: u64 = 37;
+const SYS_PROCESS_CTL: u64 = 38;
+const WOULD_BLOCK: u64 = 6;
+const NOT_SUPPORTED: u64 = 9;
 
 const RIGHT_READ: u64 = 1 << 0;
 const RIGHT_MAP: u64 = 1 << 3;
@@ -245,6 +250,24 @@ pub extern "C" fn _start(startup: *const u8) -> ! {
     }
     if args.starts_with(b"boot-file ") {
         exit(61);
+    }
+    if args == b"wait" {
+        // A child for `spawn` to kill: runs until it is ended.
+        loop {
+            syscall(SYS_YIELD, 0, 0, 0);
+        }
+    }
+    if let Some(len) = args.strip_prefix(b"spawn ") {
+        let named = |want: &[u8]| (0..caps).find_map(|i| {
+            let e = &block[32 + i * 32..64 + i * 32];
+            let l = e[..24].iter().position(|&b| b == 0).unwrap_or(24);
+            (&e[..l] == want).then(|| u64::from(u32_at(e, 24)))
+        });
+        let len = core::str::from_utf8(len).ok().and_then(|l| l.parse::<u64>().ok());
+        match (named(b"spawner"), named(b"image"), len) {
+            (Some(s), Some(i), Some(len)) => spawn_probe(s, i, len),
+            _ => fail(70, b"spawn grants"),
+        }
     }
     let Some(h) = test else {
         write(b"elftest: OK args=");
@@ -738,6 +761,131 @@ fn client(ep: u64) -> ! {
         fail(35, b"bye");
     }
     write(b"elftest: client OK\n");
+    exit(0)
+}
+
+/// A `process_spawn` request (docs/ABI.md, ADR-0030).
+struct Spawn<'a> {
+    image: u64,
+    len: u64,
+    flags: u32,
+    personality: u32,
+    grants: &'a [[u8; 40]],
+    args: &'a [u8],
+}
+
+fn spawn_req(spawner: u64, r: &Spawn, size: u64) -> (u64, u64) {
+    let mut q = [0u8; 48];
+    q[0..4].copy_from_slice(&(r.image as u32).to_le_bytes());
+    q[4..8].copy_from_slice(&r.flags.to_le_bytes());
+    q[8..16].copy_from_slice(&r.len.to_le_bytes());
+    q[16..20].copy_from_slice(&r.personality.to_le_bytes());
+    q[20..24].copy_from_slice(&(r.grants.len() as u32).to_le_bytes());
+    q[24..32].copy_from_slice(&(r.grants.as_ptr() as u64).to_le_bytes());
+    q[32..40].copy_from_slice(&(r.args.as_ptr() as u64).to_le_bytes());
+    q[40..48].copy_from_slice(&(r.args.len() as u64).to_le_bytes());
+    syscall(SYS_PROCESS_SPAWN, spawner, q.as_ptr() as u64, size)
+}
+
+fn grant(name: &[u8], handle: u64, rights: u64, flags: u64) -> [u8; 40] {
+    let mut g = [0u8; 40];
+    g[..name.len()].copy_from_slice(name);
+    g[24..28].copy_from_slice(&(handle as u32).to_le_bytes());
+    g[28..32].copy_from_slice(&(rights as u32).to_le_bytes());
+    g[32..36].copy_from_slice(&(flags as u32).to_le_bytes());
+    g
+}
+
+const OP_STATUS: u64 = 1;
+const OP_KILL: u64 = 2;
+const OP_BIND: u64 = 3;
+const KILL_ON_CLOSE: u32 = 1;
+const EXITED_0: u64 = 1 << 32;
+const KILLED: u64 = 4 << 32;
+
+/// Wait until child `p` has fully ended (bound to bit 1 of `n`); its status.
+fn reap(p: u64, n: u64) -> u64 {
+    if syscall5(SYS_PROCESS_CTL, p, OP_BIND, n, 1, 0).0 != 0 || syscall(SYS_NOTIFY_WAIT, n, NEVER, 0).0 != 0 {
+        fail(71, b"spawn bind/wait");
+    }
+    let (st, status) = syscall(SYS_PROCESS_CTL, p, OP_STATUS, 0);
+    if st != 0 {
+        fail(72, b"spawn status");
+    }
+    status
+}
+
+/// Started with a `spawner` (budget 2) and this file as `image`: start
+/// copies of itself and check the ADR-0030 rules.
+fn spawn_probe(spawner: u64, image: u64, len: u64) -> ! {
+    let ok = |args: &'static [u8]| Spawn { image, len, flags: 0, personality: 0, grants: &[], args };
+    let (st, n) = syscall(SYS_NOTIFY_CREATE, 0, 0, 0);
+    if st != 0 {
+        fail(73, b"notify");
+    }
+    // A child that runs and exits 0, with a granted notification.
+    let g = [grant(b"note", n, RIGHT_SEND, 0)];
+    let (st, p) = spawn_req(spawner, &Spawn { grants: &g, ..ok(b"hello") }, 48);
+    if st != 0 || reap(p, n) != EXITED_0 || syscall(SYS_CAP_CLOSE, p, 0, 0).0 != 0 {
+        fail(74, b"spawn hello");
+    }
+    // Refusals, each before anything is created.
+    let all = [grant(b"note", n, 0xff, 0)];
+    let own = [grant(b"spawner", spawner, RIGHT_SEND, 0)];
+    let twice = [grant(b"a", n, RIGHT_SEND, 0), grant(b"a", n, RIGHT_SEND, 0)];
+    let (_, junk) = syscall(SYS_MEM_CREATE, 1, 0, 0);
+    let checks: [(&[u8], u64, u64); 8] = [
+        (b"more rights", spawn_req(spawner, &Spawn { grants: &all, ..ok(b"x") }, 48).0, CAP_DENIED),
+        (b"spawner grant", spawn_req(spawner, &Spawn { grants: &own, ..ok(b"x") }, 48).0, CAP_DENIED),
+        (b"same name", spawn_req(spawner, &Spawn { grants: &twice, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
+        (b"no elf", spawn_req(spawner, &Spawn { image: junk, len: 4096, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
+        (b"too long", spawn_req(spawner, &Spawn { len: 1 << 40, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
+        (b"personality", spawn_req(spawner, &Spawn { personality: 1, ..ok(b"x") }, 48).0, NOT_SUPPORTED),
+        (b"flags", spawn_req(spawner, &Spawn { flags: 2, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
+        (b"size", spawn_req(spawner, &ok(b"x"), 40).0, INVALID_ARGUMENT),
+    ];
+    for (what, got, want) in checks {
+        if got != want {
+            write(b"elftest: spawn refusal ");
+            write(what);
+            write(b"\n");
+            exit(75);
+        }
+    }
+    if syscall(SYS_PROCESS_CTL, n, OP_STATUS, 0).0 != CAP_DENIED || syscall(SYS_PROCESS_CTL, 0, 9, 0).0 != INVALID_ARGUMENT {
+        fail(76, b"ctl refusals");
+    }
+    // Kill, and the budget of two live children.
+    let (s1, a) = spawn_req(spawner, &ok(b"wait"), 48);
+    let (s2, b) = spawn_req(spawner, &Spawn { flags: KILL_ON_CLOSE, ..ok(b"wait") }, 48);
+    if s1 != 0 || s2 != 0 || syscall(SYS_PROCESS_CTL, a, OP_STATUS, 0) != (0, 0) {
+        fail(77, b"spawn wait");
+    }
+    if spawn_req(spawner, &ok(b"x"), 48).0 != WOULD_BLOCK {
+        fail(78, b"budget");
+    }
+    if syscall(SYS_PROCESS_CTL, a, OP_KILL, 0).0 != 0 || reap(a, n) != KILLED {
+        fail(79, b"kill");
+    }
+    // Closing the last handle of a KILL_ON_CLOSE child ends it; a derived
+    // copy keeps it alive until it goes too.
+    let (st, copy) = syscall(SYS_CAP_DERIVE, b, RIGHT_READ, 0);
+    if st != 0 || syscall(SYS_CAP_CLOSE, b, 0, 0).0 != 0 || syscall(SYS_PROCESS_CTL, copy, OP_STATUS, 0) != (0, 0) {
+        fail(80, b"kill on close copy");
+    }
+    if syscall5(SYS_PROCESS_CTL, copy, OP_BIND, n, 2, 0).0 != 0 || syscall(SYS_CAP_CLOSE, copy, 0, 0).0 != 0 || syscall(SYS_NOTIFY_WAIT, n, NEVER, 0) != (0, 2) {
+        fail(81, b"kill on close");
+    }
+    // Both units came back: two more children fit.
+    let (s1, c) = spawn_req(spawner, &ok(b"hello"), 48);
+    let (s2, d) = spawn_req(spawner, &ok(b"hello"), 48);
+    if s1 != 0 || s2 != 0 || reap(c, n) != EXITED_0 || reap(d, n) != EXITED_0 {
+        fail(82, b"budget returned");
+    }
+    for h in [a, c, d, junk, n] {
+        syscall(SYS_CAP_CLOSE, h, 0, 0);
+    }
+    write(b"elftest: spawn OK\n");
     exit(0)
 }
 
