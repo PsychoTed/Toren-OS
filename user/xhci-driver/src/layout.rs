@@ -221,8 +221,18 @@ impl RecoveryStep {
     }
 }
 
-pub fn stopped_transfer(pending: Option<u64>, pointer: u64, code: u32) -> bool {
-    matches!(code, 26 | 27) && pending == Some(pointer)
+/// A Stopped (26) or Stopped - Length Invalid (27) transfer event that answers our own Stop
+/// Endpoint. `pending` is the TRB that was armed when the Stop was issued; `ring` is the
+/// endpoint's transfer ring. If the Stop hits an idle endpoint, or races with a TD that just
+/// completed, the controller reports another TRB of the same ring (DOS-158), so any pointer on
+/// that ring is accepted while a Stop is outstanding. A pointer outside the ring is not ours.
+pub fn stopped_transfer(
+    pending: Option<u64>,
+    ring: core::ops::Range<u64>,
+    pointer: u64,
+    code: u32,
+) -> bool {
+    matches!(code, 26 | 27) && pending.is_some() && ring.contains(&pointer)
 }
 
 #[cfg(test)]
@@ -278,12 +288,26 @@ mod recovery_tests {
     }
 
     #[test]
-    fn stop_accepts_only_expected_transfer_pointer_and_codes() {
+    fn stop_accepts_only_stop_codes_on_this_ring_while_a_stop_is_outstanding() {
+        let ring = 0x100..0x100 + TRANSFER_ENTRIES * 16;
         for code in [26, 27] {
-            assert!(stopped_transfer(Some(0x100), 0x100, code));
+            assert!(stopped_transfer(Some(0x100), ring.clone(), 0x100, code));
         }
-        assert!(!stopped_transfer(Some(0x100), 0x110, 26));
-        assert!(!stopped_transfer(Some(0x100), 0x100, 1));
-        assert!(!stopped_transfer(None, 0x100, 26));
+        assert!(!stopped_transfer(Some(0x100), ring.clone(), 0x100, 1));
+        assert!(!stopped_transfer(Some(0x100), ring.clone(), 0x100, 13));
+        assert!(!stopped_transfer(None, ring.clone(), 0x100, 26));
+        assert!(!stopped_transfer(Some(0x100), ring.clone(), 0xf0, 26));
+        assert!(!stopped_transfer(Some(0x100), ring.clone(), ring.end, 27));
+    }
+
+    #[test]
+    fn stop_on_idle_endpoint_reports_next_trb_and_is_tolerated() {
+        // DOS-158: Stop Endpoint on an idle ring, or just after the armed TD completed, reports
+        // Stopped - Length Invalid at the next TRB (or the link TRB), not the armed one.
+        let ring = 0x100..0x100 + TRANSFER_ENTRIES * 16;
+        assert!(stopped_transfer(Some(0x100), ring.clone(), 0x110, 27));
+        assert!(stopped_transfer(Some(0x100), ring.clone(), 0x110, 26));
+        let link = ring.start + TRANSFER_SLOTS * 16;
+        assert!(stopped_transfer(Some(0x100), ring, link, 27));
     }
 }
