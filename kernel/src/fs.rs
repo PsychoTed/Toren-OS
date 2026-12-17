@@ -11,6 +11,10 @@
 //! module with the command as its arguments and a send capability derived
 //! from the kernel's; the client prints the result itself. A shell in user
 //! mode will later call the server directly, with no kernel part.
+//!
+//! The server has a second endpoint, `tfs-settings`, whose calls reach only
+//! the settings directories; ordinary clients' calls never do (ADR-0028).
+//! Only `settings-server` gets a sender on it (`crate::settings`).
 
 use crate::cap::{Endpoint, Object, Table, rights};
 use crate::mm::tryarc::TryArc;
@@ -27,6 +31,11 @@ pub const SERVER: &str = "tfs-server";
 pub const CLIENT: &str = "tfs-client";
 /// The endpoint's name in both startup blocks.
 const CAP: &str = "tfs";
+/// The second endpoint's name in `tfs-server`'s startup block. Calls on it
+/// reach only the settings directories, and calls on `tfs` never do
+/// (ADR-0028, user/tfs-server/src/access.rs). Only `settings-server` gets a
+/// sender ([`settings_grant`]).
+const SETTINGS_CAP: &str = "tfs-settings";
 /// The disk driver's block service endpoint, in the driver's and the server's
 /// startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -68,10 +77,13 @@ const READY_WAIT_MS: u64 = 20_000;
 
 struct Service {
     endpoint: TryArc<Endpoint>,
-    /// Holds the kernel's send capability, so the server never sees "no
-    /// sender" and clients get theirs derived from it.
+    /// Holds the kernel's send capabilities, so the server never sees "no
+    /// sender" and clients get theirs derived from them.
     holder: &'static Table,
     send: u32,
+    /// The settings endpoint and the kernel's sender on it.
+    settings: TryArc<Endpoint>,
+    settings_send: u32,
     server: Arc<Process>,
 }
 
@@ -133,6 +145,9 @@ fn create() -> Result<Service, Error> {
     let holder = Table::with_owner(0).map_err(|_| Error::NoMemory)?;
     let send = holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let grant = Grant { name: CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
+    let settings = Endpoint::create().ok_or(Error::NoMemory)?;
+    let settings_send = holder.insert_root(Object::Endpoint(settings.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    let settings_grant = Grant { name: SETTINGS_CAP, object: Object::Endpoint(settings.clone()), rights: rights::RECEIVE, under: None };
     // The disk, if any: the server gets SEND (and GRANT, to pass its data
     // window) on the driver's endpoint. Until the server exists, `disk_holder`
     // keeps a sender, so the driver never sees "no sender" at its first receive.
@@ -149,9 +164,9 @@ fn create() -> Result<Service, Error> {
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None };
-            crate::programs::start_module(server, "", &[grant, to_disk])
+            crate::programs::start_module(server, "", &[grant, settings_grant, to_disk])
         }
-        None => crate::programs::start_module(server, "", &[grant]),
+        None => crate::programs::start_module(server, "", &[grant, settings_grant]),
     }
     .map_err(Error::Start)?;
     drop(disk);
@@ -163,7 +178,7 @@ fn create() -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, server })
 }
 
 /// Start the virtio-blk driver on the first virtio-blk disk, serving the
@@ -281,17 +296,22 @@ pub fn stop() {
     while STARTING.load(Ordering::Acquire) && crate::time::ticks() < deadline {
         crate::sched::sleep_ms(1);
     }
-    let Some((endpoint, server)) = SERVICE.lock().as_ref().map(|s| (s.endpoint.clone(), s.server.clone())) else {
+    let Some((endpoint, settings, server)) = SERVICE.lock().as_ref()
+        .map(|s| (s.endpoint.clone(), s.settings.clone(), s.server.clone()))
+    else {
         return;
     };
+    // Each endpoint has its own serving thread; both finish their last
+    // request (a settings save is a write and a rename, each committed).
     crate::ipc::close(&endpoint);
+    crate::ipc::close(&settings);
     let deadline = crate::sched::deadline_after_ms(STOP_WAIT_MS);
     loop {
         if let Some(status) = server.status() {
             crate::println!("Files: the file service had already ended: {status:?}");
             return;
         }
-        if crate::ipc::closed_and_idle(&endpoint) {
+        if crate::ipc::closed_and_idle(&endpoint) && crate::ipc::closed_and_idle(&settings) {
             crate::println!("Files: saved, file service stopped");
             return;
         }
@@ -311,11 +331,29 @@ pub fn client_grant() -> Result<Grant<'static>, Error> {
     Ok(Grant { name: CAP, object: Object::Endpoint(service.endpoint.clone()), rights: rights::SEND, under: Some((service.holder, service.send)) })
 }
 
+/// Derive a send-only grant named `name` on the settings endpoint, for
+/// `settings-server` alone: its calls reach only the settings directories.
+pub fn settings_grant(name: &'static str) -> Result<Grant<'static>, Error> {
+    start()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name, object: Object::Endpoint(service.settings.clone()), rights: rights::SEND, under: Some((service.holder, service.settings_send)) })
+}
+
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,
 /// starting the service first if needed. The client prints its output and
 /// errors; the result is its exit status (0 = success).
 pub fn run(command: &str) -> Result<ExitStatus, Error> {
-    let grant = client_grant()?;
+    run_with(command, client_grant()?)
+}
+
+/// `test=tfs`: run a file command with the settings service's rights, to
+/// check that they reach the settings directories and nothing else.
+pub fn run_as_settings(command: &str) -> Result<ExitStatus, Error> {
+    run_with(command, settings_grant(CAP)?)
+}
+
+fn run_with(command: &str, grant: Grant<'static>) -> Result<ExitStatus, Error> {
     let client = crate::programs::start_module(module(CLIENT)?, command, &[grant]).map_err(Error::Start)?;
     client.wait(CLIENT_WAIT_MS).ok_or(Error::TimedOut)
 }

@@ -46,6 +46,11 @@ mod protocol;
 mod block;
 
 #[cfg(target_os = "none")]
+#[path = "../../tfs-server/src/access.rs"]
+#[allow(dead_code)] // shared with the file service
+mod access;
+
+#[cfg(target_os = "none")]
 #[path = "../../tfs-server/src/service.rs"]
 #[allow(dead_code)] // shared with the file service
 mod service;

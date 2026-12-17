@@ -57,7 +57,8 @@ fn peak_heap() {
         p.extend_from_slice(&(path.len() as u16).to_le_bytes());
         p.extend_from_slice(path);
         p.extend_from_slice(data);
-        s.handle(WRITE, &p, &mut out, 2).0
+        s.handle(crate::access::Access::General, WRITE, &p, &mut out, 2)
+            .0
     };
     let chunk = [0x5a; 4096];
     let mut files = 0;
@@ -73,12 +74,26 @@ fn peak_heap() {
     let mut out = [0; MAX_REPLY];
     let mut list = 0u32.to_le_bytes().to_vec();
     list.push(b'/');
-    assert_eq!(s.handle(LIST, &list, &mut out, 3).0, LIST);
+    assert_eq!(
+        s.handle(crate::access::Access::General, LIST, &list, &mut out, 3)
+            .0,
+        LIST
+    );
     for f in 0..files {
         let mut p = 0u64.to_le_bytes().to_vec();
         p.extend_from_slice(format!("/f{f}").as_bytes());
-        assert_eq!(s.handle(READ, &p, &mut out, 3).0, READ);
-        let (op, _) = s.handle(REMOVE, format!("/f{f}").as_bytes(), &mut out, 3);
+        assert_eq!(
+            s.handle(crate::access::Access::General, READ, &p, &mut out, 3)
+                .0,
+            READ
+        );
+        let (op, _) = s.handle(
+            crate::access::Access::General,
+            REMOVE,
+            format!("/f{f}").as_bytes(),
+            &mut out,
+            3,
+        );
         assert_eq!(
             op,
             REMOVE,
@@ -162,13 +177,21 @@ fn peak_heap_disk_pool() {
             p.extend_from_slice(&6u16.to_le_bytes());
             p.extend_from_slice(b"/a.txt");
             p.extend_from_slice(&chunk);
-            assert_eq!(s.handle(WRITE, &p, &mut out, 2).0, WRITE);
+            assert_eq!(
+                s.handle(crate::access::Access::General, WRITE, &p, &mut out, 2)
+                    .0,
+                WRITE
+            );
         }
         drop(s);
         let mut s = Service::mount(&mut disk, 3).unwrap();
         let mut p = 0u64.to_le_bytes().to_vec();
         p.extend_from_slice(b"/a.txt");
-        assert_eq!(s.handle(READ, &p, &mut out, 3).0, READ);
+        assert_eq!(
+            s.handle(crate::access::Access::General, READ, &p, &mut out, 3)
+                .0,
+            READ
+        );
         drop(s);
         COUNTED.with(|c| c.set(false));
         let peak = PEAK.load(Ordering::Relaxed);

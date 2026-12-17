@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Who may touch which paths (ADR-0028). The kernel gives `tfs-server` two endpoints:
+//!
+//! - `tfs`, for every ordinary client (the shell, the terminal, later apps): the whole volume
+//!   except the settings directories;
+//! - `tfs-settings`, for `settings-server` alone: only the settings directories.
+//!
+//! The protocol is stateless and a call carries no sender identity, so the endpoint a request
+//! arrived on is what decides. Paths are compared after lexical normalization (`.`, `..` and
+//! repeated or trailing `/` removed). TFS has no symbolic links, the protocol offers no hard
+//! links, and a directory has exactly one parent, so a path that resolves at all names the same
+//! object as its normalized form; one that does not resolve fails in TFS anyway.
+
+use crate::protocol::{DISKS, ERR_DENIED, LIST, MKDIR, READ, REMOVE};
+#[cfg(test)]
+use crate::protocol::{RENAME, WRITE};
+
+/// The settings directories. Only `settings-server` reads or writes in them, and only there.
+/// `/user/settings` holds the one user's settings until there are user accounts (ADR-0028 puts
+/// them in `/users/<user>/settings` then).
+pub const SETTINGS_ROOTS: &[&[u8]] = &[b"/system/settings", b"/user/settings"];
+
+/// What the endpoint a request came through may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// `tfs`: everything outside the settings directories.
+    General,
+    /// `tfs-settings`: only inside the settings directories, plus creating the directories
+    /// above them.
+    Settings,
+}
+
+/// Where a path lies relative to the settings directories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// A settings directory itself or anything under it.
+    Inside,
+    /// A directory above a settings directory (`/system`, `/user`).
+    Above,
+    /// Anything else.
+    Outside,
+}
+
+/// The most names a checked path may have after normalization. Deeper paths are refused.
+const MAX_PARTS: usize = 256;
+
+/// Lexically normalize `path` (absolute) into its parts. `..` at the root stays at the root.
+/// `None` for paths with more than [`MAX_PARTS`] parts.
+fn parts(path: &[u8]) -> Option<([&[u8]; MAX_PARTS], usize)> {
+    let mut out: [&[u8]; MAX_PARTS] = [&[]; MAX_PARTS];
+    let mut len: usize = 0;
+    for part in path.split(|&b| b == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => len = len.saturating_sub(1),
+            name => {
+                *out.get_mut(len)? = name;
+                len += 1;
+            }
+        }
+    }
+    Some((out, len))
+}
+
+fn place(path: &[u8]) -> Option<Place> {
+    let (path, len) = parts(path)?;
+    let path = &path[..len];
+    if path.is_empty() {
+        // The root: no request can replace, remove or move it, so it is not guarded.
+        return Some(Place::Outside);
+    }
+    let mut above = false;
+    for root in SETTINGS_ROOTS {
+        let (root, root_len) = parts(root)?;
+        let root = &root[..root_len];
+        if path.starts_with(root) {
+            return Some(Place::Inside);
+        }
+        above |= root.starts_with(path);
+    }
+    Some(if above { Place::Above } else { Place::Outside })
+}
+
+/// May a request `op` on `paths` (one path, two for `RENAME`, none for `DISKS`) come through an
+/// endpoint with `access`? `Err(ERR_DENIED)` if not.
+pub fn check(access: Access, op: u32, paths: &[&[u8]]) -> Result<(), u32> {
+    let mut allowed = true;
+    for path in paths {
+        let place = place(path).ok_or(ERR_DENIED)?;
+        allowed &= match (access, place) {
+            // Ordinary clients may look at, create and remove the directories above (TFS
+            // removes only empty directories, so never one that holds settings), but not
+            // create a file in their place or move them: that would block or move the
+            // settings. A file left there by an older version can still be removed.
+            (Access::General, Place::Inside) => false,
+            (Access::General, Place::Above) => matches!(op, LIST | READ | MKDIR | REMOVE),
+            (Access::General, Place::Outside) => true,
+            // The settings service sees only its own directories; it may create the ones above.
+            (Access::Settings, Place::Inside) => true,
+            (Access::Settings, Place::Above) => op == MKDIR,
+            (Access::Settings, Place::Outside) => false,
+        };
+    }
+    // The disk list is not the settings service's business.
+    allowed &= !(access == Access::Settings && op == DISKS);
+    if allowed { Ok(()) } else { Err(ERR_DENIED) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(access: Access, op: u32, paths: &[&[u8]]) -> bool {
+        check(access, op, paths).is_ok()
+    }
+
+    #[test]
+    fn places_after_normalization() {
+        assert_eq!(place(b"/system/settings"), Some(Place::Inside));
+        assert_eq!(place(b"/system/settings/"), Some(Place::Inside));
+        assert_eq!(place(b"/system/settings/desktop.conf"), Some(Place::Inside));
+        assert_eq!(place(b"//system/./settings//a"), Some(Place::Inside));
+        assert_eq!(place(b"/docs/../system/settings/a"), Some(Place::Inside));
+        assert_eq!(place(b"/../../user/settings"), Some(Place::Inside));
+        assert_eq!(
+            place(b"/system/settings/../../readme.txt"),
+            Some(Place::Outside)
+        );
+        assert_eq!(place(b"/"), Some(Place::Outside));
+        assert_eq!(place(b"/.."), Some(Place::Outside));
+        assert_eq!(place(b"/system"), Some(Place::Above));
+        assert_eq!(place(b"/user/"), Some(Place::Above));
+        assert_eq!(place(b"/system/settings2"), Some(Place::Outside));
+        assert_eq!(place(b"/system/other"), Some(Place::Outside));
+        assert_eq!(place(b"/systemsettings"), Some(Place::Outside));
+        assert_eq!(place(b"/System/settings"), Some(Place::Outside));
+    }
+
+    #[test]
+    fn ordinary_clients_never_reach_settings() {
+        for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+            for path in [
+                &b"/system/settings"[..],
+                b"/user/settings/a.conf",
+                b"/x/../system/settings/a",
+            ] {
+                assert!(!ok(Access::General, op, &[path]), "op {op} {path:?}");
+            }
+        }
+        // Moving settings out, moving anything in, or moving the directories above.
+        assert!(!ok(
+            Access::General,
+            RENAME,
+            &[b"/system/settings/a", b"/a"]
+        ));
+        assert!(!ok(Access::General, RENAME, &[b"/a", b"/user/settings/a"]));
+        assert!(!ok(Access::General, RENAME, &[b"/system", b"/old"]));
+        assert!(!ok(Access::General, RENAME, &[b"/empty", b"/system"]));
+        // A file in place of a directory above would block the service; removing one is
+        // harmless (TFS removes only empty directories).
+        assert!(!ok(Access::General, WRITE, &[b"/system"]));
+        assert!(ok(Access::General, REMOVE, &[b"/user"]));
+        // Everything else stays usable.
+        assert!(ok(Access::General, LIST, &[b"/"]));
+        assert!(ok(Access::General, LIST, &[b"/system"]));
+        assert!(ok(Access::General, MKDIR, &[b"/system"]));
+        assert!(ok(Access::General, WRITE, &[b"/system/notes.txt"]));
+        assert!(ok(Access::General, READ, &[b"/readme.txt"]));
+        assert!(ok(Access::General, RENAME, &[b"/a.tmp", b"/a"]));
+        assert!(ok(Access::General, DISKS, &[]));
+    }
+
+    #[test]
+    fn settings_service_stays_in_its_directories() {
+        for op in [LIST, READ, WRITE, MKDIR, REMOVE] {
+            assert!(
+                ok(Access::Settings, op, &[b"/system/settings/desktop.conf"]),
+                "op {op}"
+            );
+            assert!(!ok(Access::Settings, op, &[b"/readme.txt"]), "op {op}");
+            assert!(
+                !ok(
+                    Access::Settings,
+                    op,
+                    &[b"/system/settings/../../readme.txt"]
+                ),
+                "op {op}"
+            );
+        }
+        assert!(ok(Access::Settings, MKDIR, &[b"/system"]));
+        assert!(ok(Access::Settings, MKDIR, &[b"/user/settings"]));
+        assert!(!ok(Access::Settings, LIST, &[b"/"]));
+        assert!(!ok(Access::Settings, LIST, &[b"/system"]));
+        assert!(!ok(Access::Settings, REMOVE, &[b"/system"]));
+        assert!(!ok(Access::Settings, WRITE, &[b"/user"]));
+        assert!(ok(
+            Access::Settings,
+            RENAME,
+            &[b"/user/settings/a.tmp", b"/user/settings/a.conf"]
+        ));
+        assert!(!ok(Access::Settings, RENAME, &[b"/user/settings/a", b"/a"]));
+        assert!(!ok(Access::Settings, RENAME, &[b"/a", b"/user/settings/a"]));
+        assert!(!ok(Access::Settings, DISKS, &[]));
+    }
+
+    #[test]
+    fn too_many_parts_are_refused() {
+        let mut deep = alloc::vec::Vec::new();
+        for _ in 0..=MAX_PARTS {
+            deep.extend_from_slice(b"/a");
+        }
+        assert_eq!(place(&deep), None);
+        assert!(!ok(Access::General, READ, &[&deep]));
+        // `..` keeps the count down.
+        let mut back = alloc::vec::Vec::new();
+        for _ in 0..=MAX_PARTS {
+            back.extend_from_slice(b"/a/..");
+        }
+        assert_eq!(place(&back), Some(Place::Outside));
+    }
+}
