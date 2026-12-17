@@ -21,7 +21,7 @@ release added.
 
 * **Capabilities and IPC**: per-process capability tables with rights, derivation and revocation,
 synchronous endpoints, notifications, one wait for many endpoints, and `cap list`
-([CAPABILITIES.md](docs/CAPABILITIES.md), [IPC.md](docs/IPC.md)). ABI 0.24 with 36 syscalls
+([CAPABILITIES.md](docs/CAPABILITIES.md), [IPC.md](docs/IPC.md)). ABI 0.25 with 37 syscalls
 ([ABI.md](docs/ABI.md))
 * **Programs from boot modules**: static ELF programs, shared memory objects with revocation,
 display, input, PCI device and power capabilities
@@ -39,7 +39,12 @@ closed, Alt+Tab, a secure attention key (Ctrl+Alt+Del / Super+Esc) with a truste
 and restart ([GUI.md](docs/GUI.md), [ADR-0019](docs/adr/0019-gui-in-user-mode.md))
 * **Power off and restart** through ACPI after files and drivers have stopped (`shutdown`, `reboot`)
 * **Hardware reports**: `hwinfo` shows one screen to photograph for [HARDWARE.md](docs/HARDWARE.md)
-* `make test`: 78 QEMU cases and 70 self-tests, plus GUI checks against QEMU screen dumps. The release kernel is 540 KiB (soft limit 512, hard
+* **Kernel random generator**: BLAKE2s-seeded ChaCha20 over RDSEED/RDRAND and timing jitter, `random_fill`
+for programs; TFS salts and UUIDs come from it (TFS-026)
+* **Settings plumbing** ([ADR-0028](docs/adr/0028-settings-storage-and-themes.md), proposal): private
+settings directories in the file service, atomic `mv`, and a kernel start path for a settings service
+(the service itself is not written yet)
+* `make test`: 78 QEMU cases and 71 self-tests, plus GUI checks against QEMU screen dumps. The release kernel is 568 KiB (soft limit 512, hard
 640; the growth is explained in the changelog fragments)
 
 **New in 0.4** (details in [CHANGELOG.md](CHANGELOG.md), [docs/ABI.md](docs/ABI.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
@@ -105,6 +110,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`write <path> <text>`|writes a line of text to a file (replaces it)|
 |`md`|`mkdir`|creates a directory|
 |`del`|`rm`, `rmdir`|removes a file or an empty directory|
+||`mv <from> <to>`|renames or moves a file, replacing the target (only in the desktop's terminal window so far)|
 ||`lsblk`, `disks`|the disk and its partitions|
 ||`install \[model]`|installs Toren OS on the disk (only in the "Install Toren OS" boot; lists the disk first, erasing needs the model typed)|
 ||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
