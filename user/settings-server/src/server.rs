@@ -20,6 +20,7 @@ struct Path {
     dir: &'static [u8],
     file: &'static [u8],
     temp: &'static [u8],
+    bad: &'static [u8],
     invalid: &'static str,
     unavailable: &'static str,
 }
@@ -30,6 +31,7 @@ const PATHS: [Path; 2] = [
         dir: b"/system/settings",
         file: b"/system/settings/settings.conf",
         temp: b"/system/settings/settings.tmp",
+        bad: b"/system/settings/settings.conf.bad",
         invalid: "settings-server: invalid system settings; using defaults\n",
         unavailable: "settings-server: system settings unavailable; using defaults\n",
     },
@@ -38,15 +40,23 @@ const PATHS: [Path; 2] = [
         dir: b"/user/settings",
         file: b"/user/settings/settings.conf",
         temp: b"/user/settings/settings.tmp",
+        bad: b"/user/settings/settings.conf.bad",
         invalid: "settings-server: invalid user settings; using defaults\n",
         unavailable: "settings-server: user settings unavailable; using defaults\n",
     },
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspection {
+    Unavailable,
+    Clean,
+    Corrupt,
+}
+
 struct Document {
     text: [u8; MAX_FILE],
     len: usize,
-    writable: bool,
+    inspection: Inspection,
 }
 
 impl Document {
@@ -54,7 +64,7 @@ impl Document {
         Self {
             text: [0; MAX_FILE],
             len: 0,
-            writable: false,
+            inspection: Inspection::Unavailable,
         }
     }
 }
@@ -100,40 +110,13 @@ fn serve(settings: Endpoint, endpoint: Endpoint, store: &mut Storage) -> Result<
             &mut store.message,
             &PATHS[1],
             b"broken settings\n",
+            false,
         )
         .map_err(|_| Error::InvalidArgument)?;
         let _ = debug_write("settings-server: corrupt fixture saved\n");
     }
     for scope in [Scope::System, Scope::User] {
-        let index = scope as usize;
-        let path = &PATHS[index];
-        let doc = &mut store.files[index];
-        match read_document(endpoint, &mut store.message, path.file, &mut doc.text) {
-            Ok(Some(len)) => {
-                doc.writable = true;
-                if let Some(loaded) = document::parse(&doc.text[..len], scope) {
-                    doc.len = len;
-                    for key in Key::ALL.into_iter().filter(|key| key.scope() == scope) {
-                        values[key as usize] = loaded[key as usize];
-                    }
-                } else {
-                    let _ = debug_write(path.invalid);
-                }
-            }
-            Ok(None) => {
-                doc.writable = true;
-                let _ = debug_write(path.unavailable);
-            }
-            Err(FileError::Corrupt) => {
-                doc.writable = true;
-                let _ = debug_write(path.invalid);
-            }
-            Err(_) => {
-                // A failed read may be transient. Do not overwrite a file
-                // we could not inspect.
-                let _ = debug_write(path.unavailable);
-            }
-        }
+        store.inspect(endpoint, scope, &mut values);
     }
 
     let mut revision = clock_get()?;
@@ -174,23 +157,33 @@ fn serve(settings: Endpoint, endpoint: Endpoint, store: &mut Storage) -> Result<
                 respond(token, Status::Ok, revision, Some(values[key as usize]))
             }
             Ok(Request::Set(value)) => {
+                let previous = values;
+                let scope = value.key().scope();
+                let index = scope as usize;
+                if store.files[index].inspection == Inspection::Unavailable {
+                    store.inspect(endpoint, scope, &mut values);
+                }
                 let slot = &mut values[value.key() as usize];
-                if *slot == value {
-                    respond(token, Status::Ok, revision, None);
-                    continue;
-                }
-                if store.save(endpoint, value).is_err() {
-                    respond(token, Status::Storage, revision, None);
-                    continue;
-                }
-                *slot = value;
-                revision = clock_get()?.max(revision.saturating_add(1));
-                respond(token, Status::Ok, revision, None);
-                for entry in &mut watchers {
-                    if let Some(watch) = entry.take() {
-                        respond(watch.token, Status::Ok, revision, None);
+                let status = match store.files[index].inspection {
+                    Inspection::Unavailable => Status::Storage,
+                    Inspection::Clean if *slot == value => Status::Ok,
+                    _ => match store.save(endpoint, value) {
+                        Ok(()) => {
+                            *slot = value;
+                            Status::Ok
+                        }
+                        Err(_) => Status::Storage,
+                    },
+                };
+                if values != previous {
+                    revision = clock_get()?.max(revision.saturating_add(1));
+                    for entry in &mut watchers {
+                        if let Some(watch) = entry.take() {
+                            respond(watch.token, Status::Ok, revision, None);
+                        }
                     }
                 }
+                respond(token, status, revision, None);
             }
             Ok(Request::Watch { after, until }) => {
                 let now = clock_get()?;
@@ -228,22 +221,75 @@ fn respond(mut token: ReplyToken, status: Status, revision: u64, value: Option<V
 }
 
 impl Storage {
+    fn inspect(&mut self, endpoint: Endpoint, scope: Scope, values: &mut [Value; Key::ALL.len()]) {
+        let index = scope as usize;
+        let path = &PATHS[index];
+        let doc = &mut self.files[index];
+        let result = read_document(endpoint, &mut self.message, path.file, &mut doc.text);
+        doc.len = 0;
+        let (inspection, loaded) = match result {
+            Ok(Some(len)) => match document::parse(&doc.text[..len], scope) {
+                Some(loaded) => {
+                    doc.len = len;
+                    (Inspection::Clean, loaded)
+                }
+                None => (Inspection::Corrupt, document::defaults()),
+            },
+            Ok(None) => {
+                let _ = debug_write(path.unavailable);
+                (Inspection::Clean, document::defaults())
+            }
+            Err(FileError::Corrupt) => (Inspection::Corrupt, document::defaults()),
+            Err(_) => (Inspection::Unavailable, document::defaults()),
+        };
+        doc.inspection = inspection;
+        match inspection {
+            Inspection::Corrupt => {
+                let _ = debug_write(path.invalid);
+            }
+            Inspection::Unavailable => {
+                let _ = debug_write(path.unavailable);
+                return;
+            }
+            Inspection::Clean => {}
+        }
+        for key in Key::ALL.into_iter().filter(|key| key.scope() == scope) {
+            values[key as usize] = loaded[key as usize];
+        }
+    }
+
     fn save(&mut self, endpoint: Endpoint, value: Value) -> Result<(), FileError> {
         let index = value.key().scope() as usize;
         let doc = &mut self.files[index];
-        if !doc.writable {
-            return Err(FileError::Protocol);
-        }
         let len = document::replace(&doc.text[..doc.len], value, &mut self.staging)
             .ok_or(FileError::Corrupt)?;
-        write_document(
+        let backup = doc.inspection == Inspection::Corrupt;
+        if let Err(error) = write_document(
             endpoint,
             &mut self.message,
             &PATHS[index],
             &self.staging[..len],
-        )?;
+            backup,
+        ) {
+            // A timed-out rename may have committed. Inspect before any retry.
+            doc.inspection = Inspection::Unavailable;
+            return Err(error);
+        }
+        doc.inspection = Inspection::Clean;
         doc.text[..len].copy_from_slice(&self.staging[..len]);
         doc.len = len;
+        if cfg!(feature = "test-corrupt") && backup && index == Scope::User as usize {
+            let length = read_document(
+                endpoint,
+                &mut self.message,
+                PATHS[index].bad,
+                &mut self.staging,
+            )?;
+            if length.map(|len| &self.staging[..len]) != Some(b"broken settings\n") {
+                return Err(FileError::Corrupt);
+            }
+            let _ = debug_write("settings-server: corrupt backup verified\n");
+        }
         Ok(())
     }
 }
@@ -348,6 +394,7 @@ fn write_document(
     buf: &mut [u8; MAX_MESSAGE],
     path: &Path,
     bytes: &[u8],
+    backup: bool,
 ) -> Result<(), FileError> {
     let deadline = file_deadline()?;
     for directory in [path.parent, path.dir] {
@@ -373,16 +420,31 @@ fn write_document(
             return Err(FileError::Protocol);
         }
     }
-    if !file_call(
+    if backup {
+        rename_document(endpoint, buf, path.file, path.bad, deadline)?;
+    }
+    rename_document(endpoint, buf, path.temp, path.file, deadline)
+}
+
+fn rename_document(
+    endpoint: Endpoint,
+    buf: &mut [u8; MAX_MESSAGE],
+    from: &[u8],
+    to: &[u8],
+    deadline: Deadline,
+) -> Result<(), FileError> {
+    let from_len = (from.len() as u16).to_le_bytes();
+    if file_call(
         endpoint,
         buf,
         files::RENAME,
-        &[&temp_len, path.temp, path.file],
+        &[&from_len, from, to],
         deadline,
     )?
     .is_empty()
     {
-        return Err(FileError::Protocol);
+        Ok(())
+    } else {
+        Err(FileError::Protocol)
     }
-    Ok(())
 }

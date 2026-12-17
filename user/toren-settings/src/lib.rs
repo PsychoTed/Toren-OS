@@ -9,7 +9,7 @@ pub const SCHEMA: u32 = 1;
 const PROTOCOL: u16 = 5;
 const VERSION: u16 = 1;
 pub const BUFFER: usize = 32;
-pub const MAX_WATCH_NS: u64 = 300_000_000_000;
+pub const MAX_WATCH_NS: u64 = 10_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]

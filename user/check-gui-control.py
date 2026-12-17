@@ -657,6 +657,8 @@ def check_settings(monitor, scenario):
     type_keys([*"settings", "spc", *"get", "spc", *"theme", "dot", *"selected", "ret"])
     await_sample(lambda: sample(0, 2, len(expected)) == reference)
     print(f"Settings {scenario}: theme.selected = {expected}")
+    if scenario == "corrupt":
+        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"selected", "spc", *"day", "ret"])
     if scenario == "save":
         check_power_controls(monitor, "apps-restart")
 
@@ -686,6 +688,7 @@ def check_guest(args, idle, monitor, input_failure):
     ) as qemu, selectors.DefaultSelector() as selector:
         selector.register(qemu.stdout, selectors.EVENT_READ)
         transcript = bytearray()
+        settings_checked = False
         sent = False
         exit_probe_sent = False
         idle_since = None
@@ -757,11 +760,15 @@ def check_guest(args, idle, monitor, input_failure):
                     if not sent and b"toren:/>" in transcript:
                         send(b"session --desktop gui-control-server")
                         sent = True
-                    if b"settings-server: ready" in transcript and b"gui-launcher: ready" in transcript:
+                    if settings_checked and b"settings-server: corrupt backup verified" in transcript:
+                        return True
+                    if not settings_checked and b"settings-server: ready" in transcript and b"gui-launcher: ready" in transcript:
                         if args.test_settings == "corrupt" and b"invalid user settings; using defaults" not in transcript:
                             raise ValueError("corrupt settings were not reported")
                         check_settings(monitor, args.test_settings)
-                        return True
+                        if args.test_settings != "corrupt":
+                            return True
+                        settings_checked = True
                     continue
                 if args.test_power_action:
                     if not sent and b"toren:/>" in transcript:

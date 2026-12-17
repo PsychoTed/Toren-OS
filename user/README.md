@@ -174,7 +174,9 @@ the previous file in one TFS transaction.
 
 The schema starts with `[settings]` and `schema = 1`. Missing, malformed
 or oversized files use compiled defaults and produce a diagnostic. A
-storage read failure leaves that scope unavailable for writes. The limits
+malformed or oversized file is renamed to `settings.conf.bad` before it
+is replaced. The server keeps one backup per scope. After a storage read
+failure, the next set retries the read before attempting a write. The limits
 per file are 64 KiB and 256 keys. Recognized values are typed. Valid unknown
 entries are preserved when the service updates a known entry.
 
@@ -190,6 +192,6 @@ in the graphical terminal. These calls update settings storage. Desktop
 component behavior is wired to those settings separately.
 
 A get returns a value and a revision. A watch submits that revision and an
-absolute monotonic deadline, up to five minutes ahead. The server replies
+absolute monotonic deadline, up to ten seconds ahead. The server replies
 immediately if the revision differs, or keeps one outstanding call until a
 successful change or the deadline. At most eight watches wait at once.
