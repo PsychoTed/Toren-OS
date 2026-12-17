@@ -65,11 +65,17 @@ mod bundle {
             &assets.join("wallpaper"),
             wallpaper,
             &out.join("wallpaper.rgba"),
+            None,
         );
         let overlay = overlay.map_or_else(
             || "None".to_owned(),
             |name| {
-                let image = pixels(&assets.join("logo"), name, &out.join("overlay.rgba"));
+                let image = pixels(
+                    &assets.join("logo"),
+                    name,
+                    &out.join("overlay.rgba"),
+                    Some(768),
+                );
                 format!(
                     "Some(Overlay {{ image: {image}, anchor: Anchor::{anchor}, scale: {scale} }})"
                 )
@@ -82,7 +88,7 @@ mod bundle {
         .unwrap();
     }
 
-    fn pixels(dir: &Path, name: &str, out: &Path) -> String {
+    fn pixels(dir: &Path, name: &str, out: &Path, max_edge: Option<usize>) -> String {
         assert!(
             name.ends_with(".png")
                 && name
@@ -108,6 +114,24 @@ mod bundle {
                 .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
                 .collect(),
             _ => panic!("expected 8-bit RGB or RGBA PNG"),
+        };
+        let (width, height, rgba) = match max_edge.filter(|&edge| width.max(height) > edge) {
+            Some(edge) => {
+                let longest = width.max(height);
+                let scaled_width = (width * edge / longest).max(1);
+                let scaled_height = (height * edge / longest).max(1);
+                let mut scaled = Vec::with_capacity(scaled_width * scaled_height * 4);
+                for y in 0..scaled_height {
+                    let row = y * height / scaled_height;
+                    for x in 0..scaled_width {
+                        let column = x * width / scaled_width;
+                        let offset = (row * width + column) * 4;
+                        scaled.extend_from_slice(&rgba[offset..offset + 4]);
+                    }
+                }
+                (scaled_width, scaled_height, scaled)
+            }
+            None => (width, height, rgba),
         };
         fs::write(out, rgba).unwrap();
         let file = out.file_name().unwrap().to_str().unwrap();

@@ -42,6 +42,7 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 USER_TARGET := x86_64-unknown-none
+USER_CARGO_FLAGS ?=
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
 INSTALLER := installer
@@ -59,7 +60,7 @@ kernel:
 
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
-	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
 
 # The ESP of an installed disk: Limine, limine.conf without the install entry, the kernel and
 # the user programs (not the installer). 256 MiB FAT32, laid out on the build host.
