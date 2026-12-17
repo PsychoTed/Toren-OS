@@ -69,7 +69,7 @@ mod target {
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
     use super::launch_worker::Worker;
-    use super::launcher::{Menu, MenuAction};
+    use super::launcher::{LaunchFocus, Menu, MenuAction};
     use super::pixels::{
         BYTES, DAMAGE, Pixels, ROW, TERMINAL_BYTES, TERMINAL_HEIGHT, TERMINAL_WIDTH,
     };
@@ -192,7 +192,7 @@ mod target {
                 pending_titles: [None; 8],
                 title_after: [0; 8],
                 menu: launcher.map(|_| Menu::new(power.is_some())),
-                focus_next_launch: false,
+                launch_focus: LaunchFocus::default(),
             })
         } else {
             None
@@ -434,7 +434,7 @@ mod target {
                                     let (consumed, cycle) = window_switch.key(key);
                                     let old = managed.layout.focus();
                                     if cycle {
-                                        managed.focus_next_launch = false;
+                                        managed.launch_focus.cancel();
                                         managed.layout.switch_window();
                                         pointer_changed = true;
                                     }
@@ -487,7 +487,7 @@ mod target {
                             Update::PointerButton { pressed } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     if pressed {
-                                        managed.focus_next_launch = false;
+                                        managed.launch_focus.cancel();
                                     }
                                     if let Some(menu) = managed.menu.as_mut() {
                                         let (handled, app) = menu.pointer(
@@ -581,7 +581,7 @@ mod target {
                             match worker.submit(index) {
                                 Ok(()) => {
                                     if let Some(managed) = pixels.managed.as_mut() {
-                                        managed.focus_next_launch = keyboard;
+                                        managed.launch_focus.arm(keyboard);
                                     }
                                 }
                                 Err(Error::WouldBlock) => {}
@@ -615,7 +615,7 @@ mod target {
                             bits |= 1;
                         } else {
                             if let Some(managed) = pixels.managed.as_mut() {
-                                managed.focus_next_launch = false;
+                                managed.launch_focus.cancel();
                             }
                             let _ = debug_write("gui-launcher: app start unavailable\n");
                         }
@@ -1025,7 +1025,7 @@ mod target {
         pending_titles: [Option<Title>; 8],
         title_after: [u64; 8],
         menu: Option<Menu>,
-        focus_next_launch: bool,
+        launch_focus: LaunchFocus,
     }
 
     impl Managed {
@@ -1251,8 +1251,8 @@ mod target {
                 let panel_y = managed.layout.panel_y();
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
-                    if slot == 0 {
-                        managed.focus_next_launch = false;
+                    if slot == LaunchFocus::SLOT {
+                        managed.launch_focus.cancel();
                     }
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
@@ -1379,7 +1379,7 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
-                let focus = core::mem::take(&mut managed.focus_next_launch);
+                let focus = managed.launch_focus.take(slot, new);
                 if focus {
                     managed.layout.focus_window(slot);
                 }
