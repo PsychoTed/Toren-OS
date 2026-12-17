@@ -102,10 +102,12 @@ shows, then asks:
    their data will be destroyed: EFI system 100 MiB, Microsoft reserved 16 MiB, Microsoft basic
    data (NTFS) 118.5 GiB, Windows recovery 0.5 GiB." For B: "Add 2 partitions in 20.0 GiB of free
    space. No existing partition is changed."
-3. **Mode A: the user types the disk's model** (case-insensitive, spaces ignored). A yes/no
-   prompt is not enough for erasing a disk; typing the model proves the user read which disk it
-   is, and does not depend on a disk number that could change between boots. Mode B: the user
-   types `install`.
+3. **Mode A: the user types a four-character code** shown next to the disk's model, size and
+   partitions (case-insensitive, spaces ignored; no 0/O or 1/I). A yes/no prompt is not enough
+   for erasing a disk; the code is random per boot, so it has to be read off the screen beside
+   the description of the disk, and a command typed from memory or copied from an earlier
+   install is refused. (Until 2026-12-17 the whole model name had to be typed; that proved
+   tedious for repeated test installs.) Mode B: the user types `install`.
 4. Anything else, or Esc, cancels; nothing has been written. The installer re-reads the disk
    (model, size, table) right before writing and stops if anything differs from what was shown.
 
@@ -237,9 +239,11 @@ ISO for everything, no separate installer stick.
   process (DOS-180).
 * **Confirmation:** `install` lists the disk (model, size, table, partitions), what will be
   destroyed, the new layout and the "NOT encrypted" warning, and ends with the exact command to
-  type: `install <model>` (case and spaces ignored; a disk without a model, such as virtio-blk,
-  takes the driver's name). The typed text is the confirmation; anything else writes nothing
-  (test `install-cancel`, image hash unchanged). There is no interactive prompt yet: user
+  type: `install <code>`, a four-character code (case and spaces ignored). The kernel makes the
+  code from its entropy source on first use, keeps it for the boot and passes it to the
+  installer before the typed text (`<code> <typed>`). The typed code is the confirmation;
+  anything else writes nothing (test `install-cancel` types a wrong code, image hash
+  unchanged). The code guards against a reflexive install, not an attacker. There is no interactive prompt yet: user
   programs have no console input.
 * **ESP image:** `make esp-image` builds a 256 MiB FAT32 image with mtools (checked with
   `fsck.fat -n`) and packs it sparse (`tools/esp_sparse.py`); it is built into the `installer`

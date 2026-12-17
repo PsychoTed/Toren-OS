@@ -69,9 +69,18 @@ const CASE_POWEROFF: u8 = 231;
 const CASE_REBOOT: u8 = 230;
 /// The shell in user mode (`crate::user_shell`): typed lines and output.
 const CASE_USER_SHELL: u8 = 229;
-/// `test=install_*`: the text typed to confirm, and the exit code the
-/// installer must give for it.
-static INSTALL_CASE: crate::sync::Mutex<(&str, u32)> = crate::sync::Mutex::new(("", 0));
+/// `test=install_*`: how to type the confirmation code, and the exit code
+/// the installer must give for it.
+#[derive(Clone, Copy)]
+enum InstallTyping {
+    /// The code as shown.
+    Code,
+    /// The code in lower case with spaces between the characters.
+    CodeLoose,
+    /// The code with its first character changed.
+    WrongCode,
+}
+static INSTALL_CASE: crate::sync::Mutex<(InstallTyping, u32)> = crate::sync::Mutex::new((InstallTyping::Code, 0));
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_PCI_DEVICE_LEGACY: u8 = 239;
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -162,11 +171,11 @@ pub fn set(value: &str) {
         "user_shell" => CASE_USER_SHELL,
         "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" => {
             *INSTALL_CASE.lock() = match value {
-                "install_virtio" => ("virtio-blk", 0),
+                "install_virtio" => (InstallTyping::Code, 0),
                 // Case and spaces do not matter.
-                "install_ahci" => ("qemu  harddisk", 0),
-                "install_cancel" => ("QEMU HARDDISKS", 2),
-                _ => ("QEMU HARDDISK", 2),
+                "install_ahci" => (InstallTyping::CodeLoose, 0),
+                "install_cancel" => (InstallTyping::WrongCode, 2),
+                _ => (InstallTyping::Code, 2),
             };
             CASE_INSTALL
         }
@@ -1007,7 +1016,24 @@ fn poweroff_case() -> bool {
 /// `install <text>` must give the expected exit code. `install_refused` runs
 /// in a normal boot, where the installer has no disk access at all.
 fn install_case() -> bool {
-    let (typed, want) = *INSTALL_CASE.lock();
+    let (typing, want) = *INSTALL_CASE.lock();
+    let code = crate::fs::install_code();
+    let mut typed = alloc::string::String::new();
+    for (i, &c) in code.iter().enumerate() {
+        match typing {
+            InstallTyping::Code => typed.push(char::from(c)),
+            InstallTyping::CodeLoose => {
+                typed.push(' ');
+                typed.push(char::from(c.to_ascii_lowercase()));
+            }
+            // Another character of the alphabet in the first place.
+            InstallTyping::WrongCode => {
+                let wrong = if c == b'A' { b'B' } else { b'A' };
+                typed.push(char::from(if i == 0 { wrong } else { c }));
+            }
+        }
+    }
+    let typed = typed.as_str();
     let list_want = if crate::fs::install_boot() { 0 } else { 2 };
     let code = |r: Result<crate::process::ExitStatus, crate::fs::Error>| match r {
         Ok(crate::process::ExitStatus::Exited(c)) => Some(c),

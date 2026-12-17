@@ -476,8 +476,8 @@ fn cmd_lsblk(_: &str) {
     file_command("lsblk", "");
 }
 
-/// `install`: list the disk; `install <model>`: install after the typed confirmation. The
-/// installer checks the text itself and prints everything.
+/// `install`: list the disk and show this boot's code; `install <code>`: install after the
+/// typed confirmation. The installer checks the code itself and prints everything.
 fn cmd_install(args: &str) {
     if let Err(e) = fs::install(args) {
         cprint!(Color::Red, "install: {:?}\n", e);
