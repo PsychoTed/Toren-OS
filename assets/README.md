@@ -46,7 +46,10 @@ Edit `assets/wallpaper/toren-night.toml` before building:
 - `overlay_scale` sets the target overlay height as a percentage of screen
   height, from 1 to 100. It scales down to fit the desktop.
 
-The build decodes the bundled PNGs. The compositor receives raw pixels and
+The build decodes the bundled PNGs and limits the embedded overlay's
+longest edge to 768 pixels, preserving its proportions. This keeps the full
+compositor load image within the existing ELF size budget. The compositor
+receives raw pixels and
 prepares one cached image per display session. Toren currently maps a fixed
 display mode for a session. A new session at a different mode builds a new
 cache. If the screen-sized cache would exceed 48 MiB or allocation fails,
