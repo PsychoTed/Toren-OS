@@ -15,9 +15,15 @@
 //! `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`, `pools` and `hwinfo`
 //! read binary records from `sys_info` and make the text and `--json` here
 //! (`info.rs`). `run` and `pair` start boot programs with `process_spawn`;
-//! `driver`, `display`, `session` and `keymap` ask the kernel through
-//! `launcher` (`launch.rs`). `install`, `selftest`, `stress` and `crash`
-//! are not here yet.
+//! `driver`, `display`, `session`, `keymap` and `install` ask the kernel
+//! through `launcher` (`launch.rs`). `selftest`, `stress` and `crash` are
+//! tests of the kernel itself: they run only as boot-line test cases
+//! (`test=selftest`, `test=stress`, `test=crash:<type>`).
+//!
+//! Script mode (`script=json` in the arguments, `test=json`): no prompt
+//! and no echo; each line typed is run with `--json` between the marker
+//! lines `TEST: json-begin <line>` and `TEST: json-end <line>` that
+//! tests/check_json.py reads, until the line `exit`.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -43,9 +49,10 @@ mod target {
     use libtoren::{
         Deadline, ExitStatus, Handle, KILL_ON_CLOSE, Notification, OwnedHandle, PowerAction,
         SpawnGrant, clock_get, console_bind, console_read, console_write, process_bind,
-        process_kill, process_spawn, process_status, rights, startup::Startup, wall_clock_get,
+        process_kill, process_spawn, process_status, rights, startup::Startup,
     };
 
+    mod clock;
     mod info;
     mod launch;
 
@@ -135,20 +142,26 @@ mod target {
             run: |s, _| s.file("lsblk", "", None),
         },
         Command {
+            names: &["install"],
+            usage: Usage::Arg(Msg::ArgCode),
+            help: Msg::HelpInstall,
+            run: Shell::install,
+        },
+        Command {
             names: &["ver", "uname"],
-            usage: Usage::Lit("[-a]"),
+            usage: Usage::Lit("[-a] [--json]"),
             help: Msg::HelpVer,
             run: Shell::ver,
         },
         Command {
             names: &["time", "date"],
-            usage: Usage::None,
+            usage: Usage::Lit("[--json]"),
             help: Msg::HelpTime,
             run: Shell::time,
         },
         Command {
             names: &["uptime"],
-            usage: Usage::None,
+            usage: Usage::Lit("[--json]"),
             help: Msg::HelpUptime,
             run: Shell::uptime,
         },
@@ -274,7 +287,7 @@ mod target {
         },
         Command {
             names: &["locale"],
-            usage: Usage::None,
+            usage: Usage::Lit("[--json]"),
             help: Msg::HelpLocale,
             run: Shell::locale,
         },
@@ -298,9 +311,13 @@ mod target {
         },
     ];
 
-    /// Kernel-shell commands not moved yet (`install`; the test commands
-    /// stay boot-line cases): named, so they are not "unknown".
-    static NOT_YET: &[&str] = &["selftest", "stress", "crash", "install"];
+    /// Tests of the kernel itself: boot-line test cases only (the boot
+    /// line's `test=` value for each), named so they are not "unknown".
+    static BOOT_TESTS: &[(&str, &str)] = &[
+        ("selftest", "test=selftest"),
+        ("stress", "test=stress"),
+        ("crash", "test=crash:<ud|wx|hhdm|nx|null|stack>"),
+    ];
 
     /// Console output, buffered; `console_write` takes 4096 bytes at most.
     struct Out {
@@ -398,6 +415,8 @@ mod target {
         arch: Text,
         cpu: Text,
         exit: bool,
+        /// Script mode (`script=json`, module comment).
+        script: bool,
     }
 
     macro_rules! out {
@@ -453,11 +472,17 @@ mod target {
             arch: Text::new(arg(args, "arch").unwrap_or("?")),
             cpu: Text::new(arg(args, "cpu").unwrap_or("?")),
             exit: false,
+            script: arg(args, "script") == Some("json"),
         };
         while !shell.exit {
-            let line = shell.read_line();
-            shell.history.add(&line);
-            shell.execute(line.as_str());
+            if shell.script {
+                let line = shell.script_line();
+                shell.script_json(line.as_str().trim());
+            } else {
+                let line = shell.read_line();
+                shell.history.add(&line);
+                shell.execute(line.as_str());
+            }
             shell.out.flush();
         }
         drop(wake);
@@ -549,6 +574,44 @@ mod target {
             }
         }
 
+        /// A line in script mode: typed keys, nothing shown.
+        fn script_line(&mut self) -> line::Line {
+            let mut editor = Editor::new(&self.history);
+            loop {
+                let key = self.next_key();
+                match editor.key(key, &self.history) {
+                    Edit::Done => return editor.line,
+                    Edit::Cancel => return line::Line::EMPTY,
+                    _ => {}
+                }
+            }
+        }
+
+        /// Run `cmd --json` between the markers tests/check_json.py reads.
+        /// Each marker starts on a line of its own.
+        fn script_json(&mut self, cmd: &str) {
+            if cmd == "exit" {
+                self.exit = true;
+                return;
+            }
+            if cmd.is_empty() {
+                return;
+            }
+            let mut buf = [0u8; line::LINE_MAX + 8];
+            let total = cmd.len() + " --json".len();
+            let Some(dst) = buf.get_mut(..total) else {
+                return;
+            };
+            dst[..cmd.len()].copy_from_slice(cmd.as_bytes());
+            dst[cmd.len()..].copy_from_slice(b" --json");
+            let Ok(line) = core::str::from_utf8(dst) else {
+                return;
+            };
+            out!(self, "\nTEST: json-begin {cmd}\n");
+            self.execute(line);
+            out!(self, "\nTEST: json-end {cmd}\n");
+        }
+
         fn names() -> impl Iterator<Item = &'static str> {
             COMMANDS.iter().flat_map(|c| c.names.iter().copied())
         }
@@ -586,8 +649,12 @@ mod target {
             };
             if let Some(cmd) = COMMANDS.iter().find(|c| c.names.contains(&name)) {
                 (cmd.run)(self, args);
-            } else if NOT_YET.contains(&name) {
-                out!(self, "{YELLOW}{name}{NORMAL} {}\n", self.t(Msg::NotYet));
+            } else if let Some((_, case)) = BOOT_TESTS.iter().find(|(n, _)| *n == name) {
+                out!(
+                    self,
+                    "{YELLOW}{name}{NORMAL} {} {case}\n",
+                    self.t(Msg::BootTestOnly)
+                );
             } else {
                 self.unknown(name);
             }
@@ -642,55 +709,6 @@ mod target {
 
         fn echo(&mut self, args: &str) {
             out!(self, "{args}\n");
-        }
-
-        fn ver(&mut self, args: &str) {
-            if args == "-a" {
-                out!(
-                    self,
-                    "Toren OS {} {} {}\n",
-                    self.version,
-                    self.arch,
-                    self.t(Msg::UnameNote)
-                );
-                return;
-            }
-            out!(
-                self,
-                "{BRIGHT}Toren OS {} {}{NORMAL} ({})  [{}]\n",
-                self.t(Msg::Version),
-                self.version,
-                self.commit,
-                self.arch
-            );
-            out!(self, "CPU: {}\n", Spaced(&self.cpu));
-        }
-
-        fn time(&mut self, _: &str) {
-            // Seconds since midnight; the date needs a full wall clock in
-            // the ABI (docs/API.md, gap 4).
-            match wall_clock_get() {
-                Ok(s) => out!(
-                    self,
-                    "{:02}:{:02}:{:02} (RTC)\n",
-                    s / 3600,
-                    s / 60 % 60,
-                    s % 60
-                ),
-                Err(_) => out!(self, "{}\n", self.t(Msg::NoClock)),
-            }
-        }
-
-        fn uptime(&mut self, _: &str) {
-            let s = clock_get().unwrap_or(0) / 1_000_000_000;
-            out!(
-                self,
-                "{} {} h {} min {} s\n",
-                self.t(Msg::Uptime),
-                s / 3600,
-                s / 60 % 60,
-                s % 60
-            );
         }
 
         fn sleep(&mut self, args: &str) {
@@ -830,24 +848,40 @@ mod target {
             }
         }
 
-        /// Wait until `child` has ended; Ctrl+C ends it. Keys typed
-        /// meanwhile are kept for the next line.
-        fn wait_child(&mut self, child: OwnedHandle) {
-            let h = child.handle();
+        /// Wait until child `h` has ended, or until `deadline` (monotonic
+        /// ns) passes: `None` then. Ctrl+C ends the child. Keys typed
+        /// meanwhile are kept for the next line. If the child cannot be
+        /// waited for (no wake-up), it is ended and `None` returned.
+        fn wait_status(&mut self, h: Handle, deadline: Option<u64>) -> Option<ExitStatus> {
             if process_bind(h, Some((self.wake, CHILD))).is_err() {
-                // Without a wake-up the child cannot be waited for.
                 let _ = process_kill(h);
-                return;
+                return None;
             }
+            let wait = deadline.map_or(Deadline::Never, Deadline::At);
             let status = loop {
                 if let Ok(Some(status)) = process_status(h) {
-                    break status;
+                    break Some(status);
                 }
-                let _ = self.wake.wait(Deadline::Never);
+                if let Some(d) = deadline
+                    && clock_get().is_ok_and(|now| now >= d)
+                {
+                    break None;
+                }
+                let _ = self.wake.wait(wait);
                 if self.read_keys_with(true).1 {
                     let _ = process_kill(h);
                     out!(self, "{DIM}^C{NORMAL}\n");
                 }
+            };
+            let _ = process_bind(h, None);
+            status
+        }
+
+        /// Wait until `child` has ended; Ctrl+C ends it. Keys typed
+        /// meanwhile are kept for the next line.
+        fn wait_child(&mut self, child: OwnedHandle) {
+            let Some(status) = self.wait_status(child.handle(), None) else {
+                return;
             };
             match status {
                 // The client printed its own error.

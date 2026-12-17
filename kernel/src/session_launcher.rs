@@ -225,7 +225,6 @@ pub(crate) fn start_status(error: StartError) -> u64 {
         StartError::Elf(
             ElfError::Dynamic | ElfError::Tls | ElfError::WrongKind | ElfError::NotExecutable,
         )
-        | StartError::NotModule
         | StartError::Spawn(SpawnError::NotSupported) => syscall::NOT_SUPPORTED,
         StartError::TooLong
         | StartError::Elf(

@@ -208,5 +208,17 @@ tested on the host. `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `a
 make their text and `--json` in `shell/src/target/info.rs`. `run` and `pair` start boot
 programs with `process_spawn` from images its `launcher` capability hands out (`launch`, ABI
 0.29); `driver`, `display`, `session` and `keymap` ask the kernel through the same capability
-(`shell/src/target/launch.rs`). `install`, `selftest`, `stress` and `crash` are not in it yet.
-Plan: steps 4-5 of moving the shell out of the kernel (test mode, removal of the kernel shell).
+(`shell/src/target/launch.rs`), and so does `install` (launcher op 8, ABI 0.30: the kernel runs
+the installer with this boot's code, which the shell never sees). `run --json` spawns with
+`CAPTURE_OUTPUT` and reads the child's output back (`process_ctl` op 5); `ver`, `date` and
+`uptime` read kinds `PLATFORM` and `CLOCK` (`shell/src/target/clock.rs`). `selftest`, `stress`
+and `crash` test the kernel itself and run only as boot-line cases (`test=selftest`, ...). In
+script mode (`script=json`) the shell runs `test=json`'s commands without prompt or echo between
+the marker lines tests/check_json.py reads. Plan: step 5 of moving the shell out of the kernel
+(make it the default, remove the kernel shell).
+
+## Demo programs
+
+`demos` builds `hello` (one line, exit 0) and `ticker` (a line a second for 5 s), the smallest
+programs `run` can start. They were assembly inside the kernel until the shell moved to user
+space; `run hello --json` is part of `test=json`.

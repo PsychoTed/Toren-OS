@@ -207,6 +207,13 @@ impl Process {
         }
     }
 
+    /// Keep `text` for the parent if it spawned this process with
+    /// `CAPTURE_OUTPUT` (ABI 0.30): `None` if the text is for the console.
+    pub(crate) fn capture_output(&self, text: &str) -> Option<()> {
+        let record = self.child.lock().clone()?;
+        record.capture(text)
+    }
+
     /// Mark the process as created by a user-space parent (before its first
     /// thread starts; `process_spawn`).
     pub(crate) fn set_child(&self, record: crate::mm::tryarc::TryArc<crate::programs::spawn::ChildRecord>) {
@@ -424,6 +431,8 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// innan något allokeras. Sidorna fylls via HHDM innan de mappas, så
 /// användarkod är aldrig skrivbar i användarrymden (W^X; HHDM-aliaset är
 /// bara kärnans, se docs/MEMORY.md). Vid fel släpps allt som hunnit skapas.
+/// Only the self-tests start raw code this way; programs are ELF files.
+#[cfg(feature = "selftest")]
 pub fn spawn(name: &'static str, personality: Personality, segments: &[Segment], entry: u64, cpu: Option<usize>) -> Result<Arc<Process>, SpawnError> {
     spawn_with(name, personality, segments, entry, cpu, &|_| Ok(0))
 }

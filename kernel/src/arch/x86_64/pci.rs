@@ -4325,9 +4325,7 @@ pub fn test_device_grant() -> bool {
         return false;
     }
 
-    let programs::Target::Module(module) = target else {
-        return false;
-    };
+    let programs::Target::Module(module) = target;
     let oversized = "x".repeat(PAGE_SIZE as usize);
     if !matches!(
         programs::start_pci_module(module, bdf, &oversized),

@@ -1526,14 +1526,9 @@ fn json_cap(args: &str) {
 // ---- Programs ----
 
 fn list_programs() {
-    use crate::programs::Target;
     cprint!(Color::Dim, "{}:\n", t(Msg::RunPrograms));
     for p in crate::programs::all() {
-        let help = match p {
-            Target::Builtin(b) => b.help,
-            Target::Module(_) => Msg::ProgModule,
-        };
-        println!("  {:<10} {}", p.name(), t(help));
+        println!("  {:<10} {}", p.name(), t(Msg::ProgModule));
     }
 }
 

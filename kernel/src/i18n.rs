@@ -220,8 +220,6 @@ messages! {
     RunUnknown { en: "Unknown program", sv: "Okänt program" }
     RunFailed { en: "Could not start the program", sv: "Kunde inte starta programmet" }
     RunPrograms { en: "Programs", sv: "Program" }
-    ProgHello { en: "Writes one line and exits", sv: "Skriver en rad och avslutar" }
-    ProgTicker { en: "Writes a line once per second for 5 s", sv: "Skriver en rad per sekund i 5 s" }
     ProgModule { en: "Program file (ELF) loaded at boot", sv: "Programfil (ELF) laddad vid start" }
     PsProcesses { en: "processes", sv: "processer" }
     PsThreadCount { en: "THREADS", sv: "TRÅDAR" }

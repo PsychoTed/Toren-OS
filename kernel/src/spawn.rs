@@ -37,13 +37,24 @@ pub const GRANT_SIZE: usize = 40;
 /// Spawn flag: end the child when the last capability to its process
 /// handle closes.
 pub const KILL_ON_CLOSE: u32 = 1 << 0;
-const SPAWN_FLAGS: u32 = KILL_ON_CLOSE;
+/// Spawn flag (ABI 0.30): keep the child's `debug_write` text for the
+/// parent (`OP_OUTPUT`) instead of printing it on the console.
+pub const CAPTURE_OUTPUT: u32 = 1 << 1;
+const SPAWN_FLAGS: u32 = KILL_ON_CLOSE | CAPTURE_OUTPUT;
+/// Most captured output kept per child; text beyond it is dropped and the
+/// loss reported (`OUTPUT_CUT`).
+pub const OUTPUT_MAX: usize = 4096;
+/// `OP_OUTPUT` value bit: some output was dropped because the parent did
+/// not read it in time.
+pub const OUTPUT_CUT: u64 = 1 << 63;
 /// `process_ctl` operations.
 pub const OP_STATUS: u64 = 1;
 pub const OP_KILL: u64 = 2;
 pub const OP_BIND: u64 = 3;
 /// The child's process id (ABI 0.29), as `ps` and `cap list` show it.
 pub const OP_ID: u64 = 4;
+/// Read and remove the child's captured output (ABI 0.30).
+pub const OP_OUTPUT: u64 = 5;
 /// The name every spawned process gets. Never chosen by the caller: kernel
 /// code still recognizes some programs by name (the session launcher's
 /// terminal), and a caller must not be able to pose as one.
@@ -96,6 +107,9 @@ pub struct ChildRecord {
     binding: crate::sync::Mutex<Option<(TryArc<Notification>, u64)>>,
     spawner: TryArc<Spawner>,
     refunded: AtomicBool,
+    /// `Some` when spawned with `CAPTURE_OUTPUT`: the text not read yet
+    /// and whether any was dropped.
+    output: crate::sync::Mutex<Option<(Vec<u8>, bool)>>,
 }
 
 impl ChildRecord {
@@ -121,6 +135,25 @@ impl ChildRecord {
 
     fn status(&self) -> u64 {
         self.status.load(Ordering::Acquire)
+    }
+
+    /// Keep `text` from the child's `debug_write` if the parent asked for
+    /// its output: `None` if not (the text goes to the console). Never
+    /// fails the child's write: text beyond `OUTPUT_MAX` unread bytes, or
+    /// that the kernel has no memory for, is dropped and reported to the
+    /// parent instead.
+    pub(crate) fn capture(&self, text: &str) -> Option<()> {
+        let mut output = self.output.lock();
+        let (buf, cut) = output.as_mut()?;
+        let room = OUTPUT_MAX - buf.len();
+        let n = text.len().min(room);
+        if n < text.len() || buf.try_reserve(n).is_err() {
+            *cut = true;
+        }
+        if buf.capacity() - buf.len() >= n {
+            buf.extend_from_slice(&text.as_bytes()[..n]);
+        }
+        Some(())
     }
 
     /// Replace the binding; raise it at once if the child already ended.
@@ -332,6 +365,7 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         binding: crate::sync::Mutex::new(None),
         spawner: spawner.clone(),
         refunded: AtomicBool::new(true),
+        output: crate::sync::Mutex::new((spawn_flags & CAPTURE_OUTPUT != 0).then(|| (Vec::new(), false))),
     })
     .map_err(|_| NO_MEMORY)?;
     if !spawner.take() {
@@ -391,11 +425,11 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let Ok(h) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
     let need = match op {
-        OP_STATUS | OP_BIND | OP_ID => rights::READ,
+        OP_STATUS | OP_BIND | OP_ID | OP_OUTPUT => rights::READ,
         OP_KILL => rights::WRITE,
         _ => return (INVALID_ARGUMENT, 0),
     };
-    if op != OP_BIND && (a != 0 || b != 0) {
+    if op != OP_BIND && op != OP_OUTPUT && (a != 0 || b != 0) {
         return (INVALID_ARGUMENT, 0);
     }
     let ph = match p.caps().object(h, need) {
@@ -412,6 +446,7 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
             }
             (OK, 0)
         }
+        OP_OUTPUT => read_output(p.space(), &ph.record, a, b),
         _ => {
             if (a == 0) != (b == 0) {
                 return (INVALID_ARGUMENT, 0);
@@ -432,6 +467,37 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
     }
 }
 
+/// `OP_OUTPUT`: copy at most `len` bytes of the child's captured output to
+/// `buf` and remove them; `len` 0 only asks how many wait. Value: bytes
+/// copied (or waiting), with `OUTPUT_CUT` set if text was ever dropped.
+/// `NOT_SUPPORTED` if the child was not spawned with `CAPTURE_OUTPUT`.
+/// The bytes are taken out under the lock and copied to the caller after
+/// it, so the child's writes never wait on the caller's memory; if that
+/// copy fails (a bad buffer), they are gone.
+fn read_output(space: &crate::mm::addrspace::AddressSpace, record: &ChildRecord, buf: u64, len: u64) -> (u64, u64) {
+    if len != 0 && crate::mm::addrspace::user_range_end(buf, len).is_none() {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let mut taken = Vec::new();
+    let flag = {
+        let mut output = record.output.lock();
+        let Some((text, cut)) = output.as_mut() else { return (NOT_SUPPORTED, 0) };
+        let flag = if *cut { OUTPUT_CUT } else { 0 };
+        if len == 0 {
+            return (OK, text.len() as u64 | flag);
+        }
+        let n = text.len().min(usize::try_from(len).unwrap_or(usize::MAX));
+        if taken.try_reserve_exact(n).is_err() {
+            return (NO_MEMORY, 0);
+        }
+        taken.extend(text.drain(..n));
+        flag
+    };
+    if !taken.is_empty() && space.copy_to_user(buf, &taken).is_err() {
+        return (INVALID_ARGUMENT, 0);
+    }
+    (OK, taken.len() as u64 | flag)
+}
 
 /// Self-test (ADR-0030): `elftest` gets a spawner with a budget of two and
 /// its own file as `image`, starts copies of itself and checks the rules

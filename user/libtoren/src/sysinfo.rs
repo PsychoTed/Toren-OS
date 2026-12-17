@@ -22,6 +22,8 @@ pub mod kind {
     pub const PCI: u64 = 9;
     pub const PLATFORM: u64 = 10;
     pub const POOLS: u64 = 11;
+    /// Uptime, timer calibration and the RTC date (ABI 0.30).
+    pub const CLOCK: u64 = 12;
 }
 
 /// Most bytes one call returns.
