@@ -108,18 +108,37 @@ and lag. Instead:
 - When the wallpaper is loaded or changed, the compositor makes **one blurred copy at quarter resolution**
   (480x270 for 1080p = about 0.5 MiB, instead of 7.9 MiB at full size): downscale, three-pass box blur.
   Estimated a few milliseconds once; phase 5 measures it on QEMU and on the Surface.
-- A glass surface is filled with that copy (bilinear sample), then a tint (theme `surface` at
-  `theme.glass_tint`, bounded 0.55 to 0.90 alpha), then content.
+- A glass surface is filled with that copy (bilinear sample), then a tint (`theme.glass.tint`,
+  default the theme's `surface`, at `theme.glass.opacity` percent, bounded 55 to 90), then content.
 - Glass is used for the **top bar, dock, start menu, tray popups and the workspace overview**. Window
-  title bars are opaque by default (`theme.glass_titlebars = false`): a title bar showing the blurred
+  title bars are opaque by default (`titlebars` is not in `theme.glass.surfaces`): a title bar showing the blurred
   wallpaper while it sits over another window looks wrong, and the user should opt into that.
 - **Readability rule:** text on glass must meet WCAG AA (4.5:1). The settings service checks the text
   role against the tint blended over both the darkest and the lightest pixel of the blurred copy, and
   raises the tint alpha until it passes.
 - **Trusted surfaces are never translucent.** Trust border, SAK view, powerbox, unlock prompt and the
   security tray view are opaque, fixed colours, always.
-- `theme.glass = off` gives plain `surface` colours; High Contrast forces it off.
-- Real live blur comes when there is a GPU path; this ADR does not block it, the setting names stay.
+- High Contrast forces glass off.
+
+**Glass is a user setting**, like every other part of the look (John, 2026-12-17). A theme file gives
+the defaults in its `[glass]` section; the user overrides them in settings, and the settings service
+validates them (ADR-0028). Values are integers and strings, since the settings format has no floats.
+
+| Key | Values | Default |
+|---|---|---|
+| `theme.glass.mode` | `off` (plain `surface` colour), `wallpaper` (blurred-once copy above), `live` (CPU blur of what is really behind, where fast enough), `gpu` (reserved until a GPU path exists; behaves as `wallpaper` until then) | `wallpaper` |
+| `theme.glass.tint` | colour | theme `surface` |
+| `theme.glass.opacity` | tint opacity in percent, 55 to 90 (raised automatically if text would fail the readability rule) | 70 |
+| `theme.glass.strength` | blur radius: `light`, `medium`, `strong` | `medium` |
+| `theme.glass.surfaces` | any of `top_bar`, `dock`, `menu`, `overview`, `titlebars` | all but `titlebars` |
+
+`live` on the CPU is opt-in and guarded: the compositor blurs only damaged glass regions at quarter
+resolution, measures the time it takes, and if glass work exceeds 4 ms per frame on average over two
+seconds it falls back to `wallpaper` for the session and says so in the settings view. Whether `live`
+is usable at all on the Surface Pro 2 is measured in step 5; if it never is, the option stays hidden on
+that machine rather than offered and slow.
+
+`docs/THEMES.md` explains how users build their own theme, glass included.
 
 ### 6. Workspaces (virtual desktops)
 
@@ -170,7 +189,9 @@ and lag. Instead:
 [component.tray]       # items = ["security", "network", "sound", "battery"]
 [component.apps_menu]  # groups = ["programs", "places", "settings"]
 # desktop.workspaces.count = 4, desktop.workspaces.names = ["Main", "Dev", "Test", "Media"]
-# theme.glass = true, theme.glass_tint = 0.70, theme.glass_titlebars = false, theme.window_shadow = true
+# theme.glass.mode = "wallpaper", theme.glass.tint = "#1C2430", theme.glass.opacity = 70,
+# theme.glass.strength = "medium", theme.glass.surfaces = ["top_bar", "dock", "menu", "overview"]
+# theme.window_shadow = true
 # [display.<set-id>] mode = "extend", primary = "<output-id>"
 ```
 
@@ -190,7 +211,8 @@ and the `gui-control-server` binary size.
 4. **Tray framework + security icon.** Slot model, status-service interface, security tier icon opening
    the trusted view. QEMU: icon present, view opens, has fixed colours.
 5. **Window style + glass.** Corner masks, 9-slice shadow, quarter-res blur at wallpaper load, tint,
-   contrast check, `theme.glass*` keys. Unit: blur and mask golden tests on small images. QEMU: golden
+   contrast check, `theme.glass.*` keys (`off` and `wallpaper`; `live` as its own later PR with the
+   frame-time guard). Unit: blur and mask golden tests on small images. QEMU: golden
    image glass on/off, trust border intact at corners, SAK view opaque. Measure blur time and redraw
    time of the top bar with the existing timer instrumentation.
 6. **Workspaces on one output.** Pure `workspaces.rs` (pool, current per output, move window), keys,
@@ -217,8 +239,8 @@ estimate by a lot goes back to John before the step merges.
 
 ## Alternatives considered
 
-- **Live blur on the CPU:** the real Aero look, but it re-blurs on every change behind a glass surface.
-  Rejected until a GPU path exists; the setting names are kept for that day.
+- **Live blur on the CPU as the default:** the real Aero look, but it re-blurs on every change behind a
+  glass surface. Rejected as default; offered as the opt-in, guarded `live` mode instead.
 - **Full-resolution blurred copy:** no visible gain over a bilinear-sampled quarter-res copy after blur,
   at 16 times the memory (7.9 MiB vs 0.5 MiB).
 - **Glass title bars by default:** they show the wallpaper, not the window behind, which looks wrong when
@@ -232,7 +254,7 @@ estimate by a lot goes back to John before the step merges.
 
 ## Consequences and accepted drawbacks
 
-- The glass is a fake: it shows the wallpaper, never the windows behind the bar or menu. On a busy
+- The default glass is a fake: it shows the wallpaper, never the windows behind the bar or menu. On a busy
   desktop this is visible if you look for it. Accepted for the CPU renderer.
 - Translucent app windows cost CPU, so they are per app and opt-in.
 - Extend/clone and a battery icon wait on hardware support (multi-output display driver, AML), not on
