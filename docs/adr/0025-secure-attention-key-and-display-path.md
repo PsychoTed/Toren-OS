@@ -107,6 +107,15 @@ risk but does not remove it.
 * The `WriteOnlyFramebuffer` guard only covers safe compositor code. `unsafe` code can still read the
 mapping and is reviewed as usual (UNSAFE.md).
 
+## Desktop power controls
+
+When the session launcher supplies a power capability, the Apps menu offers
+Power off and Restart. The menu requires a separate confirmation. The SAK
+view offers the same controls directly, via a complete pointer click or a
+fresh P or R key press and release. Its controls use kernel input and invoke
+the capability directly, so they do not wait for a client or the app launcher.
+They still depend on the current compositor processing input.
+
 ## Open questions
 
 * What exactly the SAK view contains, and how it looks. That belongs to the theme and GUI.md section 8.

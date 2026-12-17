@@ -6,6 +6,8 @@ use crate::{
     sak::KeyEvent,
 };
 
+use libtoren::PowerAction;
+
 const LEFT_SUPER: u16 = 0x15b;
 const RIGHT_SUPER: u16 = 0x15c;
 const ENTER: u16 = 0x01c;
@@ -18,13 +20,21 @@ pub const APPS: [(&str, u32); 1] = [("Terminal", 0)];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Button,
-    App(usize),
+    Row(usize),
     Outside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    Launch(u32),
+    Power(PowerAction),
 }
 
 #[derive(Default)]
 pub struct Menu {
     pub visible: bool,
+    pub confirm: Option<PowerAction>,
+    power: bool,
     held_super: u8,
     super_alone: bool,
     captured_keys: [u64; 8],
@@ -33,17 +43,55 @@ pub struct Menu {
 }
 
 impl Menu {
+    pub fn new(power: bool) -> Self {
+        Self {
+            power,
+            ..Self::default()
+        }
+    }
+
     pub fn button_rect(panel_y: u32) -> Rect {
         Rect(TASK, panel_y, TASK - 1, ROW_HEIGHT)
     }
 
-    pub fn menu_rect(panel_y: u32) -> Rect {
+    pub fn menu_rect(&self, panel_y: u32) -> Rect {
         let bottom = panel_y.saturating_sub(PANEL_GAP);
-        let height = (ROW_HEIGHT * APPS.len() as u32).min(bottom);
+        let height = (ROW_HEIGHT * self.labels().len() as u32).min(bottom);
         Rect(TASK, bottom - height, WIDTH, height)
     }
 
-    pub fn key(&mut self, event: KeyEvent) -> (bool, Option<u32>) {
+    pub fn labels(&self) -> &[&'static str] {
+        match self.confirm {
+            Some(PowerAction::PowerOff) => &["Power off?", "Confirm", "Cancel"],
+            Some(PowerAction::Restart) => &["Restart?", "Confirm", "Cancel"],
+            None if self.power => &["Power off (P)", "Restart (R)", APPS[0].0],
+            None => &[APPS[0].0],
+        }
+    }
+
+    fn close(&mut self) {
+        self.visible = false;
+        self.confirm = None;
+        self.pressed = None;
+    }
+
+    fn choose(&mut self, row: usize) -> Option<MenuAction> {
+        if let Some(action) = self.confirm {
+            if row == 0 {
+                return None;
+            }
+            self.close();
+            return (row == 1).then_some(MenuAction::Power(action));
+        }
+        if self.power && row < 2 {
+            self.confirm = Some([PowerAction::PowerOff, PowerAction::Restart][row]);
+            return None;
+        }
+        self.close();
+        Some(MenuAction::Launch(APPS[0].1))
+    }
+
+    pub fn key(&mut self, event: KeyEvent) -> (bool, Option<MenuAction>) {
         let super_bit = match event.scancode {
             LEFT_SUPER => 1,
             RIGHT_SUPER => 2,
@@ -56,7 +104,11 @@ impl Menu {
             } else if !event.pressed && self.held_super & super_bit != 0 {
                 self.held_super &= !super_bit;
                 if self.held_super == 0 && self.super_alone {
-                    self.visible = !self.visible;
+                    if self.visible {
+                        self.close();
+                    } else {
+                        self.visible = true;
+                    }
                 }
             }
             return (true, None);
@@ -91,19 +143,32 @@ impl Menu {
             return (true, None);
         }
         *word |= bit;
-        if matches!(event.scancode, ENTER | ESCAPE) {
-            self.visible = false;
-        }
-        (true, (event.scancode == ENTER).then_some(APPS[0].1))
+        let action = match event.scancode {
+            ESCAPE => {
+                self.close();
+                None
+            }
+            ENTER if self.confirm.is_some() => self.choose(1),
+            ENTER => self.choose(self.labels().len() - 1),
+            0x19 if self.power && self.confirm.is_none() => self.choose(0), // P
+            0x13 if self.power && self.confirm.is_none() => self.choose(1), // R
+            _ => None,
+        };
+        (true, action)
     }
 
-    pub fn pointer(&mut self, cursor: Point, panel_y: u32, down: bool) -> (bool, Option<u32>) {
+    pub fn pointer(
+        &mut self,
+        cursor: Point,
+        panel_y: u32,
+        down: bool,
+    ) -> (bool, Option<MenuAction>) {
         let point = Rect(cursor.0, cursor.1, 1, 1);
         let target = if Self::button_rect(panel_y).intersect(point).is_some() {
             Target::Button
-        } else if self.visible && Self::menu_rect(panel_y).intersect(point).is_some() {
-            let top = Self::menu_rect(panel_y).1;
-            Target::App(((cursor.1 - top) / ROW_HEIGHT) as usize)
+        } else if self.visible && self.menu_rect(panel_y).intersect(point).is_some() {
+            let top = self.menu_rect(panel_y).1;
+            Target::Row(((cursor.1 - top) / ROW_HEIGHT) as usize)
         } else {
             Target::Outside
         };
@@ -118,12 +183,9 @@ impl Menu {
         } else if let Some(pressed) = self.pressed.take() {
             if pressed == target {
                 match target {
-                    Target::Button => self.visible = !self.visible,
-                    Target::Outside => self.visible = false,
-                    Target::App(index) => {
-                        self.visible = false;
-                        return (true, Some(APPS[index].1));
-                    }
+                    Target::Button if !self.visible => self.visible = true,
+                    Target::Button | Target::Outside => self.close(),
+                    Target::Row(index) => return (true, self.choose(index)),
                 }
             }
             return (true, None);
@@ -135,6 +197,26 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_needs_a_separate_confirmation_and_repeats_are_ignored() {
+        let mut menu = Menu::new(true);
+        menu.visible = true;
+        let key = |scancode, pressed| KeyEvent { scancode, pressed };
+        assert_eq!(menu.key(key(0x19, true)), (true, None));
+        assert_eq!(menu.confirm, Some(PowerAction::PowerOff));
+        assert_eq!(menu.key(key(0x19, true)), (true, None));
+        assert_eq!(menu.key(key(0x19, false)), (true, None));
+        assert_eq!(menu.key(key(ESCAPE, true)), (true, None));
+        assert!(!menu.visible);
+        menu.visible = true;
+        assert_eq!(menu.key(key(0x13, true)), (true, None));
+        assert_eq!(
+            menu.key(key(ENTER, true)),
+            (true, Some(MenuAction::Power(PowerAction::Restart)))
+        );
+        assert_eq!(menu.key(key(ENTER, true)), (true, None));
+    }
 
     #[test]
     fn super_combo_is_consumed_even_when_super_is_released_first() {
@@ -156,11 +238,12 @@ mod tests {
 
     #[test]
     fn menu_leaves_a_gap_before_the_apps_button() {
-        let Rect(_, top, _, height) = Menu::menu_rect(200);
+        let Rect(_, top, _, height) = Menu::default().menu_rect(200);
         assert_eq!(height, ROW_HEIGHT);
         assert_eq!(top + height, 196);
         assert!(
-            Menu::menu_rect(200)
+            Menu::default()
+                .menu_rect(200)
                 .intersect(Menu::button_rect(200))
                 .is_none()
         );
@@ -168,8 +251,8 @@ mod tests {
 
     #[test]
     fn menu_rect_is_clipped_to_the_space_above_a_short_panel() {
-        assert_eq!(Menu::menu_rect(5), Rect(TASK, 0, WIDTH, 1));
-        assert_eq!(Menu::menu_rect(2), Rect(TASK, 0, WIDTH, 0));
+        assert_eq!(Menu::default().menu_rect(5), Rect(TASK, 0, WIDTH, 1));
+        assert_eq!(Menu::default().menu_rect(2), Rect(TASK, 0, WIDTH, 0));
     }
 
     #[test]
@@ -188,7 +271,10 @@ mod tests {
         menu.key(key(RIGHT_SUPER, true));
         menu.key(key(RIGHT_SUPER, false));
         assert!(menu.visible);
-        assert_eq!(menu.key(key(ENTER, true)), (true, Some(0)));
+        assert_eq!(
+            menu.key(key(ENTER, true)),
+            (true, Some(MenuAction::Launch(0)))
+        );
         assert_eq!(menu.key(key(ENTER, true)), (true, None));
         assert_eq!(menu.key(key(ENTER, false)), (true, None));
         assert!(!menu.visible);
@@ -206,7 +292,10 @@ mod tests {
         assert_eq!(menu.pointer(Point(0, 0), 200, false), (true, None));
         assert!(menu.visible);
         assert_eq!(menu.pointer(app, 200, true), (true, None));
-        assert_eq!(menu.pointer(app, 200, false), (true, Some(0)));
+        assert_eq!(
+            menu.pointer(app, 200, false),
+            (true, Some(MenuAction::Launch(0)))
+        );
         assert!(!menu.visible);
     }
 }
