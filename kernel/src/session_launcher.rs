@@ -118,7 +118,14 @@ fn launch_compositor(
     claim: display::Claimed,
     object: Object,
 ) -> Result<Arc<Process>, StartError> {
-    launch_display(module, "--managed", claim, &[launcher_grant(object)])
+    // The desktop alone may power off or restart (its Apps menu and SAK
+    // view): SEND only, so it can never hand the right to an app.
+    let Some(power) = crate::power::PowerCap::create() else {
+        display::abandon();
+        return Err(StartError::NoMemory);
+    };
+    let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None };
+    launch_display(module, "--managed", claim, &[launcher_grant(object), power])
 }
 
 fn launcher_grant(object: Object) -> Grant<'static> {

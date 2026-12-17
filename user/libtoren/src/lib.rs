@@ -190,6 +190,21 @@ pub fn wall_clock_get() -> Result<u64, Error> {
     call(34, [0; 6])
 }
 
+/// What [`power`] asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerAction {
+    PowerOff = 1,
+    Restart = 2,
+}
+
+/// Power off or restart the machine (ABI 0.24). Needs the `power`
+/// capability, which the kernel gives only to the desktop compositor. The
+/// kernel saves the files and stops the drivers first; this returns at once
+/// and the program keeps running until the power goes.
+pub fn power(handle: Handle, action: PowerAction) -> Result<(), Error> {
+    call(35, [handle.raw().into(), action as u64, 0, 0, 0, 0]).map(|_| ())
+}
+
 /// Allocate a shared memory object backed by zeroed pages.
 pub fn mem_create(pages: u64) -> Result<OwnedHandle, Error> {
     OwnedHandle::from_result(call(21, [pages, 0, 0, 0, 0, 0]))
