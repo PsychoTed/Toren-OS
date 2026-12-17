@@ -468,16 +468,22 @@ pub fn test_argon2_budget() -> bool {
     ok &= argon2_args(1024 * 1024, &mut buf) == "argon2-kib=1048576";
     ok &= argon2_args(0, &mut buf) == "argon2-kib=0";
     let Some(hello) = crate::programs::find_any("hello") else { return false };
-    let Ok(p) = crate::programs::start_any(hello, "") else { return false };
     let default = crate::process::MAX_PAGES_PER_PROCESS;
-    ok &= p.page_limit() == default;
-    p.raise_page_limit(default + 10);
-    ok &= p.page_limit() == default + 10;
-    p.raise_page_limit(default);
-    ok &= p.page_limit() == default + 10;
-    ok &= p.wait(15_000) == Some(ExitStatus::Exited(0));
+    let mut limits = [0; 3];
+    let mut status = None;
+    // `hello` prints a line: keep it out of the console (and the `--json` output).
+    crate::syscall::capture_debug_write(|| {
+        let Ok(p) = crate::programs::start_any(hello, "") else { return };
+        limits[0] = p.page_limit();
+        p.raise_page_limit(default + 10);
+        limits[1] = p.page_limit();
+        p.raise_page_limit(default);
+        limits[2] = p.page_limit();
+        status = p.wait(15_000);
+    });
+    ok &= limits == [default, default + 10, default + 10] && status == Some(ExitStatus::Exited(0));
     if !ok {
-        crate::test::line(format_args!("argon2_budget limit={} buf={:?}", p.page_limit(), &buf));
+        crate::test::line(format_args!("argon2_budget limits={limits:?} status={status:?}"));
     }
     ok
 }

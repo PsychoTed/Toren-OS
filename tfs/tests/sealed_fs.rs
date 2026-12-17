@@ -566,7 +566,9 @@ fn crash_after_volume_key_area_before_superblock() {
 #[test]
 fn try_unlock_returns_the_device_after_a_wrong_secret() {
     let mut fs = sealed_fs(31);
-    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    let mut r = SimRng::new(31);
+    let salt: [u8; 32] = core::array::from_fn(|_| r.next_u64() as u8);
+    let home = fs.create_volume(b"home", [2; 16], salt).unwrap();
     put(&mut fs, home, b"diary", &marked(b'T'));
     fs.commit().unwrap();
     let image = fs.into_device().into_image();
