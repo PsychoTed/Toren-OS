@@ -30,6 +30,7 @@ mod i18n;
 mod input;
 mod ipc;
 mod json;
+mod launcher;
 mod limine;
 mod mm;
 mod panic;

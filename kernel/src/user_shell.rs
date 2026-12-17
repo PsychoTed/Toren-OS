@@ -14,6 +14,9 @@
 //! - `system-info`: read-only system information (`sys_info`, ABI 0.28)
 //!   for `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`,
 //!   `pools` and `hwinfo`; not transferable;
+//! - `launcher`: the starts that stay in the kernel (`launch`, ABI 0.29):
+//!   copies of boot programs for `run` and `pair`, drivers, `display`,
+//!   `session`, and the keyboard layout; not transferable;
 //! - `image-tfs-client`: the `tfs-client` boot file to start from.
 //!
 //! Its arguments carry what it cannot ask the kernel for yet: the language,
@@ -59,11 +62,13 @@ pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>) -> Result<Arc<crate
     let power = crate::power::PowerCap::create().ok_or(Error::NoMemory)?;
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(5).map_err(|_| Error::NoMemory)?;
+    let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
+    grants.try_reserve_exact(6).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::sysinfo::CAP, object: Object::SystemInfo(info), rights: rights::READ, under: None, flags: 0 });
+    grants.push(Grant { name: crate::launcher::CAP, object: Object::Launcher(launcher), rights: rights::SEND, under: None, flags: 0 });
     // Without a file service the shell still runs; its file commands say so.
     match crate::fs::shell_grant() {
         Ok(tfs) => grants.push(tfs),
@@ -181,6 +186,24 @@ pub fn test_case() -> bool {
         ("mem", "Fysiskt RAM (hanterat):"),
         ("lang en", "English"),
         ("hwinfo", "Firmware  "),
+        // Starting programs (`launcher`, ABI 0.29): `run` and `pair` spawn
+        // copies of boot programs; the rest asks the kernel.
+        ("cap list", "launcher"),
+        ("run", "elftest"),
+        ("run nosuch", "Unknown program: nosuch"),
+        ("run elftest from-user-shell", "Started process"),
+        ("pair ipc-demo ipc-demo-server ipc-demo-client", "(ipc-demo-client)"),
+        ("pair only-two elftest", "Usage: pair"),
+        ("display", "Usage: display"),
+        ("session nosuch", "Unknown program: nosuch"),
+        ("driver revoke 0000:00:1f.7", "No active PCI assignment"),
+        ("driver 0000:00:20.0 elftest", "Invalid PCI address"),
+        ("keymap us", "US English (us)"),
+        ("keymap xx", "Unknown keyboard layout: xx"),
+        ("lang sv", "svenska"),
+        ("locale", "Tangentbord: amerikanskt (us)"),
+        ("lang en", "English"),
+        ("keymap se", "Swedish (se)"),
         ("whoami", "root"),
     ];
     if let Err(e) = crate::fs::start() {
@@ -190,7 +213,10 @@ pub fn test_case() -> bool {
     let Some(t) = Terminal::create() else { return false };
     let info_ok = crate::sysinfo::test_cap_and_records();
     line(format_args!("user_shell {} sys_info cap and records", if info_ok { "ok" } else { "FAIL" }));
-    let mut pass = info_ok;
+    let launch_ok = crate::launcher::test_cap_and_requests();
+    line(format_args!("user_shell {} launcher cap and requests", if launch_ok { "ok" } else { "FAIL" }));
+    let keymap = arch::keymap();
+    let mut pass = info_ok && launch_ok;
     let mut shell = None;
     let out = crate::syscall::capture_debug_write(|| {
         let p = match start(&t) {
@@ -222,12 +248,19 @@ pub fn test_case() -> bool {
     });
     let out = alloc::string::String::from_utf8_lossy(&out);
     // Each step's output follows its prompt and echoed line and comes
-    // before the next prompt.
+    // before the next prompt. A program that `run` or `pair` started may
+    // print between a prompt and the echo of the next line.
     const PROMPT: &str = "toren:/> \x1b[0m";
     let mut rest: &str = &out;
     for &(cmd, want) in STEPS {
-        let typed = alloc::format!("{PROMPT}{cmd}\n");
-        let ok = match rest.find(&typed) {
+        let typed = alloc::format!("{cmd}\n");
+        let echoed = rest.find(PROMPT).and_then(|p| {
+            let after = &rest[p + PROMPT.len()..];
+            let at = after.find(&typed)?;
+            // Only the echo itself, never a later line's text.
+            (!after[..at].contains(PROMPT)).then_some(p + PROMPT.len() + at)
+        });
+        let ok = match echoed {
             Some(at) => {
                 rest = &rest[at + typed.len()..];
                 let end = rest.find(PROMPT).unwrap_or(rest.len());
@@ -238,6 +271,14 @@ pub fn test_case() -> bool {
         line(format_args!("user_shell {} {cmd:?} -> {want:?}", if ok { "ok" } else { "FAIL" }));
         pass &= ok;
     }
+    // The programs `run` and `pair` started did their work (their output
+    // comes while the shell reads the next lines).
+    for want in ["elftest: OK args=from-user-shell", "ipc-demo: OK"] {
+        let ok = out.contains(want);
+        line(format_args!("user_shell {} started program printed {want:?}", if ok { "ok" } else { "FAIL" }));
+        pass &= ok;
+    }
+    arch::set_keymap(keymap);
     // Up brought back `whoami`, Ctrl+C dropped it.
     let cancelled = rest.contains("whoami\x1b[90m^C");
     line(format_args!("user_shell {} up+ctrl-c", if cancelled { "ok" } else { "FAIL" }));

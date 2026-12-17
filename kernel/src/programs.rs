@@ -269,7 +269,7 @@ impl<'a> BootModuleGrant<'a> {
         self.bytes.len()
     }
 
-    fn install(&self, process: &Process) -> Result<u32, SpawnError> {
+    pub(crate) fn install(&self, process: &Process) -> Result<u32, SpawnError> {
         use crate::cap::rights;
         let (used, charge) = process.space().object_charge();
         let pages = self.bytes.len().div_ceil(PAGE_SIZE as usize) as u64;
