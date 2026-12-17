@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Commands that start programs: `run`, `pair`, `driver`, `display`,
+//! `session`, and the keyboard layout (`keymap`, `locale`).
+//!
+//! `run` and `pair` are plain user space (ADR-0030): the kernel only hands
+//! out a private copy of a boot program (`launch` IMAGE, ABI 0.29) and the
+//! shell starts it with `process_spawn`, giving exactly the capabilities
+//! named here. Drivers, the screen and sessions hold hardware or trusted
+//! authority, so those starts stay in the kernel (ADR-0030 section 6): the
+//! shell asks for them through its `launcher` capability and prints the
+//! answer. All parsing and every word are here; the kernel sees only
+//! checked names and numbers.
+
+use super::{DIM, NORMAL, RED, Shell};
+use crate::text::Msg;
+use core::fmt::Write;
+use libtoren::{Endpoint, Error, Handle, SpawnGrant, launch, process_id, process_spawn, rights};
+
+macro_rules! out {
+    ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
+}
+
+/// Room for the program list (names of boot modules, zero-separated).
+const LIST: usize = 1024;
+
+/// Keyboard layouts the kernel knows, with their names here.
+const KEYMAPS: [(&str, Msg); 2] = [("se", Msg::KeymapSe), ("us", Msg::KeymapUs)];
+
+/// The boot programs, as the kernel lists them.
+struct Programs {
+    buf: [u8; LIST],
+    len: usize,
+}
+
+impl Programs {
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.buf[..self.len]
+            .split(|&b| b == 0)
+            .filter_map(|s| core::str::from_utf8(s).ok())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// The exact name of program `name` (compared without case, like the
+    /// kernel shell).
+    fn find(&self, name: &str) -> Option<&str> {
+        self.iter().find(|p| p.eq_ignore_ascii_case(name))
+    }
+}
+
+/// `<program> [arguments]`.
+fn program_and_args(args: &str) -> (&str, &str) {
+    match args.split_once(' ') {
+        Some((name, rest)) => (name, rest.trim()),
+        None => (args, ""),
+    }
+}
+
+/// `segment:bus:device.function`, all hexadecimal.
+fn pci_address(s: &str) -> Option<(u16, u8, u8, u8)> {
+    let (segment, rest) = s.split_once(':')?;
+    let (bus, rest) = rest.split_once(':')?;
+    let (device, function) = rest.split_once('.')?;
+    let device = u8::from_str_radix(device, 16).ok().filter(|&d| d <= 31)?;
+    let function = u8::from_str_radix(function, 16).ok().filter(|&f| f <= 7)?;
+    Some((
+        u16::from_str_radix(segment, 16).ok()?,
+        u8::from_str_radix(bus, 16).ok()?,
+        device,
+        function,
+    ))
+}
+
+impl Shell {
+    fn launcher(&mut self) -> Option<Handle> {
+        if self.launcher.is_none() {
+            out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoLauncher));
+        }
+        self.launcher
+    }
+
+    fn programs(&mut self, launcher: Handle) -> Programs {
+        let mut p = Programs {
+            buf: [0; LIST],
+            len: 0,
+        };
+        if let Ok(needed) = launch::programs(launcher, &mut p.buf) {
+            // A cut list ends at its last whole name.
+            p.len = if needed <= LIST {
+                needed
+            } else {
+                p.buf.iter().rposition(|&b| b == 0).unwrap_or(0)
+            };
+        }
+        p
+    }
+
+    fn list_programs(&mut self, programs: &Programs) {
+        out!(self, "{DIM}{}:{NORMAL}\n", self.t(Msg::RunPrograms));
+        for name in programs.iter() {
+            out!(self, "  {name}\n");
+        }
+    }
+
+    /// Check every name in `names` against the list; print the first that
+    /// is unknown, and the list.
+    fn known(&mut self, programs: &Programs, names: &[&str]) -> bool {
+        match names.iter().find(|n| programs.find(n).is_none()) {
+            Some(n) => {
+                out!(self, "{RED}{}: {n}{NORMAL}\n", self.t(Msg::RunUnknown));
+                self.list_programs(programs);
+                false
+            }
+            None => true,
+        }
+    }
+
+    fn started(&mut self, pid: u64, name: &str) {
+        out!(self, "{} {pid} ({name})\n", self.t(Msg::RunStarted));
+    }
+
+    fn start_failed(&mut self, e: Error) {
+        let msg = match e {
+            Error::WouldBlock => Msg::ScreenBusy,
+            Error::NotSupported => Msg::NoScreen,
+            _ => Msg::RunFailed,
+        };
+        out!(self, "{RED}{}{NORMAL} {DIM}({e:?}){NORMAL}\n", self.t(msg));
+    }
+
+    /// `run <program> [arguments]`: start a boot program as a child with no
+    /// capabilities and return at once. Its output appears as it runs.
+    pub(super) fn run_program(&mut self, args: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        let programs = self.programs(launcher);
+        let (name, rest) = program_and_args(args.trim());
+        if name.is_empty() {
+            out!(
+                self,
+                "{} run {}\n",
+                self.t(Msg::Usage),
+                self.t(Msg::ArgProgram)
+            );
+            self.list_programs(&programs);
+            return;
+        }
+        if !self.known(&programs, &[name]) {
+            return;
+        }
+        let name = programs.find(name).unwrap_or(name);
+        match self.spawn(launcher, name, rest, &[]) {
+            Ok(pid) => self.started(pid, name),
+            Err(e) => self.start_failed(e),
+        }
+    }
+
+    /// Start boot program `name` as a child (it keeps running when the
+    /// shell drops its handle); its process id.
+    fn spawn(
+        &mut self,
+        launcher: Handle,
+        name: &str,
+        args: &str,
+        grants: &[SpawnGrant<'_>],
+    ) -> Result<u64, Error> {
+        let spawner = self.spawner.ok_or(Error::CapDenied)?;
+        let (image, len) = launch::image(launcher, name)?;
+        let child = process_spawn(spawner, image.handle(), len, 0, grants, args)?;
+        process_id(child.handle())
+    }
+
+    /// `pair <service> <server> <client>`: a new endpoint, named
+    /// `<service>` in both startup blocks; the server may receive on it,
+    /// the client send and pass capabilities. The shell keeps its own copy
+    /// until both run, so the server never sees "no sender" too early.
+    pub(super) fn pair(&mut self, args: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        let programs = self.programs(launcher);
+        let mut w = args.split_whitespace();
+        let (Some(service), Some(server), Some(client), None) =
+            (w.next(), w.next(), w.next(), w.next())
+        else {
+            out!(
+                self,
+                "{} pair {}\n",
+                self.t(Msg::Usage),
+                self.t(Msg::ArgPair)
+            );
+            self.list_programs(&programs);
+            return;
+        };
+        if !self.known(&programs, &[server, client]) {
+            return;
+        }
+        let server = programs.find(server).unwrap_or(server);
+        let client = programs.find(client).unwrap_or(client);
+        let endpoint = match Endpoint::create() {
+            Ok(e) => e,
+            Err(e) => return self.start_failed(e),
+        };
+        let ep = endpoint.handle();
+        let grant = |r| {
+            [SpawnGrant {
+                name: service,
+                handle: ep,
+                rights: r,
+                flags: 0,
+            }]
+        };
+        match self.spawn(launcher, server, "", &grant(rights::RECEIVE)) {
+            Ok(pid) => self.started(pid, server),
+            Err(e) => return self.start_failed(e),
+        }
+        match self.spawn(launcher, client, "", &grant(rights::SEND | rights::GRANT)) {
+            Ok(pid) => self.started(pid, client),
+            Err(e) => self.start_failed(e),
+        }
+    }
+
+    /// `driver <segment:bus:device.function> <module>` or
+    /// `driver revoke <segment:bus:device.function>`.
+    pub(super) fn driver(&mut self, args: &str) {
+        const USAGE: &str =
+            "<segment:bus:device.function> <module> | revoke <segment:bus:device.function>";
+        let mut w = args.split_whitespace();
+        let (Some(first), Some(second), None) = (w.next(), w.next(), w.next()) else {
+            out!(self, "{} driver {USAGE}\n", self.t(Msg::Usage));
+            return;
+        };
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        if first == "revoke" {
+            let Some(bdf) = pci_address(second) else {
+                out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::PciInvalid));
+                return;
+            };
+            match launch::revoke(launcher, bdf) {
+                Ok(true) => out!(self, "{}\n", self.t(Msg::PciRevoked)),
+                Ok(false) => out!(self, "{}\n", self.t(Msg::PciNoAssignment)),
+                Err(e) => self.start_failed(e),
+            }
+            return;
+        }
+        let Some(bdf) = pci_address(first) else {
+            out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::PciInvalid));
+            return;
+        };
+        let programs = self.programs(launcher);
+        if !self.known(&programs, &[second]) {
+            return;
+        }
+        let module = programs.find(second).unwrap_or(second);
+        match launch::driver(launcher, bdf, module) {
+            Ok(pid) => self.started(pid, module),
+            Err(e @ (Error::WouldBlock | Error::CapDenied)) => {
+                out!(
+                    self,
+                    "{RED}{}{NORMAL} {DIM}({e:?}){NORMAL}\n",
+                    self.t(Msg::PciBusy)
+                )
+            }
+            Err(e) => self.start_failed(e),
+        }
+    }
+
+    /// `display <program> [arguments]`: the program owns the screen until it
+    /// ends; the kernel starts it.
+    pub(super) fn display(&mut self, args: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        let programs = self.programs(launcher);
+        let (name, rest) = program_and_args(args.trim());
+        if name.is_empty() {
+            out!(
+                self,
+                "{} display {}\n",
+                self.t(Msg::Usage),
+                self.t(Msg::ArgProgram)
+            );
+            self.list_programs(&programs);
+            return;
+        }
+        if !self.known(&programs, &[name]) {
+            return;
+        }
+        let name = programs.find(name).unwrap_or(name);
+        self.out.flush();
+        match launch::display(launcher, name, rest) {
+            Ok(pid) => self.started(pid, name),
+            Err(e) => self.start_failed(e),
+        }
+    }
+
+    /// `session [--desktop] <compositor> <client>...`: the kernel starts the
+    /// compositor with the screen and one endpoint per client.
+    pub(super) fn session(&mut self, args: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        let programs = self.programs(launcher);
+        let mut w = args.split_whitespace().peekable();
+        let managed = w.peek() == Some(&"--desktop");
+        if managed {
+            w.next();
+        }
+        let mut names = [""; 9];
+        let mut n = 0;
+        for word in w {
+            if n == names.len() {
+                out!(
+                    self,
+                    "{RED}{}{NORMAL} {DIM}(> 8){NORMAL}\n",
+                    self.t(Msg::RunFailed)
+                );
+                return;
+            }
+            names[n] = word;
+            n += 1;
+        }
+        if n == 0 {
+            out!(
+                self,
+                "{} session {}\n",
+                self.t(Msg::Usage),
+                self.t(Msg::ArgSession)
+            );
+            self.list_programs(&programs);
+            return;
+        }
+        if !self.known(&programs, &names[..n]) {
+            return;
+        }
+        for name in &mut names[..n] {
+            *name = programs.find(name).unwrap_or(name);
+        }
+        let mut pids = [0u64; 9];
+        self.out.flush();
+        match launch::session(launcher, managed, &names[..n], &mut pids) {
+            Ok(started) => {
+                for (pid, name) in pids.iter().zip(&names[..n]).take(started) {
+                    self.started(*pid, name);
+                }
+            }
+            Err(e) => self.start_failed(e),
+        }
+    }
+
+    fn print_keymap(&mut self, code: &str) {
+        let name = KEYMAPS
+            .iter()
+            .find(|(c, _)| *c == code)
+            .map_or(code, |(_, m)| self.t(*m));
+        out!(self, "{} {name} ({code})\n", self.t(Msg::Keyboard));
+    }
+
+    /// The layout's code from the kernel, or why not.
+    fn current_keymap(&mut self, launcher: Handle, set: Option<&str>) -> Option<([u8; 8], usize)> {
+        let mut code = [0u8; 8];
+        match launch::keymap(launcher, set, &mut code) {
+            Ok(n) => Some((code, n)),
+            Err(e) => {
+                out!(
+                    self,
+                    "{RED}{}{NORMAL} {DIM}({e:?}){NORMAL}\n",
+                    self.t(Msg::NoLauncher)
+                );
+                None
+            }
+        }
+    }
+
+    /// `keymap [se|us]`: set the console keyboard layout, or show it.
+    pub(super) fn keymap(&mut self, args: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        let args = args.trim();
+        let wanted = KEYMAPS.iter().find(|(c, _)| c.eq_ignore_ascii_case(args));
+        if wanted.is_none() && !args.is_empty() {
+            out!(self, "{RED}{} {args}{NORMAL}\n", self.t(Msg::UnknownKeymap));
+        }
+        let Some((code, n)) = self.current_keymap(launcher, wanted.map(|(c, _)| *c)) else {
+            return;
+        };
+        self.print_keymap(core::str::from_utf8(&code[..n]).unwrap_or("?"));
+        if wanted.is_none() {
+            out!(self, "{}", self.t(Msg::Available));
+            for (c, m) in KEYMAPS {
+                out!(self, " {c} ({})", self.t(m));
+            }
+            out!(self, "\n");
+        }
+    }
+
+    /// `locale`: the shell's language, the keyboard layout and the time zone.
+    pub(super) fn locale(&mut self, _: &str) {
+        out!(
+            self,
+            "{} {} ({})\n",
+            self.t(Msg::Language),
+            self.lang.native_name(),
+            self.lang.code()
+        );
+        if let Some(launcher) = self.launcher()
+            && let Some((code, n)) = self.current_keymap(launcher, None)
+        {
+            self.print_keymap(core::str::from_utf8(&code[..n]).unwrap_or("?"));
+        }
+        out!(
+            self,
+            "{} {}\n",
+            self.t(Msg::TimeZone),
+            self.t(Msg::TimeZoneUtc)
+        );
+    }
+}

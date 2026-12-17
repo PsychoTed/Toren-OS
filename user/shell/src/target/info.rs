@@ -35,7 +35,7 @@ pub fn buffer() -> Option<Buffer> {
 }
 
 /// Stable names of capability kinds (docs/ABI.md), by number.
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 13] = [
     "-",
     "endpoint",
     "notification",
@@ -48,6 +48,7 @@ const KINDS: [&str; 12] = [
     "process",
     "console",
     "system-info",
+    "launcher",
 ];
 
 const RIGHTS: [&str; 8] = [
