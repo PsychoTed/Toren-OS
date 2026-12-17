@@ -102,8 +102,8 @@ may be lost. Isolation limits the damage, it does not reduce it to zero.
 * **Kernel threads** (`kernel/src/sched.rs`) with dedicated 16 KiB stack and guard page. The shell is thread 0
 ("main"), and an idle thread runs `hlt` when nothing else can run. `ps` (and `ps --json`) shows
 the processes (pid, name, personality, threads, memory) and the threads (process, state, CPU time).
-`run <program>` starts a user-mode program: one built into the kernel (`kernel/src/programs.rs`) or a
-static ELF boot module (`kernel/src/elf.rs`), each copied into a new address space.
+`run <program>` starts a user-mode program: a static ELF boot module (`kernel/src/elf.rs`), copied
+into a new address space.
 * **Round robin with time slicing:** the timer interrupt (100 Hz) switches threads, so a thread that never yields
 the CPU cannot stop the others. Threads can also yield the CPU themselves or sleep. No priorities
 yet: those come with processes. Each core has its own cursor and advances from the thread it itself

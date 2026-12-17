@@ -55,8 +55,9 @@ pub enum Error {
     Start(StartError),
 }
 
-/// Start the shell on `terminal`.
-pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>) -> Result<Arc<crate::process::Process>, Error> {
+/// Start the shell on `terminal`; `script` puts it in script mode
+/// (`script=json`, the protocol of `test=json`).
+pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
     let Some(Target::Module(module)) = find_any(MODULE) else { return Err(Error::NotInstalled) };
     let spawner = crate::programs::spawn::Spawner::create(CHILDREN).ok_or(Error::NoMemory)?;
     let power = crate::power::PowerCap::create().ok_or(Error::NoMemory)?;
@@ -77,13 +78,14 @@ pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>) -> Result<Arc<crate
     let image = BootModuleGrant::find(crate::fs::CLIENT, "image-tfs-client", IMAGE_MAX);
     let mut buf = [0u8; 48];
     let args = alloc::format!(
-        "lang={} tfs-client={} version={} commit={} arch={} cpu={}",
+        "lang={} tfs-client={} version={} commit={} arch={} cpu={}{}",
         crate::i18n::lang().code(),
         image.as_ref().map_or(0, |i| i.len()),
         OS_VERSION,
         OS_COMMIT,
         arch::NAME,
         arch::cpu_model(&mut buf).replace(' ', "_"),
+        if script { " script=json" } else { "" },
     );
     let files: &[BootModuleGrant] = match &image {
         Some(i) => core::slice::from_ref(i),
@@ -101,7 +103,7 @@ pub fn run() -> ! {
             println!("Shell: out of memory for the user shell, using the kernel shell");
             break;
         };
-        let shell = match start(&t) {
+        let shell = match start(&t, false) {
             Ok(p) => p,
             Err(e) => {
                 println!("Shell: cannot start the user shell ({e:?}), using the kernel shell");
@@ -141,6 +143,63 @@ fn pump(shell: &crate::process::Process, t: &Terminal) -> ExitStatus {
         }
         crate::sched::wait();
     }
+}
+
+/// Type `line` into the shell as a person would: never more keys than the
+/// queue holds at once.
+fn type_line(t: &Terminal, line: &str) {
+    let type_key = |k: u32| {
+        let deadline = crate::time::uptime_ms() + 10_000;
+        while t.pending() > 0 && crate::time::uptime_ms() < deadline {
+            crate::sched::sleep_ms(1);
+        }
+        t.push(k);
+    };
+    line.chars().for_each(|c| type_key(c as u32));
+    type_key(terminal::KEY_ENTER);
+}
+
+/// Wait until the shell has started a child (a process named
+/// `spawn::CHILD_NAME`) and every such child has ended, at most 10 s.
+fn wait_spawned_done() {
+    let spawned = || crate::sched::processes().iter().any(|p| p.name() == crate::programs::spawn::CHILD_NAME);
+    let now = crate::time::uptime_ms();
+    let (appear, deadline) = (now + 2_000, now + 10_000);
+    // A child that already printed and ended is never seen: then this
+    // waits the 2 s.
+    while !spawned() && crate::time::uptime_ms() < appear {
+        crate::sched::sleep_ms(1);
+    }
+    while spawned() && crate::time::uptime_ms() < deadline {
+        crate::sched::sleep_ms(5);
+    }
+}
+
+/// `test=json`: run `commands` with `--json` in the user shell's script
+/// mode, then `exit`. The shell prints the `TEST: json-begin`/`json-end`
+/// markers and the JSON itself on the console (serial port), which
+/// tests/check_json.py checks. True if the shell ended with 0.
+pub fn script_json(commands: &[&str]) -> bool {
+    use crate::test::line;
+    let Some(t) = Terminal::create() else { return false };
+    let shell = match start(&t, true) {
+        Ok(p) => p,
+        Err(e) => {
+            line(format_args!("json fail user shell start {e:?}"));
+            return false;
+        }
+    };
+    for cmd in commands.iter().copied().chain(["exit"]) {
+        type_line(&t, cmd);
+    }
+    // `run hello --json` waits up to 10 s; the rest is quick.
+    let status = shell.wait(60_000);
+    t.unbind();
+    let ok = status == Some(ExitStatus::Exited(0));
+    if !ok {
+        line(format_args!("json fail user shell ended {status:?}"));
+    }
+    ok
 }
 
 /// `test=user_shell`: type lines into the user shell and check what it
@@ -204,8 +263,24 @@ pub fn test_case() -> bool {
         ("locale", "Tangentbord: amerikanskt (us)"),
         ("lang en", "English"),
         ("keymap se", "Swedish (se)"),
+        // Step 4 (ABI 0.30): `--json` for the rest of `test=json`, `run`
+        // with the program's captured output, `install` through the
+        // kernel, and the kernel's own tests as boot-line cases.
+        ("ver --json", "\"os\":\"Toren OS\""),
+        ("date", " UTC"),
+        ("date --json", "\"utc\":\""),
+        ("uptime", "Up:"),
+        ("uptime --json", "\"uptime_ms\":"),
+        ("locale --json", "\"keymap\":\"se\",\"timezone\":\"UTC\""),
+        ("run hello --json", "\"program\":\"hello\",\"status\":\"exited\",\"code\":0,\"output\":\"Hello from user mode (ring 3).\\n\"}"),
+        ("run nosuch --json", "\"error\":\"unknown_program\""),
+        ("install", "installer: no disk access"),
+        ("selftest", "test=selftest"),
+        ("crash", "test=crash:"),
         ("whoami", "root"),
     ];
+    /// Steps that start programs which print and end on their own.
+    const STARTS: &[&str] = &["run elftest from-user-shell", "pair ipc-demo ipc-demo-server ipc-demo-client"];
     if let Err(e) = crate::fs::start() {
         line(format_args!("user_shell fail fs {e:?}"));
         return false;
@@ -219,7 +294,7 @@ pub fn test_case() -> bool {
     let mut pass = info_ok && launch_ok;
     let mut shell = None;
     let out = crate::syscall::capture_debug_write(|| {
-        let p = match start(&t) {
+        let p = match start(&t, false) {
             Ok(p) => p,
             Err(e) => {
                 line(format_args!("user_shell fail start {e:?}"));
@@ -241,8 +316,13 @@ pub fn test_case() -> bool {
                 type_key(terminal::KEY_UP);
                 type_key(terminal::KEY_CTRL_C);
             }
-            cmd.chars().for_each(|c| type_key(c as u32));
-            type_key(terminal::KEY_ENTER);
+            type_line(&t, cmd);
+            // Let the programs these lines start finish printing before
+            // the next line is typed: output that lands inside an echoed
+            // line hides it from the matcher below.
+            if STARTS.contains(&cmd) {
+                wait_spawned_done();
+            }
         }
         shell = p.wait(30_000);
     });

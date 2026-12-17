@@ -47,6 +47,8 @@ pub const ACPI: u64 = 8;
 pub const PCI: u64 = 9;
 pub const PLATFORM: u64 = 10;
 pub const POOLS: u64 = 11;
+/// Clocks: uptime, timer calibration and the RTC date (ABI 0.30).
+pub const CLOCK: u64 = 12;
 
 /// PCI driver states (kind PCI, `driver`).
 pub const DRIVER_NONE: u8 = 0;
@@ -218,7 +220,7 @@ impl Out {
 /// `arg` is a pid for [`CAPS`] (0 = every process) and 0 otherwise.
 pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
     let [handle, kind, buf, len, arg, rest] = args;
-    if rest != 0 || (kind != CAPS && arg != 0) || !(MEMORY..=POOLS).contains(&kind) {
+    if rest != 0 || (kind != CAPS && arg != 0) || !(MEMORY..=CLOCK).contains(&kind) {
         return (INVALID_ARGUMENT, 0);
     }
     if len != 0 && crate::mm::addrspace::user_range_end(buf, len).is_none() {
@@ -241,7 +243,8 @@ pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
         ACPI => acpi(&mut out),
         PCI => pci(&mut out),
         PLATFORM => platform(&mut out),
-        _ => pools(&mut out),
+        POOLS => pools(&mut out),
+        _ => clock(&mut out),
     }
     if out.no_memory {
         return (NO_MEMORY, 0);
@@ -559,9 +562,38 @@ fn platform(out: &mut Out) {
         Some(Firmware::Uefi64) => 3,
         _ => 0,
     };
-    let (w, h) = crate::console::CONSOLE.lock().resolution().unwrap_or((0, 0));
+    let c = crate::console::CONSOLE.lock();
+    let (w, h) = c.resolution().unwrap_or((0, 0));
+    let (cols, rows) = c.size();
+    drop(c);
     let (loader, version) = crate::limine::bootloader().unwrap_or(("", ""));
-    out.push(Rec::new(1).u32(firmware).u32(w as u32).u32(h as u32).u32(0).str(loader, 32).str(version, 32));
+    // Columns and rows came in ABI 0.30, at the end (records only grow).
+    out.push(
+        Rec::new(1)
+            .u32(firmware)
+            .u32(w as u32)
+            .u32(h as u32)
+            .u32(0)
+            .str(loader, 32)
+            .str(version, 32)
+            .u32(cols as u32)
+            .u32(rows as u32),
+    );
+}
+
+fn clock(out: &mut Out) {
+    #[cfg(target_arch = "x86_64")]
+    let (source, tsc, lapic) = crate::arch::timer_calibration().unwrap_or(("", 0, 0));
+    #[cfg(not(target_arch = "x86_64"))]
+    let (source, tsc, lapic) = ("", 0u64, 0u64);
+    let rtc = crate::arch::rtc();
+    let mut r = Rec::new(1);
+    r.u64(crate::time::uptime_ms()).u64(tsc).u64(lapic).str(source, 16);
+    match rtc {
+        Some(d) => r.u16(d.year).u8(d.month).u8(d.day).u8(d.hour).u8(d.minute).u8(d.second).u8(1),
+        None => r.u64(0),
+    };
+    out.push(&mut r);
 }
 
 fn pools(out: &mut Out) {

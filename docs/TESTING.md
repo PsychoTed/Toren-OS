@@ -51,7 +51,9 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
 - The kernel writes machine-readable lines starting with `TEST: ` on the serial port and exits QEMU via
   the `isa-debug-exit` device (port 0xF4): QEMU code **33 = pass, 35 = fail**. Timeout, panic,
   triple fault and reboot also count as fail. An unknown test case is a fail, not skipped.
-- `test=json` runs all commands with `--json` and `tests/check_json.py` requires that each gives
+- `test=json` runs all commands with `--json` in the user shell's script mode (`script=json`:
+  no prompt, the shell prints the `TEST: json-begin`/`json-end` markers itself), except
+  `selftest --json`, which the kernel runs between the two parts. `tests/check_json.py` requires that each gives
   exactly one valid JSON object, that the event log contains `BOOT_COMPLETE`, and that `run hello`
   started a process that exited with 0 and wrote exactly its line.
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
@@ -80,8 +82,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   thread via `thread_set_base` (set and read via `fs:`/`gs:`, invalid values refused, a new thread starts
   at 0, the bases survive switches and interrupts, an exception with a user GS base set; ADR-0017
   requirement 6), personality per process (a Linux-personality process gets `NOT_SUPPORTED` on every
-  call while native programs on the same CPUs work; ADR-0017 requirement 1), the built-in programs for
-  `run` (each is listed as a process while it runs, writes exactly its output and exits with 0), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
+  call while native programs on the same CPUs work; ADR-0017 requirement 1), the demo programs for
+  `run` (`hello` and `ticker`, boot modules from user/demos; each is listed as a process while it runs, writes exactly its output and exits with 0), page tables on all cores simultaneously, the CPU info, the event log, the JSON writer's
   escaping, core index and JIT limits, the slab caches, reclamation of bootloader memory, locks released out of order,
   owned physical blocks, the sleep timing contract, the kernel stacks and kernel threads).
   The stack test fills all slots, reuses a slot 200 times and simulates a page fault mid-allocation

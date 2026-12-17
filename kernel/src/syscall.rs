@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 29;
+pub const ABI_MINOR: u64 = 30;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -202,6 +202,10 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
         return (INVALID_ARGUMENT, 0);
     }
     let Ok(text) = core::str::from_utf8(&buf) else { return (INVALID_ARGUMENT, 0) };
+    // A parent that spawned this process with `CAPTURE_OUTPUT` reads it.
+    if p.capture_output(text).is_some() {
+        return (OK, len);
+    }
     match capture(text) {
         Some(Err(())) => return (NO_MEMORY, 0),
         Some(Ok(())) => return (OK, len),

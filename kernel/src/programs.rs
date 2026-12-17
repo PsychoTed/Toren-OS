@@ -1,177 +1,50 @@
-//! User-mode programs for `run`: built-in ones (0.4 step 4) and static ELF
-//! executables loaded as boot modules (0.5).
+//! User-mode programs: static ELF executables loaded as boot modules (0.5).
 //!
-//! There is no filesystem in the kernel yet (TFS comes in 0.8), so the
-//! programs that `run` can start are small position-independent assembler
-//! programs compiled into the kernel. Like the self-test programs they live
-//! in `.rodata` and are only ever copied into a new address space, never
-//! executed where they are. They call the kernel per docs/ABI.md.
+//! `hello` and `ticker` were small assembler programs compiled into the
+//! kernel until the shell moved to user space (2026-12); they are boot
+//! modules now (user/demos), like every other program.
 
 use crate::cap::Object;
 use crate::elf::{self, ElfError};
-use crate::i18n::Msg;
 use crate::limine::Module;
-use crate::mm::{MapFlags, PAGE_SIZE};
-use crate::process::{self, Personality, Process, Segment, SpawnError};
+use crate::mm::PAGE_SIZE;
+use crate::process::{self, Personality, Process, SpawnError};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// Where a program is placed in its address space.
+/// Where the self-test's raw program is placed in its address space.
+#[cfg(all(target_arch = "x86_64", feature = "selftest"))]
 const CODE: u64 = 0x40_0000;
 
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".section .rodata.toren_programs,\"a\"",
-    // hello: writes one line and exits with 0.
-    ".global toren_prog_hello_start",
-    "toren_prog_hello_start:",
-    "lea rdi, [rip + 1f]",
-    "lea rsi, [rip + 2f]",
-    "sub rsi, rdi",
-    "mov eax, 3",
-    "syscall",
-    "xor edi, edi",
-    "mov eax, 1",
-    "syscall",
-    "ud2",
-    "1:", ".ascii \"Hello from user mode (ring 3).\\n\"",
-    "2:",
-    ".global toren_prog_hello_end",
-    "toren_prog_hello_end:",
-    // ticker: writes "tick 1" .. "tick 5", one per second by the clock
-    // (`clock_get`), yielding the CPU in between, then exits with 0. Lives
-    // long enough to be seen in `ps`.
-    ".global toren_prog_ticker_start",
-    "toren_prog_ticker_start:",
-    "mov r12d, 1",
-    "3:",
-    "sub rsp, 16",
-    "mov dword ptr [rsp], 0x6b636974", // "tick"
-    "mov byte ptr [rsp + 4], 0x20",
-    "lea eax, [r12 + 0x30]",
-    "mov byte ptr [rsp + 5], al",
-    "mov byte ptr [rsp + 6], 0x0a",
-    "mov rdi, rsp",
-    "mov esi, 7",
-    "mov eax, 3",
-    "syscall",
-    "add rsp, 16",
-    "cmp r12d, 5",
-    "je 5f",
-    "mov eax, 7",
-    "syscall",
-    "mov r14, rdx",
-    "add r14, 1000000000",
-    "4:",
-    "mov eax, 2",
-    "syscall",
-    "mov eax, 7",
-    "syscall",
-    "cmp rdx, r14",
-    "jb 4b",
-    "inc r12d",
-    "jmp 3b",
-    "5:",
-    "xor edi, edi",
-    "mov eax, 1",
-    "syscall",
-    "ud2",
-    ".global toren_prog_ticker_end",
-    "toren_prog_ticker_end:",
-);
-
-#[cfg(target_arch = "x86_64")]
-unsafe extern "C" {
-    static toren_prog_hello_start: u8;
-    static toren_prog_hello_end: u8;
-    static toren_prog_ticker_start: u8;
-    static toren_prog_ticker_end: u8;
-}
-
-/// A built-in program.
-pub struct Program {
-    /// The name given to `run` (never translated, like command names).
-    pub name: &'static str,
-    pub help: Msg,
-    code: fn() -> &'static [u8],
-}
-
-/// Bytes from `start` to `end` (symbols in `.rodata` above).
-#[cfg(target_arch = "x86_64")]
+/// Bytes from `start` to `end` (symbols in `.rodata`).
+#[cfg(all(target_arch = "x86_64", feature = "selftest"))]
 fn bytes(start: &'static u8, end: &'static u8) -> &'static [u8] {
     let (s, e) = (start as *const u8, end as *const u8);
     // SAFETY: both symbols are in the same section, `start` before `end`.
     unsafe { core::slice::from_raw_parts(s, e as usize - s as usize) }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn hello() -> &'static [u8] {
-    // SAFETY: symbols from the global_asm above.
-    bytes(unsafe { &toren_prog_hello_start }, unsafe { &toren_prog_hello_end })
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ticker() -> &'static [u8] {
-    // SAFETY: symbols from the global_asm above.
-    bytes(unsafe { &toren_prog_ticker_start }, unsafe { &toren_prog_ticker_end })
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn hello() -> &'static [u8] {
-    &[]
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn ticker() -> &'static [u8] {
-    &[]
-}
-
-pub static PROGRAMS: &[Program] = &[
-    Program { name: "hello", help: Msg::ProgHello, code: hello },
-    Program { name: "ticker", help: Msg::ProgTicker, code: ticker },
-];
-
-#[cfg(feature = "selftest")]
-pub fn find(name: &str) -> Option<&'static Program> {
-    PROGRAMS.iter().find(|p| p.name.eq_ignore_ascii_case(name))
-}
-
-/// Start `program` as a new native process on any CPU. The image is checked
-/// like any other (`process::spawn`).
-pub fn start(program: &'static Program) -> Result<Arc<Process>, SpawnError> {
-    let code = (program.code)();
-    if code.is_empty() {
-        return Err(SpawnError::NotSupported);
-    }
-    let pages = code.len().div_ceil(PAGE_SIZE as usize) as u64;
-    let seg = Segment { vaddr: CODE, bytes: code, pages, flags: MapFlags::RX };
-    process::spawn(program.name, Personality::Native, &[seg], CODE, None)
-}
-
 // ---- Programs from boot modules (static ELF, docs/ABI.md) ----
 
-/// A program `run` can start: built into the kernel or a boot module.
+/// A program `run` can start: a boot module.
 #[derive(Clone, Copy)]
 pub enum Target {
-    Builtin(&'static Program),
     Module(&'static Module),
 }
 
 impl Target {
     pub fn name(self) -> &'static str {
-        match self {
-            Target::Builtin(p) => p.name,
-            Target::Module(m) => m.name.as_str(),
-        }
+        let Target::Module(m) = self;
+        m.name.as_str()
     }
 }
 
-/// Every program by name: the built-in ones first, then the boot modules.
+/// Every boot module by name.
 pub fn all() -> impl Iterator<Item = Target> {
-    PROGRAMS.iter().map(Target::Builtin).chain(crate::limine::modules().iter().map(Target::Module))
+    crate::limine::modules().iter().map(Target::Module)
 }
 
-/// Find a program (built-in first; names are compared without case).
+/// Find a program (names are compared without case).
 pub fn find_any(name: &str) -> Option<Target> {
     all().find(|t| t.name().eq_ignore_ascii_case(name))
 }
@@ -185,8 +58,6 @@ pub enum StartError {
     TooLong,
     /// The kernel lacks memory for the loader's own bookkeeping.
     NoMemory,
-    /// `pair` with a built-in program (they do not read a startup block).
-    NotModule,
     /// `display`: no screen, or another program owns it.
     Display(crate::display::ClaimError),
     #[cfg(target_arch = "x86_64")]
@@ -365,13 +236,10 @@ fn start_image(
     process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)
 }
 
-/// Start `target` with `args` and no capabilities (`run`). Built-in programs
-/// take no arguments.
+/// Start `target` with `args` and no capabilities (`run`).
 pub fn start_any(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
-    match target {
-        Target::Builtin(p) => start(p).map_err(StartError::Spawn),
-        Target::Module(m) => start_module(m, args, &[]),
-    }
+    let Target::Module(m) = target;
+    start_module(m, args, &[])
 }
 
 /// `pair`: start `server` and `client` sharing a new endpoint, named
@@ -381,9 +249,7 @@ pub fn start_any(target: Target, args: &str) -> Result<Arc<Process>, StartError>
 /// sender" (PEER_DEAD) while the client is still being created.
 pub fn start_pair(service: &str, server: Target, client: Target) -> Result<(Arc<Process>, Arc<Process>), StartError> {
     use crate::cap::{Endpoint, Table, rights};
-    let (Target::Module(s), Target::Module(c)) = (server, client) else {
-        return Err(StartError::NotModule);
-    };
+    let (Target::Module(s), Target::Module(c)) = (server, client);
     let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
     let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     holder.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
@@ -400,7 +266,7 @@ pub const INPUT_CAP: &str = "input";
 
 #[cfg(target_arch = "x86_64")]
 pub fn start_pci_driver(target: Target, address: (u16, u8, u8, u8)) -> Result<Arc<Process>, StartError> {
-    let Target::Module(module) = target else { return Err(StartError::NotModule) };
+    let Target::Module(module) = target;
     start_pci_module(module, address, "")
 }
 
@@ -459,7 +325,7 @@ pub(crate) fn start_pci_keyboard(
 /// Start `target` (a module) with `args` and the screen (`display`): the
 /// console pauses until the program ends.
 pub fn start_display(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
-    let Target::Module(module) = target else { return Err(StartError::NotModule) };
+    let Target::Module(module) = target;
     let claim = crate::display::claim().map_err(StartError::Display)?;
     launch_display(module, args, claim, &[])
 }
@@ -502,7 +368,7 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     const OUTPUT_PAGES: u64 = (8 << 20) / PAGE_SIZE;
     const DEADLINE_MS: u64 = 2000;
 
-    let Target::Module(decoder) = find_any("image-decoder")? else { return None };
+    let Target::Module(decoder) = find_any("image-decoder")?;
     let base = BootModuleGrant::find("wallpaper.png", "base-png", 4 << 20)?;
     let overlay = BootModuleGrant::find("overlay.png", "overlay-png", 512 << 10);
     // An absent overlay is optional. A present but rejected module makes
@@ -555,15 +421,12 @@ const SESSION_RECONNECT_CAP: &str = "gui-reconnect";
 /// Start a compositor and its clients, with a private recovery channel per client.
 pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> Result<(Arc<Process>, Vec<Arc<Process>>), StartError> {
     use crate::cap::{Endpoint, Table, rights};
-    let Target::Module(module) = compositor else { return Err(StartError::NotModule) };
+    let Target::Module(module) = compositor;
     if managed && clients.is_empty() {
         return session_launcher::start(module).map(|p| (p, Vec::new()));
     }
     if clients.is_empty() || clients.len() > SESSION_MAX_CLIENTS {
         return Err(StartError::TooLong);
-    }
-    if clients.iter().any(|c| !matches!(c, Target::Module(_))) {
-        return Err(StartError::NotModule);
     }
     let file_service = if clients.iter().any(|client| client.name() == crate::fs::CLIENT) {
         match crate::fs::client_grant() {
@@ -606,7 +469,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
     let mut first_err = None;
     let mut receivers = [None; SESSION_MAX_CLIENTS];
     for (index, (client, (gui, reconnect, sender, receiver))) in clients.iter().zip(links).enumerate() {
-        let Target::Module(m) = *client else { unreachable!() };
+        let Target::Module(m) = *client;
         let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
         let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None, flags: 0 };
         let terminal = client.name() == crate::fs::CLIENT;
@@ -716,7 +579,7 @@ fn restart_session(
 #[cfg(feature = "selftest")]
 pub(crate) fn test_failed_restart(target: Target) -> bool {
     use crate::display;
-    let Target::Module(module) = target else { return false };
+    let Target::Module(module) = target;
     if display::claim_session().is_err() {
         return false;
     }
@@ -743,12 +606,14 @@ pub(crate) fn test_failed_restart(target: Target) -> bool {
     gap_discarded && raw_discarded && reserved && failed && display::holder() == 0 && !crate::console::paused()
 }
 
-/// Self-test: every built-in program starts as its own process, is listed
-/// by `sched::processes` with its name, the native personality and one
-/// thread while it runs, writes exactly its expected output and exits with
-/// 0. Unknown names are not found. Like the other user-mode tests it waits
-/// until the threads are reaped and every page is back, so nothing it
-/// started is still being freed when the next test measures memory.
+/// Self-test: the demo programs `hello` and `ticker` (boot modules from
+/// user/demos) each start as their own process, are listed by
+/// `sched::processes` with their name, the native personality and one
+/// thread while they run, write exactly their expected output and exit with
+/// 0. Unknown names are not found; names are compared without case. Like the
+/// other user-mode tests it waits until the threads are reaped and every
+/// page is back, so nothing it started is still being freed when the next
+/// test measures memory.
 #[cfg(feature = "selftest")]
 pub fn test_programs() -> bool {
     use process::ExitStatus;
@@ -758,13 +623,13 @@ pub fn test_programs() -> bool {
         ("hello", b"Hello from user mode (ring 3).\n"),
         ("ticker", b"tick 1\ntick 2\ntick 3\ntick 4\ntick 5\n"),
     ];
-    let mut ok = find("nope").is_none() && find("HELLO").is_some_and(|p| p.name == "hello");
+    let mut ok = find_any("nope").is_none() && find_any("HELLO").is_some_and(|p| p.name() == "hello");
     for (name, want) in expected {
-        let Some(program) = find(name) else { return false };
+        let Some(program) = find_any(name) else { return false };
         let mut status = None;
         let mut listed = false;
         let out = crate::syscall::capture_debug_write(|| {
-            let Ok(p) = start(program) else { return };
+            let Ok(p) = start_any(program, "") else { return };
             // `ticker` runs for about 4 s, long enough to be seen.
             if name == "ticker" {
                 listed = crate::sched::processes().iter().any(|q| {
@@ -956,7 +821,7 @@ pub fn test_elf_load() -> bool {
         }
         // SAFETY: symbols from the global_asm above.
         let code = bytes(unsafe { &toren_prog_writero_start }, unsafe { &toren_prog_writero_end });
-        let seg = Segment { vaddr: CODE, bytes: code, pages: 1, flags: MapFlags::RX };
+        let seg = process::Segment { vaddr: CODE, bytes: code, pages: 1, flags: crate::mm::MapFlags::RX };
         crate::usertest::expect_user_fault();
         let st = process::spawn_with("elf-writero", Personality::Native, &[seg], CODE, None, &|p| process::map_startup(p, &[0u8; 32]))
             .ok()
@@ -980,10 +845,6 @@ pub fn test_elf_load() -> bool {
     }
 
     // Refusals.
-    let hello = find_any("hello");
-    if !matches!(hello.map(|h| start_pair("test", h, Target::Module(module))), Some(Err(StartError::NotModule))) {
-        ok &= fail("pair builtin");
-    }
     let long = alloc::vec![b'a'; 4096];
     let long = core::str::from_utf8(&long).unwrap_or("");
     if !matches!(start_module(module, long, &[]), Err(StartError::TooLong)) {

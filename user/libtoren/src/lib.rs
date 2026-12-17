@@ -474,6 +474,10 @@ pub struct SpawnGrant<'a> {
 /// Spawn flag: end the child when the last capability to its process handle
 /// closes.
 pub const KILL_ON_CLOSE: u32 = 1;
+/// Spawn flag (ABI 0.30): keep the child's `debug_write` text for
+/// [`process_output`] instead of printing it on the console (at most 4096
+/// unread bytes; more is dropped and reported).
+pub const CAPTURE_OUTPUT: u32 = 1 << 1;
 
 /// Start a native program from an ELF image in a memory object (`spawner`
 /// capability with `SEND`, ABI 0.26). Returns the child's `process`
@@ -534,14 +538,20 @@ pub enum ExitStatus {
 /// The child's status: `None` while it runs (ABI 0.26, `process_ctl` 1).
 pub fn process_status(process: Handle) -> Result<Option<ExitStatus>, Error> {
     let v = call(38, [process.raw().into(), 1, 0, 0, 0, 0])?;
-    Ok(match v >> 32 {
-        0 if v == 0 => None,
-        1 => Some(ExitStatus::Exited(v as u32)),
-        2 => Some(ExitStatus::Faulted(v as u8)),
-        3 => Some(ExitStatus::BadReturnAddress),
-        4 => Some(ExitStatus::Killed),
-        _ => Some(ExitStatus::Unknown(v)),
-    })
+    Ok((v != 0).then(|| ExitStatus::decode(v)))
+}
+
+impl ExitStatus {
+    /// A nonzero status as `process_ctl` 1 (and `launch` op 8) encode it.
+    fn decode(v: u64) -> ExitStatus {
+        match v >> 32 {
+            1 => ExitStatus::Exited(v as u32),
+            2 => ExitStatus::Faulted(v as u8),
+            3 => ExitStatus::BadReturnAddress,
+            4 => ExitStatus::Killed,
+            _ => ExitStatus::Unknown(v),
+        }
+    }
 }
 
 /// End the child (`process_ctl` 2, needs `WRITE`).
@@ -562,6 +572,26 @@ pub fn process_id(process: Handle) -> Result<u64, Error> {
     call(38, [process.raw().into(), 4, 0, 0, 0, 0])
 }
 
+/// Take the captured output of a child spawned with [`CAPTURE_OUTPUT`]
+/// (`process_ctl` 5, ABI 0.30): at most `buf.len()` bytes, removed from the
+/// kernel's copy. Returns the bytes written and whether any output was ever
+/// dropped. The text may end inside a UTF-8 character if `buf` was full.
+pub fn process_output(process: Handle, buf: &mut [u8]) -> Result<(usize, bool), Error> {
+    let v = call(
+        38,
+        [
+            process.raw().into(),
+            5,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            0,
+            0,
+        ],
+    )?;
+    let n = usize::try_from(v & !(1 << 63)).map_err(|_| Error::InvalidArgument)?;
+    Ok((n.min(buf.len()), v >> 63 != 0))
+}
+
 /// The starts that stay in the kernel (`launcher` capability with `SEND`,
 /// syscall 43, ABI 0.29; docs/ABI.md "Launcher").
 pub mod launch {
@@ -574,6 +604,8 @@ pub mod launch {
     pub const DISPLAY: u64 = 5;
     pub const SESSION: u64 = 6;
     pub const KEYMAP: u64 = 7;
+    /// ABI 0.30.
+    pub const INSTALL: u64 = 8;
     /// `SESSION` argument bit: a managed desktop session.
     pub const SESSION_MANAGED: u64 = 1;
     /// The largest request this wrapper builds (the kernel takes 4096).
@@ -689,6 +721,14 @@ pub mod launch {
         };
         let n = raw(launcher, KEYMAP, 0, strings, out)?;
         Ok((n as usize).min(out.len()))
+    }
+
+    /// Run the installer with the text the user typed ("" lists the disk
+    /// and shows the confirmation code); waits for it to end and returns
+    /// its status. The installer prints everything itself.
+    pub fn install(launcher: Handle, typed: &str) -> Result<super::ExitStatus, Error> {
+        let v = raw(launcher, INSTALL, 0, &[typed], &mut [])?;
+        Ok(super::ExitStatus::decode(v))
     }
 
     fn pci_arg((segment, bus, device, function): (u16, u8, u8, u8)) -> u64 {

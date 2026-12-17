@@ -83,7 +83,11 @@ pub enum Msg {
     ShuttingDown,
     Uptime,
     FsUnavailable,
-    NotYet,
+    BootTestOnly,
+    HelpInstall,
+    ArgCode,
+    InstallFailed,
+    TimerCalibration,
     ProgramEnded,
     Cancelled,
     NoPower,
@@ -272,7 +276,10 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "Listar disken och dess partitioner",
         ),
         Msg::HelpVer => ("Show system version", "Visar systemversion"),
-        Msg::HelpTime => ("Show the time (RTC)", "Visar tiden (RTC)"),
+        Msg::HelpTime => (
+            "Show date and time (RTC, UTC)",
+            "Visar datum och tid (RTC, UTC)",
+        ),
         Msg::HelpWhoami => ("Who are you?", "Vem är du?"),
         Msg::HelpHistory => (
             "Show previous commands (arrow keys browse)",
@@ -307,10 +314,20 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "File service unavailable",
             "Filtjänsten är inte tillgänglig",
         ),
-        Msg::NotYet => (
-            "is not in the user shell yet (boot without shell=user for the kernel shell)",
-            "finns inte i skalet i användarläge än (starta utan shell=user för kärnans skal)",
+        Msg::BootTestOnly => (
+            "runs only as a test case on the boot line:",
+            "körs bara som testfall på bootraden:",
         ),
+        Msg::HelpInstall => (
+            "Install Toren OS on the disk (lists it and shows a code first; erasing needs the code typed)",
+            "Installerar Toren OS på disken (listar den och visar en kod först; radering kräver att koden skrivs)",
+        ),
+        Msg::ArgCode => ("[code]", "[kod]"),
+        Msg::InstallFailed => (
+            "Could not run the installer:",
+            "Kunde inte köra installationsprogrammet:",
+        ),
+        Msg::TimerCalibration => ("Timer calibration", "Timerkalibrering"),
         Msg::ProgramEnded => ("The program ended:", "Programmet avslutades:"),
         Msg::Cancelled => ("Cancelled.", "Avbrutet."),
         Msg::NoPower => (

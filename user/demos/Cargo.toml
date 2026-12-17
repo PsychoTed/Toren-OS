@@ -1,0 +1,17 @@
+[package]
+name = "demos"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "ticker"
+path = "src/bin/ticker.rs"
+
+[target.'cfg(target_os = "none")'.dependencies]
+libtoren = { path = "../libtoren" }

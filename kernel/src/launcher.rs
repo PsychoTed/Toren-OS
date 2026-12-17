@@ -14,7 +14,11 @@
 //!   or take it back;
 //! - [`OP_DISPLAY`], [`OP_SESSION`]: start a program with the screen, or a
 //!   compositor with its clients;
-//! - [`OP_KEYMAP`]: read or set the console keyboard layout.
+//! - [`OP_KEYMAP`]: read or set the console keyboard layout;
+//! - [`OP_INSTALL`]: run the installer with this boot's confirmation code
+//!   and the text the user typed (ABI 0.30). The code itself never reaches
+//!   the caller: the installer prints it, and only a person reading the
+//!   screen can type it back (docs/INSTALLER.md).
 //!
 //! The kernel parses no command line here. The request is a fixed `u64`
 //! argument followed by zero or more UTF-8 strings separated by one zero
@@ -42,6 +46,7 @@ pub const OP_REVOKE: u64 = 4;
 pub const OP_DISPLAY: u64 = 5;
 pub const OP_SESSION: u64 = 6;
 pub const OP_KEYMAP: u64 = 7;
+pub const OP_INSTALL: u64 = 8;
 
 /// `OP_SESSION` argument bit: a managed desktop session (`--desktop`).
 pub const SESSION_MANAGED: u64 = 1;
@@ -109,7 +114,6 @@ fn is_program(m: &crate::limine::Module) -> bool {
 fn start_error(e: &StartError) -> u64 {
     match e {
         StartError::NoMemory | StartError::Spawn(crate::process::SpawnError::NoMemory) => NO_MEMORY,
-        StartError::NotModule => NOT_SUPPORTED,
         StartError::Display(crate::display::ClaimError::Busy) => WOULD_BLOCK,
         StartError::Display(crate::display::ClaimError::NoDisplay) => NOT_SUPPORTED,
         #[cfg(target_arch = "x86_64")]
@@ -121,6 +125,17 @@ fn start_error(e: &StartError) -> u64 {
         #[cfg(target_arch = "x86_64")]
         StartError::Pci(_) => CAP_DENIED,
         StartError::Elf(_) | StartError::Spawn(_) | StartError::TooLong => INVALID_ARGUMENT,
+    }
+}
+
+/// The syscall error for an installer that could not run to its end.
+fn install_error(e: &crate::fs::Error) -> u64 {
+    use crate::fs::Error;
+    match e {
+        Error::NotInstalled => NOT_SUPPORTED,
+        Error::Start(e) => start_error(e),
+        Error::NoMemory => NO_MEMORY,
+        Error::Stopped(_) | Error::Busy | Error::TimedOut | Error::ShuttingDown => WOULD_BLOCK,
     }
 }
 
@@ -251,6 +266,14 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             out.try_reserve_exact(code.len()).map_err(|_| NO_MEMORY)?;
             out.extend_from_slice(code);
             Ok(Answer { value: code.len() as u64, out })
+        }
+        OP_INSTALL => {
+            if req.arg != 0 || s.len() > 1 {
+                return Err(INVALID_ARGUMENT);
+            }
+            // Waits for the installer (as the kernel shell's `install` did).
+            let status = crate::fs::install(s.first().copied().unwrap_or("")).map_err(|e| install_error(&e))?;
+            Ok(Answer { out: Vec::new(), value: status.code() })
         }
         #[cfg(not(target_arch = "x86_64"))]
         OP_DRIVER | OP_REVOKE => Err(NOT_SUPPORTED),

@@ -15,6 +15,7 @@ members = [
     "settings-server",
     "installer",
     "shell",
+    "demos",
 ]
 resolver = "3"
 

@@ -194,7 +194,7 @@ fn set_bits(bits: u32, names: &[&str], j: &mut Json) {
 }
 
 /// Split `--json` off the arguments.
-fn json_flag(args: &str) -> (bool, &str) {
+pub(super) fn json_flag(args: &str) -> (bool, &str) {
     match args.trim().strip_suffix("--json") {
         Some(rest) => (true, rest.trim()),
         None => match args.trim().strip_prefix("--json") {
@@ -223,7 +223,12 @@ const SEC_IVRS: u32 = 1 << 9;
 impl Shell {
     /// Ask the kernel for `kind` and give the answer to `f`, with whether
     /// it was cut. Prints why when there is no answer.
-    fn info(&mut self, kind: u64, arg: u64, f: impl FnOnce(&mut Shell, Records<'_>, bool)) {
+    pub(super) fn info(
+        &mut self,
+        kind: u64,
+        arg: u64,
+        f: impl FnOnce(&mut Shell, Records<'_>, bool),
+    ) {
         let Some(handle) = self.system_info else {
             out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoSystemInfo));
             return;
@@ -248,7 +253,7 @@ impl Shell {
     }
 
     /// Write a JSON value and a line break.
-    fn json(&mut self, f: impl FnOnce(&mut Json)) {
+    pub(super) fn json(&mut self, f: impl FnOnce(&mut Json)) {
         f(&mut Json::new(&mut self.out));
         out!(self, "\n");
     }

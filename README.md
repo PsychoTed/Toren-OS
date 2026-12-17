@@ -56,7 +56,7 @@ A fault in a program ends that program, never the kernel
 SMEP/SMAP, FSGSBASE off, W^X for user memory, user pointers copied only under the address space's lock
 * **Prepared for Linux compatibility** (ADR-0017): a personality per process (only native runs now)
 and a reserved GDT slot for 32-bit code
-* **`run`** starts a built-in program (`hello`, `ticker`) as a process, and **`ps`** lists processes
+* **`run`** starts a program (for example the demos `hello` and `ticker`) as a process, and **`ps`** lists processes
 * `make test`: 27 cases and 51 self-tests; the CI timeout at 20 cores was a real cost (one TLB
 shootdown per page when freeing a stack), now halved
 * The kernel is 316 KiB (soft limit 300, hard 384; the growth is explained in the changelog)
@@ -129,7 +129,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`security`, `sec`|which protections are active (W^X, KASLR, SMEP ...)|
 ||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON (only in a self-test build: `make run-selftest`)|
 ||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
-||`run \[program]`, `start`|starts a user-mode program as a new process: built in (`hello`, `ticker`) or a boot module (`elftest`, ...)|
+||`run \[program]`, `start`|starts a user-mode program as a new process: a boot module (`hello`, `ticker`, `elftest`, ...)|
 ||`pair`, `display`, `session`|start programs sharing an endpoint, a program that owns the screen, or a compositor with its clients (development)|
 ||`driver`|assigns a PCI device to a driver module, or revokes it (development)|
 ||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|

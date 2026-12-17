@@ -118,7 +118,9 @@ const CASE_VIRTUAL_GUEST_EXTENDED: u8 = 250;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 const CASE_VIRTUAL_GUEST_RESTRICTIONS: u8 = 249;
 
-/// Kommandona som `test=json` kör. Nytt kommando med `--json`: lägg till här.
+/// The commands `test=json` runs, in the user shell's script mode
+/// (`crate::user_shell::script_json`) except `selftest`, which the kernel
+/// runs itself. A new command with `--json`: add it here.
 ///
 /// `log` runs twice: first before `selftest`, while the log (the latest
 /// `event::CAPACITY` events) still holds `BOOT_COMPLETE`, which
@@ -435,13 +437,20 @@ pub fn run() -> ! {
         if let Err(e) = crate::fs::start() {
             line(format_args!("json file service not started: {e:?}"));
         }
-        for cmd in JSON_COMMANDS {
-            line(format_args!("json-begin {}", cmd));
-            crate::shell::execute(&alloc::format!("{} --json", cmd));
-            line(format_args!("json-end {}", cmd));
+        // The user shell runs every command but `selftest`, a test of the
+        // kernel itself that only the kernel runs (between the two parts,
+        // so the first `log` still holds the boot event).
+        let mut ok = true;
+        for (i, part) in JSON_COMMANDS.split(|c| *c == "selftest").enumerate() {
+            if i > 0 {
+                line(format_args!("json-begin selftest"));
+                selftest_json();
+                line(format_args!("json-end selftest"));
+            }
+            ok &= crate::user_shell::script_json(part);
         }
-        line(format_args!("result pass"));
-        exit(true)
+        line(format_args!("result {}", if ok { "pass" } else { "fail" }));
+        exit(ok)
     }
     // BSP:s tomgångstråd har inte kört än om testtråden aldrig väntat. När
     // den startar släpps dess startlåda (en slab-post, se
@@ -1046,6 +1055,19 @@ fn install_case() -> bool {
     let pass = listed == Some(list_want) && done == Some(want);
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
+}
+
+/// `selftest --json` for `test=json`: every self-test's id and outcome
+/// (an empty list in a kernel built without them).
+fn selftest_json() {
+    crate::json::print(&mut |j| {
+        j.begin_obj().key("tests").begin_arr();
+        let (passed, total) = crate::selftest::run_all(&mut |test, ok| {
+            j.begin_obj().field_str("id", test.id).field_bool("ok", ok).end_obj();
+        });
+        j.end_arr().field_u64("passed", passed as u64).field_u64("total", total as u64);
+        j.field_bool("built_in", crate::selftest::BUILT_IN).end_obj();
+    });
 }
 
 fn exit(pass: bool) -> ! {

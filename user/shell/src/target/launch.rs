@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Commands that start programs: `run`, `pair`, `driver`, `display`,
-//! `session`, and the keyboard layout (`keymap`, `locale`).
+//! `session`, `install`, and the keyboard layout (`keymap`, `locale`).
 //!
 //! `run` and `pair` are plain user space (ADR-0030): the kernel only hands
 //! out a private copy of a boot program (`launch` IMAGE, ABI 0.29) and the
@@ -11,10 +11,14 @@
 //! answer. All parsing and every word are here; the kernel sees only
 //! checked names and numbers.
 
+use super::info::json_flag;
 use super::{DIM, NORMAL, RED, Shell};
 use crate::text::Msg;
 use core::fmt::Write;
-use libtoren::{Endpoint, Error, Handle, SpawnGrant, launch, process_id, process_spawn, rights};
+use libtoren::{
+    CAPTURE_OUTPUT, Endpoint, Error, ExitStatus, Handle, SpawnGrant, clock_get, launch, process_id,
+    process_output, process_spawn, rights,
+};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -22,6 +26,10 @@ macro_rules! out {
 
 /// Room for the program list (names of boot modules, zero-separated).
 const LIST: usize = 1024;
+/// How long `run --json` waits for the program to end (as the kernel shell).
+const RUN_JSON_WAIT_NS: u64 = 10_000_000_000;
+/// The most program output `run --json` shows (what the kernel keeps).
+const RUN_JSON_OUTPUT: usize = 4096;
 
 /// Keyboard layouts the kernel knows, with their names here.
 const KEYMAPS: [(&str, Msg); 2] = [("se", Msg::KeymapSe), ("us", Msg::KeymapUs)];
@@ -129,12 +137,18 @@ impl Shell {
 
     /// `run <program> [arguments]`: start a boot program as a child with no
     /// capabilities and return at once. Its output appears as it runs.
+    /// With `--json`: wait for it (at most 10 s) and print its status and
+    /// output as one object.
     pub(super) fn run_program(&mut self, args: &str) {
+        let (json, args) = json_flag(args);
         let Some(launcher) = self.launcher() else {
             return;
         };
         let programs = self.programs(launcher);
         let (name, rest) = program_and_args(args.trim());
+        if json {
+            return self.run_json(launcher, &programs, name, rest);
+        }
         if name.is_empty() {
             out!(
                 self,
@@ -152,6 +166,96 @@ impl Shell {
         match self.spawn(launcher, name, rest, &[]) {
             Ok(pid) => self.started(pid, name),
             Err(e) => self.start_failed(e),
+        }
+    }
+
+    /// `run --json`: the kernel shell's object. A program still running
+    /// after the wait keeps running; its later output is not shown.
+    fn run_json(&mut self, launcher: Handle, programs: &Programs, name: &str, args: &str) {
+        let Some(name) = programs.find(name) else {
+            return self.json(|j| {
+                j.begin_obj()
+                    .field_bool("ok", false)
+                    .field_str("error", "unknown_program")
+                    .key("programs")
+                    .begin_arr();
+                for p in programs.iter() {
+                    j.str(p);
+                }
+                j.end_arr().end_obj();
+            });
+        };
+        let started = self.spawner.ok_or(Error::CapDenied).and_then(|spawner| {
+            let (image, len) = launch::image(launcher, name)?;
+            let child = process_spawn(spawner, image.handle(), len, CAPTURE_OUTPUT, &[], args)?;
+            Ok((process_id(child.handle())?, child))
+        });
+        let Ok((pid, child)) = started else {
+            return self.json(|j| {
+                j.begin_obj()
+                    .field_bool("ok", false)
+                    .field_str("error", "spawn_failed")
+                    .end_obj();
+            });
+        };
+        let deadline = clock_get()
+            .ok()
+            .and_then(|now| now.checked_add(RUN_JSON_WAIT_NS));
+        let status = deadline.and_then(|d| self.wait_status(child.handle(), Some(d)));
+        let mut output = [0u8; RUN_JSON_OUTPUT];
+        let (n, cut) = process_output(child.handle(), &mut output).unwrap_or((0, false));
+        // A full buffer may end inside a character: show the whole ones.
+        let text = match core::str::from_utf8(&output[..n]) {
+            Ok(t) => t,
+            Err(e) => core::str::from_utf8(&output[..e.valid_up_to()]).unwrap_or(""),
+        };
+        self.json(|j| {
+            j.begin_obj()
+                .field_bool("ok", true)
+                .field_u64("pid", pid)
+                .field_str("program", name);
+            match status {
+                None => j.field_str("status", "running"),
+                Some(ExitStatus::Exited(c)) => {
+                    j.field_str("status", "exited").field_u64("code", c.into())
+                }
+                Some(ExitStatus::Faulted(v)) => j
+                    .field_str("status", "faulted")
+                    .field_u64("vector", v.into()),
+                Some(ExitStatus::BadReturnAddress) => j.field_str("status", "bad_return_address"),
+                Some(ExitStatus::Killed) => j.field_str("status", "killed"),
+                Some(ExitStatus::Unknown(_)) => j.field_str("status", "unknown"),
+            };
+            j.field_str("output", text);
+            if cut {
+                j.field_bool("output_cut", true);
+            }
+            j.end_obj();
+        });
+    }
+
+    /// `install [code]`: the kernel runs the installer with this boot's
+    /// code and the typed text and waits for it; the installer prints the
+    /// disk, the code and every outcome itself. The shell never sees the
+    /// code, so no script can confirm for the person at the screen.
+    pub(super) fn install(&mut self, args: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        self.out.flush();
+        match launch::install(launcher, args.trim()) {
+            // The installer explained a refusal itself.
+            Ok(ExitStatus::Exited(_)) => {}
+            Ok(other) => out!(
+                self,
+                "{RED}{} {other:?}{NORMAL}\n",
+                self.t(Msg::ProgramEnded)
+            ),
+            Err(e) => out!(
+                self,
+                "{RED}{}{NORMAL} {DIM}({e:?}){NORMAL}\n",
+                self.t(Msg::InstallFailed)
+            ),
         }
     }
 
@@ -398,7 +502,23 @@ impl Shell {
     }
 
     /// `locale`: the shell's language, the keyboard layout and the time zone.
-    pub(super) fn locale(&mut self, _: &str) {
+    pub(super) fn locale(&mut self, args: &str) {
+        if json_flag(args).0 {
+            let mut code = [0u8; 8];
+            let n = self
+                .launcher
+                .and_then(|l| launch::keymap(l, None, &mut code).ok())
+                .unwrap_or(0);
+            let keymap = core::str::from_utf8(&code[..n]).unwrap_or("");
+            let lang = self.lang.code();
+            return self.json(|j| {
+                j.begin_obj()
+                    .field_str("lang", lang)
+                    .field_str("keymap", keymap)
+                    .field_str("timezone", "UTC")
+                    .end_obj();
+            });
+        }
         out!(
             self,
             "{} {} ({})\n",

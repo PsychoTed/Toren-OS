@@ -799,7 +799,9 @@ fn grant(name: &[u8], handle: u64, rights: u64, flags: u64) -> [u8; 40] {
 const OP_STATUS: u64 = 1;
 const OP_KILL: u64 = 2;
 const OP_BIND: u64 = 3;
+const OP_OUTPUT: u64 = 5;
 const KILL_ON_CLOSE: u32 = 1;
+const CAPTURE_OUTPUT: u32 = 2;
 const EXITED_0: u64 = 1 << 32;
 const KILLED: u64 = 4 << 32;
 
@@ -841,7 +843,7 @@ fn spawn_probe(spawner: u64, image: u64, len: u64) -> ! {
         (b"no elf", spawn_req(spawner, &Spawn { image: junk, len: 4096, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
         (b"too long", spawn_req(spawner, &Spawn { len: 1 << 40, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
         (b"personality", spawn_req(spawner, &Spawn { personality: 1, ..ok(b"x") }, 48).0, NOT_SUPPORTED),
-        (b"flags", spawn_req(spawner, &Spawn { flags: 2, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
+        (b"flags", spawn_req(spawner, &Spawn { flags: 4, ..ok(b"x") }, 48).0, INVALID_ARGUMENT),
         (b"size", spawn_req(spawner, &ok(b"x"), 40).0, INVALID_ARGUMENT),
     ];
     for (what, got, want) in checks {
@@ -876,11 +878,25 @@ fn spawn_probe(spawner: u64, image: u64, len: u64) -> ! {
     if syscall5(SYS_PROCESS_CTL, copy, OP_BIND, n, 2, 0).0 != 0 || syscall(SYS_CAP_CLOSE, copy, 0, 0).0 != 0 || syscall(SYS_NOTIFY_WAIT, n, NEVER, 0) != (0, 2) {
         fail(81, b"kill on close");
     }
-    // Both units came back: two more children fit.
-    let (s1, c) = spawn_req(spawner, &ok(b"hello"), 48);
+    // Both units came back: two more children fit. `c` keeps its output
+    // for this parent (ABI 0.30); `d` prints it, so it has none to read.
+    let (s1, c) = spawn_req(spawner, &Spawn { flags: CAPTURE_OUTPUT, ..ok(b"captured") }, 48);
     let (s2, d) = spawn_req(spawner, &ok(b"hello"), 48);
     if s1 != 0 || s2 != 0 || reap(c, n) != EXITED_0 || reap(d, n) != EXITED_0 {
         fail(82, b"budget returned");
+    }
+    let want: &[u8] = b"elftest: OK args=captured\n";
+    let mut out = [0u8; 64];
+    // Waiting bytes first, then a partial read, then the rest.
+    let waiting = syscall5(SYS_PROCESS_CTL, c, OP_OUTPUT, 0, 0, 0);
+    let first = syscall5(SYS_PROCESS_CTL, c, OP_OUTPUT, out.as_mut_ptr() as u64, 8, 0);
+    let rest = syscall5(SYS_PROCESS_CTL, c, OP_OUTPUT, out[8..].as_mut_ptr() as u64, 56, 0);
+    let empty = syscall5(SYS_PROCESS_CTL, c, OP_OUTPUT, out.as_mut_ptr() as u64, 8, 0);
+    if waiting != (0, want.len() as u64) || first != (0, 8) || rest != (0, want.len() as u64 - 8) || empty != (0, 0) || &out[..want.len()] != want {
+        fail(83, b"captured output");
+    }
+    if syscall5(SYS_PROCESS_CTL, d, OP_OUTPUT, out.as_mut_ptr() as u64, 8, 0).0 != NOT_SUPPORTED {
+        fail(84, b"output without capture");
     }
     for h in [a, c, d, junk, n] {
         syscall(SYS_CAP_CLOSE, h, 0, 0);
