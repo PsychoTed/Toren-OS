@@ -47,7 +47,7 @@ jobs:
           cargo clippy --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none -- -D warnings
           cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/proto/Cargo.toml --all-features --target x86_64-unknown-none
-          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/settings-server
+          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/shell
       - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Run GUI control IPC in Toren
         run: |

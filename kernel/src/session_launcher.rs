@@ -124,7 +124,7 @@ fn launch_compositor(
         display::abandon();
         return Err(StartError::NoMemory);
     };
-    let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None };
+    let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 };
     // Its settings, when the ISO has the service: `settings` (read, watch)
     // and `settings-desktop`, the only way to write the desktop layout. The
     // managed compositor alone gets the latter, again at every restart.
@@ -141,6 +141,7 @@ fn launcher_grant(object: Object) -> Grant<'static> {
         object,
         rights: rights::SEND,
         under: None,
+        flags: 0,
     }
 }
 
@@ -182,6 +183,7 @@ fn launch(
         object,
         rights: rights::SEND | rights::GRANT,
         under: None,
+        flags: 0,
     };
     let args = arch::keymap().code();
     let started = match (fs::client_grant(), crate::settings::client_grant()) {

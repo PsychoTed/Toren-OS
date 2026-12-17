@@ -1,0 +1,786 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `shell`: the command shell in user mode (`shell=user` on the boot line).
+//!
+//! The kernel starts it with these capabilities (kernel/src/user_shell.rs):
+//! `console` (keys and output, ABI 0.27), `spawner` (start programs,
+//! ADR-0030), `tfs` (the file service, transferable), `power` (power off and
+//! restart) and `image-tfs-client` (the file client's ELF). Its arguments:
+//! `lang=<code> tfs-client=<bytes> version=<v> commit=<c> arch=<a> cpu=<model>`.
+//!
+//! File commands start `tfs-client` from that image with the command line as
+//! its arguments and a copy of `tfs`, exactly as the kernel shell does; the
+//! client prints its own output. Ctrl+C ends a running client. Commands that
+//! still need kernel-only information (`ps`, `mem`, `cap list`, ...) say so
+//! until the system-information and launcher steps land.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+// On the host only the tests use them.
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod line;
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod text;
+
+#[cfg(target_os = "none")]
+mod target {
+    use crate::line::{self, Completion, Edit, Editor, History, keys};
+    use crate::text::{Lang, Msg, t};
+    use core::fmt::Write;
+    use libtoren::{
+        Deadline, ExitStatus, Handle, KILL_ON_CLOSE, Notification, OwnedHandle, PowerAction,
+        SpawnGrant, clock_get, console_bind, console_read, console_write, process_bind,
+        process_kill, process_spawn, process_status, rights, startup::Startup, wall_clock_get,
+    };
+
+    libtoren::entry!(run);
+
+    const PROMPT: &str = "toren:/> ";
+    /// Notification bits: console keys, child ended.
+    const KEYS: u64 = 1;
+    const CHILD: u64 = 2;
+    /// Keys read but not used yet (typed while a command ran).
+    const PENDING: usize = 64;
+
+    const NORMAL: &str = "\x1b[0m";
+    const BRIGHT: &str = "\x1b[1;97m";
+    const DIM: &str = "\x1b[90m";
+    const GREEN: &str = "\x1b[92m";
+    const CYAN: &str = "\x1b[96m";
+    const YELLOW: &str = "\x1b[93m";
+    const RED: &str = "\x1b[91m";
+
+    enum Usage {
+        None,
+        Lit(&'static str),
+        Arg(Msg),
+    }
+
+    struct Command {
+        names: &'static [&'static str],
+        usage: Usage,
+        help: Msg,
+        run: fn(&mut Shell, &str),
+    }
+
+    static COMMANDS: &[Command] = &[
+        Command {
+            names: &["help", "?", "man"],
+            usage: Usage::None,
+            help: Msg::HelpHelp,
+            run: Shell::help,
+        },
+        Command {
+            names: &["clear", "cls"],
+            usage: Usage::None,
+            help: Msg::HelpClear,
+            run: Shell::clear,
+        },
+        Command {
+            names: &["echo"],
+            usage: Usage::Arg(Msg::ArgText),
+            help: Msg::HelpEcho,
+            run: Shell::echo,
+        },
+        Command {
+            names: &["ls", "dir"],
+            usage: Usage::Lit("[path]"),
+            help: Msg::HelpLs,
+            run: |s, a| s.file("ls", a, None),
+        },
+        Command {
+            names: &["cat", "type"],
+            usage: Usage::Arg(Msg::ArgPath),
+            help: Msg::HelpCat,
+            run: |s, a| s.file("cat", a, Some(Msg::ArgPath)),
+        },
+        Command {
+            names: &["write"],
+            usage: Usage::Arg(Msg::ArgPathText),
+            help: Msg::HelpWrite,
+            run: |s, a| s.file("write", a, Some(Msg::ArgPathText)),
+        },
+        Command {
+            names: &["mkdir", "md"],
+            usage: Usage::Arg(Msg::ArgPath),
+            help: Msg::HelpMkdir,
+            run: |s, a| s.file("mkdir", a, Some(Msg::ArgPath)),
+        },
+        Command {
+            names: &["rm", "del", "rmdir"],
+            usage: Usage::Arg(Msg::ArgPath),
+            help: Msg::HelpRm,
+            run: |s, a| s.file("rm", a, Some(Msg::ArgPath)),
+        },
+        Command {
+            names: &["lsblk", "disks"],
+            usage: Usage::None,
+            help: Msg::HelpLsblk,
+            run: |s, _| s.file("lsblk", "", None),
+        },
+        Command {
+            names: &["ver", "uname"],
+            usage: Usage::Lit("[-a]"),
+            help: Msg::HelpVer,
+            run: Shell::ver,
+        },
+        Command {
+            names: &["time", "date"],
+            usage: Usage::None,
+            help: Msg::HelpTime,
+            run: Shell::time,
+        },
+        Command {
+            names: &["uptime"],
+            usage: Usage::None,
+            help: Msg::HelpUptime,
+            run: Shell::uptime,
+        },
+        Command {
+            names: &["sleep"],
+            usage: Usage::Arg(Msg::ArgSeconds),
+            help: Msg::HelpSleep,
+            run: Shell::sleep,
+        },
+        Command {
+            names: &["whoami"],
+            usage: Usage::None,
+            help: Msg::HelpWhoami,
+            run: Shell::whoami,
+        },
+        Command {
+            names: &["history"],
+            usage: Usage::None,
+            help: Msg::HelpHistory,
+            run: Shell::history,
+        },
+        Command {
+            names: &["lang"],
+            usage: Usage::Lit("[en|sv]"),
+            help: Msg::HelpLang,
+            run: Shell::lang,
+        },
+        Command {
+            names: &["reboot"],
+            usage: Usage::None,
+            help: Msg::HelpReboot,
+            run: |s, _| s.power(PowerAction::Restart),
+        },
+        Command {
+            names: &["shutdown", "poweroff", "halt"],
+            usage: Usage::None,
+            help: Msg::HelpShutdown,
+            run: |s, _| s.power(PowerAction::PowerOff),
+        },
+        Command {
+            names: &["exit"],
+            usage: Usage::None,
+            help: Msg::HelpExit,
+            run: Shell::exit,
+        },
+    ];
+
+    /// Kernel-shell commands that need kernel information or the launcher
+    /// (next steps): named, so they are not "unknown".
+    static NOT_YET: &[&str] = &[
+        "mem",
+        "free",
+        "cpu",
+        "lscpu",
+        "pools",
+        "security",
+        "sec",
+        "acpi",
+        "selftest",
+        "ps",
+        "tasklist",
+        "run",
+        "start",
+        "pair",
+        "hwinfo",
+        "driver",
+        "display",
+        "session",
+        "cap",
+        "irq",
+        "interrupts",
+        "stress",
+        "log",
+        "dmesg",
+        "crash",
+        "install",
+        "keymap",
+        "loadkeys",
+        "keyb",
+        "locale",
+    ];
+
+    /// Console output, buffered; `console_write` takes 4096 bytes at most.
+    struct Out {
+        console: Handle,
+        buf: [u8; 1024],
+        len: usize,
+    }
+
+    impl Out {
+        fn flush(&mut self) {
+            if self.len > 0 {
+                if let Ok(s) = core::str::from_utf8(&self.buf[..self.len]) {
+                    let _ = console_write(self.console, s);
+                }
+                self.len = 0;
+            }
+        }
+    }
+
+    impl Write for Out {
+        fn write_str(&mut self, mut s: &str) -> core::fmt::Result {
+            while !s.is_empty() {
+                if self.len == self.buf.len() {
+                    self.flush();
+                }
+                let room = self.buf.len() - self.len;
+                let mut n = s.len().min(room);
+                while !s.is_char_boundary(n) {
+                    n -= 1;
+                }
+                if n == 0 {
+                    self.flush();
+                    continue;
+                }
+                self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+                self.len += n;
+                s = &s[n..];
+            }
+            Ok(())
+        }
+    }
+
+    /// A short argument kept by value (the startup block's text would tie
+    /// the shell to its lifetime).
+    struct Text {
+        buf: [u8; 64],
+        len: usize,
+    }
+
+    impl Text {
+        fn new(s: &str) -> Self {
+            let mut t = Text {
+                buf: [0; 64],
+                len: 0,
+            };
+            let mut n = s.len().min(t.buf.len());
+            while !s.is_char_boundary(n) {
+                n -= 1;
+            }
+            t.buf[..n].copy_from_slice(&s.as_bytes()[..n]);
+            t.len = n;
+            t
+        }
+    }
+
+    impl core::fmt::Display for Text {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(core::str::from_utf8(&self.buf[..self.len]).unwrap_or(""))
+        }
+    }
+
+    struct Shell {
+        out: Out,
+        lang: Lang,
+        history: History,
+        /// Keys read ahead (a ring).
+        pending: [u32; PENDING],
+        head: usize,
+        count: usize,
+        wake: Notification,
+        spawner: Option<Handle>,
+        tfs: Option<Handle>,
+        power: Option<Handle>,
+        tfs_client: Option<(Handle, u64)>,
+        version: Text,
+        commit: Text,
+        arch: Text,
+        cpu: Text,
+        exit: bool,
+    }
+
+    macro_rules! out {
+        ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
+    }
+
+    fn arg<'a>(args: &'a str, key: &str) -> Option<&'a str> {
+        args.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    fn run(startup: Startup<'_>) -> u32 {
+        let Some(console) = startup.capability("console") else {
+            let _ = libtoren::debug_write("shell: FAIL no console capability\n");
+            return 1;
+        };
+        let Ok(wake) = Notification::create() else {
+            return 1;
+        };
+        let notify = Notification(wake.handle());
+        if console_bind(console, Some((notify, KEYS))).is_err() {
+            return 1;
+        }
+        let args = startup.args();
+        let tfs_client = startup.capability("image-tfs-client").zip(
+            arg(args, "tfs-client")
+                .and_then(|n| n.parse().ok())
+                .filter(|&n| n > 0),
+        );
+        let mut shell = Shell {
+            out: Out {
+                console,
+                buf: [0; 1024],
+                len: 0,
+            },
+            lang: arg(args, "lang")
+                .and_then(Lang::from_code)
+                .unwrap_or(Lang::En),
+            history: History::new(),
+            pending: [0; PENDING],
+            head: 0,
+            count: 0,
+            wake: notify,
+            spawner: startup.capability("spawner"),
+            tfs: startup.capability("tfs"),
+            power: startup.capability("power"),
+            tfs_client,
+            version: Text::new(arg(args, "version").unwrap_or("?")),
+            commit: Text::new(arg(args, "commit").unwrap_or("?")),
+            arch: Text::new(arg(args, "arch").unwrap_or("?")),
+            cpu: Text::new(arg(args, "cpu").unwrap_or("?")),
+            exit: false,
+        };
+        while !shell.exit {
+            let line = shell.read_line();
+            shell.history.add(&line);
+            shell.execute(line.as_str());
+            shell.out.flush();
+        }
+        drop(wake);
+        0
+    }
+
+    impl Shell {
+        fn t(&self, msg: Msg) -> &'static str {
+            t(self.lang, msg)
+        }
+
+        fn prompt(&mut self) {
+            out!(self, "{GREEN}{PROMPT}{NORMAL}");
+        }
+
+        /// The next key: one read ahead, else from the console, sleeping
+        /// until one comes.
+        fn next_key(&mut self) -> u32 {
+            loop {
+                if self.count > 0 {
+                    let k = self.pending[self.head];
+                    self.head = (self.head + 1) % PENDING;
+                    self.count -= 1;
+                    return k;
+                }
+                if self.read_keys() == 0 {
+                    self.out.flush();
+                    let _ = self.wake.wait(Deadline::Never);
+                }
+            }
+        }
+
+        /// Read waiting console keys into the ring. Ctrl+C is reported
+        /// (and not kept) when `take_ctrl_c`. Returns keys read.
+        fn read_keys_with(&mut self, take_ctrl_c: bool) -> (usize, bool) {
+            let mut keys = [0u32; 32];
+            let Ok(n) = console_read(self.out.console, &mut keys) else {
+                return (0, false);
+            };
+            let mut ctrl_c = false;
+            for &k in &keys[..n] {
+                if take_ctrl_c && k == keys::CTRL_C {
+                    ctrl_c = true;
+                    continue;
+                }
+                // Typed far ahead of the shell: the oldest keys win.
+                if self.count < PENDING {
+                    self.pending[(self.head + self.count) % PENDING] = k;
+                    self.count += 1;
+                }
+            }
+            (n, ctrl_c)
+        }
+
+        fn read_keys(&mut self) -> usize {
+            self.read_keys_with(false).0
+        }
+
+        fn read_line(&mut self) -> line::Line {
+            self.prompt();
+            let mut editor = Editor::new(&self.history);
+            loop {
+                let key = self.next_key();
+                match editor.key(key, &self.history) {
+                    Edit::None => {}
+                    Edit::Echo(c) => out!(self, "{c}"),
+                    Edit::Erase => out!(self, "\x08"),
+                    Edit::Replace(n) => {
+                        for _ in 0..n {
+                            out!(self, "\x08");
+                        }
+                        out!(self, "{}", editor.line.as_str());
+                    }
+                    Edit::Done => {
+                        out!(self, "\n");
+                        return editor.line;
+                    }
+                    Edit::Cancel => {
+                        out!(self, "{DIM}^C{NORMAL}\n");
+                        return line::Line::EMPTY;
+                    }
+                    Edit::Redraw => {
+                        out!(self, "\x1b[2J");
+                        self.prompt();
+                        out!(self, "{}", editor.line.as_str());
+                    }
+                    Edit::Complete => self.complete(&mut editor),
+                }
+            }
+        }
+
+        fn names() -> impl Iterator<Item = &'static str> {
+            COMMANDS.iter().flat_map(|c| c.names.iter().copied())
+        }
+
+        fn complete(&mut self, editor: &mut Editor) {
+            match line::complete(editor.line.as_str(), Self::names()) {
+                Completion::None => {}
+                Completion::One(rest) => {
+                    for c in rest.chars().chain(Some(' ')) {
+                        if editor.line.push(c) {
+                            out!(self, "{c}");
+                        }
+                    }
+                }
+                Completion::Many => {
+                    let text = editor.line.as_str();
+                    out!(self, "\n");
+                    for name in Self::names().filter(|n| n.starts_with(text)) {
+                        out!(self, "{name}  ");
+                    }
+                    out!(self, "\n");
+                    self.prompt();
+                    out!(self, "{}", editor.line.as_str());
+                }
+            }
+        }
+
+        fn execute(&mut self, input: &str) {
+            let mut lower = [0u8; 32];
+            let Some((name, args)) = line::split(input, &mut lower) else {
+                if !input.trim().is_empty() {
+                    self.unknown(input.split_whitespace().next().unwrap_or(""));
+                }
+                return;
+            };
+            if let Some(cmd) = COMMANDS.iter().find(|c| c.names.contains(&name)) {
+                (cmd.run)(self, args);
+            } else if NOT_YET.contains(&name) {
+                out!(self, "{YELLOW}{name}{NORMAL} {}\n", self.t(Msg::NotYet));
+            } else {
+                self.unknown(name);
+            }
+        }
+
+        fn unknown(&mut self, name: &str) {
+            out!(
+                self,
+                "{RED}{} {name}{NORMAL}  {}\n",
+                self.t(Msg::UnknownCommand),
+                self.t(Msg::TryHelp)
+            );
+        }
+
+        fn help(&mut self, _: &str) {
+            out!(
+                self,
+                "{BRIGHT}{}{NORMAL}{DIM}  {}{NORMAL}\n",
+                self.t(Msg::HelpTitle),
+                self.t(Msg::HelpAliases)
+            );
+            for cmd in COMMANDS {
+                let mut width = 0;
+                for (i, name) in cmd.names.iter().enumerate() {
+                    if i > 0 {
+                        out!(self, "{DIM}/{NORMAL}");
+                        width += 1;
+                    }
+                    out!(self, "{CYAN}{name}{NORMAL}");
+                    width += name.chars().count();
+                }
+                let usage = match cmd.usage {
+                    Usage::None => "",
+                    Usage::Lit(s) => s,
+                    Usage::Arg(m) => self.t(m),
+                };
+                if !usage.is_empty() {
+                    out!(self, " {usage}");
+                    width += usage.chars().count() + 1;
+                }
+                for _ in width..32 {
+                    out!(self, " ");
+                }
+                out!(self, "{}\n", self.t(cmd.help));
+            }
+            out!(self, "{DIM}{}{NORMAL}\n", self.t(Msg::HelpFooter));
+        }
+
+        fn clear(&mut self, _: &str) {
+            out!(self, "\x1b[2J");
+        }
+
+        fn echo(&mut self, args: &str) {
+            out!(self, "{args}\n");
+        }
+
+        fn ver(&mut self, args: &str) {
+            if args == "-a" {
+                out!(
+                    self,
+                    "Toren OS {} {} {}\n",
+                    self.version,
+                    self.arch,
+                    self.t(Msg::UnameNote)
+                );
+                return;
+            }
+            out!(
+                self,
+                "{BRIGHT}Toren OS {} {}{NORMAL} ({})  [{}]\n",
+                self.t(Msg::Version),
+                self.version,
+                self.commit,
+                self.arch
+            );
+            out!(self, "CPU: {}\n", Spaced(&self.cpu));
+        }
+
+        fn time(&mut self, _: &str) {
+            // Seconds since midnight; the date needs a full wall clock in
+            // the ABI (docs/API.md, gap 4).
+            match wall_clock_get() {
+                Ok(s) => out!(
+                    self,
+                    "{:02}:{:02}:{:02} (RTC)\n",
+                    s / 3600,
+                    s / 60 % 60,
+                    s % 60
+                ),
+                Err(_) => out!(self, "{}\n", self.t(Msg::NoClock)),
+            }
+        }
+
+        fn uptime(&mut self, _: &str) {
+            let s = clock_get().unwrap_or(0) / 1_000_000_000;
+            out!(
+                self,
+                "{} {} h {} min {} s\n",
+                self.t(Msg::Uptime),
+                s / 3600,
+                s / 60 % 60,
+                s % 60
+            );
+        }
+
+        fn sleep(&mut self, args: &str) {
+            let Ok(secs) = args.parse::<u64>() else {
+                out!(
+                    self,
+                    "{} sleep {}\n",
+                    self.t(Msg::Usage),
+                    self.t(Msg::ArgSeconds)
+                );
+                return;
+            };
+            let Some(end) = secs
+                .checked_mul(1_000_000_000)
+                .and_then(|ns| clock_get().ok()?.checked_add(ns))
+            else {
+                out!(
+                    self,
+                    "{} sleep {}\n",
+                    self.t(Msg::Usage),
+                    self.t(Msg::ArgSeconds)
+                );
+                return;
+            };
+            self.out.flush();
+            // Ctrl+C ends the wait; other keys wait for the next line.
+            while clock_get().is_ok_and(|now| now < end) {
+                if let Err(libtoren::Error::TimedOut) = self.wake.wait(Deadline::At(end)) {
+                    break;
+                }
+                if self.read_keys_with(true).1 {
+                    out!(self, "{DIM}^C{NORMAL} {}\n", self.t(Msg::Cancelled));
+                    return;
+                }
+            }
+        }
+
+        fn whoami(&mut self, _: &str) {
+            out!(self, "root\n{DIM}{}{NORMAL}\n", self.t(Msg::WhoamiNote));
+        }
+
+        fn history(&mut self, _: &str) {
+            for i in self.history.oldest()..self.history.count() {
+                if let Some(l) = self.history.get(i) {
+                    let _ = writeln!(self.out, "{:>4}  {}", i + 1, l);
+                }
+            }
+        }
+
+        fn lang(&mut self, args: &str) {
+            if let Some(l) = Lang::from_code(args) {
+                self.lang = l;
+            } else if !args.is_empty() {
+                out!(
+                    self,
+                    "{RED}{} {args}{NORMAL}\n",
+                    self.t(Msg::UnknownLanguage)
+                );
+            }
+            out!(
+                self,
+                "{} {} ({})\n",
+                self.t(Msg::Language),
+                self.lang.native_name(),
+                self.lang.code()
+            );
+            if Lang::from_code(args).is_none() {
+                out!(self, "{}", self.t(Msg::Available));
+                for l in Lang::ALL {
+                    out!(self, " {} ({})", l.code(), l.native_name());
+                }
+                out!(self, "\n");
+            }
+        }
+
+        fn power(&mut self, action: PowerAction) {
+            let Some(power) = self.power else {
+                out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoPower));
+                return;
+            };
+            let msg = if action == PowerAction::Restart {
+                Msg::Rebooting
+            } else {
+                Msg::ShuttingDown
+            };
+            out!(self, "{YELLOW}{}{NORMAL}\n", self.t(msg));
+            self.out.flush();
+            if let Err(e) = libtoren::power(power, action) {
+                out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::NoPower));
+                return;
+            }
+            // The kernel saves the files and cuts the power; wait for it.
+            loop {
+                let _ = self.wake.wait(Deadline::Never);
+                let _ = self.read_keys();
+            }
+        }
+
+        fn exit(&mut self, _: &str) {
+            self.exit = true;
+        }
+
+        /// A file command through `tfs-client`; `usage` when it needs an
+        /// argument.
+        fn file(&mut self, cmd: &str, args: &str, usage: Option<Msg>) {
+            if let (Some(usage), true) = (usage, args.is_empty()) {
+                out!(self, "{} {cmd} {}\n", self.t(Msg::Usage), self.t(usage));
+                return;
+            }
+            let (Some(spawner), Some(tfs), Some((image, len))) =
+                (self.spawner, self.tfs, self.tfs_client)
+            else {
+                out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::FsUnavailable));
+                return;
+            };
+            let mut line = [0u8; line::LINE_MAX + 8];
+            let total = cmd.len() + 1 + args.len();
+            let Some(dst) = line.get_mut(..total) else {
+                return;
+            };
+            dst[..cmd.len()].copy_from_slice(cmd.as_bytes());
+            dst[cmd.len()] = b' ';
+            dst[cmd.len() + 1..].copy_from_slice(args.as_bytes());
+            let Ok(command) = core::str::from_utf8(dst) else {
+                return;
+            };
+            let grants = [SpawnGrant {
+                name: "tfs",
+                handle: tfs,
+                rights: rights::SEND,
+                flags: 0,
+            }];
+            self.out.flush();
+            match process_spawn(spawner, image, len, KILL_ON_CLOSE, &grants, command) {
+                Ok(child) => self.wait_child(child),
+                Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::FsUnavailable)),
+            }
+        }
+
+        /// Wait until `child` has ended; Ctrl+C ends it. Keys typed
+        /// meanwhile are kept for the next line.
+        fn wait_child(&mut self, child: OwnedHandle) {
+            let h = child.handle();
+            if process_bind(h, Some((self.wake, CHILD))).is_err() {
+                // Without a wake-up the child cannot be waited for.
+                let _ = process_kill(h);
+                return;
+            }
+            let status = loop {
+                if let Ok(Some(status)) = process_status(h) {
+                    break status;
+                }
+                let _ = self.wake.wait(Deadline::Never);
+                if self.read_keys_with(true).1 {
+                    let _ = process_kill(h);
+                    out!(self, "{DIM}^C{NORMAL}\n");
+                }
+            };
+            match status {
+                // The client printed its own error.
+                ExitStatus::Exited(0 | 1) | ExitStatus::Killed => {}
+                other => out!(
+                    self,
+                    "{RED}{} {other:?}{NORMAL}\n",
+                    self.t(Msg::ProgramEnded)
+                ),
+            }
+        }
+    }
+
+    /// The CPU model came with its spaces as `_` (arguments are split on
+    /// spaces); show it with spaces again.
+    struct Spaced<'a>(&'a Text);
+
+    impl core::fmt::Display for Spaced<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            let text = core::str::from_utf8(&self.0.buf[..self.0.len]).unwrap_or("");
+            for (i, part) in text.split('_').enumerate() {
+                if i > 0 {
+                    f.write_str(" ")?;
+                }
+                f.write_str(part)?;
+            }
+            Ok(())
+        }
+    }
+}

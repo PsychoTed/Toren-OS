@@ -195,3 +195,15 @@ A get returns a value and a revision. A watch submits that revision and an
 absolute monotonic deadline, up to ten seconds ahead. The server replies
 immediately if the revision differs, or keeps one outstanding call until a
 successful change or the deadline. At most eight watches wait at once.
+
+## Shell in user mode
+
+`shell` is the command shell as a user program (boot line `shell=user`, boot entry
+"Toren OS (user-mode shell, preview)"). The kernel gives it `console` (keys and output, ABI
+0.27), `spawner` (ADR-0030), a transferable `tfs` sender, `power` and the `tfs-client` image,
+and starts it again when it ends. File commands start `tfs-client` with a copy of `tfs`. Its
+English and Swedish texts are in `shell/src/text.rs`; the line editor in `shell/src/line.rs` is
+tested on the host. Commands that still need kernel information or the launcher (`ps`, `mem`,
+`run`, `cap list`, ...) are listed as not yet available. Plan:
+steps 2-5 of moving the shell out of the kernel (system information
+syscall, launcher, test mode, removal of the kernel shell).

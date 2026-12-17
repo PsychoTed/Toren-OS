@@ -16,7 +16,7 @@
 //! the settings directories; ordinary clients' calls never do (ADR-0028).
 //! Only `settings-server` gets a sender on it (`crate::settings`).
 
-use crate::cap::{Endpoint, Object, Table, rights};
+use crate::cap::{Endpoint, Object, Table, flags, rights};
 use crate::mm::tryarc::TryArc;
 use crate::process::{ExitStatus, Process};
 use crate::programs::{Grant, StartError, Target};
@@ -143,11 +143,13 @@ fn create() -> Result<Service, Error> {
     module(CLIENT)?;
     let endpoint = Endpoint::create().ok_or(Error::NoMemory)?;
     let holder = Table::with_owner(0).map_err(|_| Error::NoMemory)?;
-    let send = holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
-    let grant = Grant { name: CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
+    // Transferable, so the user shell's copy can be passed on to the
+    // `tfs-client` it spawns ([`shell_grant`]); every other copy is not.
+    let send = holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, flags::TRANSFERABLE).map_err(|_| Error::NoMemory)?;
+    let grant = Grant { name: CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let settings = Endpoint::create().ok_or(Error::NoMemory)?;
     let settings_send = holder.insert_root(Object::Endpoint(settings.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
-    let settings_grant = Grant { name: SETTINGS_CAP, object: Object::Endpoint(settings.clone()), rights: rights::RECEIVE, under: None };
+    let settings_grant = Grant { name: SETTINGS_CAP, object: Object::Endpoint(settings.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     // The disk, if any: the server gets SEND (and GRANT, to pass its data
     // window) on the driver's endpoint. Until the server exists, `disk_holder`
     // keeps a sender, so the driver never sees "no sender" at its first receive.
@@ -163,7 +165,7 @@ fn create() -> Result<Service, Error> {
     }
     let server = match &disk {
         Some((block, _)) => {
-            let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None };
+            let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
             crate::programs::start_module(server, "", &[grant, settings_grant, to_disk])
         }
         None => crate::programs::start_module(server, "", &[grant, settings_grant]),
@@ -198,7 +200,7 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     let endpoint = Endpoint::create()?;
     let holder = Table::with_owner(0).ok()?;
     holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
-    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
+    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     match crate::programs::start_pci_service(driver, address, driver_mode(), Some(serve)) {
         Ok(_) => {
             crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::Serving);
@@ -231,7 +233,7 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         let endpoint = Endpoint::create()?;
         let holder = Table::with_owner(0).ok()?;
         holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
-        let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
+        let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
         let (s, b, d, f) = address;
         let process = match crate::programs::start_pci_service(driver, address, driver_mode(), Some(serve)) {
             Ok(process) => process,
@@ -328,7 +330,14 @@ pub fn client_grant() -> Result<Grant<'static>, Error> {
     start()?;
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
-    Ok(Grant { name: CAP, object: Object::Endpoint(service.endpoint.clone()), rights: rights::SEND, under: Some((service.holder, service.send)) })
+    Ok(Grant { name: CAP, object: Object::Endpoint(service.endpoint.clone()), rights: rights::SEND, under: Some((service.holder, service.send)), flags: 0 })
+}
+
+/// The user shell's send-only grant (`shell=user`): `TRANSFERABLE`, so it
+/// can give a derived copy to each `tfs-client` it spawns (ADR-0030). It
+/// reaches what an ordinary client reaches, never the settings directories.
+pub fn shell_grant() -> Result<Grant<'static>, Error> {
+    Ok(Grant { flags: flags::TRANSFERABLE, ..client_grant()? })
 }
 
 /// Derive a send-only grant named `name` on the settings endpoint, for
@@ -337,7 +346,7 @@ pub fn settings_grant(name: &'static str) -> Result<Grant<'static>, Error> {
     start()?;
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
-    Ok(Grant { name, object: Object::Endpoint(service.settings.clone()), rights: rights::SEND, under: Some((service.holder, service.settings_send)) })
+    Ok(Grant { name, object: Object::Endpoint(service.settings.clone()), rights: rights::SEND, under: Some((service.holder, service.settings_send)), flags: 0 })
 }
 
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,
@@ -367,7 +376,7 @@ pub fn install(typed: &str) -> Result<ExitStatus, Error> {
     let block = INSTALL_DISK.lock().clone();
     let process = match block {
         Some(block) => {
-            let grant = Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None };
+            let grant = Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
             crate::programs::start_module(installer, typed, &[grant])
         }
         None => crate::programs::start_module(installer, typed, &[]),
