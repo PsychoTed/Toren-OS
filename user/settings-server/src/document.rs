@@ -41,6 +41,12 @@ pub fn parse(bytes: &[u8], scope: Scope) -> Option<[Value; Key::ALL.len()]> {
             }
             schema = true;
         } else if let Some(key) = Key::from_name(name) {
+            // The first settings-server stored this key in settings.conf.
+            // Keep the rest of that document readable after the split.
+            if key == Key::LayoutLocked && scope == Scope::User {
+                key.parse(raw)?;
+                continue;
+            }
             if key.scope() != scope {
                 return None;
             }

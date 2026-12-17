@@ -184,8 +184,12 @@ entries are preserved when the service updates a known entry.
 | --- | --- | --- | --- |
 | `locale.language` | System | `en` | `en`, `sv` |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |
-| `desktop.layout_locked` | User | `false` | `false`, `true` |
+| `desktop.layout_locked` | Desktop | `false` | `false`, `true` |
 | `input.repeat_delay_ms` | User | `400` | 100–2000 |
+
+Desktop settings are stored in `/user/settings/desktop.conf`. Only the
+managed compositor can write them, through `settings-desktop`. The general
+settings endpoint can read the layout lock and watch its revisions.
 
 Use `settings get theme.selected` or `settings set theme.selected day`
 in the graphical terminal. These calls update settings storage. Desktop

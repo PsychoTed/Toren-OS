@@ -161,6 +161,10 @@ mod target {
             }
             let _ = debug_write("gui-control-server: out-of-range window rejected\n");
         }
+        #[cfg(feature = "test-settings-desktop")]
+        if launcher.is_some() {
+            verify_desktop_settings_grants(&start)?;
+        }
         let managed = if start.args() == "--managed" {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
             let output = display.output();
@@ -853,6 +857,40 @@ mod target {
             }
             Ok(())
         }
+    }
+
+    #[cfg(feature = "test-settings-desktop")]
+    fn verify_desktop_settings_grants(start: &Startup<'_>) -> Result<(), Error> {
+        use toren_settings::{Client, ClientError, Key, Status, Theme, Value};
+
+        let client = |name| {
+            start
+                .capability(name)
+                .map(|handle| Client(Endpoint(handle)))
+                .ok_or(Error::CapDenied)
+        };
+        let general = client("settings")?;
+        let desktop = client("settings-desktop")?;
+        let deadline = Deadline::At(clock_get()?.saturating_add(5_000_000_000));
+        let Ok((Value::LayoutLocked(previous), before)) = general.get(Key::LayoutLocked, deadline)
+        else {
+            return Err(Error::InvalidArgument);
+        };
+        let new = Value::LayoutLocked(!previous);
+        let denied = Err(ClientError::Service(Status::Malformed));
+        if general.set(new, deadline) != denied
+            || desktop.set(Value::Theme(Theme::HighContrast), deadline) != denied
+        {
+            return Err(Error::CapDenied);
+        }
+        let after = desktop
+            .set(new, deadline)
+            .map_err(|_| Error::InvalidArgument)?;
+        if after <= before || general.get(Key::LayoutLocked, deadline) != Ok((new, after)) {
+            return Err(Error::InvalidArgument);
+        }
+        debug_write("gui-settings: endpoint isolation verified\n")?;
+        Ok(())
     }
 
     fn drain_input(

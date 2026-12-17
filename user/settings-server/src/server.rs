@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::document::{self, MAX_FILE};
 use libtoren::{
-    Deadline, Endpoint, Error, Message, ReplyToken, clock_get, debug_write,
+    Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken, clock_get, debug_write,
     startup::Startup,
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
@@ -25,7 +27,7 @@ struct Path {
     unavailable: &'static str,
 }
 
-const PATHS: [Path; 2] = [
+const PATHS: [Path; 3] = [
     Path {
         parent: b"/system",
         dir: b"/system/settings",
@@ -43,6 +45,15 @@ const PATHS: [Path; 2] = [
         bad: b"/user/settings/settings.conf.bad",
         invalid: "settings-server: invalid user settings; using defaults\n",
         unavailable: "settings-server: user settings unavailable; using defaults\n",
+    },
+    Path {
+        parent: b"/user",
+        dir: b"/user/settings",
+        file: b"/user/settings/desktop.conf",
+        temp: b"/user/settings/desktop.tmp",
+        bad: b"/user/settings/desktop.conf.bad",
+        invalid: "settings-server: invalid desktop settings; using defaults\n",
+        unavailable: "settings-server: desktop settings unavailable; using defaults\n",
     },
 ];
 
@@ -70,15 +81,28 @@ impl Document {
 }
 
 struct Storage {
-    files: [Document; 2],
+    files: [Document; PATHS.len()],
     staging: [u8; MAX_FILE],
     message: [u8; MAX_MESSAGE],
+    endpoint: Option<Endpoint>,
+    values: [Value; Key::ALL.len()],
+    revision: u64,
+    watchers: [Option<Watch>; WATCHERS],
 }
 
 static mut STORAGE: Storage = Storage {
-    files: [Document::new(), Document::new()],
+    files: [const { Document::new() }; PATHS.len()],
     staging: [0; MAX_FILE],
     message: [0; MAX_MESSAGE],
+    endpoint: None,
+    values: [
+        Key::Language.default_value(),
+        Key::Theme.default_value(),
+        Key::LayoutLocked.default_value(),
+        Key::RepeatDelay.default_value(),
+    ],
+    revision: 0,
+    watchers: [const { None }; WATCHERS],
 };
 
 struct Watch {
@@ -86,21 +110,81 @@ struct Watch {
     until: u64,
 }
 
-pub fn run(start: Startup<'_>) -> u32 {
-    let (Some(settings), Some(files)) = (start.capability("settings"), start.capability("files"))
-    else {
-        return 1;
-    };
-    let storage = &raw mut STORAGE;
-    // SAFETY: This one-thread service owns the buffers for its entire lifetime.
-    let storage = unsafe { &mut *storage };
-    match serve(Endpoint(settings), Endpoint(files), storage) {
-        Ok(()) => 0,
-        Err(_) => 1,
-    }
+const STACK_BASE: u64 = 0x3000_1000;
+const STACK_SIZE: u64 = 64 * 1024;
+static LOCK: AtomicU32 = AtomicU32::new(0);
+
+core::arch::global_asm!(
+    ".global toren_settings_desktop_start",
+    "toren_settings_desktop_start:",
+    "and rsp, -16",
+    "call {main}",
+    "ud2",
+    main = sym desktop_main,
+);
+
+unsafe extern "C" {
+    fn toren_settings_desktop_start();
 }
 
-fn serve(settings: Endpoint, endpoint: Endpoint, store: &mut Storage) -> Result<(), Error> {
+fn with_store<T>(f: impl FnOnce(&mut Storage) -> T) -> Result<T, Error> {
+    let lock = Notification(Handle::from_raw(LOCK.load(Ordering::Acquire))?);
+    lock.wait(Deadline::Never)?;
+    let store = &raw mut STORAGE;
+    // SAFETY: waiting consumes the lock bit. Only its owner accesses STORAGE.
+    let result = f(unsafe { &mut *store });
+    lock.signal(1)?;
+    Ok(result)
+}
+
+pub fn run(start: Startup<'_>) -> u32 {
+    let result = (|| {
+        let settings = start.capability("settings").ok_or(Error::InvalidArgument)?;
+        let desktop = start
+            .capability("settings-desktop")
+            .ok_or(Error::InvalidArgument)?;
+        let files = start.capability("files").ok_or(Error::InvalidArgument)?;
+        let lock = Notification::create()?;
+        LOCK.store(lock.handle().raw(), Ordering::Release);
+        let store = &raw mut STORAGE;
+        // SAFETY: No other thread exists until initialization completes.
+        initialize(Endpoint(files), Endpoint(settings), unsafe { &mut *store })?;
+        Notification(lock.handle()).signal(1)?;
+        // SAFETY: This writable range is reserved for the desktop receiver's
+        // stack. The entry trampoline follows the native thread convention.
+        unsafe {
+            libtoren::mem_map(STACK_BASE, STACK_SIZE, 1)?;
+            libtoren::thread_create(
+                toren_settings_desktop_start as *const () as u64,
+                STACK_BASE + STACK_SIZE,
+                desktop.raw().into(),
+            )?;
+        }
+        let _ = debug_write("settings-server: ready\n");
+        let result = serve(Endpoint(settings), false);
+        if result.is_ok() {
+            libtoren::thread_exit();
+        }
+        result
+    })();
+    u32::from(result.is_err())
+}
+
+extern "C" fn desktop_main(raw: u64) -> ! {
+    if Handle::from_raw(raw as u32)
+        .and_then(|endpoint| serve(Endpoint(endpoint), true))
+        .is_err()
+    {
+        libtoren::exit(1);
+    }
+    libtoren::thread_exit()
+}
+
+fn initialize(
+    endpoint: Endpoint,
+    receive_only: Endpoint,
+    store: &mut Storage,
+) -> Result<(), Error> {
     let mut values = document::defaults();
     if cfg!(feature = "test-corrupt") {
         // CI builds a separate test ISO. The fixture is written through the
@@ -115,28 +199,56 @@ fn serve(settings: Endpoint, endpoint: Endpoint, store: &mut Storage) -> Result<
         .map_err(|_| Error::InvalidArgument)?;
         let _ = debug_write("settings-server: corrupt fixture saved\n");
     }
-    for scope in [Scope::System, Scope::User] {
-        store.inspect(endpoint, scope, &mut values);
+    for scope in [Scope::System, Scope::User, Scope::Desktop] {
+        let reader = if cfg!(feature = "test-corrupt") && scope == Scope::System {
+            // A receive-only handle simulates a failed startup READ without
+            // touching the persisted document.
+            receive_only
+        } else {
+            endpoint
+        };
+        store.inspect(reader, scope, &mut values);
     }
 
-    let mut revision = clock_get()?;
-    let mut watchers: [Option<Watch>; WATCHERS] = [const { None }; WATCHERS];
-    let _ = debug_write("settings-server: ready\n");
-    loop {
-        let now = clock_get()?;
-        for entry in &mut watchers {
-            if entry.as_ref().is_some_and(|watch| watch.until <= now)
-                && let Some(watch) = entry.take()
-            {
-                respond(watch.token, Status::Expired, revision, None);
-            }
+    store.endpoint = Some(endpoint);
+    store.values = values;
+    if cfg!(feature = "test-corrupt") {
+        if store.files[Scope::System as usize].inspection != Inspection::Unavailable
+            || store.set(endpoint, Value::Language(toren_settings::Language::Swedish)) != Status::Ok
+            || store.values[Key::Language as usize]
+                != Value::Language(toren_settings::Language::Swedish)
+        {
+            return Err(Error::InvalidArgument);
         }
-        let deadline = watchers
-            .iter()
-            .flatten()
-            .map(|watch| watch.until)
-            .min()
-            .map_or(Deadline::Never, Deadline::At);
+        let _ = debug_write("settings-server: read retry verified\n");
+    }
+    store.revision = clock_get()?;
+    Ok(())
+}
+
+fn serve(settings: Endpoint, desktop: bool) -> Result<(), Error> {
+    loop {
+        let deadline = if desktop {
+            Deadline::Never
+        } else {
+            let now = clock_get()?;
+            with_store(|store| {
+                for entry in &mut store.watchers {
+                    if entry.as_ref().is_some_and(|watch| watch.until <= now)
+                        && let Some(watch) = entry.take()
+                    {
+                        respond(watch.token, Status::Expired, store.revision, None);
+                    }
+                }
+                store
+                    .watchers
+                    .iter()
+                    .flatten()
+                    .map(|watch| watch.until)
+                    .min()
+                    .map_or(Deadline::Never, Deadline::At)
+            })?
+        };
         let mut bytes = [0; BUFFER];
         let mut message = Message::new(&mut bytes)?;
         let token = match settings.recv(&mut message, deadline) {
@@ -145,60 +257,55 @@ fn serve(settings: Endpoint, endpoint: Endpoint, store: &mut Storage) -> Result<
             Err(Error::PeerDead) => return Ok(()),
             Err(error) => return Err(error),
         };
-        if message.caps().next().is_some() || token.capacity() < BUFFER {
-            for handle in message.caps() {
-                let _ = handle.close();
-            }
-            respond(token, Status::Malformed, revision, None);
-            continue;
-        }
-        match Request::decode(message.bytes()) {
-            Ok(Request::Get(key)) => {
-                respond(token, Status::Ok, revision, Some(values[key as usize]))
-            }
-            Ok(Request::Set(value)) => {
-                let previous = values;
-                let scope = value.key().scope();
-                let index = scope as usize;
-                if store.files[index].inspection == Inspection::Unavailable {
-                    store.inspect(endpoint, scope, &mut values);
+        with_store(|store| -> Result<(), Error> {
+            let mut revision = store.revision;
+            let endpoint = store.endpoint.expect("initialized file endpoint");
+            if message.caps().next().is_some() || token.capacity() < BUFFER {
+                for handle in message.caps() {
+                    let _ = handle.close();
                 }
-                let slot = &mut values[value.key() as usize];
-                let status = match store.files[index].inspection {
-                    Inspection::Unavailable => Status::Storage,
-                    Inspection::Clean if *slot == value => Status::Ok,
-                    _ => match store.save(endpoint, value) {
-                        Ok(()) => {
-                            *slot = value;
-                            Status::Ok
-                        }
-                        Err(_) => Status::Storage,
-                    },
-                };
-                if values != previous {
-                    revision = clock_get()?.max(revision.saturating_add(1));
-                    for entry in &mut watchers {
-                        if let Some(watch) = entry.take() {
-                            respond(watch.token, Status::Ok, revision, None);
+                respond(token, Status::Malformed, revision, None);
+                return Ok(());
+            }
+            match Request::decode(message.bytes()).and_then(|request| request.authorize(desktop)) {
+                Ok(Request::Get(key)) => respond(
+                    token,
+                    Status::Ok,
+                    revision,
+                    Some(store.values[key as usize]),
+                ),
+                Ok(Request::Set(value)) => {
+                    let previous = store.values;
+                    let status = store.set(endpoint, value);
+                    if store.values != previous {
+                        revision = clock_get()?.max(revision.saturating_add(1));
+                        store.revision = revision;
+                        for entry in &mut store.watchers {
+                            if let Some(watch) = entry.take() {
+                                respond(watch.token, Status::Ok, revision, None);
+                            }
                         }
                     }
+                    respond(token, status, revision, None);
                 }
-                respond(token, status, revision, None);
-            }
-            Ok(Request::Watch { after, until }) => {
-                let now = clock_get()?;
-                if until <= now || until - now > MAX_WATCH_NS {
-                    respond(token, Status::Expired, revision, None);
-                } else if after != revision {
-                    respond(token, Status::Ok, revision, None);
-                } else if let Some(entry) = watchers.iter_mut().find(|watch| watch.is_none()) {
-                    *entry = Some(Watch { token, until });
-                } else {
-                    respond(token, Status::Busy, revision, None);
+                Ok(Request::Watch { after, until }) => {
+                    let now = clock_get()?;
+                    if until <= now || until - now > MAX_WATCH_NS {
+                        respond(token, Status::Expired, revision, None);
+                    } else if after != revision {
+                        respond(token, Status::Ok, revision, None);
+                    } else if let Some(entry) =
+                        store.watchers.iter_mut().find(|watch| watch.is_none())
+                    {
+                        *entry = Some(Watch { token, until });
+                    } else {
+                        respond(token, Status::Busy, revision, None);
+                    }
                 }
+                Err(_) => respond(token, Status::Malformed, revision, None),
             }
-            Err(_) => respond(token, Status::Malformed, revision, None),
-        }
+            Ok(())
+        })??;
     }
 }
 
@@ -256,6 +363,30 @@ impl Storage {
         for key in Key::ALL.into_iter().filter(|key| key.scope() == scope) {
             values[key as usize] = loaded[key as usize];
         }
+    }
+
+    fn set(&mut self, endpoint: Endpoint, value: Value) -> Status {
+        let key = value.key();
+        let scope = key.scope();
+        let index = scope as usize;
+        let mut values = self.values;
+        if self.files[index].inspection == Inspection::Unavailable {
+            self.inspect(endpoint, scope, &mut values);
+        }
+        let slot = &mut values[key as usize];
+        let status = match self.files[index].inspection {
+            Inspection::Unavailable => Status::Storage,
+            Inspection::Clean if *slot == value => Status::Ok,
+            _ => match self.save(endpoint, value) {
+                Ok(()) => {
+                    *slot = value;
+                    Status::Ok
+                }
+                Err(_) => Status::Storage,
+            },
+        };
+        self.values = values;
+        status
     }
 
     fn save(&mut self, endpoint: Endpoint, value: Value) -> Result<(), FileError> {

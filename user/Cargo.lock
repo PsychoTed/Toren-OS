@@ -262,6 +262,7 @@ dependencies = [
  "libtoren",
  "noto-sans-mono-bitmap",
  "toren-gui-proto",
+ "toren-settings",
 ]
 
 [[package]]

@@ -689,6 +689,7 @@ def check_guest(args, idle, monitor, input_failure):
         selector.register(qemu.stdout, selectors.EVENT_READ)
         transcript = bytearray()
         settings_checked = False
+        settings_restart_sent = False
         sent = False
         exit_probe_sent = False
         idle_since = None
@@ -761,7 +762,16 @@ def check_guest(args, idle, monitor, input_failure):
                         send(b"session --desktop gui-control-server")
                         sent = True
                     if settings_checked and b"settings-server: corrupt backup verified" in transcript:
-                        return True
+                        if b"settings-server: read retry verified" not in transcript:
+                            raise ValueError("settings service did not recover from the simulated read failure")
+                        grants_checked = transcript.count(b"gui-settings: endpoint isolation verified")
+                        if not settings_restart_sent and grants_checked == 1:
+                            inject_key(monitor, "f12")
+                            settings_restart_sent = True
+                        if settings_restart_sent and grants_checked == 2:
+                            if b"gui-control-server: input failure (exit 2)" not in transcript:
+                                raise ValueError("settings grant was verified twice without an input-failure restart")
+                            return True
                     if not settings_checked and b"settings-server: ready" in transcript and b"gui-launcher: ready" in transcript:
                         if args.test_settings == "corrupt" and b"invalid user settings; using defaults" not in transcript:
                             raise ValueError("corrupt settings were not reported")

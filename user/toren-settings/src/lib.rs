@@ -24,6 +24,7 @@ pub enum Key {
 pub enum Scope {
     System,
     User,
+    Desktop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,14 +70,14 @@ impl Key {
     }
 
     pub fn scope(self) -> Scope {
-        if self == Self::Language {
-            Scope::System
-        } else {
-            Scope::User
+        match self {
+            Self::Language => Scope::System,
+            Self::LayoutLocked => Scope::Desktop,
+            _ => Scope::User,
         }
     }
 
-    pub fn default_value(self) -> Value {
+    pub const fn default_value(self) -> Value {
         match self {
             Self::Language => Value::Language(Language::English),
             Self::Theme => Value::Theme(Theme::Night),
@@ -156,6 +157,16 @@ pub enum Request {
 }
 
 impl Request {
+    /// The receiving endpoint determines the authority, never the request.
+    pub fn authorize(self, desktop: bool) -> Result<Self, Error> {
+        let allowed = match self {
+            Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
+            Self::Get(key) => !desktop || key.scope() == Scope::Desktop,
+            Self::Watch { .. } => !desktop,
+        };
+        allowed.then_some(self).ok_or(Error::InvalidArgument)
+    }
+
     fn op(self) -> u32 {
         match self {
             Self::Get(_) => 1,
@@ -348,6 +359,22 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_writes_require_the_scoped_endpoint() {
+        let desktop = Request::Set(Value::LayoutLocked(true));
+        let general = Request::Set(Value::Theme(Theme::Day));
+        assert!(desktop.authorize(false).is_err());
+        assert_eq!(desktop.authorize(true), Ok(desktop));
+        assert!(general.authorize(true).is_err());
+        assert_eq!(general.authorize(false), Ok(general));
+        assert!(Request::Get(Key::Theme).authorize(true).is_err());
+        assert!(
+            Request::Watch { after: 0, until: 1 }
+                .authorize(true)
+                .is_err()
+        );
+    }
 
     #[test]
     fn watch_carries_revision_and_absolute_deadline() {
