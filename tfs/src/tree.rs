@@ -309,6 +309,8 @@ enum KeySource<'a> {
     Ring(KeyRing),
     /// A secret for the key area ([`Tree::open_sealed`]).
     Secret(Secret<'a>, UnlockLimits),
+    /// A key area already unlocked from the same device ([`Tree::try_unlock`]).
+    Unlocked(Box<Keystore>),
 }
 
 /// Adds the key generation of every block reachable from `p` to `used`. Blocks already in
@@ -1594,12 +1596,50 @@ impl<D: BlockDevice> Tree<D> {
         Self::open_inner(dev, trim, Some((KeySource::Ring(keys), entropy)))
     }
 
+    /// Like [`open_sealed_with_limits`](Self::open_sealed_with_limits), but a wrong secret
+    /// (or any other key area error) gives the device back, so the caller can try again on
+    /// the same device: a disk behind a driver that serves one client cannot simply be opened
+    /// a second time. Errors after the key area unlocked (damage, I/O) consume the device.
+    #[allow(clippy::type_complexity)]
+    pub fn try_unlock(
+        dev: D,
+        trim: bool,
+        secret: Secret<'_>,
+        limits: UnlockLimits,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), (TreeError, Option<D>)> {
+        let (mut pool, pool_report) = Pool::open(dev).map_err(|e| (e.into(), None))?;
+        let g = pool.label().geometry;
+        let pool_uuid = pool.label().pool_uuid;
+        let unlocked = keys::read_area(pool.device_unchecked(), &g, &pool_uuid)
+            .and_then(|area| area.unlock_with_limits(secret, limits));
+        match unlocked {
+            Ok(ks) => Self::open_pool(
+                pool,
+                pool_report,
+                trim,
+                Some((KeySource::Unlocked(Box::new(ks)), entropy)),
+            )
+            .map_err(|e| (e, None)),
+            Err(e) => Err((e.into(), Some(pool.into_device()))),
+        }
+    }
+
     fn open_inner(
         dev: D,
         trim: bool,
         keys: Option<(KeySource<'_>, Box<dyn Entropy + Send>)>,
     ) -> Result<(Self, TreeOpenReport), TreeError> {
-        let (mut pool, pool_report) = Pool::open(dev)?;
+        let (pool, pool_report) = Pool::open(dev)?;
+        Self::open_pool(pool, pool_report, trim, keys)
+    }
+
+    fn open_pool(
+        mut pool: Pool<D>,
+        pool_report: crate::pool::OpenReport,
+        trim: bool,
+        keys: Option<(KeySource<'_>, Box<dyn Entropy + Send>)>,
+    ) -> Result<(Self, TreeOpenReport), TreeError> {
         let g = pool.label().geometry;
         let pool_uuid = pool.label().pool_uuid;
         // A pool with key slots is encrypted whatever its superblocks say: they carry no MAC yet
@@ -1616,6 +1656,11 @@ impl<D: BlockDevice> Tree<D> {
                     .unlock_with_limits(secret, limits)?;
                 let ring = ks.key_ring()?;
                 keystore = Some(ks);
+                Some((ring, e))
+            }
+            Some((KeySource::Unlocked(ks), e)) => {
+                let ring = ks.key_ring()?;
+                keystore = Some(*ks);
                 Some((ring, e))
             }
         };

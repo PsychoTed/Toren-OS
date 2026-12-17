@@ -122,6 +122,19 @@ fails with error 12. Requests on `tfs-settings` (the kernel gives a sender only 
 Paths are checked after removing `.`, `..` and repeated `/`; TFS has no symbolic links and the
 protocol no hard links, so the checked path is the path used (`tfs-server/src/access.rs`).
 
+**Encrypted pools.** A pool with key slots (docs/TFS.md, "Key slots") is not mounted at start:
+the server checks for the key area first (reading only) and keeps the disk **locked**. Every file
+request then fails with error 14, and the files are never kept in RAM instead. A fourth endpoint,
+`tfs-unlock` (RECEIVE, optional; its own thread on a 256 KiB stack at `0x3008_3000`), takes
+`UNLOCK` with the recovery key or a password and mounts the pool; a wrong secret leaves it
+locked for the next try. The request buffer is wiped after each request; the secret is never
+kept. Argon2id may use at most the memory in the argument `argon2-kib=<KiB>`: the kernel passes
+half the RAM free at start, at most 1 GiB, and raises the server's page limit by that much. The
+working memory is mapped for the unlock alone and given back right after (allocations of 32 MiB
+or more each get their own mapping, `tfs-server/src/heap.rs`). A password slot that needs more is
+skipped (error 16); the recovery key needs no Argon2id. The kernel does not hand out `tfs-unlock`
+yet: the unlock program and the encrypted installer come next (0.6 roadmap).
+
 Protocol 3, version 1, in `tfs-protocol.rs`. Every request names an absolute path, so the server
 keeps no per-client state. Integers are little-endian.
 
@@ -134,7 +147,9 @@ keeps no per-client state. Integers are little-endian.
 | 5 `REMOVE` | path of a file or an empty directory | Empty |
 | 6 `DISKS` | `u32` start index | The disk driver's `DESCRIBE` reply, unchanged (`block-protocol.rs`): the disk and its partitions from the start index, for `lsblk`. Not on `tfs-settings` |
 | 7 `RENAME` | `u16` from length, from path, to path | Empty. One transaction: an existing file at the target is replaced atomically (write a temporary file, then rename it over the real one); an existing directory only by a directory, and only if it is empty |
-| 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal, 10 no disk, 11 the disk driver did not answer, 12 permission denied (settings directories), 13 a directory cannot move into itself |
+| 8 `UNLOCK` | `u8` kind (1 recovery key, 2 password), then the 32-byte key or the password (at most 1024 bytes) | Empty: the pool is mounted. Only on `tfs-unlock` |
+| 9 `POOL_STATE` | Empty | `u8` state (0 RAM, 1 locked, 2 open, 3 open and encrypted), `u32` Argon2id budget in KiB. Only on `tfs-unlock` |
+| 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal, 10 no disk, 11 the disk driver did not answer, 12 permission denied (settings directories), 13 a directory cannot move into itself, 14 the pool is encrypted and locked, 15 wrong password or recovery key, 16 the password needs more memory than this computer may spend, 17 not locked |
 
 A request that carries capabilities is malformed. Each changing request is one TFS transaction:
 committed on success; on any error the server drops the change in memory, and mounts the device

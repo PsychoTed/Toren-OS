@@ -28,8 +28,29 @@ pub const DISKS: u32 = 6;
 /// real one); an existing directory at `to` only if both are directories and it is empty.
 /// Reply: empty.
 pub const RENAME: u32 = 7;
+/// Only on the `tfs-unlock` endpoint: `u8 kind` ([`SECRET_RECOVERY`] with the 32-byte key, or
+/// [`SECRET_PASSWORD`] with the password's bytes), then the secret. Mounts the encrypted pool
+/// the server found locked. Reply: empty. `ERR_WRONG_SECRET`, `ERR_UNLOCK_COST`, or
+/// `ERR_NOT_LOCKED` when there is nothing to unlock.
+pub const UNLOCK: u32 = 8;
+/// Only on the `tfs-unlock` endpoint: empty. Reply: `u8` pool state (`STATE_*`), `u32` the
+/// Argon2id memory budget in KiB (0: a password slot cannot be opened on this computer).
+pub const POOL_STATE: u32 = 9;
 /// Reply only: `u32` error code (`ERR_*`).
 pub const FAILURE: u32 = 0xffff_ffff;
+
+/// `UNLOCK` secret kinds.
+pub const SECRET_RECOVERY: u8 = 1;
+pub const SECRET_PASSWORD: u8 = 2;
+/// The longest password `UNLOCK` takes, in bytes.
+pub const MAX_PASSWORD: usize = 1024;
+
+/// `POOL_STATE` values. Locked: an encrypted pool waits for `UNLOCK`; every file request fails
+/// with `ERR_LOCKED` until then.
+pub const STATE_RAM: u8 = 0;
+pub const STATE_LOCKED: u8 = 1;
+pub const STATE_OPEN: u8 = 2;
+pub const STATE_OPEN_ENCRYPTED: u8 = 3;
 
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIR: u8 = 2;
@@ -53,6 +74,14 @@ pub const ERR_DISK: u32 = 11;
 pub const ERR_DENIED: u32 = 12;
 /// A directory cannot be moved into itself (`RENAME`).
 pub const ERR_INVALID_RENAME: u32 = 13;
+/// The pool is encrypted and not unlocked yet.
+pub const ERR_LOCKED: u32 = 14;
+/// `UNLOCK`: no key slot opened with the secret.
+pub const ERR_WRONG_SECRET: u32 = 15;
+/// `UNLOCK`: the password slots need more Argon2id memory than this computer may spend.
+pub const ERR_UNLOCK_COST: u32 = 16;
+/// `UNLOCK`: the pool is not locked.
+pub const ERR_NOT_LOCKED: u32 = 17;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -69,6 +98,12 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_DISK => "the disk driver did not answer",
         ERR_DENIED => "permission denied",
         ERR_INVALID_RENAME => "cannot move a directory into itself",
+        ERR_LOCKED => "the disk is encrypted and locked",
+        ERR_WRONG_SECRET => "wrong password or recovery key",
+        ERR_UNLOCK_COST => {
+            "this computer has too little memory for the password; use the recovery key"
+        }
+        ERR_NOT_LOCKED => "not locked",
         _ => "internal error",
     }
 }

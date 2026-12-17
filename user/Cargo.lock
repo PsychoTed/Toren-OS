@@ -532,6 +532,7 @@ dependencies = [
  "libtoren",
  "linked_list_allocator",
  "tfs",
+ "zeroize",
 ]
 
 [[package]]

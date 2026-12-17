@@ -459,7 +459,7 @@ fn mem_map(addr: u64, len: u64, flags: u64) -> (u64, u64) {
     // (DOS-031): samtidiga anrop kan inte tillsammans gå över gränsen, och
     // ett misslyckat anrop tar bara bort sina egna sidor.
     use crate::mm::addrspace::MapNewError;
-    match p.space().map_new(addr, pages, fl, crate::process::MAX_PAGES_PER_PROCESS) {
+    match p.space().map_new(addr, pages, fl, p.page_limit()) {
         Ok(()) => (OK, pages),
         // Också när en mellanliggande sidtabell inte kan skapas (DOS-034).
         Err(MapNewError::Quota | MapNewError::NoMemory | MapNewError::Map(crate::mm::MapError::OutOfMemory)) => (NO_MEMORY, 0),
@@ -476,7 +476,7 @@ fn mem_create(pages: u64) -> (u64, u64) {
     use crate::mm::memobj::{CreateError, MemObject};
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let (used, charge) = p.space().object_charge();
-    let obj = match MemObject::create(pages, charge, used, crate::process::MAX_PAGES_PER_PROCESS) {
+    let obj = match MemObject::create(pages, charge, used, p.page_limit()) {
         Ok(o) => o,
         Err(CreateError::BadSize) => return (INVALID_ARGUMENT, 0),
         Err(CreateError::Quota | CreateError::NoMemory) => return (NO_MEMORY, 0),
@@ -540,7 +540,7 @@ fn mem_map_object(handle: u64, addr: u64, flags: u64, notify: u64, bits: u64) ->
         }
         Err(e) => return (crate::ipc::cap_code(e), 0),
     };
-    match MemObject::map_through(&obj, node, p.space(), addr, writable, p.id, notify, crate::process::MAX_PAGES_PER_PROCESS) {
+    match MemObject::map_through(&obj, node, p.space(), addr, writable, p.id, notify, p.page_limit()) {
         Ok(n) => (OK, n),
         Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => (NO_MEMORY, 0),
         Err(MapThroughError::Revoked | MapThroughError::Map(MapObjectError::Revoked)) => (CAP_REVOKED, 0),
@@ -858,7 +858,7 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
     };
     match MemObject::map_through(
         &object, node, process.space(), addr, flags & MAP_WRITE != 0, process.id, None,
-        crate::process::MAX_PAGES_PER_PROCESS
+        process.page_limit()
     ) {
         Ok(pages) => {
             if let Some(bar) = &subpage {
@@ -902,7 +902,7 @@ fn pci_dma_alloc_map([handle, addr, len, reserved0, reserved1, reserved2]: [u64;
     let (device, staged) = pending.expect("PCI DMA mapping constructor staged a buffer");
     match MemObject::map_through(
         &object, node, process.space(), addr, true, process.id, None,
-        crate::process::MAX_PAGES_PER_PROCESS,
+        process.page_limit(),
     ) {
         Ok(_) => {}
         Err(MapThroughError::NoMemory | MapThroughError::Map(MapObjectError::NoMemory)) => return (NO_MEMORY, 0),

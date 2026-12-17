@@ -9,10 +9,14 @@ use crate::protocol::{
     ERR_IS_A_DIRECTORY, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY,
     ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, LIST, MKDIR, READ, REMOVE, RENAME, WRITE,
 };
+use alloc::boxed::Box;
 use alloc::vec;
+use tfs::crypto::Entropy;
 use tfs::dev::{BlockDevice, IoError, MemDevice};
 use tfs::format::LABEL_MAGIC;
-use tfs::fs::{Fs, FsError, ObjKind, SALT_SIZE, VolId};
+use tfs::fs::{Fs, FsError, ObjKind, SALT_SIZE, VolId, VolumeOptions};
+use tfs::keys::{Argon2Params, Keystore, Secret, UnlockLimits};
+use tfs::tree::TreeError;
 
 /// The RAM pool: 2048 blocks of 4 KiB (8 MiB). About 4 MiB of it holds file data; the rest is
 /// TFS's fixed areas and reserve (measured 2026-12-15: 4 MiB pools hold only about 1 MiB).
@@ -44,6 +48,87 @@ pub struct Service<D: BlockDevice = MemDevice> {
     /// `None` only if a remount failed: every request then fails.
     fs: Option<Fs<D>>,
     vol: VolId,
+    /// The pool is encrypted (key slots). Such a pool is never mounted again without a
+    /// secret, so a failed superblock write leaves the service failing closed (see
+    /// [`Service::finish`]).
+    sealed: bool,
+}
+
+/// The secrets of a new encrypted pool (docs/CRYPTO.md, "Key slots"). The recovery key is
+/// always there; a password slot is optional.
+#[allow(dead_code)] // made by the installer, which shares this file
+pub struct NewKeys<'a> {
+    /// The 256-bit recovery key (shown to the user as 24 words, `tfs::words`).
+    pub recovery: &'a [u8; 32],
+    /// A password and its Argon2id cost.
+    pub password: Option<(&'a [u8], Argon2Params)>,
+}
+
+/// Why [`Service::unlock`] failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnlockError {
+    /// No slot of the secret's kind opened with it.
+    WrongSecret,
+    /// Every password slot needs more Argon2id memory or passes than this computer may spend
+    /// (or the memory could not be had).
+    Cost,
+    /// Anything else: the pool is not encrypted, damaged, or the disk failed.
+    Mount,
+}
+
+/// An `UNLOCK` payload (`protocol::UNLOCK`): the secret, borrowed from the request.
+pub fn parse_unlock(payload: &[u8]) -> Result<Secret<'_>, Code> {
+    use crate::protocol::{MAX_PASSWORD, SECRET_PASSWORD, SECRET_RECOVERY};
+    match payload.split_first() {
+        Some((&SECRET_RECOVERY, key)) => Ok(Secret::Recovery(
+            <&[u8; 32]>::try_from(key).map_err(|_| ERR_MALFORMED)?,
+        )),
+        Some((&SECRET_PASSWORD, password)) if password.len() <= MAX_PASSWORD => {
+            Ok(Secret::Password(password))
+        }
+        _ => Err(ERR_MALFORMED),
+    }
+}
+
+/// The protocol error code for a failed unlock.
+pub fn unlock_code(e: UnlockError) -> Code {
+    match e {
+        UnlockError::WrongSecret => crate::protocol::ERR_WRONG_SECRET,
+        UnlockError::Cost => crate::protocol::ERR_UNLOCK_COST,
+        UnlockError::Mount => ERR_INTERNAL,
+    }
+}
+
+/// Whether the TFS pool on `dev` is encrypted (has key slots) and so needs
+/// [`Service::unlock`]. Reads the labels, the superblock ring and the key area's first blocks;
+/// writes nothing. A pool that cannot be read at all counts as not encrypted: [`Service::mount`]
+/// then refuses it.
+pub fn sealed<D: BlockDevice>(dev: &mut D) -> bool {
+    tfs::pool::Pool::open(dev).is_ok_and(|(mut pool, _)| pool.has_key_area().unwrap_or(false))
+}
+
+/// Argon2id cost for a new password slot, from the memory this computer may spend on it
+/// (`budget_kib`, see `tfs-server`'s `argon2-kib` argument): the default 1 GiB and 3 passes
+/// when that fits, else the largest power of two that does, never below the floor
+/// ([`Argon2Params::MIN`]). `None` when even the floor does not fit.
+#[allow(dead_code)] // the installer's
+pub fn password_params(budget_kib: u32) -> Option<Argon2Params> {
+    if budget_kib < Argon2Params::MIN.m_kib {
+        return None;
+    }
+    let fit = 1u32 << (31 - budget_kib.leading_zeros());
+    Some(Argon2Params {
+        m_kib: fit.min(Argon2Params::DEFAULT.m_kib),
+        ..Argon2Params::DEFAULT
+    })
+}
+
+/// The unlock budget for `budget_kib` of Argon2id memory: at most the default passes.
+pub fn unlock_limits(budget_kib: u32) -> UnlockLimits {
+    UnlockLimits {
+        max_memory_kib: budget_kib,
+        max_passes: Argon2Params::DEFAULT.t,
+    }
 }
 
 /// The first bytes of block 0 of a disk that its owner has given to Toren to format (a test or
@@ -222,6 +307,15 @@ impl<'a> Request<'a> {
     }
 }
 
+/// The pool and device UUIDs from the first and second half of `seed`.
+fn uuids(seed: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
+    let mut pool_uuid = [0; 16];
+    let mut device_uuid = [0; 16];
+    pool_uuid.copy_from_slice(&seed[..16]);
+    device_uuid.copy_from_slice(&seed[16..]);
+    (pool_uuid, device_uuid)
+}
+
 #[cfg(test)]
 impl Service<MemDevice> {
     /// A new RAM pool of `blocks` 4 KiB blocks (see [`Service::create`]).
@@ -235,32 +329,114 @@ impl<D: BlockDevice> Service<D> {
     /// the pool and volume UUIDs and the directory-hash salt. Callers check with [`classify`]
     /// that the device may be formatted.
     pub fn create(device: D, seed: [u8; 32], now_ns: u64) -> Result<Self, FsError> {
-        let mut pool_uuid = [0; 16];
-        let mut device_uuid = [0; 16];
-        pool_uuid.copy_from_slice(&seed[..16]);
-        device_uuid.copy_from_slice(&seed[16..]);
-        let mut volume_uuid = pool_uuid;
+        let (pool_uuid, device_uuid) = uuids(&seed);
+        let fs = Fs::create(device, pool_uuid, device_uuid, false)?;
+        Self::populate(fs, &seed, now_ns, false)
+    }
+
+    /// Format `device` as a new encrypted pool (format v0.13 key slots): a random master key
+    /// wrapped by the recovery key and, if given, a password; then the `home` volume and the
+    /// seed files, as [`create`](Self::create). `entropy` must be a hardware-seeded source:
+    /// it makes the master key and every block key.
+    #[allow(dead_code)] // the installer's
+    pub fn create_sealed(
+        device: D,
+        seed: [u8; 32],
+        keys: NewKeys<'_>,
+        mut entropy: Box<dyn Entropy + Send>,
+        now_ns: u64,
+    ) -> Result<Self, FsError> {
+        let (pool_uuid, device_uuid) = uuids(&seed);
+        let keys_err = |e| FsError::Tree(TreeError::Keys(e));
+        let mut keystore =
+            Keystore::create(pool_uuid, keys.recovery, &mut *entropy).map_err(keys_err)?;
+        if let Some((password, params)) = keys.password {
+            keystore
+                .add_slot(Secret::Password(password), Some(params), &mut *entropy)
+                .map_err(keys_err)?;
+        }
+        let fs = Fs::create_sealed(device, pool_uuid, device_uuid, false, keystore, entropy)?;
+        Self::populate(fs, &seed, now_ns, true)
+    }
+
+    fn populate(
+        mut fs: Fs<D>,
+        seed: &[u8; 32],
+        now_ns: u64,
+        sealed: bool,
+    ) -> Result<Self, FsError> {
+        let mut volume_uuid = uuids(seed).0;
         volume_uuid[15] ^= 1;
         // Derived from `seed` only (no fixed bytes): see `seed()` in main.rs for where it comes from.
         let salt: [u8; SALT_SIZE] =
             core::array::from_fn(|i| seed[i % seed.len()].rotate_left(i as u32 % 8) ^ i as u8);
-        let mut fs = Fs::create(device, pool_uuid, device_uuid, false)?;
         fs.set_time(now_ns);
-        let vol = fs.create_volume(VOLUME, volume_uuid, salt)?;
+        // The volume holds the user's files and the settings: marked as the system volume in
+        // a sealed pool, so it can never be switched to unencrypted. Unencrypted pools keep
+        // the record they always had.
+        let options = VolumeOptions {
+            system: sealed,
+            ..VolumeOptions::default()
+        };
+        let vol = fs.create_volume_with(VOLUME, volume_uuid, salt, options)?;
         fs.commit()?;
-        let mut service = Service { fs: Some(fs), vol };
+        let mut service = Service {
+            fs: Some(fs),
+            vol,
+            sealed,
+        };
         for (path, data) in SEED {
             service.write(path, 0, data).map_err(|_| FsError::Aborted)?;
         }
         Ok(service)
     }
 
-    /// Mount the pool on `device` and its `home` volume.
+    /// Mount the unencrypted pool on `device` and its `home` volume. An encrypted pool gives
+    /// `FsError::Tree(TreeError::Locked)` (check first with [`sealed`]): mount it with
+    /// [`unlock`](Self::unlock).
     pub fn mount(device: D, now_ns: u64) -> Result<Self, FsError> {
-        let (mut fs, _) = Fs::open(device, false)?;
+        let (fs, _) = Fs::open(device, false)?;
+        Self::serve(fs, now_ns, false)
+    }
+
+    /// Mount the encrypted pool on `device` with `secret`, spending at most `limits` on a
+    /// password slot. A wrong secret (or another key area error) gives `device` back for the
+    /// next attempt; later errors consume it.
+    pub fn unlock(
+        device: D,
+        secret: Secret<'_>,
+        limits: UnlockLimits,
+        entropy: Box<dyn Entropy + Send>,
+        now_ns: u64,
+    ) -> Result<Self, (UnlockError, Option<D>)> {
+        use tfs::keys::KeysError;
+        match Fs::try_unlock(device, false, secret, limits, entropy) {
+            Ok((fs, _)) => Self::serve(fs, now_ns, true).map_err(|_| (UnlockError::Mount, None)),
+            Err((FsError::Tree(TreeError::Keys(KeysError::WrongSecret)), device)) => {
+                Err((UnlockError::WrongSecret, device))
+            }
+            // Argon2id fails only when its memory cannot be had: also a cost problem.
+            Err((
+                FsError::Tree(TreeError::Keys(KeysError::UnlockCostExceeded | KeysError::Kdf)),
+                device,
+            )) => Err((UnlockError::Cost, device)),
+            Err((_, device)) => Err((UnlockError::Mount, device)),
+        }
+    }
+
+    fn serve(mut fs: Fs<D>, now_ns: u64, sealed: bool) -> Result<Self, FsError> {
         fs.set_time(now_ns);
         let vol = fs.volume_by_name(VOLUME)?.ok_or(FsError::NoSuchName)?;
-        Ok(Service { fs: Some(fs), vol })
+        Ok(Service {
+            fs: Some(fs),
+            vol,
+            sealed,
+        })
+    }
+
+    /// The pool is encrypted.
+    pub fn sealed(&self) -> bool {
+        self.sealed
     }
 
     /// Handle one request (`op`, `payload`) that came through an endpoint with `access` and
@@ -440,6 +616,11 @@ impl<D: BlockDevice> Service<D> {
 
     fn remount(&mut self) {
         let Some(fs) = self.fs.take() else { return };
+        // An encrypted pool needs its secret again, which the service never keeps: fail
+        // closed until the next boot unlocks it.
+        if self.sealed {
+            return;
+        }
         if let Ok((mut fs, _)) = Fs::open(fs.into_device(), false)
             && let Ok(Some(vol)) = fs.volume_by_name(VOLUME)
         {
@@ -464,6 +645,147 @@ mod tests {
 
     fn service() -> Service {
         Service::new(1024, [7; 32], 1).unwrap()
+    }
+
+    /// A deterministic source for the tests (the server uses the kernel's generator).
+    struct TestRng(u64);
+    impl Entropy for TestRng {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), tfs::crypto::EntropyError> {
+            for b in buf {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (self.0 >> 33) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    fn rng(seed: u64) -> Box<dyn Entropy + Send> {
+        Box::new(TestRng(seed))
+    }
+
+    const RECOVERY: [u8; 32] = [0x5a; 32];
+    const PASSWORD: &[u8] = b"correct horse battery staple";
+
+    fn sealed_disk() -> MemDevice {
+        let mut d = MemDevice::new(2048);
+        let keys = NewKeys {
+            recovery: &RECOVERY,
+            password: Some((PASSWORD, Argon2Params::MIN)),
+        };
+        let mut s = Service::create_sealed(&mut d, [9; 32], keys, rng(1), 1).unwrap();
+        assert!(s.sealed());
+        assert_eq!(write(&mut s, 0, b"/secret.txt", b"hidden words").0, WRITE);
+        drop(s);
+        d
+    }
+
+    #[test]
+    fn sealed_pool_mounts_only_with_a_secret() {
+        let mut d = sealed_disk();
+        assert!(sealed(&mut d));
+        // Without a secret: locked, not damaged, and nothing was written.
+        let err = Service::mount(&mut d, 2).err().unwrap();
+        assert!(matches!(err, FsError::Tree(TreeError::Locked)), "{err:?}");
+        // The plaintext is nowhere on the device.
+        let mut block = vec![0u8; tfs::format::BLOCK_SIZE];
+        for b in 0..d.block_count() {
+            d.read(b, &mut block).unwrap();
+            assert!(
+                !block.windows(12).any(|w| w == b"hidden words"),
+                "plaintext in block {b}"
+            );
+            assert!(
+                !block.windows(10).any(|w| w == b"secret.txt"),
+                "name in block {b}"
+            );
+        }
+        let limits = unlock_limits(Argon2Params::MIN.m_kib);
+        let wrong = Service::unlock(&mut d, Secret::Password(b"wrong"), limits, rng(2), 2);
+        assert_eq!(wrong.err().map(|e| e.0), Some(UnlockError::WrongSecret));
+        let wrong = Service::unlock(&mut d, Secret::Recovery(&[0x5b; 32]), limits, rng(2), 2);
+        assert_eq!(wrong.err().map(|e| e.0), Some(UnlockError::WrongSecret));
+        for secret in [Secret::Password(PASSWORD), Secret::Recovery(&RECOVERY)] {
+            let mut s = Service::unlock(&mut d, secret, limits, rng(3), 3).unwrap();
+            assert!(s.sealed());
+            let (op, r) = call(&mut s, READ, &with_u64(0, b"/secret.txt"));
+            assert_eq!((op, &r[8..]), (READ, &b"hidden words"[..]));
+            assert_eq!(call(&mut s, READ, &with_u64(0, b"/readme.txt")).0, READ);
+        }
+    }
+
+    #[test]
+    fn password_slot_above_the_budget_is_not_run() {
+        let mut d = sealed_disk();
+        // Half the slot's memory: the slot is skipped (no Argon2 run), the recovery key works.
+        let small = unlock_limits(Argon2Params::MIN.m_kib / 2);
+        let r = Service::unlock(&mut d, Secret::Password(PASSWORD), small, rng(4), 4);
+        assert_eq!(r.err().map(|e| e.0), Some(UnlockError::Cost));
+        assert!(Service::unlock(&mut d, Secret::Recovery(&RECOVERY), small, rng(4), 4).is_ok());
+    }
+
+    #[test]
+    fn sealed_pool_without_password_has_only_the_recovery_slot() {
+        let mut d = MemDevice::new(2048);
+        let keys = NewKeys {
+            recovery: &RECOVERY,
+            password: None,
+        };
+        drop(Service::create_sealed(&mut d, [3; 32], keys, rng(5), 1).unwrap());
+        let limits = unlock_limits(Argon2Params::DEFAULT.m_kib);
+        let r = Service::unlock(&mut d, Secret::Password(b""), limits, rng(6), 2);
+        assert_eq!(r.err().map(|e| e.0), Some(UnlockError::WrongSecret));
+        assert!(Service::unlock(&mut d, Secret::Recovery(&RECOVERY), limits, rng(6), 2).is_ok());
+    }
+
+    #[test]
+    fn unencrypted_pool_is_not_unlocked() {
+        let mut d = MemDevice::new(1024);
+        drop(Service::create(&mut d, [4; 32], 1).unwrap());
+        let limits = unlock_limits(Argon2Params::MIN.m_kib);
+        let r = Service::unlock(&mut d, Secret::Recovery(&RECOVERY), limits, rng(7), 2);
+        assert_eq!(r.err().map(|e| e.0), Some(UnlockError::Mount));
+        assert!(!Service::mount(&mut d, 2).unwrap().sealed());
+        assert!(!sealed(&mut d));
+        assert!(!sealed(&mut MemDevice::new(1024)));
+    }
+
+    #[test]
+    fn unlock_payloads_are_checked() {
+        use crate::protocol::{MAX_PASSWORD, SECRET_PASSWORD, SECRET_RECOVERY};
+        let mut recovery = vec![SECRET_RECOVERY];
+        recovery.extend_from_slice(&RECOVERY);
+        assert!(matches!(parse_unlock(&recovery), Ok(Secret::Recovery(k)) if *k == RECOVERY));
+        recovery.push(0);
+        assert_eq!(parse_unlock(&recovery).err(), Some(ERR_MALFORMED));
+        assert_eq!(parse_unlock(&recovery[..32]).err(), Some(ERR_MALFORMED));
+        let mut password = vec![SECRET_PASSWORD];
+        password.extend_from_slice(PASSWORD);
+        assert!(matches!(parse_unlock(&password), Ok(Secret::Password(p)) if p == PASSWORD));
+        assert!(matches!(
+            parse_unlock(&[SECRET_PASSWORD]),
+            Ok(Secret::Password(b""))
+        ));
+        let mut long = vec![b'x'; MAX_PASSWORD + 2];
+        long[0] = SECRET_PASSWORD;
+        assert_eq!(parse_unlock(&long).err(), Some(ERR_MALFORMED));
+        assert!(parse_unlock(&long[..MAX_PASSWORD + 1]).is_ok());
+        assert_eq!(parse_unlock(&[]).err(), Some(ERR_MALFORMED));
+        assert_eq!(parse_unlock(&[3, 1, 2]).err(), Some(ERR_MALFORMED));
+    }
+
+    #[test]
+    fn password_params_fit_the_budget() {
+        let mib = 1024;
+        assert_eq!(password_params(63 * mib), None);
+        assert_eq!(password_params(64 * mib), Some(Argon2Params::MIN));
+        let p = password_params(200 * mib).unwrap();
+        assert_eq!((p.m_kib, p.t, p.p), (128 * mib, 3, 4));
+        assert_eq!(password_params(1024 * mib), Some(Argon2Params::DEFAULT));
+        assert_eq!(password_params(u32::MAX), Some(Argon2Params::DEFAULT));
+        assert_eq!(unlock_limits(300 * mib).max_memory_kib, 300 * mib);
     }
 
     fn call<D: BlockDevice>(s: &mut Service<D>, op: u32, payload: &[u8]) -> (u32, Vec<u8>) {

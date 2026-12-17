@@ -22,3 +22,10 @@ resolver = "3"
 [profile.release]
 overflow-checks = true
 panic = "abort"
+
+# Argon2id at the floor (64 MiB) takes seconds unoptimized: the sealed-pool tests in
+# tfs-server run it several times.
+[profile.test.package.argon2]
+opt-level = 3
+[profile.test.package.blake2]
+opt-level = 3

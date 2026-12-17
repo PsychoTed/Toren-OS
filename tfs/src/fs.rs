@@ -743,6 +743,22 @@ impl<D: BlockDevice> Fs<D> {
         Self::mount(tree, report)
     }
 
+    /// Like [`open_sealed_with_limits`](Self::open_sealed_with_limits), but a key area error
+    /// such as a wrong secret gives the device back for another attempt (see
+    /// [`Tree::try_unlock`]).
+    #[allow(clippy::type_complexity)]
+    pub fn try_unlock(
+        dev: D,
+        trim: bool,
+        secret: Secret<'_>,
+        limits: UnlockLimits,
+        entropy: Box<dyn Entropy + Send>,
+    ) -> Result<(Self, TreeOpenReport), (FsError, Option<D>)> {
+        let (tree, report) = Tree::try_unlock(dev, trim, secret, limits, entropy)
+            .map_err(|(e, dev)| (FsError::Tree(e), dev))?;
+        Self::mount(tree, report).map_err(|e| (e, None))
+    }
+
     fn mount(mut tree: Tree<D>, report: TreeOpenReport) -> Result<(Self, TreeOpenReport), FsError> {
         let raw = tree.get(POOL_META_KEY)?.ok_or(FsError::InvalidMeta)?;
         let next_vol = decode_pool_meta(&raw).ok_or(FsError::InvalidMeta)?;

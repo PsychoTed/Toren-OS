@@ -136,6 +136,10 @@ pub struct Process {
     /// Set when a user-space parent created the process (`process_spawn`,
     /// ADR-0030): told when the process has fully ended.
     child: crate::sync::Mutex<Option<crate::mm::tryarc::TryArc<crate::programs::spawn::ChildRecord>>>,
+    /// Most pages the process may hold (code, stacks, `mem_map`, memory
+    /// objects): [`MAX_PAGES_PER_PROCESS`] unless the kernel raised it for a
+    /// program it starts ([`Process::raise_page_limit`]).
+    page_limit: AtomicU64,
 }
 
 /// The CPU exception that ended a process: instruction pointer and, for a
@@ -154,6 +158,19 @@ pub const MAX_PAGES_PER_PROCESS: u64 = 16 * 1024;
 pub const MAX_MAP_PAGES: u64 = 4096;
 
 impl Process {
+    /// Most pages the process may hold (see the field).
+    pub fn page_limit(&self) -> u64 {
+        self.page_limit.load(Ordering::Relaxed)
+    }
+
+    /// Let the process hold up to `pages` pages. Only ever raises the limit,
+    /// and only the kernel calls it, for programs it starts itself (today:
+    /// `tfs-server`'s Argon2id memory, crate::fs). Never reachable from user
+    /// space.
+    pub fn raise_page_limit(&self, pages: u64) {
+        self.page_limit.fetch_max(pages, Ordering::Relaxed);
+    }
+
     /// The personality the process was created with (never changes).
     pub fn personality(&self) -> Personality {
         self.personality
@@ -497,7 +514,7 @@ pub fn spawn_filled(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None) });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(MAX_PAGES_PER_PROCESS) });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

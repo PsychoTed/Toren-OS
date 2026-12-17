@@ -560,3 +560,75 @@ fn crash_after_volume_key_area_before_superblock() {
     .unwrap();
     assert_eq!(complete.volumes().unwrap().len(), 2);
 }
+
+/// `try_unlock` gives the device back after a wrong secret, unchanged, so a disk behind a
+/// one-client driver can be tried again; the right secret then mounts it.
+#[test]
+fn try_unlock_returns_the_device_after_a_wrong_secret() {
+    let mut fs = sealed_fs(31);
+    let home = fs.create_volume(b"home", [2; 16], [2; 32]).unwrap();
+    put(&mut fs, home, b"diary", &marked(b'T'));
+    fs.commit().unwrap();
+    let image = fs.into_device().into_image();
+    let limits = UnlockLimits::default();
+    let mut dev = MemDevice::from_image(image.clone()).unwrap();
+    for wrong in [Secret::Recovery(&[0x54; 32]), Secret::KeyFile(&RECOVERY)] {
+        let Err((e, back)) = Fs::try_unlock(dev, false, wrong, limits, TestRng::new(32).boxed())
+        else {
+            panic!("a wrong secret mounted the pool");
+        };
+        assert_eq!(e, FsError::Tree(TreeError::Keys(KeysError::WrongSecret)));
+        dev = back.expect("the device comes back after a key area error");
+        assert!(
+            dev.image() == &image[..],
+            "a failed unlock wrote to the device"
+        );
+    }
+    let (mut fs, _) = Fs::try_unlock(
+        dev,
+        false,
+        Secret::Recovery(&RECOVERY),
+        limits,
+        TestRng::new(33).boxed(),
+    )
+    .unwrap();
+    let home = fs.volume_by_name(b"home").unwrap().unwrap();
+    assert_eq!(get(&mut fs, home, b"diary"), marked(b'T'));
+    // `Pool::has_key_area` tells the two kinds apart without consuming the device.
+    let mut dev = MemDevice::from_image(image.clone()).unwrap();
+    assert!(
+        tfs::pool::Pool::open(&mut dev)
+            .unwrap()
+            .0
+            .has_key_area()
+            .unwrap()
+    );
+    assert!(dev.image() == &image[..]);
+    let mut plain = Fs::create(MemDevice::new(BLOCKS), POOL, DEV, false)
+        .unwrap()
+        .into_device();
+    assert!(
+        !tfs::pool::Pool::open(&mut plain)
+            .unwrap()
+            .0
+            .has_key_area()
+            .unwrap()
+    );
+    // An unencrypted pool has no key area: a key area error, so the device comes back (the
+    // caller then mounts it with `Fs::open`).
+    let plain = Fs::create(MemDevice::new(BLOCKS), POOL, DEV, false).unwrap();
+    let r = Fs::try_unlock(
+        plain.into_device(),
+        false,
+        Secret::Recovery(&RECOVERY),
+        limits,
+        TestRng::new(34).boxed(),
+    );
+    assert!(matches!(
+        r,
+        Err((
+            FsError::Tree(TreeError::Keys(KeysError::NoKeyArea)),
+            Some(_)
+        ))
+    ));
+}
