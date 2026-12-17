@@ -157,6 +157,16 @@ pub fn random_u64() -> u64 {
     cpu::random_u64()
 }
 
+/// Hardware seed words for `crate::entropy` (RDSEED, else RDRAND); count filled.
+pub fn hw_seed(out: &mut [u64]) -> usize {
+    cpu::hw_seed(out)
+}
+
+/// The cycle counter (TSC), for timing jitter in `crate::entropy`.
+pub fn cycle_counter() -> u64 {
+    cpu::rdtsc()
+}
+
 pub fn read_fault_address() -> u64 {
     idt::read_cr2()
 }

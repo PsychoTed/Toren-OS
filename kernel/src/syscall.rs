@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 24;
+pub const ABI_MINOR: u64 = 25;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -66,6 +66,7 @@ pub const SYS_INPUT_PUSH: u64 = 32;
 pub const SYS_POINTER_PUSH: u64 = 33;
 pub const SYS_WALL_CLOCK_GET: u64 = 34;
 pub const SYS_POWER: u64 = 35;
+pub const SYS_RANDOM_FILL: u64 = 36;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -141,6 +142,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_INPUT_PUSH => input_push(args[0], args[1], args[2]),
         SYS_POINTER_PUSH => pointer_push(args),
         SYS_POWER => power(args),
+        SYS_RANDOM_FILL => random_fill(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -673,6 +675,33 @@ fn power(args: [u64; 6]) -> (u64, u64) {
     match crate::power::request(action) {
         Ok(()) => (OK, 0),
         Err(()) => (NO_MEMORY, 0),
+    }
+}
+
+/// Largest `random_fill` request, as `getentropy` allows.
+pub const RANDOM_FILL_MAX: u64 = 256;
+
+/// `random_fill(buf, len)`: `len` (1 to 256) random bytes from the kernel's
+/// generator (`crate::entropy`) into `buf`. Value: 1 if a hardware seed
+/// source seeded it, 0 if only timing jitter did (no key material then).
+/// Needs no capability, like `clock_get`.
+fn random_fill(args: [u64; 6]) -> (u64, u64) {
+    let (buf, len) = (args[0], args[1]);
+    if len == 0 || len > RANDOM_FILL_MAX || !user_buffer(buf, len) || args[2..].iter().any(|&a| a != 0) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let mut bytes = [0u8; RANDOM_FILL_MAX as usize];
+    let out = &mut bytes[..len as usize];
+    let quality = crate::entropy::fill(out);
+    let copied = p.space().copy_to_user(buf, out);
+    for b in bytes.iter_mut() {
+        // SAFETY: a valid, exclusive reference; volatile so the wipe is kept.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    match copied {
+        Ok(()) => (OK, quality as u64),
+        Err(_) => (INVALID_ARGUMENT, 0),
     }
 }
 

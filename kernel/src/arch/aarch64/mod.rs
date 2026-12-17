@@ -193,6 +193,18 @@ pub fn random_u64() -> u64 {
     0
 }
 
+/// No hardware seed source yet (RNDR is not on the Pi 5's Cortex-A76; its RNG comes later).
+pub fn hw_seed(_out: &mut [u64]) -> usize {
+    0
+}
+
+/// The generic timer's virtual count, for timing jitter in `crate::entropy`.
+pub fn cycle_counter() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
 pub fn read_fault_address() -> u64 {
     0
 }

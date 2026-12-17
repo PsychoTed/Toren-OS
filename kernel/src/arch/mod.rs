@@ -26,6 +26,7 @@
 //! - `context::{switch, init_stack, enable_interrupts}`  (trådar)
 //! - `switch_stack(top, f)`     byt till kärnans egen stack
 //! - `random_u64()`, `read_fault_address()`, `security()`
+//! - `hw_seed(&mut [u64]) -> usize`, `cycle_counter() -> u64`  (for `crate::entropy`)
 //! - `paging::{init, map, unmap, translate, page_rights, audit, stats}`
 
 #[cfg(target_arch = "x86_64")]

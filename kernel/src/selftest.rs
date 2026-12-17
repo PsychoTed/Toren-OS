@@ -77,6 +77,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "thread_exit_race", name: Msg::TestThreadExitRace, run: crate::usertest::test_thread_exit_race },
     Test { id: "caps", name: Msg::TestCaps, run: crate::cap::test_caps },
     Test { id: "power_cap", name: Msg::TestPowerCap, run: crate::power::test_power_cap },
+    Test { id: "entropy", name: Msg::TestEntropy, run: crate::entropy::test_entropy },
     Test { id: "caps_smp", name: Msg::TestCapsSmp, run: crate::cap::test_caps_smp },
     Test { id: "cap_list", name: Msg::TestCapList, run: crate::cap::test_cap_list },
     Test { id: "user_caps", name: Msg::TestUserCaps, run: crate::usertest::test_user_caps },

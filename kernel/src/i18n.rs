@@ -383,6 +383,7 @@ messages! {
     TestPciMcfg { en: "PCI MCFG", sv: "PCI MCFG" }
     TestTimer { en: "Timer: interrupts arrive", sv: "Timer: avbrott kommer" }
     TestPowerCap { en: "Power: only the power capability may turn off", sv: "Ström: bara strömrättigheten får stänga av" }
+    TestEntropy { en: "Entropy: BLAKE2s and ChaCha20 vectors, fresh output", sv: "Entropi: BLAKE2s- och ChaCha20-vektorer, ny utdata" }
     TestAcpiPower { en: "ACPI: power-off and reset registers", sv: "ACPI: register för avstängning och omstart" }
     TestReclaim { en: "Bootloader memory reclaimed, copies kept", sv: "Bootladdarens minne återtaget, kopior sparade" }
     TestEvents { en: "Events: logged with stable IDs and fields", sv: "Händelser: loggas med stabila ID:n och fält" }

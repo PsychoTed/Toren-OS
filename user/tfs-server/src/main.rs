@@ -45,7 +45,8 @@ mod target {
     use crate::protocol::{self, ERR_MALFORMED, FAILURE};
     use crate::service::{DiskKind, POOL_BLOCKS, Service, classify};
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, clock_get, debug_write, exit,
+        Deadline, Endpoint, Error, Handle, Message, RandomQuality, clock_get, debug_write, exit,
+        random_fill,
         startup::Startup,
         wire::{HEADER_SIZE, MAX_MESSAGE},
     };
@@ -216,7 +217,8 @@ mod target {
                 } else {
                     "tfs-server: the disk is marked as a Toren scratch disk: formatting it as a new TFS pool\n"
                 });
-                match Service::create(Device::Disk(disk), seed(), now) {
+                let seed = seed()?;
+                match Service::create(Device::Disk(disk), seed, now) {
                     Ok(service) => {
                         say("tfs-server: TFS volume 'home' created on disk\n");
                         Some(service)
@@ -248,41 +250,32 @@ mod target {
         }
         Service::create(
             Device::Ram(MemDevice::new(POOL_BLOCKS)),
-            seed(),
+            seed()?,
             clock_get().unwrap_or(0),
         )
         .ok()
     }
 
-    /// The pool and volume UUIDs and the directory-hash salt. RDRAND where the CPU has it,
-    /// mixed with the clock; not yet the kernel key source a sealed pool will need (TODO(TFS-026), #284).
-    fn seed() -> [u8; 32] {
-        let mut x = clock_get().unwrap_or(0) ^ unsafe { core::arch::x86_64::_rdtsc() };
+    /// The pool and volume UUIDs and the directory-hash salt, from the kernel's random
+    /// generator (ABI 0.25, TFS-026). A generator seeded by jitter alone is accepted here, with
+    /// a warning: none of these values is key material. Sealed pools will need `Hardware`.
+    fn seed() -> Option<[u8; 32]> {
         let mut out = [0; 32];
-        for chunk in out.chunks_mut(8) {
-            // splitmix64
-            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = x;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            chunk.copy_from_slice(&(z ^ (z >> 31) ^ rdrand()).to_le_bytes());
-        }
-        out
-    }
-
-    /// One RDRAND value, or 0 without RDRAND or when it fails 10 times.
-    fn rdrand() -> u64 {
-        if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
-            return 0;
-        }
-        let mut value = 0;
-        for _ in 0..10 {
-            // SAFETY: the CPU has RDRAND (checked above).
-            if unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } == 1 {
-                return value;
+        match random_fill(&mut out) {
+            Ok(RandomQuality::Hardware) => Some(out),
+            Ok(RandomQuality::JitterOnly) => {
+                let _ = debug_write(
+                    "tfs-server: WARNING no hardware random source: pool IDs and salt from timing jitter only\n",
+                );
+                Some(out)
+            }
+            Err(_) => {
+                let _ = debug_write(
+                    "tfs-server: WARNING the kernel gave no random bytes: not creating a pool\n",
+                );
+                None
             }
         }
-        0
     }
 
     /// `DISKS`: the driver's `DESCRIBE` reply for `lsblk`.

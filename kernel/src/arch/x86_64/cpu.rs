@@ -431,6 +431,43 @@ pub fn rdtsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+pub fn has_rdseed() -> bool {
+    max_leaf() >= 7 && cpuid(7, 0)[1] & (1 << 18) != 0
+}
+
+/// Fills `out` from RDSEED (the CPU's conditioned seed source), or from RDRAND on a CPU
+/// without RDSEED. Returns how many words were filled from the start of `out`: fewer if the
+/// source kept failing (it may run dry under load), 0 without either instruction.
+pub fn hw_seed(out: &mut [u64]) -> usize {
+    let seed = has_rdseed();
+    if !seed && !has_rdrand() {
+        return 0;
+    }
+    for (n, slot) in out.iter_mut().enumerate() {
+        let mut got = None;
+        // Intel suggests retrying RDSEED with a pause; RDRAND rarely needs more than one try.
+        for _ in 0..128 {
+            let v: u64;
+            let ok: u8;
+            if seed {
+                unsafe { asm!("rdseed {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+            } else {
+                unsafe { asm!("rdrand {}", "setc {}", out(reg) v, out(reg_byte) ok, options(nomem, nostack)) };
+            }
+            if ok != 0 {
+                got = Some(v);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        match got {
+            Some(v) => *slot = v,
+            None => return n,
+        }
+    }
+    out.len()
+}
+
 pub fn random_u64() -> u64 {
     if has_rdrand() {
         for _ in 0..32 {
