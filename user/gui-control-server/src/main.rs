@@ -29,6 +29,9 @@ mod rect;
 mod launcher;
 
 #[cfg(any(target_os = "none", test))]
+mod window_switch;
+
+#[cfg(any(target_os = "none", test))]
 mod power_view;
 
 #[cfg(target_os = "none")]
@@ -189,6 +192,7 @@ mod target {
                 pending_titles: [None; 8],
                 title_after: [0; 8],
                 menu: launcher.map(|_| Menu::new(power.is_some())),
+                focus_next_launch: false,
             })
         } else {
             None
@@ -329,6 +333,7 @@ mod target {
         let storage = &raw mut RECEIVE_STORAGE;
         let storage = unsafe { &mut *storage };
         let mut keyboard = Keyboard::default();
+        let mut window_switch = super::window_switch::WindowSwitch::default();
         let trusted = Cell::new(false);
         let mut trusted_power = TrustedPower::new(power);
         let displays = service.1.displays;
@@ -425,6 +430,27 @@ mod target {
                     let on_input = |event| {
                         match event {
                             Update::KeyChanged(key) => {
+                                if let Some(managed) = pixels.managed.as_mut() {
+                                    let (consumed, cycle) = window_switch.key(key);
+                                    let old = managed.layout.focus();
+                                    if cycle {
+                                        managed.focus_next_launch = false;
+                                        managed.layout.switch_window();
+                                        pointer_changed = true;
+                                    }
+                                    let new = managed.layout.focus();
+                                    selected = new.unwrap_or(usize::MAX);
+                                    if cycle && old != new {
+                                        for slot in [old, new].into_iter().flatten() {
+                                            if let Some(connection) = &mut slots[slot] {
+                                                connection.client.clear_keys();
+                                            }
+                                        }
+                                    }
+                                    if consumed {
+                                        return Ok(());
+                                    }
+                                }
                                 if let Some(menu) =
                                     pixels.managed.as_mut().and_then(|m| m.menu.as_mut())
                                 {
@@ -460,6 +486,9 @@ mod target {
                             }
                             Update::PointerButton { pressed } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
+                                    if pressed {
+                                        managed.focus_next_launch = false;
+                                    }
                                     if let Some(menu) = managed.menu.as_mut() {
                                         let (handled, app) = menu.pointer(
                                             managed.layout.cursor(),
@@ -545,12 +574,17 @@ mod target {
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
                         }
-                        if let (Some(worker), Some(MenuAction::Launch(index)), true) =
+                        if let (Some(worker), Some(MenuAction::Launch { index, keyboard }), true) =
                             (worker.as_mut(), menu_action, slots[0].is_none())
                         {
                             // A pending launch already represents the same action.
                             match worker.submit(index) {
-                                Ok(()) | Err(Error::WouldBlock) => {}
+                                Ok(()) => {
+                                    if let Some(managed) = pixels.managed.as_mut() {
+                                        managed.focus_next_launch = keyboard;
+                                    }
+                                }
+                                Err(Error::WouldBlock) => {}
                                 Err(error) => return Err(error.into()),
                             }
                         }
@@ -580,6 +614,9 @@ mod target {
                             slots[0] = Some(connection);
                             bits |= 1;
                         } else {
+                            if let Some(managed) = pixels.managed.as_mut() {
+                                managed.focus_next_launch = false;
+                            }
                             let _ = debug_write("gui-launcher: app start unavailable\n");
                         }
                     }
@@ -988,6 +1025,7 @@ mod target {
         pending_titles: [Option<Title>; 8],
         title_after: [u64; 8],
         menu: Option<Menu>,
+        focus_next_launch: bool,
     }
 
     impl Managed {
@@ -1213,6 +1251,9 @@ mod target {
                 let panel_y = managed.layout.panel_y();
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
+                    if slot == 0 {
+                        managed.focus_next_launch = false;
+                    }
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
@@ -1338,6 +1379,10 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
+                let focus = core::mem::take(&mut managed.focus_next_launch);
+                if focus {
+                    managed.layout.focus_window(slot);
+                }
                 // Only the launcher terminal in slot 0 can have a pending resize.
                 let old = if slot == 0 {
                     managed.layout.commit_resize(Point(area.width, area.height))
@@ -1357,7 +1402,7 @@ mod target {
                     // Commit the new origin and pixels in one damaged region.
                     self.repaint_managed(Rect(left, top, right - left, bottom - top))?;
                 } else {
-                    if new {
+                    if new || focus {
                         self.repaint_title(slot)?;
                     }
                     self.repaint_managed(Rect(x, y + TITLE, area.width, area.height))?;

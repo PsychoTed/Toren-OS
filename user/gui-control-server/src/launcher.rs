@@ -26,7 +26,7 @@ enum Target {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
-    Launch(u32),
+    Launch { index: u32, keyboard: bool },
     Power(PowerAction),
 }
 
@@ -62,8 +62,8 @@ impl Menu {
 
     pub fn labels(&self) -> &[&'static str] {
         match self.confirm {
-            Some(PowerAction::PowerOff) => &["Power off?", "Confirm", "Cancel"],
-            Some(PowerAction::Restart) => &["Restart?", "Confirm", "Cancel"],
+            Some(PowerAction::PowerOff) => &["Power off?", "Cancel", "Confirm"],
+            Some(PowerAction::Restart) => &["Restart?", "Cancel", "Confirm"],
             None if self.power => &["Power off (P)", "Restart (R)", APPS[0].0],
             None => &[APPS[0].0],
         }
@@ -75,20 +75,23 @@ impl Menu {
         self.pressed = None;
     }
 
-    fn choose(&mut self, row: usize) -> Option<MenuAction> {
+    fn choose(&mut self, row: usize, keyboard: bool) -> Option<MenuAction> {
         if let Some(action) = self.confirm {
             if row == 0 {
                 return None;
             }
             self.close();
-            return (row == 1).then_some(MenuAction::Power(action));
+            return (row == 2).then_some(MenuAction::Power(action));
         }
         if self.power && row < 2 {
             self.confirm = Some([PowerAction::PowerOff, PowerAction::Restart][row]);
             return None;
         }
         self.close();
-        Some(MenuAction::Launch(APPS[0].1))
+        Some(MenuAction::Launch {
+            index: APPS[0].1,
+            keyboard,
+        })
     }
 
     pub fn key(&mut self, event: KeyEvent) -> (bool, Option<MenuAction>) {
@@ -148,10 +151,10 @@ impl Menu {
                 self.close();
                 None
             }
-            ENTER if self.confirm.is_some() => self.choose(1),
-            ENTER => self.choose(self.labels().len() - 1),
-            0x19 if self.power && self.confirm.is_none() => self.choose(0), // P
-            0x13 if self.power && self.confirm.is_none() => self.choose(1), // R
+            ENTER if self.confirm.is_some() => self.choose(2, true),
+            ENTER => self.choose(self.labels().len() - 1, true),
+            0x19 if self.power && self.confirm.is_none() => self.choose(0, true), // P
+            0x13 if self.power && self.confirm.is_none() => self.choose(1, true), // R
             _ => None,
         };
         (true, action)
@@ -185,7 +188,7 @@ impl Menu {
                 match target {
                     Target::Button if !self.visible => self.visible = true,
                     Target::Button | Target::Outside => self.close(),
-                    Target::Row(index) => return (true, self.choose(index)),
+                    Target::Row(index) => return (true, self.choose(index, false)),
                 }
             }
             return (true, None);
@@ -197,6 +200,32 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_on_either_power_action_cannot_confirm_it() {
+        let panel = 200;
+        for row in [0, 1] {
+            let mut menu = Menu::new(true);
+            menu.visible = true;
+            let Rect(x, y, _, _) = menu.menu_rect(panel);
+            let point = Point(x + 2, y + row * ROW_HEIGHT + 2);
+            for down in [true, false, true, false] {
+                assert_eq!(menu.pointer(point, panel, down), (true, None));
+            }
+        }
+        let mut menu = Menu::new(true);
+        menu.visible = true;
+        let Rect(x, y, _, _) = menu.menu_rect(panel);
+        let restart = Point(x + 2, y + ROW_HEIGHT + 2);
+        let confirm = Point(x + 2, y + 2 * ROW_HEIGHT + 2);
+        menu.pointer(restart, panel, true);
+        assert_eq!(menu.pointer(restart, panel, false), (true, None));
+        menu.pointer(confirm, panel, true);
+        assert_eq!(
+            menu.pointer(confirm, panel, false),
+            (true, Some(MenuAction::Power(PowerAction::Restart)))
+        );
+    }
 
     #[test]
     fn power_needs_a_separate_confirmation_and_repeats_are_ignored() {
@@ -273,7 +302,13 @@ mod tests {
         assert!(menu.visible);
         assert_eq!(
             menu.key(key(ENTER, true)),
-            (true, Some(MenuAction::Launch(0)))
+            (
+                true,
+                Some(MenuAction::Launch {
+                    index: 0,
+                    keyboard: true
+                })
+            )
         );
         assert_eq!(menu.key(key(ENTER, true)), (true, None));
         assert_eq!(menu.key(key(ENTER, false)), (true, None));
@@ -294,7 +329,13 @@ mod tests {
         assert_eq!(menu.pointer(app, 200, true), (true, None));
         assert_eq!(
             menu.pointer(app, 200, false),
-            (true, Some(MenuAction::Launch(0)))
+            (
+                true,
+                Some(MenuAction::Launch {
+                    index: 0,
+                    keyboard: false
+                })
+            )
         );
         assert!(!menu.visible);
     }
