@@ -134,6 +134,9 @@ install-virtio           uefi max     2 install_virtio  release
 install-ahci             uefi max     2 install_ahci    release
 install-cancel           uefi max     2 install_cancel  release
 install-refused          uefi max     2 install_refused release
+poweroff-tfs             uefi max     2 poweroff        release
+reboot                   bios max     2 reboot          release
+reboot-uefi              uefi max     2 reboot          release
 release-crash-wx         bios max     2 crash:wx        release
 release-panic-smp        bios max     4 crash:panic_smp release
 "
@@ -295,7 +298,7 @@ run_case() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         # SeaBIOS would boot the disk (its protective MBR has a boot signature).
         [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
-    elif [[ "$name" = tfs-disk* ]]; then
+    elif [[ "$name" = tfs-disk* || "$name" = poweroff-tfs ]]; then
         # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
         # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot
         # signature, so the server must leave it untouched and use RAM.
@@ -349,6 +352,20 @@ run_case() {
     local start=$SECONDS
     rm -f "$OUT/$name.mon" "$OUT/$name.hang"
     local first_boot=33
+    if [[ "$name" = poweroff-tfs ]]; then
+        # First boot: write /s.txt and run `shutdown`. QEMU must end through
+        # ACPI S5 (QMP reason "guest-shutdown", exit code 0); the case's own
+        # boot below must read the file back.
+        timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" -cpu "$cpu" -m "$memory" -smp "$smp" \
+            -cdrom "$iso" "${devices[@]}" -no-reboot -display none \
+            -qmp "unix:$OUT/$name-boot1.qmp,server=on,wait=off" \
+            -serial "file:$OUT/$name-boot1.log" \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1 &
+        local boot1_pid=$!
+        python3 -I tests/qmp_events.py "$OUT/$name-boot1.qmp" "$TIMEOUT" > "$OUT/$name-boot1.events" 2>&1
+        wait "$boot1_pid"
+        first_boot=$?
+    fi
     if [[ "$name" = tfs-disk || "$name" = tfs-disk-ahci || "$name" = tfs-disk-gpt ]]; then
         # First boot: format the blank disk and write /a.txt. The case's own
         # boot below is the second one, which must read the file back.
@@ -363,11 +380,13 @@ run_case() {
     # printed anything (DOS-035): also log every interrupt and exception
     # (`int`), so the end of the QEMU log shows the exception chain before the
     # triple fault. Only here: the log is large and slows the run down.
+    local qmp=()
+    [[ "$name" = reboot* ]] && qmp=(-qmp "unix:$OUT/$name.qmp,server=on,wait=off")
     local dflags=cpu_reset,guest_errors
     [ "$name" = ap-alloc-fail ] && dflags=$dflags,int
     timeout "$TIMEOUT" qemu-system-x86_64 -M "$machine" "${accelerator[@]}" -cpu "$cpu" -m "$memory" -smp "$smp" \
         -cdrom "$iso" "${devices[@]}" -no-reboot -display none -monitor "unix:$OUT/$name.mon,server,nowait" \
-        -serial "file:$OUT/$name.log" \
+        -serial "file:$OUT/$name.log" "${qmp[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" \
         -d "$dflags" -D "$OUT/$name.qemu.log" >/dev/null 2>"$OUT/$name.stderr" &
     local qpid=$!
@@ -379,7 +398,11 @@ run_case() {
         fi
     ) &
     local wpid=$!
-    local input_pid=""
+    local input_pid="" events_pid=""
+    if [[ "$name" = reboot* ]]; then
+        python3 -I tests/qmp_events.py "$OUT/$name.qmp" "$TIMEOUT" > "$OUT/$name.events" 2>&1 &
+        events_pid=$!
+    fi
     if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot || "$name" = usb-keyboard-shell ]]; then
         python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
@@ -390,6 +413,7 @@ run_case() {
     if [[ -n "$input_pid" ]]; then
         wait "$input_pid" || input_rc=$?
     fi
+    [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
     local secs=$((SECONDS - start)) verdict
@@ -445,6 +469,35 @@ ok = data.startswith(b"TOREN-AHCI-TEST") and all(
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
+        fi
+    fi
+    if [[ "$name" = reboot* ]]; then
+        # `reboot` must restart through the ACPI reset register (q35: 0xCF9),
+        # never fall through to the later methods. -no-reboot turns the reset
+        # into QEMU's exit (code 0).
+        if [[ $rc = 0 ]] &&
+            grep -aqE '^TEST: reboot requested' "$OUT/$name.log" &&
+            grep -aqF 'Files: saved, file service stopped' "$OUT/$name.log" &&
+            grep -aqF 'Restart: ACPI reset register' "$OUT/$name.log" &&
+            ! grep -aqF 'Restart: keyboard controller' "$OUT/$name.log" &&
+            grep -aqE '"event": "SHUTDOWN".*"reason": "guest-reset"' "$OUT/$name.events"; then
+            verdict=OK
+        else
+            verdict="FAIL (no restart through the ACPI reset register; QEMU code $rc)"
+        fi
+    fi
+    if [[ "$name" = poweroff-tfs && "$verdict" = OK ]]; then
+        local boot1="$OUT/$name-boot1.log"
+        if [[ "$first_boot" != 0 ]] ||
+            ! grep -aqE '^TEST: poweroff phase=write pass' "$boot1" ||
+            ! grep -aqF 'Files: saved, file service stopped' "$boot1" ||
+            ! grep -aqF 'Power off: ACPI S5' "$boot1" ||
+            grep -aqF 'Power off failed' "$boot1" ||
+            ! grep -aqE '"event": "SHUTDOWN".*"reason": "guest-shutdown"' "$OUT/$name-boot1.events" ||
+            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
+            grep -aqF 'formatting' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: poweroff phase=read pass' "$OUT/$name.log"; then
+            verdict="FAIL (shutdown did not power off through ACPI S5 or lost the last write; first boot code $first_boot)"
         fi
     fi
     if [[ "$name" = tfs-disk-ahci && "$verdict" = OK ]]; then

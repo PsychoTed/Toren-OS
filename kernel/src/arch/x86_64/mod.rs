@@ -276,30 +276,143 @@ pub fn exit_emulator(code: u8) {
     unsafe { port::outb(0xF4, code) };
 }
 
+/// Stop every user-space driver's device (DMA and interrupts off) before
+/// power-off or restart.
+pub fn stop_drivers() {
+    pci::stop_drivers();
+}
+
+/// Restart the machine. Call `crate::power::shutdown` instead: it stops the
+/// file service and the drivers first. Tries, in order, the ACPI reset
+/// register, the 8042 keyboard controller, the PCI reset port `0xCF9`, and
+/// a triple fault. Each method gets 100 ms before the next.
 pub fn reboot() -> ! {
+    let reset = crate::acpi::info().power.reset.and_then(|(register, value)| Some((map_register(register)?, value)));
+    unsafe { core::arch::asm!("cli") };
+    if let Some((register, value)) = reset {
+        crate::println!("Restart: ACPI reset register");
+        register.write8(value);
+        spin_ms(100);
+    }
+    crate::println!("Restart: keyboard controller");
     unsafe {
-        // Be tangentbordskretsen pulsa reset-linjen.
+        // Wait for the input buffer to empty, then pulse the reset line.
         for _ in 0..100_000 {
             if port::inb(0x64) & 0x02 == 0 {
                 break;
             }
         }
         port::outb(0x64, 0xFE);
-        // Fungerade inte det: tom IDT + undantag = trippelfel = omstart.
+    }
+    spin_ms(100);
+    crate::println!("Restart: PCI reset port");
+    unsafe {
+        port::outb(0xCF9, 0x02);
+        spin_ms(1);
+        port::outb(0xCF9, 0x06);
+    }
+    spin_ms(100);
+    crate::println!("Restart: triple fault");
+    unsafe {
+        // An empty IDT and an exception: triple fault, the CPU resets.
         let null = [0u8; 10];
         core::arch::asm!("lidt [{}]; int3", in(reg) &null);
     }
     halt()
 }
 
+/// Turn the machine off (ACPI S5). Call `crate::power::shutdown` instead:
+/// it stops the file service and the drivers first, which on Intel Panther
+/// Point and Lynx Point also hands the USB ports back to EHCI so the
+/// machine does not restart instead (DOS-124). Without S5 the CPU halts.
 pub fn poweroff() -> ! {
-    pci::shutdown_xhci();
-    unsafe {
-        port::outw(0x604, 0x2000); // QEMU (q35 / nyare i440fx)
-        port::outw(0xB004, 0x2000); // äldre QEMU/Bochs
-        port::outw(0x4004, 0x3400); // VirtualBox
+    let power = crate::acpi::info().power;
+    let sleep_control = power.sleep_control.and_then(map_register);
+    if let Some((a, b)) = power.s5.filter(|_| power.can_power_off()) {
+        if power.pm1a_cnt != 0 {
+            acpi_mode(&power);
+        }
+        crate::println!("Power off: ACPI S5");
+        unsafe { core::arch::asm!("cli") };
+        const SLP_TYP: u16 = 7 << 10;
+        const SLP_EN: u16 = 1 << 13;
+        if let Some(register) = sleep_control {
+            // Hardware-reduced: SLP_TYP in bits 2..5, SLP_EN is bit 5.
+            register.write8((a << 2) | 1 << 5);
+        } else {
+            // Write SLP_TYP first, then SLP_EN, to both blocks (as ACPICA
+            // does, for chipsets that need the two writes).
+            let blocks = [(power.pm1a_cnt, a), (power.pm1b_cnt, b)];
+            for enable in [0, SLP_EN] {
+                for &(block, typ) in &blocks {
+                    if block != 0 {
+                        unsafe {
+                            let value = port::inw(block) & !(SLP_TYP | SLP_EN);
+                            port::outw(block, value | (u16::from(typ) << 10) | enable);
+                        }
+                    }
+                }
+            }
+        }
+        spin_ms(1000);
     }
+    crate::println!("Power off failed: it is now safe to turn the computer off.");
     halt()
+}
+
+/// Switch the chipset to ACPI mode (`SCI_EN`) if the firmware left it in
+/// legacy mode: some ignore `SLP_EN` until then.
+fn acpi_mode(power: &crate::acpi::Power) {
+    const SCI_EN: u16 = 1;
+    if unsafe { port::inw(power.pm1a_cnt) } & SCI_EN != 0 || power.smi_cmd == 0 || power.acpi_enable == 0 {
+        return;
+    }
+    unsafe { port::outb(power.smi_cmd, power.acpi_enable) };
+    for _ in 0..300 {
+        if unsafe { port::inw(power.pm1a_cnt) } & SCI_EN != 0 {
+            return;
+        }
+        spin_ms(10);
+    }
+    crate::println!("Power off: ACPI mode did not start");
+}
+
+/// A power register, mapped while mapping may still sleep.
+#[derive(Clone, Copy)]
+enum Mapped {
+    Port(u16),
+    Mmio(*mut u8),
+}
+
+impl Mapped {
+    fn write8(self, value: u8) {
+        match self {
+            Mapped::Port(p) => unsafe { port::outb(p, value) },
+            Mapped::Mmio(p) => unsafe { core::ptr::write_volatile(p, value) },
+        }
+    }
+}
+
+fn map_register(register: crate::acpi::Register) -> Option<Mapped> {
+    match register {
+        crate::acpi::Register::Port(p) => Some(Mapped::Port(p)),
+        crate::acpi::Register::Mmio(a) => crate::mm::map_phys(a, 1, crate::mm::MapFlags::MMIO).ok().map(Mapped::Mmio),
+    }
+}
+
+/// Busy-wait (interrupts may be off). Before the TSC is calibrated, a
+/// fixed number of port reads (about 1 us each) stands in.
+fn spin_ms(ms: u64) {
+    let start = monotonic_ns();
+    if start == 0 {
+        for _ in 0..ms * 1000 {
+            unsafe { port::inb(0x80) };
+        }
+        return;
+    }
+    while monotonic_ns().saturating_sub(start) < ms * 1_000_000 {
+        core::hint::spin_loop();
+    }
 }
 
 pub fn rtc() -> Option<DateTime> {

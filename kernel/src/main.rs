@@ -32,6 +32,7 @@ mod json;
 mod limine;
 mod mm;
 mod panic;
+mod power;
 mod process;
 mod programs;
 mod sched;

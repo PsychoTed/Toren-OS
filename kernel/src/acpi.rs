@@ -45,8 +45,55 @@ pub struct Info {
     pub cpus: u32,
     pub pm_timer: Option<PmTimer>,
     pub hpet: Option<u64>,
+    /// How to turn the machine off and restart it (FADT and `\_S5`).
+    pub power: Power,
     #[cfg(target_arch = "x86_64")]
     pub mcfg: crate::arch::pci::Mcfg,
+}
+
+/// A fixed register named by a Generic Address Structure: an I/O port or
+/// a physical MMIO address. Other address spaces are not used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Register {
+    Port(u16),
+    Mmio(u64),
+}
+
+/// The FADT's power registers and the `\_S5` sleep types (ACPI 6.5,
+/// sections 4.8.3, 5.2.9 and 7.4.2). Without AML, `_PTS` is not run: the
+/// few machines that need it to power off fall back to the halt message.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Power {
+    /// PM1a/PM1b control blocks (I/O ports; 0 = absent).
+    pub pm1a_cnt: u16,
+    pub pm1b_cnt: u16,
+    /// Hardware-reduced ACPI: the sleep control register instead of PM1.
+    pub sleep_control: Option<Register>,
+    /// `SMI_CMD` and `ACPI_ENABLE`: switch the chipset to ACPI mode when
+    /// the firmware left `SCI_EN` clear (0 = not needed or not possible).
+    pub smi_cmd: u16,
+    pub acpi_enable: u8,
+    /// `SLP_TYPa` and `SLP_TYPb` for S5 (soft off), from the DSDT.
+    pub s5: Option<(u8, u8)>,
+    /// The reset register and the value to write (`RESET_REG_SUP` set).
+    pub reset: Option<(Register, u8)>,
+}
+
+impl Power {
+    pub const NONE: Power = Power {
+        pm1a_cnt: 0,
+        pm1b_cnt: 0,
+        sleep_control: None,
+        smi_cmd: 0,
+        acpi_enable: 0,
+        s5: None,
+        reset: None,
+    };
+
+    /// Whether S5 can be entered at all.
+    pub fn can_power_off(&self) -> bool {
+        self.s5.is_some() && (self.pm1a_cnt != 0 || self.sleep_control.is_some())
+    }
 }
 
 impl Info {
@@ -61,6 +108,7 @@ impl Info {
         cpus: 0,
         pm_timer: None,
         hpet: None,
+        power: Power::NONE,
         #[cfg(target_arch = "x86_64")]
         mcfg: crate::arch::pci::Mcfg::EMPTY,
     };
@@ -141,7 +189,15 @@ pub fn init() -> Info {
                 continue;
             }
             match &sig {
-                b"FACP" if info.pm_timer.is_none() => info.pm_timer = pm_timer(table),
+                b"FACP" if info.pm_timer.is_none() => {
+                    info.pm_timer = pm_timer(table);
+                    info.power = power(table);
+                    info.power.s5 = dsdt(table).and_then(|(t, len)| {
+                        // SAFETY: map_table mapped all `len` bytes of the DSDT;
+                        // the slice is only read here, into two integers.
+                        s5_sleep_types(unsafe { core::slice::from_raw_parts(t, len) })
+                    });
+                }
                 b"HPET" if info.hpet.is_none() => info.hpet = hpet_base(table),
                 #[cfg(target_arch = "x86_64")]
                 b"MCFG" => info.mcfg = crate::arch::pci::parse_mcfg(table).unwrap_or(crate::arch::pci::Mcfg::EMPTY),
@@ -181,6 +237,112 @@ fn pm_timer(table: &[u8]) -> Option<PmTimer> {
         TimerRegister::Port(timer_port(base.into())?)
     };
     Some(PmTimer { register, bits })
+}
+
+/// The FADT's power registers (no S5 sleep types: those are in the DSDT).
+fn power(table: &[u8]) -> Power {
+    let u32_at = |at: usize| table.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4])));
+    let flags = u32_at(112);
+    let mut p = Power::NONE;
+    if flags & (1 << 20) != 0 {
+        // HW_REDUCED_ACPI: SLEEP_CONTROL_REG (ACPI 5.0+).
+        p.sleep_control = table.get(244..256).and_then(gas);
+    } else {
+        // The 64-bit X_ block when it names an I/O port, else the 32-bit one.
+        let control = |x: usize, legacy: usize| match table.get(x..x + 12).and_then(gas) {
+            Some(Register::Port(port)) => port,
+            _ => port(u32_at(legacy).into()).unwrap_or(0),
+        };
+        p.pm1a_cnt = control(172, 64);
+        p.pm1b_cnt = control(184, 68);
+        p.smi_cmd = port(u32_at(48).into()).unwrap_or(0);
+        p.acpi_enable = table.get(52).copied().unwrap_or(0);
+    }
+    if flags & (1 << 10) != 0
+        && let Some(register) = table.get(116..128).and_then(gas)
+        && let Some(&value) = table.get(128)
+    {
+        p.reset = Some((register, value));
+    }
+    p
+}
+
+/// A Generic Address Structure for a fixed register: system memory or
+/// system I/O, no bit offset, a nonzero address.
+fn gas(g: &[u8]) -> Option<Register> {
+    let address = u64::from_le_bytes(g.get(4..12)?.try_into().ok()?);
+    if address == 0 || g[2] != 0 {
+        return None;
+    }
+    match g[0] {
+        0 => Some(Register::Mmio(address)),
+        1 => port(address).map(Register::Port),
+        _ => None,
+    }
+}
+
+fn port(base: u64) -> Option<u16> {
+    (base != 0 && base <= 0xfffe).then_some(base as u16)
+}
+
+/// Map the DSDT the FADT names (`X_DSDT` first).
+fn dsdt(fadt: &[u8]) -> Option<(*const u8, usize)> {
+    let x = fadt.get(140..148).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+    let phys = if x != 0 { x } else { u32::from_le_bytes(fadt.get(40..44)?.try_into().ok()?).into() };
+    if phys == 0 {
+        return None;
+    }
+    let (t, len) = map_table(phys)?;
+    (read::<[u8; 4]>(t, 0) == *b"DSDT").then_some((t, len))
+}
+
+/// Find `Name (_S5, Package () { SLP_TYPa, SLP_TYPb, ... })` in AML and read
+/// its first two elements (ACPI 6.5 sections 7.4.2 and 20.2). A package with
+/// one integer is the ACPI 1.0 form: `SLP_TYPa` in bits 0..8, `SLP_TYPb` in
+/// bits 8..16. Values must fit in the 3-bit `SLP_TYP` field.
+fn s5_sleep_types(aml: &[u8]) -> Option<(u8, u8)> {
+    let mut from = 0;
+    while let Some(k) = aml.get(from..)?.windows(4).position(|w| w == b"_S5_") {
+        let at = from + k;
+        from = at + 1;
+        // NameOp, optionally with the root prefix `\`.
+        let named = (at >= 1 && aml[at - 1] == 0x08)
+            || (at >= 2 && aml[at - 1] == b'\\' && aml[at - 2] == 0x08);
+        if !named || aml.get(at + 4) != Some(&0x12) {
+            continue;
+        }
+        // PkgLength: bits 6..8 of the lead byte count the bytes that follow.
+        let mut i = at + 5;
+        i += 1 + (*aml.get(i)? >> 6) as usize;
+        let count = *aml.get(i)?;
+        i += 1;
+        let a = aml_integer(aml, &mut i)?;
+        let (a, b) = if count == 1 {
+            (a & 0xff, (a >> 8) & 0xff)
+        } else {
+            (a, aml_integer(aml, &mut i)?)
+        };
+        return (a <= 7 && b <= 7).then_some((a as u8, b as u8));
+    }
+    None
+}
+
+/// One AML integer constant: `Zero`, `One`, or a byte, word or dword prefix.
+fn aml_integer(aml: &[u8], i: &mut usize) -> Option<u64> {
+    let op = *aml.get(*i)?;
+    let size = match op {
+        0x00 | 0x01 => 0,
+        0x0a => 1,
+        0x0b => 2,
+        0x0c => 4,
+        _ => return None,
+    };
+    let mut value = if size == 0 { op as u64 } else { 0 };
+    for (n, &byte) in aml.get(*i + 1..*i + 1 + size)?.iter().enumerate() {
+        value |= (byte as u64) << (8 * n);
+    }
+    *i += 1 + size;
+    Some(value)
 }
 
 fn timer_port(base: u64) -> Option<u16> {
@@ -250,4 +412,46 @@ pub fn test_timer_descriptors() -> bool {
     hpet[44..52].copy_from_slice(&0xfed0_0000u64.to_le_bytes());
     legacy_port && extended_mmio && reduced && pm_timer(&fadt[..112]).is_none()
         && hpet_base(&hpet) == Some(0xfed0_0000) && hpet_base(&hpet[..50]).is_none()
+}
+
+/// FADT power registers and `\_S5` parsing on hand-made tables (QEMU's
+/// q35 layout, the ACPI 1.0 single-integer form, and broken input).
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn test_power_descriptors() -> bool {
+    let mut fadt = [0u8; 276];
+    fadt[48..52].copy_from_slice(&0xb2u32.to_le_bytes());
+    fadt[52] = 0xf1;
+    fadt[64..68].copy_from_slice(&0x604u32.to_le_bytes());
+    fadt[112..116].copy_from_slice(&(1u32 << 10).to_le_bytes());
+    fadt[116] = 1;
+    fadt[117] = 8;
+    fadt[120..128].copy_from_slice(&0xcf9u64.to_le_bytes());
+    fadt[128] = 6;
+    let p = power(&fadt);
+    let legacy = p.pm1a_cnt == 0x604 && p.pm1b_cnt == 0 && p.smi_cmd == 0xb2 && p.acpi_enable == 0xf1
+        && p.reset == Some((Register::Port(0xcf9), 6)) && p.sleep_control.is_none();
+    // X_PM1a_CNT_BLK wins over the 32-bit field.
+    fadt[172] = 1;
+    fadt[176..184].copy_from_slice(&0x1804u64.to_le_bytes());
+    let extended = power(&fadt).pm1a_cnt == 0x1804;
+    // No RESET_REG_SUP: no reset register, whatever the GAS says.
+    fadt[112..116].copy_from_slice(&0u32.to_le_bytes());
+    let unsupported = power(&fadt).reset.is_none();
+    // Hardware-reduced: the sleep control register, no PM1.
+    fadt[112..116].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    fadt[244] = 0;
+    fadt[248..256].copy_from_slice(&0xfe00_0000u64.to_le_bytes());
+    let p = power(&fadt);
+    let reduced = p.sleep_control == Some(Register::Mmio(0xfe00_0000)) && p.pm1a_cnt == 0;
+    let short = power(&fadt[..40]) == Power::NONE;
+    // AML: `Name (\_S5, Package (0x04) { 0x05, Zero, Zero, Zero })` after
+    // a decoy `_S5_` that is not a name, then the ACPI 1.0 form.
+    let aml = [0x10, b'_', b'S', b'5', b'_', 0x08, b'\\', b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0a, 0x05, 0x00, 0x00, 0x00];
+    let old = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x05, 0x01, 0x0b, 0x07, 0x06];
+    let wide = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0a, 0x09, 0x00];
+    let cut = [0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0a];
+    legacy && extended && unsupported && reduced && short
+        && s5_sleep_types(&aml) == Some((5, 0)) && s5_sleep_types(&old) == Some((7, 6))
+        && s5_sleep_types(&wide).is_none() && s5_sleep_types(&cut).is_none()
+        && s5_sleep_types(&aml[..5]).is_none()
 }

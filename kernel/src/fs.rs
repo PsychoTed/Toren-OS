@@ -78,6 +78,10 @@ struct Service {
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
 /// Set while `start` creates the service (it spawns, so not under `SERVICE`).
 static STARTING: AtomicBool = AtomicBool::new(false);
+/// Set by `stop` (shutdown): the service is never started or reached again.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+/// How long `stop` waits for the request the server is working on.
+const STOP_WAIT_MS: u64 = 10_000;
 
 #[derive(Debug)]
 #[allow(dead_code)] // the fields are read through `Debug`
@@ -92,6 +96,8 @@ pub enum Error {
     NoMemory,
     /// The command did not finish within `CLIENT_WAIT_MS`.
     TimedOut,
+    /// The computer is shutting down (`stop`).
+    ShuttingDown,
 }
 
 fn module(name: &str) -> Result<&'static crate::limine::Module, Error> {
@@ -104,6 +110,9 @@ fn module(name: &str) -> Result<&'static crate::limine::Module, Error> {
 /// Start the server unless it already runs. Its volume is created empty
 /// apart from `readme.txt` at each start.
 pub fn start() -> Result<(), Error> {
+    if STOPPED.load(Ordering::Acquire) {
+        return Err(Error::ShuttingDown);
+    }
     if let Some(s) = SERVICE.lock().as_ref() {
         return s.server.status().map_or(Ok(()), |status| Err(Error::Stopped(status)));
     }
@@ -257,6 +266,41 @@ fn driver_mode() -> &'static str {
 #[cfg(not(target_arch = "x86_64"))]
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     None
+}
+
+/// Before power-off or restart: stop the file service taking new requests
+/// and wait until the one it is working on is answered. Every changing
+/// request is its own TFS transaction, committed and flushed to the disk
+/// before the reply (user/tfs-server), so an idle server leaves the pool
+/// cleanly committed: the next boot mounts the last answered write. The
+/// server process stays, blocked in `recv`, until the power goes.
+pub fn stop() {
+    STOPPED.store(true, Ordering::Release);
+    // A `start` in progress spawns the server; let it finish first.
+    let deadline = crate::sched::deadline_after_ms(READY_WAIT_MS + AHCI_READY_MS);
+    while STARTING.load(Ordering::Acquire) && crate::time::ticks() < deadline {
+        crate::sched::sleep_ms(1);
+    }
+    let Some((endpoint, server)) = SERVICE.lock().as_ref().map(|s| (s.endpoint.clone(), s.server.clone())) else {
+        return;
+    };
+    crate::ipc::close(&endpoint);
+    let deadline = crate::sched::deadline_after_ms(STOP_WAIT_MS);
+    loop {
+        if let Some(status) = server.status() {
+            crate::println!("Files: the file service had already ended: {status:?}");
+            return;
+        }
+        if crate::ipc::closed_and_idle(&endpoint) {
+            crate::println!("Files: saved, file service stopped");
+            return;
+        }
+        if crate::time::ticks() >= deadline {
+            crate::println!("Files: warning: the file service did not finish its last request");
+            return;
+        }
+        crate::sched::sleep_ms(1);
+    }
 }
 
 /// Derive a send-only grant from the live file service.
