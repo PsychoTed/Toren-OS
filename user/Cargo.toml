@@ -11,6 +11,8 @@ members = [
     "ahci-driver",
     "tfs-server",
     "tfs-client",
+    "toren-settings",
+    "settings-server",
     "installer",
 ]
 resolver = "3"

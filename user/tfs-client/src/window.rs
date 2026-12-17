@@ -22,6 +22,9 @@ static mut CELLS: [[char; MAX_COLS]; MAX_ROWS] = [[' '; MAX_COLS]; MAX_ROWS];
 pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
     let fs = start.capability("tfs").map(Endpoint);
     let recovery = start.capability("gui-reconnect").map(Endpoint);
+    let settings = start
+        .capability("settings")
+        .map(|handle| toren_settings::Client(Endpoint(handle)));
     let frame = &raw mut FRAME;
     let editor = &raw mut EDITOR;
     // SAFETY: Only this single-threaded process entry uses its private staging buffer.
@@ -34,7 +37,7 @@ pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
     }
     let mut gui = OwnedHandle::from_received(gui);
     loop {
-        match session(Endpoint(gui.handle()), fs, frame, editor) {
+        match session(Endpoint(gui.handle()), fs, settings, frame, editor) {
             Ok(()) => break,
             Err(Error::PeerDead) => {
                 let Some(endpoint) = recovery else { break };
@@ -70,6 +73,7 @@ fn reconnect(endpoint: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {
 fn session(
     ep: Endpoint,
     fs: Option<Endpoint>,
+    settings: Option<toren_settings::Client>,
     frame: &mut [u8; TERMINAL_BYTES],
     editor: &mut Editor,
 ) -> Result<(), Error> {
@@ -89,7 +93,7 @@ fn session(
         return Err(Error::InvalidArgument);
     }
     let surface = Surface::allocate(width, height, 0, false)?;
-    run_window(ep, fs, surface, frame, editor)
+    run_window(ep, fs, settings, surface, frame, editor)
 }
 
 struct Surface {
@@ -176,6 +180,7 @@ impl Drop for Surface {
 fn run_window(
     ep: Endpoint,
     fs: Option<Endpoint>,
+    settings: Option<toren_settings::Client>,
     mut active: Surface,
     frame: &mut [u8],
     editor: &mut Editor,
@@ -201,7 +206,7 @@ fn run_window(
         match event {
             CompositorEvent::KeyInput { code, pressed } => {
                 if editor.key(code, pressed) {
-                    run_command(editor, fs);
+                    run_command(editor, fs, settings);
                 }
                 dirty = true;
             }
@@ -250,7 +255,7 @@ fn run_window(
             match request(ep, ClientEvent::ReadKey)? {
                 CompositorEvent::KeyInput { code, pressed } => {
                     if editor.key(code, pressed) {
-                        run_command(editor, fs);
+                        run_command(editor, fs, settings);
                     }
                     dirty = true;
                 }
@@ -337,7 +342,11 @@ fn exchange(
     Ok(reply.event)
 }
 
-fn run_command(editor: &mut Editor, fs: Option<Endpoint>) {
+fn run_command(
+    editor: &mut Editor,
+    fs: Option<Endpoint>,
+    settings: Option<toren_settings::Client>,
+) {
     let mut line = [0; 1024];
     let command = editor.take_line(&mut line);
     editor.output("$ ");
@@ -345,11 +354,66 @@ fn run_command(editor: &mut Editor, fs: Option<Endpoint>) {
     editor.output("\n");
     match command.trim() {
         "" => {}
-        "help" => editor.output("help ls cat write mkdir rm\nPgUp/PgDn scroll\n"),
+        "help" => editor.output("help ls cat write mkdir rm settings\nPgUp/PgDn scroll\n"),
+        _ if command.trim() == "settings" || command.trim().starts_with("settings ") => {
+            run_settings(editor, settings, command);
+            editor.finish_output();
+        }
         _ => {
             crate::target::execute(fs, command, &mut |text| editor.output(text));
             editor.finish_output();
         }
+    }
+}
+
+fn run_settings(editor: &mut Editor, client: Option<toren_settings::Client>, command: &str) {
+    use toren_settings::Key;
+
+    let mut words = command.split_ascii_whitespace();
+    words.next();
+    let usage = "usage: settings get <key> | settings set <key> <value>\n";
+    let (Some(action), Some(key)) = (words.next(), words.next().and_then(Key::from_name)) else {
+        editor.output(usage);
+        return;
+    };
+    let Some(client) = client else {
+        editor.output("settings: service missing\n");
+        return;
+    };
+    let Ok(now) = libtoren::clock_get() else {
+        editor.output("settings: clock unavailable\n");
+        return;
+    };
+    let deadline = Deadline::At(now.saturating_add(9_000_000_000).min(u64::MAX - 1));
+    let value = words.next();
+    let result = match (action, value, words.next()) {
+        ("get", None, None) => client.get(key, deadline).map(|(value, _)| {
+            use core::fmt::Write;
+            struct Text<'a>(&'a mut Editor);
+            impl Write for Text<'_> {
+                fn write_str(&mut self, text: &str) -> core::fmt::Result {
+                    self.0.output(text);
+                    Ok(())
+                }
+            }
+            let _ = writeln!(Text(editor), "{value}");
+        }),
+        ("set", Some(text), None) => {
+            let Some(value) = key.parse(text) else {
+                editor.output("settings: invalid value\n");
+                return;
+            };
+            client
+                .set(value, deadline)
+                .map(|_| editor.output("settings: saved\n"))
+        }
+        _ => {
+            editor.output(usage);
+            return;
+        }
+    };
+    if result.is_err() {
+        editor.output("settings: request failed\n");
     }
 }
 

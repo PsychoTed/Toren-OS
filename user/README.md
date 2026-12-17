@@ -162,3 +162,34 @@ modes, which write only to a disk whose sector 0 carries the test marker.
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
 ```
+
+## Desktop settings service
+
+The kernel starts `settings-server` for the desktop and grants it the
+private settings endpoint of the TFS file service. Desktop clients use
+`toren-settings` over the separate `settings` endpoint. Files live at
+`/system/settings/settings.conf` and `/user/settings/settings.conf`. The
+server writes a temporary file in the same directory and renames it over
+the previous file in one TFS transaction.
+
+The schema starts with `[settings]` and `schema = 1`. Missing, malformed
+or oversized files use compiled defaults and produce a diagnostic. A
+storage read failure leaves that scope unavailable for writes. The limits
+per file are 64 KiB and 256 keys. Recognized values are typed. Valid unknown
+entries are preserved when the service updates a known entry.
+
+| Key | Scope | Default | Values |
+| --- | --- | --- | --- |
+| `locale.language` | System | `en` | `en`, `sv` |
+| `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |
+| `desktop.layout_locked` | User | `false` | `false`, `true` |
+| `input.repeat_delay_ms` | User | `400` | 100–2000 |
+
+Use `settings get theme.selected` or `settings set theme.selected day`
+in the graphical terminal. These calls update settings storage. Desktop
+component behavior is wired to those settings separately.
+
+A get returns a value and a revision. A watch submits that revision and an
+absolute monotonic deadline, up to five minutes ahead. The server replies
+immediately if the revision differs, or keeps one outstanding call until a
+successful change or the deadline. At most eight watches wait at once.

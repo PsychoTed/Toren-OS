@@ -133,8 +133,9 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 
 | Call | Backed by | Status |
 |---|---|---|
-| `SettingsScope` for the app's own namespace: get, set, watch | settings service (ADR-0028 §4) | missing (service) |
-| read system settings (locale, layout, time zone) | settings service, read-only grant | missing (service) |
+| Typed get, set and watch | `toren-settings` over settings service (ADR-0028 §4) | exists for desktop clients with a settings grant |
+| `SettingsScope` for an arbitrary app's own namespace | scoped settings grants | missing (service) |
+| read system settings | settings service | partial: desktop clients can read the compiled schema; read-only client grants are future work |
 
 ### Session, apps and power
 
