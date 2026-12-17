@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 23;
+pub const ABI_MINOR: u64 = 24;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -65,6 +65,7 @@ pub const SYS_PCI_IRQ_BIND: u64 = 31;
 pub const SYS_INPUT_PUSH: u64 = 32;
 pub const SYS_POINTER_PUSH: u64 = 33;
 pub const SYS_WALL_CLOCK_GET: u64 = 34;
+pub const SYS_POWER: u64 = 35;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -139,6 +140,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_PCI_IRQ_BIND => pci_irq_bind(args),
         SYS_INPUT_PUSH => input_push(args[0], args[1], args[2]),
         SYS_POINTER_PUSH => pointer_push(args),
+        SYS_POWER => power(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -646,6 +648,32 @@ fn pointer_push(args: [u64; 6]) -> (u64, u64) {
         q.feed_pointer(dx, dy, wheel, buttons as u8, (buttons >> 8) as u8);
     }
     (OK, 0)
+}
+
+/// `power(handle, action)`: 1 = power off, 2 = restart. Needs SEND on a
+/// `power` capability, which only the desktop compositor gets. A kernel
+/// thread then stops the file service and the drivers and cuts the power
+/// (`crate::power`); the call returns 0 at once and the caller keeps
+/// running until the end.
+fn power(args: [u64; 6]) -> (u64, u64) {
+    use crate::power::Action;
+    let action = match args[1] {
+        1 => Action::PowerOff,
+        2 => Action::Restart,
+        _ => return (INVALID_ARGUMENT, 0),
+    };
+    if args[2..].iter().any(|&a| a != 0) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let Ok(h) = handle_arg(args[0]) else { return (INVALID_HANDLE, 0) };
+    if let Err(code) = crate::power::authorized(p.caps(), h) {
+        return (code, 0);
+    }
+    match crate::power::request(action) {
+        Ok(()) => (OK, 0),
+        Err(()) => (NO_MEMORY, 0),
+    }
 }
 
 /// `input_bind(handle, notify, bits)`: raise `bits` in notification

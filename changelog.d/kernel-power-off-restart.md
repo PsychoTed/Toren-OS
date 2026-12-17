@@ -1,4 +1,4 @@
-### Power-off and restart through ACPI (#348, part 1)
+### Power-off and restart through ACPI (#348, kernel part)
 
 - `shutdown` (`poweroff`, `halt`) and `reboot` now run one ordered path
   (`kernel/src/power.rs`): the file service stops taking requests and
@@ -29,5 +29,11 @@
 - Size: release kernel 528 -> 536 KiB, still over the soft 512 KiB limit
   and under the hard 640 KiB limit. The growth is the FADT/DSDT parsing and
   the restart chain.
-- Still open in #348: a power capability so user space (the desktop's
-  Apps menu, the SAK view of ADR-0025) can ask for this.
+- ABI 0.24: syscall 35 `power(handle, action)` (1 power off, 2 restart)
+  with a new capability kind `power` (7). The kernel gives it only to the
+  desktop compositor (`session --desktop`), SEND only and not
+  transferable, for its Apps menu and the SAK view (ADR-0025); a kernel
+  thread runs the shutdown. `libtoren::power`. Self-test `power_cap`
+  (only a `power` capability with SEND passes; it cannot be detached for
+  transfer); self-test count 69 -> 70. The desktop buttons are GUI work
+  (Codex). Size: release kernel 536 -> 540 KiB (new kind and syscall).
