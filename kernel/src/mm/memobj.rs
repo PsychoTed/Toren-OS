@@ -265,6 +265,12 @@ impl MemObject {
     }
 
     /// How mappings of the object cache its pages.
+    /// Device memory (MMIO or the screen): not RAM, and reading it may
+    /// have side effects, so the kernel never reads it as data.
+    pub fn is_device(&self) -> bool {
+        self.device
+    }
+
     pub fn cache(&self) -> super::CacheMode {
         self.cache
     }

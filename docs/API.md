@@ -67,8 +67,8 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 | `thread::yield_now()` | `yield` (2) | exists |
 | `thread::sleep(d)` | `notify_wait` (20) with deadline on a private notification | library |
 | thread-local storage (`#[thread_local]`) | `thread_set_base` (9) + loader support for `PT_TLS` | partial: base exists; ELF loader refuses `PT_TLS` |
-| start another program with chosen grants | user-space process creation | missing (kernel): only kernel `run`/`pair` and the session launcher (app index only) |
-| wait for a child, read its exit code, stop it | process handle with exit notification | missing (kernel) |
+| start another program with chosen grants | `process_spawn` (37, ADR-0030) with a `spawner` capability | exists (raw call); only the kernel hands out spawners, none to apps yet |
+| wait for a child, read its exit code, stop it | `process_ctl` (38): status, kill, bind to a notification | exists (raw call) |
 | command-line arguments | startup block arguments | exists (`Startup::args`) |
 | environment variables | none by design; settings or grants instead | n/a |
 
@@ -225,6 +225,7 @@ when started.
 3. **User-space process creation**: create a process from an ELF in a memory object with a startup
    block of chosen grants, returning a process handle with an exit notification, exit code and kill.
    Blocks a user-space supervisor (ADR-0027) and every "open with" flow; replaces kernel `run`/`pair`.
+   **Done in ABI 0.26** (ADR-0030: `process_spawn` 37, `process_ctl` 38).
 4. **Full wall-clock time**: date and time in UTC, with the RTC's time-zone question settled once
    (store UTC, as Linux recommends). Blocks `SystemTime`.
 5. **Timer objects** that signal a notification (several deadlines per `WaitSet`). Needed for any GUI

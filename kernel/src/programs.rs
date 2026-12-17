@@ -536,6 +536,8 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
 
 #[path = "session_launcher.rs"]
 pub(crate) mod session_launcher;
+#[path = "spawn.rs"]
+pub(crate) mod spawn;
 
 /// At most this many clients in a `session`.
 pub const SESSION_MAX_CLIENTS: usize = 8;
@@ -573,12 +575,15 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
     // The compositor and the terminal read their settings from the settings
     // service, when the ISO has it (ADR-0028).
     let settings = crate::settings::client_grant();
+    // The desktop layout is written only through `settings-desktop`, which
+    // only a managed compositor gets (ADR-0028 section 6), also after a restart.
+    let desktop = if managed { crate::settings::desktop_grant() } else { None };
     let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     let mut links = Vec::new();
     let mut extra = Vec::new();
     let mut started = Vec::new();
     links.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
-    extra.try_reserve_exact(clients.len() + 1).map_err(|_| StartError::NoMemory)?;
+    extra.try_reserve_exact(clients.len() + 2).map_err(|_| StartError::NoMemory)?;
     started.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
     for index in 0..clients.len() {
         let gui = Endpoint::create().ok_or(StartError::NoMemory)?;
@@ -590,6 +595,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         links.push((gui, reconnect, sender, receiver));
     }
     extra.extend(settings.as_ref().cloned());
+    extra.extend(desktop.as_ref().cloned());
     let claim = crate::display::claim_session().map_err(StartError::Display)?;
     let args = if managed { "--managed" } else { "" };
     let comp = launch_display(module, args, claim, &extra)?;
@@ -625,7 +631,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         let reconnect_until = crate::arch::monotonic_ns().saturating_add(5_000_000_000);
         if let Some(claim) = crate::display::take_restart(original.id) {
             drop(original);
-            let settings = settings.as_ref().cloned();
+            let settings = [settings.as_ref().cloned(), desktop.as_ref().cloned()];
             if let Err(err) = restart_session(module, args, claim, &holder, &receivers, settings, reconnect_until) {
                 crate::println!("Session restart failed: {:?}", err);
             }
@@ -646,7 +652,7 @@ fn restart_session(
     claim: crate::display::Claimed,
     holder: &crate::cap::Table,
     receivers: &[Option<u32>; SESSION_MAX_CLIENTS],
-    settings: Option<Grant<'static>>,
+    settings: [Option<Grant<'static>>; 2],
     reconnect_until: u64,
 ) -> Result<(), StartError> {
     use crate::cap::{Endpoint, rights};
@@ -654,7 +660,7 @@ fn restart_session(
 
     let prepare = || {
         let mut grants = Vec::new();
-        grants.try_reserve_exact(receivers.len() + 1).map_err(|_| StartError::NoMemory)?;
+        grants.try_reserve_exact(receivers.len() + 2).map_err(|_| StartError::NoMemory)?;
         let mut senders = [None; SESSION_MAX_CLIENTS];
         for (index, receiver) in receivers.iter().enumerate() {
             if receiver.is_none() {
@@ -665,7 +671,7 @@ fn restart_session(
                 rights::SEND | rights::GRANT, 0).map_err(|_| StartError::NoMemory)?);
             grants.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(ep), rights: rights::RECEIVE, under: None });
         }
-        grants.extend(settings);
+        grants.extend(settings.into_iter().flatten());
         Ok((grants, senders))
     };
     let (grants, senders) = match prepare() {

@@ -111,17 +111,49 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
 /// Parse `file`. `reserved` is a page no segment may cover (the startup
 /// block). Allocation failure gives `None` (the caller reports no memory).
 pub fn parse(file: &[u8], reserved: u64) -> Option<Result<Image<'_>, ElfError>> {
+    let mut layouts = Vec::new();
+    if layouts.try_reserve_exact(MAX_SEGMENTS).is_err() {
+        return None;
+    }
     let mut segments = Vec::new();
     if segments.try_reserve_exact(MAX_SEGMENTS).is_err() {
         return None;
     }
-    Some(parse_into(file, reserved, segments))
+    let len = file.len() as u64;
+    let result = header(&file[..file.len().min(EHDR_SIZE)], len).and_then(|h| {
+        // `header` checked that the table lies within the file.
+        layout(&file[h.table.clone()], len, reserved, &mut layouts)?;
+        Ok(h.entry)
+    });
+    Some(result.map(|entry| {
+        // A file is at most `usize::MAX` bytes and `layout` checked each
+        // range against its length, so these convert and stay in bounds.
+        segments.extend(layouts.iter().map(|l| Segment {
+            vaddr: l.vaddr,
+            bytes: &file[l.from as usize..l.to as usize],
+            pages: l.pages,
+            flags: l.flags,
+        }));
+        Image { segments, entry }
+    }))
 }
 
-fn parse_into<'a>(file: &'a [u8], reserved: u64, mut segments: Vec<Segment<'a>>) -> Result<Image<'a>, ElfError> {
-    if file.len() < EHDR_SIZE {
-        return Err(if file.len() >= 4 && file[..4] != *b"\x7fELF" { ElfError::BadMagic } else { ElfError::Truncated });
+/// The checked file header: entry point and where the program header table
+/// lies in the file (within `file_len`).
+pub struct Header {
+    pub entry: u64,
+    pub table: core::ops::Range<usize>,
+}
+
+/// Check the file header. `head` holds the first `min(file_len, 64)` bytes
+/// of a file of `file_len` bytes. Used directly by `process_spawn`, which
+/// copies only the header and the table out of a memory object
+/// (ADR-0030 section 2).
+pub fn header(head: &[u8], file_len: u64) -> Result<Header, ElfError> {
+    if head.len() < EHDR_SIZE || file_len < EHDR_SIZE as u64 {
+        return Err(if head.len() >= 4 && head[..4] != *b"\x7fELF" { ElfError::BadMagic } else { ElfError::Truncated });
     }
+    let file = head;
     if file[..4] != *b"\x7fELF" {
         return Err(ElfError::BadMagic);
     }
@@ -141,10 +173,28 @@ fn parse_into<'a>(file: &'a [u8], reserved: u64, mut segments: Vec<Segment<'a>>)
         return Err(ElfError::BadHeader);
     }
     let table = usize::try_from(phoff).ok().and_then(|o| Some((o, o.checked_add(phnum * PHDR_SIZE)?)));
-    let Some((start, end)) = table.filter(|&(_, e)| e <= file.len()) else {
+    let Some((start, end)) = table.filter(|&(_, e)| e as u64 <= file_len) else {
         return Err(ElfError::Truncated);
     };
-    for ph in file[start..end].chunks_exact(PHDR_SIZE) {
+    Ok(Header { entry, table: start..end })
+}
+
+/// One loadable segment as file offsets: bytes `from..to` of the file go
+/// to `vaddr` (page-aligned, `from` too), followed by zeros up to `pages`.
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub vaddr: u64,
+    pub from: u64,
+    pub to: u64,
+    pub pages: u64,
+    pub flags: MapFlags,
+}
+
+/// Check the program header table `phdrs` (as `header` located it) of a
+/// file of `file_len` bytes and append its loadable segments to `out`,
+/// which must have room for `MAX_SEGMENTS`.
+pub fn layout(phdrs: &[u8], file_len: u64, reserved: u64, out: &mut Vec<Layout>) -> Result<(), ElfError> {
+    for ph in phdrs.chunks_exact(PHDR_SIZE) {
         let kind = u32_at(ph, 0);
         match kind {
             PT_INTERP | PT_DYNAMIC => return Err(ElfError::Dynamic),
@@ -168,14 +218,14 @@ fn parse_into<'a>(file: &'a [u8], reserved: u64, mut segments: Vec<Segment<'a>>)
             return Err(ElfError::BadSegment);
         }
         let from = offset - pad;
-        let to = offset.checked_add(filesz).filter(|&t| t <= file.len() as u64).ok_or(ElfError::BadSegment)?;
+        let to = offset.checked_add(filesz).filter(|&t| t <= file_len).ok_or(ElfError::BadSegment)?;
         let pages = memsz.checked_add(pad).and_then(|n| n.checked_add(PAGE_SIZE - 1)).ok_or(ElfError::BadSegment)? / PAGE_SIZE;
         let base = vaddr - pad;
         let covers = |page: u64| base <= page && pages.checked_mul(PAGE_SIZE).and_then(|n| base.checked_add(n)).is_none_or(|e| page < e);
         if covers(reserved) {
             return Err(ElfError::Reserved);
         }
-        if segments.len() == MAX_SEGMENTS {
+        if out.len() == MAX_SEGMENTS {
             return Err(ElfError::Segments);
         }
         let flags = if flags & PF_X != 0 {
@@ -185,11 +235,10 @@ fn parse_into<'a>(file: &'a [u8], reserved: u64, mut segments: Vec<Segment<'a>>)
         } else {
             MapFlags::READ
         };
-        // A file is at most `usize::MAX` bytes, so these convert.
-        segments.push(Segment { vaddr: base, bytes: &file[from as usize..to as usize], pages, flags });
+        out.push(Layout { vaddr: base, from, to, pages, flags });
     }
-    if segments.is_empty() {
+    if out.is_empty() {
         return Err(ElfError::Segments);
     }
-    Ok(Image { segments, entry })
+    Ok(())
 }

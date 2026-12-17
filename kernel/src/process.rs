@@ -35,6 +35,9 @@ pub enum ExitStatus {
     /// Ett systemanrop skulle ha returnerat till en adress utanför
     /// användarhalvan (se `arch::user`).
     BadReturnAddress,
+    /// Ended by its parent through a `process` capability (`process_ctl`
+    /// kill, or `KILL_ON_CLOSE`; ADR-0030).
+    Killed,
 }
 
 impl ExitStatus {
@@ -44,7 +47,14 @@ impl ExitStatus {
             ExitStatus::Exited(c) => (1 << 32) | c as u64,
             ExitStatus::Faulted(v) => (2 << 32) | v as u64,
             ExitStatus::BadReturnAddress => 3 << 32,
+            ExitStatus::Killed => 4 << 32,
         }
+    }
+
+    /// The stable encoding `process_ctl` status reports (docs/ABI.md):
+    /// kind in bits 32-39, value in bits 0-31.
+    pub fn code(self) -> u64 {
+        self.encode()
     }
 
     fn decode(v: u64) -> Option<ExitStatus> {
@@ -52,6 +62,7 @@ impl ExitStatus {
             1 => Some(ExitStatus::Exited(v as u32)),
             2 => Some(ExitStatus::Faulted(v as u8)),
             3 => Some(ExitStatus::BadReturnAddress),
+            4 => Some(ExitStatus::Killed),
             _ => None,
         }
     }
@@ -122,6 +133,9 @@ pub struct Process {
     /// Where the fault that ended the process happened (DOS-186), so whoever
     /// reports the end can say more than the vector.
     fault: crate::sync::Mutex<Option<Fault>>,
+    /// Set when a user-space parent created the process (`process_spawn`,
+    /// ADR-0030): told when the process has fully ended.
+    child: crate::sync::Mutex<Option<crate::mm::tryarc::TryArc<crate::programs::spawn::ChildRecord>>>,
 }
 
 /// The CPU exception that ended a process: instruction pointer and, for a
@@ -193,6 +207,19 @@ impl Process {
         }
     }
 
+    /// Mark the process as created by a user-space parent (before its first
+    /// thread starts; `process_spawn`).
+    pub(crate) fn set_child(&self, record: crate::mm::tryarc::TryArc<crate::programs::spawn::ChildRecord>) {
+        *self.child.lock() = Some(record);
+    }
+
+    /// End the process on its parent's request (ADR-0030): its threads
+    /// leave at their next syscall or user-mode interrupt, through the
+    /// normal teardown. A process that already ended keeps its status.
+    pub(crate) fn kill(&self) {
+        self.finish(ExitStatus::Killed);
+    }
+
     /// Request termination of a startup helper. Its threads leave at the
     /// next user-mode interrupt or syscall, using normal process teardown.
     pub(crate) fn cancel_startup_helper(&self) {
@@ -228,6 +255,12 @@ impl Process {
                 #[cfg(target_arch = "x86_64")]
                 crate::arch::pci::process_gone(self);
                 crate::display::process_gone(self.id, self.status() == Some(ExitStatus::Exited(2)));
+                // Last: the parent's budget unit returns only once nothing
+                // of the process holds capabilities any more (ADR-0030).
+                let child = self.child.lock().take();
+                if let (Some(c), Some(s)) = (child, self.status()) {
+                    c.ended(s);
+                }
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
             // hellre än att räkna runt.
@@ -406,9 +439,28 @@ pub fn spawn_with(
     cpu: Option<usize>,
     init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
 ) -> Result<Arc<Process>, SpawnError> {
+    spawn_filled(name, personality, segments, entry, cpu, init, None)
+}
+
+/// Fills page `page` (counted from 0) of segment `segment` after the
+/// segment's own `bytes` were copied there: `process_spawn` copies the
+/// image straight from a memory object (ADR-0030 section 2). The pointer is
+/// a freshly allocated, zeroed page that only the kernel sees.
+pub type Fill<'a> = &'a dyn Fn(usize, u64, *mut u8);
+
+/// `spawn_with`, with segment contents from `fill` as well.
+pub fn spawn_filled(
+    name: &'static str,
+    personality: Personality,
+    segments: &[Segment],
+    entry: u64,
+    cpu: Option<usize>,
+    init: &dyn Fn(&Process) -> Result<u64, SpawnError>,
+    fill: Option<Fill>,
+) -> Result<Arc<Process>, SpawnError> {
     check_image(segments, entry)?;
     let space = AddressSpace::new().map_err(SpawnError::Map)?;
-    for s in segments {
+    for (k, s) in segments.iter().enumerate() {
         // Kontrollerat i `check_image`: `i * PAGE_SIZE` och `vaddr + i *
         // PAGE_SIZE` flödar inte över.
         for i in 0..s.pages {
@@ -418,6 +470,9 @@ pub fn spawn_with(
             // SAFETY: sidan är nyss allokerad (nollad), ägs av oss och nås
             // skrivbart via HHDM; inget annat ser den än.
             unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), mm::phys_to_virt(page.phys()), chunk.len()) };
+            if let Some(f) = fill {
+                f(k, i, mm::phys_to_virt(page.phys()));
+            }
             space.map(s.vaddr + i * PAGE_SIZE, page, s.flags).map_err(|(e, page)| {
                 frame::free_block(page);
                 SpawnError::Map(e)
@@ -433,7 +488,7 @@ pub fn spawn_with(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None) });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None) });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

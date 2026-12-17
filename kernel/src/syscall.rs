@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 25;
+pub const ABI_MINOR: u64 = 26;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -67,6 +67,9 @@ pub const SYS_POINTER_PUSH: u64 = 33;
 pub const SYS_WALL_CLOCK_GET: u64 = 34;
 pub const SYS_POWER: u64 = 35;
 pub const SYS_RANDOM_FILL: u64 = 36;
+/// ADR-0030: user-space process creation.
+pub const SYS_PROCESS_SPAWN: u64 = 37;
+pub const SYS_PROCESS_CTL: u64 = 38;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -143,6 +146,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_POINTER_PUSH => pointer_push(args),
         SYS_POWER => power(args),
         SYS_RANDOM_FILL => random_fill(args),
+        SYS_PROCESS_SPAWN => crate::programs::spawn::sys_spawn(args[0], args[1], args[2]),
+        SYS_PROCESS_CTL => crate::programs::spawn::sys_ctl(args[0], args[1], args[2], args[3]),
         _ => (NOT_SUPPORTED, 0),
     }
 }

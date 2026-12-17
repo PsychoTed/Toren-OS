@@ -898,6 +898,11 @@ fn tfs_case() -> bool {
         line(format_args!("tfs {} {who}{cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
         pass &= ok;
     }
+    // ADR-0028 section 6: the compositor's layout endpoint is not the one
+    // every desktop process gets.
+    let grants = crate::settings::test_grants();
+    line(format_args!("tfs {} settings grants -> {:?}", if grants == Some(true) { "ok" } else { "FAIL" }, grants));
+    pass &= grants == Some(true);
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }
