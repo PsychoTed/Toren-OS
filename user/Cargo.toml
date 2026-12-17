@@ -5,6 +5,7 @@ members = [
     "ipc-demo-server",
     "gui-control-client",
     "gui-control-server",
+    "image-decoder",
     "xhci-driver",
     "virtio-blk-driver",
     "ahci-driver",

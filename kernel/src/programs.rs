@@ -246,7 +246,6 @@ pub struct BootModuleGrant<'a> {
     bytes: &'static [u8],
 }
 
-#[allow(dead_code)] // The image-decoder launcher will select grants here.
 impl<'a> BootModuleGrant<'a> {
     /// Match the exact boot-module basename, rejecting ambiguous names.
     /// Check the caller's byte limit before allocating anything.
@@ -468,19 +467,71 @@ fn launch_display(
         crate::display::abandon();
         return Err(StartError::NoMemory);
     };
+    let wallpaper = if module.name == "gui-control-server" && matches!(args, "--desktop" | "--managed") {
+        wallpaper_grant()
+    } else {
+        None
+    };
     let mut grants: Vec<Grant> = Vec::new();
-    if grants.try_reserve_exact(2 + extra.len()).is_err() {
+    if grants.try_reserve_exact(2 + extra.len() + usize::from(wallpaper.is_some())).is_err() {
         crate::display::abandon();
         return Err(StartError::NoMemory);
     }
     grants.push(Grant { name: DISPLAY_CAP, object: screen, rights: crate::display::GRANT_RIGHTS, under: Some((c.table, c.screen)) });
     grants.push(Grant { name: INPUT_CAP, object: input, rights: crate::display::INPUT_RIGHTS, under: Some((c.table, c.input)) });
     grants.extend(extra.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under }));
+    grants.extend(wallpaper);
     let r = start_module(module, args, &grants);
     if r.is_err() {
         crate::display::abandon();
     }
     r
+}
+
+/// Boot wallpaper helper. Only the decoder receives the compressed files
+/// and writable output. A compositor can receive that object only after
+/// the decoder has exited and every writer is gone.
+fn wallpaper_grant() -> Option<Grant<'static>> {
+    use crate::cap::rights;
+    use crate::mm::memobj::MemObject;
+    use core::sync::atomic::AtomicU64;
+    const OUTPUT_PAGES: u64 = (8 << 20) / PAGE_SIZE;
+    const DEADLINE_MS: u64 = 2000;
+
+    let Target::Module(decoder) = find_any("image-decoder")? else { return None };
+    let base = BootModuleGrant::find("wallpaper.png", "base-png", 4 << 20)?;
+    let overlay = BootModuleGrant::find("overlay.png", "overlay-png", 512 << 10);
+    // An absent overlay is optional. A present but rejected module makes
+    // the whole theme fall back to its solid color.
+    if overlay.is_none() && crate::limine::modules().iter().any(|module| module.name == "overlay.png") {
+        return None;
+    }
+    let args = alloc::format!("{} {}", base.len(), overlay.as_ref().map_or(0, BootModuleGrant::len));
+    let charge = Arc::new(AtomicU64::new(0));
+    let pixels = Object::Memory(MemObject::create(OUTPUT_PAGES, &charge, 0, OUTPUT_PAGES).ok()?);
+    let output = Grant {
+        name: "pixels", object: pixels.clone(),
+        rights: rights::READ | rights::WRITE | rights::MAP, under: None,
+    };
+    let child = match overlay {
+        Some(overlay) => start_module_with_boot_modules(decoder, &args, &[output], &[base, overlay]),
+        None => start_module_with_boot_modules(decoder, &args, &[output], &[base]),
+    }.ok()?;
+    match child.wait(DEADLINE_MS) {
+        Some(process::ExitStatus::Exited(0)) => {
+            drop(child);
+            Some(Grant { name: "wallpaper-pixels", object: pixels, rights: rights::READ | rights::MAP, under: None })
+        }
+        None => {
+            child.cancel_startup_helper();
+            crate::println!("Wallpaper decoder timed out");
+            None
+        }
+        Some(status) => {
+            crate::println!("Wallpaper decoder failed: {:?}", status);
+            None
+        }
+    }
 }
 
 #[path = "session_launcher.rs"]

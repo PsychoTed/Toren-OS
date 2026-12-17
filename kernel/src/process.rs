@@ -193,6 +193,12 @@ impl Process {
         }
     }
 
+    /// Request termination of a startup helper. Its threads leave at the
+    /// next user-mode interrupt or syscall, using normal process teardown.
+    pub(crate) fn cancel_startup_helper(&self) {
+        self.finish(ExitStatus::Exited(124));
+    }
+
     /// Wait for teardown in the session supervisor without polling.
     pub(crate) fn wait_for_exit(&self) -> ExitStatus {
         self.exit_waiter.store(crate::sched::current_id(), Ordering::SeqCst);

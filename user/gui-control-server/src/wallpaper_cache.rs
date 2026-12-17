@@ -2,11 +2,13 @@
 
 use crate::{
     display::Display,
-    wallpaper::{Anchor, Image, Overlay, Theme, compose},
+    wallpaper::{Anchor, Theme, compose, from_decoded},
 };
-use libtoren::{Error, mem_map, mem_unmap};
+use libtoren::{Error, Handle, OwnedHandle, mem_map, mem_map_object, mem_unmap};
 
-const THEME: Theme<'static> = include!(concat!(env!("OUT_DIR"), "/wallpaper.rs"));
+const OVERLAY: (Anchor, u32) = include!(concat!(env!("OUT_DIR"), "/wallpaper.rs"));
+const DECODED: u64 = 0x2800_0000;
+const DECODED_BYTES: u64 = 8 << 20;
 const PAGE: u64 = 4096;
 const CHUNK: u64 = 4096 * PAGE;
 // Private to the display thread. Above the framebuffer and launcher stack.
@@ -21,7 +23,26 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn prepare(&mut self, width: u32, height: u32, visible: u32) -> Result<(), Error> {
+    pub fn load(
+        &mut self,
+        handle: Handle,
+        width: u32,
+        height: u32,
+        visible: u32,
+    ) -> Result<(), Error> {
+        let decoded = Decoded::map(handle)?;
+        let (anchor, scale) = OVERLAY;
+        let theme = from_decoded(decoded.bytes(), anchor, scale).ok_or(Error::InvalidArgument)?;
+        self.prepare(&theme, width, height, visible)
+    }
+
+    fn prepare(
+        &mut self,
+        theme: &Theme<'_>,
+        width: u32,
+        height: u32,
+        visible: u32,
+    ) -> Result<(), Error> {
         if (self.width, self.height) == (width, height) {
             return Ok(());
         }
@@ -44,7 +65,7 @@ impl Cache {
         // SAFETY: The anonymous mappings cover every byte of the frame
         // in one contiguous virtual range and only this thread accesses it.
         let pixels = unsafe { core::slice::from_raw_parts_mut(BASE as *mut u8, length as usize) };
-        compose(&THEME, width, height, visible, pixels);
+        compose(theme, width, height, visible, pixels);
         self.width = width;
         self.height = height;
         Ok(())
@@ -79,5 +100,40 @@ impl Cache {
 impl Drop for Cache {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+struct Decoded {
+    pages: u64,
+    _handle: OwnedHandle,
+}
+
+impl Decoded {
+    fn map(handle: Handle) -> Result<Self, Error> {
+        let owned = OwnedHandle::from_received(handle);
+        // SAFETY: This display thread exclusively owns the decoded-pixels
+        // arena. The kernel grants this handle only after the writer exits.
+        let pages = unsafe { mem_map_object(handle, DECODED, false) }?;
+        let mapping = Self {
+            pages,
+            _handle: owned,
+        };
+        if pages != DECODED_BYTES / PAGE {
+            return Err(Error::InvalidArgument);
+        }
+        Ok(mapping)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: The mapping is read-only, its size has been checked and
+        // no writable handles or mappings survive the decoder's exit.
+        unsafe { core::slice::from_raw_parts(DECODED as *const u8, DECODED_BYTES as usize) }
+    }
+}
+
+impl Drop for Decoded {
+    fn drop(&mut self) {
+        // SAFETY: The borrow from bytes cannot outlive the mapping.
+        let _ = unsafe { mem_unmap(DECODED, self.pages * PAGE) };
     }
 }

@@ -664,13 +664,18 @@ def check_guest(args, idle, monitor, input_failure):
                             raise
                         return True
                     continue
-                if args.test_desktop_panel or args.test_wallpaper:
+                if args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout:
                     if b"gui-control-server: FAIL" in transcript:
                         return False
                     if not sent and b"toren:/>" in transcript:
-                        send(b"display gui-control-server --desktop")
+                        command = (b"session --desktop gui-control-server" if args.test_wallpaper
+                                   else b"display gui-control-server --desktop")
+                        send(command)
                         sent = True
-                    if b"gui-desktop: ready" in transcript:
+                    ready = b"gui-launcher: ready" if args.test_wallpaper else b"gui-desktop: ready"
+                    if ready in transcript:
+                        if args.test_wallpaper_timeout and b"Wallpaper decoder timed out" not in transcript:
+                            raise ValueError("the wallpaper decoder deadline did not fire")
                         check_desktop_panel(monitor, wallpaper=args.test_wallpaper)
                         return True
                     continue
@@ -896,6 +901,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-launcher-start-failure", action="store_true")
     mode.add_argument("--test-desktop-panel", action="store_true")
     mode.add_argument("--test-wallpaper", action="store_true")
+    mode.add_argument("--test-wallpaper-timeout", action="store_true")
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
     mode.add_argument("--test-close", action="store_true")
@@ -910,7 +916,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
-    if args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
+    if args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True

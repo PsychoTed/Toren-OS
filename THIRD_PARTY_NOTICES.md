@@ -80,10 +80,10 @@ The compositor's Bidi_Control ranges are derived from Unicode 17.0.0
 [PropList.txt](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt)
 under Unicode-3.0.
 
-### Bundled wallpaper build dependencies
+### Bundled wallpaper decoder dependencies
 
-The default compositor wallpaper feature decodes project assets on the
-build host. These crates do not link into the compositor or kernel.
+The isolated image decoder uses these crates to decode bundled PNG files at
+session startup. They do not link into the compositor or kernel.
 Versions and SHA-256 checksums are locked in `user/Cargo.lock`.
 
 | Crate | Version | License |

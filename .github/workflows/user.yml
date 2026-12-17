@@ -47,7 +47,7 @@ jobs:
           cargo clippy --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none -- -D warnings
           cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/proto/Cargo.toml --all-features --target x86_64-unknown-none
-          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client
+          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client
       - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Run GUI control IPC in Toren
         run: |
@@ -56,6 +56,8 @@ jobs:
           make iso
           stat -c 'Default ISO: %s bytes' build/toren-x86_64.iso
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-wallpaper
+          make iso USER_FEATURES=image-decoder/test-timeout
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-wallpaper-timeout
           # The existing pixel fixtures use solid Toren Night.
           export USER_CARGO_FLAGS=--no-default-features
           make iso
