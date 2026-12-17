@@ -88,3 +88,5 @@ jobs:
           python3 user/check-gui-control.py build/toren-gui-usb.iso --test-boot-usb
           make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-budget
+          make iso USER_FEATURES=gui-control-server/bundled-wallpaper
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-wallpaper

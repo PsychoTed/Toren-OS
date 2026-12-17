@@ -176,6 +176,13 @@ powerbox.
 vertical) and `image`, with mode `fill` (crop to cover, default), `fit`, `center`, `tile` or
 `stretch`, and a fallback colour (the theme's `background`) shown while loading and on any error.
 
+The theme's `wallpaper` is the base layer. Optional `wallpaper_overlay` is a PNG
+with alpha, positioned by `overlay_anchor` (center or a corner) and sized by
+`overlay_scale` (percentage of output height). Corner margins are 3% of
+output height. The overlay preserves its aspect ratio and sits above the
+panel. Compose both layers into one output-sized cache at startup and when
+the output mode changes. Repaint blits the damaged part of that cache.
+
 - **Formats:** PNG and JPEG first, using `zune-png` and `zune-jpeg` (MIT OR Apache-2.0 OR Zlib;
   their `std` feature is optional, so they build for `no_std` + `alloc`). Pin versions and record them
   in THIRD_PARTY_NOTICES.

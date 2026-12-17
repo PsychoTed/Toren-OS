@@ -14,6 +14,10 @@ mod display;
 
 #[cfg(any(target_os = "none", test))]
 mod desktop;
+#[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
+mod wallpaper;
+#[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
+mod wallpaper_cache;
 
 #[cfg(any(target_os = "none", test))]
 mod placement;
@@ -977,7 +981,7 @@ mod target {
             let Point(width, height) = managed.layout.extent();
             let panel_y = managed.layout.panel_y();
             display.draw_clipped(damage, || {
-                display.fill_rect(0, 0, output.width, panel_y, BACKGROUND)?;
+                managed.desktop.paint_background(display)?;
                 display.fill_rect(0, panel_y, output.width, output.height - panel_y, PANEL)?;
                 for slot in managed.layout.order() {
                     let title = managed.titles[slot]
