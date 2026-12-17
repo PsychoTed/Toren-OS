@@ -4,5 +4,10 @@ target = "x86_64-unknown-none"
 # x86_64: målets standard är redan position-oberoende (static PIE) med
 # kod-modellen "kernel", vilket är exakt vad KASLR kräver.
 
+# chacha20 (entropy.rs) would pick AVX2/SSE2 at run time on x86-64 and NEON on aarch64; the kernel
+# saves no SIMD registers, so force the portable backend. entropy.rs refuses to build without it.
+[target.x86_64-unknown-none]
+rustflags = ["--cfg", 'chacha20_backend="soft"']
+
 [target.aarch64-unknown-none]
-rustflags = ["-C", "relocation-model=static"]
+rustflags = ["-C", "relocation-model=static", "--cfg", 'chacha20_backend="soft"']

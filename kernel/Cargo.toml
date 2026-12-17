@@ -20,6 +20,11 @@ hypervisor = ["dep:x86_vcpu", "dep:x86_vlapic"]
 [dependencies]
 linked_list_allocator = { version = "0.10", default-features = false }
 noto-sans-mono-bitmap = { version = "0.4", default-features = false, features = ["regular", "size_20", "unicode-basic-latin", "unicode-latin-1-supplement", "unicode-specials"] }
+# The random generator (kernel/src/entropy.rs, TFS-026): RustCrypto BLAKE2s for seeding and ChaCha20
+# for output. Pinned; no default features. .cargo/config.toml forces chacha20's software backend:
+# the kernel saves no SIMD state, so it must never run AVX2/SSE2/NEON code.
+blake2 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+chacha20 = { version = "=0.10.2", default-features = false, features = ["cipher", "zeroize"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_vcpu = { version = "=0.7.1", path = "third_party/x86_vcpu", optional = true, features = ["toren-test-probes"] }
@@ -35,3 +40,7 @@ overflow-checks = true
 panic = "abort"
 opt-level = "s"
 debug = 1
+
+[lints.rust]
+# Set in .cargo/config.toml for chacha20 (software backend), checked in src/entropy.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chacha20_backend, values("soft"))'] }
