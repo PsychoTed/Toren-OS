@@ -53,6 +53,10 @@ mod target {
     const BAR_WINDOW: u64 = 0x10_0000;
     const DMA_VA: u64 = 0x3400_0000;
     const REQUEST_TIMEOUT_NS: u64 = 2_000_000_000;
+    /// How long an interrupt may trail its request's completion. MSI-X is
+    /// posted: the used index can move before the kernel has taken the
+    /// interrupt (DOS-182).
+    const LATE_IRQ_NS: u64 = 100_000_000;
 
     // Common configuration (virtio 1.2, 4.1.4.3).
     const DEVICE_FEATURE_SELECT: u64 = 0x00;
@@ -230,6 +234,8 @@ mod target {
         /// Completed requests, and those whose interrupt was seen.
         requests: u64,
         interrupts: u64,
+        /// The last request completed before its interrupt was seen.
+        owed: bool,
         dma: u64,
         capacity: u64,
         features: u64,
@@ -337,6 +343,20 @@ mod target {
             self.common.read8(DEVICE_STATUS)
         }
 
+        /// Count an interrupt that arrived after its request had completed.
+        /// Waits until `deadline` at most; one that has not come by then is
+        /// given up (left uncounted, so the selftest still sees it missing)
+        /// and never waited for again.
+        fn collect_owed(&mut self, deadline: Deadline) {
+            if let Some(irq) = self.irq
+                && self.owed
+                && irq.wait(deadline).is_ok_and(|bits| bits & IRQ_BIT != 0)
+            {
+                self.interrupts += 1;
+            }
+            self.owed = false;
+        }
+
         /// Reset and wait for `device_status` to read 0 (virtio 1.2, 2.4).
         pub(crate) fn reset(&self) -> Result<(), &'static str> {
             self.common.write8(DEVICE_STATUS, 0);
@@ -373,6 +393,13 @@ mod target {
                 descriptor(DATA, bytes, DESC_NEXT | data_flags);
             }
             descriptor(STATUS, 1, DESC_WRITE);
+            // The previous request's interrupt, if it trails its completion.
+            // Wait for it before notifying: one notification bit cannot tell
+            // two interrupts apart, so a late one landing during this
+            // request's wait would be counted as this request's (DOS-182).
+            self.collect_owed(Deadline::At(
+                clock_get().map_err(|_| "clock")? + LATE_IRQ_NS,
+            ));
             let slot = u64::from(self.avail % QUEUE_SIZE);
             dma_write::<u16>(AVAIL + 4 + 2 * slot, 0);
             self.avail = self.avail.wrapping_add(1);
@@ -403,13 +430,14 @@ mod target {
             }
             if !interrupted {
                 // The device finished before the first wait. Consume its
-                // interrupt now if it has arrived (it has under QEMU).
+                // interrupt now if it has arrived; otherwise it is owed.
                 interrupted = irq
                     .wait(Deadline::Now)
                     .is_ok_and(|bits| bits & IRQ_BIT != 0);
             }
             self.requests += 1;
             self.interrupts += u64::from(interrupted);
+            self.owed = !interrupted;
             fence(Ordering::Acquire);
             let slot = u64::from(self.used % QUEUE_SIZE);
             self.used = self.used.wrapping_add(1);
@@ -535,6 +563,7 @@ mod target {
             irq: None,
             requests: 0,
             interrupts: 0,
+            owed: false,
             dma: 0,
             capacity: 0,
             features: 0,
@@ -705,7 +734,11 @@ mod target {
         }
         report(format_args!("virtio-blk: out-of-range requests refused\n"));
         // Every request must have completed with its interrupt: proof that
-        // MSI-X delivery works and the driver waits on it (DOS-168).
+        // MSI-X delivery works and the driver waits on it (DOS-168). The
+        // last request's interrupt may still trail its completion.
+        disk.collect_owed(Deadline::At(
+            clock_get().map_err(|_| "clock")? + LATE_IRQ_NS,
+        ));
         report(format_args!(
             "virtio-blk: interrupts={} requests={}\n",
             disk.interrupts, disk.requests
