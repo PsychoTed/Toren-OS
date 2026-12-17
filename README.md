@@ -3,16 +3,44 @@
 > **Early prototype.** Toren OS is under active development and is not yet safe for real data or daily use.
 
 An original operating system kernel in Rust, written from scratch. No Linux underneath, no DOS.
-It boots in QEMU (BIOS and UEFI) into a text terminal with a shell whose commands are available
-with both DOS and Linux names. Today it has its own memory management (W^X, KASLR, guard pages),
-SMP, user-mode processes loaded from ELF, capabilities and IPC, shared memory, and framebuffer and
-input capabilities. On top of that runs a prototype compositor that shows two client windows.
-TFS, the Toren File System (encryption, volumes, snapshots), is a standalone library that the kernel
-does not mount yet. See [CHANGELOG.md](CHANGELOG.md) for what each release added.
+It boots in QEMU and on some real PCs (BIOS and UEFI, from a USB stick or an installed disk) into
+either a text terminal with a shell whose commands have both DOS and Linux names, or a graphical
+desktop. It has its own memory management (W^X, KASLR, guard pages), SMP, user-mode processes
+loaded from ELF, capabilities and IPC, shared memory, and user-mode drivers for USB keyboards and
+mice (xHCI), virtio-blk and SATA (AHCI). Files live in TFS, the Toren File System, served by a
+user-mode file service from a disk or from RAM. See [CHANGELOG.md](CHANGELOG.md) for what each
+release added.
 
 ![Toren OS console](docs/screenshot.png)
 
 ## What is included
+
+**On `main`, toward 0.5 "Usable"** (not released yet; the list of fragments in
+[changelog.d/](changelog.d/) becomes the 0.5 changelog, and the checklist is in
+[docs/ROADMAP.md](docs/ROADMAP.md#05-usable-checklist)):
+
+* **Capabilities and IPC**: per-process capability tables with rights, derivation and revocation,
+synchronous endpoints, notifications, one wait for many endpoints, and `cap list`
+([CAPABILITIES.md](docs/CAPABILITIES.md), [IPC.md](docs/IPC.md)). ABI 0.24 with 36 syscalls
+([ABI.md](docs/ABI.md))
+* **Programs from boot modules**: static ELF programs, shared memory objects with revocation,
+display, input, PCI device and power capabilities
+* **User-mode drivers** on the driver ABI ([ADR-0026](docs/adr/0026-user-space-driver-abi.md)): PCI, MMIO,
+DMA and MSI/MSI-X capabilities; `xhci-driver` (USB keyboard and mouse, boot and report protocol),
+`virtio-blk-driver` and `ahci-driver` (SATA). A driver that crashes is reported, the kernel lives on
+* **TFS on disk**: `tfs-server` mounts TFS from a GPT partition on a virtio-blk or AHCI disk
+(block IPC, [STORAGE\_DRIVERS.md](docs/STORAGE_DRIVERS.md)), or from RAM when there is no Toren disk.
+Disks without Toren TFS are only read, never formatted. Not encrypted yet (0.6)
+* **Installer, first step**: the boot entry "Install Toren OS" can install to a whole disk after the
+disk's model is typed ([INSTALLER.md](docs/INSTALLER.md)). The install is unencrypted, a test install
+* **Graphical desktop** ("Toren OS (GUI)"): compositor and toolkit in user mode, wallpaper, panel with
+clock, Apps menu (launcher), terminal window, windows that can be moved, resized, minimized and
+closed, Alt+Tab, a secure attention key (Ctrl+Alt+Del / Super+Esc) with a trusted view, and power off
+and restart ([GUI.md](docs/GUI.md), [ADR-0019](docs/adr/0019-gui-in-user-mode.md))
+* **Power off and restart** through ACPI after files and drivers have stopped (`shutdown`, `reboot`)
+* **Hardware reports**: `hwinfo` shows one screen to photograph for [HARDWARE.md](docs/HARDWARE.md)
+* `make test`: 79 QEMU cases and 70 self-tests. The release kernel is 540 KiB (soft limit 512, hard
+640; the growth is explained in the changelog fragments)
 
 **New in 0.4** (details in [CHANGELOG.md](CHANGELOG.md), [docs/ABI.md](docs/ABI.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
 
@@ -72,8 +100,14 @@ Language and keyboard layout are separate settings and are set on the boot line 
 |-|-|-|
 |`help`, `?`|`man`|lists commands|
 |`cls`|`clear`|clears the screen|
-|`dir`|`ls`|lists files (built-in, read-only memory filesystem)|
+|`dir`|`ls \[path]`|lists files (TFS, through the file service)|
 |`type`|`cat`|displays a file|
+||`write <path> <text>`|writes a line of text to a file (replaces it)|
+|`md`|`mkdir`|creates a directory|
+|`del`|`rm`, `rmdir`|removes a file or an empty directory|
+||`lsblk`, `disks`|the disk and its partitions|
+||`install \[model]`|installs Toren OS on the disk (only in the "Install Toren OS" boot; lists the disk first, erasing needs the model typed)|
+||`hwinfo`|one-screen hardware report ([docs/HARDWARE.md](docs/HARDWARE.md))|
 |`ver`|`uname \[-a]`|version, bootloader, screen|
 |`mem`|`free \[-v]`|memory map from the bootloader|
 |`time`, `date`|`date`|date and time from RTC (UTC)|
@@ -89,7 +123,9 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`security`, `sec`|which protections are active (W^X, KASLR, SMEP ...)|
 ||`selftest`|tests memory, heap, JIT, W^X, timer, events and JSON (only in a self-test build: `make run-selftest`)|
 ||`ps`, `tasklist`|processes (personality, threads, memory) and threads (process, state, CPU time, core)|
-||`run \[program]`, `start`|starts a built-in user-mode program (`hello`, `ticker`) as a new process|
+||`run \[program]`, `start`|starts a user-mode program as a new process: built in (`hello`, `ticker`) or a boot module (`elftest`, ...)|
+||`pair`, `display`, `session`|start programs sharing an endpoint, a program that owns the screen, or a compositor with its clients (development)|
+||`driver`|assigns a PCI device to a driver module, or revokes it (development)|
 ||`cap list \[pid]`|capabilities each process holds now: kind, rights, flags, origin|
 ||`irq`, `interrupts`|interrupts per core (timer, keyboard, serial port, TLB shootdown, reschedule IPI)|
 ||`stress \[s]`|stress tests threads on all cores (shared lock, allocations)|
@@ -97,7 +133,7 @@ Language and keyboard layout are separate settings and are set on the boot line 
 ||`--json`|after `ver`, `mem`, `cpu`, `date`, `uptime`, `locale`, `ls`, `pools`, `security`, `acpi`, `selftest`, `ps`, `run`, `irq`, `log`: machine-readable output (`run --json` waits for the program and returns its exit status and output)|
 ||`pools`|memory pools|
 ||`acpi`|the machine's ACPI tables|
-||`crash \[ud\|wx\|hhdm\|nx\|null\|stack\|yield\_locked\|double\_free\|bad\_order]`|causes a fault intentionally, to see that the protections stop it|
+||`crash \[ud\|wx\|hhdm\|nx\|null\|stack]`|causes a fault intentionally, to see that the protections stop it (the self-test kernel has more: `yield\_locked`, `double\_free`, `bad\_order`, ...)|
 
 Command names are case-insensitive, as in DOS.
 
@@ -123,12 +159,13 @@ make test         # automated tests in QEMU, BIOS + UEFI (docs/TESTING.md)
 
 `make` fetches Limine's prebuilt binaries (branch `v11.x-binary`) to `vendor/limine` the first time.
 The ISO file ends up in `build/toren-x86\_64.iso` and can also be booted in VirtualBox/VMware
-or written to a USB drive (BIOS/UEFI boot on real PC is not tested yet, however).
+or written to a USB drive. A few real PCs boot it (see [docs/HARDWARE.md](docs/HARDWARE.md));
+please report yours there. The installer needs `make esp-image` (mtools, dosfstools).
 
 ## Structure
 
 ```
-Makefile, limine.conf        build ISO and boot configuration
+Makefile, limine.conf        build ISO and boot configuration (boot menu entries)
 kernel/
   build.rs                   selects linker script per architecture
   linker-x86\_64.ld           the kernel resides at 0xffffffff80000000
@@ -138,7 +175,7 @@ kernel/
   src/console.rs             text console on framebuffer + serial mirroring
   src/shell.rs               the shell and all commands
   src/i18n.rs                all texts, per language
-  src/fs.rs                  built-in files (placeholder)
+  src/fs.rs                  starts the storage driver and the file service, shell file commands
   src/panic.rs               kernel panic and CPU exceptions
   src/sync.rs                spinlocks
   src/mm/                    memory: frame (buddy), heap, stack, jit, pool
@@ -147,6 +184,12 @@ kernel/
   src/arch/mod.rs            the architecture interface
   src/arch/x86\_64/           page tables, GDT/TSS, IDT, APIC, interrupts, PS/2, serial port, RTC
   src/arch/aarch64/          skeleton
+user/                        user-mode programs (boot modules): drivers (xhci, virtio-blk, ahci),
+                             tfs-server/tfs-client, installer, image-decoder, GUI compositor and
+                             clients, libtoren (see user/README.md)
+gui/                         the GUI toolkit library (no_std, tested on the host)
+tfs/                         the TFS library (no_std + alloc, tested on Linux)
+tests/                       the QEMU test runner, budget and metric history
 docs/                        all documentation, see below
 ```
 
@@ -168,7 +211,10 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[MEMORY](docs/MEMORY.md)|Memory and interrupts: built in 0.2 and target state|
 |[TFS](docs/TFS.md), [CRYPTO](docs/CRYPTO.md), [BOOT](docs/BOOT.md)|Filesystem, cryptography, boot chain|
 |[IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md)|Ownership, Linux/Wine/emulators|
-|[GUI](docs/GUI.md)|Desktop environment (concept)|
+|[GUI](docs/GUI.md)|Desktop environment (long-term concept; what is built is in the ADRs)|
+|[API](docs/API.md)|The app-facing Rust API and what exists of it|
+|[STORAGE\_DRIVERS](docs/STORAGE_DRIVERS.md), [INSTALLER](docs/INSTALLER.md)|Disk drivers, block IPC, partitions; the installer|
+|[BARE\_METAL](docs/BARE_METAL.md)|Bring-up notes for real hardware|
 |[HARDWARE](docs/HARDWARE.md)|Hardware compatibility list and how to report a machine|
 |[HARDWARE\_PORTABILITY](docs/HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in|
 |[TESTING](docs/TESTING.md)|Verification|
@@ -179,18 +225,21 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 
 Toren OS is an early prototype. Do not use it for real data.
 
-* No storage: there are no disk or network drivers yet. The shell's files live on a TFS volume in RAM,
-served by the user-mode `tfs-server`, and are lost at restart; the programs `run` can start are boot
-modules or baked into the kernel.
-* Capabilities and IPC exist, but the shell and the device input pump still run in the kernel, and the
-guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully apply yet.
-* The compositor and GUI toolkit are prototypes (two client windows, CPU rendering on the framebuffer).
+* Data on disk is **not encrypted** yet (encryption and the recovery key come in 0.6), and there is
+no NVMe or network driver yet. Without a Toren disk the files live in RAM and are lost at restart.
+The programs `run` can start are boot modules or baked into the kernel.
+* Capabilities and IPC exist, but the shell, its translations and the PS/2 input path still run in
+the kernel, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully
+apply yet.
+* No IOMMU use yet: every machine runs in the **Basic** security tier, where DMA-capable drivers are
+trusted (`security` says why).
+* The desktop is minimal: CPU rendering on the firmware framebuffer, few apps beyond the terminal.
 * No floating point or SIMD in programs yet (disabled until it is saved per thread), and memory only
 at fixed addresses.
 * At most 16 cores, with one shared run queue and one scheduler lock. No PCID: every switch between
 address spaces flushes the TLB.
 * The triple fault seen a few times in CI in the `ap-alloc-fail` case is not explained yet.
-* Tested almost only in QEMU; real hardware has barely been tried.
+* Tested mostly in QEMU; a handful of real machines are listed in [docs/HARDWARE.md](docs/HARDWARE.md).
 * KASLR falls back to TSC if the CPU lacks RDRAND, which is weak randomness.
 * aarch64 compiles but does not boot.
 
