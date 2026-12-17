@@ -231,8 +231,9 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 
 Toren OS is an early prototype. Do not use it for real data.
 
-* Data on disk is **not encrypted** yet (encryption and the recovery key come in 0.6), and there is
-no NVMe or network driver yet. Without a Toren disk the files live in RAM and are lost at restart.
+* A disk installed with this version is encrypted (a 24-word recovery key and a password, asked
+at every start in text mode), but a disk installed with 0.5 is **not encrypted**: reinstall it.
+There is no NVMe or network driver yet. Without a Toren disk the files live in RAM and are lost at restart.
 The programs `run` can start are boot modules or baked into the kernel.
 * Capabilities and IPC exist, but the PS/2 input path still runs in the kernel, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully
 apply yet.

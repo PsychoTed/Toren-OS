@@ -206,12 +206,16 @@ Callers can choose different ceilings with `open_sealed_with_limits`, within the
 format bounds. `Pool::has_key_area` says whether a pool is encrypted without
 handing over the device, and `Fs::try_unlock` gives the device back after a wrong secret (or any
 other key area error), so a disk behind a one-client driver can be tried again
-(`tfs-server`'s locked state, user/README.md). A slot above either ceiling is skipped before running Argon2id. Slots for TPM + PIN, FIDO2 and ML-KEM come later; each slot has room for an
+(`tfs-server`'s locked state, user/README.md). At boot, the `unlock` program asks for the
+password or the recovery words on the text console before the shell or desktop starts
+(user/README.md); the installer creates every disk pool encrypted, with a recovery slot and a
+password slot (INSTALLER.md, "Encryption"). A slot above either ceiling is skipped before running Argon2id. Slots for TPM + PIN, FIDO2 and ML-KEM come later; each slot has room for an
 ML-KEM-1024 ciphertext.
 * **Password policy: the user chooses (John, 2026-12-11).** Like GrapheneOS, the user decides how
 strong the protection is, and the system is honest about what each choice gives. The default at
-installation is a strong passphrase (the system can suggest 4-5 random words). A weaker password is
-allowed, but only after a clear warning that a stolen disk can then be cracked. A key file or TPM +
+installation is a strong passphrase (the installer suggests 5 random words). A weaker password (fewer
+than 12 characters) is allowed, but only after a clear warning that a stolen disk can then be
+cracked and typing `weak`. A key file or TPM +
 PIN can be added. The recovery key is always 256 bits. What this means, precisely: protection of a
 stolen disk equals the weakest slot the user kept, and only the default gives strong protection.
 The library does not judge password strength; the installer and the settings program carry the
