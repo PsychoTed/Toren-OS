@@ -135,6 +135,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 |---|---|---|
 | Typed get, set and watch | `toren-settings` over settings service (ADR-0028 §4) | exists for desktop clients with a settings grant |
 | `SettingsScope` for an arbitrary app's own namespace | scoped settings grants | missing (service) |
+| Save component layout | compositor-only desktop settings grant (ADR-0028 §5) | missing (settings service and session grants) |
 | read system settings | settings service | partial: desktop clients can read the compiled schema; read-only client grants are future work |
 
 ### Session, apps and power
