@@ -34,7 +34,7 @@ mod window;
 #[cfg(target_os = "none")]
 mod target {
     use crate::protocol::{
-        self, ENTRY_HEADER, FAILURE, KIND_DIR, LIST, MKDIR, READ, REMOVE, WRITE, error_text,
+        self, ENTRY_HEADER, FAILURE, KIND_DIR, LIST, MKDIR, READ, REMOVE, RENAME, WRITE, error_text,
     };
     use core::fmt::Write;
     use libtoren::{
@@ -186,7 +186,7 @@ mod target {
                     Fail::MissingService => "file service missing",
                     Fail::Ipc => "the file service does not answer",
                     Fail::Usage => {
-                        "usage: ls [--json] [path] | cat <path> | write <path> <text> | mkdir <path> | rm <path> | lsblk [--short]"
+                        "usage: ls [--json] [path] | cat <path> | write <path> <text> | mkdir <path> | rm <path> | mv <from> <to> | lsblk [--short]"
                     }
                     Fail::PathTooLong => "path too long",
                 };
@@ -229,6 +229,15 @@ mod target {
             }
             "mkdir" if !rest.is_empty() => simple(ep, MKDIR, absolute(rest, &mut path)?),
             "rm" if !rest.is_empty() => simple(ep, REMOVE, absolute(rest, &mut path)?),
+            "mv" => {
+                let (from, to) = rest.split_once(' ').ok_or(Fail::Usage)?;
+                let (to, from) = (to.trim(), absolute(from, &mut path)?);
+                if to.is_empty() || to.contains(' ') {
+                    return Err(Fail::Usage);
+                }
+                let mut target = [0; MAX_PATH];
+                rename(ep, from, absolute(to, &mut target)?)
+            }
             "lsblk" if rest.is_empty() => lsblk(ep, out, false),
             "lsblk" if rest == "--short" => lsblk(ep, out, true),
             _ => Err(Fail::Usage),
@@ -549,6 +558,12 @@ mod target {
     fn simple(ep: Endpoint, op: u32, path: &[u8]) -> Result<(), Fail> {
         let mut buf = [0; MAX_MESSAGE];
         call(ep, &mut buf, op, &[path]).map(drop)
+    }
+
+    fn rename(ep: Endpoint, from: &[u8], to: &[u8]) -> Result<(), Fail> {
+        let mut buf = [0; MAX_MESSAGE];
+        let from_len = u16::try_from(from.len()).map_err(|_| Fail::PathTooLong)?;
+        call(ep, &mut buf, RENAME, &[&from_len.to_le_bytes(), from, to]).map(drop)
     }
 
     fn write(ep: Endpoint, path: &[u8], text: &[u8]) -> Result<(), Fail> {

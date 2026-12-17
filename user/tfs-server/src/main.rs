@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `tfs-server`: the TFS file service. Owns one TFS pool and serves it over the endpoint `tfs`
 //! (protocol in `../tfs-protocol.rs`). The kernel starts it at boot and keeps the only send
-//! capability; the shell's file commands reach it through `tfs-client`.
+//! capability; the shell's file commands reach it through `tfs-client`. A second endpoint,
+//! `tfs-settings`, serves `settings-server` and reaches only the settings directories
+//! ([`access`], ADR-0028).
 //!
 //! Where the pool lives: with a `block` capability (a disk driver's block service,
 //! `../block-protocol.rs`) the pool on that disk is mounted, or a blank or scratch disk is
@@ -28,6 +30,8 @@ mod protocol;
 #[allow(dead_code)] // shared with the drivers
 mod blockproto;
 
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // only the host tests use it there
+mod access;
 #[cfg(target_os = "none")]
 mod block;
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // only the host tests use it there
@@ -41,12 +45,15 @@ mod peak;
 
 #[cfg(target_os = "none")]
 mod target {
+    use crate::access::{self, Access};
     use crate::block::BlockClient;
     use crate::protocol::{self, ERR_MALFORMED, FAILURE};
     use crate::service::{DiskKind, POOL_BLOCKS, Service, classify};
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicU32, Ordering};
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, RandomQuality, clock_get, debug_write, exit,
-        random_fill,
+        Deadline, Endpoint, Error, Handle, Message, Notification, RandomQuality, clock_get,
+        debug_write, exit, random_fill,
         startup::Startup,
         wire::{HEADER_SIZE, MAX_MESSAGE},
     };
@@ -54,37 +61,90 @@ mod target {
 
     libtoren::entry!(run);
 
-    /// The serving thread's stack. TFS keeps block buffers on the stack; the startup stack
-    /// (16 KiB, docs/ABI.md) is too small for it. One unmapped guard page lies below.
+    /// The serving threads' stacks. TFS keeps block buffers on the stack; the startup stack
+    /// (16 KiB, docs/ABI.md) is too small for it. One unmapped guard page lies below each.
+    /// The second serves `tfs-settings` and exists only when the kernel gives that endpoint.
     const STACK_BASE: u64 = 0x3000_1000;
     const STACK_SIZE: u64 = 256 * 1024;
+    const SETTINGS_STACK_BASE: u64 = STACK_BASE + STACK_SIZE + 0x1000;
+
+    /// Handles set by `run` before the serving threads exist: `tfs`, `block` and
+    /// `tfs-settings` (0: none), and the lock (a notification, see [`with_service`]).
+    static TFS: AtomicU32 = AtomicU32::new(0);
+    static BLOCK: AtomicU32 = AtomicU32::new(0);
+    static SETTINGS: AtomicU32 = AtomicU32::new(0);
+    static LOCK: AtomicU32 = AtomicU32::new(0);
+
+    /// The pool, shared by the serving threads. Set once by the `tfs` thread, before it
+    /// first releases [`LOCK`]; used only while holding it.
+    struct Shared(UnsafeCell<Option<Service<Device>>>);
+    // SAFETY: every access holds the lock (`with_service`), which only one thread can hold.
+    unsafe impl Sync for Shared {}
+    static SERVICE: Shared = Shared(UnsafeCell::new(None));
+
+    /// The lock bit in [`LOCK`]: set while the lock is free.
+    const FREE: u64 = 1;
+
+    /// Run `f` on the pool while holding the lock. The lock is a notification used as a
+    /// binary semaphore: `wait` takes the bit atomically (so one waiter wins and the others
+    /// sleep), `signal` puts it back. The threads sleep in `recv`, not here, so the kernel's
+    /// readiness and shutdown checks (`has_receiver`, `closed_and_idle`) see them as they
+    /// saw the single thread before.
+    fn with_service<R>(f: impl FnOnce(&mut Service<Device>) -> R) -> Result<R, Error> {
+        let lock = Notification(Handle::from_raw(LOCK.load(Ordering::Acquire))?);
+        lock.wait(Deadline::Never)?;
+        // SAFETY: this thread holds the lock (see `Shared`).
+        let result = unsafe { (*SERVICE.0.get()).as_mut() }.map(f);
+        lock.signal(FREE)?;
+        result.ok_or(Error::NoMemory)
+    }
 
     fn run(start: Startup<'_>) -> u32 {
         let Some(endpoint) = start.capability("tfs") else {
             let _ = debug_write("tfs-server: FAIL missing endpoint\n");
             return 1;
         };
-        let block = start.capability("block").map_or(0, |h| u64::from(h.raw()));
+        TFS.store(endpoint.raw(), Ordering::Release);
+        BLOCK.store(
+            start.capability("block").map_or(0, |h| h.raw()),
+            Ordering::Release,
+        );
+        // Only when the kernel gives it (ADR-0028, `settings-server`).
+        SETTINGS.store(
+            start.capability("tfs-settings").map_or(0, |h| h.raw()),
+            Ordering::Release,
+        );
         if crate::heap::init().is_err() {
             let _ = debug_write("tfs-server: FAIL no memory for the heap\n");
             return 1;
         }
-        // SAFETY: the range is reserved for this stack and owned by the new thread only.
-        let started = unsafe {
-            libtoren::mem_map(STACK_BASE, STACK_SIZE, crate::heap::MAP_WRITE).and_then(|_| {
-                libtoren::thread_create(
-                    serve_start as *const () as u64,
-                    STACK_BASE + STACK_SIZE,
-                    u64::from(endpoint.raw()) | (block << 32),
-                )
-            })
+        // Created taken: the `tfs` thread releases it once the pool is open. Kept for the
+        // process's life.
+        let Ok(lock) = Notification::create() else {
+            let _ = debug_write("tfs-server: FAIL no lock\n");
+            return 1;
         };
-        if started.is_err() {
+        LOCK.store(lock.handle().raw(), Ordering::Release);
+        core::mem::forget(lock);
+        // SAFETY: the range is reserved for this stack and owned by the new thread only.
+        if unsafe { start_thread(STACK_BASE, serve_start as *const () as u64) }.is_err() {
             let _ = debug_write("tfs-server: FAIL no serving thread\n");
             return 1;
         }
-        // The serving thread keeps the process alive.
+        // The serving threads keep the process alive.
         libtoren::thread_exit()
+    }
+
+    /// Map a stack at `base` and start a thread at `entry` on it.
+    ///
+    /// # Safety
+    /// `base..base + STACK_SIZE` must be reserved for this thread's stack.
+    unsafe fn start_thread(base: u64, entry: u64) -> Result<u64, Error> {
+        // SAFETY: see the function's contract.
+        unsafe {
+            libtoren::mem_map(base, STACK_SIZE, crate::heap::MAP_WRITE)
+                .and_then(|_| libtoren::thread_create(entry, base + STACK_SIZE, 0))
+        }
     }
 
     // Entered on a 16-aligned stack with no return address: align for the System V call.
@@ -94,26 +154,62 @@ mod target {
         "and rsp, -16",
         "call {main}",
         "ud2",
+        ".global tfs_settings_start",
+        "tfs_settings_start:",
+        "and rsp, -16",
+        "call {settings}",
+        "ud2",
         main = sym serve_main,
+        settings = sym settings_main,
     );
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
         fn serve_start();
+        #[link_name = "tfs_settings_start"]
+        fn settings_start();
     }
 
-    /// `arg`: the `tfs` endpoint's handle, and the `block` handle (0: none) in the high half.
-    extern "C" fn serve_main(arg: u64) -> ! {
-        let block = Handle::from_raw((arg >> 32) as u32).ok();
-        let served =
-            Handle::from_raw(arg as u32).and_then(|h| serve(Endpoint(h), open_pool(block), block));
-        let code = match served {
-            Ok(()) => 0,
-            Err(_) => {
-                let _ = debug_write("tfs-server: FAIL\n");
-                1
+    /// The `tfs` thread: open the pool, start the `tfs-settings` thread if there is that
+    /// endpoint, then serve ordinary clients.
+    extern "C" fn serve_main(_: u64) -> ! {
+        let block = Handle::from_raw(BLOCK.load(Ordering::Acquire)).ok();
+        let served = Handle::from_raw(TFS.load(Ordering::Acquire)).and_then(|endpoint| {
+            let Some(service) = open_pool(block) else {
+                let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
+                return Err(Error::NoMemory);
+            };
+            // SAFETY: the lock was created taken and nobody has released it yet, so this
+            // thread holds it.
+            unsafe { *SERVICE.0.get() = Some(service) };
+            let lock = Notification(Handle::from_raw(LOCK.load(Ordering::Acquire))?);
+            lock.signal(FREE)?;
+            if Handle::from_raw(SETTINGS.load(Ordering::Acquire)).is_ok() {
+                // SAFETY: the range is reserved for this stack and owned by the new thread.
+                let started = unsafe {
+                    start_thread(SETTINGS_STACK_BASE, settings_start as *const () as u64)
+                };
+                if started.is_err() {
+                    // Settings fall back to their defaults; files keep working.
+                    let _ = debug_write("tfs-server: WARNING no thread for settings\n");
+                }
             }
-        };
-        exit(code)
+            serve(Endpoint(endpoint), Access::General, block)
+        });
+        if served.is_err() {
+            let _ = debug_write("tfs-server: FAIL\n");
+        }
+        exit(u32::from(served.is_err()))
+    }
+
+    /// The `tfs-settings` thread: serve `settings-server`, only in the settings directories.
+    extern "C" fn settings_main(_: u64) -> ! {
+        let served = Handle::from_raw(SETTINGS.load(Ordering::Acquire))
+            .and_then(|endpoint| serve(Endpoint(endpoint), Access::Settings, None));
+        if served.is_err() {
+            let _ = debug_write("tfs-server: FAIL settings endpoint\n");
+        }
+        // Ordinary clients keep their service.
+        libtoren::thread_exit()
     }
 
     /// The pool's device: one type for both, so TFS is compiled once.
@@ -303,21 +399,22 @@ mod target {
         }
     }
 
-    fn serve(
-        endpoint: Endpoint,
-        service: Option<Service<Device>>,
-        block: Option<Handle>,
-    ) -> Result<(), Error> {
+    /// Answer requests on `endpoint` with the rights of `access`, one at a time, each under
+    /// the pool's lock.
+    fn serve(endpoint: Endpoint, access: Access, block: Option<Handle>) -> Result<(), Error> {
         let now = || clock_get().unwrap_or(0);
-        let Some(mut service) = service else {
-            let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
-            return Err(Error::NoMemory);
-        };
         // The pool is set up before the first request is received, so the lines above come
         // before any client's output. Silent from here on: a line could land inside a captured
         // `ls --json`.
         let mut request = [0; MAX_MESSAGE];
         let mut reply = [0; MAX_MESSAGE];
+        let failure = |out: &mut [u8], code: u32| {
+            if out.len() < 4 {
+                return (FAILURE, 0);
+            }
+            out[..4].copy_from_slice(&code.to_le_bytes());
+            (FAILURE, 4)
+        };
         loop {
             let mut message = Message::new(&mut request)?;
             let mut token = endpoint.recv(&mut message, Deadline::Never)?;
@@ -329,13 +426,16 @@ mod target {
             let capacity = token.capacity().max(HEADER_SIZE);
             let out = &mut reply[HEADER_SIZE..capacity];
             let (op, len) = match protocol::decode(message.bytes()) {
-                Ok(p) if !has_caps && p.op == protocol::DISKS => disks(block, p.payload, out),
-                Ok(p) if !has_caps => service.handle(p.op, p.payload, out, now()),
-                _ if out.len() >= 4 => {
-                    out[..4].copy_from_slice(&ERR_MALFORMED.to_le_bytes());
-                    (FAILURE, 4)
+                Ok(p) if !has_caps && p.op == protocol::DISKS => {
+                    match access::check(access, p.op, &[]) {
+                        Ok(()) => disks(block, p.payload, out),
+                        Err(code) => failure(out, code),
+                    }
                 }
-                _ => (FAILURE, 0),
+                Ok(p) if !has_caps => {
+                    with_service(|service| service.handle(access, p.op, p.payload, out, now()))?
+                }
+                _ => failure(out, ERR_MALFORMED),
             };
             let mut answer = Message::new(&mut reply)?;
             if HEADER_SIZE + len <= token.capacity() {

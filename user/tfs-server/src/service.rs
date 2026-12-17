@@ -3,10 +3,11 @@
 //! tests. One TFS pool with one volume, `home`, served by path: on a disk when there is one
 //! (see [`classify`] for which disks it may use), otherwise on a [`MemDevice`].
 
+use crate::access::{self, Access};
 use crate::protocol::{
-    ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_IS_A_DIRECTORY, ERR_MALFORMED,
-    ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY, ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE,
-    LIST, MKDIR, READ, REMOVE, WRITE,
+    ENTRY_HEADER, ERR_EXISTS, ERR_INTERNAL, ERR_INVALID_NAME, ERR_INVALID_RENAME,
+    ERR_IS_A_DIRECTORY, ERR_MALFORMED, ERR_NO_SPACE, ERR_NOT_A_DIRECTORY, ERR_NOT_EMPTY,
+    ERR_NOT_FOUND, FAILURE, KIND_DIR, KIND_FILE, LIST, MKDIR, READ, REMOVE, RENAME, WRITE,
 };
 use alloc::vec;
 use tfs::dev::{BlockDevice, IoError, MemDevice};
@@ -113,6 +114,7 @@ fn code(e: FsError) -> Code {
         | FsError::NoObjectNumbers
         | FsError::BucketFull => ERR_NO_SPACE,
         FsError::InvalidName => ERR_INVALID_NAME,
+        FsError::InvalidRename => ERR_INVALID_RENAME,
         _ => ERR_INTERNAL,
     }
 }
@@ -143,6 +145,80 @@ fn path(b: &[u8]) -> Result<&[u8], Code> {
         Ok(b)
     } else {
         Err(ERR_MALFORMED)
+    }
+}
+
+/// A parsed request. Its paths are the ones checked and the ones used.
+enum Request<'a> {
+    List {
+        start: usize,
+        path: &'a [u8],
+    },
+    Read {
+        offset: u64,
+        path: &'a [u8],
+    },
+    Write {
+        offset: u64,
+        path: &'a [u8],
+        data: &'a [u8],
+    },
+    Mkdir(&'a [u8]),
+    Remove(&'a [u8]),
+    Rename {
+        from: &'a [u8],
+        to: &'a [u8],
+    },
+}
+
+impl<'a> Request<'a> {
+    fn parse(op: u32, payload: &'a [u8]) -> Result<Self, Code> {
+        // `u16 length` + that many bytes, then the rest.
+        let counted = |payload: &'a [u8]| -> Result<(&'a [u8], &'a [u8]), Code> {
+            let len = payload.get(..2).ok_or(ERR_MALFORMED)?;
+            let end = 2 + u16::from_le_bytes([len[0], len[1]]) as usize;
+            Ok((payload.get(2..end).ok_or(ERR_MALFORMED)?, &payload[end..]))
+        };
+        Ok(match op {
+            LIST => Request::List {
+                start: u32_at(payload, 0).ok_or(ERR_MALFORMED)? as usize,
+                path: path(&payload[4..])?,
+            },
+            READ => Request::Read {
+                offset: u64_at(payload, 0).ok_or(ERR_MALFORMED)?,
+                path: path(&payload[8..])?,
+            },
+            WRITE => {
+                let offset = u64_at(payload, 0).ok_or(ERR_MALFORMED)?;
+                let (p, data) = counted(&payload[8..])?;
+                Request::Write {
+                    offset,
+                    path: path(p)?,
+                    data,
+                }
+            }
+            MKDIR => Request::Mkdir(path(payload)?),
+            REMOVE => Request::Remove(path(payload)?),
+            RENAME => {
+                let (from, to) = counted(payload)?;
+                Request::Rename {
+                    from: path(from)?,
+                    to: path(to)?,
+                }
+            }
+            _ => return Err(ERR_MALFORMED),
+        })
+    }
+
+    fn paths(&self) -> (&'a [u8], Option<&'a [u8]>) {
+        match *self {
+            Request::List { path, .. }
+            | Request::Read { path, .. }
+            | Request::Write { path, .. }
+            | Request::Mkdir(path)
+            | Request::Remove(path) => (path, None),
+            Request::Rename { from, to } => (from, Some(to)),
+        }
     }
 }
 
@@ -187,22 +263,40 @@ impl<D: BlockDevice> Service<D> {
         Ok(Service { fs: Some(fs), vol })
     }
 
-    /// Handle one request (`op`, `payload`) and write the reply payload into `out`. Returns the
-    /// reply operation and its length; a failure is `FAILURE` with a 4-byte code.
-    pub fn handle(&mut self, op: u32, payload: &[u8], out: &mut [u8], now_ns: u64) -> (u32, usize) {
+    /// Handle one request (`op`, `payload`) that came through an endpoint with `access` and
+    /// write the reply payload into `out`. Returns the reply operation and its length; a failure
+    /// is `FAILURE` with a 4-byte code. The request is parsed once, its paths are checked
+    /// ([`access::check`]), and only then is it carried out on exactly those paths.
+    pub fn handle(
+        &mut self,
+        access: Access,
+        op: u32,
+        payload: &[u8],
+        out: &mut [u8],
+        now_ns: u64,
+    ) -> (u32, usize) {
         if let Some(fs) = &mut self.fs {
             fs.set_time(now_ns);
         }
-        let result = match op {
-            LIST => self.list(payload, out),
-            READ => self.read(payload, out),
-            WRITE => self.write_request(payload),
-            MKDIR => self.mutate(payload, |fs, vol, dir, name| {
-                fs.mkdir(vol, dir, name).map(drop)
-            }),
-            REMOVE => self.remove(payload),
-            _ => Err(ERR_MALFORMED),
-        };
+        let result = Request::parse(op, payload)
+            .and_then(|request| {
+                let (first, second) = request.paths();
+                match second {
+                    Some(second) => access::check(access, op, &[first, second]),
+                    None => access::check(access, op, &[first]),
+                }?;
+                Ok(request)
+            })
+            .and_then(|request| match request {
+                Request::List { start, path } => self.list(start, path, out),
+                Request::Read { offset, path } => self.read(offset, path, out),
+                Request::Write { offset, path, data } => self.write(path, offset, data),
+                Request::Mkdir(path) => self.mutate(path, |fs, vol, dir, name| {
+                    fs.mkdir(vol, dir, name).map(drop)
+                }),
+                Request::Remove(path) => self.remove(path),
+                Request::Rename { from, to } => self.rename(from, to),
+            });
         match result {
             Ok(len) => (op, len),
             Err(code) => {
@@ -214,9 +308,7 @@ impl<D: BlockDevice> Service<D> {
         }
     }
 
-    fn list(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, Code> {
-        let start = u32_at(payload, 0).ok_or(ERR_MALFORMED)? as usize;
-        let path = path(&payload[4..])?;
+    fn list(&mut self, start: usize, path: &[u8], out: &mut [u8]) -> Result<usize, Code> {
         let (fs, vol) = self.fs()?;
         let dir = fs.resolve(vol, path).map_err(code)?;
         if fs.stat(vol, dir).map_err(code)?.kind != ObjKind::Dir {
@@ -247,9 +339,7 @@ impl<D: BlockDevice> Service<D> {
         Ok(at)
     }
 
-    fn read(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, Code> {
-        let offset = u64_at(payload, 0).ok_or(ERR_MALFORMED)?;
-        let path = path(&payload[8..])?;
+    fn read(&mut self, offset: u64, path: &[u8], out: &mut [u8]) -> Result<usize, Code> {
         let (fs, vol) = self.fs()?;
         let obj = fs.resolve(vol, path).map_err(code)?;
         let inode = fs.stat(vol, obj).map_err(code)?;
@@ -266,14 +356,6 @@ impl<D: BlockDevice> Service<D> {
         out[..8].copy_from_slice(&inode.size.to_le_bytes());
         out[8..8 + data.len()].copy_from_slice(&data);
         Ok(8 + data.len())
-    }
-
-    fn write_request(&mut self, payload: &[u8]) -> Result<usize, Code> {
-        let offset = u64_at(payload, 0).ok_or(ERR_MALFORMED)?;
-        let path_len = payload.get(8..10).ok_or(ERR_MALFORMED)?;
-        let path_end = 10 + u16::from_le_bytes([path_len[0], path_len[1]]) as usize;
-        let path = path(payload.get(10..path_end).ok_or(ERR_MALFORMED)?)?;
-        self.write(path, offset, &payload[path_end..])
     }
 
     /// Write `data` at `offset`; offset 0 creates the file or truncates it first.
@@ -299,8 +381,8 @@ impl<D: BlockDevice> Service<D> {
         self.finish(result)
     }
 
-    fn remove(&mut self, payload: &[u8]) -> Result<usize, Code> {
-        let (parent, name) = split(path(payload)?)?;
+    fn remove(&mut self, path: &[u8]) -> Result<usize, Code> {
+        let (parent, name) = split(path)?;
         let (fs, vol) = self.fs()?;
         let dir = fs.resolve(vol, parent).map_err(code)?;
         let entry = fs
@@ -314,13 +396,24 @@ impl<D: BlockDevice> Service<D> {
         self.finish(result)
     }
 
-    /// Run `f` on the parent directory and last name of the path in `payload`, then commit.
+    /// Move `from` to `to` in one transaction, replacing a file at `to` (see `protocol::RENAME`).
+    fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<usize, Code> {
+        let (from_parent, from_name) = split(from)?;
+        let (to_parent, to_name) = split(to)?;
+        let (fs, vol) = self.fs()?;
+        let from_dir = fs.resolve(vol, from_parent).map_err(code)?;
+        let to_dir = fs.resolve(vol, to_parent).map_err(code)?;
+        let result = fs.rename(vol, from_dir, from_name, to_dir, to_name);
+        self.finish(result)
+    }
+
+    /// Run `f` on the parent directory and last name of `path`, then commit.
     fn mutate(
         &mut self,
-        payload: &[u8],
+        path: &[u8],
         f: impl FnOnce(&mut Fs<D>, VolId, u64, &[u8]) -> Result<(), FsError>,
     ) -> Result<usize, Code> {
-        let (parent, name) = split(path(payload)?)?;
+        let (parent, name) = split(path)?;
         let (fs, vol) = self.fs()?;
         let dir = fs.resolve(vol, parent).map_err(code)?;
         let result = f(fs, vol, dir, name);
@@ -375,7 +468,7 @@ mod tests {
 
     fn call<D: BlockDevice>(s: &mut Service<D>, op: u32, payload: &[u8]) -> (u32, Vec<u8>) {
         let mut out = [0; MAX_REPLY];
-        let (op, len) = s.handle(op, payload, &mut out, 2);
+        let (op, len) = s.handle(Access::General, op, payload, &mut out, 2);
         (op, out[..len].to_vec())
     }
 
@@ -427,6 +520,218 @@ mod tests {
         let (op, r) = call(&mut s, READ, &with_u64(0, b"/readme.txt"));
         assert_eq!(op, READ);
         assert_eq!(&r[8..], seed);
+    }
+
+    fn call_as(s: &mut Service, access: Access, op: u32, payload: &[u8]) -> (u32, Vec<u8>) {
+        let mut out = [0; MAX_REPLY];
+        let (op, len) = s.handle(access, op, payload, &mut out, 2);
+        (op, out[..len].to_vec())
+    }
+
+    fn rename_payload(from: &[u8], to: &[u8]) -> Vec<u8> {
+        let mut p = (from.len() as u16).to_le_bytes().to_vec();
+        p.extend_from_slice(from);
+        p.extend_from_slice(to);
+        p
+    }
+
+    fn read_all(s: &mut Service, access: Access, path: &[u8]) -> (u32, Vec<u8>) {
+        let (op, r) = call_as(s, access, READ, &with_u64(0, path));
+        if op == READ {
+            (op, r[8..].to_vec())
+        } else {
+            (op, r)
+        }
+    }
+
+    #[test]
+    fn rename_replaces_a_file_atomically() {
+        let mut s = service();
+        assert_eq!(write(&mut s, 0, b"/a.conf", b"old"), (WRITE, Vec::new()));
+        assert_eq!(write(&mut s, 0, b"/a.tmp", b"new"), (WRITE, Vec::new()));
+        assert_eq!(
+            call(&mut s, RENAME, &rename_payload(b"/a.tmp", b"/a.conf")),
+            (RENAME, Vec::new())
+        );
+        assert_eq!(
+            read_all(&mut s, Access::General, b"/a.conf"),
+            (READ, b"new".to_vec())
+        );
+        assert_eq!(
+            call(&mut s, READ, &with_u64(0, b"/a.tmp")),
+            failure(ERR_NOT_FOUND)
+        );
+        // Into another directory, and a directory with what it holds.
+        assert_eq!(call(&mut s, MKDIR, b"/d"), (MKDIR, Vec::new()));
+        assert_eq!(
+            call(&mut s, RENAME, &rename_payload(b"/a.conf", b"/d/b.conf")),
+            (RENAME, Vec::new())
+        );
+        assert_eq!(
+            call(&mut s, RENAME, &rename_payload(b"/d", b"/e")),
+            (RENAME, Vec::new())
+        );
+        assert_eq!(
+            read_all(&mut s, Access::General, b"/e/b.conf"),
+            (READ, b"new".to_vec())
+        );
+        // Errors leave everything as it was and the service working.
+        assert_eq!(
+            call(&mut s, RENAME, &rename_payload(b"/e", b"/e/inner")),
+            failure(ERR_INVALID_RENAME)
+        );
+        assert_eq!(
+            call(&mut s, RENAME, &rename_payload(b"/missing", b"/x")),
+            failure(ERR_NOT_FOUND)
+        );
+        assert_eq!(
+            call(&mut s, RENAME, &rename_payload(b"/readme.txt", b"/e")),
+            failure(ERR_IS_A_DIRECTORY)
+        );
+        assert_eq!(call(&mut s, RENAME, &[5, 0, b'/']), failure(ERR_MALFORMED));
+        assert_eq!(
+            call(&mut s, RENAME, &rename_payload(b"/e/b.conf", b"e")),
+            failure(ERR_MALFORMED)
+        );
+        assert_eq!(
+            read_all(&mut s, Access::General, b"/e/b.conf"),
+            (READ, b"new".to_vec())
+        );
+    }
+
+    /// The two endpoints of ADR-0028: ordinary clients never reach the settings directories,
+    /// the settings service reaches nothing else. Denied requests change nothing.
+    #[test]
+    fn settings_directories_are_private_to_the_settings_endpoint() {
+        let mut s = service();
+        let denied = failure(crate::protocol::ERR_DENIED);
+        let general = Access::General;
+        let settings = Access::Settings;
+        // Ordinary clients may create the directories above, not the settings directory.
+        assert_eq!(
+            call_as(&mut s, general, MKDIR, b"/system"),
+            (MKDIR, Vec::new())
+        );
+        assert_eq!(call_as(&mut s, general, MKDIR, b"/system/settings"), denied);
+        assert_eq!(
+            call_as(&mut s, general, MKDIR, b"/system/x/../settings"),
+            denied
+        );
+        assert_eq!(
+            call_as(&mut s, settings, MKDIR, b"/system/settings"),
+            (MKDIR, Vec::new())
+        );
+        assert_eq!(
+            call_as(&mut s, settings, MKDIR, b"/user"),
+            (MKDIR, Vec::new())
+        );
+        assert_eq!(
+            call_as(&mut s, settings, MKDIR, b"/user/settings"),
+            (MKDIR, Vec::new())
+        );
+        // The service's atomic save: temporary file, then rename over the old one.
+        let save = |s: &mut Service, text: &[u8]| {
+            let mut p = 0u64.to_le_bytes().to_vec();
+            let tmp = b"/system/settings/desktop.conf.tmp";
+            p.extend_from_slice(&(tmp.len() as u16).to_le_bytes());
+            p.extend_from_slice(tmp);
+            p.extend_from_slice(text);
+            assert_eq!(call_as(s, settings, WRITE, &p), (WRITE, Vec::new()));
+            let rename = rename_payload(tmp, b"/system/settings/desktop.conf");
+            assert_eq!(call_as(s, settings, RENAME, &rename), (RENAME, Vec::new()));
+        };
+        save(&mut s, b"a = 1\n");
+        save(&mut s, b"a = 2\n");
+        let conf = b"/system/settings/desktop.conf";
+        assert_eq!(
+            read_all(&mut s, settings, conf),
+            (READ, b"a = 2\n".to_vec())
+        );
+        // Nothing of it through the ordinary endpoint, however the path is spelled.
+        for path in [
+            &conf[..],
+            b"//system/./settings/desktop.conf",
+            b"/user/../system/settings/desktop.conf",
+        ] {
+            assert_eq!(read_all(&mut s, general, path), denied);
+            assert_eq!(call_as(&mut s, general, REMOVE, path), denied);
+            assert_eq!(
+                call_as(&mut s, general, RENAME, &rename_payload(path, b"/stolen")),
+                denied
+            );
+        }
+        assert_eq!(
+            call_as(
+                &mut s,
+                general,
+                LIST,
+                &[
+                    0, 0, 0, 0, b'/', b'u', b's', b'e', b'r', b'/', b's', b'e', b't', b't', b'i',
+                    b'n', b'g', b's'
+                ]
+            ),
+            denied
+        );
+        assert_eq!(
+            write(&mut s, 0, b"/system/settings/desktop.conf", b"evil"),
+            denied
+        );
+        assert_eq!(write(&mut s, 0, b"/a.conf", b"evil"), (WRITE, Vec::new()));
+        assert_eq!(
+            call_as(&mut s, general, RENAME, &rename_payload(b"/a.conf", conf)),
+            denied
+        );
+        assert_eq!(
+            call_as(
+                &mut s,
+                general,
+                RENAME,
+                &rename_payload(b"/system", b"/old")
+            ),
+            denied
+        );
+        // Not empty, so not removable; a file in its place is refused.
+        assert_eq!(
+            call_as(&mut s, general, REMOVE, b"/user"),
+            failure(ERR_NOT_EMPTY)
+        );
+        assert_eq!(write(&mut s, 0, b"/user", b"x"), denied);
+        // The directory above stays listable and usable for other files.
+        let (op, r) = call_as(
+            &mut s,
+            general,
+            LIST,
+            &[0, 0, 0, 0, b'/', b's', b'y', b's', b't', b'e', b'm'],
+        );
+        assert_eq!(
+            (op, names(&r)),
+            (LIST, vec![(KIND_DIR, 0, b"settings".to_vec())])
+        );
+        // The settings service reaches nothing outside its directories.
+        assert_eq!(read_all(&mut s, settings, b"/readme.txt"), denied);
+        assert_eq!(
+            read_all(&mut s, settings, b"/system/settings/../../readme.txt"),
+            denied
+        );
+        assert_eq!(
+            call_as(
+                &mut s,
+                settings,
+                RENAME,
+                &rename_payload(conf, b"/out.conf")
+            ),
+            denied
+        );
+        assert_eq!(call_as(&mut s, settings, REMOVE, b"/a.conf"), denied);
+        // And the file is unchanged after all of it.
+        assert_eq!(
+            read_all(&mut s, settings, conf),
+            (READ, b"a = 2\n".to_vec())
+        );
+        assert_eq!(
+            read_all(&mut s, general, b"/a.conf"),
+            (READ, b"evil".to_vec())
+        );
     }
 
     #[test]

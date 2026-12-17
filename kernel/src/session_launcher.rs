@@ -125,7 +125,11 @@ fn launch_compositor(
         return Err(StartError::NoMemory);
     };
     let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None };
-    launch_display(module, "--managed", claim, &[launcher_grant(object), power])
+    // Its settings (theme, desktop layout), when the ISO has the service.
+    match crate::settings::client_grant() {
+        Some(settings) => launch_display(module, "--managed", claim, &[launcher_grant(object), power, settings]),
+        None => launch_display(module, "--managed", claim, &[launcher_grant(object), power]),
+    }
 }
 
 fn launcher_grant(object: Object) -> Grant<'static> {
@@ -177,10 +181,11 @@ fn launch(
         under: None,
     };
     let args = arch::keymap().code();
-    let started = if let Ok(tfs) = fs::client_grant() {
-        start_module(module, args, &[gui, tfs])
-    } else {
-        start_module(module, args, &[gui])
+    let started = match (fs::client_grant(), crate::settings::client_grant()) {
+        (Ok(tfs), Some(settings)) => start_module(module, args, &[gui, tfs, settings]),
+        (Ok(tfs), None) => start_module(module, args, &[gui, tfs]),
+        (Err(_), Some(settings)) => start_module(module, args, &[gui, settings]),
+        (Err(_), None) => start_module(module, args, &[gui]),
     };
     let result = match started {
         Ok(app) => {

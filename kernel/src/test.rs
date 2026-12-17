@@ -852,17 +852,50 @@ fn tfs_case() -> bool {
         ("write /readme.txt/x y", 1, "not a directory"),
         ("ls /", 0, "1 file(s), 0 dir(s)"),
     ];
+    // ADR-0028: the settings directories, through the two endpoints. `true`:
+    // with the settings service's rights (`tfs-settings`), else an ordinary
+    // client's. A save is a write to a temporary file and a rename over the
+    // old file.
+    const SETTINGS_STEPS: &[(bool, &str, u32, &str)] = &[
+        (false, "mkdir /system/settings", 1, "permission denied"),
+        (true, "mkdir /system", 0, ""),
+        (true, "mkdir /system/settings", 0, ""),
+        (true, "write /system/settings/a.tmp v=1", 0, ""),
+        (true, "mv /system/settings/a.tmp /system/settings/a.conf", 0, ""),
+        (true, "write /system/settings/a.tmp v=2", 0, ""),
+        (true, "mv /system/settings/a.tmp /system/settings/a.conf", 0, ""),
+        (true, "cat /system/settings/a.conf", 0, "v=2\n"),
+        (true, "ls /system/settings", 0, "1 file(s), 0 dir(s)"),
+        (false, "cat /system/settings/a.conf", 1, "permission denied"),
+        (false, "cat /docs/../system/./settings/a.conf", 1, "permission denied"),
+        (false, "write /system/settings/a.conf x", 1, "permission denied"),
+        (false, "mv /system /old", 1, "permission denied"),
+        (false, "rm /system", 1, "not empty"),
+        (false, "ls /system", 0, "settings"),
+        (true, "cat /readme.txt", 1, "permission denied"),
+        (true, "write /evil.txt x", 1, "permission denied"),
+        (true, "mv /system/settings/a.conf /a.conf", 1, "permission denied"),
+        (true, "lsblk", 1, "permission denied"),
+        (false, "write /b.tmp hi", 0, ""),
+        (false, "mv /b.tmp /b.txt", 0, ""),
+        (false, "cat /b.txt", 0, "hi\n"),
+        (true, "cat /system/settings/a.conf", 0, "v=2\n"),
+    ];
     if let Err(e) = crate::fs::start() {
         line(format_args!("tfs fail start {:?}", e));
         return false;
     }
     let mut pass = true;
-    for &(cmd, want_code, want) in STEPS {
+    let steps = STEPS.iter().map(|&(cmd, code, want)| (false, cmd, code, want)).chain(SETTINGS_STEPS.iter().copied());
+    for (settings, cmd, want_code, want) in steps {
         let mut result = None;
-        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
+        let output = crate::syscall::capture_debug_write(|| {
+            result = Some(if settings { crate::fs::run_as_settings(cmd) } else { crate::fs::run(cmd) })
+        });
         let output = alloc::string::String::from_utf8_lossy(&output);
         let ok = matches!(result, Some(Ok(crate::process::ExitStatus::Exited(c))) if c == want_code) && output.contains(want);
-        line(format_args!("tfs {} {cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
+        let who = if settings { "settings " } else { "" };
+        line(format_args!("tfs {} {who}{cmd} -> {:?} {:?}", if ok { "ok" } else { "FAIL" }, result, output));
         pass &= ok;
     }
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));

@@ -23,6 +23,11 @@ pub const REMOVE: u32 = 5;
 /// `u32 from`: the disk behind the server and its partitions, for `lsblk`. Reply: the disk
 /// driver's `DESCRIBE` reply, unchanged (`../block-protocol.rs`). `ERR_NO_DISK` without a disk.
 pub const DISKS: u32 = 6;
+/// `u16 from_len`, from path, to path: move or rename `from` to `to` in one transaction. An
+/// existing file at `to` is replaced atomically (write a temporary file, then rename it over the
+/// real one); an existing directory at `to` only if both are directories and it is empty.
+/// Reply: empty.
+pub const RENAME: u32 = 7;
 /// Reply only: `u32` error code (`ERR_*`).
 pub const FAILURE: u32 = 0xffff_ffff;
 
@@ -43,6 +48,11 @@ pub const ERR_INTERNAL: u32 = 9;
 pub const ERR_NO_DISK: u32 = 10;
 /// The disk driver did not answer (`DISKS`).
 pub const ERR_DISK: u32 = 11;
+/// The endpoint the request came through may not do this (the settings directories, see
+/// `tfs-server/src/access.rs`).
+pub const ERR_DENIED: u32 = 12;
+/// A directory cannot be moved into itself (`RENAME`).
+pub const ERR_INVALID_RENAME: u32 = 13;
 
 #[allow(dead_code)] // the server does not print errors
 pub fn error_text(code: u32) -> &'static str {
@@ -57,6 +67,8 @@ pub fn error_text(code: u32) -> &'static str {
         ERR_INVALID_NAME => "invalid name",
         ERR_NO_DISK => "no disk",
         ERR_DISK => "the disk driver did not answer",
+        ERR_DENIED => "permission denied",
+        ERR_INVALID_RENAME => "cannot move a directory into itself",
         _ => "internal error",
     }
 }

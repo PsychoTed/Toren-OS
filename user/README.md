@@ -104,12 +104,23 @@ may use, otherwise on an 8 MiB RAM device (about 4 MiB for file data). Which dis
 mounts: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md), "Which disk the file service uses".
 Its startup block holds the endpoint `tfs` with RECEIVE, and `block` (SEND + GRANT to the disk
 driver's block service, protocol 4 version 2 in `block-protocol.rs`, which serves only the disk's
-Toren GPT partition, `gpt.rs`) when there is a disk; the kernel starts it at boot and
-keeps the only SEND capability, so the server never sees "no sender". It maps a 16 MiB heap at
-`0x2000_0000` and serves from a second thread on a 256 KiB stack at `0x3000_1000` (the startup
-stack is too small for TFS). `tfs-client` runs one command (`ls [--json] [path]`, `cat <path>`,
-`write <path> <text>`, `mkdir <path>`, `rm <path>`, `lsblk`) with a SEND capability derived from the
-kernel's and prints the result; the shell starts it for its file commands.
+Toren GPT partition, `gpt.rs`) when there is a disk, and `tfs-settings` with RECEIVE; the kernel
+starts it at boot and keeps the only SEND capabilities, so the server never sees "no sender". It
+maps a 16 MiB heap at `0x2000_0000` and serves `tfs` from a second thread on a 256 KiB stack at
+`0x3000_1000` (the startup stack is too small for TFS) and `tfs-settings` from a third on a 256 KiB
+stack at `0x3004_2000`. Both threads sleep in `recv` and take a lock (a notification used as a
+semaphore) around each request, so requests are still handled one at a time. `tfs-client` runs one
+command (`ls [--json] [path]`, `cat <path>`, `write <path> <text>`, `mkdir <path>`, `rm <path>`,
+`mv <from> <to>`, `lsblk`) with a SEND capability derived from the kernel's and prints the result;
+the shell starts it for its file commands.
+
+**Settings directories (ADR-0028).** `/system/settings` and `/user/settings` belong to
+`settings-server`. Requests on `tfs` never reach them: reading, listing, writing, removing or
+renaming anything in them, or writing a file in place of `/system` or `/user`, or renaming those,
+fails with error 12. Requests on `tfs-settings` (the kernel gives a sender only to
+`settings-server`) reach only the settings directories, and may create `/system` and `/user`.
+Paths are checked after removing `.`, `..` and repeated `/`; TFS has no symbolic links and the
+protocol no hard links, so the checked path is the path used (`tfs-server/src/access.rs`).
 
 Protocol 3, version 1, in `tfs-protocol.rs`. Every request names an absolute path, so the server
 keeps no per-client state. Integers are little-endian.
@@ -121,8 +132,9 @@ keeps no per-client state. Integers are little-endian.
 | 3 `WRITE` | `u64` offset, `u16` path length, path, data | Empty. Offset 0 creates the file if needed and truncates it first |
 | 4 `MKDIR` | path | Empty |
 | 5 `REMOVE` | path of a file or an empty directory | Empty |
-| 6 `DISKS` | `u32` start index | The disk driver's `DESCRIBE` reply, unchanged (`block-protocol.rs`): the disk and its partitions from the start index, for `lsblk` |
-| 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal, 10 no disk, 11 the disk driver did not answer |
+| 6 `DISKS` | `u32` start index | The disk driver's `DESCRIBE` reply, unchanged (`block-protocol.rs`): the disk and its partitions from the start index, for `lsblk`. Not on `tfs-settings` |
+| 7 `RENAME` | `u16` from length, from path, to path | Empty. One transaction: an existing file at the target is replaced atomically (write a temporary file, then rename it over the real one); an existing directory only by a directory, and only if it is empty |
+| 0xffffffff | Reply only | `u32` error code: 1 malformed, 2 not found, 3 exists, 4 not a directory, 5 is a directory, 6 not empty, 7 no space, 8 invalid name, 9 internal, 10 no disk, 11 the disk driver did not answer, 12 permission denied (settings directories), 13 a directory cannot move into itself |
 
 A request that carries capabilities is malformed. Each changing request is one TFS transaction:
 committed on success; on any error the server drops the change in memory, and mounts the device
