@@ -125,10 +125,13 @@ fn launch_compositor(
         return Err(StartError::NoMemory);
     };
     let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None };
-    // Its settings (theme, desktop layout), when the ISO has the service.
-    match crate::settings::client_grant() {
-        Some(settings) => launch_display(module, "--managed", claim, &[launcher_grant(object), power, settings]),
-        None => launch_display(module, "--managed", claim, &[launcher_grant(object), power]),
+    // Its settings, when the ISO has the service: `settings` (read, watch)
+    // and `settings-desktop`, the only way to write the desktop layout. The
+    // managed compositor alone gets the latter, again at every restart.
+    match (crate::settings::client_grant(), crate::settings::desktop_grant()) {
+        (Some(settings), Some(desktop)) => launch_display(module, "--managed", claim, &[launcher_grant(object), power, settings, desktop]),
+        (Some(settings), None) => launch_display(module, "--managed", claim, &[launcher_grant(object), power, settings]),
+        (None, _) => launch_display(module, "--managed", claim, &[launcher_grant(object), power]),
     }
 }
 
