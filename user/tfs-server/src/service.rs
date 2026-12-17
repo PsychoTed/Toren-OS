@@ -1295,3 +1295,50 @@ mod tests {
         assert_eq!(check(100, 0, 1, 512), Err(ERR_MALFORMED));
     }
 }
+
+/// The encrypted pool of the QEMU cases `tfs-unlock` and `tfs-unlock-recovery` (tests/run.sh
+/// runs this with `TFS_UNLOCK_TEST_POOL=<file>`, then `tests/gpt_disk.py sealed` puts it in a
+/// disk's Toren partition): 64 MiB, password `test` at the Argon2id floor, recovery key 0x42
+/// (its words are in kernel/src/test.rs). Fixed, public secrets: a test disk only.
+#[cfg(test)]
+mod unlock_test_pool {
+    use super::*;
+
+    struct Fixed(u64);
+    impl Entropy for Fixed {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), tfs::crypto::EntropyError> {
+            for b in buf {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (self.0 >> 33) as u8;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore = "writes the QEMU test pool; run by tests/run.sh"]
+    fn write_unlock_test_pool() {
+        let path = std::env::var("TFS_UNLOCK_TEST_POOL").expect("TFS_UNLOCK_TEST_POOL");
+        let mut d = MemDevice::new(16384);
+        let keys = NewKeys {
+            recovery: &[0x42; 32],
+            password: Some((b"test", Argon2Params::MIN)),
+        };
+        drop(Service::create_sealed(&mut d, [0x17; 32], keys, Box::new(Fixed(2026)), 1).unwrap());
+        std::fs::write(path, d.into_image()).unwrap();
+    }
+
+    #[test]
+    fn the_test_recovery_words_match_the_kernel_case() {
+        let words = tfs::words::recovery_words(&[0x42; 32]);
+        let short: alloc::vec::Vec<&str> = words.iter().map(|w| &w[..4]).collect();
+        let kernel = include_str!("../../../kernel/src/test.rs");
+        let joined = short.join(" ");
+        let (first, rest) = joined.split_at(59);
+        assert!(kernel.contains(first.trim_end()), "{joined}");
+        assert!(kernel.contains(rest.trim_start()), "{joined}");
+    }
+}

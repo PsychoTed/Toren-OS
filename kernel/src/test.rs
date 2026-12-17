@@ -63,6 +63,10 @@ const CASE_TFS: u8 = 237;
 /// The file service on a virtio-blk disk, across two boots (tests/run.sh).
 const CASE_TFS_DISK: u8 = 235;
 const CASE_INSTALL: u8 = 232;
+/// An encrypted pool on a virtio-blk disk unlocked at boot by `unlock`
+/// (tests/run.sh makes the disk): with the password, or the recovery key.
+const CASE_TFS_UNLOCK: u8 = 228;
+const CASE_TFS_UNLOCK_RECOVERY: u8 = 227;
 /// `shutdown` with the file service on a disk, across two boots (tests/run.sh).
 const CASE_POWEROFF: u8 = 231;
 /// `reboot`: the ACPI reset register restarts the machine (tests/run.sh).
@@ -168,6 +172,8 @@ pub fn set(value: &str) {
         "boot_map_fail" => CASE_BOOT_MAP,
         "tfs" => CASE_TFS,
         "tfs_disk" => CASE_TFS_DISK,
+        "tfs_unlock" => CASE_TFS_UNLOCK,
+        "tfs_unlock_recovery" => CASE_TFS_UNLOCK_RECOVERY,
         "poweroff" => CASE_POWEROFF,
         "reboot" => CASE_REBOOT,
         "user_shell" => CASE_USER_SHELL,
@@ -410,6 +416,9 @@ pub fn run() -> ! {
     }
     if case == CASE_USER_SHELL {
         exit(crate::user_shell::test_case());
+    }
+    if case == CASE_TFS_UNLOCK || case == CASE_TFS_UNLOCK_RECOVERY {
+        exit(tfs_unlock_case(case == CASE_TFS_UNLOCK_RECOVERY));
     }
     if case == CASE_INSTALL {
         exit(install_case());
@@ -934,6 +943,50 @@ fn tfs_case() -> bool {
 /// first boot finds no `/a.txt` and writes it; the second must read it back.
 /// The script checks which boot did what from the server's console lines, so
 /// a pool that was formatted again on the second boot fails the case.
+/// The recovery key of the test disk tests/run.sh makes (key bytes 0x42),
+/// four letters per word, as a person may type it.
+const TEST_RECOVERY_WORDS: &str = "dras bamb moun loya cate canc anim emba dras bamb moun loya \
+    cate canc anim emba dras bamb moun loya cate canc anim emba";
+
+/// `test=tfs_unlock[_recovery]`: an encrypted pool (tests/run.sh writes it
+/// into the disk's Toren partition; password `test`) is locked after the
+/// file service starts, so file commands fail and nothing is kept in RAM;
+/// `unlock` refuses a wrong password (a full Argon2id run, so its memory is
+/// mapped and given back) and then opens the pool with the password or,
+/// after Tab, the recovery words; files then read and write, and `unlock`
+/// run again ends at once (nothing to unlock).
+fn tfs_unlock_case(recovery: bool) -> bool {
+    let run = |cmd: &str| {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
+        let code = match result {
+            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
+            _ => None,
+        };
+        (code, alloc::string::String::from_utf8_lossy(&output).into_owned())
+    };
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("tfs_unlock fail start {:?}", e));
+        return false;
+    }
+    let (code, out) = run("cat /readme.txt");
+    let locked = code == Some(1) && out.contains("locked");
+    line(format_args!("tfs_unlock locked {} {code:?}", if locked { "pass" } else { "fail" }));
+    let script: &[&str] = if recovery { &["nope", "\t", TEST_RECOVERY_WORDS] } else { &["nope", "test"] };
+    let status = crate::user_shell::unlock_disk_typed(script);
+    let unlocked = status == Some(crate::process::ExitStatus::Exited(0));
+    line(format_args!("tfs_unlock unlocked {} {status:?}", if unlocked { "pass" } else { "fail" }));
+    let (code, out) = run("cat /readme.txt");
+    let read = code == Some(0) && out.contains("Welcome to Toren OS");
+    let written = run("write /a.txt unlocked").0 == Some(0) && run("cat /a.txt").1.contains("unlocked");
+    line(format_args!("tfs_unlock files {}", if read && written { "pass" } else { "fail" }));
+    let again = crate::user_shell::unlock_disk_typed(&[]) == Some(crate::process::ExitStatus::Exited(0));
+    line(format_args!("tfs_unlock again {}", if again { "pass" } else { "fail" }));
+    let pass = locked && unlocked && read && written && again;
+    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
+    pass
+}
+
 fn tfs_disk_case() -> bool {
     const TEXT: &str = "persisted across reboot";
     let run = |cmd: &str| {

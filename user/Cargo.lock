@@ -580,6 +580,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "unlock"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "tfs",
+ "zeroize",
+]
+
+[[package]]
 name = "virtio-blk-driver"
 version = "0.1.0"
 dependencies = [

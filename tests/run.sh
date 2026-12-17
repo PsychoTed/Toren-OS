@@ -131,6 +131,8 @@ tfs-disk-ahci            uefi max     2 tfs_disk        release
 tfs-disk-ahci-blank      uefi max     2 tfs_disk        release
 tfs-disk-gpt             uefi max     2 tfs_disk        release
 tfs-disk-gpt-backup      bios max     2 tfs_disk        release
+tfs-unlock               uefi max     2 tfs_unlock      release
+tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery release
 install-virtio           uefi max     2 install_virtio  release
 install-ahci             uefi max     2 install_ahci    release
 install-cancel           uefi max     2 install_cancel  release
@@ -304,6 +306,19 @@ run_case() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         # SeaBIOS would boot the disk (its protective MBR has a boot signature).
         [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
+    elif [[ "$name" = tfs-unlock* ]]; then
+        # An encrypted pool (password `test`, recovery key 0x42, made on the host by
+        # tfs-server's ignored test `write_unlock_test_pool`) in the Toren partition of a GPT
+        # disk; the kernel case types the password or the recovery words into `unlock`.
+        local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw"
+        rm -f "$tfs_disk" "$pool"
+        TFS_UNLOCK_TEST_POOL="$PWD/$pool" cargo test --locked --quiet --manifest-path user/Cargo.toml \
+            -p tfs-server write_unlock_test_pool -- --ignored > "$OUT/$name-pool.log" 2>&1 || return 1
+        python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
+        rm -f "$pool"
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     elif [[ "$name" = tfs-disk* || "$name" = poweroff-tfs ]]; then
         # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
         # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot

@@ -36,6 +36,10 @@ const CAP: &str = "tfs";
 /// (ADR-0028, user/tfs-server/src/access.rs). Only `settings-server` gets a
 /// sender ([`settings_grant`]).
 const SETTINGS_CAP: &str = "tfs-settings";
+/// The third endpoint: `UNLOCK` and `POOL_STATE` for an encrypted pool,
+/// nothing else (user/README.md). Only the boot module `unlock` gets a
+/// sender ([`unlock_grant`]).
+const UNLOCK_CAP: &str = "tfs-unlock";
 /// The disk driver's block service endpoint, in the driver's and the server's
 /// startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -84,6 +88,9 @@ struct Service {
     /// The settings endpoint and the kernel's sender on it.
     settings: TryArc<Endpoint>,
     settings_send: u32,
+    /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
+    unlock: TryArc<Endpoint>,
+    unlock_send: u32,
     server: Arc<Process>,
 }
 
@@ -150,6 +157,9 @@ fn create() -> Result<Service, Error> {
     let settings = Endpoint::create().ok_or(Error::NoMemory)?;
     let settings_send = holder.insert_root(Object::Endpoint(settings.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let settings_grant = Grant { name: SETTINGS_CAP, object: Object::Endpoint(settings.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let unlock = Endpoint::create().ok_or(Error::NoMemory)?;
+    let unlock_send = holder.insert_root(Object::Endpoint(unlock.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    let unlock_grant = Grant { name: UNLOCK_CAP, object: Object::Endpoint(unlock.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     // The disk, if any: the server gets SEND (and GRANT, to pass its data
     // window) on the driver's endpoint. Until the server exists, `disk_holder`
     // keeps a sender, so the driver never sees "no sender" at its first receive.
@@ -169,9 +179,9 @@ fn create() -> Result<Service, Error> {
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(server, args, &[grant, settings_grant, to_disk])
+            crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant, to_disk])
         }
-        None => crate::programs::start_module(server, args, &[grant, settings_grant]),
+        None => crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant]),
     }
     .map_err(Error::Start)?;
     // Argon2id's working memory is mapped only while a password slot is
@@ -189,7 +199,7 @@ fn create() -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, unlock, unlock_send, server })
 }
 
 /// Most Argon2id memory `tfs-server` may use to open a password slot (TFS
@@ -388,6 +398,15 @@ pub fn settings_grant(name: &'static str) -> Result<Grant<'static>, Error> {
     let guard = SERVICE.lock();
     let service = guard.as_ref().ok_or(Error::NoMemory)?;
     Ok(Grant { name, object: Object::Endpoint(service.settings.clone()), rights: rights::SEND, under: Some((service.holder, service.settings_send)), flags: 0 })
+}
+
+/// A send-only grant on the unlock endpoint, for the boot module `unlock`
+/// alone (`crate::user_shell::unlock_disk`).
+pub fn unlock_grant() -> Result<Grant<'static>, Error> {
+    start()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name: UNLOCK_CAP, object: Object::Endpoint(service.unlock.clone()), rights: rights::SEND, under: Some((service.holder, service.unlock_send)), flags: 0 })
 }
 
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,

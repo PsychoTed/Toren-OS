@@ -124,6 +124,57 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     start_module_with_boot_modules(module, &args, &grants, files).map_err(Error::Start)
 }
 
+/// The boot module that asks for the disk's password or recovery key.
+const UNLOCK: &str = "unlock";
+
+/// Before the shell or the desktop: if the file service found an encrypted
+/// pool, let `unlock` ask for its password or recovery key on the console
+/// (user/unlock) and wait until it ends. It ends at once when there is
+/// nothing to unlock. Whatever it ends with, the boot goes on: a pool left
+/// locked only makes file requests fail.
+pub fn unlock_disk() {
+    unlock_with(None);
+}
+
+/// `unlock_disk` for the test cases: type `lines` into `unlock` (`"\t"`
+/// is the Tab key alone), then wait. The exit status, or `None` when it did
+/// not start.
+pub fn unlock_disk_typed(lines: &[&str]) -> Option<ExitStatus> {
+    unlock_with(Some(lines))
+}
+
+fn unlock_with(script: Option<&[&str]>) -> Option<ExitStatus> {
+    let Some(Target::Module(module)) = find_any(UNLOCK) else { return None };
+    let tfs = crate::fs::unlock_grant().ok()?;
+    let Some(t) = Terminal::create() else {
+        println!("Unlock: out of memory");
+        return None;
+    };
+    let console = Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 };
+    let status = match start_module_with_boot_modules(module, "", &[console, tfs], &[]) {
+        Ok(p) => {
+            for line in script.unwrap_or(&[]) {
+                if *line == "\t" {
+                    t.push(terminal::KEY_TAB);
+                } else {
+                    type_line(&t, line);
+                }
+            }
+            let status = pump(&p, &t);
+            if !matches!(status, ExitStatus::Exited(0 | 2)) {
+                println!("Unlock: ended ({status:?}); the disk stays locked");
+            }
+            Some(status)
+        }
+        Err(e) => {
+            println!("Unlock: cannot start ({e:?}); the disk stays locked");
+            None
+        }
+    };
+    t.unbind();
+    status
+}
+
 /// Run the user shell for good: start it, move console keys to it, start
 /// it again when it ends; the recovery screen when it keeps failing.
 pub fn run() -> ! {

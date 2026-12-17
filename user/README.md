@@ -132,8 +132,24 @@ kept. Argon2id may use at most the memory in the argument `argon2-kib=<KiB>`: th
 half the RAM free at start, at most 1 GiB, and raises the server's page limit by that much. The
 working memory is mapped for the unlock alone and given back right after (allocations of 32 MiB
 or more each get their own mapping, `tfs-server/src/heap.rs`). A password slot that needs more is
-skipped (error 16); the recovery key needs no Argon2id. The kernel does not hand out `tfs-unlock`
-yet: the unlock program and the encrypted installer come next (0.6 roadmap).
+skipped (error 16); the recovery key needs no Argon2id. Only `unlock` (below) gets a sender on
+`tfs-unlock`.
+
+## Unlocking the disk at boot (`unlock`)
+
+Right after the file service starts, before the shell or the desktop, the kernel starts the boot
+module `unlock` with `console` (READ, WRITE) and `tfs-unlock` (SEND) and waits until it ends.
+It asks `POOL_STATE` and ends at once unless the pool is locked. Otherwise it asks on the text
+console for the password (echoed as `*`) or, after Tab, the recovery key as its 24 words (echoed,
+taken off the screen after each try; the first four letters of each word are enough,
+`tfs::words`). A wrong secret asks again; Ctrl+C continues the boot with the pool locked (file
+requests fail with error 14 until the next start). The secret goes to `tfs-server` in one
+`UNLOCK` and is wiped from the program's buffers right after; the program never sees a key, has
+no heap and its allocator refuses everything. A keyboard layout that differs from the one the
+password was typed with changes the password: the recovery words are plain letters, so they
+survive most layouts. Exit codes: 0 unlocked or nothing to unlock, 2 skipped, 1 error. QEMU
+cases `tfs-unlock` and `tfs-unlock-recovery` (the disk is made on the host by tfs-server's
+ignored test `write_unlock_test_pool` and `tests/gpt_disk.py sealed`).
 
 Protocol 3, version 1, in `tfs-protocol.rs`. Every request names an absolute path, so the server
 keeps no per-client state. Integers are little-endian.
