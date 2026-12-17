@@ -796,7 +796,9 @@ impl Endpoint0 {
         hex_dump(port, "configuration", &buffer[..config_length]);
         let mut found = ReportInputs::default();
         for candidate in config.reports.iter().flatten() {
-            if found.keyboard.is_some() && found.mouse.is_some() {
+            if let (Some((k, _)), Some((m, _))) = (found.keyboard, found.mouse)
+                && k.interface == m.interface
+            {
                 break;
             }
             let ep = candidate.endpoint;
@@ -849,9 +851,21 @@ impl Endpoint0 {
             let keyboard = layouts
                 .keyboard
                 .filter(|k| k.bytes <= ep.max_packet && found.keyboard.is_none());
-            let mouse = layouts
-                .mouse
-                .filter(|m| m.bytes <= ep.max_packet && found.mouse.is_none());
+            let keyboard_here = keyboard.is_some()
+                || found
+                    .keyboard
+                    .is_some_and(|(k, _)| k.interface == ep.interface);
+            // A mouse beside the keyboard wins over one found earlier on
+            // another interface: the Touch Cover 2 declares an unused mouse
+            // (ID 12) on interface 1 and reports its touchpad as ID 2 next
+            // to the keyboard on interface 2.
+            let mouse = layouts.mouse.filter(|m| {
+                m.bytes <= ep.max_packet
+                    && match found.mouse {
+                        None => true,
+                        Some((earlier, _)) => keyboard_here && earlier.interface != ep.interface,
+                    }
+            });
             if let Some(found_keyboard) = keyboard {
                 report(format_args!(
                     "xhci-driver: root port {port} report keyboard interface={} endpoint={:#04x} max_packet={} report_id={:?} modifiers_bit={:?} keys_bit={} keys={} bytes={} descriptor={}/{}\n",
@@ -880,7 +894,18 @@ impl Endpoint0 {
                     found_mouse.wheel,
                     found_mouse.bytes,
                 ));
+                if let Some((earlier, _)) = found.mouse {
+                    report(format_args!(
+                        "xhci-driver: root port {port} mouse on interface {} replaces interface {} (keyboard interface)\n",
+                        ep.interface, earlier.interface,
+                    ));
+                }
                 found.mouse = Some((ep, found_mouse));
+            } else if let Some(unused) = layouts.mouse {
+                report(format_args!(
+                    "xhci-driver: root port {port} interface {} mouse report_id={:?} bytes={} not used\n",
+                    ep.interface, unused.id, unused.bytes,
+                ));
             }
             if keyboard.is_none() && mouse.is_none() {
                 report(format_args!(
