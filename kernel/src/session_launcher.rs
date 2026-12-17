@@ -200,7 +200,7 @@ fn launch(
     result
 }
 
-fn start_status(error: StartError) -> u64 {
+pub(crate) fn start_status(error: StartError) -> u64 {
     use crate::{
         elf::ElfError,
         mm::{MapError, stack::StackError},

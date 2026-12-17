@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! User-space process creation (ADR-0030): `process_spawn` (37) and
+//! `process_ctl` (38).
+//!
+//! The authority is a `spawner` capability, which only the kernel creates
+//! and which cannot be passed on. The image comes from a memory object: the
+//! ELF header and the program header table are copied into the kernel and
+//! checked there, and only the checked copy decides what is loaded, so the
+//! caller cannot change a header between check and use. Segment bytes are
+//! copied straight from the object into the child's fresh pages; the child
+//! never maps the caller's object. Every grant is derived under the caller's
+//! capability (a subset), so the caller can revoke it. The caller gets a
+//! `process` capability for the child: status, kill, and a notification
+//! when the child has fully ended.
+//!
+//! Until the user-space shell takes a spawner (next step), only the
+//! self-test creates one.
+#![cfg_attr(not(feature = "selftest"), allow(dead_code))]
+
+use super::{StartError, startup_block, STARTUP_MAX_CAPS, STARTUP_NAME};
+use crate::cap::{CapError, Object, flags, rights};
+use crate::elf::{self, ElfError};
+use crate::ipc::Notification;
+use crate::mm::memobj::MemObject;
+use crate::mm::tryarc::TryArc;
+use crate::mm::PAGE_SIZE;
+use crate::process::{self, ExitStatus, Personality, Process, Segment, SpawnError};
+use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, NOT_SUPPORTED, OK, WOULD_BLOCK};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+/// Size of the `process_spawn` request (docs/ABI.md).
+pub const REQUEST_SIZE: usize = 48;
+/// Size of one grant entry in the request.
+pub const GRANT_SIZE: usize = 40;
+/// Spawn flag: end the child when the last capability to its process
+/// handle closes.
+pub const KILL_ON_CLOSE: u32 = 1 << 0;
+const SPAWN_FLAGS: u32 = KILL_ON_CLOSE;
+/// `process_ctl` operations.
+pub const OP_STATUS: u64 = 1;
+pub const OP_KILL: u64 = 2;
+pub const OP_BIND: u64 = 3;
+/// The name every spawned process gets. Never chosen by the caller: kernel
+/// code still recognizes some programs by name (the session launcher's
+/// terminal), and a caller must not be able to pose as one.
+pub const CHILD_NAME: &str = "spawned";
+/// What the parent gets for the child.
+const HANDLE_RIGHTS: u32 = rights::READ | rights::WRITE | rights::GRANT;
+
+const ELF_HEADER: usize = 64;
+const MAX_TABLE: usize = elf::MAX_PHDRS * 56;
+
+static NEXT_SPAWNER: AtomicU64 = AtomicU64::new(1);
+
+/// The right to create processes, with a budget of live children shared by
+/// every capability to this object.
+pub struct Spawner {
+    pub id: u64,
+    live: AtomicU32,
+    limit: u32,
+}
+
+impl Spawner {
+    pub fn create(limit: u32) -> Option<TryArc<Spawner>> {
+        TryArc::new(Spawner { id: NEXT_SPAWNER.fetch_add(1, Ordering::Relaxed), live: AtomicU32::new(0), limit }).ok()
+    }
+
+    /// Children that have not fully ended.
+    pub fn live(&self) -> u32 {
+        self.live.load(Ordering::Acquire)
+    }
+
+    fn take(&self) -> bool {
+        self.live.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < self.limit).then(|| n + 1)).is_ok()
+    }
+
+    fn give_back(&self) {
+        // Each unit is given back once (`ChildRecord::refunded`); a count
+        // that would go below 0 is a kernel bug, never a wrap to u32::MAX.
+        if self.live.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err() {
+            crate::panic::bug(crate::panic::Bug::SpawnerBudget);
+        }
+    }
+}
+
+/// Shared by a spawned process and the handles to it: the exit status
+/// outlives the process, and the budget unit goes back exactly once.
+pub struct ChildRecord {
+    /// 0 while running, else `ExitStatus::code`.
+    status: AtomicU64,
+    binding: crate::sync::Mutex<Option<(TryArc<Notification>, u64)>>,
+    spawner: TryArc<Spawner>,
+    refunded: AtomicBool,
+}
+
+impl ChildRecord {
+    /// The process has fully ended: its threads are gone and its
+    /// capabilities closed (`Process::leave`).
+    pub(crate) fn ended(&self, s: ExitStatus) {
+        let binding = {
+            let b = self.binding.lock();
+            self.status.store(s.code(), Ordering::Release);
+            b.clone()
+        };
+        self.refund();
+        if let Some((n, bits)) = binding {
+            n.raise(bits);
+        }
+    }
+
+    fn refund(&self) {
+        if !self.refunded.swap(true, Ordering::AcqRel) {
+            self.spawner.give_back();
+        }
+    }
+
+    fn status(&self) -> u64 {
+        self.status.load(Ordering::Acquire)
+    }
+
+    /// Replace the binding; raise it at once if the child already ended.
+    /// The status is read under the lock `ended` stores it under, so one of
+    /// the two always raises.
+    fn bind(&self, binding: Option<(TryArc<Notification>, u64)>) {
+        let now = {
+            let mut b = self.binding.lock();
+            *b = binding.clone();
+            self.status() != 0
+        };
+        if now && let Some((n, bits)) = binding {
+            n.raise(bits);
+        }
+    }
+}
+
+/// The object behind a `process` capability.
+pub struct ProcessHandle {
+    /// The child's process id (also its `cap list` number).
+    pub id: u64,
+    /// Weak: a handle must not keep an ended child's memory alive.
+    process: Weak<Process>,
+    record: TryArc<ChildRecord>,
+    kill_on_close: bool,
+}
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // The last capability to this object is gone.
+        if self.kill_on_close && let Some(p) = self.process.upgrade() {
+            p.kill();
+        }
+    }
+}
+
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn le64(b: &[u8], at: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
+}
+
+/// Copy `out.len()` bytes at `offset` from the object. The caller checked
+/// that the range lies within the object.
+fn read_object(m: &MemObject, offset: u64, out: &mut [u8]) {
+    let mut done = 0usize;
+    while done < out.len() {
+        let at = offset + done as u64;
+        let in_page = (at % PAGE_SIZE) as usize;
+        let n = (PAGE_SIZE as usize - in_page).min(out.len() - done);
+        let src = crate::mm::phys_to_virt(m.frame(at / PAGE_SIZE));
+        // SAFETY: the frame belongs to the object, which the caller holds
+        // alive, and is RAM (device objects were refused). The owner may
+        // write it at the same time; that only changes the bytes copied,
+        // like a concurrent `copy_from_user`, and the copy is all the kernel
+        // looks at afterwards.
+        unsafe { core::ptr::copy_nonoverlapping(src.add(in_page), out[done..].as_mut_ptr(), n) };
+        done += n;
+    }
+}
+
+/// One checked grant from the request.
+struct GrantReq {
+    name: [u8; STARTUP_NAME],
+    len: usize,
+    handle: u32,
+    rights: u32,
+    flags: u32,
+}
+
+impl GrantReq {
+    fn name(&self) -> &str {
+        // Checked to be UTF-8 when the request was read.
+        core::str::from_utf8(&self.name[..self.len]).unwrap_or("")
+    }
+}
+
+fn cap_err(e: CapError) -> u64 {
+    crate::ipc::cap_code(e)
+}
+
+fn start_err(e: StartError) -> u64 {
+    super::session_launcher::start_status(e)
+}
+
+/// Read and check the grants: each names a distinct, non-empty UTF-8 name,
+/// a live `TRANSFERABLE`, reusable capability of the caller, and a subset of
+/// its rights and flags.
+fn read_grants(p: &Process, ptr: u64, count: usize) -> Result<Vec<GrantReq>, u64> {
+    if count > STARTUP_MAX_CAPS {
+        return Err(INVALID_ARGUMENT);
+    }
+    let mut raw = [0u8; STARTUP_MAX_CAPS * GRANT_SIZE];
+    let bytes = count.checked_mul(GRANT_SIZE).ok_or(INVALID_ARGUMENT)?;
+    if count > 0 && p.space().copy_from_user(ptr, &mut raw[..bytes]).is_err() {
+        return Err(INVALID_ARGUMENT);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| NO_MEMORY)?;
+    for e in raw[..bytes].chunks_exact(GRANT_SIZE) {
+        let name = &e[..STARTUP_NAME];
+        let len = name.iter().position(|&b| b == 0).unwrap_or(STARTUP_NAME);
+        if len == 0 || name[len..].iter().any(|&b| b != 0) || core::str::from_utf8(&name[..len]).is_err() {
+            return Err(INVALID_ARGUMENT);
+        }
+        let (handle, r, f, reserved) = (le32(e, 24), le32(e, 28), le32(e, 32), le32(e, 36));
+        if reserved != 0 || r & !rights::ALL != 0 || f & !flags::ALL != 0 {
+            return Err(INVALID_ARGUMENT);
+        }
+        if out.iter().any(|g: &GrantReq| g.name[..g.len] == name[..len]) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let info = p.caps().info(handle).map_err(cap_err)?;
+        if info.flags & flags::TRANSFERABLE == 0 || info.flags & flags::ONCE != 0 || r & !info.rights != 0 {
+            return Err(CAP_DENIED);
+        }
+        let mut n = [0u8; STARTUP_NAME];
+        n.copy_from_slice(name);
+        out.push(GrantReq { name: n, len, handle, rights: r, flags: f });
+    }
+    Ok(out)
+}
+
+/// `process_spawn(spawner, request, request_len)` → process handle.
+pub fn sys_spawn(spawner: u64, request: u64, request_len: u64) -> (u64, u64) {
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    match spawn(&p, spawner, request, request_len) {
+        Ok(h) => (OK, h as u64),
+        Err(code) => (code, 0),
+    }
+}
+
+fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u32, u64> {
+    let sh = u32::try_from(spawner).map_err(|_| INVALID_HANDLE)?;
+    let spawner = match p.caps().object(sh, rights::SEND).map_err(cap_err)? {
+        Object::Spawner(s) => s,
+        _ => return Err(CAP_DENIED),
+    };
+    if request_len != REQUEST_SIZE as u64 {
+        return Err(INVALID_ARGUMENT);
+    }
+    let mut req = [0u8; REQUEST_SIZE];
+    p.space().copy_from_user(request, &mut req).map_err(|_| INVALID_ARGUMENT)?;
+    let (image_h, spawn_flags, image_len) = (le32(&req, 0), le32(&req, 4), le64(&req, 8));
+    let (personality, grant_count) = (le32(&req, 16), le32(&req, 20));
+    let (grants_ptr, args_ptr, args_len) = (le64(&req, 24), le64(&req, 32), le64(&req, 40));
+    if spawn_flags & !SPAWN_FLAGS != 0 {
+        return Err(INVALID_ARGUMENT);
+    }
+    if personality != 0 {
+        return Err(NOT_SUPPORTED);
+    }
+
+    // Arguments: UTF-8, at most a page (the startup block checks the rest).
+    if args_len > PAGE_SIZE {
+        return Err(INVALID_ARGUMENT);
+    }
+    let mut args = Vec::new();
+    args.try_reserve_exact(args_len as usize).map_err(|_| NO_MEMORY)?;
+    args.resize(args_len as usize, 0u8);
+    if args_len > 0 {
+        p.space().copy_from_user(args_ptr, &mut args).map_err(|_| INVALID_ARGUMENT)?;
+    }
+    let args = core::str::from_utf8(&args).map_err(|_| INVALID_ARGUMENT)?;
+
+    let grants = read_grants(p, grants_ptr, grant_count as usize)?;
+
+    // The image: a RAM memory object the caller may read.
+    let image = match p.caps().object(image_h, rights::READ).map_err(cap_err)? {
+        Object::Memory(m) => m,
+        _ => return Err(CAP_DENIED),
+    };
+    let size = image.pages().checked_mul(PAGE_SIZE).ok_or(INVALID_ARGUMENT)?;
+    if image.is_device() || image_len == 0 || image_len > size {
+        return Err(INVALID_ARGUMENT);
+    }
+
+    // Header and table: copied once, checked on the copy only.
+    let mut head = [0u8; ELF_HEADER];
+    let n = (image_len as usize).min(ELF_HEADER);
+    read_object(&image, 0, &mut head[..n]);
+    let header = elf::header(&head[..n], image_len).map_err(|e| start_err(StartError::Elf(e)))?;
+    let table_len = header.table.end - header.table.start;
+    if table_len > MAX_TABLE {
+        return Err(start_err(StartError::Elf(ElfError::BadHeader)));
+    }
+    let mut table = [0u8; MAX_TABLE];
+    read_object(&image, header.table.start as u64, &mut table[..table_len]);
+    let mut layouts = Vec::new();
+    layouts.try_reserve_exact(process::MAX_SEGMENTS).map_err(|_| NO_MEMORY)?;
+    elf::layout(&table[..table_len], image_len, process::STARTUP_ADDR, &mut layouts)
+        .map_err(|e| start_err(StartError::Elf(e)))?;
+    let mut segments = Vec::new();
+    segments.try_reserve_exact(layouts.len()).map_err(|_| NO_MEMORY)?;
+    segments.extend(layouts.iter().map(|l| Segment { vaddr: l.vaddr, bytes: &[], pages: l.pages, flags: l.flags }));
+
+    // The startup block must fit before anything is created.
+    let mut names: Vec<(&str, u32)> = Vec::new();
+    names.try_reserve_exact(grants.len()).map_err(|_| NO_MEMORY)?;
+    names.extend(grants.iter().map(|g| (g.name(), 0)));
+    drop(startup_block(args, &names).map_err(start_err)?);
+
+    let record = TryArc::new(ChildRecord {
+        status: AtomicU64::new(0),
+        binding: crate::sync::Mutex::new(None),
+        spawner: spawner.clone(),
+        refunded: AtomicBool::new(true),
+    })
+    .map_err(|_| NO_MEMORY)?;
+    if !spawner.take() {
+        return Err(WOULD_BLOCK);
+    }
+    // From here the unit is the record's to give back.
+    record.refunded.store(false, Ordering::Release);
+
+    let init = |child: &Process| {
+        let mut names = names.clone();
+        for (slot, g) in names.iter_mut().zip(&grants) {
+            slot.1 = p.caps().derive_into(g.handle, g.rights, g.flags, child.caps()).map_err(|_| SpawnError::NoMemory)?;
+        }
+        let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
+        let arg = process::map_startup(child, &block)?;
+        child.set_child(record.clone());
+        Ok(arg)
+    };
+    let fill = |k: usize, page: u64, dst: *mut u8| {
+        let l = layouts[k];
+        // `layout` checked `from..to` against the image length and that
+        // `from` is page-aligned; `page` is below the segment's page count.
+        let Some(off) = page.checked_mul(PAGE_SIZE).and_then(|o| l.from.checked_add(o)) else { return };
+        if off >= l.to {
+            return;
+        }
+        let n = (l.to - off).min(PAGE_SIZE) as usize;
+        // SAFETY: `dst` is a fresh, zeroed, kernel-only page of PAGE_SIZE.
+        let out = unsafe { core::slice::from_raw_parts_mut(dst, n) };
+        read_object(&image, off, out);
+    };
+    let child = match process::spawn_filled(CHILD_NAME, Personality::Native, &segments, header.entry, None, &init, Some(&fill)) {
+        Ok(c) => c,
+        Err(e) => {
+            // No thread ran, so the record was never ended.
+            record.refund();
+            return Err(start_err(StartError::Spawn(e)));
+        }
+    };
+    let kill_on_close = spawn_flags & KILL_ON_CLOSE != 0;
+    let object = TryArc::new(ProcessHandle { id: child.id, process: Arc::downgrade(&child), record, kill_on_close });
+    let inserted = object
+        .map_err(|_| CapError::NoMemory)
+        .and_then(|o| p.caps().insert_root(Object::Process(o), HANDLE_RIGHTS, flags::TRANSFERABLE));
+    match inserted {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            // The child already runs and nobody could ever reach it.
+            child.kill();
+            Err(cap_err(e))
+        }
+    }
+}
+
+/// `process_ctl(handle, op, a, b)`.
+pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let Ok(h) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
+    let need = match op {
+        OP_STATUS | OP_BIND => rights::READ,
+        OP_KILL => rights::WRITE,
+        _ => return (INVALID_ARGUMENT, 0),
+    };
+    if op != OP_BIND && (a != 0 || b != 0) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let ph = match p.caps().object(h, need) {
+        Ok(Object::Process(ph)) => ph,
+        Ok(_) => return (CAP_DENIED, 0),
+        Err(e) => return (cap_err(e), 0),
+    };
+    match op {
+        OP_STATUS => (OK, ph.record.status()),
+        OP_KILL => {
+            if let Some(c) = ph.process.upgrade() {
+                c.kill();
+            }
+            (OK, 0)
+        }
+        _ => {
+            if (a == 0) != (b == 0) {
+                return (INVALID_ARGUMENT, 0);
+            }
+            let binding = if a == 0 {
+                None
+            } else {
+                let Ok(nh) = u32::try_from(a) else { return (INVALID_HANDLE, 0) };
+                match p.caps().object(nh, rights::SEND) {
+                    Ok(Object::Notification(n)) => Some((n, b)),
+                    Ok(_) => return (CAP_DENIED, 0),
+                    Err(e) => return (cap_err(e), 0),
+                }
+            };
+            ph.record.bind(binding);
+            (OK, 0)
+        }
+    }
+}
+
+
+/// Self-test (ADR-0030): `elftest` gets a spawner with a budget of two and
+/// its own file as `image`, starts copies of itself and checks the rules
+/// (grants, refusals, kill, `KILL_ON_CLOSE`, budget). Nothing may be left
+/// behind: threads, frames, capability nodes, and the budget is back at 0.
+#[cfg(feature = "selftest")]
+pub fn test_spawn() -> bool {
+    use super::{BootModuleGrant, Grant, Target, find_any, start_module_with_boot_modules};
+    let Some(Target::Module(module)) = find_any("elftest") else {
+        crate::test::line(format_args!("spawn no module elftest"));
+        return false;
+    };
+    let Some(image) = BootModuleGrant::find("elftest", "image", module.bytes().len()) else {
+        crate::test::line(format_args!("spawn no image grant"));
+        return false;
+    };
+    let threads = crate::sched::list().len();
+    let kept = crate::selftest::kept_frames();
+    let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    let Some(spawner) = Spawner::create(2) else { return false };
+    let grant = Grant { name: "spawner", object: Object::Spawner(spawner.clone()), rights: rights::SEND, under: None };
+    let args = alloc::format!("spawn {}", image.len());
+    let mut status = None;
+    let out = crate::syscall::capture_debug_write(|| {
+        if let Ok(p) = start_module_with_boot_modules(module, &args, &[grant], &[image]) {
+            status = p.wait(15_000);
+        }
+    });
+    let out = alloc::string::String::from_utf8_lossy(&out);
+    let mut ok = status == Some(ExitStatus::Exited(0)) && out.contains("elftest: spawn OK\n") && !out.contains("FAIL");
+    if !ok {
+        crate::test::line(format_args!("spawn status={:?} out={}", status, out));
+    }
+    ok &= crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept);
+    if spawner.live() != 0 {
+        ok = false;
+        crate::test::line(format_args!("spawn budget still {}", spawner.live()));
+    }
+    let after = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
+    if after != base {
+        ok = false;
+        crate::test::line(format_args!("spawn objects {:?} -> {:?}", base, after));
+    }
+    ok
+}

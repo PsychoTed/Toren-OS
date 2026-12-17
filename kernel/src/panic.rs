@@ -35,6 +35,9 @@ pub enum Bug {
     TimerCalibrationFailed = 12,
     /// A pinned control-register bit was missing and had to be restored.
     ControlPinLost = 13,
+    /// A spawner's live-children count was given back more often than taken
+    /// (ADR-0030).
+    SpawnerBudget = 14,
 }
 
 impl Bug {
@@ -53,6 +56,7 @@ impl Bug {
             Bug::FsgsbaseEnabled => "fsgsbase_enabled",
             Bug::TimerCalibrationFailed => "timer_calibration_failed",
             Bug::ControlPinLost => "control_pin_lost",
+            Bug::SpawnerBudget => "spawner_budget",
         }
     }
 }
@@ -89,6 +93,7 @@ pub fn last_bug() -> Option<Bug> {
         11 => Some(Bug::FsgsbaseEnabled),
         12 => Some(Bug::TimerCalibrationFailed),
         13 => Some(Bug::ControlPinLost),
+        14 => Some(Bug::SpawnerBudget),
         _ => None,
     }
 }
