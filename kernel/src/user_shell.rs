@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The shell in user mode (`shell=user` on the boot line; step 1 of moving
-//! the shell out of the kernel, docs/reports/kernel-size-2026-12.md C1).
+//! The shell, in user mode: the kernel has no shell of its own (moved out in
+//! five steps, docs/reports/kernel-size-2026-12.md C1).
 //!
 //! The kernel starts the boot module `shell` with:
 //! - `console`: its key queue and console output (`crate::terminal`);
@@ -9,8 +9,8 @@
 //!   [`CHILDREN`] live children;
 //! - `tfs`: a transferable send capability to the file service, which it
 //!   passes on to each `tfs-client` it starts (`fs::shell_grant`);
-//! - `power`: power off and restart, the authority the kernel shell's
-//!   `shutdown` and `reboot` have;
+//! - `power`: power off and restart, the authority the old kernel shell's
+//!   `shutdown` and `reboot` had;
 //! - `system-info`: read-only system information (`sys_info`, ABI 0.28)
 //!   for `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`,
 //!   `pools` and `hwinfo`; not transferable;
@@ -19,14 +19,17 @@
 //!   `session`, and the keyboard layout; not transferable;
 //! - `image-tfs-client`: the `tfs-client` boot file to start from.
 //!
-//! Its arguments carry what it cannot ask the kernel for yet: the language,
-//! the version line and the image's exact length.
+//! Its arguments carry what it cannot ask the kernel for yet: the language
+//! (`lang=` from the boot line, passed on unread: only the shell knows the
+//! languages), the version line, the image's exact length and whether this
+//! is an install boot.
 //!
 //! This thread then only moves console keys into the shell's queue and
 //! starts the shell again when it ends. It never parses a line. If the
-//! shell cannot start, or ends [`MAX_QUICK_ENDS`] times in a row soon after
-//! starting, the kernel shell takes over (until the user shell becomes the
-//! default and the kernel shell is removed).
+//! shell cannot start, or fails [`MAX_QUICK_FAILS`] times in a row soon
+//! after starting, the kernel shows the recovery screen ([`recovery`]):
+//! one key, Enter starts the shell again, R restarts the computer, S powers
+//! it off. Its text is English, like every kernel message.
 
 use crate::cap::{Object, rights};
 use crate::process::ExitStatus;
@@ -42,9 +45,28 @@ const CHILDREN: u32 = 16;
 /// The largest program image the shell is given (a boot file is copied
 /// into a memory object of the shell's own).
 const IMAGE_MAX: usize = 4 * 1024 * 1024;
-/// A shell that ends within this time of starting counts as a quick end.
+/// A shell that fails within this time of starting counts as a quick fail.
 const QUICK_END_MS: u64 = 10_000;
-const MAX_QUICK_ENDS: u32 = 3;
+const MAX_QUICK_FAILS: u32 = 3;
+
+/// The boot line's `lang=` value, up to 8 bytes, for the shell's arguments.
+static LANG: crate::sync::Mutex<([u8; 8], usize)> = crate::sync::Mutex::new(([0; 8], 0));
+
+/// Keep `lang=<code>` from the boot line. A code that is not short ASCII
+/// letters is ignored (the shell then speaks English).
+pub fn set_lang(code: &str) {
+    if (1..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+        let mut lang = LANG.lock();
+        lang.0[..code.len()].copy_from_slice(code.as_bytes());
+        lang.1 = code.len();
+    }
+}
+
+fn lang() -> alloc::string::String {
+    let lang = LANG.lock();
+    // Only ASCII went in (`set_lang`).
+    alloc::string::String::from(core::str::from_utf8(&lang.0[..lang.1]).unwrap_or(""))
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -58,7 +80,11 @@ pub enum Error {
 /// Start the shell on `terminal`; `script` puts it in script mode
 /// (`script=json`, the protocol of `test=json`).
 pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
-    let Some(Target::Module(module)) = find_any(MODULE) else { return Err(Error::NotInstalled) };
+    start_module(MODULE, terminal, script)
+}
+
+fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
+    let Some(Target::Module(module)) = find_any(name) else { return Err(Error::NotInstalled) };
     let spawner = crate::programs::spawn::Spawner::create(CHILDREN).ok_or(Error::NoMemory)?;
     let power = crate::power::PowerCap::create().ok_or(Error::NoMemory)?;
     let mut grants = alloc::vec::Vec::new();
@@ -78,14 +104,18 @@ pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Re
     let image = BootModuleGrant::find(crate::fs::CLIENT, "image-tfs-client", IMAGE_MAX);
     let mut buf = [0u8; 48];
     let args = alloc::format!(
-        "lang={} tfs-client={} version={} commit={} arch={} cpu={}{}",
-        crate::i18n::lang().code(),
+        "lang={} tfs-client={} version={} commit={} arch={} cpu={}{}{}",
+        match lang().as_str() {
+            "" => "en",
+            l => l,
+        },
         image.as_ref().map_or(0, |i| i.len()),
         OS_VERSION,
         OS_COMMIT,
         arch::NAME,
         arch::cpu_model(&mut buf).replace(' ', "_"),
         if script { " script=json" } else { "" },
+        if crate::fs::install_boot() { " install" } else { "" },
     );
     let files: &[BootModuleGrant] = match &image {
         Some(i) => core::slice::from_ref(i),
@@ -95,39 +125,90 @@ pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Re
 }
 
 /// Run the user shell for good: start it, move console keys to it, start
-/// it again when it ends. Falls back to the kernel shell (module comment).
+/// it again when it ends; the recovery screen when it keeps failing.
 pub fn run() -> ! {
-    let mut quick_ends = 0;
+    let action = match supervise(MODULE, &mut wait_key) {
+        Choice::Restart => crate::power::Action::Restart,
+        Choice::PowerOff => crate::power::Action::PowerOff,
+    };
+    crate::power::shutdown(action)
+}
+
+/// What the recovery screen asks the kernel to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Choice {
+    Restart,
+    PowerOff,
+}
+
+/// Start `module` as the shell again and again. Returns only when it has
+/// failed [`MAX_QUICK_FAILS`] times in a row and the person chose restart
+/// or power off on the recovery screen. An ordinary `exit` starts a fresh
+/// shell and is never a failure.
+fn supervise(module: &str, next_key: &mut dyn FnMut() -> crate::arch::Key) -> Choice {
+    let mut quick_fails = 0;
     loop {
-        let Some(t) = Terminal::create() else {
-            println!("Shell: out of memory for the user shell, using the kernel shell");
-            break;
-        };
-        let shell = match start(&t, false) {
-            Ok(p) => p,
-            Err(e) => {
-                println!("Shell: cannot start the user shell ({e:?}), using the kernel shell");
-                break;
-            }
-        };
         let started = crate::time::uptime_ms();
-        let status = pump(&shell, &t);
-        t.unbind();
-        if crate::time::uptime_ms().saturating_sub(started) < QUICK_END_MS {
-            quick_ends += 1;
+        let failed = match Terminal::create() {
+            None => {
+                println!("Shell: out of memory for the shell");
+                true
+            }
+            Some(t) => match start_module(module, &t, false) {
+                Err(e) => {
+                    println!("Shell: cannot start the shell ({e:?})");
+                    true
+                }
+                Ok(shell) => {
+                    let status = pump(&shell, &t);
+                    t.unbind();
+                    if status != ExitStatus::Exited(0) {
+                        println!("Shell: the shell ended ({status:?}), starting it again");
+                    }
+                    status != ExitStatus::Exited(0)
+                }
+            },
+        };
+        if !failed || crate::time::uptime_ms().saturating_sub(started) >= QUICK_END_MS {
+            quick_fails = 0;
         } else {
-            quick_ends = 0;
+            quick_fails += 1;
         }
-        // An ordinary `exit` starts a fresh shell too: there is always one.
-        if status != ExitStatus::Exited(0) {
-            println!("Shell: the user shell ended ({status:?}), starting it again");
+        if quick_fails < MAX_QUICK_FAILS {
+            continue;
         }
-        if quick_ends >= MAX_QUICK_ENDS {
-            println!("Shell: the user shell keeps ending, using the kernel shell");
-            break;
+        match recovery(next_key) {
+            Some(choice) => return choice,
+            None => quick_fails = 0,
         }
     }
-    crate::shell::run()
+}
+
+/// The recovery screen: one key at a time, never a line (no parsing in
+/// ring 0). None = start the shell again.
+fn recovery(next_key: &mut dyn FnMut() -> crate::arch::Key) -> Option<Choice> {
+    use crate::arch::Key;
+    use crate::console::Color;
+    crate::cprint!(Color::Red, "\nThe shell keeps failing.\n");
+    crate::cprint!(Color::Bright, "Enter: start the shell again   R: restart   S: power off\n");
+    loop {
+        match next_key() {
+            Key::Enter => return None,
+            Key::Char('r' | 'R') => return Some(Choice::Restart),
+            Key::Char('s' | 'S') => return Some(Choice::PowerOff),
+            _ => {}
+        }
+    }
+}
+
+/// The next console key, sleeping until one comes.
+fn wait_key() -> crate::arch::Key {
+    loop {
+        if let Some(key) = crate::input::poll_console() {
+            return key;
+        }
+        crate::sched::wait();
+    }
 }
 
 /// Move console keys to the shell until it has ended.
@@ -312,8 +393,10 @@ pub fn test_case() -> bool {
     line(format_args!("user_shell {} sys_info cap and records", if info_ok { "ok" } else { "FAIL" }));
     let launch_ok = crate::launcher::test_cap_and_requests();
     line(format_args!("user_shell {} launcher cap and requests", if launch_ok { "ok" } else { "FAIL" }));
+    let recovery_ok = test_recovery();
+    line(format_args!("user_shell {} recovery screen", if recovery_ok { "ok" } else { "FAIL" }));
     let keymap = arch::keymap();
-    let mut pass = info_ok && launch_ok;
+    let mut pass = info_ok && launch_ok && recovery_ok;
     let mut shell = None;
     let out = crate::syscall::capture_debug_write(|| {
         let p = match start(&t, false) {
@@ -393,4 +476,50 @@ pub fn test_case() -> bool {
     }
     t.unbind();
     pass
+}
+
+/// The recovery screen with keys from a list: only Enter, R and S act, in
+/// either case; a shell that cannot start reaches the screen after
+/// [`MAX_QUICK_FAILS`] tries, and Enter tries that many again.
+fn test_recovery() -> bool {
+    use crate::arch::Key;
+    use crate::test::line;
+    let keys = |list: &'static [Key]| {
+        let mut i = 0;
+        move || {
+            let k = list.get(i).copied().unwrap_or(Key::Char('s'));
+            i += 1;
+            k
+        }
+    };
+    let cases: [(&[Key], Option<Choice>); 4] = [
+        (&[Key::Char('x'), Key::Up, Key::CtrlC, Key::Char('r')], Some(Choice::Restart)),
+        (&[Key::Char('R')], Some(Choice::Restart)),
+        (&[Key::Tab, Key::Char('S')], Some(Choice::PowerOff)),
+        (&[Key::Char('q'), Key::Enter], None),
+    ];
+    let mut ok = true;
+    for (list, want) in cases {
+        let got = recovery(&mut keys(list));
+        if got != want {
+            line(format_args!("user_shell recovery {list:?} gave {got:?}, want {want:?}"));
+            ok = false;
+        }
+    }
+    // A shell that is not there: three failed starts, the screen; Enter,
+    // three more, the screen again; S.
+    let mut shown = 0;
+    let mut next = |list: &[Key]| {
+        let k = list[shown.min(list.len() - 1)];
+        shown += 1;
+        k
+    };
+    let starts = crate::time::uptime_ms();
+    let choice = supervise("no-such-shell", &mut || next(&[Key::Enter, Key::Char('s')]));
+    let quick = crate::time::uptime_ms().saturating_sub(starts) < QUICK_END_MS;
+    if choice != Choice::PowerOff || shown != 2 || !quick {
+        line(format_args!("user_shell recovery missing shell gave {choice:?} after {shown} screens"));
+        ok = false;
+    }
+    ok
 }

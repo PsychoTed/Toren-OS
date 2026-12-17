@@ -62,6 +62,9 @@ Delivered on `main`:
   that starts the terminal, windows that can be moved, resized, minimized, restored and closed,
   Alt+Tab, and power off and restart from the Apps menu and the secure attention view.
 * Power off and restart through ACPI after the file service and drivers have stopped.
+* The shell runs in user mode (`shell` boot module) with its English and Swedish texts; the kernel
+  has no shell or translation table left, only English messages, and shows a recovery screen
+  (Enter, R, S) if the shell keeps failing. Kernel 588 -> 504 KiB.
 * `hwinfo` hardware report for [HARDWARE.md](HARDWARE.md).
 * Kernel random generator and `random_fill` (TFS-026): TFS salts and UUIDs no longer come from
   RDRAND mixed with the clock.
@@ -72,7 +75,8 @@ Delivered on `main`:
 Remaining (known open items, 2026-12-17):
 
 * Power off and restart tested on the real test machines (#348).
-* Kernel size review (see the budget above).
+* Kernel size review (see the budget above): back under the 512 KiB soft limit with the shell
+  in user mode; the rest of the review is open.
 * The settings service itself (`settings-server`, [ADR-0028](adr/0028-settings-storage-and-themes.md), still a proposal).
 
 ### Already delivered beyond 0.4
@@ -91,8 +95,6 @@ Merged on `main` after the 0.4 release, but not yet released as a version:
 ### Moved, not yet done
 
 These items from the old 0.5 and 0.6 are still open and are scheduled when they are needed:
-the shell and translations moving out of the kernel (the 0.5 terminal window runs its own small
-command set in `tfs-client` instead),
 per-process capability budget, IOMMU (USB input runs in Basic mode until then), and the
 real-time work from ADR-0018 (scheduling classes, priority inheritance, one-shot timers,
 affinity, locked memory), which must land before audio.

@@ -15,7 +15,6 @@
 //! Den är statisk (inte på heapen) så att den fungerar även vid tidiga fel och
 //! i undantagshanteraren. När loggtjänsten finns (0.5) läser den härifrån.
 
-use crate::i18n::Msg;
 use crate::sync::Mutex;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -100,22 +99,6 @@ stable_ids! {
 }
 
 impl EventId {
-    /// Beskrivning för människor, på användarens språk.
-    pub fn text(self) -> Msg {
-        match self {
-            EventId::BootComplete => Msg::EvBootComplete,
-            EventId::CpuException => Msg::EvCpuException,
-            EventId::KernelPanic => Msg::EvKernelPanic,
-            EventId::MemoryAllocationFailed => Msg::EvMemoryAllocationFailed,
-            EventId::SelftestFinished => Msg::EvSelftestFinished,
-            EventId::WxAuditFailed => Msg::EvWxAuditFailed,
-            EventId::SettingChanged => Msg::EvSettingChanged,
-            EventId::MemoryReclaimed => Msg::EvMemoryReclaimed,
-            EventId::SmpStarted => Msg::EvSmpStarted,
-            EventId::UserFault => Msg::EvUserFault,
-            EventId::MemoryRevoked => Msg::EvMemoryRevoked,
-        }
-    }
 }
 
 /// Kort text inbäddad i händelsen (ingen heap). Längre text kortas.

@@ -5,7 +5,7 @@
 //! A `console` capability (kind 10) reads the console's keys, already
 //! decoded with the keyboard layout (`console_read`, 39; `console_bind`,
 //! 40), and writes text with a few colour codes (`console_write`, 41). The
-//! kernel gives one to the user shell (`shell=user`, `crate::user_shell`),
+//! kernel gives one to the user shell (`crate::user_shell`),
 //! whose supervisor loop in the kernel then puts every console key into
 //! that shell's queue instead of reading lines itself. While a program owns
 //! the screen (`display`), keyboard keys still go to that program; the
@@ -41,9 +41,11 @@ pub const KEY_DOWN: u32 = KEY_BASE + 7;
 pub const KEY_LEFT: u32 = KEY_BASE + 8;
 pub const KEY_RIGHT: u32 = KEY_BASE + 9;
 
-/// Keys the queue holds; more are dropped (a person cannot type faster
-/// than a shell reads, so a loss means the shell is stuck).
-const QUEUE_KEYS: usize = 64;
+/// Keys the queue holds; more are dropped. The kernel moves a whole burst
+/// at once (a line pasted on the serial console, whose UART must be
+/// drained), before the shell runs: room for two full lines (`LINE_MAX`
+/// 200 in the shell).
+const QUEUE_KEYS: usize = 512;
 /// Most keys one `console_read` returns.
 const READ_MAX: usize = 32;
 /// Longest text one `console_write` takes, like `debug_write`.

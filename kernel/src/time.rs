@@ -20,6 +20,7 @@ pub fn uptime_ms() -> u64 {
 
 /// Vänta. Med schemaläggaren kör andra trådar under tiden, annars sover
 /// CPU:n mellan avbrotten.
+#[cfg(feature = "selftest")]
 pub fn sleep_ms(ms: u64) {
     crate::sched::sleep_ms(ms)
 }

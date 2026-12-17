@@ -43,6 +43,9 @@ impl Lang {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Msg {
+    Motd,
+    TypeHelp,
+    InstallBoot,
     HelpTitle,
     HelpAliases,
     HelpFooter,
@@ -238,6 +241,15 @@ pub enum Msg {
 /// The text of `msg` in `lang`.
 pub fn t(lang: Lang, msg: Msg) -> &'static str {
     let (en, sv) = match msg {
+        Msg::Motd => (
+            "Impossible is just another problem to be solved.",
+            "Omöjligt är bara ännu ett problem att lösa.",
+        ),
+        Msg::TypeHelp => ("Type 'help' for commands.", "Skriv 'help' för kommandon."),
+        Msg::InstallBoot => (
+            "Install boot: type 'install' to see the disk and what installing does.",
+            "Installationsstart: skriv 'install' för att se disken och vad installationen gör.",
+        ),
         Msg::HelpTitle => ("Commands", "Kommandon"),
         Msg::HelpAliases => (
             "(DOS and Linux names both work)",

@@ -85,7 +85,7 @@ up: LTO also shrinks the relocation table.
 
 | # | Change | Saving | Risk | Effort | Notes |
 |---|---|---:|---|---|---|
-| C1 | **Shell + i18n + JSON output to a user-space shell** (already planned: ROADMAP "Moved, not yet done") | ~70–80 KiB | medium | large | Biggest single item. Needs read-only info syscalls for `ps`, `mem`, `cap`, `hwinfo`, `security`, `event` (most exist as capability/IPC queries or would be small). Kernel keeps the panic screen and fatal boot messages (English, stable codes). The text console stays as the panic/early-boot fallback. |
+| C1 | **Shell + i18n + JSON output to a user-space shell** (DONE 2026-12-17 in five steps, PRs 388/390/393/397 and step 5: kernel 532 -> 588 while the user shell grew beside the kernel shell, then 504 KiB once `shell.rs` and `i18n.rs` were removed) | ~70–80 KiB | medium | large | Biggest single item. Needs read-only info syscalls for `ps`, `mem`, `cap`, `hwinfo`, `security`, `event` (most exist as capability/IPC queries or would be small). Kernel keeps the panic screen and fatal boot messages (English, stable codes). The text console stays as the panic/early-boot fallback. |
 | C2 | **Session/boot orchestration (`programs.rs`, `session_launcher.rs`) to an init/supervisor process** | ~15–20 KiB | medium | large | Kernel would start one init with the boot capabilities; init starts drivers, TFS, settings, compositor and restarts the session. Fits ADR-0025's supervisor target. Kernel keeps ELF loading and capability granting. |
 | C3 | **`hwinfo` / PCI listing / boot-keyboard probe text** | 3–4 KiB | low | small | Leaves with C1 if C1 adds a PCI enumeration query. |
 

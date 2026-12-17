@@ -2216,18 +2216,6 @@ enum Quarantine {
     DmaRetained = 4,
 }
 
-impl Quarantine {
-    fn label(self) -> &'static str {
-        match self {
-            Self::BarRestore => " unusable (PCI BAR restore failed)",
-            Self::Retirement => " unusable (xHCI retirement failed)",
-            Self::IrqStorm => " unusable (MSI storm)",
-            Self::PcieDrain => " unusable (PCIe transaction drain failed)",
-            Self::DmaRetained => " unusable (DMA reset not verified)",
-        }
-    }
-}
-
 /// Values are stable: `sys_info` reports them (docs/ABI.md).
 #[derive(Clone, Copy, Debug)]
 pub enum ClaimError {
@@ -3076,7 +3064,7 @@ fn test_retirement_quarantine(address: (u16, u8, u8, u8)) -> bool {
         let entry = &mut functions[device.index];
         entry.bars[0] = bar;
         entry.root.is_none() && entry.quarantine.is_some_and(|reason| {
-            reason == Quarantine::Retirement && reason.label() == " unusable (xHCI retirement failed)"
+            reason == Quarantine::Retirement
         })
     };
     drop(device);
@@ -3097,29 +3085,6 @@ fn test_retirement_quarantine(address: (u16, u8, u8, u8)) -> bool {
     );
     quarantined && matches!(claim(address), Err(ClaimError::Unusable))
         && quota_denied && charged && released && pinned && uncharged && transferred
-}
-
-/// Print the snapshot without touching configuration space.
-pub fn list() {
-    for f in FUNCTIONS.lock().iter() {
-        crate::println!(
-            "{:04x}:{:02x}:{:02x}.{} {:04x}:{:04x} class={:06x}{}",
-            f.segment,
-            f.bus,
-            f.device,
-            f.function,
-            f.vendor,
-            f.product,
-            f.class,
-            match (f.quarantine, f.msix) {
-                (Some(reason), _) => reason.label(),
-                (None, Ok(Some(_))) if f.msix_pages.is_some() => " MSI-X (BAR ranges verified)",
-                (None, Ok(Some(_))) => " MSI-X (BAR ranges unavailable)",
-                (None, Ok(None)) => "",
-                (None, Err(())) => " invalid PCI capability list",
-            }
-        );
-    }
 }
 
 /// One PCI function as `sys_info` reports it (kind PCI, docs/ABI.md): the
@@ -3198,57 +3163,6 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
         });
     }
     (functions.len(), SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire))
-}
-
-/// `hwinfo`: the storage, USB and display functions, one line each, with
-/// the driver's state. Other functions are only counted.
-#[inline(never)]
-pub fn hwinfo() {
-    let functions = FUNCTIONS.lock();
-    crate::println!("PCI       {} functions{}", functions.len(),
-        if SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire) { "" } else { " (scan incomplete)" });
-    for f in functions.iter() {
-        let kind = match f.class >> 8 {
-            0x0101 => "IDE",
-            0x0104 => "RAID",
-            0x0106 => "SATA",
-            0x0108 => "NVMe",
-            0x0c03 => match f.class & 0xff {
-                0x30 => "USB xHCI",
-                0x20 => "USB EHCI",
-                0x10 => "USB OHCI",
-                0x00 => "USB UHCI",
-                _ => "USB",
-            },
-            c if c >> 8 == 0x01 => "storage",
-            c if c >> 8 == 0x03 => "display",
-            _ => continue,
-        };
-        crate::print!("  {:02x}:{:02x}.{} {:04x}:{:04x} {:<8} ",
-            f.bus, f.device, f.function, f.vendor, f.product, kind);
-        match (f.quarantine, f.root, f.note) {
-            (Some(q), _, _) => crate::println!("{}", q.label().trim_start()),
-            (None, Some(_), Some(DriverNote::Serving)) => crate::println!("driver serves disk (pid {})", f.owner),
-            (None, Some(_), _) => crate::println!("driver running (pid {})", f.owner),
-            (None, None, Some(DriverNote::Denied(e))) => crate::println!("driver denied: {e:?}"),
-            (None, None, Some(DriverNote::StartFailed)) => crate::println!("driver failed to start"),
-            (None, None, Some(DriverNote::NoDisk)) => crate::println!("driver ended: no disk"),
-            (None, None, Some(DriverNote::NotReady)) => crate::println!("driver ended: not ready"),
-            (None, None, Some(DriverNote::Exited(code))) => crate::println!("driver exited: code {code}"),
-            (None, None, Some(DriverNote::Faulted { vector, rip, address })) => {
-                crate::print!("driver faulted: vector {vector} rip={rip:#x}");
-                match address {
-                    Some(a) => crate::println!(" addr={a:#x}"),
-                    None => crate::println!(),
-                }
-            }
-            (None, None, Some(DriverNote::BadReturn)) => crate::println!("driver stopped: bad return address"),
-            (None, None, Some(DriverNote::Started | DriverNote::Serving)) => crate::println!("driver ended"),
-            (None, None, None) if driver_class(f).is_some() => crate::println!("driver not started"),
-            (None, None, None) if f.class >> 16 == 0x03 => crate::println!("no driver (firmware framebuffer)"),
-            (None, None, None) => crate::println!("no driver"),
-        }
-    }
 }
 
 #[cfg(feature = "selftest")]

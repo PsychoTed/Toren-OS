@@ -25,7 +25,7 @@
 //! byte (docs/ABI.md, "Launcher"), copied in once and checked before use.
 //! Processes started here are not the caller's children: they do not count
 //! against its spawner budget and it gets their ids, not `process` handles,
-//! exactly the authority the kernel shell's commands have had.
+//! exactly the authority the old kernel shell's commands had.
 
 use crate::cap::{Object, Table, rights};
 use crate::mm::tryarc::TryArc;
@@ -271,7 +271,7 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             if req.arg != 0 || s.len() > 1 {
                 return Err(INVALID_ARGUMENT);
             }
-            // Waits for the installer (as the kernel shell's `install` did).
+            // Waits for the installer (as the old kernel shell's `install` did).
             let status = crate::fs::install(s.first().copied().unwrap_or("")).map_err(|e| install_error(&e))?;
             Ok(Answer { out: Vec::new(), value: status.code() })
         }
@@ -281,7 +281,7 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
     }
 }
 
-/// The same event the kernel shell's `keymap` emits.
+/// The same event the old kernel shell's `keymap` emitted.
 pub fn setting_changed(setting: &str, value: &str) {
     use crate::event::{Event, EventId, Key, Severity};
     Event::new(EventId::SettingChanged, Severity::Info).with(Key::Setting, setting).with(Key::Value, value).emit();

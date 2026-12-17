@@ -64,21 +64,6 @@ pub mod rights {
     pub const ALL: u32 = (1 << 8) - 1;
 }
 
-/// Stable names of the rights, in bit order (`cap list`; never translated).
-pub const RIGHT_NAMES: [(u32, &str); 8] = [
-    (rights::READ, "read"),
-    (rights::WRITE, "write"),
-    (rights::EXECUTE, "execute"),
-    (rights::MAP, "map"),
-    (rights::GRANT, "grant"),
-    (rights::REVOKE, "revoke"),
-    (rights::SEND, "send"),
-    (rights::RECEIVE, "receive"),
-];
-
-/// Stable names of the flags, in bit order.
-pub const FLAG_NAMES: [(u32, &str); 2] = [(flags::TRANSFERABLE, "transferable"), (flags::ONCE, "once")];
-
 /// Flags (ADR-0023). Unused bits must be zero.
 pub mod flags {
     /// May be transferred to another process (I4).
@@ -112,27 +97,6 @@ pub enum Kind {
     /// The right to ask for the starts that stay in the kernel (`launch`,
     /// `crate::launcher`).
     Launcher = 12,
-}
-
-impl Kind {
-    /// Stable name (`cap list`, `--json`; never translated).
-    pub fn code(self) -> &'static str {
-        match self {
-            Kind::Endpoint => "endpoint",
-            Kind::Notification => "notification",
-            Kind::Memory => "memory",
-            Kind::Input => "input",
-            #[cfg(target_arch = "x86_64")]
-            Kind::PciDevice => "pci-device",
-            Kind::InputSource => "input-source",
-            Kind::Power => "power",
-            Kind::Spawner => "spawner",
-            Kind::Process => "process",
-            Kind::Console => "console",
-            Kind::SystemInfo => "system-info",
-            Kind::Launcher => "launcher",
-        }
-    }
 }
 
 /// An IPC endpoint (0.5 step 2, `crate::ipc`). It counts the capabilities

@@ -14,8 +14,8 @@
 //! `process` capability for the child: status, kill, and a notification
 //! when the child has fully ended.
 //!
-//! The kernel gives a spawner to the shell in user mode (`shell=user`,
-//! `crate::user_shell`) and to the self-test.
+//! The kernel gives a spawner to the shell (`crate::user_shell`) and to the
+//! self-test.
 
 use super::{StartError, startup_block, STARTUP_MAX_CAPS, STARTUP_NAME};
 use crate::cap::{CapError, Object, flags, rights};

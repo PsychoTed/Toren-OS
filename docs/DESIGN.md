@@ -100,12 +100,12 @@ See [COMPATIBILITY.md](COMPATIBILITY.md).
 
 Decided in 0.1.1 and adjusted after the December 2026 review:
 
-* **No hardcoded text.** Everything the user sees goes via message ID. Today the table resides in
-`kernel/src/i18n.rs`, since the shell still runs in the kernel.
+* **No hardcoded text.** Everything the user sees goes via message ID. The table is the shell's,
+in user mode (`user/shell/src/text.rs`); the kernel has none (since 0.5).
 * **The kernel shall eventually emit only structured events and error codes**, not finished text:
 `MEMORY\_ALLOCATION\_FAILED requested=4096 available=1024 pid=1042`. Translation is done in
-user mode (the shell, a system service or the graphical interface). When the shell moves out of
-the kernel (v0.5), the translation tables move with it. **Fluent ends up in user mode, never in
+user mode (the shell, a system service or the graphical interface). The translation tables
+left the kernel with the shell (0.5). **Fluent ends up in user mode, never in
 the kernel.** The kernel retains only a minimal set of texts for panic screen and early boot, when no
 services exist: English with stable codes, outside the translation table (done in 0.5, so the
 table is only the shell's and leaves with it). Event codes are defined in [ABI.md](ABI.md).

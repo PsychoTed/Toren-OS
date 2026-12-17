@@ -333,7 +333,7 @@ pub fn client_grant() -> Result<Grant<'static>, Error> {
     Ok(Grant { name: CAP, object: Object::Endpoint(service.endpoint.clone()), rights: rights::SEND, under: Some((service.holder, service.send)), flags: 0 })
 }
 
-/// The user shell's send-only grant (`shell=user`): `TRANSFERABLE`, so it
+/// The user shell's send-only grant (`crate::user_shell`): `TRANSFERABLE`, so it
 /// can give a derived copy to each `tfs-client` it spawns (ADR-0030). It
 /// reaches what an ordinary client reaches, never the settings directories.
 pub fn shell_grant() -> Result<Grant<'static>, Error> {
