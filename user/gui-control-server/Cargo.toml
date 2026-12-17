@@ -6,6 +6,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [features]
+bundled-wallpaper = ["dep:zune-png"]
 test-trace = []
 test-launcher-start-failure = ["test-trace"]
 test-budget = []
@@ -15,3 +16,6 @@ libtoren = { path = "../libtoren" }
 toren-gui-proto = { path = "../../gui/proto" }
 [target.'cfg(target_os = "none")'.dependencies]
 noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }
+
+[build-dependencies]
+zune-png = { version = "=0.5.3", optional = true }

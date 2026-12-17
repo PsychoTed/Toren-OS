@@ -34,6 +34,8 @@ mod native {
 
     pub struct Desktop {
         panel_y: usize,
+        #[cfg(feature = "bundled-wallpaper")]
+        wallpaper: crate::wallpaper_cache::Cache,
         clock_second: Option<u64>,
         retrying_clock: bool,
         label: [u8; 12],
@@ -46,6 +48,8 @@ mod native {
                 .ok_or(Error::InvalidArgument)?;
             let mut desktop = Self {
                 panel_y,
+                #[cfg(feature = "bundled-wallpaper")]
+                wallpaper: Default::default(),
                 clock_second: None,
                 retrying_clock: false,
                 label: clock_label(None),
@@ -55,10 +59,31 @@ mod native {
         }
 
         pub fn repaint(&mut self, display: &Display) -> Result<(), Error> {
-            display.fill_band(0, self.panel_y, BACKGROUND)?;
+            #[cfg(feature = "bundled-wallpaper")]
+            {
+                let output = display.output();
+                if self
+                    .wallpaper
+                    .prepare(output.width, output.height, self.panel_y as u32)
+                    .is_err()
+                {
+                    let _ = libtoren::debug_write(
+                        "gui-desktop: wallpaper unavailable; using solid background\n",
+                    );
+                }
+            }
+            self.paint_background(display)?;
             display.fill_band(self.panel_y, PANEL_HEIGHT, PANEL)?;
             self.clock_second = None;
             Ok(())
+        }
+
+        pub fn paint_background(&self, display: &Display) -> Result<(), Error> {
+            #[cfg(feature = "bundled-wallpaper")]
+            if self.wallpaper.paint(display, self.panel_y as u32)? {
+                return Ok(());
+            }
+            display.fill_band(0, self.panel_y, BACKGROUND)
         }
 
         pub fn paint_clock(

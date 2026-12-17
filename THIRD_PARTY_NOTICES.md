@@ -79,3 +79,16 @@ Font files are supplied locally for reproduction. See the
 The compositor's Bidi_Control ranges are derived from Unicode 17.0.0
 [PropList.txt](https://www.unicode.org/Public/17.0.0/ucd/PropList.txt)
 under Unicode-3.0.
+
+### Bundled wallpaper build dependencies
+
+The optional compositor wallpaper feature decodes project assets on the
+build host. These crates do not link into the compositor or kernel.
+Versions and SHA-256 checksums are locked in `user/Cargo.lock`.
+
+| Crate | Version | License |
+| --- | --- | --- |
+| zune-png | 0.5.3 | MIT OR Apache-2.0 OR Zlib |
+| zune-core | 0.5.5 | MIT OR Apache-2.0 OR Zlib |
+| zune-inflate | 0.2.55 | MIT OR Apache-2.0 OR Zlib |
+| simd-adler32 | 0.3.10 | MIT |

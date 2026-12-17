@@ -198,11 +198,16 @@ def check_resized(monitor):
     print("Resize: resized frame and neighboring pixels matched")
 
 
-def check_desktop_panel(monitor):
+def check_desktop_panel(monitor, wallpaper=False):
     def sample():
         width, pixels = read_framebuffer(monitor)
         panel = len(pixels) - width * 24 * 3
-        if pixels[:3] != bytes.fromhex("10141c") or pixels[panel:panel + 3] != bytes.fromhex("1c2430"):
+        if wallpaper:
+            if len({pixels[x:x + 3] for x in range(0, width * 3, 3)}) < 16:
+                return None
+        elif pixels[:3] != bytes.fromhex("10141c"):
+            return None
+        if pixels[panel:panel + 3] != bytes.fromhex("1c2430"):
             return None
         clock = b"".join(pixels[row - 192 * 3:row] for row in
                          range(panel + 5 * width * 3, panel + 21 * width * 3, width * 3))
@@ -659,14 +664,14 @@ def check_guest(args, idle, monitor, input_failure):
                             raise
                         return True
                     continue
-                if args.test_desktop_panel:
+                if args.test_desktop_panel or args.test_wallpaper:
                     if b"gui-control-server: FAIL" in transcript:
                         return False
                     if not sent and b"toren:/>" in transcript:
                         send(b"display gui-control-server --desktop")
                         sent = True
                     if b"gui-desktop: ready" in transcript:
-                        check_desktop_panel(monitor)
+                        check_desktop_panel(monitor, wallpaper=args.test_wallpaper)
                         return True
                     continue
                 if input_failure and not exit_probe_sent and b"toren:/>" in transcript:
@@ -890,6 +895,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-launcher-sak", action="store_true")
     mode.add_argument("--test-launcher-start-failure", action="store_true")
     mode.add_argument("--test-desktop-panel", action="store_true")
+    mode.add_argument("--test-wallpaper", action="store_true")
     mode.add_argument("--test-trace", action="store_true")
     mode.add_argument("--test-budget", action="store_true")
     mode.add_argument("--test-close", action="store_true")
@@ -904,7 +910,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
-    if args.test_window_management or args.test_desktop_panel or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
+    if args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True
