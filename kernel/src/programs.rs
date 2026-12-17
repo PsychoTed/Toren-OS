@@ -570,12 +570,15 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
     } else {
         None
     };
+    // The compositor and the terminal read their settings from the settings
+    // service, when the ISO has it (ADR-0028).
+    let settings = crate::settings::client_grant();
     let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     let mut links = Vec::new();
     let mut extra = Vec::new();
     let mut started = Vec::new();
     links.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
-    extra.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
+    extra.try_reserve_exact(clients.len() + 1).map_err(|_| StartError::NoMemory)?;
     started.try_reserve_exact(clients.len()).map_err(|_| StartError::NoMemory)?;
     for index in 0..clients.len() {
         let gui = Endpoint::create().ok_or(StartError::NoMemory)?;
@@ -586,6 +589,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         extra.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(gui.clone()), rights: rights::RECEIVE, under: None });
         links.push((gui, reconnect, sender, receiver));
     }
+    extra.extend(settings.as_ref().cloned());
     let claim = crate::display::claim_session().map_err(StartError::Display)?;
     let args = if managed { "--managed" } else { "" };
     let comp = launch_display(module, args, claim, &extra)?;
@@ -597,10 +601,11 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None };
         let terminal = client.name() == crate::fs::CLIENT;
         let args = if terminal { crate::arch::keymap().code() } else { "" };
-        let result = if let Some(file_grant) = file_service.as_ref().filter(|_| terminal) {
-            start_module(m, args, &[gui_grant, reconnect_grant, file_grant.clone()])
-        } else {
-            start_module(m, args, &[gui_grant, reconnect_grant])
+        let (files, own) = if terminal { (file_service.clone(), settings.clone()) } else { (None, None) };
+        let result = match (files, own) {
+            (Some(f), Some(o)) => start_module(m, args, &[gui_grant, reconnect_grant, f, o]),
+            (Some(g), None) | (None, Some(g)) => start_module(m, args, &[gui_grant, reconnect_grant, g]),
+            (None, None) => start_module(m, args, &[gui_grant, reconnect_grant]),
         };
         match result {
             Ok(p) => {
@@ -620,7 +625,8 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         let reconnect_until = crate::arch::monotonic_ns().saturating_add(5_000_000_000);
         if let Some(claim) = crate::display::take_restart(original.id) {
             drop(original);
-            if let Err(err) = restart_session(module, args, claim, &holder, &receivers, reconnect_until) {
+            let settings = settings.as_ref().cloned();
+            if let Err(err) = restart_session(module, args, claim, &holder, &receivers, settings, reconnect_until) {
                 crate::println!("Session restart failed: {:?}", err);
             }
         }
@@ -640,6 +646,7 @@ fn restart_session(
     claim: crate::display::Claimed,
     holder: &crate::cap::Table,
     receivers: &[Option<u32>; SESSION_MAX_CLIENTS],
+    settings: Option<Grant<'static>>,
     reconnect_until: u64,
 ) -> Result<(), StartError> {
     use crate::cap::{Endpoint, rights};
@@ -647,7 +654,7 @@ fn restart_session(
 
     let prepare = || {
         let mut grants = Vec::new();
-        grants.try_reserve_exact(receivers.len()).map_err(|_| StartError::NoMemory)?;
+        grants.try_reserve_exact(receivers.len() + 1).map_err(|_| StartError::NoMemory)?;
         let mut senders = [None; SESSION_MAX_CLIENTS];
         for (index, receiver) in receivers.iter().enumerate() {
             if receiver.is_none() {
@@ -658,6 +665,7 @@ fn restart_session(
                 rights::SEND | rights::GRANT, 0).map_err(|_| StartError::NoMemory)?);
             grants.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(ep), rights: rights::RECEIVE, under: None });
         }
+        grants.extend(settings);
         Ok((grants, senders))
     };
     let (grants, senders) = match prepare() {

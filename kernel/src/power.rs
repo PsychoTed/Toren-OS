@@ -63,7 +63,7 @@ pub enum Action {
 /// The first caller runs the shutdown; a second one waits for the end.
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Stop the file service and the drivers, then power off or restart. Must
+/// Stop the settings and file services and the drivers, then power off or restart. Must
 /// run in a kernel thread that may sleep, with interrupts enabled.
 pub fn shutdown(action: Action) -> ! {
     if STARTED.swap(true, Ordering::AcqRel) {
@@ -71,6 +71,8 @@ pub fn shutdown(action: Action) -> ! {
             crate::sched::sleep_ms(1000);
         }
     }
+    // Settings first: a save in progress still needs the file service.
+    crate::settings::stop();
     crate::fs::stop();
     crate::arch::stop_drivers();
     match action {

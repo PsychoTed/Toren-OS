@@ -37,6 +37,7 @@ mod process;
 mod programs;
 mod sched;
 mod selftest;
+mod settings;
 mod shell;
 mod sync;
 mod syscall;
