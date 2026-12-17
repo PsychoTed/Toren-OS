@@ -4,6 +4,7 @@
 mod ipc;
 pub mod startup;
 mod sys;
+pub mod sysinfo;
 pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
@@ -437,6 +438,27 @@ pub fn console_write(handle: Handle, text: &str) -> Result<(), Error> {
         ],
     )
     .map(|_| ())
+}
+
+/// Read system information of `kind` (`sysinfo::kind`) into `buf`
+/// (`system-info` capability with `READ`, ABI 0.28). `arg` is a pid for
+/// `CAPS` (0 = every process) and 0 otherwise. The kernel writes the whole
+/// records that fit; the value is the size the full answer needs, so an
+/// answer larger than `buf` is cut (`Ok(n)` with `n > buf.len()`). Read it
+/// with `sysinfo::Records`.
+pub fn sys_info(handle: Handle, kind: u64, buf: &mut [u8], arg: u64) -> Result<usize, Error> {
+    let n = call(
+        42,
+        [
+            handle.raw().into(),
+            kind,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            arg,
+            0,
+        ],
+    )?;
+    usize::try_from(n).map_err(|_| Error::InvalidArgument)
 }
 
 /// One capability passed to a spawned child (ADR-0030): its name in the

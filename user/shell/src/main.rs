@@ -4,14 +4,17 @@
 //! The kernel starts it with these capabilities (kernel/src/user_shell.rs):
 //! `console` (keys and output, ABI 0.27), `spawner` (start programs,
 //! ADR-0030), `tfs` (the file service, transferable), `power` (power off and
-//! restart) and `image-tfs-client` (the file client's ELF). Its arguments:
+//! restart), `system-info` (read-only system information, ABI 0.28) and
+//! `image-tfs-client` (the file client's ELF). Its arguments:
 //! `lang=<code> tfs-client=<bytes> version=<v> commit=<c> arch=<a> cpu=<model>`.
 //!
 //! File commands start `tfs-client` from that image with the command line as
 //! its arguments and a copy of `tfs`, exactly as the kernel shell does; the
-//! client prints its own output. Ctrl+C ends a running client. Commands that
-//! still need kernel-only information (`ps`, `mem`, `cap list`, ...) say so
-//! until the system-information and launcher steps land.
+//! client prints its own output. Ctrl+C ends a running client. `ps`, `mem`,
+//! `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`, `pools` and `hwinfo`
+//! read binary records from `sys_info` and make the text and `--json` here
+//! (`info.rs`). Commands that start programs (`run`, `driver`, ...) say they
+//! are not here yet until the launcher step lands.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -19,6 +22,9 @@
 fn main() {}
 
 // On the host only the tests use them.
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod json;
 #[cfg(any(test, target_os = "none"))]
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod line;
@@ -36,6 +42,8 @@ mod target {
         SpawnGrant, clock_get, console_bind, console_read, console_write, process_bind,
         process_kill, process_spawn, process_status, rights, startup::Startup, wall_clock_get,
     };
+
+    mod info;
 
     libtoren::entry!(run);
 
@@ -165,6 +173,66 @@ mod target {
             run: Shell::lang,
         },
         Command {
+            names: &["ps", "tasklist"],
+            usage: Usage::Lit("[--json]"),
+            help: Msg::HelpPs,
+            run: Shell::ps,
+        },
+        Command {
+            names: &["mem", "free"],
+            usage: Usage::Lit("[-v] [--json]"),
+            help: Msg::HelpMem,
+            run: Shell::mem,
+        },
+        Command {
+            names: &["cpu", "lscpu"],
+            usage: Usage::Lit("[--json]"),
+            help: Msg::HelpCpu,
+            run: Shell::cpu,
+        },
+        Command {
+            names: &["irq", "interrupts"],
+            usage: Usage::Lit("[--json]"),
+            help: Msg::HelpIrq,
+            run: Shell::irq,
+        },
+        Command {
+            names: &["pools"],
+            usage: Usage::Lit("[--json]"),
+            help: Msg::HelpPools,
+            run: Shell::pools,
+        },
+        Command {
+            names: &["cap"],
+            usage: Usage::Lit("list [pid] [--json]"),
+            help: Msg::HelpCap,
+            run: Shell::cap,
+        },
+        Command {
+            names: &["log", "dmesg"],
+            usage: Usage::Lit("[--json]"),
+            help: Msg::HelpLog,
+            run: Shell::log,
+        },
+        Command {
+            names: &["security", "sec"],
+            usage: Usage::Lit("[--json]"),
+            help: Msg::HelpSecurity,
+            run: Shell::security,
+        },
+        Command {
+            names: &["acpi"],
+            usage: Usage::Lit("[--json]"),
+            help: Msg::HelpAcpi,
+            run: Shell::acpi,
+        },
+        Command {
+            names: &["hwinfo"],
+            usage: Usage::None,
+            help: Msg::HelpHwinfo,
+            run: Shell::hwinfo,
+        },
+        Command {
             names: &["reboot"],
             usage: Usage::None,
             help: Msg::HelpReboot,
@@ -187,36 +255,8 @@ mod target {
     /// Kernel-shell commands that need kernel information or the launcher
     /// (next steps): named, so they are not "unknown".
     static NOT_YET: &[&str] = &[
-        "mem",
-        "free",
-        "cpu",
-        "lscpu",
-        "pools",
-        "security",
-        "sec",
-        "acpi",
-        "selftest",
-        "ps",
-        "tasklist",
-        "run",
-        "start",
-        "pair",
-        "hwinfo",
-        "driver",
-        "display",
-        "session",
-        "cap",
-        "irq",
-        "interrupts",
-        "stress",
-        "log",
-        "dmesg",
-        "crash",
-        "install",
-        "keymap",
-        "loadkeys",
-        "keyb",
-        "locale",
+        "selftest", "run", "start", "pair", "driver", "display", "session", "stress", "crash",
+        "install", "keymap", "loadkeys", "keyb", "locale",
     ];
 
     /// Console output, buffered; `console_write` takes 4096 bytes at most.
@@ -262,6 +302,7 @@ mod target {
 
     /// A short argument kept by value (the startup block's text would tie
     /// the shell to its lifetime).
+    #[derive(Clone, Copy)]
     struct Text {
         buf: [u8; 64],
         len: usize,
@@ -280,6 +321,10 @@ mod target {
             t.buf[..n].copy_from_slice(&s.as_bytes()[..n]);
             t.len = n;
             t
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
         }
     }
 
@@ -301,6 +346,8 @@ mod target {
         spawner: Option<Handle>,
         tfs: Option<Handle>,
         power: Option<Handle>,
+        system_info: Option<Handle>,
+        info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
         version: Text,
         commit: Text,
@@ -353,6 +400,8 @@ mod target {
             spawner: startup.capability("spawner"),
             tfs: startup.capability("tfs"),
             power: startup.capability("power"),
+            system_info: startup.capability("system-info"),
+            info_buf: info::buffer(),
             tfs_client,
             version: Text::new(arg(args, "version").unwrap_or("?")),
             commit: Text::new(arg(args, "commit").unwrap_or("?")),

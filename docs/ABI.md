@@ -119,7 +119,7 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). ABI 0.26 adds user-space process creation (37, 38; ADR-0030). ABI 0.27 adds the `console` capability (39–41) for the shell in user mode. ABI 0.28 adds read-only system information (42) from a `system-info` capability. Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
@@ -138,7 +138,7 @@ never a fault in the kernel.
 | 10 | `cap_derive` | `handle`, `rights`, `flags` → new handle. `rights` must be a subset of the handle's (`CAP_DENIED` otherwise); `TRANSFERABLE` may be dropped but not added, `ONCE` may be added. Derivation from an `ONCE` handle returns `CAP_DENIED`. Unknown bits, also above bit 31: `INVALID_ARGUMENT`. Full table, empty budget, depth 64 reached or no kernel memory: `NO_MEMORY`. The new capability is charged to the caller (creator pays) |
 | 11 | `cap_revoke` | `handle` (needs `REVOKE`) → number of capabilities freed. Frees every capability derived from it, in any process, but not the handle itself. When the call returns, none of them works (`CAP_REVOKED`) and nothing can be derived below the handle while it runs |
 | 12 | `cap_close` | `handle` → 0. Releases the handle (also a revoked one). The capabilities derived from it stay and move up to its parent, so a revocation further up still reaches them |
-| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint, 2 = notification, 3 = memory object, 4 = input, 5 = PCI device, 6 = key source, 7 = power, 8 = spawner, 9 = process, 10 = console |
+| 13 | `cap_info` | `handle` → `rights \| flags << 32 \| kind << 40`. Kind 1 = endpoint, 2 = notification, 3 = memory object, 4 = input, 5 = PCI device, 6 = key source, 7 = power, 8 = spawner, 9 = process, 10 = console, 11 = system-info |
 | 14 | `endpoint_create` | → handle to a new endpoint with `SEND`, `RECEIVE`, `GRANT` and `REVOKE`, `TRANSFERABLE` |
 | 15 | `ipc_call` | `handle` (needs `SEND`, and `GRANT` to carry capabilities), `msg` (descriptor, see below), `deadline` → 0. Sends `len` bytes and up to 4 capabilities and waits for the reply, which replaces the message: `len`, `caps` and `cap_count` are written back, at most `capacity` bytes. The capabilities sent must be `TRANSFERABLE` and are moved (gone from the caller even if the call later fails; derive first to keep one). `PEER_DEAD` if no capability that can receive exists, or the receiving process ended before replying. `INVALID_ARGUMENT` if the receiver accepts fewer bytes than `len` |
 | 16 | `ipc_recv` | `handle` (needs `RECEIVE`), `msg` (`len` and `cap_count` must be 0), `deadline` → token for `ipc_reply`. Takes the oldest waiting message; `reply_capacity` is set to the longest reply the caller accepts. Needs 4 free table entries (`NO_MEMORY`) and at most 16 unanswered calls per process. `PEER_DEAD` when the queue is empty and no capability that can send exists |
@@ -312,6 +312,7 @@ grants neither an ECAM mapping nor a configuration write operation.
 | 39 | `console_read` (ABI 0.27) | `handle` (a `console` capability, kind 10, with `READ`), `buf`, `max` (1–32) → keys written, u32 little-endian each (see "Console keys"); never blocks, 0 = none waiting. The buffer is checked before any key is taken. The queue holds 64 keys; more are dropped |
 | 40 | `console_bind` (ABI 0.27) | `handle` (`READ`), `notify`, `bits` → 0. Raise `bits` in notification `notify` (`SEND`) when keys arrive, at once if some wait; replaces an earlier binding; `notify` = `bits` = 0 removes it |
 | 41 | `console_write` (ABI 0.27) | `handle` (`WRITE`), `ptr`, `len` (at most 4096, UTF-8) → bytes written. Writes on the text console. Honoured escapes: SGR `ESC [ <n;…> m` (0/39 normal, 1/37/97 bright, 2/90 dim, 32/92 green, 36/96 cyan, 33/93 yellow, 31/91 red; the last colour code wins) and `ESC [ 2 J` (clear the screen). Every other escape sequence and control character except `\n`, `\r`, `\t` and backspace is dropped |
+| 42 | `sys_info` (ABI 0.28) | `handle` (a `system-info` capability, kind 11, with `READ`), `kind`, `buf`, `len`, `arg`, 0 → bytes the full answer needs. Writes the answer's records (see "System information") into `buf`, whole records only, at most `len` and at most 64 KiB; a value above `len` means the answer was cut. `arg` is a pid for kind 5 (0 = every process) and must be 0 for the others. `INVALID_ARGUMENT` for an unknown kind, a bad buffer or a nonzero unused argument; `NO_MEMORY` if the kernel cannot build the answer. Only the kernel creates `system-info` capabilities (today for the user shell); they are not transferable |
 
 The binding lasts until assignment retirement. The kernel masks INTx before enabling MSI
 and leaves it masked at retirement. Physical APIC destinations 0–254 are supported.
@@ -410,6 +411,48 @@ Down, `0x110008` Left, `0x110009` Right. Page Up/Down, Scroll Lock and Pause nev
 the console's scrollback consumes them. Only the kernel creates `console` capabilities, for
 the shell in user mode (`shell=user`); while a program owns the screen, keyboard keys go to
 that program's `input` queue instead, and the serial console's keys always come here.
+
+### System information (ABI 0.28)
+
+`sys_info` answers with fixed little-endian binary records, never text: the program that
+shows them (the shell) makes the words, in the user's language, and `--json`. A record is
+`u16 tag`, `u16 size` (the whole record, header included, a multiple of 8), `u32 0`, then
+`size - 8` bytes of payload. Readers skip unknown tags and read only the fields they know:
+later ABI versions may add tags or make a record longer, never move a field. Strings are
+fixed-width UTF-8 padded with zero bytes; `u32::MAX` in a topology field means unknown. Every
+code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are into the payload.
+
+| Kind | Tag | Payload |
+|-|-|-|
+| 1 memory | 1 | 0 RAM managed, 8 free, 16 reclaimed from the bootloader, 24 heap size, 32 heap used (bytes), 40 page tables, 48 2 MiB pages, 56 HHDM offset, 64 1 if bootloader memory was reclaimed (all u64) |
+| | 2 | slab class: 0 object size, 8 slabs, 16 objects in use, 24 capacity |
+| | 3 | free buddy blocks: 0 order u32 (block = 4 KiB << order), 8 count u64 |
+| | 4 | memory-map region: 0 base, 8 length, 16 Limine type (0 usable, 1 reserved, 2 ACPI reclaimable, 3 ACPI NVS, 4 bad, 5 bootloader reclaimable, 6 kernel and modules, 7 framebuffer) |
+| 2 cpu | 1 | 0 CPUs (ACPI) u32, 4 online u32, 8 family, 12 model, 16 stepping (u32), 24 vendor [12], 40 model name [48] |
+| | 2 | per CPU: 0 index u32, 4 1 if known u32, 8 hardware id u64, 16 capacity, 20 package, 24 core, 28 SMT thread, 32 L2 domain, 36 LLC domain, 40 NUMA node (u32), 48 running thread [32] ("" = none) |
+| 3 irq | 1 | counter name: 0 index u32, 8 name [16] |
+| | 2 | per CPU: 0 index u32, 4 count n u32, 8 n × u64 counters in index order |
+| 4 processes | 1 | 0 thread switches, 8 orphaned DMA pages |
+| | 2 | process: 0 pid, 8 memory KiB (u64), 16 threads u32, 20 personality u32 (0 native, 1 Linux), 24 name [32] |
+| | 3 | thread: 0 id, 8 pid (0 = kernel), 16 CPU time ms, 24 stack KiB (u64), 32 CPU u32, 40 name [32], 72 state [16] (`running`, `ready`, `sleeping`, `blocked`, `dead`) |
+| 5 caps | 1 | process: 0 pid u64, 8 budget used u32, 12 budget u32, 16 1 if its list could not be made (no memory) u32, 24 name [32]; its capabilities follow |
+| | 2 | capability: 0 handle u32, 4 kind u32 (0 = revoked), 8 rights, 12 flags, 16 depth (u32), 24 object id, 32 origin pid (u64, 0 = kernel) |
+| 6 events | 2 | event: 0 id u32, 4 severity u16, 6 field count u16, 8 time ms u64, 16 pid u32, 24 fields of 32 bytes: key u16, type u16 (1 number, 2 address, 3 text), length u32 (text), value u64 or text [24] |
+| | 1 | last: 0 events since start, 8 dropped (u64) |
+| 7 security | 1 | 0 bits u32 (0 NX, 1 kernel WP, 2 SMEP, 3 SMAP, 4 UMIP, 5 hardware random, 6 kernel address known, 7 KASLR, 8 DMAR table, 9 IVRS table), 8 mappings checked, 16 executable pages, 24 virtual W^X violations, 32 physical W^X violations, 40 kernel base, 48 orphaned DMA pages (u64), 56 memory-encryption name [16] ("" = none) |
+| | 2 | orphaned DMA: 0 segment u16, 2 bus, 3 device, 4 function, 5 reason (1 drain failed, 2 quiescence not verified, 3 reset not verified) (u8), 8 pages u64 |
+| 8 acpi | 1 | 0 CPUs u32, 4 tables u32, 8 I/O APIC address u64 (0 = none) |
+| | 2 | table signature [8] |
+| 9 pci | 2 | function: 0 segment u16, 2 bus, 3 device, 4 function, 5 MSI-X (0 none, 1 BAR ranges verified, 2 unavailable, 3 invalid capability list), 6 quarantine (0 none, 1 BAR restore failed, 2 xHCI retirement failed, 3 MSI storm, 4 PCIe drain failed, 5 DMA reset not verified), 7 driver (below) (u8), 8 vendor u16, 10 device u16, 12 class u32, 16 driver pid, 24 detail, 32 fault RIP, 40 fault address (u64), 48 1 if the address is known u32 |
+| | 1 | last: 0 functions u32, 4 1 if the scan completed u32 |
+| 10 platform | 1 | 0 firmware u32 (0 unknown, 1 BIOS, 2 UEFI 32-bit, 3 UEFI 64-bit), 4 screen width, 8 height (u32, 0 = none), 16 bootloader [32], 48 its version [32] |
+| 11 pools | 1 | 0 kind u32 (0 system, 1 framebuffer), 4 flags u32 (0 CPU-visible, 1 device-local, 2 contiguous, 3 coherent, 4 cacheable, 5 write-combining), 8 base, 16 size (u64) |
+
+PCI driver states: 0 no driver, 1 driver not started, 2 firmware framebuffer, 3 running, 4
+serves its disk, 5 denied (detail: 0 not found, 1 busy, 2 unusable, 3 probe mapping, 4
+handoff, 5 no memory), 6 failed to start, 7 ended, 8 no disk, 9 not ready, 10 exited (detail:
+code), 11 faulted (detail: vector), 12 bad return address. Event ids, severities and field
+keys are those of "Structured events from the kernel".
 
 ## Process startup
 
