@@ -404,7 +404,8 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
                     (73, -23, focused_title), (17, 17, background)])
         inject_key(monitor, "ret")
 
-    height = pixels_are([(17, 17, inactive_title), (1, -23, focused_title)])
+    initial_title = focused_title if launch else inactive_title
+    height = pixels_are([(17, 17, initial_title), (1, -23, focused_title)])
     screen_width, _ = read_framebuffer(monitor)
     window_width = max(192, min(640, screen_width - 96)) // 8 * 8 if launch else 192
     window_height = max(80, min(400, height - 96)) // 16 * 16 if launch else 80
@@ -412,16 +413,13 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         right = 16 + window_width
         # The cursor on the last row proves the terminal painted the full
         # negotiated height, independently of the server-drawn title width.
-        pixels_are([(right - 1, 17, inactive_title), (right, 17, background),
+        pixels_are([(right - 1, 17, initial_title), (right, 17, background),
                     (32, 32 + window_height - 1, bytes.fromhex("ffffff"))])
     if resize:
         check_terminal_resize(monitor, pixels_are, move, button, window_width, window_height)
         return
     if check_files or missing_fs:
-        # Focus via the pointer. Park it at the origin while checking text.
-        move(24, 24)
-        click()
-        move(-24, -24)
+        # Keyboard launch must focus the terminal before any pointer click.
         check_terminal(monitor, swedish, missing_fs, window_height // 16)
     move(24, 22)
     button(True)
@@ -444,7 +442,18 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     click()
     pixels_are([(65, 47, focused_title)])
 
-    move(close_x - 8, 52 - (height - 14))
+    if launch:
+        # Keep the panel click coverage above, then exercise keyboard restore.
+        move(minimize_x - 8, 52 - (height - 14))
+        click()
+        pixels_are([(65, 47, background)])
+        qmp(monitor, "send-key", {"keys": [
+            {"type": "qcode", "data": key} for key in ("alt", "tab")
+        ]})
+        pixels_are([(65, 47, focused_title)])
+        move(close_x - minimize_x, 0)
+    else:
+        move(close_x - 8, 52 - (height - 14))
     button(True)
     pixels_are([(65, 47, focused_title)])
     button(False)
