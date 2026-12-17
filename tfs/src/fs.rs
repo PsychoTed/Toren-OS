@@ -900,10 +900,14 @@ impl<D: BlockDevice> Fs<D> {
         let mut inserted_space = false;
         let mut changed_pool_meta = false;
         let result = (|| {
+            #[cfg(test)]
+            fault::check(0)?;
             let mut t = self.tree.sub(root);
             t.insert(META_KEY, &encode_meta(FIRST_OBJ))?;
             t.insert(inode_key(ROOT_OBJ), &ino.encode())?;
             t.insert(parent_key(ROOT_OBJ), &ROOT_OBJ.to_le_bytes())?;
+            #[cfg(test)]
+            fault::check(1)?;
             self.tree.insert(
                 record,
                 &encode_vol_record(
@@ -916,11 +920,17 @@ impl<D: BlockDevice> Fs<D> {
                 ),
             )?;
             inserted_record = true;
+            #[cfg(test)]
+            fault::check(2)?;
             self.tree
                 .insert(space, &encode_vol_space(&VolumeSpace::default()))?;
             inserted_space = true;
+            #[cfg(test)]
+            fault::check(3)?;
             self.tree.insert(POOL_META_KEY, &encode_pool_meta(next))?;
             changed_pool_meta = true;
+            #[cfg(test)]
+            fault::check(4)?;
             if stage_key {
                 self.tree.stage_volume_key(id.0)?;
             }
@@ -1308,6 +1318,19 @@ impl<D: BlockDevice> Fs<D> {
     /// nollor.
     pub fn read(&mut self, vol: VolId, obj: u64, pos: u64, len: usize) -> Result<Vec<u8>, FsError> {
         self.view(vol)?.read(obj, pos, len)
+    }
+    /// Reads from `pos` into `buf` and returns how many bytes were read: fewer than `buf.len()`
+    /// at the end of the file, 0 after it. Holes read as zeros. Bytes of `buf` past the returned
+    /// count are left untouched. Unlike [`read`](Self::read) it allocates nothing the size of the
+    /// request, only one stored chunk at a time, so a server can bound memory per request.
+    pub fn read_into(
+        &mut self,
+        vol: VolId,
+        obj: u64,
+        pos: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, FsError> {
+        self.view(vol)?.read_into(obj, pos, buf)
     }
     /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
     pub fn write(&mut self, vol: VolId, obj: u64, pos: u64, data: &[u8]) -> Result<(), FsError> {
@@ -1757,30 +1780,64 @@ impl<D: BlockDevice> View<'_, D> {
         Ok(())
     }
 
-    /// Läser högst `len` byte från `pos`. Kortare vid filens slut; tomt efter den. Hål läses som
-    /// nollor.
+    /// Reads at most `len` bytes from `pos`. Shorter at the end of the file; empty after it.
+    /// Holes read as zeros.
     fn read(&mut self, obj: u64, pos: u64, len: usize) -> Result<Vec<u8>, FsError> {
         let ino = self.file(obj)?;
-        if pos >= ino.size {
-            return Ok(Vec::new());
+        let n = ino.size.saturating_sub(pos).min(len as u64) as usize;
+        let mut out = vec![0u8; n];
+        let got = self.read_file_into(obj, &ino, pos, &mut out)?;
+        debug_assert_eq!(got, n);
+        Ok(out)
+    }
+
+    /// See [`Fs::read_into`].
+    fn read_into(&mut self, obj: u64, pos: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let ino = self.file(obj)?;
+        self.read_file_into(obj, &ino, pos, buf)
+    }
+
+    fn read_file_into(
+        &mut self,
+        obj: u64,
+        ino: &Inode,
+        pos: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, FsError> {
+        if pos >= ino.size || buf.is_empty() {
+            return Ok(0);
         }
-        let end = pos.saturating_add(len as u64).min(ino.size);
-        let mut out = vec![0u8; (end - pos) as usize];
+        let end = pos.saturating_add(buf.len() as u64).min(ino.size);
+        let out = &mut buf[..(end - pos) as usize];
+        // Holes and the trailing zeros a chunk does not store read as zeros.
+        out.fill(0);
         let cs = ino.chunk();
+        let last = (end - 1) & !(cs - 1);
         let mut c = pos & !(cs - 1);
-        while c < end {
-            let stored = self.read_chunk(obj, &ino, c)?;
-            // Styckets del som överlappar [pos, end), relativt stycket.
-            let from = pos.max(c) - c;
-            let to = (end.min(c + cs) - c).min(stored.len() as u64);
+        // One lookup per stored chunk: a range query finds the next one, so holes cost nothing.
+        while c <= last {
+            let Some((key, stored)) = self
+                .t()
+                .range(chunk_key(obj, c), chunk_key(obj, end - 1), 1)?
+                .pop()
+            else {
+                break;
+            };
+            let at = key.off;
+            if at & (cs - 1) != 0 || stored.len() as u64 > cs {
+                return Err(FsError::InvalidChunk { obj, pos: at });
+            }
+            // The part of the chunk that overlaps [pos, end), relative to the chunk.
+            let from = pos.max(at) - at;
+            let to = (end.min(at + cs) - at).min(stored.len() as u64);
             if from < to {
-                let dst = (c + from - pos) as usize;
+                let dst = (at + from - pos) as usize;
                 out[dst..dst + (to - from) as usize]
                     .copy_from_slice(&stored[from as usize..to as usize]);
             }
-            c += cs;
+            c = at + cs;
         }
-        Ok(out)
+        Ok(out.len())
     }
 
     /// Skriver `data` från `pos`. Filen växer vid behov; ett glapp före `pos` blir ett hål.
@@ -2304,9 +2361,81 @@ fn check_bucket(entries: &[DirEntry]) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Test-only fault injection for paths no device failure can reach: `create_volume` touches
+/// every key it changes before the first insert, so its inserts never read from the device and
+/// its rollback after an early insert cannot be provoked from outside (TFS-023).
+#[cfg(test)]
+mod fault {
+    use crate::dev::IoError;
+    use crate::tree::TreeError;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static FAIL_AT: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Makes the next [`check`] of `step` fail once (`None` turns it off).
+    pub fn fail_at(step: Option<u32>) {
+        FAIL_AT.set(step);
+    }
+
+    /// Fails like a dead device if [`fail_at`] chose this step.
+    pub fn check(step: u32) -> Result<(), TreeError> {
+        if FAIL_AT.get() == Some(step) {
+            FAIL_AT.set(None);
+            return Err(TreeError::Io(IoError::Medium { block: 0 }));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dev::{IoError, MemDevice};
+
+    /// TFS-023: `create_volume` failing before or after each of its inserts (subtree contents,
+    /// volume record, space record, pool metadata) rolls every one back: a later commit and a
+    /// remount succeed, the pool's tree is as before and the volume can still be created.
+    #[test]
+    fn create_volume_rolls_back_after_each_insert() {
+        const SALT: [u8; SALT_SIZE] = [0x5a; SALT_SIZE];
+        for step in 0..=4 {
+            let mut fs = Fs::create(MemDevice::new(1024), [0x77; 16], [0x88; 16], false).unwrap();
+            fs.commit().unwrap();
+            // The whole pool tree; `scan` stops at subtrees, so this runs before any volume.
+            let before = fs.tree().scan().unwrap();
+
+            fault::fail_at(Some(step));
+            assert_eq!(
+                fs.create_volume(b"work", [2; 16], SALT),
+                Err(FsError::Tree(TreeError::Io(IoError::Medium { block: 0 }))),
+                "step {step}"
+            );
+            fault::fail_at(None);
+            assert!(!fs.aborted, "step {step}: rollback itself failed");
+            assert_eq!(fs.tree().scan().unwrap(), before, "step {step}: in memory");
+            assert!(fs.volumes().unwrap().is_empty(), "step {step}");
+            fs.commit().unwrap();
+
+            let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
+            assert_eq!(
+                fs.tree().scan().unwrap(),
+                before,
+                "step {step}: after remount"
+            );
+            assert!(
+                fs.volumes().unwrap().is_empty(),
+                "step {step}: partial volume"
+            );
+            let work = fs.create_volume(b"work", [2; 16], SALT).unwrap();
+            assert_eq!(work, VolId(1), "step {step}: volume number not reused");
+            fs.commit().unwrap();
+            let (mut fs, _) = Fs::open(fs.into_device(), false).unwrap();
+            assert_eq!(fs.volumes().unwrap().len(), 1, "step {step}");
+            assert_eq!(fs.resolve(work, b"/").unwrap(), ROOT_OBJ, "step {step}");
+        }
+    }
 
     fn same_hash(_: &[u8]) -> u64 {
         7
