@@ -109,13 +109,26 @@ impl Display {
         self.output
     }
 
-    pub fn present_secure_attention(&self) {
+    /// Paint the trusted view. The background and `contents` are drawn
+    /// first and the cyan trust marker last, so the marker never appears
+    /// above pixels that are not yet system-owned.
+    pub fn present_secure_attention(
+        &self,
+        contents: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         // ADR-0016 background and cyan. Entire output is system-owned until
         // a real trusted view implements an explicit return to the desktop.
-        let background = self.encode_rgb([0x10, 0x14, 0x1c]);
-        let marker = self.encode_rgb([0x56, 0xc8, 0xe8]);
-        for row in 0..self.output.height as usize {
-            let color = if row < 8 { &marker } else { &background };
+        let height = self.output.height as usize;
+        self.secure_rows(8.min(height)..height, [0x10, 0x14, 0x1c]);
+        let result = contents();
+        self.secure_rows(0..8.min(height), [0x56, 0xc8, 0xe8]);
+        Self::flush();
+        result
+    }
+
+    fn secure_rows(&self, rows: core::ops::Range<usize>, rgb: [u8; 3]) {
+        let color = self.encode_rgb(rgb);
+        for row in rows {
             let start = ADDRESS + row * self.pitch;
             for x in 0..self.output.width as usize {
                 let destination = start + x * self.bytes_per_pixel;
@@ -129,7 +142,6 @@ impl Display {
                 }
             }
         }
-        Self::flush();
     }
 
     pub fn draw_clipped(

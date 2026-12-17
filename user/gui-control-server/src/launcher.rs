@@ -17,6 +17,42 @@ const ROW_HEIGHT: u32 = 24;
 const PANEL_GAP: u32 = 4;
 pub const APPS: [(&str, u32); 1] = [("Terminal", 0)];
 
+/// One activation from a keyboard launch in the Apps menu. It may only focus
+/// the launched terminal's first frame (ADR-0019 activation token), never a
+/// frame from another client that happens to present first (GUI-074).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaunchFocus {
+    pending: bool,
+}
+
+impl LaunchFocus {
+    /// Slot that the launcher worker connects its terminal to.
+    pub const SLOT: usize = 0;
+
+    pub fn arm(&mut self, keyboard: bool) {
+        self.pending = keyboard;
+    }
+
+    pub fn cancel(&mut self) {
+        self.pending = false;
+    }
+
+    /// Consume the token only for the launched terminal's first frame; frames
+    /// from any other slot leave it untouched. The token is armed only while
+    /// the launcher slot is empty and cancelled when that slot closes, so the
+    /// first slot-0 frame after arming belongs to the launched terminal. The
+    /// terminal may set its title, which already opens its window, before
+    /// that frame, so "window is new" is not the right test here.
+    pub fn take(&mut self, slot: usize) -> bool {
+        if self.pending && slot == Self::SLOT {
+            self.pending = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Button,
@@ -200,6 +236,24 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_focus_only_goes_to_the_launched_windows_first_frame() {
+        let mut focus = LaunchFocus::default();
+        assert!(!focus.take(LaunchFocus::SLOT));
+        focus.arm(true);
+        // Another client presenting first gets nothing and leaves the token.
+        for slot in 1..8 {
+            assert!(!focus.take(slot));
+        }
+        assert!(focus.take(LaunchFocus::SLOT));
+        assert!(!focus.take(LaunchFocus::SLOT));
+        focus.arm(false);
+        assert!(!focus.take(LaunchFocus::SLOT));
+        focus.arm(true);
+        focus.cancel();
+        assert!(!focus.take(LaunchFocus::SLOT));
+    }
 
     #[test]
     fn double_click_on_either_power_action_cannot_confirm_it() {
