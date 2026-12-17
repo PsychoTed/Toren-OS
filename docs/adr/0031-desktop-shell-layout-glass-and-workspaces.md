@@ -1,0 +1,251 @@
+# ADR-0031: Desktop shell: top bar, dock, start tree, window style, glass look and workspaces
+
+- **Status:** Proposal
+- **Type:** Architecture
+- **Date:** 2026-12-17
+
+## Context
+
+The 0.5 desktop works (wallpaper, one bottom panel with Apps button and clock, terminal window,
+movable and minimizable windows), but it has no visual direction. John's vision (two mockups,
+2026-12-17) asks for:
+
+- a clean, modern look with a little "Aero" glass, rounded window corners and thin scrollbars;
+- the **Toren logo as start button**, opening a **tree** of Programs, Settings, Documents, Pictures and so on;
+- a **dock** at the bottom with programs, and **tray icons (wifi, sound, battery) beside the clock**, as on
+  Windows, not in the dock;
+- **several virtual desktops** (workspaces), more of them than there are screens, and on connecting a
+  screen a choice between **extending** and **cloning** the desktop.
+
+The mockups are a mood board, not a spec. The large "Security Enclave" window in mockup 1 only shows
+window styling; it is not a feature.
+
+Fixed constraints from earlier decisions:
+
+- The compositor draws with the **CPU** on a GOP/boot framebuffer. There is no GPU driver
+  ([ADR-0022](0022-driver-strategy.md)), and today there is exactly one output, `primary`, with no EDID ID.
+- Trusted surfaces (trust border, SAK view, powerbox, unlock prompt) have fixed colours and are drawn by
+  the compositor ([ADR-0024](0024-window-decorations.md), [ADR-0025](0025-secure-attention-key-and-display-path.md),
+  [ADR-0028](0028-settings-storage-and-themes.md) section 5).
+- Layout lives in `desktop.*`, theme in `theme.*` ([ADR-0028](0028-settings-storage-and-themes.md));
+  components are placed by `gui-control-server/src/components.rs` (PR 398: free placement as a fraction
+  of the output in 1/10000, keys such as `desktop.primary.clock.position`).
+- The first real machine is the **Surface Pro 2**: 1920x1080, Haswell dual-core ULV i5, 4 or 8 GB RAM,
+  battery. One 1080p XRGB frame is 1920 x 1080 x 4 = 8,294,400 bytes (7.9 MiB).
+
+## Decision
+
+### 1. Default layout
+
+```text
++--------------------------------------------------------------------+
+| [logo] 1 2 [3] 4                         [shield][wifi][vol][bat] 21:37 |  top bar
+|                                                                    |
+|                         windows                                    |
+|                                                                    |
+|                 [term][files][edit][settings] | [running]          |  dock
++--------------------------------------------------------------------+
+```
+
+- **Top bar** (docked top, full width, `theme.panel_height`): logo start button at the left, then the
+  workspace indicator; at the right, the **tray** and then the **clock**. Nothing in the middle by default.
+- **Dock** (docked bottom, centred, as wide as its content): pinned apps, a separator, then running apps
+  that are not pinned. A dot under an icon means "running on this workspace", a dim dot "running only
+  on another workspace". Click: launch, focus, or minimize if already focused.
+- Both are ADR-0028 components (`[component.top_bar]`, `[component.dock]`, `[component.tray]`), so the
+  user can still move, hide or re-dock them. The clock and the logo button stay separate components that
+  are docked *into* the top bar by default. The 0.5 bottom panel becomes the dock; a user's saved
+  `desktop.conf` keeps its layout, only the defaults change.
+- The work area (maximize, placement) excludes the top bar and the dock unless the dock is set to auto-hide.
+
+### 2. Start button and tree menu
+
+- The button shows the Toren logo (a fixed vector, theme `accent`). Click, or Super alone, opens the menu.
+- The menu is a **two-level tree**, as in mockup 2: groups on the left, entries on the right. Default
+  groups: **Programs** (with sub-groups such as Accessories, Development, System), **Places** (Home,
+  Documents, Pictures, Downloads, Music, Videos), **Settings**, then **Power** at the bottom (the existing
+  trusted power view).
+- Entries are **IDs only** (ADR-0028 section 6): app IDs from manifests, and well-known place IDs such
+  as `place:documents`. A place entry opens the Files app at that place; **the menu never lists files**,
+  because that would give the compositor a standing read grant to the user's data. "Recent documents"
+  comes later through the powerbox.
+- Keyboard: arrows, Enter, Esc, Home/End. Type-to-search is a later step (command palette, `docs/GUI.md`).
+- Content: `[component.apps_menu] groups = [...]`, each group `[menu_group.<id>] name = "...", items = [...]`.
+
+### 3. Tray
+
+- The tray is a row of **compositor-drawn** icons, each fed by a status service over IPC. Programs cannot
+  add tray icons in the first version (no "tray spam", no fake system icons).
+- An icon is shown only when its service exists. Order: security, network, sound, battery.
+- **Security icon** first: it shows the hardware security tier (Full/Basic, ADR-0026) and opens the
+  trusted security view. It uses fixed system colours, not the theme.
+- Network, sound and battery icons wait for their services. Battery on the Surface needs ACPI control
+  method battery (`_BST`), which needs an AML interpreter; the kernel has none today (`acpi.rs` only
+  scans for `_S5_`). This is the gating item for a battery icon, not the drawing.
+
+### 4. Window style
+
+- **Rounded corners:** radius `theme.corner_radius` (already bounded by ADR-0028). The compositor
+  precomputes one antialiased quarter-circle alpha mask per radius and scale (at most 16x16 bytes) and
+  applies it to the four corners of each window. Cost per frame: four tiny masked blits per window.
+- **The trust border stays complete:** it follows the rounded outline and can never be cut away by the
+  radius or covered by the client (ADR-0024). Corners on the SAK view and powerbox use a fixed radius.
+- **Shadow:** a soft shadow drawn as a 9-slice from a precomputed alpha strip (a few KiB), never blurred
+  per frame. Shadows can be turned off (`theme.window_shadow = false`).
+- **Scrollbars:** a toolkit widget (`gui/`), thin (4 px) over the content, widening to 10 px on hover,
+  colours from theme roles. Not a compositor feature.
+- **Window translucency:** client content is **opaque by default**. An app may opt into a translucent
+  background with alpha in its buffer (the compositor already blends alpha). The compositor must then
+  redraw what is behind that window whenever it changes, which costs CPU, so this is per app, never a
+  global "all windows 80 %" switch.
+
+### 5. Glass look: blur once, not per frame
+
+Real "Aero" glass blurs whatever is behind a surface every frame. On a CPU renderer that means
+re-blurring every time anything behind the top bar, dock or menu changes; on the Surface that is battery
+and lag. Instead:
+
+- When the wallpaper is loaded or changed, the compositor makes **one blurred copy at quarter resolution**
+  (480x270 for 1080p = about 0.5 MiB, instead of 7.9 MiB at full size): downscale, three-pass box blur.
+  Estimated a few milliseconds once; phase 5 measures it on QEMU and on the Surface.
+- A glass surface is filled with that copy (bilinear sample), then a tint (theme `surface` at
+  `theme.glass_tint`, bounded 0.55 to 0.90 alpha), then content.
+- Glass is used for the **top bar, dock, start menu, tray popups and the workspace overview**. Window
+  title bars are opaque by default (`theme.glass_titlebars = false`): a title bar showing the blurred
+  wallpaper while it sits over another window looks wrong, and the user should opt into that.
+- **Readability rule:** text on glass must meet WCAG AA (4.5:1). The settings service checks the text
+  role against the tint blended over both the darkest and the lightest pixel of the blurred copy, and
+  raises the tint alpha until it passes.
+- **Trusted surfaces are never translucent.** Trust border, SAK view, powerbox, unlock prompt and the
+  security tray view are opaque, fixed colours, always.
+- `theme.glass = off` gives plain `surface` colours; High Contrast forces it off.
+- Real live blur comes when there is a GPU path; this ADR does not block it, the setting names stay.
+
+### 6. Workspaces (virtual desktops)
+
+- **One global pool** of workspaces, 1 to 16 (`desktop.workspaces.count`, default 4, optional
+  `desktop.workspaces.names`). Each output shows **one** workspace at a time; a workspace is shown on at
+  most one output (except in clone mode). The count is independent of the number of screens.
+- Each workspace has its own window stack and focus. Components (top bar, dock) are global by default;
+  per-workspace components (`docs/GUI.md` section 4) are later work.
+- Keys (registered by the compositor; programs only ever get events, never these keystrokes):
+
+  | Keys | Action |
+  |---|---|
+  | Super+1..9 | Show workspace N on the focused output (if it is visible on another output, the two swap) |
+  | Super+Ctrl+Left/Right | Previous/next workspace on the focused output (no wrap by default) |
+  | Super+Shift+1..9 | Move the focused window to workspace N |
+  | Super+Tab | Overview of all workspaces |
+  | Super (alone) | Start menu (unchanged) |
+
+  None of these collide with the SAK (Ctrl+Alt+Del, Super+Esc) or Alt+Tab window switching.
+- **Switching is instant** (no animation in the first version). Windows on hidden workspaces are not
+  composited; their surfaces get the existing ADR-0020 "hidden" state (frames `discarded`), so a
+  well-behaved client stops rendering. Hidden windows cost only the memory they already hold.
+- **Overview (Super+Tab):** a glass full-screen view with one tile per workspace. Tiles are **static
+  thumbnails** made when the overview opens, by downscaling each window's last buffer (the compositor may
+  keep it, ADR-0020). Live tiles are optional later. Click or arrows + Enter picks a workspace;
+  dragging a window to a tile moves it (later step).
+
+### 7. Several screens: extend or clone
+
+- When an output connects whose set of output IDs has **no saved arrangement**, the compositor shows a
+  small system prompt on the new output: **Extend** (default), **Clone**, **Only this screen**. No answer
+  in 15 seconds means Extend. The choice is saved per set of output IDs in `[display.<set-id>]`
+  (`mode = "extend" | "clone" | "single"`, `primary = "<output-id>"`) and used silently next time,
+  so docking and undocking a laptop restores the last arrangement.
+- **Extend:** each output shows its own workspace from the pool.
+- **Clone:** outputs show the same workspace. The compositor renders once at the smaller output's size
+  and copies it (letterboxed) to the other, so cloning does not double the compositing cost.
+- **Super+P** cycles the mode at any time (as on Windows).
+- **This part is blocked on hardware:** the GOP framebuffer is a single output. Extend/clone needs a
+  display driver with several outputs and EDID IDs. Until then the model and settings exist, and a QEMU
+  test can fake a second output only once QEMU multi-head is reachable through a driver.
+
+### 8. Settings keys (all validated by the settings service, ADR-0028)
+
+```toml
+[component.top_bar]    # dock = "top"
+[component.dock]       # dock = "bottom", pins = ["terminal", "files", "editor", "settings"], autohide = false
+[component.tray]       # items = ["security", "network", "sound", "battery"]
+[component.apps_menu]  # groups = ["programs", "places", "settings"]
+# desktop.workspaces.count = 4, desktop.workspaces.names = ["Main", "Dev", "Test", "Media"]
+# theme.glass = true, theme.glass_tint = 0.70, theme.glass_titlebars = false, theme.window_shadow = true
+# [display.<set-id>] mode = "extend", primary = "<output-id>"
+```
+
+## Implementation plan
+
+Small PRs, each with unit tests on the pure module and at least one QEMU case. Steps 1 to 7 need no new
+hardware support. Each PR measures the release kernel (should not change: all of this is user space)
+and the `gui-control-server` binary size.
+
+1. **Top-edge docking + top bar.** `placement.rs` work area for top/bottom docks; move clock and logo
+   button into a top bar; migrate defaults. QEMU: `layout-default` golden image; existing `apps-save`,
+   `layout-seed`, `layout-clamped` stay green.
+2. **Tree menu.** Pure `menu_tree.rs` (groups, IDs, keyboard navigation) + drawing; place entries open
+   Files (or a "not installed" line until Files exists). QEMU: Super, arrows, Enter launches Terminal.
+3. **Dock.** Pins from `desktop.conf`, running indicators, click focus/minimize. QEMU: pin persisted
+   across reboot, click launches, second click minimizes.
+4. **Tray framework + security icon.** Slot model, status-service interface, security tier icon opening
+   the trusted view. QEMU: icon present, view opens, has fixed colours.
+5. **Window style + glass.** Corner masks, 9-slice shadow, quarter-res blur at wallpaper load, tint,
+   contrast check, `theme.glass*` keys. Unit: blur and mask golden tests on small images. QEMU: golden
+   image glass on/off, trust border intact at corners, SAK view opaque. Measure blur time and redraw
+   time of the top bar with the existing timer instrumentation.
+6. **Workspaces on one output.** Pure `workspaces.rs` (pool, current per output, move window), keys,
+   top-bar indicator, hidden state to clients. QEMU: two windows on two workspaces, switch with
+   Super+2/Super+1, check pixels and focus; Super+Shift+2 moves a window.
+7. **Overview.** Static thumbnails, keyboard and mouse pick. QEMU: Super+Tab, Right, Enter switches.
+8. **Extend/clone** (after a multi-output display driver): output IDs, prompt, `[display.*]` memory, Super+P.
+
+Toolkit scrollbars are a separate `gui/` PR whenever an app needs scrolling (Files, settings).
+
+## Cost notes for the Surface Pro 2
+
+| Item | Memory | CPU |
+|---|---|---|
+| Blurred wallpaper copy (1/4 res) | about 0.5 MiB | once per wallpaper change, estimated a few ms |
+| Corner masks, shadow strip | a few KiB | four small blits per window per frame |
+| Glass fill | none extra | bilinear sample + tint, only on damaged glass pixels |
+| Hidden workspaces | none extra in the compositor | none (not composited, clients told they are hidden) |
+| Overview thumbnails | 16 workspaces x 320x180x4 = about 3.5 MiB worst case, freed on close | one downscale per window when opened |
+| Clone mode | one extra copy of the smaller frame | one copy per frame, no second composite |
+
+The figures marked estimated are checked in the step that introduces them; a number that misses the
+estimate by a lot goes back to John before the step merges.
+
+## Alternatives considered
+
+- **Live blur on the CPU:** the real Aero look, but it re-blurs on every change behind a glass surface.
+  Rejected until a GPU path exists; the setting names are kept for that day.
+- **Full-resolution blurred copy:** no visible gain over a bilinear-sampled quarter-res copy after blur,
+  at 16 times the memory (7.9 MiB vs 0.5 MiB).
+- **Glass title bars by default:** they show the wallpaper, not the window behind, which looks wrong when
+  windows overlap. Opt-in instead.
+- **Workspaces owned per output:** each screen keeps its own list. Simpler to explain, but a workspace
+  cannot move between screens, which `docs/GUI.md` section 5 asks for. The global pool allows both.
+- **Programs adding tray icons:** familiar, but invites clutter and fake system icons. Later, through a
+  manifest permission and a separate, untrusted tray area.
+- **One combined panel at the bottom (0.5 layout):** kept as an option via component docking, but the
+  mockups and Windows habit put clock and tray at the top right.
+
+## Consequences and accepted drawbacks
+
+- The glass is a fake: it shows the wallpaper, never the windows behind the bar or menu. On a busy
+  desktop this is visible if you look for it. Accepted for the CPU renderer.
+- Translucent app windows cost CPU, so they are per app and opt-in.
+- Extend/clone and a battery icon wait on hardware support (multi-output display driver, AML), not on
+  the desktop code.
+- More compositor code in a process that also holds trusted drawing. The trusted parts (trust border,
+  SAK view, power and security views) stay in separate modules with fixed colours and their own tests.
+
+## Open questions for John
+
+1. Should the workspace indicator sit in the top bar (mockup 1) or in the dock (mockup 2)? Proposal:
+   top bar, next to the logo.
+2. Default number of workspaces: 4? Named or numbered?
+3. Should the dock show running apps from *all* workspaces (current proposal, dim dot) or only the
+   current one?
+4. Glass title bars: keep opt-in, or default on and accept the overlap look?
+5. A simple slide animation for workspace switching once measured cheap, or always instant?
