@@ -14,7 +14,7 @@ not when the code "works on my machine".
 ## Kernel track
 
 The release-kernel image budget is 512 KiB soft and 640 KiB hard during driver
-ABI work (`tests/budget.txt`). The release kernel is 540 KiB on `main` (2026-12-17), over the soft
+ABI work (`tests/budget.txt`). The release kernel is 568 KiB on `main` (2026-12-17, CI measurement), over the soft
 limit with each step explained in its changelog fragment; a size review follows AHCI and the
 desktop. Safety and performance take precedence over size.
 
@@ -63,13 +63,17 @@ Delivered on `main`:
   Alt+Tab, and power off and restart from the Apps menu and the secure attention view.
 * Power off and restart through ACPI after the file service and drivers have stopped.
 * `hwinfo` hardware report for [HARDWARE.md](HARDWARE.md).
+* Kernel random generator and `random_fill` (TFS-026): TFS salts and UUIDs no longer come from
+  RDRAND mixed with the clock.
+* Settings plumbing for [ADR-0028](adr/0028-settings-storage-and-themes.md): private settings directories
+  in the file service, atomic rename (`mv`), and the kernel starts a `settings-server` module when the
+  ISO has one.
 
 Remaining (known open items, 2026-12-17):
 
-* A kernel entropy source for TFS salts and keys (TFS-026, #284), needed before sealed pools.
 * Power off and restart tested on the real test machines (#348).
 * Kernel size review (see the budget above).
-* Settings, step 1 ([ADR-0028](adr/0028-settings-storage-and-themes.md), still a proposal).
+* The settings service itself (`settings-server`, [ADR-0028](adr/0028-settings-storage-and-themes.md), still a proposal).
 
 ### Already delivered beyond 0.4
 

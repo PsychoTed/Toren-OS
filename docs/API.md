@@ -3,7 +3,7 @@
 Design document for [ADR-0029](adr/0029-app-facing-rust-api.md). It lists every call an ordinary app
 needs, which kernel syscall or service backs it, and what is still missing. Nothing here is built
 beyond what the **Status** column says. The kernel side is in [ABI.md](ABI.md) (ABI 0.24 when this was
-written); the GUI toolkit surface is designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md) and only
+written, 0.25 since `random_fill`); the GUI toolkit surface is designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md) and only
 summarized here.
 
 **Status values:** **exists** = a safe call in `libtoren` (or the client crate) works today;
@@ -158,7 +158,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 |---|---|
 | Networking (`std::net`) | NIC driver (virtio-net first), network service, socket protocol; no kernel calls beyond the driver ABI |
 | Audio | ADR-0018 RT1–RT8 (RT class, PI futex, hi-res timers, mlock) |
-| Random numbers (`HashMap` seeds, keys) | kernel entropy call; see list below |
+| Random numbers (`HashMap` seeds, keys) | `random_fill` (syscall 36, ABI 0.25) exists; a safe `std` wrapper does not yet |
 | Console output (`println!`) | console service; `debug_write` (3) is temporary |
 
 ## Portability of existing Rust apps
@@ -216,8 +216,8 @@ Honest limits:
 Ordered by what blocks ordinary apps and the `std` port first. Each item becomes a DOS ticket or ABI PR
 when started.
 
-1. **Entropy** (`random_fill`): seeded from RDRAND/RDSEED plus jitter, with a defined failure when no
-   source exists. Blocks `HashMap` seeding, key generation and TFS-026 (#284). Small.
+1. **Entropy** (`random_fill`): **done** in ABI 0.25 (syscall 36, `libtoren::random_fill`; TFS-026).
+   Returns whether a hardware source seeded it; jitter-only output is not for keys.
 2. **Wait-on-address with multi-wait** (ADR-0017 req. 3): `Mutex`, `Condvar`, `Once`, `park`, thread
    join (kernel clears and wakes a thread-exit word). Blocks `std::sync` and `std::thread`.
 3. **User-space process creation**: create a process from an ELF in a memory object with a startup

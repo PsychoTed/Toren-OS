@@ -5,7 +5,7 @@ this states *how* at a high level, and the detail documents below state the rest
 
 **Current state (`main`, toward 0.5, 2026-12-17):** the kernel has its own memory management with W^X,
 KASLR and guard pages, interrupts, kernel threads and multiple cores (SMP), and is tested automatically
-in QEMU. Programs are static ELF files loaded from boot modules into their own address spaces (ABI 0.24,
+in QEMU. Programs are static ELF files loaded from boot modules into their own address spaces (ABI 0.25,
 [ABI.md](ABI.md)); a fault in a program ends only that program. Capabilities, IPC, notifications and shared
 memory objects exist ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Drivers for xHCI (USB
 keyboard and mouse), virtio-blk and AHCI run in user mode with PCI, MMIO, DMA and interrupt
