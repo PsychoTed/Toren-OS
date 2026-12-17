@@ -7,6 +7,9 @@ fn main() {
     if arch == "x86_64" {
         // Relokerbar kärna (static PIE) för KASLR. Limine sköter relokeringen.
         println!("cargo:rustc-link-arg-bins=-zmax-page-size=0x1000");
+        // Packed relative relocations (DT_RELR, Limine supports them): the same KASLR
+        // relocations in ~0.5 KiB instead of ~35 KiB of RELA entries.
+        println!("cargo:rustc-link-arg-bins=-zpack-relative-relocs");
     } else {
         println!("cargo:rustc-link-arg-bins=--no-pie");
     }

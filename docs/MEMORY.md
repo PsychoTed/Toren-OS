@@ -5,7 +5,9 @@ The first part describes what is actually built (from 0.2 on; each section says 
 ## Boot
 
 1. Limine loads the kernel at a **randomized address** (KASLR). The kernel is built as relocatable
-   (static PIE) and `limine.conf` has `kaslr: yes`. Without both parts there is no KASLR.
+   (static PIE) and `limine.conf` has `kaslr: yes`. Without both parts there is no KASLR. The
+   relocations are packed (`DT_RELR`, `-z pack-relative-relocs`): about 0.5 KiB instead of 35 KiB
+   of RELA entries; Limine applies them.
 2. Own GDT and TSS (Limine's reside in memory that shall be reclaimable).
 3. **The buddy allocator** is built from Limine's memory map: blocks of 4 KiB to 4 MiB, one byte
    of metadata per page, free lists stored in the free pages themselves. Blocks are handed out as owned

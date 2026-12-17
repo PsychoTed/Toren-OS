@@ -1,0 +1,3 @@
+### Smaller kernel image: packed relocations; DOS-189
+- The x86-64 kernel links with packed relative relocations (`-z pack-relative-relocs`, `DT_RELR`), which Limine applies at boot. The KASLR relocation table shrinks from 35,376 to 552 bytes and the release kernel from 568 to 532 KiB. KASLR is unchanged. See docs/reports/kernel-size-2026-12.md, candidate A1.
+- DOS-189 (#373): `toren_trampoline_addr`, `isr_table` and `irq_table` are defined in `global_asm!` and read from Rust; they are now `.global` + `.hidden`. Before, the kernel linked only because of where codegen units fell: with `opt-level = 2` `rust-lld` failed with an undefined symbol.
