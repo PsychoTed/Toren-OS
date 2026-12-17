@@ -343,10 +343,31 @@ def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
             time.sleep(0.08)
         raise ValueError("terminal did not render the expected text")
 
+    # The empty prompt leaves the cursor at column 2. Echo is only complete
+    # once the cursor has moved past every typed glyph: before that, the
+    # sampled cells can still hold the cursor instead of the last glyph.
+    cursor_cell = cells(2, rows - 1, 1)
+    if cursor_cell == bytes.fromhex("10141c") * (8 * 16):
+        raise ValueError("the terminal prompt has no cursor")
+
+    def echoed(column, count):
+        # One framebuffer read, so the glyphs and the cursor come from the
+        # same frame.
+        line = cells(column, rows - 1, count + 1)
+        stride = (count + 1) * 24
+        rows_of = range(0, len(line), stride)
+        if b"".join(line[row + count * 24:row + stride] for row in rows_of) != cursor_cell:
+            return None
+        return b"".join(line[row:row + count * 24] for row in rows_of)
+
     if missing_fs:
         def reference(text):
             type_keys(["spc" if char == " " else char for char in text])
-            pixels = cells(2, rows - 1, len(text))
+            deadline = time.monotonic() + 5
+            while (pixels := echoed(2, len(text))) is None:
+                if time.monotonic() >= deadline:
+                    raise ValueError("the terminal did not echo the reference text")
+                time.sleep(0.08)
             if pixels == bytes.fromhex("10141c") * (8 * 16 * len(text)):
                 raise ValueError("the terminal did not echo the reference text")
             type_keys(["backspace"] * len(text))
@@ -370,11 +391,12 @@ def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
     type_keys([("meta_l", "l"), first_glyph, "i"])
     deadline = time.monotonic() + 5
     while True:
-        expected = cells(2, rows - 1, 2)
-        left = b"".join(expected[row:row+24] for row in range(0, len(expected), 48))
-        right = b"".join(expected[row+24:row+48] for row in range(0, len(expected), 48))
-        if left != blank_cell and right != blank_cell and left != right:
-            break
+        expected = echoed(2, 2)
+        if expected is not None:
+            left = b"".join(expected[row:row+24] for row in range(0, len(expected), 48))
+            right = b"".join(expected[row+24:row+48] for row in range(0, len(expected), 48))
+            if left != blank_cell and right != blank_cell and left != right:
+                break
         if time.monotonic() >= deadline:
             raise ValueError("the two reference glyphs did not render")
         time.sleep(0.08)
