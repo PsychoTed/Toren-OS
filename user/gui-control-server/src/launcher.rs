@@ -37,10 +37,14 @@ impl LaunchFocus {
         self.pending = false;
     }
 
-    /// Consume the token only for the launched window's first frame; frames
-    /// from any other slot leave it untouched.
-    pub fn take(&mut self, slot: usize, new_window: bool) -> bool {
-        if self.pending && slot == Self::SLOT && new_window {
+    /// Consume the token only for the launched terminal's first frame; frames
+    /// from any other slot leave it untouched. The token is armed only while
+    /// the launcher slot is empty and cancelled when that slot closes, so the
+    /// first slot-0 frame after arming belongs to the launched terminal. The
+    /// terminal may set its title, which already opens its window, before
+    /// that frame, so "window is new" is not the right test here.
+    pub fn take(&mut self, slot: usize) -> bool {
+        if self.pending && slot == Self::SLOT {
             self.pending = false;
             true
         } else {
@@ -236,22 +240,19 @@ mod tests {
     #[test]
     fn launch_focus_only_goes_to_the_launched_windows_first_frame() {
         let mut focus = LaunchFocus::default();
-        assert!(!focus.take(LaunchFocus::SLOT, true));
+        assert!(!focus.take(LaunchFocus::SLOT));
         focus.arm(true);
-        // Another client presenting first, new window or not, gets nothing.
+        // Another client presenting first gets nothing and leaves the token.
         for slot in 1..8 {
-            assert!(!focus.take(slot, true));
-            assert!(!focus.take(slot, false));
+            assert!(!focus.take(slot));
         }
-        // A frame for an existing terminal window is not the launch either.
-        assert!(!focus.take(LaunchFocus::SLOT, false));
-        assert!(focus.take(LaunchFocus::SLOT, true));
-        assert!(!focus.take(LaunchFocus::SLOT, true));
+        assert!(focus.take(LaunchFocus::SLOT));
+        assert!(!focus.take(LaunchFocus::SLOT));
         focus.arm(false);
-        assert!(!focus.take(LaunchFocus::SLOT, true));
+        assert!(!focus.take(LaunchFocus::SLOT));
         focus.arm(true);
         focus.cancel();
-        assert!(!focus.take(LaunchFocus::SLOT, true));
+        assert!(!focus.take(LaunchFocus::SLOT));
     }
 
     #[test]

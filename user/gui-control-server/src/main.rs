@@ -1379,7 +1379,7 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
-                let focus = managed.launch_focus.take(slot, new);
+                let focus = managed.launch_focus.take(slot);
                 if focus {
                     managed.layout.focus_window(slot);
                 }
