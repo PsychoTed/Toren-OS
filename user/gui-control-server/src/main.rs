@@ -28,6 +28,9 @@ mod rect;
 #[cfg(any(target_os = "none", test))]
 mod launcher;
 
+#[cfg(any(target_os = "none", test))]
+mod power_view;
+
 #[cfg(target_os = "none")]
 mod launch_worker;
 
@@ -63,11 +66,12 @@ mod target {
     use super::display::Display;
     use super::input::{Keyboard, Update, drain_batch};
     use super::launch_worker::Worker;
-    use super::launcher::{APPS, Menu};
+    use super::launcher::{Menu, MenuAction};
     use super::pixels::{
         BYTES, DAMAGE, Pixels, ROW, TERMINAL_BYTES, TERMINAL_HEIGHT, TERMINAL_WIDTH,
     };
     use super::placement::{Action, HEIGHT, Placement, Point, TASK, TITLE, WIDTH};
+    use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use core::cell::Cell;
@@ -124,6 +128,7 @@ mod target {
             }
             Some(start.capability("input").ok_or(SessionError::Input)?)
         };
+        let power = start.capability("power");
         let launcher = if start.args() == "--managed" && connections.iter().all(Option::is_none) {
             start.capability("session-launcher").map(Endpoint)
         } else {
@@ -183,7 +188,7 @@ mod target {
                 titles: [None; 8],
                 pending_titles: [None; 8],
                 title_after: [0; 8],
-                menu: launcher.map(|_| Menu::default()),
+                menu: launcher.map(|_| Menu::new(power.is_some())),
             })
         } else {
             None
@@ -200,7 +205,7 @@ mod target {
                 unsafe { &mut *storage }
             }),
         };
-        serve(connections, input, launcher, &mut pixels)
+        serve(connections, input, launcher, power, &mut pixels)
     }
 
     fn run_desktop(start: Startup<'_>) -> Result<(), SessionError> {
@@ -217,6 +222,7 @@ mod target {
         // SAFETY: This entry owns the staging buffer for the lifetime of the desktop.
         let scratch = unsafe { &mut *scratch };
         let trusted = Cell::new(false);
+        let mut trusted_power = TrustedPower::new(start.capability("power"));
         let mut keyboard = Keyboard::default();
         let _ = debug_write("gui-desktop: ready\n");
         loop {
@@ -232,6 +238,7 @@ mod target {
                         &mut keyboard,
                         core::slice::from_ref(&display),
                         &trusted,
+                        &mut trusted_power,
                         |_| Ok(()),
                     )
                     .map_err(|_| input_failure(input))?;
@@ -276,6 +283,7 @@ mod target {
         connections: &mut [Option<Connection>],
         input: Option<Handle>,
         launcher: Option<Endpoint>,
+        power: Option<Handle>,
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
@@ -322,6 +330,7 @@ mod target {
         let storage = unsafe { &mut *storage };
         let mut keyboard = Keyboard::default();
         let trusted = Cell::new(false);
+        let mut trusted_power = TrustedPower::new(power);
         let displays = service.1.displays;
         for (index, connection) in connections.iter().enumerate() {
             if let Some(connection) = connection {
@@ -410,17 +419,17 @@ mod target {
                         .managed
                         .as_ref()
                         .and_then(|m| m.menu.as_ref())
-                        .is_some_and(|m| m.visible);
-                    let mut launch_index = None;
+                        .map(|m| (m.visible, m.confirm));
+                    let mut menu_action = None;
                     let mut pointer_changed = false;
-                    let more = drain_input(handle, &mut keyboard, displays, &trusted, |event| {
+                    let on_input = |event| {
                         match event {
                             Update::KeyChanged(key) => {
                                 if let Some(menu) =
                                     pixels.managed.as_mut().and_then(|m| m.menu.as_mut())
                                 {
                                     let (handled, app) = menu.key(key);
-                                    launch_index = launch_index.or(app);
+                                    menu_action = menu_action.or(app);
                                     if handled {
                                         return Ok(());
                                     }
@@ -457,7 +466,7 @@ mod target {
                                             managed.layout.panel_y(),
                                             pressed,
                                         );
-                                        launch_index = launch_index.or(app);
+                                        menu_action = menu_action.or(app);
                                         if handled {
                                             return Ok(());
                                         }
@@ -510,7 +519,15 @@ mod target {
                             _ => {}
                         }
                         Ok(())
-                    })
+                    };
+                    let more = drain_input(
+                        handle,
+                        &mut keyboard,
+                        displays,
+                        &trusted,
+                        &mut trusted_power,
+                        on_input,
+                    )
                     .map_err(|_| input_failure(handle))?;
                     if pointer_changed
                         && !trusted.get()
@@ -521,12 +538,15 @@ mod target {
                     if !trusted.get() {
                         if let Some(managed) = pixels.managed.as_ref()
                             && let Some(menu) = managed.menu.as_ref()
-                            && menu.visible != menu_visible
+                            && Some((menu.visible, menu.confirm)) != menu_visible
                         {
-                            pixels.repaint_managed(Menu::menu_rect(managed.layout.panel_y()))?;
+                            pixels.repaint_managed(menu.menu_rect(managed.layout.panel_y()))?;
                         }
-                        if let (Some(worker), Some(index), true) =
-                            (worker.as_mut(), launch_index, slots[0].is_none())
+                        if let Some(MenuAction::Power(action)) = menu_action {
+                            trusted_power.request(action);
+                        }
+                        if let (Some(worker), Some(MenuAction::Launch(index)), true) =
+                            (worker.as_mut(), menu_action, slots[0].is_none())
                         {
                             // A pending launch already represents the same action.
                             match worker.submit(index) {
@@ -731,11 +751,79 @@ mod target {
         SessionError::Input
     }
 
+    struct TrustedPower {
+        handle: Option<Handle>,
+        view: Controls,
+        requested: bool,
+    }
+
+    impl TrustedPower {
+        fn new(handle: Option<Handle>) -> Self {
+            Self {
+                handle,
+                view: Controls::default(),
+                requested: false,
+            }
+        }
+
+        fn request(&mut self, action: libtoren::PowerAction) {
+            if let Some(handle) = self.handle
+                && !self.requested
+            {
+                match libtoren::power(handle, action) {
+                    Ok(()) => self.requested = true,
+                    Err(_) => {
+                        let _ = debug_write("gui-control-server: power request failed\n");
+                    }
+                }
+            }
+        }
+
+        fn buttons(&self, display: &Display) -> Result<(), Error> {
+            for (Rect(x, y, w, h), label, _) in BUTTONS {
+                display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
+                display.desktop_text(x + 4, y + 4, w - 8, label)?;
+            }
+            Ok(())
+        }
+
+        fn input(&mut self, update: Update, display: &Display) -> Result<(), Error> {
+            let output = display.output();
+            let old = self.view.cursor();
+            if let Some(action) = self.view.input(update, output.width, output.height) {
+                self.request(action);
+            }
+            let current = self.view.cursor();
+            if old != current {
+                if let Some(Point(x, y)) = old {
+                    display.draw_clipped(
+                        Rect(x, y, (output.width - x).min(4), (output.height - y).min(4)),
+                        || {
+                            display.fill_rect(
+                                0,
+                                8,
+                                output.width,
+                                output.height - 8,
+                                super::desktop::BACKGROUND,
+                            )?;
+                            self.buttons(display)
+                        },
+                    )?;
+                }
+                if let Some(cursor) = current {
+                    Managed::draw_cursor(display, cursor, None)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
     fn drain_input(
         input: Handle,
         keyboard: &mut Keyboard,
         displays: &[Display],
         trusted: &Cell<bool>,
+        trusted_power: &mut TrustedPower,
         mut on_input: impl FnMut(Update) -> Result<(), Error>,
     ) -> Result<bool, Error> {
         drain_batch(
@@ -751,6 +839,9 @@ mod target {
                         if !trusted.replace(true) {
                             for display in displays {
                                 display.present_secure_attention();
+                                if trusted_power.handle.is_some() {
+                                    trusted_power.buttons(display)?;
+                                }
                             }
                             #[cfg(feature = "test-trace")]
                             let _ = debug_write("gui-control-server: secure attention shown\n");
@@ -762,6 +853,11 @@ mod target {
                     }
                     #[cfg(feature = "test-trace")]
                     Update::InjectFailure => return Err(Error::CapDenied),
+                    update if trusted.get() && trusted_power.handle.is_some() => {
+                        if let Some(display) = displays.first() {
+                            trusted_power.input(update, display)?;
+                        }
+                    }
                     Update::KeyChanged(key) if !trusted.get() => {
                         on_input(Update::KeyChanged(key))?;
                         #[cfg(feature = "test-trace")]
@@ -1040,9 +1136,9 @@ mod target {
                     display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
                     display.desktop_text(x + 4, y + 4, w - 8, "Apps")?;
                     if menu.visible {
-                        let Rect(x, y, w, h) = Menu::menu_rect(panel_y);
+                        let Rect(x, y, w, h) = menu.menu_rect(panel_y);
                         display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
-                        for (row, (label, _)) in APPS.iter().enumerate() {
+                        for (row, label) in menu.labels().iter().enumerate() {
                             display.desktop_text(x + 4, y + 4 + row as u32 * 24, w - 8, label)?;
                         }
                     }

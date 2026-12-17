@@ -47,7 +47,7 @@ def check(args, idle=False, input_failure=False):
         return check_guest(args, idle, os.path.join(directory, "monitor"), input_failure)
 
 
-def qmp(path, command, arguments):
+def qmp(path, command, arguments, shutdown=None):
     with socket.socket(socket.AF_UNIX) as monitor:
         monitor.settimeout(3)
         monitor.connect(path)
@@ -55,6 +55,8 @@ def qmp(path, command, arguments):
             greeting = json.loads(stream.readline())
             if "QMP" not in greeting:
                 raise ValueError(f"expected QMP greeting: {greeting}")
+
+            events = []
 
             def execute(command, arguments=None):
                 request = {"execute": command}
@@ -65,13 +67,26 @@ def qmp(path, command, arguments):
                 while True:
                     response = json.loads(stream.readline())
                     if "event" in response:
+                        events.append(response)
                         continue
                     if "error" in response or "return" not in response:
                         raise ValueError(f"QMP {command} failed: {response}")
                     return response["return"]
 
             execute("qmp_capabilities")
-            return execute(command, arguments)
+            result = execute(command, arguments)
+            if shutdown is not None:
+                monitor.settimeout(15)
+                while True:
+                    if not events:
+                        events.append(json.loads(stream.readline()))
+                    event = events.pop(0)
+                    if event.get("event") == "SHUTDOWN":
+                        reason = event.get("data", {}).get("reason")
+                        if reason != shutdown:
+                            raise ValueError(f"expected {shutdown}, got {reason}")
+                        break
+            return result
 
 
 def inject_key(path, key):
@@ -234,16 +249,16 @@ def check_desktop_panel(monitor, wallpaper=False):
     while time.monotonic() < deadline:
         _, pixels = read_framebuffer(monitor)
         if pixels[:3] == bytes.fromhex("56c8e8"):
-            check_secure_attention(monitor)
+            check_secure_attention(monitor, power=wallpaper)
             # A subsequent panel clock deadline must not repaint the trusted view.
             time.sleep(1.2)
-            check_secure_attention(monitor)
+            check_secure_attention(monitor, power=wallpaper)
             return
         time.sleep(0.1)
     raise ValueError("secure attention did not take over the desktop")
 
 
-def check_secure_attention(monitor):
+def check_secure_attention(monitor, power=False):
     filename = Path(monitor).with_name("secure-attention.ppm")
     qmp(monitor, "screendump", {"filename": str(filename), "format": "ppm"})
     magic, size, maximum, pixels = filename.read_bytes().split(b"\n", 3)
@@ -252,7 +267,24 @@ def check_secure_attention(monitor):
         raise ValueError("unexpected secure attention framebuffer geometry")
     marker = bytes.fromhex("56c8e8") * width * 8
     background = bytes.fromhex("10141c") * width * (height - 8)
-    if pixels != marker + background:
+    expected = bytearray(marker + background)
+    if power:
+        button = bytes.fromhex("304258")
+        text = bytes.fromhex("c8ccd4")
+        for x in (16, 136):
+            labels = False
+            for row in range(24, 48):
+                for column in range(x, x + 112):
+                    offset = (row * width + column) * 3
+                    pixel = pixels[offset:offset + 3]
+                    if pixel == text and row in range(28, 44) and column in range(x + 4, x + 108):
+                        labels = True
+                        expected[offset:offset + 3] = text
+                    else:
+                        expected[offset:offset + 3] = button
+            if not labels:
+                raise ValueError("the trusted power button has no label")
+    if pixels != expected:
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
@@ -429,7 +461,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
     ]})
     pixels_are([(0, 0, bytes.fromhex("56c8e8"))])
-    check_secure_attention(monitor)
+    check_secure_attention(monitor, power=launch)
     print("Managed desktop: dragged, minimized, restored and closed the terminal, then activated SAK")
 
 
@@ -519,6 +551,53 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     print("Terminal resize: all eight grips, minimum size and scrollback reflow passed")
 
 
+def check_power_controls(monitor, scenario):
+    def keys(*codes):
+        return {"keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 30}
+
+    def wait_for_sample(sample):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            width, pixels = read_framebuffer(monitor)
+            if sample(width, pixels):
+                return
+            time.sleep(0.05)
+        raise ValueError(f"power UI did not reach {scenario} state")
+
+    def menu_sample(width, pixels):
+        height = len(pixels) // (width * 3)
+        return (height - 24 - 4 - 3 * 24 + 4) * width * 3 + 72 * 3
+
+    if scenario == "apps-restart":
+        qmp(monitor, "send-key", keys("meta_l"))
+        wait_for_sample(lambda width, pixels: pixels[menu_sample(width, pixels):][:3] == bytes.fromhex("304258"))
+        width, pixels = read_framebuffer(monitor)
+        offset = menu_sample(width, pixels)
+        first_row = pixels[offset:offset + 3 * width * 16]
+        qmp(monitor, "send-key", keys("r"))
+        wait_for_sample(lambda _, pixels: pixels[offset:offset + len(first_row)] != first_row)
+        qmp(monitor, "send-key", keys("esc"))
+        wait_for_sample(lambda _, pixels: pixels[offset:offset + 3] == bytes.fromhex("10141c"))
+        qmp(monitor, "send-key", keys("meta_l"))
+        wait_for_sample(lambda _, pixels: pixels[offset:offset + len(first_row)] == first_row)
+        qmp(monitor, "send-key", keys("r"))
+        wait_for_sample(lambda _, pixels: pixels[offset:offset + len(first_row)] != first_row)
+        qmp(monitor, "send-key", keys("ret"), shutdown="guest-reset")
+    else:
+        qmp(monitor, "send-key", keys("meta_l", "esc"))
+        wait_for_sample(lambda _, pixels: pixels[:3] == bytes.fromhex("56c8e8"))
+        check_secure_attention(monitor, power=True)
+        qmp(monitor, "input-send-event", {"events": [
+            {"type": "rel", "data": {"axis": "x", "value": 20}},
+            {"type": "rel", "data": {"axis": "y", "value": 20}},
+            {"type": "btn", "data": {"button": "left", "down": True}},
+        ]})
+        qmp(monitor, "input-send-event", {"events": [
+            {"type": "btn", "data": {"button": "left", "down": False}},
+        ]}, shutdown="guest-shutdown")
+    print(f"Desktop power action {scenario} reached the guest power transition")
+
+
 def check_guest(args, idle, monitor, input_failure):
     usb_devices = [
         "-device", "pcie-root-port,id=pci-test-port",
@@ -604,6 +683,14 @@ def check_guest(args, idle, monitor, input_failure):
                     elif recovery_key_sent and b"elftest: display OK" in transcript:
                         return True
                     continue
+                if args.test_power_action:
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"session --desktop gui-control-server")
+                        sent = True
+                    if b"gui-launcher: ready" in transcript:
+                        check_power_controls(monitor, args.test_power_action)
+                        return True
+                    continue
                 if args.test_launcher_start_failure:
                     if b"gui-control-server: FAIL" in transcript or b"gui-launcher: ready" in transcript:
                         return False
@@ -621,7 +708,7 @@ def check_guest(args, idle, monitor, input_failure):
                         ]})
                         sak_requested = True
                     if b"gui-control-server: secure attention shown" in transcript:
-                        check_secure_attention(monitor)
+                        check_secure_attention(monitor, power=True)
                         return True
                     continue
                 if args.test_launcher_sak:
@@ -643,7 +730,7 @@ def check_guest(args, idle, monitor, input_failure):
                         done = transcript.find(b"gui-launcher: worker finished")
                         if not 0 <= shown < done:
                             raise ValueError("the launcher worker delayed Secure Attention")
-                        check_secure_attention(monitor)
+                        check_secure_attention(monitor, power=True)
                         return True
                     continue
                 if args.test_window_management or args.test_launcher or args.test_terminal_resize:
@@ -896,6 +983,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
+    mode.add_argument("--test-power-action", choices=("apps-restart", "sak-off"))
     mode.add_argument("--test-terminal-resize", action="store_true")
     mode.add_argument("--test-launcher-sak", action="store_true")
     mode.add_argument("--test-launcher-start-failure", action="store_true")
@@ -916,7 +1004,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
-    if args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
+    if args.test_power_action or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True
