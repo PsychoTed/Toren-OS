@@ -884,10 +884,11 @@ echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_i
 
 export -f run_case
 export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
-# Wait for general cases to finish before starting the timer cases, which
-# also run one at a time when this script is invoked outside CI.
-awk '$1 !~ /^timer-/' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
-awk '$1 ~ /^timer-/' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
+# Keep the timer and 20-vCPU parking cases away from the parallel batch.
+# DOS-192: the parking case has aborted in QEMU's host RAM code under load.
+# Keep the vCPU count and accelerator, and propagate any repeat abort.
+awk '$1 !~ /^timer-/ && $1 != "parked-bios-smp20"' <<< "$selected" | xargs -r -P "$JOBS" -L 1 bash -c 'run_case "$@"' _
+awk '$1 ~ /^timer-/ || $1 == "parked-bios-smp20"' <<< "$selected" | xargs -r -P 1 -L 1 bash -c 'run_case "$@"' _
 
 fail=0
 echo

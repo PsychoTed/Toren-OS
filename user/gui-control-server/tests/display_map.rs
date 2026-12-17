@@ -225,6 +225,16 @@ fn composition_publishes_only_finished_pixels_at_the_padded_left_edge() {
     for offset in [row - 1, row + 32, row + PITCH - 1, row + PITCH] {
         assert_eq!(read(offset), 0);
     }
+    display.begin_secure_attention().unwrap();
+    // Trusted controls are painted while the readiness pixel is still dark.
+    display
+        .fill_rect(16, 24, 112, 24, [0x30, 0x42, 0x58])
+        .unwrap();
+    assert_eq!(read(0), 0x1c);
+    assert_eq!(read(24 * PITCH + 16 * 4), 0x58);
+    display.finish_secure_attention().unwrap();
+    assert_eq!(read(0), 0xe8);
+    assert_eq!(read(24 * PITCH + 16 * 4), 0x58);
     // SAFETY: Both mappings are owned by the fixture and no reads follow.
     unsafe {
         assert_eq!(munmap(ADDRESS as *mut u8, FRAMEBUFFER_BYTES as usize), 0);

@@ -8,3 +8,6 @@
 
 - Use the Toren logo for the panel start button and remove the default
   wallpaper overlay.
+
+- Publish the secure-attention marker after all trusted controls are drawn.
+- Run the 20-vCPU parking test outside the parallel QEMU batch.

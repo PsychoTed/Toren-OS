@@ -876,10 +876,11 @@ mod target {
                     Update::SecureAttention(..) => {
                         if !trusted.replace(true) {
                             for display in displays {
-                                display.present_secure_attention();
+                                display.begin_secure_attention()?;
                                 if trusted_power.handle.is_some() {
                                     trusted_power.buttons(display)?;
                                 }
+                                display.finish_secure_attention()?;
                             }
                             #[cfg(feature = "test-trace")]
                             let _ = debug_write("gui-control-server: secure attention shown\n");

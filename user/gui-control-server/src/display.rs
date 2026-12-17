@@ -117,27 +117,27 @@ impl Display {
         self.output
     }
 
-    pub fn present_secure_attention(&self) {
-        // ADR-0016 background and cyan. Entire output is system-owned until
-        // a real trusted view implements an explicit return to the desktop.
-        let background = self.encode_rgb([0x10, 0x14, 0x1c]);
-        let marker = self.encode_rgb([0x56, 0xc8, 0xe8]);
-        for row in 0..self.output.height as usize {
-            let color = if row < 8 { &marker } else { &background };
-            let start = ADDRESS + row * self.pitch;
-            for x in 0..self.output.width as usize {
-                let destination = start + x * self.bytes_per_pixel;
-                for (offset, value) in color[..self.bytes_per_pixel].iter().enumerate() {
-                    // SAFETY: Display::map checked pitch, width and mapped
-                    // extent. This writes only visible pixel bytes.
-                    unsafe {
-                        core::ptr::without_provenance_mut::<u8>(destination + offset)
-                            .write_volatile(*value)
-                    };
-                }
-            }
-        }
+    pub fn begin_secure_attention(&self) -> Result<(), Error> {
+        // Clear any previous window pixels and marker before drawing the
+        // trusted controls.
+        self.fill_rect(
+            0,
+            0,
+            self.output.width,
+            self.output.height,
+            [0x10, 0x14, 0x1c],
+        )
+    }
+
+    pub fn finish_secure_attention(&self) -> Result<(), Error> {
+        const MARKER: [u8; 3] = [0x56, 0xc8, 0xe8];
+        self.fill_rect(0, 1, self.output.width, 7, MARKER)?;
+        self.fill_rect(1, 0, self.output.width - 1, 1, MARKER)?;
+        // Publish the readiness pixel only after the rest of the trusted
+        // screen has reached the framebuffer.
+        self.write_pixel(0, 0, &self.encode_rgb(MARKER));
         Self::flush();
+        Ok(())
     }
 
     pub fn draw_clipped(
