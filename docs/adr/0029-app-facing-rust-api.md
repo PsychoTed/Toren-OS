@@ -119,6 +119,9 @@ Rules:
   the personality translates.
 - Details, the module mapping and the toolchain limits (new targets need nightly until tier 2) are in
   [API.md](../API.md#portability-of-existing-rust-apps).
+- **Toolchain (decided by John 2026-12-17, provisional, revisit later):** the kernel, services, drivers
+  and every other crate stay on stable Rust per ADR-0001. Only the `std` port target for apps may use
+  nightly (`-Z build-std`) until the target reaches tier 2 upstream.
 
 ### 7. What the kernel must add
 

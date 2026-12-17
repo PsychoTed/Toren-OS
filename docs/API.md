@@ -198,7 +198,8 @@ Honest limits:
   `-Z build-std`) only works on nightly, which conflicts with ADR-0001 (stable Rust). Upstream it starts
   as tier 3 (no prebuilt `std`, still `build-std`), and only tier 2 gives app authors `rustup target
   add`. Redox took that road (`x86_64-unknown-redox` is tier 2) and it took years. Plan: tier 3 PR to
-  rust-lang once the ABI has settled, nightly only for that target meanwhile, tier 2 as the goal.
+  rust-lang once the ABI has settled, nightly only for that target meanwhile, tier 2 as the goal. Decided
+  (provisional, revisit later): everything else stays on stable; see ADR-0029 §6.
 - **Unix family.** Declaring the target `target_family = "unix"` would make many crates compile, then
   fail at run time on calls that do not exist. The first version is **not** `unix`; we reconsider when
   mlibc covers enough of POSIX. Crates that only need `std` are unaffected.
