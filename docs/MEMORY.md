@@ -1,6 +1,6 @@
 # Memory management and interrupts
 
-The first part describes what is actually built in v0.2. The second part ("Target state") describes where we are going. The interface for pools shall not be locked down until the target state is thought through.
+The first part describes what is actually built (from 0.2 on; each section says when). The second part ("Target state") describes where we are going. The interface for pools shall not be locked down until the target state is thought through.
 
 ## Boot
 
@@ -276,14 +276,15 @@ VRAM pools later, and programs will ask for properties, not for hardware.
 
 ## Not built yet (intentionally)
 
-- **IOMMU:** `security` displays whether the machine has one (ACPI tables DMAR/IVRS). It is used only when
-  drivers move out to user mode (v0.6). QEMU: `-device intel-iommu`.
+- **IOMMU:** `security` displays whether the machine has one (ACPI tables DMAR/IVRS). Drivers already run in
+  user mode (0.5), but the IOMMU is not programmed yet, so DMA-capable drivers are trusted (the Basic tier,
+  [SECURITY\_MODEL.md](SECURITY_MODEL.md)). QEMU: `-device intel-iommu`.
 - **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.
 - **Compressed memory (zram-like)** instead of swap: arrives with processes and memory pressure.
   No swap to disk at all by default (leaks data and wears out SD cards).
-- **Per-CPU slab caches** and **multiple cores** (rest of 0.3).
+- **Per-CPU slab caches** (multiple cores exist since 0.3, see "Per core").
 - **Pointer authentication and memory tagging** (ARM PAC/MTE) do not exist in Pi 5's Cortex-A76.
 
 ## Interrupts

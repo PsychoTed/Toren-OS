@@ -4,8 +4,12 @@ This document is not about *which techniques* we use, but about *which guarantee
 give. Every invariant has an ID. Every implementation must satisfy them, and every invariant shall have
 automated tests (see [TESTING.md](TESTING.md)). The threat model is stated in [THREAT\_MODEL.md](THREAT_MODEL.md).
 
-**Status v0.2:** none of the invariants I1–I9 apply yet, since everything runs in ring 0. Only
-the kernel's own memory protections (the K-invariants) apply partially.
+**Status (`main`, toward 0.5):** programs, drivers and services run in user mode with capabilities,
+and I1–I6 and I8 are tested for what exists (capability, IPC and syscall self-tests, [TESTING.md](TESTING.md)).
+They do not hold for the system as a whole yet: the shell still runs in the kernel, and I7 needs IOMMU
+isolation that does not exist (every machine is Basic, see below). D1–D4 apply to the TFS library's
+design and tests, but the running system writes unencrypted TFS until 0.6. The K-invariants apply as
+the table below says.
 
 ## No security marketing
 
@@ -29,7 +33,7 @@ the preconditions stand alongside them.
 
 ## Invariants for the kernel
 
-|ID|Invariant|Status v0.2|
+|ID|Invariant|Status|
 |-|-|-|
 |K1|No page is simultaneously writable and executable in the kernel's address space (virtual W^X), and no executable physical page in the kernel is writable via any alias, e.g. HHDM (physical W^X, ADR-0015).|✅ checked by `audit()` and `selftest` (physical W^X since the fix after 0.2)|
 |K2|No loadable modules in ring 0. All code in ring 0 is part of the signed kernel image.|✅ (there is no module loader)|
@@ -77,8 +81,9 @@ defined in [ADR-0026](adr/0026-user-space-driver-abi.md).
   hotplug on unused ports at boot, and uses AMD SME where available. These measures leave the DMA part of I7 unenforced on
   hardware without effective IOMMU isolation.
 
-I7 driver isolation is not yet implemented. Boot and `security` are to
-report the active tier and its reason, such as `Basic: no IOMMU`. Listing DMAR or IVRS is hardware discovery. It does not
+I7 driver isolation is not yet implemented, so every machine is Basic for
+now. `security` and `hwinfo` report the tier and its reason (no IOMMU, or
+an IOMMU that Toren does not enforce yet). Listing DMAR or IVRS is hardware discovery. It does not
 demonstrate active isolation or qualify a system for Full. Tier selection
 does not block installation.
 

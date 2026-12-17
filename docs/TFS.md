@@ -3,12 +3,14 @@
 TFS was called DFS ("Disruption File System") before the project was renamed to Toren OS. Review
 findings DFS-001–012 keep their IDs; decided ADRs written before the rename (e.g. ADR-0010) still say DFS.
 
-Status: design, building has started. The disk format v0 (draft) is specified byte for byte in
-[TFS\_FORMAT.md](TFS_FORMAT.md) and coded in `tfs/` (label, superblock, block pointer). Block devices and simulated power losses
-exist for the tests (TESTING.md). The rest of the
-document is target state. **TFS is developed as a separate library** (own crate, `no\_std` + `alloc`, with a
-`std` mode) that is tested on Linux long before it is integrated into Toren OS (v0.8 in
-[ROADMAP.md](ROADMAP.md)). Then millions of operations, corrupted blocks, full disks and
+Status: the library in `tfs/` implements the format specified byte for byte in
+[TFS\_FORMAT.md](TFS_FORMAT.md) (draft, not frozen): CoW transactions, files and directories, volumes,
+snapshots, quotas, BLAKE3 checksums, block encryption and key slots, tested with simulated power losses
+(TESTING.md). Parts of this document are still target state (see "Build order" and "Open questions").
+**TFS is developed as a separate library** (own crate, `no\_std` + `alloc`, with a `std` mode) and is
+tested on Linux first. In Toren OS it runs in the user-mode `tfs-server` (0.5), on a RAM pool or a GPT
+partition through the storage drivers ([STORAGE\_DRIVERS.md](STORAGE_DRIVERS.md)); the running system
+does not encrypt yet (0.6, [ROADMAP.md](ROADMAP.md)). Then millions of operations, corrupted blocks, full disks and
 power losses can be simulated without simultaneously debugging the kernel itself, and TFS can become useful as its own
 open-source project. Cryptography is stated in [CRYPTO.md](CRYPTO.md).
 

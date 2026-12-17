@@ -40,7 +40,7 @@ claim that it never happens (principle 7).
 
 - **Hobby project with one developer:** no independent security audit yet. AI-generated code makes it
   cheap to write code but not to trust it. Therefore TESTING.md.
-- **Weak randomness without RDRAND:** v0.2 falls back to TSC for KASLR if RDRAND is missing. That is weak
+- **Weak randomness without RDRAND:** the kernel falls back to TSC for KASLR if RDRAND is missing. That is weak
   and is displayed by `security`.
 - **Pi 5:** no TPM, limited IOMMU, RSA-2048 in the boot chain.
 

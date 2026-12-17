@@ -1,6 +1,9 @@
 # Cryptography
 
-Status: decision and design, nothing implemented. The disk format that uses this is stated in [TFS.md](TFS.md),
+Status: decision and design. Implemented so far only in the TFS library (`tfs/`): block encryption with
+AES-256-GCM-SIV, BLAKE3 checksums, key slots with Argon2id, the master key and the 24-word recovery key
+([TFS.md](TFS.md)). The running system does not encrypt yet (0.6), and nothing of the signing, boot or
+update parts is built. The disk format that uses this is stated in [TFS.md](TFS.md),
 the boot chain in [BOOT.md](BOOT.md). The decision on algorithms has its own ADR:
 [ADR-0009](adr/0009-post-quantum-cryptography.md).
 
@@ -196,7 +199,7 @@ The system then refuses to trust anything signed solely with it.
 * **Inventory: `crypto status`** (and `--json`) lists every algorithm and key used for disk,
 boot, updates and network.
 
-## Signed crypto policy (open item, requirement for v0.9)
+## Signed crypto policy (open item, requirement for 0.8)
 
 An algorithm ID is not enough. If the verifier accepts "any listed algorithm", an
 attacker can choose the weakest one, and flexibility becomes a downgrade attack. Therefore the system shall have
@@ -218,7 +221,7 @@ the new one's), so that an attacker cannot introduce their own policy.
 3. A policy with a lower version than the most recently accepted one is rejected.
 4. The policy's hash is included in what is measured at boot, and `crypto status` displays active policy and version.
 
-Exact format and where the policy is stored are determined ahead of v0.9.
+Exact format and where the policy is stored are determined ahead of 0.8.
 
 ## Hardware roots, outside our control
 

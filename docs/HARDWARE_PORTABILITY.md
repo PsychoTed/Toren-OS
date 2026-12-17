@@ -10,7 +10,7 @@ belongs, not new steps.
 
 ## The microkernel changes where the layers reside
 
-From 0.6, drivers run in user mode ([ARCHITECTURE.md](ARCHITECTURE.md), [CAPABILITIES.md](CAPABILITIES.md)).
+Since 0.5, drivers run in user mode (xHCI, virtio-blk, AHCI; [ARCHITECTURE.md](ARCHITECTURE.md), [CAPABILITIES.md](CAPABILITIES.md), [ADR-0026](adr/0026-user-space-driver-abi.md)).
 This affects all layers below:
 
 - **The kernel** hands out resources as capabilities and maintains isolation: memory, DMA regions, interrupts and
@@ -27,12 +27,12 @@ This affects all layers below:
 | 1 | All cores are equally fast and have the same cache | `CpuInfo` with capacity 1024 and unknown topology (`None`) | See [ARCHITECTURE.md](ARCHITECTURE.md), "Cores: identity, topology and plan" | Topology after stable SMP, weighted scheduling later |
 | 2 | All RAM costs the same to reach | One buddy allocator, `frame::alloc_block(order)` | `alloc_pages(order, policy)` with policy `Any`, `Local`, `PreferredNode(id)`, `StrictNode(id)` | Interface early, multiple nodes when needed |
 | 3 | One NUMA node is one processor socket | No NUMA | Nodes come from SRAT (ACPI) or Device Tree and can be several per socket | With 2 |
-| 4 | All devices have coherent DMA | No DMA | DMA interface with direction and owner, cache maintenance in the runtime library | Before first DMA driver (0.6–0.7) |
-| 5 | Physical address = DMA address | No DMA | Three address types that must not be confused: virtual, physical, DMA address (IOVA) | Before first DMA driver |
-| 6 | All external interrupts go to CPU 0 | Keyboard and COM1 go to BSP via IOAPIC | Generic interrupt layer with allocation, affinity, masking; MSI/MSI-X | Affinity early, MSI-X with PCIe |
+| 4 | All devices have coherent DMA | x86 only: DMA buffers are granted per device assignment (ABI, [MEMORY.md](MEMORY.md) "DMA buffers"); x86 DMA is coherent, no cache maintenance yet | DMA interface with direction and owner, cache maintenance in the runtime library | Before the first non-coherent platform (aarch64) |
+| 5 | Physical address = DMA address | Without IOMMU the published device address is the physical address | Three address types that must not be confused: virtual, physical, DMA address (IOVA) | With IOMMU support |
+| 6 | All external interrupts go to CPU 0 | Keyboard and COM1 go to BSP via IOAPIC; user-mode drivers get MSI or MSI-X (`pci_irq_bind`) delivered as notifications | Generic interrupt layer with allocation, affinity, masking | Affinity early |
 | 7 | All cores must have periodic timer interrupts | LAPIC timer 100 Hz on each core, BSP counts time | Separation ClockSource / ClockEvent / scheduler; tickless later | Separation relatively early, tickless later |
-| 8 | TSC is synchronous between cores because it is invariant | TSC is used only for random seed | Clock source is checked per core before being trusted | With 7 |
-| 9 | All hardware information comes from ACPI | ACPI (MADT, DMAR/IVRS) is read directly in `acpi.rs` | Normalized hardware description from ACPI, Device Tree and CPUID | Step by step, at latest with aarch64 (0.11) |
+| 8 | TSC is synchronous between cores because it is invariant | TSC is used for the random seed and, calibrated against PIT, for `monotonic_ns` (timeouts); invariance is not checked yet | Clock source is checked per core before being trusted | With 7 |
+| 9 | All hardware information comes from ACPI | ACPI (MADT, DMAR/IVRS) is read directly in `acpi.rs` | Normalized hardware description from ACPI, Device Tree and CPUID | Step by step, at latest with aarch64 (0.10) |
 | 10 | x86_64 means UEFI | BIOS and UEFI are both tested (Limine) | Nothing in the kernel may require UEFI services | Applies already |
 | 11 | All processors have x86's memory model | Principle in [ARCHITECTURE.md](ARCHITECTURE.md), "The memory model" | Synchronization according to Rust's memory model | Applies already |
 | 12 | The scheduler knows how a core sleeps or changes frequency | `sti; hlt` in idle | Separate mechanism for sleep state and frequency; highest frequency is not always highest performance | Considerably later |
@@ -82,9 +82,10 @@ The driver never needs to know which cache instructions the processor has.
 ## IOMMU
 
 IOMMU (Intel VT-d, AMD-Vi, ARM SMMU) is what prevents a device from bypassing W^X, guard pages
-and memory ownership. Without it, a PCIe device can read and write all memory. It is built in 0.6 (QEMU
-`intel-iommu`), but the DMA interface shall be able to use it from the start, and without IOMMU it shall be visible in
-`security` (see [MEMORY.md](MEMORY.md)).
+and memory ownership. Without it, a PCIe device can read and write all memory. It is not built yet (planned,
+QEMU `intel-iommu`; [ROADMAP.md](ROADMAP.md), "Moved, not yet done"), but the DMA interface shall be able to
+use it from the start. Until then every machine runs in the Basic tier, and `security` and `hwinfo` say so
+(see [SECURITY\_MODEL.md](SECURITY_MODEL.md), "Hardware security tiers").
 
 ### When a driver crashes
 
