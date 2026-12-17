@@ -367,19 +367,41 @@ fn run_with(command: &str, grant: Grant<'static>) -> Result<ExitStatus, Error> {
     client.wait(CLIENT_WAIT_MS).ok_or(Error::TimedOut)
 }
 
-/// `install [model]`: run `installer` with the typed text. It gets the
-/// install-mode driver's endpoint only in the install boot; otherwise it says
-/// how to get there and writes nothing.
+/// Characters of the install confirmation code: no 0/O or 1/I.
+const CODE_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// This boot's install confirmation code, made on first use.
+static INSTALL_CODE: Mutex<Option<[u8; 4]>> = Mutex::new(None);
+
+/// The four-character code `install` shows and `install <code>` must repeat.
+/// It is random and fixed for the boot, so it must be read off the screen:
+/// a command typed from memory or copied from an earlier install is refused.
+/// It guards against a reflexive install, not an attacker (who could type
+/// anything at this console anyway), so a weak entropy source is acceptable.
+pub fn install_code() -> [u8; 4] {
+    *INSTALL_CODE.lock().get_or_insert_with(|| {
+        let mut random = [0u8; 4];
+        let _ = crate::entropy::fill(&mut random);
+        random.map(|b| CODE_ALPHABET[usize::from(b) % CODE_ALPHABET.len()])
+    })
+}
+
+/// `install [code]`: run `installer` with this boot's code and the typed text
+/// (`<code> <typed>`). It gets the install-mode driver's endpoint only in the
+/// install boot; otherwise it says how to get there and writes nothing.
 pub fn install(typed: &str) -> Result<ExitStatus, Error> {
     let installer = module(INSTALLER)?;
     start()?;
+    let code = install_code();
+    let code = core::str::from_utf8(&code).unwrap_or("");
+    let args = alloc::format!("{code} {typed}");
     let block = INSTALL_DISK.lock().clone();
     let process = match block {
         Some(block) => {
             let grant = Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(installer, typed, &[grant])
+            crate::programs::start_module(installer, &args, &[grant])
         }
-        None => crate::programs::start_module(installer, typed, &[]),
+        None => crate::programs::start_module(installer, &args, &[]),
     }
     .map_err(Error::Start)?;
     process.wait(INSTALL_WAIT_MS).ok_or(Error::TimedOut)

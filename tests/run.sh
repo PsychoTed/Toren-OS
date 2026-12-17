@@ -322,8 +322,8 @@ run_case() {
     if [[ "$name" = install-* ]]; then
         # The installer (docs/INSTALLER.md). `install-virtio`: a blank 2 GiB
         # virtio disk. The others: a SATA disk laid out like a Windows install
-        # filling it; `install-ahci` erases it after the typed model,
-        # `install-cancel` types the wrong model and `install-refused` runs
+        # filling it; `install-ahci` erases it after the typed code,
+        # `install-cancel` types a wrong code and `install-refused` runs
         # `install` in a normal boot: neither may change one byte.
         local inst_disk="$OUT/$name-disk.raw"
         rm -f "$inst_disk"
@@ -648,7 +648,7 @@ sys.exit(0 if ok else 1)
         fi
     fi
     if [[ "$name" = install-cancel && "$verdict" = OK ]]; then
-        if ! grep -aqF 'is not this disk'"'"'s model ("QEMU HARDDISK"): nothing was written' "$OUT/$name.log" ||
+        if ! grep -aqF 'is not the code that `install` shows: nothing was written' "$OUT/$name.log" ||
             ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
             verdict="FAIL (a wrong confirmation changed the disk)"
         fi

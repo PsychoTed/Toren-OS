@@ -31,8 +31,8 @@ DMA and MSI/MSI-X capabilities; `xhci-driver` (USB keyboard and mouse, boot and 
 * **TFS on disk**: `tfs-server` mounts TFS from a GPT partition on a virtio-blk or AHCI disk
 (block IPC, [STORAGE\_DRIVERS.md](docs/STORAGE_DRIVERS.md)), or from RAM when there is no Toren disk.
 Disks without Toren TFS are only read, never formatted. Not encrypted yet (0.6)
-* **Installer, first step**: the boot entry "Install Toren OS" can install to a whole disk after the
-disk's model is typed ([INSTALLER.md](docs/INSTALLER.md)). The install is unencrypted, a test install
+* **Installer, first step**: the boot entry "Install Toren OS" can install to a whole disk after a
+four-character code shown with the disk is typed ([INSTALLER.md](docs/INSTALLER.md)). The install is unencrypted, a test install
 * **Graphical desktop** ("Toren OS (GUI)"): compositor and toolkit in user mode, wallpaper, panel with
 clock, Apps menu (launcher), terminal window, windows that can be moved, resized, minimized and
 closed, Alt+Tab, a secure attention key (Ctrl+Alt+Del / Super+Esc) with a trusted view, and power off
