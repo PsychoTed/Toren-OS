@@ -236,6 +236,12 @@ mod target {
         interrupts: u64,
         /// The last request completed before its interrupt was seen.
         owed: bool,
+        /// How long to wait for an owed interrupt before the next request:
+        /// `LATE_IRQ_NS` in the selftest, which counts every interrupt, 0
+        /// otherwise. The driver finds completions from the device's own
+        /// state, so serving never needs to wait; a late bit there only
+        /// causes one extra recheck in the next wait.
+        late_irq_ns: u64,
         dma: u64,
         capacity: u64,
         features: u64,
@@ -394,11 +400,11 @@ mod target {
             }
             descriptor(STATUS, 1, DESC_WRITE);
             // The previous request's interrupt, if it trails its completion.
-            // Wait for it before notifying: one notification bit cannot tell
-            // two interrupts apart, so a late one landing during this
-            // request's wait would be counted as this request's (DOS-182).
+            // The selftest waits for it before notifying: one notification bit
+            // cannot tell two interrupts apart, so a late one landing during
+            // this request's wait would be counted as this request's (DOS-182).
             self.collect_owed(Deadline::At(
-                clock_get().map_err(|_| "clock")? + LATE_IRQ_NS,
+                clock_get().map_err(|_| "clock")? + self.late_irq_ns,
             ));
             let slot = u64::from(self.avail % QUEUE_SIZE);
             dma_write::<u16>(AVAIL + 4 + 2 * slot, 0);
@@ -564,6 +570,11 @@ mod target {
             requests: 0,
             interrupts: 0,
             owed: false,
+            late_irq_ns: if mode == Mode::Selftest {
+                LATE_IRQ_NS
+            } else {
+                0
+            },
             dma: 0,
             capacity: 0,
             features: 0,

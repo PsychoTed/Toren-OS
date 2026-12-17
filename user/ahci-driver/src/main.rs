@@ -139,6 +139,12 @@ mod target {
         interrupts: u64,
         /// The last command completed before its interrupt was seen.
         owed: bool,
+        /// How long to wait for an owed interrupt before the next command:
+        /// `LATE_IRQ_NS` in the selftest, which counts every interrupt, 0
+        /// otherwise. The driver finds completions from the device's own
+        /// state, so serving never needs to wait; a late bit there only
+        /// causes one extra recheck in the next wait.
+        late_irq_ns: u64,
         dma: u64,
         id: Identity,
     }
@@ -192,10 +198,10 @@ mod target {
                 dma_write::<u32>(l::PRDT + 12, l::prd_count(bytes).ok_or("transfer size")?);
             }
             // The previous command's interrupt, if it trails its completion.
-            // Wait for it before issuing: one notification bit cannot tell
-            // two interrupts apart, so a late one landing during this
-            // command's wait would be counted as this command's (DOS-182).
-            self.collect_owed(Deadline::At(now()? + LATE_IRQ_NS));
+            // The selftest waits for it before issuing: one notification bit
+            // cannot tell two interrupts apart, so a late one landing during
+            // this command's wait would be counted as this command's (DOS-182).
+            self.collect_owed(Deadline::At(now()? + self.late_irq_ns));
             self.clear_status();
             // Command structures before the issue register.
             fence(Ordering::SeqCst);
@@ -712,6 +718,11 @@ mod target {
             requests: 0,
             interrupts: 0,
             owed: false,
+            late_irq_ns: if mode == Mode::Selftest {
+                LATE_IRQ_NS
+            } else {
+                0
+            },
             dma,
             id: identity,
         };
