@@ -18,6 +18,17 @@ const ROW_HEIGHT: u32 = 24;
 const PANEL_GAP: u32 = 4;
 pub const APPS: [(&str, u32); 1] = [("Terminal", 0)];
 
+/// The window slot that receives keyboard input. While a keyboard launch is
+/// pending, the launched terminal (slot 0) receives keys typed after the
+/// launch, so the first key is not lost before its first frame takes focus.
+pub fn key_target(
+    focus: Option<usize>,
+    launch_pending: bool,
+    terminal_connected: bool,
+) -> Option<usize> {
+    focus.or((launch_pending && terminal_connected).then_some(0))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Button,
@@ -226,6 +237,16 @@ mod tests {
             height: panel_y + ROW_HEIGHT,
             panel_y,
         }
+    }
+
+    #[test]
+    fn keys_after_a_keyboard_launch_reach_the_launched_terminal() {
+        assert_eq!(key_target(None, true, true), Some(0));
+        // No terminal connected yet, or no launch pending: nothing to type into.
+        assert_eq!(key_target(None, true, false), None);
+        assert_eq!(key_target(None, false, true), None);
+        // A focused window always wins.
+        assert_eq!(key_target(Some(3), true, true), Some(3));
     }
 
     #[test]
