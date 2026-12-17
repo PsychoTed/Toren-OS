@@ -18,12 +18,92 @@ pub enum Key {
     Theme = 1,
     LayoutLocked = 2,
     RepeatDelay = 3,
+    ClockPosition = 4,
+    AppsButtonPosition = 5,
+    ClockLook = 6,
+}
+
+/// A movable desktop component (ADR-0028 section 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Component {
+    Clock,
+    AppsButton,
+}
+
+/// Fractions of the output are stored in ten-thousandths.
+pub const FRACTION: u16 = 10_000;
+
+/// Where a component sits on one output. `Free` stores the component's
+/// centre as a fraction of the output, so a layout survives a mode change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Docked,
+    Free { x: u16, y: u16 },
+}
+
+impl Placement {
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Docked => true,
+            Self::Free { x, y } => x <= FRACTION && y <= FRACTION,
+        }
+    }
+
+    fn raw(self) -> u32 {
+        match self {
+            Self::Docked => 0,
+            Self::Free { x, y } => (u32::from(y + 1) << 16) | u32::from(x),
+        }
+    }
+
+    fn from_raw(raw: u32) -> Option<Self> {
+        if raw == 0 {
+            return Some(Self::Docked);
+        }
+        let x = raw as u16;
+        let y = ((raw >> 16) as u16).checked_sub(1)?;
+        Some(Self::Free { x, y }).filter(|placement| placement.valid())
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        if text == "docked" {
+            return Some(Self::Docked);
+        }
+        let (x, y) = text.split_once(',')?;
+        Some(Self::Free {
+            x: fraction(x)?,
+            y: fraction(y)?,
+        })
+    }
+}
+
+/// Parse `0.dddd` or `1.0000` exactly: four decimals, no sign or spaces.
+fn fraction(text: &str) -> Option<u16> {
+    let (whole, part) = text.split_once('.')?;
+    if part.len() != 4 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let part: u16 = part.parse().ok()?;
+    match whole {
+        "0" => Some(part),
+        "1" if part == 0 => Some(FRACTION),
+        _ => None,
+    }
+}
+
+/// Per-component appearance. Only the clock has a look so far; the Apps
+/// button keeps its raised button so it always stays recognisable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Panel,
+    Transparent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     System,
     User,
+    Desktop,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,14 +125,19 @@ pub enum Value {
     Theme(Theme),
     LayoutLocked(bool),
     RepeatDelay(u16),
+    Position(Component, Placement),
+    ClockLook(Look),
 }
 
 impl Key {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
         Self::RepeatDelay,
+        Self::ClockPosition,
+        Self::AppsButtonPosition,
+        Self::ClockLook,
     ];
 
     pub fn name(self) -> &'static str {
@@ -61,7 +146,17 @@ impl Key {
             Self::Theme => "theme.selected",
             Self::LayoutLocked => "desktop.layout_locked",
             Self::RepeatDelay => "input.repeat_delay_ms",
+            // Layouts are keyed by output ID. The boot framebuffer is the
+            // only output the display ABI reports, and it is `primary`.
+            Self::ClockPosition => "desktop.primary.clock.position",
+            Self::AppsButtonPosition => "desktop.primary.apps_button.position",
+            Self::ClockLook => "desktop.clock.look",
         }
+    }
+
+    /// Values stored as quoted strings in the settings files.
+    pub fn quoted(self) -> bool {
+        !matches!(self, Self::LayoutLocked | Self::RepeatDelay)
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
@@ -69,19 +164,25 @@ impl Key {
     }
 
     pub fn scope(self) -> Scope {
-        if self == Self::Language {
-            Scope::System
-        } else {
-            Scope::User
+        match self {
+            Self::Language => Scope::System,
+            Self::LayoutLocked
+            | Self::ClockPosition
+            | Self::AppsButtonPosition
+            | Self::ClockLook => Scope::Desktop,
+            _ => Scope::User,
         }
     }
 
-    pub fn default_value(self) -> Value {
+    pub const fn default_value(self) -> Value {
         match self {
             Self::Language => Value::Language(Language::English),
             Self::Theme => Value::Theme(Theme::Night),
             Self::LayoutLocked => Value::LayoutLocked(false),
             Self::RepeatDelay => Value::RepeatDelay(400),
+            Self::ClockPosition => Value::Position(Component::Clock, Placement::Docked),
+            Self::AppsButtonPosition => Value::Position(Component::AppsButton, Placement::Docked),
+            Self::ClockLook => Value::ClockLook(Look::Panel),
         }
     }
 
@@ -97,6 +198,14 @@ impl Key {
             (Self::Theme, 1) => Value::Theme(Theme::Day),
             (Self::Theme, 2) => Value::Theme(Theme::HighContrast),
             (Self::LayoutLocked, 0 | 1) => Value::LayoutLocked(raw == 1),
+            (Self::ClockPosition, _) => {
+                Value::Position(Component::Clock, Placement::from_raw(raw)?)
+            }
+            (Self::AppsButtonPosition, _) => {
+                Value::Position(Component::AppsButton, Placement::from_raw(raw)?)
+            }
+            (Self::ClockLook, 0) => Value::ClockLook(Look::Panel),
+            (Self::ClockLook, 1) => Value::ClockLook(Look::Transparent),
             (Self::RepeatDelay, 100..=2000) => Value::RepeatDelay(raw as u16),
             _ => return None,
         })
@@ -107,6 +216,11 @@ impl Key {
             (Self::Language, "en") | (Self::Theme, "night") | (Self::LayoutLocked, "false") => 0,
             (Self::Language, "sv") | (Self::Theme, "day") | (Self::LayoutLocked, "true") => 1,
             (Self::Theme, "high-contrast") => 2,
+            (Self::ClockPosition | Self::AppsButtonPosition, position) => {
+                Placement::parse(position)?.raw()
+            }
+            (Self::ClockLook, "panel") => 0,
+            (Self::ClockLook, "transparent") => 1,
             (Self::RepeatDelay, number) => number.parse().ok()?,
             _ => return None,
         };
@@ -121,6 +235,9 @@ impl Value {
             Self::Theme(_) => Key::Theme,
             Self::LayoutLocked(_) => Key::LayoutLocked,
             Self::RepeatDelay(_) => Key::RepeatDelay,
+            Self::Position(Component::Clock, _) => Key::ClockPosition,
+            Self::Position(Component::AppsButton, _) => Key::AppsButtonPosition,
+            Self::ClockLook(_) => Key::ClockLook,
         }
     }
 
@@ -130,6 +247,8 @@ impl Value {
             Self::Theme(theme) => theme as u32,
             Self::LayoutLocked(locked) => u32::from(locked),
             Self::RepeatDelay(ms) => u32::from(ms),
+            Self::Position(_, placement) => placement.raw(),
+            Self::ClockLook(look) => look as u32,
         }
     }
 }
@@ -144,6 +263,14 @@ impl fmt::Display for Value {
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
             Self::LayoutLocked(value) => value.fmt(text),
             Self::RepeatDelay(value) => value.fmt(text),
+            Self::Position(_, Placement::Docked) => text.write_str("docked"),
+            Self::Position(_, Placement::Free { x, y }) => {
+                let part = |value: u16| (value / FRACTION, value % FRACTION);
+                let ((xw, xp), (yw, yp)) = (part(*x), part(*y));
+                write!(text, "{xw}.{xp:04},{yw}.{yp:04}")
+            }
+            Self::ClockLook(Look::Panel) => text.write_str("panel"),
+            Self::ClockLook(Look::Transparent) => text.write_str("transparent"),
         }
     }
 }
@@ -156,6 +283,16 @@ pub enum Request {
 }
 
 impl Request {
+    /// The receiving endpoint determines the authority, never the request.
+    pub fn authorize(self, desktop: bool) -> Result<Self, Error> {
+        let allowed = match self {
+            Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
+            Self::Get(key) => !desktop || key.scope() == Scope::Desktop,
+            Self::Watch { .. } => !desktop,
+        };
+        allowed.then_some(self).ok_or(Error::InvalidArgument)
+    }
+
     fn op(self) -> u32 {
         match self {
             Self::Get(_) => 1,
@@ -192,6 +329,11 @@ impl Request {
                 4
             }
             Self::Set(value) => {
+                if let Value::Position(_, placement) = value
+                    && !placement.valid()
+                {
+                    return Err(Error::InvalidArgument);
+                }
                 buf[16..20].copy_from_slice(&(value.key() as u32).to_le_bytes());
                 buf[20..24].copy_from_slice(&value.raw().to_le_bytes());
                 8
@@ -348,6 +490,110 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_positions_have_distinct_docked_and_floating_encodings() {
+        let mut bytes = [0; BUFFER];
+        for component in [Component::Clock, Component::AppsButton] {
+            for placement in [
+                Placement::Docked,
+                Placement::Free { x: 0, y: 0 },
+                Placement::Free {
+                    x: FRACTION,
+                    y: FRACTION,
+                },
+            ] {
+                let request = Request::Set(Value::Position(component, placement));
+                let len = request.write(&mut bytes).unwrap();
+                assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+                assert!(request.authorize(false).is_err());
+                assert_eq!(request.authorize(true), Ok(request));
+            }
+            for outside in [
+                Placement::Free {
+                    x: FRACTION + 1,
+                    y: 0,
+                },
+                Placement::Free {
+                    x: 0,
+                    y: FRACTION + 1,
+                },
+                Placement::Free {
+                    x: u16::MAX,
+                    y: u16::MAX - 1,
+                },
+            ] {
+                let request = Request::Set(Value::Position(component, outside));
+                assert!(request.write(&mut bytes).is_err());
+            }
+        }
+        // A forged raw value past the output is rejected on decode.
+        assert!(Key::ClockPosition.value((2 << 16) | 10_001).is_none());
+        assert!(Key::ClockPosition.value(10_000).is_none());
+    }
+
+    #[test]
+    fn positions_and_looks_round_trip_as_text() {
+        for (key, text) in [
+            (Key::ClockPosition, "docked"),
+            (Key::ClockPosition, "0.0200,0.9600"),
+            (Key::AppsButtonPosition, "1.0000,0.0000"),
+            (Key::AppsButtonPosition, "0.0007,0.5000"),
+            (Key::ClockLook, "panel"),
+            (Key::ClockLook, "transparent"),
+        ] {
+            let value = key.parse(text).unwrap();
+            assert_eq!(value.key(), key);
+            let mut out = [0u8; 32];
+            let mut cursor = Cursor(&mut out, 0);
+            fmt::write(&mut cursor, format_args!("{value}")).unwrap();
+            let len = cursor.1;
+            assert_eq!(&out[..len], text.as_bytes());
+        }
+        for bad in [
+            "0.02,0.96",
+            "1.0001,0.5000",
+            "2.0000,0.0000",
+            "-0.0100,0.5000",
+            "0.0200, 0.9600",
+            "0.0200",
+            "+0.020,0.9600",
+            "4096,8",
+        ] {
+            assert!(Key::ClockPosition.parse(bad).is_none(), "{bad}");
+        }
+        assert!(Key::ClockLook.parse("docked").is_none());
+    }
+
+    struct Cursor<'a>(&'a mut [u8], usize);
+
+    impl fmt::Write for Cursor<'_> {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            let end = self.1 + text.len();
+            self.0
+                .get_mut(self.1..end)
+                .ok_or(fmt::Error)?
+                .copy_from_slice(text.as_bytes());
+            self.1 = end;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn desktop_writes_require_the_scoped_endpoint() {
+        let desktop = Request::Set(Value::LayoutLocked(true));
+        let general = Request::Set(Value::Theme(Theme::Day));
+        assert!(desktop.authorize(false).is_err());
+        assert_eq!(desktop.authorize(true), Ok(desktop));
+        assert!(general.authorize(true).is_err());
+        assert_eq!(general.authorize(false), Ok(general));
+        assert!(Request::Get(Key::Theme).authorize(true).is_err());
+        assert!(
+            Request::Watch { after: 0, until: 1 }
+                .authorize(true)
+                .is_err()
+        );
+    }
 
     #[test]
     fn watch_carries_revision_and_absolute_deadline() {

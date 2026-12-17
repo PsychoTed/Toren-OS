@@ -184,8 +184,31 @@ entries are preserved when the service updates a known entry.
 | --- | --- | --- | --- |
 | `locale.language` | System | `en` | `en`, `sv` |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |
-| `desktop.layout_locked` | User | `false` | `false`, `true` |
+| `desktop.layout_locked` | Desktop | `false` | `false`, `true` |
+| `desktop.primary.clock.position` | Desktop | `docked` | `docked` or `x,y` |
+| `desktop.primary.apps_button.position` | Desktop | `docked` | `docked` or `x,y` |
+| `desktop.clock.look` | Desktop | `panel` | `panel`, `transparent` |
 | `input.repeat_delay_ms` | User | `400` | 100–2000 |
+
+Desktop settings are stored in `/user/settings/desktop.conf`. Only the
+managed compositor can write them, through `settings-desktop`. The general
+settings endpoint can read the layout lock and watch its revisions.
+
+A floating position `x,y` is the component's centre as a fraction of the
+output, written with four decimals (`0.0200,0.9600`), so a layout survives
+a resolution change. Position keys name the output; the display ABI
+reports only the boot framebuffer, which is `primary`.
+
+In the managed session, pull the clock or the Apps button off the panel to
+float it and drop it to save its position: one write per drop. Drag it
+back onto the panel to dock it. A press on the Apps button opens the menu
+unless the pointer moves at least 4 pixels first. The menu opens above a
+floating button, or below it when there is no room above. The compositor
+restores saved positions clamped fully on screen, below the trusted margin
+and above the panel; an output too small for that docks the component, so
+the Apps button stays reachable. A transparent clock draws its text
+straight on the background. Components stay docked and read-only when the
+layout capability is absent or `desktop.layout_locked` is set.
 
 Use `settings get theme.selected` or `settings set theme.selected day`
 in the graphical terminal. These calls update settings storage. Desktop

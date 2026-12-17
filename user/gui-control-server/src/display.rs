@@ -355,6 +355,7 @@ impl Display {
     #[cfg(target_os = "none")]
     pub fn present_panel_label(
         &self,
+        x: usize,
         y: usize,
         label: &str,
         background: [u8; 3],
@@ -364,9 +365,11 @@ impl Display {
         use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 
         const HEIGHT: usize = 16;
-        let x = (self.output.width as usize)
-            .checked_sub(ROW / 4)
-            .ok_or(Error::InvalidArgument)?;
+        if x.checked_add(ROW / 4)
+            .is_none_or(|right| right > self.output.width as usize)
+        {
+            return Err(Error::InvalidArgument);
+        }
         if y.checked_add(HEIGHT)
             .is_none_or(|end| end > self.output.height as usize)
         {

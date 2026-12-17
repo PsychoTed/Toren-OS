@@ -22,10 +22,19 @@ fn next_tick(now: u64) -> u64 {
 }
 
 #[cfg(target_os = "none")]
+const CLOCK_HEIGHT: u32 = 16;
+
+#[cfg(target_os = "none")]
 mod native {
-    use super::{SECOND, clock_label, next_tick};
+    use super::{CLOCK_HEIGHT, SECOND, clock_label, next_tick};
+    use crate::components::{Component, Output, Release};
+    use crate::desktop_settings::{Layout, Writer};
     use crate::display::Display;
+    use crate::launcher::Menu;
+    use crate::placement::{Point, TASK, WIDTH};
+    use crate::rect::Rect;
     use libtoren::Error;
+    use toren_settings::{Component as Id, Look};
 
     const PANEL_HEIGHT: usize = 24;
     pub const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x1c];
@@ -39,6 +48,11 @@ mod native {
         clock_second: Option<u64>,
         retrying_clock: bool,
         label: [u8; 12],
+        width: u32,
+        clock: Component,
+        apps: Component,
+        clock_look: Look,
+        writer: Option<Writer>,
     }
 
     impl Desktop {
@@ -53,6 +67,11 @@ mod native {
                 clock_second: None,
                 retrying_clock: false,
                 label: clock_label(None),
+                width: display.output().width,
+                clock: Component::new(Point(WIDTH, CLOCK_HEIGHT), false),
+                apps: Component::new(Point(TASK - 1, PANEL_HEIGHT as u32), true),
+                clock_look: Look::Panel,
+                writer: None,
             };
             if let Some(handle) = source {
                 #[cfg(feature = "bundled-wallpaper")]
@@ -84,21 +103,126 @@ mod native {
             display.fill_band(0, self.panel_y, BACKGROUND)
         }
 
+        pub fn load_settings(&mut self, handle: Option<libtoren::Handle>) {
+            if let Some(handle) = handle {
+                let Layout {
+                    clock,
+                    apps,
+                    clock_look,
+                } = Layout::load(handle);
+                (self.clock.placement, self.apps.placement) = (clock, apps);
+                self.clock_look = clock_look;
+                // Locked or unreadable layouts are shown but never moved.
+                self.writer = Layout::writable(handle)
+                    .then(|| Writer::start(handle).ok())
+                    .flatten();
+                // Store a layout from a larger output: both components at
+                // the far corners. The next boot must clamp them on screen.
+                #[cfg(feature = "test-layout-seed")]
+                if let Some(writer) = &self.writer {
+                    use toren_settings::{FRACTION, Placement};
+                    writer.save(
+                        Id::AppsButton,
+                        Placement::Free {
+                            x: FRACTION,
+                            y: FRACTION,
+                        },
+                    );
+                    writer.save(Id::Clock, Placement::Free { x: FRACTION, y: 0 });
+                    writer.save_look(Look::Transparent);
+                }
+            }
+        }
+
+        pub fn output(&self) -> Output {
+            let panel_y = self.panel_y as u32;
+            Output {
+                width: self.width,
+                height: panel_y + PANEL_HEIGHT as u32,
+                panel_y,
+            }
+        }
+
+        fn clock_dock(&self) -> Rect {
+            let Output { width, panel_y, .. } = self.output();
+            Rect(
+                width.saturating_sub(WIDTH),
+                panel_y + 4,
+                WIDTH,
+                CLOCK_HEIGHT,
+            )
+        }
+
+        pub fn clock_rect(&self) -> Rect {
+            self.clock.rect(self.output(), self.clock_dock())
+        }
+
+        pub fn apps_rect(&self) -> Rect {
+            self.apps
+                .rect(self.output(), Menu::button_rect(self.panel_y as u32))
+        }
+
+        /// Start a move. Returns true when the press belongs to the clock;
+        /// a press on the Apps button also reaches the menu, which opens it
+        /// unless the pointer moves past the drag threshold.
+        pub fn press(&mut self, cursor: Point) -> bool {
+            if self.writer.is_none() {
+                return false;
+            }
+            if self.apps.press(cursor, self.apps_rect()) {
+                return false;
+            }
+            self.clock.press(cursor, self.clock_rect())
+        }
+
+        /// Returns true once the Apps button has started to move.
+        pub fn motion(&mut self, cursor: Point) -> bool {
+            let output = self.output();
+            let dock = self.clock_dock();
+            self.clock.motion(cursor, output, dock);
+            self.apps
+                .motion(cursor, output, Menu::button_rect(self.panel_y as u32));
+            self.apps.moving()
+        }
+
+        /// End a move. Returns true when the release ended one, so it must
+        /// not reach the menu or the windows.
+        pub fn release(&mut self) -> bool {
+            let mut consumed = false;
+            for (id, component) in [
+                (Id::Clock, &mut self.clock),
+                (Id::AppsButton, &mut self.apps),
+            ] {
+                match component.release() {
+                    Release::Moved(placement) => {
+                        if let Some(writer) = &self.writer {
+                            writer.save(id, placement);
+                        }
+                        consumed = true;
+                    }
+                    Release::Unchanged => consumed = true,
+                    Release::Click | Release::Ignored => {}
+                }
+            }
+            consumed
+        }
+
         pub fn paint_clock(
             &self,
             display: &Display,
             scratch: &mut [u8; crate::pixels::BYTES],
         ) -> Result<(), Error> {
             let text = core::str::from_utf8(&self.label).map_err(|_| Error::InvalidArgument)?;
-            display.present_panel_label(self.panel_y + 4, text, PANEL, TEXT, scratch)
+            let Rect(x, y, width, _) = self.clock_rect();
+            if self.clock_look == Look::Transparent {
+                // Composed over the background like window titles; the
+                // caller repaints the clock's rect underneath first.
+                return display.desktop_text(x, y, width, text);
+            }
+            display.present_panel_label(x as usize, y as usize, text, PANEL, TEXT, scratch)
         }
 
-        pub fn refresh_clock(
-            &mut self,
-            display: &Display,
-            now: u64,
-            scratch: &mut [u8; crate::pixels::BYTES],
-        ) -> Result<u64, Error> {
+        pub fn refresh_clock(&mut self, now: u64) -> (u64, bool) {
             let second = now / SECOND;
             if self.clock_second != Some(second) {
                 let time = libtoren::wall_clock_get();
@@ -106,14 +230,14 @@ mod native {
                     // A periodic wake can align with the RTC update window.
                     // Retry once outside it without flashing the placeholder.
                     self.retrying_clock = true;
-                    return Ok(now.saturating_add(5_000_000).min(u64::MAX - 1));
+                    return (now.saturating_add(5_000_000).min(u64::MAX - 1), false);
                 }
                 self.retrying_clock = false;
                 self.label = clock_label(time.ok());
-                self.paint_clock(display, scratch)?;
                 self.clock_second = Some(second);
+                return (next_tick(now), true);
             }
-            Ok(next_tick(now))
+            (next_tick(now), false)
         }
     }
 }

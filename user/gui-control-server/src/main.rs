@@ -14,11 +14,15 @@ mod display;
 
 #[cfg(any(target_os = "none", test))]
 mod desktop;
+#[cfg(target_os = "none")]
+mod desktop_settings;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod wallpaper;
 #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
 mod wallpaper_cache;
 
+#[cfg(any(target_os = "none", test))]
+mod components;
 #[cfg(any(target_os = "none", test))]
 mod placement;
 
@@ -161,6 +165,10 @@ mod target {
             }
             let _ = debug_write("gui-control-server: out-of-range window rejected\n");
         }
+        #[cfg(feature = "test-settings-desktop")]
+        if launcher.is_some() {
+            verify_desktop_settings_grants(&start)?;
+        }
         let managed = if start.args() == "--managed" {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
             display.prepare_composition()?;
@@ -183,12 +191,12 @@ mod target {
             if launcher.is_some() {
                 layout.enable_resize(Point(TERMINAL_WIDTH, TERMINAL_HEIGHT));
             }
+            let mut desktop =
+                super::desktop::Desktop::new(display, start.capability("wallpaper-pixels"))?;
+            desktop.load_settings(start.capability("settings-desktop"));
             Some(Managed {
                 layout,
-                desktop: super::desktop::Desktop::new(
-                    display,
-                    start.capability("wallpaper-pixels"),
-                )?,
+                desktop,
                 titles: [None; 8],
                 pending_titles: [None; 8],
                 title_after: [0; 8],
@@ -234,7 +242,11 @@ mod target {
             let deadline = if trusted.get() {
                 Deadline::Never
             } else {
-                Deadline::At(desktop.refresh_clock(&display, clock_get()?, scratch)?)
+                let (deadline, changed) = desktop.refresh_clock(clock_get()?);
+                if changed {
+                    desktop.paint_clock(&display, scratch)?;
+                }
+                Deadline::At(deadline)
             };
             match ready.wait(deadline) {
                 Ok(bits) if bits & INPUT_READY != 0 => {
@@ -308,7 +320,7 @@ mod target {
         if let Some(managed) = pixels.managed.as_ref()
             && managed.menu.is_some()
         {
-            pixels.repaint_managed(Menu::button_rect(managed.layout.panel_y()))?;
+            pixels.repaint_managed(managed.desktop.apps_rect())?;
             let _ = debug_write("gui-launcher: ready\n");
         }
         // SAFETY: The one server invocation owns this registry for the
@@ -363,18 +375,13 @@ mod target {
                     pixels.apply_pending_titles()?
                 };
                 let clock_deadline = if !trusted.get()
-                    && let (Some(display), Some(managed)) =
+                    && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
                 {
-                    let deadline =
-                        managed
-                            .desktop
-                            .refresh_clock(display, clock_get()?, pixels.snapshot)?;
-                    let cursor = managed.layout.cursor();
-                    if cursor.0.saturating_add(4) > display.output().width - WIDTH
-                        && cursor.1.saturating_add(4) > managed.layout.panel_y()
-                    {
-                        Managed::draw_cursor(display, cursor, managed.layout.resize_cursor())?;
+                    let (deadline, changed) = managed.desktop.refresh_clock(clock_get()?);
+                    if changed {
+                        let rect = managed.desktop.clock_rect();
+                        pixels.repaint_managed(rect)?;
                     }
                     Some(deadline)
                 } else {
@@ -412,6 +419,7 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
+                    let old_components = pixels.managed.as_ref().map(Managed::component_rects);
                     let mut shown = pixels.visible;
                     let previous = pixels.managed.as_ref().map(|managed| {
                         (
@@ -482,6 +490,12 @@ mod target {
                             Update::PointerMove { axis, delta } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     managed.layout.motion(axis, delta);
+                                    if managed.desktop.motion(managed.layout.cursor())
+                                        && let Some(menu) = managed.menu.as_mut()
+                                    {
+                                        // A moving Apps button takes its press from the menu.
+                                        menu.dismiss();
+                                    }
                                     pointer_changed = true;
                                 }
                             }
@@ -490,16 +504,33 @@ mod target {
                                     if pressed {
                                         managed.focus_next_launch = false;
                                     }
-                                    if let Some(menu) = managed.menu.as_mut() {
+                                    if !pressed && managed.desktop.release() {
+                                        if let Some(menu) = managed.menu.as_mut() {
+                                            menu.dismiss();
+                                        }
+                                        return Ok(());
+                                    }
+                                    // An open menu takes the press first, as it closes
+                                    // on any click; nothing starts moving under it.
+                                    let menu_open =
+                                        managed.menu.as_ref().is_some_and(|menu| menu.visible);
+                                    let clock = pressed
+                                        && !menu_open
+                                        && managed.desktop.press(managed.layout.cursor());
+                                    if let Some(menu) = managed.menu.as_mut().filter(|_| !clock) {
                                         let (handled, app) = menu.pointer(
                                             managed.layout.cursor(),
-                                            managed.layout.panel_y(),
+                                            managed.desktop.apps_rect(),
+                                            managed.desktop.output(),
                                             pressed,
                                         );
                                         menu_action = menu_action.or(app);
                                         if handled {
                                             return Ok(());
                                         }
+                                    }
+                                    if clock {
+                                        return Ok(());
                                     }
                                     let old_focus = managed.layout.focus();
                                     let action = managed.layout.button(pressed);
@@ -564,13 +595,26 @@ mod target {
                         && let Some((cursor, origins, focus, order)) = previous
                     {
                         pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
+                        if let Some((old, new)) = old_components
+                            .zip(pixels.managed.as_ref().map(Managed::component_rects))
+                            && old != new
+                        {
+                            for rect in old.into_iter().chain(new) {
+                                if rect.2 != 0 && rect.3 != 0 {
+                                    pixels.repaint_managed(rect)?;
+                                }
+                            }
+                        }
                     }
                     if !trusted.get() {
                         if let Some(managed) = pixels.managed.as_ref()
                             && let Some(menu) = managed.menu.as_ref()
                             && Some((menu.visible, menu.confirm)) != menu_visible
                         {
-                            pixels.repaint_managed(menu.menu_rect(managed.layout.panel_y()))?;
+                            pixels.repaint_managed(menu.menu_rect(
+                                managed.desktop.apps_rect(),
+                                managed.desktop.output(),
+                            ))?;
                         }
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
@@ -856,6 +900,40 @@ mod target {
         }
     }
 
+    #[cfg(feature = "test-settings-desktop")]
+    fn verify_desktop_settings_grants(start: &Startup<'_>) -> Result<(), Error> {
+        use toren_settings::{Client, ClientError, Key, Status, Theme, Value};
+
+        let client = |name| {
+            start
+                .capability(name)
+                .map(|handle| Client(Endpoint(handle)))
+                .ok_or(Error::CapDenied)
+        };
+        let general = client("settings")?;
+        let desktop = client("settings-desktop")?;
+        let deadline = Deadline::At(clock_get()?.saturating_add(5_000_000_000));
+        let Ok((Value::LayoutLocked(previous), before)) = general.get(Key::LayoutLocked, deadline)
+        else {
+            return Err(Error::InvalidArgument);
+        };
+        let new = Value::LayoutLocked(!previous);
+        let denied = Err(ClientError::Service(Status::Malformed));
+        if general.set(new, deadline) != denied
+            || desktop.set(Value::Theme(Theme::HighContrast), deadline) != denied
+        {
+            return Err(Error::CapDenied);
+        }
+        let after = desktop
+            .set(new, deadline)
+            .map_err(|_| Error::InvalidArgument)?;
+        if after <= before || general.get(Key::LayoutLocked, deadline) != Ok((new, after)) {
+            return Err(Error::InvalidArgument);
+        }
+        debug_write("gui-settings: endpoint isolation verified\n")?;
+        Ok(())
+    }
+
     fn drain_input(
         input: Handle,
         keyboard: &mut Keyboard,
@@ -1031,6 +1109,20 @@ mod target {
     }
 
     impl Managed {
+        /// Desktop component rects whose move needs a repaint, including
+        /// the Apps menu, which follows its button.
+        fn component_rects(&self) -> [Rect; 3] {
+            let apps = self.desktop.apps_rect();
+            let menu = self
+                .menu
+                .as_ref()
+                .filter(|menu| menu.visible)
+                .map_or(Rect(0, 0, 0, 0), |menu| {
+                    menu.menu_rect(apps, self.desktop.output())
+                });
+            [self.desktop.clock_rect(), apps, menu]
+        }
+
         fn draw_cursor(
             display: &Display,
             cursor: Point,
@@ -1165,18 +1257,16 @@ mod target {
                         display.desktop_text(x + 3, panel_y + 4, TASK - 6, title)?;
                     }
                 }
-                if damage
-                    .intersect(Rect(output.width - WIDTH, panel_y + 4, WIDTH, 16))
-                    .is_some()
-                {
+                if damage.intersect(managed.desktop.clock_rect()).is_some() {
                     managed.desktop.paint_clock(display, self.snapshot)?;
                 }
                 if let Some(menu) = managed.menu.as_ref() {
-                    let Rect(x, y, w, h) = Menu::button_rect(panel_y);
+                    let Rect(x, y, w, h) = managed.desktop.apps_rect();
                     display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
                     display.start_icon(x + (w - 24) / 2, y + 4, [0x30, 0x42, 0x58]);
                     if menu.visible {
-                        let Rect(x, y, w, h) = menu.menu_rect(panel_y);
+                        let Rect(x, y, w, h) =
+                            menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
                         display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
                         for (row, label) in menu.labels().iter().enumerate() {
                             display.desktop_text(x + 4, y + 4 + row as u32 * 24, w - 8, label)?;

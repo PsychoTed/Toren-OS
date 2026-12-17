@@ -11,9 +11,13 @@ bundled-wallpaper = []
 test-trace = []
 test-launcher-start-failure = ["test-trace"]
 test-budget = []
+test-settings-desktop = ["test-trace"]
+test-clock-layout = []
+test-layout-seed = ["test-clock-layout"]
 
 [dependencies]
 libtoren = { path = "../libtoren" }
+toren-settings = { path = "../toren-settings" }
 toren-gui-proto = { path = "../../gui/proto" }
 [target.'cfg(target_os = "none")'.dependencies]
 noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_16", "unicode-basic-latin"] }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::{
+    components::{Output, TRUST_MARGIN},
     placement::{Point, TASK},
     rect::Rect,
     sak::KeyEvent,
@@ -50,14 +51,30 @@ impl Menu {
         }
     }
 
+    /// The Apps button's default dock on the panel.
     pub fn button_rect(panel_y: u32) -> Rect {
         Rect(TASK, panel_y, TASK - 1, ROW_HEIGHT)
     }
 
-    pub fn menu_rect(&self, panel_y: u32) -> Rect {
-        let bottom = panel_y.saturating_sub(PANEL_GAP);
-        let height = (ROW_HEIGHT * self.labels().len() as u32).min(bottom);
-        Rect(TASK, bottom - height, WIDTH, height)
+    /// The menu opens above the button, or below a floating button that has
+    /// no room above it, and stays inside the output.
+    pub fn menu_rect(&self, button: Rect, output: Output) -> Rect {
+        let rows = ROW_HEIGHT * self.labels().len() as u32;
+        let x = button.0.min(output.width.saturating_sub(WIDTH));
+        let bottom = button.1.saturating_sub(PANEL_GAP);
+        let below = button.1.saturating_add(button.3 + PANEL_GAP);
+        if rows.saturating_add(TRUST_MARGIN) > bottom
+            && output.panel_y.saturating_sub(below) >= rows
+        {
+            return Rect(x, below, WIDTH, rows);
+        }
+        let height = rows.min(bottom);
+        Rect(x, bottom - height, WIDTH, height)
+    }
+
+    /// Forget a press that a component move consumed.
+    pub fn dismiss(&mut self) {
+        self.close();
     }
 
     pub fn labels(&self) -> &[&'static str] {
@@ -163,14 +180,16 @@ impl Menu {
     pub fn pointer(
         &mut self,
         cursor: Point,
-        panel_y: u32,
+        button: Rect,
+        output: Output,
         down: bool,
     ) -> (bool, Option<MenuAction>) {
         let point = Rect(cursor.0, cursor.1, 1, 1);
-        let target = if Self::button_rect(panel_y).intersect(point).is_some() {
+        let menu = self.menu_rect(button, output);
+        let target = if button.intersect(point).is_some() {
             Target::Button
-        } else if self.visible && self.menu_rect(panel_y).intersect(point).is_some() {
-            let top = self.menu_rect(panel_y).1;
+        } else if self.visible && menu.intersect(point).is_some() {
+            let top = menu.1;
             Target::Row(((cursor.1 - top) / ROW_HEIGHT) as usize)
         } else {
             Target::Outside
@@ -201,28 +220,91 @@ impl Menu {
 mod tests {
     use super::*;
 
+    fn output(panel_y: u32) -> Output {
+        Output {
+            width: 640,
+            height: panel_y + ROW_HEIGHT,
+            panel_y,
+        }
+    }
+
+    #[test]
+    fn a_button_press_taken_by_a_move_does_not_swallow_the_next_click() {
+        let mut menu = Menu::default();
+        let button = Menu::button_rect(200);
+        let on_button = Point(TASK + 2, 201);
+        assert_eq!(
+            menu.pointer(on_button, button, output(200), true),
+            (true, None)
+        );
+        // The Apps button moved, so its release never reaches the menu.
+        menu.dismiss();
+        assert!(!menu.visible);
+        assert_eq!(
+            menu.pointer(on_button, button, output(200), true),
+            (true, None)
+        );
+        assert_eq!(
+            menu.pointer(on_button, button, output(200), false),
+            (true, None)
+        );
+        assert!(menu.visible);
+    }
+
+    #[test]
+    fn menu_follows_a_floating_button_and_stays_on_the_output() {
+        let menu = Menu::new(true);
+        let rows = ROW_HEIGHT * 3;
+        // Room above: open above with the same gap as on the panel.
+        let button = Rect(300, 200, TASK - 1, ROW_HEIGHT);
+        assert_eq!(
+            menu.menu_rect(button, output(456)),
+            Rect(300, 200 - PANEL_GAP - rows, WIDTH, rows)
+        );
+        // Near the top: open below instead of under the trusted margin.
+        let button = Rect(300, 8, TASK - 1, ROW_HEIGHT);
+        let below = menu.menu_rect(button, output(456));
+        assert_eq!(below, Rect(300, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, rows));
+        assert!(below.intersect(button).is_none());
+        // A menu above may not reach into the trusted margin either.
+        let button = Rect(300, 80, TASK - 1, ROW_HEIGHT);
+        assert_eq!(
+            menu.menu_rect(button, output(456)).1,
+            80 + ROW_HEIGHT + PANEL_GAP
+        );
+        // At the right edge the menu shifts left instead of leaving the output.
+        let button = Rect(640 - 71, 200, 71, ROW_HEIGHT);
+        assert_eq!(menu.menu_rect(button, output(456)).0, 640 - WIDTH);
+    }
+
     #[test]
     fn double_click_on_either_power_action_cannot_confirm_it() {
         let panel = 200;
         for row in [0, 1] {
             let mut menu = Menu::new(true);
             menu.visible = true;
-            let Rect(x, y, _, _) = menu.menu_rect(panel);
+            let Rect(x, y, _, _) = menu.menu_rect(Menu::button_rect(panel), output(panel));
             let point = Point(x + 2, y + row * ROW_HEIGHT + 2);
             for down in [true, false, true, false] {
-                assert_eq!(menu.pointer(point, panel, down), (true, None));
+                assert_eq!(
+                    menu.pointer(point, Menu::button_rect(panel), output(panel), down),
+                    (true, None)
+                );
             }
         }
         let mut menu = Menu::new(true);
         menu.visible = true;
-        let Rect(x, y, _, _) = menu.menu_rect(panel);
+        let Rect(x, y, _, _) = menu.menu_rect(Menu::button_rect(panel), output(panel));
         let restart = Point(x + 2, y + ROW_HEIGHT + 2);
         let confirm = Point(x + 2, y + 2 * ROW_HEIGHT + 2);
-        menu.pointer(restart, panel, true);
-        assert_eq!(menu.pointer(restart, panel, false), (true, None));
-        menu.pointer(confirm, panel, true);
+        menu.pointer(restart, Menu::button_rect(panel), output(panel), true);
         assert_eq!(
-            menu.pointer(confirm, panel, false),
+            menu.pointer(restart, Menu::button_rect(panel), output(panel), false),
+            (true, None)
+        );
+        menu.pointer(confirm, Menu::button_rect(panel), output(panel), true);
+        assert_eq!(
+            menu.pointer(confirm, Menu::button_rect(panel), output(panel), false),
             (true, Some(MenuAction::Power(PowerAction::Restart)))
         );
     }
@@ -267,12 +349,13 @@ mod tests {
 
     #[test]
     fn menu_leaves_a_gap_before_the_apps_button() {
-        let Rect(_, top, _, height) = Menu::default().menu_rect(200);
+        let Rect(_, top, _, height) =
+            Menu::default().menu_rect(Menu::button_rect(200), output(200));
         assert_eq!(height, ROW_HEIGHT);
         assert_eq!(top + height, 196);
         assert!(
             Menu::default()
-                .menu_rect(200)
+                .menu_rect(Menu::button_rect(200), output(200))
                 .intersect(Menu::button_rect(200))
                 .is_none()
         );
@@ -280,8 +363,14 @@ mod tests {
 
     #[test]
     fn menu_rect_is_clipped_to_the_space_above_a_short_panel() {
-        assert_eq!(Menu::default().menu_rect(5), Rect(TASK, 0, WIDTH, 1));
-        assert_eq!(Menu::default().menu_rect(2), Rect(TASK, 0, WIDTH, 0));
+        assert_eq!(
+            Menu::default().menu_rect(Menu::button_rect(5), output(5)),
+            Rect(TASK, 0, WIDTH, 1)
+        );
+        assert_eq!(
+            Menu::default().menu_rect(Menu::button_rect(2), output(2)),
+            Rect(TASK, 0, WIDTH, 0)
+        );
     }
 
     #[test]
@@ -320,15 +409,30 @@ mod tests {
         let mut menu = Menu::default();
         let button = Point(TASK + 2, 201);
         let app = Point(TASK + 2, 190);
-        assert_eq!(menu.pointer(button, 200, true), (true, None));
-        assert_eq!(menu.pointer(button, 200, false), (true, None));
-        assert!(menu.visible);
-        assert_eq!(menu.pointer(app, 200, true), (true, None));
-        assert_eq!(menu.pointer(Point(0, 0), 200, false), (true, None));
-        assert!(menu.visible);
-        assert_eq!(menu.pointer(app, 200, true), (true, None));
         assert_eq!(
-            menu.pointer(app, 200, false),
+            menu.pointer(button, Menu::button_rect(200), output(200), true),
+            (true, None)
+        );
+        assert_eq!(
+            menu.pointer(button, Menu::button_rect(200), output(200), false),
+            (true, None)
+        );
+        assert!(menu.visible);
+        assert_eq!(
+            menu.pointer(app, Menu::button_rect(200), output(200), true),
+            (true, None)
+        );
+        assert_eq!(
+            menu.pointer(Point(0, 0), Menu::button_rect(200), output(200), false),
+            (true, None)
+        );
+        assert!(menu.visible);
+        assert_eq!(
+            menu.pointer(app, Menu::button_rect(200), output(200), true),
+            (true, None)
+        );
+        assert_eq!(
+            menu.pointer(app, Menu::button_rect(200), output(200), false),
             (
                 true,
                 Some(MenuAction::Launch {
