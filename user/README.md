@@ -226,7 +226,10 @@ successful change or the deadline. At most eight watches wait at once.
 0.27), `spawner` (ADR-0030), a transferable `tfs` sender, `power` and the `tfs-client` image,
 and starts it again when it ends. File commands start `tfs-client` with a copy of `tfs`. Its
 English and Swedish texts are in `shell/src/text.rs`; the line editor in `shell/src/line.rs` is
-tested on the host. Commands that still need kernel information or the launcher (`ps`, `mem`,
-`run`, `cap list`, ...) are listed as not yet available. Plan:
-steps 2-5 of moving the shell out of the kernel (system information
-syscall, launcher, test mode, removal of the kernel shell).
+tested on the host. `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`, `pools` and
+`hwinfo` read binary records through its `system-info` capability (`sys_info`, ABI 0.28) and
+make their text and `--json` in `shell/src/target/info.rs`. `run` and `pair` start boot
+programs with `process_spawn` from images its `launcher` capability hands out (`launch`, ABI
+0.29); `driver`, `display`, `session` and `keymap` ask the kernel through the same capability
+(`shell/src/target/launch.rs`). `install`, `selftest`, `stress` and `crash` are not in it yet.
+Plan: steps 4-5 of moving the shell out of the kernel (test mode, removal of the kernel shell).

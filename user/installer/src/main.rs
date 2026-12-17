@@ -4,9 +4,10 @@
 //! endpoint only when booted from the "Install Toren OS" boot entry (the driver then runs in
 //! install mode). Without that capability it explains how to get there and exits.
 //!
-//! `install` (no arguments) lists the disk and says exactly what would be erased; nothing is
-//! written. `install <model>`: the typed text must be the disk's model (case and spaces
-//! ignored), or the driver's name for a disk without one; then, in this order, each step
+//! `install` (no arguments) lists the disk, says exactly what would be erased and shows a
+//! four-character code; nothing is written. The kernel makes the code, random and fixed for the
+//! boot, and passes it first in the arguments (`<code> <typed>`). `install <code>`: the typed
+//! text must be that code (case and spaces ignored); then, in this order, each step
 //! flushed: erase the partition table, write the ESP image built into this program and read it
 //! back, format TFS in the Toren partition and mount it again, write the new GPT, and read the
 //! table back. A crash before the last step leaves a disk without a partition table, never a
@@ -59,8 +60,8 @@ mod service;
 #[path = "../../tfs-server/src/heap.rs"]
 mod heap;
 
-/// The typed confirmation matches `expected`: ASCII case and every space ignored. An empty
-/// `expected` never matches.
+/// The typed confirmation matches `expected` (the code): ASCII case and every space ignored.
+/// An empty `expected` never matches.
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 fn confirmed(typed: &str, expected: &str) -> bool {
     fn squash(s: &str) -> impl Iterator<Item = char> + '_ {
@@ -77,6 +78,10 @@ mod tests {
 
     #[test]
     fn confirmation_ignores_case_and_spaces_only() {
+        assert!(confirmed("k7pq", "K7PQ"));
+        assert!(confirmed(" k 7 P q ", "K7PQ"));
+        assert!(!confirmed("K7P", "K7PQ"));
+        assert!(!confirmed("K7PQK7PQ", "K7PQ"));
         assert!(confirmed("qemu harddisk", "QEMU HARDDISK"));
         assert!(confirmed(
             "  SanDisk SD8SBAT128G1002 ",
@@ -146,6 +151,7 @@ mod target {
             );
             return 2;
         };
+        // `<code> <typed>`, from the kernel's `install` command.
         let typed = start.args().trim().as_bytes();
         if typed.len() > 128 {
             let _ = debug_write("installer: the typed text is too long\n");
@@ -193,9 +199,10 @@ mod target {
     extern "C" fn work_main(arg: u64) -> ! {
         // SAFETY: written before this thread was created, never again.
         let (bytes, len) = unsafe { &*TYPED.0.get() };
-        let typed = core::str::from_utf8(&bytes[..*len]).unwrap_or("");
+        let args = core::str::from_utf8(&bytes[..*len]).unwrap_or("");
+        let (expected, typed) = args.split_once(' ').unwrap_or((args, ""));
         let code = match Handle::from_raw(arg as u32) {
-            Ok(block) => install(block, typed),
+            Ok(block) => install(block, expected, typed.trim()),
             Err(_) => 1,
         };
         exit(code)
@@ -216,8 +223,8 @@ mod target {
         fn bytes(&self) -> u64 {
             self.sectors.saturating_mul(self.sector_size)
         }
-        /// What the user types to confirm: the model, or the driver's name without one.
-        fn confirmation(&self) -> &str {
+        /// What the disk is called on screen: the model, or the driver's name without one.
+        fn name(&self) -> &str {
             if self.model.is_empty() {
                 &self.driver
             } else {
@@ -337,7 +344,7 @@ mod target {
         );
     }
 
-    fn install(block: Handle, typed: &str) -> u32 {
+    fn install(block: Handle, expected: &str, typed: &str) -> u32 {
         let disk = match describe(block, typed.is_empty()) {
             Ok(disk) => disk,
             Err(code) => {
@@ -367,16 +374,16 @@ mod target {
             size((layout.toren.1 + 1 - layout.toren.0) * disk.sector_size);
             say!("\n");
             warnings();
+            say!("To erase {} (", disk.name());
+            size(disk.bytes());
             say!(
-                "To erase this disk and install Toren OS, type the disk's model:\n    install {}\n",
-                disk.confirmation()
+                ") and install Toren OS, type this code (valid until restart):\n    install {expected}\n"
             );
             return 0;
         }
-        if !crate::confirmed(typed, disk.confirmation()) {
+        if !crate::confirmed(typed, expected) {
             say!(
-                "installer: \"{typed}\" is not this disk's model (\"{}\"): nothing was written\n",
-                disk.confirmation()
+                "installer: \"{typed}\" is not the code that `install` shows: nothing was written\n"
             );
             return 2;
         }
@@ -394,10 +401,7 @@ mod target {
             }
         };
         warnings();
-        say!(
-            "installer: installing Toren OS on {} ...\n",
-            disk.confirmation()
-        );
+        say!("installer: installing Toren OS on {} ...\n", disk.name());
         match write_all(block, &disk, &image) {
             Ok(()) => {
                 say!(

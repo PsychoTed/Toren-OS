@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 27;
+pub const ABI_MINOR: u64 = 29;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -74,6 +74,10 @@ pub const SYS_PROCESS_CTL: u64 = 38;
 pub const SYS_CONSOLE_READ: u64 = 39;
 pub const SYS_CONSOLE_BIND: u64 = 40;
 pub const SYS_CONSOLE_WRITE: u64 = 41;
+/// Read-only system information (ABI 0.28, `crate::sysinfo`).
+pub const SYS_INFO: u64 = 42;
+/// The starts that stay in the kernel (ABI 0.29, `crate::launcher`).
+pub const SYS_LAUNCH: u64 = 43;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -155,6 +159,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CONSOLE_READ => crate::terminal::sys_read(args[0], args[1], args[2]),
         SYS_CONSOLE_BIND => crate::terminal::sys_bind(args[0], args[1], args[2]),
         SYS_CONSOLE_WRITE => crate::terminal::sys_write(args[0], args[1], args[2]),
+        SYS_INFO => crate::sysinfo::sys_call(args),
+        SYS_LAUNCH => crate::launcher::sys_call(args),
         _ => (NOT_SUPPORTED, 0),
     }
 }

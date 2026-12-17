@@ -42,6 +42,8 @@ const SPAWN_FLAGS: u32 = KILL_ON_CLOSE;
 pub const OP_STATUS: u64 = 1;
 pub const OP_KILL: u64 = 2;
 pub const OP_BIND: u64 = 3;
+/// The child's process id (ABI 0.29), as `ps` and `cap list` show it.
+pub const OP_ID: u64 = 4;
 /// The name every spawned process gets. Never chosen by the caller: kernel
 /// code still recognizes some programs by name (the session launcher's
 /// terminal), and a caller must not be able to pose as one.
@@ -389,7 +391,7 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
     let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
     let Ok(h) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
     let need = match op {
-        OP_STATUS | OP_BIND => rights::READ,
+        OP_STATUS | OP_BIND | OP_ID => rights::READ,
         OP_KILL => rights::WRITE,
         _ => return (INVALID_ARGUMENT, 0),
     };
@@ -403,6 +405,7 @@ pub fn sys_ctl(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
     };
     match op {
         OP_STATUS => (OK, ph.record.status()),
+        OP_ID => (OK, ph.id),
         OP_KILL => {
             if let Some(c) = ph.process.upgrade() {
                 c.kill();

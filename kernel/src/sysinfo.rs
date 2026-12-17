@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `sys_info` (syscall 42, ABI 0.28): read-only system information for user
+//! space, gated by a `system-info` capability (kind 11).
+//!
+//! The kernel answers with fixed little-endian binary records (docs/ABI.md,
+//! "System information"), never with text or JSON: user space (the shell)
+//! turns them into words in the user's language and into `--json`. Each
+//! answer is a sequence of records:
+//!
+//! ```text
+//! u16 tag, u16 size (whole record, header included, a multiple of 8),
+//! u32 0, then size - 8 bytes of payload
+//! ```
+//!
+//! A reader skips tags it does not know and reads only the fields it knows
+//! from a record (later ABI versions may make records longer, never shorter).
+//! Strings are fixed-width UTF-8, padded with zero bytes.
+//!
+//! The answer is built in a kernel buffer of at most [`MAX`] bytes before
+//! one copy to the caller, so no lock is held while user memory is written.
+//! Only whole records are copied; the value returned is the size the full
+//! answer needs, so a caller whose buffer was too small sees it and can ask
+//! again with a larger one.
+
+use crate::cap::{Object, Table, rights};
+use crate::mm::tryarc::TryArc;
+use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, OK};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// The capability's name in a program's startup block.
+pub const CAP: &str = "system-info";
+
+/// Most bytes one call returns.
+pub const MAX: usize = 64 * 1024;
+
+/// Kinds (stable numbers, docs/ABI.md).
+pub const MEMORY: u64 = 1;
+pub const CPU: u64 = 2;
+pub const IRQ: u64 = 3;
+pub const PROCESSES: u64 = 4;
+pub const CAPS: u64 = 5;
+pub const EVENTS: u64 = 6;
+pub const SECURITY: u64 = 7;
+pub const ACPI: u64 = 8;
+pub const PCI: u64 = 9;
+pub const PLATFORM: u64 = 10;
+pub const POOLS: u64 = 11;
+
+/// PCI driver states (kind PCI, `driver`).
+pub const DRIVER_NONE: u8 = 0;
+pub const DRIVER_NOT_STARTED: u8 = 1;
+pub const DRIVER_FIRMWARE_FRAMEBUFFER: u8 = 2;
+pub const DRIVER_RUNNING: u8 = 3;
+pub const DRIVER_SERVING: u8 = 4;
+pub const DRIVER_DENIED: u8 = 5;
+pub const DRIVER_START_FAILED: u8 = 6;
+pub const DRIVER_ENDED: u8 = 7;
+pub const DRIVER_NO_DISK: u8 = 8;
+pub const DRIVER_NOT_READY: u8 = 9;
+pub const DRIVER_EXITED: u8 = 10;
+pub const DRIVER_FAULTED: u8 = 11;
+pub const DRIVER_BAD_RETURN: u8 = 12;
+
+/// "Unknown" in a u32 topology field (kind CPU).
+const NONE_U32: u32 = u32::MAX;
+
+/// The object behind a `system-info` capability: it carries no state, only
+/// the right to read.
+pub struct SystemInfoCap {
+    /// For `cap list`.
+    pub id: u64,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl SystemInfoCap {
+    pub fn create() -> Option<TryArc<SystemInfoCap>> {
+        TryArc::new(SystemInfoCap { id: NEXT_ID.fetch_add(1, Ordering::Relaxed) }).ok()
+    }
+}
+
+/// Whether handle `h` in `t` is a `system-info` capability with READ: the
+/// syscall's error code otherwise.
+pub fn authorized(t: &Table, h: u32) -> Result<(), u64> {
+    match t.object(h, rights::READ) {
+        Ok(Object::SystemInfo(_)) => Ok(()),
+        Ok(_) => Err(CAP_DENIED),
+        Err(e) => Err(crate::ipc::cap_code(e)),
+    }
+}
+
+/// One record being built: the header, then the payload.
+struct Rec {
+    b: [u8; 192],
+    n: usize,
+}
+
+impl Rec {
+    fn new(tag: u16) -> Rec {
+        let mut r = Rec { b: [0; 192], n: 8 };
+        r.b[..2].copy_from_slice(&tag.to_le_bytes());
+        r
+    }
+
+    fn bytes(&mut self, v: &[u8]) -> &mut Rec {
+        // Payloads are fixed by this file and fit; a mistake truncates the
+        // record instead of overrunning it.
+        let end = (self.n + v.len()).min(self.b.len());
+        self.b[self.n..end].copy_from_slice(&v[..end - self.n]);
+        self.n = end;
+        self
+    }
+
+    fn u8(&mut self, v: u8) -> &mut Rec {
+        self.bytes(&[v])
+    }
+
+    fn u16(&mut self, v: u16) -> &mut Rec {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    fn u32(&mut self, v: u32) -> &mut Rec {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    fn u64(&mut self, v: u64) -> &mut Rec {
+        self.bytes(&v.to_le_bytes())
+    }
+
+    /// `s` in exactly `width` bytes: cut at a character boundary, padded
+    /// with zeros.
+    fn str(&mut self, s: &str, width: usize) -> &mut Rec {
+        let mut end = s.len().min(width);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.bytes(&s.as_bytes()[..end]);
+        for _ in end..width {
+            self.u8(0);
+        }
+        self
+    }
+
+    /// The finished record, its size in the header, padded to 8 bytes.
+    fn done(&mut self) -> &[u8] {
+        while !self.n.is_multiple_of(8) && self.n < self.b.len() {
+            self.b[self.n] = 0;
+            self.n += 1;
+        }
+        let size = self.n as u16;
+        self.b[2..4].copy_from_slice(&size.to_le_bytes());
+        &self.b[..self.n]
+    }
+}
+
+/// The answer: whole records up to `limit` bytes, and the size of all.
+struct Out {
+    buf: Vec<u8>,
+    limit: usize,
+    needed: usize,
+    full: bool,
+    no_memory: bool,
+}
+
+impl Out {
+    fn new(limit: usize) -> Out {
+        Out { buf: Vec::new(), limit: limit.min(MAX), needed: 0, full: false, no_memory: false }
+    }
+
+    /// Make room for `bytes` more before a part that must not allocate
+    /// (it runs under a lock that the allocator's failure path may take).
+    fn reserve(&mut self, bytes: usize) {
+        let want = bytes.min(self.limit.saturating_sub(self.buf.len()));
+        if self.buf.try_reserve(want).is_err() {
+            self.no_memory = true;
+        }
+    }
+
+    fn push(&mut self, r: &mut Rec) {
+        let rec = r.done();
+        self.needed = self.needed.saturating_add(rec.len());
+        if self.full || self.no_memory {
+            return;
+        }
+        let Some(end) = self.buf.len().checked_add(rec.len()) else { return };
+        if end > self.limit {
+            // Later records are counted, never stored: what is stored stays
+            // a prefix of the full answer.
+            self.full = true;
+            return;
+        }
+        if end > self.buf.capacity() && self.buf.try_reserve(rec.len().max(1024)).is_err() {
+            self.no_memory = true;
+            return;
+        }
+        self.buf.extend_from_slice(rec);
+    }
+
+    /// Like `push`, but never allocates: the record is counted and, when
+    /// there is no reserved room, the answer is cut there.
+    fn push_reserved(&mut self, r: &mut Rec) {
+        let rec = r.done();
+        self.needed = self.needed.saturating_add(rec.len());
+        if self.full || self.no_memory {
+            return;
+        }
+        match self.buf.len().checked_add(rec.len()) {
+            Some(end) if end <= self.limit && end <= self.buf.capacity() => self.buf.extend_from_slice(rec),
+            _ => self.full = true,
+        }
+    }
+}
+
+/// `sys_info(handle, kind, buf, len, arg)`: write the records of `kind`
+/// that fit into `buf` (`len` bytes); value = bytes the full answer needs.
+/// `arg` is a pid for [`CAPS`] (0 = every process) and 0 otherwise.
+pub fn sys_call(args: [u64; 6]) -> (u64, u64) {
+    let [handle, kind, buf, len, arg, rest] = args;
+    if rest != 0 || (kind != CAPS && arg != 0) || !(MEMORY..=POOLS).contains(&kind) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    if len != 0 && crate::mm::addrspace::user_range_end(buf, len).is_none() {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    let Ok(h) = u32::try_from(handle) else { return (INVALID_HANDLE, 0) };
+    if let Err(code) = authorized(p.caps(), h) {
+        return (code, 0);
+    }
+    let mut out = Out::new(usize::try_from(len).unwrap_or(usize::MAX));
+    match kind {
+        MEMORY => memory(&mut out),
+        CPU => cpu(&mut out),
+        IRQ => irq(&mut out),
+        PROCESSES => processes(&mut out),
+        CAPS => caps(&mut out, arg),
+        EVENTS => events(&mut out),
+        SECURITY => security(&mut out),
+        ACPI => acpi(&mut out),
+        PCI => pci(&mut out),
+        PLATFORM => platform(&mut out),
+        _ => pools(&mut out),
+    }
+    if out.no_memory {
+        return (NO_MEMORY, 0);
+    }
+    if !out.buf.is_empty() && p.space().copy_to_user(buf, &out.buf).is_err() {
+        return (INVALID_ARGUMENT, 0);
+    }
+    (OK, out.needed as u64)
+}
+
+fn memory(out: &mut Out) {
+    let st = crate::mm::stats();
+    let reclaimed = u64::from(crate::limine::reclaimed());
+    out.push(
+        Rec::new(1)
+            .u64(st.phys_total)
+            .u64(st.phys_free)
+            .u64(crate::mm::reclaimed_bytes())
+            .u64(st.heap_size)
+            .u64(st.heap_used)
+            .u64(st.page_tables)
+            .u64(st.huge_pages)
+            .u64(crate::mm::hhdm_offset())
+            .u64(reclaimed),
+    );
+    for c in crate::mm::heap::slab_stats() {
+        out.push(Rec::new(2).u64(c.size as u64).u64(c.slabs).u64(c.in_use).u64(c.capacity));
+    }
+    for (order, n) in crate::mm::frame::free_blocks().iter().enumerate() {
+        out.push(Rec::new(3).u32(order as u32).u32(0).u64(*n));
+    }
+    for e in crate::limine::memmap() {
+        out.push(Rec::new(4).u64(e.base).u64(e.length).u64(e.kind));
+    }
+}
+
+fn cpu(out: &mut Out) {
+    use crate::arch;
+    let mut model = [0u8; 48];
+    let model = arch::cpu_model(&mut model);
+    #[cfg(target_arch = "x86_64")]
+    let (vendor, family, cpu_model, stepping) = {
+        let mut v = [0u8; 12];
+        let (vendor, f, m, s) = arch::cpu_signature(&mut v);
+        let mut name = [0u8; 12];
+        name[..vendor.len().min(12)].copy_from_slice(&vendor.as_bytes()[..vendor.len().min(12)]);
+        (name, f, m, s)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (vendor, family, cpu_model, stepping) = ([0u8; 12], 0, 0, 0);
+    out.push(
+        Rec::new(1)
+            .u32(crate::acpi::info().cpus)
+            .u32(arch::smp::online_count() as u32)
+            .u32(family)
+            .u32(cpu_model)
+            .u32(stepping)
+            .u32(0)
+            .bytes(&vendor)
+            .u32(0)
+            .str(model, 48),
+    );
+    for (i, _) in arch::smp::cpus() {
+        let info = crate::cpu::info(i);
+        let opt = |v: Option<u32>| v.unwrap_or(NONE_U32);
+        let mut r = Rec::new(2);
+        r.u32(i as u32).u32(u32::from(info.is_some()));
+        match info {
+            Some(c) => {
+                r.u64(c.hw_id)
+                    .u32(c.capacity)
+                    .u32(opt(c.package_id))
+                    .u32(opt(c.core_id))
+                    .u32(opt(c.thread_id))
+                    .u32(opt(c.l2_domain))
+                    .u32(opt(c.llc_domain))
+                    .u32(opt(c.numa_node))
+                    .u32(0);
+            }
+            None => {
+                r.u64(0).u32(0);
+                for _ in 0..7 {
+                    r.u32(NONE_U32);
+                }
+            }
+        }
+        r.str(crate::sched::current_on(i).unwrap_or(""), 32);
+        out.push(&mut r);
+    }
+}
+
+fn irq(out: &mut Out) {
+    use crate::arch::smp;
+    for (i, name) in smp::IRQ_KINDS.iter().enumerate() {
+        out.push(Rec::new(1).u32(i as u32).u32(0).str(name, 16));
+    }
+    for (i, counts) in smp::cpus() {
+        let mut r = Rec::new(2);
+        r.u32(i as u32).u32(counts.len() as u32);
+        for n in counts {
+            r.u64(n);
+        }
+        out.push(&mut r);
+    }
+}
+
+fn processes(out: &mut Out) {
+    #[cfg(target_arch = "x86_64")]
+    let orphans = crate::arch::pci_dma::orphan_pages();
+    #[cfg(not(target_arch = "x86_64"))]
+    let orphans = 0;
+    out.push(Rec::new(1).u64(crate::sched::switches()).u64(orphans));
+    for p in crate::sched::processes() {
+        let pages = p.space().pages().saturating_add(p.space().table_pages());
+        let personality = match p.personality() {
+            crate::process::Personality::Native => 0,
+            crate::process::Personality::Linux => 1,
+        };
+        out.push(
+            Rec::new(2)
+                .u64(p.id)
+                .u64(pages.saturating_mul(4))
+                .u32(p.threads())
+                .u32(personality)
+                .str(p.name(), 32),
+        );
+    }
+    for th in crate::sched::list() {
+        let cpu_ms = th.ticks.saturating_mul(1000) / crate::time::HZ;
+        out.push(
+            Rec::new(3)
+                .u64(th.id)
+                .u64(th.pid)
+                .u64(cpu_ms)
+                .u64(th.stack_kib)
+                .u32(th.cpu as u32)
+                .u32(0)
+                .str(th.name, 32)
+                .str(th.state.code(), 16),
+        );
+    }
+}
+
+fn caps(out: &mut Out, pid: u64) {
+    for p in crate::sched::processes() {
+        if pid != 0 && p.id != pid {
+            continue;
+        }
+        let table = p.caps();
+        let list = table.list();
+        out.push(
+            Rec::new(1)
+                .u64(p.id)
+                .u32(table.budget_used())
+                .u32(crate::cap::BUDGET)
+                .u32(u32::from(list.is_err()))
+                .u32(0)
+                .str(p.name(), 32),
+        );
+        for l in list.iter().flatten() {
+            let mut r = Rec::new(2);
+            r.u32(l.handle);
+            match l.cap {
+                None => {
+                    r.u32(0).u32(0).u32(0).u32(0).u32(0).u64(0).u64(0);
+                }
+                Some(c) => {
+                    r.u32(c.kind as u32).u32(c.rights).u32(c.flags).u32(u32::from(c.depth)).u32(0).u64(c.object).u64(c.origin);
+                }
+            }
+            out.push(&mut r);
+        }
+    }
+}
+
+/// Bytes of one event record with every field slot used.
+const EVENT_RECORD: usize = 32 + 32 * crate::event::MAX_FIELDS;
+
+fn events(out: &mut Out) {
+    use crate::event::Value;
+    // The log's lock is held while visiting: reserve first, never allocate
+    // under it (a failing allocation emits an event).
+    out.reserve(16 + EVENT_RECORD * crate::event::CAPACITY);
+    let mut events = Rec::new(2);
+    let (total, dropped) = crate::event::for_each(&mut |ev| {
+        let fields = ev.fields();
+        events = Rec::new(2);
+        events
+            .u32(ev.id.number())
+            .u16(ev.severity.number())
+            .u16(fields.len() as u16)
+            .u64(ev.time_ms)
+            .u32(ev.pid)
+            .u32(0);
+        for (k, v) in fields {
+            events.u16(k.number());
+            match v {
+                Value::U64(n) => events.u16(1).u32(0).u64(*n).u64(0).u64(0),
+                Value::Addr(a) => events.u16(2).u32(0).u64(*a).u64(0).u64(0),
+                Value::Text(t) => events.u16(3).u32(t.as_str().len() as u32).str(t.as_str(), 24),
+            };
+        }
+        out.push_reserved(&mut events);
+    });
+    // The summary comes last: the totals are read under the same lock.
+    out.push(Rec::new(1).u64(total).u64(dropped));
+}
+
+fn security(out: &mut Out) {
+    use crate::arch::{self, Protection};
+    let sec = arch::security();
+    let a = arch::paging::audit();
+    let acpi = crate::acpi::info();
+    let mut bits = 0u32;
+    for (i, p) in [sec.nx, sec.kernel_wp, sec.smep, sec.smap, sec.umip].into_iter().enumerate() {
+        if p == Protection::On {
+            bits |= 1 << i;
+        }
+    }
+    bits |= u32::from(sec.hw_random) << 5;
+    let kernel_base = match crate::limine::executable_address() {
+        Some((_, v)) => {
+            bits |= 1 << 6;
+            if v != 0xffff_ffff_8000_0000 {
+                bits |= 1 << 7;
+            }
+            v
+        }
+        None => 0,
+    };
+    bits |= u32::from(acpi.has_table(b"DMAR")) << 8;
+    bits |= u32::from(acpi.has_table(b"IVRS")) << 9;
+    #[cfg(target_arch = "x86_64")]
+    let orphans = crate::arch::pci_dma::orphan_pages();
+    #[cfg(not(target_arch = "x86_64"))]
+    let orphans = 0;
+    out.push(
+        Rec::new(1)
+            .u32(bits)
+            .u32(0)
+            .u64(a.mappings)
+            .u64(a.exec_pages)
+            .u64(a.virtual_wx)
+            .u64(a.physical_wx)
+            .u64(kernel_base)
+            .u64(orphans)
+            .str(sec.mem_encryption.unwrap_or(""), 16),
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::arch::pci_dma::RetentionReason;
+        // The visitor runs under the DMA registry's lock: no allocation.
+        out.reserve(64 * 32);
+        crate::arch::pci_dma::for_each_orphan(|(segment, bus, device, function), pages, reason| {
+            let reason = match reason {
+                RetentionReason::Drain => 1,
+                RetentionReason::Quiescence => 2,
+                RetentionReason::Reset => 3,
+            };
+            out.push_reserved(Rec::new(2).u16(segment).u8(bus).u8(device).u8(function).u8(reason).u16(0).u64(pages));
+        });
+    }
+}
+
+fn acpi(out: &mut Out) {
+    let info = crate::acpi::info();
+    out.push(Rec::new(1).u32(info.cpus).u32(info.table_count as u32).u64(info.ioapic_addr));
+    for name in info.table_names() {
+        out.push(Rec::new(2).str(name, 8));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn pci(out: &mut Out) {
+    // The visitor runs under the PCI registry's lock: room for 256
+    // functions first, never allocate there.
+    out.reserve(16 + 256 * 64);
+    // The summary needs the count, known only after the visit: it comes
+    // last, like the event log's.
+    let (count, complete) = crate::arch::pci::snapshot(&mut |f| {
+        let (segment, bus, device, function) = f.address;
+        out.push_reserved(
+            Rec::new(2)
+                .u16(segment)
+                .u8(bus)
+                .u8(device)
+                .u8(function)
+                .u8(f.msix)
+                .u8(f.quarantine)
+                .u8(f.driver)
+                .u16(f.vendor)
+                .u16(f.product)
+                .u32(f.class)
+                .u64(f.owner)
+                .u64(f.detail)
+                .u64(f.rip)
+                .u64(f.fault_address.unwrap_or(0))
+                .u32(u32::from(f.fault_address.is_some()))
+                .u32(0),
+        );
+    });
+    out.push(Rec::new(1).u32(count as u32).u32(u32::from(complete)));
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn pci(out: &mut Out) {
+    out.push(Rec::new(1).u32(0).u32(1));
+}
+
+fn platform(out: &mut Out) {
+    use crate::limine::Firmware;
+    let firmware = match crate::limine::firmware() {
+        Some(Firmware::Bios) => 1,
+        Some(Firmware::Uefi32) => 2,
+        Some(Firmware::Uefi64) => 3,
+        _ => 0,
+    };
+    let (w, h) = crate::console::CONSOLE.lock().resolution().unwrap_or((0, 0));
+    let (loader, version) = crate::limine::bootloader().unwrap_or(("", ""));
+    out.push(Rec::new(1).u32(firmware).u32(w as u32).u32(h as u32).u32(0).str(loader, 32).str(version, 32));
+}
+
+fn pools(out: &mut Out) {
+    use crate::mm::pool::{self, PoolKind};
+    let (pools, n) = pool::list();
+    for p in pools[..n].iter().flatten() {
+        let kind = match p.kind {
+            PoolKind::System => 0,
+            PoolKind::Framebuffer => 1,
+        };
+        out.push(Rec::new(1).u32(kind).u32(p.flags).u64(p.base).u64(p.size));
+    }
+}
+
+/// The capability check and the record format, for `test=user_shell`.
+pub fn test_cap_and_records() -> bool {
+    let Ok(t) = Table::with_owner(1) else { return false };
+    let (Some(cap), Some(power)) = (SystemInfoCap::create(), crate::power::PowerCap::create()) else { return false };
+    let (Ok(info), Ok(weak), Ok(wrong)) = (
+        t.insert_root(Object::SystemInfo(cap.clone()), rights::READ, 0),
+        t.insert_root(Object::SystemInfo(cap), rights::SEND, 0),
+        t.insert_root(Object::Power(power), rights::READ, 0),
+    ) else {
+        return false;
+    };
+    let caps_ok = authorized(&t, info).is_ok()
+        && authorized(&t, weak).is_err()
+        && authorized(&t, wrong) == Err(CAP_DENIED)
+        && authorized(&t, info + 1000).is_err()
+        && t.detach(&[info]).is_err();
+    t.close_all();
+    // A 3-byte payload is padded to 8 and the size written; a record that
+    // does not fit is counted but not stored, and nothing after it is.
+    let mut out = Out::new(24);
+    out.push(Rec::new(7).u8(1).u8(2).u8(3));
+    out.push(Rec::new(8).u64(1).u64(2));
+    out.push(&mut Rec::new(9));
+    let format_ok = out.buf.len() == 16
+        && out.buf[..4] == [7, 0, 16, 0]
+        && out.buf[8..11] == [1, 2, 3]
+        && out.needed == 16 + 24 + 8
+        && out.full;
+    caps_ok && format_ok
+}

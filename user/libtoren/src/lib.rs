@@ -4,6 +4,7 @@
 mod ipc;
 pub mod startup;
 mod sys;
+pub mod sysinfo;
 pub mod wire;
 
 pub use ipc::{Endpoint, Message, Notification, ReplyToken};
@@ -439,6 +440,27 @@ pub fn console_write(handle: Handle, text: &str) -> Result<(), Error> {
     .map(|_| ())
 }
 
+/// Read system information of `kind` (`sysinfo::kind`) into `buf`
+/// (`system-info` capability with `READ`, ABI 0.28). `arg` is a pid for
+/// `CAPS` (0 = every process) and 0 otherwise. The kernel writes the whole
+/// records that fit; the value is the size the full answer needs, so an
+/// answer larger than `buf` is cut (`Ok(n)` with `n > buf.len()`). Read it
+/// with `sysinfo::Records`.
+pub fn sys_info(handle: Handle, kind: u64, buf: &mut [u8], arg: u64) -> Result<usize, Error> {
+    let n = call(
+        42,
+        [
+            handle.raw().into(),
+            kind,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            arg,
+            0,
+        ],
+    )?;
+    usize::try_from(n).map_err(|_| Error::InvalidArgument)
+}
+
 /// One capability passed to a spawned child (ADR-0030): its name in the
 /// child's startup block, the caller's handle, and the subset of rights and
 /// flags the child's copy gets.
@@ -532,4 +554,147 @@ pub fn process_kill(process: Handle) -> Result<(), Error> {
 pub fn process_bind(process: Handle, binding: Option<(Notification, u64)>) -> Result<(), Error> {
     let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
     call(38, [process.raw().into(), 3, notify, bits, 0, 0]).map(|_| ())
+}
+
+/// The child's process id, as `ps` and `cap list` show it (`process_ctl` 4,
+/// ABI 0.29).
+pub fn process_id(process: Handle) -> Result<u64, Error> {
+    call(38, [process.raw().into(), 4, 0, 0, 0, 0])
+}
+
+/// The starts that stay in the kernel (`launcher` capability with `SEND`,
+/// syscall 43, ABI 0.29; docs/ABI.md "Launcher").
+pub mod launch {
+    use super::{Error, Handle, OwnedHandle, call};
+
+    pub const PROGRAMS: u64 = 1;
+    pub const IMAGE: u64 = 2;
+    pub const DRIVER: u64 = 3;
+    pub const REVOKE: u64 = 4;
+    pub const DISPLAY: u64 = 5;
+    pub const SESSION: u64 = 6;
+    pub const KEYMAP: u64 = 7;
+    /// `SESSION` argument bit: a managed desktop session.
+    pub const SESSION_MANAGED: u64 = 1;
+    /// The largest request this wrapper builds (the kernel takes 4096).
+    pub const REQUEST_MAX: usize = 1024;
+
+    /// Operation `op` with `arg` and `strings` (no zero bytes in them);
+    /// the kernel writes at most `out.len()` bytes of answer. Returns the
+    /// operation's value.
+    pub fn raw(
+        launcher: Handle,
+        op: u64,
+        arg: u64,
+        strings: &[&str],
+        out: &mut [u8],
+    ) -> Result<u64, Error> {
+        let mut req = [0u8; REQUEST_MAX];
+        req[..8].copy_from_slice(&arg.to_le_bytes());
+        let mut n: usize = 8;
+        for (i, s) in strings.iter().enumerate() {
+            if s.as_bytes().contains(&0) {
+                return Err(Error::InvalidArgument);
+            }
+            let sep = usize::from(i > 0);
+            let end = n
+                .checked_add(sep + s.len())
+                .filter(|&e| e <= REQUEST_MAX)
+                .ok_or(Error::InvalidArgument)?;
+            req[n + sep..end].copy_from_slice(s.as_bytes());
+            n = end;
+        }
+        call(
+            43,
+            [
+                launcher.raw().into(),
+                op,
+                req.as_ptr() as u64,
+                n as u64,
+                out.as_mut_ptr() as u64,
+                out.len() as u64,
+            ],
+        )
+    }
+
+    /// The names of the boot programs, separated by zero bytes, into
+    /// `out`; the value is the size the whole list needs (a longer list is
+    /// cut after the last whole name).
+    pub fn programs(launcher: Handle, out: &mut [u8]) -> Result<usize, Error> {
+        let n = raw(launcher, PROGRAMS, 0, &[], out)?;
+        usize::try_from(n).map_err(|_| Error::InvalidArgument)
+    }
+
+    /// A private copy of boot program `name` (a memory object) and its
+    /// exact length, for `process_spawn`.
+    pub fn image(launcher: Handle, name: &str) -> Result<(OwnedHandle, u64), Error> {
+        let mut len = [0u8; 8];
+        let h = OwnedHandle::from_result(raw(launcher, IMAGE, 0, &[name], &mut len))?;
+        Ok((h, u64::from_le_bytes(len)))
+    }
+
+    /// Give PCI function `segment:bus:device.function` to driver `module`;
+    /// the driver's process id.
+    pub fn driver(
+        launcher: Handle,
+        address: (u16, u8, u8, u8),
+        module: &str,
+    ) -> Result<u64, Error> {
+        let mut pid = [0u8; 8];
+        raw(launcher, DRIVER, pci_arg(address), &[module], &mut pid)?;
+        Ok(u64::from_le_bytes(pid))
+    }
+
+    /// Take a PCI function back from its driver: `false` if none had it.
+    pub fn revoke(launcher: Handle, address: (u16, u8, u8, u8)) -> Result<bool, Error> {
+        Ok(raw(launcher, REVOKE, pci_arg(address), &[], &mut [])? != 0)
+    }
+
+    /// Start `program` with `args` and the screen; its process id.
+    pub fn display(launcher: Handle, program: &str, args: &str) -> Result<u64, Error> {
+        let mut pid = [0u8; 8];
+        let strings: &[&str] = if args.is_empty() {
+            &[program]
+        } else {
+            &[program, args]
+        };
+        raw(launcher, DISPLAY, 0, strings, &mut pid)?;
+        Ok(u64::from_le_bytes(pid))
+    }
+
+    /// Start a session (`names[0]` the compositor, then at most 8 clients);
+    /// `pids` gets the compositor's id, then each client's. Returns how
+    /// many processes started.
+    pub fn session(
+        launcher: Handle,
+        managed: bool,
+        names: &[&str],
+        pids: &mut [u64; 9],
+    ) -> Result<usize, Error> {
+        let mut out = [0u8; 72];
+        let arg = if managed { SESSION_MANAGED } else { 0 };
+        let n = raw(launcher, SESSION, arg, names, &mut out)? as usize;
+        for (pid, b) in pids.iter_mut().zip(out.as_chunks::<8>().0).take(n) {
+            *pid = u64::from_le_bytes(*b);
+        }
+        Ok(n.min(pids.len()))
+    }
+
+    /// Set the console keyboard layout (`Some(code)`) or only read it;
+    /// the current code goes into `out`, its length is returned.
+    pub fn keymap(launcher: Handle, set: Option<&str>, out: &mut [u8; 8]) -> Result<usize, Error> {
+        let strings: &[&str] = match &set {
+            Some(code) => core::slice::from_ref(code),
+            None => &[],
+        };
+        let n = raw(launcher, KEYMAP, 0, strings, out)?;
+        Ok((n as usize).min(out.len()))
+    }
+
+    fn pci_arg((segment, bus, device, function): (u16, u8, u8, u8)) -> u64 {
+        (u64::from(segment) << 24)
+            | (u64::from(bus) << 16)
+            | (u64::from(device) << 8)
+            | u64::from(function)
+    }
 }

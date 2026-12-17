@@ -57,6 +57,21 @@ jobs:
         run: rustup show
       - name: Build both kernels
         run: make iso iso-selftest
+      - name: Check the ISO boot menu has the install entry
+        # The ISO must offer "Install Toren OS" (with the installer module); an installed disk's
+        # ESP config must not. Guards against the entry silently disappearing in a merge.
+        run: |
+          set -e
+          for conf in build/iso_root/boot/limine/limine.conf build/iso_root_selftest/boot/limine/limine.conf; do
+            grep -qx '/Install Toren OS' "$conf" || { echo "::error::$conf has no 'Install Toren OS' entry"; exit 1; }
+            awk '/^\//{ e = ($0 == "/Install Toren OS") } e' "$conf" | grep -q 'cmdline:.* install$' \
+              || { echo "::error::$conf install entry lacks the install cmdline flag"; exit 1; }
+            awk '/^\//{ e = ($0 == "/Install Toren OS") } e' "$conf" | grep -q 'module_path: boot():/boot/user/installer$' \
+              || { echo "::error::$conf install entry lacks the installer module"; exit 1; }
+          done
+          test -f build/iso_root/boot/user/installer || { echo "::error::installer binary missing from ISO"; exit 1; }
+          if grep -q '^/Install ' build/limine-disk.conf; then echo "::error::installed-disk limine.conf has an install entry"; exit 1; fi
+          echo "Install entry present in ISO configs, absent from the disk config."
       - name: Run timer tests serially
         run: TEST_GROUP=timer tests/run.sh
       - name: Save timer logs
