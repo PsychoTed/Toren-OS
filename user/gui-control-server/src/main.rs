@@ -163,6 +163,7 @@ mod target {
         }
         let managed = if start.args() == "--managed" {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
+            display.prepare_composition()?;
             let output = display.output();
             let count = if launcher.is_some() {
                 2 // Slot zero and the app button each occupy one panel entry.
@@ -875,10 +876,11 @@ mod target {
                     Update::SecureAttention(..) => {
                         if !trusted.replace(true) {
                             for display in displays {
-                                display.present_secure_attention();
+                                display.begin_secure_attention()?;
                                 if trusted_power.handle.is_some() {
                                     trusted_power.buttons(display)?;
                                 }
+                                display.finish_secure_attention()?;
                             }
                             #[cfg(feature = "test-trace")]
                             let _ = debug_write("gui-control-server: secure attention shown\n");
@@ -1118,7 +1120,7 @@ mod target {
             let output = display.output();
             let Point(width, height) = managed.layout.extent();
             let panel_y = managed.layout.panel_y();
-            display.draw_clipped(damage, || {
+            display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
                 display.fill_rect(0, panel_y, output.width, output.height - panel_y, PANEL)?;
                 for slot in managed.layout.order() {
@@ -1133,9 +1135,9 @@ mod target {
                                 [0x1c, 0x24, 0x30]
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
-                            display.desktop_text(x + 4, y, width - 36, title)?;
-                            display.desktop_text(x + width - 28, y, 12, "-")?;
-                            display.desktop_text(x + width - 12, y, 12, "x")?;
+                            display.desktop_text(x + 4, y + 4, width - 36, title)?;
+                            display.desktop_text(x + width - 28, y + 4, 12, "-")?;
+                            display.desktop_text(x + width - 12, y + 4, 12, "x")?;
                         }
                         if damage
                             .intersect(Rect(x, y + TITLE, width, height))
@@ -1172,7 +1174,7 @@ mod target {
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = Menu::button_rect(panel_y);
                     display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
-                    display.desktop_text(x + 4, y + 4, w - 8, "Apps")?;
+                    display.start_icon(x + (w - 24) / 2, y + 4, [0x30, 0x42, 0x58]);
                     if menu.visible {
                         let Rect(x, y, w, h) = menu.menu_rect(panel_y);
                         display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;

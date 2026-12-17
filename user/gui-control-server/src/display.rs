@@ -4,10 +4,14 @@ use core::cell::Cell;
 
 use super::pixels::{BYTES, DAMAGE, MAPPING_END, ROW};
 use super::rect::Rect;
-use libtoren::{Error, Handle, display_info, mem_map_object, mem_unmap};
+use libtoren::{Error, Handle, display_info, mem_map, mem_map_object, mem_unmap};
 use toren_gui_proto::Output;
 
 const ADDRESS: usize = 0x1200_0000;
+// Exclusive anonymous staging arena, disjoint from the framebuffer,
+// wallpaper, and launcher stack. The process owns the mapping until exit.
+const COMPOSITE: u64 = 0x4000_0000;
+const MAP_CHUNK: u64 = 16 << 20;
 const GAP: usize = 16;
 const PAGE_BYTES: u64 = 4096;
 // Exclusive virtual window [0x1200_0000, 0x2200_0000). The display
@@ -24,6 +28,8 @@ pub struct Display {
     columns: usize,
     rows: usize,
     clip: Cell<Option<Rect>>,
+    staging_pitch: Cell<usize>,
+    staging: Cell<bool>,
 }
 
 impl Display {
@@ -102,6 +108,8 @@ impl Display {
             columns,
             rows,
             clip: Cell::new(None),
+            staging_pitch: Cell::new(0),
+            staging: Cell::new(false),
         })
     }
 
@@ -109,27 +117,27 @@ impl Display {
         self.output
     }
 
-    pub fn present_secure_attention(&self) {
-        // ADR-0016 background and cyan. Entire output is system-owned until
-        // a real trusted view implements an explicit return to the desktop.
-        let background = self.encode_rgb([0x10, 0x14, 0x1c]);
-        let marker = self.encode_rgb([0x56, 0xc8, 0xe8]);
-        for row in 0..self.output.height as usize {
-            let color = if row < 8 { &marker } else { &background };
-            let start = ADDRESS + row * self.pitch;
-            for x in 0..self.output.width as usize {
-                let destination = start + x * self.bytes_per_pixel;
-                for (offset, value) in color[..self.bytes_per_pixel].iter().enumerate() {
-                    // SAFETY: Display::map checked pitch, width and mapped
-                    // extent. This writes only visible pixel bytes.
-                    unsafe {
-                        core::ptr::without_provenance_mut::<u8>(destination + offset)
-                            .write_volatile(*value)
-                    };
-                }
-            }
-        }
+    pub fn begin_secure_attention(&self) -> Result<(), Error> {
+        // Clear any previous window pixels and marker before drawing the
+        // trusted controls.
+        self.fill_rect(
+            0,
+            0,
+            self.output.width,
+            self.output.height,
+            [0x10, 0x14, 0x1c],
+        )
+    }
+
+    pub fn finish_secure_attention(&self) -> Result<(), Error> {
+        const MARKER: [u8; 3] = [0x56, 0xc8, 0xe8];
+        self.fill_rect(0, 1, self.output.width, 7, MARKER)?;
+        self.fill_rect(1, 0, self.output.width - 1, 1, MARKER)?;
+        // Publish the readiness pixel only after the rest of the trusted
+        // screen has reached the framebuffer.
+        self.write_pixel(0, 0, &self.encode_rgb(MARKER));
         Self::flush();
+        Ok(())
     }
 
     pub fn draw_clipped(
@@ -143,6 +151,79 @@ impl Display {
         self.clip.set(None);
         Self::flush();
         result
+    }
+
+    pub fn prepare_composition(&self) -> Result<(), Error> {
+        let pitch = self.output.width as usize * self.bytes_per_pixel;
+        let length =
+            (pitch as u64 * u64::from(self.output.height)).div_ceil(PAGE_BYTES) * PAGE_BYTES;
+        let mut mapped = 0;
+        while mapped < length {
+            let chunk = MAP_CHUNK.min(length - mapped);
+            // SAFETY: Each chunk is the unused suffix of the private arena,
+            // bounded by the validated display extent.
+            if let Err(error) = unsafe { mem_map(COMPOSITE + mapped, chunk, 1) } {
+                while mapped != 0 {
+                    mapped -= MAP_CHUNK;
+                    // SAFETY: These full chunks were mapped above.
+                    let _ = unsafe { mem_unmap(COMPOSITE + mapped, MAP_CHUNK) };
+                }
+                return Err(error);
+            }
+            mapped += chunk;
+        }
+        self.staging_pitch.set(pitch);
+        Ok(())
+    }
+
+    pub fn compose_clipped(
+        &self,
+        rect: Rect,
+        draw: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let Some(Rect(x, y, width, height)) =
+            rect.intersect(Rect(0, 0, self.output.width, self.output.height))
+        else {
+            return Ok(());
+        };
+        let pitch = self.staging_pitch.get();
+        if pitch == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        debug_assert!(self.clip.get().is_none());
+        self.staging.set(true);
+        self.clip.set(Some(Rect(x, y, width, height)));
+        let result = draw();
+        self.clip.set(None);
+        self.staging.set(false);
+        result?;
+        let left = x as usize * self.bytes_per_pixel;
+        let bytes = width as usize * self.bytes_per_pixel;
+        for row in y as usize..(y + height) as usize {
+            let from = COMPOSITE as usize + row * pitch + left;
+            let to = ADDRESS + row * self.pitch + left;
+            // Publish only the finished rectangle. Scanout can see old or new
+            // pixels during the copy, but never an intermediate wallpaper layer.
+            if self.bytes_per_pixel == 4 && to.is_multiple_of(4) {
+                for offset in (0..bytes).step_by(4) {
+                    // SAFETY: Both spans contain these aligned pixels.
+                    unsafe {
+                        let pixel = core::ptr::without_provenance::<u32>(from + offset).read();
+                        core::ptr::without_provenance_mut::<u32>(to + offset).write_volatile(pixel);
+                    }
+                }
+            } else {
+                for offset in 0..bytes {
+                    // SAFETY: Both scanlines contain this clipped visible span.
+                    unsafe {
+                        let byte = core::ptr::without_provenance::<u8>(from + offset).read();
+                        core::ptr::without_provenance_mut::<u8>(to + offset).write_volatile(byte);
+                    }
+                }
+            }
+        }
+        Self::flush();
+        Ok(())
     }
 
     fn clipped(&self, rect: Rect) -> Option<Rect> {
@@ -162,7 +243,6 @@ impl Display {
         self.fill_rect(0, y as u32, self.output.width, height as u32, rgb)
     }
 
-    #[cfg(target_os = "none")]
     pub fn fill_rect(
         &self,
         x: u32,
@@ -193,7 +273,20 @@ impl Display {
     }
 
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
-        let address = ADDRESS + y as usize * self.pitch + x as usize * self.bytes_per_pixel;
+        let offset = x as usize * self.bytes_per_pixel;
+        if self.staging.get() {
+            let address = COMPOSITE as usize + y as usize * self.staging_pitch.get() + offset;
+            // SAFETY: Drawing primitives clip to the validated staging extent.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    pixel.as_ptr(),
+                    core::ptr::without_provenance_mut::<u8>(address),
+                    self.bytes_per_pixel,
+                );
+            }
+            return;
+        }
+        let address = ADDRESS + y as usize * self.pitch + offset;
         for (offset, &byte) in pixel[..self.bytes_per_pixel].iter().enumerate() {
             // SAFETY: Callers check that x and y are within the mapped output.
             unsafe {
@@ -310,6 +403,31 @@ impl Display {
         Ok(())
     }
 
+    pub fn start_icon(&self, x: u32, y: u32, background: [u8; 3]) {
+        const WIDTH: u32 = 24;
+        const HEIGHT: u32 = 16;
+        const ICON: &[u8; (WIDTH * HEIGHT * 4) as usize] =
+            include_bytes!("../../../assets/logo/panel-logo.rgba");
+        let Some(Rect(left, top, width, height)) = self
+            .clipped(Rect(x, y, WIDTH, HEIGHT))
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
+        else {
+            return;
+        };
+        for row in top..top + height {
+            for column in left..left + width {
+                let offset = ((row - y) * WIDTH + column - x) as usize * 4;
+                let color = &ICON[offset..offset + 4];
+                let alpha = u16::from(color[3]);
+                let rgb = core::array::from_fn(|i| {
+                    ((u16::from(color[i]) * alpha + u16::from(background[i]) * (255 - alpha) + 127)
+                        / 255) as u8
+                });
+                self.write_pixel(column, row, &self.encode_rgb(rgb));
+            }
+        }
+    }
+
     fn encode_rgb(&self, rgb: [u8; 3]) -> [u8; 4] {
         let mut encoded = 0u32;
         for (value, (shift, bits)) in rgb.into_iter().zip(self.channels) {
@@ -401,13 +519,18 @@ impl Display {
         let direct = self.bytes_per_pixel == 4 && self.channels == [(16, 8), (8, 8), (0, 8)];
         let rows = pixels.chunks_exact(stride).skip(top as usize - y);
         for (row, source) in rows.take(height as usize).enumerate() {
-            let start = ADDRESS + (top as usize + row) * self.pitch;
-            if direct && stride == ROW && width as usize * 4 == ROW {
-                // SAFETY: The validated scanline segment lies within the output.
+            if direct && self.staging.get() {
+                let destination = COMPOSITE as usize
+                    + (top as usize + row) * self.staging_pitch.get()
+                    + left as usize * 4;
+                // SAFETY: Both buffers contain the entire clipped row and are disjoint.
                 unsafe {
-                    core::ptr::without_provenance_mut::<[u8; ROW]>(start + x * 4)
-                        .write_volatile(*source.first_chunk::<ROW>().unwrap())
-                };
+                    core::ptr::copy_nonoverlapping(
+                        source[byte_start..byte_end].as_ptr(),
+                        core::ptr::without_provenance_mut::<u8>(destination),
+                        byte_end - byte_start,
+                    );
+                }
                 continue;
             }
             for (column, pixel) in source[byte_start..byte_end]

@@ -242,6 +242,35 @@ def check_desktop_panel(monitor, wallpaper=False):
     else:
         raise ValueError("the desktop clock did not draw and advance")
 
+    if wallpaper:
+        width, pixels = read_framebuffer(monitor)
+        panel_y = len(pixels) // (width * 3) - 24
+        button = bytes.fromhex("304258")
+        icon = b"".join(pixels[(y * width + 95) * 3:(y * width + 119) * 3]
+                        for y in range(panel_y + 4, panel_y + 20))
+        source = (Path(__file__).resolve().parents[1] / "assets/logo/panel-logo.rgba").read_bytes()
+        expected_icon = bytes(
+            (source[i + channel] * source[i + 3] + button[channel] * (255 - source[i + 3]) + 127) // 255
+            for i in range(0, len(source), 4) for channel in range(3)
+        )
+        if icon != expected_icon:
+            raise ValueError("the panel start button does not match the logo")
+
+        def left_edge():
+            width, pixels = read_framebuffer(monitor)
+            return b"".join(pixels[row:row + 8 * 3] for row in
+                            range(0, width * (panel_y - 1) * 3, width * 3))
+
+        before = left_edge()
+        for axis, delta in (("y", 80), ("x", 80)):
+            qmp(monitor, "input-send-event", {"events": [
+                {"type": "rel", "data": {"axis": axis, "value": delta}},
+            ]})
+            time.sleep(0.1)
+        # Ignore the cursor's original position at the top-left.
+        if left_edge()[4 * 8 * 3:] != before[4 * 8 * 3:]:
+            raise ValueError("moving the pointer left stale pixels at the wallpaper edge")
+
     qmp(monitor, "send-key", {
         "keys": [{"type": "qcode", "data": key} for key in ("meta_l", "esc")],
     })
@@ -288,10 +317,13 @@ def check_secure_attention(monitor, power=False):
         raise ValueError("secure attention did not replace the entire framebuffer")
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
+MANAGED_TITLE_HEIGHT = 24
+
+
 def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
     def cells(column, row, count):
         width, pixels = read_framebuffer(monitor)
-        x, y = 16 + column * 8, 32 + row * 16
+        x, y = 16 + column * 8, 16 + MANAGED_TITLE_HEIGHT + row * 16
         return b"".join(pixels[(line * width + x) * 3:(line * width + x + count * 8) * 3]
                         for line in range(y, y + 16))
 
@@ -414,7 +446,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         # The cursor on the last row proves the terminal painted the full
         # negotiated height, independently of the server-drawn title width.
         pixels_are([(right - 1, 17, initial_title), (right, 17, background),
-                    (32, 32 + window_height - 1, bytes.fromhex("ffffff"))])
+                    (32, 16 + MANAGED_TITLE_HEIGHT + window_height - 1, bytes.fromhex("ffffff"))])
     if resize:
         check_terminal_resize(monitor, pixels_are, move, button, window_width, window_height)
         return
@@ -489,13 +521,13 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     def expect(frame):
         x, y, w, h = frame
         pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused),
-                    (x + w, y + 6, background), (x + 16, y + 16 + h - 1, white)])
+                    (x + w, y + 6, background), (x + 16, y + MANAGED_TITLE_HEIGHT + h - 1, white)])
 
     def drag(horizontal, vertical, dx, dy, expected):
         nonlocal frame
         x, y, w, h = frame
-        grip_x = x - 2 if horizontal < 0 else x + w + 1 if horizontal > 0 else x + w // 2
-        grip_y = y - 2 if vertical < 0 else y + 16 + h + 1 if vertical > 0 else y + 16 + h // 2
+        grip_x = x - 6 if horizontal < 0 else x + w + 5 if horizontal > 0 else x + w // 2
+        grip_y = y - 6 if vertical < 0 else y + MANAGED_TITLE_HEIGHT + h + 5 if vertical > 0 else y + MANAGED_TITLE_HEIGHT + h // 2
         move_to(grip_x, grip_y)
         button(True)
         move_to(grip_x + dx, grip_y + dy)
@@ -528,7 +560,7 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
         x, y, _, _ = frame
         x += column * 8
         pitch, pixels = read_framebuffer(monitor)
-        top = y + 16 + row * 16
+        top = y + MANAGED_TITLE_HEIGHT + row * 16
         return [pixels[(line * pitch + x) * 3:(line * pitch + x + count * 8) * 3]
                 for line in range(top, top + 16)]
 
@@ -619,7 +651,7 @@ def check_settings(monitor, scenario):
         width, pixels = read_framebuffer(monitor)
         height = len(pixels) // (3 * width)
         rows = max(80, min(400, height - 96)) // 16
-        y = 32 + (rows - row) * 16
+        y = 16 + MANAGED_TITLE_HEIGHT + (rows - row) * 16
         x = 16 + column * 8
         return b"".join(pixels[(line * width + x) * 3:(line * width + x + count * 8) * 3]
                         for line in range(y, y + 16))

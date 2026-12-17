@@ -40,6 +40,8 @@ struct Fixture {
     calls: usize,
     mapped: Option<u64>,
     unmapped: Option<u64>,
+    #[cfg(target_os = "linux")]
+    real: bool,
 }
 
 thread_local! {
@@ -60,6 +62,19 @@ pub unsafe fn mem_map_object(_: Handle, address: u64, writable: bool) -> Result<
         fixture.mapped = Some(fixture.pages);
         Ok(fixture.pages)
     })
+}
+
+/// # Safety
+/// The composition test owns this anonymous address range.
+pub unsafe fn mem_map(address: u64, length: u64, flags: u64) -> Result<u64, Error> {
+    assert_eq!(flags, 1);
+    #[cfg(target_os = "linux")]
+    if FIXTURE.with_borrow(|fixture| fixture.real) {
+        map_fixture_memory(address, length)?;
+        return Ok(length / PAGE);
+    }
+    let _ = (address, length);
+    panic!("unexpected composition allocation")
 }
 
 /// # Safety
@@ -157,4 +172,72 @@ fn accepts_exactly_the_full_framebuffer_window() {
         assert_eq!(fixture.mapped, Some(pages));
         assert_eq!(fixture.unmapped, None);
     });
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+fn map_fixture_memory(address: u64, length: u64) -> Result<(), Error> {
+    let addr = core::ptr::without_provenance_mut::<u8>(address as usize);
+    // SAFETY: Use an anonymous writable mapping with MAP_FIXED_NOREPLACE,
+    // which fails instead of replacing any existing test-process mapping.
+    let mapped = unsafe { mmap(addr, length as usize, 3, 0x100022, -1, 0) };
+    (mapped == addr).then_some(()).ok_or(Error::InvalidArgument)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn composition_publishes_only_finished_pixels_at_the_padded_left_edge() {
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 480;
+    const PITCH: usize = WIDTH as usize * 4 + 128;
+    const FRAMEBUFFER_BYTES: u64 = (PITCH as u64 * HEIGHT as u64).div_ceil(PAGE) * PAGE;
+    const COMPOSITION_BYTES: usize = (WIDTH as usize * HEIGHT as usize * 4).div_ceil(4096) * 4096;
+    configure(WIDTH, HEIGHT, FRAMEBUFFER_BYTES / PAGE);
+    FIXTURE.with_borrow_mut(|fixture| {
+        fixture.real = true;
+        fixture.info[8..12].copy_from_slice(&(PITCH as u32).to_le_bytes());
+    });
+    map_fixture_memory(ADDRESS, FRAMEBUFFER_BYTES).unwrap();
+    let display = display::Display::map(1, 1).unwrap();
+    display.prepare_composition().unwrap();
+    let row = PITCH * 17;
+    let read = |offset: usize| {
+        // SAFETY: All offsets in this test are inside the live fixture.
+        unsafe { core::ptr::without_provenance::<u8>(ADDRESS as usize + offset).read_volatile() }
+    };
+    display
+        .compose_clipped(rect::Rect(0, 17, 8, 1), || {
+            display.fill_rect(0, 17, WIDTH, 1, [1, 2, 3])?;
+            assert_eq!(read(row), 0);
+            display.fill_rect(0, 17, 8, 1, [4, 5, 6])?;
+            assert_eq!(read(row), 0);
+            Ok(())
+        })
+        .unwrap();
+    for x in 0..8 {
+        assert_eq!(read(row + x * 4), 6);
+    }
+    for offset in [row - 1, row + 32, row + PITCH - 1, row + PITCH] {
+        assert_eq!(read(offset), 0);
+    }
+    display.begin_secure_attention().unwrap();
+    // Trusted controls are painted while the readiness pixel is still dark.
+    display
+        .fill_rect(16, 24, 112, 24, [0x30, 0x42, 0x58])
+        .unwrap();
+    assert_eq!(read(0), 0x1c);
+    assert_eq!(read(24 * PITCH + 16 * 4), 0x58);
+    display.finish_secure_attention().unwrap();
+    assert_eq!(read(0), 0xe8);
+    assert_eq!(read(24 * PITCH + 16 * 4), 0x58);
+    // SAFETY: Both mappings are owned by the fixture and no reads follow.
+    unsafe {
+        assert_eq!(munmap(ADDRESS as *mut u8, FRAMEBUFFER_BYTES as usize), 0);
+        assert_eq!(munmap(0x4000_0000 as *mut u8, COMPOSITION_BYTES), 0);
+    }
 }
