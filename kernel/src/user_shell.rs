@@ -175,6 +175,28 @@ fn wait_spawned_done() {
     }
 }
 
+/// Test cases (`test.rs`): start the user shell, type `lines` and `exit`,
+/// and wait for it to end, at most 30 s. Its output goes to the console
+/// (and serial port), where tests/run.sh checks it. `reboot` and
+/// `shutdown` never come back here. None if the shell could not start.
+pub fn run_lines(lines: &[&str]) -> Option<ExitStatus> {
+    use crate::test::line;
+    let t = Terminal::create()?;
+    let shell = match start(&t, false) {
+        Ok(p) => p,
+        Err(e) => {
+            line(format_args!("user shell start failed {e:?}"));
+            return None;
+        }
+    };
+    for cmd in lines.iter().copied().chain(["exit"]) {
+        type_line(&t, cmd);
+    }
+    let status = shell.wait(30_000);
+    t.unbind();
+    status
+}
+
 /// `test=json`: run `commands` with `--json` in the user shell's script
 /// mode, then `exit`. The shell prints the `TEST: json-begin`/`json-end`
 /// markers and the JSON itself on the console (serial port), which
