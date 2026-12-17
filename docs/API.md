@@ -135,7 +135,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 |---|---|---|
 | Typed get, set and watch | `toren-settings` over settings service (ADR-0028 §4) | exists for desktop clients with a settings grant |
 | `SettingsScope` for an arbitrary app's own namespace | scoped settings grants | missing (service) |
-| Save component layout | compositor-only desktop settings grant (ADR-0028 §6) | partial: scoped storage and layout lock exist; component layout is pending |
+| Save component layout | compositor-only desktop settings grant (ADR-0028 §6) | partial: the clock can dock or float and its placement persists |
 | read system settings | settings service | partial: desktop clients can read the compiled schema; read-only client grants are future work |
 
 ### Session, apps and power

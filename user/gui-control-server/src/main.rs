@@ -14,6 +14,8 @@ mod display;
 
 #[cfg(any(target_os = "none", test))]
 mod desktop;
+#[cfg(target_os = "none")]
+mod desktop_settings;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod wallpaper;
 #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
@@ -187,12 +189,12 @@ mod target {
             if launcher.is_some() {
                 layout.enable_resize(Point(TERMINAL_WIDTH, TERMINAL_HEIGHT));
             }
+            let mut desktop =
+                super::desktop::Desktop::new(display, start.capability("wallpaper-pixels"))?;
+            desktop.load_settings(start.capability("settings-desktop"));
             Some(Managed {
                 layout,
-                desktop: super::desktop::Desktop::new(
-                    display,
-                    start.capability("wallpaper-pixels"),
-                )?,
+                desktop,
                 titles: [None; 8],
                 pending_titles: [None; 8],
                 title_after: [0; 8],
@@ -238,7 +240,11 @@ mod target {
             let deadline = if trusted.get() {
                 Deadline::Never
             } else {
-                Deadline::At(desktop.refresh_clock(&display, clock_get()?, scratch)?)
+                let (deadline, changed) = desktop.refresh_clock(clock_get()?);
+                if changed {
+                    desktop.paint_clock(&display, scratch)?;
+                }
+                Deadline::At(deadline)
             };
             match ready.wait(deadline) {
                 Ok(bits) if bits & INPUT_READY != 0 => {
@@ -370,15 +376,10 @@ mod target {
                     && let (Some(display), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
                 {
-                    let deadline =
-                        managed
-                            .desktop
-                            .refresh_clock(display, clock_get()?, pixels.snapshot)?;
-                    let cursor = managed.layout.cursor();
-                    if cursor.0.saturating_add(4) > display.output().width - WIDTH
-                        && cursor.1.saturating_add(4) > managed.layout.panel_y()
-                    {
-                        Managed::draw_cursor(display, cursor, managed.layout.resize_cursor())?;
+                    let (deadline, changed) = managed.desktop.refresh_clock(clock_get()?);
+                    if changed {
+                        let rect = managed.desktop.clock_rect(display.output().width);
+                        pixels.repaint_managed(rect)?;
                     }
                     Some(deadline)
                 } else {
@@ -416,6 +417,11 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
+                    let desktop_width = pixels.displays.first().map_or(0, |d| d.output().width);
+                    let old_clock = pixels
+                        .managed
+                        .as_ref()
+                        .map(|managed| managed.desktop.clock_rect(desktop_width));
                     let mut shown = pixels.visible;
                     let previous = pixels.managed.as_ref().map(|managed| {
                         (
@@ -486,6 +492,9 @@ mod target {
                             Update::PointerMove { axis, delta } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     managed.layout.motion(axis, delta);
+                                    managed
+                                        .desktop
+                                        .clock_motion(managed.layout.cursor(), desktop_width);
                                     pointer_changed = true;
                                 }
                             }
@@ -493,6 +502,15 @@ mod target {
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     if pressed {
                                         managed.focus_next_launch = false;
+                                    }
+                                    if !pressed
+                                        && managed.desktop.clock_button(
+                                            false,
+                                            managed.layout.cursor(),
+                                            desktop_width,
+                                        )
+                                    {
+                                        return Ok(());
                                     }
                                     if let Some(menu) = managed.menu.as_mut() {
                                         let (handled, app) = menu.pointer(
@@ -504,6 +522,15 @@ mod target {
                                         if handled {
                                             return Ok(());
                                         }
+                                    }
+                                    if pressed
+                                        && managed.desktop.clock_button(
+                                            true,
+                                            managed.layout.cursor(),
+                                            desktop_width,
+                                        )
+                                    {
+                                        return Ok(());
                                     }
                                     let old_focus = managed.layout.focus();
                                     let action = managed.layout.button(pressed);
@@ -568,6 +595,16 @@ mod target {
                         && let Some((cursor, origins, focus, order)) = previous
                     {
                         pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
+                        if let Some((old, new)) = old_clock.zip(
+                            pixels
+                                .managed
+                                .as_ref()
+                                .map(|managed| managed.desktop.clock_rect(desktop_width)),
+                        ) && old != new
+                        {
+                            pixels.repaint_managed(old)?;
+                            pixels.repaint_managed(new)?;
+                        }
                     }
                     if !trusted.get() {
                         if let Some(managed) = pixels.managed.as_ref()
@@ -1204,7 +1241,7 @@ mod target {
                     }
                 }
                 if damage
-                    .intersect(Rect(output.width - WIDTH, panel_y + 4, WIDTH, 16))
+                    .intersect(managed.desktop.clock_rect(output.width))
                     .is_some()
                 {
                     managed.desktop.paint_clock(display, self.snapshot)?;

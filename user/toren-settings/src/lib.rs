@@ -18,6 +18,7 @@ pub enum Key {
     Theme = 1,
     LayoutLocked = 2,
     RepeatDelay = 3,
+    ClockPosition = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,14 +47,16 @@ pub enum Value {
     Theme(Theme),
     LayoutLocked(bool),
     RepeatDelay(u16),
+    ClockPosition(Option<(u16, u16)>),
 }
 
 impl Key {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
         Self::RepeatDelay,
+        Self::ClockPosition,
     ];
 
     pub fn name(self) -> &'static str {
@@ -62,6 +65,7 @@ impl Key {
             Self::Theme => "theme.selected",
             Self::LayoutLocked => "desktop.layout_locked",
             Self::RepeatDelay => "input.repeat_delay_ms",
+            Self::ClockPosition => "desktop.clock_position",
         }
     }
 
@@ -72,7 +76,7 @@ impl Key {
     pub fn scope(self) -> Scope {
         match self {
             Self::Language => Scope::System,
-            Self::LayoutLocked => Scope::Desktop,
+            Self::LayoutLocked | Self::ClockPosition => Scope::Desktop,
             _ => Scope::User,
         }
     }
@@ -83,6 +87,7 @@ impl Key {
             Self::Theme => Value::Theme(Theme::Night),
             Self::LayoutLocked => Value::LayoutLocked(false),
             Self::RepeatDelay => Value::RepeatDelay(400),
+            Self::ClockPosition => Value::ClockPosition(None),
         }
     }
 
@@ -98,6 +103,15 @@ impl Key {
             (Self::Theme, 1) => Value::Theme(Theme::Day),
             (Self::Theme, 2) => Value::Theme(Theme::HighContrast),
             (Self::LayoutLocked, 0 | 1) => Value::LayoutLocked(raw == 1),
+            (Self::ClockPosition, 0) => Value::ClockPosition(None),
+            (Self::ClockPosition, packed) => {
+                let x = packed as u16;
+                let y = (packed >> 16) as u16;
+                if y == 0 {
+                    return None;
+                }
+                Value::ClockPosition(Some((x, y - 1)))
+            }
             (Self::RepeatDelay, 100..=2000) => Value::RepeatDelay(raw as u16),
             _ => return None,
         })
@@ -108,6 +122,16 @@ impl Key {
             (Self::Language, "en") | (Self::Theme, "night") | (Self::LayoutLocked, "false") => 0,
             (Self::Language, "sv") | (Self::Theme, "day") | (Self::LayoutLocked, "true") => 1,
             (Self::Theme, "high-contrast") => 2,
+            (Self::ClockPosition, "docked") => 0,
+            (Self::ClockPosition, position) => {
+                let (x, y) = position.split_once(',')?;
+                let y: u16 = y.parse().ok()?;
+                return if y < u16::MAX {
+                    Some(Value::ClockPosition(Some((x.parse().ok()?, y))))
+                } else {
+                    None
+                };
+            }
             (Self::RepeatDelay, number) => number.parse().ok()?,
             _ => return None,
         };
@@ -122,6 +146,7 @@ impl Value {
             Self::Theme(_) => Key::Theme,
             Self::LayoutLocked(_) => Key::LayoutLocked,
             Self::RepeatDelay(_) => Key::RepeatDelay,
+            Self::ClockPosition(_) => Key::ClockPosition,
         }
     }
 
@@ -131,6 +156,9 @@ impl Value {
             Self::Theme(theme) => theme as u32,
             Self::LayoutLocked(locked) => u32::from(locked),
             Self::RepeatDelay(ms) => u32::from(ms),
+            Self::ClockPosition(position) => position.map_or(0, |(x, y)| {
+                (u32::from(y.saturating_add(1)) << 16) | u32::from(x)
+            }),
         }
     }
 }
@@ -145,6 +173,8 @@ impl fmt::Display for Value {
             Self::Theme(Theme::HighContrast) => text.write_str("high-contrast"),
             Self::LayoutLocked(value) => value.fmt(text),
             Self::RepeatDelay(value) => value.fmt(text),
+            Self::ClockPosition(None) => text.write_str("docked"),
+            Self::ClockPosition(Some((x, y))) => write!(text, "{x},{y}"),
         }
     }
 }
@@ -203,6 +233,9 @@ impl Request {
                 4
             }
             Self::Set(value) => {
+                if matches!(value, Value::ClockPosition(Some((_, u16::MAX)))) {
+                    return Err(Error::InvalidArgument);
+                }
                 buf[16..20].copy_from_slice(&(value.key() as u32).to_le_bytes());
                 buf[20..24].copy_from_slice(&value.raw().to_le_bytes());
                 8
@@ -359,6 +392,26 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_position_has_distinct_docked_and_floating_encodings() {
+        let mut bytes = [0; BUFFER];
+        for value in [
+            Value::ClockPosition(None),
+            Value::ClockPosition(Some((0, 0))),
+            Value::ClockPosition(Some((u16::MAX, u16::MAX - 1))),
+        ] {
+            let request = Request::Set(value);
+            let len = request.write(&mut bytes).unwrap();
+            assert_eq!(Request::decode(&bytes[..len]), Ok(request));
+            assert!(request.authorize(false).is_err());
+        }
+        assert!(
+            Request::Set(Value::ClockPosition(Some((0, u16::MAX))))
+                .write(&mut bytes)
+                .is_err()
+        );
+    }
 
     #[test]
     fn desktop_writes_require_the_scoped_endpoint() {

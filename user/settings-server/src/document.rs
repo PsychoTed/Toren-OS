@@ -51,7 +51,7 @@ pub fn parse(bytes: &[u8], scope: Scope) -> Option<[Value; Key::ALL.len()]> {
                 return None;
             }
             let value = match key {
-                Key::Language | Key::Theme => quoted(raw)?,
+                Key::Language | Key::Theme | Key::ClockPosition => quoted(raw)?,
                 _ => raw,
             };
             values[key as usize] = key.parse(value)?;
@@ -139,7 +139,9 @@ pub fn replace(old: &[u8], value: Value, bytes: &mut [u8]) -> Option<usize> {
     }
     if value != key.default_value() {
         match key {
-            Key::Language | Key::Theme => writeln!(out, "{} = \"{value}\"", key.name()),
+            Key::Language | Key::Theme | Key::ClockPosition => {
+                writeln!(out, "{} = \"{value}\"", key.name())
+            }
             _ => writeln!(out, "{} = {value}", key.name()),
         }
         .ok()?;
@@ -153,6 +155,18 @@ pub fn replace(old: &[u8], value: Value, bytes: &mut [u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use toren_settings::{Language, Theme};
+
+    #[test]
+    fn desktop_clock_coordinates_round_trip_in_desktop_conf() {
+        let value = Value::ClockPosition(Some((4096, 8)));
+        let mut output = [0; 128];
+        let length = replace(&[], value, &mut output).unwrap();
+        assert_eq!(
+            parse(&output[..length], Scope::Desktop).unwrap()[Key::ClockPosition as usize],
+            value
+        );
+        assert!(parse(&output[..length], Scope::User).is_none());
+    }
 
     #[test]
     fn version_type_and_namespace_errors_are_rejected() {

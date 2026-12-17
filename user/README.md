@@ -185,11 +185,17 @@ entries are preserved when the service updates a known entry.
 | `locale.language` | System | `en` | `en`, `sv` |
 | `theme.selected` | User | `night` | `night`, `day`, `high-contrast` |
 | `desktop.layout_locked` | Desktop | `false` | `false`, `true` |
+| `desktop.clock_position` | Desktop | `docked` | `docked` or `x,y` in primary-output pixels |
 | `input.repeat_delay_ms` | User | `400` | 100–2000 |
 
 Desktop settings are stored in `/user/settings/desktop.conf`. Only the
 managed compositor can write them, through `settings-desktop`. The general
 settings endpoint can read the layout lock and watch its revisions.
+
+In the managed session, pull the panel clock into the desktop to float it
+and drop it to save its position. Drag it back onto the panel to dock it.
+The compositor restores and clamps the saved coordinates on startup. The
+clock stays docked and read-only when the layout capability is absent.
 
 Use `settings get theme.selected` or `settings set theme.selected day`
 in the graphical terminal. These calls update settings storage. Desktop

@@ -100,6 +100,7 @@ static mut STORAGE: Storage = Storage {
         Key::Theme.default_value(),
         Key::LayoutLocked.default_value(),
         Key::RepeatDelay.default_value(),
+        Key::ClockPosition.default_value(),
     ],
     revision: 0,
     watchers: [const { None }; WATCHERS],

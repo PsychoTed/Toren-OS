@@ -639,6 +639,49 @@ def check_power_controls(monitor, scenario):
     print(f"Desktop power action {scenario} reached the guest power transition")
 
 
+def check_clock_layout(monitor, move_clock):
+    width, pixels = read_framebuffer(monitor)
+    height = len(pixels) // (width * 3)
+    panel = bytes.fromhex("1c2430")
+    background = bytes.fromhex("10141c")
+
+    def move(dx, dy):
+        while dx or dy:
+            sx, sy = max(-80, min(dx, 80)), max(-80, min(dy, 80))
+            qmp(monitor, "input-send-event", {"events": [
+                {"type": "rel", "data": {"axis": axis, "value": delta}}
+                for axis, delta in (("x", sx), ("y", sy)) if delta
+            ]})
+            dx, dy = dx - sx, dy - sy
+            time.sleep(0.06)
+
+    def button(down):
+        qmp(monitor, "input-send-event", {"events": [
+            {"type": "btn", "data": {"button": "left", "down": down}},
+        ]})
+        time.sleep(0.1)
+
+    if move_clock:
+        x, y = width - 192 + 100, height - 12
+        move(x, y)
+        button(True)
+        move(-x, -y)
+        button(False)
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        pitch, frame = read_framebuffer(monitor)
+        def pixel(x, y):
+            start = (y * pitch + x) * 3
+            return frame[start:start + 3]
+        if (pixel(191, 8) == panel and pixel(191, 23) == panel
+                and all(pixel(x, y) == background for x, y in ((191, 7), (192, 8), (191, 24)))):
+            print("Floating clock: clamped to the trusted margin at (0, 8)")
+            return
+        time.sleep(0.05)
+    raise ValueError("the clock did not draw at the expected clamped position")
+
+
 def check_settings(monitor, scenario):
     def type_keys(keys):
         for key in keys:
@@ -793,6 +836,16 @@ def check_guest(args, idle, monitor, input_failure):
                     if not sent and b"toren:/>" in transcript:
                         send(b"session --desktop gui-control-server")
                         sent = True
+                    if args.test_settings in ("clock-save", "clock-persisted"):
+                        if not settings_checked and b"gui-launcher: ready" in transcript:
+                            check_clock_layout(monitor, args.test_settings == "clock-save")
+                            settings_checked = True
+                            if args.test_settings == "clock-persisted":
+                                return True
+                        if settings_checked and b"gui-desktop: clock position saved" in transcript:
+                            check_power_controls(monitor, "apps-restart")
+                            return True
+                        continue
                     if settings_checked and b"settings-server: corrupt backup verified" in transcript:
                         if b"settings-server: read retry verified" not in transcript:
                             raise ValueError("settings service did not recover from the simulated read failure")
@@ -1112,7 +1165,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
-    mode.add_argument("--test-settings", choices=("save", "persisted", "corrupt"))
+    mode.add_argument("--test-settings", choices=("save", "persisted", "corrupt", "clock-save", "clock-persisted"))
     parser.add_argument("--settings-disk")
     mode.add_argument("--test-power-action", choices=("apps-restart", "sak-off"))
     mode.add_argument("--test-terminal-resize", action="store_true")
