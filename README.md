@@ -205,3 +205,6 @@ licenses, without additional terms.
 
 Third-party code and licenses: see [THIRD\_PARTY\_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+Images in [assets/](assets/) (wallpaper, logo) have their own license, not MIT/Apache: see
+[assets/README.md](assets/README.md). The Toren OS logo is not free to modify or reuse.
+
