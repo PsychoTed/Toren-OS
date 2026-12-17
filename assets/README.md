@@ -31,9 +31,10 @@ New images here need an entry in the table above. Third-party images also go in
 
 ## Bundled desktop wallpaper
 
-Build with `make iso USER_FEATURES=gui-control-server/bundled-wallpaper` to
-enable the bundled theme. The default build uses the solid Toren Night
-background. Edit `assets/wallpaper/toren-night.toml` before building:
+The default build includes Golden Lake and the Toren logo. Use
+`make iso USER_CARGO_FLAGS=--no-default-features` for a build without the
+bundled image layers. That build uses the solid Toren Night background.
+Edit `assets/wallpaper/toren-night.toml` before building:
 
 - `wallpaper` names a PNG from `assets/wallpaper/`. It fills the screen with a
   centered crop and keeps its aspect ratio.
@@ -52,5 +53,5 @@ cache. If the screen-sized cache would exceed 48 MiB or allocation fails,
 the compositor uses the solid background. User-selected files remain the
 responsibility of the settings service and image-decoder design in ADR-0028.
 
-The bundled cosmic wallpaper is by John (PsychoTed), CC BY 4.0. The
+The bundled Golden Lake wallpaper is by John (PsychoTed), CC BY 4.0. The
 compositor scales and crops it for display.

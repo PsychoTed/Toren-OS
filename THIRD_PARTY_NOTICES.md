@@ -82,7 +82,7 @@ under Unicode-3.0.
 
 ### Bundled wallpaper build dependencies
 
-The optional compositor wallpaper feature decodes project assets on the
+The default compositor wallpaper feature decodes project assets on the
 build host. These crates do not link into the compositor or kernel.
 Versions and SHA-256 checksums are locked in `user/Cargo.lock`.
 

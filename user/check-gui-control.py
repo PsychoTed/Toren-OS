@@ -205,7 +205,7 @@ def check_desktop_panel(monitor, wallpaper=False):
         if wallpaper:
             if len({pixels[x:x + 3] for x in range(0, width * 3, 3)}) < 16:
                 return None
-        elif pixels[:3] != bytes.fromhex("10141c"):
+        elif pixels[:panel] != bytes.fromhex("10141c") * (panel // 3):
             return None
         if pixels[panel:panel + 3] != bytes.fromhex("1c2430"):
             return None
