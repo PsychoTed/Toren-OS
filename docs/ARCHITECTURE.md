@@ -3,13 +3,17 @@
 Status: target state, revised 2026-12-08 (rev. 3, after external review). DESIGN.md states *why*,
 this states *how* at a high level, and the detail documents below state the rest.
 
-**Current state (v0.4):** the kernel has its own memory management with W^X, KASLR and guard pages, interrupts,
-kernel threads and multiple cores (SMP), and is tested automatically in QEMU. Programs run in user mode
-(ring 3) in their own address spaces with a minimal syscall ABI (ABI 0.2), and a fault in a program
-ends only that program. But the shell and the services still run in the kernel, and there are no
-capabilities or IPC yet: **a program can do little, but nothing yet limits what the kernel gives it
-beyond the fixed checks in each syscall**. Everything regarding
-capabilities, user-mode drivers, encryption and verified boot below is plan.
+**Current state (`main`, toward 0.5, 2026-12-17):** the kernel has its own memory management with W^X,
+KASLR and guard pages, interrupts, kernel threads and multiple cores (SMP), and is tested automatically
+in QEMU. Programs are static ELF files loaded from boot modules into their own address spaces (ABI 0.24,
+[ABI.md](ABI.md)); a fault in a program ends only that program. Capabilities, IPC, notifications and shared
+memory objects exist ([CAPABILITIES.md](CAPABILITIES.md), [IPC.md](IPC.md)). Drivers for xHCI (USB
+keyboard and mouse), virtio-blk and AHCI run in user mode with PCI, MMIO, DMA and interrupt
+capabilities ([ADR-0026](adr/0026-user-space-driver-abi.md)); TFS runs in the user-mode `tfs-server`
+on top of them; the compositor and desktop run in user mode. **Still in the kernel:** the shell and its
+translations, PS/2 and serial input, and a temporary session supervisor. **Still plan:** IOMMU
+isolation (every machine runs in the Basic tier, so DMA-capable drivers are trusted), disk encryption in
+the running system, verified boot and updates, and networking.
 
 ## Document map
 
@@ -24,14 +28,19 @@ capabilities, user-mode drivers, encryption and verified boot below is plan.
 |[ABI.md](ABI.md)|Interface between kernel and user mode, versioning, error codes|
 |[MEMORY.md](MEMORY.md)|Memory management: built in 0.2 and target state|
 |[TFS.md](TFS.md)|Filesystem: pools, volumes, disk format, nonces, recovery|
-|[TFS\_FORMAT.md](TFS_FORMAT.md)|TFS disk format byte for byte (v0, draft)|
+|[TFS\_FORMAT.md](TFS_FORMAT.md)|TFS disk format byte for byte (draft, not frozen)|
+|[STORAGE\_DRIVERS.md](STORAGE_DRIVERS.md)|Disk drivers, block IPC, partition layer|
+|[INSTALLER.md](INSTALLER.md)|Installing Toren OS on a disk|
 |[CRYPTO.md](CRYPTO.md)|Algorithms, key hierarchy, crypto agility, quantum safety|
 |[BOOT.md](BOOT.md)|Boot chain, verified boot, updates, recovery mode|
 |[IDENTITY.md](IDENTITY.md)|Identities, ownership (User, Administrator, System Owner)|
 |[COMPATIBILITY.md](COMPATIBILITY.md)|Linux layer, Wine, emulators|
-|[GUI.md](GUI.md)|Graphical interface and desktop environment (concept, not decision)|
+|[GUI.md](GUI.md)|Graphical interface and desktop environment (concept, not decision; the built parts follow ADR-0019, 0020, 0024, 0025)|
+|[API.md](API.md)|The app-facing Rust API above the syscall ABI|
+|[HARDWARE.md](HARDWARE.md), [BARE\_METAL.md](BARE_METAL.md), [HYPERVISOR\_TEST\_RESULTS.md](HYPERVISOR_TEST_RESULTS.md)|Machines tried, real-hardware bring-up, hypervisor test runs|
 |[HARDWARE\_PORTABILITY.md](HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in (NUMA, DMA, IOMMU, interrupts, time, firmware, power)|
 |[TESTING.md](TESTING.md)|Automated verification, fuzzing, unsafe audit|
+|[PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md)|Proposal for the GUI client API (no implementation)|
 |[adr/](adr/)|Decisions with alternatives and accepted drawbacks|
 
 ## The layers
@@ -93,8 +102,8 @@ may be lost. Isolation limits the damage, it does not reduce it to zero.
 * **Kernel threads** (`kernel/src/sched.rs`) with dedicated 16 KiB stack and guard page. The shell is thread 0
 ("main"), and an idle thread runs `hlt` when nothing else can run. `ps` (and `ps --json`) shows
 the processes (pid, name, personality, threads, memory) and the threads (process, state, CPU time).
-`run <program>` starts one of the built-in user-mode programs (`kernel/src/programs.rs`, copied into
-a new address space like any image) until there is a filesystem to load programs from.
+`run <program>` starts a user-mode program: one built into the kernel (`kernel/src/programs.rs`) or a
+static ELF boot module (`kernel/src/elf.rs`), each copied into a new address space.
 * **Round robin with time slicing:** the timer interrupt (100 Hz) switches threads, so a thread that never yields
 the CPU cannot stop the others. Threads can also yield the CPU themselves or sleep. No priorities
 yet: those come with processes. Each core has its own cursor and advances from the thread it itself
@@ -133,8 +142,9 @@ saved. `reap` double-checks against all cores' current and previous thread. Per-
 when a single lock becomes a bottleneck.
 * **Real-time (goal,** [**ADR-0018**](adr/0018-realtime-and-audio.md)**):** the scheduler lacks priorities today,
 but shall gain classes (time-sharing, real-time with fixed priority as a capability and ceiling limit,
-later reservation per period) and priority inheritance in 0.5, and high-resolution one-shot timers, affinity
-and locked memory in 0.6. No work with interrupts disabled or under the scheduler's lock may have
+later reservation per period), priority inheritance, high-resolution one-shot timers, affinity
+and locked memory. These were planned for 0.5 and 0.6 and are now scheduled before audio
+([ROADMAP.md](ROADMAP.md), "Moved, not yet done"). No work with interrupts disabled or under the scheduler's lock may have
 unbounded length. Latency is measured in worst case and jitter, not only average. What is built now must
 not lock the 100 Hz tick or the 10 ms resolution into any interface.
 * **Wake-up IPI (DOS-039):** `sched::wake` that makes a blocked thread ready sends a reschedule IPI
@@ -224,9 +234,9 @@ none was set before) before the counter reaches 0 (DOS-030): 0 threads always me
 * **Floating-point and SIMD are disabled in user mode** (CR0.EM, without CR4.OSFXSR/OSXSAVE) until
 state is saved per thread: x87 raises #NM and SSE/AVX #UD, so the process terminates instead of
 being able to read another process's registers. The kernel itself uses no floating-point.
-* **Limitations in 0.4:** memory only at fixed addresses and without executable (JIT comes with
-capabilities); no PCID (every switch of space flushes the TLB); shootdown to all cores; no
-floating-point in programs (see above).
+* **Limitations (still true on `main`):** memory only at fixed addresses and without executable (JIT
+comes with its own capability); no PCID (every switch of space flushes the TLB); shootdown to all
+cores; no floating-point in programs (see above).
 
 ## Synchronization (0.3)
 

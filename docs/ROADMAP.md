@@ -14,8 +14,9 @@ not when the code "works on my machine".
 ## Kernel track
 
 The release-kernel image budget is 512 KiB soft and 640 KiB hard during driver
-ABI work. Review size after the first successful USB boot on real hardware.
-Safety and performance take precedence over size.
+ABI work (`tests/budget.txt`). The release kernel is 540 KiB on `main` (2026-12-17), over the soft
+limit with each step explained in its changelog fragment; a size review follows AHCI and the
+desktop. Safety and performance take precedence over size.
 
 The order was revised in December 2026 toward a usable system first: a bootable system with a
 graphical session by 2027-01-01, so apps can be built in parallel with the rest of the system.
@@ -29,7 +30,7 @@ Status reflects what is merged on `main`, not what is planned.
 |0.3|**Automated QEMU tests** (BIOS + UEFI, `selftest` with outcome via `isa-debug-exit`), kernel threads and simple scheduler, multiple cores (SMP), reclaim bootloader memory, slab caches, structured event codes and `--json` in the shell, resource budget in the tests (kernel size and idle RAM are measured and compared with the previous version)|✅|
 |0.4|User mode (ring 3), own address spaces per process, minimal syscalls, ABI v0 ([ABI.md](ABI.md))|✅|
 |0.5 "Usable"|**Target 2027-01-01.** Usable means two things: (a) TFS mounted from a real disk through a user-mode storage driver (virtio-blk in QEMU, AHCI on real hardware) and (b) a minimal desktop. Runs on the test machines (ThinkPad, AMD laptop, Asus) booted from USB. Delivered so far and what remains: see [0.5 "Usable" checklist](#05-usable-checklist)|in progress|
-|0.6 "Own disk"|NVMe user-mode driver on the same driver ABI (read-only first). MSI-X for the storage drivers (DOS-168). TFS encryption, key hierarchy and recovery key shown at installation. Fixed installation on the Surface Pro 2, the first dedicated Toren machine. The installer writes a GPT (EFI system partition + TFS) through a user-mode partition layer that recognizes foreign partitions and never touches them without explicit confirmation ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), plan in [INSTALLER.md](INSTALLER.md)). **Release gate:** TFS measured on a real SSD and HDD before release: space efficiency, write amplification and performance (no lost or unavailable space, no needless wear); the open questions in [TFS.md](TFS.md) "Disk-backed pools (0.6)" answered or deferred with a reason||
+|0.6 "Own disk"|NVMe user-mode driver on the same driver ABI (read-only first). TFS encryption, key hierarchy and recovery key shown at installation. Encrypted fixed installation on the Surface Pro 2, the first dedicated Toren machine (an unencrypted test install works since 0.5). The partition layer moves out of the driver process (DOS-180, #317). The installer writes a GPT (EFI system partition + TFS) through a user-mode partition layer that recognizes foreign partitions and never touches them without explicit confirmation ([STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), plan in [INSTALLER.md](INSTALLER.md)). **Release gate:** TFS measured on a real SSD and HDD before release: space efficiency, write amplification and performance (no lost or unavailable space, no needless wear); the open questions in [TFS.md](TFS.md) "Disk-backed pools (0.6)" answered or deferred with a reason||
 |0.7 "Apps"|Stable toolkit API for apps, the first apps, Rhai in user mode with resource limits||
 |0.8 "Secure update"|Verified boot, signed updates, A/B with installed/confirmed/minimum version, anti-rollback, signed crypto policy, recovery mode ([BOOT.md](BOOT.md), [CRYPTO.md](CRYPTO.md))||
 |0.9|Basic networking (virtio-net, TCP/IP in user mode, TLS with hybrid PQ)||
@@ -52,14 +53,23 @@ Delivered on `main`:
 * Block IPC between `tfs-server` and the storage driver: TFS is mounted from a virtio-blk disk in
   QEMU and persists across reboots.
 * Terminal window in the graphical session, running file commands through TFS.
-* First desktop step: background and an uptime clock in a standalone desktop mode (no windows yet).
+* MSI-X for virtio-blk (DOS-168): the driver sleeps on an interrupt instead of polling.
+* AHCI (SATA) user-mode driver: TFS is served from a SATA disk on real hardware; disks without a
+  Toren TFS partition are only read. GPT partition layer and `lsblk`.
+* Installer mode A: the "Install Toren OS" boot entry installs to a whole disk after the model is
+  typed (unencrypted test install, [INSTALLER.md](INSTALLER.md)). Verified on the Surface Pro 2.
+* Minimal desktop: wallpaper and logo, panel with a wall-clock (RTC) clock, Apps menu (launcher)
+  that starts the terminal, windows that can be moved, resized, minimized, restored and closed,
+  Alt+Tab, and power off and restart from the Apps menu and the secure attention view.
+* Power off and restart through ACPI after the file service and drivers have stopped.
+* `hwinfo` hardware report for [HARDWARE.md](HARDWARE.md).
 
-Remaining:
+Remaining (known open items, 2026-12-17):
 
-* AHCI user-mode driver, so TFS is mounted from a disk on real hardware.
-* Minimal desktop: background, panel/taskbar with a clock, a launcher that starts the terminal and
-  apps, and multiple windows that can be moved, minimized and closed, in the same session as the
-  windows. The panel clock needs wall-clock time (RTC) instead of uptime.
+* A kernel entropy source for TFS salts and keys (TFS-026, #284), needed before sealed pools.
+* Power off and restart tested on the real test machines (#348).
+* Kernel size review (see the budget above).
+* Settings, step 1 ([ADR-0028](adr/0028-settings-storage-and-themes.md), still a proposal).
 
 ### Already delivered beyond 0.4
 
@@ -77,7 +87,8 @@ Merged on `main` after the 0.4 release, but not yet released as a version:
 ### Moved, not yet done
 
 These items from the old 0.5 and 0.6 are still open and are scheduled when they are needed:
-the shell and translations moving out of the kernel (needed for the terminal window in 0.5),
+the shell and translations moving out of the kernel (the 0.5 terminal window runs its own small
+command set in `tfs-client` instead),
 per-process capability budget, IOMMU (USB input runs in Basic mode until then), and the
 real-time work from ADR-0018 (scheduling classes, priority inheritance, one-shot timers,
 affinity, locked memory), which must land before audio.
