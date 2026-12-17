@@ -607,6 +607,63 @@ def check_power_controls(monitor, scenario):
     print(f"Desktop power action {scenario} reached the guest power transition")
 
 
+def check_settings(monitor, scenario):
+    def type_keys(keys):
+        for key in keys:
+            qmp(monitor, "send-key", {
+                "keys": [{"type": "qcode", "data": key}], "hold-time": 30,
+            })
+            time.sleep(0.08)
+
+    def sample(column, row, count):
+        width, pixels = read_framebuffer(monitor)
+        height = len(pixels) // (3 * width)
+        rows = max(80, min(400, height - 96)) // 16
+        y = 32 + (rows - row) * 16
+        x = 16 + column * 8
+        return b"".join(pixels[(line * width + x) * 3:(line * width + x + count * 8) * 3]
+                        for line in range(y, y + 16))
+
+    expected = "night" if scenario == "corrupt" else "day"
+
+    def await_sample(predicate):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            value = predicate()
+            if value:
+                return value
+            time.sleep(0.08)
+        raise ValueError(f"terminal did not render the expected settings value ({expected})")
+
+    inject_key(monitor, "meta_l")
+    time.sleep(0.25)
+    inject_key(monitor, "ret")
+    # Wait for the first frame of the keyboard-launched terminal.
+    blank = bytes.fromhex("10141c") * (8 * 16 * 2)
+    await_sample(lambda: sample(0, 1, 2) != blank)
+    type_keys(expected)
+    blank = bytes.fromhex("10141c") * (8 * 16)
+
+    def reference_pixels():
+        pixels = sample(2, 1, len(expected))
+        stride = 24 * len(expected)
+        last_cell = b"".join(pixels[end - 24:end] for end in range(stride, len(pixels) + 1, stride))
+        return pixels if last_cell != blank else None
+
+    reference = await_sample(reference_pixels)
+    type_keys(["backspace"] * len(expected))
+    if scenario == "save":
+        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"selected", "spc", *"day", "ret"])
+    type_keys([*"settings", "spc", *"get", "spc", *"theme", "dot", *"selected", "ret"])
+    await_sample(lambda: sample(0, 2, len(expected)) == reference)
+    print(f"Settings {scenario}: theme.selected = {expected}")
+    if scenario == "corrupt":
+        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"selected", "spc", *"day", "ret"])
+    if scenario == "save":
+        check_power_controls(monitor, "apps-restart")
+
+
+
 def check_guest(args, idle, monitor, input_failure):
     usb_devices = [
         "-device", "pcie-root-port,id=pci-test-port",
@@ -614,17 +671,24 @@ def check_guest(args, idle, monitor, input_failure):
         "-device", "usb-kbd,bus=xhci.0,port=1",
         "-device", "usb-mouse,bus=xhci.0,port=2",
     ] if args.test_boot_usb else []
+    settings_disk = [
+        "-boot", "order=d",
+        "-device", "pcie-root-port,id=settings-port",
+        "-drive", f"if=none,id=settings-disk,format=raw,file={args.settings_disk}",
+        "-device", "virtio-blk-pci,bus=settings-port,drive=settings-disk,disable-legacy=on,disable-modern=off",
+    ] if args.settings_disk else []
     with subprocess.Popen(
         [
             args.qemu,
             "-M", "q35,i8042=off" if args.test_boot_usb else "q35", "-cpu", "max", "-m", "512M", "-smp", "2",
             "-nic", "none", "-cdrom", args.iso, "-display", "none",
-            *usb_devices, "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
+            *usb_devices, *settings_disk, "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
         ],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as qemu, selectors.DefaultSelector() as selector:
         selector.register(qemu.stdout, selectors.EVENT_READ)
         transcript = bytearray()
+        settings_checked = False
         sent = False
         exit_probe_sent = False
         idle_since = None
@@ -691,6 +755,20 @@ def check_guest(args, idle, monitor, input_failure):
                         recovery_key_sent = True
                     elif recovery_key_sent and b"elftest: display OK" in transcript:
                         return True
+                    continue
+                if args.test_settings:
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"session --desktop gui-control-server")
+                        sent = True
+                    if settings_checked and b"settings-server: corrupt backup verified" in transcript:
+                        return True
+                    if not settings_checked and b"settings-server: ready" in transcript and b"gui-launcher: ready" in transcript:
+                        if args.test_settings == "corrupt" and b"invalid user settings; using defaults" not in transcript:
+                            raise ValueError("corrupt settings were not reported")
+                        check_settings(monitor, args.test_settings)
+                        if args.test_settings != "corrupt":
+                            return True
+                        settings_checked = True
                     continue
                 if args.test_power_action:
                     if not sent and b"toren:/>" in transcript:
@@ -992,6 +1070,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
+    mode.add_argument("--test-settings", choices=("save", "persisted", "corrupt"))
+    parser.add_argument("--settings-disk")
     mode.add_argument("--test-power-action", choices=("apps-restart", "sak-off"))
     mode.add_argument("--test-terminal-resize", action="store_true")
     mode.add_argument("--test-launcher-sak", action="store_true")
@@ -1013,6 +1093,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")
+    if bool(args.test_settings) != bool(args.settings_disk):
+        parser.error("--test-settings and --settings-disk must be used together")
+    if args.test_settings:
+        sys.exit(0 if check(args) else "settings service test failed")
     if args.test_power_action or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:

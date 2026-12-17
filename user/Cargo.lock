@@ -456,6 +456,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "settings-server"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "toren-settings",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -499,6 +507,7 @@ dependencies = [
  "noto-sans-mono-bitmap",
  "toren-gui",
  "toren-gui-proto",
+ "toren-settings",
 ]
 
 [[package]]
@@ -523,6 +532,13 @@ version = "0.1.0"
 dependencies = [
  "libtoren",
  "toren-gui",
+]
+
+[[package]]
+name = "toren-settings"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
 ]
 
 [[package]]

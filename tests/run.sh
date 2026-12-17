@@ -175,8 +175,13 @@ make_iso() {
     cp -r "$root" "$dir"
     printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: %s\n' \
         "$cmdline" > "$dir/boot/limine/limine.conf"
-    # The same boot modules (user programs) as limine.conf.
+    # Kernel selftests measure resource ownership without desktop services.
+    # The settings integration tests boot the normal GUI configuration.
+    local m
     for m in "$dir"/boot/user/*; do
+        if [[ "$kernel" = selftest && "${m##*/}" = settings-server ]]; then
+            continue
+        fi
         [ -f "$m" ] && printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$dir/boot/limine/limine.conf"
     done
     xorriso -as mkisofs -R -r -J \
