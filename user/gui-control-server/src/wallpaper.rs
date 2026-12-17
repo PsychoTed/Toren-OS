@@ -36,6 +36,49 @@ pub struct Theme<'a> {
     pub overlay: Option<Overlay<'a>>,
 }
 
+/// The startup helper has exited. Validate its fixed header and bound both
+/// images before allowing the composition code to index their pixels.
+pub fn from_decoded(bytes: &[u8], anchor: Anchor, scale: u32) -> Option<Theme<'_>> {
+    let (header, pixels) = bytes.split_at_checked(16)?;
+    let [width, height, overlay_w, overlay_h] = <[[u8; 4]; 4]>::try_from(header.as_chunks::<4>().0)
+        .ok()?
+        .map(u32::from_le_bytes);
+    let image = |width: u32, height: u32, max_edge, max_pixels, data: &[u8]| {
+        let count = width.checked_mul(height)?;
+        (width != 0
+            && height != 0
+            && width <= max_edge
+            && height <= max_edge
+            && count <= max_pixels
+            && data.len() >= count as usize * 4)
+            .then_some(count as usize * 4)
+    };
+    let base_len = image(width, height, 4096, 1_600_000, pixels)?;
+    let (base, tail) = pixels.split_at(base_len);
+    let overlay = if (overlay_w, overlay_h) == (0, 0) {
+        None
+    } else {
+        let length = image(overlay_w, overlay_h, 256, 256 * 256, tail)?;
+        Some(Overlay {
+            image: Image {
+                width: overlay_w,
+                height: overlay_h,
+                rgba: &tail[..length],
+            },
+            anchor,
+            scale,
+        })
+    };
+    Some(Theme {
+        base: Image {
+            width,
+            height,
+            rgba: base,
+        },
+        overlay,
+    })
+}
+
 fn ratio(length: u32, numerator: u32, denominator: u32) -> u32 {
     (u64::from(length) * u64::from(numerator) / u64::from(denominator)) as u32
 }
@@ -111,6 +154,23 @@ pub fn compose(theme: &Theme<'_>, width: u32, height: u32, visible: u32, frame: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_header_must_describe_complete_bounded_images() {
+        let mut bytes = [0; 24];
+        bytes[..16].copy_from_slice(&[1u32; 4].map(u32::to_le_bytes).concat());
+        assert!(
+            from_decoded(&bytes, Anchor::Center, 18)
+                .unwrap()
+                .overlay
+                .is_some()
+        );
+        assert!(from_decoded(&bytes[..23], Anchor::Center, 18).is_none());
+        bytes[8..12].copy_from_slice(&257u32.to_le_bytes());
+        assert!(from_decoded(&bytes, Anchor::Center, 18).is_none());
+        bytes[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(from_decoded(&bytes, Anchor::Center, 18).is_none());
+    }
 
     #[test]
     fn fill_crops_center_in_either_axis() {

@@ -176,7 +176,10 @@ mod target {
             }
             Some(Managed {
                 layout,
-                desktop: super::desktop::Desktop::new(display)?,
+                desktop: super::desktop::Desktop::new(
+                    display,
+                    start.capability("wallpaper-pixels"),
+                )?,
                 titles: [None; 8],
                 pending_titles: [None; 8],
                 title_after: [0; 8],
@@ -208,7 +211,8 @@ mod target {
         let ready = Notification(notification.handle());
         require_input(input, input_bind(input, Some((ready, INPUT_READY))))?;
 
-        let mut desktop = super::desktop::Desktop::new(&display)?;
+        let mut desktop =
+            super::desktop::Desktop::new(&display, start.capability("wallpaper-pixels"))?;
         let scratch = &raw mut SNAPSHOT;
         // SAFETY: This entry owns the staging buffer for the lifetime of the desktop.
         let scratch = unsafe { &mut *scratch };

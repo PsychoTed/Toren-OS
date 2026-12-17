@@ -46,15 +46,18 @@ Edit `assets/wallpaper/toren-night.toml` before building:
 - `overlay_scale` sets the target overlay height as a percentage of screen
   height, from 1 to 100. It scales down to fit the desktop.
 
-The build decodes the bundled PNGs and limits the embedded overlay's
-longest edge to 768 pixels, preserving its proportions. This keeps the full
-compositor load image within the existing ELF size budget. The compositor
-receives raw pixels and
-prepares one cached image per display session. Toren currently maps a fixed
-display mode for a session. A new session at a different mode builds a new
-cache. If the screen-sized cache would exceed 48 MiB or allocation fails,
-the compositor uses the solid background. User-selected files remain the
-responsibility of the settings service and image-decoder design in ADR-0028.
+The ISO and installer ESP carry the compressed PNG files as boot modules.
+The wallpaper uses a 256×171 rendering of the Toren logo. At session start,
+the isolated image decoder receives read-only capabilities to the selected
+PNG files and a writable output object. It has no filesystem, display or
+input capabilities. The base PNG is limited to 4 MiB and 1,600,000 pixels,
+and the overlay to 512 KiB and 256×256 pixels. If decoding fails or takes
+longer than two seconds, the desktop uses the solid background.
+
+The compositor reads the finished object after the decoder exits, builds
+its cached background and releases the object. A new session at a different
+display mode builds a new cache. If the cache would exceed 48 MiB or
+allocation fails, the compositor uses the solid background.
 
 The bundled Golden Lake wallpaper is by John (PsychoTed), CC BY 4.0. The
 compositor scales and crops it for display.

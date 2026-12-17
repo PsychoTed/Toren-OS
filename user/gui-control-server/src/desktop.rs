@@ -42,7 +42,7 @@ mod native {
     }
 
     impl Desktop {
-        pub fn new(display: &Display) -> Result<Self, Error> {
+        pub fn new(display: &Display, source: Option<libtoren::Handle>) -> Result<Self, Error> {
             let panel_y = (display.output().height as usize)
                 .checked_sub(PANEL_HEIGHT)
                 .ok_or(Error::InvalidArgument)?;
@@ -54,28 +54,26 @@ mod native {
                 retrying_clock: false,
                 label: clock_label(None),
             };
-            desktop.repaint(display)?;
-            Ok(desktop)
-        }
-
-        pub fn repaint(&mut self, display: &Display) -> Result<(), Error> {
-            #[cfg(feature = "bundled-wallpaper")]
-            {
-                let output = display.output();
-                if self
-                    .wallpaper
-                    .prepare(output.width, output.height, self.panel_y as u32)
-                    .is_err()
+            if let Some(handle) = source {
+                #[cfg(feature = "bundled-wallpaper")]
                 {
-                    let _ = libtoren::debug_write(
-                        "gui-desktop: wallpaper unavailable; using solid background\n",
-                    );
+                    let output = display.output();
+                    if desktop
+                        .wallpaper
+                        .load(handle, output.width, output.height, panel_y as u32)
+                        .is_err()
+                    {
+                        let _ = libtoren::debug_write(
+                            "gui-desktop: wallpaper unavailable; using solid background\n",
+                        );
+                    }
                 }
+                #[cfg(not(feature = "bundled-wallpaper"))]
+                let _ = handle.close();
             }
-            self.paint_background(display)?;
-            display.fill_band(self.panel_y, PANEL_HEIGHT, PANEL)?;
-            self.clock_second = None;
-            Ok(())
+            desktop.paint_background(display)?;
+            display.fill_band(panel_y, PANEL_HEIGHT, PANEL)?;
+            Ok(desktop)
         }
 
         pub fn paint_background(&self, display: &Display) -> Result<(), Error> {

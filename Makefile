@@ -43,6 +43,14 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 USER_TARGET := x86_64-unknown-none
 USER_CARGO_FLAGS ?=
+WALLPAPER_THEME := assets/wallpaper/toren-night.toml
+ifeq ($(filter --no-default-features,$(USER_CARGO_FLAGS)),)
+USER_WORKSPACE_PROGRAMS += image-decoder
+WALLPAPER_PNG := $(shell sed -n 's/^wallpaper[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' $(WALLPAPER_THEME))
+WALLPAPER_OVERLAY := $(shell sed -n 's/^wallpaper_overlay[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' $(WALLPAPER_THEME))
+endif
+# Keep only module entries for wallpaper assets that are actually packaged.
+wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') -e ''
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
 INSTALLER := installer
@@ -70,11 +78,13 @@ esp-image: kernel user $(LIMINE_DIR)
 	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
 	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
 	mcopy -i $(ESP_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) > build/limine-disk.conf
 	mcopy -i $(ESP_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
 	mcopy -i $(ESP_IMAGE) $(KERNEL) ::/boot/kernel
 	for p in $(USER_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	$(if $(WALLPAPER_PNG),mcopy -i $(ESP_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
+	$(if $(WALLPAPER_OVERLAY),mcopy -i $(ESP_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
 	fsck.fat -n $(ESP_IMAGE)
 	python3 -I tools/esp_sparse.py $(ESP_IMAGE) $(ESP_SPARSE)
 
@@ -94,10 +104,12 @@ define make_iso
 	rm -rf $(2)
 	mkdir -p $(2)/boot/limine $(2)/EFI/BOOT
 	cp $(1) $(2)/boot/kernel
-	cp "$(LIMINE_CONFIG)" $(2)/boot/limine/limine.conf
+	$(wallpaper_config) "$(LIMINE_CONFIG)" > $(2)/boot/limine/limine.conf
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS) $(INSTALLER); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
+	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
+	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(2)/boot/limine/
 	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTAA64.EFI $(2)/EFI/BOOT/

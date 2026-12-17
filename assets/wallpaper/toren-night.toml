@@ -1,4 +1,4 @@
 wallpaper = "goldenlake.png"
-wallpaper_overlay = "logo.png"
+wallpaper_overlay = "wallpaper-logo.png"
 overlay_anchor = "top-right"
 overlay_scale = 18
