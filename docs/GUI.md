@@ -7,7 +7,9 @@ What is built (0.5) follows the ADRs, not this document: a user-mode compositor 
 server-side window decorations ([ADR-0024](adr/0024-window-decorations.md)), the secure attention key
 ([ADR-0025](adr/0025-secure-attention-key-and-display-path.md)), and a minimal desktop (wallpaper, panel with
 clock, Apps menu, terminal window, movable and minimizable windows). How to run it: `user/README.md`;
-the toolkit: `gui/README.md`; settings and themes: [ADR-0028](adr/0028-settings-storage-and-themes.md) (proposal).
+the toolkit: `gui/README.md`; settings and themes: [ADR-0028](adr/0028-settings-storage-and-themes.md) (proposal); the desktop shell layout,
+glass look and workspaces: [ADR-0031](adr/0031-desktop-shell-layout-glass-and-workspaces.md) (proposal); building your
+own theme: [THEMES.md](THEMES.md).
 
 ## 1\. Core philosophy
 
