@@ -4,7 +4,7 @@
 - **Type:** Architecture
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0016](0016-console-palette.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0024](0024-window-decorations.md), [ADR-0027](0027-app-sandboxing-policy.md)
 - **Related:** issue #339 (settings, app storage and permissions)
-- **Date:** 2026-12-16
+- **Date:** 2026-12-16 (desktop layout and wallpaper added 2026-12-17)
 
 ## Context
 
@@ -60,7 +60,7 @@ boot.*            language, keymap, console scale, timezone        (boot tier)
 locale.*          language, region, formats, units, fallback       (mirror of boot where shared)
 input.*           keyboard layout/variants, repeat, pointer speed, touch
 display.*         outputs, resolution, scale, night light
-desktop.*         wallpaper, panel position, clock format, launcher pins, workspaces
+desktop.*         components (position, look, content), wallpaper, window placement, workspaces
 theme.*           selected theme, per-role overrides, font, icon set
 accessibility.*   high contrast, text scale, reduced motion, sticky keys
 power.*           sleep, lid, battery thresholds
@@ -115,7 +115,7 @@ A theme is a settings file in the `theme` namespace. It sets **colour roles**, n
 | `warning` | `#F2C14E` | Warnings |
 | `error` | `#FF6B6B` | Errors |
 
-Plus `wallpaper` (solid colour, vertical gradient of two colours, or later an image), `font`,
+Plus a default `wallpaper` (see section 6), `font`,
 `corner_radius` and `panel_height` within fixed bounds.
 
 **Bundled themes** are compiled into the settings service (read-only, updated with the OS):
@@ -134,20 +134,71 @@ the powerbox and the unlock prompt use fixed system colours (with a fixed high-c
 by `accessibility.high_contrast`). A theme can therefore never make an app window look like a system
 dialog. The compositor clamps theme colours that come too close to trust-zone colours.
 
-### 6. Desktop content
+### 6. Desktop content and layout
 
-`desktop.*` holds what is on the desktop: panel position and items (Apps button, clock format),
-launcher pins (app IDs from manifests, never paths or command lines), workspace count, and window
-placement memory per app. There is no "Desktop folder" of arbitrary files in the first version: a file
-on the desktop would be a standing grant to the shell that reads it. A user-chosen Desktop folder can
-come later through the powerbox.
+The desktop is built from **components**: the panel, the Apps (start) button, the clock, the
+launcher / program tree, and later widgets. Any component can be **floating** (placed anywhere) or
+**docked** (to an edge or corner). Each component remembers three things in `desktop.*`:
+
+| What | Stored as | Example |
+|---|---|---|
+| **Position** | Per output: anchor (`free`, an edge or a corner) plus an offset in logical pixels; for `free`, the centre point as a fraction of the output (0.0-1.0), so it survives a resolution change | `x = 0.02`, `y = 0.96` |
+| **Look** | Size within the component's bounds, plus optional overrides of theme roles for this component only (for example a transparent panel) | `size = "small"`, `role.surface = "#00000000"` |
+| **Content** | Component-specific, ordered lists of IDs: launcher pins, program-tree groups and their order, panel items, clock format | `pins = ["terminal", "files"]` |
+
+Files: `/users/<user>/settings/desktop.conf`, one `[component.<id>]` section per component instance
+(the format in section 3 has no arrays of tables, so every instance has a stable ID such as
+`apps_button` or `launcher_1`). Layouts are keyed by output ID; a component on an output that is not
+connected is placed on the primary output, clamped to be fully visible.
+
+Rules:
+
+- **Only IDs, never paths or command lines**, in content. A program-tree entry names an app ID from a
+  manifest; folders in the tree are user-named groups of app IDs, not file-system folders.
+- **The compositor owns the live layout** and holds a write capability for the `desktop` namespace
+  only. It sends the new layout to the settings service when a move or resize **ends** (drop), not on
+  every pointer motion, so dragging causes one write, not hundreds.
+- **Validation on load.** Positions are clamped on screen; a component may never cover a trust zone,
+  the fullscreen indicator (ADR-0024) or the SAK view (ADR-0025). The Apps button must always be
+  reachable: if a layout would hide it, it is reset to its default dock. Super still opens the menu.
+- `desktop.layout_locked` prevents accidental moves; `settings reset desktop` restores the default
+  layout. The default layout is the current one: panel docked at the bottom, Apps button left, clock right.
+- Window placement memory per app (last size and position, per output) lives in the same file under
+  `[window.<app-id>]`.
+
+There is no "Desktop folder" of arbitrary files in the first version: a file on the desktop would be a
+standing grant to the shell that reads it. A user-chosen Desktop folder can come later through the
+powerbox.
+
+#### Wallpaper (background image)
+
+`desktop.wallpaper` overrides the theme's wallpaper. Kinds: `solid`, `gradient` (two colours,
+vertical) and `image`, with mode `fill` (crop to cover, default), `fit`, `center`, `tile` or
+`stretch`, and a fallback colour (the theme's `background`) shown while loading and on any error.
+
+- **Formats:** PNG and JPEG first, using `zune-png` and `zune-jpeg` (MIT OR Apache-2.0 OR Zlib;
+  their `std` feature is optional, so they build for `no_std` + `alloc`). Pin versions and record them
+  in THIRD_PARTY_NOTICES.
+- **Decoding never happens in the compositor.** A separate `image-decoder` process with no capabilities
+  except one read handle to the image file and one memory object for output decodes and scales to the
+  output size, and returns raw pixels in shared memory. A decoder bug or a hostile image crashes only
+  that process; the compositor then shows the fallback colour.
+- **Limits:** source at most 16384 x 16384 pixels and 64 MiB decoded; output buffer one per output
+  (a 4K BGRA frame is about 33 MiB, inside the compositor's display arena).
+- **The image is copied** into `/users/<user>/settings/wallpaper/` when chosen. The settings service then
+  needs no standing access to Pictures, and deleting or moving the original does not break the desktop.
+- **Bundled:** Toren Night may ship one default wallpaper. It must be our own work or CC0, so the
+  license stays compatible with MIT/Apache-2.0. The image must leave text in `text` and `text_dim`
+  readable on the panel.
 
 ### 7. Scope for the 2027-01-01 goal (first step, about two weeks)
 
 1. `settings-service` with the TOML-subset parser, `desktop`, `theme`, `locale` and `input` schemas.
    Fuzzed parser; invalid file = defaults + log line, never a boot failure.
 2. The three bundled themes. The compositor and terminal take every colour from the theme record;
-   all colour constants in `gui-control-server` are removed. Solid and gradient wallpapers.
+   all colour constants in `gui-control-server` are removed. Solid, gradient and image wallpapers
+   (image decoder process, section 6); the wallpaper can be built first, since it needs only the
+   decoder and a settings value.
 3. Storage: until the `system` volume exists, user settings live in a reserved
    `/.settings/` subtree of the current `home` volume that the shell's file commands do not expose.
    Moving it to `system` is a one-time migration in the same release that adds volumes for apps.
@@ -159,8 +210,11 @@ come later through the powerbox.
 6. Tests: QEMU golden-image case per bundled theme, a persistence case (set theme, reboot, same
    theme), a corrupt-file case (fallback to Toren Night).
 
-Later, not in the first step: a Settings app with a GUI, image wallpapers (decoded in a separate
-sandboxed process, never in the compositor), per-app settings volumes and manifests, the privacy /
+7. The desktop layout file: position, look and content for the panel, Apps button, clock and
+   launcher, saved on drop and restored at boot; a persistence case moves the Apps button, reboots
+   and checks the position.
+
+Later, not in the first step: a Settings app with a GUI, more image formats, widgets, per-app settings volumes and manifests, the privacy /
 permission views (ADR-0027), theme sharing, icon sets and fonts, per-workspace themes.
 
 ## Alternatives considered
