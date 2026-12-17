@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The installer's questions on the console (docs/INSTALLER.md, "Encryption"): show the
+//! recovery key, have some of its words typed back, choose the password. Each step is its own
+//! function and returns what it learned, so the order and the wording can change without
+//! touching the disk writing (`write_all`) or the cryptography (`tfs`). The rules (which words,
+//! what counts as weak) are in `secrets.rs`, where the host tests run them.
+
+use crate::secrets::{
+    self, CONFIRM_WORDS, Edit, Line, PasswordCheck, STRONG_CHARS, SUGGESTED_WORDS,
+};
+use alloc::vec::Vec;
+use libtoren::{Deadline, Handle, Notification, console_bind, console_read, console_write};
+use tfs::crypto::Entropy;
+use zeroize::{Zeroize, Zeroizing};
+
+/// The notification bit for console keys.
+const KEYS: u64 = 1;
+
+/// Why the questions ended without secrets.
+pub enum Stop {
+    /// Ctrl+C: the person changed their mind. Nothing was written.
+    Cancelled,
+    /// Something failed (the reason is for the screen).
+    Failed(&'static str),
+}
+
+/// What the person chose: the recovery key and the password, wiped when dropped.
+pub struct Secrets {
+    pub recovery: Zeroizing<[u8; 32]>,
+    pub password: Zeroizing<Vec<u8>>,
+}
+
+/// The console the kernel lent for the installer's run (the shell's, while it waits).
+pub struct Console {
+    handle: Handle,
+    notify: Notification,
+}
+
+impl Console {
+    pub fn open(handle: Handle) -> Result<Self, Stop> {
+        let wake = Notification::create().map_err(|_| Stop::Failed("no notification"))?;
+        let notify = Notification(wake.handle());
+        // The kernel puts the shell's binding back when the installer has ended.
+        console_bind(handle, Some((notify, KEYS)))
+            .map_err(|_| Stop::Failed("the console cannot be read"))?;
+        Ok(Self { handle, notify })
+    }
+
+    pub fn say(&self, text: &str) {
+        let _ = console_write(self.handle, text);
+    }
+
+    /// Read one line into `line`, echoing characters as typed (`Some`: this character for each,
+    /// `None`: the characters themselves). Ctrl+C cancels.
+    fn read_line(&self, line: &mut Line, mask: Option<&str>) -> Result<(), Stop> {
+        line.clear();
+        loop {
+            let mut keys = [0u32; 32];
+            let n = match console_read(self.handle, &mut keys) {
+                Ok(0) => {
+                    let _ = self.notify.wait(Deadline::Never);
+                    continue;
+                }
+                Ok(n) => n,
+                Err(_) => return Err(Stop::Failed("the console cannot be read")),
+            };
+            let mut result = None;
+            for &k in &keys[..n] {
+                match line.key(k) {
+                    Edit::None => {}
+                    Edit::Added(c) => {
+                        let mut b = [0u8; 4];
+                        self.say(mask.unwrap_or_else(|| c.encode_utf8(&mut b)));
+                        b.zeroize();
+                    }
+                    Edit::Removed => self.say("\x08 \x08"),
+                    Edit::Done => {
+                        self.say("\n");
+                        result = Some(Ok(()));
+                        break;
+                    }
+                    Edit::Cancel => {
+                        self.say("\n");
+                        line.clear();
+                        result = Some(Err(Stop::Cancelled));
+                        break;
+                    }
+                }
+            }
+            // Keys after Enter belong to the next question and are dropped: a person types
+            // one answer at a time.
+            keys.zeroize();
+            if let Some(r) = result {
+                return r;
+            }
+        }
+    }
+
+    fn clear_screen(&self) {
+        self.say("\x1b[2J");
+    }
+}
+
+/// Every question in order: the recovery key (shown until four of its words are typed back),
+/// then the password. `entropy` must be a hardware source (the installer refuses to make keys
+/// otherwise, decision G).
+pub fn ask_secrets(console: &Console, entropy: &mut dyn Entropy) -> Result<Secrets, Stop> {
+    let mut recovery = Zeroizing::new([0u8; 32]);
+    *recovery = tfs::words::new_recovery_key(entropy)
+        .map_err(|_| Stop::Failed("no random bytes for the recovery key"))?;
+    loop {
+        show_words(console, &recovery)?;
+        let mut random = [0u8; CONFIRM_WORDS];
+        entropy
+            .fill(&mut random)
+            .map_err(|_| Stop::Failed("no random bytes"))?;
+        if confirm_words(console, &recovery, secrets::confirm_positions(random))? {
+            break;
+        }
+        console.say(
+            "\x1b[91mThat word does not match. The recovery key is shown again: check what you \
+             wrote.\x1b[0m\nPress Enter.\n",
+        );
+        console.read_line(&mut Line::new(), Some(""))?;
+    }
+    let password = choose_password(console, entropy)?;
+    Ok(Secrets { recovery, password })
+}
+
+/// Show the 24 words until Enter, then clear them off the screen.
+fn show_words(console: &Console, key: &[u8; 32]) -> Result<(), Stop> {
+    console.clear_screen();
+    console.say("\x1b[97mYour recovery key\x1b[0m\n\n");
+    let words = tfs::words::recovery_words(key);
+    let mut row = alloc::string::String::new();
+    // Four columns of six, numbered down each column, as the words are written on paper.
+    for r in 0..6 {
+        row.clear();
+        for c in 0..4 {
+            let i = c * 6 + r;
+            let _ = core::fmt::Write::write_fmt(
+                &mut row,
+                format_args!("  {:>2} {:<10}", i + 1, words[i]),
+            );
+        }
+        row.push('\n');
+        console.say(&row);
+    }
+    row.zeroize();
+    console.say(
+        "\nWrite these 24 words on paper, in order. They open your files if you forget the \
+         password, and nothing else can: Toren keeps no other copy and has no back door.\n\
+         Anyone who has them can read this disk, so keep the paper somewhere safe, away from \
+         the computer.\n\x1b[2mPress Enter when you have written them down. Ctrl+C: cancel \
+         the install (nothing is written).\x1b[0m\n",
+    );
+    console.read_line(&mut Line::new(), Some(""))?;
+    console.clear_screen();
+    Ok(())
+}
+
+/// Ask for the words at `positions`; false at the first wrong one.
+fn confirm_words(
+    console: &Console,
+    key: &[u8; 32],
+    positions: [usize; CONFIRM_WORDS],
+) -> Result<bool, Stop> {
+    let words = tfs::words::recovery_words(key);
+    console.say(
+        "To check the paper, type these words of the recovery key (the first 4 letters are \
+         enough).\n",
+    );
+    let mut line = Line::new();
+    for p in positions {
+        let mut prompt = alloc::string::String::new();
+        let _ = core::fmt::Write::write_fmt(&mut prompt, format_args!("Word {}: ", p + 1));
+        console.say(&prompt);
+        console.read_line(&mut line, None)?;
+        let ok = secrets::word_matches(words[p], line.text());
+        line.clear();
+        if !ok {
+            return Ok(false);
+        }
+    }
+    // The typed words were echoed: take them off the screen too.
+    console.clear_screen();
+    console.say("\x1b[92mThe recovery key is written down.\x1b[0m\n\n");
+    Ok(true)
+}
+
+/// A password typed twice; short ones only after `weak`.
+fn choose_password(
+    console: &Console,
+    entropy: &mut dyn Entropy,
+) -> Result<Zeroizing<Vec<u8>>, Stop> {
+    let mut suggestion = Zeroizing::new(
+        tfs::words::suggest_passphrase(SUGGESTED_WORDS, entropy)
+            .map_err(|_| Stop::Failed("no random bytes for the suggestion"))?,
+    );
+    console.say("Choose the password you will type at every start.\n");
+    console.say("Suggestion (five random words, hard to guess and easy to remember):\n    ");
+    console.say(&suggestion);
+    console.say(
+        "\n\x1b[2mThe suggestion uses only the letters a-z, which are in the same place on \
+         every keyboard layout. A password with other characters must be typed with the \
+         layout the computer has when it starts.\x1b[0m\n",
+    );
+    suggestion.zeroize();
+    let mut first = Line::new();
+    let mut second = Line::new();
+    loop {
+        console.say("New password: ");
+        console.read_line(&mut first, Some("*"))?;
+        console.say("Again: ");
+        console.read_line(&mut second, Some("*"))?;
+        let check = secrets::check_password(first.bytes(), second.bytes());
+        second.clear();
+        match check {
+            PasswordCheck::Empty => console.say("\x1b[91mThe password cannot be empty.\x1b[0m\n"),
+            PasswordCheck::Mismatch => {
+                console.say("\x1b[91mThe two passwords differ. Type it again.\x1b[0m\n");
+            }
+            PasswordCheck::Weak => {
+                let mut text = alloc::string::String::new();
+                let _ = core::fmt::Write::write_fmt(
+                    &mut text,
+                    format_args!(
+                        "\x1b[33mThis password is shorter than {STRONG_CHARS} characters: \
+                         someone who gets the disk can find it by trying. Type weak to use it \
+                         anyway, or press Enter to choose another: \x1b[0m"
+                    ),
+                );
+                console.say(&text);
+                let mut answer = Line::new();
+                console.read_line(&mut answer, None)?;
+                if answer.text().trim() == "weak" {
+                    return Ok(take(&mut first));
+                }
+            }
+            PasswordCheck::Ok => return Ok(take(&mut first)),
+        }
+        first.clear();
+    }
+}
+
+/// The line's bytes in a buffer that is wiped when dropped; the line is wiped.
+fn take(line: &mut Line) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(line.bytes().len()));
+    out.extend_from_slice(line.bytes());
+    line.clear();
+    out
+}

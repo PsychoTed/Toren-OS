@@ -21,6 +21,7 @@ use crate::mm::tryarc::TryArc;
 use crate::process::{ExitStatus, Process};
 use crate::programs::{Grant, StartError, Target};
 use crate::sync::Mutex;
+use crate::terminal::Terminal;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -446,25 +447,61 @@ pub fn install_code() -> [u8; 4] {
     })
 }
 
-/// `install [code]`: run `installer` with this boot's code and the typed text
-/// (`<code> <typed>`). It gets the install-mode driver's endpoint only in the
-/// install boot; otherwise it says how to get there and writes nothing.
-pub fn install(typed: &str) -> Result<ExitStatus, Error> {
+/// `install [code]`: run `installer` with the Argon2id budget, this boot's
+/// code and the typed text (`argon2-kib=<budget> <code> <typed>`). It gets
+/// the install-mode driver's endpoint only in the install boot; otherwise it
+/// says how to get there and writes nothing. `console` is lent to it for its
+/// questions (the recovery key, the password) and its binding put back when
+/// it ends; without one it erases nothing.
+pub fn install(typed: &str, console: Option<TryArc<Terminal>>) -> Result<ExitStatus, Error> {
+    install_driven(typed, console, None)
+}
+
+/// [`install`]; for the test cases, `drive` runs every 10 ms while the
+/// installer runs (it reads the output and types the answers).
+pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive: Option<&mut dyn FnMut()>) -> Result<ExitStatus, Error> {
     let installer = module(INSTALLER)?;
     start()?;
     let code = install_code();
     let code = core::str::from_utf8(&code).unwrap_or("");
-    let args = alloc::format!("{code} {typed}");
+    let budget = argon2_budget_kib(crate::mm::stats().phys_free);
+    let args = alloc::format!("argon2-kib={budget} {code} {typed}");
     let block = INSTALL_DISK.lock().clone();
-    let process = match block {
-        Some(block) => {
-            let grant = Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(installer, &args, &[grant])
-        }
-        None => crate::programs::start_module(installer, &args, &[]),
+    let mut grants = alloc::vec::Vec::new();
+    grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
+    if let Some(block) = block {
+        grants.push(Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });
     }
-    .map_err(Error::Start)?;
-    process.wait(INSTALL_WAIT_MS).ok_or(Error::TimedOut)
+    if let Some(t) = &console {
+        grants.push(Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
+    }
+    // The installer binds the console to its own notification: the
+    // caller's binding comes back when it has ended.
+    let binding = console.as_ref().and_then(|t| t.binding());
+    let process = crate::programs::start_module(installer, &args, &grants).map_err(Error::Start)?;
+    // Argon2id for the new password slot, as for `tfs-server` (`create`).
+    process.raise_page_limit(crate::process::MAX_PAGES_PER_PROCESS + budget / 4 + crate::process::MAX_MAP_PAGES);
+    let status = match drive.as_mut() {
+        None => process.wait(INSTALL_WAIT_MS),
+        Some(drive) => {
+            let deadline = crate::time::uptime_ms() + INSTALL_WAIT_MS;
+            loop {
+                if let Some(s) = process.wait(10) {
+                    break Some(s);
+                }
+                if crate::time::uptime_ms() >= deadline {
+                    break None;
+                }
+                drive();
+            }
+        }
+    };
+    if let Some(t) = &console
+        && status.is_some()
+    {
+        t.rebind(binding);
+    }
+    status.ok_or(Error::TimedOut)
 }
 
 /// Self-test of `tfs-server`'s Argon2id budget and the per-process page

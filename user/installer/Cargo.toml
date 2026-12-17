@@ -6,7 +6,10 @@ license = "MIT OR Apache-2.0"
 publish = false
 build = "build.rs"
 
+[dependencies]
+tfs = { path = "../../tfs", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
-tfs = { path = "../../tfs", default-features = false }
 linked_list_allocator = { version = "0.10", default-features = false }

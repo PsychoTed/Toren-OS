@@ -291,6 +291,11 @@ fn type_line(t: &Terminal, line: &str) {
     type_key(terminal::KEY_ENTER);
 }
 
+/// [`type_line`] for the install test case (`crate::test`).
+pub fn type_into(t: &Terminal, line: &str) {
+    type_line(t, line);
+}
+
 /// Wait until the shell has started a child (a process named
 /// `spawn::CHILD_NAME`) and every such child has ended, at most 10 s.
 fn wait_spawned_done() {

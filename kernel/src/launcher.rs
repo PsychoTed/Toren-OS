@@ -18,7 +18,9 @@
 //! - [`OP_INSTALL`]: run the installer with this boot's confirmation code
 //!   and the text the user typed (ABI 0.30). The code itself never reaches
 //!   the caller: the installer prints it, and only a person reading the
-//!   screen can type it back (docs/INSTALLER.md).
+//!   screen can type it back (docs/INSTALLER.md). Since ABI 0.31 the
+//!   caller lends its `console` for the installer's questions (recovery
+//!   key, password); the keys go to the installer until it ends.
 //!
 //! The kernel parses no command line here. The request is a fixed `u64`
 //! argument followed by zero or more UTF-8 strings separated by one zero
@@ -268,11 +270,24 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             Ok(Answer { value: code.len() as u64, out })
         }
         OP_INSTALL => {
-            if req.arg != 0 || s.len() > 1 {
+            if s.len() > 1 {
                 return Err(INVALID_ARGUMENT);
             }
+            // The caller's console (ABI 0.31), lent to the installer for its
+            // questions while the caller waits here; 0 = none.
+            let console = match req.arg {
+                0 => None,
+                h => {
+                    let h = u32::try_from(h).map_err(|_| INVALID_HANDLE)?;
+                    match caller.caps().object(h, rights::READ | rights::WRITE) {
+                        Ok(Object::Console(t)) => Some(t),
+                        Ok(_) => return Err(CAP_DENIED),
+                        Err(e) => return Err(crate::ipc::cap_code(e)),
+                    }
+                }
+            };
             // Waits for the installer (as the old kernel shell's `install` did).
-            let status = crate::fs::install(s.first().copied().unwrap_or("")).map_err(|e| install_error(&e))?;
+            let status = crate::fs::install(s.first().copied().unwrap_or(""), console).map_err(|e| install_error(&e))?;
             Ok(Answer { out: Vec::new(), value: status.code() })
         }
         #[cfg(not(target_arch = "x86_64"))]

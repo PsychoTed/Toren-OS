@@ -75,7 +75,7 @@ const CASE_REBOOT: u8 = 230;
 const CASE_USER_SHELL: u8 = 229;
 /// `test=install_*`: how to type the confirmation code, and the exit code
 /// the installer must give for it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InstallTyping {
     /// The code as shown.
     Code,
@@ -1002,7 +1002,14 @@ fn tfs_disk_case() -> bool {
         line(format_args!("tfs_disk fail start {:?}", e));
         return false;
     }
-    let (code, output) = run("cat /a.txt");
+    let (mut code, mut output) = run("cat /a.txt");
+    // A disk the installer made is encrypted: unlock it with the password
+    // the install case chose, as a person would at the prompt.
+    if code == Some(1) && output.contains("locked") {
+        let status = crate::user_shell::unlock_disk_typed(&[INSTALL_TEST_PASSWORD]);
+        line(format_args!("tfs_disk unlock {status:?}"));
+        (code, output) = run("cat /a.txt");
+    }
     let pass = match code {
         Some(0) if output.contains(TEXT) => {
             line(format_args!("tfs_disk phase=read pass"));
@@ -1100,13 +1107,143 @@ fn install_case() -> bool {
         Ok(crate::process::ExitStatus::Exited(c)) => Some(c),
         _ => None,
     };
-    let listed = code(crate::fs::install(""));
+    let listed = code(crate::fs::install("", None));
     line(format_args!("install list -> {listed:?}"));
-    let done = code(crate::fs::install(typed));
+    let Some(t) = crate::terminal::Terminal::create() else {
+        line(format_args!("install fail no terminal"));
+        return false;
+    };
+    // `install-ahci` also types a wrong word and two different passwords
+    // first, so both are asked again.
+    let mut answers = InstallAnswers::new(t.clone(), typing == InstallTyping::CodeLoose);
+    let mut result = None;
+    let rest = crate::syscall::capture_debug_write(|| {
+        result = Some(crate::fs::install_driven(typed, Some(t.clone()), Some(&mut || answers.step())));
+    });
+    crate::print!("{}", alloc::string::String::from_utf8_lossy(&rest));
+    t.unbind();
+    let done = result.and_then(code);
     line(format_args!("install confirm -> {done:?}"));
-    let pass = listed == Some(list_want) && done == Some(want);
+    let asked = want != 0 || answers.done();
+    line(format_args!("install questions {}", if asked { "pass" } else { "fail" }));
+    let pass = listed == Some(list_want) && done == Some(want) && asked;
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
+}
+
+/// The password the install cases choose (short: it needs `weak`); the
+/// installed disk's boots (`tfs_disk`) unlock with it.
+const INSTALL_TEST_PASSWORD: &str = "test";
+
+/// Answers the installer's questions as a person would, from its output
+/// (`crate::syscall::capture_drain`), which is passed on to the console for
+/// tests/run.sh: the recovery words are read off the screen and typed back.
+struct InstallAnswers {
+    t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>,
+    seen: alloc::string::String,
+    at: usize,
+    words: alloc::vec::Vec<(usize, alloc::string::String)>,
+    /// Type a wrong word and differing passwords once each first.
+    mistakes: bool,
+    wrong_word: bool,
+    mismatch: bool,
+    weak: bool,
+    confirmed: usize,
+}
+
+impl InstallAnswers {
+    fn new(t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>, mistakes: bool) -> Self {
+        Self { t, seen: alloc::string::String::new(), at: 0, words: alloc::vec::Vec::new(), mistakes, wrong_word: false, mismatch: false, weak: false, confirmed: 0 }
+    }
+
+    /// Every question was asked and answered (and the mistakes noticed).
+    fn done(&self) -> bool {
+        self.words.len() == 24 && self.confirmed >= 4 && self.weak && (!self.mistakes || (self.wrong_word && self.mismatch))
+    }
+
+    fn step(&mut self) {
+        let new = crate::syscall::capture_drain();
+        if !new.is_empty() {
+            let text = alloc::string::String::from_utf8_lossy(&new);
+            crate::print!("{text}");
+            self.seen.push_str(&text);
+        }
+        const MARKERS: [&str; 6] = ["written them down", "Word ", "Press Enter.\n", "New password: ", "Again: ", "Type weak"];
+        loop {
+            let rest = &self.seen[self.at..];
+            let Some((pos, marker)) = MARKERS.iter().filter_map(|m| rest.find(m).map(|p| (p, *m))).min_by_key(|(p, _)| *p) else { return };
+            let after = self.at + pos + marker.len();
+            match marker {
+                "written them down" => {
+                    let upto = alloc::string::String::from(&self.seen[..self.at + pos]);
+                    self.read_words(&upto);
+                    self.at = after;
+                    self.type_line("");
+                }
+                "Word " => {
+                    let Some(colon) = self.seen[after..].find(": ") else { return };
+                    let n = self.seen[after..after + colon].parse::<usize>().unwrap_or(0);
+                    self.at = after + colon + 2;
+                    let word = self.words.iter().find(|(i, _)| *i == n).map(|(_, w)| w.clone()).unwrap_or_default();
+                    if self.mistakes && !self.wrong_word {
+                        self.wrong_word = true;
+                        // A real word, but not this one.
+                        self.type_line(if word == "zoo" { "abandon" } else { "zoo" });
+                    } else {
+                        self.confirmed += 1;
+                        self.type_line(&word);
+                    }
+                }
+                "Press Enter.\n" => {
+                    self.at = after;
+                    self.type_line("");
+                }
+                "New password: " => {
+                    self.at = after;
+                    self.type_line(INSTALL_TEST_PASSWORD);
+                }
+                "Again: " => {
+                    self.at = after;
+                    if self.mistakes && !self.mismatch {
+                        self.mismatch = true;
+                        self.type_line("tset");
+                    } else {
+                        self.type_line(INSTALL_TEST_PASSWORD);
+                    }
+                }
+                _ => {
+                    self.at = after;
+                    self.weak = true;
+                    self.type_line("weak");
+                }
+            }
+        }
+    }
+
+    /// The numbered words after the last "Your recovery key" before `upto`.
+    fn read_words(&mut self, upto: &str) {
+        let Some(start) = upto.rfind("Your recovery key") else { return };
+        // The grid ends where the explanation starts ("Write these 24 words").
+        let grid = &upto[start..];
+        let grid = &grid[..grid.find("Write").unwrap_or(grid.len())];
+        let tokens: alloc::vec::Vec<&str> = grid.split_whitespace().collect();
+        let mut words = alloc::vec::Vec::new();
+        let mut i = 0;
+        while i + 1 < tokens.len() {
+            match tokens[i].parse::<usize>() {
+                Ok(n @ 1..=24) => {
+                    words.push((n, alloc::string::String::from(tokens[i + 1])));
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        self.words = words;
+    }
+
+    fn type_line(&self, text: &str) {
+        crate::user_shell::type_into(&self.t, text);
+    }
 }
 
 /// `selftest --json` for `test=json`: every self-test's id and outcome

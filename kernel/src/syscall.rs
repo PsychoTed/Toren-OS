@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 30;
+pub const ABI_MINOR: u64 = 31;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -95,6 +95,12 @@ pub fn capture_debug_write(f: impl FnOnce()) -> alloc::vec::Vec<u8> {
     *CAPTURE.lock() = Some(alloc::vec::Vec::new());
     f();
     CAPTURE.lock().take().unwrap_or_default()
+}
+
+/// Inside `capture_debug_write`: the text captured so far, removed from the
+/// capture (a test reads a program's questions while it runs).
+pub fn capture_drain() -> alloc::vec::Vec<u8> {
+    CAPTURE.lock().as_mut().map(core::mem::take).unwrap_or_default()
 }
 
 pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {

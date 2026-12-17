@@ -11,7 +11,9 @@ this plan keeps:
   and only after the user confirmed the disk by model and size.
 * On real hardware Toren changes nothing it did not create, unless the user confirmed it.
 * The Toren TFS partition type is `74FEEB0D-DC47-4976-8AAB-AE87B2058072`.
-* Encryption and the 24-word recovery key belong to 0.6 (see "Before encryption exists").
+* Since 0.6 every install is encrypted: a 24-word recovery key and a password (see
+  "Encryption" under "Implemented"). The unencrypted test install of 0.5 is history ("Before
+  encryption existed").
 * DOS-180 (#317): GPT parsing moves out of the driver process before 0.6. The installer's write
   path is designed for that split from the start.
 
@@ -111,8 +113,8 @@ shows, then asks:
 4. Anything else, or Esc, cancels; nothing has been written. The installer re-reads the disk
    (model, size, table) right before writing and stops if anything differs from what was shown.
 
-Unencrypted in 0.5: the warning in "Before encryption exists" is part of step 2 and must be
-acknowledged in the same typed confirmation.
+Since 0.6 the recovery key and the password are asked after the code and before anything is
+written ("Encryption" below); Ctrl+C at any of those questions still writes nothing.
 
 ## Write order and crash safety
 
@@ -167,7 +169,11 @@ moves with the parser into the partition process of DOS-180.
 * After DOS-180 the partition process owns both the read and the write side of the table; the
   installer talks to it, not to the driver.
 
-## Before encryption exists
+## Before encryption existed
+
+History: this was the plan for 0.5. Since 0.6 the installer is encrypted-only; pools from these
+test installs still mount, with a warning at every boot, and are never reformatted
+automatically (decision F, John 2026-12-17): reinstall to get encryption.
 
 TFS encryption, the key hierarchy and the recovery key are 0.6. Two ways for 0.5:
 
@@ -226,7 +232,8 @@ the parser) and a CI check that `make esp-image` output is a valid FAT32 image (
 
 ## Implemented in 0.5
 
-Mode A (whole disk), unencrypted test install, from the console. Decided (John, 2026-12-16): one
+Mode A (whole disk), from the console (unencrypted until 0.6, encrypted since; see
+"Encryption" below). Decided (John, 2026-12-16): one
 ISO for everything, no separate installer stick.
 
 * **Boot entry:** "Install Toren OS" in `limine.conf` (never the default; the normal and GUI
@@ -238,27 +245,56 @@ ISO for everything, no separate installer stick.
   AHCI controller with an ATA disk). Choosing among several disks comes with the partition
   process (DOS-180).
 * **Confirmation:** `install` lists the disk (model, size, table, partitions), what will be
-  destroyed, the new layout and the "NOT encrypted" warning, and ends with the exact command to
+  destroyed, the new layout and a note that the files will be encrypted, and ends with the exact command to
   type: `install <code>`, a four-character code (case and spaces ignored). The kernel makes the
   code from its entropy source on first use, keeps it for the boot and passes it to the
   installer before the typed text (`<code> <typed>`). The typed code is the confirmation;
   anything else writes nothing (test `install-cancel` types a wrong code, image hash
-  unchanged). The code guards against a reflexive install, not an attacker. There is no interactive prompt yet: user
-  programs have no console input.
+  unchanged). The code guards against a reflexive install, not an attacker.
 * **ESP image:** `make esp-image` builds a 256 MiB FAT32 image with mtools (checked with
   `fsck.fat -n`) and packs it sparse (`tools/esp_sparse.py`); it is built into the `installer`
   program (not a separate boot module). The ESP's `limine.conf` is the ISO's without the install
   entry.
 * **Write order:** as in "Mode A" above, each step flushed: erase the table, write the ESP image
-  and compare it byte for byte when read back, format TFS and mount it again, write the table
+  and compare it byte for byte when read back, format encrypted TFS and open it again with the
+  recovery key and with the password, write the table
   (backup first, protective MBR last), read it back. The driver serves only the two planned
   partitions, and only after the erase.
-* **Every boot from a disk pool** prints "WARNING this disk is NOT encrypted (test install)". No
-  separate test-pool marker: every pool before 0.6 is unencrypted, so 0.6 reformats any pool it
-  finds without encryption.
+* **Every boot from an unencrypted pool** (a 0.5 test install) prints "WARNING this disk is NOT
+  encrypted (test install)". An encrypted pool is locked at boot until `unlock` opens it
+  (docs/TFS.md).
 * **Tests:** `install-virtio` (blank disk) and `install-ahci` (Windows-like disk filling a SATA
   disk): install, `sgdisk -v`, ESP checked from the host, then two boots from the disk alone with
   OVMF and no ISO (only the ESP's boot line is changed to run the test); the second must read the
-  file the first wrote. `install-cancel`, `install-refused`. Not yet: `install-crash`,
+  file the first wrote. Since 0.6 the test answers the questions from the installer's output
+  (it reads the 24 words off the screen and types four back; `install-ahci` first types a wrong
+  word and two different passwords), each disk boot finds the pool locked and unlocks it with the
+  chosen password, and the Toren partition must not contain the test file's text in plain.
+  `install-cancel`, `install-refused`. Not yet: `install-crash`,
   `install-4kn`, mode B cases.
 
+### Encryption (0.6)
+
+Decided (John, 2026-12-17, decisions A, C, D, F, G): every install is encrypted; the questions
+live in `user/installer/src/ask.rs` and their rules in `secrets.rs` (host-tested), apart from the
+disk writing and from the cryptography in `tfs`, so the installer's look and order can change
+later without touching either.
+
+1. **Hardware random numbers or no install.** The recovery key, the master key and the suggested
+   password come from the processor's generator (`random_fill` must answer `Hardware`); without it
+   the installer stops before writing.
+2. **Recovery key:** 24 words (BIP-39 list, `tfs::words`), shown in four numbered columns. The
+   person writes them on paper (Toren has no USB storage driver to save them to) and presses
+   Enter; the screen is cleared and four words at random positions must be typed back (the first
+   four letters are enough). A wrong word shows the key again. Toren keeps no other copy.
+3. **Password:** a five-word suggestion (letters a-z only, so it types the same on every keyboard
+   layout), then the password twice, masked. Fewer than 12 characters is allowed only after a
+   warning and typing `weak`. A password with other characters must be typed with the layout the
+   computer has at boot (the pool, and with it the saved layout, is still locked then).
+4. **Argon2id cost:** the kernel passes `argon2-kib` (half the free RAM, at most 1 GiB) and raises
+   the installer's page limit as for `tfs-server`; the password slot uses the largest power of two
+   that fits, at most 1 GiB with 3 passes (at least 64 MiB, else the installer stops).
+5. **Console:** the shell lends its console to the installer (launcher op 8, ABI 0.31); the
+   kernel puts the shell's binding back when the installer ends. The words and the password are
+   wiped from the installer's memory after use; note that on a machine with a serial console
+   the words also go out on the serial line, like all console text.
