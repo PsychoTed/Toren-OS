@@ -69,6 +69,7 @@ const CONFIG_DESCRIPTOR: u8 = 2;
 const EP0: u32 = 1;
 const EP0_TRANSACTION_ERROR: &str = "EP0 transaction error";
 const DESCRIPTOR_ATTEMPTS: u32 = 3;
+const UNMATCHED_REPORT_LOG: u8 = 6;
 /// Hex dumps are diagnostics for unknown hardware: keep them to a screen.
 const HEX_DUMP_LIMIT: usize = 256;
 
@@ -168,6 +169,8 @@ pub(super) struct ActiveSlot {
     mouse_report: Option<(hid::MouseReport, i8)>,
     /// Set for a report-protocol keyboard (no boot interface).
     report_layouts: [report::Layouts; 2],
+    /// Undecoded report-protocol reports logged so far.
+    unmatched_reports: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -602,7 +605,7 @@ impl Endpoint0 {
                 if state != 1 {
                     return Err("interrupt IN endpoint not running");
                 }
-                if layouts[index] != report::Layouts::default() {
+                if layouts[index].active() {
                     // Report protocol: no SET_PROTOCOL, only SET_IDLE(0).
                     let idle = self
                         .control(
@@ -741,6 +744,7 @@ impl Endpoint0 {
             keyboard_report: None,
             mouse_report: None,
             report_layouts: layouts,
+            unmatched_reports: 0,
         };
         if result.is_ok() && active.receivers.iter().any(Option::is_some) {
             return Ok(Configured::Active(active));
@@ -817,6 +821,31 @@ impl Endpoint0 {
             };
             let bytes = &buffer[..actual];
             let layouts = report::layouts(bytes).unwrap_or_default();
+            // One line per interface: which top-level collections (usage
+            // page:usage) and report IDs it has, e.g. 000d:0005 = touch pad.
+            let mut summary = [0u8; report::MAX_APPLICATIONS * 18];
+            let mut used = 0;
+            for (usage, id) in layouts.applications.iter().flatten() {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let mut entry = [b' '; 18];
+                for (index, shift) in [28, 24, 20, 16].into_iter().enumerate() {
+                    entry[1 + index] = HEX[((usage >> shift) & 15) as usize];
+                }
+                entry[5] = b':';
+                for (index, shift) in [12, 8, 4, 0].into_iter().enumerate() {
+                    entry[6 + index] = HEX[((usage >> shift) & 15) as usize];
+                }
+                entry[10..14].copy_from_slice(b" id=");
+                entry[14] = HEX[usize::from(id >> 4)];
+                entry[15] = HEX[usize::from(id & 15)];
+                summary[used..used + 16].copy_from_slice(&entry[..16]);
+                used += 16;
+            }
+            report(format_args!(
+                "xhci-driver: root port {port} interface {} report collections:{}\n",
+                ep.interface,
+                core::str::from_utf8(&summary[..used]).unwrap_or(""),
+            ));
             let keyboard = layouts
                 .keyboard
                 .filter(|k| k.bytes <= ep.max_packet && found.keyboard.is_none());
@@ -858,6 +887,9 @@ impl Endpoint0 {
                     "xhci-driver: root port {port} interface {} report descriptor ({actual}/{} bytes) has no usable keyboard or relative mouse input\n",
                     ep.interface, candidate.report_length,
                 ));
+            }
+            if mouse.is_none() && found.mouse.is_none() {
+                // Until a pointer is found, show the descriptors that lack one.
                 hex_dump(port, "report descriptor", bytes);
             }
         }
@@ -1243,7 +1275,7 @@ impl ActiveSlot {
         let buffer = self.endpoint.offset + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
         let layouts = self.report_layouts[index];
         let input = match (index, length) {
-            _ if layouts != report::Layouts::default() => {
+            _ if layouts.active() => {
                 let mut bytes = [0; report::MAX_REPORT_BYTES];
                 let length = length.min(bytes.len());
                 for (word, chunk) in bytes[..length].chunks_mut(4).enumerate() {
@@ -1259,6 +1291,16 @@ impl ActiveSlot {
                     self.mouse_report = Some((report, wheel));
                     Some(report.buttons != 0 || report.x != 0 || report.y != 0 || wheel != 0)
                 } else {
+                    // Diagnostics: the first reports nothing decodes (a
+                    // digitizer, vendor data) show what the device sends.
+                    if self.unmatched_reports < UNMATCHED_REPORT_LOG {
+                        self.unmatched_reports += 1;
+                        report(format_args!(
+                            "xhci-driver: root port {} DCI={} undecoded report {}/{UNMATCHED_REPORT_LOG} length={length}\n",
+                            self.port, receiver.dci, self.unmatched_reports
+                        ));
+                        hex_dump(self.port, "undecoded report", &bytes[..length.min(32)]);
+                    }
                     None
                 }
             }
