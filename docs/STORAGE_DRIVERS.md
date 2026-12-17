@@ -262,9 +262,9 @@ writes a table only when it is, and only `virtio-blk-driver` sets
 `FLAG_AUTO_FORMAT` in its `OPEN` reply, without which `tfs-server` formats
 nothing. A failed
 format leaves a disk that is no longer empty and has no label, so it is
-then left alone. Not yet done: encryption (0.6), the kernel entropy
-source for the pool's UUIDs and directory-hash salt (TFS-026, RDRAND and
-the clock for now), more than one disk.
+then left alone. The pool's UUIDs and directory-hash salt come from the kernel's random
+generator (`random_fill`, syscall 36, TFS-026). Not yet done: encryption
+(0.6), more than one disk.
 
 Tests: `tfs-disk` (QEMU boots twice on one blank 64 MiB image: the first
 writes a GPT, formats the Toren partition and writes `/a.txt`, the second

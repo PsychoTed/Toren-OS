@@ -190,6 +190,26 @@ pub fn wall_clock_get() -> Result<u64, Error> {
     call(34, [0; 6])
 }
 
+/// How the kernel's random generator was seeded ([`random_fill`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RandomQuality {
+    /// Only CPU timing jitter: fine for salts and identifiers, not for keys.
+    JitterOnly,
+    /// A hardware seed source (RDSEED/RDRAND) plus jitter.
+    Hardware,
+}
+
+/// Fill `buf` (1 to 256 bytes) from the kernel's random generator (ABI 0.25).
+/// Callers that make key material must refuse [`RandomQuality::JitterOnly`].
+pub fn random_fill(buf: &mut [u8]) -> Result<RandomQuality, Error> {
+    let quality = call(36, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0, 0])?;
+    Ok(if quality == 1 {
+        RandomQuality::Hardware
+    } else {
+        RandomQuality::JitterOnly
+    })
+}
+
 /// What [`power`] asks for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PowerAction {
