@@ -63,6 +63,9 @@ global_asm!(
     "4: iretq",
     ".section .data.rel.ro,\"aw\"",
     ".balign 8",
+    // Global (and hidden) so Rust code in any codegen unit can link to it (DOS-189).
+    ".global irq_table",
+    ".hidden irq_table",
     "irq_table:",
     ".quad irq32, irq33, irq34, irq35, irq36, irq37, irq38, irq39",
     ".quad irq40, irq41, irq42, irq43, irq44, irq45, irq46, irq47",

@@ -90,6 +90,9 @@ global_asm!(
     // därför ligger den i en skrivbar sektion (.data.rel.ro), inte i .rodata.
     ".section .data.rel.ro,\"aw\"",
     ".balign 8",
+    // Global (and hidden) so Rust code in any codegen unit can link to it (DOS-189).
+    ".global isr_table",
+    ".hidden isr_table",
     "isr_table:",
     ".quad isr0, isr1, isr2, isr3, isr4, isr5, isr6, isr7",
     ".quad isr8, isr9, isr10, isr11, isr12, isr13, isr14, isr15",

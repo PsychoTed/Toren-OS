@@ -43,6 +43,7 @@ SECTIONS
     .gnu.hash : { *(.gnu.hash) } :rodata
     .hash     : { *(.hash) } :rodata
     .rela.dyn : { *(.rela .rela.*) } :rodata
+    .relr.dyn : { *(.relr.dyn) } :rodata
     __rodata_end = .;
 
     . = ALIGN(4096);

@@ -32,6 +32,9 @@ global_asm!(
     "ud2",
     ".section .data.rel.ro,\"aw\"",
     ".balign 8",
+    // Global (and hidden) so Rust code in any codegen unit can link to it (DOS-189).
+    ".global toren_trampoline_addr",
+    ".hidden toren_trampoline_addr",
     "toren_trampoline_addr:",
     ".quad toren_thread_trampoline",
     ".section .text",
