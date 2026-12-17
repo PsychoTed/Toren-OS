@@ -61,3 +61,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0027](0027-app-sandboxing-policy.md) | App sandboxing policy: every program in its own box | Security policy | Proposal |
 | [0028](0028-settings-storage-and-themes.md) | Settings in three tiers (boot, system, user) behind a settings service; themes as colour roles, trusted surfaces not themable | Architecture | Proposal |
 | [0029](0029-app-facing-rust-api.md) | App-facing Rust API: layers above the syscall ABI, stability, typed capabilities, errors, one wait set, kernel gap list | Architecture | Proposal |
+| [0030](0030-user-space-process-creation.md) | User-space process creation: spawner capability, image copied from a memory object, explicit derived grants, process handle | Architecture | Proposal |
