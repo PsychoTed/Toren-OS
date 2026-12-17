@@ -153,6 +153,9 @@ pub fn halt() -> ! {
 /// Testläget: inte implementerat än (blir semihosting eller PSCI i QEMU `virt`).
 pub fn exit_emulator(_code: u8) {}
 
+/// No user-space drivers on this architecture yet.
+pub fn stop_drivers() {}
+
 pub fn reboot() -> ! {
     halt()
 }

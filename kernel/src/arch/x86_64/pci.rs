@@ -2372,16 +2372,26 @@ fn wait_for_usb_port_returns(
     true
 }
 
-/// Retire live assignments on controllers affected by the Intel reboot
-/// erratum. Allow a retirement worker to finish draining and resetting
-/// before the platform power-off request.
-pub(super) fn shutdown_xhci() {
+/// Retirement workers (`pci-drain`) that have not finished yet.
+static RETIRE_WORKERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Before power-off or restart: retire every live driver assignment, so no
+/// device does DMA or raises interrupts any more, and wait for the
+/// retirement workers. On controllers affected by the Intel reboot erratum
+/// this also returns the USB ports to EHCI (DOS-124). The driver processes
+/// keep running without their device; their next access faults.
+pub(super) fn stop_drivers() {
     assert!(crate::sched::started() && super::interrupts_enabled(),
-        "xHCI shutdown requires scheduler thread context with interrupts enabled");
+        "driver shutdown requires scheduler thread context with interrupts enabled");
     crate::sync::assert_may_schedule();
-    while retire(returns_usb_ports) {}
-    if !wait_for_usb_port_returns(usb_port_returns_pending, super::monotonic_ns, || crate::sched::sleep_ms(1)) {
-        crate::println!("PCI warning: timed out waiting for Intel USB port return before power-off");
+    let mut stopped = 0;
+    while retire(|_| true) {
+        stopped += 1;
+    }
+    crate::println!("Drivers: {stopped} device(s) stopped");
+    let pending = || usb_port_returns_pending() || RETIRE_WORKERS.load(core::sync::atomic::Ordering::Acquire) != 0;
+    if !wait_for_usb_port_returns(pending, super::monotonic_ns, || crate::sched::sleep_ms(1)) {
+        crate::println!("PCI warning: timed out waiting for drivers to stop before power-off");
     }
 }
 
@@ -2468,6 +2478,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                 Ok(status) if status.is_some_and(|(_, pending)| pending) || reset_needed => {
                     // Retirement can start in a fault handler. Sleep in a
                     // kernel thread and keep the root through reset and reuse.
+                    RETIRE_WORKERS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                     if crate::sched::spawn("pci-drain", move || {
                         let quarantine = if let Some((reg, true)) = status {
                             wait_for_drain(
@@ -2489,9 +2500,11 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
                             quarantine
                         };
                         finish_retire(table, root, &function, quarantine);
+                        RETIRE_WORKERS.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     }).is_ok() {
                         return true;
                     }
+                    RETIRE_WORKERS.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     Some(log_drain_error(&function, format_args!("could not start worker")))
                 }
                 Ok(_) => None,

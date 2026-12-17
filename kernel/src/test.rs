@@ -63,6 +63,10 @@ const CASE_TFS: u8 = 237;
 /// The file service on a virtio-blk disk, across two boots (tests/run.sh).
 const CASE_TFS_DISK: u8 = 235;
 const CASE_INSTALL: u8 = 232;
+/// `shutdown` with the file service on a disk, across two boots (tests/run.sh).
+const CASE_POWEROFF: u8 = 231;
+/// `reboot`: the ACPI reset register restarts the machine (tests/run.sh).
+const CASE_REBOOT: u8 = 230;
 /// `test=install_*`: the text typed to confirm, and the exit code the
 /// installer must give for it.
 static INSTALL_CASE: crate::sync::Mutex<(&str, u32)> = crate::sync::Mutex::new(("", 0));
@@ -151,6 +155,8 @@ pub fn set(value: &str) {
         "boot_map_fail" => CASE_BOOT_MAP,
         "tfs" => CASE_TFS,
         "tfs_disk" => CASE_TFS_DISK,
+        "poweroff" => CASE_POWEROFF,
+        "reboot" => CASE_REBOOT,
         "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" => {
             *INSTALL_CASE.lock() = match value {
                 "install_virtio" => ("virtio-blk", 0),
@@ -391,6 +397,19 @@ pub fn run() -> ! {
     }
     if case == CASE_INSTALL {
         exit(install_case());
+    }
+    if case == CASE_POWEROFF {
+        exit(poweroff_case());
+    }
+    if case == CASE_REBOOT {
+        // As a normal boot: the file service runs, and `reboot` stops it.
+        if let Err(e) = crate::fs::start() {
+            line(format_args!("reboot file service not started: {e:?}"));
+        }
+        line(format_args!("reboot requested"));
+        crate::shell::execute("reboot");
+        line(format_args!("result fail reason=still_running"));
+        exit(false);
     }
     if CASE.load(Ordering::Relaxed) == CASE_JSON {
         // Utdata går till konsolen (och serieporten). Skriptet plockar ut
@@ -895,6 +914,49 @@ fn tfs_disk_case() -> bool {
     crate::shell::execute("hwinfo");
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
+}
+
+/// `test=poweroff`: boot twice on the same disk image (tests/run.sh). The
+/// first boot writes `/s.txt` and runs `shutdown`, which must end QEMU
+/// through ACPI S5 (the script checks QEMU's shutdown reason); the second
+/// must read the file back from a pool the first left committed.
+fn poweroff_case() -> bool {
+    const TEXT: &str = "saved before power-off";
+    let run = |cmd: &str| {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
+        let code = match result {
+            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
+            _ => None,
+        };
+        (code, alloc::string::String::from_utf8_lossy(&output).into_owned())
+    };
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("poweroff fail start {:?}", e));
+        return false;
+    }
+    let (code, output) = run("cat /s.txt");
+    match code {
+        Some(0) if output.contains(TEXT) => {
+            line(format_args!("poweroff phase=read pass"));
+            line(format_args!("result pass"));
+            true
+        }
+        Some(1) if output.contains("no such file") => {
+            if run("write /s.txt saved before power-off").0 != Some(0) {
+                line(format_args!("poweroff phase=write fail"));
+                return false;
+            }
+            line(format_args!("poweroff phase=write pass"));
+            crate::shell::execute("shutdown");
+            line(format_args!("result fail reason=still_running"));
+            false
+        }
+        _ => {
+            line(format_args!("poweroff fail cat {code:?} {output:?}"));
+            false
+        }
+    }
 }
 
 /// `test=install_*` (tests/run.sh): `install` lists the disk, then

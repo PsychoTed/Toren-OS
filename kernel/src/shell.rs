@@ -752,12 +752,12 @@ fn cmd_locale(_: &str) {
 
 fn cmd_reboot(_: &str) {
     cprint!(Color::Yellow, "{}\n", t(Msg::Rebooting));
-    arch::reboot();
+    crate::power::shutdown(crate::power::Action::Restart);
 }
 
 fn cmd_shutdown(_: &str) {
     cprint!(Color::Yellow, "{}\n", t(Msg::ShuttingDown));
-    arch::poweroff();
+    crate::power::shutdown(crate::power::Action::PowerOff);
 }
 
 fn cmd_uptime(_: &str) {

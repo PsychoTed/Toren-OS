@@ -11,7 +11,7 @@
 //!   `decode_key_event(bool, u8) -> Option<Key>` (a whole key, no prefix state),
 //!   `poll_serial_key() -> Option<Key>`  indata utan att blockera (routas av `crate::input`)
 //! - `halt() -> !`              stoppa CPU:n för gott
-//! - `reboot() -> !`, `poweroff() -> !`
+//! - `stop_drivers()`, `reboot() -> !`, `poweroff() -> !` (through `crate::power`)
 //! - `exit_emulator(u8)`         avsluta QEMU med testutfall (testläget)
 //! - `rtc() -> Option<DateTime>`  realtidsklockan
 //! - `cpu_model(&mut [u8; 48]) -> &str`

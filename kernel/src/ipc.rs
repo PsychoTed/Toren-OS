@@ -103,11 +103,13 @@ pub struct Queue {
     /// one notification instead of polling each. Counted as a sender of
     /// the notification.
     pub(crate) bound: Option<(TryArc<Notification>, u64)>,
+    /// Set by `close`: new calls fail with `PEER_DEAD` (shutdown).
+    closed: bool,
 }
 
 impl Queue {
     pub const fn new() -> Queue {
-        Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0, bound: None }
+        Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0, bound: None, closed: false }
     }
 
     /// Whether a thread is blocked in `recv` on this endpoint: the server
@@ -187,6 +189,21 @@ pub fn receivers_gone(e: &Endpoint) {
         // The message (and the capabilities in it) after the locks.
         drop(old);
     }
+}
+
+/// Refuse new calls on `e` (`PEER_DEAD`) and fail the queued ones. A call
+/// a receiver already took still gets its reply. Used at shutdown to stop
+/// a service taking new work.
+pub fn close(e: &Endpoint) {
+    e.queue.lock().closed = true;
+    receivers_gone(e);
+}
+
+/// After `close`: whether no call is queued and a receiver waits again, so
+/// the call it last took is answered.
+pub fn closed_and_idle(e: &Endpoint) -> bool {
+    let q = e.queue.lock();
+    q.closed && q.len == 0 && q.waiting > 0
 }
 
 /// Wake waiting receivers: no sender is left (they get `PEER_DEAD` once the
@@ -354,7 +371,7 @@ pub fn call(t: &Table, h: u32, data: Vec<u8>, send: &[u32], capacity: usize, dea
         let mut q = ep.queue.lock();
         // Checked under the queue lock: `receivers_gone` drains after the
         // count reached 0, so a call queued here is always seen.
-        let refuse = if ep.receivers() == 0 {
+        let refuse = if ep.receivers() == 0 || q.closed {
             Some(code::PEER_DEAD)
         } else if deadline.now && q.waiting == 0 {
             Some(code::WOULD_BLOCK)

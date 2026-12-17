@@ -382,6 +382,7 @@ messages! {
     TestGuard { en: "Guard pages are unmapped", sv: "Skyddssidorna är omappade" }
     TestPciMcfg { en: "PCI MCFG", sv: "PCI MCFG" }
     TestTimer { en: "Timer: interrupts arrive", sv: "Timer: avbrott kommer" }
+    TestAcpiPower { en: "ACPI: power-off and reset registers", sv: "ACPI: register för avstängning och omstart" }
     TestReclaim { en: "Bootloader memory reclaimed, copies kept", sv: "Bootladdarens minne återtaget, kopior sparade" }
     TestEvents { en: "Events: logged with stable IDs and fields", sv: "Händelser: loggas med stabila ID:n och fält" }
     TestJson { en: "JSON: structure and escaping (RFC 8259)", sv: "JSON: struktur och escaping (RFC 8259)" }

@@ -39,6 +39,8 @@ pub const TESTS: &[Test] = &[
     #[cfg(target_arch = "x86_64")]
     Test { id: "pci_mcfg", name: Msg::TestPciMcfg, run: || crate::arch::pci::test_mcfg() && crate::arch::pci::test_scan() },
     Test { id: "timer", name: Msg::TestTimer, run: test_timer },
+    #[cfg(target_arch = "x86_64")]
+    Test { id: "acpi_power", name: Msg::TestAcpiPower, run: crate::acpi::test_power_descriptors },
     Test { id: "irq_nesting", name: Msg::TestIrqNesting, run: test_irq_nesting },
     Test { id: "frame_ownership", name: Msg::TestFrameOwnership, run: test_frame_ownership },
     Test { id: "sleep_contract", name: Msg::TestSleep, run: test_sleep },
