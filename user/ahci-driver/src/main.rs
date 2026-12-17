@@ -57,6 +57,10 @@ mod target {
     const ABAR_VA: u64 = 0x3200_0000;
     const DMA_VA: u64 = 0x3400_0000;
     const REQUEST_TIMEOUT_NS: u64 = 5_000_000_000;
+    /// How long an interrupt may trail its command's completion. MSI is
+    /// posted: the command can show complete before the kernel has taken
+    /// its interrupt (DOS-182).
+    const LATE_IRQ_NS: u64 = 100_000_000;
     /// Port stop: `PxCMD.CR` and `FR` clear within 500 ms (AHCI 1.3.1, 10.1.2).
     const STOP_TIMEOUT_NS: u64 = 500_000_000;
     /// Link detection after the HBA reset, for all ports together. A port
@@ -135,6 +139,12 @@ mod target {
         interrupts: u64,
         /// The last command completed before its interrupt was seen.
         owed: bool,
+        /// How long to wait for an owed interrupt before the next command:
+        /// `LATE_IRQ_NS` in the selftest, which counts every interrupt, 0
+        /// otherwise. The driver finds completions from the device's own
+        /// state, so serving never needs to wait; a late bit there only
+        /// causes one extra recheck in the next wait.
+        late_irq_ns: u64,
         dma: u64,
         id: Identity,
     }
@@ -187,8 +197,11 @@ mod target {
                 dma_write::<u32>(l::PRDT + 8, 0);
                 dma_write::<u32>(l::PRDT + 12, l::prd_count(bytes).ok_or("transfer size")?);
             }
-            // The previous command's interrupt, if it arrived late.
-            self.collect_owed(Deadline::Now);
+            // The previous command's interrupt, if it trails its completion.
+            // The selftest waits for it before issuing: one notification bit
+            // cannot tell two interrupts apart, so a late one landing during
+            // this command's wait would be counted as this command's (DOS-182).
+            self.collect_owed(Deadline::At(now()? + self.late_irq_ns));
             self.clear_status();
             // Command structures before the issue register.
             fence(Ordering::SeqCst);
@@ -246,15 +259,17 @@ mod target {
         }
 
         /// Count an interrupt that arrived after its command had completed.
-        /// A stale bit at most causes one extra recheck in the next wait.
+        /// Waits until `deadline` at most; one that has not come by then is
+        /// given up (left uncounted, so the selftest still sees it missing)
+        /// and never waited for again.
         fn collect_owed(&mut self, deadline: Deadline) {
             if let Some(irq) = self.irq
                 && self.owed
                 && irq.wait(deadline).is_ok_and(|bits| bits & IRQ_BIT != 0)
             {
                 self.interrupts += 1;
-                self.owed = false;
             }
+            self.owed = false;
         }
 
         /// Move up to `DATA_BYTES` between the bounce buffer and the disk.
@@ -703,6 +718,11 @@ mod target {
             requests: 0,
             interrupts: 0,
             owed: false,
+            late_irq_ns: if mode == Mode::Selftest {
+                LATE_IRQ_NS
+            } else {
+                0
+            },
             dma,
             id: identity,
         };
@@ -778,8 +798,7 @@ mod target {
         report(format_args!("ahci: out-of-range requests refused\n"));
         // Every command's interrupt must arrive, also when one comes after
         // the controller already showed the command complete (MSI is posted).
-        let late = now()? + 100_000_000;
-        disk.collect_owed(Deadline::At(late));
+        disk.collect_owed(Deadline::At(now()? + LATE_IRQ_NS));
         report(format_args!(
             "ahci: interrupts={} requests={}\n",
             disk.interrupts, disk.requests
