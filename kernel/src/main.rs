@@ -42,11 +42,13 @@ mod settings;
 mod shell;
 mod sync;
 mod syscall;
+mod terminal;
 mod test;
 mod testhook;
 #[cfg(all(feature = "hypervisor", target_arch = "x86_64"))]
 mod virtual_guest;
 mod time;
+mod user_shell;
 #[cfg(feature = "selftest")]
 mod usertest;
 
@@ -106,6 +108,8 @@ extern "C" fn kmain2() -> ! {
     // which is reclaimed below and then reused (DOS-169).
     let gui_demo = has("gui-demo");
     let gui_desktop = has("gui-desktop");
+    // The shell in user mode (`crate::user_shell`), until it is the default.
+    let shell_user = has("shell=user");
     if has("install") {
         fs::set_install_boot();
     }
@@ -191,6 +195,9 @@ extern "C" fn kmain2() -> ! {
         shell::execute("session --desktop gui-control-server");
     } else if gui_demo {
         shell::execute("session gui-control-server gui-control-client gui-control-client-alt");
+    }
+    if shell_user {
+        user_shell::run()
     }
     shell::run()
 }

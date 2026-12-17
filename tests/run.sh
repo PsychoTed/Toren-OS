@@ -124,6 +124,7 @@ usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
+user-shell               bios max     2 user_shell      release
 tfs-disk                 uefi max     2 tfs_disk        release
 tfs-disk-foreign         uefi max     2 tfs_disk        release
 tfs-disk-ahci            uefi max     2 tfs_disk        release

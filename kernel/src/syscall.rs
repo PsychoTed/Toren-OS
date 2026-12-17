@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 26;
+pub const ABI_MINOR: u64 = 27;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -70,6 +70,10 @@ pub const SYS_RANDOM_FILL: u64 = 36;
 /// ADR-0030: user-space process creation.
 pub const SYS_PROCESS_SPAWN: u64 = 37;
 pub const SYS_PROCESS_CTL: u64 = 38;
+/// The console capability (ABI 0.27, `crate::terminal`).
+pub const SYS_CONSOLE_READ: u64 = 39;
+pub const SYS_CONSOLE_BIND: u64 = 40;
+pub const SYS_CONSOLE_WRITE: u64 = 41;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -148,6 +152,9 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_RANDOM_FILL => random_fill(args),
         SYS_PROCESS_SPAWN => crate::programs::spawn::sys_spawn(args[0], args[1], args[2]),
         SYS_PROCESS_CTL => crate::programs::spawn::sys_ctl(args[0], args[1], args[2], args[3]),
+        SYS_CONSOLE_READ => crate::terminal::sys_read(args[0], args[1], args[2]),
+        SYS_CONSOLE_BIND => crate::terminal::sys_bind(args[0], args[1], args[2]),
+        SYS_CONSOLE_WRITE => crate::terminal::sys_write(args[0], args[1], args[2]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -155,6 +162,19 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
 /// Validate the bounds of a user buffer before allocating or starting the operation.
 fn user_buffer(addr: u64, len: u64) -> bool {
     len == 0 || crate::mm::addrspace::user_range_end(addr, len).is_some()
+}
+
+/// While a self-test captures program output (`capture_debug_write`), add
+/// `text` to it: `Some(Err)` without memory for it, `None` when nothing
+/// captures. `console_write` is captured the same way.
+pub fn capture(text: &str) -> Option<Result<(), ()>> {
+    let mut c = CAPTURE.lock();
+    let v = c.as_mut()?;
+    if v.try_reserve(text.len()).is_err() {
+        return Some(Err(()));
+    }
+    v.extend_from_slice(text.as_bytes());
+    Some(Ok(()))
 }
 
 /// `debug_write(ptr, len)`: skriv UTF-8-text till konsolen. Tillfälligt
@@ -176,15 +196,10 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
         return (INVALID_ARGUMENT, 0);
     }
     let Ok(text) = core::str::from_utf8(&buf) else { return (INVALID_ARGUMENT, 0) };
-    {
-        let mut c = CAPTURE.lock();
-        if let Some(v) = c.as_mut() {
-            if v.try_reserve(text.len()).is_err() {
-                return (NO_MEMORY, 0);
-            }
-            v.extend_from_slice(text.as_bytes());
-            return (OK, len);
-        }
+    match capture(text) {
+        Some(Err(())) => return (NO_MEMORY, 0),
+        Some(Ok(())) => return (OK, len),
+        None => {}
     }
     // Background output must not end up mixed with the shell's prompt.
     crate::shell::program_output(text);

@@ -124,7 +124,7 @@ fn launch_compositor(
         display::abandon();
         return Err(StartError::NoMemory);
     };
-    let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None };
+    let power = Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 };
     // Its settings (theme, desktop layout), when the ISO has the service.
     match crate::settings::client_grant() {
         Some(settings) => launch_display(module, "--managed", claim, &[launcher_grant(object), power, settings]),
@@ -138,6 +138,7 @@ fn launcher_grant(object: Object) -> Grant<'static> {
         object,
         rights: rights::SEND,
         under: None,
+        flags: 0,
     }
 }
 
@@ -179,6 +180,7 @@ fn launch(
         object,
         rights: rights::SEND | rights::GRANT,
         under: None,
+        flags: 0,
     };
     let args = arch::keymap().code();
     let started = match (fs::client_grant(), crate::settings::client_grant()) {

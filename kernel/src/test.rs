@@ -67,6 +67,8 @@ const CASE_INSTALL: u8 = 232;
 const CASE_POWEROFF: u8 = 231;
 /// `reboot`: the ACPI reset register restarts the machine (tests/run.sh).
 const CASE_REBOOT: u8 = 230;
+/// The shell in user mode (`crate::user_shell`): typed lines and output.
+const CASE_USER_SHELL: u8 = 229;
 /// `test=install_*`: the text typed to confirm, and the exit code the
 /// installer must give for it.
 static INSTALL_CASE: crate::sync::Mutex<(&str, u32)> = crate::sync::Mutex::new(("", 0));
@@ -157,6 +159,7 @@ pub fn set(value: &str) {
         "tfs_disk" => CASE_TFS_DISK,
         "poweroff" => CASE_POWEROFF,
         "reboot" => CASE_REBOOT,
+        "user_shell" => CASE_USER_SHELL,
         "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" => {
             *INSTALL_CASE.lock() = match value {
                 "install_virtio" => ("virtio-blk", 0),
@@ -394,6 +397,9 @@ pub fn run() -> ! {
     }
     if case == CASE_TFS_DISK {
         exit(tfs_disk_case());
+    }
+    if case == CASE_USER_SHELL {
+        exit(crate::user_shell::test_case());
     }
     if case == CASE_INSTALL {
         exit(install_case());

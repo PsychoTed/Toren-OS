@@ -113,7 +113,7 @@ fn create() -> Result<Service, Error> {
 
 fn launch(module: &'static crate::limine::Module, endpoint: &TryArc<Endpoint>) -> Result<Arc<Process>, Error> {
     let files = crate::fs::settings_grant(FILES_CAP).map_err(Error::Files)?;
-    let serve = Grant { name: CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None };
+    let serve = Grant { name: CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     crate::programs::start_module(module, "", &[serve, files]).map_err(Error::Start)
 }
 
@@ -157,7 +157,7 @@ pub fn client_grant() -> Option<Grant<'static>> {
     }
     let guard = SERVICE.lock();
     let service = guard.as_ref()?;
-    Some(Grant { name: CAP, object: Object::Endpoint(service.endpoint.clone()), rights: rights::SEND, under: Some((service.holder, service.send)) })
+    Some(Grant { name: CAP, object: Object::Endpoint(service.endpoint.clone()), rights: rights::SEND, under: Some((service.holder, service.send)), flags: 0 })
 }
 
 /// Before power-off or restart, and before the file service stops: no new

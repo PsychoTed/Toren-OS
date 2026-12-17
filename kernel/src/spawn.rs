@@ -14,9 +14,8 @@
 //! `process` capability for the child: status, kill, and a notification
 //! when the child has fully ended.
 //!
-//! Until the user-space shell takes a spawner (next step), only the
-//! self-test creates one.
-#![cfg_attr(not(feature = "selftest"), allow(dead_code))]
+//! The kernel gives a spawner to the shell in user mode (`shell=user`,
+//! `crate::user_shell`) and to the self-test.
 
 use super::{StartError, startup_block, STARTUP_MAX_CAPS, STARTUP_NAME};
 use crate::cap::{CapError, Object, flags, rights};
@@ -69,6 +68,7 @@ impl Spawner {
     }
 
     /// Children that have not fully ended.
+    #[cfg(feature = "selftest")]
     pub fn live(&self) -> u32 {
         self.live.load(Ordering::Acquire)
     }
@@ -449,7 +449,7 @@ pub fn test_spawn() -> bool {
     let kept = crate::selftest::kept_frames();
     let base = (crate::cap::live_nodes(), crate::cap::live_endpoints(), crate::ipc::live_notifications());
     let Some(spawner) = Spawner::create(2) else { return false };
-    let grant = Grant { name: "spawner", object: Object::Spawner(spawner.clone()), rights: rights::SEND, under: None };
+    let grant = Grant { name: "spawner", object: Object::Spawner(spawner.clone()), rights: rights::SEND, under: None, flags: 0 };
     let args = alloc::format!("spawn {}", image.len());
     let mut status = None;
     let out = crate::syscall::capture_debug_write(|| {
