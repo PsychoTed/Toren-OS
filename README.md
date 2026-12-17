@@ -39,7 +39,7 @@ closed, Alt+Tab, a secure attention key (Ctrl+Alt+Del / Super+Esc) with a truste
 and restart ([GUI.md](docs/GUI.md), [ADR-0019](docs/adr/0019-gui-in-user-mode.md))
 * **Power off and restart** through ACPI after files and drivers have stopped (`shutdown`, `reboot`)
 * **Hardware reports**: `hwinfo` shows one screen to photograph for [HARDWARE.md](docs/HARDWARE.md)
-* `make test`: 79 QEMU cases and 70 self-tests. The release kernel is 540 KiB (soft limit 512, hard
+* `make test`: 78 QEMU cases and 70 self-tests, plus GUI checks against QEMU screen dumps. The release kernel is 540 KiB (soft limit 512, hard
 640; the growth is explained in the changelog fragments)
 
 **New in 0.4** (details in [CHANGELOG.md](CHANGELOG.md), [docs/ABI.md](docs/ABI.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):

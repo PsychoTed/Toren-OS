@@ -6,11 +6,17 @@ them is another, especially when security is the main purpose of the project.
 
 Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist and pass.
 
-## Status (0.3, in progress)
+## Status (`main`, 2026-12-17)
 
-- `selftest` in the shell tests memory, heap, JIT, W^X (virtual and physical) and timer.
+- **`make test`** runs 78 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+  1–20 cores, the self-test kernel with 70 self-tests and the release kernel, crash and fault-injection
+  cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer, power off and restart.
+  See the next section. The graphical session is checked against QEMU framebuffer dumps by
+  `user/check-gui-control.py` (user workflow).
+- `selftest` in the shell (self-test kernel only) runs the same self-tests by hand.
 - `crash wx|hhdm|nx|null|stack|ud` shows that the protections stop faults.
-- **`make test`** runs everything automatically in QEMU, without graphics. See the next section.
+- The libraries are tested on the host: `tfs/` (TFS workflow), `gui/` (GUI workflow) and `user/`
+  (user workflow); `cargo-deny` checks dependencies and licenses (dependencies workflow).
 - GitHub Actions runs `make test` on every push and pull request (`.github/workflows/test.yml`).
   The logs and the tested ISO are saved as artifacts (the ISO for 30 days), so a new version can
   be tried without building it yourself: Actions → the run → Artifacts.
@@ -27,7 +33,7 @@ The self-tests are built in only with the cargo feature `selftest` (decided by J
 condition that everything stays tested just as rigorously). The release kernel, the one `make` puts on the
 ISO, has no test code: no self-tests, no user-mode test programs and no fault-injection setters (the checks
 those setters arm stay in both kernels, so the code paths are the same). That took ~108 KiB of test code out
-of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
+of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
 
 - **Self-test kernel** (`make iso-selftest`, `make run-selftest`; `--features selftest`, own target
   directory `kernel/target/selftest`): every case below that is not `release-*` runs on it, exactly as before.
@@ -51,7 +57,7 @@ of the shipped kernel (0.5: 380 KiB with self-tests, 272 KiB without).
 - `test=parked` (the case `parked-bios-smp20`, 20 cores): the self-tests plus check that exactly 16
   cores started, that the rest were parked, that **none** of the bootloader's memory was reclaimed and that
   the warnings `SMP_STARTED` and `MEMORY_RECLAIMED` were logged (DOS-015). Takes approx. 10 s and runs every time.
-- `test=selftest` runs all self-tests (61 total, including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
+- `test=selftest` runs all self-tests (70 on `main`, the exact number is in `tests/selftests.txt`; including capabilities, `cap list` and IPC from the kernel, on several cores and from ring 3, and user mode: a program that makes
   syscalls and checks that registers are preserved, one that just spins and must be preempted by
   the timer in ring 3, eleven programs that fault (privileged instructions, I/O port, `int 0x20`,
   kernel memory, writing to own code, executing on the stack, invalid instruction, SSE, x87 and the
@@ -262,7 +268,7 @@ only the sizes exist.
 | Drivers | A driver crash is isolated and the driver can be restarted. DMA outside assigned region is stopped by IOMMU (I7) | 0.6 |
 | Filesystem | Interrupted writes yield latest committed state. Tampered blocks are detected (D1). Nonce rule (D2) | The TFS library |
 | Recovery | `tfs-recovery` reads test images from all earlier format versions (D3) | The TFS library |
-| Updates | Corrupt, wrongly signed and older versions are denied. A/B rolls back after failed boot | 0.9 |
+| Updates | Corrupt, wrongly signed and older versions are denied. A/B rolls back after failed boot | 0.8 |
 
 **The security model is tested, not just features:** every invariant in
 [SECURITY_MODEL.md](SECURITY_MODEL.md) shall have at least one test that tries to break it.
@@ -800,7 +806,11 @@ the latest committed transaction.
 
 ## Unsafe audit (K5)
 
-- Every module containing `unsafe` is listed in `docs/UNSAFE.md` (created in v0.3) with justification.
+Target state; not built yet. `docs/UNSAFE.md` does not exist, and in the kernel only a few modules carry
+`#![forbid(unsafe_code)]` (K5 in SECURITY\_MODEL.md is "plan"). The user-mode libraries and the GUI
+toolkit already forbid `unsafe` where they can.
+
+- Every module containing `unsafe` is listed in `docs/UNSAFE.md` with justification.
 - All other modules have `#![forbid(unsafe_code)]`.
 - Every `unsafe` block has a `// SAFETY:` comment stating which precondition holds.
 - Miri for the parts that can run on the host.

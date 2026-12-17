@@ -7,7 +7,10 @@ volume to exercise the system without mounting or modifying the installed
 OS. Firmware loads the boot image. Toren does not need a USB mass-storage
 driver for this test.
 
-Bring up the userspace disk driver in the following order.
+Bring up the userspace disk driver in the following order. Steps 1 and 2 are done (ADR-0026 device
+assignment, `virtio-blk-driver`), and AHCI came before NVMe: `ahci-driver` serves SATA disks on real
+hardware, writing only to a disk with a Toren TFS partition or after installer confirmation
+([STORAGE\_DRIVERS.md](STORAGE_DRIVERS.md), [INSTALLER.md](INSTALLER.md)). NVMe is 0.6.
 
 1. Define the device assignment contract before handing a device to a
    process. It must scope PCI configuration and MMIO to that device, limit
@@ -33,10 +36,12 @@ memory. Read-only ECAM enumeration starts at the first bus in each
 allocation and follows configured PCI-to-PCI bridges. Root buses that
 require ACPI namespace discovery and ARM device-tree enumeration remain
 future work. The `acpi` command lists the discovered functions by PCI
-address, vendor, product and class. Alternative Routing-ID Interpretation
+address, vendor, product and class; `hwinfo` shows the storage, USB and
+display controllers with their driver state. Alternative Routing-ID Interpretation
 (ARI) and functions beyond the conventional eight per device are not
-supported yet. Device assignment grants mediated configuration reads.
-BAR grants are a subsequent step under [ADR-0026](adr/0026-user-space-driver-abi.md).
+supported yet. Device assignment grants mediated configuration reads and
+the device's MMIO BARs (sub-page BARs only under the rules of DOS-176), DMA
+buffers and MSI/MSI-X under [ADR-0026](adr/0026-user-space-driver-abi.md).
 
 ## Compositor recovery
 

@@ -2,6 +2,13 @@
 
 **Status:** Concept / future design direction. Not an implementation decision or part of the current kernel roadmap.
 
+What is built (0.5) follows the ADRs, not this document: a user-mode compositor and toolkit
+([ADR-0019](adr/0019-gui-in-user-mode.md), [ADR-0020](adr/0020-surface-contract-lifecycle-and-recovery.md)),
+server-side window decorations ([ADR-0024](adr/0024-window-decorations.md)), the secure attention key
+([ADR-0025](adr/0025-secure-attention-key-and-display-path.md)), and a minimal desktop (wallpaper, panel with
+clock, Apps menu, terminal window, movable and minimizable windows). How to run it: `user/README.md`;
+the toolkit: `gui/README.md`; settings and themes: [ADR-0028](adr/0028-settings-storage-and-themes.md) (proposal).
+
 ## 1\. Core philosophy
 
 The desktop is a configuration, not an imposed work model. The user shall be able to shape their work environment without having to switch operating systems or desktop environments.
