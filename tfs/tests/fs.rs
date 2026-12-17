@@ -122,6 +122,63 @@ fn reads_past_end_and_partial() {
     assert_eq!(fs.read(V, f, 0, 0).unwrap(), Vec::<u8>::new());
 }
 
+/// TFS-017: reads into the caller's buffer across holes, partial chunks, unstored trailing zeros
+/// and the end of the file, and leaves the rest of the buffer alone.
+#[test]
+fn read_into_callers_buffer() {
+    let mut fs = mkfs(MemDevice::new(1024), false).unwrap();
+    let f = fs.create_file(V, Some(12)).unwrap();
+    let d = bytes(4, 5_000);
+    // Chunk 0 is a hole, chunk 1 holds data then (unstored) zeros, chunk 2 holds the tail.
+    fs.write(V, f, 4_096 + 100, &d[..1_000]).unwrap();
+    fs.write(V, f, 8_192 + 10, &d[1_000..1_100]).unwrap();
+    let size = 8_192 + 110;
+    let mut want = vec![0u8; size];
+    want[4_196..5_196].copy_from_slice(&d[..1_000]);
+    want[8_202..8_302].copy_from_slice(&d[1_000..1_100]);
+
+    let mut buf = vec![0xaa; size + 50];
+    assert_eq!(fs.read_into(V, f, 0, &mut buf).unwrap(), size);
+    assert_eq!(buf[..size], want[..]);
+    assert!(
+        buf[size..].iter().all(|&b| b == 0xaa),
+        "past the count is untouched"
+    );
+
+    for (pos, len) in [
+        (0, 10),
+        (4_090, 20),
+        (4_190, 10),
+        (5_190, 3_100),
+        (8_300, 64),
+        (8_301, 1),
+    ] {
+        let mut buf = vec![0xaa; len];
+        let n = fs.read_into(V, f, pos as u64, &mut buf).unwrap();
+        let e = (pos + len).min(size);
+        assert_eq!(n, e - pos, "pos {pos} len {len}");
+        assert_eq!(buf[..n], want[pos..e], "pos {pos} len {len}");
+        assert_eq!(fs.read(V, f, pos as u64, len).unwrap(), want[pos..e]);
+    }
+    let mut buf = [0xaa; 8];
+    assert_eq!(fs.read_into(V, f, size as u64, &mut buf).unwrap(), 0);
+    assert_eq!(fs.read_into(V, f, u64::MAX, &mut buf).unwrap(), 0);
+    assert_eq!(fs.read_into(V, f, 0, &mut []).unwrap(), 0);
+    assert_eq!(buf, [0xaa; 8]);
+    assert_eq!(
+        fs.read_into(V, 99, 0, &mut buf),
+        Err(FsError::NotFound { obj: 99 })
+    );
+    // Holes are skipped by range, so a chunk key that is not chunk-aligned is now seen: an error.
+    fs.volume_tree(V)
+        .insert(Key::new(f, KIND_DATA, 100), &[1])
+        .unwrap();
+    assert_eq!(
+        fs.read_into(V, f, 0, &mut [0; 200]),
+        Err(FsError::InvalidChunk { obj: f, pos: 100 })
+    );
+}
+
 #[test]
 fn errors() {
     let mut fs = mkfs(MemDevice::new(1024), false).unwrap();
@@ -390,6 +447,10 @@ proptest! {
                     let s = (pos as usize).min(c.len());
                     let e = (pos as usize + len as usize).min(c.len());
                     prop_assert!(got == c[s..e]);
+                    let mut buf = vec![0xaa; len as usize];
+                    let n = fs.read_into(V, f, pos as u64, &mut buf).unwrap();
+                    prop_assert_eq!(n, e - s);
+                    prop_assert!(buf[..n] == c[s..e]);
                 }
                 Op::Remove { file } => {
                     let Some(f) = pick(&m, file) else { continue };
