@@ -682,6 +682,109 @@ def check_clock_layout(monitor, move_clock):
     raise ValueError("the clock did not draw at the expected clamped position")
 
 
+APPS_BUTTON = bytes.fromhex("304258")
+DESKTOP_PANEL = bytes.fromhex("1c2430")
+DESKTOP_BACKGROUND = bytes.fromhex("10141c")
+
+
+def pointer_move(monitor, dx, dy):
+    while dx or dy:
+        sx, sy = max(-80, min(dx, 80)), max(-80, min(dy, 80))
+        qmp(monitor, "input-send-event", {"events": [
+            {"type": "rel", "data": {"axis": axis, "value": delta}}
+            for axis, delta in (("x", sx), ("y", sy)) if delta
+        ]})
+        dx, dy = dx - sx, dy - sy
+        time.sleep(0.06)
+
+
+def pointer_button(monitor, down):
+    qmp(monitor, "input-send-event", {"events": [
+        {"type": "btn", "data": {"button": "left", "down": down}},
+    ]})
+    time.sleep(0.1)
+
+
+def wait_for_frame(monitor, description, sample, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pitch, frame = read_framebuffer(monitor)
+
+        def pixel(x, y):
+            start = (y * pitch + x) * 3
+            return frame[start:start + 3]
+
+        if sample(pitch, len(frame) // (pitch * 3), pixel):
+            return
+        time.sleep(0.05)
+    raise ValueError(f"{description} was not drawn")
+
+
+def apps_button_at(left, top, docked_empty=True):
+    # Corners of the 71x24 button, the background beside it and, once it
+    # floats, the empty panel where its dock was.
+    def sample(width, height, pixel):
+        x, y = left(width), top(height)
+        inside = all(pixel(px, py) == APPS_BUTTON for px, py in (
+            (x, y), (x + 70, y), (x, y + 23), (x + 70, y + 23)))
+        outside = all(pixel(px, py) == DESKTOP_BACKGROUND for px, py in (
+            (x - 1, y), (x, y - 1), (x + 70, y - 1)))
+        dock = pixel(73, height - 23) == DESKTOP_PANEL
+        return inside and outside and (dock or not docked_empty)
+    return sample
+
+
+def check_apps_button_layout(monitor, scenario):
+    # The floating button is centred on the pointer's drop point, so its
+    # stored centre is (0.5, 0.5) and it moves with the output size.
+    centred = (lambda width: width // 2 - 35, lambda height: height // 2 - 12)
+    if scenario == "apps-save":
+        wait_for_frame(monitor, "docked Apps button",
+                       lambda w, h, pixel: pixel(72, h - 24) == APPS_BUTTON)
+        width, pixels = read_framebuffer(monitor)
+        height = len(pixels) // (width * 3)
+        grab = (72 + 35, height - 24 + 12)
+        pointer_move(monitor, *grab)
+        pointer_button(monitor, True)
+        pointer_move(monitor, width // 2 - grab[0], height // 2 - grab[1])
+        pointer_button(monitor, False)
+        wait_for_frame(monitor, "floating Apps button", apps_button_at(*centred))
+        print("Floating Apps button: dropped at the centre of the output")
+    elif scenario == "apps-persisted":
+        wait_for_frame(monitor, "restored Apps button", apps_button_at(*centred))
+        print("Floating Apps button: restored at the centre after reboot")
+    else:
+        # Both were stored at the output's far corners; they must be drawn
+        # fully on screen, the clock below the trusted margin.
+        wait_for_frame(monitor, "clamped Apps button", apps_button_at(
+            lambda width: width - 71, lambda height: height - 24 - 24))
+
+        # The seeded look is transparent: clock text straight on the
+        # background inside its 192x16 rect, and nothing drawn around it.
+        def clock(width, height, pixel):
+            x = width - 192
+            inside = {pixel(px, py) for px in range(x, width) for py in range(8, 24)}
+            border = {pixel(px, py) for px in range(x - 1, width) for py in (7, 24)}
+            border |= {pixel(x - 1, py) for py in range(8, 24)}
+            return (inside == {DESKTOP_BACKGROUND, bytes.fromhex("c8ccd4")}
+                    and border == {DESKTOP_BACKGROUND})
+        wait_for_frame(monitor, "clamped transparent clock", clock)
+        print("Off-screen layout: Apps button and transparent clock clamped fully on screen")
+
+
+def restart_from_floating_menu(monitor):
+    # Open the menu with Super; it must follow the floating button.
+    keys = lambda *codes: {"keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 30}
+    qmp(monitor, "send-key", keys("meta_l"))
+    wait_for_frame(monitor, "Apps menu above the floating button",
+                   lambda w, h, pixel: pixel(w // 2 - 35, h // 2 - 12 - 4 - 72) == APPS_BUTTON
+                   and pixel(w // 2 - 35, h // 2 - 12 - 4) == DESKTOP_BACKGROUND)
+    qmp(monitor, "send-key", keys("r"))
+    time.sleep(0.5)
+    qmp(monitor, "send-key", keys("ret"), shutdown="guest-reset")
+    print("Floating Apps button: menu opened above it and restarted the guest")
+
+
 def check_settings(monitor, scenario):
     def type_keys(keys):
         for key in keys:
@@ -844,6 +947,24 @@ def check_guest(args, idle, monitor, input_failure):
                                 return True
                         if settings_checked and b"gui-desktop: clock position saved" in transcript:
                             check_power_controls(monitor, "apps-restart")
+                            return True
+                        continue
+                    if args.test_settings in ("apps-save", "apps-persisted", "layout-seed", "layout-clamped"):
+                        if not settings_checked and b"gui-launcher: ready" in transcript:
+                            settings_checked = True
+                            if args.test_settings != "layout-seed":
+                                check_apps_button_layout(monitor, args.test_settings)
+                            if args.test_settings in ("apps-persisted", "layout-clamped"):
+                                return True
+                        saved = (b"gui-desktop: apps button position saved" in transcript
+                                 and (args.test_settings != "layout-seed"
+                                      or (b"gui-desktop: clock position saved" in transcript
+                                          and b"gui-desktop: clock look saved" in transcript)))
+                        if settings_checked and saved:
+                            if args.test_settings == "apps-save":
+                                restart_from_floating_menu(monitor)
+                            else:
+                                check_power_controls(monitor, "apps-restart")
                             return True
                         continue
                     if settings_checked and b"settings-server: corrupt backup verified" in transcript:
@@ -1165,7 +1286,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
-    mode.add_argument("--test-settings", choices=("save", "persisted", "corrupt", "clock-save", "clock-persisted"))
+    mode.add_argument("--test-settings", choices=(
+        "save", "persisted", "corrupt", "clock-save", "clock-persisted",
+        "apps-save", "apps-persisted", "layout-seed", "layout-clamped"))
     parser.add_argument("--settings-disk")
     mode.add_argument("--test-power-action", choices=("apps-restart", "sak-off"))
     mode.add_argument("--test-terminal-resize", action="store_true")

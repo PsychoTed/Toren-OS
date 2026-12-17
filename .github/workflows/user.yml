@@ -104,5 +104,12 @@ jobs:
           make iso USER_FEATURES=gui-control-server/test-clock-layout
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings clock-save --settings-disk build/settings-test.raw
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings clock-persisted --settings-disk build/settings-test.raw
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings apps-save --settings-disk build/settings-test.raw
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings apps-persisted --settings-disk build/settings-test.raw
+          # A layout stored for a larger output: restored clamped on screen.
+          truncate -s 64M build/layout-test.raw
+          make iso USER_FEATURES=gui-control-server/test-layout-seed ISO=build/toren-layout-seed.iso
+          python3 user/check-gui-control.py build/toren-layout-seed.iso --test-settings layout-seed --settings-disk build/layout-test.raw
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings layout-clamped --settings-disk build/layout-test.raw
           make iso USER_FEATURES=settings-server/test-corrupt,gui-control-server/test-settings-desktop
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings corrupt --settings-disk build/settings-test.raw

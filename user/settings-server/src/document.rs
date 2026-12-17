@@ -50,10 +50,7 @@ pub fn parse(bytes: &[u8], scope: Scope) -> Option<[Value; Key::ALL.len()]> {
             if key.scope() != scope {
                 return None;
             }
-            let value = match key {
-                Key::Language | Key::Theme | Key::ClockPosition => quoted(raw)?,
-                _ => raw,
-            };
+            let value = if key.quoted() { quoted(raw)? } else { raw };
             values[key as usize] = key.parse(value)?;
         } else if !valid_unknown(raw) {
             return None;
@@ -138,11 +135,10 @@ pub fn replace(old: &[u8], value: Value, bytes: &mut [u8]) -> Option<usize> {
         }
     }
     if value != key.default_value() {
-        match key {
-            Key::Language | Key::Theme | Key::ClockPosition => {
-                writeln!(out, "{} = \"{value}\"", key.name())
-            }
-            _ => writeln!(out, "{} = {value}", key.name()),
+        if key.quoted() {
+            writeln!(out, "{} = \"{value}\"", key.name())
+        } else {
+            writeln!(out, "{} = {value}", key.name())
         }
         .ok()?;
     }
@@ -154,18 +150,39 @@ pub fn replace(old: &[u8], value: Value, bytes: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toren_settings::{Language, Theme};
+    use toren_settings::{Component, FRACTION, Language, Look, Placement, Theme};
 
     #[test]
-    fn desktop_clock_coordinates_round_trip_in_desktop_conf() {
-        let value = Value::ClockPosition(Some((4096, 8)));
-        let mut output = [0; 128];
-        let length = replace(&[], value, &mut output).unwrap();
-        assert_eq!(
-            parse(&output[..length], Scope::Desktop).unwrap()[Key::ClockPosition as usize],
-            value
+    fn desktop_layout_round_trips_in_desktop_conf() {
+        let mut document = [0; 512];
+        let mut length = 0;
+        let mut previous = [0; 512];
+        let values = [
+            Value::Position(Component::Clock, Placement::Free { x: 200, y: 9600 }),
+            Value::Position(Component::AppsButton, Placement::Free { x: FRACTION, y: 0 }),
+            Value::ClockLook(Look::Transparent),
+        ];
+        for value in values {
+            previous[..length].copy_from_slice(&document[..length]);
+            length = replace(&previous[..length], value, &mut document).unwrap();
+        }
+        let text = core::str::from_utf8(&document[..length]).unwrap();
+        assert!(text.contains("desktop.primary.clock.position = \"0.0200,0.9600\""));
+        assert!(text.contains("desktop.primary.apps_button.position = \"1.0000,0.0000\""));
+        assert!(text.contains("desktop.clock.look = \"transparent\""));
+        let parsed = parse(&document[..length], Scope::Desktop).unwrap();
+        for value in values {
+            assert_eq!(parsed[value.key() as usize], value);
+        }
+        assert!(parse(&document[..length], Scope::User).is_none());
+        // Pixel coordinates from the first clock prototype are not fractions.
+        assert!(
+            parse(
+                b"[settings]\nschema = 1\ndesktop.primary.clock.position = \"4096,8\"\n",
+                Scope::Desktop
+            )
+            .is_none()
         );
-        assert!(parse(&output[..length], Scope::User).is_none());
     }
 
     #[test]
