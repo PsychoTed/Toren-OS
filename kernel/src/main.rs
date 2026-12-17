@@ -42,6 +42,7 @@ mod settings;
 mod shell;
 mod sync;
 mod syscall;
+mod sysinfo;
 mod terminal;
 mod test;
 mod testhook;

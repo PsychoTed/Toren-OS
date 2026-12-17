@@ -11,6 +11,9 @@
 //!   passes on to each `tfs-client` it starts (`fs::shell_grant`);
 //! - `power`: power off and restart, the authority the kernel shell's
 //!   `shutdown` and `reboot` have;
+//! - `system-info`: read-only system information (`sys_info`, ABI 0.28)
+//!   for `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`,
+//!   `pools` and `hwinfo`; not transferable;
 //! - `image-tfs-client`: the `tfs-client` boot file to start from.
 //!
 //! Its arguments carry what it cannot ask the kernel for yet: the language,
@@ -55,10 +58,12 @@ pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>) -> Result<Arc<crate
     let spawner = crate::programs::spawn::Spawner::create(CHILDREN).ok_or(Error::NoMemory)?;
     let power = crate::power::PowerCap::create().ok_or(Error::NoMemory)?;
     let mut grants = alloc::vec::Vec::new();
-    grants.try_reserve_exact(4).map_err(|_| Error::NoMemory)?;
+    let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
+    grants.try_reserve_exact(5).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
+    grants.push(Grant { name: crate::sysinfo::CAP, object: Object::SystemInfo(info), rights: rights::READ, under: None, flags: 0 });
     // Without a file service the shell still runs; its file commands say so.
     match crate::fs::shell_grant() {
         Ok(tfs) => grants.push(tfs),
@@ -151,14 +156,41 @@ pub fn test_case() -> bool {
         ("help", "Visar den här listan"),
         ("lang en", "English"),
         ("history", "echo hello user mode"),
-        ("cap list", "not in the user shell yet"),
+        // System information (`sys_info`, ABI 0.28): text and `--json`.
+        ("ps", " shell"),
+        ("ps --json", "\"processes\":[{"),
+        ("mem", "Physical RAM (managed):"),
+        ("mem -v", "regions in the memory map"),
+        ("mem --json", "\"phys_total\":"),
+        ("cpu", "Architecture:"),
+        ("cpu --json", "\"cores\":[{\"cpu\":0"),
+        ("irq", "timer"),
+        ("irq --json", "\"timer\":"),
+        ("cap list", "system-info"),
+        ("cap list 99999", "No such process: 99999"),
+        ("cap list --json", "\"kind\":\"console\""),
+        ("log", "Events since start:"),
+        ("log --json", "\"events\":["),
+        ("security", "NX (data cannot be executed)"),
+        ("security --json", "\"nx\":true"),
+        ("acpi", "ACPI tables:"),
+        ("acpi --json", "\"tables\":["),
+        ("pools", "System RAM"),
+        ("pools --json", "\"kind\":\"system\""),
+        ("lang sv", "svenska"),
+        ("mem", "Fysiskt RAM (hanterat):"),
+        ("lang en", "English"),
+        ("hwinfo", "Firmware  "),
+        ("whoami", "root"),
     ];
     if let Err(e) = crate::fs::start() {
         line(format_args!("user_shell fail fs {e:?}"));
         return false;
     }
     let Some(t) = Terminal::create() else { return false };
-    let mut pass = true;
+    let info_ok = crate::sysinfo::test_cap_and_records();
+    line(format_args!("user_shell {} sys_info cap and records", if info_ok { "ok" } else { "FAIL" }));
+    let mut pass = info_ok;
     let mut shell = None;
     let out = crate::syscall::capture_debug_write(|| {
         let p = match start(&t) {
@@ -189,15 +221,16 @@ pub fn test_case() -> bool {
         shell = p.wait(30_000);
     });
     let out = alloc::string::String::from_utf8_lossy(&out);
-    // Each step's output follows its echoed line and comes before the
-    // next step's.
+    // Each step's output follows its prompt and echoed line and comes
+    // before the next prompt.
+    const PROMPT: &str = "toren:/> \x1b[0m";
     let mut rest: &str = &out;
-    for (i, &(cmd, want)) in STEPS.iter().enumerate() {
-        let next = STEPS.get(i + 1).map_or("^C", |s| s.0);
-        let ok = match rest.find(cmd) {
+    for &(cmd, want) in STEPS {
+        let typed = alloc::format!("{PROMPT}{cmd}\n");
+        let ok = match rest.find(&typed) {
             Some(at) => {
-                rest = &rest[at + cmd.len()..];
-                let end = rest.find(next).unwrap_or(rest.len());
+                rest = &rest[at + typed.len()..];
+                let end = rest.find(PROMPT).unwrap_or(rest.len());
                 rest[..end].contains(want)
             }
             None => false,
@@ -205,8 +238,8 @@ pub fn test_case() -> bool {
         line(format_args!("user_shell {} {cmd:?} -> {want:?}", if ok { "ok" } else { "FAIL" }));
         pass &= ok;
     }
-    // Up brought back `cap list`, Ctrl+C dropped it.
-    let cancelled = rest.contains("cap list\x1b[90m^C");
+    // Up brought back `whoami`, Ctrl+C dropped it.
+    let cancelled = rest.contains("whoami\x1b[90m^C");
     line(format_args!("user_shell {} up+ctrl-c", if cancelled { "ok" } else { "FAIL" }));
     pass &= cancelled;
     let ended = shell == Some(ExitStatus::Exited(0));

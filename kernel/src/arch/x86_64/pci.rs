@@ -2206,13 +2206,14 @@ impl Drop for Device {
     }
 }
 
+/// Values are stable: `sys_info` reports them (+ 1) in docs/ABI.md.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Quarantine {
-    BarRestore,
-    Retirement,
-    IrqStorm,
-    PcieDrain,
-    DmaRetained,
+    BarRestore = 0,
+    Retirement = 1,
+    IrqStorm = 2,
+    PcieDrain = 3,
+    DmaRetained = 4,
 }
 
 impl Quarantine {
@@ -2227,14 +2228,15 @@ impl Quarantine {
     }
 }
 
+/// Values are stable: `sys_info` reports them (docs/ABI.md).
 #[derive(Clone, Copy, Debug)]
 pub enum ClaimError {
-    NotFound,
-    Busy,
-    Unusable,
-    ProbeMapping,
-    Handoff,
-    NoMemory,
+    NotFound = 0,
+    Busy = 1,
+    Unusable = 2,
+    ProbeMapping = 3,
+    Handoff = 4,
+    NoMemory = 5,
 }
 
 pub fn claim(address: (u16, u8, u8, u8)) -> Result<TryArc<Device>, ClaimError> {
@@ -3118,6 +3120,84 @@ pub fn list() {
             }
         );
     }
+}
+
+/// One PCI function as `sys_info` reports it (kind PCI, docs/ABI.md): the
+/// numbers are stable codes, user space turns them into text.
+pub struct FunctionInfo {
+    pub address: (u16, u8, u8, u8),
+    pub vendor: u16,
+    pub product: u16,
+    pub class: u32,
+    /// 0 no MSI-X, 1 MSI-X with BAR ranges verified, 2 MSI-X with BAR
+    /// ranges unavailable, 3 invalid PCI capability list.
+    pub msix: u8,
+    /// 0 usable, else why the function is unusable (`Quarantine` + 1).
+    pub quarantine: u8,
+    /// The driver's state (`DRIVER_*` in `crate::sysinfo`).
+    pub driver: u8,
+    /// The driver's process while it holds the function.
+    pub owner: u64,
+    /// Exit code, `ClaimError` index or exception vector, by `driver`.
+    pub detail: u64,
+    pub rip: u64,
+    pub fault_address: Option<u64>,
+}
+
+/// Visit every function of the snapshot without touching configuration
+/// space. Returns the count and whether the scan completed. The visitor
+/// must not allocate or call into the PCI registry.
+pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
+    use crate::sysinfo as s;
+    let functions = FUNCTIONS.lock();
+    for f in functions.iter() {
+        let msix = match (f.msix, f.msix_pages) {
+            (Ok(Some(_)), Some(_)) => 1,
+            (Ok(Some(_)), None) => 2,
+            (Ok(None), _) => 0,
+            (Err(()), _) => 3,
+        };
+        let quarantine = f.quarantine.map_or(0, |q| q as u8 + 1);
+        let (mut detail, mut rip, mut fault_address) = (0, 0, None);
+        let driver = match (f.root, f.note) {
+            (Some(_), Some(DriverNote::Serving)) => s::DRIVER_SERVING,
+            (Some(_), _) => s::DRIVER_RUNNING,
+            (None, Some(DriverNote::Denied(e))) => {
+                detail = e as u64;
+                s::DRIVER_DENIED
+            }
+            (None, Some(DriverNote::StartFailed)) => s::DRIVER_START_FAILED,
+            (None, Some(DriverNote::NoDisk)) => s::DRIVER_NO_DISK,
+            (None, Some(DriverNote::NotReady)) => s::DRIVER_NOT_READY,
+            (None, Some(DriverNote::Exited(code))) => {
+                detail = u64::from(code);
+                s::DRIVER_EXITED
+            }
+            (None, Some(DriverNote::Faulted { vector, rip: r, address })) => {
+                (detail, rip, fault_address) = (u64::from(vector), r, address);
+                s::DRIVER_FAULTED
+            }
+            (None, Some(DriverNote::BadReturn)) => s::DRIVER_BAD_RETURN,
+            (None, Some(DriverNote::Started | DriverNote::Serving)) => s::DRIVER_ENDED,
+            (None, None) if driver_class(f).is_some() => s::DRIVER_NOT_STARTED,
+            (None, None) if f.class >> 16 == 0x03 => s::DRIVER_FIRMWARE_FRAMEBUFFER,
+            (None, None) => s::DRIVER_NONE,
+        };
+        visit(&FunctionInfo {
+            address: (f.segment, f.bus, f.device, f.function),
+            vendor: f.vendor,
+            product: f.product,
+            class: f.class,
+            msix,
+            quarantine,
+            driver,
+            owner: if f.root.is_some() { f.owner } else { 0 },
+            detail,
+            rip,
+            fault_address,
+        });
+    }
+    (functions.len(), SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire))
 }
 
 /// `hwinfo`: the storage, USB and display functions, one line each, with
