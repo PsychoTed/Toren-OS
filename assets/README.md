@@ -31,7 +31,8 @@ New images here need an entry in the table above. Third-party images also go in
 
 ## Bundled desktop wallpaper
 
-The default build includes Golden Lake and the Toren logo. Use
+The default wallpaper is Golden Lake. The Toren logo appears on the panel
+start button. Use
 `make iso USER_CARGO_FLAGS=--no-default-features` for a build without the
 bundled image layers. That build uses the solid Toren Night background.
 Edit `assets/wallpaper/toren-night.toml` before building:
@@ -47,7 +48,7 @@ Edit `assets/wallpaper/toren-night.toml` before building:
   height, from 1 to 100. It scales down to fit the desktop.
 
 The ISO and installer ESP carry the compressed PNG files as boot modules.
-The wallpaper uses a 256×171 rendering of the Toren logo. At session start,
+At session start,
 the isolated image decoder receives read-only capabilities to the selected
 PNG files and a writable output object. It has no filesystem, display or
 input capabilities. The base PNG is limited to 4 MiB and 1,600,000 pixels,
@@ -61,3 +62,11 @@ allocation fails, the compositor uses the solid background.
 
 The bundled Golden Lake wallpaper is by John (PsychoTed), CC BY 4.0. The
 compositor scales and crops it for display.
+
+The panel start icon is a 24×16 straight-alpha RGBA raster derived from
+`assets/logo/wallpaper-logo.png`:
+
+```sh
+magick assets/logo/wallpaper-logo.png -resize 24x16 -background none \
+  -gravity center -extent 24x16 -depth 8 RGBA:assets/logo/panel-logo.rgba
+```

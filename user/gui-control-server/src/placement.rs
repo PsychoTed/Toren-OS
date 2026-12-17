@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-pub const TITLE: u32 = 16;
+pub const TITLE: u32 = 24;
 pub const PANEL: u32 = 24;
 pub const TASK: u32 = 72;
 pub const WIDTH: u32 = 192;
 pub const HEIGHT: u32 = 80;
 const SLOTS: usize = 8;
-const GRIP: u32 = 4;
+const GRIP: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point(pub u32, pub u32);
@@ -343,9 +343,11 @@ impl Placement {
             } else {
                 limit - GRIP - start
             };
-            let max = available.min(maximum) / cell * cell;
-            let size = (length.saturating_add_signed(delta.saturating_mul(edge)) / cell * cell)
-                .clamp(minimum, max);
+            // The title bar is decoration, so quantize from the minimum
+            // usable content size, not from an outer size of zero.
+            let snap = |length: u32| minimum + length.saturating_sub(minimum) / cell * cell;
+            let max = snap(available.min(maximum));
+            let size = snap(length.saturating_add_signed(delta.saturating_mul(edge))).min(max);
             (
                 if edge < 0 {
                     start + length - size
@@ -444,7 +446,7 @@ mod tests {
         desktop.enable_resize(Point(960, 640));
         desktop.open(0);
         desktop.motion(0, 657);
-        desktop.motion(1, 433);
+        desktop.motion(1, 441);
         desktop.button(true);
         desktop.motion(0, 1000);
         desktop.motion(1, 1000);
@@ -468,12 +470,12 @@ mod tests {
                 desktop.enable_resize(Point(960, 640));
                 desktop.open(0);
                 let grip = |axis, start, end| match axis {
-                    -1 => start - 2,
-                    1 => end + 1,
+                    -1 => start - 6,
+                    1 => end + 5,
                     _ => (start + end) / 2,
                 };
                 desktop.motion(0, grip(horizontal, 16, 656));
-                desktop.motion(1, grip(vertical, 16, 432));
+                desktop.motion(1, grip(vertical, 16, 16 + TITLE as i32 + 400));
                 assert_eq!(desktop.resize_cursor(), Some((horizontal, vertical)));
                 desktop.button(true);
                 desktop.motion(0, -horizontal * 32);
@@ -516,7 +518,7 @@ mod tests {
         desktop.motion(0, 799);
         desktop.motion(1, 599);
         desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(160, 160)));
+        assert_eq!(desktop.origin(0), Some(Point(160, 152)));
         assert!(Placement::with_extent(639, 600, 2, extent).is_none());
     }
 

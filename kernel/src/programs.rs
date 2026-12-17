@@ -237,6 +237,9 @@ pub struct Grant<'a> {
     /// Derive the program's capability from this kernel-held one instead
     /// of giving it a root, so the kernel can revoke it (`display`).
     pub under: Option<(&'a crate::cap::Table, u32)>,
+    /// Capability flags for the program's copy: 0, or `TRANSFERABLE` for a
+    /// program that may pass it on (`process_spawn` grants need it).
+    pub flags: u32,
 }
 
 /// An explicitly selected boot file and its name in the recipient's startup
@@ -338,8 +341,8 @@ fn start_image(
         let mut names = names.clone();
         for (slot, g) in names.iter_mut().zip(grants) {
             slot.1 = match g.under {
-                Some((table, h)) => table.derive_into(h, g.rights, 0, p.caps()),
-                None => p.caps().insert_root(g.object.clone(), g.rights, 0),
+                Some((table, h)) => table.derive_into(h, g.rights, g.flags, p.caps()),
+                None => p.caps().insert_root(g.object.clone(), g.rights, g.flags),
             }
             .map_err(|_| SpawnError::NoMemory)?;
         }
@@ -384,8 +387,8 @@ pub fn start_pair(service: &str, server: Target, client: Target) -> Result<(Arc<
     let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
     let holder = Table::with_owner(0).map_err(|_| StartError::NoMemory)?;
     holder.insert_root(Object::Endpoint(ep.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
-    let srv = start_module(s, "", &[Grant { name: service, object: Object::Endpoint(ep.clone()), rights: rights::RECEIVE, under: None }])?;
-    let cli = start_module(c, "", &[Grant { name: service, object: Object::Endpoint(ep), rights: rights::SEND | rights::GRANT, under: None }]);
+    let srv = start_module(s, "", &[Grant { name: service, object: Object::Endpoint(ep.clone()), rights: rights::RECEIVE, under: None, flags: 0 }])?;
+    let cli = start_module(c, "", &[Grant { name: service, object: Object::Endpoint(ep), rights: rights::SEND | rights::GRANT, under: None, flags: 0 }]);
     drop(holder);
     Ok((srv, cli?))
 }
@@ -420,6 +423,7 @@ pub(crate) fn start_pci_service(
         object: Object::PciDevice(device.clone()),
         rights: device.driver_rights(),
         under: Some((table, root)),
+        flags: 0,
     };
     let result = match extra {
         Some(extra) => start_module(module, args, &[pci, extra]),
@@ -442,8 +446,8 @@ pub(crate) fn start_pci_keyboard(
     let source = crate::input::InputSource::create().ok_or(StartError::NoMemory)?;
     let (device, table, root) = crate::arch::pci::assign(address).map_err(StartError::Pci)?;
     let result = start_module(module, "keyboard", &[
-        Grant { name: "pci-device", object: Object::PciDevice(device.clone()), rights: device.driver_rights(), under: Some((table, root)) },
-        Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None },
+        Grant { name: "pci-device", object: Object::PciDevice(device.clone()), rights: device.driver_rights(), under: Some((table, root)), flags: 0 },
+        Grant { name: "input-source", object: Object::InputSource(source), rights: crate::cap::rights::SEND, under: None, flags: 0 },
     ]);
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
@@ -477,9 +481,9 @@ fn launch_display(
         crate::display::abandon();
         return Err(StartError::NoMemory);
     }
-    grants.push(Grant { name: DISPLAY_CAP, object: screen, rights: crate::display::GRANT_RIGHTS, under: Some((c.table, c.screen)) });
-    grants.push(Grant { name: INPUT_CAP, object: input, rights: crate::display::INPUT_RIGHTS, under: Some((c.table, c.input)) });
-    grants.extend(extra.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under }));
+    grants.push(Grant { name: DISPLAY_CAP, object: screen, rights: crate::display::GRANT_RIGHTS, under: Some((c.table, c.screen)), flags: 0 });
+    grants.push(Grant { name: INPUT_CAP, object: input, rights: crate::display::INPUT_RIGHTS, under: Some((c.table, c.input)), flags: 0 });
+    grants.extend(extra.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     grants.extend(wallpaper);
     let r = start_module(module, args, &grants);
     if r.is_err() {
@@ -511,7 +515,7 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     let pixels = Object::Memory(MemObject::create(OUTPUT_PAGES, &charge, 0, OUTPUT_PAGES).ok()?);
     let output = Grant {
         name: "pixels", object: pixels.clone(),
-        rights: rights::READ | rights::WRITE | rights::MAP, under: None,
+        rights: rights::READ | rights::WRITE | rights::MAP, under: None, flags: 0,
     };
     let child = match overlay {
         Some(overlay) => start_module_with_boot_modules(decoder, &args, &[output], &[base, overlay]),
@@ -520,7 +524,7 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     match child.wait(DEADLINE_MS) {
         Some(process::ExitStatus::Exited(0)) => {
             drop(child);
-            Some(Grant { name: "wallpaper-pixels", object: pixels, rights: rights::READ | rights::MAP, under: None })
+            Some(Grant { name: "wallpaper-pixels", object: pixels, rights: rights::READ | rights::MAP, under: None, flags: 0 })
         }
         None => {
             child.cancel_startup_helper();
@@ -591,7 +595,7 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         // Keep the compositor endpoint live until its client has started.
         let sender = holder.insert_root(Object::Endpoint(gui.clone()), rights::SEND, 0).map_err(|_| StartError::NoMemory)?;
         let receiver = holder.insert_root(Object::Endpoint(reconnect.clone()), rights::RECEIVE, 0).map_err(|_| StartError::NoMemory)?;
-        extra.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(gui.clone()), rights: rights::RECEIVE, under: None });
+        extra.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(gui.clone()), rights: rights::RECEIVE, under: None, flags: 0 });
         links.push((gui, reconnect, sender, receiver));
     }
     extra.extend(settings.as_ref().cloned());
@@ -603,8 +607,8 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
     let mut receivers = [None; SESSION_MAX_CLIENTS];
     for (index, (client, (gui, reconnect, sender, receiver))) in clients.iter().zip(links).enumerate() {
         let Target::Module(m) = *client else { unreachable!() };
-        let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None };
-        let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None };
+        let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
+        let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None, flags: 0 };
         let terminal = client.name() == crate::fs::CLIENT;
         let args = if terminal { crate::arch::keymap().code() } else { "" };
         let (files, own) = if terminal { (file_service.clone(), settings.clone()) } else { (None, None) };
@@ -669,7 +673,7 @@ fn restart_session(
             let ep = Endpoint::create().ok_or(StartError::NoMemory)?;
             senders[index] = Some(holder.insert_root(Object::Endpoint(ep.clone()),
                 rights::SEND | rights::GRANT, 0).map_err(|_| StartError::NoMemory)?);
-            grants.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(ep), rights: rights::RECEIVE, under: None });
+            grants.push(Grant { name: SESSION_CLIENT_CAPS[index], object: Object::Endpoint(ep), rights: rights::RECEIVE, under: None, flags: 0 });
         }
         grants.extend(settings.into_iter().flatten());
         Ok((grants, senders))

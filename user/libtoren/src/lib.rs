@@ -373,3 +373,163 @@ pub fn input_read(handle: Handle, events: &mut [[u8; 16]; 32]) -> Result<usize, 
     }
     Ok(count as usize)
 }
+
+/// Keys from [`console_read`] (ABI 0.27): a character is its Unicode scalar
+/// value; editing keys are these codes, all above U+10FFFF.
+pub mod keys {
+    pub const BASE: u32 = 0x11_0000;
+    pub const ENTER: u32 = BASE + 1;
+    pub const BACKSPACE: u32 = BASE + 2;
+    pub const TAB: u32 = BASE + 3;
+    pub const CTRL_C: u32 = BASE + 4;
+    pub const CTRL_L: u32 = BASE + 5;
+    pub const UP: u32 = BASE + 6;
+    pub const DOWN: u32 = BASE + 7;
+    pub const LEFT: u32 = BASE + 8;
+    pub const RIGHT: u32 = BASE + 9;
+}
+
+/// Take up to 32 console keys without blocking (`console` capability with
+/// `READ`, ABI 0.27). Returns how many were written to `keys`.
+pub fn console_read(handle: Handle, keys: &mut [u32; 32]) -> Result<usize, Error> {
+    let mut bytes = [0u8; 128];
+    let n = call(
+        39,
+        [
+            handle.raw().into(),
+            bytes.as_mut_ptr() as u64,
+            keys.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    )?;
+    let n = usize::try_from(n)
+        .ok()
+        .filter(|&n| n <= keys.len())
+        .ok_or(Error::InvalidArgument)?;
+    for (key, b) in keys.iter_mut().zip(bytes.as_chunks::<4>().0).take(n) {
+        *key = u32::from_le_bytes(*b);
+    }
+    Ok(n)
+}
+
+/// Raise `bits` in a notification when console keys arrive; `None` removes
+/// the binding (ABI 0.27).
+pub fn console_bind(handle: Handle, binding: Option<(Notification, u64)>) -> Result<(), Error> {
+    let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
+    call(40, [handle.raw().into(), notify, bits, 0, 0, 0]).map(|_| ())
+}
+
+/// Write UTF-8 text (at most 4096 bytes) on the console (`console`
+/// capability with `WRITE`, ABI 0.27). SGR colour codes and `ESC [ 2 J`
+/// are honoured; other escapes and control characters are dropped.
+pub fn console_write(handle: Handle, text: &str) -> Result<(), Error> {
+    call(
+        41,
+        [
+            handle.raw().into(),
+            text.as_ptr() as u64,
+            text.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    )
+    .map(|_| ())
+}
+
+/// One capability passed to a spawned child (ADR-0030): its name in the
+/// child's startup block, the caller's handle, and the subset of rights and
+/// flags the child's copy gets.
+pub struct SpawnGrant<'a> {
+    pub name: &'a str,
+    pub handle: Handle,
+    pub rights: u32,
+    pub flags: u32,
+}
+
+/// Spawn flag: end the child when the last capability to its process handle
+/// closes.
+pub const KILL_ON_CLOSE: u32 = 1;
+
+/// Start a native program from an ELF image in a memory object (`spawner`
+/// capability with `SEND`, ABI 0.26). Returns the child's `process`
+/// capability. At most 16 grants; names are at most 24 bytes.
+pub fn process_spawn(
+    spawner: Handle,
+    image: Handle,
+    image_len: u64,
+    flags: u32,
+    grants: &[SpawnGrant<'_>],
+    args: &str,
+) -> Result<OwnedHandle, Error> {
+    if grants.len() > 16 {
+        return Err(Error::InvalidArgument);
+    }
+    let mut table = [[0u8; 40]; 16];
+    for (entry, g) in table.iter_mut().zip(grants) {
+        let name = g.name.as_bytes();
+        if name.is_empty() || name.len() > 24 {
+            return Err(Error::InvalidArgument);
+        }
+        entry[..name.len()].copy_from_slice(name);
+        entry[24..28].copy_from_slice(&g.handle.raw().to_le_bytes());
+        entry[28..32].copy_from_slice(&g.rights.to_le_bytes());
+        entry[32..36].copy_from_slice(&g.flags.to_le_bytes());
+    }
+    let mut request = [0u8; 48];
+    request[0..4].copy_from_slice(&image.raw().to_le_bytes());
+    request[4..8].copy_from_slice(&flags.to_le_bytes());
+    request[8..16].copy_from_slice(&image_len.to_le_bytes());
+    request[20..24].copy_from_slice(&(grants.len() as u32).to_le_bytes());
+    request[24..32].copy_from_slice(&(table.as_ptr() as u64).to_le_bytes());
+    request[32..40].copy_from_slice(&(args.as_ptr() as u64).to_le_bytes());
+    request[40..48].copy_from_slice(&(args.len() as u64).to_le_bytes());
+    OwnedHandle::from_result(call(
+        37,
+        [
+            spawner.raw().into(),
+            request.as_ptr() as u64,
+            request.len() as u64,
+            0,
+            0,
+            0,
+        ],
+    ))
+}
+
+/// How a spawned child ended ([`process_status`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitStatus {
+    Exited(u32),
+    Faulted(u8),
+    BadReturnAddress,
+    Killed,
+    Unknown(u64),
+}
+
+/// The child's status: `None` while it runs (ABI 0.26, `process_ctl` 1).
+pub fn process_status(process: Handle) -> Result<Option<ExitStatus>, Error> {
+    let v = call(38, [process.raw().into(), 1, 0, 0, 0, 0])?;
+    Ok(match v >> 32 {
+        0 if v == 0 => None,
+        1 => Some(ExitStatus::Exited(v as u32)),
+        2 => Some(ExitStatus::Faulted(v as u8)),
+        3 => Some(ExitStatus::BadReturnAddress),
+        4 => Some(ExitStatus::Killed),
+        _ => Some(ExitStatus::Unknown(v)),
+    })
+}
+
+/// End the child (`process_ctl` 2, needs `WRITE`).
+pub fn process_kill(process: Handle) -> Result<(), Error> {
+    call(38, [process.raw().into(), 2, 0, 0, 0, 0]).map(|_| ())
+}
+
+/// Raise `bits` in a notification once the child has fully ended
+/// (`process_ctl` 3); `None` removes the binding.
+pub fn process_bind(process: Handle, binding: Option<(Notification, u64)>) -> Result<(), Error> {
+    let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
+    call(38, [process.raw().into(), 3, notify, bits, 0, 0]).map(|_| ())
+}

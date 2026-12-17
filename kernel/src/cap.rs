@@ -105,6 +105,8 @@ pub enum Kind {
     Spawner = 8,
     /// One process created by `process_spawn`, for its parent (ADR-0030).
     Process = 9,
+    /// The text console's keys and output, for the user shell (`crate::terminal`).
+    Console = 10,
 }
 
 impl Kind {
@@ -121,6 +123,7 @@ impl Kind {
             Kind::Power => "power",
             Kind::Spawner => "spawner",
             Kind::Process => "process",
+            Kind::Console => "console",
         }
     }
 }
@@ -217,9 +220,9 @@ pub enum Object {
     PciDevice(TryArc<crate::arch::pci::Device>),
     InputSource(TryArc<crate::input::InputSource>),
     Power(TryArc<crate::power::PowerCap>),
-    #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
     Spawner(TryArc<crate::programs::spawn::Spawner>),
     Process(TryArc<crate::programs::spawn::ProcessHandle>),
+    Console(TryArc<crate::terminal::Terminal>),
 }
 
 impl Object {
@@ -235,6 +238,7 @@ impl Object {
             Object::Power(_) => Kind::Power,
             Object::Spawner(_) => Kind::Spawner,
             Object::Process(_) => Kind::Process,
+            Object::Console(_) => Kind::Console,
         }
     }
 
@@ -252,6 +256,7 @@ impl Object {
             Object::Power(p) => p.id,
             Object::Spawner(s) => s.id,
             Object::Process(p) => p.id,
+            Object::Console(t) => t.id,
         }
     }
 }
@@ -393,7 +398,7 @@ impl Arena {
         match &node.object {
             Some(Object::Endpoint(e)) => e.holder_added(node.rights),
             Some(Object::Notification(n)) => n.holder_added(node.rights),
-            Some(Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_)) | None => {}
+            Some(Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_)) | None => {}
             #[cfg(target_arch = "x86_64")]
             Some(Object::PciDevice(_)) => {}
         }
@@ -496,7 +501,7 @@ impl Drop for Freed {
             Some(Object::Endpoint(e)) => e.holder_gone(self.rights),
             Some(Object::Notification(n)) => n.holder_gone(self.rights),
             Some(Object::Memory(m)) => m.node_gone(MappingNode { node: self.node, generation: self.generation }),
-            Some(Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_)) | None => {}
+            Some(Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_)) | None => {}
             #[cfg(target_arch = "x86_64")]
             Some(Object::PciDevice(_)) => {}
         }
@@ -1219,7 +1224,7 @@ fn endpoint_root(t: &Table, r: u32, f: u32) -> Result<u32, CapError> {
 fn endpoint_id(t: &Table, h: u32) -> Option<u64> {
     match t.object(h, 0).ok()? {
         Object::Endpoint(e) => Some(e.id),
-        Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) => None,
+        Object::Notification(_) | Object::Memory(_) | Object::Input(_) | Object::InputSource(_) | Object::Power(_) | Object::Spawner(_) | Object::Process(_) | Object::Console(_) => None,
         #[cfg(target_arch = "x86_64")]
         Object::PciDevice(_) => None,
     }

@@ -138,8 +138,8 @@ fn create() -> Result<Service, Error> {
 
 fn launch(module: &'static crate::limine::Module, endpoints: &Endpoints) -> Result<Arc<Process>, Error> {
     let files = crate::fs::settings_grant(FILES_CAP).map_err(Error::Files)?;
-    let serve = Grant { name: CAP, object: Object::Endpoint(endpoints.general.clone()), rights: rights::RECEIVE, under: None };
-    let desktop = Grant { name: DESKTOP_CAP, object: Object::Endpoint(endpoints.desktop.clone()), rights: rights::RECEIVE, under: None };
+    let serve = Grant { name: CAP, object: Object::Endpoint(endpoints.general.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let desktop = Grant { name: DESKTOP_CAP, object: Object::Endpoint(endpoints.desktop.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     crate::programs::start_module(module, "", &[serve, desktop, files]).map_err(Error::Start)
 }
 
@@ -199,7 +199,7 @@ fn grant(desktop: bool) -> Option<Grant<'static>> {
         (CAP, &service.endpoints.general, service.send)
     };
     // SEND only: no GRANT, so the holder cannot pass it on.
-    Some(Grant { name, object: Object::Endpoint(endpoint.clone()), rights: rights::SEND, under: Some((service.holder, send)) })
+    Some(Grant { name, object: Object::Endpoint(endpoint.clone()), rights: rights::SEND, under: Some((service.holder, send)), flags: 0 })
 }
 
 /// `test=tfs`: the two grants name different endpoints and are SEND only
