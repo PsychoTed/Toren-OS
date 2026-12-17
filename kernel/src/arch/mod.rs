@@ -93,13 +93,6 @@ impl Keymap {
     pub fn from_code(code: &str) -> Option<Keymap> {
         Keymap::ALL.iter().copied().find(|k| k.code().eq_ignore_ascii_case(code))
     }
-
-    pub fn name(self) -> crate::i18n::Msg {
-        match self {
-            Keymap::Se => crate::i18n::Msg::KeymapSe,
-            Keymap::Us => crate::i18n::Msg::KeymapUs,
-        }
-    }
 }
 
 /// Status för ett hårdvaruskydd.

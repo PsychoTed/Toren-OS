@@ -597,7 +597,7 @@ impl Console {
     /// Say on the top row, right-aligned, that this is not the live screen
     /// and how to get back.
     fn draw_view_banner(&self) {
-        let text = crate::i18n::t(if self.frozen { crate::i18n::Msg::ConsoleFrozen } else { crate::i18n::Msg::ConsoleScrollback });
+        let text = if self.frozen { " Paused: Pause/Scroll Lock or any key resumes " } else { " History: PgUp/PgDn, any key returns " };
         let len = text.chars().count().min(self.cols);
         for (i, ch) in text.chars().take(len).enumerate() {
             self.draw_at(self.cols - len + i, 0, Cell::new(ch, Color::Yellow));

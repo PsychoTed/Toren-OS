@@ -26,7 +26,6 @@ mod elf;
 mod entropy;
 mod event;
 mod fs;
-mod i18n;
 mod input;
 mod ipc;
 mod json;
@@ -40,7 +39,6 @@ mod programs;
 mod sched;
 mod selftest;
 mod settings;
-mod shell;
 mod sync;
 mod syscall;
 mod sysinfo;
@@ -55,7 +53,6 @@ mod user_shell;
 mod usertest;
 
 use console::{BootStage, Color, boot_stage};
-use i18n::{Msg, t};
 
 pub const OS_NAME: &str = "Toren OS";
 pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -110,8 +107,6 @@ extern "C" fn kmain2() -> ! {
     // which is reclaimed below and then reused (DOS-169).
     let gui_demo = has("gui-demo");
     let gui_desktop = has("gui-desktop");
-    // The shell in user mode (`crate::user_shell`), until it is the default.
-    let shell_user = has("shell=user");
     if has("install") {
         fs::set_install_boot();
     }
@@ -190,18 +185,40 @@ extern "C" fn kmain2() -> ! {
         Ok(()) => crate::println!("Boot: file service started ({})", fs::SERVER),
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
-    if fs::install_boot() {
-        cprint!(Color::Bright, "{}\n", t(Msg::InstallBoot));
-    }
     if gui_desktop {
-        shell::execute("session --desktop gui-control-server");
+        start_session("gui-control-server", &[], true);
     } else if gui_demo {
-        shell::execute("session gui-control-server gui-control-client gui-control-client-alt");
+        start_session("gui-control-server", &["gui-control-client", "gui-control-client-alt"], false);
     }
-    if shell_user {
-        user_shell::run()
+    user_shell::run()
+}
+
+/// The GUI boot entries: start a session as the shell's `session` command
+/// does, before the shell.
+fn start_session(compositor: &str, clients: &[&str], managed: bool) {
+    let Some(comp) = programs::find_any(compositor) else {
+        println!("Unknown program: {compositor}");
+        return;
+    };
+    let mut found = alloc::vec::Vec::new();
+    for &name in clients {
+        match programs::find_any(name) {
+            Some(c) => found.push(c),
+            None => {
+                println!("Unknown program: {name}");
+                return;
+            }
+        }
     }
-    shell::run()
+    match programs::start_session(comp, &found, managed) {
+        Ok((p, cs)) => {
+            println!("Started process {} ({})", p.id, compositor);
+            for q in cs {
+                println!("Started process {} ({})", q.id, q.name());
+            }
+        }
+        Err(e) => println!("Boot: session not started ({e:?})"),
+    }
 }
 
 /// Reads settings from the kernel command line, e.g. `lang=sv keymap=se`.
@@ -212,11 +229,8 @@ fn apply_boot_settings() {
     let Some(resp) = limine::CMDLINE.response() else { return };
     for opt in resp.cmdline().split_whitespace() {
         match opt.split_once('=') {
-            Some(("lang", v)) => {
-                if let Some(l) = i18n::Lang::from_code(v) {
-                    i18n::set_lang(l);
-                }
-            }
+            // Only passed on: the user shell knows the languages.
+            Some(("lang", v)) => user_shell::set_lang(v),
             Some(("keymap", v)) => {
                 if let Some(k) = arch::Keymap::from_code(v) {
                     arch::set_keymap(k);
@@ -255,16 +269,13 @@ fn banner() {
     cprint!(Color::Bright, "  OS {}", OS_VERSION);
     cprint!(Color::Dim, " ({})\n\n", OS_COMMIT);
     let mut buf = [0u8; 48];
-    cprint!(Color::Dim, "{} · {} · {}\n", t(Msg::Tagline), arch::NAME, arch::cpu_model(&mut buf));
+    cprint!(Color::Dim, "Own kernel in Rust · {} · {}\n", arch::NAME, arch::cpu_model(&mut buf));
     let s = mm::stats();
     let audit = arch::paging::audit();
     cprint!(
         Color::Dim,
-        "{} {} MiB · W^X: {}\n",
-        t(Msg::MemFree),
+        "Free RAM: {} MiB · W^X: {}\n",
         s.phys_free / (1024 * 1024),
-        if audit.ok() { t(Msg::Ok) } else { t(Msg::Violated) }
+        if audit.ok() { "ok" } else { "VIOLATED" }
     );
-    cprint!(Color::Yellow, "{}\n", t(Msg::Motd));
-    println!("{}\n", t(Msg::TypeHelp));
 }

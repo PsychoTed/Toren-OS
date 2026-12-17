@@ -221,10 +221,11 @@ successful change or the deadline. At most eight watches wait at once.
 
 ## Shell in user mode
 
-`shell` is the command shell as a user program (boot line `shell=user`, boot entry
-"Toren OS (user-mode shell, preview)"). The kernel gives it `console` (keys and output, ABI
+`shell` is the command shell, a user program in every boot entry (the kernel has no shell of
+its own). The kernel gives it `console` (keys and output, ABI
 0.27), `spawner` (ADR-0030), a transferable `tfs` sender, `power` and the `tfs-client` image,
-and starts it again when it ends. File commands start `tfs-client` with a copy of `tfs`. Its
+and starts it again when it ends; after three quick failures in a row it shows a recovery
+screen that reads single keys (Enter starts the shell again, R restarts, S powers off). File commands start `tfs-client` with a copy of `tfs`. Its
 English and Swedish texts are in `shell/src/text.rs`; the line editor in `shell/src/line.rs` is
 tested on the host. `ps`, `mem`, `cpu`, `irq`, `cap list`, `log`, `security`, `acpi`, `pools` and
 `hwinfo` read binary records through its `system-info` capability (`sys_info`, ABI 0.28) and
@@ -237,8 +238,8 @@ the installer with this boot's code, which the shell never sees). `run --json` s
 `uptime` read kinds `PLATFORM` and `CLOCK` (`shell/src/target/clock.rs`). `selftest`, `stress`
 and `crash` test the kernel itself and run only as boot-line cases (`test=selftest`, ...). In
 script mode (`script=json`) the shell runs `test=json`'s commands without prompt or echo between
-the marker lines tests/check_json.py reads. Plan: step 5 of moving the shell out of the kernel
-(make it the default, remove the kernel shell).
+the marker lines tests/check_json.py reads. The greeting (motto, "Type 'help'", and the install
+hint on an install boot) is the shell's, in the user's language.
 
 ## Demo programs
 

@@ -97,6 +97,7 @@ impl<'a> Json<'a> {
         self
     }
 
+    #[cfg(feature = "selftest")]
     #[inline(never)]
     pub fn null(&mut self) -> &mut Self {
         self.sep();
@@ -121,9 +122,6 @@ impl<'a> Json<'a> {
     }
     pub fn field_bool(&mut self, k: &str, v: bool) -> &mut Self {
         self.key(k).bool(v)
-    }
-    pub fn field_hex(&mut self, k: &str, v: u64) -> &mut Self {
-        self.key(k).hex(v)
     }
 
     /// Sträng med citattecken, enligt RFC 8259: `"` `\` och styrtecken escapas.

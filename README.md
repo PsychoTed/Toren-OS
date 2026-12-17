@@ -176,12 +176,12 @@ kernel/
   build.rs                   selects linker script per architecture
   linker-x86\_64.ld           the kernel resides at 0xffffffff80000000
   linker-aarch64.ld
-  src/main.rs                entry point (kmain) and welcome banner
+  src/main.rs                entry point (kmain) and boot banner
+  src/user_shell.rs          starts the user-mode shell, restarts it, recovery screen
+  src/terminal.rs            the shell's console capability (keys in, text out)
   src/limine.rs              own implementation of the Limine protocol
   src/console.rs             text console on framebuffer + serial mirroring
-  src/shell.rs               the shell and all commands
-  src/i18n.rs                all texts, per language
-  src/fs.rs                  starts the storage driver and the file service, shell file commands
+  src/fs.rs                  starts the storage driver and the file service
   src/panic.rs               kernel panic and CPU exceptions
   src/sync.rs                spinlocks
   src/mm/                    memory: frame (buddy), heap, stack, jit, pool
@@ -234,8 +234,7 @@ Toren OS is an early prototype. Do not use it for real data.
 * Data on disk is **not encrypted** yet (encryption and the recovery key come in 0.6), and there is
 no NVMe or network driver yet. Without a Toren disk the files live in RAM and are lost at restart.
 The programs `run` can start are boot modules or baked into the kernel.
-* Capabilities and IPC exist, but the shell, its translations and the PS/2 input path still run in
-the kernel, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully
+* Capabilities and IPC exist, but the PS/2 input path still runs in the kernel, and the guarantees in [docs/SECURITY\_MODEL.md](docs/SECURITY_MODEL.md) do not fully
 apply yet.
 * No IOMMU use yet: every machine runs in the **Basic** security tier, where DMA-capable drivers are
 trusted (`security` says why).

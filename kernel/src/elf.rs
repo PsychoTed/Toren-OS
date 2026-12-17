@@ -69,25 +69,6 @@ pub enum ElfError {
     Reserved,
 }
 
-impl ElfError {
-    /// Stable code for events and test output.
-    pub fn code(self) -> &'static str {
-        match self {
-            ElfError::Truncated => "truncated",
-            ElfError::BadMagic => "bad_magic",
-            ElfError::WrongKind => "wrong_kind",
-            ElfError::NotExecutable => "not_executable",
-            ElfError::BadHeader => "bad_header",
-            ElfError::BadSegment => "bad_segment",
-            ElfError::Dynamic => "dynamic",
-            ElfError::Tls => "tls",
-            ElfError::WriteExecute => "write_execute",
-            ElfError::Segments => "segments",
-            ElfError::Reserved => "reserved",
-        }
-    }
-}
-
 /// A parsed executable: its segments (borrowing the file) and entry point.
 pub struct Image<'a> {
     pub segments: Vec<Segment<'a>>,

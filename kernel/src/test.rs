@@ -345,8 +345,7 @@ pub fn run() -> ! {
     if case == CASE_PCI_DEVICE {
         let ok = arch::pci::test_device_grant();
         if ok {
-            crate::shell::execute("ps --json");
-            crate::shell::execute("security --json");
+            crate::user_shell::run_lines(&["ps --json", "security --json"]);
         }
         line(format_args!("pci_device {}", if ok { "pass" } else { "fail" }));
         exit(ok);
@@ -424,7 +423,7 @@ pub fn run() -> ! {
             line(format_args!("reboot file service not started: {e:?}"));
         }
         line(format_args!("reboot requested"));
-        crate::shell::execute("reboot");
+        crate::user_shell::run_lines(&["reboot"]);
         line(format_args!("result fail reason=still_running"));
         exit(false);
     }
@@ -973,7 +972,7 @@ fn tfs_disk_case() -> bool {
     line(format_args!("tfs_disk lsblk {}", if listed { "pass" } else { "fail" }));
     // The hardware report goes to the console too; tests/run.sh checks its lines.
     #[cfg(target_arch = "x86_64")]
-    crate::shell::execute("hwinfo");
+    crate::user_shell::run_lines(&["hwinfo"]);
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }
@@ -1010,7 +1009,7 @@ fn poweroff_case() -> bool {
                 return false;
             }
             line(format_args!("poweroff phase=write pass"));
-            crate::shell::execute("shutdown");
+            crate::user_shell::run_lines(&["shutdown"]);
             line(format_args!("result fail reason=still_running"));
             false
         }

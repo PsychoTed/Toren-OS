@@ -211,8 +211,7 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
         Some(Ok(())) => return (OK, len),
         None => {}
     }
-    // Background output must not end up mixed with the shell's prompt.
-    crate::shell::program_output(text);
+    crate::print!("{text}");
     (OK, len)
 }
 

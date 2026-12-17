@@ -236,7 +236,8 @@ fn start_image(
     process::spawn_with(name, Personality::Native, &image.segments, image.entry, None, &init).map_err(StartError::Spawn)
 }
 
-/// Start `target` with `args` and no capabilities (`run`).
+/// Start `target` with `args` and no capabilities.
+#[cfg(feature = "selftest")]
 pub fn start_any(target: Target, args: &str) -> Result<Arc<Process>, StartError> {
     let Target::Module(m) = target;
     start_module(m, args, &[])
@@ -247,6 +248,7 @@ pub fn start_any(target: Target, args: &str) -> Result<Arc<Process>, StartError>
 /// SEND and GRANT, so it can pass capabilities in its calls. The kernel holds
 /// a send capability until both exist, so the server never sees "no
 /// sender" (PEER_DEAD) while the client is still being created.
+#[cfg(feature = "selftest")]
 pub fn start_pair(service: &str, server: Target, client: Target) -> Result<(Arc<Process>, Arc<Process>), StartError> {
     use crate::cap::{Endpoint, Table, rights};
     let (Target::Module(s), Target::Module(c)) = (server, client);

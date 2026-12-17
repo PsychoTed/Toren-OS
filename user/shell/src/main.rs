@@ -7,7 +7,8 @@
 //! restart), `system-info` (read-only system information, ABI 0.28),
 //! `launcher` (boot program images and the starts that stay in the kernel,
 //! ABI 0.29) and `image-tfs-client` (the file client's ELF). Its arguments:
-//! `lang=<code> tfs-client=<bytes> version=<v> commit=<c> arch=<a> cpu=<model>`.
+//! `lang=<code> tfs-client=<bytes> version=<v> commit=<c> arch=<a> cpu=<model>`,
+//! and `install` on an install boot (the greeting then names `install`).
 //!
 //! File commands start `tfs-client` from that image with the command line as
 //! its arguments and a copy of `tfs`, exactly as the kernel shell does; the
@@ -474,6 +475,15 @@ mod target {
             exit: false,
             script: arg(args, "script") == Some("json"),
         };
+        // The greeting under the kernel's boot banner, in the user's language.
+        if !shell.script {
+            let (motd, help) = (shell.t(Msg::Motd), shell.t(Msg::TypeHelp));
+            out!(shell, "{YELLOW}{motd}{NORMAL}\n{help}\n\n");
+            if args.split_whitespace().any(|a| a == "install") {
+                let hint = shell.t(Msg::InstallBoot);
+                out!(shell, "{BRIGHT}{hint}{NORMAL}\n");
+            }
+        }
         while !shell.exit {
             if shell.script {
                 let line = shell.script_line();

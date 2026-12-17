@@ -248,8 +248,8 @@ An event: `kind` u8, 0 u8, `code` u16, `value` i32, `time_ms` u64 (since boot), 
 | 4 overflow | 0 | events lost |
 
 A program waits with `notify_wait` on its bound notification, then calls `input_read` until it returns
-0. Known limit: the kernel shell moves bytes from the devices to the queue, so input waits while a
-shell command blocks (for example `run --json` waiting for its program).
+0. The kernel's shell supervisor (`user_shell::pump`) moves bytes from the devices to the queue;
+it keeps running while a shell command blocks.
 
 **Single-use capabilities** (ABI 0.12). `ipc_call` and `ipc_recv` check the handle, object kind,
 and endpoint rights and retire an `ONCE` handle atomically at admission. Errors before admission
@@ -410,7 +410,7 @@ the keyboard layout, or an editing key above U+10FFFF: `0x110001` Enter, `0x1100
 Backspace, `0x110003` Tab, `0x110004` Ctrl+C, `0x110005` Ctrl+L, `0x110006` Up, `0x110007`
 Down, `0x110008` Left, `0x110009` Right. Page Up/Down, Scroll Lock and Pause never arrive:
 the console's scrollback consumes them. Only the kernel creates `console` capabilities, for
-the shell in user mode (`shell=user`); while a program owns the screen, keyboard keys go to
+the shell (`kernel/src/user_shell.rs`); while a program owns the screen, keyboard keys go to
 that program's `input` queue instead, and the serial console's keys always come here.
 
 ### System information (ABI 0.28)

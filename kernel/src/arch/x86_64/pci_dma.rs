@@ -3,7 +3,6 @@
 //! invalidation before entering the allocator.
 
 
-use crate::i18n::Msg;
 use crate::mm::frame::{self, PhysicalBlock};
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
@@ -18,24 +17,6 @@ pub(crate) enum RetentionReason {
     Drain,
     Quiescence,
     Reset,
-}
-
-impl RetentionReason {
-    pub(crate) fn message(self) -> Msg {
-        match self {
-            Self::Drain => Msg::DmaOrphanDrain,
-            Self::Quiescence => Msg::DmaOrphanQuiescence,
-            Self::Reset => Msg::DmaOrphanReset,
-        }
-    }
-
-    pub(crate) fn code(self) -> &'static str {
-        match self {
-            Self::Drain => "PCIe transaction drain failed",
-            Self::Quiescence => "device quiescence not verified",
-            Self::Reset => "DMA reset and invalidation not verified",
-        }
-    }
 }
 
 enum Owner {
