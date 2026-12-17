@@ -448,7 +448,15 @@ mod target {
                                         pointer_changed = true;
                                     }
                                     let new = managed.layout.focus();
-                                    selected = new.unwrap_or(usize::MAX);
+                                    // Keys typed after a keyboard launch belong to the
+                                    // launched terminal, even before its first frame takes
+                                    // focus (GUI-081). It opted in to keys before drawing.
+                                    selected = super::launcher::key_target(
+                                        new,
+                                        managed.focus_next_launch,
+                                        slots.first().is_some_and(Option::is_some),
+                                    )
+                                    .unwrap_or(usize::MAX);
                                     if cycle && old != new {
                                         for slot in [old, new].into_iter().flatten() {
                                             if let Some(connection) = &mut slots[slot] {

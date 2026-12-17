@@ -841,14 +841,30 @@ def check_settings(monitor, scenario):
     # Wait for the first frame of the keyboard-launched terminal.
     blank = bytes.fromhex("10141c") * (8 * 16 * 2)
     await_sample(lambda: sample(0, 1, 2) != blank)
-    type_keys(expected)
     blank = bytes.fromhex("10141c") * (8 * 16)
+    # As in check_terminal (GUI-079): the echo is complete only once the
+    # cursor has moved past every typed glyph. Before that the last sampled
+    # cell can hold the cursor instead of the last letter (GUI-081).
+    # The window shows a black placeholder until the terminal's first frame,
+    # so the cursor cell is the one that mixes background and cursor pixels.
+    background = bytes.fromhex("10141c")
+
+    def cursor():
+        cell = sample(2, 1, 1)
+        pixels = {cell[i:i + 3] for i in range(0, len(cell), 3)}
+        return background in pixels and len(pixels) > 1 and cell
+
+    cursor_cell = await_sample(cursor)
+    type_keys(expected)
 
     def reference_pixels():
-        pixels = sample(2, 1, len(expected))
-        stride = 24 * len(expected)
-        last_cell = b"".join(pixels[end - 24:end] for end in range(stride, len(pixels) + 1, stride))
-        return pixels if last_cell != blank else None
+        count = len(expected)
+        line = sample(2, 1, count + 1)
+        stride = 24 * (count + 1)
+        rows = range(0, len(line), stride)
+        if b"".join(line[row + count * 24:row + stride] for row in rows) != cursor_cell:
+            return None
+        return b"".join(line[row:row + count * 24] for row in rows)
 
     reference = await_sample(reference_pixels)
     type_keys(["backspace"] * len(expected))
