@@ -442,11 +442,11 @@ raised to land volumes, but the extra flash wear should be removed if possible. 
 volume root pointers directly in the superblock's reserved area (it is written every commit
 anyway; room for about 29 pointers), and fewer, larger transactions. Decide before the format is
 frozen.
-* **TFS-017 (open, from John's external audit 2026-12-11): bounded reads.** `Fs::read` allocates
-the whole requested range and looks up every chunk, holes included, so a large read of a sparse
-file costs much memory and many lookups. Before TFS is wired into the system, reads should fill a
-buffer the caller provides (the system controls the memory budget) and skip holes by range
-instead of one lookup per chunk.
+* **TFS-017 (fixed): bounded reads.** `Fs::read_into` fills a buffer the caller provides and
+returns the count; `Fs::read` is a wrapper that allocates only up to the end of the file. Stored
+chunks are found by a range query, one lookup per stored chunk, so holes cost no lookups. Memory
+per call is the caller's buffer plus one stored chunk. tfs-server still uses `Fs::read`; moving
+it to `read_into` is a follow-up.
 * A crash after the key area is flushed and before the new superblock is published can
   leave an unused volume key generation in the table. Reclaiming that entry is a follow-up.
 * **TFS-020 (open, low priority): temporary HKDF/HMAC buffers.** SHA-384 clears the

@@ -23,6 +23,7 @@ mod console;
 mod cpu;
 mod display;
 mod elf;
+mod entropy;
 mod event;
 mod fs;
 mod i18n;
@@ -121,6 +122,10 @@ extern "C" fn kmain2() -> ! {
     boot_stage(BootStage::Timer);
     arch::init_late(&acpi, trace, skip_ps2);
     mark("timer and platform done");
+    let entropy = entropy::init();
+    if trace {
+        crate::println!("Boot: entropy seeded {entropy:?}");
+    }
     mark("scheduler begin");
     boot_stage(BootStage::Scheduler);
     sched::init(KERNEL_STACK_PAGES);

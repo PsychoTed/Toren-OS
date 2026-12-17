@@ -119,12 +119,12 @@ Addresses are strings in hex, since JSON numbers above 2^53 lose precision in ma
 
 ## Syscalls in ABI v0 (v0.4, v0.5)
 
-Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). Invalid pointers and arguments always return an error code,
+Status: 0–8 exist since 0.4 step 3 (ABI 0.1), 9 since 0.4 step 4 (ABI 0.2), 10–14 since 0.5 step 1 (ABI 0.3), 15–17 since 0.5 step 2 (ABI 0.4), 18–20 since 0.5 step 3 (ABI 0.5). ABI 0.6 (0.5, program loader) adds the startup block, no new syscalls. 21–22 since ABI 0.7 (memory objects); ABI 0.8 adds revocation of mappings (arguments 4 and 5 of 22); 23 since ABI 0.9 (the screen); 24–25 since ABI 0.10 (input); 26 since ABI 0.11 (endpoint binding). ABI 0.12 defines single-use capability admission. 27 since ABI 0.13 (PCI configuration reads), 28 since ABI 0.14 (PCI MMIO). ABI 0.15 distinguishes PCI MMIO probe contention. ABI 0.16 adds assignment-scoped direct DMA allocation (29). ABI 0.17 adds explicit xHCI bus mastering (30). ABI 0.18 adds xHCI MSI binding (31). ABI 0.19 adds keyboard key injection from an `input-source` capability (32); ABI 0.20 adds pointer injection (33) and the wheel axis. ABI 0.21 adds the read-only wall clock (34). ABI 0.22 lets `pci_irq_bind` (31) bind one MSI-X vector on functions without MSI (virtio-blk, DOS-168). ABI 0.23 adds the optional session-launcher startup service without new syscalls. ABI 0.24 adds power-off and restart from a `power` capability (35). ABI 0.25 adds the kernel random generator (36, TFS-026). Invalid pointers and arguments always return an error code,
 never a fault in the kernel.
 
 | No. | Name | Arguments → value |
 |---|---|---|
-| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.24 |
+| 0 | `abi_version` | → `(major << 32) \| minor`, currently 0.25 |
 | 1 | `exit` | `code` (32 bits). Terminates the process and all its threads. Never returns |
 | 2 | `yield` | Yield the CPU |
 | 3 | `debug_write` | `ptr`, `len` (at most 4096, UTF-8) → byte count. `NO_MEMORY` if the kernel cannot allocate the buffer. Temporary: removed when the console becomes a service |
@@ -306,6 +306,7 @@ grants neither an ECAM mapping nor a configuration write operation.
 | 33 | `pointer_push` (ABI 0.20) | `handle`, `dx`, `dy`, `wheel`, `buttons`, 0 → 0. Requires SEND on an `input-source` capability. `dx`/`dy` (x right, y down) and `wheel` (positive = up, away from the user) are sign-extended i32 values; `buttons` bits 0–2 say which of left, right and middle changed and bits 8–10 give their new state (1 = down); other bits 0 (`INVALID_ARGUMENT` otherwise). The events go to the `input` queue of the program that owns the screen as `move` (axis 0 x, 1 y, 2 wheel) and `button` events, merged with PS/2 mouse input; with no screen owner they are dropped. |
 | 34 | `wall_clock_get` (ABI 0.21) | → whole seconds since midnight in the RTC (0–86399). On x86-64 reads a coherent CMOS snapshot. The firmware or another OS may set the RTC to UTC or local time. The kernel returns the stored time without interpreting or converting its time zone. Returns `WOULD_BLOCK` when a valid snapshot is unavailable and `NOT_SUPPORTED` on other platforms. Use `clock_get` for monotonic deadlines. |
 | 35 | `power` (ABI 0.24) | `handle`, `action` (1 power off, 2 restart), 0, 0, 0, 0 → 0. Requires SEND on a `power` capability (kind 7), which the kernel gives only to the desktop compositor it starts (`session --desktop`, name `power`), without GRANT and not transferable; no syscall creates one. A kernel thread then stops the file service (the last answered write is on the disk), stops every user-space driver's device, and powers off through ACPI S5 or restarts (kernel/src/power.rs). The call returns at once; the caller runs until the end. A second request while one runs changes nothing. `INVALID_ARGUMENT` for another action or nonzero arguments 3–6. |
+| 36 | `random_fill` (ABI 0.25) | `buf`, `len` (1 to 256), 0, 0, 0, 0 → 1 if a hardware seed source seeded the generator, 0 if only timing jitter did. Fills `buf` with `len` random bytes from the kernel's generator (kernel/src/entropy.rs): BLAKE2s-256 over RDSEED (else RDRAND) output and cycle-counter jitter, then a fast-key-erasure ChaCha20 generator, reseeded with a fresh hardware value and the cycle counter on every call. No capability needed. A value of 0 means the output must not become key material (old CPUs without RDRAND, aarch64 for now). `INVALID_ARGUMENT` for another length, a bad buffer or nonzero arguments 3–6. |
 
 The binding lasts until assignment retirement. The kernel masks INTx before enabling MSI
 and leaves it masked at retirement. Physical APIC destinations 0–254 are supported.
@@ -502,7 +503,8 @@ requirement 9).
 ## Open questions
 
 - Should programs call the kernel directly or always via a small library (`libtoren`)? Proposal:
-  the ABI is the contract, the library is convenience.
+  the ABI is the contract, the library is convenience. *Proposed answer in
+  [ADR-0029](adr/0029-app-facing-rust-api.md): apps always go through the library; see [API.md](API.md).*
 - The field keys registry currently resides in `event.rs`. When translation moves to user mode
   (0.5), a file is needed that both kernel and translation read.
 - How is the ABI version shown for the Linux layer, which has its own ABI (see COMPATIBILITY.md)? The personality

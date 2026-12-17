@@ -139,7 +139,7 @@ keeps no per-client state. Integers are little-endian.
 A request that carries capabilities is malformed. Each changing request is one TFS transaction:
 committed on success; on any error the server drops the change in memory, and mounts the device
 again at the last commit if that fails too. The directory-hash salt and pool UUIDs come from
-RDRAND (where the CPU has it) mixed with the clock, not yet from a kernel key source (TFS-026, #284).
+the kernel's random generator (`random_fill`, syscall 36, TFS-026).
 
 ```sh
 cargo test --locked --manifest-path user/Cargo.toml -p tfs-server

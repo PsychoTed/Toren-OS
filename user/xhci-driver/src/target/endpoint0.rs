@@ -964,9 +964,6 @@ impl Endpoint0 {
         );
         dma_write(self.offset + offset + 8, u32::from(receiver.packet));
         receiver.pending = self.dma + offset;
-        if receiver.stopped_pending == Some(receiver.pending) {
-            receiver.stopped_pending = None;
-        }
         receiver.cursor.advance(TRANSFER_SLOTS);
         fence(Ordering::Release);
         dma_write(
@@ -1233,10 +1230,33 @@ impl ActiveSlot {
             self.complete_recovery_control(event)?;
             return Ok(false);
         }
-        if let Some(receiver) = self.receivers.iter_mut().flatten().find(|receiver| {
-            receiver.dci == event.endpoint
-                && stopped_transfer(receiver.stopped_pending, event.pointer, event.code)
-        }) {
+        let dma = self.endpoint.dma;
+        if let Some(receiver) = self
+            .receivers
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, entry)| {
+                let receiver = entry.as_mut()?;
+                let ring = dma + INTERRUPT_RING + index as u64 * RING_BYTES;
+                (receiver.dci == event.endpoint
+                    && stopped_transfer(
+                        receiver.stopped_pending,
+                        ring..ring + RING_BYTES,
+                        event.pointer,
+                        event.code,
+                    ))
+                .then_some(receiver)
+            })
+        {
+            if receiver.stopped_pending != Some(event.pointer) {
+                report(format_args!(
+                    "xhci-driver: DCI={} stop event code {} at {:#x}, armed {:#x}\n",
+                    receiver.dci,
+                    event.code,
+                    event.pointer,
+                    receiver.stopped_pending.unwrap_or(0)
+                ));
+            }
             receiver.stopped_pending = None;
             return Ok(false);
         }
@@ -1567,6 +1587,9 @@ impl ActiveSlot {
                 repair.end = None;
             }
             CommandProgress::Rearm => {
+                // The Stop's transfer event, if any, precedes its command completion, so a
+                // Stop that drew none (DOS-158) must not leave a stale expectation behind.
+                receiver.stopped_pending = None;
                 receiver.repair = None;
                 self.repair_index = None;
                 self.endpoint.arm_report(io, index, receiver);

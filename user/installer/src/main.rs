@@ -109,7 +109,10 @@ mod target {
     use alloc::vec;
     use core::fmt::Write;
     use libtoren::wire::MAX_MESSAGE;
-    use libtoren::{Endpoint, Handle, clock_get, debug_write, exit, startup::Startup};
+    use libtoren::{
+        Endpoint, Handle, RandomQuality, clock_get, debug_write, exit, random_fill,
+        startup::Startup,
+    };
     use tfs::dev::BlockDevice;
 
     libtoren::entry!(run);
@@ -486,7 +489,7 @@ mod target {
         say!("installer: 3/5 formatting the Toren partition (TFS)\n");
         let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
         let now = clock_get().unwrap_or(0);
-        let created = Service::create(tfs, seed(), now).map_err(|_| "formatting TFS failed")?;
+        let created = Service::create(tfs, seed()?, now).map_err(|_| "formatting TFS failed")?;
         drop(created);
         let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
         Service::mount(tfs, now).map_err(|_| "the new TFS pool does not mount")?;
@@ -504,33 +507,19 @@ mod target {
         Ok(())
     }
 
-    /// The pool and volume UUIDs and the directory-hash salt (as `tfs-server` makes them).
-    /// RDRAND where the CPU has it, mixed with the clock; TODO(TFS-026), #284.
-    fn seed() -> [u8; 32] {
-        // SAFETY: RDTSC exists on every x86_64 CPU.
-        let mut x = clock_get().unwrap_or(0) ^ unsafe { core::arch::x86_64::_rdtsc() };
+    /// The pool and volume UUIDs and the directory-hash salt (as `tfs-server` makes them), from
+    /// the kernel's random generator (ABI 0.25, TFS-026). Jitter-only seeding is accepted with a
+    /// warning: none of these values is key material.
+    fn seed() -> Result<[u8; 32], &'static str> {
         let mut out = [0; 32];
-        for chunk in out.chunks_mut(8) {
-            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = x;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            chunk.copy_from_slice(&(z ^ (z >> 31) ^ rdrand()).to_le_bytes());
-        }
-        out
-    }
-
-    fn rdrand() -> u64 {
-        if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
-            return 0;
-        }
-        let mut value = 0;
-        for _ in 0..10 {
-            // SAFETY: the CPU has RDRAND (checked above).
-            if unsafe { core::arch::x86_64::_rdrand64_step(&mut value) } == 1 {
-                return value;
+        match random_fill(&mut out).map_err(|_| "the kernel gave no random bytes")? {
+            RandomQuality::Hardware => {}
+            RandomQuality::JitterOnly => {
+                let _ = debug_write(
+                    "installer: WARNING no hardware random source: pool IDs and salt from timing jitter only\n",
+                );
             }
         }
-        0
+        Ok(out)
     }
 }

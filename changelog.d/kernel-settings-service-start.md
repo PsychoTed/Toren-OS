@@ -7,5 +7,5 @@
 - A crashed settings server is started again on the same endpoint, at most three times per boot, so
   clients keep their capability. Power-off and restart stop the settings service before the file
   service, so a save in progress completes.
-- Release kernel 540 → 544 KiB (soft limit 512, hard 640): the settings start, restart and stop
+- Release kernel +4 KiB (548 → 552 KiB on main with TFS-026; soft limit 512, hard 640): the settings start, restart and stop
   code, the file service's second endpoint and its test steps. No size-for-safety trade-off was made.

@@ -154,6 +154,23 @@ impl Placement {
         }
     }
 
+    pub fn focus_window(&mut self, slot: usize) {
+        if let Some(window) = &mut self.windows[slot] {
+            window.minimized = false;
+            self.raise(slot);
+        }
+    }
+
+    pub fn switch_window(&mut self) {
+        let start = self.focus.map_or(0, |slot| slot + 1);
+        if let Some(slot) = (start..start + SLOTS)
+            .map(|slot| slot % SLOTS)
+            .find(|&slot| self.windows[slot].is_some())
+        {
+            self.focus_window(slot);
+        }
+    }
+
     pub fn focus(&self) -> Option<usize> {
         self.focus
     }
@@ -404,6 +421,22 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_cycles_open_windows_and_restores_minimized_windows() {
+        let mut desktop = Placement::new(800, 600, 3).unwrap();
+        desktop.open(0);
+        desktop.open(2);
+        desktop.windows[2].as_mut().unwrap().minimized = true;
+        desktop.switch_window();
+        assert_eq!(desktop.focus(), Some(0));
+        desktop.switch_window();
+        assert_eq!(desktop.focus(), Some(2));
+        assert!(desktop.origin(2).is_some());
+        assert_eq!(desktop.order().last(), Some(&2));
+        desktop.switch_window();
+        assert_eq!(desktop.focus(), Some(0));
+    }
 
     #[test]
     fn outward_resize_stops_before_screen_edge_and_panel() {
