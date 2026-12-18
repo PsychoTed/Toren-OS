@@ -553,10 +553,11 @@ their existing startup and reconnect contract.
 
 Call the endpoint with exactly one little-endian `u32` app index, no
 capabilities, and a zero-byte reply buffer. Index 0 is the terminal
-(`tfs-client`). On success the reply has no bytes and one non-transferable
+(module `terminal`). On success the reply has no bytes and one non-transferable
 RECEIVE capability for a fresh GUI endpoint. The terminal receives the SEND and
-GRANT side as `gui`, the normal file-service grant when available, and the
-session keyboard layout. The app list, executable, arguments and grants are
+GRANT side as `gui`, the `console-host` of a new shell on its own
+pseudo-console, its settings grant when available, and the session keyboard
+layout. It gets no file-service grant: its shell has one, as the screen's has. The app list, executable, arguments and grants are
 owned by the supervisor. The caller cannot supply a path, arguments,
 environment or grants.
 

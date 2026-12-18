@@ -45,7 +45,7 @@ the client can overwrite and resubmit it.
 Select **Toren OS (GUI)** in Limine to start on an empty desktop. Open the
 terminal from the app launcher.
 To try movable windows, start a managed session with
-`session --desktop gui-control-server tfs-client`. Click a window to focus
+`session --desktop gui-control-server terminal`. Click a window to focus
 it, drag its title bar to move it, and use the title bar's minus or close
 button. Click a panel entry to restore and focus that window.
 

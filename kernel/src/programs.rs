@@ -438,17 +438,6 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
     if clients.is_empty() || clients.len() > SESSION_MAX_CLIENTS {
         return Err(StartError::TooLong);
     }
-    let file_service = if clients.iter().any(|client| client.name() == crate::fs::CLIENT) {
-        match crate::fs::client_grant() {
-            Ok(grant) => Some(grant),
-            Err(error) => {
-                crate::println!("Session file service unavailable: {:?}", error);
-                None
-            }
-        }
-    } else {
-        None
-    };
     // The compositor and the terminal read their settings from the settings
     // service, when the ISO has it (ADR-0028).
     let settings = crate::settings::client_grant();
@@ -482,19 +471,12 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         let Target::Module(m) = *client;
         let gui_grant = Grant { name: SESSION_GUI_CAP, object: Object::Endpoint(gui), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
         let reconnect_grant = Grant { name: SESSION_RECONNECT_CAP, object: Object::Endpoint(reconnect), rights: rights::SEND, under: None, flags: 0 };
-        let terminal = client.name() == crate::fs::CLIENT;
-        let args = if terminal { crate::arch::keymap().code() } else { "" };
-        let (files, own) = if terminal { (file_service.clone(), settings.clone()) } else { (None, None) };
-        // The terminal window runs the same shell as the screen, when the
-        // ISO has it (ABI 0.33); else the file client's own window.
-        let window = if terminal { session_launcher::terminal_module() } else { None };
-        let result = match window {
-            Some(w) => session_launcher::start_terminal(w, args, &[gui_grant, reconnect_grant]),
-            None => match (files, own) {
-            (Some(f), Some(o)) => start_module(m, args, &[gui_grant, reconnect_grant, f, o]),
-            (Some(g), None) | (None, Some(g)) => start_module(m, args, &[gui_grant, reconnect_grant, g]),
-            (None, None) => start_module(m, args, &[gui_grant, reconnect_grant]),
-            },
+        // The terminal window runs the same shell as the screen, on its own
+        // pseudo-console; it gets its settings in `start_terminal`.
+        let result = if client.name() == session_launcher::TERMINAL {
+            session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant])
+        } else {
+            start_module(m, "", &[gui_grant, reconnect_grant])
         };
         match result {
             Ok(p) => {

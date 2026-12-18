@@ -7,7 +7,3 @@ publish = false
 
 [target.'cfg(target_os = "none")'.dependencies]
 libtoren = { path = "../libtoren" }
-toren-gui-proto = { path = "../../gui/proto", features = ["toolkit"] }
-toren-gui = { path = "../../gui", default-features = false }
-noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
-toren-settings = { path = "../toren-settings" }
