@@ -56,6 +56,7 @@ mod target {
     mod clock;
     mod info;
     mod launch;
+    mod settings;
 
     libtoren::entry!(run);
 
@@ -293,6 +294,18 @@ mod target {
             run: Shell::locale,
         },
         Command {
+            names: &["theme"],
+            usage: Usage::Lit("[list | set <name> | reset]"),
+            help: Msg::HelpTheme,
+            run: Shell::theme,
+        },
+        Command {
+            names: &["settings"],
+            usage: Usage::Lit("[list] | get <key> | set <key> <value> | reset <key>"),
+            help: Msg::HelpSettings,
+            run: Shell::settings_cmd,
+        },
+        Command {
             names: &["reboot"],
             usage: Usage::None,
             help: Msg::HelpReboot,
@@ -409,6 +422,7 @@ mod target {
         power: Option<Handle>,
         system_info: Option<Handle>,
         launcher: Option<Handle>,
+        settings: Option<Handle>,
         info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
         version: Text,
@@ -466,6 +480,7 @@ mod target {
             power: startup.capability("power"),
             system_info: startup.capability("system-info"),
             launcher: startup.capability("launcher"),
+            settings: startup.capability("settings"),
             info_buf: info::buffer(),
             tfs_client,
             version: Text::new(arg(args, "version").unwrap_or("?")),
@@ -777,6 +792,7 @@ mod target {
         fn lang(&mut self, args: &str) {
             if let Some(l) = Lang::from_code(args) {
                 self.lang = l;
+                self.save_language(l.code());
             } else if !args.is_empty() {
                 out!(
                     self,
