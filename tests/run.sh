@@ -928,13 +928,19 @@ run_case() {
     local f
     # Only this case's logs: `$name-*` would also match other cases
     # (tfs-disk, tfs-disk-ahci). Disk images are made afresh by the case.
+    # Sockets (monitor, QMP) are not logs: removed, not kept.
     for f in "$OUT/$name".* "$OUT/$name"-boot1.*; do
-        [[ -e "$f" && "$f" != "$keep" ]] && mv "$f" "$keep/"
+        if [[ -S "$f" ]]; then
+            rm -f "$f"
+        elif [[ -e "$f" && "$f" != "$keep" ]]; then
+            mv "$f" "$keep/"
+        fi
     done
     run_case_once "$@"
+    # The verdict stays the retry's own; the note says it was a retry.
     local n verdict secs
     IFS='|' read -r n verdict secs < "$OUT/$name.result"
-    echo "$n|$verdict [retried: QEMU crashed, code $rc/$first_boot]|$secs" > "$OUT/$name.result"
+    echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
 export -f run_case_once run_case
@@ -949,8 +955,11 @@ fail=0
 echo
 echo "Test cases:"
 while read -r name _; do
-    IFS='|' read -r n verdict secs < "$OUT/$name.result"
-    printf '  %-24s %-28s %3s s\n' "$n" "$verdict" "$secs"
+    IFS='|' read -r n verdict secs note < "$OUT/$name.result"
+    printf '  %-24s %-28s %3s s%s\n' "$n" "$verdict" "$secs" "${note:+  [$note]}"
+    if [[ -n "$note" && -n "${GITHUB_ACTIONS:-}" ]]; then
+        echo "::warning::$n: $note (first attempt in build/test/$n.crash1/)"
+    fi
     if [ "$verdict" != OK ]; then
         fail=1
         # Every failed check (`fail` or `FAIL`, as `user_shell` writes it),

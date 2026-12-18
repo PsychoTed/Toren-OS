@@ -16,6 +16,6 @@
   (`ramblock_ptr` assertion in `parked-bios-smp20`, SIGSEGV in `xhci-driver` before the guest
   did any DMA), the same class as upstream QEMU issue 2220, closed without a fix. Only QEMU exit
   codes 134 (SIGABRT) and 139 (SIGSEGV), in a case's own boot or its first one, start the single
-  retry; the guest's checks are unchanged, a second crash fails, and the verdict says
-  `[retried: QEMU crashed, code N]`. The first attempt's logs stay in
+  retry; the guest's checks are unchanged, a second crash fails, and the summary line adds
+  `[retried: QEMU crashed, code N]` (a warning in CI). The first attempt's logs stay in
   `build/test/<case>.crash1/`, which CI now uploads with the other logs.
