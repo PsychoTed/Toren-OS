@@ -198,7 +198,9 @@ cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
 
 `nvme-driver` drives the first active namespace of an NVMe controller: admin queue, one I/O
 queue pair, MSI-X (or MSI) with polling as fallback, a PRP list for 64 KiB transfers. It is
-read-only in `serve` mode (no Write or Flush is ever sent); nothing starts it at boot yet. The
+read-only in `serve` mode (no Write or Flush is ever sent). Without a virtio-blk disk or an AHCI
+disk the kernel starts it at boot (never in the install boot), so `fsread` can read foreign
+file systems on an NVMe disk. The
 QEMU test case `nvme-driver` runs its self-test modes, which write only to a namespace whose
 first block carries the test marker.
 

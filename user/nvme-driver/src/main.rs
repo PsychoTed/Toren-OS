@@ -519,6 +519,10 @@ mod target {
             }) {
             Ok(Mode::Selftest | Mode::Serve) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
+            Err(NO_NAMESPACE) => {
+                report(format_args!("nvme: result: no active namespace\n"));
+                NO_DISK_EXIT
+            }
             Err(error) => {
                 report(format_args!("nvme: result: FAIL {error}\n"));
                 1
@@ -528,6 +532,10 @@ mod target {
 
     /// `selftest-abort` exits with this code while the I/O queues are live.
     const ABORT_EXIT: u32 = 3;
+    /// No active namespace: the kernel then tries the next controller (as
+    /// `ahci-driver` without an ATA disk).
+    const NO_DISK_EXIT: u32 = 4;
+    const NO_NAMESPACE: &str = "no active namespace";
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Mode {
@@ -671,7 +679,7 @@ mod target {
         disk.identify(l::CNS_CONTROLLER, 0)?;
         disk.controller = with_data_page(|page| l::parse_controller(page, cap.min_page_shift));
         disk.identify(l::CNS_ACTIVE_NAMESPACES, 0)?;
-        let namespace_id = with_data_page(l::first_namespace).ok_or("no active namespace")?;
+        let namespace_id = with_data_page(l::first_namespace).ok_or(NO_NAMESPACE)?;
         disk.identify(l::CNS_NAMESPACE, namespace_id)?;
         disk.namespace = with_data_page(l::parse_namespace)?;
         disk.namespace_id = namespace_id;
