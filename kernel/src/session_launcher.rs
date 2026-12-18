@@ -178,8 +178,8 @@ fn launch(
     let app = admission.request(&request.data, arch::monotonic_ns())?;
     // The terminal window, when the ISO has it, runs the same shell as the
     // screen (ABI 0.33); else the file client's own window.
-    let (app, module) = match (app == fs::CLIENT).then(|| super::find_any(TERMINAL)).flatten() {
-        Some(super::Target::Module(m)) => (TERMINAL, m),
+    let (app, module) = match (app == fs::CLIENT).then(terminal_module).flatten() {
+        Some(m) => (TERMINAL, m),
         None => match super::find_any(app) {
             Some(super::Target::Module(m)) => (app, m),
             None => return Err(syscall::NOT_SUPPORTED),
@@ -195,7 +195,7 @@ fn launch(
     };
     let args = arch::keymap().code();
     let started = if app == TERMINAL {
-        start_terminal(module, args, gui)
+        start_terminal(module, args, &[gui])
     } else {
         match (fs::client_grant(), crate::settings::client_grant()) {
         (Ok(tfs), Some(settings)) => start_module(module, args, &[gui, tfs, settings]),
@@ -221,7 +221,7 @@ fn launch(
 /// window gets `console-host` (not transferable), the shell the same
 /// capabilities as the screen's shell (`user_shell::start_on_pty`). If
 /// the window cannot start, dropping the host kills the shell.
-fn start_terminal(module: &'static Module, args: &str, gui: Grant) -> Result<Arc<Process>, StartError> {
+pub(super) fn start_terminal(module: &'static Module, args: &str, gui: &[Grant]) -> Result<Arc<Process>, StartError> {
     let (host, _shell) = crate::user_shell::start_on_pty().map_err(|e| match e {
         crate::user_shell::Error::Start(e) => e,
         crate::user_shell::Error::NotInstalled => StartError::Spawn(SpawnError::NotSupported),
@@ -234,9 +234,19 @@ fn start_terminal(module: &'static Module, args: &str, gui: Grant) -> Result<Arc
         under: None,
         flags: 0,
     };
-    match crate::settings::client_grant() {
-        Some(settings) => start_module(module, args, &[gui, host, settings]),
-        None => start_module(module, args, &[gui, host]),
+    let mut grants = alloc::vec::Vec::new();
+    grants.try_reserve_exact(gui.len() + 2).map_err(|_| StartError::NoMemory)?;
+    grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
+    grants.push(host);
+    grants.extend(crate::settings::client_grant());
+    start_module(module, args, &grants)
+}
+
+/// The terminal window module, when the ISO has it.
+pub(super) fn terminal_module() -> Option<&'static Module> {
+    match super::find_any(TERMINAL) {
+        Some(super::Target::Module(m)) => Some(m),
+        None => None,
     }
 }
 
@@ -432,26 +442,41 @@ pub(crate) fn test() -> bool {
         // The real terminal is blocked on its first GUI call. It may have
         // allocated pixel memory. Its only endpoints must be the new GUI
         // connection and the normal file-service grant.
-        let isolated = app.name() == fs::CLIENT
+        // With the terminal module, the window holds its shell's
+        // `console-host` instead of the file service (and its settings).
+        let window = terminal_module().is_some();
+        let settings = crate::settings::client_grant().map(|g| g.object.id());
+        let has = |kind: Kind, object: Option<u64>| {
+            listed
+                .iter()
+                .filter_map(|entry| entry.cap)
+                .any(|cap| cap.kind == kind && object.is_none_or(|o| cap.object == o))
+        };
+        let isolated = app.name() == if window { TERMINAL } else { fs::CLIENT }
             && gui_info.rights == rights::RECEIVE
             && gui_info.flags == 0
             && listed.iter().filter_map(|entry| entry.cap).all(|cap| {
                 (cap.kind == Kind::Endpoint
                     && cap.object == gui_object
                     && cap.rights == rights::SEND | rights::GRANT)
-                    || (cap.kind == Kind::Endpoint
+                    || (!window
+                        && cap.kind == Kind::Endpoint
                         && cap.object == tfs
                         && cap.rights == rights::SEND)
+                    || (window
+                        && cap.kind == Kind::ConsoleHost
+                        && cap.rights == rights::READ | rights::WRITE
+                        && cap.flags & flags::TRANSFERABLE == 0)
+                    || (window
+                        && cap.kind == Kind::Endpoint
+                        && Some(cap.object) == settings
+                        && cap.rights == rights::SEND)
                     || (cap.kind == Kind::Memory && cap.origin == app.id)
+                    // Its own wake-up for the shell's output.
+                    || (window && cap.kind == Kind::Notification && cap.origin == app.id)
             })
-            && listed
-                .iter()
-                .filter_map(|entry| entry.cap)
-                .any(|cap| cap.kind == Kind::Endpoint && cap.object == gui_object)
-            && listed
-                .iter()
-                .filter_map(|entry| entry.cap)
-                .any(|cap| cap.kind == Kind::Endpoint && cap.object == tfs);
+            && has(Kind::Endpoint, Some(gui_object))
+            && if window { has(Kind::ConsoleHost, None) } else { has(Kind::Endpoint, Some(tfs)) };
         caller.close(gui).ok()?;
         let reaped = app.wait(5_000).is_some();
         Some(rate_limit && restricted && dead && isolated && reaped)

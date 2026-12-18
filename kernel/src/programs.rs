@@ -485,10 +485,16 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         let terminal = client.name() == crate::fs::CLIENT;
         let args = if terminal { crate::arch::keymap().code() } else { "" };
         let (files, own) = if terminal { (file_service.clone(), settings.clone()) } else { (None, None) };
-        let result = match (files, own) {
+        // The terminal window runs the same shell as the screen, when the
+        // ISO has it (ABI 0.33); else the file client's own window.
+        let window = if terminal { session_launcher::terminal_module() } else { None };
+        let result = match window {
+            Some(w) => session_launcher::start_terminal(w, args, &[gui_grant, reconnect_grant]),
+            None => match (files, own) {
             (Some(f), Some(o)) => start_module(m, args, &[gui_grant, reconnect_grant, f, o]),
             (Some(g), None) | (None, Some(g)) => start_module(m, args, &[gui_grant, reconnect_grant, g]),
             (None, None) => start_module(m, args, &[gui_grant, reconnect_grant]),
+            },
         };
         match result {
             Ok(p) => {

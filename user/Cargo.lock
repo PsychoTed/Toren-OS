@@ -942,6 +942,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "terminal"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "noto-sans-mono-bitmap",
+ "toren-gui",
+ "toren-gui-proto",
+ "toren-settings",
+]
+
+[[package]]
 name = "tfs"
 version = "0.0.1"
 dependencies = [
