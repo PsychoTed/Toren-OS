@@ -21,6 +21,14 @@
 //! and the partitions of a damaged table are refused (`ERR_DENIED`, `ERR_NO_VOLUME`); `WRITE`,
 //! `FLUSH`, `DISCARD`, `ERASE` and `TABLE` always fail (`ERR_READ_ONLY`, `ERR_DENIED`).
 //! `DESCRIBE` works as on the main endpoint.
+//!
+//! The FAT endpoint (`block-fat`, docs/STORAGE_DRIVERS.md "Partition layer"): as `block-ro`, on
+//! one FAT or exFAT partition at a time, but `READ` and `WRITE` both work, `FLUSH` makes the
+//! writes durable, `DISCARD` is a range-checked no-op, and `OPEN` replies with `FLAG_FLUSH` (if
+//! the disk has a cache) instead of `FLAG_READ_ONLY`. `OPEN` refuses (`ERR_DENIED`) every
+//! partition that is not FAT or exFAT by type and boot sector, the EFI system partition, a
+//! partition of a table that is not intact, and anything in the table's zones; on a read-only
+//! disk it answers `ERR_READ_ONLY`. `ERASE` and `TABLE` always fail.
 
 use libtoren::wire::{DecodeError, Packet, header};
 

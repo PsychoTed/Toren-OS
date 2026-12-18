@@ -6,6 +6,8 @@
 //! - `block-ro`: the disk driver's read-only endpoint (`../block-protocol.rs`). It serves any
 //!   partition except Toren's own, and can never write.
 //! - `tfs` (optional): the file service, for `copy` into TFS.
+//! - `block-fat` (optional, test cases only so far): the partition server's FAT/exFAT write
+//!   endpoint, for the hidden `fatcheck` and `fatdeny` commands.
 //!
 //! Its own process, never the file service's: the file system parsers read whatever a foreign
 //! disk holds, and a fault or panic in them (docs/FOREIGN_FS.md, "Known upstream panics") ends
@@ -75,6 +77,7 @@ mod target {
 
     static BLOCK: AtomicU32 = AtomicU32::new(0);
     static TFS: AtomicU32 = AtomicU32::new(0);
+    static FAT: AtomicU32 = AtomicU32::new(0);
     static ARGS: ArgsBuf = ArgsBuf(core::cell::UnsafeCell::new([0; 512]));
     static ARGS_LEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -133,6 +136,9 @@ mod target {
         BLOCK.store(block.raw(), Ordering::Release);
         if let Some(tfs) = start.capability("tfs") {
             TFS.store(tfs.raw(), Ordering::Release);
+        }
+        if let Some(fat) = start.capability("block-fat") {
+            FAT.store(fat.raw(), Ordering::Release);
         }
         let args = start.args().as_bytes();
         if args.len() > 512 {
@@ -218,6 +224,7 @@ mod target {
                 Fail::Block(ERR_DENIED) => f.write_str("Toren's own partition is not read here"),
                 Fail::Block(ERR_NO_VOLUME) => f.write_str("no such partition (see `foreign`)"),
                 Fail::Block(blockproto::ERR_IO) => f.write_str("the disk could not be read"),
+                Fail::Block(blockproto::ERR_READ_ONLY) => f.write_str("the disk is read-only"),
                 Fail::Block(code) => write!(f, "the disk driver refused the request ({code})"),
                 Fail::Tfs(code) => write!(f, "TFS: {}", tfsproto::error_text(*code)),
                 Fail::Text(text) => f.write_str(text),
@@ -383,6 +390,27 @@ mod target {
                 cat(&mut volume, path, out)
             }
             Command::Limits { part } => limits(endpoint, part, out),
+            Command::FatCheck { part } | Command::FatDeny { part } => {
+                let fat = Endpoint(
+                    Handle::from_raw(FAT.load(Ordering::Acquire))
+                        .map_err(|_| Fail::Text("no FAT write endpoint"))?,
+                );
+                if matches!(command, Command::FatCheck { .. }) {
+                    fat_check(fat, part, out)
+                } else {
+                    match Partition::open(fat, part) {
+                        // Refused for the partition, or for the whole disk.
+                        Err(ERR_DENIED | blockproto::ERR_READ_ONLY) => {
+                            let _ = writeln!(out, "fatdeny: partition {part}: refused");
+                            Ok(())
+                        }
+                        Err(code) => Err(Fail::Block(code)),
+                        Ok(_) => Err(Fail::Text(
+                            "the FAT endpoint opened a partition it must refuse",
+                        )),
+                    }
+                }
+            }
             Command::Copy { part, from, to } => {
                 let tfs = Handle::from_raw(TFS.load(Ordering::Acquire))
                     .map_err(|_| Fail::Text("no file service to copy into"))?;
@@ -454,6 +482,65 @@ mod target {
             ));
         }
         let _ = writeln!(out, "limits: partition {part}: all 13 checks pass");
+        Ok(())
+    }
+
+    /// `fatcheck`: through `block-fat`, change one sector in the middle of the partition, read
+    /// it back, restore it and flush; and the requests the endpoint must still refuse. The
+    /// partition ends as it was (tests/run.sh compares the disk image).
+    fn fat_check(endpoint: Endpoint, part: u32, out: &mut Out) -> Result<(), Fail> {
+        use blockproto::{ERASE, ERR_RANGE, FLUSH, READ, TABLE, WRITE};
+        let p = Partition::open(endpoint, part).map_err(Fail::Block)?;
+        let (n, size) = (p.sectors, p.sector as usize);
+        let io = |op: u32, sector: u64, count: u32| {
+            let mut payload = [0u8; 16];
+            payload[..8].copy_from_slice(&sector.to_le_bytes());
+            payload[8..12].copy_from_slice(&count.to_le_bytes());
+            block_call(endpoint, op, &payload, None, &mut []).map(|_| ())
+        };
+        // SAFETY: the window is mapped (16 pages) while `p` lives; the server touches it only
+        // during a request.
+        let window =
+            unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW_BYTES as usize) };
+        let at = n / 2;
+        io(READ, at, 1).map_err(Fail::Block)?;
+        let original: alloc::vec::Vec<u8> = window[..size].to_vec();
+        for b in &mut window[..size] {
+            *b = !*b;
+        }
+        io(WRITE, at, 1).map_err(Fail::Block)?;
+        window[..size].fill(0);
+        io(READ, at, 1).map_err(Fail::Block)?;
+        let changed = window[..size].iter().zip(&original).all(|(&w, &o)| w == !o);
+        window[..size].copy_from_slice(&original);
+        io(WRITE, at, 1).map_err(Fail::Block)?;
+        block_call(endpoint, FLUSH, &[], None, &mut []).map_err(Fail::Block)?;
+        window[..size].fill(0);
+        io(READ, at, 1).map_err(Fail::Block)?;
+        let restored = window[..size] == original[..];
+        let plain =
+            |op: u32, payload: &[u8]| block_call(endpoint, op, payload, None, &mut []).map(|_| ());
+        let cases: [(&str, Outcome, Outcome); 4] = [
+            ("write past the end", io(WRITE, n, 1), Err(ERR_RANGE)),
+            ("write across the end", io(WRITE, n - 1, 2), Err(ERR_RANGE)),
+            ("erase", plain(ERASE, &n.to_le_bytes()), Err(ERR_DENIED)),
+            ("table", plain(TABLE, &[]), Err(ERR_DENIED)),
+        ];
+        let mut failed = !changed || !restored;
+        for (what, got, want) in cases {
+            if got != want {
+                failed = true;
+                let _ = writeln!(out, "fatcheck: {what}: got {got:?}, want {want:?}");
+            }
+        }
+        if failed {
+            let _ = writeln!(out, "fatcheck: written {changed}, restored {restored}");
+            return Err(Fail::Text("the FAT endpoint did not write as it must"));
+        }
+        let _ = writeln!(
+            out,
+            "fatcheck: partition {part}: write, read back and restore pass"
+        );
         Ok(())
     }
 

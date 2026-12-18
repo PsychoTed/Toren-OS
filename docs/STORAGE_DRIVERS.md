@@ -381,10 +381,26 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   host tests with hostile headers and random bytes.
 * **No extra copy.** A client's window is passed on to the driver
   (`ATTACH` into a slot: 0 the partition server's own scratch window for
-  the table, 1 `block`, 2 `block-ro`, 3 reserved for the FAT/exFAT write
-  endpoint), so data is copied once, between the DMA buffer and the
+  the table, 1 `block`, 2 `block-ro`, 3 `block-fat`), so data is copied once, between the DMA buffer and the
   client's window, as before. The cost is one IPC round trip more per
   request; it counts in the 0.6 performance gate.
+* **Per-partition write rights.** `block` reads and writes the Toren
+  partition (block numbers relative to it), `block-ro` reads any other
+  partition and writes none, and `block-fat` (2026-12-18) reads and writes
+  one FAT or exFAT partition at a time, in disk sectors, opened by number as
+  on `block-ro`. `block-fat` opens a partition only when the disk is
+  writable, the table is intact (an MBR, or a GPT with no status bits),
+  the type is GPT Microsoft basic data or MBR FAT12/16/32 or 0x07, the
+  first sector is a FAT or exFAT boot sector (`gpt::fat_boot_sector`:
+  NTFS and BitLocker are refused even under the same type), and no part of
+  it lies in the table's zones; else `ERR_DENIED` (`ERR_READ_ONLY` on a
+  read-only disk). Never the EFI system partition (it holds Windows' and
+  other systems' boot files; only the installer writes Toren's), Toren's
+  partition, ext or NTFS. `ERASE` and `TABLE` are always refused there.
+  The kernel creates it with `block-ro` (never in the install boot) and
+  keeps a sender (`fs::fat_grant`); only the test cases' `fsread` gets it
+  so far (`fatcheck`, `fatdeny`): which program writes foreign FAT
+  partitions, and after what confirmation, comes with FAT write support.
 * **The table is locked in normal use.** The driver refuses every write
   that touches the GPT metadata zones (sectors `0..2 + 16 KiB/sector`: the
   protective MBR, primary header and a standard entry array; the last

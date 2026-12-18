@@ -12,7 +12,9 @@
 //! * `disk`: SEND and GRANT on the driver's endpoint (to pass windows on);
 //! * `block`: RECEIVE, the Toren partition for `tfs-server` (or the whole disk for the
 //!   installer, in install mode);
-//! * `block-ro`: RECEIVE, the other partitions, read-only, for `fsread` (not in install mode).
+//! * `block-ro`: RECEIVE, the other partitions, read-only, for `fsread` (not in install mode);
+//! * `block-fat`: RECEIVE, one FAT or exFAT partition at a time, read and write (never the EFI
+//!   system partition, Toren's, NTFS or ext; not in install mode).
 //!
 //! Its argument is `serve` or, only in the "Install Toren OS" boot, `install`.
 //! Console lines carry the driver's name (`virtio-blk:`, `ahci:`, `nvme:`), as when the
@@ -85,6 +87,7 @@ mod target {
             return 1;
         };
         let foreign = start.capability("block-ro").map(Endpoint);
+        let fat = start.capability("block-fat").map(Endpoint);
         let mut device = match Remote::open(Endpoint(disk)) {
             Ok(device) => device,
             Err(error) => {
@@ -101,8 +104,8 @@ mod target {
             _ if install => "writable (install boot)",
             _ => "writable (virtual test disk)",
         };
-        report(format_args!("{name}: partition table {table}\n"));
-        match crate::serve::serve(&mut device, Endpoint(block), foreign, name, install) {
+        report(format_args!("{name}: partition table: {table}\n"));
+        match crate::serve::serve(&mut device, Endpoint(block), foreign, fat, name, install) {
             Ok(()) => 0,
             Err(error) => {
                 report(format_args!("{name}: FAIL {error}\n"));

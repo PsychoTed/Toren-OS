@@ -191,7 +191,10 @@ shell `foreign ...`  --spawn-->  fsread (one command, then exit)
 
 ## Next steps
 
-1. Later: FAT and exFAT writing (above), with its own write capability; a
+1. Later: FAT and exFAT writing (above), through the partition server's
+   `block-fat` endpoint (in place since 2026-12-18, docs/STORAGE_DRIVERS.md
+   "Partition layer": FAT and exFAT partitions only, never the EFI system
+   partition); a
    USB mass-storage driver, without which USB sticks cannot be read at all;
    NVMe (0.6); a long-running reader for the desktop once several programs
    need foreign files at once.
