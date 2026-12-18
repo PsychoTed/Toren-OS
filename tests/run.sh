@@ -141,6 +141,7 @@ install-virtio           uefi max     2 install_virtio  release
 install-ahci             uefi max     2 install_ahci    release
 install-nvme             uefi max     2 install_ahci    release
 install-cancel           uefi max     2 install_cancel  release
+install-plain            uefi max     2 install_plain   release
 install-refused          uefi max     2 install_refused release
 poweroff-tfs             uefi max     2 poweroff        release
 reboot                   bios max     2 reboot          release
@@ -176,7 +177,7 @@ make_iso() {
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
-        install_virtio|install_ahci|install_cancel) cmdline="test=$value install" ;;
+        install_virtio|install_ahci|install_cancel|install_plain) cmdline="test=$value install" ;;
     esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
@@ -407,11 +408,12 @@ run_case_once() {
         # filling it; `install-ahci` erases it after the typed code (as does
         # `install-nvme`, the same disk behind an NVMe controller: writes
         # through nvme-driver in the install boot and in both later boots),
+        # `install-plain` chooses a disk that is not encrypted on a blank virtio disk,
         # `install-cancel` types a wrong code and `install-refused` runs
         # `install` in a normal boot: neither may change one byte.
         local inst_disk="$OUT/$name-disk.raw"
         rm -f "$inst_disk"
-        if [[ "$name" = install-virtio ]]; then
+        if [[ "$name" = install-virtio || "$name" = install-plain ]]; then
             truncate -s 2G "$inst_disk" || return 1
             devices=(-device pcie-root-port,id=virtio-port
                 -drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
@@ -798,22 +800,33 @@ sys.exit(0 if ok else 1)
         grep -aqE '^d +0 B  [0-9-]{10} [0-9:]{5}  deep/' "$OUT/$name.log" || fails=1
         [[ $fails = 0 ]] || verdict="FAIL (foreign file systems: listing, copies, the shell command or an unchanged disk)"
     fi
-    if [[ ( "$name" = install-virtio || "$name" = install-ahci || "$name" = install-nvme ) && "$verdict" = OK ]]; then
+    if [[ ( "$name" = install-virtio || "$name" = install-ahci || "$name" = install-nvme || "$name" = install-plain ) && "$verdict" = OK ]]; then
         # Installed: the table and the ESP are checked from the host, then the
         # disk boots twice on its own (no ISO, OVMF without NVRAM entries):
         # the first boot writes /a.txt into the installed pool, the second
         # reads it back. The pool is encrypted: each boot finds it locked and
-        # unlocks it with the password the install case chose. Only the ESP's limine.conf is changed for the test
+        # unlocks it with the password the install case chose (`install-plain`:
+        # not encrypted, mounted at once, no recovery key shown). Only the ESP's limine.conf is changed for the test
         # (`test=tfs_disk` on the boot line), after the ESP was checked.
         local disk="$OUT/$name-disk.raw" esp="$OUT/$name-esp.img" conf="$OUT/$name-limine.conf"
         local boots_ok=1 n
-        if ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
+        local enc_ok=1
+        if [[ "$name" = install-plain ]]; then
+            if grep -aqF 'Your recovery key' "$OUT/$name.log" ||
+                ! grep -aqF 'The disk will not be encrypted.' "$OUT/$name.log" ||
+                ! grep -aqF 'formatting the Toren partition (TFS, not encrypted)' "$OUT/$name.log"; then
+                enc_ok=0
+            fi
+        elif ! grep -aqF 'The recovery key is written down.' "$OUT/$name.log" ||
+            ! grep -aqF 'formatting the Toren partition (encrypted TFS)' "$OUT/$name.log"; then
+            enc_ok=0
+        fi
+        if [[ "$enc_ok" != 1 ]] ||
+            ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
             ! grep -aqF 'installer: done.' "$OUT/$name.log" ||
             ! grep -aqF 'installer: boot settings: language sv, keyboard se' "$OUT/$name.log" ||
-            ! grep -aqF 'Your files are encrypted.' "$OUT/$name.log" ||
-            ! grep -aqF 'The recovery key is written down.' "$OUT/$name.log" ||
+            ! grep -aqF 'After the code you choose: encrypted' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: install questions pass' "$OUT/$name.log" ||
-            ! grep -aqF 'formatting the Toren partition (encrypted TFS)' "$OUT/$name.log" ||
             ! python3 -I tests/gpt_disk.py installed "$disk" ||
             ! dd if="$disk" of="$esp" bs=1M skip=1 count=256 status=none ||
             ! fsck.fat -n "$esp" >/dev/null ||
@@ -840,14 +853,19 @@ sys.exit(0 if ok else 1)
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
             [[ $? = 33 ]] || boots_ok=0
         done
+        local opened="tfs-server: encrypted pool unlocked" locked="tfs-server: the TFS pool on the disk is encrypted: locked until unlocked"
+        if [[ "$name" = install-plain ]]; then
+            opened="tfs-server: mounted TFS volume 'home' from disk"
+            locked="$opened"
+        fi
         if [[ "$boots_ok" != 1 ]] ||
-            ! grep -aqF 'tfs-server: the TFS pool on the disk is encrypted: locked until unlocked' "$OUT/$name-disk1.log" ||
-            ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk1.log" ||
+            ! grep -aqF "$locked" "$OUT/$name-disk1.log" ||
+            ! grep -aqF "$opened" "$OUT/$name-disk1.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name-disk1.log" ||
             ! grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-disk1.log" ||
-            ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk2.log" ||
+            ! grep -aqF "$opened" "$OUT/$name-disk2.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
-            tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot' ||
+            { [[ "$name" != install-plain ]] && tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot'; } ||
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
             verdict="FAIL (installed disk: table, ESP, or booting from it alone)"
         fi
@@ -868,7 +886,7 @@ sys.exit(0 if ok else 1)
         # (next to Windows' partitions in install-ahci), unlocked with the
         # password the case chose and with the recovery key the installer
         # showed, /a.txt copied out, and the disk left byte for byte as it was.
-        if [[ "$verdict" = OK ]] && ! tfs_recovery_check "$name" "$disk"; then
+        if [[ "$verdict" = OK && "$name" != install-plain ]] && ! tfs_recovery_check "$name" "$disk"; then
             verdict="FAIL (tfs-recovery could not read the installed disk from the host)"
         fi
     fi

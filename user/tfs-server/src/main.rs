@@ -495,11 +495,11 @@ mod target {
                 Ok(service) => {
                     say("tfs-server: mounted TFS volume 'home' from disk\n");
                     if !disk_is_test {
-                        // An unencrypted pool on a real disk is a test install from 0.5
-                        // (docs/INSTALLER.md); the installer only writes encrypted pools now.
+                        // An unencrypted pool on a real disk: chosen at install (option 2,
+                        // docs/INSTALLER.md) or a test install from 0.5.
                         say(
-                            "tfs-server: WARNING this disk is NOT encrypted (test install): \
-                             anyone with the disk can read it\n",
+                            "tfs-server: WARNING this disk is NOT encrypted: anyone with the \
+                             disk can read it\n",
                         );
                     }
                     Some(Opened::Service(Box::new(service)))
