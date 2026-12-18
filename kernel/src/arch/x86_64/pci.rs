@@ -3902,11 +3902,13 @@ pub fn first_virtio_block() -> Option<(u16, u8, u8, u8)> {
         .map(|f| (f.segment, f.bus, f.device, f.function))
 }
 
-/// AHCI controllers, in enumeration order (at most `N`).
-pub fn ahci_controllers<const N: usize>() -> ([(u16, u8, u8, u8); N], usize) {
+/// AHCI controllers (`nvme` false) or NVMe controllers, in enumeration
+/// order (at most `N`).
+pub fn disk_controllers<const N: usize>(nvme: bool) -> ([(u16, u8, u8, u8); N], usize) {
+    let class = if nvme { DriverClass::Nvme } else { DriverClass::Ahci };
     let mut found = [(0, 0, 0, 0); N];
     let mut count = 0;
-    for f in FUNCTIONS.lock().iter().filter(|f| driver_class(f) == Some(DriverClass::Ahci)).take(N) {
+    for f in FUNCTIONS.lock().iter().filter(|f| driver_class(f) == Some(class)).take(N) {
         found[count] = (f.segment, f.bus, f.device, f.function);
         count += 1;
     }

@@ -193,8 +193,14 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
   `nvme-driver`: an abort run (exits with live queues; retirement must
   disable the controller and mask MSI-X) and a full run (blocks 1-4, a
   64 KiB PRP-list transfer, the last block, flush, range checks, read-only
-  refusal, one interrupt per command; the host checks the image). Nothing
-  starts the driver at boot yet.
+  refusal, one interrupt per command; the host checks the image). The kernel
+  starts the driver at boot when virtio-blk and AHCI found no disk (see
+  "Which disk the file service uses"); QEMU case `foreign-fs-mbr-nvme`
+  reads the foreign file systems of an MBR disk through it and checks that
+  not one byte changed.
+* **Known limit while read-only:** a Toren TFS partition on an NVMe disk
+  is served read-only, and `tfs-server` has no read-only mount yet, so it
+  falls back to RAM. No installer writes one before NVMe writes land.
 * **Read-only first.** The driver reports the disk read-only to the block
   service and sends no Write, Flush or Dataset Management command to a real
   NVMe. Writes run only in the QEMU self-test, on a disk whose first sector
@@ -269,7 +275,9 @@ client side: `user/tfs-server/src/block.rs`.
 At boot the kernel starts `virtio-blk-driver` in `serve` mode on the first
 modern virtio-blk function, if there is one, and then `tfs-server` with the
 `block` endpoint; without one, `ahci-driver` on the first AHCI controller
-with an ATA disk. Boot waits (up to 20 s) until the server is ready, so its
+with an ATA disk, and without that `nvme-driver` on the first NVMe
+controller with an active namespace (read-only; never in the install
+boot). Boot waits (up to 20 s) until the server is ready, so its
 console lines come before the shell.
 
 Before it serves, the driver reads the disk's partition table (the

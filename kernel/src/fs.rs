@@ -55,10 +55,14 @@ const FSREAD_WAIT_MS: u64 = 120_000;
 const DISK_DRIVER: &str = "virtio-blk-driver";
 /// The boot module that drives an AHCI (SATA) controller's first disk.
 const AHCI_DRIVER: &str = "ahci-driver";
-/// `ahci-driver` exits with this code when its controller has no ATA disk.
+/// The boot module that drives an NVMe controller's first namespace, read-only
+/// (docs/STORAGE_DRIVERS.md "NVMe driver plan").
+const NVME_DRIVER: &str = "nvme-driver";
+/// `ahci-driver` and `nvme-driver` exit with this code when their controller
+/// has no disk (no ATA disk, no active namespace).
 const AHCI_NO_DISK: u32 = 4;
-/// How long an AHCI driver may take to bring up its ports (link detection
-/// and disk spin-up) before it serves.
+/// How long an AHCI or NVMe driver may take to bring up its ports or
+/// controller (link detection, disk spin-up, `CAP.TO`) before it serves.
 const AHCI_READY_MS: u64 = 15_000;
 /// How long a file command may take.
 const CLIENT_WAIT_MS: u64 = 10_000;
@@ -115,6 +119,29 @@ fn publish_foreign(foreign: Option<(TryArc<Endpoint>, Table, u32)>) {
 /// any, `foreign`'s endpoint (`block-ro`, RECEIVE).
 #[cfg(target_arch = "x86_64")]
 fn start_block_driver(
+    driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
+    foreign: &Option<(TryArc<Endpoint>, Table, u32)>,
+) -> Result<Arc<Process>, StartError> {
+    // The previous controller's driver may have just exited: its retirement
+    // (a worker resetting that controller) holds the kernel's PCI register
+    // window for each access, and preparing this controller then reports
+    // Busy. Retry for a short while, as libtoren's PCI calls do.
+    let deadline = crate::sched::deadline_after_ms(PCI_BUSY_RETRY_MS);
+    loop {
+        match start_block_driver_once(driver, address, endpoint, foreign) {
+            Err(StartError::Pci(crate::arch::pci::ClaimError::Busy)) if crate::time::ticks() < deadline => {
+                crate::sched::sleep_ms(1)
+            }
+            result => return result,
+        }
+    }
+}
+
+/// How long a block driver start retries while the PCI window is busy.
+const PCI_BUSY_RETRY_MS: u64 = 2_000;
+
+#[cfg(target_arch = "x86_64")]
+fn start_block_driver_once(
     driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
     foreign: &Option<(TryArc<Endpoint>, Table, u32)>,
 ) -> Result<Arc<Process>, StartError> {
@@ -302,7 +329,10 @@ fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     crate::arch::pci::sata_mode_hints();
     let Some(address) = crate::arch::pci::first_virtio_block() else {
-        return start_ahci();
+        // SATA first, then NVMe. NVMe is read-only for now and has no
+        // install mode, so the install boot never starts it.
+        return start_controllers(false)
+            .or_else(|| if install_boot() { None } else { start_controllers(true) });
     };
     let Ok(driver) = module(DISK_DRIVER) else {
         crate::println!("Disk: {DISK_DRIVER} module missing, files stay in RAM");
@@ -328,17 +358,19 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     }
 }
 
-/// Start `ahci-driver` on each AHCI controller in turn until one finds an
-/// ATA disk and serves it. The driver only reads; `tfs-server` never formats
-/// a disk behind it (no `FLAG_AUTO_FORMAT`).
+/// Start `ahci-driver` (`nvme` false) or `nvme-driver` on each such
+/// controller in turn until one finds a disk and serves it. Neither formats;
+/// `tfs-server` never formats a disk behind them (no `FLAG_AUTO_FORMAT`).
 #[cfg(target_arch = "x86_64")]
-fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
-    let (controllers, count) = crate::arch::pci::ahci_controllers::<4>();
+fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
+    let (controllers, count) = crate::arch::pci::disk_controllers::<4>(nvme);
     if count == 0 {
         return None;
     }
-    let Ok(driver) = module(AHCI_DRIVER) else {
-        crate::println!("Disk: {AHCI_DRIVER} module missing, files stay in RAM");
+    let (name, kind, empty) =
+        if nvme { (NVME_DRIVER, "NVMe", "no active namespace") } else { (AHCI_DRIVER, "AHCI", "no ATA disk") };
+    let Ok(driver) = module(name) else {
+        crate::println!("Disk: {name} module missing, files stay in RAM");
         return None;
     };
     for &address in &controllers[..count] {
@@ -350,7 +382,7 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         let process = match start_block_driver(driver, address, &endpoint, &foreign) {
             Ok(process) => process,
             Err(e) => {
-                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
+                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
                 continue;
             }
         };
@@ -374,13 +406,13 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         match status {
             _ if serving => {
                 publish_foreign(foreign);
-                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
+                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
                 return Some((endpoint, holder));
             }
             Some(ExitStatus::Exited(AHCI_NO_DISK)) =>
-                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} has no ATA disk"),
+                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} has {empty}"),
             status => crate::println!(
-                "Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not ready: {status:?}"
+                "Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver not ready: {status:?}"
             ),
         }
     }
