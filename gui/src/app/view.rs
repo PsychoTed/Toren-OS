@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The tree an app's `view` returns (ADR-0033 section 1). Building it is
+//! cheap; the toolkit lays it out, paints it and keeps focus across
+//! rebuilds by widget identity.
+
+use super::text::Text;
+use super::theme::Role;
+use alloc::vec::Vec;
+
+/// How much space an element takes along its container's main axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Length {
+    /// Its natural size.
+    #[default]
+    Shrink,
+    /// A share of the space left after the shrinking elements.
+    Fill,
+    /// Logical pixels.
+    Fixed(u32),
+}
+
+/// Text alignment inside a label or button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    Start,
+    #[default]
+    Center,
+    End,
+}
+
+/// Text sizes: steps, not pixel values, so themes and scaling stay in charge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TextSize {
+    Small,
+    #[default]
+    Body,
+    Title,
+    Display,
+}
+
+impl TextSize {
+    /// Font size and line height in logical pixels.
+    pub(crate) fn metrics(self) -> (f32, f32) {
+        match self {
+            Self::Small => (12.0, 16.0),
+            Self::Body => (16.0, 22.0),
+            Self::Title => (22.0, 30.0),
+            Self::Display => (34.0, 44.0),
+        }
+    }
+}
+
+/// What an element is to assistive technology (our own enum, modelled on
+/// AccessKit's roles so an adapter is a mapping).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SemanticRole {
+    Window,
+    Label,
+    /// A label whose content changes as the user works (a result line).
+    Status,
+    Button,
+    Group,
+}
+
+#[derive(Debug)]
+pub(crate) struct Container<M> {
+    pub children: Vec<Element<M>>,
+    pub spacing: u32,
+}
+
+#[derive(Debug)]
+pub(crate) enum Kind<M> {
+    Column(Container<M>),
+    Row(Container<M>),
+    Grid { columns: u32, inner: Container<M> },
+    Label { text: Text, role: SemanticRole },
+    Button { text: Text, on_press: Option<M> },
+}
+
+/// One node of a view.
+#[derive(Debug)]
+pub struct Element<M> {
+    pub(crate) kind: Kind<M>,
+    pub(crate) id: Option<&'static str>,
+    pub(crate) length: Length,
+    pub(crate) padding: u32,
+    pub(crate) align: Align,
+    pub(crate) size: TextSize,
+    pub(crate) color: Role,
+}
+
+impl<M> Element<M> {
+    fn new(kind: Kind<M>, length: Length) -> Self {
+        Self {
+            kind,
+            id: None,
+            length,
+            padding: 0,
+            align: Align::default(),
+            size: TextSize::default(),
+            color: Role::Text,
+        }
+    }
+
+    /// A stable identity for an element whose position in the tree changes
+    /// between views, so it keeps focus.
+    pub fn id(mut self, id: &'static str) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    pub fn length(mut self, length: Length) -> Self {
+        self.length = length;
+        self
+    }
+
+    pub fn fill(self) -> Self {
+        self.length(Length::Fill)
+    }
+
+    pub fn padding(mut self, padding: u32) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    pub fn align(mut self, align: Align) -> Self {
+        self.align = align;
+        self
+    }
+
+    pub fn size(mut self, size: TextSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// The text colour role of a label.
+    pub fn color(mut self, role: Role) -> Self {
+        self.color = role;
+        self
+    }
+
+    /// Mark a label as a status line (its content changes as the user
+    /// works); a screen reader announces it.
+    pub fn status(mut self) -> Self {
+        if let Kind::Label { role, .. } = &mut self.kind {
+            *role = SemanticRole::Status;
+        }
+        self
+    }
+
+    /// The message a button sends when pressed. A button without one is
+    /// shown disabled.
+    pub fn on_press(mut self, message: M) -> Self {
+        if let Kind::Button { on_press, .. } = &mut self.kind {
+            *on_press = Some(message);
+        }
+        self
+    }
+
+    /// Space between a container's children.
+    pub fn spacing(mut self, spacing: u32) -> Self {
+        match &mut self.kind {
+            Kind::Column(c) | Kind::Row(c) | Kind::Grid { inner: c, .. } => c.spacing = spacing,
+            _ => {}
+        }
+        self
+    }
+}
+
+/// Children stacked top to bottom, each as wide as the column.
+pub fn column<M>(children: Vec<Element<M>>) -> Element<M> {
+    Element::new(
+        Kind::Column(Container {
+            children,
+            spacing: 0,
+        }),
+        Length::Fill,
+    )
+}
+
+/// Children side by side, sharing the width equally.
+pub fn row<M>(children: Vec<Element<M>>) -> Element<M> {
+    Element::new(
+        Kind::Row(Container {
+            children,
+            spacing: 0,
+        }),
+        Length::Shrink,
+    )
+}
+
+/// Children in equal cells, `columns` per row, filling the space given.
+pub fn grid<M>(columns: u32, children: Vec<Element<M>>) -> Element<M> {
+    Element::new(
+        Kind::Grid {
+            columns: columns.max(1),
+            inner: Container {
+                children,
+                spacing: 0,
+            },
+        },
+        Length::Fill,
+    )
+}
+
+pub fn label<M>(text: Text) -> Element<M> {
+    Element::new(
+        Kind::Label {
+            text,
+            role: SemanticRole::Label,
+        },
+        Length::Shrink,
+    )
+}
+
+pub fn button<M>(text: Text) -> Element<M> {
+    let mut element = Element::new(
+        Kind::Button {
+            text,
+            on_press: None,
+        },
+        Length::Shrink,
+    );
+    element.padding = 8;
+    element
+}

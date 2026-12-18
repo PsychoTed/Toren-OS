@@ -15,6 +15,8 @@ third-party components are used:
 |[ext4-view](https://crates.io/crates/ext4-view)|1.0.0|MIT OR Apache-2.0|Reading ext2/3/4 in `user/foreign-fs` (with `bitflags`, `crc`, `crc-catalog`)|
 |[ntfs](https://crates.io/crates/ntfs) (Colin Finck)|0.4.0|MIT OR Apache-2.0|Reading NTFS in `user/foreign-fs` (with `binrw` and `binrw_derive` 0.11.3 (MIT), `nt-string`, `arrayvec`, `derive_more` (MIT), `displaydoc`, `enumn`, `memoffset` (MIT), `strum_macros` (MIT), `widestring`)|
 |[hadris-fat](https://crates.io/crates/hadris-fat)|2.5.0|MIT|Reading FAT12/16/32 in `user/foreign-fs` (with `hadris-common`, `hadris-fixed`, `hadris-io`, `hadris-macros`, `hadris-path` (MIT), `embedded-io`, `bytemuck`, `chrono`, `heapless`, `spin` (MIT), `zerocopy`)|
+|[Noto Sans](https://github.com/notofonts/latin-greek-cyrillic) Regular (Google, Noto project)|TTF in `assets/fonts/`|SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)|Default app font, embedded in apps built with the `toren-gui` feature `bundled-font`|
+|[Cosmic Text](https://crates.io/crates/cosmic-text) with [Swash](https://crates.io/crates/swash), `fontdb`, `rustybuzz`, `ttf-parser`, `unicode-*` and their helpers|0.19.0, 0.2.9|MIT OR Apache-2.0 (helpers listed in `gui/Cargo.lock`; `self_cell` used under Apache-2.0; `unicode-ident` adds Unicode-3.0)|Text shaping and glyph rendering in the app toolkit (`toren-gui` feature `app`)|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
