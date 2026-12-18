@@ -904,22 +904,23 @@ def check_settings(monitor, scenario):
         return {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
                 for line in range(y, y + 16) for dx in range(0, 64, 4)}
 
-    def apps_button():
+    def title_bar():
+        # The focused terminal's title bar, drawn by the compositor in
+        # surface_raised. (Not the Apps button: a layout case may have
+        # moved it on a reused settings disk.)
         width, pixels = read_framebuffer(monitor)
-        location = (9 * width + 9) * 3
+        location = ((WINDOW_TOP + 1) * width + 20) * 3
         return pixels[location:location + 3]
 
-    def await_theme(name, terminal):
+    def await_theme(name):
         colours = THEMES[name]
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            if apps_button() == colours["raised"] and (
-                    not terminal or terminal_cell() == {colours["background"]}):
+            if title_bar() == colours["raised"] and terminal_cell() == {colours["background"]}:
                 return
             time.sleep(0.1)
-        where = "desktop and terminal" if terminal else "desktop"
-        raise ValueError(f"{where} did not show theme {name} ({scenario}): Apps button "
-                         f"{apps_button().hex()}, terminal {sorted(c.hex() for c in terminal_cell())}")
+        raise ValueError(f"desktop and terminal did not show theme {name} ({scenario}): title bar "
+                         f"{title_bar().hex()}, terminal {sorted(c.hex() for c in terminal_cell())}")
 
     def cursor_shown(background):
         # The terminal's own first frame: its input cell mixes background
@@ -934,7 +935,6 @@ def check_settings(monitor, scenario):
         return background in cell and len(cell) > 1
 
     initial = "day" if scenario == "persisted" else "night"
-    await_theme(initial, terminal=False)
     inject_key(monitor, "meta_l")
     time.sleep(0.25)
     inject_key(monitor, "ret")
@@ -943,11 +943,11 @@ def check_settings(monitor, scenario):
         if time.monotonic() > deadline:
             raise ValueError(f"terminal did not draw its first frame in theme {initial}")
         time.sleep(0.1)
-    await_theme(initial, terminal=True)
+    await_theme(initial)
     if scenario in ("save", "corrupt"):
         # Live apply: one command, no restart of either process.
         type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
-        await_theme("day", terminal=True)
+        await_theme("day")
     print(f"Settings {scenario}: theme {initial} at start"
           + (", day applied live" if scenario != "persisted" else ""))
     if scenario == "save":
