@@ -19,6 +19,10 @@
 
 ARCH       ?= x86_64
 KERNEL_FEATURES ?=
+# Link-time optimization for both kernels, for measuring only (tools/lto-bench.sh):
+# empty = the profile in kernel/Cargo.toml, else a cargo value such as `fat`.
+KERNEL_LTO ?=
+KERNEL_CARGO_ENV := $(if $(KERNEL_LTO),CARGO_PROFILE_RELEASE_LTO=$(KERNEL_LTO))
 USER_FEATURES ?=
 TARGET     := $(ARCH)-unknown-none
 KERNEL_TARGET_DIR ?= target
@@ -68,7 +72,7 @@ QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 all: iso
 
 kernel:
-	cd kernel && cargo build --locked --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
+	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --target-dir $(KERNEL_TARGET_DIR) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
 
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
@@ -98,7 +102,7 @@ installer: esp-image
 	TOREN_ESP_IMAGE=$(abspath $(ESP_SPARSE)) RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) -p $(INSTALLER)
 
 kernel-selftest:
-	cd kernel && cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest
+	cd kernel && $(KERNEL_CARGO_ENV) cargo build --locked --release --target $(TARGET) --features selftest --target-dir target/selftest
 
 $(LIMINE_DIR):
 	git clone --depth 1 -b $(LIMINE_TAG) https://github.com/limine-bootloader/limine.git $(LIMINE_DIR)
