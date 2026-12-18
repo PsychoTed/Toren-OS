@@ -39,24 +39,32 @@ Fixed constraints from earlier decisions:
 
 ```text
 +--------------------------------------------------------------------+
-| [logo] 1 2 [3] 4                         [shield][wifi][vol][bat] 21:37 |  top bar
+| [logo]                    [CPU -- RAM --] [shield wifi vol bat] [21:37] |
 |                                                                    |
 |                         windows                                    |
 |                                                                    |
-|                 [term][files][edit][settings] | [running]          |  dock
+|                     [term][files][edit] | [running]               |  dock
 +--------------------------------------------------------------------+
 ```
 
-- **Top bar** (docked top, full width, `theme.panel_height`): logo start button at the left, then the
-  workspace indicator; at the right, the **tray** and then the **clock**. Nothing in the middle by default.
-- **Dock** (docked bottom, centred, as wide as its content): pinned apps, a separator, then running apps
-  that are not pinned. A dot under an icon means "running on this workspace", a dim dot "running only
-  on another workspace". Click: launch, focus, or minimize if already focused.
-- Both are ADR-0028 components (`[component.top_bar]`, `[component.dock]`, `[component.tray]`), so the
-  user can still move, hide or re-dock them. The clock and the logo button stay separate components that
-  are docked *into* the top bar by default. The 0.5 bottom panel becomes the dock; a user's saved
-  `desktop.conf` keeps its layout, only the defaults change.
-- The work area (maximize, placement) excludes the top bar and the dock unless the dock is set to auto-hide.
+- **No bars** (John, 2026-12-18, replacing the first top-bar draft): every piece is a **separate
+  floating component** with its own small panel on the wallpaper, and each one can be moved on its own:
+  the logo **start button**, the **usage** widget (CPU/RAM; placeholders until the compositor gets a
+  statistics capability), the **tray**, the **clock** and the **dock**. A workspace indicator (section 6)
+  will be one more component.
+- **Default spots:** start button top left; usage, tray and clock in a row top right; the dock centred
+  at the bottom. All sit 8 px from the edges, 24 px tall.
+- **Dock** (as wide as its content): pinned apps, then running windows that are not pinned. A line under
+  an entry means "running"; the focused window's entry is highlighted. Click: launch, focus, or
+  minimize if already focused. Later: a separator between pinned and running, and a dim mark for
+  "running only on another workspace".
+- All are ADR-0028 components, keys `desktop.primary.<component>.position` (`docked` = the default
+  spot, or a free position as a fraction of the output). Dragging a component back over its default
+  spot snaps it home. A saved `desktop.conf` keeps working; only the defaults changed.
+- This is meant to be refined by use: John expects to try it and adjust.
+- The work area (maximize, placement) excludes a 40 px row at the top and at the bottom (the default
+  component spots), unless the dock is set to auto-hide. A component moved elsewhere floats above
+  windows.
 
 ### 2. Start button and tree menu
 
@@ -184,9 +192,9 @@ that machine rather than offered and slow.
 ### 8. Settings keys (all validated by the settings service, ADR-0028)
 
 ```toml
-[component.top_bar]    # dock = "top"
 [component.dock]       # dock = "bottom", pins = ["terminal", "files", "editor", "settings"], autohide = false
 [component.tray]       # items = ["security", "network", "sound", "battery"]
+[component.usage]      # items = ["cpu", "ram"]
 [component.apps_menu]  # groups = ["programs", "places", "settings"]
 # desktop.workspaces.count = 4, desktop.workspaces.names = ["Main", "Dev", "Test", "Media"]
 # theme.glass.mode = "wallpaper", theme.glass.tint = "#1C2430", theme.glass.opacity = 70,
@@ -204,14 +212,15 @@ and the `gui-control-server` binary size.
 1. **Top-edge docking + top bar.** `placement.rs` work area for top/bottom docks; move clock and logo
    button into a top bar; migrate defaults. QEMU: `layout-default` golden image; existing `apps-save`,
    `layout-seed`, `layout-clamped` stay green.
-   *Done (2026-12-18):* fixed 24 px top bar (`placement::TOP_BAR`) above the work area, logo button
-   docked at its left (`Menu::BUTTON`, the menu opens below it), clock and `tray.rs` at its right.
-   Until step 4 the four tray icons are drawn in a dim "no status" colour, which is the true state
-   (no status services yet); step 4 replaces them with live icons and hides the ones without a
-   service. Floating components clamp below the bar and dock when dropped onto it. The existing
-   QEMU pixel cases were moved to the new layout instead of a separate golden image. The 0.5 bottom
-   panel still holds the window entries until the dock (step 3); the bar's height is not yet tied
-   to `theme.panel_height`.
+   *Done (2026-12-18, PRs 407 and the follow-up):* no bars; start button, usage, tray, clock and dock
+   are separate components (`desktop.rs`, `dock.rs`, `tray.rs`), each saved with its own key and
+   snapped home when dragged over its default spot. Windows stay between 40 px rows at the top and
+   bottom (`placement::TOP_ROW`, `BOTTOM_ROW`). Until step 4 the four tray icons are drawn in a dim
+   "no status" colour, which is the true state (no status services yet). The usage widget shows
+   `CPU --  RAM --` until the compositor can read system statistics. The existing QEMU pixel cases were
+   moved to the new layout instead of a separate golden image; `layout-clamped` also restores a moved
+   dock. The basic dock of step 3 (pinned terminal, running windows, click to launch, focus or
+   minimize) came with this step; pins from `desktop.conf` are still open.
 2. **Tree menu.** Pure `menu_tree.rs` (groups, IDs, keyboard navigation) + drawing; place entries open
    Files (or a "not installed" line until Files exists). QEMU: Super, arrows, Enter launches Terminal.
 3. **Dock.** Pins from `desktop.conf`, running indicators, click focus/minimize. QEMU: pin persisted

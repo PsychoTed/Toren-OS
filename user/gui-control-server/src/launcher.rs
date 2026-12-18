@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::{
-    components::Output,
-    placement::{Point, TASK},
+    components::{Output, TRUST_MARGIN},
+    placement::Point,
     rect::Rect,
     sak::KeyEvent,
 };
@@ -62,19 +62,18 @@ impl Menu {
         }
     }
 
-    /// The Apps (start) button's default dock: the left end of the top bar
-    /// (ADR-0031 section 1).
-    pub const BUTTON: Rect = Rect(0, 0, TASK - 1, ROW_HEIGHT);
+    /// The Apps (start) button's default spot: top left, in the row of
+    /// desktop components (ADR-0031 section 1).
+    pub const BUTTON: Rect = Rect(8, TRUST_MARGIN, 40, ROW_HEIGHT);
 
     /// The menu opens above the button, or below a button that has no room
-    /// above it (the docked one in the top bar), and stays inside the output.
+    /// above it (the docked one at the top), and stays inside the output.
     pub fn menu_rect(&self, button: Rect, output: Output) -> Rect {
         let rows = ROW_HEIGHT * self.labels().len() as u32;
         let x = button.0.min(output.width.saturating_sub(WIDTH));
         let bottom = button.1.saturating_sub(PANEL_GAP);
         let below = button.1.saturating_add(button.3 + PANEL_GAP);
-        if rows.saturating_add(output.floor()) > bottom
-            && output.panel_y.saturating_sub(below) >= rows
+        if rows.saturating_add(TRUST_MARGIN) > bottom && output.height.saturating_sub(below) >= rows
         {
             return Rect(x, below, WIDTH, rows);
         }
@@ -229,30 +228,29 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::placement::TASK;
 
     fn output(panel_y: u32) -> Output {
+        // The space below a button ends at the bottom of the output.
         Output {
             width: 640,
-            height: panel_y + ROW_HEIGHT,
-            top: 0,
-            panel_y,
+            height: panel_y,
         }
     }
 
-    /// A button floating just above the bottom panel.
+    /// A button floating near the bottom of the output.
     fn bottom_button(panel_y: u32) -> Rect {
         Rect(TASK, panel_y, TASK - 1, ROW_HEIGHT)
     }
 
     #[test]
-    fn the_docked_button_opens_the_menu_below_the_top_bar() {
+    fn the_docked_button_opens_the_menu_below_itself() {
         let menu = Menu::new(true);
-        let output = Output {
-            top: ROW_HEIGHT,
-            ..output(456)
-        };
-        let rect = menu.menu_rect(Menu::BUTTON, output);
-        assert_eq!(rect, Rect(0, ROW_HEIGHT + PANEL_GAP, WIDTH, 3 * ROW_HEIGHT));
+        let rect = menu.menu_rect(Menu::BUTTON, output(480));
+        assert_eq!(
+            rect,
+            Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, 3 * ROW_HEIGHT)
+        );
         assert!(rect.intersect(Menu::BUTTON).is_none());
     }
 
@@ -299,20 +297,17 @@ mod tests {
             menu.menu_rect(button, output(456)),
             Rect(300, 200 - PANEL_GAP - rows, WIDTH, rows)
         );
-        // Near the top: open below instead of into the top bar.
+        // Near the top: open below instead of into the trusted margin.
         let button = Rect(300, 8, TASK - 1, ROW_HEIGHT);
         let below = menu.menu_rect(button, output(456));
         assert_eq!(below, Rect(300, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, rows));
         assert!(below.intersect(button).is_none());
-        // A menu above may not reach into the top bar either.
-        let barred = Output {
-            top: ROW_HEIGHT,
-            ..output(456)
-        };
-        let button = Rect(300, 96, TASK - 1, ROW_HEIGHT);
+        // A menu above may not reach into the trusted margin either.
+        let barred = output(456);
+        let button = Rect(300, 80, TASK - 1, ROW_HEIGHT);
         assert_eq!(
             menu.menu_rect(button, barred).1,
-            96 + ROW_HEIGHT + PANEL_GAP
+            80 + ROW_HEIGHT + PANEL_GAP
         );
         // At the right edge the menu shifts left instead of leaving the output.
         let button = Rect(640 - 71, 200, 71, ROW_HEIGHT);

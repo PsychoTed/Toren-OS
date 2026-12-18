@@ -24,6 +24,8 @@ mod wallpaper_cache;
 #[cfg(any(target_os = "none", test))]
 mod components;
 #[cfg(any(target_os = "none", test))]
+mod dock;
+#[cfg(any(target_os = "none", test))]
 mod placement;
 #[cfg(any(target_os = "none", test))]
 mod tray;
@@ -73,13 +75,14 @@ mod target {
         finish_reply, receive_error, serve_connections,
     };
     use super::display::Display;
+    use super::dock::Entry;
     use super::input::{Keyboard, Update, drain_batch};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
     use super::pixels::{
         BYTES, DAMAGE, Pixels, ROW, TERMINAL_BYTES, TERMINAL_HEIGHT, TERMINAL_WIDTH,
     };
-    use super::placement::{Action, HEIGHT, Placement, Point, TASK, TITLE, WIDTH};
+    use super::placement::{Action, HEIGHT, Placement, Point, TITLE, WIDTH};
     use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
     use super::sak::KeyEvent;
@@ -91,6 +94,7 @@ mod target {
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, Rejection, Title, WindowState,
     };
+    use toren_settings::Component::Dock as DockId;
 
     libtoren::entry!(run);
 
@@ -193,8 +197,11 @@ mod target {
             if launcher.is_some() {
                 layout.enable_resize(Point(TERMINAL_WIDTH, TERMINAL_HEIGHT));
             }
-            let mut desktop =
-                super::desktop::Desktop::new(display, start.capability("wallpaper-pixels"))?;
+            let mut desktop = super::desktop::Desktop::new(
+                display,
+                start.capability("wallpaper-pixels"),
+                launcher.is_some(),
+            )?;
             desktop.load_settings(start.capability("settings-desktop"));
             Some(Managed {
                 layout,
@@ -232,7 +239,8 @@ mod target {
         require_input(input, input_bind(input, Some((ready, INPUT_READY))))?;
 
         let mut desktop =
-            super::desktop::Desktop::new(&display, start.capability("wallpaper-pixels"))?;
+            super::desktop::Desktop::new(&display, start.capability("wallpaper-pixels"), false)?;
+        desktop.paint_widgets(&display)?;
         let scratch = &raw mut SNAPSHOT;
         // SAFETY: This entry owns the staging buffer for the lifetime of the desktop.
         let scratch = unsafe { &mut *scratch };
@@ -319,6 +327,12 @@ mod target {
                     None
                 }
             });
+        if let Some(display) = pixels.displays.first() {
+            // Draw every component at its saved place, once the layout and
+            // the windows are known.
+            let output = display.output();
+            pixels.repaint_managed(Rect(0, 0, output.width, output.height))?;
+        }
         if let Some(managed) = pixels.managed.as_ref()
             && managed.menu.is_some()
         {
@@ -514,16 +528,52 @@ mod target {
                                     if pressed {
                                         managed.focus_next_launch = false;
                                     }
-                                    if !pressed && managed.desktop.release() {
-                                        if let Some(menu) = managed.menu.as_mut() {
-                                            menu.dismiss();
+                                    if !pressed {
+                                        let (consumed, entry) =
+                                            managed.desktop.release(managed.layout.cursor());
+                                        if consumed {
+                                            if let Some(menu) = managed.menu.as_mut() {
+                                                menu.dismiss();
+                                            }
+                                            match entry {
+                                                Some(Entry::App { index, slot })
+                                                    if !managed.layout.has_window(slot) =>
+                                                {
+                                                    menu_action = Some(MenuAction::Launch {
+                                                        index: super::launcher::APPS[index].1,
+                                                        keyboard: false,
+                                                    });
+                                                }
+                                                Some(
+                                                    Entry::App { slot, .. } | Entry::Window(slot),
+                                                ) => {
+                                                    let old_focus = managed.layout.focus();
+                                                    managed.layout.toggle_window(slot);
+                                                    let focus = managed.layout.focus();
+                                                    selected = focus.unwrap_or(usize::MAX);
+                                                    if focus != old_focus {
+                                                        for slot in
+                                                            [old_focus, focus].into_iter().flatten()
+                                                        {
+                                                            if let Some(connection) =
+                                                                &mut slots[slot]
+                                                            {
+                                                                connection.client.clear_keys();
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                            pointer_changed = true;
+                                            return Ok(());
                                         }
-                                        return Ok(());
                                     }
                                     // An open menu takes the press first, as it closes
                                     // on any click; nothing starts moving under it.
                                     let menu_open =
                                         managed.menu.as_ref().is_some_and(|menu| menu.visible);
+                                    // A press on any component but the Apps button.
                                     let clock = pressed
                                         && !menu_open
                                         && managed.desktop.press(managed.layout.cursor());
@@ -617,6 +667,8 @@ mod target {
                         }
                     }
                     if !trusted.get() {
+                        // Focus, minimize and Alt+Tab all show in the dock.
+                        pixels.sync_dock()?;
                         if let Some(managed) = pixels.managed.as_ref()
                             && let Some(menu) = managed.menu.as_ref()
                             && Some((menu.visible, menu.confirm)) != menu_visible
@@ -1121,7 +1173,7 @@ mod target {
     impl Managed {
         /// Desktop component rects whose move needs a repaint, including
         /// the Apps menu, which follows its button.
-        fn component_rects(&self) -> [Rect; 3] {
+        fn component_rects(&self) -> [Rect; 6] {
             let apps = self.desktop.apps_rect();
             let menu = self
                 .menu
@@ -1130,7 +1182,8 @@ mod target {
                 .map_or(Rect(0, 0, 0, 0), |menu| {
                     menu.menu_rect(apps, self.desktop.output())
                 });
-            [self.desktop.clock_rect(), apps, menu]
+            let [a, b, c, d, e] = self.desktop.rects();
+            [a, b, c, d, e, menu]
         }
 
         fn draw_cursor(
@@ -1214,18 +1267,14 @@ mod target {
         }
 
         fn repaint_managed(&mut self, damage: Rect) -> Result<(), Error> {
-            use super::desktop::{BACKGROUND, PANEL};
+            use super::desktop::BACKGROUND;
             let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
             else {
                 return Ok(());
             };
-            let output = display.output();
             let Point(width, height) = managed.layout.extent();
-            let panel_y = managed.layout.panel_y();
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
-                managed.desktop.paint_top_bar(display)?;
-                display.fill_rect(0, panel_y, output.width, output.height - panel_y, PANEL)?;
                 for slot in managed.layout.order() {
                     let title = managed.titles[slot]
                         .as_ref()
@@ -1260,21 +1309,21 @@ mod target {
                             }
                         }
                     }
-                    let x = slot as u32 * TASK;
-                    if managed.layout.has_window(slot)
-                        && damage.intersect(Rect(x, panel_y, TASK - 1, 24)).is_some()
-                    {
-                        display.fill_rect(x, panel_y, TASK - 1, 24, [0x30, 0x42, 0x58])?;
-                        display.desktop_text(x + 3, panel_y + 4, TASK - 6, title)?;
-                    }
                 }
+                // Components float above the windows.
+                managed.desktop.paint_widgets(display)?;
+                managed.desktop.paint_dock(display, |slot| {
+                    managed.titles[slot]
+                        .as_ref()
+                        .map_or("Window", Title::as_str)
+                })?;
                 if damage.intersect(managed.desktop.clock_rect()).is_some() {
                     managed.desktop.paint_clock(display, self.snapshot)?;
                 }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
-                    display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
-                    display.start_icon(x + (w - 24) / 2, y + 4, [0x30, 0x42, 0x58]);
+                    display.fill_rect(x, y, w, h, super::desktop::ACTIVE)?;
+                    display.start_icon(x + (w - 24) / 2, y + 4, super::desktop::ACTIVE);
                     if menu.visible {
                         let Rect(x, y, w, h) =
                             menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
@@ -1298,11 +1347,31 @@ mod target {
             };
             let origin = managed.layout.origin(slot);
             let Point(width, _) = managed.layout.extent();
-            let panel_y = managed.layout.panel_y();
             if let Some(Point(x, y)) = origin {
                 self.repaint_managed(Rect(x, y, width, TITLE))?;
             }
-            self.repaint_managed(Rect(slot as u32 * TASK, panel_y, TASK - 1, 24))
+            // The dock shows the title too.
+            let dock = self
+                .managed
+                .as_ref()
+                .map(|managed| managed.desktop.rect(DockId));
+            self.sync_dock()?;
+            match dock {
+                Some(rect) => self.repaint_managed(rect),
+                None => Ok(()),
+            }
+        }
+
+        /// Bring the dock up to date with the windows; repaint it if it
+        /// changed.
+        fn sync_dock(&mut self) -> Result<(), Error> {
+            let Some(managed) = self.managed.as_mut() else {
+                return Ok(());
+            };
+            match managed.desktop.sync_dock(&managed.layout) {
+                Some(rect) => self.repaint_managed(rect),
+                None => Ok(()),
+            }
         }
 
         fn apply_pending_titles(&mut self) -> Result<Option<u64>, Error> {
@@ -1351,7 +1420,6 @@ mod target {
             if let Some(managed) = self.managed.as_mut() {
                 let origin = managed.layout.origin(slot);
                 let Point(width, height) = managed.layout.extent();
-                let panel_y = managed.layout.panel_y();
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
                     if slot == 0 {
@@ -1370,7 +1438,7 @@ mod target {
                     self.repaint_managed(Rect(x, y, width, TITLE + height))?;
                 }
                 if view == WindowView::Closed {
-                    self.repaint_managed(Rect(slot as u32 * TASK, panel_y, TASK - 1, 24))?;
+                    self.sync_dock()?;
                 }
                 return Ok(());
             }

@@ -21,6 +21,9 @@ pub enum Key {
     ClockPosition = 4,
     AppsButtonPosition = 5,
     ClockLook = 6,
+    TrayPosition = 7,
+    UsagePosition = 8,
+    DockPosition = 9,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -28,6 +31,30 @@ pub enum Key {
 pub enum Component {
     Clock,
     AppsButton,
+    Tray,
+    Usage,
+    Dock,
+}
+
+impl Component {
+    pub const ALL: [Self; 5] = [
+        Self::Clock,
+        Self::AppsButton,
+        Self::Tray,
+        Self::Usage,
+        Self::Dock,
+    ];
+
+    /// The settings key that stores this component's placement.
+    pub const fn key(self) -> Key {
+        match self {
+            Self::Clock => Key::ClockPosition,
+            Self::AppsButton => Key::AppsButtonPosition,
+            Self::Tray => Key::TrayPosition,
+            Self::Usage => Key::UsagePosition,
+            Self::Dock => Key::DockPosition,
+        }
+    }
 }
 
 /// Fractions of the output are stored in ten-thousandths.
@@ -130,7 +157,7 @@ pub enum Value {
 }
 
 impl Key {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -138,7 +165,22 @@ impl Key {
         Self::ClockPosition,
         Self::AppsButtonPosition,
         Self::ClockLook,
+        Self::TrayPosition,
+        Self::UsagePosition,
+        Self::DockPosition,
     ];
+
+    /// The component whose placement this key stores.
+    const fn component(self) -> Option<Component> {
+        match self {
+            Self::ClockPosition => Some(Component::Clock),
+            Self::AppsButtonPosition => Some(Component::AppsButton),
+            Self::TrayPosition => Some(Component::Tray),
+            Self::UsagePosition => Some(Component::Usage),
+            Self::DockPosition => Some(Component::Dock),
+            _ => None,
+        }
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -151,6 +193,9 @@ impl Key {
             Self::ClockPosition => "desktop.primary.clock.position",
             Self::AppsButtonPosition => "desktop.primary.apps_button.position",
             Self::ClockLook => "desktop.clock.look",
+            Self::TrayPosition => "desktop.primary.tray.position",
+            Self::UsagePosition => "desktop.primary.usage.position",
+            Self::DockPosition => "desktop.primary.dock.position",
         }
     }
 
@@ -169,7 +214,10 @@ impl Key {
             Self::LayoutLocked
             | Self::ClockPosition
             | Self::AppsButtonPosition
-            | Self::ClockLook => Scope::Desktop,
+            | Self::ClockLook
+            | Self::TrayPosition
+            | Self::UsagePosition
+            | Self::DockPosition => Scope::Desktop,
             _ => Scope::User,
         }
     }
@@ -180,9 +228,12 @@ impl Key {
             Self::Theme => Value::Theme(Theme::Night),
             Self::LayoutLocked => Value::LayoutLocked(false),
             Self::RepeatDelay => Value::RepeatDelay(400),
+            Self::ClockLook => Value::ClockLook(Look::Panel),
             Self::ClockPosition => Value::Position(Component::Clock, Placement::Docked),
             Self::AppsButtonPosition => Value::Position(Component::AppsButton, Placement::Docked),
-            Self::ClockLook => Value::ClockLook(Look::Panel),
+            Self::TrayPosition => Value::Position(Component::Tray, Placement::Docked),
+            Self::UsagePosition => Value::Position(Component::Usage, Placement::Docked),
+            Self::DockPosition => Value::Position(Component::Dock, Placement::Docked),
         }
     }
 
@@ -198,11 +249,8 @@ impl Key {
             (Self::Theme, 1) => Value::Theme(Theme::Day),
             (Self::Theme, 2) => Value::Theme(Theme::HighContrast),
             (Self::LayoutLocked, 0 | 1) => Value::LayoutLocked(raw == 1),
-            (Self::ClockPosition, _) => {
-                Value::Position(Component::Clock, Placement::from_raw(raw)?)
-            }
-            (Self::AppsButtonPosition, _) => {
-                Value::Position(Component::AppsButton, Placement::from_raw(raw)?)
+            (key, _) if key.component().is_some() => {
+                Value::Position(key.component()?, Placement::from_raw(raw)?)
             }
             (Self::ClockLook, 0) => Value::ClockLook(Look::Panel),
             (Self::ClockLook, 1) => Value::ClockLook(Look::Transparent),
@@ -216,9 +264,7 @@ impl Key {
             (Self::Language, "en") | (Self::Theme, "night") | (Self::LayoutLocked, "false") => 0,
             (Self::Language, "sv") | (Self::Theme, "day") | (Self::LayoutLocked, "true") => 1,
             (Self::Theme, "high-contrast") => 2,
-            (Self::ClockPosition | Self::AppsButtonPosition, position) => {
-                Placement::parse(position)?.raw()
-            }
+            (key, position) if key.component().is_some() => Placement::parse(position)?.raw(),
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
             (Self::RepeatDelay, number) => number.parse().ok()?,
@@ -235,8 +281,7 @@ impl Value {
             Self::Theme(_) => Key::Theme,
             Self::LayoutLocked(_) => Key::LayoutLocked,
             Self::RepeatDelay(_) => Key::RepeatDelay,
-            Self::Position(Component::Clock, _) => Key::ClockPosition,
-            Self::Position(Component::AppsButton, _) => Key::AppsButtonPosition,
+            Self::Position(component, _) => component.key(),
             Self::ClockLook(_) => Key::ClockLook,
         }
     }
@@ -494,7 +539,7 @@ mod tests {
     #[test]
     fn component_positions_have_distinct_docked_and_floating_encodings() {
         let mut bytes = [0; BUFFER];
-        for component in [Component::Clock, Component::AppsButton] {
+        for component in Component::ALL {
             for placement in [
                 Placement::Docked,
                 Placement::Free { x: 0, y: 0 },
@@ -539,6 +584,9 @@ mod tests {
             (Key::ClockPosition, "0.0200,0.9600"),
             (Key::AppsButtonPosition, "1.0000,0.0000"),
             (Key::AppsButtonPosition, "0.0007,0.5000"),
+            (Key::TrayPosition, "docked"),
+            (Key::UsagePosition, "0.5000,0.0200"),
+            (Key::DockPosition, "0.5000,1.0000"),
             (Key::ClockLook, "panel"),
             (Key::ClockLook, "transparent"),
         ] {

@@ -8,16 +8,17 @@ const STACK: u64 = 0x2301_1000;
 const STACK_BYTES: u64 = 16 * 1024;
 const DOCKED: u32 = u32::MAX;
 /// The latest unsaved placement per component, and which ones are pending.
-static PLACEMENTS: [AtomicU32; 2] = [const { AtomicU32::new(DOCKED) }; 2];
+static PLACEMENTS: [AtomicU32; COMPONENTS.len()] =
+    [const { AtomicU32::new(DOCKED) }; COMPONENTS.len()];
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static CLOCK_LOOK: AtomicU32 = AtomicU32::new(0);
-const LOOK_PENDING: u32 = 1 << 2;
-const COMPONENTS: [Component; 2] = [Component::Clock, Component::AppsButton];
+const LOOK_PENDING: u32 = 1 << COMPONENTS.len();
+const COMPONENTS: [Component; 5] = Component::ALL;
 
 /// The saved desktop layout for the primary output.
 pub struct Layout {
-    pub clock: Placement,
-    pub apps: Placement,
+    /// Indexed by `Component as usize`.
+    pub placements: [Placement; COMPONENTS.len()],
     pub clock_look: Look,
 }
 
@@ -26,19 +27,18 @@ impl Layout {
     pub fn load(handle: Handle) -> Self {
         let client = Client(Endpoint(handle));
         let mut layout = Self {
-            clock: Placement::Docked,
-            apps: Placement::Docked,
+            placements: [Placement::Docked; COMPONENTS.len()],
             clock_look: Look::Panel,
         };
         let Ok(now) = clock_get() else {
             return layout;
         };
         let deadline = Deadline::At(now.saturating_add(500_000_000));
-        for key in [Key::ClockPosition, Key::AppsButtonPosition, Key::ClockLook] {
+        let keys = COMPONENTS.map(Component::key);
+        for key in keys.into_iter().chain([Key::ClockLook]) {
             match client.get(key, deadline) {
-                Ok((Value::Position(Component::Clock, placement), _)) => layout.clock = placement,
-                Ok((Value::Position(Component::AppsButton, placement), _)) => {
-                    layout.apps = placement
+                Ok((Value::Position(component, placement), _)) if component.key() == key => {
+                    layout.placements[component as usize] = placement
                 }
                 Ok((Value::ClockLook(look), _)) => layout.clock_look = look,
                 _ => {}
@@ -168,6 +168,9 @@ extern "C" fn writer_main(arg: u64) -> ! {
                     let _ = libtoren::debug_write(match component {
                         Component::Clock => "gui-desktop: clock position saved\n",
                         Component::AppsButton => "gui-desktop: apps button position saved\n",
+                        Component::Tray => "gui-desktop: tray position saved\n",
+                        Component::Usage => "gui-desktop: usage position saved\n",
+                        Component::Dock => "gui-desktop: dock position saved\n",
                     });
                 }
             }
