@@ -12,6 +12,9 @@ third-party components are used:
 |[aes-gcm-siv](https://crates.io/crates/aes-gcm-siv), [hkdf](https://crates.io/crates/hkdf), [argon2](https://crates.io/crates/argon2) (RustCrypto, with `aes`, `polyval`, `aead`, `blake2` and their helpers), [zeroize](https://crates.io/crates/zeroize)|0.12, 0.13, 0.6, 1.8|MIT OR Apache-2.0|Block encryption, key derivation and password key slots in `tfs/`|
 |[blake2](https://crates.io/crates/blake2) and [chacha20](https://crates.io/crates/chacha20) (RustCrypto, with `digest`, `cipher`, `inout`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cmov`, `ctutils`, `cfg-if`, `zeroize`)|0.11.0, 0.10.2|MIT OR Apache-2.0|The kernel's random generator (`kernel/src/entropy.rs`): BLAKE2s-256 seeding, ChaCha20 output, software backend only|
 |[blake3](https://crates.io/crates/blake3)|1.8|CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception|Block checksums in `tfs/`|
+|[ext4-view](https://crates.io/crates/ext4-view)|1.0.0|MIT OR Apache-2.0|Reading ext2/3/4 in `user/foreign-fs` (with `bitflags`, `crc`, `crc-catalog`)|
+|[ntfs](https://crates.io/crates/ntfs) (Colin Finck)|0.4.0|MIT OR Apache-2.0|Reading NTFS in `user/foreign-fs` (with `binrw` and `binrw_derive` 0.11.3 (MIT), `nt-string`, `arrayvec`, `derive_more` (MIT), `displaydoc`, `enumn`, `memoffset` (MIT), `strum_macros` (MIT), `widestring`)|
+|[hadris-fat](https://crates.io/crates/hadris-fat)|2.5.0|MIT|Reading FAT12/16/32 in `user/foreign-fs` (with `hadris-common`, `hadris-fixed`, `hadris-io`, `hadris-macros`, `hadris-path` (MIT), `embedded-io`, `bytemuck`, `chrono`, `heapless`, `spin` (MIT), `zerocopy`)|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
