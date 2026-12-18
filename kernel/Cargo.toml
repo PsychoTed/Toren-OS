@@ -37,6 +37,10 @@ opt-level = 1
 
 [profile.release]
 overflow-checks = true
+# Fat LTO (2026-12-18, PR 430): release kernel 540 -> 492 KiB, measured with
+# tools/lto-bench.sh under KVM on an i7-8750H and an AMD E2-9000e (20 boots
+# each): IPC round trip and IRQ latency equal or faster.
+lto = "fat"
 panic = "abort"
 opt-level = "s"
 debug = 1

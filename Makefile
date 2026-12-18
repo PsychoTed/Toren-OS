@@ -20,7 +20,7 @@
 ARCH       ?= x86_64
 KERNEL_FEATURES ?=
 # Link-time optimization for both kernels, for measuring only (tools/lto-bench.sh):
-# empty = the profile in kernel/Cargo.toml, else a cargo value such as `fat`.
+# empty = the profile in kernel/Cargo.toml (fat), else a cargo value such as `false`.
 KERNEL_LTO ?=
 KERNEL_CARGO_ENV := $(if $(KERNEL_LTO),CARGO_PROFILE_RELEASE_LTO=$(KERNEL_LTO))
 USER_FEATURES ?=

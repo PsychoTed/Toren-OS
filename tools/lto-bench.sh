@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fat LTO measurement (docs/reports/kernel-size-2026-12.md, candidate A2).
 #
-# Builds the kernel twice, with the profile in kernel/Cargo.toml ("base") and
-# with `lto = "fat"` ("fat"), boots each self-test kernel RUNS times under KVM
+# Builds the kernel twice, without LTO ("base", cargo's `lto = false`) and
+# with `lto = "fat"` ("fat", the profile in kernel/Cargo.toml since PR 430), boots each self-test kernel RUNS times under KVM
 # (`test=selftest`, 2 vCPUs), alternating the two, and compares the medians of
 # the IPC round trip and IRQ latency the kernel measures. Also reports the
 # size of both release kernels. Changes nothing in the repository; output in
@@ -67,7 +67,7 @@ print(sum((int(l.split()[5], 16) + 4095) // 4096 * 4 for l in out.splitlines() i
         --protective-msdos-label "$dir" -o "$OUT/$v.iso" >/dev/null 2>&1
 }
 
-make_variant base ""
+make_variant base false
 make_variant fat fat
 
 for i in $(seq 1 "$RUNS"); do
