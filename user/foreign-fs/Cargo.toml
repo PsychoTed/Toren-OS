@@ -1,0 +1,25 @@
+[package]
+name = "foreign-fs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Read-only access to file systems Toren did not create (FAT, ext2/3/4, NTFS)"
+
+# Pinned exactly: each version was read for its unsafe code and no_std fit (docs/FOREIGN_FS.md).
+# Upgrades are a reviewed change, not a `cargo update`.
+[dependencies]
+# FAT12/16/32. Read path only: no `write` feature, so the volume cannot be changed.
+hadris-fat = { version = "=2.5.0", default-features = false, features = ["read", "lfn", "alloc", "sync"] }
+# ext2/3/4, read-only by design, forbid(unsafe_code).
+ext4-view = { version = "=1.0.0", default-features = false }
+# NTFS, read-only, forbid(unsafe_code).
+ntfs = { version = "=0.4.0", default-features = false }
+# The I/O traits `ntfs` reads through (its own dependency, same version).
+binrw = { version = "=0.11.3", default-features = false }
+# The error trait `hadris-fat`'s I/O traits require (its own dependency, same version).
+embedded-io = { version = "=0.7.1", default-features = false }
+
+[dev-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }

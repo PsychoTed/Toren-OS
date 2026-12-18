@@ -17,6 +17,7 @@ members = [
     "unlock",
     "shell",
     "demos",
+    "foreign-fs",
 ]
 resolver = "3"
 
