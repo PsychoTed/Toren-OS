@@ -194,7 +194,7 @@ make_iso() {
         --protective-msdos-label "$dir" -o "$dir.iso" >/dev/null 2>&1
 }
 
-run_case() {
+run_case_once() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
@@ -240,6 +240,7 @@ run_case() {
             -device nec-usb-xhci,bus=xhci-port,id=xhci,msi=on,p2=4,p3=2)
         if [[ "$name" = xhci-driver || "$name" = xhci-driver-wrap ]]; then
             local usb_disk="$OUT/$name-usb.raw"
+            rm -f "$usb_disk"
             truncate -s 1M "$usb_disk" || return 1
             devices+=(-device usb-kbd,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=3
                 -drive "if=none,id=usb-test-disk,format=raw,file=$usb_disk"
@@ -250,6 +251,7 @@ run_case() {
         # Modern-only virtio-blk on its own PCIe port, backed by a scratch
         # image whose sector 0 holds the marker the driver checks.
         local blk_disk="$OUT/$name-disk.raw"
+        rm -f "$blk_disk"
         truncate -s 1M "$blk_disk" || return 1
         printf 'TOREN-VIRTIO-BLK-TEST' | dd of="$blk_disk" conv=notrunc status=none || return 1
         devices=(-device pcie-root-port,id=virtio-port
@@ -437,6 +439,8 @@ run_case() {
     [[ -n "$events_pid" ]] && wait "$events_pid"
     kill "$wpid" 2>/dev/null
     wait "$wpid" 2>/dev/null
+    # The exit codes of QEMU itself, for `run_case`'s retry (DOS-192/194).
+    echo "$rc $first_boot" > "$OUT/$name.rc"
     local secs=$((SECONDS - start)) verdict
     case $rc in
         33) verdict=OK ;;
@@ -904,7 +908,42 @@ selected=$(echo "$CASES" | awk -v f="$FILTER" -v g="$GROUP" '
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
-export -f run_case
+# One case. If QEMU itself crashed on the host (SIGABRT: code 134, SIGSEGV:
+# code 139), in the case's own boot or its first one, the guest was never
+# judged: run the case once more, and say so in its verdict. The first
+# attempt's files stay in build/test/<case>.crash1/. Seen in CI with
+# Ubuntu's QEMU 8.2.2 under multi-threaded TCG, before the guest did any
+# DMA (DOS-192 #389, DOS-194 #403; upstream QEMU issue 2220, closed without
+# a fix). Every check the retry runs is the same; a second crash fails.
+run_case() {
+    local name=$1 rc first_boot
+    run_case_once "$@"
+    read -r rc first_boot < "$OUT/$name.rc" 2>/dev/null || return 0
+    case " $rc $first_boot " in
+        *" 134 "*|*" 139 "*) ;;
+        *) return 0 ;;
+    esac
+    local keep="$OUT/$name.crash1"
+    rm -rf "$keep" && mkdir -p "$keep"
+    local f
+    # Only this case's logs: `$name-*` would also match other cases
+    # (tfs-disk, tfs-disk-ahci). Disk images are made afresh by the case.
+    # Sockets (monitor, QMP) are not logs: removed, not kept.
+    for f in "$OUT/$name".* "$OUT/$name"-boot1.*; do
+        if [[ -S "$f" ]]; then
+            rm -f "$f"
+        elif [[ -e "$f" && "$f" != "$keep" ]]; then
+            mv "$f" "$keep/"
+        fi
+    done
+    run_case_once "$@"
+    # The verdict stays the retry's own; the note says it was a retry.
+    local n verdict secs
+    IFS='|' read -r n verdict secs < "$OUT/$name.result"
+    echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
+}
+
+export -f run_case_once run_case
 export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
@@ -916,11 +955,16 @@ fail=0
 echo
 echo "Test cases:"
 while read -r name _; do
-    IFS='|' read -r n verdict secs < "$OUT/$name.result"
-    printf '  %-24s %-28s %3s s\n' "$n" "$verdict" "$secs"
+    IFS='|' read -r n verdict secs note < "$OUT/$name.result"
+    printf '  %-24s %-28s %3s s%s\n' "$n" "$verdict" "$secs" "${note:+  [$note]}"
+    if [[ -n "$note" && -n "${GITHUB_ACTIONS:-}" ]]; then
+        echo "::warning::$n: $note (first attempt in build/test/$n.crash1/)"
+    fi
     if [ "$verdict" != OK ]; then
         fail=1
-        { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
+        # Every failed check (`fail` or `FAIL`, as `user_shell` writes it),
+        # then the last lines (DOS-193).
+        { grep -aE '^TEST: .* (fail|FAIL)' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
         case "$name" in
             ahci-driver)
                 echo "      -- AHCI driver serial output --"

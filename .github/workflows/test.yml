@@ -41,6 +41,7 @@ jobs:
           path: |
             build/test/*.log
             build/test/*.hang
+            build/test/*.crash1/
 
 
   qemu-timers:
@@ -82,3 +83,4 @@ jobs:
           path: |
             build/test/*.log
             build/test/*.hang
+            build/test/*.crash1/
