@@ -566,12 +566,18 @@ mod target {
                         }
                         out!(self, "{}", editor.line.as_str());
                     }
+                    // The finished line goes to the console before the
+                    // command runs: a program it starts writes to the
+                    // console itself, and must not land inside the echoed
+                    // line (DOS-193).
                     Edit::Done => {
                         out!(self, "\n");
+                        self.out.flush();
                         return editor.line;
                     }
                     Edit::Cancel => {
                         out!(self, "{DIM}^C{NORMAL}\n");
+                        self.out.flush();
                         return line::Line::EMPTY;
                     }
                     Edit::Redraw => {

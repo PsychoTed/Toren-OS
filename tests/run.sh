@@ -920,7 +920,9 @@ while read -r name _; do
     printf '  %-24s %-28s %3s s\n' "$n" "$verdict" "$secs"
     if [ "$verdict" != OK ]; then
         fail=1
-        { grep -a '^TEST: .* fail' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
+        # Every failed check (`fail` or `FAIL`, as `user_shell` writes it),
+        # then the last lines (DOS-193).
+        { grep -aE '^TEST: .* (fail|FAIL)' "$OUT/$name.log"; grep -a '^TEST: ' "$OUT/$name.log" | tail -5; } | awk '!seen[$0]++' | sed 's/^/      /'
         case "$name" in
             ahci-driver)
                 echo "      -- AHCI driver serial output --"
