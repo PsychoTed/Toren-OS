@@ -175,6 +175,29 @@ What this needs, in order:
 folder gets only its own private folder and the powerbox until the user grants more (ADR-0027
 item 8). Some apps will break; the fix is a narrower grant, never a wider default.
 
+**Trust in Flathub, stated honestly** (checked 2026-12-18). Flathub builds most apps from a
+public manifest on its own servers without network access, signs the builds, holds changes to
+static permissions for human review, and marks developer-verified apps (over half of all apps
+in [February 2025](https://docs.flathub.org/blog/app-safety-layered-approach-source-to-user)).
+The known weak points ([GNOME developer, July 2025](https://blogs.gnome.org/mcatanzaro/2025/07/21/fedora-must-carefully-embrace-flathub/)):
+many apps ask for broad static permissions that empty the sandbox; 994 of 3,438 apps then used
+an end-of-life runtime; some apps repackage prebuilt binaries instead of building from source;
+some maintainers are unresponsive; few volunteer reviewers (Flathub banned AI-generated
+submissions in May 2026 partly because of review load). No confirmed malware incident on
+Flathub was found in this check.
+
+What our model solves and what it does not:
+
+* **Solved by the box:** broad permissions. A Flathub app's permission list is only a request;
+  the default grant is narrow (above), so a malicious or careless app reaches its own folder,
+  the powerbox and its granted network hosts, not the user's data.
+* **Not solved:** a vulnerable library inside an app or an end-of-life runtime still gets
+  exploited inside the box, and a malicious app still misuses what the user grants it.
+* **Library policy:** by default list only apps that are built from source on Flathub and use a
+  supported runtime; verified apps are marked; unverified apps and apps on end-of-life runtimes
+  need an explicit "show all" with a warning; an installed app whose runtime goes end-of-life
+  is flagged in the library.
+
 **Licenses in the library:** Flathub also hosts proprietary apps (Discord, Spotify and Google
 Chrome are among its most downloaded). The library shows each app's license and offers a
 "free software only" filter.
