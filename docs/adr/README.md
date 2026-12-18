@@ -39,7 +39,7 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0005](0005-limine.md) | Limine as bootloader (for the time being) | Implementation | Decided |
 | [0006](0006-i18n-and-events.md) | Message IDs, structured events and translation in user mode | Architecture | Decided |
 | [0007](0007-wx-policy.md) | W^X without exception in the kernel, double mapping for JIT | Security policy | Superseded by [0015](0015-physical-wx.md) |
-| [0008](0008-license.md) | License: MIT OR Apache-2.0 | Core principle | Decided |
+| [0008](0008-license.md) | License: MIT OR Apache-2.0 | Core principle | Decided, amended 2026-12-18 (MPL-2.0 as unmodified dependencies) |
 | [0009](0009-post-quantum-cryptography.md) | Quantum-safe cryptography and crypto-agility | Algorithm choice | Decided |
 | [0010](0010-dfs-separate-library.md) | Own filesystem, developed as a separate library | Architecture | Decided |
 | [0011](0011-rhai-user-mode.md) | Rhai as scripting language, never in ring 0 | Technology choice | Decided |
@@ -63,3 +63,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0029](0029-app-facing-rust-api.md) | App-facing Rust API: layers above the syscall ABI, stability, typed capabilities, errors, one wait set, kernel gap list | Architecture | Proposal |
 | [0030](0030-user-space-process-creation.md) | User-space process creation: spawner capability, image copied from a memory object, explicit derived grants, process handle | Architecture | Proposal |
 | [0031](0031-desktop-shell-layout-glass-and-workspaces.md) | Desktop shell: top bar with tray and clock, dock, logo start tree, window style, glass from a once-blurred wallpaper, workspaces and extend/clone | Architecture | Proposal |
+| [0032](0032-network-stack-and-browser-track.md) | Network stack in user mode (NIC driver, `net-service` with smoltcp, TLS in the program) and the browser track (pure Rust Blitz + Boa first, then Servo; one content process per site) | Architecture | Proposal |

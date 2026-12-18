@@ -21,7 +21,7 @@ Security-relevant code must have a test attempting to break the corresponding in
 4. **`unsafe`** only where it is needed, each block with a `// SAFETY:` comment. A list of the
 modules that use `unsafe` (`docs/UNSAFE.md`) is planned but does not exist yet; new safe-only
 modules should start with `#![forbid(unsafe_code)]`.
-5. **No new dependencies** without justification. No GPL dependencies (the license is MIT OR Apache-2.0).
+5. **No new dependencies** without justification. No GPL dependencies (the license is MIT OR Apache-2.0). MPL-2.0 only as unmodified dependencies of separate programs or user-mode services, never copied into our files ([ADR-0008](docs/adr/0008-license.md)).
 6. **No hardcoded text** in the user interface. Everything via message IDs (see DESIGN.md, i18n).
 New messages need English text. Swedish and other languages are welcome to be added.
 7. **Never write cryptography yourself.** Use audited libraries (see [docs/CRYPTO.md](docs/CRYPTO.md)).
