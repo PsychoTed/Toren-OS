@@ -222,8 +222,9 @@ The interface between a storage driver and `tfs-server`, in place of
 `MemDevice`. It mirrors TFS's `BlockDevice` trait (`tfs/src/dev/mod.rs`):
 read, write, flush and discard in 4 KiB blocks, and writes are durable
 only after a successful flush. Protocol constants and the shared range
-check: `user/block-protocol.rs`. Driver side: `user/block-serve.rs` (shared by the drivers);
-client side: `user/tfs-server/src/block.rs`.
+check: `user/block-protocol.rs`. Server side: `user/block-serve.rs` in the partition server
+(`user/part-server`, "Partition layer" below), which reaches the driver through the raw disk
+protocol; client side: `user/tfs-server/src/block.rs`.
 
 * **Transport:** an IPC endpoint (protocol 4) plus one shared memory object
   (the data window, 64 KiB to start) that the client creates and passes in
@@ -252,7 +253,7 @@ client side: `user/tfs-server/src/block.rs`.
     repeated; `TABLE` writes the new GPT and reads it back. Outside install
     mode, or before `ERASE`, they get `ERR_DENIED`. Nothing is served in
     install mode until `ERASE`.
-* **Checks in the driver (fail closed):** range against the disk with
+* **Checks in the partition server and again in the driver (fail closed):** range against the partition and the disk with
   checked arithmetic (as `check_range` in TFS), window range, block size a
   whole number of device sectors, writes refused on a read-only device.
   A device error, timeout or `NEEDS_RESET` returns `ERR_IO`, marks the
@@ -261,8 +262,9 @@ client side: `user/tfs-server/src/block.rs`.
   last committed state on disk, and the file service answers with errors
   until the next boot.
 * **Authority:** the kernel creates the endpoint at boot
-  (`kernel/src/fs.rs`), gives RECEIVE to the driver and SEND + GRANT only
-  to `tfs-server`, and holds a sender of its own until the server exists.
+  (`kernel/src/fs.rs`), gives RECEIVE to the partition server and SEND +
+  GRANT only to `tfs-server`, and holds a sender of its own until the
+  server exists.
   The driver never interprets block contents (TFS encrypts them), so a
   compromised driver can lose or corrupt data but not read plaintext.
 * **Open questions:** queue depth above one (needed for the 0.6
@@ -346,32 +348,60 @@ disk).
 
 ## Partition layer and foreign file systems
 
-The first version is implemented (2026-12-16); FAT32 and the other file
-system servers are not. Toren needs the layer to share a disk with an EFI
-system partition or with other operating systems:
+The first version is implemented (2026-12-16) and runs in its own process
+since DOS-180 (2026-12-18); FAT32 and the other file system servers are
+not. Toren needs the layer to share a disk with an EFI system partition or
+with other operating systems:
 
 ```
-block driver (virtio-blk, AHCI, later NVMe)
-  -> partition layer (GPT, protective MBR): user/gpt.rs in the driver's block service
-       -> the file system server of the Toren partition (tfs-server; later one per partition)
+block driver (virtio-blk, AHCI, NVMe): DMA grant, sectors only (user/disk-serve.rs)
+  ^ disk: raw disk protocol 6 (user/disk-protocol.rs), one client
+part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
+  ^ block: the Toren partition (tfs-server, or the installer in the install boot)
+  ^ block-ro: the other partitions, read-only (fsread)
 ```
 
-* **No kernel change.** The partition layer is user-space code
-  (`user/gpt.rs`, used by `user/block-serve.rs`). Block numbers in the
+* **User space only.** The partition layer is user-space code
+  (`user/gpt.rs`, used by `user/block-serve.rs` in `user/part-server`). Block numbers in the
   block protocol (version 2) are relative to the served partition: the
   block service range-checks a request against the partition's size and,
   after adding the partition's offset with checked arithmetic, against its
   end again, so a file system server cannot reach outside its partition.
   A file system server does not know whether a partition layer exists.
-* **Where it runs:** for now inside the driver process, in front of the
-  one block endpoint. That saves a process, a second copy of every block
-  and a change to the kernel's boot code. The cost: the parser of
-  untrusted on-disk bytes runs in the process that holds the DMA grant. It
-  has no `unsafe`, no allocation, one sector of buffer, checked
-  arithmetic, and host tests with hostile headers and random bytes; a
-  panic only stops the driver (fail closed). It moves into its own process
-  when a second file system server needs a second partition endpoint;
-  `gpt.rs` is already shared code for that.
+* **Where it runs (DOS-180, #317):** in `part-server`, its own process,
+  never in the driver. The driver holds the DMA grant and parses nothing:
+  it serves whole-disk sectors on the `disk` endpoint (protocol 6:
+  `INFO`, `ATTACH`, `READ`, `WRITE`, `FLUSH`), range-checked against the
+  disk, to one client. The kernel starts the partition server once the
+  driver serves, with SEND + GRANT on `disk`, RECEIVE on `block` and,
+  outside the install boot, on `block-ro`; it never parses untrusted bytes
+  with a DMA grant. A parser bug can lose or corrupt data on this disk but
+  cannot reach memory through the device. The parser still has no
+  `unsafe`, no allocation, one sector of buffer, checked arithmetic, and
+  host tests with hostile headers and random bytes.
+* **No extra copy.** A client's window is passed on to the driver
+  (`ATTACH` into a slot: 0 the partition server's own scratch window for
+  the table, 1 `block`, 2 `block-ro`, 3 reserved for the FAT/exFAT write
+  endpoint), so data is copied once, between the DMA buffer and the
+  client's window, as before. The cost is one IPC round trip more per
+  request; it counts in the 0.6 performance gate.
+* **The table is locked in normal use.** The driver refuses every write
+  that touches the GPT metadata zones (sectors `0..2 + 16 KiB/sector`: the
+  protective MBR, primary header and a standard entry array; the last
+  `1 + 16 KiB/sector`: the backup array and header) unless it runs in
+  install mode, which the kernel gives only in the "Install Toren OS"
+  boot, or the disk is a virtual test disk (virtio-blk, which gets a GPT
+  when blank). The refusal is `ERR_DENIED` with a console warning, and the
+  partition server then fails the disk closed. So a bug in, or an
+  attacker in, the partition server can write inside the partitions it
+  serves but cannot rewrite or erase the partition table. A table whose
+  headers, arrays or usable range lie outside those zones (legal GPT, but
+  not what Toren or common tools write) is served read-only
+  (`NONSTANDARD`). A future disk manager gets table writes the same way as
+  the installer: a kernel-given mode after the user's confirmation. Known
+  limits: the EBRs of MBR logical partitions lie inside the disk and are
+  not fenced (MBR disks are served read-only anyway), and the fence does
+  not stop writes inside a served partition.
 * **What it reads:** the protective MBR in LBA 0, the primary GPT header
   and entry array, and the backup GPT (from the primary's pointer, else the
   disk's last sector). Both header and entry-array CRC32s are checked, and
@@ -441,7 +471,7 @@ block driver (virtio-blk, AHCI, later NVMe)
   New dependencies follow the dependency policy (licence, `unsafe` count,
   review of the lines Toren uses).
 * **Foreign file systems:** read-only first: FAT12/16/32, exFAT,
-  ext2/3/4 and NTFS in `user/foreign-fs`, served through the driver's
+  ext2/3/4 and NTFS in `user/foreign-fs`, served through the partition server's
   read-only `block-ro` endpoint (any partition except Toren's, in disk
   sectors) to `fsread` and the shell's `foreign` command (done); plan,
   crates and tests in [FOREIGN_FS.md](FOREIGN_FS.md).

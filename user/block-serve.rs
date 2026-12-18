@@ -1,76 +1,73 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The block service (`serve` mode), shared by the block drivers (included with `#[path]`):
-//! one client, requests over the `block` endpoint, data through the client's shared window
-//! (`block-protocol.rs`, docs/STORAGE_DRIVERS.md). Fails closed: after one device error every
-//! later request gets `ERR_IO`, and the driver never touches the device again until it is
-//! restarted.
+//! The block service of the partition server (`part-server`, DOS-180): one client, requests
+//! over the `block` endpoint, data through the client's shared window (`block-protocol.rs`,
+//! docs/STORAGE_DRIVERS.md "Partition layer"). The disk itself is the block driver's raw disk
+//! service (`disk-protocol.rs`), reached through [`Device`]: the client's window is passed on to
+//! the driver, so data is copied once, between the device and the window. This process parses
+//! the untrusted partition table and holds no DMA grant; the driver parses nothing. Fails
+//! closed: after one device error every later request gets `ERR_IO`.
 //!
 //! The partition layer runs here, before serving (`gpt.rs`): the client sees only the disk's
 //! Toren TFS partition, with block numbers relative to it, and every request is range-checked
 //! against that partition before the offset is added. Other partitions are listed
 //! (`DESCRIBE`), never served. A partition table is written only to a blank virtual test disk
-//! (`Disk::auto_format`); a real disk gets one only from the installer.
+//! (`Device::auto_format`); a real disk gets one only from the installer.
 //!
-//! Foreign partitions (docs/FOREIGN_FS.md): when the driver also has a `block-ro` endpoint,
+//! Foreign partitions (docs/FOREIGN_FS.md): when the server also has a `block-ro` endpoint,
 //! the same loop serves it, read-only, for `fsread`: any one partition other than the Toren
 //! one, opened by number and read in disk sectors (`block-protocol.rs`). Both endpoints wake
 //! one notification; a device error on either fails the whole disk closed.
 //!
-//! Install mode (the driver's `install` argument, which the kernel gives only when booted from
+//! Install mode (the partition server's `install` argument, which the kernel gives only when booted from
 //! the "Install Toren OS" entry, docs/INSTALLER.md): nothing is served until the client erases
 //! the partition table (`ERASE`); it then writes the mode A layout's two partitions (`OPEN` with
 //! the partition) and finally the new table (`TABLE`).
 
+use crate::disk_protocol::{SLOT_FOREIGN, SLOT_MAIN};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
     self, BLOCK, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
     ERR_RANGE, ERR_READ_ONLY, FAILURE, FLAG_AUTO_FORMAT, FLAG_FLUSH, FLAG_READ_ONLY, FLUSH, OK,
-    OPEN, PART_ESP, PART_TOREN, READ, TABLE, WINDOW_BYTES, WINDOW_PAGES, WRITE,
+    OPEN, PART_ESP, PART_TOREN, READ, TABLE, WINDOW_BYTES, WRITE,
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
-use libtoren::{
-    Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken, mem_map_object, mem_unmap,
-};
+use libtoren::{Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken};
 
-/// What a driver's disk offers the block service.
-pub trait Disk {
+/// The disk as the partition server reaches it: the driver's raw disk service
+/// (`disk-protocol.rs`), in disk sectors, with data in the windows attached to the driver.
+pub trait Device {
     /// Logical sector size in bytes: 512 or 4096.
     fn sector_size(&self) -> u64;
     fn sectors(&self) -> u64;
     fn is_read_only(&self) -> bool;
     fn can_flush(&self) -> bool;
-    /// Only a virtual test disk (virtio-blk) may be formatted by the file service's
-    /// blank-disk heuristic. Real disks never are (docs/STORAGE_DRIVERS.md).
+    /// Only a virtual test disk (virtio-blk) may get a partition table, and its Toren partition
+    /// a file system, without the installer. Real disks never do (docs/STORAGE_DRIVERS.md).
     fn auto_format(&self) -> bool;
     /// The disk's model, or "" when the device does not report one.
     fn model(&self) -> &str;
-    /// Read `count` sectors from `sector` into raw memory at `to`.
-    ///
-    /// # Safety
-    /// `to..to + count * sector_size` must be mapped and writable.
-    unsafe fn read_raw(&mut self, sector: u64, count: u64, to: *mut u8)
+    /// Pass a client's window on to the driver, into `slot` (`disk-protocol.rs` `SLOT_*`). The
+    /// handle is consumed. `Err`: a block protocol `ERR_*` code (`ERR_MALFORMED` for a window
+    /// the driver refuses, `ERR_IO` when the driver is gone).
+    fn attach(&mut self, slot: u32, window: Handle) -> Result<(), u32>;
+    /// Read `count` sectors from `sector` into window `slot` at byte `offset`.
+    fn read(&mut self, sector: u64, count: u64, slot: u32, offset: u64)
     -> Result<(), &'static str>;
-    /// Write `count` sectors from raw memory at `from`.
-    ///
-    /// # Safety
-    /// `from..from + count * sector_size` must be mapped and readable.
-    unsafe fn write_raw(
+    /// Write `count` sectors from window `slot` at byte `offset`.
+    fn write(
         &mut self,
         sector: u64,
         count: u64,
-        from: *const u8,
+        slot: u32,
+        offset: u64,
     ) -> Result<(), &'static str>;
     fn flush(&mut self) -> Result<(), &'static str>;
-    /// Stop the device for good after an error.
-    fn fail(&self);
+    /// Read whole sectors from `sector` into `buf`, through the partition server's own window.
+    fn read_buf(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), &'static str>;
+    /// Write whole sectors from `buf` to `sector`, through the partition server's own window.
+    fn write_buf(&mut self, sector: u64, buf: &[u8]) -> Result<(), &'static str>;
 }
-
-/// The window's address. Nothing else is mapped above it in this process,
-/// so a wrongly sized object maps there harmlessly and is unmapped again.
-const WINDOW_VA: u64 = 0x3600_0000;
-/// The foreign endpoint's window, likewise.
-const FOREIGN_VA: u64 = 0x3700_0000;
 
 /// The partition the foreign endpoint serves (after its `OPEN`).
 #[derive(Clone, Copy, Default)]
@@ -105,7 +102,7 @@ struct State {
 /// `install`: install mode (see the module documentation). `foreign`: the read-only endpoint
 /// for the disk's other partitions, if the kernel gave one (never in install mode).
 pub fn serve(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     endpoint: Endpoint,
     foreign: Option<Endpoint>,
     name: &str,
@@ -133,7 +130,6 @@ pub fn serve(
     if let Err(error) = probe(disk, &mut state, &mut buffers[0], name) {
         state.failed = true;
         state.blocks = 0;
-        disk.fail();
         report(format_args!(
             "{name}: FAIL {error} while reading the partition table; refusing further requests\n"
         ));
@@ -149,9 +145,9 @@ const SCRATCH_MAGIC: &[u8] = b"TOREN-SCRATCH-DISK";
 const PROBE_BYTES: u64 = 1 << 20;
 
 /// The disk as the partition table parser sees it.
-struct Raw<'a, D: Disk>(&'a mut D);
+struct Raw<'a, D: Device>(&'a mut D);
 
-impl<D: Disk> Raw<'_, D> {
+impl<D: Device> Raw<'_, D> {
     /// Whole sectors in `len` bytes from `lba`, all on the disk.
     fn count(&self, lba: u64, len: usize) -> Result<u64, &'static str> {
         let size = self.0.sector_size();
@@ -166,7 +162,7 @@ impl<D: Disk> Raw<'_, D> {
     }
 }
 
-impl<D: Disk> gpt::Sectors for Raw<'_, D> {
+impl<D: Device> gpt::Sectors for Raw<'_, D> {
     fn sector_size(&self) -> u64 {
         self.0.sector_size()
     }
@@ -175,16 +171,16 @@ impl<D: Disk> gpt::Sectors for Raw<'_, D> {
     }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), &'static str> {
         let count = self.count(lba, buf.len())?;
-        // SAFETY: `buf` holds exactly `count` sectors.
-        unsafe { self.0.read_raw(lba, count, buf.as_mut_ptr()) }
+        debug_assert_eq!(count * self.0.sector_size(), buf.len() as u64);
+        self.0.read_buf(lba, buf)
     }
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), &'static str> {
         let count = self.count(lba, buf.len())?;
         if self.0.is_read_only() {
             return Err("device is read-only");
         }
-        // SAFETY: `buf` holds exactly `count` sectors.
-        unsafe { self.0.write_raw(lba, count, buf.as_ptr()) }
+        debug_assert_eq!(count * self.0.sector_size(), buf.len() as u64);
+        self.0.write_buf(lba, buf)
     }
 }
 
@@ -192,7 +188,7 @@ impl<D: Disk> gpt::Sectors for Raw<'_, D> {
 /// the partition to serve. `Err`: the device failed.
 #[inline(never)]
 fn probe(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
@@ -309,6 +305,7 @@ impl core::fmt::Display for Problems {
             (gpt::MISMATCH, "primary and backup GPT differ"),
             (gpt::NO_PROTECTIVE_MBR, "no protective MBR"),
             (gpt::BACKUP_MOVED, "backup GPT not at the end of the disk"),
+            (gpt::NONSTANDARD, "table outside the standard GPT areas"),
         ] {
             if self.0 & bit != 0 {
                 if !first {
@@ -325,7 +322,7 @@ impl core::fmt::Display for Problems {
 /// The first and last `PROBE_BYTES` of the disk are zero, or sector 0 starts with the scratch
 /// marker.
 #[inline(never)] // its sector buffer must not sit in `probe`'s frame (16 KiB stack)
-fn blank(disk: &mut impl Disk) -> Result<bool, &'static str> {
+fn blank(disk: &mut impl Device) -> Result<bool, &'static str> {
     let size = disk.sector_size();
     let total = disk
         .sectors()
@@ -349,7 +346,7 @@ fn blank(disk: &mut impl Disk) -> Result<bool, &'static str> {
 
 /// Write zeros over `len` bytes from byte `at` (both 4 KiB multiples; clipped to the disk).
 #[inline(never)] // its sector buffer must not sit in `probe`'s frame (16 KiB stack)
-fn zero(disk: &mut impl Disk, at: u64, len: u64) -> Result<(), &'static str> {
+fn zero(disk: &mut impl Device, at: u64, len: u64) -> Result<(), &'static str> {
     let size = disk.sector_size();
     let buf = [0u8; gpt::MAX_SECTOR];
     let step = gpt::MAX_SECTOR as u64;
@@ -413,7 +410,7 @@ fn take_buffers() -> Option<&'static mut [[u8; MAX_MESSAGE]; 2]> {
 /// `TABLE` and the foreign `OPEN` once the request is decoded.
 #[inline(never)]
 fn serve_loop(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
@@ -512,10 +509,10 @@ fn serve_loop(
     }
 }
 
-/// `OPEN`: map the client's window (exactly `WINDOW_PAGES`, writable) and
-/// describe the disk.
+/// `OPEN`: pass the client's window (exactly `WINDOW_PAGES`, writable) on to the driver and
+/// describe the served partition.
 fn open(
-    disk: &impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     window: Option<Handle>,
     payload: &[u8],
@@ -545,11 +542,8 @@ fn open(
                 return Err(e);
             }
         };
-        if state.open {
-            state.open = false;
-            // SAFETY: the window mapped by the previous `OPEN`.
-            let _ = unsafe { mem_unmap(WINDOW_VA, WINDOW_BYTES) };
-        }
+        // The new window replaces the previous `OPEN`'s in the driver.
+        state.open = false;
         state.first = first;
         state.blocks = (last + 1 - first) / state.sectors_per_block;
         state.read_only = disk.is_read_only();
@@ -563,7 +557,7 @@ fn open(
         let _ = window.close();
         return Err(ERR_MALFORMED);
     }
-    map_window(window, WINDOW_VA)?;
+    attach(disk, state, SLOT_MAIN, window)?;
     state.open = true;
     let mut flags = 0;
     if state.read_only {
@@ -579,23 +573,6 @@ fn open(
     out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
     out[12..16].copy_from_slice(&flags.to_le_bytes());
     Ok(16)
-}
-
-/// Map a client's window at `va` (reserved for it, nothing mapped there now): exactly
-/// `WINDOW_PAGES`, writable. Closes the handle either way; the mapping keeps the memory.
-fn map_window(window: Handle, va: u64) -> Result<(), u32> {
-    // SAFETY: `va..` is reserved for this window and only accessed through raw pointers.
-    let mapped = unsafe { mem_map_object(window, va, true) };
-    let _ = window.close();
-    match mapped {
-        Ok(pages) if pages == WINDOW_PAGES => Ok(()),
-        Ok(pages) => {
-            // SAFETY: exactly what was just mapped.
-            let _ = unsafe { mem_unmap(va, pages * 4096) };
-            Err(ERR_MALFORMED)
-        }
-        Err(_) => Err(ERR_MALFORMED),
-    }
 }
 
 /// Which endpoint a request came through.
@@ -706,7 +683,7 @@ impl<'a> Sources<'a> {
 /// `OPEN` on the foreign endpoint: map the window and serve partition `u32 number` read-only,
 /// in disk sectors. Replaces an earlier `OPEN`.
 fn foreign_open(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     window: Option<Handle>,
     payload: &[u8],
@@ -728,12 +705,9 @@ fn foreign_open(
             return Err(e);
         }
     };
-    if state.foreign.open {
-        state.foreign.open = false;
-        // SAFETY: the window mapped by the previous foreign `OPEN`.
-        let _ = unsafe { mem_unmap(FOREIGN_VA, WINDOW_BYTES) };
-    }
-    map_window(window, FOREIGN_VA)?;
+    // The new window replaces the previous foreign `OPEN`'s in the driver.
+    state.foreign.open = false;
+    attach(disk, state, SLOT_FOREIGN, window)?;
     state.foreign = Foreign {
         first,
         sectors,
@@ -749,7 +723,7 @@ fn foreign_open(
 /// endpoint may serve it: never the Toren partition (nor anything overlapping it), an extended
 /// MBR container, a partition of a damaged table, or anything past the disk's end.
 fn foreign_partition(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     number: u32,
     scratch: &mut [u8; MAX_MESSAGE],
@@ -782,7 +756,7 @@ fn foreign_partition(
                 }
                 e.slot < slot
             });
-            device(disk, state, listed, name)?;
+            device(state, listed, name)?;
             let e = found.ok_or(ERR_NO_VOLUME)?;
             let toren = table
                 .toren
@@ -807,7 +781,7 @@ fn foreign_partition(
 /// `READ` on the foreign endpoint: `u64 sector`, `u32 count` (sectors), `u32 window_offset`,
 /// relative to the opened partition.
 fn foreign_read(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     payload: &[u8],
     name: &str,
@@ -840,14 +814,13 @@ fn foreign_read(
     }
     // `in_partition` and `foreign_partition` keep this inside the partition and the disk.
     let at = f.first.checked_add(sector).ok_or(ERR_RANGE)?;
-    // SAFETY: `in_window` keeps the range inside the mapped foreign window.
-    let done = unsafe { disk.read_raw(at, count, (FOREIGN_VA + offset) as *mut u8) };
-    device(disk, state, done, name)
+    let done = disk.read(at, count, SLOT_FOREIGN, offset);
+    device(state, done, name)
 }
 
 /// `READ`, `WRITE`, `FLUSH` and `DISCARD` after `OPEN`.
 fn request_op(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     op: u32,
     payload: &[u8],
@@ -875,24 +848,22 @@ fn request_op(
             }
             let sectors = u64::from(count) * state.sectors_per_block;
             let sector = partition_sector(state, block, sectors).ok_or(ERR_RANGE)?;
-            let at = WINDOW_VA + u64::from(offset);
-            debug_assert!(u64::from(offset) + u64::from(count) * BLOCK <= WINDOW_BYTES);
-            // SAFETY: `check` keeps the range inside the mapped window.
-            let done = unsafe {
-                if op == READ {
-                    disk.read_raw(sector, sectors, at as *mut u8)
-                } else {
-                    disk.write_raw(sector, sectors, at as *const u8)
-                }
+            let offset = u64::from(offset);
+            debug_assert!(offset + u64::from(count) * BLOCK <= WINDOW_BYTES);
+            // `check` keeps the range inside the window; the driver checks it again.
+            let done = if op == READ {
+                disk.read(sector, sectors, SLOT_MAIN, offset)
+            } else {
+                disk.write(sector, sectors, SLOT_MAIN, offset)
             };
-            device(disk, state, done, name)
+            device(state, done, name)
         }
         FLUSH if payload.is_empty() => {
             if state.failed {
                 return Err(ERR_IO);
             }
             let done = disk.flush();
-            device(disk, state, done, name)
+            device(state, done, name)
         }
         DISCARD => {
             let (Some(block), Some(count), 16) =
@@ -925,7 +896,7 @@ fn partition_sector(state: &State, block: u64, sectors: u64) -> Option<u64> {
 /// `DESCRIBE`: the disk and its partitions from the `from`th on. `scratch` is the sector
 /// buffer for reading the GPT entry array again.
 fn describe(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     payload: &[u8],
     scratch: &mut [u8; MAX_MESSAGE],
@@ -1007,7 +978,7 @@ fn describe(
                 count += 1;
                 count < room
             });
-            device(disk, state, listed, name)?;
+            device(state, listed, name)?;
         }
         _ => {}
     }
@@ -1015,18 +986,21 @@ fn describe(
     Ok(DESCRIBE_HEADER + count * RECORD)
 }
 
+/// Pass a client's window on to the driver. A dead driver fails the disk closed.
+fn attach(disk: &mut impl Device, state: &mut State, slot: u32, window: Handle) -> Result<(), u32> {
+    let attached = disk.attach(slot, window);
+    if attached == Err(ERR_IO) {
+        state.failed = true;
+    }
+    attached
+}
+
 /// A device result: the first error stops the device for good.
-fn device(
-    disk: &impl Disk,
-    state: &mut State,
-    done: Result<(), &'static str>,
-    name: &str,
-) -> Result<usize, u32> {
+fn device(state: &mut State, done: Result<(), &'static str>, name: &str) -> Result<usize, u32> {
     match done {
         Ok(()) => Ok(0),
         Err(error) => {
             state.failed = true;
-            disk.fail();
             report(format_args!(
                 "{name}: FAIL {error}; refusing further requests\n"
             ));
@@ -1041,7 +1015,7 @@ fn device(
 /// order and crash safety", step 1).
 #[inline(never)]
 fn erase(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     payload: &[u8],
     scratch: &mut [u8; MAX_MESSAGE],
@@ -1070,9 +1044,9 @@ fn erase(
         "{name}: install: erasing the partition table\n"
     ));
     let done = gpt::erase(&mut Raw(disk)).and_then(|()| flush(disk));
-    device(disk, state, done, name)?;
+    device(state, done, name)?;
     let read = gpt::read_with(&mut Raw(disk), scratch);
-    device(disk, state, read.map(|_| ()), name)?;
+    device(state, read.map(|_| ()), name)?;
     state.table = read.unwrap_or(Table::none());
     state.erased = Some(layout);
     Ok(0)
@@ -1083,7 +1057,7 @@ fn erase(
 /// partitions' contents before (step 4 of the write order).
 #[inline(never)]
 fn table(
-    disk: &mut impl Disk,
+    disk: &mut impl Device,
     state: &mut State,
     payload: &[u8],
     scratch: &mut [u8; MAX_MESSAGE],
@@ -1118,9 +1092,9 @@ fn table(
         "{name}: install: writing the new partition table\n"
     ));
     let done = gpt::write_table(&mut Raw(disk), random_guid(), &entries).and_then(|()| flush(disk));
-    device(disk, state, done, name)?;
+    device(state, done, name)?;
     let read = gpt::read_with(&mut Raw(disk), scratch);
-    device(disk, state, read.map(|_| ()), name)?;
+    device(state, read.map(|_| ()), name)?;
     let table = read.unwrap_or(Table::none());
     state.table = table;
     if !table.writable()
@@ -1136,7 +1110,7 @@ fn table(
 }
 
 /// Flush the disk's write cache, if it has one.
-fn flush(disk: &mut impl Disk) -> Result<(), &'static str> {
+fn flush(disk: &mut impl Device) -> Result<(), &'static str> {
     if disk.can_flush() {
         disk.flush()
     } else {

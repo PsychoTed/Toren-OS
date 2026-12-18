@@ -143,15 +143,16 @@ and are not planned yet.
 shell `foreign ...`  --spawn-->  fsread (one command, then exit)
                                    | block-ro: OPEN(partition), READ (sectors)
                                    v
-                     block driver (virtio-blk, AHCI): block-serve.rs + gpt.rs
-                                   ^
-                     tfs-server ---+ block: the Toren partition only (4 KiB blocks)
+                     part-server: block-serve.rs + gpt.rs (no DMA grant)
+                                   ^           | disk: sectors (protocol 6)
+                     tfs-server ---+ block     v
+                       (the Toren partition)  block driver (virtio-blk, AHCI, NVMe)
 ```
 
-* **The driver's second endpoint.** The kernel starts each block driver with
-  `block` (the Toren partition, for `tfs-server`) and `block-ro` (never in the
-  install boot). Both raise one notification; the driver takes calls from
-  them in turn. `OPEN` on `block-ro` names a partition as `DESCRIBE` numbers
+* **The partition server's second endpoint.** The kernel starts the
+  partition server (`part-server`, DOS-180) with `block` (the Toren
+  partition, for `tfs-server`) and `block-ro` (never in the install boot).
+  Both raise one notification; it takes calls from them in turn. `OPEN` on `block-ro` names a partition as `DESCRIBE` numbers
   it (GPT slot + 1; MBR 1-4 primary, 5 on logical; 0 = a disk without a
   table) and replies with its size in disk sectors and the sector size, so
   partitions that start at sector 63 or end off 4 KiB are read whole. The
