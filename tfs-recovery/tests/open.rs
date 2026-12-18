@@ -4,6 +4,7 @@
 mod common;
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use common::*;
@@ -92,7 +93,8 @@ fn cli(args: &[&str], stdin: &str) -> (i32, String, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    c.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    // A usage error exits before reading: a broken pipe is fine then.
+    let _ = c.stdin.take().unwrap().write_all(stdin.as_bytes());
     let o = c.wait_with_output().unwrap();
     (
         o.status.code().unwrap(),
@@ -169,4 +171,38 @@ fn damaged_node_copy_is_read_around_and_not_repaired() {
         return;
     }
     panic!("no block whose damage TFS repairs");
+}
+
+#[test]
+fn command_line_cp() {
+    let path = write_temp("cli-cp", &sealed_disk());
+    let p = path.to_str().unwrap();
+    let out =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-cp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let o = out.to_str().unwrap();
+
+    let (code, _, err) = cli(&["--secret-stdin", p, "cp", "/docs", o], PASSWORD);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("copied 3 files"), "{err}");
+    assert_eq!(
+        std::fs::read(out.join("docs/notes.md")).unwrap(),
+        b"# Notes\n"
+    );
+
+    // A file to a new name, then the same again: refused, exit 1.
+    let to = out.join("copy.txt");
+    let t = to.to_str().unwrap();
+    let (code, _, err) = cli(&["--secret-stdin", p, "cp", "home:/a.txt", t], PASSWORD);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read(&to).unwrap(), b"hello from Toren\n");
+    let (code, _, err) = cli(&["--secret-stdin", p, "cp", "/a.txt", t], PASSWORD);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("not overwritten"), "{err}");
+
+    let (code, _, _) = cli(&["--secret-stdin", p, "cp", "/a.txt"], PASSWORD);
+    assert_eq!(code, 2);
+    std::fs::remove_dir_all(out).unwrap();
+    std::fs::remove_file(path).unwrap();
 }

@@ -49,6 +49,8 @@ pub fn files() -> Vec<(&'static str, Vec<u8>)> {
             (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect(),
         ),
         ("/docs/empty", Vec::new()),
+        // Not storable as is on every host: a newline, and a colon (Windows).
+        ("/odd\nname:1.txt", b"odd\n".to_vec()),
     ]
 }
 

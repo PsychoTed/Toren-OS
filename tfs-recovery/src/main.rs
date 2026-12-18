@@ -4,11 +4,11 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, BufRead, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tfs::fs::{DirEntry, ObjKind};
-use tfs_recovery::{OpenError, Pool, PoolPath, Unlock, show};
+use tfs_recovery::{OpenError, Pool, PoolPath, Unlock, copy, show};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
@@ -26,6 +26,9 @@ The Toren partition is found in the disk's GPT.
 Commands:
   info              where the pool is, its key slots and volumes
   ls [PATH]         list a directory (default /)
+  cp PATH DEST      copy a file, or a directory with everything in it, to DEST on this
+                    computer (into DEST if it is a directory). Existing files are never
+                    overwritten; unreadable files are reported and the copy goes on.
 
 PATH is /a/b in the volume `home` (where Toren keeps your files), or VOLUME:/a/b.
 
@@ -120,8 +123,12 @@ fn run(args: &Args) -> Result<(), Failure> {
     let max_args = match args.command.as_str() {
         "info" => 0,
         "ls" => 1,
+        "cp" => 2,
         other => return Err(Failure::Usage(format!("unknown command {other}"))),
     };
+    if args.command == "cp" && args.rest.len() != 2 {
+        return Err(Failure::Usage("cp needs PATH and DEST".into()));
+    }
     if args.rest.len() > max_args {
         return Err(Failure::Usage(format!(
             "too many arguments for {}",
@@ -132,8 +139,14 @@ fn run(args: &Args) -> Result<(), Failure> {
     match args.command.as_str() {
         "info" => info(&mut pool)?,
         "ls" => ls(&mut pool, args.rest.first().map_or("/", String::as_str))?,
+        "cp" => cp(&mut pool, &args.rest[0], Path::new(&args.rest[1]))?,
         _ => unreachable!(),
     }
+    note_refused(&pool);
+    Ok(())
+}
+
+fn note_refused(pool: &Pool) {
     let refused = pool.refused_writes();
     if refused > 0 {
         eprintln!(
@@ -141,7 +154,56 @@ fn run(args: &Args) -> Result<(), Failure> {
              (the intact copies were read)"
         );
     }
-    Ok(())
+}
+
+fn cp(pool: &mut Pool, src: &str, dest: &Path) -> Result<(), Failure> {
+    let p = PoolPath::parse(src);
+    let (vol, obj) = tfs_recovery::resolve(pool, &p)?;
+    let name: Vec<u8> = match p.path.rsplit(|&c| c == b'/').find(|s| !s.is_empty()) {
+        Some(n) => n.to_vec(),
+        None => {
+            let vols = pool.fs.volumes().map_err(|e| e.to_string())?;
+            vols.into_iter()
+                .find(|v| v.id == vol)
+                .map_or(b"volume".to_vec(), |v| v.name)
+        }
+    };
+    let (target, renamed) =
+        copy::target(dest, &name).map_err(|e| format!("{}: {e}", dest.display()))?;
+    if renamed {
+        eprintln!(
+            "note: {} is saved as {}",
+            show::name(&name),
+            target.display()
+        );
+    }
+    let label = show::name(&p.path);
+    let r = copy::copy_out(pool, vol, obj, &label, &target, &mut |path| {
+        eprintln!("{path}")
+    });
+    for (from, to) in &r.renamed {
+        eprintln!("renamed: {from} -> {}", to.display());
+    }
+    for (path, why) in &r.problems {
+        eprintln!("NOT COPIED: {path}: {why}");
+    }
+    eprintln!(
+        "copied {} files ({}) and {} directories to {}; {} not copied",
+        r.files,
+        show::size(r.bytes),
+        r.dirs,
+        target.display(),
+        r.problems.len()
+    );
+    if r.problems.is_empty() {
+        Ok(())
+    } else {
+        note_refused(pool);
+        Err(Failure::Other(format!(
+            "{} files or directories could not be copied (listed above)",
+            r.problems.len()
+        )))
+    }
 }
 
 /// Opens the pool, asking for the secret only if it is encrypted. Three tries at a prompt.

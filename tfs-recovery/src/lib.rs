@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod copy;
 pub mod disk;
 pub mod show;
 
