@@ -398,9 +398,10 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   other systems' boot files; only the installer writes Toren's), Toren's
   partition, ext or NTFS. `ERASE` and `TABLE` are always refused there.
   The kernel creates it with `block-ro` (never in the install boot) and
-  keeps a sender (`fs::fat_grant`); only the test cases' `fsread` gets it
-  so far (`fatcheck`, `fatdeny`): which program writes foreign FAT
-  partitions, and after what confirmation, comes with FAT write support.
+  keeps a sender (`fs::fat_grant`) for the user shell, which passes it to
+  `fsread` only for `foreign put/mkdir/rm` (the typed command is the
+  confirmation; [FOREIGN_FS.md](FOREIGN_FS.md), "Writing FAT"), and for the
+  test cases (`fatcheck`, `fatdeny`).
 * **The table is locked in normal use.** The driver refuses every write
   that touches the GPT metadata zones (sectors `0..2 + 16 KiB/sector`: the
   protective MBR, primary header and a standard entry array; the last

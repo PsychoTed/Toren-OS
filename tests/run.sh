@@ -733,9 +733,24 @@ sys.exit(0 if ok else 1)
                 ! grep -aqE '^  3 +16\.0 MiB  Microsoft basic data +NTFS "TORENTEST"' "$OUT/$name.log" ||
                 ! grep -aqE '^  4 +8\.0 MiB  Microsoft basic data +exFAT "TORENTEST"' "$OUT/$name.log" ||
                 ! grep -aqE '^  5 +54\.9 MiB  Toren TFS +Toren \(not read here\)[[:space:]]*$' "$OUT/$name.log" ||
-                ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw" 5; then
+                ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw" 1,5; then
                 fails=1
             fi
+            # FAT writing on partition 1 (FAT32): dosfstools finds it clean and consistent, and
+            # mtools reads the file Toren wrote back with the right CRC-32; the file removed
+            # again and the shell's directory are as they must be.
+            local part1="$OUT/$name-part1.raw"
+            if ! python3 -I tests/gpt_disk.py extract "$OUT/$name-disk.raw" 1 "$part1" ||
+                ! fsck.fat -n "$part1" > "$OUT/$name-fsck.log" 2>&1 ||
+                grep -aqiE 'dirty|lost|differ|wrong|reclaim' "$OUT/$name-fsck.log" ||
+                [[ "$(MTOOLS_SKIP_CHECK=1 mtype -i "$part1" ::/Toren/big.bin | python3 -Ic 'import sys,zlib; print("%08x" % zlib.crc32(sys.stdin.buffer.read()))')" != 91f8b90d ]] ||
+                MTOOLS_SKIP_CHECK=1 mdir -i "$part1" ::/Toren 2>/dev/null | grep -aqi gone ||
+                ! MTOOLS_SKIP_CHECK=1 mdir -i "$part1" ::/FromShell > /dev/null 2>&1; then
+                cat "$OUT/$name-fsck.log"
+                fails=1
+            fi
+            grep -aqF "wrote /big.bin (300.0 KiB, CRC-32 91f8b90d, read back) to /Toren/big.bin" "$OUT/$name.log" || fails=1
+            grep -aqF "created /FromShell" "$OUT/$name.log" || fails=1
         else
             if ! grep -aqF "$driver: MBR partition table without GPT (4 partition(s)): listed read-only, not served" "$OUT/$name.log" ||
                 ! grep -aqE '^  1 +16\.0 MiB  FAT12/16 +FAT "TORENTEST"' "$OUT/$name.log" ||

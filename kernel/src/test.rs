@@ -1130,6 +1130,27 @@ fn foreign_fs_case(mbr: bool) -> bool {
     for &part in denied {
         check(&alloc::format!("fatdeny {part}"), run(&alloc::format!("fatdeny {part}")).0 == Some(0));
     }
+    // FAT writing (`put`, `mkdir`, `rm`) on the GPT disk's FAT32 partition: tests/run.sh then
+    // checks the partition with dosfstools (`fsck.fat`) and reads the file back with mtools.
+    if !mbr {
+        check("fat mkdir", run("mkdir 1 /Toren").0 == Some(0));
+        let (code, out) = run("put 1 /big.bin /Toren/big.bin");
+        check("fat put", code == Some(0) && out.contains("CRC-32 91f8b90d, read back"));
+        let (code, out) = run("put 1 /big.bin /toren/BIG.BIN");
+        check("fat put exists", code == Some(1) && out.contains("already exists"));
+        check("fat put gone", run("put 1 /fat32.bin /Toren/gone.bin").0 == Some(0));
+        check("fat rm", run("rm 1 /Toren/gone.bin").0 == Some(0));
+        let (code, out) = run("rm 1 /Toren");
+        check("fat rm not empty", code == Some(1) && out.contains("not empty"));
+        let (code, out) = run("mkdir 1 /CON");
+        check("fat bad name", code == Some(1) && out.contains("does not allow"));
+        let (code, out) = run("mkdir 2 /x");
+        check("fat refuses ext4", code == Some(1) && out.contains("only FAT and exFAT"));
+        let (code, out) = run("mkdir 4 /x");
+        check("exfat not yet", code == Some(1) && out.contains("writing exFAT"));
+        let (code, out) = run("ls 1 /Toren");
+        check("fat ls", code == Some(0) && out.contains("big.bin") && !out.contains("gone.bin"));
+    }
     // Refused: Toren's own partition (GPT) or the extended container (MBR), a missing
     // partition, a missing file.
     let (code, out) = run(if mbr { "ls 2 /" } else { "ls 5 /" });
@@ -1141,6 +1162,11 @@ fn foreign_fs_case(mbr: bool) -> bool {
     // `block-ro`); tests/run.sh checks the listing it prints.
     #[cfg(target_arch = "x86_64")]
     crate::user_shell::run_lines(&[&alloc::format!("foreign ls {} /Docs/sub", parts[0].0)]);
+    // A write through the shell: it passes `block-fat` to `fsread` for `mkdir`.
+    #[cfg(target_arch = "x86_64")]
+    if !mbr {
+        crate::user_shell::run_lines(&["foreign mkdir 1 /FromShell"]);
+    }
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }
