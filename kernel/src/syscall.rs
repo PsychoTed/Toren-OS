@@ -847,7 +847,10 @@ fn pci_map_mmio([handle, bar, offset, addr, len, flags]: [u64; 6]) -> (u64, u64)
     let Ok(handle) = handle_arg(handle) else { return (INVALID_HANDLE, 0) };
     let mut denial = None;
     let mut subpage = None;
-    let (node, object) = match process.caps().derive_mapping_with(handle, rights::READ, |object| {
+    // A writable mapping needs WRITE as well (DOS-199): READ alone gives
+    // read-only registers, as for memory objects.
+    let need = rights::READ | if flags & MAP_WRITE != 0 { rights::WRITE } else { 0 };
+    let (node, object) = match process.caps().derive_mapping_with(handle, need, |object| {
         let Object::PciDevice(lease) = object else { return Err(CapError::Denied) };
         let (interval, small) = lease.mmio_range_checked(bar, offset, len).map_err(|(error, detail)| {
             denial = Some(detail);
