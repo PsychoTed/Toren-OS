@@ -87,6 +87,8 @@ enum InstallTyping {
     CodeLoose,
     /// The code with its first character changed.
     WrongCode,
+    /// The code as shown, then a disk that is not encrypted (choice 2).
+    Plain,
 }
 static INSTALL_CASE: crate::sync::Mutex<(InstallTyping, u32)> = crate::sync::Mutex::new((InstallTyping::Code, 0));
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -188,9 +190,10 @@ pub fn set(value: &str) {
         "user_shell" => CASE_USER_SHELL,
         "foreign_fs" => CASE_FOREIGN_FS,
         "foreign_fs_mbr" => CASE_FOREIGN_FS_MBR,
-        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" => {
+        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" | "install_plain" => {
             *INSTALL_CASE.lock() = match value {
                 "install_virtio" => (InstallTyping::Code, 0),
+                "install_plain" => (InstallTyping::Plain, 0),
                 // Case and spaces do not matter.
                 "install_ahci" => (InstallTyping::CodeLoose, 0),
                 "install_cancel" => (InstallTyping::WrongCode, 2),
@@ -1228,7 +1231,7 @@ fn install_case() -> bool {
     let mut typed = alloc::string::String::new();
     for (i, &c) in code.iter().enumerate() {
         match typing {
-            InstallTyping::Code => typed.push(char::from(c)),
+            InstallTyping::Code | InstallTyping::Plain => typed.push(char::from(c)),
             InstallTyping::CodeLoose => {
                 typed.push(' ');
                 typed.push(char::from(c.to_ascii_lowercase()));
@@ -1254,7 +1257,7 @@ fn install_case() -> bool {
     };
     // `install-ahci` also types a wrong word and two different passwords
     // first, so both are asked again.
-    let mut answers = InstallAnswers::new(t.clone(), typing == InstallTyping::CodeLoose);
+    let mut answers = InstallAnswers::new(t.clone(), typing == InstallTyping::CodeLoose, typing == InstallTyping::Plain);
     let mut result = None;
     let rest = crate::syscall::capture_debug_write(|| {
         result = Some(crate::fs::install_driven(typed, Some(t.clone()), Some(&mut || answers.step())));
@@ -1282,8 +1285,13 @@ struct InstallAnswers {
     seen: alloc::string::String,
     at: usize,
     words: alloc::vec::Vec<(usize, alloc::string::String)>,
-    /// Type a wrong word and differing passwords once each first.
+    /// Type a wrong word, differing passwords and an unknown choice once each first.
     mistakes: bool,
+    /// Choose a disk that is not encrypted (no further questions).
+    plain: bool,
+    /// The encrypted-or-not question was answered (after an unknown answer, if `mistakes`).
+    chose: bool,
+    wrong_choice: bool,
     wrong_word: bool,
     mismatch: bool,
     weak: bool,
@@ -1291,13 +1299,16 @@ struct InstallAnswers {
 }
 
 impl InstallAnswers {
-    fn new(t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>, mistakes: bool) -> Self {
-        Self { t, seen: alloc::string::String::new(), at: 0, words: alloc::vec::Vec::new(), mistakes, wrong_word: false, mismatch: false, weak: false, confirmed: 0 }
+    fn new(t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>, mistakes: bool, plain: bool) -> Self {
+        Self { t, seen: alloc::string::String::new(), at: 0, words: alloc::vec::Vec::new(), mistakes, plain, chose: false, wrong_choice: false, wrong_word: false, mismatch: false, weak: false, confirmed: 0 }
     }
 
     /// Every question was asked and answered (and the mistakes noticed).
     fn done(&self) -> bool {
-        self.words.len() == 24 && self.confirmed >= 4 && self.weak && (!self.mistakes || (self.wrong_word && self.mismatch))
+        if self.plain {
+            return self.chose && self.words.is_empty() && self.confirmed == 0;
+        }
+        self.chose && (!self.mistakes || self.wrong_choice) && self.words.len() == 24 && self.confirmed >= 4 && self.weak && (!self.mistakes || (self.wrong_word && self.mismatch))
     }
 
     fn step(&mut self) {
@@ -1307,12 +1318,22 @@ impl InstallAnswers {
             crate::print!("{text}");
             self.seen.push_str(&text);
         }
-        const MARKERS: [&str; 6] = ["written them down", "Word ", "Press Enter.\n", "New password: ", "Again: ", "Type weak"];
+        const MARKERS: [&str; 7] = ["(Enter: 1): ", "written them down", "Word ", "Press Enter.\n", "New password: ", "Again: ", "Type weak"];
         loop {
             let rest = &self.seen[self.at..];
             let Some((pos, marker)) = MARKERS.iter().filter_map(|m| rest.find(m).map(|p| (p, *m))).min_by_key(|(p, _)| *p) else { return };
             let after = self.at + pos + marker.len();
             match marker {
+                "(Enter: 1): " => {
+                    self.at = after;
+                    if self.mistakes && !self.wrong_choice {
+                        self.wrong_choice = true;
+                        self.type_line("3");
+                    } else {
+                        self.chose = true;
+                        self.type_line(if self.plain { "2" } else { "" });
+                    }
+                }
                 "written them down" => {
                     let upto = alloc::string::String::from(&self.seen[..self.at + pos]);
                     self.read_words(&upto);

@@ -11,9 +11,9 @@ this plan keeps:
   and only after the user confirmed the disk by model and size.
 * On real hardware Toren changes nothing it did not create, unless the user confirmed it.
 * The Toren TFS partition type is `74FEEB0D-DC47-4976-8AAB-AE87B2058072`.
-* Since 0.6 every install is encrypted: a 24-word recovery key and a password (see
-  "Encryption" under "Implemented"). The unencrypted test install of 0.5 is history ("Before
-  encryption existed").
+* Since 0.6 an install is encrypted by default: a 24-word recovery key and a password (see
+  "Encryption" under "Implemented"). Not encrypted is a choice the person makes after a warning
+  (decided, John 2026-12-18), for trying Toren out without the 24 words.
 * DOS-180 (#317): GPT parsing runs in the partition server (`part-server`), not in the driver
   process. The installer talks to the partition server; the driver accepts writes to the
   partition table's zones only in the install boot (docs/STORAGE_DRIVERS.md "Partition layer").
@@ -120,8 +120,9 @@ shows, then asks:
 4. Anything else, or Esc, cancels; nothing has been written. The installer re-reads the disk
    (model, size, table) right before writing and stops if anything differs from what was shown.
 
-Since 0.6 the recovery key and the password are asked after the code and before anything is
-written ("Encryption" below); Ctrl+C at any of those questions still writes nothing.
+Since 0.6 the installer asks after the code, before anything is written, whether the disk is
+encrypted and, if so, the recovery key and the password ("Encryption" below); Ctrl+C at any of
+those questions still writes nothing.
 
 ## Write order and crash safety
 
@@ -252,7 +253,7 @@ ISO for everything, no separate installer stick.
   AHCI controller with an ATA disk). Choosing among several disks comes with the partition
   process (DOS-180).
 * **Confirmation:** `install` lists the disk (model, size, table, partitions), what will be
-  destroyed, the new layout and a note that the files will be encrypted, and ends with the exact command to
+  destroyed, the new layout and a note that the next question is encrypted or not, and ends with the exact command to
   type: `install <code>`, a four-character code (case and spaces ignored). The kernel makes the
   code from its entropy source on first use, keeps it for the boot and passes it to the
   installer before the typed text (`<code> <typed>`). The typed code is the confirmation;
@@ -263,12 +264,12 @@ ISO for everything, no separate installer stick.
   program (not a separate boot module). The ESP's `limine.conf` is the ISO's without the install
   entry.
 * **Write order:** as in "Mode A" above, each step flushed: erase the table, write the ESP image
-  and compare it byte for byte when read back, format encrypted TFS and open it again with the
-  recovery key and with the password, write the table
+  and compare it byte for byte when read back, format TFS (encrypted: open it again with the
+  recovery key and with the password; not encrypted: mount it again), write the table
   (backup first, protective MBR last), read it back. The driver serves only the two planned
   partitions, and only after the erase.
-* **Every boot from an unencrypted pool** (a 0.5 test install) prints "WARNING this disk is NOT
-  encrypted (test install)". An encrypted pool is locked at boot until `unlock` opens it
+* **Every boot from an unencrypted pool** (choice 2, or a 0.5 test install) prints "WARNING
+  this disk is NOT encrypted: anyone with the disk can read it". An encrypted pool is locked at boot until `unlock` opens it
   (docs/TFS.md).
 * **Tests:** `install-virtio` (blank disk), `install-ahci` (Windows-like disk filling a SATA
   disk) and `install-nvme` (the same disk on NVMe): install, `sgdisk -v`, ESP checked from the host, then two boots from the disk alone with
@@ -277,12 +278,24 @@ ISO for everything, no separate installer stick.
   (it reads the 24 words off the screen and types four back; `install-ahci` first types a wrong
   word and two different passwords), each disk boot finds the pool locked and unlocks it with the
   chosen password, and the Toren partition must not contain the test file's text in plain.
-  `install-cancel`, `install-refused`. Not yet: `install-crash`,
+  `install-cancel`, `install-refused`, `install-plain`. Not yet: `install-crash`,
   `install-4kn`, mode B cases.
 
 ### Encryption (0.6)
 
-Decided (John, 2026-12-17, decisions A, C, D, F, G): every install is encrypted; the questions
+Decided (John, 2026-12-17, decisions A, C, D, F, G), changed 2026-12-18 (John): the first
+question is encrypted or not:
+
+    1  Encrypted (recommended) ...
+    2  Not encrypted: quicker, for trying Toren out. Anyone who gets the disk can read every file.
+    Type 1 or 2 (Enter: 1):
+
+Enter alone is 1. Choice 2 says once that the disk will not be encrypted and that encrypting it
+later means installing again (there is no in-place conversion), then installs without the
+questions below; test `install-plain`. A person who only wants to try Toren is not met by 24
+words; encrypted stays the default, so the privacy promise holds for anyone who presses Enter.
+The steps below are for choice 1. The hardware random number and memory checks run before the
+question for both choices (an unencrypted pool still gets random IDs and salt). The questions
 live in `user/installer/src/ask.rs` and their rules in `secrets.rs` (host-tested), apart from the
 disk writing and from the cryptography in `tfs`, so the installer's look and order can change
 later without touching either.

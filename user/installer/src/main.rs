@@ -109,7 +109,7 @@ mod tests {
 
 #[cfg(target_os = "none")]
 mod target {
-    use crate::ask::{self, Console, Secrets, Stop};
+    use crate::ask::{self, Console, Protection, Secrets, Stop};
     use crate::block::{BlockClient, call};
     use crate::blockproto::{
         self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, D_TOTAL,
@@ -394,8 +394,8 @@ mod target {
 
     fn encryption_note() {
         say!(
-            "Your files are encrypted. After the code you get a recovery key of 24 words to \
-             write on paper, and you choose the password you type at every start.\n"
+            "After the code you choose: encrypted (recommended: a recovery key of 24 words to \
+             write on paper, and a password you type at every start) or not encrypted.\n"
         );
     }
 
@@ -511,7 +511,7 @@ mod target {
                 return 1;
             }
         };
-        let secrets = match ask::ask_secrets(&console, &mut HardwareEntropy) {
+        let protection = match ask::ask_install(&console, &mut HardwareEntropy) {
             Ok(s) => s,
             Err(Stop::Cancelled) => {
                 say!("installer: cancelled: nothing was written\n");
@@ -523,7 +523,11 @@ mod target {
             }
         };
         say!("installer: installing Toren OS on {} ...\n", disk.name());
-        match write_all(block, &disk, &image, &secrets, params) {
+        let secrets = match &protection {
+            Protection::Encrypted(secrets) => Some(secrets),
+            Protection::Plain => None,
+        };
+        match write_all(block, &disk, &image, secrets, params) {
             Ok(()) => {
                 say!(
                     "installer: done. Toren OS is installed. Remove the USB stick and restart: \
@@ -556,7 +560,7 @@ mod target {
         block: Handle,
         disk: &Disk,
         image: &Image<'_>,
-        secrets: &Secrets,
+        secrets: Option<&Secrets>,
         params: Argon2Params,
     ) -> Result<(), &'static str> {
         // 1. Right before writing: the same disk as shown, then no partition table.
@@ -642,7 +646,17 @@ mod target {
         drop(esp);
         say!("installer: boot settings: language {lang}, keyboard {keymap}\n");
 
-        // 3. Encrypted TFS in the Toren partition, then opened again with each secret.
+        // 3. TFS in the Toren partition (encrypted unless the person chose otherwise), then
+        // opened again (with each secret).
+        let Some(secrets) = secrets else {
+            say!("installer: 3/5 formatting the Toren partition (TFS, not encrypted)\n");
+            let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+            let now = clock_get().unwrap_or(0);
+            drop(Service::create(tfs, seed()?, now).map_err(|_| "formatting TFS failed")?);
+            let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+            Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
+            return finish(block);
+        };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
         let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
         let now = clock_get().unwrap_or(0);
@@ -675,6 +689,11 @@ mod target {
             .map_err(|_| "the new TFS pool does not open with the recovery key and password")?;
         }
 
+        finish(block)
+    }
+
+    /// Steps 4 and 5: the partition table, read back.
+    fn finish(block: Handle) -> Result<(), &'static str> {
         // 4. The partition table.
         say!("installer: 4/5 writing the partition table\n");
         request(block, TABLE, &[])?;
