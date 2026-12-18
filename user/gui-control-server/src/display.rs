@@ -353,23 +353,27 @@ impl Display {
     }
 
     #[cfg(target_os = "none")]
+    /// Draw `label` on an opaque `width`-pixel strip (at most one window row).
     pub fn present_panel_label(
         &self,
         x: usize,
         y: usize,
+        width: usize,
         label: &str,
-        background: [u8; 3],
-        foreground: [u8; 3],
+        [background, foreground]: [[u8; 3]; 2],
         scratch: &mut [u8; BYTES],
     ) -> Result<(), Error> {
         use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 
         const HEIGHT: usize = 16;
-        if x.checked_add(ROW / 4)
-            .is_none_or(|right| right > self.output.width as usize)
+        if width == 0
+            || width > ROW / 4
+            || x.checked_add(width)
+                .is_none_or(|right| right > self.output.width as usize)
         {
             return Err(Error::InvalidArgument);
         }
+        let row = width * 4;
         if y.checked_add(HEIGHT)
             .is_none_or(|end| end > self.output.height as usize)
         {
@@ -377,7 +381,7 @@ impl Display {
         }
         let [red, green, blue] = background;
         let bg = [blue, green, red, 0];
-        let pixels = &mut scratch[..HEIGHT * ROW];
+        let pixels = &mut scratch[..HEIGHT * row];
         for pixel in pixels.as_chunks_mut::<4>().0 {
             *pixel = bg;
         }
@@ -385,12 +389,12 @@ impl Display {
         for ch in label.chars() {
             let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
                 .ok_or(Error::InvalidArgument)?;
-            if left + glyph.width() > ROW / 4 {
+            if left + glyph.width() > width {
                 return Err(Error::InvalidArgument);
             }
             for (dy, scanline) in glyph.rows().take(HEIGHT).enumerate() {
                 for (dx, &alpha) in scanline.iter().enumerate() {
-                    let offset = dy * ROW + (left + dx) * 4;
+                    let offset = dy * row + (left + dx) * 4;
                     for (channel, &front) in foreground.iter().rev().enumerate() {
                         pixels[offset + channel] = ((u16::from(bg[channel])
                             * u16::from(255 - alpha)
@@ -402,8 +406,33 @@ impl Display {
             }
             left += glyph.width();
         }
-        self.write_rows(x, y, pixels);
+        self.write_rows_with_stride(x, y, row, pixels);
         Ok(())
+    }
+
+    /// Draw a 16x16 shape (`#` = `foreground`) on `background`, clipped like
+    /// every other desktop element. Used for the compositor-owned tray icons.
+    pub fn shape_icon(
+        &self,
+        x: u32,
+        y: u32,
+        shape: &[&[u8; 16]; 16],
+        foreground: [u8; 3],
+        background: [u8; 3],
+    ) {
+        let Some(Rect(left, top, width, height)) = self
+            .clipped(Rect(x, y, 16, 16))
+            .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
+        else {
+            return;
+        };
+        let (on, off) = (self.encode_rgb(foreground), self.encode_rgb(background));
+        for row in top..top + height {
+            for column in left..left + width {
+                let set = shape[(row - y) as usize][(column - x) as usize] == b'#';
+                self.write_pixel(column, row, if set { &on } else { &off });
+            }
+        }
     }
 
     pub fn start_icon(&self, x: u32, y: u32, background: [u8; 3]) {

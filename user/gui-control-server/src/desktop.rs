@@ -23,16 +23,21 @@ fn next_tick(now: u64) -> u64 {
 
 #[cfg(target_os = "none")]
 const CLOCK_HEIGHT: u32 = 16;
+/// "hh:mm:ss RTC" in the 7-pixel monospace raster, plus 4 px before and
+/// 8 px after it.
+#[cfg(target_os = "none")]
+const CLOCK_WIDTH: u32 = 4 + 12 * 7 + 8;
 
 #[cfg(target_os = "none")]
 mod native {
-    use super::{CLOCK_HEIGHT, SECOND, clock_label, next_tick};
+    use super::{CLOCK_HEIGHT, CLOCK_WIDTH, SECOND, clock_label, next_tick};
     use crate::components::{Component, Output, Release};
     use crate::desktop_settings::{Layout, Writer};
     use crate::display::Display;
     use crate::launcher::Menu;
-    use crate::placement::{Point, TASK, WIDTH};
+    use crate::placement::{Point, TASK, TOP_BAR};
     use crate::rect::Rect;
+    use crate::tray;
     use libtoren::Error;
     use toren_settings::{Component as Id, Look};
 
@@ -40,6 +45,8 @@ mod native {
     pub const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x1c];
     pub const PANEL: [u8; 3] = [0x1c, 0x24, 0x30];
     const TEXT: [u8; 3] = [0xc8, 0xcc, 0xd4];
+    /// Tray icons whose status service does not exist yet (ADR-0031 s3).
+    const TRAY_IDLE: [u8; 3] = [0x5a, 0x64, 0x74];
 
     pub struct Desktop {
         panel_y: usize,
@@ -68,8 +75,8 @@ mod native {
                 retrying_clock: false,
                 label: clock_label(None),
                 width: display.output().width,
-                clock: Component::new(Point(WIDTH, CLOCK_HEIGHT), false),
-                apps: Component::new(Point(TASK - 1, PANEL_HEIGHT as u32), true),
+                clock: Component::new(Point(CLOCK_WIDTH, CLOCK_HEIGHT), false),
+                apps: Component::new(Point(TASK - 1, TOP_BAR), true),
                 clock_look: Look::Panel,
                 writer: None,
             };
@@ -91,8 +98,22 @@ mod native {
                 let _ = handle.close();
             }
             desktop.paint_background(display)?;
+            desktop.paint_top_bar(display)?;
             display.fill_band(panel_y, PANEL_HEIGHT, PANEL)?;
             Ok(desktop)
+        }
+
+        /// The top bar (ADR-0031 section 1): its band and the tray. The
+        /// Apps button and the clock are components drawn on top of it.
+        pub fn paint_top_bar(&self, display: &Display) -> Result<(), Error> {
+            display.fill_rect(0, 0, self.width, TOP_BAR, PANEL)?;
+            let Rect(right, top, ..) = self.clock_dock();
+            for (index, item) in tray::ITEMS.iter().enumerate() {
+                if let Some(Rect(x, y, ..)) = tray::rect(index, right, top) {
+                    display.shape_icon(x, y, item.shape(), TRAY_IDLE, PANEL);
+                }
+            }
+            Ok(())
         }
 
         pub fn paint_background(&self, display: &Display) -> Result<(), Error> {
@@ -139,16 +160,16 @@ mod native {
             Output {
                 width: self.width,
                 height: panel_y + PANEL_HEIGHT as u32,
+                top: TOP_BAR,
                 panel_y,
             }
         }
 
         fn clock_dock(&self) -> Rect {
-            let Output { width, panel_y, .. } = self.output();
             Rect(
-                width.saturating_sub(WIDTH),
-                panel_y + 4,
-                WIDTH,
+                self.width.saturating_sub(CLOCK_WIDTH),
+                (TOP_BAR - CLOCK_HEIGHT) / 2,
+                CLOCK_WIDTH,
                 CLOCK_HEIGHT,
             )
         }
@@ -158,8 +179,7 @@ mod native {
         }
 
         pub fn apps_rect(&self) -> Rect {
-            self.apps
-                .rect(self.output(), Menu::button_rect(self.panel_y as u32))
+            self.apps.rect(self.output(), Menu::BUTTON)
         }
 
         /// Start a move. Returns true when the press belongs to the clock;
@@ -180,8 +200,7 @@ mod native {
             let output = self.output();
             let dock = self.clock_dock();
             self.clock.motion(cursor, output, dock);
-            self.apps
-                .motion(cursor, output, Menu::button_rect(self.panel_y as u32));
+            self.apps.motion(cursor, output, Menu::BUTTON);
             self.apps.moving()
         }
 
@@ -219,7 +238,14 @@ mod native {
                 // caller repaints the clock's rect underneath first.
                 return display.desktop_text(x, y, width, text);
             }
-            display.present_panel_label(x as usize, y as usize, text, PANEL, TEXT, scratch)
+            display.present_panel_label(
+                x as usize,
+                y as usize,
+                CLOCK_WIDTH as usize,
+                text,
+                [PANEL, TEXT],
+                scratch,
+            )
         }
 
         pub fn refresh_clock(&mut self, now: u64) -> (u64, bool) {

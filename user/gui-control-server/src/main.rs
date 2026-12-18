@@ -25,6 +25,8 @@ mod wallpaper_cache;
 mod components;
 #[cfg(any(target_os = "none", test))]
 mod placement;
+#[cfg(any(target_os = "none", test))]
+mod tray;
 
 #[cfg(any(target_os = "none", test))]
 mod rect;
@@ -1222,6 +1224,7 @@ mod target {
             let panel_y = managed.layout.panel_y();
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
+                managed.desktop.paint_top_bar(display)?;
                 display.fill_rect(0, panel_y, output.width, output.height - panel_y, PANEL)?;
                 for slot in managed.layout.order() {
                     let title = managed.titles[slot]
