@@ -22,8 +22,11 @@ Security-relevant code must have a test attempting to break the corresponding in
 modules that use `unsafe` (`docs/UNSAFE.md`) is planned but does not exist yet; new safe-only
 modules should start with `#![forbid(unsafe_code)]`.
 5. **No new dependencies** without justification. No GPL dependencies (the license is MIT OR Apache-2.0). MPL-2.0 only as unmodified dependencies of separate programs or user-mode services, never copied into our files ([ADR-0008](docs/adr/0008-license.md)).
-6. **No hardcoded text** in the user interface. Everything via message IDs (see DESIGN.md, i18n).
-New messages need English text. Swedish and other languages are welcome to be added.
+6. **No hardcoded text** in the user interface. Every text a user can see lives in the program's
+Fluent files (`i18n/en.ftl`, `sv.ftl`, `de.ftl`, `fr.ftl`) and is shown through its message ID
+([ADR-0033](docs/adr/0033-app-toolkit-api.md) section 6). A PR that adds a text adds it in English and
+Swedish; German and French may be machine-translated and are then marked `# status: machine-translated`
+until a fluent speaker has checked them. CI rejects missing IDs and string literals in UI code.
 7. **Never write cryptography yourself.** Use audited libraries (see [docs/CRYPTO.md](docs/CRYPTO.md)).
 8. **Honest claims** in documentation: every guarantee states its preconditions.
 
