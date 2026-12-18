@@ -225,6 +225,12 @@ fn start_image(
         if grants.iter().any(|g| g.under.is_some() && g.name == DISPLAY_CAP) {
             crate::display::bind(p.id);
         }
+        // A program given a terminal window's console writes there.
+        for grant in grants {
+            if let Object::Console(t) = &grant.object {
+                p.set_tty(t);
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         for grant in grants {
             if let Object::PciDevice(device) = &grant.object {

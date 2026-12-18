@@ -668,8 +668,7 @@ impl Notification {
         self.waiters.lock().wake_all();
     }
 
-    /// Take and clear the bits (self-tests).
-    #[cfg(feature = "selftest")]
+    /// Take and clear the bits (self-tests, `test=user_shell`).
     pub(crate) fn take_bits(&self) -> u64 {
         self.word.swap(0, Ordering::AcqRel)
     }
