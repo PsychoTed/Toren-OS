@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The start menu tree (ADR-0031 section 2), without drawing.
+//!
+//! Two levels: groups on the left, entries on the right. Entries are IDs
+//! only: app IDs (ADR-0028 section 6), well-known place IDs and settings
+//! pages. The menu never lists files, so the compositor needs no read grant
+//! to the user's data. Every visible text is a Fluent message ID from
+//! `i18n/en.ftl` (CONTRIBUTING rule 6); this module never holds a label.
+//!
+//! An entry whose app is not installed yet (Files, Settings) stays in the
+//! tree, drawn dimmed; choosing it yields [`TreeAction::NotInstalled`] so the
+//! menu can say so instead of doing nothing.
+#![forbid(unsafe_code)]
+
+use libtoren::PowerAction;
+
+use crate::sak::KeyEvent;
+
+const UP: u16 = 0x148;
+const DOWN: u16 = 0x150;
+const LEFT: u16 = 0x14b;
+const RIGHT: u16 = 0x14d;
+const HOME: u16 = 0x147;
+const END: u16 = 0x14f;
+const ENTER: u16 = 0x01c;
+const ESCAPE: u16 = 0x001;
+
+/// What an entry opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// An app by its ID, such as `terminal`.
+    App(&'static str),
+    /// A well-known place (`place:<id>`), opened in the Files app.
+    Place(&'static str),
+    /// A page of the Settings app, such as `localisation`.
+    Settings(&'static str),
+    /// The existing trusted power flow, with its own confirmation.
+    Power(PowerAction),
+}
+
+impl Target {
+    /// The app that must be installed for this entry to work.
+    pub fn app(self) -> Option<&'static str> {
+        match self {
+            Self::App(id) => Some(id),
+            Self::Place(_) => Some(FILES),
+            Self::Settings(_) => Some(SETTINGS),
+            Self::Power(_) => None,
+        }
+    }
+}
+
+pub const FILES: &str = "files";
+pub const SETTINGS: &str = "settings";
+
+/// One row on the right. A heading is a label only (the sub-groups of
+/// Programs) and is skipped by the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Heading(&'static str),
+    Entry {
+        label: &'static str,
+        /// A second, dimmer line, such as "Language and keyboard layout".
+        hint: Option<&'static str>,
+        target: Target,
+    },
+}
+
+pub struct Group {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub rows: &'static [Row],
+}
+
+const fn app(label: &'static str, id: &'static str) -> Row {
+    Row::Entry {
+        label,
+        hint: None,
+        target: Target::App(id),
+    }
+}
+
+const fn place(label: &'static str, id: &'static str) -> Row {
+    Row::Entry {
+        label,
+        hint: None,
+        target: Target::Place(id),
+    }
+}
+
+/// The default tree. `[component.apps_menu]` in `desktop.conf` will be able
+/// to replace it later (ADR-0031 section 2); the IDs stay the same.
+pub const DEFAULT: &[Group] = &[
+    Group {
+        id: "programs",
+        label: "menu-group-programs",
+        rows: &[
+            Row::Heading("menu-heading-accessories"),
+            app("menu-app-files", FILES),
+            Row::Heading("menu-heading-system"),
+            app("menu-app-terminal", "terminal"),
+        ],
+    },
+    Group {
+        id: "places",
+        label: "menu-group-places",
+        rows: &[
+            place("menu-place-home", "home"),
+            place("menu-place-documents", "documents"),
+            place("menu-place-pictures", "pictures"),
+            place("menu-place-downloads", "downloads"),
+            place("menu-place-music", "music"),
+            place("menu-place-videos", "videos"),
+        ],
+    },
+    Group {
+        id: "settings",
+        label: "menu-group-settings",
+        rows: &[
+            Row::Entry {
+                label: "menu-settings-localisation",
+                hint: Some("menu-settings-localisation-hint"),
+                target: Target::Settings("localisation"),
+            },
+            Row::Entry {
+                label: "menu-settings-appearance",
+                hint: Some("menu-settings-appearance-hint"),
+                target: Target::Settings("appearance"),
+            },
+        ],
+    },
+    Group {
+        id: "power",
+        label: "menu-group-power",
+        rows: &[
+            Row::Entry {
+                label: "menu-power-off",
+                hint: None,
+                target: Target::Power(PowerAction::PowerOff),
+            },
+            Row::Entry {
+                label: "menu-power-restart",
+                hint: None,
+                target: Target::Power(PowerAction::Restart),
+            },
+        ],
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Groups,
+    Entries,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeAction {
+    /// Open this target. Power targets still go through the confirmation.
+    Open {
+        target: Target,
+        keyboard: bool,
+    },
+    /// The entry's app is not installed: show that, keep the menu open.
+    NotInstalled(&'static str),
+    Close,
+}
+
+/// Keyboard and pointer state of an open tree.
+pub struct Tree {
+    groups: &'static [Group],
+    /// Groups shown: a group with no entries (Power without the power
+    /// capability) is hidden.
+    shown: u8,
+    group: usize,
+    row: Option<usize>,
+    pane: Pane,
+}
+
+impl Tree {
+    /// `power` says whether the compositor holds the power capability; the
+    /// Power group is hidden without it. Groups holding power entries must
+    /// therefore come last in `groups`.
+    pub fn new(groups: &'static [Group], power: bool) -> Self {
+        let shown = groups
+            .iter()
+            .filter(|g| power || !g.rows.iter().any(is_power))
+            .count();
+        Self {
+            groups,
+            shown: shown as u8,
+            group: 0,
+            row: None,
+            pane: Pane::Groups,
+        }
+    }
+
+    pub fn groups(&self) -> &'static [Group] {
+        &self.groups[..self.shown as usize]
+    }
+
+    pub fn group(&self) -> usize {
+        self.group
+    }
+
+    /// The selected entry row, when the right pane has focus.
+    pub fn row(&self) -> Option<usize> {
+        self.row
+    }
+
+    pub fn pane(&self) -> Pane {
+        self.pane
+    }
+
+    fn rows(&self) -> &'static [Row] {
+        self.groups[self.group].rows
+    }
+
+    fn entries(&self) -> impl DoubleEndedIterator<Item = usize> + use<> {
+        self.rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r, Row::Entry { .. }))
+            .map(|(i, _)| i)
+    }
+
+    fn select_group(&mut self, group: usize) {
+        self.group = group;
+        self.row = None;
+        self.pane = Pane::Groups;
+    }
+
+    fn enter_entries(&mut self) {
+        if let Some(first) = self.entries().next() {
+            self.row = Some(first);
+            self.pane = Pane::Entries;
+        }
+    }
+
+    fn step(&mut self, down: bool) {
+        match self.pane {
+            Pane::Groups => {
+                let last = self.groups().len() - 1;
+                let next = if down {
+                    (self.group + 1).min(last)
+                } else {
+                    self.group.saturating_sub(1)
+                };
+                self.select_group(next);
+            }
+            Pane::Entries => {
+                let current = self.row.unwrap_or(0);
+                let next = if down {
+                    self.entries().find(|&i| i > current)
+                } else {
+                    self.entries().rev().find(|&i| i < current)
+                };
+                if let Some(next) = next {
+                    self.row = Some(next);
+                }
+            }
+        }
+    }
+
+    fn activate(
+        &mut self,
+        row: usize,
+        keyboard: bool,
+        installed: &dyn Fn(&str) -> bool,
+    ) -> Option<TreeAction> {
+        let Row::Entry { target, .. } = *self.rows().get(row)? else {
+            return None;
+        };
+        match target.app() {
+            Some(app) if !installed(app) => Some(TreeAction::NotInstalled(app)),
+            _ => Some(TreeAction::Open { target, keyboard }),
+        }
+    }
+
+    /// A key press while the menu is open. Releases are ignored.
+    pub fn key(&mut self, event: KeyEvent, installed: &dyn Fn(&str) -> bool) -> Option<TreeAction> {
+        if !event.pressed {
+            return None;
+        }
+        match (event.scancode, self.pane) {
+            (ESCAPE, _) => return Some(TreeAction::Close),
+            (UP, _) => self.step(false),
+            (DOWN, _) => self.step(true),
+            (HOME, Pane::Groups) => self.select_group(0),
+            (END, Pane::Groups) => self.select_group(self.groups().len() - 1),
+            (HOME, Pane::Entries) => self.row = self.entries().next(),
+            (END, Pane::Entries) => self.row = self.entries().next_back(),
+            (RIGHT | ENTER, Pane::Groups) => self.enter_entries(),
+            (LEFT, Pane::Entries) => {
+                self.row = None;
+                self.pane = Pane::Groups;
+            }
+            (ENTER, Pane::Entries) => {
+                let row = self.row?;
+                return self.activate(row, true, installed);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// A click on a group (hover selects too, as in most start menus).
+    pub fn point_group(&mut self, group: usize) {
+        if group < self.groups().len() && group != self.group {
+            self.select_group(group);
+        }
+    }
+
+    /// A click on a row of the right pane. Headings do nothing.
+    pub fn click_row(
+        &mut self,
+        row: usize,
+        installed: &dyn Fn(&str) -> bool,
+    ) -> Option<TreeAction> {
+        let action = self.activate(row, false, installed)?;
+        self.row = Some(row);
+        self.pane = Pane::Entries;
+        Some(action)
+    }
+}
+
+fn is_power(row: &Row) -> bool {
+    matches!(
+        row,
+        Row::Entry {
+            target: Target::Power(_),
+            ..
+        }
+    )
+}
+
+/// Every message ID the tree shows, for the translation test.
+#[cfg(test)]
+fn message_ids(groups: &[Group]) -> impl Iterator<Item = &'static str> + '_ {
+    groups.iter().flat_map(|g| {
+        core::iter::once(g.label).chain(g.rows.iter().flat_map(|r| {
+            match *r {
+                Row::Heading(id) => [Some(id), None],
+                Row::Entry { label, hint, .. } => [Some(label), hint],
+            }
+            .into_iter()
+            .flatten()
+        }))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(scancode: u16) -> KeyEvent {
+        KeyEvent {
+            scancode,
+            pressed: true,
+        }
+    }
+
+    fn only_terminal(app: &str) -> bool {
+        app == "terminal"
+    }
+
+    #[test]
+    fn every_label_is_a_message_in_every_language() {
+        let files = [
+            ("en", include_str!("../i18n/en.ftl")),
+            ("sv", include_str!("../i18n/sv.ftl")),
+            ("de", include_str!("../i18n/de.ftl")),
+            ("fr", include_str!("../i18n/fr.ftl")),
+        ];
+        for id in message_ids(DEFAULT) {
+            for (language, file) in files {
+                let defined = file
+                    .lines()
+                    .any(|l| l.split_once('=').is_some_and(|(k, _)| k.trim() == id));
+                assert!(defined, "{id} missing in {language}.ftl");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_has_localisation_and_entries_are_ids_not_paths() {
+        let settings = DEFAULT.iter().find(|g| g.id == "settings").unwrap();
+        assert!(settings.rows.contains(&Row::Entry {
+            label: "menu-settings-localisation",
+            hint: Some("menu-settings-localisation-hint"),
+            target: Target::Settings("localisation"),
+        }));
+        for group in DEFAULT {
+            for row in group.rows {
+                if let Row::Entry {
+                    target: Target::App(id) | Target::Place(id) | Target::Settings(id),
+                    ..
+                } = row
+                {
+                    assert!(
+                        id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                        "{id} is not a plain ID"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_walks_groups_then_entries_and_skips_headings() {
+        let mut tree = Tree::new(DEFAULT, true);
+        assert_eq!(tree.key(press(ENTER), &only_terminal), None);
+        assert_eq!((tree.pane(), tree.row()), (Pane::Entries, Some(1)));
+        assert_eq!(tree.key(press(DOWN), &only_terminal), None);
+        assert_eq!(tree.row(), Some(3), "the System heading is skipped");
+        tree.key(press(DOWN), &only_terminal);
+        assert_eq!(tree.row(), Some(3), "no wrap past the last entry");
+        assert_eq!(
+            tree.key(press(ENTER), &only_terminal),
+            Some(TreeAction::Open {
+                target: Target::App("terminal"),
+                keyboard: true
+            })
+        );
+        tree.key(press(UP), &only_terminal);
+        assert_eq!(tree.row(), Some(1));
+        tree.key(press(LEFT), &only_terminal);
+        assert_eq!((tree.pane(), tree.row()), (Pane::Groups, None));
+        tree.key(press(END), &only_terminal);
+        assert_eq!(DEFAULT[tree.group()].id, "power");
+        tree.key(press(HOME), &only_terminal);
+        assert_eq!(tree.group(), 0);
+        tree.key(press(UP), &only_terminal);
+        assert_eq!(tree.group(), 0, "no wrap above the first group");
+    }
+
+    #[test]
+    fn entries_of_missing_apps_say_so_instead_of_opening() {
+        let mut tree = Tree::new(DEFAULT, true);
+        tree.key(press(DOWN), &only_terminal);
+        tree.key(press(DOWN), &only_terminal);
+        assert_eq!(DEFAULT[tree.group()].id, "settings");
+        tree.key(press(RIGHT), &only_terminal);
+        assert_eq!(
+            tree.key(press(ENTER), &only_terminal),
+            Some(TreeAction::NotInstalled(SETTINGS))
+        );
+        tree.point_group(1);
+        assert_eq!(
+            tree.click_row(1, &only_terminal),
+            Some(TreeAction::NotInstalled(FILES))
+        );
+        assert_eq!(
+            tree.click_row(1, &|_| true),
+            Some(TreeAction::Open {
+                target: Target::Place("documents"),
+                keyboard: false
+            })
+        );
+    }
+
+    #[test]
+    fn headings_and_rows_past_the_end_do_nothing() {
+        let mut tree = Tree::new(DEFAULT, true);
+        assert_eq!(tree.click_row(0, &|_| true), None);
+        assert_eq!(tree.click_row(99, &|_| true), None);
+        assert_eq!((tree.pane(), tree.row()), (Pane::Groups, None));
+    }
+
+    #[test]
+    fn power_group_is_hidden_without_the_power_capability() {
+        let mut tree = Tree::new(DEFAULT, false);
+        assert!(tree.groups().iter().all(|g| g.id != "power"));
+        tree.key(press(END), &only_terminal);
+        assert_eq!(DEFAULT[tree.group()].id, "settings");
+        tree.point_group(3);
+        assert_eq!(DEFAULT[tree.group()].id, "settings");
+        let mut with_power = Tree::new(DEFAULT, true);
+        with_power.key(press(END), &only_terminal);
+        with_power.key(press(ENTER), &only_terminal);
+        assert_eq!(
+            with_power.key(press(ENTER), &only_terminal),
+            Some(TreeAction::Open {
+                target: Target::Power(PowerAction::PowerOff),
+                keyboard: true
+            })
+        );
+    }
+
+    #[test]
+    fn escape_closes_and_releases_are_ignored() {
+        let mut tree = Tree::new(DEFAULT, true);
+        let release = KeyEvent {
+            scancode: ESCAPE,
+            pressed: false,
+        };
+        assert_eq!(tree.key(release, &only_terminal), None);
+        assert_eq!(
+            tree.key(press(ESCAPE), &only_terminal),
+            Some(TreeAction::Close)
+        );
+    }
+}

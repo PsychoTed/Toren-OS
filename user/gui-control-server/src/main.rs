@@ -38,6 +38,9 @@ mod rect;
 #[cfg(any(target_os = "none", test))]
 mod launcher;
 
+#[cfg(test)]
+mod menu_tree;
+
 #[cfg(any(target_os = "none", test))]
 mod window_switch;
 
