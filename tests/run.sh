@@ -75,6 +75,7 @@ xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
 virtio-blk-driver        uefi max     2 virtio_blk_driver selftest
 ahci-driver              uefi max     2 ahci_driver     selftest
+nvme-driver              uefi max     2 nvme_driver     selftest
 session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
@@ -274,6 +275,16 @@ run_case_once() {
             -device ide-hd,bus=ide.4,drive=ahci-foreign
             -drive "if=none,id=ahci-test,format=raw,file=$scratch"
             -device ide-hd,bus=ide.5,drive=ahci-test)
+    fi
+    if [[ "$name" = nvme-driver ]]; then
+        # One QEMU NVMe controller (MSI-X only) whose block 0 holds the test
+        # marker; 1 MiB of 512-byte blocks.
+        local scratch="$OUT/$name-disk.raw"
+        rm -f "$scratch"
+        truncate -s 1M "$scratch" || return 1
+        printf 'TOREN-NVME-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
+        devices=(-drive "if=none,id=nvme-test,format=raw,file=$scratch"
+            -device nvme,serial=TOREN0001,drive=nvme-test)
     fi
     local boot1_devices=()
     if [[ "$name" = tfs-disk-ahci* ]]; then
@@ -516,6 +527,30 @@ ok = data.startswith(b"TOREN-AHCI-TEST") and all(
 sys.exit(0 if ok else 1)
 ' "$OUT/$name-disk.raw"; then
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
+        fi
+    fi
+    if [[ "$name" = nvme-driver && "$verdict" = OK ]]; then
+        # The writes reached the image (blocks 1..=4, the 64 KiB PRP-list run
+        # 8..=135, the last block); retirement disabled the controller and
+        # masked MSI-X.
+        if ! grep -aqF 'nvme: write, read back and flush OK' "$OUT/$name.log" ||
+            ! grep -aqF 'nvme: 64 KiB transfer through a PRP list OK' "$OUT/$name.log" ||
+            ! grep -aqF 'nvme: out-of-range requests refused' "$OUT/$name.log" ||
+            ! grep -aqF 'nvme: read-only refuses writes' "$OUT/$name.log" ||
+            ! grep -aqE 'nvme: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
+            ! grep -aqE 'nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0001" .* size=1 MiB' "$OUT/$name.log" ||
+            ! grep -aqF 'msix_off=true halted=true' "$OUT/$name.log" ||
+            ! python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+def pattern(sector):
+    return bytes((((sector & 0xff) * 31) ^ i ^ 0x5a) & 0xff for i in range(512))
+last = len(data) // 512 - 1
+ok = data.startswith(b"TOREN-NVME-TEST") and all(
+    data[s * 512:(s + 1) * 512] == pattern(s) for s in [1, 2, 3, 4, last] + list(range(8, 136)))
+sys.exit(0 if ok else 1)
+' "$OUT/$name-disk.raw"; then
+            verdict="FAIL (NVMe writes, interrupts or retirement)"
         fi
     fi
     if [[ "$name" = reboot* ]]; then
@@ -1031,6 +1066,10 @@ while read -r name _; do
             ahci-driver)
                 echo "      -- AHCI driver serial output --"
                 grep -a '^ahci:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            nvme-driver)
+                echo "      -- NVMe driver serial output --"
+                grep -a '^nvme:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
             xhci-driver*|usb-keyboard-boot|usb-keyboard-shell)
                 echo "      -- xHCI driver serial output --"

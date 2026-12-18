@@ -110,6 +110,9 @@ const CASE_VIRTIO_BLK_DRIVER: u8 = 236;
 /// The AHCI driver's test on the q35 controller (tests/run.sh).
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_AHCI_DRIVER: u8 = 234;
+/// The NVMe driver's test on a QEMU NVMe controller (tests/run.sh).
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_NVME_DRIVER: u8 = 224;
 #[cfg(feature = "selftest")]
 const CASE_SESSION_LAUNCHER: u8 = 233;
 
@@ -169,6 +172,8 @@ pub fn set(value: &str) {
         "virtio_blk_driver" => CASE_VIRTIO_BLK_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "ahci_driver" => CASE_AHCI_DRIVER,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "nvme_driver" => CASE_NVME_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "high_memory" => CASE_HIGH_MEMORY,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -378,6 +383,12 @@ pub fn run() -> ! {
     if case == CASE_AHCI_DRIVER {
         let ok = arch::pci::test_ahci_driver();
         line(format_args!("ahci_driver {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_NVME_DRIVER {
+        let ok = arch::pci::test_nvme_driver();
+        line(format_args!("nvme_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     #[cfg(feature = "selftest")]

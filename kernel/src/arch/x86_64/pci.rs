@@ -4069,6 +4069,12 @@ pub fn test_ahci_driver() -> bool {
     test_block_driver(DriverClass::Ahci, "ahci-driver", "ahci_driver")
 }
 
+/// The same for the NVMe driver on the first NVMe controller (MSI-X).
+#[cfg(feature = "selftest")]
+pub fn test_nvme_driver() -> bool {
+    test_block_driver(DriverClass::Nvme, "nvme-driver", "nvme_driver")
+}
+
 #[cfg(feature = "selftest")]
 fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
     use crate::process::ExitStatus;

@@ -194,6 +194,18 @@ modes, which write only to a disk whose sector 0 carries the test marker.
 cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
 ```
 
+## NVMe driver
+
+`nvme-driver` drives the first active namespace of an NVMe controller: admin queue, one I/O
+queue pair, MSI-X (or MSI) with polling as fallback, a PRP list for 64 KiB transfers. It is
+read-only in `serve` mode (no Write or Flush is ever sent); nothing starts it at boot yet. The
+QEMU test case `nvme-driver` runs its self-test modes, which write only to a namespace whose
+first block carries the test marker.
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p nvme-driver
+```
+
 ## Desktop settings service
 
 The kernel starts `settings-server` for the desktop and grants it the

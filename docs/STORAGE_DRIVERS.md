@@ -180,13 +180,21 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
   skipped. Retirement disables the controller the same way. DMA limit
   1 MiB, as for the other block drivers. `pci_nvme.rs` is pure and
   model-tested (selftest in `pci::test_scan`).
-* **Driver (`user/nvme-driver`, next PR).** Admin queue, Identify
-  Controller and Namespace 1 (512 or 4096-byte LBA format, no metadata),
-  one I/O queue pair, one command in flight. PRP1/PRP2 plus one PRP list
-  page for the 64 KiB block service window. Completion is MSI-X entry 0
-  (QEMU's NVMe has only MSI-X), polling if there is none. Every wait has a
-  timeout; `CSTS.CFS` or a timeout fails the disk closed, as in the block
-  service.
+* **Driver (`user/nvme-driver`).** Admin queue, Identify Controller, the
+  first active namespace (512 or 4096-byte LBA format, no metadata), Set
+  Features Number of Queues, one I/O queue pair of 8 entries, one command
+  in flight. PRP1/PRP2 plus one PRP list page for the 64 KiB block service
+  window, capped by `MDTS`. One DMA grant of 32 pages (21 used; the kernel
+  grants power-of-two counts). Completion is MSI-X entry 0 (QEMU's NVMe
+  has only MSI-X) or MSI, polling if there is none. Every wait has a
+  timeout; `CSTS.CFS`, a timeout or a completion for another command
+  fails the disk closed, as in the block service. `unsafe` is limited to
+  volatile MMIO and DMA access and the bounce-buffer copies. QEMU case
+  `nvme-driver`: an abort run (exits with live queues; retirement must
+  disable the controller and mask MSI-X) and a full run (blocks 1-4, a
+  64 KiB PRP-list transfer, the last block, flush, range checks, read-only
+  refusal, one interrupt per command; the host checks the image). Nothing
+  starts the driver at boot yet.
 * **Read-only first.** The driver reports the disk read-only to the block
   service and sends no Write, Flush or Dataset Management command to a real
   NVMe. Writes run only in the QEMU self-test, on a disk whose first sector
