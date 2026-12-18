@@ -24,7 +24,11 @@ menu-settings-localisation-hint = Sprache und Tastaturbelegung
 menu-settings-appearance = Darstellung
 menu-settings-appearance-hint = Design und Farben
 
-menu-power-off = Ausschalten
-menu-power-restart = Neu starten
+menu-power-off = Ausschalten (P)
+menu-power-restart = Neu starten (R)
+menu-power-off-question = Ausschalten?
+menu-power-restart-question = Neu starten?
+menu-power-cancel = Abbrechen
+menu-power-confirm = Bestätigen
 
 menu-not-installed = Noch nicht installiert

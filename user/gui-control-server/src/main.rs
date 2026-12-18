@@ -38,8 +38,11 @@ mod rect;
 #[cfg(any(target_os = "none", test))]
 mod launcher;
 
-#[cfg(test)]
+#[cfg(any(target_os = "none", test))]
 mod menu_tree;
+
+#[cfg(any(target_os = "none", test))]
+mod i18n;
 
 #[cfg(any(target_os = "none", test))]
 mod window_switch;
@@ -474,7 +477,7 @@ mod target {
                         .managed
                         .as_ref()
                         .and_then(|m| m.menu.as_ref())
-                        .map(|m| (m.visible, m.confirm));
+                        .map(Menu::state);
                     let mut menu_action = None;
                     let mut pointer_changed = false;
                     let on_input = |event| {
@@ -734,7 +737,7 @@ mod target {
                         pixels.sync_dock()?;
                         if let Some(managed) = pixels.managed.as_ref()
                             && let Some(menu) = managed.menu.as_ref()
-                            && Some((menu.visible, menu.confirm)) != menu_visible
+                            && Some(menu.state()) != menu_visible
                         {
                             pixels.repaint_managed(menu.menu_rect(
                                 managed.desktop.apps_rect(),
@@ -1304,6 +1307,69 @@ mod target {
             [a, b, c, d, e, menu]
         }
 
+        /// The start menu tree (ADR-0031 section 2): groups on the left,
+        /// the selected group's entries on the right. The selection is an
+        /// accent bar and bright text; missing apps are dimmed.
+        fn paint_menu(display: &Display, menu: &Menu, rect: Rect) -> Result<(), Error> {
+            use super::i18n::text;
+            use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT};
+            let Rect(x, y, w, h) = rect;
+            let colours = palette();
+            display.fill_rect(x, y, w, h, colours.surface_raised)?;
+            // A 1 px divider between the panes.
+            display.fill_rect(x + GROUPS_WIDTH - 1, y, 1, h, colours.surface)?;
+            let rows = h / ROW_HEIGHT;
+            let row_y = |row: usize| y + row as u32 * ROW_HEIGHT;
+            let mark = |left: u32, row: usize| {
+                display.fill_rect(left + 3, row_y(row) + 4, 2, 16, colours.accent)
+            };
+            let (groups, selected) = menu.groups();
+            for (row, label) in groups.enumerate().take(rows as usize) {
+                let colour = if row == selected {
+                    mark(x, row)?;
+                    colours.text_bright
+                } else {
+                    colours.text
+                };
+                display.text_in(
+                    x + 8,
+                    row_y(row) + 4,
+                    GROUPS_WIDTH - 12,
+                    text(label),
+                    colour,
+                )?;
+            }
+            let left = x + GROUPS_WIDTH;
+            for (row, line) in menu.lines().enumerate().take(rows as usize) {
+                let (label, colour) = match line {
+                    Line::Heading(label) => (label, colours.accent),
+                    Line::Entry {
+                        label,
+                        selected,
+                        missing,
+                    } => {
+                        if selected {
+                            mark(left, row)?;
+                        }
+                        let colour = match (selected, missing) {
+                            (_, true) => colours.text_dim,
+                            (true, false) => colours.text_bright,
+                            (false, false) => colours.text,
+                        };
+                        (label, colour)
+                    }
+                };
+                display.text_in(
+                    left + 8,
+                    row_y(row) + 4,
+                    ENTRIES_WIDTH - 12,
+                    text(label),
+                    colour,
+                )?;
+            }
+            Ok(())
+        }
+
         fn draw_cursor(
             display: &Display,
             cursor: Point,
@@ -1448,12 +1514,9 @@ mod target {
                     display.fill_rect(x, y, w, h, palette().surface_raised)?;
                     display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
                     if menu.visible {
-                        let Rect(x, y, w, h) =
+                        let rect =
                             menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
-                        display.fill_rect(x, y, w, h, palette().surface_raised)?;
-                        for (row, label) in menu.labels().iter().enumerate() {
-                            display.desktop_text(x + 4, y + 4 + row as u32 * 24, w - 8, label)?;
-                        }
+                        Managed::paint_menu(display, menu, rect)?;
                     }
                 }
                 Managed::draw_cursor(

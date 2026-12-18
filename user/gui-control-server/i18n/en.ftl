@@ -23,8 +23,12 @@ menu-settings-localisation-hint = Language and keyboard layout
 menu-settings-appearance = Appearance
 menu-settings-appearance-hint = Theme and colours
 
-menu-power-off = Power off
-menu-power-restart = Restart
+menu-power-off = Power off (P)
+menu-power-restart = Restart (R)
+menu-power-off-question = Power off?
+menu-power-restart-question = Restart?
+menu-power-cancel = Cancel
+menu-power-confirm = Confirm
 
 # Shown when an entry's app is not installed yet.
 menu-not-installed = Not installed yet
