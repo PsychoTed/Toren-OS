@@ -21,124 +21,150 @@ fn next_tick(now: u64) -> u64 {
     (second + 1).saturating_mul(SECOND).min(u64::MAX - 1)
 }
 
+/// Height of every desktop component (ADR-0031 section 1).
 #[cfg(target_os = "none")]
-const CLOCK_HEIGHT: u32 = 16;
+const ROW: u32 = 24;
+/// Space between components in the default row, and from the edges.
+#[cfg(target_os = "none")]
+const GAP: u32 = 8;
 /// "hh:mm:ss RTC" in the 7-pixel monospace raster, plus 4 px before and
 /// 8 px after it.
 #[cfg(target_os = "none")]
 const CLOCK_WIDTH: u32 = 4 + 12 * 7 + 8;
+/// Usage has no data source yet (the compositor holds no system-statistics
+/// capability), so it shows placeholders.
+#[cfg(target_os = "none")]
+const USAGE_LABEL: &str = "CPU --  RAM --";
+#[cfg(target_os = "none")]
+const USAGE_WIDTH: u32 = 8 + 14 * 7 + 8;
 
 #[cfg(target_os = "none")]
 mod native {
-    use super::{CLOCK_HEIGHT, CLOCK_WIDTH, SECOND, clock_label, next_tick};
-    use crate::components::{Component, Output, Release};
+    use super::{CLOCK_WIDTH, GAP, ROW, SECOND, USAGE_LABEL, USAGE_WIDTH, clock_label, next_tick};
+    use crate::components::{Component, Output, Release, TRUST_MARGIN};
     use crate::desktop_settings::{Layout, Writer};
     use crate::display::Display;
+    use crate::dock::{self, ENTRY, Entries, Entry};
     use crate::launcher::Menu;
-    use crate::placement::{Point, TASK, TOP_BAR};
+    use crate::placement::{Placement as Windows, Point};
     use crate::rect::Rect;
     use crate::tray;
     use libtoren::Error;
     use toren_settings::{Component as Id, Look};
 
-    const PANEL_HEIGHT: usize = 24;
     pub const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x1c];
+    /// The background of every component ("pill").
     pub const PANEL: [u8; 3] = [0x1c, 0x24, 0x30];
     const TEXT: [u8; 3] = [0xc8, 0xcc, 0xd4];
     /// Tray icons whose status service does not exist yet (ADR-0031 s3).
     const TRAY_IDLE: [u8; 3] = [0x5a, 0x64, 0x74];
+    /// The focused, visible window's dock entry.
+    pub const ACTIVE: [u8; 3] = [0x30, 0x42, 0x58];
+    /// Running indicator under a dock entry.
+    const RUNNING: [u8; 3] = [0x8a, 0x9a, 0xb0];
+
+    /// Draw order, bottom to top; a press goes to the topmost.
+    const ORDER: [Id; 5] = [Id::Tray, Id::Usage, Id::Clock, Id::Dock, Id::AppsButton];
 
     pub struct Desktop {
-        panel_y: usize,
+        height: u32,
+        width: u32,
         #[cfg(feature = "bundled-wallpaper")]
         wallpaper: crate::wallpaper_cache::Cache,
         clock_second: Option<u64>,
         retrying_clock: bool,
         label: [u8; 12],
-        width: u32,
-        clock: Component,
-        apps: Component,
+        /// Indexed by `Id as usize`.
+        components: [Component; 5],
         clock_look: Look,
         writer: Option<Writer>,
+        pinned: bool,
+        entries: Entries,
+        /// Focused slot, minimized slots and slots with a window, as last
+        /// drawn in the dock.
+        dock_state: (Option<usize>, u8, u8),
+        dock_drawn: Rect,
+        dock_press: Option<Point>,
     }
 
     impl Desktop {
-        pub fn new(display: &Display, source: Option<libtoren::Handle>) -> Result<Self, Error> {
-            let panel_y = (display.output().height as usize)
-                .checked_sub(PANEL_HEIGHT)
-                .ok_or(Error::InvalidArgument)?;
+        /// `pinned` puts the launcher's terminal in the dock.
+        pub fn new(
+            display: &Display,
+            source: Option<libtoren::Handle>,
+            pinned: bool,
+        ) -> Result<Self, Error> {
+            let output = display.output();
+            let entries = Entries::new(pinned, |_| false);
             let mut desktop = Self {
-                panel_y,
+                height: output.height,
+                width: output.width,
                 #[cfg(feature = "bundled-wallpaper")]
                 wallpaper: Default::default(),
                 clock_second: None,
                 retrying_clock: false,
                 label: clock_label(None),
-                width: display.output().width,
-                clock: Component::new(Point(CLOCK_WIDTH, CLOCK_HEIGHT), false),
-                apps: Component::new(Point(TASK - 1, TOP_BAR), true),
+                components: [
+                    Component::new(Point(CLOCK_WIDTH, ROW), false),
+                    Component::new(Point(Menu::BUTTON.2, ROW), true),
+                    Component::new(Point(tray::width(), ROW), false),
+                    Component::new(Point(USAGE_WIDTH, ROW), false),
+                    Component::new(Point(entries.width(), ROW), true),
+                ],
                 clock_look: Look::Panel,
                 writer: None,
+                pinned,
+                entries,
+                dock_state: (None, 0, 0),
+                dock_drawn: Rect(0, 0, 0, 0),
+                dock_press: None,
             };
+            desktop.dock_drawn = desktop.rect(Id::Dock);
             if let Some(handle) = source {
                 #[cfg(feature = "bundled-wallpaper")]
+                if desktop
+                    .wallpaper
+                    .load(handle, output.width, output.height, output.height)
+                    .is_err()
                 {
-                    let output = display.output();
-                    if desktop
-                        .wallpaper
-                        .load(handle, output.width, output.height, panel_y as u32)
-                        .is_err()
-                    {
-                        let _ = libtoren::debug_write(
-                            "gui-desktop: wallpaper unavailable; using solid background\n",
-                        );
-                    }
+                    let _ = libtoren::debug_write(
+                        "gui-desktop: wallpaper unavailable; using solid background\n",
+                    );
                 }
                 #[cfg(not(feature = "bundled-wallpaper"))]
                 let _ = handle.close();
             }
+            // Components are drawn once the saved layout is known.
             desktop.paint_background(display)?;
-            desktop.paint_top_bar(display)?;
-            display.fill_band(panel_y, PANEL_HEIGHT, PANEL)?;
             Ok(desktop)
-        }
-
-        /// The top bar (ADR-0031 section 1): its band and the tray. The
-        /// Apps button and the clock are components drawn on top of it.
-        pub fn paint_top_bar(&self, display: &Display) -> Result<(), Error> {
-            display.fill_rect(0, 0, self.width, TOP_BAR, PANEL)?;
-            let Rect(right, top, ..) = self.clock_dock();
-            for (index, item) in tray::ITEMS.iter().enumerate() {
-                if let Some(Rect(x, y, ..)) = tray::rect(index, right, top) {
-                    display.shape_icon(x, y, item.shape(), TRAY_IDLE, PANEL);
-                }
-            }
-            Ok(())
         }
 
         pub fn paint_background(&self, display: &Display) -> Result<(), Error> {
             #[cfg(feature = "bundled-wallpaper")]
-            if self.wallpaper.paint(display, self.panel_y as u32)? {
+            if self.wallpaper.paint(display, self.height)? {
                 return Ok(());
             }
-            display.fill_band(0, self.panel_y, BACKGROUND)
+            display.fill_band(0, self.height as usize, BACKGROUND)
         }
 
         pub fn load_settings(&mut self, handle: Option<libtoren::Handle>) {
             if let Some(handle) = handle {
                 let Layout {
-                    clock,
-                    apps,
+                    placements,
                     clock_look,
                 } = Layout::load(handle);
-                (self.clock.placement, self.apps.placement) = (clock, apps);
+                for (component, placement) in self.components.iter_mut().zip(placements) {
+                    component.placement = placement;
+                }
                 self.clock_look = clock_look;
+                self.dock_drawn = self.rect(Id::Dock);
                 // Locked or unreadable layouts are shown but never moved.
                 self.writer = Layout::writable(handle)
                     .then(|| Writer::start(handle).ok())
                     .flatten();
-                // Store a layout from a larger output: both components at
-                // the far corners. The next boot must clamp them on screen.
+                // Store a layout from a larger output: the Apps button and
+                // clock at the far corners, the dock at the left edge. The
+                // next boot must clamp them on screen.
                 #[cfg(feature = "test-layout-seed")]
                 if let Some(writer) = &self.writer {
                     use toren_settings::{FRACTION, Placement};
@@ -150,69 +176,140 @@ mod native {
                         },
                     );
                     writer.save(Id::Clock, Placement::Free { x: FRACTION, y: 0 });
+                    writer.save(
+                        Id::Dock,
+                        Placement::Free {
+                            x: 0,
+                            y: FRACTION / 2,
+                        },
+                    );
                     writer.save_look(Look::Transparent);
                 }
             }
         }
 
         pub fn output(&self) -> Output {
-            let panel_y = self.panel_y as u32;
             Output {
                 width: self.width,
-                height: panel_y + PANEL_HEIGHT as u32,
-                top: TOP_BAR,
-                panel_y,
+                height: self.height,
             }
         }
 
-        fn clock_dock(&self) -> Rect {
-            Rect(
-                self.width.saturating_sub(CLOCK_WIDTH),
-                (TOP_BAR - CLOCK_HEIGHT) / 2,
+        /// Default spots: Apps button top left; usage, tray and clock top
+        /// right; the dock centred at the bottom.
+        fn default_rect(&self, id: Id) -> Rect {
+            let clock = Rect(
+                self.width.saturating_sub(GAP + CLOCK_WIDTH),
+                TRUST_MARGIN,
                 CLOCK_WIDTH,
-                CLOCK_HEIGHT,
-            )
+                ROW,
+            );
+            let tray = Rect(
+                clock.0.saturating_sub(GAP + tray::width()),
+                TRUST_MARGIN,
+                tray::width(),
+                ROW,
+            );
+            match id {
+                Id::Clock => clock,
+                Id::Tray => tray,
+                Id::Usage => Rect(
+                    tray.0.saturating_sub(GAP + USAGE_WIDTH),
+                    TRUST_MARGIN,
+                    USAGE_WIDTH,
+                    ROW,
+                ),
+                Id::AppsButton => Menu::BUTTON,
+                Id::Dock => dock::default_rect(self.width, self.height, self.entries.width()),
+            }
+        }
+
+        pub fn rect(&self, id: Id) -> Rect {
+            self.components[id as usize].rect(self.output(), self.default_rect(id))
         }
 
         pub fn clock_rect(&self) -> Rect {
-            self.clock.rect(self.output(), self.clock_dock())
+            self.rect(Id::Clock)
         }
 
         pub fn apps_rect(&self) -> Rect {
-            self.apps.rect(self.output(), Menu::BUTTON)
+            self.rect(Id::AppsButton)
         }
 
-        /// Start a move. Returns true when the press belongs to the clock;
-        /// a press on the Apps button also reaches the menu, which opens it
-        /// unless the pointer moves past the drag threshold.
+        /// Every component's rect, for repainting after a move.
+        pub fn rects(&self) -> [Rect; 5] {
+            ORDER.map(|id| self.rect(id))
+        }
+
+        /// Recompute the dock's entries from the windows. Returns the area
+        /// to repaint when the dock changed.
+        pub fn sync_dock(&mut self, windows: &Windows) -> Option<Rect> {
+            let entries = Entries::new(self.pinned, |slot| windows.has_window(slot));
+            let bits = |test: &dyn Fn(usize) -> bool| {
+                (0..dock::SLOTS)
+                    .filter(|&slot| test(slot))
+                    .fold(0u8, |bits, slot| bits | 1 << slot)
+            };
+            let minimized = bits(&|slot| windows.minimized(slot));
+            let open = bits(&|slot| windows.has_window(slot));
+            let state = (windows.focus(), minimized, open);
+            if entries == self.entries && state == self.dock_state {
+                return None;
+            }
+            self.entries = entries;
+            self.dock_state = state;
+            self.components[Id::Dock as usize].set_size(Point(entries.width(), ROW));
+            let old = self.dock_drawn;
+            let new = self.rect(Id::Dock);
+            self.dock_drawn = new;
+            // One rect covering the old and the new extent.
+            let left = old.0.min(new.0);
+            let top = old.1.min(new.1);
+            let right = (old.0 + old.2).max(new.0 + new.2);
+            let bottom = (old.1 + old.3).max(new.1 + new.3);
+            Some(Rect(left, top, right - left, bottom - top))
+        }
+
+        /// Start a move. Returns true when the press belongs to a component
+        /// other than the Apps button; a press on the Apps button also
+        /// reaches the menu, which opens it unless the pointer moves past
+        /// the drag threshold.
         pub fn press(&mut self, cursor: Point) -> bool {
+            let hit = |rect: Rect| rect.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_some();
+            let Some(id) = ORDER.into_iter().rev().find(|&id| hit(self.rect(id))) else {
+                return false;
+            };
+            if id == Id::Dock {
+                self.dock_press = Some(cursor);
+            }
             if self.writer.is_none() {
-                return false;
+                // A locked layout still takes dock clicks.
+                return id == Id::Dock;
             }
-            if self.apps.press(cursor, self.apps_rect()) {
-                return false;
-            }
-            self.clock.press(cursor, self.clock_rect())
+            let rect = self.rect(id);
+            self.components[id as usize].press(cursor, rect);
+            id != Id::AppsButton
         }
 
         /// Returns true once the Apps button has started to move.
         pub fn motion(&mut self, cursor: Point) -> bool {
             let output = self.output();
-            let dock = self.clock_dock();
-            self.clock.motion(cursor, output, dock);
-            self.apps.motion(cursor, output, Menu::BUTTON);
-            self.apps.moving()
+            for id in ORDER {
+                let dock = self.default_rect(id);
+                self.components[id as usize].motion(cursor, output, dock);
+            }
+            self.components[Id::AppsButton as usize].moving()
         }
 
-        /// End a move. Returns true when the release ended one, so it must
-        /// not reach the menu or the windows.
-        pub fn release(&mut self) -> bool {
+        /// End a move. Returns whether the release ended a move (it must
+        /// not reach the menu or the windows) and the dock entry it clicked.
+        pub fn release(&mut self, cursor: Point) -> (bool, Option<Entry>) {
             let mut consumed = false;
-            for (id, component) in [
-                (Id::Clock, &mut self.clock),
-                (Id::AppsButton, &mut self.apps),
-            ] {
-                match component.release() {
+            let mut dock_click = false;
+            let press = self.dock_press.take();
+            let dock_rect = self.rect(Id::Dock);
+            for id in ORDER {
+                match self.components[id as usize].release() {
                     Release::Moved(placement) => {
                         if let Some(writer) = &self.writer {
                             writer.save(id, placement);
@@ -220,10 +317,72 @@ mod native {
                         consumed = true;
                     }
                     Release::Unchanged => consumed = true,
+                    Release::Click if id == Id::Dock => dock_click = true,
                     Release::Click | Release::Ignored => {}
                 }
             }
-            consumed
+            // A locked layout never grabs the dock, so every press is a click.
+            let dock_click = dock_click || (self.writer.is_none() && press.is_some());
+            let mut clicked = None;
+            if let Some(press) = press.filter(|_| dock_click) {
+                consumed = true;
+                // A click is a press and a release on the same entry.
+                let at_press = self.entries.hit(dock_rect, press.0);
+                let inside = dock_rect
+                    .intersect(Rect(cursor.0, cursor.1, 1, 1))
+                    .is_some();
+                if inside && at_press == self.entries.hit(dock_rect, cursor.0) {
+                    clicked = at_press;
+                }
+            }
+            (consumed, clicked)
+        }
+
+        /// Tray, usage and clock: drawn by the compositor in every mode.
+        pub fn paint_widgets(&self, display: &Display) -> Result<(), Error> {
+            let Rect(x, y, w, h) = self.rect(Id::Tray);
+            display.fill_rect(x, y, w, h, PANEL)?;
+            for (index, item) in tray::ITEMS.iter().enumerate() {
+                if let Some(Rect(ix, iy, ..)) = tray::rect(index, x, y) {
+                    display.shape_icon(ix, iy, item.shape(), TRAY_IDLE, PANEL);
+                }
+            }
+            let Rect(x, y, w, h) = self.rect(Id::Usage);
+            display.fill_rect(x, y, w, h, PANEL)?;
+            display.desktop_text(x + 8, y + 4, w - 8, USAGE_LABEL)?;
+            if self.clock_look == Look::Panel {
+                let Rect(x, y, w, h) = self.clock_rect();
+                display.fill_rect(x, y, w, h, PANEL)?;
+            }
+            Ok(())
+        }
+
+        /// The dock: one entry per pinned app or window. `label` names a
+        /// window slot.
+        pub fn paint_dock<'a>(
+            &self,
+            display: &Display,
+            label: impl Fn(usize) -> &'a str,
+        ) -> Result<(), Error> {
+            let Rect(x, y, w, h) = self.rect(Id::Dock);
+            display.fill_rect(x, y, w, h, PANEL)?;
+            let (focus, minimized, open) = self.dock_state;
+            for (index, entry) in self.entries.iter().enumerate() {
+                let left = x + index as u32 * ENTRY;
+                let (slot, name) = match entry {
+                    Entry::App { index, slot } => (slot, crate::launcher::APPS[index].0),
+                    Entry::Window(slot) => (slot, label(slot)),
+                };
+                let running = open & (1 << slot) != 0;
+                if running && minimized & (1 << slot) == 0 && focus == Some(slot) {
+                    display.fill_rect(left, y, ENTRY - 1, h, ACTIVE)?;
+                }
+                display.desktop_text(left + 4, y + 4, ENTRY - 8, name)?;
+                if running {
+                    display.fill_rect(left + (ENTRY - 1 - 16) / 2, y + h - 3, 16, 2, RUNNING)?;
+                }
+            }
+            Ok(())
         }
 
         pub fn paint_clock(
@@ -236,11 +395,11 @@ mod native {
             if self.clock_look == Look::Transparent {
                 // Composed over the background like window titles; the
                 // caller repaints the clock's rect underneath first.
-                return display.desktop_text(x, y, width, text);
+                return display.desktop_text(x, y + 4, width, text);
             }
             display.present_panel_label(
                 x as usize,
-                y as usize,
+                y as usize + 4,
                 CLOCK_WIDTH as usize,
                 text,
                 [PANEL, TEXT],
@@ -269,7 +428,7 @@ mod native {
 }
 
 #[cfg(target_os = "none")]
-pub use native::{BACKGROUND, Desktop, PANEL};
+pub use native::{ACTIVE, BACKGROUND, Desktop};
 
 #[cfg(test)]
 mod tests {

@@ -218,6 +218,9 @@ entries are preserved when the service updates a known entry.
 | `desktop.layout_locked` | Desktop | `false` | `false`, `true` |
 | `desktop.primary.clock.position` | Desktop | `docked` | `docked` or `x,y` |
 | `desktop.primary.apps_button.position` | Desktop | `docked` | `docked` or `x,y` |
+| `desktop.primary.tray.position` | Desktop | `docked` | `docked` or `x,y` |
+| `desktop.primary.usage.position` | Desktop | `docked` | `docked` or `x,y` |
+| `desktop.primary.dock.position` | Desktop | `docked` | `docked` or `x,y` |
 | `desktop.clock.look` | Desktop | `panel` | `panel`, `transparent` |
 | `input.repeat_delay_ms` | User | `400` | 100–2000 |
 

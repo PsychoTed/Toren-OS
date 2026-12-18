@@ -216,28 +216,30 @@ def check_resized(monitor):
 def check_desktop_panel(monitor, wallpaper=False):
     def sample():
         width, pixels = read_framebuffer(monitor)
-        panel = len(pixels) - width * 24 * 3
-        bar = width * TOP_BAR * 3
+        row = width * 3
+        top = TOP_ROW * row
         if wallpaper:
-            if len({pixels[x:x + 3] for x in range(bar, bar + width * 3, 3)}) < 16:
+            if len({pixels[x:x + 3] for x in range(top, top + row, 3)}) < 16:
                 return None
-        elif pixels[bar:panel] != bytes.fromhex("10141c") * ((panel - bar) // 3):
+        elif pixels[top:] != bytes.fromhex("10141c") * ((len(pixels) - top) // 3):
             return None
-        if pixels[panel:panel + 3] != bytes.fromhex("1c2430"):
+        # Each component is its own panel on the background.
+        x, y, w, _ = clock_rect(width)
+        if pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] != bytes.fromhex("1c2430"):
             return None
-        middle = (width // 2) * 3
-        if pixels[middle:middle + 3] != bytes.fromhex("1c2430"):
+        between = ((y * width + x - 4) * 3)
+        if not wallpaper and pixels[between:between + 3] != bytes.fromhex("10141c"):
             return None
-        # Four dim tray icons end one gap before the clock.
+        tray_x = tray_rect(width)[0]
         for index in range(4):
-            left = width - CLOCK_WIDTH - 4 * 24 + index * 24
+            left = tray_x + 8 + index * 24
             icon = b"".join(pixels[(y * width + left) * 3:(y * width + left + 16) * 3]
-                            for y in range(4, 20))
+                            for y in range(12, 28))
             if TRAY_IDLE not in icon:
                 return None
-        clock = b"".join(pixels[row - CLOCK_WIDTH * 3:row] for row in
-                         range(5 * width * 3, 21 * width * 3, width * 3))
-        if clock == bytes.fromhex("1c2430") * (CLOCK_WIDTH * 16):
+        clock = b"".join(pixels[(line * width + x) * 3:(line * width + x + w) * 3]
+                         for line in range(12, 28))
+        if clock == bytes.fromhex("1c2430") * (w * 16):
             return None
         return clock
 
@@ -257,20 +259,22 @@ def check_desktop_panel(monitor, wallpaper=False):
         width, pixels = read_framebuffer(monitor)
         panel_y = len(pixels) // (width * 3) - 24
         button = bytes.fromhex("304258")
-        icon = b"".join(pixels[(y * width + 23) * 3:(y * width + 47) * 3]
-                        for y in range(4, 20))
+        x, y, w, _ = APPS_RECT
+        left = x + (w - 24) // 2
+        icon = b"".join(pixels[(line * width + left) * 3:(line * width + left + 24) * 3]
+                        for line in range(y + 4, y + 20))
         source = (Path(__file__).resolve().parents[1] / "assets/logo/panel-logo.rgba").read_bytes()
         expected_icon = bytes(
             (source[i + channel] * source[i + 3] + button[channel] * (255 - source[i + 3]) + 127) // 255
             for i in range(0, len(source), 4) for channel in range(3)
         )
         if icon != expected_icon:
-            raise ValueError("the top bar start button does not match the logo")
+            raise ValueError("the start button does not match the logo")
 
         def left_edge():
             width, pixels = read_framebuffer(monitor)
             return b"".join(pixels[row:row + 8 * 3] for row in
-                            range(width * TOP_BAR * 3, width * (panel_y - 1) * 3, width * 3))
+                            range(width * TOP_ROW * 3, width * (panel_y - 1) * 3, width * 3))
 
         before = left_edge()
         for axis, delta in (("y", 80), ("x", 80)):
@@ -278,7 +282,7 @@ def check_desktop_panel(monitor, wallpaper=False):
                 {"type": "rel", "data": {"axis": axis, "value": delta}},
             ]})
             time.sleep(0.1)
-        # The cursor starts at the top-left, on the top bar, above this strip.
+        # The cursor starts at the top-left, above this strip.
         if left_edge() != before:
             raise ValueError("moving the pointer left stale pixels at the wallpaper edge")
 
@@ -329,12 +333,30 @@ def check_secure_attention(monitor, power=False):
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
 MANAGED_TITLE_HEIGHT = 24
-# ADR-0031 top bar: the Apps (start) button at the left, tray and clock at the
-# right. Managed windows open 16 px below it.
-TOP_BAR = 24
-WINDOW_TOP = TOP_BAR + 16
+# ADR-0031 desktop components, each a separate floating piece. Default spots:
+# the Apps (start) button top left, usage, tray and clock top right, the dock
+# centred at the bottom. Windows stay between the top and bottom rows (40 px
+# each) and open 16 px below the top one.
+TOP_ROW = 40
+WINDOW_TOP = TOP_ROW + 16
+APPS_RECT = (8, 8, 40, 24)
 CLOCK_WIDTH = 4 + 12 * 7 + 8
+TRAY_WIDTH = 8 + 4 * 16 + 3 * 8 + 8
+DOCK_ENTRY = 71
 TRAY_IDLE = bytes.fromhex("5a6474")
+
+
+def clock_rect(width):
+    return (width - 8 - CLOCK_WIDTH, 8, CLOCK_WIDTH, 24)
+
+
+def tray_rect(width):
+    return (clock_rect(width)[0] - 8 - TRAY_WIDTH, 8, TRAY_WIDTH, 24)
+
+
+def dock_x(width):
+    # The dock holds one entry (the pinned terminal, or nothing).
+    return (width - DOCK_ENTRY) // 2
 
 
 def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
@@ -469,17 +491,22 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         button(False)
 
     top = WINDOW_TOP + 1
+    panel = bytes.fromhex("1c2430")
+    screen_width, _ = read_framebuffer(monitor)
+    dock = dock_x(screen_width) + 1
+    apps = APPS_RECT[0] + 1
     if launch:
-        pixels_are([(17, top, background), (225, top, background), (70, 1, focused_title)])
+        pixels_are([(17, top, background), (225, top, background), (apps, 9, focused_title),
+                    (dock, -31, panel)])
         inject_key(monitor, "meta_l")
-        # The menu opens below the top-bar button, after a 4 px gap.
-        pixels_are([(1, TOP_BAR + 5, focused_title), (1, TOP_BAR + 1, background),
-                    (70, 1, focused_title), (225, top, background)])
+        # The menu opens below the docked start button, after a 4 px gap.
+        pixels_are([(apps, 37, focused_title), (apps, 33, background),
+                    (apps, 9, focused_title), (225, top, background)])
         inject_key(monitor, "ret")
 
     initial_title = focused_title if launch else inactive_title
-    height = pixels_are([(17, top, initial_title), (1, -23, focused_title)])
-    screen_width, _ = read_framebuffer(monitor)
+    # The dock entry is highlighted only for the focused window.
+    height = pixels_are([(17, top, initial_title), (dock, -31, initial_title if launch else panel)])
     window_width = max(192, min(640, screen_width - 96)) // 8 * 8 if launch else 192
     window_height = max(80, min(400, height - 96)) // 16 * 16 if launch else 80
     if launch:
@@ -498,50 +525,56 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     button(True)
     move(48, 30)
     button(False)
-    pixels_are([(17, top, background), (65, WINDOW_TOP + 31, focused_title)])
+    moved = WINDOW_TOP + 31
+    pixels_are([(17, top, background), (65, moved, focused_title), (dock, -31, focused_title)])
     dragged = WINDOW_TOP + 6 + 30
+    dock_point = (dock + 4, height - 20)
 
     minimize_x = 64 + window_width - 24
     close_x = 64 + window_width - 6
     move(minimize_x - 72, 0)
     button(True)
-    pixels_are([(65, WINDOW_TOP + 31, focused_title)])
+    pixels_are([(65, moved, focused_title)])
     move(-40, 0)
     button(False)
-    pixels_are([(65, WINDOW_TOP + 31, focused_title)])
+    pixels_are([(65, moved, focused_title)])
     move(40, 0)
     click()
-    pixels_are([(65, WINDOW_TOP + 31, background), (1, -23, focused_title)])
-    move(8 - minimize_x, height - 14 - dragged)
+    pixels_are([(65, moved, background), (dock, -31, panel)])
+    # A dock click restores the minimized window.
+    move(dock_point[0] - minimize_x, dock_point[1] - dragged)
     click()
-    pixels_are([(65, WINDOW_TOP + 31, focused_title)])
+    pixels_are([(65, moved, focused_title)])
 
     if launch:
-        # Keep the panel click coverage above, then exercise keyboard restore.
-        move(minimize_x - 8, dragged - (height - 14))
+        # A second dock click on the focused window minimizes it; Alt+Tab
+        # restores it.
         click()
-        pixels_are([(65, WINDOW_TOP + 31, background)])
+        pixels_are([(65, moved, background)])
         qmp(monitor, "send-key", {"keys": [
             {"type": "qcode", "data": key} for key in ("alt", "tab")
         ]})
-        pixels_are([(65, WINDOW_TOP + 31, focused_title)])
-        move(close_x - minimize_x, 0)
-    else:
-        move(close_x - 8, dragged - (height - 14))
+        pixels_are([(65, moved, focused_title)])
+    move(close_x - dock_point[0], dragged - dock_point[1])
     button(True)
-    pixels_are([(65, WINDOW_TOP + 31, focused_title)])
+    pixels_are([(65, moved, focused_title)])
     button(False)
-    pixels_are([(65, WINDOW_TOP + 31, background), (1, -23, inactive_title)])
+    pixels_are([(65, moved, background), (dock, -31, panel)])
     if launch:
-        # A second launch exercises reusing the disconnected client's slot:
-        # open the menu from the top-bar button, then pick Terminal, the
-        # third row under Power off and Restart.
-        move(8 - close_x, 12 - dragged)
+        # A second launch from the start menu reuses the closed client's
+        # slot: Terminal is the third row under Power off and Restart.
+        move(apps + 8 - close_x, 16 - dragged)
         click()
-        pixels_are([(1, TOP_BAR + 5, focused_title)])
-        move(0, (TOP_BAR + 4 + 2 * 24 + 12) - 12)
+        pixels_are([(apps, 37, focused_title)])
+        move(0, (36 + 2 * 24 + 12) - 16)
         click()
-        pixels_are([(17, top, inactive_title), (1, -23, focused_title)])
+        pixels_are([(17, top, inactive_title)])
+        # A dock click focuses the unfocused terminal, a second one minimizes it.
+        move(dock_point[0] - (apps + 8), dock_point[1] - (36 + 2 * 24 + 12))
+        click()
+        pixels_are([(17, top, focused_title), (dock, -31, focused_title)])
+        click()
+        pixels_are([(17, top, background), (dock, -31, panel)])
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
     ]})
@@ -650,9 +683,9 @@ def check_power_controls(monitor, scenario):
         raise ValueError(f"power UI did not reach {scenario} state")
 
     def menu_sample(width, pixels):
-        # Four rows into the first menu row, below the top-bar button, right
-        # of a clock floated to (0, TOP_BAR) and of the longest label.
-        return (TOP_BAR + 4 + 4) * width * 3 + 100 * 3
+        # Four rows into the first menu row, below the start button and
+        # right of the longest label.
+        return (36 + 4) * width * 3 + 112 * 3
 
     if scenario == "apps-restart":
         qmp(monitor, "send-key", keys("meta_l"))
@@ -706,13 +739,14 @@ def check_clock_layout(monitor, move_clock):
         ]})
         time.sleep(0.1)
 
+    # Grab the docked clock and drop it near the bottom right, clear of the
+    # terminal window and the dock.
+    left, top = width - 250, height - 112
     if move_clock:
-        # Grab the docked clock in the top bar and drop it just below the
-        # bar at the left edge; it is clamped to (0, TOP_BAR).
-        x, y = width - CLOCK_WIDTH + 50, 12
+        x, y = clock_rect(width)[0] + 50, 20
         move(x, y)
         button(True)
-        move(-x, TOP_BAR - y)
+        move(left + 50 - x, top + 12 - y)
         button(False)
 
     deadline = time.monotonic() + 5
@@ -721,14 +755,15 @@ def check_clock_layout(monitor, move_clock):
         def pixel(x, y):
             start = (y * pitch + x) * 3
             return frame[start:start + 3]
-        right, bottom = CLOCK_WIDTH - 1, TOP_BAR + 15
-        if (pixel(right, TOP_BAR) == panel and pixel(right, bottom) == panel
-                and pixel(right, TOP_BAR - 1) == panel
-                and all(pixel(x, y) == background for x, y in ((right + 1, TOP_BAR), (right, bottom + 1)))):
-            print(f"Floating clock: clamped below the top bar at (0, {TOP_BAR})")
+        right, bottom = left + CLOCK_WIDTH - 1, top + 23
+        if (pixel(left, top) == panel and pixel(right, bottom) == panel
+                and all(pixel(x, y) == background for x, y in (
+                    (left - 1, top), (right + 1, top), (left, top - 1), (right, bottom + 1)))
+                and pixel(clock_rect(width)[0] + 1, 9) == background):
+            print(f"Floating clock: dropped at ({left}, {top}); its default spot is empty")
             return
         time.sleep(0.05)
-    raise ValueError("the clock did not draw at the expected clamped position")
+    raise ValueError("the clock did not draw at the expected position")
 
 
 APPS_BUTTON = bytes.fromhex("304258")
@@ -770,15 +805,15 @@ def wait_for_frame(monitor, description, sample, timeout=5):
 
 
 def apps_button_at(left, top, docked_empty=True):
-    # Corners of the 71x24 button, the background beside it and, once it
-    # floats, the empty panel where its dock was.
+    # Corners of the 40x24 button, the background beside it and, once it
+    # floats, the empty background at its default spot.
     def sample(width, height, pixel):
         x, y = left(width), top(height)
         inside = all(pixel(px, py) == APPS_BUTTON for px, py in (
-            (x, y), (x + 70, y), (x, y + 23), (x + 70, y + 23)))
+            (x, y), (x + 39, y), (x, y + 23), (x + 39, y + 23)))
         outside = all(pixel(px, py) == DESKTOP_BACKGROUND for px, py in (
-            (x - 1, y), (x, y - 1), (x + 70, y - 1)))
-        dock = pixel(70, 1) == DESKTOP_PANEL
+            (x - 1, y), (x, y - 1), (x + 39, y - 1)))
+        dock = pixel(9, 9) == DESKTOP_BACKGROUND
         return inside and outside and (dock or not docked_empty)
     return sample
 
@@ -786,13 +821,13 @@ def apps_button_at(left, top, docked_empty=True):
 def check_apps_button_layout(monitor, scenario):
     # The floating button is centred on the pointer's drop point, so its
     # stored centre is (0.5, 0.5) and it moves with the output size.
-    centred = (lambda width: width // 2 - 35, lambda height: height // 2 - 12)
+    centred = (lambda width: width // 2 - 20, lambda height: height // 2 - 12)
     if scenario == "apps-save":
         wait_for_frame(monitor, "docked Apps button",
-                       lambda w, h, pixel: pixel(70, 1) == APPS_BUTTON)
+                       lambda w, h, pixel: pixel(47, 9) == APPS_BUTTON)
         width, pixels = read_framebuffer(monitor)
         height = len(pixels) // (width * 3)
-        grab = (35, 12)
+        grab = (28, 20)
         pointer_move(monitor, *grab)
         pointer_button(monitor, True)
         pointer_move(monitor, width // 2 - grab[0], height // 2 - grab[1])
@@ -804,23 +839,27 @@ def check_apps_button_layout(monitor, scenario):
         print("Floating Apps button: restored at the centre after reboot")
     else:
         # Both were stored at the output's far corners; they must be drawn
-        # fully on screen, the clock below the top bar.
+        # fully on screen, the clock below the trusted margin.
         wait_for_frame(monitor, "clamped Apps button", apps_button_at(
-            lambda width: width - 71, lambda height: height - 24 - 24))
+            lambda width: width - 40, lambda height: height - 24))
 
         # The seeded look is transparent: clock text straight on the
-        # background inside its rect just below the top bar, and nothing
-        # drawn around it.
+        # background inside its rect at the top right, nothing drawn around it.
         def clock(width, height, pixel):
-            x, top = width - CLOCK_WIDTH, TOP_BAR
-            inside = {pixel(px, py) for px in range(x, width) for py in range(top, top + 16)}
-            border = {pixel(px, top + 16) for px in range(x - 1, width)}
-            border |= {pixel(x - 1, py) for py in range(top, top + 16)}
-            bar = {pixel(px, top - 1) for px in range(x - 1, width)}
+            x, top = width - CLOCK_WIDTH, 8
+            inside = {pixel(px, py) for px in range(x, width) for py in range(top, top + 24)}
+            border = {pixel(px, py) for px in range(x - 1, width) for py in (top - 1, top + 24)}
+            border |= {pixel(x - 1, py) for py in range(top, top + 24)}
             return (inside == {DESKTOP_BACKGROUND, bytes.fromhex("c8ccd4")}
-                    and border == {DESKTOP_BACKGROUND} and bar == {DESKTOP_PANEL})
+                    and border == {DESKTOP_BACKGROUND})
         wait_for_frame(monitor, "clamped transparent clock", clock)
-        print("Off-screen layout: Apps button and transparent clock clamped fully on screen")
+        # The dock was stored centred on the left edge: clamped to x = 0.
+        wait_for_frame(monitor, "dock moved to the left edge", lambda width, height, pixel:
+                       pixel(0, height // 2 - 12) == DESKTOP_PANEL
+                       and pixel(DOCK_ENTRY - 1, height // 2 + 11) == DESKTOP_PANEL
+                       and pixel(DOCK_ENTRY, height // 2) == DESKTOP_BACKGROUND
+                       and pixel(dock_x(width) + DOCK_ENTRY // 2, height - 31) == DESKTOP_BACKGROUND)
+        print("Off-screen layout: Apps button, transparent clock and dock clamped fully on screen")
 
 
 def restart_from_floating_menu(monitor):
@@ -828,8 +867,8 @@ def restart_from_floating_menu(monitor):
     keys = lambda *codes: {"keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 30}
     qmp(monitor, "send-key", keys("meta_l"))
     wait_for_frame(monitor, "Apps menu above the floating button",
-                   lambda w, h, pixel: pixel(w // 2 - 35, h // 2 - 12 - 4 - 72) == APPS_BUTTON
-                   and pixel(w // 2 - 35, h // 2 - 12 - 4) == DESKTOP_BACKGROUND)
+                   lambda w, h, pixel: pixel(w // 2 - 20, h // 2 - 12 - 4 - 72) == APPS_BUTTON
+                   and pixel(w // 2 - 20, h // 2 - 12 - 4) == DESKTOP_BACKGROUND)
     qmp(monitor, "send-key", keys("r"))
     time.sleep(0.5)
     qmp(monitor, "send-key", keys("ret"), shutdown="guest-reset")
@@ -1070,8 +1109,8 @@ def check_guest(args, idle, monitor, input_failure):
                     if not sak_requested and b"gui-launcher: disabled" in transcript:
                         width, pixels = read_framebuffer(monitor)
                         height = len(pixels) // (3 * width)
-                        location = (1 * width + 70) * 3
-                        if pixels[location:location + 3] != bytes.fromhex("1c2430"):
+                        location = (9 * width + 9) * 3
+                        if pixels[location:location + 3] != bytes.fromhex("10141c"):
                             raise ValueError("the disabled launcher left an Apps button")
                         qmp(monitor, "send-key", {"keys": [
                             {"type": "qcode", "data": key} for key in ("meta_l", "esc")

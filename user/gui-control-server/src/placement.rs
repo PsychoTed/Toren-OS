@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub const TITLE: u32 = 24;
-pub const PANEL: u32 = 24;
-/// Height of the top bar (ADR-0031 section 1). Windows stay below it.
-pub const TOP_BAR: u32 = 24;
+/// Rows above and below the work area kept free for the default row of
+/// desktop components (ADR-0031 section 1): an 8-pixel margin, a 24-pixel
+/// component and another 8-pixel margin. Windows stay between them; a
+/// floating component may still sit anywhere, drawn above the windows.
+pub const TOP_ROW: u32 = 40;
+pub const BOTTOM_ROW: u32 = 40;
 pub const TASK: u32 = 72;
 pub const WIDTH: u32 = 192;
 pub const HEIGHT: u32 = 80;
@@ -73,7 +76,7 @@ impl Placement {
             || extent.1 < HEIGHT
             || width < extent.0
             || height
-                .checked_sub(TOP_BAR + TITLE + PANEL)
+                .checked_sub(TOP_ROW + TITLE + BOTTOM_ROW)
                 .is_none_or(|body| body < extent.1)
             || count > SLOTS
             || (count as u32) * TASK + WIDTH > width
@@ -105,7 +108,7 @@ impl Placement {
         if max.0 >= self.extent.0
             && max.1 >= self.extent.1
             && self.size.0 >= self.extent.0 + 2 * GRIP
-            && self.panel_y() >= TOP_BAR + self.extent.1 + TITLE + 2 * GRIP
+            && self.work_bottom() >= TOP_ROW + self.extent.1 + TITLE + 2 * GRIP
         {
             self.resize_max = Some(max);
         }
@@ -132,7 +135,7 @@ impl Placement {
         if self.windows[slot].is_none() {
             let offset = 16 + slot as u32 * 24;
             self.windows[slot] = Some(Window {
-                origin: self.clamp(Point(offset, TOP_BAR + offset)),
+                origin: self.clamp(Point(offset, TOP_ROW + offset)),
                 minimized: false,
             });
         }
@@ -154,6 +157,27 @@ impl Placement {
         if self.drag.is_some_and(|(dragged, _)| dragged == slot) {
             self.drag = None;
         }
+    }
+
+    /// A dock click on a window's entry: restore and raise it, or minimize
+    /// it when it is already the focused, visible window.
+    pub fn toggle_window(&mut self, slot: usize) {
+        match self.windows[slot] {
+            Some(Window {
+                minimized: false, ..
+            }) if self.focus == Some(slot) => {
+                if let Some(window) = &mut self.windows[slot] {
+                    window.minimized = true;
+                }
+                self.focus = None;
+            }
+            Some(_) => self.focus_window(slot),
+            None => {}
+        }
+    }
+
+    pub fn minimized(&self, slot: usize) -> bool {
+        self.windows[slot].is_some_and(|window| window.minimized)
     }
 
     pub fn focus_window(&mut self, slot: usize) {
@@ -182,8 +206,9 @@ impl Placement {
     pub fn cursor(&self) -> Point {
         self.cursor
     }
-    pub fn panel_y(&self) -> u32 {
-        self.size.1 - PANEL
+    /// The first row below the work area.
+    pub fn work_bottom(&self) -> u32 {
+        self.size.1 - BOTTOM_ROW
     }
 
     pub fn origin(&self, slot: usize) -> Option<Point> {
@@ -201,8 +226,8 @@ impl Placement {
         Point(
             x.clamp(inset, self.size.0 - self.extent.0 - inset),
             y.clamp(
-                TOP_BAR + inset,
-                self.panel_y() - self.extent.1 - TITLE - inset,
+                TOP_ROW + inset,
+                self.work_bottom() - self.extent.1 - TITLE - inset,
             ),
         )
     }
@@ -258,14 +283,6 @@ impl Placement {
             };
         }
         let Point(x, y) = self.cursor;
-        if y >= self.panel_y() {
-            let slot = (x / TASK) as usize;
-            if let Some(window) = self.windows.get_mut(slot).and_then(Option::as_mut) {
-                window.minimized = false;
-                self.raise(slot);
-            }
-            return Action::None;
-        }
         if let Some(drag) = self.resize_handle() {
             self.raise(0);
             self.resizing = Some(drag);
@@ -381,7 +398,12 @@ impl Placement {
             height + TITLE,
             delta(self.cursor.1, drag.cursor.1),
             drag.vertical,
-            (TOP_BAR, self.panel_y(), HEIGHT + TITLE, max_height + TITLE),
+            (
+                TOP_ROW,
+                self.work_bottom(),
+                HEIGHT + TITLE,
+                max_height + TITLE,
+            ),
             16,
         );
         Frame {
@@ -451,15 +473,15 @@ mod tests {
         desktop.enable_resize(Point(960, 640));
         desktop.open(0);
         desktop.motion(0, 657);
-        desktop.motion(1, 465);
+        desktop.motion(1, 481);
         desktop.button(true);
         desktop.motion(0, 1000);
         desktop.motion(1, 1000);
         assert_eq!(
             desktop.button(false),
             Action::Resize(Frame {
-                origin: Point(16, 40),
-                extent: Point(776, 496),
+                origin: Point(16, 56),
+                extent: Point(776, 464),
             })
         );
     }
@@ -480,7 +502,7 @@ mod tests {
                     _ => (start + end) / 2,
                 };
                 desktop.motion(0, grip(horizontal, 16, 656));
-                desktop.motion(1, grip(vertical, 40, 40 + TITLE as i32 + 400));
+                desktop.motion(1, grip(vertical, 56, 56 + TITLE as i32 + 400));
                 assert_eq!(desktop.resize_cursor(), Some((horizontal, vertical)));
                 desktop.button(true);
                 desktop.motion(0, -horizontal * 32);
@@ -488,13 +510,13 @@ mod tests {
                 let Action::Resize(frame) = desktop.button(false) else {
                     panic!("no resize from edge")
                 };
-                assert_eq!(desktop.origin(0), Some(Point(16, 40)));
+                assert_eq!(desktop.origin(0), Some(Point(16, 56)));
                 assert_eq!(desktop.extent(), Point(640, 400));
                 let shift = |edge| if edge < 0 { 32 } else { 0 };
                 let shrink = |edge| if edge != 0 { 32 } else { 0 };
                 assert_eq!(
                     frame.origin,
-                    Point(16 + shift(horizontal), 40 + shift(vertical))
+                    Point(16 + shift(horizontal), 56 + shift(vertical))
                 );
                 assert_eq!(
                     frame.extent,
@@ -504,7 +526,7 @@ mod tests {
                 assert!(desktop.commit_resize(Point(640, 400)).is_none());
                 assert_eq!(
                     desktop.commit_resize(frame.extent).unwrap().origin,
-                    Point(16, 40)
+                    Point(16, 56)
                 );
                 assert_eq!(desktop.origin(0), Some(frame.origin));
             }
@@ -515,17 +537,17 @@ mod tests {
     fn windows_open_and_move_only_below_the_top_bar() {
         let mut desktop = Placement::new(640, 480, 2).unwrap();
         desktop.open(0);
-        assert_eq!(desktop.origin(0), Some(Point(16, TOP_BAR + 16)));
+        assert_eq!(desktop.origin(0), Some(Point(16, TOP_ROW + 16)));
         // Drag the title bar towards the top edge: it stops under the bar.
         desktop.motion(0, 20);
-        desktop.motion(1, TOP_BAR as i32 + 20);
+        desktop.motion(1, TOP_ROW as i32 + 20);
         desktop.button(true);
         desktop.motion(1, -1000);
         desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(16, TOP_BAR)));
+        assert_eq!(desktop.origin(0), Some(Point(16, TOP_ROW)));
         // An output with no room under the bar for the window is refused.
-        assert!(Placement::new(640, TOP_BAR + TITLE + PANEL + HEIGHT - 1, 1).is_none());
-        assert!(Placement::new(640, TOP_BAR + TITLE + PANEL + HEIGHT, 1).is_some());
+        assert!(Placement::new(640, TOP_ROW + TITLE + BOTTOM_ROW + HEIGHT - 1, 1).is_none());
+        assert!(Placement::new(640, TOP_ROW + TITLE + BOTTOM_ROW + HEIGHT, 1).is_some());
     }
 
     #[test]
@@ -535,11 +557,11 @@ mod tests {
         desktop.open(0);
         // Move the window down first so the top edge has room to grow.
         desktop.motion(0, 300);
-        desktop.motion(1, 50);
+        desktop.motion(1, 66);
         desktop.button(true);
         desktop.motion(1, 64);
         desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(16, 104)));
+        assert_eq!(desktop.origin(0), Some(Point(16, 120)));
         desktop.motion(1, -18);
         assert_eq!(desktop.resize_cursor(), Some((0, -1)));
         desktop.button(true);
@@ -547,9 +569,9 @@ mod tests {
         let Action::Resize(frame) = desktop.button(false) else {
             panic!("no resize from the top edge")
         };
-        assert!(frame.origin.1 >= TOP_BAR + GRIP, "{frame:?}");
-        assert_eq!(frame.origin, Point(16, 40));
-        assert_eq!(frame.origin.1 + frame.extent.1 + TITLE, 104 + 400 + TITLE);
+        assert!(frame.origin.1 >= TOP_ROW + GRIP, "{frame:?}");
+        assert_eq!(frame.origin, Point(16, 56));
+        assert_eq!(frame.origin.1 + frame.extent.1 + TITLE, 120 + 400 + TITLE);
     }
 
     #[test]
@@ -559,12 +581,12 @@ mod tests {
         assert_eq!(desktop.extent(), extent);
         desktop.open(0);
         desktop.motion(0, 24);
-        desktop.motion(1, 48);
+        desktop.motion(1, 64);
         desktop.button(true);
         desktop.motion(0, 799);
         desktop.motion(1, 599);
         desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(160, 152)));
+        assert_eq!(desktop.origin(0), Some(Point(160, 136)));
         assert!(Placement::with_extent(639, 600, 2, extent).is_none());
     }
 
@@ -576,32 +598,42 @@ mod tests {
         desktop.open(1);
         assert_eq!(desktop.focus(), None);
         desktop.motion(0, 20);
-        desktop.motion(1, 44);
+        desktop.motion(1, 60);
         desktop.button(true);
         desktop.motion(0, 18);
         desktop.motion(1, 12);
         desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(34, 52)));
+        assert_eq!(desktop.origin(0), Some(Point(34, 68)));
         assert_eq!(desktop.focus(), Some(0));
         assert_eq!(desktop.order().last(), Some(&0));
 
+        // Minimize with the title-bar button.
         desktop.motion(0, 160);
         desktop.button(true);
         assert!(desktop.origin(0).is_some());
         desktop.button(false);
         assert_eq!(desktop.origin(0), None);
+        assert!(desktop.minimized(0));
         assert!(desktop.has_window(0));
         assert_eq!(desktop.focus(), None);
 
-        desktop.motion(0, -190);
-        desktop.motion(1, i32::MAX);
-        desktop.button(true);
-        desktop.button(false);
-        assert_eq!(desktop.origin(0), Some(Point(34, 52)));
+        // A dock click restores and focuses it; a second one minimizes it.
+        desktop.toggle_window(0);
+        assert_eq!(desktop.origin(0), Some(Point(34, 68)));
         assert_eq!(desktop.focus(), Some(0));
+        desktop.toggle_window(0);
+        assert!(desktop.minimized(0));
+        desktop.toggle_window(0);
+        assert_eq!(desktop.focus(), Some(0));
+        // An unfocused visible window is raised, not minimized.
+        desktop.focus_window(1);
+        desktop.toggle_window(0);
+        assert_eq!(desktop.focus(), Some(0));
+        assert!(!desktop.minimized(0));
 
-        desktop.motion(0, 212);
-        desktop.motion(1, -419);
+        // Close needs press and release on the same button. The cursor is
+        // at (198, 72), on the minimize button of the window at (34, 68).
+        desktop.motion(0, 22);
         assert_eq!(desktop.button(true), Action::None);
         desktop.motion(0, -20);
         assert_eq!(desktop.button(false), Action::None);

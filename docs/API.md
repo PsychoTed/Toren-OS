@@ -135,7 +135,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 |---|---|---|
 | Typed get, set and watch | `toren-settings` over settings service (ADR-0028 §4) | exists for desktop clients with a settings grant |
 | `SettingsScope` for an arbitrary app's own namespace | scoped settings grants | missing (service) |
-| Save component layout | compositor-only desktop settings grant (ADR-0028 §6) | partial: the clock and Apps button dock into the top bar (ADR-0031) or float per output and persist; the clock has a look; panel edge and sizes are missing |
+| Save component layout | compositor-only desktop settings grant (ADR-0028 §6) | partial: the start button, usage, tray, clock and dock (ADR-0031) each float per output and persist; the clock has a look; panel edge and sizes are missing |
 | read system settings | settings service | partial: desktop clients can read the compiled schema; read-only client grants are future work |
 
 ### Session, apps and power

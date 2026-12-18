@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The tray in the top bar (ADR-0031 section 3).
+//! The tray: a desktop component of its own (ADR-0031 section 3).
 //!
 //! Pure layout and icon shapes. The compositor draws every tray icon itself;
 //! programs cannot add icons. Until the status services exist (step 4 of the
@@ -25,18 +25,25 @@ pub enum Item {
 /// Left to right, as in the ADR: security first, battery next to the clock.
 pub const ITEMS: [Item; 4] = [Item::Security, Item::Network, Item::Sound, Item::Battery];
 
-/// Width of the whole tray, trailing gap before the clock included.
+/// Padding inside the tray's own panel, left and right of the icons.
+const PAD: u32 = 8;
+
+/// Width of the tray's panel.
 pub const fn width() -> u32 {
-    ITEMS.len() as u32 * (ICON + GAP)
+    2 * PAD + ITEMS.len() as u32 * ICON + (ITEMS.len() as u32 - 1) * GAP
 }
 
-/// Where item `index` of `ITEMS` sits when the tray ends at `right` (the
-/// clock's left edge) on a bar row starting at `top`.
-pub fn rect(index: usize, right: u32, top: u32) -> Option<Rect> {
-    let left = right
-        .checked_sub(width())?
-        .checked_add(index as u32 * (ICON + GAP))?;
-    (index < ITEMS.len()).then_some(Rect(left, top, ICON, ICON))
+/// Where item `index` of `ITEMS` sits in a tray panel whose top-left corner
+/// is (`left`, `top`) and which is 24 pixels tall.
+pub fn rect(index: usize, left: u32, top: u32) -> Option<Rect> {
+    (index < ITEMS.len()).then(|| {
+        Rect(
+            left + PAD + index as u32 * (ICON + GAP),
+            top + 4,
+            ICON,
+            ICON,
+        )
+    })
 }
 
 impl Item {
@@ -132,17 +139,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icons_sit_left_of_the_clock_without_overlap() {
-        let right = 640 - 96;
-        let rects: [Rect; 4] = core::array::from_fn(|index| rect(index, right, 4).unwrap());
-        assert_eq!(rects[0], Rect(right - width(), 4, ICON, ICON));
-        assert_eq!(rects[3].0 + ICON + GAP, right);
+    fn icons_fit_inside_the_tray_without_overlap() {
+        let rects: [Rect; 4] = core::array::from_fn(|index| rect(index, 100, 8).unwrap());
+        assert_eq!(rects[0], Rect(108, 12, ICON, ICON));
+        assert_eq!(rects[3].0 + ICON + 8, 100 + width());
         for pair in rects.windows(2) {
             assert!(pair[0].intersect(pair[1]).is_none());
         }
-        assert_eq!(rect(4, right, 4), None);
-        // A bar narrower than the tray drops it instead of wrapping.
-        assert_eq!(rect(0, width() - 1, 4), None);
+        assert_eq!(rect(4, 100, 8), None);
     }
 
     #[test]
