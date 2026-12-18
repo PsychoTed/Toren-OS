@@ -1512,7 +1512,10 @@ impl Device {
     }
 
     pub(crate) fn driver_rights(&self) -> u32 {
-        rights::READ | if driver_class(&FUNCTIONS.lock()[self.index]).is_some() { rights::MAP } else { 0 }
+        // Driver classes write their registers (WRITE, DOS-199) and use DMA
+        // and interrupts (MAP); any other assignment only reads.
+        rights::READ
+            | if driver_class(&FUNCTIONS.lock()[self.index]).is_some() { rights::WRITE | rights::MAP } else { 0 }
     }
 
     pub(crate) fn stage_dma(

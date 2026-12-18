@@ -47,6 +47,7 @@ const WOULD_BLOCK: u64 = 6;
 const NOT_SUPPORTED: u64 = 9;
 
 const RIGHT_READ: u64 = 1 << 0;
+const RIGHT_WRITE: u64 = 1 << 1;
 const RIGHT_MAP: u64 = 1 << 3;
 const MAP_WRITE: u64 = 1;
 const USER_END: u64 = 0x0000_8000_0000_0000;
@@ -430,6 +431,15 @@ fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
         {
             fail(70, b"invalid PCI MMIO request");
         }
+        // DOS-199: a writable mapping needs WRITE, READ alone is refused.
+        const MMIO_DENIED: u64 = MMIO_READ + 0x2000;
+        let (status, read_only) = syscall(SYS_CAP_DERIVE, handle, RIGHT_READ, 0);
+        if status != 0
+            || syscall6(SYS_PCI_MAP_MMIO, read_only, 0, 0, MMIO_DENIED, 4096, 1).0 != CAP_DENIED
+            || syscall(SYS_CAP_CLOSE, read_only, 0, 0).0 != 0
+        {
+            fail(85, b"PCI MMIO write mapping without WRITE");
+        }
         let (status, pages) = map(0, 0, MMIO_READ, 0);
         if (status, pages) != (0, 1) || map(0, 0, MMIO_WRITE, 1) != (0, 1) {
             fail(71, b"PCI BAR0 mapping failed");
@@ -459,7 +469,7 @@ fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
             syscall(2, 0, 0, 0);
         }
     }
-    if syscall(SYS_CAP_INFO, handle, 0, 0) != (0, (5 << 40) | RIGHT_READ | RIGHT_MAP) {
+    if syscall(SYS_CAP_INFO, handle, 0, 0) != (0, (5 << 40) | RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) {
         fail(65, b"PCI grant kind and rights");
     }
     let (status, id) = syscall(SYS_PCI_CONFIG_READ, handle, 0, 0);
