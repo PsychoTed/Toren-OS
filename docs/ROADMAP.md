@@ -36,7 +36,7 @@ Status reflects what is merged on `main`, not what is planned.
 |0.9|Basic networking ([ADR-0032](adr/0032-network-stack-and-browser-track.md)): virtio-net driver, `net-service` in user mode (smoltcp, DHCP, DNS, sockets over IPC, network as a capability), then a wired NIC or USB Ethernet on the test machines. TLS (rustls, hybrid PQ) in the program, not in the service||
 |0.10|aarch64 in QEMU `virt`, then Raspberry Pi 5 (V3D graphics)||
 |0.11|Audio (ADR-0018): Toren Audio Service, USB Audio Class 2, USB MIDI, exclusive channel access, shared buffers. Requirement: missed deadlines are measured with 64 samples at 48 kHz on real hardware||
-|later|Browser ([ADR-0032](adr/0032-network-stack-and-browser-track.md)): native browser embedding Servo, one content process per site holding only a fetch endpoint and a surface. Needs 0.9, the Rust `std` target ([ADR-0029](adr/0029-app-facing-rust-api.md)), and mlibc with a C++ toolchain (SpiderMonkey)||
+|later|Browser ([ADR-0032](adr/0032-network-stack-and-browser-track.md)): one content process per site holding only a fetch endpoint and a surface. Stage 1 in pure Rust (Blitz + `vello_cpu`, Boa for JavaScript; needs 0.9 and the Rust `std` target, [ADR-0029](adr/0029-app-facing-rust-api.md)), stage 2 Servo (also needs mlibc and a C++ toolchain for SpiderMonkey)||
 |later|Linux compatibility (start with a statically linked program) and Proton, advanced graphics, Wine, ASIO bridge for Wine (ADR-0018), bundled emulators||
 
 ### 0.5 "Usable" checklist

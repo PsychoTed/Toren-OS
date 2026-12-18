@@ -22,6 +22,15 @@ Facts checked on 2026-12-18:
   Apache-2.0/MIT/ISC. Brave's [adblock-rust](https://github.com/brave/adblock-rust) is **MPL-2.0**.
 * The license policy ([ADR-0008](0008-license.md), project rule) allows BSD/MIT/Apache code in the
   codebase; MPL is inspiration only; separate programs under any license may run on Toren.
+* [Blitz](https://github.com/DioxusLabs/blitz) (DioxusLabs) is an HTML/CSS engine in Rust, MIT/Apache-2.0,
+  **beta** (0.3.0-beta.8 on 2026-12-18). It renders many no-JS sites (Wikipedia, old Reddit) and has
+  **no JavaScript engine**. It uses Stylo (Servo's CSS engine, **MPL-2.0**), Taffy (layout) and Parley
+  (text), and needs `std`.
+* [Boa](https://github.com/boa-dev/boa) is a JavaScript engine in Rust (0.22, Unlicense/MIT): a bytecode
+  **interpreter without JIT**, more than 90 % of current ECMAScript per its own Test262 results. It
+  needs `std`. Much slower than SpiderMonkey or V8.
+* `vello_cpu` (Linebender, Apache-2.0/MIT) is a CPU-only 2D renderer. It builds without `std` (with
+  `libm`); multithreading needs `std`. Plain `vello` needs a GPU.
 * Running an unmodified Linux build of Chromium or Firefox needs most of the Linux ABI plus a GPU
   path. That is the same level as Proton (1.x), not an early shortcut.
 
@@ -60,10 +69,29 @@ already gives drivers (PCI, MMIO, DMA, MSI capabilities).
 
 ### 3. The browser track
 
+The track has two stages. Both share networking, the process model and the fetch broker below,
+so the first stage is not thrown away.
+
+**Stage 1, pure Rust (before 1.0):** Blitz for HTML/CSS/layout, rendered with `vello_cpu` into a
+shared-memory surface, Boa for JavaScript. Needs only Cargo and the `std` target, no C++ toolchain.
+Honest limits:
+
+* Blitz has no JavaScript and no DOM bindings for a JS engine. Connecting Boa to Blitz's DOM (DOM
+  API, events, `fetch`, timers) is **our work** and the largest part of stage 1. Until it exists,
+  stage 1 is a no-JS browser (documentation, Wikipedia, news, forums), which is still useful.
+* Boa is an interpreter, so heavy web apps will be slow. In exchange the content process needs **no
+  JIT capability** at all: no writable-then-executable pages (ADR-0015), a smaller attack surface
+  than any JIT engine.
+* Stylo is MPL-2.0; like Servo, Blitz stays a separate program (see licensing below).
+
+**Stage 2, Servo:** when mlibc and a C++ toolchain exist, the browser moves to Servo with
+SpiderMonkey for full web compatibility. Stage 1 can remain as a low-attack-surface mode (no JIT,
+pure Rust) for untrusted sites.
+
 **Target:** a native Toren browser that embeds Servo, with process isolation built on capabilities.
 Not a Chromium port.
 
-Prerequisites, in order:
+Prerequisites for stage 2, in order (stage 1 needs only 1, 2 and 4):
 
 1. Networking (section 1) and `toren-net`.
 2. The Rust `std` target ([ADR-0029](0029-app-facing-rust-api.md)): threads, `Instant`, `std::net`,
@@ -111,7 +139,9 @@ same per-site limits only if it is run under the broker; otherwise it is one box
 * The roadmap gets a browser row after networking and the std port, and 0.9 names `net-service`.
 * `net-service` becomes part of the trusted computing base for network policy, not for data
   confidentiality (TLS is end to end in the program).
-* Servo is MPL-2.0 and stays a separate program; its source is not copied into system components.
+* Servo and Stylo are MPL-2.0. The browser is a separate program, like GPL programs that may run on
+  Toren; MPL source is not copied into system components or `libtoren`. `vello_cpu` and Boa are
+  permissive and could also be used by the toolkit.
 
 ## Open questions
 
@@ -119,4 +149,5 @@ same per-site limits only if it is run under the broker; otherwise it is one box
 * Which NIC on each test machine comes first after virtio-net (`hwinfo` reports in
   [HARDWARE.md](../HARDWARE.md))?
 * rustls crypto provider and whether its C/assembly parts are acceptable under the dependency policy.
+* Stage 1 scope: is a no-JS browser worth shipping before the Boa-to-DOM bindings exist?
 * DNS privacy default (DNS over HTTPS or TLS) and who chooses the resolver.
