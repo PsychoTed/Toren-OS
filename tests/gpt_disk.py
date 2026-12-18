@@ -18,6 +18,10 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       2 GiB laid out like a Windows install that fills the disk: EFI system 100 MiB,
       Microsoft reserved 16 MiB, basic data with an NTFS boot sector and pseudo-random data
       at both ends, recovery 500 MiB at the end. For the installer's cases.
+  gpt_disk.py sealed IMG POOL
+      A disk with one Toren TFS partition at 1 MiB exactly as large as the file POOL (an
+      encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
+      For the unlock cases.
   gpt_disk.py installed IMG
       Exit 0 if sgdisk finds exactly the installer's table valid: 1 EFI system partition of
       256 MiB at 1 MiB, 2 Toren TFS over the rest, both 1 MiB aligned.
@@ -122,6 +126,21 @@ def installed(img):
     return ok
 
 
+def sealed(img, pool):
+    with open(pool, "rb") as f:
+        data = f.read()
+    with open(img, "wb") as f:
+        f.truncate((2 << 20) + len(data))
+    end = 2048 + len(data) // SECTOR - 1
+    sgdisk("-o", "-n", f"1:2048:{end}", "-t", f"1:{TOREN}", "-c", "1:Toren", img)
+    first, last, _ = partition(img, 1)
+    if (last + 1 - first) * SECTOR != len(data):
+        raise SystemExit(f"partition {first}..{last} does not fit the pool ({len(data)} bytes)")
+    with open(img, "r+b") as f:
+        f.seek(first * SECTOR)
+        f.write(data)
+
+
 def main():
     cmd, img = sys.argv[1], sys.argv[2]
     if cmd == "build":
@@ -130,6 +149,9 @@ def main():
     if cmd == "outside":
         with open(img + ".outside") as f:
             return 0 if f.read().strip() == outside_sha(img) else 1
+    if cmd == "sealed":
+        sealed(img, sys.argv[3])
+        return 0
     if cmd == "windows":
         windows(img)
         return 0

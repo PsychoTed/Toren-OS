@@ -131,6 +131,8 @@ tfs-disk-ahci            uefi max     2 tfs_disk        release
 tfs-disk-ahci-blank      uefi max     2 tfs_disk        release
 tfs-disk-gpt             uefi max     2 tfs_disk        release
 tfs-disk-gpt-backup      bios max     2 tfs_disk        release
+tfs-unlock               uefi max     2 tfs_unlock      release
+tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery release
 install-virtio           uefi max     2 install_virtio  release
 install-ahci             uefi max     2 install_ahci    release
 install-cancel           uefi max     2 install_cancel  release
@@ -304,6 +306,19 @@ run_case() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         # SeaBIOS would boot the disk (its protective MBR has a boot signature).
         [[ "$name" = tfs-disk-gpt-backup ]] && devices+=(-boot order=d)
+    elif [[ "$name" = tfs-unlock* ]]; then
+        # An encrypted pool (password `test`, recovery key 0x42, made on the host by
+        # tfs-server's ignored test `write_unlock_test_pool`) in the Toren partition of a GPT
+        # disk; the kernel case types the password or the recovery words into `unlock`.
+        local tfs_disk="$OUT/$name-disk.raw" pool="$OUT/$name-pool.raw"
+        rm -f "$tfs_disk" "$pool"
+        TFS_UNLOCK_TEST_POOL="$PWD/$pool" cargo test --locked --quiet --manifest-path user/Cargo.toml \
+            -p tfs-server write_unlock_test_pool -- --ignored > "$OUT/$name-pool.log" 2>&1 || return 1
+        python3 -I tests/gpt_disk.py sealed "$tfs_disk" "$pool" || return 1
+        rm -f "$pool"
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
     elif [[ "$name" = tfs-disk* || "$name" = poweroff-tfs ]]; then
         # The file service's disk: 64 MiB. `tfs-disk` starts blank (the server
         # formats it) and boots twice; `tfs-disk-foreign` carries an MBR boot
@@ -609,13 +624,17 @@ sys.exit(0 if ok else 1)
         # Installed: the table and the ESP are checked from the host, then the
         # disk boots twice on its own (no ISO, OVMF without NVRAM entries):
         # the first boot writes /a.txt into the installed pool, the second
-        # reads it back. Only the ESP's limine.conf is changed for the test
+        # reads it back. The pool is encrypted: each boot finds it locked and
+        # unlocks it with the password the install case chose. Only the ESP's limine.conf is changed for the test
         # (`test=tfs_disk` on the boot line), after the ESP was checked.
         local disk="$OUT/$name-disk.raw" esp="$OUT/$name-esp.img" conf="$OUT/$name-limine.conf"
         local boots_ok=1 n
         if ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
             ! grep -aqF 'installer: done.' "$OUT/$name.log" ||
-            ! grep -aqF 'WARNING: Data on this disk will NOT be encrypted' "$OUT/$name.log" ||
+            ! grep -aqF 'Your files are encrypted.' "$OUT/$name.log" ||
+            ! grep -aqF 'The recovery key is written down.' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: install questions pass' "$OUT/$name.log" ||
+            ! grep -aqF 'formatting the Toren partition (encrypted TFS)' "$OUT/$name.log" ||
             ! python3 -I tests/gpt_disk.py installed "$disk" ||
             ! dd if="$disk" of="$esp" bs=1M skip=1 count=256 status=none ||
             ! fsck.fat -n "$esp" >/dev/null ||
@@ -639,10 +658,12 @@ sys.exit(0 if ok else 1)
             [[ $? = 33 ]] || boots_ok=0
         done
         if [[ "$boots_ok" != 1 ]] ||
-            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name-disk1.log" ||
+            ! grep -aqF 'tfs-server: the TFS pool on the disk is encrypted: locked until unlocked' "$OUT/$name-disk1.log" ||
+            ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk1.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name-disk1.log" ||
-            ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name-disk2.log" ||
+            ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk2.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
+            tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot' ||
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
             verdict="FAIL (installed disk: table, ESP, or booting from it alone)"
         fi

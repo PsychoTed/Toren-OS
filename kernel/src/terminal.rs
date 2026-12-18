@@ -132,6 +132,17 @@ impl Terminal {
     pub fn unbind(&self) {
         self.bind(None);
     }
+
+    /// The current binding, to put back with [`Terminal::rebind`] after a
+    /// program the console was lent to (the installer) has ended.
+    pub fn binding(&self) -> Option<(TryArc<Notification>, u64)> {
+        self.inner.lock().notify.clone()
+    }
+
+    /// Put `binding` back (see [`Terminal::binding`]).
+    pub fn rebind(&self, binding: Option<(TryArc<Notification>, u64)>) {
+        self.bind(binding);
+    }
 }
 
 /// The console key as a record, or `None` for keys the console consumes.

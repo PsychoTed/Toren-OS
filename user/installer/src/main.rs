@@ -6,11 +6,13 @@
 //!
 //! `install` (no arguments) lists the disk, says exactly what would be erased and shows a
 //! four-character code; nothing is written. The kernel makes the code, random and fixed for the
-//! boot, and passes it first in the arguments (`<code> <typed>`). `install <code>`: the typed
-//! text must be that code (case and spaces ignored); then, in this order, each step
-//! flushed: erase the partition table, write the ESP image built into this program and read it
-//! back, format TFS in the Toren partition and mount it again, write the new GPT, and read the
-//! table back. A crash before the last step leaves a disk without a partition table, never a
+//! boot, and passes it after the Argon2id budget (`argon2-kib=<n> <code> <typed>`).
+//! `install <code>`: the typed text must be that code (case and spaces ignored); then the
+//! questions on the lent console (`ask.rs`: the 24-word recovery key, four of its words typed
+//! back, the password), still writing nothing; then, in this order, each step flushed: erase the
+//! partition table, write the ESP image built into this program and read it back, format
+//! encrypted TFS in the Toren partition and open it again with each secret, write the new GPT,
+//! and read the table back. A crash before the last step leaves a disk without a partition table, never a
 //! table pointing at half-written partitions.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -25,6 +27,12 @@ fn main() {}
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
 mod image;
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // the host runs only its tests
+mod secrets;
+
+#[cfg(target_os = "none")]
+mod ask;
 
 #[cfg(target_os = "none")]
 #[path = "../../gpt.rs"]
@@ -101,6 +109,7 @@ mod tests {
 
 #[cfg(target_os = "none")]
 mod target {
+    use crate::ask::{self, Console, Secrets, Stop};
     use crate::block::{BlockClient, call};
     use crate::blockproto::{
         self, D_COUNT, D_DRIVER, D_MODEL, D_SECTOR_SIZE, D_SECTORS, D_STATUS, D_TABLE, D_TOTAL,
@@ -109,7 +118,7 @@ mod target {
     };
     use crate::gpt;
     use crate::image::{BLOCK, Image};
-    use crate::service::Service;
+    use crate::service::{self, NewKeys, Service};
     use alloc::string::String;
     use alloc::vec;
     use core::fmt::Write;
@@ -118,7 +127,9 @@ mod target {
         Endpoint, Handle, RandomQuality, clock_get, debug_write, exit, random_fill,
         startup::Startup,
     };
+    use tfs::crypto::{Entropy, EntropyError};
     use tfs::dev::BlockDevice;
+    use tfs::keys::{Argon2Params, Secret};
 
     libtoren::entry!(run);
 
@@ -134,6 +145,10 @@ mod target {
     // SAFETY: written once by the first thread before the working thread exists, then only read.
     unsafe impl Sync for Typed {}
     static TYPED: Typed = Typed(core::cell::UnsafeCell::new(([0; 128], 0)));
+
+    /// The console (0 = none) and the Argon2id budget in KiB, set like `TYPED`.
+    static CONSOLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static ARGON2_KIB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     macro_rules! say {
         ($($arg:tt)*) => {{
@@ -151,8 +166,22 @@ mod target {
             );
             return 2;
         };
-        // `<code> <typed>`, from the kernel's `install` command.
-        let typed = start.args().trim().as_bytes();
+        // `argon2-kib=<budget> <code> <typed>`, from the kernel's `install` command.
+        let args = start.args().trim();
+        let (budget, args) = match args.split_once(' ') {
+            Some((first, rest)) if first.starts_with("argon2-kib=") => (first, rest),
+            _ if args.starts_with("argon2-kib=") => (args, ""),
+            _ => ("", args),
+        };
+        let budget = budget
+            .strip_prefix("argon2-kib=")
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        ARGON2_KIB.store(budget, core::sync::atomic::Ordering::Release);
+        if let Some(console) = start.capability("console") {
+            CONSOLE.store(console.raw(), core::sync::atomic::Ordering::Release);
+        }
+        let typed = args.as_bytes();
         if typed.len() > 128 {
             let _ = debug_write("installer: the typed text is too long\n");
             return 2;
@@ -336,12 +365,33 @@ mod target {
         }
     }
 
-    fn warnings() {
+    fn encryption_note() {
         say!(
-            "WARNING: Data on this disk will NOT be encrypted. Anyone with the disk can read \
-             it. Do not store personal data. This is a test install: it is erased again when \
-             Toren gets encryption (0.6).\n"
+            "Your files are encrypted. After the code you get a recovery key of 24 words to \
+             write on paper, and you choose the password you type at every start.\n"
         );
+    }
+
+    /// Random bytes from the processor's generator only: the installer makes keys, and makes
+    /// none without it (decision G; a timing-jitter seed is not enough for a master key).
+    struct HardwareEntropy;
+
+    impl Entropy for HardwareEntropy {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            for chunk in buf.chunks_mut(256) {
+                match random_fill(chunk) {
+                    Ok(RandomQuality::Hardware) => {}
+                    _ => return Err(EntropyError),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The Argon2id cost of the new password slot: the most this computer may spend
+    /// (`argon2-kib`, half its free memory), at most TFS's default of 1 GiB.
+    fn argon2_params() -> Option<Argon2Params> {
+        service::password_params(ARGON2_KIB.load(core::sync::atomic::Ordering::Acquire))
     }
 
     fn install(block: Handle, expected: &str, typed: &str) -> u32 {
@@ -373,7 +423,7 @@ mod target {
             say!(", Toren TFS partition ");
             size((layout.toren.1 + 1 - layout.toren.0) * disk.sector_size);
             say!("\n");
-            warnings();
+            encryption_note();
             say!("To erase {} (", disk.name());
             size(disk.bytes());
             say!(
@@ -400,9 +450,53 @@ mod target {
                 return 3;
             }
         };
-        warnings();
+        let Some(params) = argon2_params() else {
+            say!(
+                "installer: this computer has too little free memory to protect a password \
+                 (at least 128 MiB is needed): nothing written\n"
+            );
+            return 1;
+        };
+        let mut probe = [0u8; 32];
+        let hardware = HardwareEntropy.fill(&mut probe).is_ok();
+        probe.fill(0);
+        if !hardware {
+            say!(
+                "installer: this computer has no hardware random number generator, so the \
+                 installer cannot make keys it can vouch for: nothing written\n"
+            );
+            return 1;
+        }
+        let console = match CONSOLE.load(core::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            raw => Handle::from_raw(raw).ok(),
+        };
+        let Some(console) = console.map(Console::open) else {
+            say!(
+                "installer: no console to ask for the recovery key and password: nothing written\n"
+            );
+            return 2;
+        };
+        let console = match console {
+            Ok(c) => c,
+            Err(_) => {
+                say!("installer: FAIL the console cannot be read: nothing written\n");
+                return 1;
+            }
+        };
+        let secrets = match ask::ask_secrets(&console, &mut HardwareEntropy) {
+            Ok(s) => s,
+            Err(Stop::Cancelled) => {
+                say!("installer: cancelled: nothing was written\n");
+                return 2;
+            }
+            Err(Stop::Failed(why)) => {
+                say!("installer: FAIL {why}: nothing written\n");
+                return 1;
+            }
+        };
         say!("installer: installing Toren OS on {} ...\n", disk.name());
-        match write_all(block, &disk, &image) {
+        match write_all(block, &disk, &image, &secrets, params) {
             Ok(()) => {
                 say!(
                     "installer: done. Toren OS is installed. Remove the USB stick and restart: \
@@ -431,7 +525,13 @@ mod target {
             })
     }
 
-    fn write_all(block: Handle, disk: &Disk, image: &Image<'_>) -> Result<(), &'static str> {
+    fn write_all(
+        block: Handle,
+        disk: &Disk,
+        image: &Image<'_>,
+        secrets: &Secrets,
+        params: Argon2Params,
+    ) -> Result<(), &'static str> {
         // 1. Right before writing: the same disk as shown, then no partition table.
         let now = describe(block, false).map_err(|_| "the disk driver does not answer")?;
         if now.sectors != disk.sectors || now.model != disk.model {
@@ -489,14 +589,38 @@ mod target {
         }
         drop(esp);
 
-        // 3. TFS in the Toren partition, then mounted again.
-        say!("installer: 3/5 formatting the Toren partition (TFS)\n");
+        // 3. Encrypted TFS in the Toren partition, then opened again with each secret.
+        say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
         let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
         let now = clock_get().unwrap_or(0);
-        let created = Service::create(tfs, seed()?, now).map_err(|_| "formatting TFS failed")?;
+        let keys = NewKeys {
+            recovery: &secrets.recovery,
+            password: Some((&secrets.password, params)),
+        };
+        let created = Service::create_sealed(
+            tfs,
+            seed()?,
+            keys,
+            alloc::boxed::Box::new(HardwareEntropy),
+            now,
+        )
+        .map_err(|_| "formatting TFS failed")?;
         drop(created);
-        let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
-        Service::mount(tfs, now).map_err(|_| "the new TFS pool does not mount")?;
+        let limits = service::unlock_limits(params.m_kib);
+        for secret in [
+            Secret::Recovery(&secrets.recovery),
+            Secret::Password(&secrets.password),
+        ] {
+            let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
+            Service::unlock(
+                tfs,
+                secret,
+                limits,
+                alloc::boxed::Box::new(HardwareEntropy),
+                now,
+            )
+            .map_err(|_| "the new TFS pool does not open with the recovery key and password")?;
+        }
 
         // 4. The partition table.
         say!("installer: 4/5 writing the partition table\n");

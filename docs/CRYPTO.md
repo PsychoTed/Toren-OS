@@ -101,6 +101,8 @@ outside the tree (TFS.md "Key slots", format in TFS\_FORMAT.md "Key area").
 (see [IDENTITY.md](IDENTITY.md)).
 * The key packages and their format are openly documented, so that `tfs-recovery` can read them (principle 1).
 * At installation, the user must save the recovery key and confirm it before anything is encrypted.
+The installer shows it as 24 words and asks for four of them, at random positions, before it writes
+anything (INSTALLER.md, "Encryption"). Keys are made only from the hardware random generator.
 
 ### Key slots and portability
 

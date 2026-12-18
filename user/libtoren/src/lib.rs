@@ -725,9 +725,16 @@ pub mod launch {
 
     /// Run the installer with the text the user typed ("" lists the disk
     /// and shows the confirmation code); waits for it to end and returns
-    /// its status. The installer prints everything itself.
-    pub fn install(launcher: Handle, typed: &str) -> Result<super::ExitStatus, Error> {
-        let v = raw(launcher, INSTALL, 0, &[typed], &mut [])?;
+    /// its status. The installer prints everything itself, and asks its
+    /// questions (recovery key, password) on `console`, lent to it until it
+    /// ends (ABI 0.31); without one it erases nothing.
+    pub fn install(
+        launcher: Handle,
+        typed: &str,
+        console: Option<Handle>,
+    ) -> Result<super::ExitStatus, Error> {
+        let arg = console.map_or(0, |h| u64::from(h.raw()));
+        let v = raw(launcher, INSTALL, arg, &[typed], &mut [])?;
         Ok(super::ExitStatus::decode(v))
     }
 

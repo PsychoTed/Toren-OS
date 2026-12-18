@@ -21,6 +21,7 @@ use crate::mm::tryarc::TryArc;
 use crate::process::{ExitStatus, Process};
 use crate::programs::{Grant, StartError, Target};
 use crate::sync::Mutex;
+use crate::terminal::Terminal;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +37,10 @@ const CAP: &str = "tfs";
 /// (ADR-0028, user/tfs-server/src/access.rs). Only `settings-server` gets a
 /// sender ([`settings_grant`]).
 const SETTINGS_CAP: &str = "tfs-settings";
+/// The third endpoint: `UNLOCK` and `POOL_STATE` for an encrypted pool,
+/// nothing else (user/README.md). Only the boot module `unlock` gets a
+/// sender ([`unlock_grant`]).
+const UNLOCK_CAP: &str = "tfs-unlock";
 /// The disk driver's block service endpoint, in the driver's and the server's
 /// startup blocks.
 const BLOCK_CAP: &str = "block";
@@ -84,6 +89,9 @@ struct Service {
     /// The settings endpoint and the kernel's sender on it.
     settings: TryArc<Endpoint>,
     settings_send: u32,
+    /// The unlock endpoint and the kernel's sender on it ([`unlock_grant`]).
+    unlock: TryArc<Endpoint>,
+    unlock_send: u32,
     server: Arc<Process>,
 }
 
@@ -150,6 +158,9 @@ fn create() -> Result<Service, Error> {
     let settings = Endpoint::create().ok_or(Error::NoMemory)?;
     let settings_send = holder.insert_root(Object::Endpoint(settings.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let settings_grant = Grant { name: SETTINGS_CAP, object: Object::Endpoint(settings.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let unlock = Endpoint::create().ok_or(Error::NoMemory)?;
+    let unlock_send = holder.insert_root(Object::Endpoint(unlock.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    let unlock_grant = Grant { name: UNLOCK_CAP, object: Object::Endpoint(unlock.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     // The disk, if any: the server gets SEND (and GRANT, to pass its data
     // window) on the driver's endpoint. Until the server exists, `disk_holder`
     // keeps a sender, so the driver never sees "no sender" at its first receive.
@@ -169,9 +180,9 @@ fn create() -> Result<Service, Error> {
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(server, args, &[grant, settings_grant, to_disk])
+            crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant, to_disk])
         }
-        None => crate::programs::start_module(server, args, &[grant, settings_grant]),
+        None => crate::programs::start_module(server, args, &[grant, settings_grant, unlock_grant]),
     }
     .map_err(Error::Start)?;
     // Argon2id's working memory is mapped only while a password slot is
@@ -189,7 +200,7 @@ fn create() -> Result<Service, Error> {
     }
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoint, holder, send, settings, settings_send, server })
+    Ok(Service { endpoint, holder, send, settings, settings_send, unlock, unlock_send, server })
 }
 
 /// Most Argon2id memory `tfs-server` may use to open a password slot (TFS
@@ -390,6 +401,15 @@ pub fn settings_grant(name: &'static str) -> Result<Grant<'static>, Error> {
     Ok(Grant { name, object: Object::Endpoint(service.settings.clone()), rights: rights::SEND, under: Some((service.holder, service.settings_send)), flags: 0 })
 }
 
+/// A send-only grant on the unlock endpoint, for the boot module `unlock`
+/// alone (`crate::user_shell::unlock_disk`).
+pub fn unlock_grant() -> Result<Grant<'static>, Error> {
+    start()?;
+    let guard = SERVICE.lock();
+    let service = guard.as_ref().ok_or(Error::NoMemory)?;
+    Ok(Grant { name: UNLOCK_CAP, object: Object::Endpoint(service.unlock.clone()), rights: rights::SEND, under: Some((service.holder, service.unlock_send)), flags: 0 })
+}
+
 /// Run one file command (`ls /`, `cat /a.txt`, ...) through `tfs-client`,
 /// starting the service first if needed. The client prints its output and
 /// errors; the result is its exit status (0 = success).
@@ -427,25 +447,61 @@ pub fn install_code() -> [u8; 4] {
     })
 }
 
-/// `install [code]`: run `installer` with this boot's code and the typed text
-/// (`<code> <typed>`). It gets the install-mode driver's endpoint only in the
-/// install boot; otherwise it says how to get there and writes nothing.
-pub fn install(typed: &str) -> Result<ExitStatus, Error> {
+/// `install [code]`: run `installer` with the Argon2id budget, this boot's
+/// code and the typed text (`argon2-kib=<budget> <code> <typed>`). It gets
+/// the install-mode driver's endpoint only in the install boot; otherwise it
+/// says how to get there and writes nothing. `console` is lent to it for its
+/// questions (the recovery key, the password) and its binding put back when
+/// it ends; without one it erases nothing.
+pub fn install(typed: &str, console: Option<TryArc<Terminal>>) -> Result<ExitStatus, Error> {
+    install_driven(typed, console, None)
+}
+
+/// [`install`]; for the test cases, `drive` runs every 10 ms while the
+/// installer runs (it reads the output and types the answers).
+pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive: Option<&mut dyn FnMut()>) -> Result<ExitStatus, Error> {
     let installer = module(INSTALLER)?;
     start()?;
     let code = install_code();
     let code = core::str::from_utf8(&code).unwrap_or("");
-    let args = alloc::format!("{code} {typed}");
+    let budget = argon2_budget_kib(crate::mm::stats().phys_free);
+    let args = alloc::format!("argon2-kib={budget} {code} {typed}");
     let block = INSTALL_DISK.lock().clone();
-    let process = match block {
-        Some(block) => {
-            let grant = Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(installer, &args, &[grant])
-        }
-        None => crate::programs::start_module(installer, &args, &[]),
+    let mut grants = alloc::vec::Vec::new();
+    grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;
+    if let Some(block) = block {
+        grants.push(Grant { name: BLOCK_CAP, object: Object::Endpoint(block), rights: rights::SEND | rights::GRANT, under: None, flags: 0 });
     }
-    .map_err(Error::Start)?;
-    process.wait(INSTALL_WAIT_MS).ok_or(Error::TimedOut)
+    if let Some(t) = &console {
+        grants.push(Grant { name: "console", object: Object::Console(t.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
+    }
+    // The installer binds the console to its own notification: the
+    // caller's binding comes back when it has ended.
+    let binding = console.as_ref().and_then(|t| t.binding());
+    let process = crate::programs::start_module(installer, &args, &grants).map_err(Error::Start)?;
+    // Argon2id for the new password slot, as for `tfs-server` (`create`).
+    process.raise_page_limit(crate::process::MAX_PAGES_PER_PROCESS + budget / 4 + crate::process::MAX_MAP_PAGES);
+    let status = match drive.as_mut() {
+        None => process.wait(INSTALL_WAIT_MS),
+        Some(drive) => {
+            let deadline = crate::time::uptime_ms() + INSTALL_WAIT_MS;
+            loop {
+                if let Some(s) = process.wait(10) {
+                    break Some(s);
+                }
+                if crate::time::uptime_ms() >= deadline {
+                    break None;
+                }
+                drive();
+            }
+        }
+    };
+    if let Some(t) = &console
+        && status.is_some()
+    {
+        t.rebind(binding);
+    }
+    status.ok_or(Error::TimedOut)
 }
 
 /// Self-test of `tfs-server`'s Argon2id budget and the per-process page

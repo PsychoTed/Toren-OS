@@ -63,6 +63,10 @@ const CASE_TFS: u8 = 237;
 /// The file service on a virtio-blk disk, across two boots (tests/run.sh).
 const CASE_TFS_DISK: u8 = 235;
 const CASE_INSTALL: u8 = 232;
+/// An encrypted pool on a virtio-blk disk unlocked at boot by `unlock`
+/// (tests/run.sh makes the disk): with the password, or the recovery key.
+const CASE_TFS_UNLOCK: u8 = 228;
+const CASE_TFS_UNLOCK_RECOVERY: u8 = 227;
 /// `shutdown` with the file service on a disk, across two boots (tests/run.sh).
 const CASE_POWEROFF: u8 = 231;
 /// `reboot`: the ACPI reset register restarts the machine (tests/run.sh).
@@ -71,7 +75,7 @@ const CASE_REBOOT: u8 = 230;
 const CASE_USER_SHELL: u8 = 229;
 /// `test=install_*`: how to type the confirmation code, and the exit code
 /// the installer must give for it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InstallTyping {
     /// The code as shown.
     Code,
@@ -168,6 +172,8 @@ pub fn set(value: &str) {
         "boot_map_fail" => CASE_BOOT_MAP,
         "tfs" => CASE_TFS,
         "tfs_disk" => CASE_TFS_DISK,
+        "tfs_unlock" => CASE_TFS_UNLOCK,
+        "tfs_unlock_recovery" => CASE_TFS_UNLOCK_RECOVERY,
         "poweroff" => CASE_POWEROFF,
         "reboot" => CASE_REBOOT,
         "user_shell" => CASE_USER_SHELL,
@@ -410,6 +416,9 @@ pub fn run() -> ! {
     }
     if case == CASE_USER_SHELL {
         exit(crate::user_shell::test_case());
+    }
+    if case == CASE_TFS_UNLOCK || case == CASE_TFS_UNLOCK_RECOVERY {
+        exit(tfs_unlock_case(case == CASE_TFS_UNLOCK_RECOVERY));
     }
     if case == CASE_INSTALL {
         exit(install_case());
@@ -934,6 +943,50 @@ fn tfs_case() -> bool {
 /// first boot finds no `/a.txt` and writes it; the second must read it back.
 /// The script checks which boot did what from the server's console lines, so
 /// a pool that was formatted again on the second boot fails the case.
+/// The recovery key of the test disk tests/run.sh makes (key bytes 0x42),
+/// four letters per word, as a person may type it.
+const TEST_RECOVERY_WORDS: &str = "dras bamb moun loya cate canc anim emba dras bamb moun loya \
+    cate canc anim emba dras bamb moun loya cate canc anim emba";
+
+/// `test=tfs_unlock[_recovery]`: an encrypted pool (tests/run.sh writes it
+/// into the disk's Toren partition; password `test`) is locked after the
+/// file service starts, so file commands fail and nothing is kept in RAM;
+/// `unlock` refuses a wrong password (a full Argon2id run, so its memory is
+/// mapped and given back) and then opens the pool with the password or,
+/// after Tab, the recovery words; files then read and write, and `unlock`
+/// run again ends at once (nothing to unlock).
+fn tfs_unlock_case(recovery: bool) -> bool {
+    let run = |cmd: &str| {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run(cmd)));
+        let code = match result {
+            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
+            _ => None,
+        };
+        (code, alloc::string::String::from_utf8_lossy(&output).into_owned())
+    };
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("tfs_unlock fail start {:?}", e));
+        return false;
+    }
+    let (code, out) = run("cat /readme.txt");
+    let locked = code == Some(1) && out.contains("locked");
+    line(format_args!("tfs_unlock locked {} {code:?}", if locked { "pass" } else { "fail" }));
+    let script: &[&str] = if recovery { &["nope", "\t", TEST_RECOVERY_WORDS] } else { &["nope", "test"] };
+    let status = crate::user_shell::unlock_disk_typed(script);
+    let unlocked = status == Some(crate::process::ExitStatus::Exited(0));
+    line(format_args!("tfs_unlock unlocked {} {status:?}", if unlocked { "pass" } else { "fail" }));
+    let (code, out) = run("cat /readme.txt");
+    let read = code == Some(0) && out.contains("Welcome to Toren OS");
+    let written = run("write /a.txt unlocked").0 == Some(0) && run("cat /a.txt").1.contains("unlocked");
+    line(format_args!("tfs_unlock files {}", if read && written { "pass" } else { "fail" }));
+    let again = crate::user_shell::unlock_disk_typed(&[]) == Some(crate::process::ExitStatus::Exited(0));
+    line(format_args!("tfs_unlock again {}", if again { "pass" } else { "fail" }));
+    let pass = locked && unlocked && read && written && again;
+    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
+    pass
+}
+
 fn tfs_disk_case() -> bool {
     const TEXT: &str = "persisted across reboot";
     let run = |cmd: &str| {
@@ -949,7 +1002,14 @@ fn tfs_disk_case() -> bool {
         line(format_args!("tfs_disk fail start {:?}", e));
         return false;
     }
-    let (code, output) = run("cat /a.txt");
+    let (mut code, mut output) = run("cat /a.txt");
+    // A disk the installer made is encrypted: unlock it with the password
+    // the install case chose, as a person would at the prompt.
+    if code == Some(1) && output.contains("locked") {
+        let status = crate::user_shell::unlock_disk_typed(&[INSTALL_TEST_PASSWORD]);
+        line(format_args!("tfs_disk unlock {status:?}"));
+        (code, output) = run("cat /a.txt");
+    }
     let pass = match code {
         Some(0) if output.contains(TEXT) => {
             line(format_args!("tfs_disk phase=read pass"));
@@ -1047,13 +1107,143 @@ fn install_case() -> bool {
         Ok(crate::process::ExitStatus::Exited(c)) => Some(c),
         _ => None,
     };
-    let listed = code(crate::fs::install(""));
+    let listed = code(crate::fs::install("", None));
     line(format_args!("install list -> {listed:?}"));
-    let done = code(crate::fs::install(typed));
+    let Some(t) = crate::terminal::Terminal::create() else {
+        line(format_args!("install fail no terminal"));
+        return false;
+    };
+    // `install-ahci` also types a wrong word and two different passwords
+    // first, so both are asked again.
+    let mut answers = InstallAnswers::new(t.clone(), typing == InstallTyping::CodeLoose);
+    let mut result = None;
+    let rest = crate::syscall::capture_debug_write(|| {
+        result = Some(crate::fs::install_driven(typed, Some(t.clone()), Some(&mut || answers.step())));
+    });
+    crate::print!("{}", alloc::string::String::from_utf8_lossy(&rest));
+    t.unbind();
+    let done = result.and_then(code);
     line(format_args!("install confirm -> {done:?}"));
-    let pass = listed == Some(list_want) && done == Some(want);
+    let asked = want != 0 || answers.done();
+    line(format_args!("install questions {}", if asked { "pass" } else { "fail" }));
+    let pass = listed == Some(list_want) && done == Some(want) && asked;
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
+}
+
+/// The password the install cases choose (short: it needs `weak`); the
+/// installed disk's boots (`tfs_disk`) unlock with it.
+const INSTALL_TEST_PASSWORD: &str = "test";
+
+/// Answers the installer's questions as a person would, from its output
+/// (`crate::syscall::capture_drain`), which is passed on to the console for
+/// tests/run.sh: the recovery words are read off the screen and typed back.
+struct InstallAnswers {
+    t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>,
+    seen: alloc::string::String,
+    at: usize,
+    words: alloc::vec::Vec<(usize, alloc::string::String)>,
+    /// Type a wrong word and differing passwords once each first.
+    mistakes: bool,
+    wrong_word: bool,
+    mismatch: bool,
+    weak: bool,
+    confirmed: usize,
+}
+
+impl InstallAnswers {
+    fn new(t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>, mistakes: bool) -> Self {
+        Self { t, seen: alloc::string::String::new(), at: 0, words: alloc::vec::Vec::new(), mistakes, wrong_word: false, mismatch: false, weak: false, confirmed: 0 }
+    }
+
+    /// Every question was asked and answered (and the mistakes noticed).
+    fn done(&self) -> bool {
+        self.words.len() == 24 && self.confirmed >= 4 && self.weak && (!self.mistakes || (self.wrong_word && self.mismatch))
+    }
+
+    fn step(&mut self) {
+        let new = crate::syscall::capture_drain();
+        if !new.is_empty() {
+            let text = alloc::string::String::from_utf8_lossy(&new);
+            crate::print!("{text}");
+            self.seen.push_str(&text);
+        }
+        const MARKERS: [&str; 6] = ["written them down", "Word ", "Press Enter.\n", "New password: ", "Again: ", "Type weak"];
+        loop {
+            let rest = &self.seen[self.at..];
+            let Some((pos, marker)) = MARKERS.iter().filter_map(|m| rest.find(m).map(|p| (p, *m))).min_by_key(|(p, _)| *p) else { return };
+            let after = self.at + pos + marker.len();
+            match marker {
+                "written them down" => {
+                    let upto = alloc::string::String::from(&self.seen[..self.at + pos]);
+                    self.read_words(&upto);
+                    self.at = after;
+                    self.type_line("");
+                }
+                "Word " => {
+                    let Some(colon) = self.seen[after..].find(": ") else { return };
+                    let n = self.seen[after..after + colon].parse::<usize>().unwrap_or(0);
+                    self.at = after + colon + 2;
+                    let word = self.words.iter().find(|(i, _)| *i == n).map(|(_, w)| w.clone()).unwrap_or_default();
+                    if self.mistakes && !self.wrong_word {
+                        self.wrong_word = true;
+                        // A real word, but not this one.
+                        self.type_line(if word == "zoo" { "abandon" } else { "zoo" });
+                    } else {
+                        self.confirmed += 1;
+                        self.type_line(&word);
+                    }
+                }
+                "Press Enter.\n" => {
+                    self.at = after;
+                    self.type_line("");
+                }
+                "New password: " => {
+                    self.at = after;
+                    self.type_line(INSTALL_TEST_PASSWORD);
+                }
+                "Again: " => {
+                    self.at = after;
+                    if self.mistakes && !self.mismatch {
+                        self.mismatch = true;
+                        self.type_line("tset");
+                    } else {
+                        self.type_line(INSTALL_TEST_PASSWORD);
+                    }
+                }
+                _ => {
+                    self.at = after;
+                    self.weak = true;
+                    self.type_line("weak");
+                }
+            }
+        }
+    }
+
+    /// The numbered words after the last "Your recovery key" before `upto`.
+    fn read_words(&mut self, upto: &str) {
+        let Some(start) = upto.rfind("Your recovery key") else { return };
+        // The grid ends where the explanation starts ("Write these 24 words").
+        let grid = &upto[start..];
+        let grid = &grid[..grid.find("Write").unwrap_or(grid.len())];
+        let tokens: alloc::vec::Vec<&str> = grid.split_whitespace().collect();
+        let mut words = alloc::vec::Vec::new();
+        let mut i = 0;
+        while i + 1 < tokens.len() {
+            match tokens[i].parse::<usize>() {
+                Ok(n @ 1..=24) => {
+                    words.push((n, alloc::string::String::from(tokens[i + 1])));
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        self.words = words;
+    }
+
+    fn type_line(&self, text: &str) {
+        crate::user_shell::type_into(&self.t, text);
+    }
 }
 
 /// `selftest --json` for `test=json`: every self-test's id and outcome

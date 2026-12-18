@@ -324,6 +324,7 @@ dependencies = [
  "libtoren",
  "linked_list_allocator",
  "tfs",
+ "zeroize",
 ]
 
 [[package]]
@@ -577,6 +578,15 @@ checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
 dependencies = [
  "crypto-common",
  "ctutils",
+]
+
+[[package]]
+name = "unlock"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "tfs",
+ "zeroize",
 ]
 
 [[package]]

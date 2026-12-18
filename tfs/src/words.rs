@@ -84,7 +84,7 @@ pub fn word(i: usize) -> &'static str {
 /// The list's index of `w`: the word itself, or at least its first four letters when they
 /// name exactly one word. Upper and lower case are the same. The list is sorted, so this is a
 /// binary search.
-fn index_of(w: &str) -> Option<usize> {
+pub fn index_of(w: &str) -> Option<usize> {
     // The longest word has 8 letters.
     let mut buf = [0u8; 8];
     if !w.is_ascii() || w.len() > buf.len() {
