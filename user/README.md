@@ -243,6 +243,11 @@ Desktop settings are stored in `/user/settings/desktop.conf`. Only the
 managed compositor can write them, through `settings-desktop`. The general
 settings endpoint can read the layout lock and watch its revisions.
 
+Apps and the terminal window get `settings-read` instead of `settings`: it
+answers `get` and `watch` like the general endpoint but refuses every `set`,
+so an app follows the theme and language without being able to change them
+(GUI-082). The shell and the compositor keep `settings`.
+
 A floating position `x,y` is the component's centre as a fraction of the
 output, written with four decimals (`0.0200,0.9600`), so a layout survives
 a resolution change. Position keys name the output; the display ABI

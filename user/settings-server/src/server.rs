@@ -8,7 +8,7 @@ use libtoren::{
     startup::Startup,
     wire::{HEADER_SIZE, MAX_MESSAGE},
 };
-use toren_settings::{BUFFER, Key, MAX_WATCH_NS, Reply, Request, Scope, Status, Value};
+use toren_settings::{Authority, BUFFER, Key, MAX_WATCH_NS, Reply, Request, Scope, Status, Value};
 
 #[allow(dead_code)] // Shared file protocol includes operations this client does not use.
 #[path = "../../tfs-protocol.rs"]
@@ -116,8 +116,11 @@ struct Watch {
     until: u64,
 }
 
+/// The desktop receiver's stack, then the read receiver's, each with an
+/// unmapped guard page below it.
 const STACK_BASE: u64 = 0x3000_1000;
 const STACK_SIZE: u64 = 64 * 1024;
+const READ_STACK_BASE: u64 = STACK_BASE + STACK_SIZE + 0x1000;
 static LOCK: AtomicU32 = AtomicU32::new(0);
 
 core::arch::global_asm!(
@@ -149,6 +152,9 @@ pub fn run(start: Startup<'_>) -> u32 {
         let desktop = start
             .capability("settings-desktop")
             .ok_or(Error::InvalidArgument)?;
+        let read = start
+            .capability("settings-read")
+            .ok_or(Error::InvalidArgument)?;
         let files = start.capability("files").ok_or(Error::InvalidArgument)?;
         let lock = Notification::create()?;
         LOCK.store(lock.handle().raw(), Ordering::Release);
@@ -163,11 +169,17 @@ pub fn run(start: Startup<'_>) -> u32 {
             libtoren::thread_create(
                 toren_settings_desktop_start as *const () as u64,
                 STACK_BASE + STACK_SIZE,
-                desktop.raw().into(),
+                u64::from(desktop.raw()) | (Kind::Desktop as u64) << 32,
+            )?;
+            libtoren::mem_map(READ_STACK_BASE, STACK_SIZE, 1)?;
+            libtoren::thread_create(
+                toren_settings_desktop_start as *const () as u64,
+                READ_STACK_BASE + STACK_SIZE,
+                u64::from(read.raw()) | (Kind::Read as u64) << 32,
             )?;
         }
         let _ = debug_write("settings-server: ready\n");
-        let result = serve(Endpoint(settings), false);
+        let result = serve(Endpoint(settings), Authority::General);
         if result.is_ok() {
             libtoren::thread_exit();
         }
@@ -176,9 +188,21 @@ pub fn run(start: Startup<'_>) -> u32 {
     u32::from(result.is_err())
 }
 
+/// Which receiver a second thread serves (the high half of its argument).
+#[repr(u64)]
+enum Kind {
+    Desktop = 1,
+    Read = 2,
+}
+
 extern "C" fn desktop_main(raw: u64) -> ! {
+    let authority = if raw >> 32 == Kind::Read as u64 {
+        Authority::Read
+    } else {
+        Authority::Desktop
+    };
     if Handle::from_raw(raw as u32)
-        .and_then(|endpoint| serve(Endpoint(endpoint), true))
+        .and_then(|endpoint| serve(Endpoint(endpoint), authority))
         .is_err()
     {
         libtoren::exit(1);
@@ -232,9 +256,11 @@ fn initialize(
     Ok(())
 }
 
-fn serve(settings: Endpoint, desktop: bool) -> Result<(), Error> {
+fn serve(settings: Endpoint, authority: Authority) -> Result<(), Error> {
     loop {
-        let deadline = if desktop {
+        // Watches wait on the general and read receivers: each of them
+        // wakes for the earliest one, so none outlives its deadline.
+        let deadline = if authority == Authority::Desktop {
             Deadline::Never
         } else {
             let now = clock_get()?;
@@ -273,7 +299,8 @@ fn serve(settings: Endpoint, desktop: bool) -> Result<(), Error> {
                 respond(token, Status::Malformed, revision, None);
                 return Ok(());
             }
-            match Request::decode(message.bytes()).and_then(|request| request.authorize(desktop)) {
+            match Request::decode(message.bytes()).and_then(|request| request.authorize(authority))
+            {
                 Ok(Request::Get(key)) => respond(
                     token,
                     Status::Ok,

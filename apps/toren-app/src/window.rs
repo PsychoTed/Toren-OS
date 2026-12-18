@@ -71,7 +71,7 @@ pub fn run<A: App + 'static>(
     let caps = Caps {
         gui,
         recovery: start.capability("gui-reconnect").map(Endpoint),
-        settings: start.capability("settings"),
+        settings: start.capability("settings-read"),
         // The kernel passes the keyboard layout as the argument, as to the
         // terminal.
         keyboard: Layout::from_name(start.args()).unwrap_or_default(),
