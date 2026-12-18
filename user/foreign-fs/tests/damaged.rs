@@ -15,6 +15,7 @@ use std::sync::{Once, OnceLock};
 
 use foreign_fs::{BLOCK, Disk, EntryKind, IoError, Volume};
 use proptest::prelude::*;
+use proptest::test_runner::TestRunner;
 
 struct ImageDisk(Vec<u8>);
 
@@ -149,15 +150,31 @@ fn walk(volume: &mut Volume<ImageDisk>) {
     }
 }
 
-proptest! {
-    // About half a second per case unoptimized; PROPTEST_CASES raises it.
-    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+/// Cases per run. Fixed here, not taken from `PROPTEST_CASES` (CI sets 2048
+/// for the cheap property tests): each case walks a whole file system. With
+/// the parsers optimized in the test profile (user/Cargo.toml) 256 cases take
+/// about 15 s. The seed still comes from `PROPTEST_RNG_SEED`, so every CI run
+/// tries different damage. Longer runs: `DAMAGED_CASES=20000`.
+fn cases() -> u32 {
+    std::env::var("DAMAGED_CASES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256)
+}
 
-    #[test]
-    fn damaged_volumes_never_panic_or_hang(
-        which in 0..IMAGES.len(),
-        damage in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..64),
-    ) {
+#[test]
+fn damaged_volumes_never_panic_or_hang() {
+    let config = ProptestConfig {
+        cases: cases(),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    let mut runner = TestRunner::new(config);
+    let strategy = (
+        0..IMAGES.len(),
+        prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..64),
+    );
+    let result = runner.run(&strategy, |(which, damage)| {
         let mut data = images()[which].clone();
         let blocks = used_blocks(&data);
         for (at, value) in &damage {
@@ -172,7 +189,16 @@ proptest! {
                 walk(&mut volume);
             }
         });
-        prop_assert!(outcome.is_ok(), "{}: panic at {}", IMAGES[which], outcome.unwrap_err());
+        prop_assert!(
+            outcome.is_ok(),
+            "{}: panic at {}",
+            IMAGES[which],
+            outcome.unwrap_err()
+        );
+        Ok(())
+    });
+    if let Err(failure) = result {
+        panic!("{failure}");
     }
 }
 

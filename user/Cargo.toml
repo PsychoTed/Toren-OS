@@ -31,3 +31,14 @@ panic = "abort"
 opt-level = 3
 [profile.test.package.blake2]
 opt-level = 3
+# The damaged-image test in foreign-fs walks whole file systems per case.
+[profile.test.package.foreign-fs]
+opt-level = 3
+[profile.test.package.hadris-fat]
+opt-level = 3
+[profile.test.package.ext4-view]
+opt-level = 3
+[profile.test.package.ntfs]
+opt-level = 3
+[profile.test.package.binrw]
+opt-level = 3

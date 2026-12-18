@@ -115,7 +115,8 @@ and are not planned yet.
   pass `fsck.fat -n`, `fsck.exfat -n`, `e2fsck -fn` and `ntfsfix -n`.
 * `tests/damaged.rs` overwrites random bytes in the used blocks of each
   image and walks the whole tree: every call must return and nothing may
-  panic. 48 cases per CI run (about half a second each unoptimized); a
+  panic. 256 cases per run (fixed, not `PROPTEST_CASES`; about 15 s with the
+  parsers optimized in the test profile; `DAMAGED_CASES` for longer runs); a
   local run of 18 000 cases (optimized) on the crate-backed file systems
   and 3 000 on exFAT found no hang and two panics inside
   the crates (a third came from the budget test), listed in `KNOWN_UPSTREAM_PANICS` and tolerated by the test
