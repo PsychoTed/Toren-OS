@@ -425,7 +425,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 
 | Kind | Tag | Payload |
 |-|-|-|
-| 1 memory | 1 | 0 RAM managed, 8 free, 16 reclaimed from the bootloader, 24 heap size, 32 heap used (bytes), 40 page tables, 48 2 MiB pages, 56 HHDM offset, 64 1 if bootloader memory was reclaimed (all u64) |
+| 1 memory | 1 | 0 RAM managed, 8 free, 16 reclaimed from the bootloader, 24 heap size, 32 heap used (bytes), 40 page tables, 48 2 MiB pages, 56 always 0 (was the HHDM offset; the kernel gives no randomized address to user space, DOS-198), 64 1 if bootloader memory was reclaimed (all u64) |
 | | 2 | slab class: 0 object size, 8 slabs, 16 objects in use, 24 capacity |
 | | 3 | free buddy blocks: 0 order u32 (block = 4 KiB << order), 8 count u64 |
 | | 4 | memory-map region: 0 base, 8 length, 16 Limine type (0 usable, 1 reserved, 2 ACPI reclaimable, 3 ACPI NVS, 4 bad, 5 bootloader reclaimable, 6 kernel and modules, 7 framebuffer) |
@@ -440,7 +440,7 @@ code below is stable (`user/libtoren/src/sysinfo.rs` reads them). Offsets are in
 | | 2 | capability: 0 handle u32, 4 kind u32 (0 = revoked), 8 rights, 12 flags, 16 depth (u32), 24 object id, 32 origin pid (u64, 0 = kernel) |
 | 6 events | 2 | event: 0 id u32, 4 severity u16, 6 field count u16, 8 time ms u64, 16 pid u32, 24 fields of 32 bytes: key u16, type u16 (1 number, 2 address, 3 text), length u32 (text), value u64 or text [24] |
 | | 1 | last: 0 events since start, 8 dropped (u64) |
-| 7 security | 1 | 0 bits u32 (0 NX, 1 kernel WP, 2 SMEP, 3 SMAP, 4 UMIP, 5 hardware random, 6 kernel address known, 7 KASLR, 8 DMAR table, 9 IVRS table), 8 mappings checked, 16 executable pages, 24 virtual W^X violations, 32 physical W^X violations, 40 kernel base, 48 orphaned DMA pages (u64), 56 memory-encryption name [16] ("" = none) |
+| 7 security | 1 | 0 bits u32 (0 NX, 1 kernel WP, 2 SMEP, 3 SMAP, 4 UMIP, 5 hardware random, 6 kernel address known, 7 KASLR, 8 DMAR table, 9 IVRS table), 8 mappings checked, 16 executable pages, 24 virtual W^X violations, 32 physical W^X violations, 40 always 0 (was the kernel base, DOS-198), 48 orphaned DMA pages (u64), 56 memory-encryption name [16] ("" = none) |
 | | 2 | orphaned DMA: 0 segment u16, 2 bus, 3 device, 4 function, 5 reason (1 drain failed, 2 quiescence not verified, 3 reset not verified) (u8), 8 pages u64 |
 | 8 acpi | 1 | 0 CPUs u32, 4 tables u32, 8 I/O APIC address u64 (0 = none) |
 | | 2 | table signature [8] |

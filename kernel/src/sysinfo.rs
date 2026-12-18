@@ -267,7 +267,9 @@ fn memory(out: &mut Out) {
             .u64(st.heap_used)
             .u64(st.page_tables)
             .u64(st.huge_pages)
-            .u64(crate::mm::hhdm_offset())
+            // Was the HHDM offset: a randomized kernel address, never given
+            // to user space (DOS-198). Kept as 0 so the record layout stays.
+            .u64(0)
             .u64(reclaimed),
     );
     for c in crate::mm::heap::slab_stats() {
@@ -465,16 +467,16 @@ fn security(out: &mut Out) {
         }
     }
     bits |= u32::from(sec.hw_random) << 5;
-    let kernel_base = match crate::limine::executable_address() {
-        Some((_, v)) => {
-            bits |= 1 << 6;
-            if v != 0xffff_ffff_8000_0000 {
-                bits |= 1 << 7;
-            }
-            v
+    // Whether KASLR moved the kernel, never where to (DOS-198): the base
+    // would undo the randomization for every holder of this capability.
+    // The field stays in the record as 0.
+    let kernel_base = 0u64;
+    if let Some((_, v)) = crate::limine::executable_address() {
+        bits |= 1 << 6;
+        if v != 0xffff_ffff_8000_0000 {
+            bits |= 1 << 7;
         }
-        None => 0,
-    };
+    }
     bits |= u32::from(acpi.has_table(b"DMAR")) << 8;
     bits |= u32::from(acpi.has_table(b"IVRS")) << 9;
     #[cfg(target_arch = "x86_64")]
