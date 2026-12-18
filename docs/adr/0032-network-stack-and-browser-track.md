@@ -20,8 +20,9 @@ Facts checked on 2026-12-18:
   toolchain and a C library.
 * [smoltcp](https://github.com/smoltcp-rs/smoltcp) (TCP/IP, `no_std`) is 0BSD. rustls is
   Apache-2.0/MIT/ISC. Brave's [adblock-rust](https://github.com/brave/adblock-rust) is **MPL-2.0**.
-* The license policy ([ADR-0008](0008-license.md), project rule) allows BSD/MIT/Apache code in the
-  codebase; MPL is inspiration only; separate programs under any license may run on Toren.
+* The license policy ([ADR-0008](0008-license.md)) allows BSD/MIT/Apache code in the codebase.
+  Amended 2026-12-18 with this ADR: MPL-2.0 is allowed as unmodified dependencies of separate programs
+  and user-mode services, never copied into our own files.
 * [Blitz](https://github.com/DioxusLabs/blitz) (DioxusLabs) is an HTML/CSS engine in Rust, MIT/Apache-2.0,
   **beta** (0.3.0-beta.8 on 2026-12-18). It renders many no-JS sites (Wikipedia, old Reddit) and has
   **no JavaScript engine**. It uses Stylo (Servo's CSS engine, **MPL-2.0**), Taffy (layout) and Parley
@@ -63,9 +64,8 @@ already gives drivers (PCI, MMIO, DMA, MSI capabilities).
   host level.
 * URL- and element-level blocking (EasyList-style rules, cosmetic filters) belongs in the browser's
   fetch layer, where the URL is known.
-* adblock-rust is MPL-2.0. Using it as an unmodified dependency of the browser (a separate program)
-  fits the policy. Linking it into `net-service` (a system component) needs either John's explicit
-  exception for MPL or an own host-list engine. **Open question.**
+* adblock-rust is MPL-2.0. Under the amended [ADR-0008](0008-license.md) it may be used unmodified
+  both in the browser and in `net-service` (a user-mode service).
 
 ### 3. The browser track
 
@@ -139,13 +139,12 @@ same per-site limits only if it is run under the broker; otherwise it is one box
 * The roadmap gets a browser row after networking and the std port, and 0.9 names `net-service`.
 * `net-service` becomes part of the trusted computing base for network policy, not for data
   confidentiality (TLS is end to end in the program).
-* Servo and Stylo are MPL-2.0. The browser is a separate program, like GPL programs that may run on
-  Toren; MPL source is not copied into system components or `libtoren`. `vello_cpu` and Boa are
+* Servo, Stylo and adblock-rust are MPL-2.0: used as unmodified dependencies per the amended
+  [ADR-0008](0008-license.md), never copied into our files, the kernel or `libtoren`. `vello_cpu` and Boa are
   permissive and could also be used by the toolkit.
 
 ## Open questions
 
-* MPL exception for adblock-rust in `net-service`, or an own host-list engine?
 * Which NIC on each test machine comes first after virtio-net (`hwinfo` reports in
   [HARDWARE.md](../HARDWARE.md))?
 * rustls crypto provider and whether its C/assembly parts are acceptable under the dependency policy.
