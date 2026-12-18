@@ -123,6 +123,8 @@ Language and keyboard layout are separate settings and are set on the boot line 
 |`keyb`|`keymap`, `loadkeys` `\[se\|us]`|keyboard layout|
 ||`lang \[en\|sv]`|interface language|
 ||`locale`|shows language, keyboard, time zone|
+||`theme \[list\|set <name>\|reset]`|desktop theme: `night`, `day`, `high-contrast` (applies live)|
+||`settings \[list\|get\|set\|reset]`|typed settings (ADR-0028); `lang` also saves `locale.language`|
 |`reboot`|`reboot`|reboots|
 |`shutdown`|`poweroff`, `halt`|shuts down|
 ||`uptime`, `sleep <s>`|time since boot, wait|

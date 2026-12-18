@@ -1085,6 +1085,10 @@ fn poweroff_case() -> bool {
 /// in a normal boot, where the installer has no disk access at all.
 fn install_case() -> bool {
     let (typing, want) = *INSTALL_CASE.lock();
+    // The installed disk's `toren/boot.conf` gets the current language and
+    // layout (ADR-0028): tests/run.sh checks them on the ESP and at its boot.
+    crate::user_shell::set_lang("sv");
+    crate::arch::set_keymap(crate::arch::Keymap::Se);
     let code = crate::fs::install_code();
     let mut typed = alloc::string::String::new();
     for (i, &c) in code.iter().enumerate() {

@@ -149,6 +149,26 @@ mod target {
     /// The console (0 = none) and the Argon2id budget in KiB, set like `TYPED`.
     static CONSOLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     static ARGON2_KIB: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// The language and keyboard layout for `toren/boot.conf` (ADR-0028), up to 8 ASCII
+    /// bytes each, set like `TYPED`; zero = the default (`en`, `us`).
+    static LANG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    fn pack(code: &str) -> u64 {
+        let mut b = [0u8; 8];
+        let n = code.len().min(8);
+        b[..n].copy_from_slice(&code.as_bytes()[..n]);
+        u64::from_le_bytes(b)
+    }
+
+    fn unpack<'b>(value: u64, default: &'static str, buf: &'b mut [u8; 8]) -> &'b str {
+        *buf = value.to_le_bytes();
+        let n = buf.iter().position(|&b| b == 0).unwrap_or(8);
+        match core::str::from_utf8(&buf[..n]) {
+            Ok("") | Err(_) => default,
+            Ok(code) => code,
+        }
+    }
 
     macro_rules! say {
         ($($arg:tt)*) => {{
@@ -166,18 +186,25 @@ mod target {
             );
             return 2;
         };
-        // `argon2-kib=<budget> <code> <typed>`, from the kernel's `install` command.
-        let args = start.args().trim();
-        let (budget, args) = match args.split_once(' ') {
-            Some((first, rest)) if first.starts_with("argon2-kib=") => (first, rest),
-            _ if args.starts_with("argon2-kib=") => (args, ""),
-            _ => ("", args),
-        };
-        let budget = budget
-            .strip_prefix("argon2-kib=")
-            .and_then(|n| n.parse::<u32>().ok())
-            .unwrap_or(0);
-        ARGON2_KIB.store(budget, core::sync::atomic::Ordering::Release);
+        // `argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`, from the kernel's
+        // `install` command; the `key=value` words come first, in any order.
+        let mut args = start.args().trim();
+        loop {
+            let (word, rest) = args.split_once(' ').unwrap_or((args, ""));
+            let Some((key, value)) = word.split_once('=') else {
+                break;
+            };
+            match key {
+                "argon2-kib" => ARGON2_KIB.store(
+                    value.parse().unwrap_or(0),
+                    core::sync::atomic::Ordering::Release,
+                ),
+                "lang" => LANG.store(pack(value), core::sync::atomic::Ordering::Release),
+                "keymap" => KEYMAP.store(pack(value), core::sync::atomic::Ordering::Release),
+                _ => break,
+            }
+            args = rest.trim_start();
+        }
         if let Some(console) = start.capability("console") {
             CONSOLE.store(console.raw(), core::sync::atomic::Ordering::Release);
         }
@@ -588,6 +615,32 @@ mod target {
             }
         }
         drop(esp);
+
+        // 2b. The boot tier (ADR-0028): the language and keyboard layout the unlock prompt
+        // needs, written over the image's default `toren/boot.conf` in place, read back.
+        let (mut lang, mut keymap) = ([0; 8], [0; 8]);
+        let lang = unpack(
+            LANG.load(core::sync::atomic::Ordering::Acquire),
+            "en",
+            &mut lang,
+        );
+        let keymap = unpack(
+            KEYMAP.load(core::sync::atomic::Ordering::Acquire),
+            "us",
+            &mut keymap,
+        );
+        let (number, conf) = image
+            .boot_conf(lang, keymap)
+            .ok_or("the boot settings (language, keyboard layout) are not valid")?;
+        let mut esp = BlockClient::open_with(block, &PART_ESP.to_le_bytes())?;
+        esp.write(number, &conf).map_err(io)?;
+        esp.flush().map_err(io)?;
+        esp.read(number, &mut back[..BLOCK]).map_err(io)?;
+        if back[..BLOCK] != conf {
+            return Err("the boot settings do not read back as written");
+        }
+        drop(esp);
+        say!("installer: boot settings: language {lang}, keyboard {keymap}\n");
 
         // 3. Encrypted TFS in the Toren partition, then opened again with each secret.
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");

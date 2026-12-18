@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The selected theme (ADR-0028 section 5). The compositor never parses
+//! theme text: it receives the theme's number from the settings service
+//! and takes the bundled, compiled-in palette for it. Without the service
+//! it stays on Toren Night.
+//!
+//! A watcher thread holds one `watch` call open on the general `settings`
+//! endpoint and signals [`THEME_READY`] when the selected theme changes,
+//! so a change applies live with one repaint.
+
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
+use toren_settings::{Client, ClientError, Key, MAX_WATCH_NS, Palette, Status, Theme, Value};
+
+use crate::connections::THEME_READY;
+
+const STACK: u64 = 0x2302_1000;
+const STACK_BYTES: u64 = 16 * 1024;
+const CALL_NS: u64 = 500_000_000;
+
+static SELECTED: AtomicU8 = AtomicU8::new(Theme::Night as u8);
+static NOTIFY: AtomicU32 = AtomicU32::new(0);
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// The palette of the selected theme.
+pub fn palette() -> &'static Palette {
+    Theme::from_raw(SELECTED.load(Ordering::Acquire)).palette()
+}
+
+/// Read the selected theme once, then follow changes from a thread. An
+/// unreachable service leaves Toren Night and no watcher.
+pub fn start(settings: Option<Handle>, completion: Notification) {
+    let Some(handle) = settings else { return };
+    REVISION.store(
+        load(Client(Endpoint(handle))).unwrap_or(0),
+        Ordering::Release,
+    );
+    NOTIFY.store(completion.0.raw(), Ordering::Release);
+    let arg = u64::from(handle.raw());
+    // SAFETY: Reserved disjoint stack with unmapped guard pages around it,
+    // used only by the theme watcher. The trampoline follows the native
+    // entry convention.
+    unsafe {
+        if libtoren::mem_map(STACK, STACK_BYTES, 1).is_err() {
+            return;
+        }
+        if libtoren::thread_create(
+            theme_watch_entry as *const () as u64,
+            STACK + STACK_BYTES,
+            arg,
+        )
+        .is_err()
+        {
+            let _ = libtoren::mem_unmap(STACK, STACK_BYTES);
+            let _ = libtoren::debug_write("gui-theme: live theme changes disabled\n");
+        }
+    }
+}
+
+/// Store the selected theme; returns the service revision.
+fn load(client: Client) -> Option<u64> {
+    let now = clock_get().ok()?;
+    match client.get(Key::Theme, Deadline::At(now.saturating_add(CALL_NS))) {
+        Ok((Value::Theme(theme), revision)) => {
+            SELECTED.store(theme as u8, Ordering::Release);
+            Some(revision)
+        }
+        _ => None,
+    }
+}
+
+core::arch::global_asm!(
+    ".global theme_watch_entry",
+    "theme_watch_entry:",
+    "call {main}",
+    "ud2",
+    main = sym watch_main,
+);
+
+unsafe extern "C" {
+    fn theme_watch_entry();
+}
+
+extern "C" fn watch_main(arg: u64) -> ! {
+    let mut revision = REVISION.load(Ordering::Acquire);
+    if let (Ok(handle), Ok(completion)) = (
+        Handle::from_raw(arg as u32),
+        Handle::from_raw(NOTIFY.load(Ordering::Acquire)),
+    ) {
+        let client = Client(Endpoint(handle));
+        let completion = Notification(completion);
+        let Ok(pause) = Notification::create() else {
+            libtoren::thread_exit()
+        };
+        let mut failures = 0u32;
+        while let Ok(now) = clock_get() {
+            match client.watch(revision, now.saturating_add(MAX_WATCH_NS / 2)) {
+                Ok(next) => {
+                    failures = 0;
+                    let before = SELECTED.load(Ordering::Acquire);
+                    revision = load(client).unwrap_or(next);
+                    if SELECTED.load(Ordering::Acquire) != before
+                        && completion.signal(THEME_READY).is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(ClientError::Service(Status::Expired)) => failures = 0,
+                Err(ClientError::Ipc(Error::TimedOut)) => {}
+                Err(_) => {
+                    // The service restarts at most a few times per boot;
+                    // back off and give up instead of spinning.
+                    failures += 1;
+                    if failures > 8 {
+                        break;
+                    }
+                    let Ok(now) = clock_get() else { break };
+                    let _ = Notification(pause.handle())
+                        .wait(Deadline::At(now.saturating_add(1_000_000_000)));
+                }
+            }
+        }
+    }
+    let _ = libtoren::debug_write("gui-theme: watcher stopped\n");
+    libtoren::thread_exit()
+}

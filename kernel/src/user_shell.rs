@@ -17,6 +17,9 @@
 //! - `launcher`: the starts that stay in the kernel (`launch`, ABI 0.29):
 //!   copies of boot programs for `run` and `pair`, drivers, `display`,
 //!   `session`, and the keyboard layout; not transferable;
+//! - `settings`: send-only, for `theme` and `settings` (ADR-0028), as the
+//!   GUI terminal has it; not on the install boot, and never
+//!   `settings-desktop`;
 //! - `image-tfs-client`: the `tfs-client` boot file to start from.
 //!
 //! Its arguments carry what it cannot ask the kernel for yet: the language
@@ -62,7 +65,9 @@ pub fn set_lang(code: &str) {
     }
 }
 
-fn lang() -> alloc::string::String {
+/// The language the user chose last (boot line, `toren/boot.conf`, or the
+/// shell's `lang` when it runs `install`); empty = not set.
+pub fn lang() -> alloc::string::String {
     let lang = LANG.lock();
     // Only ASCII went in (`set_lang`).
     alloc::string::String::from(core::str::from_utf8(&lang.0[..lang.1]).unwrap_or(""))
@@ -90,16 +95,28 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     let mut grants = alloc::vec::Vec::new();
     let info = crate::sysinfo::SystemInfoCap::create().ok_or(Error::NoMemory)?;
     let launcher = crate::launcher::LauncherCap::create().ok_or(Error::NoMemory)?;
-    grants.try_reserve_exact(6).map_err(|_| Error::NoMemory)?;
+    grants.try_reserve_exact(7).map_err(|_| Error::NoMemory)?;
     grants.push(Grant { name: "console", object: Object::Console(terminal.clone()), rights: rights::READ | rights::WRITE, under: None, flags: 0 });
     grants.push(Grant { name: "spawner", object: Object::Spawner(spawner), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::power::CAP, object: Object::Power(power), rights: rights::SEND, under: None, flags: 0 });
     grants.push(Grant { name: crate::sysinfo::CAP, object: Object::SystemInfo(info), rights: rights::READ, under: None, flags: 0 });
     grants.push(Grant { name: crate::launcher::CAP, object: Object::Launcher(launcher), rights: rights::SEND, under: None, flags: 0 });
     // Without a file service the shell still runs; its file commands say so.
-    match crate::fs::shell_grant() {
-        Ok(tfs) => grants.push(tfs),
-        Err(e) => println!("Shell: no file service for the user shell ({e:?})"),
+    let files = match crate::fs::shell_grant() {
+        Ok(tfs) => {
+            grants.push(tfs);
+            true
+        }
+        Err(e) => {
+            println!("Shell: no file service for the user shell ({e:?})");
+            false
+        }
+    };
+    // `theme` and `settings` (ADR-0028): the same send-only `settings`
+    // grant as the GUI terminal, never `settings-desktop`. Not on the
+    // install boot, whose files are the installer's, not the user's.
+    if files && !crate::fs::install_boot() && let Some(settings) = crate::settings::client_grant() {
+        grants.push(settings);
     }
     let image = BootModuleGrant::find(crate::fs::CLIENT, "image-tfs-client", IMAGE_MAX);
     let mut buf = [0u8; 48];
@@ -436,6 +453,18 @@ pub fn test_case() -> bool {
         ("install", "installer: no disk access"),
         ("selftest", "test=selftest"),
         ("crash", "test=crash:"),
+        // Settings (ADR-0028 section 7): the same `settings` grant as the
+        // GUI terminal; desktop layout keys stay the compositor's.
+        ("theme", "* \x1b[1;97mnight"),
+        ("theme set day", "theme.selected = day"),
+        ("theme list", "* \x1b[1;97mday"),
+        ("settings get theme.selected", "day"),
+        ("settings", "theme.selected = \x1b[1;97mday"),
+        ("theme set pink", "Unknown theme"),
+        ("settings set desktop.layout_locked true", "changed on the desktop"),
+        ("settings set no.such 1", "Unknown setting"),
+        ("settings set input.repeat_delay_ms 5", "Invalid value: 5"),
+        ("settings reset theme.selected", "theme.selected = night"),
         ("whoami", "root"),
     ];
     /// Steps that start programs which print and end on their own.

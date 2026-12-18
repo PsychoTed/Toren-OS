@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `theme` and `settings` (ADR-0028 section 7, item 5): typed values from
+//! the settings service over the `settings` capability. The shell has the
+//! same reach as the GUI terminal: it cannot write desktop layout keys,
+//! which only the compositor's own endpoint accepts.
+
+use super::{BRIGHT, DIM, GREEN, NORMAL, RED, Shell};
+use crate::text::Msg;
+use core::fmt::Write;
+use libtoren::{Deadline, Endpoint, clock_get};
+use toren_settings::{Client, Key, Scope, Theme, Value};
+
+macro_rules! out {
+    ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
+}
+
+/// A save writes a file and renames it; leave room for a slow disk.
+const SAVE_NS: u64 = 9_000_000_000;
+const GET_NS: u64 = 1_000_000_000;
+
+impl Shell {
+    fn settings_client(&mut self) -> Option<Client> {
+        let client = self.settings.map(|handle| Client(Endpoint(handle)));
+        if client.is_none() {
+            out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::NoSettings));
+        }
+        client
+    }
+
+    fn deadline(ns: u64) -> Deadline {
+        clock_get().map_or(Deadline::Now, |now| Deadline::At(now.saturating_add(ns)))
+    }
+
+    fn save(&mut self, client: Client, value: Value, done: Msg) -> bool {
+        if value.key().scope() == Scope::Desktop {
+            out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::SettingsDesktopOnly));
+            return false;
+        }
+        match client.set(value, Self::deadline(SAVE_NS)) {
+            Ok(_) => {
+                out!(
+                    self,
+                    "{GREEN}{}{NORMAL} {} = {value}\n",
+                    self.t(done),
+                    value.key().name()
+                );
+                true
+            }
+            Err(e) => {
+                out!(
+                    self,
+                    "{RED}{}: {e:?}{NORMAL}\n",
+                    self.t(Msg::SettingsFailed)
+                );
+                false
+            }
+        }
+    }
+
+    pub(super) fn theme(&mut self, args: &str) {
+        let mut words = args.split_whitespace();
+        let value = match (words.next(), words.next(), words.next()) {
+            (None | Some("list"), None, None) => {
+                let Some(client) = self.settings_client() else {
+                    return;
+                };
+                let current = match client.get(Key::Theme, Self::deadline(GET_NS)) {
+                    Ok((Value::Theme(theme), _)) => Some(theme),
+                    _ => None,
+                };
+                for theme in Theme::ALL {
+                    let mark = if Some(theme) == current { "*" } else { " " };
+                    out!(self, "{mark} {BRIGHT}{}{NORMAL}\n", theme.name());
+                }
+                return;
+            }
+            (Some("set"), Some(name), None) => match Key::Theme.parse(name) {
+                Some(value) => value,
+                None => {
+                    out!(self, "{RED}{} {name}{NORMAL}\n", self.t(Msg::UnknownTheme));
+                    return;
+                }
+            },
+            (Some("reset"), None, None) => Key::Theme.default_value(),
+            _ => {
+                out!(
+                    self,
+                    "{}: theme [list | set <name> | reset]\n",
+                    self.t(Msg::Usage)
+                );
+                return;
+            }
+        };
+        let Some(client) = self.settings_client() else {
+            return;
+        };
+        let done = if args.trim() == "reset" {
+            Msg::SettingsReset
+        } else {
+            Msg::SettingsSaved
+        };
+        self.save(client, value, done);
+    }
+
+    pub(super) fn settings_cmd(&mut self, args: &str) {
+        let mut words = args.split_whitespace();
+        let (action, name, value) = (words.next(), words.next(), words.next());
+        if words.next().is_some() {
+            return self.settings_usage();
+        }
+        if matches!(action, None | Some("list")) && name.is_none() {
+            let Some(client) = self.settings_client() else {
+                return;
+            };
+            for key in Key::ALL {
+                match client.get(key, Self::deadline(GET_NS)) {
+                    Ok((value, _)) => {
+                        let changed = value != key.default_value();
+                        let mark = if changed { "*" } else { " " };
+                        out!(self, "{mark} {} = {BRIGHT}{value}{NORMAL}\n", key.name());
+                    }
+                    Err(e) => out!(self, "  {} {RED}{e:?}{NORMAL}\n", key.name()),
+                }
+            }
+            out!(self, "{DIM}{}{NORMAL}\n", self.t(Msg::SettingsChangedMark));
+            return;
+        }
+        let (Some(action), Some(name)) = (action, name) else {
+            return self.settings_usage();
+        };
+        let Some(key) = Key::from_name(name) else {
+            out!(
+                self,
+                "{RED}{} {name}{NORMAL}\n",
+                self.t(Msg::UnknownSetting)
+            );
+            return;
+        };
+        match (action, value) {
+            ("get", None) => {
+                let Some(client) = self.settings_client() else {
+                    return;
+                };
+                match client.get(key, Self::deadline(GET_NS)) {
+                    Ok((value, _)) => out!(self, "{value}\n"),
+                    Err(e) => out!(
+                        self,
+                        "{RED}{}: {e:?}{NORMAL}\n",
+                        self.t(Msg::SettingsFailed)
+                    ),
+                }
+            }
+            ("set", Some(text)) => {
+                let Some(value) = key.parse(text) else {
+                    out!(self, "{RED}{} {text}{NORMAL}\n", self.t(Msg::InvalidValue));
+                    return;
+                };
+                let Some(client) = self.settings_client() else {
+                    return;
+                };
+                self.save(client, value, Msg::SettingsSaved);
+            }
+            ("reset", None) => {
+                let Some(client) = self.settings_client() else {
+                    return;
+                };
+                self.save(client, key.default_value(), Msg::SettingsReset);
+            }
+            _ => self.settings_usage(),
+        }
+    }
+
+    fn settings_usage(&mut self) {
+        out!(
+            self,
+            "{}: settings [list] | get <key> | set <key> <value> | reset <key>\n",
+            self.t(Msg::Usage)
+        );
+    }
+
+    /// `lang <code>` also saves `locale.language`, quietly: a console
+    /// without the service still switches language for this session.
+    pub(super) fn save_language(&mut self, code: &str) {
+        let (Some(handle), Some(value)) = (self.settings, Key::Language.parse(code)) else {
+            return;
+        };
+        if Client(Endpoint(handle))
+            .set(value, Self::deadline(SAVE_NS))
+            .is_err()
+        {
+            out!(self, "{DIM}{}{NORMAL}\n", self.t(Msg::SettingsFailed));
+        }
+    }
+}

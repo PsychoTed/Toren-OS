@@ -47,6 +47,12 @@ create:
   sparse extent list (only non-zero clusters) and loaded as a Limine module of the "Install Toren
   OS" boot entry. The installer copies it sector by sector into the new partition. No FAT code
   in Toren, and the same image is what CI checks.
+* **One file is written in place:** `toren/boot.conf` (ADR-0028, the boot tier: the language and
+  keyboard layout the unlock prompt needs). The image holds it with a fixed size of 512 bytes, one
+  cluster, and the sparse header records its byte offset (`tools/esp_sparse.py`). After the ESP
+  reads back, the installer rewrites that one block with the language and layout the install ran
+  in and reads it back; the FAT does not change. The installed `limine.conf` loads it as a boot
+  module and leaves `lang`/`keymap` off the default entries' boot lines, which would win.
 * **Size:** 256 MiB, FAT32 (room for the A/B slots of 0.8). Start aligned to 1 MiB.
 * **Mode A:** the ESP is new and Toren's own.
 * **Mode B with an existing ESP (Windows):** Toren creates a **second, own ESP** in free space and

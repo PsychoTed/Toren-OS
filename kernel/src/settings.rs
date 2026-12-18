@@ -4,7 +4,7 @@
 //! kernel only wires it up: it gets RECEIVE on the endpoint `settings` and
 //! SEND on the file service's settings endpoint as `files`, which reaches
 //! only `/system/settings` and `/user/settings` (user/tfs-server/src/access.rs);
-//! no other process can reach those directories. The desktop and the terminal
+//! no other process can reach those directories. The desktop, the GUI terminal and the console shell
 //! get SEND on `settings` ([`client_grant`]); calls carry no capabilities
 //! and the protocol is the service's own.
 //!
@@ -32,6 +32,8 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+/// How long [`start`] waits for a new server to receive.
+const READY_WAIT_MS: u64 = 3_000;
 /// The boot module that owns the settings.
 pub const SERVER: &str = "settings-server";
 /// The service endpoint's name in the server's and the clients' startup
@@ -126,6 +128,14 @@ fn create() -> Result<Service, Error> {
     let send = holder.insert_root(Object::Endpoint(endpoints.general.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let desktop_send = holder.insert_root(Object::Endpoint(endpoints.desktop.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let server = launch(module, &endpoints)?;
+    // Wait until it receives: its console lines about the settings files
+    // then come before the caller's output (the shell's prompt), never
+    // inside it. Reading the files takes milliseconds; the bound only
+    // covers a hung file service.
+    let deadline = crate::sched::deadline_after_ms(READY_WAIT_MS);
+    while !endpoints.general.queue.lock().has_receiver() && server.status().is_none() && crate::time::ticks() < deadline {
+        crate::sched::sleep_ms(1);
+    }
     let watched = endpoints.clone();
     // The watcher starts the server again after a crash, on the same
     // endpoints, so the clients' capabilities stay valid.

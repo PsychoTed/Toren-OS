@@ -856,6 +856,7 @@ name = "shell"
 version = "0.1.0"
 dependencies = [
  "libtoren",
+ "toren-settings",
 ]
 
 [[package]]

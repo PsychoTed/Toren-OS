@@ -72,13 +72,16 @@ Delivered on `main`:
 * Settings plumbing for [ADR-0028](adr/0028-settings-storage-and-themes.md): private settings directories
   in the file service, atomic rename (`mv`), and the kernel starts a `settings-server` module when the
   ISO has one.
+* Power off and restart verified on the Surface Pro 2 (#348, 2026-12-18).
+* The settings service ([ADR-0028](adr/0028-settings-storage-and-themes.md), Decided): typed settings,
+  the desktop layout, three bundled themes applied live (`theme set day`), `theme`/`settings` in the
+  shell and the GUI terminal, and `toren/boot.conf` (language, keyboard layout) written by the
+  installer and read before the unlock prompt.
 
-Remaining (known open items, 2026-12-17):
+Remaining (known open items, 2026-12-18):
 
-* Power off and restart tested on the real test machines (#348).
 * Kernel size review (see the budget above): back under the 512 KiB soft limit with the shell
   in user mode; the rest of the review is open.
-* The settings service itself (`settings-server`, [ADR-0028](adr/0028-settings-storage-and-themes.md), still a proposal).
 
 ### Already delivered beyond 0.4
 

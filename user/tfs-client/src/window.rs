@@ -4,6 +4,7 @@ use crate::{
     editor::{Editor, MAX_COLS, MAX_ROWS},
     pixels::{Pixels, TERMINAL_BYTES},
 };
+use core::sync::atomic::{AtomicU8, Ordering};
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, OwnedHandle, flags, mem_create, rights,
     startup::Startup,
@@ -14,10 +15,27 @@ use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED, Rejection,
     toolkit::WindowEndpoint,
 };
+use toren_settings::{Key, Theme, Value};
 
 static mut EDITOR: Editor = Editor::new();
 static mut FRAME: [u8; TERMINAL_BYTES] = [0; TERMINAL_BYTES];
 static mut CELLS: [[char; MAX_COLS]; MAX_ROWS] = [[' '; MAX_COLS]; MAX_ROWS];
+/// The selected theme (ADR-0028 section 5), read at start and after each
+/// command, so `theme set` here applies at once and a change made
+/// elsewhere applies after the next command.
+static THEME: AtomicU8 = AtomicU8::new(Theme::Night as u8);
+
+fn refresh_theme(settings: Option<toren_settings::Client>) {
+    let Some(client) = settings else { return };
+    let Ok(now) = libtoren::clock_get() else {
+        return;
+    };
+    if let Ok((Value::Theme(theme), _)) =
+        client.get(Key::Theme, Deadline::At(now.saturating_add(200_000_000)))
+    {
+        THEME.store(theme as u8, Ordering::Relaxed);
+    }
+}
 
 pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
     let fs = start.capability("tfs").map(Endpoint);
@@ -35,6 +53,7 @@ pub fn run(start: Startup<'_>, gui: Handle) -> Result<(), &'static str> {
     if start.args() == "se" {
         editor.set_swedish();
     }
+    refresh_theme(settings);
     let mut gui = OwnedHandle::from_received(gui);
     loop {
         match session(Endpoint(gui.handle()), fs, settings, frame, editor) {
@@ -354,9 +373,13 @@ fn run_command(
     editor.output("\n");
     match command.trim() {
         "" => {}
-        "help" => editor.output("help ls cat write mkdir rm settings\nPgUp/PgDn scroll\n"),
+        "help" => editor.output("help ls cat write mkdir rm settings theme\nPgUp/PgDn scroll\n"),
         _ if command.trim() == "settings" || command.trim().starts_with("settings ") => {
             run_settings(editor, settings, command);
+            editor.finish_output();
+        }
+        _ if command.trim() == "theme" || command.trim().starts_with("theme ") => {
+            run_theme(editor, settings, command);
             editor.finish_output();
         }
         _ => {
@@ -364,14 +387,60 @@ fn run_command(
             editor.finish_output();
         }
     }
+    refresh_theme(settings);
+}
+
+/// `theme list | set <name> | reset` (ADR-0028 section 7, item 5).
+fn run_theme(editor: &mut Editor, client: Option<toren_settings::Client>, command: &str) {
+    let mut words = command.split_ascii_whitespace().skip(1);
+    let value = match (words.next(), words.next(), words.next()) {
+        (Some("list"), None, None) => {
+            let current = Theme::from_raw(THEME.load(Ordering::Relaxed));
+            for theme in Theme::ALL {
+                editor.output(if theme == current { "* " } else { "  " });
+                editor.output(theme.name());
+                editor.output("\n");
+            }
+            return;
+        }
+        (Some("set"), Some(name), None) => match Key::Theme.parse(name) {
+            Some(value) => value,
+            None => {
+                editor.output("theme: unknown theme (see theme list)\n");
+                return;
+            }
+        },
+        (Some("reset"), None, None) => Key::Theme.default_value(),
+        _ => {
+            editor.output("usage: theme list | theme set <name> | theme reset\n");
+            return;
+        }
+    };
+    let Some(client) = client else {
+        editor.output("theme: settings service missing\n");
+        return;
+    };
+    let Ok(now) = libtoren::clock_get() else {
+        editor.output("theme: clock unavailable\n");
+        return;
+    };
+    match client.set(value, Deadline::At(now.saturating_add(9_000_000_000))) {
+        Ok(_) => {
+            if let Value::Theme(theme) = value {
+                THEME.store(theme as u8, Ordering::Relaxed);
+                editor.output("theme: ");
+                editor.output(theme.name());
+                editor.output("\n");
+            }
+        }
+        Err(_) => editor.output("theme: request failed\n"),
+    }
 }
 
 fn run_settings(editor: &mut Editor, client: Option<toren_settings::Client>, command: &str) {
-    use toren_settings::Key;
-
     let mut words = command.split_ascii_whitespace();
     words.next();
-    let usage = "usage: settings get <key> | settings set <key> <value>\n";
+    let usage = "usage: settings get <key> | settings set <key> <value> | settings reset <key>\n";
     let (Some(action), Some(key)) = (words.next(), words.next().and_then(Key::from_name)) else {
         editor.output(usage);
         return;
@@ -398,6 +467,9 @@ fn run_settings(editor: &mut Editor, client: Option<toren_settings::Client>, com
             }
             let _ = writeln!(Text(editor), "{value}");
         }),
+        ("reset", None, None) => client
+            .set(key.default_value(), deadline)
+            .map(|_| editor.output("settings: reset\n")),
         ("set", Some(text), None) => {
             let Some(value) = key.parse(text) else {
                 editor.output("settings: invalid value\n");
@@ -424,7 +496,7 @@ fn render(editor: &Editor, frame: &mut [u8]) {
     let cells = &raw mut CELLS;
     // SAFETY: this is staging memory owned by the single terminal thread.
     let cells = unsafe { &mut *cells };
-    let theme = toren_gui::Theme::default();
+    let theme = Theme::from_raw(THEME.load(Ordering::Relaxed)).palette();
     let [red, green, blue] = theme.background;
     for pixel in frame.as_chunks_mut::<4>().0 {
         *pixel = [blue, green, red, 0];
@@ -444,7 +516,7 @@ fn render(editor: &Editor, frame: &mut [u8]) {
                     let offset = ((row * CELL_H + y) * width + column * CELL_W + x) * 4;
                     for (dst, &bright) in frame[offset..offset + 3]
                         .iter_mut()
-                        .zip(theme.normal.iter().rev())
+                        .zip(theme.text.iter().rev())
                     {
                         let ink = u16::from(ink);
                         *dst =
@@ -457,7 +529,8 @@ fn render(editor: &Editor, frame: &mut [u8]) {
     if let Some(column) = cursor {
         let start = ((editor.rows * CELL_H - 1) * width + column * CELL_W) * 4;
         for pixel in frame[start..start + CELL_W * 4].as_chunks_mut::<4>().0 {
-            *pixel = [0xff, 0xff, 0xff, 0];
+            let [red, green, blue] = theme.text_bright;
+            *pixel = [blue, green, red, 0];
         }
     }
 }

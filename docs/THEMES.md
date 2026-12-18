@@ -2,7 +2,8 @@
 
 **Status:** guide for the design in [ADR-0028](adr/0028-settings-storage-and-themes.md) (themes) and
 [ADR-0031](adr/0031-desktop-shell-layout-glass-and-workspaces.md) (glass, window style), both proposals.
-Today only choosing a bundled theme (`theme.selected`) is implemented; custom theme files, overrides and
+Today choosing a bundled theme is implemented (`theme list | set <name> | reset` in the GUI
+terminal, live apply, kept across reboots); custom theme files, overrides and
 glass arrive with the steps in those ADRs. Commands (`theme export`, `theme check`) and key names here are
 the target; if the code and this guide
 ever disagree, the code's schema wins and this guide is a bug.
