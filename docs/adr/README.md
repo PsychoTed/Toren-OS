@@ -63,3 +63,4 @@ treats the choice of scripting language as equally sacred as the user's right of
 | [0029](0029-app-facing-rust-api.md) | App-facing Rust API: layers above the syscall ABI, stability, typed capabilities, errors, one wait set, kernel gap list | Architecture | Proposal |
 | [0030](0030-user-space-process-creation.md) | User-space process creation: spawner capability, image copied from a memory object, explicit derived grants, process handle | Architecture | Proposal |
 | [0031](0031-desktop-shell-layout-glass-and-workspaces.md) | Desktop shell: top bar with tray and clock, dock, logo start tree, window style, glass from a once-blurred wallpaper, workspaces and extend/clone | Architecture | Proposal |
+| [0032](0032-network-stack-and-browser-track.md) | Network stack in user mode (NIC driver, `net-service` with smoltcp, TLS in the program) and the browser track (Servo, one content process per site) | Architecture | Proposal |
