@@ -8,11 +8,18 @@
 //! ACPI finns även på ARM-servrar; Raspberry Pi använder i stället en
 //! enhetsträd-fil (DTB). Därför ligger den här modulen utanför `arch`.
 
-use crate::mm::{self, MapFlags};
+use crate::mm::memobj::MemObject;
+use crate::mm::tryarc::TryArc;
+use crate::mm::{self, MapFlags, PAGE_SIZE};
 use crate::sync::Mutex;
+use alloc::sync::Arc;
+use core::sync::atomic::AtomicU64;
 
 const MAX_TABLES: usize = 32;
 const MAX_OVERRIDES: usize = 16;
+/// AML tables remembered for the user-space interpreter (`acpi-server`): the DSDT plus
+/// SSDTs. Laptops ship up to ~30 SSDTs; more are dropped (and counted).
+pub const MAX_AML: usize = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Override {
@@ -49,6 +56,11 @@ pub struct Info {
     pub power: Power,
     #[cfg(target_arch = "x86_64")]
     pub mcfg: crate::arch::pci::Mcfg,
+    /// Physical address and length of each AML table, the DSDT first. The kernel never
+    /// interprets AML; `aml_tables` hands copies to `acpi-server`.
+    pub aml: [(u64, u32); MAX_AML],
+    pub aml_count: usize,
+    pub aml_dropped: usize,
 }
 
 /// A fixed register named by a Generic Address Structure: an I/O port or
@@ -111,6 +123,9 @@ impl Info {
         power: Power::NONE,
         #[cfg(target_arch = "x86_64")]
         mcfg: crate::arch::pci::Mcfg::EMPTY,
+        aml: [(0, 0); MAX_AML],
+        aml_count: 0,
+        aml_dropped: 0,
     };
 
     /// GSI och flaggor för en gammal ISA-IRQ (t.ex. 1 = tangentbord).
@@ -179,6 +194,9 @@ pub fn init() -> Info {
             info.tables[info.table_count] = sig;
             info.table_count += 1;
         }
+        if &sig == b"SSDT" {
+            info.add_aml(phys, tlen);
+        }
         if &sig == b"APIC" {
             parse_madt(t, tlen, &mut info);
         } else if matches!(&sig, b"FACP" | b"HPET" | b"MCFG") && tlen <= 4096 {
@@ -192,6 +210,9 @@ pub fn init() -> Info {
                 b"FACP" if info.pm_timer.is_none() => {
                     info.pm_timer = pm_timer(table);
                     info.power = power(table);
+                    if let Some(phys) = dsdt_phys(table) {
+                        info.add_aml_first(phys);
+                    }
                     info.power.s5 = dsdt(table).and_then(|(t, len)| {
                         // SAFETY: map_table mapped all `len` bytes of the DSDT;
                         // the slice is only read here, into two integers.
@@ -286,13 +307,15 @@ fn port(base: u64) -> Option<u16> {
 }
 
 /// Map the DSDT the FADT names (`X_DSDT` first).
-fn dsdt(fadt: &[u8]) -> Option<(*const u8, usize)> {
+/// The DSDT's physical address from the FADT: `X_DSDT` if set, else `DSDT`.
+fn dsdt_phys(fadt: &[u8]) -> Option<u64> {
     let x = fadt.get(140..148).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
     let phys = if x != 0 { x } else { u32::from_le_bytes(fadt.get(40..44)?.try_into().ok()?).into() };
-    if phys == 0 {
-        return None;
-    }
-    let (t, len) = map_table(phys)?;
+    (phys != 0).then_some(phys)
+}
+
+fn dsdt(fadt: &[u8]) -> Option<(*const u8, usize)> {
+    let (t, len) = map_table(dsdt_phys(fadt)?)?;
     (read::<[u8; 4]>(t, 0) == *b"DSDT").then_some((t, len))
 }
 
@@ -388,6 +411,103 @@ fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
 
 pub fn info() -> Info {
     *INFO.lock()
+}
+
+impl Info {
+    fn add_aml(&mut self, phys: u64, len: usize) {
+        match (self.aml.get_mut(self.aml_count), u32::try_from(len)) {
+            (Some(slot), Ok(len)) => {
+                *slot = (phys, len);
+                self.aml_count += 1;
+            }
+            _ => self.aml_dropped += 1,
+        }
+    }
+
+    /// Put the DSDT first: it defines the namespace the SSDTs extend (ACPI 6.5, 5.2.11.2).
+    fn add_aml_first(&mut self, phys: u64) {
+        if self.aml[..self.aml_count].iter().any(|&(p, _)| p == phys) {
+            return;
+        }
+        let Some((t, len)) = map_table(phys) else { return };
+        if read::<[u8; 4]>(t, 0) != *b"DSDT" {
+            return;
+        }
+        if self.aml_count == MAX_AML {
+            self.aml_dropped += 1;
+            self.aml_count -= 1;
+        }
+        self.aml.copy_within(0..self.aml_count, 1);
+        self.aml_count += 1;
+        self.aml[0] = (phys, len as u32);
+    }
+}
+
+/// Copies of the AML tables (DSDT first, then SSDTs in firmware order, back to back),
+/// taken before ACPI memory is reclaimed, and their total length. Held until
+/// `take_aml_snapshot` hands them to `acpi-server`.
+static AML_SNAPSHOT: Mutex<Option<(TryArc<MemObject>, usize)>> = Mutex::new(None);
+
+/// Largest AML snapshot: real machines need well under 1 MiB (the largest dump in the
+/// linuxhw/ACPI corpus is ~600 KiB of AML).
+pub const AML_SNAPSHOT_MAX: usize = 4 << 20;
+
+/// Copy every checksum-valid AML table into one memory object. Call after `init` and
+/// before `mm::reclaim_acpi`: tables in ACPI-reclaimable memory are gone after that.
+pub fn snapshot_aml() {
+    let info = info();
+    let mut tables: [(*const u8, usize); MAX_AML] = [(core::ptr::null(), 0); MAX_AML];
+    let mut count = 0;
+    let mut total = 0usize;
+    for &(phys, len) in &info.aml[..info.aml_count] {
+        let Some((t, mapped)) = map_table(phys) else { continue };
+        // SAFETY: map_table mapped all `mapped` bytes read-only; ACPI memory is not
+        // reclaimed before this function returns.
+        let table = unsafe { core::slice::from_raw_parts(t, mapped) };
+        if mapped != len as usize || table.iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+            continue;
+        }
+        let Some(sum) = total.checked_add(mapped).filter(|&n| n <= AML_SNAPSHOT_MAX) else { break };
+        total = sum;
+        tables[count] = (t, mapped);
+        count += 1;
+    }
+    if total == 0 {
+        return;
+    }
+    let pages = total.div_ceil(PAGE_SIZE as usize) as u64;
+    let charge = Arc::new(AtomicU64::new(0));
+    let Ok(object) = MemObject::create(pages, &charge, 0, pages) else { return };
+    let mut offset = 0usize;
+    for &(t, len) in &tables[..count] {
+        // SAFETY: as above; the tables are read once, into the object's zeroed frames.
+        let table = unsafe { core::slice::from_raw_parts(t, len) };
+        let mut rest = table;
+        while !rest.is_empty() {
+            let page = (offset / PAGE_SIZE as usize) as u64;
+            let within = offset % PAGE_SIZE as usize;
+            let n = (PAGE_SIZE as usize - within).min(rest.len());
+            // SAFETY: `page` < `pages` because `offset + n` <= `total`; the frame is the
+            // object's own, with no mapping or capability yet.
+            unsafe {
+                core::ptr::copy_nonoverlapping(rest.as_ptr(), mm::phys_to_virt(object.frame(page)).add(within), n);
+            }
+            rest = &rest[n..];
+            offset += n;
+        }
+    }
+    *AML_SNAPSHOT.lock() = Some((object, total));
+}
+
+/// Hand the snapshot over (once): the object and the length of the tables in it.
+pub fn take_aml_snapshot() -> Option<(TryArc<MemObject>, usize)> {
+    AML_SNAPSHOT.lock().take()
+}
+
+/// Put a snapshot back (the self-test, which must leave the boot state as it found it).
+#[cfg(feature = "selftest")]
+pub fn restore_aml_snapshot(object: TryArc<MemObject>, len: usize) {
+    *AML_SNAPSHOT.lock() = Some((object, len));
 }
 
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]

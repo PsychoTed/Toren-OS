@@ -22,7 +22,11 @@ members = [
     "demos",
     "foreign-fs",
     "fsread",
+    "acpi-server",
 ]
+# Vendored third-party crates are path dependencies, not members: they keep their
+# upstream formatting and are not linted (THIRD_PARTY_NOTICES.md lists their patches).
+exclude = ["third_party"]
 resolver = "3"
 
 [profile.release]

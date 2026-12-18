@@ -149,6 +149,8 @@ extern "C" fn kmain2() -> ! {
     mark("ACPI memory reclaim begin");
     // SAFETY: ACPI discovery and late platform setup are complete. All
     // retained ACPI data is owned by the kernel, as is the copied Limine map.
+    // The AML tables go to acpi-server later; copy them while they still exist.
+    acpi::snapshot_aml();
     let acpi_reclaimed = unsafe { mm::reclaim_acpi() };
     #[cfg(feature = "selftest")]
     test::record_acpi_reclaim(acpi, acpi_reclaimed);
@@ -189,6 +191,8 @@ extern "C" fn kmain2() -> ! {
         }
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
+    // Firmware AML runs only in its own process; it reports and exits (ADR-0035).
+    programs::start_acpi_server();
     if gui_desktop {
         start_session("gui-control-server", &[], true);
     } else if gui_demo {

@@ -17,6 +17,7 @@ third-party components are used:
 |[hadris-fat](https://crates.io/crates/hadris-fat)|2.5.0|MIT|Reading FAT12/16/32 in `user/foreign-fs` (with `hadris-common`, `hadris-fixed`, `hadris-io`, `hadris-macros`, `hadris-path` (MIT), `embedded-io`, `bytemuck`, `chrono`, `heapless`, `spin` (MIT), `zerocopy`)|
 |[Noto Sans](https://github.com/notofonts/latin-greek-cyrillic) Regular (Google, Noto project)|TTF in `assets/fonts/`|SIL Open Font License 1.1 (`assets/fonts/OFL.txt`)|Default app font, embedded in apps built with the `toren-gui` feature `bundled-font`|
 |[Cosmic Text](https://crates.io/crates/cosmic-text) with [Swash](https://crates.io/crates/swash), `fontdb`, `rustybuzz`, `ttf-parser`, `unicode-*` and their helpers|0.19.0, 0.2.9|MIT OR Apache-2.0 (helpers listed in `gui/Cargo.lock`; `self_cell` used under Apache-2.0; `unicode-ident` adds Unicode-3.0)|Text shaping and glyph rendering in the app toolkit (`toren-gui` feature `app`)|
+|[acpi](https://crates.io/crates/acpi) (rust-osdev)|7.0.0-pre2, vendored and patched (see below)|MIT OR Apache-2.0|AML interpreter in `user/acpi-server`|
 |[BIP-39 English word list](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) (Palatinus, Rusnak, Voisine, Bowe)|SHA-256 `2f5eed53…24dbda`|MIT|Recovery key words and passphrase suggestions, `tfs/src/bip39-english.txt`|
 
 The standalone Linux GUI demo links to system SDL2 (Zlib). It uses
@@ -31,6 +32,34 @@ xorriso (GPL-3.0), the Rust toolchain (MIT OR Apache-2.0), proptest (MIT OR Apac
 The list is updated when dependencies change (`cargo tree` and `Cargo.lock` are the source of truth). Full
 license texts for Limine and Noto Sans Mono must accompany the ISO file (open item for v0.3).
 
+
+## acpi (AML interpreter in `acpi-server`)
+
+Version 7.0.0-pre2, MIT OR Apache-2.0 (Isaac Woods and the rust-osdev contributors). Published
+source: https://crates.io/crates/acpi/7.0.0-pre2, repository https://github.com/rust-osdev/acpi.
+Upstream commit: `fe99341441dd8f914e93be5ebf583cbc0d5d9759`.
+SHA-256 of the published archive: `5ea29996baf40c2ea61ac0aa2494a57366872be3316ad5bfc57fe174b320939e`.
+The licenses are in `user/third_party/acpi/LICENCE-MIT` and `LICENCE-APACHE`. Its dependencies
+(`bit_field`, `bitflags`, `byteorder`, `lock_api`, `log`, `pci_types`, `smallvec`, `spinning_top`,
+`static_assertions` and theirs) are MIT and/or Apache-2.0, pinned in `user/Cargo.lock`.
+
+Why vendored: every published version with the AML interpreter needs a nightly compiler, and
+6.1.1 (the latest stable release) panics on I2C serial-bus resource descriptors (ADR-0035).
+
+### Local patches against upstream 7.0.0-pre2
+
+Paths are relative to `user/third_party/acpi/`. Recheck every patch and rerun
+`tools/acpi-corpus.sh` when updating. Upstreaming the first three would remove them.
+
+| Files | Local change | Why |
+| --- | --- | --- |
+| `Cargo.toml`, `rust-toolchain.toml` (removed), `tests/` (removed), `Cargo.toml.orig`/`.cargo_vcs_info.json` (removed) | No workspace, dev-dependencies or tests; `public = true` removed from dependencies; SPDX `MIT OR Apache-2.0` for the old `MIT/Apache-2.0` | Build as a plain path dependency on stable Cargo |
+| `src/lib.rs`, `src/platform/` (removed) | Drop `#![feature(allocator_ext)]` and the `platform` module | `platform` is the only user of the nightly allocator API; Toren parses the static tables in the kernel |
+| `src/aml/mod.rs` | Remove `Interpreter::new_from_platform` and the imports only it used | Depends on `platform`; `acpi-server` loads tables itself |
+| `src/lib.rs`, `src/aml/mod.rs` | New provided method `Handler::check_native_access`, called before every SystemMemory, SystemIO and PCI configuration field read or write | Upstream's native accesses cannot fail; the host must be able to refuse or count them |
+| `src/aml/mod.rs` | `registers` is `Option<Arc<FixedRegisters>>`; the global-lock release only signals when present | `FixedRegisters::new` maps FADT registers, which `acpi-server` has no access to |
+| `src/aml/mod.rs` | Skip `ConnectField` entries in field lists instead of `todo!()` | Upstream panicked on 16 of 397 laptop dumps (GPIO and serial-bus fields) |
+| `rustfmt.toml` | Replaced by `disable_all_formatting = true` | Keep upstream formatting under `cargo fmt --all` |
 
 ## x86_vcpu (optional prototype dependency)
 

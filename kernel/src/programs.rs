@@ -368,6 +368,51 @@ fn launch_display(
     r
 }
 
+/// Start `acpi-server` with the AML snapshot (`acpi::snapshot_aml`) granted read-only as
+/// `acpi-tables`; the argument is the tables' length. Gives the snapshot away: a second
+/// call finds nothing. Returns the process for a caller that waits (the self-test).
+pub fn start_acpi_server() -> Option<Arc<Process>> {
+    let Target::Module(module) = find_any("acpi-server")?;
+    let (tables, len) = crate::acpi::take_aml_snapshot()?;
+    start_acpi_server_with(module, tables, len)
+}
+
+fn start_acpi_server_with(
+    module: &'static Module, tables: crate::mm::tryarc::TryArc<crate::mm::memobj::MemObject>, len: usize,
+) -> Option<Arc<Process>> {
+    use crate::cap::rights;
+    let grant = Grant {
+        name: "acpi-tables", object: Object::Memory(tables),
+        rights: rights::READ | rights::MAP, under: None, flags: 0,
+    };
+    match start_module(module, &alloc::format!("{len}"), &[grant]) {
+        Ok(process) => Some(process),
+        Err(e) => {
+            crate::println!("acpi-server: not started ({e:?})");
+            None
+        }
+    }
+}
+
+/// `acpi-server` gets QEMU's DSDT, loads it without a failed table and exits 0, and the
+/// snapshot is handed out only once.
+/// The snapshot is put back afterwards, so the leak check sees the boot state.
+#[cfg(feature = "selftest")]
+pub fn test_acpi_server() -> bool {
+    let (Some(Target::Module(module)), Some((tables, len))) = (find_any("acpi-server"), crate::acpi::take_aml_snapshot()) else {
+        crate::test::line(format_args!("acpi_server no module or no AML snapshot"));
+        return false;
+    };
+    let once = crate::acpi::take_aml_snapshot().is_none();
+    let status = start_acpi_server_with(module, tables.clone(), len).and_then(|p| p.wait(20_000));
+    crate::acpi::restore_aml_snapshot(tables, len);
+    if status != Some(process::ExitStatus::Exited(0)) || !once {
+        crate::test::line(format_args!("acpi_server status={status:?} snapshot_taken_once={once}"));
+        return false;
+    }
+    true
+}
+
 /// Boot wallpaper helper. Only the decoder receives the compressed files
 /// and writable output. A compositor can receive that object only after
 /// the decoder has exited and every writer is gone.
