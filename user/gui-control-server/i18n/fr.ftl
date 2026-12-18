@@ -24,7 +24,11 @@ menu-settings-localisation-hint = Langue et disposition du clavier
 menu-settings-appearance = Apparence
 menu-settings-appearance-hint = Thème et couleurs
 
-menu-power-off = Éteindre
-menu-power-restart = Redémarrer
+menu-power-off = Éteindre (P)
+menu-power-restart = Redémarrer (R)
+menu-power-off-question = Éteindre ?
+menu-power-restart-question = Redémarrer ?
+menu-power-cancel = Annuler
+menu-power-confirm = Confirmer
 
 menu-not-installed = Pas encore installé

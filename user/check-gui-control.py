@@ -502,7 +502,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         inject_key(monitor, "meta_l")
         # The menu opens below the docked start button, after a 4 px gap.
         pixels_are([(apps, 37, focused_title), (apps, 33, background),
-                    (apps, 9, focused_title), (225, top, background)])
+                    (apps, 9, focused_title), (320, top, background)])
         inject_key(monitor, "ret")
 
     initial_title = focused_title if launch else inactive_title
@@ -566,15 +566,17 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     pixels_are([(65, moved, background), (dock, -31, panel)])
     if launch:
         # A second launch from the start menu reuses the closed client's
-        # slot: Terminal is the third row under Power off and Restart.
+        # slot: Terminal is the fourth row of the Programs group, in the
+        # right pane of the tree (ADR-0031 section 2).
         move(apps + 8 - close_x, 16 - dragged)
         click()
         pixels_are([(apps, 37, focused_title)])
-        move(0, (36 + 2 * 24 + 12) - 16)
+        terminal_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + 3 * 24 + 12)
+        move(terminal_entry[0] - (apps + 8), terminal_entry[1] - 16)
         click()
         pixels_are([(17, top, inactive_title)])
         # A dock click focuses the unfocused terminal, a second one minimizes it.
-        move(dock_point[0] - (apps + 8), dock_point[1] - (36 + 2 * 24 + 12))
+        move(dock_point[0] - terminal_entry[0], dock_point[1] - terminal_entry[1])
         click()
         pixels_are([(17, top, focused_title), (dock, -31, focused_title)])
         click()
@@ -782,6 +784,8 @@ def check_clock_layout(monitor, move_clock):
 
 
 APPS_BUTTON = bytes.fromhex("304258")
+# The start menu tree: width of the groups pane (launcher::GROUPS_WIDTH).
+MENU_GROUPS_WIDTH = 112
 DESKTOP_PANEL = bytes.fromhex("1c2430")
 DESKTOP_BACKGROUND = bytes.fromhex("10141c")
 
