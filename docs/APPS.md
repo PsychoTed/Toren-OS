@@ -56,7 +56,7 @@ Settings rather than its own window.
 | 15 | **App library** (Linux apps without typing commands) | App + service | Linux personality (ADR-0017), see [below](#app-library-for-linux-programs) | after 0.9 |
 | 16 | **Network traffic analyzer** | App | `net-service` (ADR-0032), a flow-observation capability | after 0.9 |
 | 17 | **Browser** | App | [ADR-0032](adr/0032-network-stack-and-browser-track.md) | after 0.9 + std |
-| 18 | **Social and voice** | App or library app | see [below](#social-and-voice) | after the browser or the app library |
+| 18 | **Social and voice:** an open alternative (Fluxer first candidate) + a Discord web window | App / library app | see [below](#social-and-voice) | after the browser or the app library |
 | 19 | **Emulators** | Library apps | app library, gamepad input, audio, JIT memory ([MEMORY.md](MEMORY.md)) | after 0.11 |
 | 20 | **Creative and media apps** (Craft, video) | Library apps / ports | std target, GPU strategy | 1.x |
 
@@ -232,16 +232,38 @@ Facts checked 2026-12-18:
   services", reverse engineering, and modifying or making derivative works of its software
   ([terms](https://discord.com/tos)). The public API is for bots, not for user clients.
 
-So a "Discord wrapper" that is its own client, or that injects into Discord's client, risks
-the user's account and is **not built**. Realistic paths, in order:
+Toren never modifies, injects into or reimplements Discord's software. There is no official
+API for a user client to embed (the public API is for bots), so the "wrapper" is a **Discord
+window that loads Discord's own web app, unmodified**: a site-specific browser window with its
+own box, network grant only for Discord's hosts, and microphone and camera only on a user grant.
+Their code runs as Discord ships it; our system only decides what it may touch.
 
-1. **The official Linux client from the app library** through the Linux personality. The
+Paths, in order:
+
+1. **Discord web window** as above. Needs browser stage 2 (or a Chromium-based browser) for
+   Discord's JavaScript, and WebRTC for voice.
+2. **The official Linux client from the app library** through the Linux personality. The
    current client is Electron; Phoenix on Linux draws with GPUI, which needs Vulkan, so it waits
    for the GPU strategy or runs slowly on lavapipe.
-2. **The Discord web app in our browser**, unmodified. Needs browser stage 2 or a Chromium-based
-   browser; voice needs WebRTC.
-3. A shortcut in the desktop that opens either of the above, so the user can "switch" to
-   Discord with one click. That is all the wrapper can honestly be.
+
+### Our own open alternative beside Discord (John, 2026-12-18)
+
+John wants an open-source Discord alternative shipped beside the Discord window, because more
+people want a private alternative and an open client lets the system add its protections
+(per-app box, network grant per server, microphone and screen sharing only on a visible grant).
+
+* **Fluxer** is the first candidate (closest to Discord: servers, text, voice, self-hostable,
+  most active of the three). Its client and server are AGPL-3.0, so its client runs as a
+  separate program (web client in the browser first, Linux client from the library), never
+  copied into our tree. A native Toren client written by us against Fluxer's API would be our
+  own MIT/Apache code; whether its API is documented and stable enough is checked when the work
+  starts.
+* **Matrix** stays the alternative to compare against: federated and end-to-end encrypted by
+  default, with a permissive Rust SDK, so a native client is the least license and maintenance
+  work.
+
+Decided when the work starts, after the browser exists: which one ships by default, and whether
+the first version is a web window or a native client.
 
 ## Creative and media apps
 
