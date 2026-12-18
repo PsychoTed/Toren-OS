@@ -122,6 +122,29 @@ fn start_block_driver(
     driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
     foreign: &Option<(TryArc<Endpoint>, Table, u32)>,
 ) -> Result<Arc<Process>, StartError> {
+    // The previous controller's driver may have just exited: its retirement
+    // (a worker resetting that controller) holds the kernel's PCI register
+    // window for each access, and preparing this controller then reports
+    // Busy. Retry for a short while, as libtoren's PCI calls do.
+    let deadline = crate::sched::deadline_after_ms(PCI_BUSY_RETRY_MS);
+    loop {
+        match start_block_driver_once(driver, address, endpoint, foreign) {
+            Err(StartError::Pci(crate::arch::pci::ClaimError::Busy)) if crate::time::ticks() < deadline => {
+                crate::sched::sleep_ms(1)
+            }
+            result => return result,
+        }
+    }
+}
+
+/// How long a block driver start retries while the PCI window is busy.
+const PCI_BUSY_RETRY_MS: u64 = 2_000;
+
+#[cfg(target_arch = "x86_64")]
+fn start_block_driver_once(
+    driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
+    foreign: &Option<(TryArc<Endpoint>, Table, u32)>,
+) -> Result<Arc<Process>, StartError> {
     let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     match foreign {
         Some((ro, _, _)) => {
