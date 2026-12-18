@@ -1,0 +1,291 @@
+# Apps: what we build toward
+
+- **Status:** Plan (not a decision). Items move into ADRs or the roadmap when their work starts.
+- **Date:** 2026-12-18
+- **Related:** [ROADMAP.md](ROADMAP.md), [COMPATIBILITY.md](COMPATIBILITY.md), [API.md](API.md),
+  [ADR-0017](adr/0017-personalities-and-abi-preparations.md) (Linux personality),
+  [ADR-0027](adr/0027-app-sandboxing-policy.md) (app boxes),
+  [ADR-0029](adr/0029-app-facing-rust-api.md) (app API),
+  [ADR-0031](adr/0031-desktop-shell-layout-glass-and-workspaces.md) (desktop),
+  [ADR-0032](adr/0032-network-stack-and-browser-track.md) (network and browser)
+
+This document lists the programs Toren OS should ship or offer, in priority order, and what
+each one needs from the system first. It exists so that kernel and service work is aimed at
+real programs, and so that nobody builds an app before the capability it needs exists.
+
+Facts about outside projects were checked on 2026-12-18 and must be checked again when the
+work starts.
+
+## Rules for every app
+
+1. **Every app runs in its own box** ([ADR-0027](adr/0027-app-sandboxing-policy.md)): a
+   manifest, only the capabilities it was granted, files through the powerbox, network only
+   with a network capability. System apps are no exception: Settings and the Disk manager get
+   more capabilities, not ambient authority.
+2. **Apps use the app API** ([ADR-0029](adr/0029-app-facing-rust-api.md)), never raw syscalls.
+3. **All text through i18n** ([ADR-0006](adr/0006-i18n-and-events.md)): English default,
+   Swedish locale. **All colours from the theme** ([THEMES.md](THEMES.md)).
+4. **License:** our own apps are MIT/Apache-2.0 like the rest of the tree. No GPL code in our
+   tree; GPL and AGPL programs are fine as separate programs (the app library, emulators).
+   MPL-2.0 only as unmodified dependencies ([ADR-0008](adr/0008-license.md)).
+5. **Games are our own originals:** our own rules text, art, sounds and names. Classic
+   game mechanics (Klondike, tile matching, mine finding) are free to use; another product's
+   look, art or name is not.
+
+## Priority list
+
+"App" is a separate program. "Desktop" means a part of the desktop shell (ADR-0031) or of
+Settings rather than its own window.
+
+| # | App | Kind | Needs first | Earliest |
+|-|-|-|-|-|
+| 1 | **Settings** (time and date, language and keyboard, theme and colours, system info, app permissions) | App | settings-server (ADR-0028, exists), `system-info` capability for apps, a way to set the clock, revocation UI (ADR-0027 item 5) | 0.5–0.7 |
+| 2 | **Files** (file manager) | App | `toren-fs` client crate, powerbox (ADR-0027 item 2), snapshots view from TFS | 0.7 |
+| 3 | **Text editor** (tabs, "Notepad") | App | toolkit text widget (cosmic-text is already used), powerbox, clipboard capability (ADR-0020) | 0.7 |
+| 4 | **Usage** (live CPU, memory, per-program use) | Desktop + app | `system-info` capability granted to it (today only the shell gets one), sampling of rates; disk, network and GPU counters later | 0.5–0.7 |
+| 5 | **Lock screen** | Desktop, trusted | session lock in the compositor, SAK (ADR-0025), TFS lock classes | 0.6–0.7 |
+| 6 | **Calculator** | App | toolkit only | 0.7 |
+| 7 | **Device manager** | App | driver ABI (ADR-0026), `sys_info` PCI records (exist), USB device list, driver restart through the supervisor | 0.7 |
+| 8 | **Disk manager** | App | partition layer outside the driver (DOS-180), foreign filesystems ([FOREIGN_FS.md](FOREIGN_FS.md)), TFS pools, volumes, quota | 0.6–0.7 |
+| 9 | **Snapshots and backup** | App or part of Files | TFS snapshots (exist in the library), retention settings, a backup target (external disk first) | 0.7 |
+| 10 | **Updater** | System service + view | signed updates, A/B (0.8, [BOOT.md](BOOT.md)) | 0.8 |
+| 11 | **Image viewer** | App | image-decoder (exists for wallpaper), powerbox | 0.7 |
+| 12 | **Screenshot** | Desktop | a screen-capture capability that is user-granted and visible (ADR-0019, ADR-0020) | 0.7 |
+| 13 | **Archives** (zip, tar) | App or part of Files | permissive crates, powerbox | 0.7 |
+| 14 | **Games:** solitaire, tile-matching (mahjong solitaire), mine finder | Apps | toolkit only | 0.7 |
+| 15 | **App library** (Linux apps without typing commands) | App + service | Linux personality (ADR-0017), see [below](#app-library-for-linux-programs) | after 0.9 |
+| 16 | **Network traffic analyzer** | App | `net-service` (ADR-0032), a flow-observation capability | after 0.9 |
+| 17 | **Browser** | App | [ADR-0032](adr/0032-network-stack-and-browser-track.md) | after 0.9 + std |
+| 18 | **Social and voice** | App or library app | see [below](#social-and-voice) | after the browser or the app library |
+| 19 | **Emulators** | Library apps | app library, gamepad input, audio, JIT memory ([MEMORY.md](MEMORY.md)) | after 0.11 |
+| 20 | **Creative and media apps** (Craft, video) | Library apps / ports | std target, GPU strategy | 1.x |
+
+Why games are this high: a card game needs nothing but a surface, input and the theme. That
+makes the three games good first test programs for the 0.7 toolkit API, before any app needs
+a capability we do not have yet.
+
+## Per app
+
+### Settings
+
+Sections: **Time and date** (time zone, 24 h clock, set the clock), **Language and keyboard**
+(exists as settings keys), **Appearance** (themes and glass, [THEMES.md](THEMES.md)),
+**System info** (what `hwinfo` and `security` show today, including the security tier),
+**App permissions** (every grant per app, revocable, ADR-0027 item 5), **Storage** (links to
+the Disk manager).
+
+Gaps: the kernel has a read-only wall clock (syscall 34) and the RTC date in `sys_info` kind
+12, but nothing that sets the clock or keeps a time zone. Time zones need the IANA tz database
+(public domain); NTP needs network (0.9). The `system-info` capability is created only for the
+shell and is not transferable (ABI.md syscall 42), so Settings and Usage need a grant path.
+
+### Files
+
+The everyday app after the terminal. Shows the user's own TFS volumes, the snapshots of a
+folder ("previous versions") and foreign disks through the read-only `fsread` service.
+It is the powerbox's natural home: when another app asks for a file, the picker is a trusted
+surface of the system, not Files itself (ADR-0027).
+
+### Text editor
+
+Tabs are the key requirement (John). Notepad++ is the model for features only: it is GPL-3.0
+C++ for Windows, so no code is taken. Features in order: tabs, restore open tabs after a
+restart, search and replace, line numbers, encodings (UTF-8 default), syntax highlighting
+later (tree-sitter is MIT). Files only through the powerbox, so an editor bug cannot read
+other files.
+
+### Usage
+
+The data mostly exists: `sys_info` already reports per-thread CPU time, per-process memory,
+per-CPU interrupt counts and free memory (ABI.md "System information"). The app samples and
+turns totals into percentages. Missing: disk I/O and network counters, GPU (no GPU driver), and
+a grant of `system-info` to this program. A per-process list is sensitive (ADR-0027 item 6), so
+it stays a system app.
+
+### Device manager
+
+Lists each device, its driver and its state: running, failed, quarantined, no driver. PCI
+driver states already exist in `sys_info` kind 9. Needed: USB devices from the xHCI driver,
+a "restart driver" action through the driver supervisor, and the security tier per device
+(IOMMU or not, ADR-0026). Driver installation does not exist: drivers ship with the system.
+
+### Disk manager
+
+Shows disks, partitions, foreign filesystems and TFS pools. Read-only first, like
+[FOREIGN_FS.md](FOREIGN_FS.md). Writing (format, resize, create a TFS pool) needs the partition
+layer outside the driver (DOS-180, #317) and keeps the installer's rule: real hardware is never
+changed without an explicit confirmation on a trusted surface. Disk health (SMART, NVMe health
+log) later.
+
+### Network traffic analyzer
+
+Two levels. **Level 1** (the useful one): which program talks to which host, how much, and
+whether it is allowed, with a button that revokes the grant. This uses the per-destination
+network capabilities of ADR-0027 item 4 and shows "who phones home" without packet capture.
+**Level 2**: packet capture for experts. Capture sees other programs' traffic (TLS hides the
+content, not the metadata), so it needs its own capability, user-granted and visible like
+screen capture. Wireshark (GPL-2.0) could later run as a separate program through the Linux
+personality if `net-service` offers a pcap-style feed.
+
+### Lock screen, screenshot, updater
+
+The lock screen and screenshot are trusted parts of the desktop, not apps: a normal app must
+never draw a fake lock screen (ADR-0025) or read pixels (ADR-0020). The updater is a system
+service with a view; it is 0.8 work.
+
+### tfs-recovery
+
+Not a Toren app: the standalone tool for Linux, Windows and macOS already in the
+[roadmap](ROADMAP.md) (release requirement for 0.6). Listed here so it is not forgotten when
+apps are counted.
+
+## App library for Linux programs
+
+Goal (John): the user installs Linux programs with a click, never by typing commands.
+
+| Source | What it is | Fit with Toren |
+|-|-|-|
+| **Flathub** (Flatpak) | 3,842 apps, 504 million downloads in 2026; x86_64 98% of downloads, aarch64 2% ([year in review](https://flathub.org/en/year-in-review/2026)). Apps carry a list of permissions; developer-verified apps are marked | **Best fit.** Already sandboxed by design: permissions map onto our manifest (ADR-0027 item 1), file access goes through portals that map onto our powerbox. Apps run on shared runtimes with a stable ABI, so we target a few runtimes, not every distribution |
+| Snap (Snapcraft) | Canonical's format and store | Needs snapd and AppArmor; one company's store. No |
+| AppImage | One file per app, no central repository, no sandbox | No update channel or permission model. No |
+| Distribution repositories (Debian, Arch) | Very well maintained, huge | Every package assumes the whole distribution's file layout and init; no sandbox. Fallback inside the Linux VM only |
+| Nix | Reproducible, huge | Same as above, plus a large store; no permission model |
+
+**Recommendation:** an own app-library program that uses Flathub as its catalogue and download
+source, installs each app into a Toren box and runs it through the Linux personality. We do not
+run the `flatpak` program itself: Flatpak relies on bubblewrap and Linux namespaces for its
+sandbox, and on Toren the box is the sandbox. Flatpak and OSTree are LGPL-2.1, so the client is
+written from the format documentation, not copied. Flathub's terms for third-party clients and
+mirrors are checked before release.
+
+What this needs, in order:
+
+1. The Linux personality (ADR-0017) far enough for desktop programs: threads, futex, `mmap`,
+   files, sockets, time.
+2. Runtime layout: the runtime mounted as `/usr`, the app as `/app`, a private home per app
+   (ADR-0027 item 3).
+3. A Wayland bridge to our compositor, because Flatpak apps draw through Wayland or X11.
+4. D-Bus and the desktop portals (file chooser, open URI, screenshot, notifications) backed by
+   our powerbox and trusted surfaces.
+5. Graphics: Mesa's software renderers (llvmpipe for OpenGL, lavapipe for Vulkan, MIT) until
+   the GPU strategy is decided. Many apps will be slow but run.
+6. Audio through the audio service (ADR-0018) behind a PipeWire/PulseAudio-compatible socket.
+
+**Default permissions are narrower than Flathub's.** A Flathub app that asks for the whole home
+folder gets only its own private folder and the powerbox until the user grants more (ADR-0027
+item 8). Some apps will break; the fix is a narrower grant, never a wider default.
+
+**Licenses in the library:** Flathub also hosts proprietary apps (Discord, Spotify and Google
+Chrome are among its most downloaded). The library shows each app's license and offers a
+"free software only" filter.
+
+## Browser
+
+Decided in [ADR-0032](adr/0032-network-stack-and-browser-track.md): stage 1 pure Rust (Blitz,
+`vello_cpu`, Boa), stage 2 Servo, one content process per site, blocking in two layers
+(Brave's `adblock-rust` in the browser).
+
+Later alternatives, not replacing that track:
+
+* **A Chromium-based browser through the Linux personality**, installed from the app library.
+  It needs the GPU (or software rendering) and Chromium's own sandbox, which uses Linux
+  namespaces and seccomp; the personality must offer those or the browser runs as one box
+  without its inner sandbox. For sites that only work in Chromium.
+* **The same browser in a Linux driver VM** (ADR-0022) when the personality is not far enough.
+  Heavier, but works earlier.
+* **Ladybird** to watch: an independent engine, BSD-2-Clause, C++ with parts moving to Rust
+  since February 2026 ([Ladybird blog](https://ladybird.org/posts/adopting-rust/)). Permissive,
+  but needs mlibc and a C++ toolchain like Servo.
+
+Porting Chromium itself stays rejected (ADR-0032 "Not chosen").
+
+## Social and voice
+
+The linked projects (checked 2026-12-18):
+
+| Project | What | License | Language | Client on Toren |
+|-|-|-|-|-|
+| [Stoat](https://github.com/stoatchat/stoatchat) (formerly Revolt) | Server backend; web and desktop clients are separate repos | AGPL-3.0 | Rust (server), TypeScript (web) | web client in the browser |
+| [Fluxer](https://github.com/fluxerapp/fluxer) | Client + server, voice, self-hostable | AGPL-3.0 (art CC BY-SA 4.0) | Rust + TypeScript | web client or Linux client |
+| [Haven](https://github.com/ancsemi/Haven) | Self-hosted server + browser/Electron client, P2P voice, E2E DMs | AGPL-3.0 | JavaScript (Node.js) | web client |
+| Matrix (Element) | Federated, end-to-end encrypted protocol | clients AGPL/GPL; `matrix-rust-sdk` Apache-2.0 | Rust SDK | **a native client is possible** |
+| Mumble | Low-latency voice | BSD-3-Clause | C++ | Linux client from the library |
+
+All of the Discord-style projects are servers with web or Electron clients. On Toren they run
+as web apps in the browser (needs stage 2 for heavy JavaScript and WebRTC for voice) or as
+Linux clients from the app library. AGPL is fine for a separate program.
+
+**Native candidate:** a Toren Matrix client on `matrix-rust-sdk` (Apache-2.0, Rust). It is the
+only option here where our own native app can talk to a large open network with end-to-end
+encryption, and the license allows it.
+
+### Discord
+
+Facts checked 2026-12-18:
+
+* Discord's rebuilt client "Phoenix" is Rust with GPUI (the Zed editor's UI framework) on the
+  desktop. Early access for Nitro subscribers started on 2026-12-10 on Windows, macOS, Linux,
+  iOS and Android; no date for everyone
+  ([TechPowerUp](https://www.techpowerup.com/355742/discords-rebuilt-rust-client-enters-nitro-early-access-on-desktop-and-mobile)).
+  It is closed source and gives no API to embed it.
+* Discord's terms (effective 2026-12-15) forbid "unauthorized software designed to modify the
+  services", reverse engineering, and modifying or making derivative works of its software
+  ([terms](https://discord.com/tos)). The public API is for bots, not for user clients.
+
+So a "Discord wrapper" that is its own client, or that injects into Discord's client, risks
+the user's account and is **not built**. Realistic paths, in order:
+
+1. **The official Linux client from the app library** through the Linux personality. The
+   current client is Electron; Phoenix on Linux draws with GPUI, which needs Vulkan, so it waits
+   for the GPU strategy or runs slowly on lavapipe.
+2. **The Discord web app in our browser**, unmodified. Needs browser stage 2 or a Chromium-based
+   browser; voice needs WebRTC.
+3. A shortcut in the desktop that opens either of the above, so the user can "switch" to
+   Discord with one click. That is all the wrapper can honestly be.
+
+## Creative and media apps
+
+**Craft** ([storytold](https://github.com/storytold/)): the Craft apps (photocraft, filmcraft,
+vectorcraft and others) are Rust, MIT/Apache-2.0, with an egui UI on a wgpu GPU compositor;
+photocraft also has a CPU compositor as reference. Supported platforms include Linux and
+FreeBSD.
+
+On "run them through an API to avoid maintenance": **do not fork them.** The low-maintenance
+path is to build upstream unmodified for the Toren `std` target (ADR-0029) with Toren backends
+for windowing and input, and send any needed changes upstream. Until then their Linux builds can
+run through the app library. The blocker is the GPU: wgpu needs Vulkan or similar, so this waits
+for the GPU strategy unless their CPU path becomes a runtime option.
+
+**[RustTube](https://github.com/amitskr/RustTube)** (MIT, Rust): a YouTube client using GPUI and
+libmpv, talking to YouTube's internal Innertube API with yt-dlp as fallback. It is a fork with
+very few users, needs a GPU (GPUI), and depends on an unofficial YouTube API that breaks when
+YouTube changes. Not something to bundle; at most an app-library item. A video player (with
+libmpv as a separate library program, or a Rust decoder) is the more useful native app.
+
+## Emulators
+
+Already planned in [COMPATIBILITY.md](COMPATIBILITY.md): open-source emulators in boxes,
+associated with file types, given only the ROM file, display, audio and controller. Additions:
+
+* Most well-known emulators are GPL (RetroArch GPL-3.0, Dolphin GPL-2.0+), some MPL-2.0 (mGBA):
+  fine as separate programs, never in our tree. The app library is the first delivery path.
+* Toren ships **no ROMs and no firmware/BIOS files**; the user supplies their own.
+* Needs: USB gamepads (HID), audio with low latency (ADR-0018), and JIT memory under W^X
+  (double mapping, [MEMORY.md](MEMORY.md)) for the fast ones.
+
+## Added to John's list
+
+Programs not on the original list that a usable system needs: **Files**, **image viewer**,
+**archives**, **screenshot**, **lock screen**, **updater**, **snapshots and backup**,
+**tfs-recovery** (exists as a plan), **app permissions** (in Settings), and later a
+**video and music player**, **PDF viewer**, **notifications** (desktop service), **printing**
+(late; IPP over the network avoids printer drivers), **password and key manager** (fits the
+key hierarchy, [CRYPTO.md](CRYPTO.md)), **accessibility** (screen magnifier and reader, high
+contrast theme) and an **on-screen keyboard** for the Surface without its cover.
+
+## Open questions
+
+* Which of the 0.7 apps ship in the image, and which come from an own (non-Linux) app channel?
+* Does the app library need its own signing on top of Flathub's (CRYPTO.md, 0.8)?
+* Is a native Matrix client worth building before browser stage 2?
+* Which Flathub runtimes (Freedesktop, GNOME, KDE) are targeted first?
