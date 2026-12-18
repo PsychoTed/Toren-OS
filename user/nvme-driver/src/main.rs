@@ -28,17 +28,12 @@ fn main() {}
 mod layout;
 
 #[cfg(target_os = "none")]
-#[path = "../../block-protocol.rs"]
+#[path = "../../disk-protocol.rs"]
 #[allow(dead_code)] // shared with the client
-mod protocol;
+mod disk_protocol;
 
 #[cfg(target_os = "none")]
-#[path = "../../gpt.rs"]
-#[allow(dead_code)] // the listing helpers are for tfs-client
-mod gpt;
-
-#[cfg(target_os = "none")]
-#[path = "../../block-serve.rs"]
+#[path = "../../disk-serve.rs"]
 mod serve;
 
 #[cfg(target_os = "none")]
@@ -509,15 +504,9 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| {
-                probe(
-                    device,
-                    start.args(),
-                    start.capability("block"),
-                    start.capability("block-ro"),
-                )
-            }) {
-            Ok(Mode::Selftest | Mode::Serve) => 0,
+            .and_then(|device| probe(device, start.args(), start.capability("disk")))
+        {
+            Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(NO_NAMESPACE) => {
                 report(format_args!("nvme: result: no active namespace\n"));
@@ -541,26 +530,24 @@ mod target {
     enum Mode {
         Selftest,
         Abort,
+        /// Serve the disk in sectors to the partition server (`../../disk-serve.rs`).
         Serve,
+        /// `serve` in the kernel's install boot: the partition table may be written.
+        Install,
     }
 
     #[inline(never)]
-    fn probe(
-        device: Handle,
-        args: &str,
-        block: Option<Handle>,
-        foreign: Option<Handle>,
-    ) -> Result<Mode, &'static str> {
+    fn probe(device: Handle, args: &str, block: Option<Handle>) -> Result<Mode, &'static str> {
         let mode = match args {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
             "serve" => Mode::Serve,
-            "install" => return Err("installing to NVMe is not supported yet"),
+            "install" => Mode::Install,
             _ => return Err("unknown mode"),
         };
         let block = match (mode, block) {
-            (Mode::Serve, None) => return Err("serve without a block endpoint"),
-            (Mode::Serve, Some(block)) => Some(Endpoint(block)),
+            (Mode::Serve | Mode::Install, None) => return Err("serve without a disk endpoint"),
+            (Mode::Serve | Mode::Install, Some(block)) => Some(Endpoint(block)),
             _ => None,
         };
         let class = libtoren::pci_config_read(device, 8).map_err(|_| "PCI class")? >> 8;
@@ -657,7 +644,7 @@ mod target {
             }
             match block {
                 Some(endpoint) => {
-                    crate::serve::serve(&mut disk, endpoint, foreign.map(Endpoint), "nvme", false)
+                    crate::serve::serve(&mut disk, endpoint, "nvme", mode == Mode::Install)
                 }
                 None => selftest(&mut disk),
             }

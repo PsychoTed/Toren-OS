@@ -481,6 +481,10 @@ mod target {
                     crate::gpt::BACKUP_MOVED,
                     " backup GPT not at the end of the disk;",
                 ),
+                (
+                    crate::gpt::NONSTANDARD,
+                    " table outside the standard GPT areas;",
+                ),
             ] {
                 if warning & bit != 0 {
                     let _ = write!(out, "{text}");

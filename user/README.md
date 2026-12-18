@@ -102,9 +102,10 @@ never forms Rust references to the shared bytes.
 `tfs-server` owns one TFS pool with the volume `home`: on the virtio-blk disk when there is one it
 may use, otherwise on an 8 MiB RAM device (about 4 MiB for file data). Which disks it formats or
 mounts: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md), "Which disk the file service uses".
-Its startup block holds the endpoint `tfs` with RECEIVE, and `block` (SEND + GRANT to the disk
-driver's block service, protocol 4 version 2 in `block-protocol.rs`, which serves only the disk's
-Toren GPT partition, `gpt.rs`) when there is a disk, and `tfs-settings` with RECEIVE; the kernel
+Its startup block holds the endpoint `tfs` with RECEIVE, and `block` (SEND + GRANT to the partition
+server `part-server`, protocol 4 version 2 in `block-protocol.rs`, which serves only the disk's
+Toren GPT partition, `gpt.rs`, and reaches the disk driver through the raw disk protocol in
+`disk-protocol.rs`) when there is a disk, and `tfs-settings` with RECEIVE; the kernel
 starts it at boot and keeps the only SEND capabilities, so the server never sees "no sender". It
 maps a 16 MiB heap at `0x2000_0000` and serves `tfs` from a second thread on a 256 KiB stack at
 `0x3000_1000` (the startup stack is too small for TFS) and `tfs-settings` from a third on a 256 KiB

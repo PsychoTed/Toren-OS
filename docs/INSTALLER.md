@@ -14,8 +14,9 @@ this plan keeps:
 * Since 0.6 every install is encrypted: a 24-word recovery key and a password (see
   "Encryption" under "Implemented"). The unencrypted test install of 0.5 is history ("Before
   encryption existed").
-* DOS-180 (#317): GPT parsing moves out of the driver process before 0.6. The installer's write
-  path is designed for that split from the start.
+* DOS-180 (#317): GPT parsing runs in the partition server (`part-server`), not in the driver
+  process. The installer talks to the partition server; the driver accepts writes to the
+  partition table's zones only in the install boot (docs/STORAGE_DRIVERS.md "Partition layer").
 
 ## Install modes
 
@@ -172,7 +173,7 @@ moves with the parser into the partition process of DOS-180.
   install entry. In a normal boot no process can obtain whole-disk write access.
 * The ESP image comes from the install entry's boot modules (RAM), not from the USB stick: Toren
   has no USB mass-storage driver yet.
-* After DOS-180 the partition process owns both the read and the write side of the table; the
+* Since DOS-180 the partition server owns both the read and the write side of the table; the
   installer talks to it, not to the driver.
 
 ## Before encryption existed

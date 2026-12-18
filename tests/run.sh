@@ -619,6 +619,8 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
             ! grep -aqF 'Disk: AHCI' "$OUT/$name.log" ||
+            ! grep -aqF 'ahci: partition table locked, written only from the install boot' "$OUT/$name.log" ||
+            grep -aqF 'refused: the partition table areas' "$boot1" "$OUT/$name.log" ||
             ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
             grep -aqF 'formatting' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name.log"; then

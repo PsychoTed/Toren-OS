@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The block service protocol (protocol 4, version 1), shared by the block drivers
-//! (`virtio-blk-driver`, `ahci-driver`) and their one client (`tfs-server`). It mirrors TFS's `BlockDevice`:
+//! The block service protocol (protocol 4), between the partition server (`part-server`) and
+//! its clients (`tfs-server`, `installer`, `fsread`). It mirrors TFS's `BlockDevice`:
 //! 4 KiB blocks, and a write is durable only after a successful `FLUSH`.
 //! See docs/STORAGE_DRIVERS.md, "Block service" and "Partition layer".
 //!
-//! Version 2: block numbers are relative to the one partition the driver serves (the disk's
+//! Version 2: block numbers are relative to the one partition the server serves (the disk's
 //! Toren TFS partition, `../gpt.rs`), never to the whole disk, and `DESCRIBE` lists the disk.
 //!
 //! Data never travels in messages: the client creates a shared memory object (the window),
 //! passes it in `OPEN`, and requests name block ranges and window offsets.
 //!
-//! The foreign endpoint (`block-ro`, docs/FOREIGN_FS.md): a second endpoint of the same driver,
+//! The foreign endpoint (`block-ro`, docs/FOREIGN_FS.md): a second endpoint of the same server,
 //! for reading the disk's other partitions (FAT, exFAT, ext4, NTFS) and never writing them. Its
 //! `OPEN` takes the window and a `u32` partition number as `DESCRIBE` lists it (GPT slot + 1;
 //! MBR 1-4 primary, 5 on logical; 0 = the whole disk, only when it has no partition table) and
