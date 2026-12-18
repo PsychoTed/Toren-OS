@@ -91,6 +91,9 @@ const fn place(label: &'static str, id: &'static str) -> Row {
     }
 }
 
+/// The app that Enter launches right after the menu opens.
+const DEFAULT_APP: &str = "terminal";
+
 /// The default tree. `[component.apps_menu]` in `desktop.conf` will be able
 /// to replace it later (ADR-0031 section 2); the IDs stay the same.
 pub const DEFAULT: &[Group] = &[
@@ -100,6 +103,7 @@ pub const DEFAULT: &[Group] = &[
         rows: &[
             Row::Heading("menu-heading-accessories"),
             app("menu-app-files", FILES),
+            app("menu-app-calculator", "calculator"),
             Row::Heading("menu-heading-system"),
             app("menu-app-terminal", "terminal"),
         ],
@@ -215,17 +219,23 @@ impl Tree {
         self.pane
     }
 
-    /// Select the first group and its first installed entry, so Enter
-    /// right after opening launches the default app (the terminal).
+    /// Select the first group and the default app (the terminal) in it, or
+    /// else its first installed entry, so Enter right after opening
+    /// launches the terminal.
     pub fn open(&mut self, installed: &dyn Fn(&str) -> bool) {
         self.select_group(0);
         let usable = |i: &usize| match self.rows()[*i] {
             Row::Entry { target, .. } => target.app().is_none_or(installed),
             Row::Heading(_) => false,
         };
+        let default = |i: &usize| {
+            matches!(self.rows()[*i], Row::Entry { target, .. }
+                if target.app() == Some(DEFAULT_APP) && installed(DEFAULT_APP))
+        };
         let row = self
             .entries()
-            .find(usable)
+            .find(default)
+            .or_else(|| self.entries().find(usable))
             .or_else(|| self.entries().next());
         if row.is_some() {
             self.row = row;
@@ -433,9 +443,11 @@ mod tests {
         assert_eq!(tree.key(press(ENTER), &only_terminal), None);
         assert_eq!((tree.pane(), tree.row()), (Pane::Entries, Some(1)));
         assert_eq!(tree.key(press(DOWN), &only_terminal), None);
-        assert_eq!(tree.row(), Some(3), "the System heading is skipped");
+        assert_eq!(tree.row(), Some(2));
         tree.key(press(DOWN), &only_terminal);
-        assert_eq!(tree.row(), Some(3), "no wrap past the last entry");
+        assert_eq!(tree.row(), Some(4), "the System heading is skipped");
+        tree.key(press(DOWN), &only_terminal);
+        assert_eq!(tree.row(), Some(4), "no wrap past the last entry");
         assert_eq!(
             tree.key(press(ENTER), &only_terminal),
             Some(TreeAction::Open {
@@ -444,7 +456,7 @@ mod tests {
             })
         );
         tree.key(press(UP), &only_terminal);
-        assert_eq!(tree.row(), Some(1));
+        assert_eq!(tree.row(), Some(2));
         tree.key(press(LEFT), &only_terminal);
         assert_eq!((tree.pane(), tree.row()), (Pane::Groups, None));
         tree.key(press(END), &only_terminal);
@@ -509,16 +521,20 @@ mod tests {
     }
 
     #[test]
-    fn opening_selects_the_first_installed_program() {
+    fn opening_selects_the_terminal_or_the_first_installed_program() {
         let mut tree = Tree::new(DEFAULT, true);
         tree.key(press(END), &only_terminal);
         tree.open(&only_terminal);
         assert_eq!(
             (tree.group(), tree.pane(), tree.row()),
-            (0, Pane::Entries, Some(3))
+            (0, Pane::Entries, Some(4))
         );
+        // The terminal stays the default when earlier apps are installed.
         tree.open(&|_| true);
-        assert_eq!(tree.row(), Some(1));
+        assert_eq!(tree.row(), Some(4));
+        // Without a terminal: the first installed entry.
+        tree.open(&|app| app == "calculator");
+        assert_eq!(tree.row(), Some(2));
     }
 
     #[test]

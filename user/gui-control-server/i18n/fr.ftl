@@ -10,6 +10,7 @@ menu-heading-accessories = Accessoires
 menu-heading-system = Système
 
 menu-app-files = Fichiers
+menu-app-calculator = Calculatrice
 menu-app-terminal = Terminal
 
 menu-place-home = Dossier personnel

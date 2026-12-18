@@ -574,12 +574,12 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     pixels_are([(65, moved, background), (dock, -31, panel)])
     if launch:
         # A second launch from the start menu reuses the closed client's
-        # slot: Terminal is the fourth row of the Programs group, in the
+        # slot: Terminal is the fifth row of the Programs group, in the
         # right pane of the tree (ADR-0031 section 2).
         move(apps + 8 - close_x, 16 - dragged)
         click()
         pixels_are([(apps, 37, focused_title)])
-        terminal_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + 3 * 24 + 12)
+        terminal_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + 4 * 24 + 12)
         move(terminal_entry[0] - (apps + 8), terminal_entry[1] - 16)
         click()
         pixels_are([(17, top, inactive_title)])
@@ -589,6 +589,18 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         pixels_are([(17, top, focused_title), (dock, -31, focused_title)])
         click()
         pixels_are([(17, top, background), (dock, -31, panel)])
+        # Calculator (third row of Programs) starts next to the minimized
+        # terminal in the next free slot, 24 px down and right of slot 0
+        # (ADR-0033 section 8: several apps at once). Like the terminal
+        # above, a pointer launch does not take the focus.
+        calculator_entry = (apps + MENU_GROUPS_WIDTH + 8, 36 + 2 * 24 + 12)
+        move(apps + 8 - dock_point[0], 16 - dock_point[1])
+        click()
+        pixels_are([(apps, 37, focused_title)])
+        move(calculator_entry[0] - (apps + 8), calculator_entry[1] - 16)
+        click()
+        pixels_are([(41, top + 24, inactive_title), (17, top, background)])
+        print("Managed desktop: started the calculator from the Apps menu beside the terminal")
     qmp(monitor, "send-key", {"keys": [
         {"type": "qcode", "data": key} for key in ("meta_l", "esc")
     ]})
