@@ -244,7 +244,12 @@ impl Shell {
         };
         self.out.flush();
         // The installer asks its questions on this console while the shell waits.
-        match launch::install(launcher, args.trim(), Some(self.out.console)) {
+        match launch::install(
+            launcher,
+            args.trim(),
+            self.lang.code(),
+            Some(self.out.console),
+        ) {
             // The installer explained a refusal itself.
             Ok(ExitStatus::Exited(_)) => {}
             Ok(other) => out!(

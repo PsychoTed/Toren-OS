@@ -270,9 +270,21 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             Ok(Answer { value: code.len() as u64, out })
         }
         OP_INSTALL => {
-            if s.len() > 1 {
-                return Err(INVALID_ARGUMENT);
-            }
+            // The typed text, and since ABI 0.32 optionally the caller's
+            // language (`lang=<code>`) for the installed `toren/boot.conf`.
+            let typed = match s[..] {
+                [] => "",
+                [typed] => typed,
+                [typed, lang] => {
+                    let code = lang.strip_prefix("lang=").ok_or(INVALID_ARGUMENT)?;
+                    if !(1..=8).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_lowercase()) {
+                        return Err(INVALID_ARGUMENT);
+                    }
+                    crate::user_shell::set_lang(code);
+                    typed
+                }
+                _ => return Err(INVALID_ARGUMENT),
+            };
             // The caller's console (ABI 0.31), lent to the installer for its
             // questions while the caller waits here; 0 = none.
             let console = match req.arg {
@@ -287,7 +299,7 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
                 }
             };
             // Waits for the installer (as the old kernel shell's `install` did).
-            let status = crate::fs::install(s.first().copied().unwrap_or(""), console).map_err(|e| install_error(&e))?;
+            let status = crate::fs::install(typed, console).map_err(|e| install_error(&e))?;
             Ok(Answer { out: Vec::new(), value: status.code() })
         }
         #[cfg(not(target_arch = "x86_64"))]

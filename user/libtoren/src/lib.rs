@@ -727,14 +727,22 @@ pub mod launch {
     /// and shows the confirmation code); waits for it to end and returns
     /// its status. The installer prints everything itself, and asks its
     /// questions (recovery key, password) on `console`, lent to it until it
-    /// ends (ABI 0.31); without one it erases nothing.
+    /// ends (ABI 0.31); without one it erases nothing. `lang` is the
+    /// caller's language for the installed disk's `toren/boot.conf`
+    /// (ABI 0.32; lowercase ASCII, at most 8 bytes).
     pub fn install(
         launcher: Handle,
         typed: &str,
+        lang: &str,
         console: Option<Handle>,
     ) -> Result<super::ExitStatus, Error> {
         let arg = console.map_or(0, |h| u64::from(h.raw()));
-        let v = raw(launcher, INSTALL, arg, &[typed], &mut [])?;
+        let mut buf = [0u8; 13];
+        buf[..5].copy_from_slice(b"lang=");
+        let n = lang.len().min(8);
+        buf[5..5 + n].copy_from_slice(&lang.as_bytes()[..n]);
+        let lang = core::str::from_utf8(&buf[..5 + n]).map_err(|_| Error::InvalidArgument)?;
+        let v = raw(launcher, INSTALL, arg, &[typed, lang], &mut [])?;
         Ok(super::ExitStatus::decode(v))
     }
 

@@ -635,6 +635,7 @@ sys.exit(0 if ok else 1)
         local boots_ok=1 n
         if ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
             ! grep -aqF 'installer: done.' "$OUT/$name.log" ||
+            ! grep -aqF 'installer: boot settings: language sv, keyboard se' "$OUT/$name.log" ||
             ! grep -aqF 'Your files are encrypted.' "$OUT/$name.log" ||
             ! grep -aqF 'The recovery key is written down.' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: install questions pass' "$OUT/$name.log" ||
@@ -643,12 +644,16 @@ sys.exit(0 if ok else 1)
             ! dd if="$disk" of="$esp" bs=1M skip=1 count=256 status=none ||
             ! fsck.fat -n "$esp" >/dev/null ||
             ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '/Toren OS' ||
+            ! mtype -i "$esp" ::/boot/limine/limine.conf | grep -qx '    module_path: boot():/toren/boot.conf' ||
+            ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'lang = "sv"' ||
+            ! mtype -i "$esp" ::/toren/boot.conf | grep -qx 'keymap = "se"' ||
+            ! mdir -i "$esp" ::/toren/boot.conf | grep -qE ' 512 .* boot\.conf$' ||
             mtype -i "$esp" ::/boot/limine/limine.conf | grep -q '^/Install' ||
             ! mtype -i "$esp" ::/EFI/BOOT/BOOTX64.EFI | cmp -s - vendor/limine/BOOTX64.EFI; then
             boots_ok=0
         fi
         if [[ "$boots_ok" = 1 ]]; then
-            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n' > "$conf"
+            printf 'timeout: 0\n\n/Toren OS (test)\n    protocol: limine\n    path: boot():/boot/kernel\n    kaslr: yes\n    cmdline: test=tfs_disk\n    module_path: boot():/toren/boot.conf\n' > "$conf"
             for m in $(mdir -b -i "$esp" ::/boot/user); do
                 printf '    module_path: boot():/boot/user/%s\n' "${m##*/}" >> "$conf"
             done
@@ -665,6 +670,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'tfs-server: the TFS pool on the disk is encrypted: locked until unlocked' "$OUT/$name-disk1.log" ||
             ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk1.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name-disk1.log" ||
+            ! grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-disk1.log" ||
             ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk2.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
             tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot' ||

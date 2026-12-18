@@ -155,6 +155,7 @@ extern "C" fn kmain2() -> ! {
     #[cfg(not(feature = "selftest"))]
     let _ = acpi_reclaimed;
     mark("ACPI memory reclaim done");
+    apply_boot_conf();
     #[cfg(target_arch = "x86_64")]
     if skip_pci {
         crate::println!("Boot: PCI skipped (pci=off)");
@@ -224,25 +225,74 @@ fn start_session(compositor: &str, clients: &[&str], managed: bool) {
     }
 }
 
+/// Whether the boot line set the language or the keyboard layout: it wins
+/// over `toren/boot.conf` ([`apply_boot_conf`]).
+static CMDLINE_LANG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CMDLINE_KEYMAP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Reads settings from the kernel command line, e.g. `lang=sv keymap=se`.
 /// `test=<case>` starts test mode (see `test.rs`).
-/// Default when nothing is given: English and US keyboard layout.
-/// (Later: a configuration file written by the installer.)
+/// Default when nothing is given: English and US keyboard layout; an
+/// installed disk has `toren/boot.conf` for them ([`apply_boot_conf`]).
 fn apply_boot_settings() {
     let Some(resp) = limine::CMDLINE.response() else { return };
     for opt in resp.cmdline().split_whitespace() {
         match opt.split_once('=') {
             // Only passed on: the user shell knows the languages.
-            Some(("lang", v)) => user_shell::set_lang(v),
+            Some(("lang", v)) => {
+                user_shell::set_lang(v);
+                CMDLINE_LANG.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
             Some(("keymap", v)) => {
                 if let Some(k) = arch::Keymap::from_code(v) {
                     arch::set_keymap(k);
+                    CMDLINE_KEYMAP.store(true, core::sync::atomic::Ordering::Relaxed);
                 }
             }
             Some(("test", v)) => test::set(v),
             _ => {}
         }
     }
+}
+
+/// The boot tier of the settings (ADR-0028 section 1): language and
+/// keyboard layout from `toren/boot.conf`, a boot module on an installed
+/// disk that the installer writes, for what the boot line left unset. Read
+/// once the boot modules are kept (after the bootloader memory reclaim),
+/// before the unlock prompt and the shell start.
+fn apply_boot_conf() {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(conf) = limine::modules().iter().find(|m| m.name == "boot.conf") else { return };
+    let (mut lang, mut keymap) = ("-", "-");
+    for (key, value) in boot_conf(conf.bytes()) {
+        match key {
+            "lang" if !CMDLINE_LANG.load(Relaxed) => {
+                user_shell::set_lang(value);
+                lang = value;
+            }
+            "keymap" if !CMDLINE_KEYMAP.load(Relaxed) => {
+                if let Some(k) = arch::Keymap::from_code(value) {
+                    arch::set_keymap(k);
+                    keymap = value;
+                }
+            }
+            _ => {}
+        }
+    }
+    println!("Boot settings (toren/boot.conf): lang={lang} keymap={keymap}");
+}
+
+/// `key = "value"` lines of `boot.conf` (the strict TOML subset of
+/// ADR-0028 section 3, as far as the boot tier needs it). Anything else,
+/// comments, other value types and over-long files are skipped: a bad
+/// file gives the defaults, never a failed boot. Values are short ASCII.
+fn boot_conf(bytes: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    let text = if bytes.len() <= 4096 { core::str::from_utf8(bytes).unwrap_or("") } else { "" };
+    text.lines().filter_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+        (value.len() <= 8 && value.bytes().all(|b| b.is_ascii_alphanumeric())).then_some((key.trim(), value))
+    })
 }
 
 /// Händelser när uppstarten är klar (se `event.rs`).

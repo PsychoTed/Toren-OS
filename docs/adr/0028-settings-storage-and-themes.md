@@ -1,6 +1,6 @@
 # ADR-0028: Settings storage, desktop content and themes
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-18)
 - **Type:** Architecture
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0016](0016-console-palette.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0024](0024-window-decorations.md), [ADR-0027](0027-app-sandboxing-policy.md)
 - **Related:** issue #339 (settings, app storage and permissions)
@@ -39,7 +39,9 @@ Forces:
 The boot tier holds **only non-secret values that are needed before unlock**. It leaks the user's
 language and layout to anyone who reads the disk; that is accepted and documented. When the user
 changes language or layout after boot, the settings service writes both the system copy and
-`boot.conf`, so the next boot, the terminal and the unlock prompt all agree. A tampered `boot.conf`
+`boot.conf`, so the next boot, the terminal and the unlock prompt all agree. `boot.conf` has a fixed
+size (512 bytes, padded with newlines), so it is rewritten in place over its own bytes and the FAT
+never changes: neither the installer nor the settings service needs a FAT writer. A tampered `boot.conf`
 can at worst give the wrong layout or language at the prompt; it never holds paths, code or keys.
 It is covered by the measured/secure boot chain on the Full security tier (ADR-0026).
 
@@ -232,6 +234,34 @@ the output mode changes. Repaint blits the damaged part of that cache.
 7. The desktop layout file: position, look and content for the panel, Apps button, clock and
    launcher, saved on drop and restored at boot; a persistence case moves the Apps button, reboots
    and checks the position.
+
+#### Status (2026-12-18)
+
+Done: the service with typed keys and a change watch (PR 375, 383, 385); the three bundled themes,
+applied live by the compositor and the GUI terminal, with every desktop colour constant replaced by a
+role (PR 414); `theme` and `settings` in the console shell and the GUI terminal; the desktop layout file
+(item 7); `toren/boot.conf` written by the installer (the language and layout the install ran in) and
+read by the kernel before the unlock prompt, the boot line winning; the persistence, live-apply and
+corrupt-file cases check the theme on screen. Item 3 differs from the text above: settings live in
+`/system/settings` and `/user/settings`, reachable only through the settings endpoint of the file
+service (PR 368), not a hidden `/.settings/` subtree.
+
+Open in this step: golden-image cases per theme (the cases check theme colours by sample, not whole
+frames); the fuzzed parser; the settings service writing `boot.conf` after a `lang`/`keymap` change
+(needs a grant to the ESP's block range); applying `input.repeat_delay_ms`.
+
+#### Next steps (agreed with John, 2026-12-18)
+
+- **A Settings window** in the GUI, next to the commands (both stay).
+- **The GUI terminal runs the same `shell`**: a terminal emulator window with a console created for
+  it, instead of a second command set in `tfs-client`.
+- **Shortcuts are app IDs, never paths**: dock and launcher pins in `desktop.*`
+  (`desktop.dock.pins = ["terminal", "files"]`). Where an app lives (binary, icon, grants) belongs in
+  a separate **app registry** of per-app manifests owned by the installer and launcher, not in
+  settings; an app gets its data directory `/apps/<id>/` as a capability and never needs its own path.
+- Keys worth adding soon: `desktop.dock.pins`, `locale.clock_24h`, `locale.timezone`,
+  `input.keymap`, `input.repeat_rate`, `display.scale`, `accessibility.text_scale`,
+  `accessibility.reduced_motion`, `power.idle_sleep_min`.
 
 Later, not in the first step: a Settings app with a GUI, more image formats, widgets, per-app settings volumes and manifests, the privacy /
 permission views (ADR-0027), theme sharing, icon sets and fonts, per-workspace themes.

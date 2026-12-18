@@ -50,6 +50,10 @@ WALLPAPER_PNG := $(shell sed -n 's/^wallpaper[[:space:]]*=[[:space:]]*"\([^"]*\)
 WALLPAPER_OVERLAY := $(shell sed -n 's/^wallpaper_overlay[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' $(WALLPAPER_THEME))
 endif
 # Keep only module entries for wallpaper assets that are actually packaged.
+# An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which
+# the installer writes: the default entries leave them off the boot line, which would win.
+boot_conf_config = sed -e 's/^\(    cmdline:.*\)lang=en keymap=us */\1/' -e '/^    cmdline: *$$/d' \
+	-e '/^    path: boot():\/boot\/kernel$$/a\    module_path: boot():/toren/boot.conf'
 wallpaper_config = sed $(if $(WALLPAPER_PNG),,-e '/module_path:.*\/wallpaper\.png$$/d' -e '/module_path:.*\/image-decoder$$/d') $(if $(WALLPAPER_OVERLAY),,-e '/module_path:.*\/overlay\.png$$/d') -e ''
 USER_RUSTFLAGS := -C relocation-model=static -C link-arg=--image-base=0x400000
 # The installer (user/installer) carries the ESP image, so it is built after it, on its own.
@@ -76,9 +80,11 @@ esp-image: kernel user $(LIMINE_DIR)
 	mkdir -p build
 	rm -f $(ESP_IMAGE)
 	mformat -C -i $(ESP_IMAGE) -T 524288 -h 64 -s 32 -F -v TOREN-ESP ::
-	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user
+	mmd -i $(ESP_IMAGE) ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/boot/user ::/toren
 	mcopy -i $(ESP_IMAGE) $(LIMINE_DIR)/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) > build/limine-disk.conf
+	awk '/^\//{ skip = ($$0 ~ /^\/Install /) } !skip' "$(LIMINE_CONFIG)" | $(wallpaper_config) | $(boot_conf_config) > build/limine-disk.conf
+	python3 -I tools/boot_conf.py build/boot.conf
+	mcopy -i $(ESP_IMAGE) build/boot.conf ::/toren/boot.conf
 	mcopy -i $(ESP_IMAGE) build/limine-disk.conf ::/boot/limine/limine.conf
 	mcopy -i $(ESP_IMAGE) $(KERNEL) ::/boot/kernel
 	for p in $(USER_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done

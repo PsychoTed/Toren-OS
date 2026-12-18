@@ -448,7 +448,9 @@ pub fn install_code() -> [u8; 4] {
 }
 
 /// `install [code]`: run `installer` with the Argon2id budget, this boot's
-/// code and the typed text (`argon2-kib=<budget> <code> <typed>`). It gets
+/// code, the language and keyboard layout for the installed disk's
+/// `toren/boot.conf` (ADR-0028) and the typed text
+/// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`). It gets
 /// the install-mode driver's endpoint only in the install boot; otherwise it
 /// says how to get there and writes nothing. `console` is lent to it for its
 /// questions (the recovery key, the password) and its binding put back when
@@ -465,7 +467,10 @@ pub fn install_driven(typed: &str, console: Option<TryArc<Terminal>>, mut drive:
     let code = install_code();
     let code = core::str::from_utf8(&code).unwrap_or("");
     let budget = argon2_budget_kib(crate::mm::stats().phys_free);
-    let args = alloc::format!("argon2-kib={budget} {code} {typed}");
+    let lang = crate::user_shell::lang();
+    let lang = if lang.is_empty() { "en" } else { lang.as_str() };
+    let keymap = crate::arch::keymap().code();
+    let args = alloc::format!("argon2-kib={budget} lang={lang} keymap={keymap} {code} {typed}");
     let block = INSTALL_DISK.lock().clone();
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(2).map_err(|_| Error::NoMemory)?;

@@ -65,7 +65,9 @@ pub fn set_lang(code: &str) {
     }
 }
 
-fn lang() -> alloc::string::String {
+/// The language the user chose last (boot line, `toren/boot.conf`, or the
+/// shell's `lang` when it runs `install`); empty = not set.
+pub fn lang() -> alloc::string::String {
     let lang = LANG.lock();
     // Only ASCII went in (`set_lang`).
     alloc::string::String::from(core::str::from_utf8(&lang.0[..lang.1]).unwrap_or(""))
