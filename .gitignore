@@ -8,4 +8,5 @@
 /user/target
 /user/*/target
 /gui/proto/target
+/gui/keymap/target
 /tfs-recovery/target

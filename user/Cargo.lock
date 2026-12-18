@@ -956,6 +956,7 @@ dependencies = [
  "noto-sans-mono-bitmap",
  "toren-gui",
  "toren-gui-proto",
+ "toren-keymap",
  "toren-settings",
 ]
 
@@ -1003,6 +1004,10 @@ dependencies = [
  "libtoren",
  "toren-gui",
 ]
+
+[[package]]
+name = "toren-keymap"
+version = "0.1.0"
 
 [[package]]
 name = "toren-settings"
