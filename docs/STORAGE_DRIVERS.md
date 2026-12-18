@@ -229,7 +229,7 @@ type, and the server only ever sees that partition:
 | GPT with a Toren TFS partition, table intact | That partition is served | `GPT with N partition(s); serving partition K (Toren TFS, ...)` |
 | The same, but primary or backup GPT damaged, the two differ, or no protective MBR | Served read-only until the table is repaired | `WARNING the partition table is not intact (...)` |
 | GPT without a Toren partition | Not served; files in RAM | `none of them Toren's: not serving the disk` |
-| MBR without GPT | Listed by `lsblk`, not served | `MBR partition table without GPT ...` |
+| MBR without GPT | Listed by `lsblk`, not served to `tfs-server`; readable by `foreign` | `MBR partition table without GPT ...` |
 | Damaged GPT (no valid header with a valid entry array, overlapping entries) | Not served | `WARNING damaged partition table (...)` |
 | No table, first and last 1 MiB zero or block 0 `TOREN-SCRATCH-DISK` (virtio-blk only) | A GPT with one Toren partition is written, then the partition is formatted | `blank virtual test disk: writing a GPT with one Toren partition` |
 | No table on a real disk (AHCI) | Not served, never partitioned | `Toren never writes one to a real disk on its own` |
@@ -323,8 +323,10 @@ block driver (virtio-blk, AHCI, later NVMe)
   anything less (one damaged copy, copies that differ, no protective MBR,
   a backup not at the end of the disk) serves the Toren partition
   read-only until the user repairs it (the installer, later). Nothing
-  valid at all fails closed: nothing is served. A plain MBR disk is
-  listed, not served.
+  valid at all fails closed: nothing is served to `tfs-server`. A plain
+  MBR disk (primary partitions and the logical ones of its first extended
+  partition) is listed, and its partitions are readable only through the
+  read-only `block-ro` endpoint ([FOREIGN_FS.md](FOREIGN_FS.md)).
 * **Toren's type GUID:** `74FEEB0D-DC47-4976-8AAB-AE87B2058072` (Toren
   TFS, a random version 4 GUID chosen 2026-12-16). The served partition is
   the first one of that type; it must start on a 4 KiB boundary, and only
@@ -379,8 +381,10 @@ block driver (virtio-blk, AHCI, later NVMe)
   New dependencies follow the dependency policy (licence, `unsafe` count,
   review of the lines Toren uses).
 * **Foreign file systems:** read-only first: FAT12/16/32, exFAT,
-  ext2/3/4 and NTFS in `user/foreign-fs` (done); plan, crates and tests in
-  [FOREIGN_FS.md](FOREIGN_FS.md).
+  ext2/3/4 and NTFS in `user/foreign-fs`, served through the driver's
+  read-only `block-ro` endpoint (any partition except Toren's, in disk
+  sectors) to `fsread` and the shell's `foreign` command (done); plan,
+  crates and tests in [FOREIGN_FS.md](FOREIGN_FS.md).
   Write support for foreign file systems comes much later and only with
   the same testing as TFS (crash simulation, fuzzing), because a bug there
   destroys data that is not Toren's. Each one is its own user-space

@@ -422,6 +422,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsread"
+version = "0.1.0"
+dependencies = [
+ "foreign-fs",
+ "libtoren",
+ "linked_list_allocator",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

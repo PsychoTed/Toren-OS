@@ -21,6 +21,9 @@
 //!   GUI terminal has it; not on the install boot, and never
 //!   `settings-desktop`;
 //! - `image-tfs-client`: the `tfs-client` boot file to start from.
+//! - `block-ro` and `image-fsread`: the disk's read-only endpoint for its
+//!   other partitions and the `fsread` boot file (`foreign`, docs/FOREIGN_FS.md),
+//!   when a disk is served.
 //!
 //! Its arguments carry what it cannot ask the kernel for yet: the language
 //! (`lang=` from the boot line, passed on unread: only the shell knows the
@@ -129,15 +132,22 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
     if files && !crate::fs::install_boot() && let Some(settings) = crate::settings::client_grant() {
         grants.push(settings);
     }
+    // Without a served disk there is nothing foreign to read: no `foreign` command.
+    let foreign = crate::fs::foreign_grant();
+    let fsread = foreign.as_ref().and_then(|_| BootModuleGrant::find(crate::fs::FSREAD, "image-fsread", IMAGE_MAX));
+    if let (Some(grant), Some(_)) = (foreign, &fsread) {
+        grants.push(grant);
+    }
     let image = BootModuleGrant::find(crate::fs::CLIENT, "image-tfs-client", IMAGE_MAX);
     let mut buf = [0u8; 48];
     let args = alloc::format!(
-        "lang={} tfs-client={} version={} commit={} arch={} cpu={}{}{}",
+        "lang={} tfs-client={} fsread={} version={} commit={} arch={} cpu={}{}{}",
         match lang().as_str() {
             "" => "en",
             l => l,
         },
         image.as_ref().map_or(0, |i| i.len()),
+        fsread.as_ref().map_or(0, |i| i.len()),
         OS_VERSION,
         OS_COMMIT,
         arch::NAME,
@@ -145,9 +155,17 @@ fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, scri
         if script { " script=json" } else { "" },
         if crate::fs::install_boot() { " install" } else { "" },
     );
-    let files: &[BootModuleGrant] = match &image {
-        Some(i) => core::slice::from_ref(i),
-        None => &[],
+    let (both, one);
+    let files: &[BootModuleGrant] = match (image, fsread) {
+        (Some(i), Some(f)) => {
+            both = [i, f];
+            &both
+        }
+        (Some(i), None) | (None, Some(i)) => {
+            one = [i];
+            &one
+        }
+        (None, None) => &[],
     };
     start_module_with_boot_modules(module, &args, &grants, files).map_err(Error::Start)
 }

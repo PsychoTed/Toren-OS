@@ -45,6 +45,13 @@ const UNLOCK_CAP: &str = "tfs-unlock";
 /// startup blocks.
 const BLOCK_CAP: &str = "block";
 /// The boot module that drives a virtio-blk disk.
+/// The block driver's second, read-only endpoint: the disk's other partitions (FAT, exFAT,
+/// ext4, NTFS) for `fsread` (docs/FOREIGN_FS.md). Never given in the install boot.
+const FOREIGN_CAP: &str = "block-ro";
+/// The program that reads foreign file systems through it (user/fsread).
+pub const FSREAD: &str = "fsread";
+/// How long one `fsread` command may take (a copy into TFS commits per piece).
+const FSREAD_WAIT_MS: u64 = 120_000;
 const DISK_DRIVER: &str = "virtio-blk-driver";
 /// The boot module that drives an AHCI (SATA) controller's first disk.
 const AHCI_DRIVER: &str = "ahci-driver";
@@ -68,6 +75,58 @@ const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
 /// The install-mode driver's endpoint, kept for `installer`.
 static INSTALL_DISK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
+
+/// The serving driver's read-only endpoint and the kernel's sender on it (`foreign_grant`).
+struct ForeignDisk {
+    endpoint: TryArc<Endpoint>,
+    holder: &'static Table,
+    send: u32,
+}
+
+static FOREIGN: Mutex<Option<ForeignDisk>> = Mutex::new(None);
+
+/// A new read-only endpoint for a block driver, with the kernel's sender (SEND to call, GRANT
+/// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
+/// install boot, where the installer is the disk's only client.
+#[cfg(target_arch = "x86_64")]
+fn foreign_endpoint() -> Option<(TryArc<Endpoint>, Table, u32)> {
+    if install_boot() {
+        return None;
+    }
+    let endpoint = Endpoint::create()?;
+    let holder = Table::with_owner(0).ok()?;
+    let send = holder
+        .insert_root(Object::Endpoint(endpoint.clone()), rights::SEND | rights::GRANT, flags::TRANSFERABLE)
+        .ok()?;
+    Some((endpoint, holder, send))
+}
+
+/// The driver given `foreign` serves the disk: keep its endpoint for `foreign_grant`.
+#[cfg(target_arch = "x86_64")]
+fn publish_foreign(foreign: Option<(TryArc<Endpoint>, Table, u32)>) {
+    if let Some((endpoint, holder, send)) = foreign {
+        // Lives as long as the kernel, like the file service's holder.
+        let holder = Box::leak(Box::new(holder));
+        *FOREIGN.lock() = Some(ForeignDisk { endpoint, holder, send });
+    }
+}
+
+/// Start block driver `driver` on `address` serving `endpoint` (`block`, RECEIVE) and, if
+/// any, `foreign`'s endpoint (`block-ro`, RECEIVE).
+#[cfg(target_arch = "x86_64")]
+fn start_block_driver(
+    driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
+    foreign: &Option<(TryArc<Endpoint>, Table, u32)>,
+) -> Result<Arc<Process>, StartError> {
+    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    match foreign {
+        Some((ro, _, _)) => {
+            let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+            crate::programs::start_pci_service(driver, address, driver_mode(), &[serve, ro])
+        }
+        None => crate::programs::start_pci_service(driver, address, driver_mode(), &[serve]),
+    }
+}
 
 pub fn set_install_boot() {
     INSTALL_BOOT.store(true, Ordering::Relaxed);
@@ -252,9 +311,10 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     let endpoint = Endpoint::create()?;
     let holder = Table::with_owner(0).ok()?;
     holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
-    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    match crate::programs::start_pci_service(driver, address, driver_mode(), Some(serve)) {
+    let foreign = foreign_endpoint();
+    match start_block_driver(driver, address, &endpoint, &foreign) {
         Ok(_) => {
+            publish_foreign(foreign);
             crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::Serving);
             crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver started",
                 address.0, address.1, address.2, address.3);
@@ -285,9 +345,9 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         let endpoint = Endpoint::create()?;
         let holder = Table::with_owner(0).ok()?;
         holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
-        let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+        let foreign = foreign_endpoint();
         let (s, b, d, f) = address;
-        let process = match crate::programs::start_pci_service(driver, address, driver_mode(), Some(serve)) {
+        let process = match start_block_driver(driver, address, &endpoint, &foreign) {
             Ok(process) => process,
             Err(e) => {
                 crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
@@ -313,6 +373,7 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         }
         match status {
             _ if serving => {
+                publish_foreign(foreign);
                 crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
                 return Some((endpoint, holder));
             }
@@ -375,6 +436,32 @@ pub fn stop() {
         }
         crate::sched::sleep_ms(1);
     }
+}
+
+/// A grant on the serving block driver's read-only endpoint (`block-ro`, SEND and GRANT,
+/// transferable), for the user shell to pass to `fsread`. Starts the file service first (it
+/// starts the disk driver). `None` without a served disk, and in the install boot.
+pub fn foreign_grant() -> Option<Grant<'static>> {
+    let _ = start();
+    let guard = FOREIGN.lock();
+    let f = guard.as_ref()?;
+    Some(Grant {
+        name: FOREIGN_CAP,
+        object: Object::Endpoint(f.endpoint.clone()),
+        rights: rights::SEND | rights::GRANT,
+        under: Some((f.holder, f.send)),
+        flags: flags::TRANSFERABLE,
+    })
+}
+
+/// Run one `fsread` command (`list`, `ls 1 /`, `copy 1 /a.txt /b.txt`, ...) with the disk's
+/// read-only endpoint and the file service: the test cases' way in (the user shell starts
+/// `fsread` itself). Its output goes to the console.
+pub fn foreign_run(command: &str) -> Result<ExitStatus, Error> {
+    let tfs = client_grant()?;
+    let foreign = foreign_grant().ok_or(Error::NotInstalled)?;
+    let process = crate::programs::start_module(module(FSREAD)?, command, &[foreign, tfs]).map_err(Error::Start)?;
+    process.wait(FSREAD_WAIT_MS).ok_or(Error::TimedOut)
 }
 
 /// Derive a send-only grant from the live file service.

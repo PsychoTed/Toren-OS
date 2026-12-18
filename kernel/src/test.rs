@@ -73,6 +73,10 @@ const CASE_POWEROFF: u8 = 231;
 const CASE_REBOOT: u8 = 230;
 /// The shell in user mode (`crate::user_shell`): typed lines and output.
 const CASE_USER_SHELL: u8 = 229;
+/// Foreign file systems on the disk's other partitions through `fsread` (tests/run.sh makes
+/// the disk): a GPT disk with a Toren partition, and an MBR disk with logical partitions.
+const CASE_FOREIGN_FS: u8 = 226;
+const CASE_FOREIGN_FS_MBR: u8 = 225;
 /// `test=install_*`: how to type the confirmation code, and the exit code
 /// the installer must give for it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -177,6 +181,8 @@ pub fn set(value: &str) {
         "poweroff" => CASE_POWEROFF,
         "reboot" => CASE_REBOOT,
         "user_shell" => CASE_USER_SHELL,
+        "foreign_fs" => CASE_FOREIGN_FS,
+        "foreign_fs_mbr" => CASE_FOREIGN_FS_MBR,
         "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" => {
             *INSTALL_CASE.lock() = match value {
                 "install_virtio" => (InstallTyping::Code, 0),
@@ -416,6 +422,9 @@ pub fn run() -> ! {
     }
     if case == CASE_USER_SHELL {
         exit(crate::user_shell::test_case());
+    }
+    if case == CASE_FOREIGN_FS || case == CASE_FOREIGN_FS_MBR {
+        exit(foreign_fs_case(case == CASE_FOREIGN_FS_MBR));
     }
     if case == CASE_TFS_UNLOCK || case == CASE_TFS_UNLOCK_RECOVERY {
         exit(tfs_unlock_case(case == CASE_TFS_UNLOCK_RECOVERY));
@@ -1033,6 +1042,81 @@ fn tfs_disk_case() -> bool {
     // The hardware report goes to the console too; tests/run.sh checks its lines.
     #[cfg(target_arch = "x86_64")]
     crate::user_shell::run_lines(&["hwinfo"]);
+    line(format_args!("result {}", if pass { "pass" } else { "fail" }));
+    pass
+}
+
+/// `test=foreign_fs` and `test=foreign_fs_mbr`: read the file systems of tests/foreign-fs
+/// images placed in the disk's partitions (tests/gpt_disk.py `foreign` and `foreign-mbr`)
+/// through `fsread`, copy files into TFS, and check what must be refused. The listing and the
+/// `copy` lines (with each file's CRC-32) go to the console; tests/run.sh checks them, and that
+/// the disk did not change outside the Toren partition.
+fn foreign_fs_case(mbr: bool) -> bool {
+    const HELLO: &str = "Hello from Toren!";
+    let run = |cmd: &str| {
+        let mut result = None;
+        let output = crate::syscall::capture_debug_write(|| result = Some(crate::fs::foreign_run(cmd)));
+        let code = match result {
+            Some(Ok(crate::process::ExitStatus::Exited(c))) => Some(c),
+            _ => None,
+        };
+        let output = alloc::string::String::from_utf8_lossy(&output).into_owned();
+        crate::print!("{output}");
+        (code, output)
+    };
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("foreign_fs fail start {:?}", e));
+        return false;
+    }
+    let mut pass = true;
+    let mut check = |what: &str, ok: bool| {
+        line(format_args!("foreign_fs {what} {}", if ok { "pass" } else { "fail" }));
+        pass &= ok;
+    };
+    check("list", run("list").0 == Some(0));
+    // (partition, file system): the GPT disk has all four, the MBR disk a primary FAT16 at
+    // LBA 63 and two logical partitions.
+    let parts: &[(u32, &str)] = if mbr {
+        &[(1, "fat16"), (5, "ext2"), (6, "exfat")]
+    } else {
+        &[(1, "fat32"), (2, "ext4"), (3, "ntfs"), (4, "exfat")]
+    };
+    for &(part, fs) in parts {
+        let (code, out) = run(&alloc::format!("cat {part} /hello.txt"));
+        check(&alloc::format!("cat {fs}"), code == Some(0) && out.contains(HELLO));
+        let ls = run(&alloc::format!("ls {part} /Docs"));
+        check(&alloc::format!("ls {fs}"), ls.0 == Some(0) && ls.1.contains("sub/"));
+        let copied = run(&alloc::format!("copy {part} /Docs/sub/deep/pattern.bin /{fs}.bin"));
+        check(&alloc::format!("copy {fs}"), copied.0 == Some(0));
+    }
+    // A large, fragmented file (FAT32 on the GPT disk, exFAT on the MBR one).
+    let big = if mbr { 6 } else { 1 };
+    check("copy big", run(&alloc::format!("copy {big} /big.bin /big.bin")).0 == Some(0));
+    let (code, listing) = {
+        let mut result = None;
+        let out = crate::syscall::capture_debug_write(|| result = Some(crate::fs::run("ls --json /")));
+        (result, alloc::string::String::from_utf8_lossy(&out).into_owned())
+    };
+    check(
+        "tfs has big",
+        matches!(code, Some(Ok(crate::process::ExitStatus::Exited(0))))
+            && listing.contains("\"name\":\"big.bin\",\"kind\":\"file\",\"size\":307200"),
+    );
+    // The driver's own checks on the read-only endpoint (ranges, window, every write).
+    for &(part, fs) in parts {
+        check(&alloc::format!("limits {fs}"), run(&alloc::format!("limits {part}")).0 == Some(0));
+    }
+    // Refused: Toren's own partition (GPT) or the extended container (MBR), a missing
+    // partition, a missing file.
+    let (code, out) = run(if mbr { "ls 2 /" } else { "ls 5 /" });
+    let why = if mbr { "no such partition" } else { "Toren's own partition" };
+    check("refused", code == Some(1) && out.contains(why));
+    check("missing partition", run("ls 40 /").0 == Some(1));
+    check("missing file", run(&alloc::format!("cat {} /nope.txt", parts[0].0)).0 == Some(1));
+    // The same through the user shell's `foreign` (it starts `fsread` with its own copy of
+    // `block-ro`); tests/run.sh checks the listing it prints.
+    #[cfg(target_arch = "x86_64")]
+    crate::user_shell::run_lines(&[&alloc::format!("foreign ls {} /Docs/sub", parts[0].0)]);
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }

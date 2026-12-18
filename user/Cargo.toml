@@ -18,6 +18,7 @@ members = [
     "shell",
     "demos",
     "foreign-fs",
+    "fsread",
 ]
 resolver = "3"
 

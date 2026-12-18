@@ -10,8 +10,8 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       fixed pseudo-random bytes, 3 Toren TFS (the rest, zero). Writes IMG.outside, the SHA-256
       of every byte outside partition 3 (both tables, the other partitions, the gaps).
       --corrupt-primary then breaks the primary header's CRC (the backup stays valid).
-  gpt_disk.py outside IMG
-      Exit 0 if the bytes outside partition 3 are unchanged.
+  gpt_disk.py outside IMG [N]
+      Exit 0 if the bytes outside partition N (default 3) are unchanged.
   gpt_disk.py verify IMG
       Exit 0 if sgdisk finds the table Toren wrote valid, with one Toren TFS partition.
   gpt_disk.py windows IMG
@@ -22,6 +22,14 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       A disk with one Toren TFS partition at 1 MiB exactly as large as the file POOL (an
       encrypted pool made by tfs-server's `write_unlock_test_pool`), POOL copied into it.
       For the unlock cases.
+  gpt_disk.py foreign IMG IMAGES
+      128 MiB for the foreign file system case: 1 FAT32, 2 ext4, 3 NTFS, 4 exFAT (the
+      user/foreign-fs test images from IMAGES, unpacked), 5 Toren TFS over the rest (zero).
+      Writes IMG.outside like `build`, for partition 5.
+  gpt_disk.py foreign-mbr IMG IMAGES
+      64 MiB with an MBR and no GPT: primary 1 FAT16 at LBA 63 (not 4 KiB aligned), extended 2
+      from 17 MiB with logical 5 ext2 and logical 6 exFAT (at an odd sector again), each in its
+      own EBR. No Toren partition: the disk must stay unchanged.
   gpt_disk.py installed IMG
       Exit 0 if sgdisk finds exactly the installer's table valid: 1 EFI system partition of
       256 MiB at 1 MiB, 2 Toren TFS over the rest, both 1 MiB aligned.
@@ -48,8 +56,8 @@ def partition(img, n):
     return first, last, guid
 
 
-def outside_sha(img):
-    first, last, _ = partition(img, 3)
+def outside_sha(img, n=3):
+    first, last, _ = partition(img, n)
     h = hashlib.sha256()
     with open(img, "rb") as f:
         h.update(f.read(first * SECTOR))
@@ -82,6 +90,65 @@ def build(img, corrupt):
             b = f.read(1)
             f.seek(SECTOR + 40)
             f.write(bytes([b[0] ^ 0xFF]))
+
+
+def unpack(images, name):
+    import gzip
+    with gzip.open(f"{images}/{name}.img.gz", "rb") as f:
+        return f.read()
+
+
+def foreign(img, images):
+    with open(img, "wb") as f:
+        f.truncate(128 << 20)
+    sgdisk(
+        "-o",
+        "-n", "1:2048:+40M", "-t", "1:0700", "-c", "1:FAT32",
+        "-n", "2:0:+8M", "-t", "2:8300", "-c", "2:ext4",
+        "-n", "3:0:+16M", "-t", "3:0700", "-c", "3:NTFS",
+        "-n", "4:0:+8M", "-t", "4:0700", "-c", "4:exFAT",
+        "-n", "5:0:0", "-t", f"5:{TOREN}", "-c", "5:Toren",
+        img,
+    )
+    with open(img, "r+b") as f:
+        for n, name in ((1, "fat32"), (2, "ext4"), (3, "ntfs"), (4, "exfat")):
+            first, last, _ = partition(img, n)
+            data = unpack(images, name)
+            if len(data) != (last + 1 - first) * SECTOR:
+                raise SystemExit(f"{name}: {len(data)} bytes, partition {first}..{last}")
+            f.seek(first * SECTOR)
+            f.write(data)
+    with open(img + ".outside", "w") as f:
+        f.write(outside_sha(img, 5))
+
+
+def mbr_entry(sector, i, kind, first, count):
+    at = 446 + 16 * i
+    sector[at + 4] = kind
+    sector[at + 8:at + 12] = first.to_bytes(4, "little")
+    sector[at + 12:at + 16] = count.to_bytes(4, "little")
+    sector[510:512] = b"\x55\xaa"
+
+
+def foreign_mbr(img, images):
+    total = (64 << 20) // SECTOR
+    ext, ebr2 = 34816, 34816 + 12288
+    fat16, ext2, exfat = (unpack(images, n) for n in ("fat16", "ext2", "exfat"))
+    mbr, ebr1, ebr2s = bytearray(SECTOR), bytearray(SECTOR), bytearray(SECTOR)
+    mbr_entry(mbr, 0, 0x06, 63, len(fat16) // SECTOR)
+    mbr_entry(mbr, 1, 0x0F, ext, total - ext)
+    # EBR 1: logical 5 at +2048 from it; the next EBR, relative to the extended partition.
+    mbr_entry(ebr1, 0, 0x83, 2048, len(ext2) // SECTOR)
+    mbr_entry(ebr1, 1, 0x05, ebr2 - ext, 63 + len(exfat) // SECTOR)
+    # EBR 2: logical 6 at +63 from it, the last.
+    mbr_entry(ebr2s, 0, 0x07, 63, len(exfat) // SECTOR)
+    assert 63 + len(fat16) // SECTOR <= ext and ext + 2048 + len(ext2) // SECTOR <= ebr2
+    with open(img, "wb") as f:
+        f.truncate(total * SECTOR)
+        for lba, data in ((0, mbr), (63, fat16), (ext, ebr1), (ext + 2048, ext2),
+                          (ebr2, ebr2s), (ebr2 + 63, exfat)):
+            f.seek(lba * SECTOR)
+            f.write(data)
 
 
 def windows(img):
@@ -147,8 +214,15 @@ def main():
         build(img, "--corrupt-primary" in sys.argv[3:])
         return 0
     if cmd == "outside":
+        n = int(sys.argv[3]) if len(sys.argv) > 3 else 3
         with open(img + ".outside") as f:
-            return 0 if f.read().strip() == outside_sha(img) else 1
+            return 0 if f.read().strip() == outside_sha(img, n) else 1
+    if cmd == "foreign":
+        foreign(img, sys.argv[3])
+        return 0
+    if cmd == "foreign-mbr":
+        foreign_mbr(img, sys.argv[3])
+        return 0
     if cmd == "sealed":
         sealed(img, sys.argv[3])
         return 0

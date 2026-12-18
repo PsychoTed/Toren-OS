@@ -65,6 +65,8 @@ pub enum Msg {
     HelpMkdir,
     HelpRm,
     HelpLsblk,
+    HelpForeign,
+    ForeignUnavailable,
     HelpVer,
     HelpTime,
     HelpWhoami,
@@ -295,6 +297,14 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::HelpLsblk => (
             "List the disk and its partitions",
             "Listar disken och dess partitioner",
+        ),
+        Msg::HelpForeign => (
+            "Read the disk's other partitions (FAT, exFAT, ext4, NTFS); copy files into TFS",
+            "Läser diskens andra partitioner (FAT, exFAT, ext4, NTFS); kopierar filer till TFS",
+        ),
+        Msg::ForeignUnavailable => (
+            "No disk with other partitions to read",
+            "Ingen disk med andra partitioner att läsa",
         ),
         Msg::HelpVer => ("Show system version", "Visar systemversion"),
         Msg::HelpTime => (
