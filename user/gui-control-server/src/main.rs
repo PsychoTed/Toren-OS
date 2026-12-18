@@ -241,6 +241,10 @@ mod target {
                 menu: launcher.map(|_| Menu::new(power.is_some())),
                 focus_next_launch: false,
                 pointer: super::pointer::Route::default(),
+                state_requests: [None; 8],
+                indicator_until: None,
+                swallowed: 0,
+                uses_escape: [false; 8],
             }))
         } else {
             None
@@ -384,13 +388,12 @@ mod target {
         if service.1.store.is_some()
             && let Some(managed) = service.1.managed.as_ref()
         {
-            // Placement keeps every window within its own limits; this is
-            // the outer bound for any of them.
-            let Point(width, height) = managed.layout.largest();
-            let Point(fit_width, fit_height) = managed.layout.fit(SizeSpec::DEFAULT).max;
+            // Placement keeps every window within its own limits and the
+            // buffer limit; a full-screen window is the largest of them.
+            let output = managed.desktop.output();
             service.0.set_resize_limit(Damage {
-                width: width.max(fit_width),
-                height: height.max(fit_height),
+                width: output.width,
+                height: output.height,
                 ..DAMAGE
             });
         }
@@ -434,6 +437,11 @@ mod target {
                 } else {
                     pixels.apply_pending_titles()?
                 };
+                let indicator_deadline = if trusted.get() {
+                    None
+                } else {
+                    pixels.expire_indicator()?
+                };
                 let clock_deadline = if !trusted.get()
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -457,6 +465,7 @@ mod target {
                             .filter_map(|c| c.client.deadline())
                             .chain(clock_deadline)
                             .chain(title_deadline)
+                            .chain(indicator_deadline)
                             .min()
                             .map_or(Deadline::Never, Deadline::At)
                     }
@@ -527,12 +536,73 @@ mod target {
                                     if consumed {
                                         return Ok(());
                                     }
+                                    // F11 toggles full screen; Esc leaves it unless the
+                                    // app uses Esc (ADR-0033 section 8). Their releases
+                                    // stay with the compositor too.
+                                    if let Some(bit) = state_key_bit(key.scancode) {
+                                        if !key.pressed {
+                                            if managed.swallowed & bit != 0 {
+                                                managed.swallowed &= !bit;
+                                                return Ok(());
+                                            }
+                                        } else if let Some(slot) = managed.layout.focus() {
+                                            let full = managed.layout.state(slot)
+                                                == WindowState::Fullscreen;
+                                            let state = if bit == F11_BIT && !full {
+                                                Some(WindowState::Fullscreen)
+                                            } else if full
+                                                && (bit == F11_BIT
+                                                    || slots[slot]
+                                                        .as_ref()
+                                                        .is_some_and(|c| !c.client.uses_escape()))
+                                            {
+                                                Some(WindowState::Normal)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(state) = state {
+                                                managed.swallowed |= bit;
+                                                request_state(
+                                                    managed,
+                                                    slots,
+                                                    compositor,
+                                                    &mut window_serial,
+                                                    slot,
+                                                    state,
+                                                )?;
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
                                 }
-                                if let Some(menu) =
-                                    pixels.managed.as_mut().and_then(|m| m.menu.as_mut())
+                                if let Some(managed) = pixels.managed.as_deref_mut()
+                                    && let Some(menu) = managed.menu.as_mut()
                                 {
                                     let (handled, app) = menu.key(key);
                                     menu_action = menu_action.or(app);
+                                    // Super+Up maximizes the focused window and
+                                    // Super+Down restores it.
+                                    if handled
+                                        && key.pressed
+                                        && !menu.visible
+                                        && menu.super_held()
+                                        && matches!(key.scancode, SUPER_UP | SUPER_DOWN)
+                                        && let Some(slot) = managed.layout.focus()
+                                    {
+                                        let state = if key.scancode == SUPER_UP {
+                                            WindowState::Maximized
+                                        } else {
+                                            WindowState::Normal
+                                        };
+                                        request_state(
+                                            managed,
+                                            slots,
+                                            compositor,
+                                            &mut window_serial,
+                                            slot,
+                                            state,
+                                        )?;
+                                    }
                                     if handled {
                                         return Ok(());
                                     }
@@ -604,7 +674,9 @@ mod target {
                                             r.release(PointerButton::Left, under, grabbed)
                                         });
                                     }
-                                    if !pressed {
+                                    // A full-screen window covers the components.
+                                    let covered = managed.layout.fullscreen_top().is_some();
+                                    if !pressed && !covered {
                                         let (consumed, entry) =
                                             managed.desktop.release(managed.layout.cursor());
                                         if consumed {
@@ -652,8 +724,13 @@ mod target {
                                     // A press on any component but the Apps button.
                                     let clock = pressed
                                         && !menu_open
+                                        && !covered
                                         && managed.desktop.press(managed.layout.cursor());
-                                    if let Some(menu) = managed.menu.as_mut().filter(|_| !clock) {
+                                    if let Some(menu) = managed
+                                        .menu
+                                        .as_mut()
+                                        .filter(|menu| !clock && (menu.visible || !covered))
+                                    {
                                         let (handled, app) = menu.pointer(
                                             managed.layout.cursor(),
                                             managed.desktop.apps_rect(),
@@ -669,6 +746,7 @@ mod target {
                                         return Ok(());
                                     }
                                     let old_focus = managed.layout.focus();
+                                    managed.layout.set_now(clock_get()?);
                                     let action = managed.layout.button(pressed);
                                     let focus = managed.layout.focus();
                                     selected = focus.unwrap_or(usize::MAX);
@@ -713,8 +791,22 @@ mod target {
                                             },
                                             WindowState::Normal,
                                         ) {
-                                            managed.layout.pending_resize(slot, frame);
+                                            managed.layout.pending_resize(
+                                                slot,
+                                                frame,
+                                                WindowState::Normal,
+                                            );
                                         }
+                                    }
+                                    if let Action::State(slot, state) = action {
+                                        request_state(
+                                            managed,
+                                            slots,
+                                            compositor,
+                                            &mut window_serial,
+                                            slot,
+                                            state,
+                                        )?;
                                     }
                                     pointer_changed = true;
                                 }
@@ -819,6 +911,22 @@ mod target {
                     let output = display.output();
                     pixels.repaint_managed(Rect(0, 0, output.width, output.height))?;
                     let _ = debug_write("gui-theme: applied\n");
+                }
+                if !trusted.get()
+                    && let Some(managed) = pixels.managed.as_deref_mut()
+                {
+                    for slot in 0..slots.len().min(8) {
+                        if let Some(state) = managed.state_requests[slot].take() {
+                            request_state(
+                                managed,
+                                slots,
+                                compositor,
+                                &mut window_serial,
+                                slot,
+                                state,
+                            )?;
+                        }
+                    }
                 }
                 if !trusted.get() {
                     let now = clock_get()?;
@@ -1156,6 +1264,72 @@ mod target {
         )
     }
 
+    const F11_BIT: u8 = 1;
+    const ESC_BIT: u8 = 2;
+    const SUPER_UP: u16 = 0x148;
+    const SUPER_DOWN: u16 = 0x150;
+    /// How long the full-screen indicator shows after entering full screen.
+    const INDICATOR_NS: u64 = 3_000_000_000;
+
+    /// The full-screen indicator (ADR-0024): top centre, above everything.
+    fn indicator(screen_width: u32, uses_escape: bool) -> (Rect, &'static str) {
+        let label = super::i18n::text(if uses_escape {
+            "window-fullscreen-leave-f11"
+        } else {
+            "window-fullscreen-leave"
+        });
+        let width = (label.chars().count() as u32 * 8 + 16).min(screen_width);
+        (Rect((screen_width - width) / 2, 8, width, 24), label)
+    }
+
+    fn state_key_bit(scancode: u16) -> Option<u8> {
+        match scancode {
+            0x57 => Some(F11_BIT),
+            0x01 => Some(ESC_BIT),
+            _ => None,
+        }
+    }
+
+    /// Ask the app to take a window state (ADR-0033 section 8). The window
+    /// changes when the app's frame in the new size arrives.
+    fn request_state(
+        managed: &mut Managed,
+        slots: &mut [Option<Connection>],
+        compositor: &mut Compositor<OwnedHandle>,
+        serial: &mut u64,
+        slot: usize,
+        state: WindowState,
+    ) -> Result<(), Error> {
+        let Some(frame) = managed.layout.state_frame(slot, state) else {
+            return Ok(());
+        };
+        let Some(connection) = slots.get_mut(slot).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        if connection.client.prompt() {
+            return Ok(());
+        }
+        managed.uses_escape[slot] = connection.client.uses_escape();
+        *serial = serial.checked_add(1).ok_or(Error::InvalidArgument)?;
+        let Point(width, height) = frame.extent;
+        if compositor.configure(
+            &mut connection.client,
+            *serial,
+            Damage {
+                width,
+                height,
+                ..DAMAGE
+            },
+            state,
+        ) {
+            managed.layout.pending_resize(slot, frame, state);
+            if state == WindowState::Fullscreen {
+                managed.indicator_until = Some(clock_get()?.saturating_add(INDICATOR_NS));
+            }
+        }
+        Ok(())
+    }
+
     fn window_key(
         slots: &mut [Option<Connection>],
         compositor: &mut Compositor<OwnedHandle>,
@@ -1270,6 +1444,14 @@ mod target {
         menu: Option<Menu>,
         focus_next_launch: bool,
         pointer: super::pointer::Route,
+        /// Window states apps asked for, applied in the next pass.
+        state_requests: [Option<WindowState>; 8],
+        /// The full-screen indicator shows until then.
+        indicator_until: Option<u64>,
+        /// F11 and Esc presses the compositor used: their releases stay too.
+        swallowed: u8,
+        /// Per window: its app handles Esc, so only F11 leaves full screen.
+        uses_escape: [bool; 8],
     }
 
     impl Managed {
@@ -1438,6 +1620,7 @@ mod target {
             let current: [Option<Point>; 8] =
                 core::array::from_fn(|slot| managed.layout.origin(slot));
             let extents: [Point; 8] = core::array::from_fn(|slot| managed.layout.extent(slot));
+            let bars: [u32; 8] = core::array::from_fn(|slot| managed.layout.title_height(slot));
             let new_cursor = managed.layout.cursor();
             let new_focus = managed.layout.focus();
             let raised = (order != managed.layout.order())
@@ -1445,15 +1628,19 @@ mod target {
                 .flatten();
             for (slot, (old, new)) in origins.into_iter().zip(current).enumerate() {
                 let Point(width, height) = extents[slot];
+                let bar = bars[slot];
                 if old != new {
                     for Point(x, y) in [old, new].into_iter().flatten() {
-                        self.repaint_managed(Rect(x, y, width, TITLE + height))?;
+                        self.repaint_managed(Rect(x, y, width, bar + height))?;
                     }
                 } else if let Some(Point(x, y)) = new {
                     if raised == Some(slot) {
-                        self.repaint_managed(Rect(x, y, width, TITLE + height))?;
-                    } else if focus != new_focus && [focus, new_focus].contains(&Some(slot)) {
-                        self.repaint_managed(Rect(x, y, width, TITLE))?;
+                        self.repaint_managed(Rect(x, y, width, bar + height))?;
+                    } else if bar != 0
+                        && focus != new_focus
+                        && [focus, new_focus].contains(&Some(slot))
+                    {
+                        self.repaint_managed(Rect(x, y, width, bar))?;
                     }
                 }
             }
@@ -1483,32 +1670,46 @@ mod target {
                     let title = managed.titles[slot]
                         .as_ref()
                         .map_or("Window", Title::as_str);
+                    let bar = managed.layout.title_height(slot);
                     if let Some(Point(x, y)) = managed.layout.origin(slot) {
-                        if damage.intersect(Rect(x, y, width, TITLE)).is_some() {
+                        if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                             let title_bg = if managed.layout.focus() == Some(slot) {
                                 palette().surface_raised
                             } else {
                                 palette().surface
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
-                            display.desktop_text(x + 4, y + 4, width - 36, title)?;
-                            display.desktop_text(x + width - 28, y + 4, 12, "-")?;
+                            let buttons = if managed.layout.maximizable(slot) {
+                                // Maximize: a box, or two stacked boxes to restore.
+                                let left = x + width - 28;
+                                let outline = |x: u32, y: u32, w: u32, h: u32| {
+                                    let colour = palette().text;
+                                    display.fill_rect(x, y, w, 1, colour)?;
+                                    display.fill_rect(x, y + h - 1, w, 1, colour)?;
+                                    display.fill_rect(x, y, 1, h, colour)?;
+                                    display.fill_rect(x + w - 1, y, 1, h, colour)
+                                };
+                                if managed.layout.state(slot) == WindowState::Normal {
+                                    outline(left, y + 7, 9, 9)?;
+                                } else {
+                                    outline(left + 2, y + 5, 7, 7)?;
+                                    display.fill_rect(left, y + 9, 7, 7, title_bg)?;
+                                    outline(left, y + 9, 7, 7)?;
+                                }
+                                3
+                            } else {
+                                2
+                            };
+                            display.desktop_text(x + 4, y + 4, width - 4 - buttons * 16, title)?;
+                            display.desktop_text(x + width - buttons * 16 + 4, y + 4, 12, "-")?;
                             display.desktop_text(x + width - 12, y + 4, 12, "x")?;
                         }
-                        if damage
-                            .intersect(Rect(x, y + TITLE, width, height))
-                            .is_some()
-                        {
+                        let y = y + bar;
+                        if damage.intersect(Rect(x, y, width, height)).is_some() {
                             if self.visible[slot] == WindowView::Prompt {
                                 super::display::draw_close_prompt(self.snapshot);
-                                display.fill_rect(
-                                    x,
-                                    y + TITLE,
-                                    width,
-                                    height,
-                                    palette().background,
-                                )?;
-                                display.present_at(x, y + TITLE, WIDTH, self.snapshot)?;
+                                display.fill_rect(x, y, width, height, palette().background)?;
+                                display.present_at(x, y, WIDTH, self.snapshot)?;
                             } else {
                                 let length = (width * height * 4) as usize;
                                 let frame = match self.store.as_ref() {
@@ -1517,12 +1718,12 @@ mod target {
                                 };
                                 match frame.filter(|frame| frame.len() >= length) {
                                     Some(frame) => {
-                                        display.present_at(x, y + TITLE, width, &frame[..length])?
+                                        display.present_at(x, y, width, &frame[..length])?
                                     }
                                     // No frame of this size yet.
                                     None => display.fill_rect(
                                         x,
-                                        y + TITLE,
+                                        y,
                                         width,
                                         height,
                                         palette().background,
@@ -1532,20 +1733,35 @@ mod target {
                         }
                     }
                 }
-                // Components float above the windows.
-                managed.desktop.paint_widgets(display)?;
-                managed.desktop.paint_dock(display, |slot| {
-                    managed.titles[slot]
-                        .as_ref()
-                        .map_or("Window", Title::as_str)
-                })?;
-                if damage.intersect(managed.desktop.clock_rect()).is_some() {
-                    managed.desktop.paint_clock(display, self.snapshot)?;
+                // Components float above the windows, unless a full-screen
+                // window covers them; then only its indicator shows.
+                let covered = managed.layout.fullscreen_top();
+                if covered.is_none() {
+                    managed.desktop.paint_widgets(display)?;
+                    managed.desktop.paint_dock(display, |slot| {
+                        managed.titles[slot]
+                            .as_ref()
+                            .map_or("Window", Title::as_str)
+                    })?;
+                    if damage.intersect(managed.desktop.clock_rect()).is_some() {
+                        managed.desktop.paint_clock(display, self.snapshot)?;
+                    }
+                } else if let Some(slot) = covered
+                    && managed.indicator_until.is_some()
+                {
+                    let uses_escape = managed.uses_escape[slot];
+                    let (rect, label) = indicator(display.output().width, uses_escape);
+                    let Rect(x, y, w, h) = rect;
+                    // A trusted surface (ADR-0024): fixed colours, never the theme.
+                    display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
+                    display.text_in(x + 8, y + 4, w - 16, label, TRUSTED.text)?;
                 }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
-                    display.fill_rect(x, y, w, h, palette().surface_raised)?;
-                    display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
+                    if covered.is_none() {
+                        display.fill_rect(x, y, w, h, palette().surface_raised)?;
+                        display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
+                    }
                     if menu.visible {
                         let rect =
                             menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
@@ -1564,7 +1780,10 @@ mod target {
             let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
-            let origin = managed.layout.origin(slot);
+            let origin = managed
+                .layout
+                .origin(slot)
+                .filter(|_| managed.layout.title_height(slot) != 0);
             let Point(width, _) = managed.layout.extent(slot);
             if let Some(Point(x, y)) = origin {
                 self.repaint_managed(Rect(x, y, width, TITLE))?;
@@ -1591,6 +1810,26 @@ mod target {
                 Some(rect) => self.repaint_managed(rect),
                 None => Ok(()),
             }
+        }
+
+        /// Hide the full-screen indicator once its time is up; until then,
+        /// return when that is.
+        fn expire_indicator(&mut self) -> Result<Option<u64>, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(None);
+            };
+            let Some(until) = managed.indicator_until else {
+                return Ok(None);
+            };
+            if clock_get()? < until {
+                return Ok(Some(until));
+            }
+            managed.indicator_until = None;
+            let (rect, _) = indicator(managed.desktop.output().width, true);
+            let (wide, _) = indicator(managed.desktop.output().width, false);
+            self.repaint_managed(rect)?;
+            self.repaint_managed(wide)?;
+            Ok(None)
         }
 
         fn apply_pending_titles(&mut self) -> Result<Option<u64>, Error> {
@@ -1639,6 +1878,7 @@ mod target {
             if let Some(managed) = self.managed.as_mut() {
                 let origin = managed.layout.origin(slot);
                 let Point(width, height) = managed.layout.extent(slot);
+                let bar = managed.layout.title_height(slot);
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
                     if slot == 0 {
@@ -1654,7 +1894,7 @@ mod target {
                 }
                 self.visible[slot] = view;
                 if let Some(Point(x, y)) = origin {
-                    self.repaint_managed(Rect(x, y, width, TITLE + height))?;
+                    self.repaint_managed(Rect(x, y, width, bar + height))?;
                 }
                 if view == WindowView::Closed {
                     self.sync_dock()?;
@@ -1702,7 +1942,8 @@ mod target {
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
                 if new && let Some(Point(x, y)) = managed.layout.origin(slot) {
-                    self.repaint_managed(Rect(x, y + TITLE, width, height))?;
+                    let bar = managed.layout.title_height(slot);
+                    self.repaint_managed(Rect(x, y + bar, width, height))?;
                 }
                 return self.repaint_title(slot);
             }
@@ -1721,6 +1962,14 @@ mod target {
             layout.set_limits(slot, layout.fit(spec));
             let Point(width, height) = layout.extent(slot);
             Some((width, height))
+        }
+
+        fn state_wish(&mut self, client: u64, state: WindowState) {
+            if let Some(managed) = self.managed.as_deref_mut()
+                && let Some(request) = managed.state_requests.get_mut(client as usize)
+            {
+                *request = Some(state);
+            }
         }
 
         fn validate(&self, memory: &OwnedHandle, area: Damage) -> Result<bool, Error> {
@@ -1791,26 +2040,33 @@ mod target {
                 if focus {
                     managed.layout.focus_window(slot);
                 }
+                let before = managed.layout.state(slot);
                 let old = managed
                     .layout
                     .commit_resize(slot, Point(area.width, area.height));
                 let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
                 };
-                if let Some(old) = old {
+                let bar = managed.layout.title_height(slot);
+                if old.is_some() && managed.layout.state(slot) != before {
+                    // Maximize, full screen or back: the components and the
+                    // indicator change with the window.
+                    let output = managed.desktop.output();
+                    self.repaint_managed(Rect(0, 0, output.width, output.height))?;
+                } else if let Some(old) = old {
                     let Point(old_x, old_y) = old.origin;
                     let Point(old_width, old_height) = old.extent;
                     let left = x.min(old_x);
                     let top = y.min(old_y);
                     let right = (x + area.width).max(old_x + old_width);
-                    let bottom = (y + TITLE + area.height).max(old_y + TITLE + old_height);
+                    let bottom = (y + bar + area.height).max(old_y + bar + old_height);
                     // Commit the new origin and pixels in one damaged region.
                     self.repaint_managed(Rect(left, top, right - left, bottom - top))?;
                 } else {
                     if new || focus {
                         self.repaint_title(slot)?;
                     }
-                    self.repaint_managed(Rect(x, y + TITLE, area.width, area.height))?;
+                    self.repaint_managed(Rect(x, y + bar, area.width, area.height))?;
                 }
                 return Ok(Some(clock_get()?));
             }

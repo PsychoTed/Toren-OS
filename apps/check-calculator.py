@@ -10,6 +10,9 @@ x,y,width,height] ...`) after every frame that changed it.
 2. A click on its title bar focuses it; keypad 7 + 5 Enter must show 12.
 3. `lang sv` in the shell switches `locale.language`: the open window must
    follow at once (title, decimal key `,`, the number `1,5`).
+4. Window states (ADR-0033 section 8): F11 makes it full screen, Esc does
+   not leave (the calculator uses Esc), F11 does; a double click on the
+   title bar maximizes it to the work area and a second one restores it.
 
 Usage: check-calculator.py ISO [--qemu qemu-system-x86_64]
 """
@@ -72,6 +75,17 @@ def move(monitor, dx, dy):
         ]})
         dx, dy = dx - sx, dy - sy
         time.sleep(0.04)
+
+
+def screen(monitor):
+    """The output's size, from a screen dump."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, "screen.ppm")
+        qmp(monitor, "screendump", {"filename": path, "format": "ppm"})
+        with open(path, "rb") as dump:
+            dump.readline()
+            width, height = map(int, dump.readline().split())
+    return width, height
 
 
 def click(monitor):
@@ -179,6 +193,34 @@ def check(args, monitor):
                         and "." not in names and status(nodes) == "1,5")
             guest.wait(swedish, timeout=20)
             print("Calculator: lang sv relabels the open window (Kalkylator, 1,5)")
+
+            width, height = screen(monitor)
+
+            def size_is(size):
+                def check(t):
+                    nodes = tree(t)
+                    return nodes and nodes[0][2][2:] == size
+                check.__doc__ = f"the window at {size[0]}x{size[1]}"
+                return check
+
+            key(monitor, "f11")
+            guest.wait(size_is((width, height)), timeout=20)
+            key(monitor, "esc")
+            guest.wait(lambda t: (n := tree(t)) and status(n) == "0", timeout=20)
+            if tree(transcript)[0][2][2:] != (width, height):
+                raise ValueError("Esc left full screen although the calculator uses it")
+            key(monitor, "f11")
+            guest.wait(size_is((320, 440)), timeout=20)
+            print(f"Calculator: F11 full screen at {width}x{height}, Esc stays with the app, F11 leaves")
+
+            # The pointer still rests on the title bar from the first click.
+            click(monitor)
+            click(monitor)
+            guest.wait(size_is((width, height - 40 - 40 - 24)), timeout=20)
+            click(monitor)
+            click(monitor)
+            guest.wait(size_is((320, 440)), timeout=20)
+            print("Calculator: double click on the title maximizes and restores")
             return True
         except ValueError:
             sys.stderr.buffer.write(bytes(transcript[-4000:]))

@@ -32,3 +32,7 @@ menu-power-confirm = Confirm
 
 # Shown when an entry's app is not installed yet.
 menu-not-installed = Not installed yet
+
+# Full-screen indicator (ADR-0024, ADR-0033 section 8).
+window-fullscreen-leave = Full screen: press F11 or Esc to leave
+window-fullscreen-leave-f11 = Full screen: press F11 to leave

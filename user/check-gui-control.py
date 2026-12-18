@@ -541,7 +541,8 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     dragged = WINDOW_TOP + 6 + 30
     dock_point = (dock + 4, height - 20)
 
-    minimize_x = 64 + window_width - 24
+    # A launched (resizable) window has three buttons: minimize, maximize, close.
+    minimize_x = 64 + window_width - (40 if launch else 24)
     close_x = 64 + window_width - 6
     move(minimize_x - 72, 0)
     button(True)

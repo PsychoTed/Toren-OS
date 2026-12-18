@@ -10,7 +10,7 @@
 
 extern crate alloc;
 
-use crate::pixels::{Pixels, TERMINAL_BYTES};
+use crate::pixels::{MAX_LENGTH, Pixels};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -253,7 +253,7 @@ impl Surface {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or(Error::InvalidArgument)?;
-        if width == 0 || height == 0 || length > TERMINAL_BYTES {
+        if width == 0 || height == 0 || length > MAX_LENGTH {
             return Err(Error::InvalidArgument);
         }
         let buffer = configure.checked_add(1).ok_or(Error::InvalidArgument)?;

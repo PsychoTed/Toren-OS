@@ -21,6 +21,9 @@ pub struct Client {
     keys: Keys,
     /// The app's size wish (ADR-0033 section 8), once it sent one.
     size_spec: Option<SizeSpec>,
+    /// When the app last received a key press or pointer press: it may ask
+    /// for full screen or maximize only in answer to one.
+    input_at: Option<u64>,
 }
 
 impl Client {
@@ -33,6 +36,7 @@ impl Client {
             resize: Resize::new(width, height),
             keys: Keys::new(),
             size_spec: None,
+            input_at: None,
         })
     }
     pub fn key(&mut self, code: u16, pressed: bool) {
@@ -103,7 +107,16 @@ impl Client {
     pub fn wait_close(&mut self) {
         self.close.wait();
     }
+
+    /// The app handles Esc itself, so Esc does not leave full screen.
+    pub fn uses_escape(&self) -> bool {
+        self.size_spec.is_some_and(|spec| spec.uses_escape)
+    }
 }
+
+/// How long after a key or pointer press an app may still ask for full
+/// screen or maximize (ADR-0033 section 8).
+pub const USER_ACTION_NS: u64 = 1_000_000_000;
 
 const KEY_CAPACITY: usize = 64;
 const KEY_RELEASE: u16 = 0x8000;
@@ -248,6 +261,7 @@ pub struct Reply<T> {
     read_key: bool,
     select_pointer: bool,
     size_spec: Option<SizeSpec>,
+    state: Option<WindowState>,
     now: u64,
 }
 
@@ -270,6 +284,9 @@ pub trait PixelTransport<T> {
     fn size_wish(&mut self, _client: u64, _spec: SizeSpec) -> Option<(u32, u32)> {
         None
     }
+    /// The app asked for a window state and the rules allow it; the
+    /// transport changes the window when it can.
+    fn state_wish(&mut self, _client: u64, _state: WindowState) {}
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -347,6 +364,7 @@ impl<T> Compositor<T> {
             read_key: false,
             select_pointer: false,
             size_spec: None,
+            state: None,
             now,
         };
         reply.message = match client.session.route(request) {
@@ -400,9 +418,17 @@ impl<T> Compositor<T> {
                 reply.size_spec = Some(spec);
                 client.session.response(CompositorEvent::SizeRequested)
             }
-            // Maximize and fullscreen land with per-window extents; until
-            // then only the normal state is granted.
-            Request::RequestState(WindowState::Normal) => {
+            // Normal is always allowed; maximize and full screen only in
+            // answer to a user action the app received. The compositor may
+            // still not change the window (a fixed size, a pending resize).
+            Request::RequestState(state)
+                if state == WindowState::Normal
+                    || (state != WindowState::Tiled
+                        && client
+                            .input_at
+                            .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS)) =>
+            {
+                reply.state = Some(state);
                 client.session.response(CompositorEvent::StateRequested)
             }
             Request::RequestState(_) => client
@@ -516,6 +542,19 @@ impl<T> Compositor<T> {
         }
         if reply.read_key {
             client.keys.delivered();
+            if matches!(
+                reply.message.event,
+                CompositorEvent::KeyInput { pressed: true, .. }
+                    | CompositorEvent::Pointer {
+                        event: PointerEvent::Press(_),
+                        ..
+                    }
+            ) {
+                client.input_at = Some(reply.now);
+            }
+        }
+        if let Some(state) = reply.state {
+            transport.state_wish(client.id, state);
         }
         if reply.select_pointer {
             client.keys.pointer = true;
@@ -1442,6 +1481,45 @@ mod tests {
                 ClientEvent::RequestState(WindowState::Fullscreen),
                 None
             ),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn full_screen_is_granted_only_right_after_user_input() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 1);
+        assert!(!client.uses_escape());
+        let ask = |host: &mut Harness, client: &Client, now| {
+            host.compositor
+                .prepare(
+                    client,
+                    Some(ClientMessage {
+                        generation: 0,
+                        event: ClientEvent::RequestState(WindowState::Fullscreen),
+                    }),
+                    None,
+                    now,
+                    &mut host.transport,
+                )
+                .unwrap()
+                .message
+                .event
+        };
+        assert_eq!(
+            ask(&mut host, &client, 0),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
+        );
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        client.key(0x57, true);
+        assert!(matches!(
+            host.call(&mut client, ClientEvent::ReadKey, None),
+            CompositorEvent::KeyInput { pressed: true, .. }
+        ));
+        // The key arrived at time 0: a second later it no longer counts.
+        assert_eq!(ask(&mut host, &client, 1), CompositorEvent::StateRequested);
+        assert_eq!(
+            ask(&mut host, &client, USER_ACTION_NS),
             CompositorEvent::Rejected(Rejection::NotAllowed)
         );
     }
