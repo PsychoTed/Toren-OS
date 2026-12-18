@@ -19,8 +19,14 @@ pub const DOORBELLS: u64 = 0x1000;
 pub const MMIO_BYTES: u64 = 2 * PAGE;
 
 pub const CC_EN: u32 = 1;
+/// `CC.SHN`: 01 = normal shutdown notification (Base 3.6.2).
+pub const CC_SHN_MASK: u32 = 3 << 14;
+pub const CC_SHN_NORMAL: u32 = 1 << 14;
 pub const CSTS_RDY: u32 = 1;
 pub const CSTS_CFS: u32 = 1 << 1;
+/// `CSTS.SHST`: 10 = shutdown processing complete.
+pub const CSTS_SHST_MASK: u32 = 3 << 2;
+pub const CSTS_SHST_DONE: u32 = 2 << 2;
 
 // Admin commands (Base 5).
 pub const ADMIN_CREATE_IO_SQ: u8 = 0x01;
@@ -248,6 +254,9 @@ pub struct Controller {
     /// A volatile write cache is present (Flush is meaningful).
     pub write_cache: bool,
     pub namespaces: u32,
+    /// How long a normal shutdown may take: `RTD3E` in whole seconds, at
+    /// least 5 s and at most 60 s, as Linux does.
+    pub shutdown_timeout_ns: u64,
 }
 
 impl Controller {
@@ -291,7 +300,15 @@ pub fn parse_controller(data: &[u8; 4096], min_page_shift: u8) -> Controller {
         max_transfer,
         write_cache: data[525] & 1 != 0,
         namespaces: u32::from_le_bytes([data[516], data[517], data[518], data[519]]),
+        shutdown_timeout_ns: shutdown_timeout_ns(u32::from_le_bytes([
+            data[88], data[89], data[90], data[91],
+        ])),
     }
+}
+
+/// `RTD3E` (microseconds; 0 = not reported) as a shutdown timeout.
+pub fn shutdown_timeout_ns(rtd3e_us: u32) -> u64 {
+    u64::from(rtd3e_us).div_ceil(1_000_000).clamp(5, 60) * 1_000_000_000
 }
 
 /// The first active namespace in an active namespace ID list.
@@ -443,6 +460,11 @@ mod tests {
         assert_eq!(c.max_transfer, 128 * 1024);
         assert!(c.write_cache);
         assert_eq!(c.namespaces, 1);
+        assert_eq!(c.shutdown_timeout_ns, 5_000_000_000);
+        d[88..92].copy_from_slice(&8_000_000u32.to_le_bytes());
+        assert_eq!(parse_controller(&d, 12).shutdown_timeout_ns, 8_000_000_000);
+        assert_eq!(shutdown_timeout_ns(8_000_001), 9_000_000_000);
+        assert_eq!(shutdown_timeout_ns(u32::MAX), 60_000_000_000);
         d[77] = 0;
         assert_eq!(parse_controller(&d, 12).max_transfer, 0);
         d[77] = 60;

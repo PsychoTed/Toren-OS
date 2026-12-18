@@ -179,7 +179,11 @@ mod target {
         controller: Controller,
         namespace_id: u32,
         namespace: Namespace,
-        /// Writes and flushes are refused (every mode but `selftest`).
+        /// Writes and flushes are refused (`selftest-abort`, and the
+        /// self-test's own check of this). In `serve` and `install` the
+        /// partition server decides what may be written, and the table
+        /// fence in `disk-serve.rs` keeps the partition table out of reach
+        /// outside the install boot.
         read_only: bool,
         failed: bool,
     }
@@ -392,8 +396,13 @@ mod target {
                 .map(|_| ())
         }
 
-        /// Disable the controller: deletes the queues and stops all DMA.
+        /// Disable the controller: deletes the queues and stops all DMA. A
+        /// working controller gets a normal shutdown notification first, so
+        /// it writes its cache and metadata to the media (Base 3.6.2).
         fn stop(&self) -> Result<(), &'static str> {
+            if !self.failed {
+                shutdown(self.regs, self.controller.shutdown_timeout_ns)?;
+            }
             disable(self.regs, self.ready_timeout_ns)
         }
     }
@@ -449,12 +458,42 @@ mod target {
             Ok(())
         }
 
-        unsafe fn write_raw(&mut self, _: u64, _: u64, _: *const u8) -> Result<(), &'static str> {
-            // Serving is read-only until NVMe writes are enabled (ROADMAP 0.6).
-            Err("device is read-only")
+        unsafe fn write_raw(
+            &mut self,
+            sector: u64,
+            count: u64,
+            from: *const u8,
+        ) -> Result<(), &'static str> {
+            if self.read_only {
+                return Err("device is read-only");
+            }
+            let size = self.namespace.block_size;
+            let mut done = 0;
+            while done < count {
+                let part = (count - done).min(self.max_sectors());
+                let at = sector.checked_add(done).ok_or("request beyond disk end")?;
+                l::check_request(self.namespace.blocks, at, part)?;
+                // SAFETY: the controller owns no buffer between commands; the
+                // caller guarantees the source.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        from.add((done * size) as usize),
+                        dma_ptr::<u8>(DATA),
+                        (part * size) as usize,
+                    )
+                };
+                self.transfer(true, at, part)?;
+                done += part;
+            }
+            Ok(())
         }
 
         fn flush(&mut self) -> Result<(), &'static str> {
+            // Without a volatile write cache a completed write is already
+            // on the media: no command (as Linux).
+            if !self.controller.write_cache && !self.read_only {
+                return Ok(());
+            }
             self.flush_cache()
         }
 
@@ -463,11 +502,37 @@ mod target {
         }
     }
 
-    /// Clear `CC.EN` and wait for `CSTS.RDY` to clear.
+    /// Normal shutdown notification on an enabled, ready controller; wait
+    /// up to `timeout_ns` for `CSTS.SHST` to report it complete. A timeout
+    /// is reported, and the disable that follows happens anyway.
+    fn shutdown(regs: Mmio, timeout_ns: u64) -> Result<(), &'static str> {
+        let (cc, csts) = (regs.read(l::CC), regs.read(l::CSTS));
+        if cc & l::CC_EN == 0 || csts & (l::CSTS_RDY | l::CSTS_CFS) != l::CSTS_RDY {
+            return Ok(());
+        }
+        regs.write(l::CC, (cc & !l::CC_SHN_MASK) | l::CC_SHN_NORMAL);
+        let deadline = now()? + timeout_ns;
+        loop {
+            let csts = regs.read(l::CSTS);
+            if csts == u32::MAX {
+                return Err("controller does not respond");
+            }
+            if csts & l::CSTS_SHST_MASK == l::CSTS_SHST_DONE || csts & l::CSTS_CFS != 0 {
+                return Ok(());
+            }
+            if now()? >= deadline {
+                report(format_args!("nvme: shutdown did not complete in time\n"));
+                return Ok(());
+            }
+            let _ = yield_now();
+        }
+    }
+
+    /// Clear `CC.EN` (and `CC.SHN`) and wait for `CSTS.RDY` to clear.
     fn disable(regs: Mmio, timeout_ns: u64) -> Result<(), &'static str> {
         let cc = regs.read(l::CC);
         if cc & l::CC_EN != 0 {
-            regs.write(l::CC, cc & !l::CC_EN);
+            regs.write(l::CC, cc & !(l::CC_EN | l::CC_SHN_MASK));
         }
         wait_ready(regs, false, timeout_ns)
     }
@@ -625,6 +690,7 @@ mod target {
                 max_transfer: 0,
                 write_cache: false,
                 namespaces: 0,
+                shutdown_timeout_ns: l::shutdown_timeout_ns(0),
             },
             namespace_id: 0,
             namespace: Namespace {
@@ -700,6 +766,9 @@ mod target {
                 report(format_args!("nvme: no test marker; not touched\n"));
                 return Err("no test disk");
             }
+            disk.read_only = false;
+        }
+        if matches!(mode, Mode::Serve | Mode::Install) {
             disk.read_only = false;
         }
         Ok(())

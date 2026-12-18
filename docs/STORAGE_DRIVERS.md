@@ -194,27 +194,40 @@ virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
   disable the controller and mask MSI-X) and a full run (blocks 1-4, a
   64 KiB PRP-list transfer, the last block, flush, range checks, read-only
   refusal, one interrupt per command; the host checks the image). The kernel
-  starts the driver at boot when virtio-blk and AHCI found no disk (see
+  starts the driver at boot (the install boot included) when virtio-blk and AHCI found no disk (see
   "Which disk the file service uses"); QEMU case `foreign-fs-mbr-nvme`
   reads the foreign file systems of an MBR disk through it and checks that
   not one byte changed.
-* **Known limit while read-only:** a Toren TFS partition on an NVMe disk
-  is served read-only, and `tfs-server` has no read-only mount yet, so it
-  falls back to RAM. No installer writes one before NVMe writes land.
-* **Read-only first.** The driver reports the disk read-only to the block
-  service and sends no Write, Flush or Dataset Management command to a real
-  NVMe. Writes run only in the QEMU self-test, on a disk whose first sector
-  carries the test marker.
-* **Write policy later, per partition.** Read-only is only the driver's
-  first step. Once writes are enabled (with Flush when `VWC` is set,
-  deallocate for discard, and shutdown notification `CC.SHN` before
-  power-off), the block service decides per partition, as for AHCI: the
-  Toren TFS partition may be written, foreign partitions are only read,
-  and writing FAT/exFAT goes through a separate write capability when that
-  exists ("Partition layer and foreign file systems" below).
+* **Writes.** The driver serves the disk writable in `serve` and `install`
+  mode, as the AHCI driver does; what may be written is decided above it.
+  The partition server serves the Toren TFS partition writable and foreign
+  partitions read-only (FAT/exFAT only through `block-fat`), and the table
+  fence in `user/disk-serve.rs` refuses writes to the GPT areas outside the
+  install boot. Write requests larger than the 64 KiB bounce buffer (or
+  `MDTS`) are split. Flush is sent only when the controller reports a
+  volatile write cache (`VWC`); without one a completed write is already on
+  the media (as Linux). The install boot starts the NVMe driver too, so the
+  installer can install onto an NVMe disk (QEMU case `install-nvme`: the
+  Windows-like disk of `install-ahci` behind an NVMe controller, installed,
+  then booted twice from the disk alone, writing and reading through the
+  driver). `foreign-fs-mbr-nvme` now also writes and restores its FAT and
+  exFAT partitions through `block-fat`.
+* **Shutdown notification.** Before the controller is disabled it gets a
+  normal shutdown notification (`CC.SHN` = 01) and time to report it done
+  (`CSTS.SHST`), so it writes its cache and mapping tables to flash and does
+  not count an unsafe shutdown. The driver does this when it stops (timeout
+  from `RTD3E`, 5 to 60 s as Linux); the kernel does it at every retirement
+  (driver exit or fault, power-off, restart), with a fixed 10 s bound since
+  it does not read Identify. Model-tested in `pci_nvme::test_shutdown`.
+* **Not yet:** Dataset Management (deallocate) for discard: the raw disk
+  protocol has no discard yet, and it is needed before the 0.6 wear
+  measurements. No test on real NVMe hardware yet.
 * **Which disk.** With several disks the boot order stays virtio-blk, then
-  AHCI, then NVMe. When NVMe can be written, the disk with a Toren
-  partition is preferred instead.
+  AHCI, then NVMe (open: prefer the disk with a Toren partition). Each
+  controller waits until the previous one's driver has ended and its
+  retirement (shutdown, reset, DMA reclaim) is finished before it is
+  prepared, since both use the kernel's single PCI register window
+  (DOS-201; this replaced a 2 s retry on `Busy`).
 
 ## Block service
 

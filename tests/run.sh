@@ -139,6 +139,7 @@ tfs-unlock               uefi max     2 tfs_unlock      release
 tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery release
 install-virtio           uefi max     2 install_virtio  release
 install-ahci             uefi max     2 install_ahci    release
+install-nvme             uefi max     2 install_ahci    release
 install-cancel           uefi max     2 install_cancel  release
 install-refused          uefi max     2 install_refused release
 poweroff-tfs             uefi max     2 poweroff        release
@@ -403,7 +404,9 @@ run_case_once() {
     if [[ "$name" = install-* ]]; then
         # The installer (docs/INSTALLER.md). `install-virtio`: a blank 2 GiB
         # virtio disk. The others: a SATA disk laid out like a Windows install
-        # filling it; `install-ahci` erases it after the typed code,
+        # filling it; `install-ahci` erases it after the typed code (as does
+        # `install-nvme`, the same disk behind an NVMe controller: writes
+        # through nvme-driver in the install boot and in both later boots),
         # `install-cancel` types a wrong code and `install-refused` runs
         # `install` in a normal boot: neither may change one byte.
         local inst_disk="$OUT/$name-disk.raw"
@@ -415,8 +418,13 @@ run_case_once() {
                 -device virtio-blk-pci,bus=virtio-port,drive=inst-disk,disable-legacy=on,disable-modern=off)
         else
             python3 -I tests/gpt_disk.py windows "$inst_disk" || return 1
-            devices=(-drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
-                -device ide-hd,bus=ide.4,drive=inst-disk)
+            if [[ "$name" = install-nvme ]]; then
+                devices=(-drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
+                    -device nvme,serial=TOREN0003,drive=inst-disk)
+            else
+                devices=(-drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
+                    -device ide-hd,bus=ide.4,drive=inst-disk)
+            fi
         fi
         sha256sum "$inst_disk" > "$OUT/$name-disk.sha256"
     fi
@@ -751,16 +759,12 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0002" ' "$OUT/$name.log"; }; then
             fails=1
         fi
-        # The FAT/exFAT write endpoint (`block-fat`): written and restored on a writable disk
-        # (the unchanged image above proves the restore), refused on a read-only one (NVMe).
+        # The FAT/exFAT write endpoint (`block-fat`): written and restored on each disk, NVMe
+        # included (the unchanged image above proves the restore).
         local writable="1 4" denied="2 3 5" part
         [[ "$name" = foreign-fs-mbr* ]] && writable="1 6" denied="5"
         for part in $writable; do
-            if [[ "$driver" = nvme ]]; then
-                grep -aqF 'foreign: the disk is read-only' "$OUT/$name.log" || fails=1
-            else
-                grep -aqF "fatcheck: partition $part: write, read back and restore pass" "$OUT/$name.log" || fails=1
-            fi
+            grep -aqF "fatcheck: partition $part: write, read back and restore pass" "$OUT/$name.log" || fails=1
         done
         for part in $denied; do
             grep -aqF "fatdeny: partition $part: refused" "$OUT/$name.log" || fails=1
@@ -769,7 +773,7 @@ sys.exit(0 if ok else 1)
         grep -aqE '^d +0 B  [0-9-]{10} [0-9:]{5}  deep/' "$OUT/$name.log" || fails=1
         [[ $fails = 0 ]] || verdict="FAIL (foreign file systems: listing, copies, the shell command or an unchanged disk)"
     fi
-    if [[ ( "$name" = install-virtio || "$name" = install-ahci ) && "$verdict" = OK ]]; then
+    if [[ ( "$name" = install-virtio || "$name" = install-ahci || "$name" = install-nvme ) && "$verdict" = OK ]]; then
         # Installed: the table and the ESP are checked from the host, then the
         # disk boots twice on its own (no ISO, OVMF without NVRAM entries):
         # the first boot writes /a.txt into the installed pool, the second
@@ -821,6 +825,19 @@ sys.exit(0 if ok else 1)
             tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot' ||
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
             verdict="FAIL (installed disk: table, ESP, or booting from it alone)"
+        fi
+        # NVMe: the install boot and both boots from the disk use nvme-driver,
+        # each after the empty AHCI controller's driver ended (DOS-201).
+        if [[ "$name" = install-nvme && "$verdict" = OK ]]; then
+            for n in "$name" "$name-disk1" "$name-disk2"; do
+                if ! grep -aqE '^Disk: AHCI [0-9a-f:.]+ has no ATA disk' "$OUT/$n.log" ||
+                    ! grep -aqE '^Disk: NVMe [0-9a-f:.]+ driver serves its first disk' "$OUT/$n.log" ||
+                    ! grep -aqE '^nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0003" ' "$OUT/$n.log" ||
+                    grep -aqF 'still being reset' "$OUT/$n.log" ||
+                    grep -aqF 'assignment denied: Busy' "$OUT/$n.log"; then
+                    verdict="FAIL (the NVMe disk was not used in $n, or its start waited on the PCI window)"
+                fi
+            done
         fi
         # The host reads the same pool with tfs-recovery: found in the GPT
         # (next to Windows' partitions in install-ahci), unlocked with the
@@ -1069,7 +1086,7 @@ echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_i
 # The installed-disk cases also read the encrypted pool back from the host with
 # tfs-recovery (the 0.6 recovery tool): built once here, not per case.
 TFS_RECOVERY=
-if grep -qE '^install-(virtio|ahci) ' <<< "$selected"; then
+if grep -qE '^install-(virtio|ahci|nvme) ' <<< "$selected"; then
     cargo build --quiet --locked --release --manifest-path tfs-recovery/Cargo.toml ||
         { echo "tfs-recovery failed to build." >&2; exit 2; }
     TFS_RECOVERY=$PWD/tfs-recovery/target/release/tfs-recovery

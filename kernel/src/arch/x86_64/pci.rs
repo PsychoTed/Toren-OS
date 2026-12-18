@@ -1328,7 +1328,7 @@ fn prepare_nvme(device: &Device, function: &Function) -> Result<(), ClaimError> 
     {
         return Err(ClaimError::Handoff);
     }
-    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))?;
+    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1), false)?;
     disable_bus_master(function.config, AliasAccess::Immediate)?;
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
         .map_err(|_| ClaimError::Handoff)?
@@ -1336,16 +1336,19 @@ fn prepare_nvme(device: &Device, function: &Function) -> Result<(), ClaimError> 
     {
         return Err(ClaimError::Handoff);
     }
-    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))?;
+    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1), false)?;
     if !device.bar_matches(slot, bar) {
         return Err(ClaimError::Handoff);
     }
     prepare_coherent_dma(function.config)
 }
 
-fn disable_nvme(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) -> Result<(), ClaimError> {
+/// `shutdown`: a normal shutdown notification first (retirement only).
+fn disable_nvme(
+    function: &Function, access: AliasAccess, wait: &mut dyn FnMut(), shutdown: bool,
+) -> Result<(), ClaimError> {
     bar_registers(function, super::pci_nvme::BAR, access, XhciWrite::NoReadBack, |size, access| {
-        super::pci_nvme::disable(size, access, &mut super::monotonic_ns, wait)
+        super::pci_nvme::disable(size, access, &mut super::monotonic_ns, wait, shutdown)
     })
 }
 
@@ -2418,6 +2421,14 @@ fn wait_for_usb_port_returns(
 /// Retirement workers (`pci-drain`) that have not finished yet.
 static RETIRE_WORKERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// A retirement worker is still resetting a controller or reclaiming its DMA
+/// (DOS-201). With the ended driver's last thread gone (its synchronous part of
+/// `retire` runs in that thread, `process_gone`), false means that retirement is
+/// finished and the PCI register window is free of it.
+pub fn retirement_pending() -> bool {
+    RETIRE_WORKERS.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// Before power-off or restart: retire every live driver assignment, so no
 /// device does DMA or raises interrupts any more, and wait for the
 /// retirement workers. On controllers affected by the Intel reboot erratum
@@ -2457,7 +2468,7 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
             && disable_nvme(function, access, &mut || {
                 super::smp_poll();
                 core::hint::spin_loop();
-            }).is_ok(),
+            }, true).is_ok(),
     }
 }
 
@@ -2613,7 +2624,7 @@ fn reset_device_dma(
                 }).map_err(|_| ()),
                 DriverClass::VirtioBlock => reset_virtio(None, function, alias).map_err(|_| ()),
                 DriverClass::Ahci => reset_ahci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
-                DriverClass::Nvme => disable_nvme(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
+                DriverClass::Nvme => disable_nvme(function, alias, &mut || crate::sched::sleep_ms(1), false).map_err(|_| ()),
             }
         },
     )?;
