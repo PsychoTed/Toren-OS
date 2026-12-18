@@ -32,3 +32,7 @@ menu-power-cancel = Abbrechen
 menu-power-confirm = Bestätigen
 
 menu-not-installed = Noch nicht installiert
+
+# Full-screen indicator (ADR-0024, ADR-0033 section 8).
+window-fullscreen-leave = Vollbild: F11 oder Esc zum Beenden
+window-fullscreen-leave-f11 = Vollbild: F11 zum Beenden

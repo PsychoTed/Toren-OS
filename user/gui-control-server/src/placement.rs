@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use toren_gui_proto::SizeSpec;
+use toren_gui_proto::{SizeSpec, WindowState};
 
 pub const TITLE: u32 = 24;
 /// Rows above and below the work area kept free for the default row of
@@ -22,6 +22,10 @@ pub const SCALE: u32 = 1;
 const FLOOR: Point = Point(64, 16);
 const SLOTS: usize = 8;
 const GRIP: u32 = 8;
+/// Two presses on a title bar within this time are a double click.
+const DOUBLE_CLICK_NS: u64 = 500_000_000;
+/// Width of one title-bar button.
+const BUTTON: u32 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point(pub u32, pub u32);
@@ -39,6 +43,10 @@ pub struct Limits {
     pub extent: Point,
     pub min: Point,
     pub max: Point,
+    /// The app (or its fixed buffer) set the maximum. Without one, the
+    /// maximum only keeps resizing within the work area, and maximize and
+    /// full screen may go beyond it.
+    pub bounded: bool,
 }
 
 impl Limits {
@@ -47,6 +55,7 @@ impl Limits {
             extent,
             min: extent,
             max: extent,
+            bounded: true,
         }
     }
 
@@ -72,6 +81,7 @@ struct ResizeDrag {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
     Close,
+    Maximize,
     Minimize,
 }
 
@@ -79,8 +89,11 @@ enum Control {
 struct Window {
     origin: Point,
     minimized: bool,
-    /// A resize sent to the app and not yet committed by its frame.
-    pending: Option<Frame>,
+    state: WindowState,
+    /// The normal frame to return to from maximized or full screen.
+    restore: Option<Frame>,
+    /// A frame and state sent to the app and not yet committed by its frame.
+    pending: Option<(Frame, WindowState)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +101,8 @@ pub enum Action {
     None,
     Close(usize),
     Resize(usize, Frame),
+    /// The user asked for this state (title-bar button or double click).
+    State(usize, WindowState),
 }
 
 pub struct Placement {
@@ -103,6 +118,8 @@ pub struct Placement {
     drag: Option<(usize, Point)>,
     left_down: bool,
     armed: Option<(usize, Control)>,
+    now: u64,
+    title_press: Option<(usize, u64)>,
 }
 
 impl Placement {
@@ -136,6 +153,8 @@ impl Placement {
             drag: None,
             left_down: false,
             armed: None,
+            now: 0,
+            title_press: None,
         })
     }
 
@@ -149,7 +168,12 @@ impl Placement {
             && self.size.0 >= extent.0 + 2 * GRIP
             && self.work_bottom() >= TOP_ROW + extent.1 + TITLE + 2 * GRIP
         {
-            self.default = Limits { extent, min, max };
+            self.default = Limits {
+                extent,
+                min,
+                max,
+                bounded: true,
+            };
             for (slot, limits) in self.limits.iter_mut().enumerate() {
                 if self.windows[slot].is_none() {
                     *limits = self.default;
@@ -188,6 +212,7 @@ impl Placement {
             extent: Point(extent.0.clamp(min.0, max.0), extent.1.clamp(min.1, max.1)),
             min,
             max,
+            bounded: wished != Point(0, 0),
         }
     }
 
@@ -211,23 +236,15 @@ impl Placement {
         self.limits[slot].extent
     }
 
-    /// The largest window extent any slot can have.
-    #[cfg_attr(test, allow(dead_code))]
-    pub fn largest(&self) -> Point {
-        self.limits.iter().fold(Point(0, 0), |Point(w, h), limits| {
-            Point(w.max(limits.max.0), h.max(limits.max.1))
-        })
-    }
-
-    pub fn pending_resize(&mut self, slot: usize, frame: Frame) {
+    pub fn pending_resize(&mut self, slot: usize, frame: Frame, state: WindowState) {
         if let Some(window) = &mut self.windows[slot] {
-            window.pending = Some(frame);
+            window.pending = Some((frame, state));
         }
     }
 
-    /// A frame of `extent` arrived: apply the pending resize it answers,
-    /// or adopt a size the compositor sent without a drag. Returns the old
-    /// frame when the window changed and is visible.
+    /// A frame of `extent` arrived: apply the pending resize or state it
+    /// answers, or adopt a size the compositor sent without a drag. Returns
+    /// the old frame when the window changed and is visible.
     pub fn commit_resize(&mut self, slot: usize, extent: Point) -> Option<Frame> {
         let window = self.windows[slot].as_mut()?;
         let old = Frame {
@@ -235,22 +252,132 @@ impl Placement {
             extent: self.limits[slot].extent,
         };
         let minimized = window.minimized;
-        match window.pending.filter(|frame| frame.extent == extent) {
-            Some(next) => {
+        match window.pending.filter(|(frame, _)| frame.extent == extent) {
+            Some((next, state)) => {
+                if window.state == WindowState::Normal && state != WindowState::Normal {
+                    window.restore = Some(old);
+                } else if state == WindowState::Normal {
+                    window.restore = None;
+                }
                 window.origin = next.origin;
+                window.state = state;
                 window.pending = None;
                 self.limits[slot].extent = extent;
             }
             None if extent != old.extent => {
                 self.limits[slot].extent = extent;
-                let origin = self.clamp(slot, old.origin);
-                if let Some(window) = &mut self.windows[slot] {
-                    window.origin = origin;
+                if window.state == WindowState::Normal {
+                    let origin = self.clamp(slot, old.origin);
+                    if let Some(window) = &mut self.windows[slot] {
+                        window.origin = origin;
+                    }
                 }
             }
             None => return None,
         }
         (!minimized).then_some(old)
+    }
+
+    pub fn state(&self, slot: usize) -> WindowState {
+        self.windows[slot].map_or(WindowState::Normal, |window| window.state)
+    }
+
+    /// The frame for `state` (ADR-0033 section 8): the work area when
+    /// maximized, the whole output in full screen, the saved frame when
+    /// normal again. None if the window cannot change now: it is missing,
+    /// minimized, waiting for a frame, already in that state, has a fixed
+    /// size, or the buffer would be too large.
+    pub fn state_frame(&self, slot: usize, state: WindowState) -> Option<Frame> {
+        let window = self.windows[slot]?;
+        if window.minimized
+            || window.pending.is_some()
+            || window.state == state
+            || !self.limits[slot].resizable()
+        {
+            return None;
+        }
+        let fits = |Point(width, height): Point| {
+            u64::from(width) * u64::from(height) * 4 <= u64::from(MAX_WINDOW_BYTES)
+        };
+        let limits = self.limits[slot];
+        let frame = match state {
+            WindowState::Normal => window.restore?,
+            // An app with a maximum gets at most that, in the corner.
+            WindowState::Maximized => Frame {
+                origin: Point(0, TOP_ROW),
+                extent: Point(
+                    self.size.0.min(if limits.bounded {
+                        limits.max.0
+                    } else {
+                        u32::MAX
+                    }),
+                    (self.work_bottom() - TOP_ROW - TITLE).min(if limits.bounded {
+                        limits.max.1
+                    } else {
+                        u32::MAX
+                    }),
+                ),
+            },
+            WindowState::Fullscreen
+                if limits.bounded && (limits.max.0 < self.size.0 || limits.max.1 < self.size.1) =>
+            {
+                return None;
+            }
+            WindowState::Fullscreen => Frame {
+                origin: Point(0, 0),
+                extent: self.size,
+            },
+            // Tiling is a later ADR-0024 layout.
+            WindowState::Tiled => return None,
+        };
+        fits(frame.extent).then_some(frame)
+    }
+
+    /// The state the focused window's maximize button or Super+Up/Down
+    /// asks for.
+    pub fn toggled(&self, slot: usize) -> WindowState {
+        match self.state(slot) {
+            WindowState::Normal => WindowState::Maximized,
+            _ => WindowState::Normal,
+        }
+    }
+
+    /// The title bar's height: none in full screen.
+    pub fn title_height(&self, slot: usize) -> u32 {
+        if self.state(slot) == WindowState::Fullscreen {
+            0
+        } else {
+            TITLE
+        }
+    }
+
+    /// The window's whole frame on screen, title bar included.
+    pub fn outer(&self, slot: usize) -> Option<(u32, u32, u32, u32)> {
+        let Point(x, y) = self.origin(slot)?;
+        let Point(width, height) = self.limits[slot].extent;
+        Some((x, y, width, self.title_height(slot) + height))
+    }
+
+    /// The window on top is in full screen: it covers the desktop
+    /// components too.
+    pub fn fullscreen_top(&self) -> Option<usize> {
+        self.order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&slot| self.origin(slot).is_some())
+            .filter(|&slot| self.state(slot) == WindowState::Fullscreen)
+    }
+
+    /// Whether the window shows three title-bar buttons (minimize,
+    /// maximize, close) rather than two: only resizable windows maximize.
+    pub fn maximizable(&self, slot: usize) -> bool {
+        self.limits[slot].resizable()
+    }
+
+    /// The time of the next pointer button, for double clicks.
+    pub fn set_now(&mut self, now: u64) {
+        self.now = now;
     }
 
     pub fn open(&mut self, slot: usize) {
@@ -259,6 +386,8 @@ impl Placement {
             self.windows[slot] = Some(Window {
                 origin: self.clamp(slot, Point(offset, TOP_ROW + offset)),
                 minimized: false,
+                state: WindowState::Normal,
+                restore: None,
                 pending: None,
             });
         }
@@ -344,7 +473,8 @@ impl Placement {
         let Point(x, y) = self.cursor;
         Some((
             i32::try_from(i64::from(x) - i64::from(left)).ok()?,
-            i32::try_from(i64::from(y) - i64::from(top) - i64::from(TITLE)).ok()?,
+            i32::try_from(i64::from(y) - i64::from(top) - i64::from(self.title_height(slot)))
+                .ok()?,
         ))
     }
 
@@ -421,6 +551,7 @@ impl Placement {
             }
             return match control {
                 Control::Close => Action::Close(slot),
+                Control::Maximize => Action::State(slot, self.toggled(slot)),
                 Control::Minimize => {
                     if let Some(window) = &mut self.windows[slot] {
                         window.minimized = true;
@@ -443,11 +574,21 @@ impl Placement {
         self.raise(slot);
         if let Some(control) = self.control(slot) {
             self.armed = Some((slot, control));
-        } else if self.windows[slot].is_some_and(|window| window.pending.is_none())
-            && let Some(Point(left, top)) = self.origin(slot)
-            && y < top + TITLE
+        } else if let Some(Point(left, top)) = self.origin(slot)
+            && y < top + self.title_height(slot)
         {
-            self.drag = Some((slot, Point(x - left, y - top)));
+            let double = self.title_press.take().is_some_and(|(pressed, at)| {
+                pressed == slot && self.now.saturating_sub(at) < DOUBLE_CLICK_NS
+            });
+            if double && self.maximizable(slot) {
+                return Action::State(slot, self.toggled(slot));
+            }
+            self.title_press = Some((slot, self.now));
+            if self.windows[slot].is_some_and(|window| {
+                window.pending.is_none() && window.state == WindowState::Normal
+            }) {
+                self.drag = Some((slot, Point(x - left, y - top)));
+            }
         }
         Action::None
     }
@@ -467,7 +608,9 @@ impl Placement {
                 return None;
             }
             if !self.limits[slot].resizable()
-                || self.windows[slot].is_some_and(|window| window.pending.is_some())
+                || self.windows[slot].is_some_and(|window| {
+                    window.pending.is_some() || window.state != WindowState::Normal
+                })
                 || x + GRIP < left
                 || x >= right + GRIP
                 || y + GRIP < top
@@ -575,9 +718,8 @@ impl Placement {
     fn hit(&self) -> Option<usize> {
         let Point(x, y) = self.cursor;
         self.order.iter().rev().copied().find(|&slot| {
-            let Point(width, height) = self.limits[slot].extent;
-            self.origin(slot).is_some_and(|Point(left, top)| {
-                x >= left && x < left + width && y >= top && y < top + TITLE + height
+            self.outer(slot).is_some_and(|(left, top, width, height)| {
+                x >= left && x < left + width && y >= top && y < top + height
             })
         })
     }
@@ -586,13 +728,14 @@ impl Placement {
         let Point(x, y) = self.cursor;
         let Point(left, top) = self.origin(slot)?;
         let width = self.limits[slot].extent.0;
-        if y >= top + TITLE || x < left + width - 32 {
+        let buttons = if self.maximizable(slot) { 3 } else { 2 };
+        if y >= top + self.title_height(slot) || x < left + width - buttons * BUTTON {
             return None;
         }
-        Some(if x >= left + width - 16 {
-            Control::Close
-        } else {
-            Control::Minimize
+        Some(match (left + width - x - 1) / BUTTON {
+            0 => Control::Close,
+            1 if buttons == 3 => Control::Maximize,
+            _ => Control::Minimize,
         })
     }
 
@@ -708,7 +851,7 @@ mod tests {
                     frame.extent,
                     Point(640 - shrink(horizontal), 400 - shrink(vertical))
                 );
-                desktop.pending_resize(0, frame);
+                desktop.pending_resize(0, frame, WindowState::Normal);
                 assert!(desktop.commit_resize(0, Point(640, 400)).is_none());
                 assert_eq!(
                     desktop.commit_resize(0, frame.extent).unwrap().origin,
@@ -890,7 +1033,7 @@ mod tests {
         };
         // Stopped at its minimum width, quantized from it.
         assert_eq!(frame.extent, Point(240, 440));
-        desktop.pending_resize(1, frame);
+        desktop.pending_resize(1, frame, WindowState::Normal);
         desktop.commit_resize(1, frame.extent).unwrap();
         assert_eq!(desktop.extent(1), Point(240, 440));
         assert_eq!(desktop.extent(0), Point(640, 400));
@@ -915,5 +1058,122 @@ mod tests {
         assert_eq!(desktop.resize_cursor(), None);
         desktop.focus_window(0);
         assert_eq!(desktop.resize_cursor(), Some((1, 0)));
+    }
+
+    /// One app window without a maximum, open at (16, 56) on 1024 x 768.
+    fn one_window() -> Placement {
+        let mut desktop = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        desktop.set_limits(0, desktop.fit(spec((640, 400), (192, 80), (0, 0))));
+        desktop.open(0);
+        desktop.focus_window(0);
+        desktop
+    }
+
+    #[test]
+    fn maximize_fills_the_work_area_and_restores_the_old_frame() {
+        let mut desktop = one_window();
+        let normal = Frame {
+            origin: Point(16, 56),
+            extent: Point(640, 400),
+        };
+        assert_eq!(desktop.state_frame(0, WindowState::Normal), None);
+        let max = desktop.state_frame(0, WindowState::Maximized).unwrap();
+        assert_eq!(max.origin, Point(0, TOP_ROW));
+        assert_eq!(max.extent, Point(1024, 768 - TOP_ROW - BOTTOM_ROW - TITLE));
+        desktop.pending_resize(0, max, WindowState::Maximized);
+        // Nothing changes until the app's frame in the new size arrives.
+        assert_eq!(desktop.state(0), WindowState::Normal);
+        assert_eq!(desktop.state_frame(0, WindowState::Fullscreen), None);
+        assert_eq!(desktop.commit_resize(0, max.extent), Some(normal));
+        assert_eq!(desktop.state(0), WindowState::Maximized);
+        assert_eq!(desktop.origin(0), Some(max.origin));
+        assert_eq!(desktop.resize_cursor(), None, "no grips when maximized");
+        let back = desktop.state_frame(0, WindowState::Normal).unwrap();
+        assert_eq!(back, normal);
+        desktop.pending_resize(0, back, WindowState::Normal);
+        desktop.commit_resize(0, back.extent);
+        assert_eq!(desktop.state(0), WindowState::Normal);
+        assert_eq!(desktop.origin(0), Some(normal.origin));
+        assert_eq!(desktop.extent(0), normal.extent);
+    }
+
+    #[test]
+    fn full_screen_has_no_title_bar_and_covers_the_components() {
+        let mut desktop = one_window();
+        let full = desktop.state_frame(0, WindowState::Fullscreen).unwrap();
+        assert_eq!(
+            full,
+            Frame {
+                origin: Point(0, 0),
+                extent: Point(1024, 768)
+            }
+        );
+        assert_eq!(desktop.fullscreen_top(), None);
+        desktop.pending_resize(0, full, WindowState::Fullscreen);
+        desktop.commit_resize(0, full.extent);
+        assert_eq!(desktop.fullscreen_top(), Some(0));
+        assert_eq!(desktop.title_height(0), 0);
+        assert_eq!(desktop.outer(0), Some((0, 0, 1024, 768)));
+        // The content starts at the top edge, and the title bar cannot be dragged.
+        desktop.motion(0, 100);
+        desktop.motion(1, 5);
+        assert_eq!(desktop.relative(0), Some((100, 5)));
+        assert_eq!(desktop.content_under(), Some(0));
+        // Minimized, it covers nothing.
+        desktop.toggle_window(0);
+        assert_eq!(desktop.fullscreen_top(), None);
+        // The terminal's fixed buffer: maximize stops at its maximum and
+        // full screen is refused.
+        let mut terminal = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        terminal.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
+        terminal.open(0);
+        assert_eq!(
+            terminal
+                .state_frame(0, WindowState::Maximized)
+                .map(|f| f.extent),
+            Some(Point(960, 640))
+        );
+        assert_eq!(terminal.state_frame(0, WindowState::Fullscreen), None);
+        // An output too large for one buffer cannot go full screen.
+        let mut huge = Placement::with_extent(4096, 2160, 2, Point(640, 400)).unwrap();
+        huge.set_limits(0, huge.fit(SizeSpec::DEFAULT));
+        huge.open(0);
+        assert_eq!(huge.state_frame(0, WindowState::Fullscreen), None);
+    }
+
+    #[test]
+    fn the_maximize_button_and_a_double_click_toggle_maximize() {
+        let mut desktop = one_window();
+        // Buttons from the right: close, maximize, minimize (16 px each).
+        desktop.motion(0, 16 + 640 - 24);
+        desktop.motion(1, 60);
+        desktop.button(true);
+        assert_eq!(
+            desktop.button(false),
+            Action::State(0, WindowState::Maximized)
+        );
+        // A double click on the title text.
+        desktop.motion(0, -500);
+        desktop.set_now(1_000_000_000);
+        assert_eq!(desktop.button(true), Action::None);
+        desktop.button(false);
+        desktop.set_now(1_300_000_000);
+        assert_eq!(
+            desktop.button(true),
+            Action::State(0, WindowState::Maximized)
+        );
+        desktop.button(false);
+        // Too slow: two single clicks.
+        desktop.set_now(3_000_000_000);
+        assert_eq!(desktop.button(true), Action::None);
+        desktop.button(false);
+        desktop.set_now(3_600_000_000);
+        assert_eq!(desktop.button(true), Action::None);
+        desktop.button(false);
+        // A fixed-size window has no maximize button.
+        let mut fixed = Placement::new(800, 600, 2).unwrap();
+        fixed.open(0);
+        assert!(!fixed.maximizable(0));
+        assert_eq!(fixed.state_frame(0, WindowState::Maximized), None);
     }
 }

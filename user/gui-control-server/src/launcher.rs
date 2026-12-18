@@ -145,6 +145,12 @@ impl Menu {
         )
     }
 
+    /// Whether a Super key is held, so the server can act on Super chords
+    /// that this menu consumed.
+    pub fn super_held(&self) -> bool {
+        self.held_super != 0
+    }
+
     /// Forget a press that a component move consumed.
     pub fn dismiss(&mut self) {
         self.close();
@@ -577,7 +583,9 @@ mod tests {
         let mut menu = Menu::default();
         const L: u16 = 0x26;
         assert_eq!(menu.key(key(L, true)), (false, None));
+        assert!(!menu.super_held());
         menu.key(key(LEFT_SUPER, true));
+        assert!(menu.super_held());
         assert_eq!(menu.key(key(L, true)), (true, None));
         // A release belonging to a prior client press must still pass.
         assert_eq!(menu.key(key(L, false)), (false, None));
