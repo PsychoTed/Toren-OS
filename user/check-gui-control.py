@@ -451,6 +451,14 @@ def check_terminal(monitor, swedish=False, missing_fs=False):
     await_pixels(lambda: cells(0, PROMPT_ROW + 2, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
+def launch_extent(width, height):
+    """A launched terminal opens at the ADR-0033 default of 600 x 400,
+    clamped to the work area minus the resize grips, in whole cells."""
+    w = max(192, min(600, width - 16, 960))
+    h = max(80, min(400, height - 40 - 40 - 24 - 16, 640))
+    return 192 + (w - 192) // 8 * 8, 80 + (h - 80) // 16 * 16
+
+
 def check_window_management(monitor, launch=False, check_files=False, swedish=False, missing_fs=False, resize=False):
     background = bytes.fromhex("10141c")
     inactive_title = bytes.fromhex("1c2430")
@@ -508,8 +516,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     initial_title = focused_title if launch else inactive_title
     # The dock entry is highlighted only for the focused window.
     height = pixels_are([(17, top, initial_title), (dock, -31, initial_title if launch else panel)])
-    window_width = max(192, min(640, screen_width - 96)) // 8 * 8 if launch else 192
-    window_height = max(80, min(400, height - 96)) // 16 * 16 if launch else 80
+    window_width, window_height = launch_extent(screen_width, height) if launch else (192, 80)
     if launch:
         right = 16 + window_width
         # The cursor after the shell's prompt proves the shell runs in the
@@ -915,7 +922,7 @@ def check_settings(monitor, scenario):
     def terminal_cell():
         width, pixels = read_framebuffer(monitor)
         height = len(pixels) // (3 * width)
-        rows = max(80, min(400, height - 96)) // 16
+        rows = launch_extent(width, height)[1] // 16
         y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - 1) * 16
         # The last row stays empty: the shell writes from the top.
         x = 16 + 4 * 8

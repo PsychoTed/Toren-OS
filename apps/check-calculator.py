@@ -146,7 +146,11 @@ def check(args, monitor):
             buttons = [name for role, name, _ in nodes if role == "Button"]
             if len(buttons) != 20 or "." not in buttons:
                 raise ValueError(f"unexpected buttons: {buttons}")
-            print("Calculator: first frame, 20 buttons, display 0")
+            # The compositor honours the calculator's size wish (ADR-0033
+            # section 8): 320 x 440 logical pixels at scale 1.
+            if nodes[0][2][2:] != (320, 440):
+                raise ValueError(f"window not opened at 320x440: {nodes[0]}")
+            print("Calculator: first frame at 320x440, 20 buttons, display 0")
 
             # Focus the window by its title bar, then type on the keypad.
             move(monitor, 24, WINDOW_TOP + 6)

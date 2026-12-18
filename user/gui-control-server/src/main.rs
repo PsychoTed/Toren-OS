@@ -55,6 +55,8 @@ mod pointer;
 
 #[cfg(target_os = "none")]
 mod launch_worker;
+#[cfg(target_os = "none")]
+mod window_store;
 
 #[cfg(any(target_os = "none", test))]
 mod buffers;
@@ -90,15 +92,14 @@ mod target {
     use super::input::{Keyboard, Update, drain_batch};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
-    use super::pixels::{
-        BYTES, DAMAGE, Pixels, ROW, TERMINAL_BYTES, TERMINAL_HEIGHT, TERMINAL_WIDTH,
-    };
+    use super::pixels::{BYTES, DAMAGE, Pixels, ROW, TERMINAL_HEIGHT, TERMINAL_WIDTH};
     use super::placement::{Action, HEIGHT, Placement, Point, TITLE, WIDTH};
     use super::pointer::{At, Deliveries};
     use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use super::theme::palette;
+    use super::window_store::WindowStore;
     use core::cell::Cell;
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
@@ -106,7 +107,7 @@ mod target {
     };
     use toren_gui_proto::{
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
-        Title, WindowState,
+        SizeSpec, Title, WindowState,
     };
     use toren_settings::Component::Dock as DockId;
     /// Colours of trusted surfaces (secure attention view and its power
@@ -201,18 +202,25 @@ mod target {
             } else {
                 connections.iter().rposition(Option::is_some).unwrap_or(0) + 1
             };
-            let extent = if launcher.is_some() {
-                Point(
-                    output.width.saturating_sub(96).clamp(WIDTH, 640) / 8 * 8,
-                    output.height.saturating_sub(96).clamp(HEIGHT, 400) / 16 * 16,
-                )
-            } else {
-                Point(WIDTH, HEIGHT)
-            };
-            let mut layout = Placement::with_extent(output.width, output.height, count, extent)
-                .ok_or(Error::InvalidArgument)?;
+            let mut layout =
+                Placement::with_extent(output.width, output.height, count, Point(WIDTH, HEIGHT))
+                    .ok_or(Error::InvalidArgument)?;
             if launcher.is_some() {
-                layout.enable_resize(Point(TERMINAL_WIDTH, TERMINAL_HEIGHT));
+                // A launched app without a size wish (the terminal) opens at
+                // the ADR-0033 default size, in whole terminal cells, and
+                // keeps the range its fixed client buffer allows.
+                let Point(width, height) = layout.fit(SizeSpec::DEFAULT).extent;
+                let cells = |length: u32, min: u32, max: u32, cell: u32| {
+                    min + (length.clamp(min, max) - min) / cell * cell
+                };
+                layout.resizable_default(
+                    Point(
+                        cells(width, WIDTH, TERMINAL_WIDTH, 8),
+                        cells(height, HEIGHT, TERMINAL_HEIGHT, 16),
+                    ),
+                    Point(WIDTH, HEIGHT),
+                    Point(TERMINAL_WIDTH, TERMINAL_HEIGHT),
+                );
             }
             let mut desktop = super::desktop::Desktop::new(
                 display,
@@ -220,7 +228,11 @@ mod target {
                 launcher.is_some(),
             )?;
             desktop.load_settings(start.capability("settings-desktop"));
-            Some(Managed {
+            // SAFETY: The sole entry invocation owns the desktop state. It
+            // lives off the four-page user stack, like the compositor.
+            let slot = &raw mut MANAGED;
+            let slot = unsafe { &mut *slot };
+            Some(slot.insert(Managed {
                 layout,
                 desktop,
                 titles: [None; 8],
@@ -229,21 +241,19 @@ mod target {
                 menu: launcher.map(|_| Menu::new(power.is_some())),
                 focus_next_launch: false,
                 pointer: super::pointer::Route::default(),
-            })
+            }))
         } else {
             None
         };
+        let managed_desktop = managed.is_some();
         let mut pixels = NativePixels {
             displays: display.as_slice(),
             snapshot,
             windows,
             visible: [WindowView::Normal; 8],
             managed,
-            terminal: launcher.map(|_| {
-                let storage = &raw mut TERMINAL_STORAGE;
-                // SAFETY: the single display loop exclusively owns these two buffers.
-                unsafe { &mut *storage }
-            }),
+            store: managed_desktop.then(WindowStore::default),
+            launcher: launcher.is_some(),
         };
         // Only the managed desktop follows the theme; the legacy test
         // compositors keep Toren Night.
@@ -371,10 +381,16 @@ mod target {
         // lifetime of the process. Keep it off the four-page user stack.
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
-        if service.1.terminal.is_some() {
+        if service.1.store.is_some()
+            && let Some(managed) = service.1.managed.as_ref()
+        {
+            // Placement keeps every window within its own limits; this is
+            // the outer bound for any of them.
+            let Point(width, height) = managed.layout.largest();
+            let Point(fit_width, fit_height) = managed.layout.fit(SizeSpec::DEFAULT).max;
             service.0.set_resize_limit(Damage {
-                width: TERMINAL_WIDTH,
-                height: TERMINAL_HEIGHT,
+                width: width.max(fit_width),
+                height: height.max(fit_height),
                 ..DAMAGE
             });
         }
@@ -463,7 +479,7 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
-                    let old_components = pixels.managed.as_ref().map(Managed::component_rects);
+                    let old_components = pixels.managed.as_deref().map(Managed::component_rects);
                     let mut shown = pixels.visible;
                     let previous = pixels.managed.as_ref().map(|managed| {
                         (
@@ -527,7 +543,7 @@ mod target {
                                         .and_then(Option::as_ref)
                                         .is_some_and(|slot| !slot.client.closed())
                                         && key.scancode != 0x43
-                                        && (pixels.terminal.is_none() || key.scancode != 0x42))
+                                        && (!pixels.launcher || key.scancode != 0x42))
                                 {
                                     window_key(
                                         slots,
@@ -679,8 +695,8 @@ mod target {
                                             .client
                                             .request_close(window_serial, clock_get()?);
                                     }
-                                    if let Action::Resize(frame) = action
-                                        && let Some(connection) = &mut slots[0]
+                                    if let Action::Resize(slot, frame) = action
+                                        && let Some(connection) = &mut slots[slot]
                                         && !connection.client.prompt()
                                     {
                                         window_serial = window_serial
@@ -697,7 +713,7 @@ mod target {
                                             },
                                             WindowState::Normal,
                                         ) {
-                                            managed.layout.pending_resize(frame);
+                                            managed.layout.pending_resize(slot, frame);
                                         }
                                     }
                                     pointer_changed = true;
@@ -722,7 +738,7 @@ mod target {
                     {
                         pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
                         if let Some((old, new)) = old_components
-                            .zip(pixels.managed.as_ref().map(Managed::component_rects))
+                            .zip(pixels.managed.as_deref().map(Managed::component_rects))
                             && old != new
                         {
                             for rect in old.into_iter().chain(new) {
@@ -777,7 +793,7 @@ mod target {
                     }
                     if !trusted.get() && slots[0].is_none() {
                         let connection = result.and_then(|handle| {
-                            let extent = pixels.managed.as_ref()?.layout.extent();
+                            let extent = pixels.managed.as_ref()?.layout.extent(0);
                             let connection = Connection::with_extent(handle, 0, extent).ok()?;
                             connection.endpoint.bind(Some((notification, 1))).ok()?;
                             Some(connection)
@@ -1240,8 +1256,8 @@ mod target {
     static mut WINDOWS: [[u8; BYTES]; 8] = [[0; BYTES]; 8];
 
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
-    static mut TERMINAL_STORAGE: [[u8; TERMINAL_BYTES]; 2] = [[0; TERMINAL_BYTES]; 2];
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
+    static mut MANAGED: Option<Managed> = None;
 
     const TITLE_INTERVAL_NS: u64 = 250_000_000;
 
@@ -1400,8 +1416,12 @@ mod target {
         snapshot: &'static mut [u8; BYTES],
         windows: &'static mut [[u8; BYTES]; 8],
         visible: [WindowView; 8],
-        managed: Option<Managed>,
-        terminal: Option<&'static mut [[u8; TERMINAL_BYTES]; 2]>,
+        managed: Option<&'static mut Managed>,
+        /// Per-window pixels on the managed desktop, where every window
+        /// has its own size.
+        store: Option<WindowStore>,
+        /// The desktop launches apps from its menu.
+        launcher: bool,
     }
 
     impl NativePixels<'_> {
@@ -1415,15 +1435,16 @@ mod target {
             let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
-            let Point(width, height) = managed.layout.extent();
             let current: [Option<Point>; 8] =
                 core::array::from_fn(|slot| managed.layout.origin(slot));
+            let extents: [Point; 8] = core::array::from_fn(|slot| managed.layout.extent(slot));
             let new_cursor = managed.layout.cursor();
             let new_focus = managed.layout.focus();
             let raised = (order != managed.layout.order())
                 .then_some(new_focus)
                 .flatten();
             for (slot, (old, new)) in origins.into_iter().zip(current).enumerate() {
+                let Point(width, height) = extents[slot];
                 if old != new {
                     for Point(x, y) in [old, new].into_iter().flatten() {
                         self.repaint_managed(Rect(x, y, width, TITLE + height))?;
@@ -1455,10 +1476,10 @@ mod target {
             else {
                 return Ok(());
             };
-            let Point(width, height) = managed.layout.extent();
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
                 for slot in managed.layout.order() {
+                    let Point(width, height) = managed.layout.extent(slot);
                     let title = managed.titles[slot]
                         .as_ref()
                         .map_or("Window", Title::as_str);
@@ -1489,12 +1510,24 @@ mod target {
                                 )?;
                                 display.present_at(x, y + TITLE, WIDTH, self.snapshot)?;
                             } else {
-                                let frame = if let Some(terminal) = self.terminal.as_ref() {
-                                    &terminal[1][..(width * height * 4) as usize]
-                                } else {
-                                    self.windows[slot].as_slice()
+                                let length = (width * height * 4) as usize;
+                                let frame = match self.store.as_ref() {
+                                    Some(store) => store.frame(slot),
+                                    None => Some(self.windows[slot].as_slice()),
                                 };
-                                display.present_at(x, y + TITLE, width, frame)?;
+                                match frame.filter(|frame| frame.len() >= length) {
+                                    Some(frame) => {
+                                        display.present_at(x, y + TITLE, width, &frame[..length])?
+                                    }
+                                    // No frame of this size yet.
+                                    None => display.fill_rect(
+                                        x,
+                                        y + TITLE,
+                                        width,
+                                        height,
+                                        palette().background,
+                                    )?,
+                                }
                             }
                         }
                     }
@@ -1532,7 +1565,7 @@ mod target {
                 return Ok(());
             };
             let origin = managed.layout.origin(slot);
-            let Point(width, _) = managed.layout.extent();
+            let Point(width, _) = managed.layout.extent(slot);
             if let Some(Point(x, y)) = origin {
                 self.repaint_managed(Rect(x, y, width, TITLE))?;
             }
@@ -1605,7 +1638,7 @@ mod target {
             }
             if let Some(managed) = self.managed.as_mut() {
                 let origin = managed.layout.origin(slot);
-                let Point(width, height) = managed.layout.extent();
+                let Point(width, height) = managed.layout.extent(slot);
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
                     if slot == 0 {
@@ -1615,8 +1648,8 @@ mod target {
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
                     self.windows[slot].fill(0);
-                    if let Some(terminal) = self.terminal.as_mut() {
-                        terminal[1].fill(0);
+                    if let Some(store) = self.store.as_mut() {
+                        store.close(slot)?;
                     }
                 }
                 self.visible[slot] = view;
@@ -1665,7 +1698,7 @@ mod target {
                 managed.pending_titles[slot] = None;
                 managed.titles[slot] = Some(title);
                 managed.title_after[slot] = now.saturating_add(TITLE_INTERVAL_NS);
-                let Point(width, height) = managed.layout.extent();
+                let Point(width, height) = managed.layout.extent(slot);
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
                 if new && let Some(Point(x, y)) = managed.layout.origin(slot) {
@@ -1677,6 +1710,17 @@ mod target {
                 display.present_title(client as usize, Some(title.as_str()), self.snapshot)?;
             }
             Ok(())
+        }
+
+        fn size_wish(&mut self, client: u64, spec: SizeSpec) -> Option<(u32, u32)> {
+            // Every window on the managed desktop chooses its size; the
+            // unmanaged test display keeps fixed slots.
+            self.store.as_ref()?;
+            let layout = &mut self.managed.as_mut()?.layout;
+            let slot = client as usize;
+            layout.set_limits(slot, layout.fit(spec));
+            let Point(width, height) = layout.extent(slot);
+            Some((width, height))
         }
 
         fn validate(&self, memory: &OwnedHandle, area: Damage) -> Result<bool, Error> {
@@ -1708,8 +1752,14 @@ mod target {
             };
             let valid = if self.displays.is_empty() {
                 pixels.copy_and_check(frame, &mut self.snapshot[..length])
-            } else if let Some(terminal) = self.terminal.as_mut() {
-                pixels.copy(&mut terminal[0][..length])
+            } else if let Some(store) = self.store.as_mut() {
+                match store.staging(length) {
+                    Ok(staging) => pixels.copy(staging),
+                    Err(_) => {
+                        pixels.close()?;
+                        return Ok(CopyResult::Unavailable);
+                    }
+                }
             } else {
                 pixels.copy(&mut self.snapshot[..length])
             };
@@ -1729,10 +1779,11 @@ mod target {
             if self.visible[slot] == WindowView::Prompt {
                 return Ok(None);
             }
-            if let Some(terminal) = self.terminal.as_mut() {
-                let [staged, visible] = terminal;
-                let length = byte_length(area);
-                visible[..length].copy_from_slice(&staged[..length]);
+            if let Some(store) = self.store.as_mut() {
+                if store.present(slot, byte_length(area)).is_err() {
+                    let _ = debug_write("gui-control-server: no memory for a window frame\n");
+                    return Ok(None);
+                }
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
@@ -1740,12 +1791,9 @@ mod target {
                 if focus {
                     managed.layout.focus_window(slot);
                 }
-                // Only the launcher terminal in slot 0 can have a pending resize.
-                let old = if slot == 0 {
-                    managed.layout.commit_resize(Point(area.width, area.height))
-                } else {
-                    None
-                };
+                let old = managed
+                    .layout
+                    .commit_resize(slot, Point(area.width, area.height));
                 let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
                 };

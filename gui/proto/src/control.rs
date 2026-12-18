@@ -145,6 +145,15 @@ impl Session {
         }
     }
 
+    /// The first `Configure` is not delivered yet, so [`Session::set_size`]
+    /// still changes it.
+    pub fn initial_size_open(&self) -> bool {
+        matches!(
+            self.startup,
+            Startup::WaitingForConnect | Startup::Configure
+        )
+    }
+
     pub fn ready(&self) -> bool {
         self.startup == Startup::Ready
     }

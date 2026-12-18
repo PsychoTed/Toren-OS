@@ -265,6 +265,11 @@ pub trait PixelTransport<T> {
     fn copy_and_check(&mut self, memory: &T, frame: u64, area: Damage)
     -> Result<CopyResult, Error>;
     fn present(&mut self, client: u64, area: Damage) -> Result<Option<u64>, Error>;
+    /// The app's size wish arrived (ADR-0033 section 8). Returns the
+    /// clamped first size in physical pixels, if the transport places windows.
+    fn size_wish(&mut self, _client: u64, _spec: SizeSpec) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -517,6 +522,14 @@ impl<T> Compositor<T> {
         }
         if let Some(spec) = reply.size_spec {
             client.size_spec = Some(spec);
+            if let Some((width, height)) = transport.size_wish(client.id, spec)
+                && client.session.initial_size_open()
+            {
+                // No Configure and no buffer exist yet: the first Configure
+                // and the buffer geometry both take the app's size.
+                client.session.set_size(width, height);
+                client.resize = Resize::new(width, height);
+            }
         }
         client.close.delivered(reply.message.event);
         if let Some((id, memory)) = reply.registration {
