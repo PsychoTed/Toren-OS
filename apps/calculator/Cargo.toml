@@ -1,0 +1,22 @@
+[package]
+name = "calculator"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Calculator: the first app on the toolkit (ADR-0033 step 6)"
+
+[features]
+# Print the semantic tree after each frame (QEMU tests).
+test-trace = ["toren-app/test-trace"]
+
+[dependencies]
+toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
+toren-i18n = { path = "../../gui/i18n" }
+
+[target.'cfg(target_os = "none")'.dependencies]
+toren-app = { path = "../toren-app" }
+libtoren = { path = "../../user/libtoren" }
+
+[build-dependencies]
+toren-i18n = { path = "../../gui/i18n" }

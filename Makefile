@@ -41,6 +41,9 @@ USER_PROGRAMS := elftest
 USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gui-control-client gui-control-client-alt xhci-driver virtio-blk-driver ahci-driver nvme-driver tfs-server tfs-client terminal fsread settings-server shell unlock hello ticker
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
+# Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target).
+APP_PROGRAMS := calculator
+APP_FEATURES ?=
 USER_TARGET := x86_64-unknown-none
 USER_CARGO_FLAGS ?=
 WALLPAPER_THEME := assets/wallpaper/toren-night.toml
@@ -73,6 +76,7 @@ kernel:
 user:
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo build --locked --release) || exit 1; done
 	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path user/Cargo.toml --release --target $(USER_TARGET) --workspace --exclude $(INSTALLER) $(USER_CARGO_FLAGS) $(if $(USER_FEATURES),--features $(USER_FEATURES))
+	RUSTFLAGS="$(USER_RUSTFLAGS)" cargo build --locked --manifest-path apps/Cargo.toml --release --target $(USER_TARGET) --workspace $(if $(APP_FEATURES),--features $(APP_FEATURES))
 
 # The ESP of an installed disk: Limine, limine.conf without the install entry, the kernel and
 # the user programs (not the installer). 256 MiB FAT32, laid out on the build host.
@@ -89,6 +93,7 @@ esp-image: kernel user $(LIMINE_DIR)
 	mcopy -i $(ESP_IMAGE) $(KERNEL) ::/boot/kernel
 	for p in $(USER_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/$$p/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS); do mcopy -i $(ESP_IMAGE) user/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
+	for p in $(APP_PROGRAMS); do mcopy -i $(ESP_IMAGE) apps/target/$(USER_TARGET)/release/$$p ::/boot/user/$$p || exit 1; done
 	$(if $(WALLPAPER_PNG),mcopy -i $(ESP_IMAGE) "assets/wallpaper/$(WALLPAPER_PNG)" ::/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),mcopy -i $(ESP_IMAGE) "assets/logo/$(WALLPAPER_OVERLAY)" ::/boot/user/overlay.png)
 	fsck.fat -n $(ESP_IMAGE)
@@ -114,6 +119,7 @@ define make_iso
 	mkdir -p $(2)/boot/user
 	for p in $(USER_PROGRAMS); do cp user/$$p/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	for p in $(USER_WORKSPACE_PROGRAMS) $(INSTALLER); do cp user/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
+	for p in $(APP_PROGRAMS); do cp apps/target/$(USER_TARGET)/release/$$p $(2)/boot/user/ || exit 1; done
 	$(if $(WALLPAPER_PNG),cp "assets/wallpaper/$(WALLPAPER_PNG)" $(2)/boot/user/wallpaper.png)
 	$(if $(WALLPAPER_OVERLAY),cp "assets/logo/$(WALLPAPER_OVERLAY)" $(2)/boot/user/overlay.png)
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
@@ -187,4 +193,5 @@ clean:
 	cd kernel && cargo clean
 	for p in $(USER_PROGRAMS); do (cd user/$$p && cargo clean); done
 	cargo clean --manifest-path user/Cargo.toml
+	cargo clean --manifest-path apps/Cargo.toml
 	rm -rf build
