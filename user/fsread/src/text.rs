@@ -21,6 +21,11 @@ pub enum Command<'a> {
     /// Test cases only (not in the usage): requests the driver must refuse on partition
     /// `part` (out of range, misaligned, any write), and its last sector, which it must serve.
     Limits { part: u32 },
+    /// Test cases only: through the FAT/exFAT write endpoint (`block-fat`), write a sector of
+    /// partition `part`, read it back, restore it, and check the requests it must refuse.
+    FatCheck { part: u32 },
+    /// Test cases only: `block-fat` must refuse to open partition `part`.
+    FatDeny { part: u32 },
 }
 
 pub const USAGE: &str = "usage: foreign [list] | ls <partition> [path] | cat <partition> <path> | copy <partition> <path> <tfs path>";
@@ -48,6 +53,8 @@ pub fn parse(args: &str) -> Option<Command<'_>> {
             }
         }
         "limits" => Command::Limits { part: part()? },
+        "fatcheck" => Command::FatCheck { part: part()? },
+        "fatdeny" => Command::FatDeny { part: part()? },
         "copy" => {
             let part = part()?;
             Command::Copy {
@@ -168,6 +175,9 @@ mod tests {
         );
         assert_eq!(parse("limits 3"), Some(Command::Limits { part: 3 }));
         assert_eq!(parse("limits"), None);
+        assert_eq!(parse("fatcheck 1"), Some(Command::FatCheck { part: 1 }));
+        assert_eq!(parse("fatdeny 3"), Some(Command::FatDeny { part: 3 }));
+        assert_eq!(parse("fatcheck"), None);
         for bad in [
             "cat 1",
             "cat x /a",

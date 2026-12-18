@@ -25,11 +25,12 @@ pub const WINDOW_PAGES: u64 = 16;
 pub const WINDOW_BYTES: u64 = WINDOW_PAGES * 4096;
 /// Window slots. 0: the partition server's scratch window; 1: the Toren partition's client
 /// (`tfs-server` or `installer`); 2: the read-only foreign endpoint's client (`fsread`); 3:
-/// reserved for the FAT/exFAT write endpoint.
+/// the FAT/exFAT write endpoint's client (`block-fat`).
 pub const SLOTS: u32 = 4;
 pub const SLOT_SCRATCH: u32 = 0;
 pub const SLOT_MAIN: u32 = 1;
 pub const SLOT_FOREIGN: u32 = 2;
+pub const SLOT_FAT: u32 = 3;
 
 /// Empty. Reply: `u64` sectors, `u32` sector size (512 or 4096), `u32` flags (`FLAG_*`),
 /// the model (`MODEL` bytes, ASCII, zero-padded) and the driver's name (`NAME` bytes).

@@ -1117,6 +1117,19 @@ fn foreign_fs_case(mbr: bool) -> bool {
     for &(part, fs) in parts {
         check(&alloc::format!("limits {fs}"), run(&alloc::format!("limits {part}")).0 == Some(0));
     }
+    // The FAT/exFAT write endpoint (`block-fat`): it writes, reads back and restores one
+    // sector of each FAT and exFAT partition (tests/run.sh then checks that the image is
+    // unchanged), and refuses ext, NTFS and Toren's partition. On a read-only disk (NVMe for
+    // now) it refuses everything; tests/run.sh checks which of the two happened.
+    let (writable, denied): (&[u32], &[u32]) =
+        if mbr { (&[1, 6], &[5]) } else { (&[1, 4], &[2, 3, 5]) };
+    for &part in writable {
+        let (code, out) = run(&alloc::format!("fatcheck {part}"));
+        check(&alloc::format!("fatcheck {part}"), code == Some(0) || out.contains("the disk is read-only"));
+    }
+    for &part in denied {
+        check(&alloc::format!("fatdeny {part}"), run(&alloc::format!("fatdeny {part}")).0 == Some(0));
+    }
     // Refused: Toren's own partition (GPT) or the extended container (MBR), a missing
     // partition, a missing file.
     let (code, out) = run(if mbr { "ls 2 /" } else { "ls 5 /" });

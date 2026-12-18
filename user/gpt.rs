@@ -208,6 +208,42 @@ pub const BACKUP_MOVED: u8 = 16;
 /// boot, so such a table could not be kept consistent: it is served read-only.
 pub const NONSTANDARD: u8 = 32;
 
+/// Whether a partition's type allows the FAT/exFAT write endpoint (`block-fat`) to open it:
+/// GPT Microsoft basic data (`gpt` = its type GUID), or MBR FAT12/16/32 or 0x07 (exFAT shares
+/// it with NTFS; the boot sector decides, [`fat_boot_sector`]). Never the EFI system partition
+/// (GPT or MBR 0xEF): Windows' and other systems' boot files live there, and only the installer
+/// writes Toren's.
+pub fn fat_type(gpt: Option<&Guid>, mbr: u8) -> bool {
+    match gpt {
+        Some(kind) => *kind == MS_BASIC_DATA,
+        None => matches!(mbr, 0x01 | 0x04 | 0x06 | 0x07 | 0x0b | 0x0c | 0x0e),
+    }
+}
+
+/// Whether a partition's first sector (512 bytes or more) is a FAT12/16/32 or exFAT boot
+/// sector: the exFAT name, or a FAT BIOS parameter block that makes sense (the checks Linux's
+/// `vfat` makes, as `foreign-fs`'s probe). NTFS, BitLocker and anything else are refused.
+pub fn fat_boot_sector(b: &[u8]) -> bool {
+    if b.len() < 512 {
+        return false;
+    }
+    if &b[3..11] == b"EXFAT   " {
+        return b[510] == 0x55 && b[511] == 0xAA;
+    }
+    if &b[3..11] == b"NTFS    " || &b[3..11] == b"-FVE-FS-" {
+        return false;
+    }
+    let le16 = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let jump = (b[0] == 0xEB && b[2] == 0x90) || b[0] == 0xE9;
+    jump && b[510] == 0x55
+        && b[511] == 0xAA
+        && matches!(le16(11), 512 | 1024 | 2048 | 4096)
+        && b[13].is_power_of_two()
+        && le16(14) != 0
+        && (1..=4).contains(&b[16])
+        && (b[21] == 0xF0 || b[21] >= 0xF8)
+}
+
 /// Bytes of a standard GPT entry array (128 entries of 128 bytes).
 pub const STANDARD_ARRAY: u64 = 16384;
 
@@ -1274,6 +1310,46 @@ mod tests {
             let (head_end, tail_start) = metadata_zones(size, sectors * 64);
             assert!(l.esp.0 >= head_end && l.toren.1 < tail_start);
         }
+    }
+
+    #[test]
+    fn only_fat_and_exfat_partitions_may_be_written() {
+        assert!(fat_type(Some(&MS_BASIC_DATA), 0));
+        assert!(!fat_type(Some(&EFI_SYSTEM), 0));
+        assert!(!fat_type(Some(&TOREN_TFS), 0));
+        for byte in [0x01, 0x04, 0x06, 0x07, 0x0b, 0x0c, 0x0e] {
+            assert!(fat_type(None, byte), "{byte:#x}");
+        }
+        for byte in [0x00, 0x05, 0x0f, 0x83, 0xee, 0xef] {
+            assert!(!fat_type(None, byte), "{byte:#x}");
+        }
+        // A FAT32 boot sector as mkfs.fat writes it (the fields the check reads).
+        let mut fat = [0u8; 512];
+        fat[..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        fat[3..11].copy_from_slice(b"mkfs.fat");
+        fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat[13] = 8;
+        fat[14..16].copy_from_slice(&32u16.to_le_bytes());
+        fat[16] = 2;
+        fat[21] = 0xF8;
+        fat[510..].copy_from_slice(&[0x55, 0xAA]);
+        assert!(fat_boot_sector(&fat));
+        let mut exfat = [0u8; 512];
+        exfat[..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        exfat[3..11].copy_from_slice(b"EXFAT   ");
+        exfat[510..].copy_from_slice(&[0x55, 0xAA]);
+        assert!(fat_boot_sector(&exfat));
+        let mut ntfs = fat;
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        assert!(!fat_boot_sector(&ntfs));
+        let mut bitlocker = fat;
+        bitlocker[3..11].copy_from_slice(b"-FVE-FS-");
+        assert!(!fat_boot_sector(&bitlocker));
+        let mut no_signature = fat;
+        no_signature[511] = 0;
+        assert!(!fat_boot_sector(&no_signature));
+        assert!(!fat_boot_sector(&[0u8; 512]));
+        assert!(!fat_boot_sector(&fat[..100]));
     }
 
     #[test]

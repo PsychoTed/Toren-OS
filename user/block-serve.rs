@@ -23,7 +23,7 @@
 //! the partition table (`ERASE`); it then writes the mode A layout's two partitions (`OPEN` with
 //! the partition) and finally the new table (`TABLE`).
 
-use crate::disk_protocol::{SLOT_FOREIGN, SLOT_MAIN};
+use crate::disk_protocol::{SLOT_FAT, SLOT_FOREIGN, SLOT_MAIN};
 use crate::gpt::{self, Kind, Layout, Table};
 use crate::protocol::{
     self, BLOCK, DISCARD, ERASE, ERR_BUSY, ERR_DENIED, ERR_IO, ERR_MALFORMED, ERR_NO_VOLUME,
@@ -96,15 +96,19 @@ struct State {
     install: bool,
     erased: Option<Layout>,
     foreign: Foreign,
+    /// The partition the FAT/exFAT write endpoint serves.
+    fat: Foreign,
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
 /// `install`: install mode (see the module documentation). `foreign`: the read-only endpoint
-/// for the disk's other partitions, if the kernel gave one (never in install mode).
+/// for the disk's other partitions, if the kernel gave one; `fat`: the FAT/exFAT write
+/// endpoint, likewise (neither in install mode).
 pub fn serve(
     disk: &mut impl Device,
     endpoint: Endpoint,
     foreign: Option<Endpoint>,
+    fat: Option<Endpoint>,
     name: &str,
     install: bool,
 ) -> Result<(), &'static str> {
@@ -124,6 +128,7 @@ pub fn serve(
         install,
         erased: None,
         foreign: Foreign::default(),
+        fat: Foreign::default(),
     };
     let buffers = take_buffers().ok_or("serve buffers in use")?;
     // A device error while reading the table: fail closed, but keep answering (with ERR_IO).
@@ -134,8 +139,11 @@ pub fn serve(
             "{name}: FAIL {error} while reading the partition table; refusing further requests\n"
         ));
     }
-    let foreign = foreign.filter(|_| !install);
-    serve_loop(disk, &mut state, buffers, endpoint, foreign, name)
+    let others = [
+        foreign.filter(|_| !install).map(|e| (Source::Foreign, e)),
+        fat.filter(|_| !install).map(|e| (Source::Fat, e)),
+    ];
+    serve_loop(disk, &mut state, buffers, endpoint, others, name)
 }
 
 /// The scratch marker at the start of a virtual test disk (tests/run.sh); the same as
@@ -414,11 +422,11 @@ fn serve_loop(
     state: &mut State,
     buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
-    foreign: Option<Endpoint>,
+    others: [Option<(Source, Endpoint)>; 2],
     name: &str,
 ) -> Result<(), &'static str> {
     let [request, reply] = buffers;
-    let mut sources = Sources::new(endpoint, foreign, name);
+    let mut sources = Sources::new(endpoint, others, name);
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
         let Some((source, mut token)) = sources.next(&mut message)? else {
@@ -446,10 +454,11 @@ fn serve_loop(
         let capacity = token.capacity().max(HEADER_SIZE);
         let out = &mut reply[HEADER_SIZE..capacity];
         let result = match (source, decoded) {
-            (Source::Foreign, decoded) => match decoded {
+            (Source::Foreign | Source::Fat, decoded) => match decoded {
                 Some((OPEN, payload, len)) if !extra => foreign_open(
                     disk,
                     state,
+                    source,
                     window.take(),
                     &payload[..len],
                     request,
@@ -459,10 +468,39 @@ fn serve_loop(
                 Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
                     describe(disk, state, &payload[..len], request, out, name)
                 }
-                Some((READ, payload, len)) if window.is_none() => {
-                    foreign_read(disk, state, &payload[..len], name)
+                Some((op @ (READ | WRITE), payload, len)) if window.is_none() => {
+                    if op == WRITE && source == Source::Foreign {
+                        Err(ERR_READ_ONLY)
+                    } else {
+                        foreign_io(disk, state, source, op, &payload[..len], name)
+                    }
                 }
-                Some((WRITE | FLUSH | DISCARD, _, _)) => Err(ERR_READ_ONLY),
+                Some((FLUSH | DISCARD, _, _)) if source == Source::Foreign => Err(ERR_READ_ONLY),
+                Some((FLUSH, _, 0)) if window.is_none() => {
+                    if !state.fat.open {
+                        Err(ERR_BUSY)
+                    } else if state.failed {
+                        Err(ERR_IO)
+                    } else {
+                        let done = flush(disk);
+                        device(state, done, name)
+                    }
+                }
+                Some((DISCARD, payload, 16)) if window.is_none() => {
+                    // Advisory, as on the main endpoint: range-checked, nothing discarded.
+                    match (u64_at(&payload, 0), u64_at(&payload, 8)) {
+                        (Some(at), Some(count))
+                            if state.fat.open
+                                && count > 0
+                                && at
+                                    .checked_add(count)
+                                    .is_some_and(|e| e <= state.fat.sectors) =>
+                        {
+                            Ok(0)
+                        }
+                        _ => Err(ERR_RANGE),
+                    }
+                }
                 Some((ERASE | TABLE, _, _)) => Err(ERR_DENIED),
                 _ => Err(ERR_MALFORMED),
             },
@@ -579,112 +617,132 @@ fn open(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
     Main,
+    /// `block-ro`: the other partitions, read-only.
     Foreign,
+    /// `block-fat`: one FAT or exFAT partition, read and write.
+    Fat,
 }
 
-/// The endpoints the loop receives from. Without a foreign endpoint it blocks in `recv` on the
-/// main one, as before. With one, both raise bits of one notification when a call is queued or
-/// their last sender leaves; the loop takes calls from them in turn and waits on the
-/// notification when both are empty.
+/// The endpoints the loop receives from. With only the main one it blocks in `recv` there, as
+/// before. With more, each raises its own bit of one notification when a call is queued or its
+/// last sender leaves; the loop takes calls from them in turn and waits on the notification
+/// when all are empty.
 struct Sources<'a> {
-    main: Endpoint,
-    foreign: Option<(Endpoint, Notification)>,
-    /// Try the foreign endpoint first next time (fairness: neither client starves the other).
-    foreign_first: bool,
+    /// `(source, endpoint)`; the main endpoint first. `None` once an endpoint has no sender.
+    all: [Option<(Source, Endpoint)>; 3],
+    notify: Option<Notification>,
+    /// Where the next round starts (fairness: no client starves another).
+    next: usize,
     /// Keeps the notification alive while it is bound.
     _notify: Option<libtoren::OwnedHandle>,
     name: &'a str,
 }
 
-const MAIN_BIT: u64 = 1;
-const FOREIGN_BIT: u64 = 2;
-
 impl<'a> Sources<'a> {
-    fn new(main: Endpoint, foreign: Option<Endpoint>, name: &'a str) -> Self {
+    fn new(main: Endpoint, others: [Option<(Source, Endpoint)>; 2], name: &'a str) -> Self {
+        let [a, b] = others;
         let mut sources = Sources {
-            main,
-            foreign: None,
-            foreign_first: false,
+            all: [Some((Source::Main, main)), a, b],
+            notify: None,
+            next: 0,
             _notify: None,
             name,
         };
-        let Some(foreign) = foreign else {
+        if a.is_none() && b.is_none() {
             return sources;
-        };
+        }
         let bound = Notification::create().ok().and_then(|owned| {
             let notify = Notification(owned.handle());
-            let ok = main.bind(Some((notify, MAIN_BIT))).is_ok()
-                && foreign.bind(Some((notify, FOREIGN_BIT))).is_ok();
+            let ok = sources
+                .all
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| e.map(|(_, e)| (i, e)))
+                .all(|(i, e)| e.bind(Some((notify, 1 << i))).is_ok());
             ok.then_some((notify, owned))
         });
         match bound {
             Some((notify, owned)) => {
-                sources.foreign = Some((foreign, notify));
+                sources.notify = Some(notify);
                 sources._notify = Some(owned);
             }
             None => {
-                let _ = main.bind(None);
-                let _ = foreign.bind(None);
+                for (_, e) in sources.all.iter().flatten() {
+                    let _ = e.bind(None);
+                }
+                sources.all[1] = None;
+                sources.all[2] = None;
                 report(format_args!(
-                    "{name}: WARNING cannot wait on two endpoints: foreign partitions are not \
-                     served\n"
+                    "{name}: WARNING cannot wait on several endpoints: foreign partitions are \
+                     not served\n"
                 ));
             }
         }
         sources
     }
 
-    /// The next call. `None`: the main client is gone (the driver's work is done).
+    /// The next call. `None`: the main client is gone (the server's work is done).
     fn next(
         &mut self,
         message: &mut Message<'_>,
     ) -> Result<Option<(Source, ReplyToken)>, &'static str> {
         loop {
-            let Some((foreign, notify)) = self.foreign else {
-                return match self.main.recv(message, Deadline::Never) {
+            let Some(notify) = self.notify else {
+                return match self.main().recv(message, Deadline::Never) {
                     Ok(token) => Ok(Some((Source::Main, token))),
                     Err(Error::PeerDead) => Ok(None),
                     Err(_) => Err("receive failed"),
                 };
             };
-            self.foreign_first = !self.foreign_first;
-            let order = if self.foreign_first {
-                [(Source::Foreign, foreign), (Source::Main, self.main)]
-            } else {
-                [(Source::Main, self.main), (Source::Foreign, foreign)]
-            };
-            for (source, endpoint) in order {
+            let start = self.next;
+            self.next = (self.next + 1) % self.all.len();
+            for k in 0..self.all.len() {
+                let i = (start + k) % self.all.len();
+                let Some((source, endpoint)) = self.all[i] else {
+                    continue;
+                };
                 match endpoint.recv(message, Deadline::Now) {
                     Ok(token) => return Ok(Some((source, token))),
                     Err(Error::WouldBlock | Error::TimedOut) => {}
                     Err(Error::PeerDead) if source == Source::Main => return Ok(None),
                     Err(Error::PeerDead) => {
-                        // Nobody can reach the foreign endpoint any more: serve the main
-                        // one alone, blocking in `recv` again.
-                        let _ = foreign.bind(None);
-                        let _ = self.main.bind(None);
-                        self.foreign = None;
+                        // Nobody can reach this endpoint any more: stop waiting on it.
+                        let _ = endpoint.bind(None);
+                        self.all[i] = None;
                         report(format_args!(
-                            "{}: the foreign partition endpoint has no sender any more\n",
+                            "{}: a partition endpoint has no sender any more\n",
                             self.name
                         ));
-                        break;
                     }
                     Err(_) => return Err("receive failed"),
                 }
             }
-            if self.foreign.is_some() {
-                notify.wait(Deadline::Never).map_err(|_| "wait failed")?;
+            if self.all[1].is_none() && self.all[2].is_none() {
+                // Only the main endpoint is left: block in `recv` again.
+                let _ = self.main().bind(None);
+                self.notify = None;
+                continue;
             }
+            notify.wait(Deadline::Never).map_err(|_| "wait failed")?;
+        }
+    }
+
+    fn main(&self) -> Endpoint {
+        match self.all[0] {
+            Some((_, endpoint)) => endpoint,
+            None => unreachable!("the main endpoint is never dropped"),
         }
     }
 }
 
-/// `OPEN` on the foreign endpoint: map the window and serve partition `u32 number` read-only,
-/// in disk sectors. Replaces an earlier `OPEN`.
+/// `OPEN` on the foreign (`block-ro`) or FAT (`block-fat`) endpoint: pass the window on and
+/// serve partition `u32 number`, in disk sectors. Replaces that endpoint's earlier `OPEN`.
+/// `block-fat` opens only a FAT or exFAT partition it may write ([`fat_writable`]).
+#[allow(clippy::too_many_arguments)]
 fn foreign_open(
     disk: &mut impl Device,
     state: &mut State,
+    source: Source,
     window: Option<Handle>,
     payload: &[u8],
     scratch: &mut [u8; MAX_MESSAGE],
@@ -692,9 +750,15 @@ fn foreign_open(
     name: &str,
 ) -> Result<usize, u32> {
     let window = window.ok_or(ERR_MALFORMED)?;
+    let fat = source == Source::Fat;
     let chosen = match (u32_at(payload, 0), payload.len()) {
         (Some(number), 4) if out.len() >= 16 => {
-            foreign_partition(disk, state, number, scratch, name)
+            foreign_partition(disk, state, number, scratch, name).and_then(|(first, n, kind)| {
+                if fat {
+                    fat_writable(disk, state, first, n, kind, scratch, name)?;
+                }
+                Ok((first, n))
+            })
         }
         _ => Err(ERR_MALFORMED),
     };
@@ -705,22 +769,84 @@ fn foreign_open(
             return Err(e);
         }
     };
-    // The new window replaces the previous foreign `OPEN`'s in the driver.
-    state.foreign.open = false;
-    attach(disk, state, SLOT_FOREIGN, window)?;
-    state.foreign = Foreign {
+    // The new window replaces the endpoint's previous one in the driver.
+    let slot = if fat { SLOT_FAT } else { SLOT_FOREIGN };
+    let target = if fat {
+        &mut state.fat
+    } else {
+        &mut state.foreign
+    };
+    target.open = false;
+    attach(disk, state, slot, window)?;
+    let opened = Foreign {
         first,
         sectors,
         open: true,
     };
+    if fat {
+        state.fat = opened;
+    } else {
+        state.foreign = opened;
+    }
+    let flags = if fat {
+        if disk.can_flush() { FLAG_FLUSH } else { 0 }
+    } else {
+        FLAG_READ_ONLY
+    };
     out[..8].copy_from_slice(&sectors.to_le_bytes());
     out[8..12].copy_from_slice(&(disk.sector_size() as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&FLAG_READ_ONLY.to_le_bytes());
+    out[12..16].copy_from_slice(&flags.to_le_bytes());
     Ok(16)
 }
 
-/// The first sector and size of partition `number` as `DESCRIBE` numbers it, if the foreign
-/// endpoint may serve it: never the Toren partition (nor anything overlapping it), an extended
+/// Whether the FAT endpoint may write the partition at `first`, `sectors` long, of type
+/// `kind`: a writable disk and table, a FAT or exFAT type ([`gpt::fat_type`], never the EFI
+/// system partition), a FAT or exFAT boot sector ([`gpt::fat_boot_sector`]), and nothing of it
+/// in the partition table's zones (the driver would refuse those writes).
+fn fat_writable(
+    disk: &mut impl Device,
+    state: &mut State,
+    first: u64,
+    sectors: u64,
+    kind: PartKind,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(), u32> {
+    if disk.is_read_only() {
+        return Err(ERR_READ_ONLY);
+    }
+    let table = state.table;
+    let allowed = match kind {
+        PartKind::Gpt(guid) => table.writable() && gpt::fat_type(Some(&guid), 0),
+        PartKind::Mbr(byte) => table.kind == Kind::Mbr && gpt::fat_type(None, byte),
+        PartKind::Whole => false,
+    };
+    let (head_end, tail_start) = gpt::metadata_zones(disk.sector_size(), disk.sectors());
+    let in_zones = first < head_end || first.saturating_add(sectors) > tail_start;
+    if !allowed || in_zones {
+        return Err(ERR_DENIED);
+    }
+    let size = disk.sector_size() as usize;
+    let boot = &mut scratch[..size];
+    let read = disk.read_buf(first, boot);
+    device(state, read, name)?;
+    if !gpt::fat_boot_sector(boot) {
+        return Err(ERR_DENIED);
+    }
+    Ok(())
+}
+
+/// What a partition's type says, for the FAT endpoint.
+#[derive(Clone, Copy)]
+enum PartKind {
+    Gpt(gpt::Guid),
+    Mbr(u8),
+    /// A disk without a table, served whole.
+    Whole,
+}
+
+/// The first sector, size and type of partition `number` as `DESCRIBE` numbers it, if the
+/// foreign endpoints may serve it: never the Toren partition (nor anything overlapping it), an extended
 /// MBR container, a partition of a damaged table, or anything past the disk's end.
 fn foreign_partition(
     disk: &mut impl Device,
@@ -728,7 +854,7 @@ fn foreign_partition(
     number: u32,
     scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
-) -> Result<(u64, u64), u32> {
+) -> Result<(u64, u64, PartKind), u32> {
     if state.install {
         return Err(ERR_DENIED);
     }
@@ -737,15 +863,15 @@ fn foreign_partition(
     }
     let total = disk.sectors();
     let table = state.table;
-    let (first, sectors) = match table.kind {
-        Kind::None if number == 0 => (0, total),
+    let (first, sectors, kind) = match table.kind {
+        Kind::None if number == 0 => (0, total, PartKind::Whole),
         Kind::Mbr => {
             let index = (number as usize).checked_sub(1).ok_or(ERR_NO_VOLUME)?;
             let m = table.mbr.get(index).copied().ok_or(ERR_NO_VOLUME)?;
             if m.kind == 0 || gpt::mbr_extended(m.kind) || m.kind == 0xee {
                 return Err(ERR_NO_VOLUME);
             }
-            (m.first, m.sectors)
+            (m.first, m.sectors, PartKind::Mbr(m.kind))
         }
         Kind::Gpt => {
             let slot = number.checked_sub(1).ok_or(ERR_NO_VOLUME)?;
@@ -765,28 +891,37 @@ fn foreign_partition(
                 return Err(ERR_DENIED);
             }
             let sectors = e.last.checked_sub(e.first).and_then(|n| n.checked_add(1));
-            (e.first, sectors.ok_or(ERR_NO_VOLUME)?)
+            (
+                e.first,
+                sectors.ok_or(ERR_NO_VOLUME)?,
+                PartKind::Gpt(e.kind),
+            )
         }
         Kind::Damaged(_) => return Err(ERR_DENIED),
         Kind::None => return Err(ERR_NO_VOLUME),
     };
     match first.checked_add(sectors) {
         Some(end) if sectors > 0 && end <= total && (first > 0 || table.kind == Kind::None) => {
-            Ok((first, sectors))
+            Ok((first, sectors, kind))
         }
         _ => Err(ERR_NO_VOLUME),
     }
 }
 
-/// `READ` on the foreign endpoint: `u64 sector`, `u32 count` (sectors), `u32 window_offset`,
-/// relative to the opened partition.
-fn foreign_read(
+/// `READ` on the foreign endpoint, `READ` and `WRITE` on the FAT endpoint: `u64 sector`, `u32
+/// count` (sectors), `u32 window_offset`, relative to the opened partition.
+fn foreign_io(
     disk: &mut impl Device,
     state: &mut State,
+    source: Source,
+    op: u32,
     payload: &[u8],
     name: &str,
 ) -> Result<usize, u32> {
-    let f = state.foreign;
+    let (f, slot) = match source {
+        Source::Fat => (state.fat, SLOT_FAT),
+        _ => (state.foreign, SLOT_FOREIGN),
+    };
     if !f.open {
         return Err(ERR_BUSY);
     }
@@ -814,7 +949,11 @@ fn foreign_read(
     }
     // `in_partition` and `foreign_partition` keep this inside the partition and the disk.
     let at = f.first.checked_add(sector).ok_or(ERR_RANGE)?;
-    let done = disk.read(at, count, SLOT_FOREIGN, offset);
+    let done = if op == WRITE {
+        disk.write(at, count, slot, offset)
+    } else {
+        disk.read(at, count, slot, offset)
+    };
     device(state, done, name)
 }
 

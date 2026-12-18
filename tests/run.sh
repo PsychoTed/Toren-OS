@@ -619,7 +619,7 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
             ! grep -aqF 'Disk: AHCI' "$OUT/$name.log" ||
-            ! grep -aqF 'ahci: partition table locked, written only from the install boot' "$OUT/$name.log" ||
+            ! grep -aqF 'ahci: partition table: locked, written only from the install boot' "$OUT/$name.log" ||
             grep -aqF 'refused: the partition table areas' "$boot1" "$OUT/$name.log" ||
             ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
             grep -aqF 'formatting' "$OUT/$name.log" ||
@@ -751,6 +751,20 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0002" ' "$OUT/$name.log"; }; then
             fails=1
         fi
+        # The FAT/exFAT write endpoint (`block-fat`): written and restored on a writable disk
+        # (the unchanged image above proves the restore), refused on a read-only one (NVMe).
+        local writable="1 4" denied="2 3 5" part
+        [[ "$name" = foreign-fs-mbr* ]] && writable="1 6" denied="5"
+        for part in $writable; do
+            if [[ "$driver" = nvme ]]; then
+                grep -aqF 'foreign: the disk is read-only' "$OUT/$name.log" || fails=1
+            else
+                grep -aqF "fatcheck: partition $part: write, read back and restore pass" "$OUT/$name.log" || fails=1
+            fi
+        done
+        for part in $denied; do
+            grep -aqF "fatdeny: partition $part: refused" "$OUT/$name.log" || fails=1
+        done
         # `foreign ls <first> /Docs/sub` typed into the user shell.
         grep -aqE '^d +0 B  [0-9-]{10} [0-9:]{5}  deep/' "$OUT/$name.log" || fails=1
         [[ $fails = 0 ]] || verdict="FAIL (foreign file systems: listing, copies, the shell command or an unchanged disk)"

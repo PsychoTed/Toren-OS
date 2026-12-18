@@ -55,6 +55,10 @@ const PART_SERVER: &str = "part-server";
 /// The partition server's second, read-only endpoint: the disk's other partitions (FAT,
 /// exFAT, ext4, NTFS) for `fsread` (docs/FOREIGN_FS.md). Never given in the install boot.
 const FOREIGN_CAP: &str = "block-ro";
+/// The partition server's third endpoint: one FAT or exFAT partition at a time, read and
+/// write (never the EFI system partition, Toren's, NTFS or ext; docs/STORAGE_DRIVERS.md).
+/// Never given in the install boot. No program holds it yet except the test cases' `fsread`.
+const FAT_CAP: &str = "block-fat";
 /// The program that reads foreign file systems through it (user/fsread).
 pub const FSREAD: &str = "fsread";
 /// How long one `fsread` command may take (a copy into TFS commits per piece).
@@ -96,6 +100,8 @@ struct ForeignDisk {
 }
 
 static FOREIGN: Mutex<Option<ForeignDisk>> = Mutex::new(None);
+/// The partition server's FAT/exFAT write endpoint and the kernel's sender on it (`fat_grant`).
+static FAT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 
 /// A new read-only endpoint for the partition server, with the kernel's sender (SEND to call, GRANT
 /// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
@@ -113,13 +119,14 @@ fn foreign_endpoint() -> Option<(TryArc<Endpoint>, Table, u32)> {
     Some((endpoint, holder, send))
 }
 
-/// The partition server given `foreign` serves the disk: keep its endpoint for `foreign_grant`.
+/// The partition server given `endpoint` serves the disk: keep it for `foreign_grant` or
+/// `fat_grant`.
 #[cfg(target_arch = "x86_64")]
-fn publish_foreign(foreign: Option<(TryArc<Endpoint>, Table, u32)>) {
-    if let Some((endpoint, holder, send)) = foreign {
+fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<Endpoint>, Table, u32)>) {
+    if let Some((endpoint, holder, send)) = endpoint {
         // Lives as long as the kernel, like the file service's holder.
         let holder = Box::leak(Box::new(holder));
-        *FOREIGN.lock() = Some(ForeignDisk { endpoint, holder, send });
+        *to.lock() = Some(ForeignDisk { endpoint, holder, send });
     }
 }
 
@@ -156,7 +163,7 @@ fn start_block_driver_once(
 
 /// Start the partition server for the driver serving `disk`: SEND and GRANT on
 /// `disk` (to pass its clients' windows on), RECEIVE on a new `block` endpoint
-/// and, outside the install boot, on a new `block-ro` endpoint. Returns the
+/// and, outside the install boot, on new `block-ro` and `block-fat` endpoints. Returns the
 /// `block` endpoint and a holder of a sender on it, so the server never sees
 /// "no sender" before the file service exists. `disk_holder` keeps the
 /// driver's endpoint alive until the partition server holds it.
@@ -169,20 +176,26 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
     let block = Endpoint::create()?;
     let holder = Table::with_owner(0).ok()?;
     holder.insert_root(Object::Endpoint(block.clone()), rights::SEND, 0).ok()?;
-    let foreign = foreign_endpoint();
+    // Both or neither (the install boot).
+    let (foreign, fat) = match (foreign_endpoint(), foreign_endpoint()) {
+        (Some(ro), Some(fat)) => (Some(ro), Some(fat)),
+        _ => (None, None),
+    };
     let to_disk = Grant { name: DISK_CAP, object: Object::Endpoint(disk.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
     let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    let started = match &foreign {
-        Some((ro, _, _)) => {
+    let started = match (&foreign, &fat) {
+        (Some((ro, _, _)), Some((fat, _, _))) => {
             let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-            crate::programs::start_module(server, driver_mode(), &[to_disk, serve, ro])
+            let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+            crate::programs::start_module(server, driver_mode(), &[to_disk, serve, ro, fat])
         }
-        None => crate::programs::start_module(server, driver_mode(), &[to_disk, serve]),
+        _ => crate::programs::start_module(server, driver_mode(), &[to_disk, serve]),
     };
     drop(disk_holder);
     match started {
         Ok(_) => {
-            publish_foreign(foreign);
+            publish_foreign(&FOREIGN, foreign);
+            publish_foreign(&FAT, fat);
             Some((block, holder))
         }
         Err(e) => {
@@ -508,11 +521,23 @@ pub fn stop() {
 /// transferable), for the user shell to pass to `fsread`. Starts the file service first (it
 /// starts the disk driver). `None` without a served disk, and in the install boot.
 pub fn foreign_grant() -> Option<Grant<'static>> {
+    endpoint_grant(&FOREIGN, FOREIGN_CAP)
+}
+
+/// A grant on the partition server's FAT/exFAT write endpoint (`block-fat`, SEND and GRANT,
+/// transferable). `None` without a served disk, and in the install boot. Only the test cases
+/// use it so far ([`foreign_run`]); who else may write foreign FAT partitions is decided with
+/// the FAT write support.
+pub fn fat_grant() -> Option<Grant<'static>> {
+    endpoint_grant(&FAT, FAT_CAP)
+}
+
+fn endpoint_grant(from: &Mutex<Option<ForeignDisk>>, name: &'static str) -> Option<Grant<'static>> {
     let _ = start();
-    let guard = FOREIGN.lock();
+    let guard = from.lock();
     let f = guard.as_ref()?;
     Some(Grant {
-        name: FOREIGN_CAP,
+        name,
         object: Object::Endpoint(f.endpoint.clone()),
         rights: rights::SEND | rights::GRANT,
         under: Some((f.holder, f.send)),
@@ -526,7 +551,11 @@ pub fn foreign_grant() -> Option<Grant<'static>> {
 pub fn foreign_run(command: &str) -> Result<ExitStatus, Error> {
     let tfs = client_grant()?;
     let foreign = foreign_grant().ok_or(Error::NotInstalled)?;
-    let process = crate::programs::start_module(module(FSREAD)?, command, &[foreign, tfs]).map_err(Error::Start)?;
+    let process = match fat_grant() {
+        Some(fat) => crate::programs::start_module(module(FSREAD)?, command, &[foreign, tfs, fat]),
+        None => crate::programs::start_module(module(FSREAD)?, command, &[foreign, tfs]),
+    }
+    .map_err(Error::Start)?;
     process.wait(FSREAD_WAIT_MS).ok_or(Error::TimedOut)
 }
 
