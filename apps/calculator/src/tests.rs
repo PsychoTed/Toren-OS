@@ -151,3 +151,10 @@ fn paints_the_whole_window() {
         "something drawn"
     );
 }
+
+#[test]
+fn the_calculator_opens_portrait_and_keeps_esc() {
+    use toren_gui::app::{App, WindowSpec};
+    let spec = crate::calc::Calculator::default().window();
+    assert_eq!(spec, WindowSpec::new(320, 440).min(240, 320).uses_escape());
+}

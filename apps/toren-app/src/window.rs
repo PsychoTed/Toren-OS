@@ -218,6 +218,10 @@ fn session<A: App>(ep: Endpoint, ui: &mut Ui<A>, state: &mut State) -> Result<()
     if request(ep, ClientEvent::Connect)? != CompositorEvent::Connected {
         return Err(Error::InvalidArgument);
     }
+    let wish = crate::spec::size_spec(ui.app().window());
+    if request(ep, ClientEvent::RequestSize(wish))? != CompositorEvent::SizeRequested {
+        return Err(Error::InvalidArgument);
+    }
     let CompositorEvent::Configure {
         width,
         height,

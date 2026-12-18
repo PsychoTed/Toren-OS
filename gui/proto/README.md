@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 9, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 10, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -34,6 +34,10 @@ bytes carry the connection generation.
 | 28 | Client to compositor | SelectPointer | Empty |
 | 29 | Compositor to client | Pointer | x/y as two i32, kind u32 (Motion 1, Press 2, Release 3, Wheel 4, Leave 5), argument u32 |
 | 30 | Compositor to client | PointerSelected | Empty |
+| 31 | Client to compositor | RequestSize | default, minimum and maximum width/height, each as two u32 logical pixels, flags u64 (bit 0: app uses Esc) |
+| 32 | Client to compositor | RequestState | state u64 (Normal 0, Maximized 1, Fullscreen 2) |
+| 33 | Compositor to client | SizeRequested | Empty |
+| 34 | Compositor to client | StateRequested | Empty |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -239,3 +243,21 @@ outside, or the pointer moves off the content, the window gets Leave.
 Leave means every pointer button counts as released. A focus change or
 queue overflow sends the key reset (code zero) followed by Leave if the
 pointer was inside. A run of queued Motion keeps only the newest position.
+
+Version 10 adds the window size rules of ADR-0033 section 8. RequestSize
+(31) is the app's wish in logical pixels: a default size, a minimum and a
+maximum (a maximum side of zero means none), and whether the app uses Esc
+itself, so Esc does not leave fullscreen (F11 always does). Every side is
+at most 16384, the minimum is nonzero and at most the default, and a
+maximum is at least the default; the flags word is 0 or 1. It may be sent
+right after Connected, before the first NextEvent, so the first Configure
+already has the right size, and again later. The compositor answers
+SizeRequested (33), clamps the wish to the limits and the work area, and
+multiplies by the output scale; the size itself arrives in a Configure.
+Once the user has resized a window, a later wish does not move it.
+RequestState (32) asks for Normal, Maximized or Fullscreen (never Tiled,
+which is the compositor's layout) on a configured window. StateRequested
+(34) means a Configure with the new state follows; Rejected with
+NotAllowed (8) means the state is not allowed now, for example fullscreen
+without a user action. The current compositor records the wish and grants
+only Normal until per-window extents land.

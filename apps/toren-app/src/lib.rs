@@ -17,6 +17,8 @@ mod heap;
 mod pixels;
 #[cfg(target_os = "none")]
 mod settings;
+#[cfg(any(target_os = "none", test))]
+mod spec;
 #[cfg(target_os = "none")]
 mod window;
 

@@ -53,6 +53,59 @@ pub trait App {
     fn key(&self, _event: &KeyEvent) -> Option<Self::Message> {
         None
     }
+
+    /// The size the window asks for when it opens (ADR-0033 section 8).
+    fn window(&self) -> WindowSpec {
+        WindowSpec::DEFAULT
+    }
+}
+
+/// The window size an app proposes, in logical pixels. The compositor
+/// clamps it to `min`/`max` and the work area, and the user can always
+/// resize within those limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowSpec {
+    pub size: Size,
+    pub min: Option<Size>,
+    pub max: Option<Size>,
+    /// The app handles Esc itself, so Esc does not leave fullscreen (F11
+    /// always does).
+    pub uses_escape: bool,
+}
+
+impl WindowSpec {
+    /// 600 x 400 (width x height), no limits.
+    pub const DEFAULT: Self = Self::new(600, 400);
+
+    pub const fn new(width: usize, height: usize) -> Self {
+        Self {
+            size: Size { width, height },
+            min: None,
+            max: None,
+            uses_escape: false,
+        }
+    }
+
+    pub const fn min(mut self, width: usize, height: usize) -> Self {
+        self.min = Some(Size { width, height });
+        self
+    }
+
+    pub const fn max(mut self, width: usize, height: usize) -> Self {
+        self.max = Some(Size { width, height });
+        self
+    }
+
+    pub const fn uses_escape(mut self) -> Self {
+        self.uses_escape = true;
+        self
+    }
+}
+
+impl Default for WindowSpec {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// One node of the semantic tree (ADR-0019: role, name, state).

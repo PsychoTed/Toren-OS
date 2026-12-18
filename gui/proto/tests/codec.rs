@@ -4,7 +4,8 @@ use libtoren::wire::DecodeError;
 use proptest::prelude::*;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Key,
-    MAX_ENCODED, Output, PointerButton, PointerEvent, Rejection, VERSION, WindowState,
+    LogicalSize, MAX_ENCODED, MAX_LOGICAL_SIDE, Output, PointerButton, PointerEvent, Rejection,
+    SizeSpec, VERSION, WindowState,
 };
 
 #[test]
@@ -42,6 +43,16 @@ proptest! {
         for event in [
             ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
+            ClientEvent::RequestSize(SizeSpec::DEFAULT),
+            ClientEvent::RequestSize(SizeSpec {
+                default: LogicalSize { width, height },
+                min: LogicalSize { width: 1, height },
+                max: LogicalSize { width: 0, height: height + 1 },
+                uses_escape: true,
+            }),
+            ClientEvent::RequestState(WindowState::Normal),
+            ClientEvent::RequestState(WindowState::Maximized),
+            ClientEvent::RequestState(WindowState::Fullscreen),
             ClientEvent::Submit { frame, buffer, configure_serial: 0, damage: Damage { x, y, width, height } },
             ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width, height } },
             ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x: 0, y: 0, width: 0, height: 0 } },
@@ -72,7 +83,8 @@ proptest! {
             CompositorEvent::Input(Key::Tab), CompositorEvent::Input(Key::ShiftTab),
             CompositorEvent::Input(Key::Enter), CompositorEvent::Input(Key::Space),
             CompositorEvent::ClientBudgetAvailable, CompositorEvent::BufferRegistered { buffer },
-            CompositorEvent::PointerSelected,
+            CompositorEvent::PointerSelected, CompositorEvent::SizeRequested, CompositorEvent::StateRequested,
+            CompositorEvent::Rejected(Rejection::NotAllowed),
             CompositorEvent::Pointer { x: -(x as i32), y: y as i32, event: PointerEvent::Motion },
             CompositorEvent::Pointer { x: x as i32, y: -(y as i32), event: PointerEvent::Press(PointerButton::Left) },
             CompositorEvent::Pointer { x: x as i32, y: y as i32, event: PointerEvent::Release(PointerButton::Right) },
@@ -95,7 +107,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 31u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 35u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());
@@ -317,4 +329,113 @@ fn title_wire_has_one_exact_utf8_payload_and_rejects_oversize() {
         );
     }
     assert!(Title::new(&"x".repeat(MAX_TITLE_BYTES + 1)).is_err());
+}
+
+#[test]
+fn size_requests_must_be_ordered_bounded_and_have_one_encoding() {
+    let size = |width, height| LogicalSize { width, height };
+    let spec = |default, min, max| SizeSpec {
+        default,
+        min,
+        max,
+        uses_escape: false,
+    };
+    let mut bytes = [0; MAX_ENCODED];
+    for bad in [
+        spec(size(0, 400), size(1, 1), size(0, 0)),
+        spec(size(600, 400), size(0, 1), size(0, 0)),
+        spec(size(600, 400), size(601, 1), size(0, 0)),
+        spec(size(600, 400), size(1, 1), size(599, 0)),
+        spec(size(600, 400), size(1, 1), size(0, MAX_LOGICAL_SIDE + 1)),
+        spec(size(MAX_LOGICAL_SIDE + 1, 400), size(1, 1), size(0, 0)),
+    ] {
+        let message = ClientMessage {
+            generation: 1,
+            event: ClientEvent::RequestSize(bad),
+        };
+        assert_eq!(
+            message.encode(&mut bytes),
+            Err(DecodeError::Value),
+            "{bad:?}"
+        );
+    }
+
+    let message = ClientMessage {
+        generation: 1,
+        event: ClientEvent::RequestSize(SizeSpec::DEFAULT),
+    };
+    let length = message.encode(&mut bytes).unwrap();
+    // Payload words: generation, default, min, max, flags.
+    assert_eq!(&bytes[24..32], &(600u64 | 400 << 32).to_le_bytes());
+    for (offset, invalid_byte) in [(48, 2), (55, 1), (32, 0), (40, 1)] {
+        let mut invalid = bytes;
+        invalid[offset] = invalid_byte;
+        assert_eq!(
+            ClientMessage::decode(&invalid[..length]),
+            Err(DecodeError::Value)
+        );
+    }
+}
+
+#[test]
+fn an_app_cannot_request_the_tiled_state() {
+    let mut bytes = [0; MAX_ENCODED];
+    let message = ClientMessage {
+        generation: 1,
+        event: ClientEvent::RequestState(WindowState::Tiled),
+    };
+    assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
+    let length = ClientMessage {
+        generation: 1,
+        event: ClientEvent::RequestState(WindowState::Normal),
+    }
+    .encode(&mut bytes)
+    .unwrap();
+    for state in [3u8, 4] {
+        bytes[length - 8] = state;
+        assert_eq!(
+            ClientMessage::decode(&bytes[..length]),
+            Err(DecodeError::Value)
+        );
+    }
+}
+
+#[test]
+fn clamp_keeps_a_size_within_the_spec() {
+    let spec = SizeSpec {
+        default: LogicalSize {
+            width: 300,
+            height: 400,
+        },
+        min: LogicalSize {
+            width: 200,
+            height: 300,
+        },
+        max: LogicalSize {
+            width: 500,
+            height: 0,
+        },
+        uses_escape: false,
+    };
+    assert!(spec.valid());
+    assert_eq!(
+        spec.clamp(LogicalSize {
+            width: 100,
+            height: 9000
+        }),
+        LogicalSize {
+            width: 200,
+            height: 9000
+        }
+    );
+    assert_eq!(
+        spec.clamp(LogicalSize {
+            width: 800,
+            height: 10
+        }),
+        LogicalSize {
+            width: 500,
+            height: 300
+        }
+    );
 }
