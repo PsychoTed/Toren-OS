@@ -105,7 +105,8 @@ for v in values:
             failed[v] += 1
             # Which self-tests failed: the same ones in both variants point
             # at the machine, not at LTO. The timing lines below still count.
-            names = re.findall(r"TEST: selftest (\S+) fail", text) or ["no-result" if "TEST: result" not in text else "other"]
+            names = re.findall(r"TEST: ((?:selftest )?[a-z_0-9]+) fail", text)
+            names = [n for n in names if n != "result"] or ["no-result" if "TEST: result" not in text else "other"]
             for n in names:
                 reasons[v][n] = reasons[v].get(n, 0) + 1
         for name, line, key, _ in METRICS:
