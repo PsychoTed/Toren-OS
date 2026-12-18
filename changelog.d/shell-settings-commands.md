@@ -10,3 +10,6 @@
 
 - The kernel waits (at most 3 s) until a newly started settings service
   receives, so its startup lines come before the shell's prompt.
+- Kernel 520 -> 524 KiB (one page: the shell's settings grant and the
+  readiness wait). main is already over the 512 KiB soft limit; the kernel
+  size review that follows the settings work addresses it.
