@@ -1,6 +1,6 @@
-### Review finding DOS-203 (kernel)
-- The system call return loads the kernel data selector into SS before `sysret`. AMD CPUs keep
-  SS's old hidden attributes across `sysret`, so a thread resumed after an interrupt from user mode
-  (null SS) returned to its program with an unusable SS, and the next `iretq` to it raised #GP(0x20)
-  in ring 0. Seen in about half of the KVM boots on an AMD E2-9000e. Linux has the same workaround
-  (`X86_BUG_SYSRET_SS_ATTRS`).
+### Kernel: AMD #GP on return to user mode (DOS-203, under investigation)
+- The system call return loads the kernel data selector into SS before `sysret`, as Linux does on
+  AMD CPUs (`X86_BUG_SYSRET_SS_ATTRS`): AMD keeps SS's old hidden attributes across `sysret`.
+  This alone did not stop the #GP(0x20) on `iretq` seen under KVM on an AMD E2-9000e.
+- Test mode: a #GP, #NP or #SS in ring 0 also logs the return frame at the faulting stack pointer,
+  the current SS and this CPU's GDT entries 0x20 and 0x28 (`exception_iret_frame`).
