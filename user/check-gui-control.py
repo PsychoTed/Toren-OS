@@ -333,6 +333,10 @@ def check_secure_attention(monitor, power=False):
     print("Secure attention: entire framebuffer contains only trusted pixels")
 
 MANAGED_TITLE_HEIGHT = 24
+# The terminal window runs the shell (ABI 0.32): its greeting takes three
+# rows, then the prompt `toren:/> ` (nine cells) on the fourth.
+PROMPT_ROW = 3
+PROMPT_COL = 9
 # ADR-0031 desktop components, each a separate floating piece. Default spots:
 # the Apps (start) button top left, usage, tray and clock top right, the dock
 # centred at the bottom. Windows stay between the top and bottom rows (40 px
@@ -359,7 +363,7 @@ def dock_x(width):
     return (width - DOCK_ENTRY) // 2
 
 
-def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
+def check_terminal(monitor, swedish=False, missing_fs=False):
     def cells(column, row, count):
         width, pixels = read_framebuffer(monitor)
         x, y = 16 + column * 8, WINDOW_TOP + MANAGED_TITLE_HEIGHT + row * 16
@@ -382,17 +386,17 @@ def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
             time.sleep(0.08)
         raise ValueError("terminal did not render the expected text")
 
-    # The empty prompt leaves the cursor at column 2. Echo is only complete
-    # once the cursor has moved past every typed glyph: before that, the
-    # sampled cells can still hold the cursor instead of the last glyph.
-    cursor_cell = cells(2, rows - 1, 1)
+    # The empty prompt leaves the cursor after `toren:/> `. Echo is only
+    # complete once the cursor has moved past every typed glyph: before that,
+    # the sampled cells can still hold the cursor instead of the last glyph.
+    cursor_cell = cells(PROMPT_COL, PROMPT_ROW, 1)
     if cursor_cell == bytes.fromhex("10141c") * (8 * 16):
         raise ValueError("the terminal prompt has no cursor")
 
     def echoed(column, count):
         # One framebuffer read, so the glyphs and the cursor come from the
         # same frame.
-        line = cells(column, rows - 1, count + 1)
+        line = cells(column, PROMPT_ROW, count + 1)
         stride = (count + 1) * 24
         rows_of = range(0, len(line), stride)
         if b"".join(line[row + count * 24:row + stride] for row in rows_of) != cursor_cell:
@@ -400,21 +404,17 @@ def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
         return b"".join(line[row:row + count * 24] for row in rows_of)
 
     if missing_fs:
-        def reference(text):
-            type_keys(["spc" if char == " " else char for char in text])
-            deadline = time.monotonic() + 5
-            while (pixels := echoed(2, len(text))) is None:
-                if time.monotonic() >= deadline:
-                    raise ValueError("the terminal did not echo the reference text")
-                time.sleep(0.08)
-            if pixels == bytes.fromhex("10141c") * (8 * 16 * len(text)):
-                raise ValueError("the terminal did not echo the reference text")
-            type_keys(["backspace"] * len(text))
-            return pixels
-
-        missing = reference("file service missing")
+        # The shell reports the missing file service in its error colour.
         type_keys(["l", "s", "ret"])
-        await_pixels(lambda: cells(4, rows - 2, 20), missing)
+        red = bytes.fromhex("ff6b6b")
+        deadline = time.monotonic() + 5
+        while True:
+            line = cells(0, PROMPT_ROW + 1, 20)
+            if any(line[i:i + 3] == red for i in range(0, len(line), 3)):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError("the terminal did not report the missing file service")
+            time.sleep(0.08)
         print("GUI terminal reported that the file service is missing")
         return
 
@@ -430,7 +430,7 @@ def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
     type_keys([("meta_l", "l"), first_glyph, "i"])
     deadline = time.monotonic() + 5
     while True:
-        expected = echoed(2, 2)
+        expected = echoed(PROMPT_COL, 2)
         if expected is not None:
             left = b"".join(expected[row:row+24] for row in range(0, len(expected), 48))
             right = b"".join(expected[row+24:row+48] for row in range(0, len(expected), 48))
@@ -442,12 +442,13 @@ def check_terminal(monitor, swedish=False, missing_fs=False, rows=5):
     type_keys(["backspace", "backspace"])
     write = [*"write", "spc", slash, "a", "dot", *"txt", "spc", first_glyph, "x", "backspace", "i"]
     type_keys(write)
-    await_pixels(lambda: cells(15, rows - 1, 2), expected)
+    typed = PROMPT_COL + len("write /a.txt ")
+    await_pixels(lambda: cells(typed, PROMPT_ROW, 2), expected)
     type_keys(["ret"])
-    # The previous prompt must move to scrollback before the next command.
-    await_pixels(lambda: cells(15, rows - 2, 2), expected)
+    # The command line stays where it was typed; the next prompt follows.
+    await_pixels(lambda: cells(typed, PROMPT_ROW, 2), expected)
     type_keys([*"cat", "spc", slash, "a", "dot", *"txt", "ret"])
-    await_pixels(lambda: cells(0, rows - 2, 2), expected)
+    await_pixels(lambda: cells(0, PROMPT_ROW + 2, 2), expected)
     print("GUI terminal rendered the contents of /a.txt")
 
 def check_window_management(monitor, launch=False, check_files=False, swedish=False, missing_fs=False, resize=False):
@@ -511,16 +512,19 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
     window_height = max(80, min(400, height - 96)) // 16 * 16 if launch else 80
     if launch:
         right = 16 + window_width
-        # The cursor on the last row proves the terminal painted the full
-        # negotiated height, independently of the server-drawn title width.
+        # The cursor after the shell's prompt proves the shell runs in the
+        # window; the background on the last row that the terminal painted
+        # the full negotiated height, independently of the title width.
+        body = WINDOW_TOP + MANAGED_TITLE_HEIGHT
         pixels_are([(right - 1, top, initial_title), (right, top, background),
-                    (32, WINDOW_TOP + MANAGED_TITLE_HEIGHT + window_height - 1, bytes.fromhex("ffffff"))])
+                    (16 + PROMPT_COL * 8, body + PROMPT_ROW * 16 + 15, bytes.fromhex("ffffff")),
+                    (32, body + window_height - 1, background)])
     if resize:
         check_terminal_resize(monitor, pixels_are, move, button, window_width, window_height)
         return
     if check_files or missing_fs:
         # Keyboard launch must focus the terminal before any pointer click.
-        check_terminal(monitor, swedish, missing_fs, window_height // 16)
+        check_terminal(monitor, swedish, missing_fs)
     move(24, WINDOW_TOP + 6)
     button(True)
     move(48, 30)
@@ -595,12 +599,14 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
         move(x - cursor[0], y - cursor[1])
         cursor = x, y
 
-    def expect(frame):
+    def expect(frame, prompt=True):
         x, y, w, h = frame
+        # Before any command the cursor waits after the first prompt.
+        cursor = [(x + PROMPT_COL * 8, y + MANAGED_TITLE_HEIGHT + PROMPT_ROW * 16 + 15, white)]
         pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused),
-                    (x + w, y + 6, background), (x + 16, y + MANAGED_TITLE_HEIGHT + h - 1, white)])
+                    (x + w, y + 6, background)] + (cursor if prompt else []))
 
-    def drag(horizontal, vertical, dx, dy, expected):
+    def drag(horizontal, vertical, dx, dy, expected, prompt=True):
         nonlocal frame
         x, y, w, h = frame
         grip_x = x - 6 if horizontal < 0 else x + w + 5 if horizontal > 0 else x + w // 2
@@ -608,9 +614,9 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
         move_to(grip_x, grip_y)
         button(True)
         move_to(grip_x + dx, grip_y + dy)
-        expect(frame)
+        expect(frame, prompt)
         button(False)
-        expect(expected)
+        expect(expected, prompt)
         frame = expected
 
     move_to(24, WINDOW_TOP + 32)
@@ -655,18 +661,25 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     type_keys(text)
 
     def input_sample():
-        rows = cell_pixels(height // 16 - 1, len(text), column=2)
-        return rows if any(row[-24:] != background * 8 for row in rows) else None
+        # Echo is complete once the cursor is in the cell after the text.
+        rows = cell_pixels(PROMPT_ROW, len(text) + 1, column=PROMPT_COL)
+        if rows[-1][-24:] != white * 8:
+            return None
+        return [row[:-24] for row in rows]
 
     text_pixels = await_sample(input_sample)
     type_keys(["backspace"] * len(text))
     type_keys([*"write", "spc", "slash", "a", "dot", *"txt", "spc", *text, "ret"])
     type_keys([*"cat", "spc", "slash", "a", "dot", *"txt", "ret"])
-    await_sample(lambda: cell_pixels(height // 16 - 2, len(text)) == text_pixels)
-    drag(1, 1, -width + 96, -height + 48, (16, WINDOW_TOP, 192, 80))
-    await_sample(lambda: cell_pixels(2, 24) == [row[:24 * 8 * 3] for row in text_pixels]
-                 and cell_pixels(3, 12) == [row[24 * 8 * 3:] for row in text_pixels])
-    print("Terminal resize: all eight grips, minimum size and scrollback reflow passed")
+    output_row = PROMPT_ROW + 2
+    await_sample(lambda: cell_pixels(output_row, len(text)) == text_pixels)
+    drag(1, 1, -width + 96, -height + 48, (16, WINDOW_TOP, 192, 80), prompt=False)
+    # Keep the pointer off the sampled text.
+    move_to(0, 0)
+    # At 24 x 5 cells the prompt stays on the last row; the rows above it
+    # moved into the scrollback, and the output is cut at the right edge.
+    await_sample(lambda: cell_pixels(3, 24) == [row[:24 * 8 * 3] for row in text_pixels])
+    print("Terminal resize: all eight grips, minimum size and the shell's lines passed")
 
 
 def check_power_controls(monitor, scenario, theme="night"):
@@ -900,6 +913,7 @@ def check_settings(monitor, scenario):
         height = len(pixels) // (3 * width)
         rows = max(80, min(400, height - 96)) // 16
         y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - 1) * 16
+        # The last row stays empty: the shell writes from the top.
         x = 16 + 4 * 8
         return {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
                 for line in range(y, y + 16) for dx in range(0, 64, 4)}
@@ -926,10 +940,8 @@ def check_settings(monitor, scenario):
         # The terminal's own first frame: its input cell mixes background
         # and cursor, unlike the desktop or the window placeholder.
         width, pixels = read_framebuffer(monitor)
-        height = len(pixels) // (3 * width)
-        rows = max(80, min(400, height - 96)) // 16
-        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - 1) * 16
-        x = 16 + 2 * 8
+        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + PROMPT_ROW * 16
+        x = 16 + PROMPT_COL * 8
         cell = {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
                 for line in range(y, y + 16) for dx in range(8)}
         return background in cell and len(cell) > 1

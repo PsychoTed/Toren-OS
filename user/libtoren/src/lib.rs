@@ -440,6 +440,65 @@ pub fn console_write(handle: Handle, text: &str) -> Result<(), Error> {
     .map(|_| ())
 }
 
+/// A terminal window's side of a pseudo-console (`console-host`
+/// capability, ABI 0.33): type up to 32 key records for the shell, in the
+/// format of [`console_read`]. Returns how many were taken; the rest did
+/// not fit (`WouldBlock` if none did). `PeerDead` once the shell has ended.
+pub fn console_host_input(handle: Handle, keys: &[u32]) -> Result<usize, Error> {
+    let mut bytes = [0u8; 128];
+    let n = keys.len().min(32);
+    for (b, k) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&keys[..n]) {
+        *b = k.to_le_bytes();
+    }
+    let taken = call(
+        44,
+        [
+            handle.raw().into(),
+            1,
+            bytes.as_ptr() as u64,
+            n as u64,
+            0,
+            0,
+        ],
+    )?;
+    usize::try_from(taken)
+        .ok()
+        .filter(|&t| t <= n)
+        .ok_or(Error::InvalidArgument)
+}
+
+/// Move the shell's output (whole UTF-8 characters) into `buf`, at most
+/// 4096 bytes; 0 if none waits. `PeerDead` once the shell has ended and
+/// its output is drained (ABI 0.33).
+pub fn console_host_output(handle: Handle, buf: &mut [u8]) -> Result<usize, Error> {
+    let len = buf.len().min(4096);
+    let n = call(
+        44,
+        [
+            handle.raw().into(),
+            2,
+            buf.as_mut_ptr() as u64,
+            len as u64,
+            0,
+            0,
+        ],
+    )?;
+    usize::try_from(n)
+        .ok()
+        .filter(|&n| n <= len)
+        .ok_or(Error::InvalidArgument)
+}
+
+/// Raise `bits` when the shell writes or has ended; `None` removes the
+/// binding (ABI 0.33).
+pub fn console_host_bind(
+    handle: Handle,
+    binding: Option<(Notification, u64)>,
+) -> Result<(), Error> {
+    let (notify, bits) = binding.map_or((0, 0), |(notify, bits)| (notify.0.raw().into(), bits));
+    call(44, [handle.raw().into(), 3, notify, bits, 0, 0]).map(|_| ())
+}
+
 /// Read system information of `kind` (`sysinfo::kind`) into `buf`
 /// (`system-info` capability with `READ`, ABI 0.28). `arg` is a pid for
 /// `CAPS` (0 = every process) and 0 otherwise. The kernel writes the whole

@@ -11,6 +11,7 @@ members = [
     "ahci-driver",
     "tfs-server",
     "tfs-client",
+    "terminal",
     "toren-settings",
     "settings-server",
     "installer",
