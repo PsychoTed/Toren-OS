@@ -102,6 +102,8 @@ jobs:
           make iso USER_FEATURES=gui-control-server/test-budget,gui-control-client/test-budget
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-budget
           make iso USER_FEATURES=gui-control-server/test-clock-layout
+          # A fresh settings disk: the save/persisted cases left theme Day on the last one.
+          rm -f build/settings-test.raw && truncate -s 64M build/settings-test.raw
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings clock-save --settings-disk build/settings-test.raw
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings clock-persisted --settings-disk build/settings-test.raw
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings apps-save --settings-disk build/settings-test.raw
