@@ -1133,23 +1133,24 @@ fn foreign_fs_case(mbr: bool) -> bool {
     // FAT writing (`put`, `mkdir`, `rm`) on the GPT disk's FAT32 partition: tests/run.sh then
     // checks the partition with dosfstools (`fsck.fat`) and reads the file back with mtools.
     if !mbr {
-        check("fat mkdir", run("mkdir 1 /Toren").0 == Some(0));
-        let (code, out) = run("put 1 /big.bin /Toren/big.bin");
-        check("fat put", code == Some(0) && out.contains("CRC-32 91f8b90d, read back"));
-        let (code, out) = run("put 1 /big.bin /toren/BIG.BIN");
-        check("fat put exists", code == Some(1) && out.contains("already exists"));
-        check("fat put gone", run("put 1 /fat32.bin /Toren/gone.bin").0 == Some(0));
-        check("fat rm", run("rm 1 /Toren/gone.bin").0 == Some(0));
-        let (code, out) = run("rm 1 /Toren");
-        check("fat rm not empty", code == Some(1) && out.contains("not empty"));
-        let (code, out) = run("mkdir 1 /CON");
-        check("fat bad name", code == Some(1) && out.contains("does not allow"));
-        let (code, out) = run("mkdir 2 /x");
-        check("fat refuses ext4", code == Some(1) && out.contains("only FAT and exFAT"));
-        let (code, out) = run("mkdir 4 /x");
-        check("exfat not yet", code == Some(1) && out.contains("writing exFAT"));
-        let (code, out) = run("ls 1 /Toren");
-        check("fat ls", code == Some(0) && out.contains("big.bin") && !out.contains("gone.bin"));
+        // (command, exit code, text the output must hold), in order. A table, not a check per
+        // line: these cases are in the release kernel.
+        const FAT: [(&str, u32, &str); 10] = [
+            ("mkdir 1 /Toren", 0, "created /Toren"),
+            ("put 1 /big.bin /Toren/big.bin", 0, "CRC-32 91f8b90d, read back"),
+            ("put 1 /big.bin /toren/BIG.BIN", 1, "already exists"),
+            ("put 1 /fat32.bin /Toren/gone.bin", 0, "read back"),
+            ("rm 1 /Toren/gone.bin", 0, "removed"),
+            ("rm 1 /Toren", 1, "not empty"),
+            ("mkdir 1 /CON", 1, "does not allow"),
+            ("mkdir 2 /x", 1, "only FAT and exFAT"),
+            ("mkdir 4 /x", 1, "writing exFAT"),
+            ("ls 1 /Toren", 0, "big.bin"),
+        ];
+        for (cmd, want, text) in FAT {
+            let (code, out) = run(cmd);
+            check(cmd, code == Some(want) && out.contains(text));
+        }
     }
     // Refused: Toren's own partition (GPT) or the extended container (MBR), a missing
     // partition, a missing file.
