@@ -20,7 +20,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
       - name: Rust (per rust-toolchain.toml)
         run: rustup show
       - name: make test
@@ -53,7 +53,7 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
       - name: Rust (per rust-toolchain.toml)
         run: rustup show
       - name: Build both kernels

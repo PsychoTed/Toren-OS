@@ -10,7 +10,7 @@
 //! * **Read-only by construction.** [`Volume`] takes a [`Disk`], which has
 //!   no write method, so nothing it does can change the disk, whatever the
 //!   bytes on it say. Writing is a separate type, [`WritableVolume`], over a
-//!   [`DiskWrite`], for FAT only so far.
+//!   [`DiskWrite`], for FAT and exFAT.
 //! * **Bounded work.** Every call has a budget of block reads
 //!   ([`WORK_LIMIT`]); a damaged volume whose cluster chain or tree loops
 //!   ends in [`Error::TooMuchWork`] instead of hanging the server.
@@ -281,32 +281,48 @@ impl<D: Disk + 'static> Volume<D> {
     }
 }
 
-/// A FAT volume opened for writing (exFAT is planned; other file systems are read-only).
+/// A FAT or exFAT volume opened for writing (other file systems are read-only).
 ///
 /// Opening refuses a volume marked dirty and then marks it dirty on the disk;
 /// [`WritableVolume::close`] clears the mark once everything is on the disk. If the process
 /// ends without `close`, or a change failed half-way, the mark stays, so Windows or Linux
 /// offers a check of the volume at its next mount.
 pub struct WritableVolume<D: DiskWrite + 'static> {
-    fs: fat::FatFs<D>,
+    fs: WInner<D>,
     shared: io::SharedHandle,
     info: Info,
+}
+
+enum WInner<D: DiskWrite + 'static> {
+    Fat(alloc::boxed::Box<fat::FatFs<D>>),
+    ExFat(exfat::ExFatFs<D>),
+}
+
+/// Call the same method on whichever file system a [`WritableVolume`] holds.
+macro_rules! both {
+    ($fs:expr, $f:ident($($arg:expr),*)) => {
+        match $fs {
+            WInner::Fat(fs) => fs.$f($($arg),*),
+            WInner::ExFat(fs) => fs.$f($($arg),*),
+        }
+    };
 }
 
 impl<D: DiskWrite + 'static> WritableVolume<D> {
     pub fn open(mut disk: D) -> Result<Self, Error> {
         let kind = probe(&mut disk)?;
-        match kind {
-            Kind::Fat => {}
-            Kind::ExFat => return Err(Error::Unsupported("writing exFAT (planned)")),
-            Kind::Ext | Kind::Ntfs => {
-                return Err(Error::Unsupported("writing this file system"));
-            }
-            other => return Err(Error::NotReadable(other)),
-        }
         let (cursor, shared) = io::Cursor::new(disk);
         shared.start_call();
-        let (fs, info) = shared.finish(fat::FatFs::open_writable(cursor))?;
+        let result = match kind {
+            Kind::Fat => fat::FatFs::open_writable(cursor)
+                .map(|(fs, info)| (WInner::Fat(alloc::boxed::Box::new(fs)), info)),
+            Kind::ExFat => {
+                exfat::ExFatFs::open_writable(cursor).map(|(fs, info)| (WInner::ExFat(fs), info))
+            }
+            Kind::Ext | Kind::Ntfs => Err(Error::Unsupported("writing this file system")),
+            other => Err(Error::NotReadable(other)),
+        };
+        let (fs, info) = shared.finish(result)?;
         Ok(WritableVolume { fs, shared, info })
     }
 
@@ -317,7 +333,7 @@ impl<D: DiskWrite + 'static> WritableVolume<D> {
     pub fn metadata(&mut self, path: &str) -> Result<Entry, Error> {
         let parts = path::split(path)?;
         self.shared.start_call();
-        let result = self.fs.metadata(&parts);
+        let result = both!(&mut self.fs, metadata(&parts));
         self.shared.finish(result)
     }
 
@@ -333,7 +349,10 @@ impl<D: DiskWrite + 'static> WritableVolume<D> {
         self.shared.start_call();
         let shared = self.shared.clone();
         // Each piece written is progress: a fresh budget, so the size of a file is no limit.
-        let result = self.fs.create_file(&parts, source, &|| shared.refill());
+        let result = both!(
+            &mut self.fs,
+            create_file(&parts, source, &|| shared.refill())
+        );
         self.shared.finish(result)
     }
 
@@ -341,7 +360,7 @@ impl<D: DiskWrite + 'static> WritableVolume<D> {
     pub fn create_dir(&mut self, path: &str) -> Result<(), Error> {
         let parts = path::split(path)?;
         self.shared.start_call();
-        let result = self.fs.create_dir(&parts);
+        let result = both!(&mut self.fs, create_dir(&parts));
         self.shared.finish(result)
     }
 
@@ -349,7 +368,7 @@ impl<D: DiskWrite + 'static> WritableVolume<D> {
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {
         let parts = path::split(path)?;
         self.shared.start_call();
-        let result = self.fs.remove(&parts);
+        let result = both!(&mut self.fs, remove(&parts));
         self.shared.finish(result)
     }
 
@@ -358,7 +377,7 @@ impl<D: DiskWrite + 'static> WritableVolume<D> {
     /// stays marked dirty.
     pub fn close(self) -> Result<(D, bool), Error> {
         self.shared.start_call();
-        let (cursor, dirty) = self.shared.finish(self.fs.close())?;
+        let (cursor, dirty) = self.shared.finish(both!(self.fs, close()))?;
         Ok((cursor.into_disk(), dirty))
     }
 }

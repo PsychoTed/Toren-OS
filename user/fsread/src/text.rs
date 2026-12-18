@@ -18,15 +18,15 @@ pub enum Command<'a> {
         from: &'a str,
         to: &'a str,
     },
-    /// TFS file `from` written to partition `part` (FAT) as the new file `to`.
+    /// TFS file `from` written to partition `part` (FAT or exFAT) as the new file `to`.
     Put {
         part: u32,
         from: &'a str,
         to: &'a str,
     },
-    /// A new directory on partition `part` (FAT).
+    /// A new directory on partition `part` (FAT or exFAT).
     Mkdir { part: u32, path: &'a str },
-    /// A file or an empty directory of partition `part` (FAT) deleted.
+    /// A file or an empty directory of partition `part` (FAT or exFAT) deleted.
     Rm { part: u32, path: &'a str },
     /// Test cases only (not in the usage): requests the driver must refuse on partition
     /// `part` (out of range, misaligned, any write), and its last sector, which it must serve.
@@ -38,7 +38,7 @@ pub enum Command<'a> {
     FatDeny { part: u32 },
 }
 
-pub const USAGE: &str = "usage: foreign [list] | ls <partition> [path] | cat <partition> <path> | copy <partition> <path> <tfs path>\n       FAT only: put <partition> <tfs path> <path> | mkdir <partition> <path> | rm <partition> <path>";
+pub const USAGE: &str = "usage: foreign [list] | ls <partition> [path] | cat <partition> <path> | copy <partition> <path> <tfs path>\n       FAT and exFAT only: put <partition> <tfs path> <path> | mkdir <partition> <path> | rm <partition> <path>";
 
 /// Parse the arguments: words separated by single or repeated spaces. Paths cannot contain
 /// spaces (the shell has no quoting yet).

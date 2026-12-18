@@ -15,6 +15,9 @@ use alloc::vec::Vec;
 use crate::io::Cursor;
 use crate::{Disk, Entry, EntryKind, Error, Info, Kind, civil_to_unix, expected_len};
 
+mod write;
+pub(crate) use write::Writable;
+
 const ENTRY: usize = 32;
 
 /// Entry types (TypeCode, TypeImportance, TypeCategory and InUse bits).
@@ -54,7 +57,7 @@ fn le64(b: &[u8], at: usize) -> u64 {
 }
 
 /// Where a file's or directory's clusters are.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Alloc {
     first: u32,
     /// Contiguous from `first`; the FAT is not used.
@@ -75,6 +78,9 @@ struct Node {
     alloc: Alloc,
     valid_length: u64,
     modified: Option<i64>,
+    /// Byte offset of the File entry in its directory, and the set's secondary count.
+    at: u64,
+    secondaries: usize,
 }
 
 pub(crate) struct ExFatFs<D: Disk> {
@@ -85,6 +91,11 @@ pub(crate) struct ExFatFs<D: Disk> {
     heap_start: u64,
     cluster_count: u32,
     root: u32,
+    /// Boot sector fields the writer needs: NumberOfFats and VolumeFlags.
+    fats: u8,
+    flags: u16,
+    /// Set by `open_writable`.
+    w: Option<alloc::boxed::Box<Writable>>,
 }
 
 impl<D: Disk> ExFatFs<D> {
@@ -128,6 +139,9 @@ impl<D: Disk> ExFatFs<D> {
             heap_start: heap_offset << sector_shift,
             cluster_count,
             root,
+            fats,
+            flags,
+            w: None,
             io,
         };
         // Everything the boot sector points at must lie on the partition.
@@ -190,10 +204,23 @@ impl<D: Disk> ExFatFs<D> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<(), Error> {
-        let cluster_bytes = self.cluster_bytes();
         let mut done = 0;
         while done < buf.len() {
-            let at = offset + done as u64;
+            let (disk_at, room) = self.locate(alloc, walk, offset + done as u64)?;
+            let n = room.min(buf.len() - done);
+            self.io
+                .read_at(disk_at, &mut buf[done..done + n])
+                .map_err(|_| Error::Io)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// The disk offset of byte `at` of an allocation, and how many bytes from there stay in
+    /// its cluster.
+    fn locate(&mut self, alloc: Alloc, walk: &mut Walk, at: u64) -> Result<(u64, usize), Error> {
+        let cluster_bytes = self.cluster_bytes();
+        {
             let index = at >> (self.sector_shift + self.cluster_shift);
             let cluster = if alloc.contiguous {
                 let cluster = u64::from(alloc.first) + index;
@@ -215,17 +242,9 @@ impl<D: Disk> ExFatFs<D> {
                 walk.cluster
             };
             let within = at % cluster_bytes;
-            let n = usize::try_from(cluster_bytes - within)
-                .map_or(buf.len() - done, |left| left.min(buf.len() - done));
-            self.io
-                .read_at(
-                    self.cluster_offset(cluster) + within,
-                    &mut buf[done..done + n],
-                )
-                .map_err(|_| Error::Io)?;
-            done += n;
+            let room = usize::try_from(cluster_bytes - within).unwrap_or(usize::MAX);
+            Ok((self.cluster_offset(cluster) + within, room))
         }
-        Ok(())
     }
 
     /// Call `each` with every entry set of a directory, in order. Stops at
@@ -240,6 +259,7 @@ impl<D: Disk> ExFatFs<D> {
                 return Ok(());
             }
             self.read_alloc(dir, &mut walk, offset, &mut record)?;
+            let at = offset;
             offset += ENTRY as u64;
             match record[0] {
                 TYPE_END => return Ok(()),
@@ -268,7 +288,8 @@ impl<D: Disk> ExFatFs<D> {
                 )?;
                 offset += ENTRY as u64;
             }
-            let node = parse_set(&set)?;
+            let mut node = parse_set(&set)?;
+            node.at = at;
             if !each(node) {
                 return Ok(());
             }
@@ -332,7 +353,13 @@ impl<D: Disk> ExFatFs<D> {
 
     /// The entry set at `parts`; `None` for the root.
     fn resolve(&mut self, parts: &[&str]) -> Result<Option<Node>, Error> {
+        Ok(self.resolve_in(parts)?.0)
+    }
+
+    /// Like `resolve`, with the directory the entry set is in (the root's for the root).
+    fn resolve_in(&mut self, parts: &[&str]) -> Result<(Option<Node>, Alloc), Error> {
         let mut current: Option<Node> = None;
+        let mut parent = self.root_alloc();
         for part in parts {
             let dir = match &current {
                 None => self.root_alloc(),
@@ -352,8 +379,9 @@ impl<D: Disk> ExFatFs<D> {
                 true
             })?;
             current = Some(exact.or(folded).ok_or(Error::NotFound)?);
+            parent = dir;
         }
-        Ok(current)
+        Ok((current, parent))
     }
 
     pub(crate) fn read_dir(
@@ -502,6 +530,8 @@ fn parse_set(set: &[u8]) -> Result<Node, Error> {
         },
         valid_length,
         modified: timestamp(le32(file, 12), file[21], file[23]),
+        at: 0,
+        secondaries: set.len() / ENTRY - 1,
     })
 }
 

@@ -1130,12 +1130,12 @@ fn foreign_fs_case(mbr: bool) -> bool {
     for &part in denied {
         check(&alloc::format!("fatdeny {part}"), run(&alloc::format!("fatdeny {part}")).0 == Some(0));
     }
-    // FAT writing (`put`, `mkdir`, `rm`) on the GPT disk's FAT32 partition: tests/run.sh then
-    // checks the partition with dosfstools (`fsck.fat`) and reads the file back with mtools.
+    // FAT and exFAT writing (`put`, `mkdir`, `rm`) on the GPT disk's FAT32 (1) and exFAT (4)
+    // partitions: tests/run.sh then checks them with `fsck.fat` (and mtools) and `fsck.exfat`.
     if !mbr {
         // (command, exit code, text the output must hold), in order. A table, not a check per
         // line: these cases are in the release kernel.
-        const FAT: [(&str, u32, &str); 10] = [
+        const FAT: [(&str, u32, &str); 14] = [
             ("mkdir 1 /Toren", 0, "created /Toren"),
             ("put 1 /big.bin /Toren/big.bin", 0, "CRC-32 91f8b90d, read back"),
             ("put 1 /big.bin /toren/BIG.BIN", 1, "already exists"),
@@ -1144,7 +1144,11 @@ fn foreign_fs_case(mbr: bool) -> bool {
             ("rm 1 /Toren", 1, "not empty"),
             ("mkdir 1 /CON", 1, "does not allow"),
             ("mkdir 2 /x", 1, "only FAT and exFAT"),
-            ("mkdir 4 /x", 1, "writing exFAT"),
+            ("mkdir 4 /Toren", 0, "created /Toren"),
+            ("put 4 /big.bin /Toren/big.bin", 0, "CRC-32 91f8b90d, read back"),
+            ("put 4 /big.bin /TOREN/Big.bin", 1, "already exists"),
+            ("put 4 /fat32.bin /Toren/gone.bin", 0, "read back"),
+            ("rm 4 /Toren/gone.bin", 0, "removed"),
             ("ls 1 /Toren", 0, "big.bin"),
         ];
         for (cmd, want, text) in FAT {

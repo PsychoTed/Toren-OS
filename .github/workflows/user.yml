@@ -45,6 +45,11 @@ jobs:
           cargo clippy --locked --manifest-path gui/proto/Cargo.toml --all-targets --all-features -- -D warnings
           cargo clippy --locked --manifest-path gui/i18n/Cargo.toml --all-targets -- -D warnings
           python3 -I tools/check-i18n.py .
+      - uses: ./.github/actions/remove-microsoft-apt-source
+      - name: Check tools for the foreign file system write tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dosfstools exfatprogs
       - name: Host tests
         env:
           PROPTEST_CASES: "2048"
