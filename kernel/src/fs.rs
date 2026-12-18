@@ -163,14 +163,23 @@ fn create() -> Result<Service, Error> {
             core::mem::forget(holder);
         }
     }
+    let budget = argon2_budget_kib(crate::mm::stats().phys_free);
+    let mut args = [0u8; 32];
+    let args = argon2_args(budget, &mut args);
     let server = match &disk {
         Some((block, _)) => {
             let to_disk = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
-            crate::programs::start_module(server, "", &[grant, settings_grant, to_disk])
+            crate::programs::start_module(server, args, &[grant, settings_grant, to_disk])
         }
-        None => crate::programs::start_module(server, "", &[grant, settings_grant]),
+        None => crate::programs::start_module(server, args, &[grant, settings_grant]),
     }
     .map_err(Error::Start)?;
+    // Argon2id's working memory is mapped only while a password slot is
+    // opened, and given back right after (user/tfs-server/src/heap.rs). The
+    // allocator maps in 16 MiB steps, so one step more.
+    server.raise_page_limit(
+        crate::process::MAX_PAGES_PER_PROCESS + budget / 4 + crate::process::MAX_MAP_PAGES,
+    );
     drop(disk);
     // Wait until the server receives: its console lines about the disk then
     // come before the boot line, never inside a captured command's output.
@@ -181,6 +190,38 @@ fn create() -> Result<Service, Error> {
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
     Ok(Service { endpoint, holder, send, settings, settings_send, server })
+}
+
+/// Most Argon2id memory `tfs-server` may use to open a password slot (TFS
+/// key slots, docs/TFS.md): half the RAM free when the service starts, at
+/// most TFS's default of 1 GiB, in whole MiB. Below TFS's floor of 64 MiB a
+/// password slot cannot be opened (the recovery key still can); the server
+/// says so. In KiB.
+fn argon2_budget_kib(free_bytes: u64) -> u64 {
+    const MIB_IN_KIB: u64 = 1024;
+    const DEFAULT_KIB: u64 = 1024 * MIB_IN_KIB;
+    (free_bytes / 2 / 1024).min(DEFAULT_KIB) / MIB_IN_KIB * MIB_IN_KIB
+}
+
+/// `tfs-server`'s arguments: `argon2-kib=<budget>`.
+fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
+    use core::fmt::Write;
+    struct Out<'a>(&'a mut [u8; 32], usize);
+    impl Write for Out<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let end = self.1 + s.len();
+            self.0.get_mut(self.1..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+            self.1 = end;
+            Ok(())
+        }
+    }
+    let mut out = Out(buf, 0);
+    // At most 23 bytes: the budget is at most 2^20.
+    let len = match write!(out, "argon2-kib={budget_kib}") {
+        Ok(()) => out.1,
+        Err(_) => 0,
+    };
+    core::str::from_utf8(&buf[..len]).unwrap_or("")
 }
 
 /// Start the virtio-blk driver on the first virtio-blk disk, serving the
@@ -405,4 +446,44 @@ pub fn install(typed: &str) -> Result<ExitStatus, Error> {
     }
     .map_err(Error::Start)?;
     process.wait(INSTALL_WAIT_MS).ok_or(Error::TimedOut)
+}
+
+/// Self-test of `tfs-server`'s Argon2id budget and the per-process page
+/// limit it rides on:
+///
+/// - the budget is half the free RAM, in whole MiB, at most 1 GiB, and its
+///   argument string is exact (`argon2-kib=<n>`);
+/// - a process starts with the default limit, `raise_page_limit` only ever
+///   raises it, and a smaller value leaves it as it is.
+#[cfg(feature = "selftest")]
+pub fn test_argon2_budget() -> bool {
+    const MIB: u64 = 1024 * 1024;
+    let mut ok = argon2_budget_kib(0) == 0
+        && argon2_budget_kib(3 * MIB) == 1024
+        && argon2_budget_kib(2 * MIB - 1) == 0
+        && argon2_budget_kib(200 * MIB) == 100 * 1024
+        && argon2_budget_kib(2048 * MIB) == 1024 * 1024
+        && argon2_budget_kib(u64::MAX) == 1024 * 1024;
+    let mut buf = [0u8; 32];
+    ok &= argon2_args(1024 * 1024, &mut buf) == "argon2-kib=1048576";
+    ok &= argon2_args(0, &mut buf) == "argon2-kib=0";
+    let Some(hello) = crate::programs::find_any("hello") else { return false };
+    let default = crate::process::MAX_PAGES_PER_PROCESS;
+    let mut limits = [0; 3];
+    let mut status = None;
+    // `hello` prints a line: keep it out of the console (and the `--json` output).
+    crate::syscall::capture_debug_write(|| {
+        let Ok(p) = crate::programs::start_any(hello, "") else { return };
+        limits[0] = p.page_limit();
+        p.raise_page_limit(default + 10);
+        limits[1] = p.page_limit();
+        p.raise_page_limit(default);
+        limits[2] = p.page_limit();
+        status = p.wait(15_000);
+    });
+    ok &= limits == [default, default + 10, default + 10] && status == Some(ExitStatus::Exited(0));
+    if !ok {
+        crate::test::line(format_args!("argon2_budget limits={limits:?} status={status:?}"));
+    }
+    ok
 }

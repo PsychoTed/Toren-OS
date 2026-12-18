@@ -10,6 +10,12 @@
 //! formatted ([`service::classify`]) if the driver marks it as a virtual test disk
 //! (`FLAG_AUTO_FORMAT`, virtio-blk only); any other disk is left alone. Without a disk, or when
 //! the disk cannot be used, the pool is in RAM, and the console says so.
+//!
+//! An encrypted pool (TFS key slots) stays **locked** until a secret arrives on a third
+//! endpoint, `tfs-unlock` (`UNLOCK`, `POOL_STATE`); until then every file request fails with
+//! `ERR_LOCKED`, and the files are never silently kept in RAM instead. Argon2id may use at most
+//! the memory the kernel passes as `argon2-kib=<KiB>` in the arguments (from the free RAM at
+//! boot); its working memory is mapped for the unlock only (`heap`).
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 
@@ -48,7 +54,10 @@ mod target {
     use crate::access::{self, Access};
     use crate::block::BlockClient;
     use crate::protocol::{self, ERR_MALFORMED, FAILURE};
-    use crate::service::{DiskKind, POOL_BLOCKS, Service, classify};
+    use crate::service::{
+        DiskKind, POOL_BLOCKS, Service, classify, parse_unlock, sealed, unlock_code, unlock_limits,
+    };
+    use alloc::boxed::Box;
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU32, Ordering};
     use libtoren::{
@@ -57,6 +66,7 @@ mod target {
         startup::Startup,
         wire::{HEADER_SIZE, MAX_MESSAGE},
     };
+    use tfs::crypto::{Entropy, EntropyError};
     use tfs::dev::{BlockDevice, IoError, MemDevice};
 
     libtoren::entry!(run);
@@ -67,6 +77,8 @@ mod target {
     const STACK_BASE: u64 = 0x3000_1000;
     const STACK_SIZE: u64 = 256 * 1024;
     const SETTINGS_STACK_BASE: u64 = STACK_BASE + STACK_SIZE + 0x1000;
+    /// The `tfs-unlock` thread's stack.
+    const UNLOCK_STACK_BASE: u64 = SETTINGS_STACK_BASE + STACK_SIZE + 0x1000;
 
     /// Handles set by `run` before the serving threads exist: `tfs`, `block` and
     /// `tfs-settings` (0: none), and the lock (a notification, see [`with_service`]).
@@ -74,13 +86,26 @@ mod target {
     static BLOCK: AtomicU32 = AtomicU32::new(0);
     static SETTINGS: AtomicU32 = AtomicU32::new(0);
     static LOCK: AtomicU32 = AtomicU32::new(0);
+    /// The `tfs-unlock` endpoint (0: none).
+    static UNLOCK: AtomicU32 = AtomicU32::new(0);
+    /// Argon2id memory this program may use, in KiB (`argon2-kib=` argument; 0: none).
+    static ARGON2_KIB: AtomicU32 = AtomicU32::new(0);
 
     /// The pool, shared by the serving threads. Set once by the `tfs` thread, before it
     /// first releases [`LOCK`]; used only while holding it.
-    struct Shared(UnsafeCell<Option<Service<Device>>>);
-    // SAFETY: every access holds the lock (`with_service`), which only one thread can hold.
+    struct Pool {
+        /// The mounted pool; `None` while locked (or after a failed remount).
+        service: Option<Service<Device>>,
+        /// The disk of a locked encrypted pool, waiting for `UNLOCK`.
+        locked: Option<Device>,
+    }
+    struct Shared(UnsafeCell<Pool>);
+    // SAFETY: every access holds the lock (`with_pool`), which only one thread can hold.
     unsafe impl Sync for Shared {}
-    static SERVICE: Shared = Shared(UnsafeCell::new(None));
+    static POOL: Shared = Shared(UnsafeCell::new(Pool {
+        service: None,
+        locked: None,
+    }));
 
     /// The lock bit in [`LOCK`]: set while the lock is free.
     const FREE: u64 = 1;
@@ -90,13 +115,49 @@ mod target {
     /// sleep), `signal` puts it back. The threads sleep in `recv`, not here, so the kernel's
     /// readiness and shutdown checks (`has_receiver`, `closed_and_idle`) see them as they
     /// saw the single thread before.
-    fn with_service<R>(f: impl FnOnce(&mut Service<Device>) -> R) -> Result<R, Error> {
+    fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> Result<R, Error> {
         let lock = Notification(Handle::from_raw(LOCK.load(Ordering::Acquire))?);
         lock.wait(Deadline::Never)?;
         // SAFETY: this thread holds the lock (see `Shared`).
-        let result = unsafe { (*SERVICE.0.get()).as_mut() }.map(f);
+        let result = f(unsafe { &mut *POOL.0.get() });
         lock.signal(FREE)?;
-        result.ok_or(Error::NoMemory)
+        Ok(result)
+    }
+
+    /// The kernel's random generator (ABI 0.25) for TFS's nonces, salts and new key
+    /// generations. A generator seeded by timing jitter alone is accepted for a pool that
+    /// already exists (AES-GCM-SIV stays safe with repeated nonces), with a console warning
+    /// once; new keys for a new pool are made by the installer, which refuses that case.
+    struct KernelEntropy;
+
+    impl Entropy for KernelEntropy {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<(), EntropyError> {
+            static WARNED: AtomicU32 = AtomicU32::new(0);
+            for chunk in buf.chunks_mut(256) {
+                match random_fill(chunk) {
+                    Ok(RandomQuality::Hardware) => {}
+                    Ok(RandomQuality::JitterOnly) => {
+                        if WARNED.swap(1, Ordering::Relaxed) == 0 {
+                            let _ = debug_write(
+                                "tfs-server: WARNING no hardware random source: nonces from timing jitter only\n",
+                            );
+                        }
+                    }
+                    Err(_) => return Err(EntropyError),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The pool's state for `POOL_STATE`.
+    fn state(pool: &Pool) -> u8 {
+        match (&pool.service, &pool.locked) {
+            (_, Some(_)) => protocol::STATE_LOCKED,
+            (Some(s), None) if s.sealed() => protocol::STATE_OPEN_ENCRYPTED,
+            (Some(_), None) if BLOCK.load(Ordering::Acquire) != 0 => protocol::STATE_OPEN,
+            _ => protocol::STATE_RAM,
+        }
     }
 
     fn run(start: Startup<'_>) -> u32 {
@@ -114,6 +175,17 @@ mod target {
             start.capability("tfs-settings").map_or(0, |h| h.raw()),
             Ordering::Release,
         );
+        UNLOCK.store(
+            start.capability("tfs-unlock").map_or(0, |h| h.raw()),
+            Ordering::Release,
+        );
+        let budget = start
+            .args()
+            .split(' ')
+            .find_map(|a| a.strip_prefix("argon2-kib="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        ARGON2_KIB.store(budget, Ordering::Release);
         if crate::heap::init().is_err() {
             let _ = debug_write("tfs-server: FAIL no memory for the heap\n");
             return 1;
@@ -159,14 +231,22 @@ mod target {
         "and rsp, -16",
         "call {settings}",
         "ud2",
+        ".global tfs_unlock_start",
+        "tfs_unlock_start:",
+        "and rsp, -16",
+        "call {unlock}",
+        "ud2",
         main = sym serve_main,
         settings = sym settings_main,
+        unlock = sym unlock_main,
     );
     unsafe extern "C" {
         #[link_name = "tfs_serve_start"]
         fn serve_start();
         #[link_name = "tfs_settings_start"]
         fn settings_start();
+        #[link_name = "tfs_unlock_start"]
+        fn unlock_start();
     }
 
     /// The `tfs` thread: open the pool, start the `tfs-settings` thread if there is that
@@ -174,13 +254,24 @@ mod target {
     extern "C" fn serve_main(_: u64) -> ! {
         let block = Handle::from_raw(BLOCK.load(Ordering::Acquire)).ok();
         let served = Handle::from_raw(TFS.load(Ordering::Acquire)).and_then(|endpoint| {
-            let Some(service) = open_pool(block) else {
-                let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
-                return Err(Error::NoMemory);
+            let pool = match open_pool(block) {
+                Some(Opened::Service(service)) => Pool {
+                    service: Some(*service),
+                    locked: None,
+                },
+                Some(Opened::Locked(device)) => Pool {
+                    service: None,
+                    locked: Some(device),
+                },
+                None => {
+                    let _ = debug_write("tfs-server: FAIL could not create the RAM pool\n");
+                    return Err(Error::NoMemory);
+                }
             };
+            let locked = pool.locked.is_some();
             // SAFETY: the lock was created taken and nobody has released it yet, so this
             // thread holds it.
-            unsafe { *SERVICE.0.get() = Some(service) };
+            unsafe { *POOL.0.get() = pool };
             let lock = Notification(Handle::from_raw(LOCK.load(Ordering::Acquire))?);
             lock.signal(FREE)?;
             if Handle::from_raw(SETTINGS.load(Ordering::Acquire)).is_ok() {
@@ -192,6 +283,20 @@ mod target {
                     // Settings fall back to their defaults; files keep working.
                     let _ = debug_write("tfs-server: WARNING no thread for settings\n");
                 }
+            }
+            if Handle::from_raw(UNLOCK.load(Ordering::Acquire)).is_ok() {
+                // SAFETY: the range is reserved for this stack and owned by the new thread.
+                let started =
+                    unsafe { start_thread(UNLOCK_STACK_BASE, unlock_start as *const () as u64) };
+                if started.is_err() && locked {
+                    let _ = debug_write(
+                        "tfs-server: WARNING no thread for unlocking: the pool stays locked\n",
+                    );
+                }
+            } else if locked {
+                let _ = debug_write(
+                    "tfs-server: WARNING nothing can unlock the pool in this boot (no unlock endpoint)\n",
+                );
             }
             serve(Endpoint(endpoint), Access::General, block)
         });
@@ -210,6 +315,112 @@ mod target {
         }
         // Ordinary clients keep their service.
         libtoren::thread_exit()
+    }
+
+    /// The `tfs-unlock` thread: `POOL_STATE` and `UNLOCK`, nothing else.
+    extern "C" fn unlock_main(_: u64) -> ! {
+        let served = Handle::from_raw(UNLOCK.load(Ordering::Acquire))
+            .and_then(|endpoint| serve_unlock(Endpoint(endpoint)));
+        if served.is_err() {
+            let _ = debug_write("tfs-server: FAIL unlock endpoint\n");
+        }
+        // Ordinary clients keep their service.
+        libtoren::thread_exit()
+    }
+
+    /// Answer `POOL_STATE` and `UNLOCK` on the `tfs-unlock` endpoint. The request buffer,
+    /// which held the secret, is wiped after every request.
+    fn serve_unlock(endpoint: Endpoint) -> Result<(), Error> {
+        let mut request = zeroize::Zeroizing::new([0u8; MAX_MESSAGE]);
+        let mut reply = [0; MAX_MESSAGE];
+        loop {
+            let mut message = Message::new(&mut request[..])?;
+            let mut token = endpoint.recv(&mut message, Deadline::Never)?;
+            let mut has_caps = false;
+            for handle in message.caps() {
+                has_caps = true;
+                let _ = handle.close();
+            }
+            let capacity = token.capacity().max(HEADER_SIZE);
+            let out = &mut reply[HEADER_SIZE..capacity];
+            let (op, len) = match protocol::decode(message.bytes()) {
+                Ok(p) if !has_caps => unlock_request(p.op, p.payload, out)?,
+                _ => failure(out, ERR_MALFORMED),
+            };
+            zeroize::Zeroize::zeroize(&mut request[..]);
+            let mut answer = Message::new(&mut reply)?;
+            if HEADER_SIZE + len <= token.capacity() {
+                let size = protocol::encode(answer.buffer_mut(), op, len)
+                    .map_err(|_| Error::InvalidArgument)?;
+                answer.set_len(size)?;
+            }
+            match token.reply(answer) {
+                Ok(()) | Err(Error::PeerDead) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn unlock_request(op: u32, payload: &[u8], out: &mut [u8]) -> Result<(u32, usize), Error> {
+        let budget = ARGON2_KIB.load(Ordering::Acquire);
+        match op {
+            protocol::POOL_STATE if payload.is_empty() && out.len() >= 5 => {
+                out[0] = with_pool(|pool| state(pool))?;
+                out[1..5].copy_from_slice(&budget.to_le_bytes());
+                Ok((protocol::POOL_STATE, 5))
+            }
+            protocol::UNLOCK => {
+                let secret = match parse_unlock(payload) {
+                    Ok(secret) => secret,
+                    Err(code) => return Ok(failure(out, code)),
+                };
+                let result = with_pool(|pool| {
+                    let Some(device) = pool.locked.take() else {
+                        return Err(protocol::ERR_NOT_LOCKED);
+                    };
+                    let now = clock_get().unwrap_or(0);
+                    let limits = unlock_limits(budget);
+                    match Service::unlock(device, secret, limits, Box::new(KernelEntropy), now) {
+                        Ok(service) => {
+                            pool.service = Some(service);
+                            let _ = debug_write("tfs-server: encrypted pool unlocked\n");
+                            Ok(())
+                        }
+                        Err((e, device)) => {
+                            if device.is_none() {
+                                let _ = debug_write(
+                                    "tfs-server: WARNING the unlocked pool could not be mounted; \
+                                     it is left untouched\n",
+                                );
+                            }
+                            pool.locked = device;
+                            Err(unlock_code(e))
+                        }
+                    }
+                })?;
+                Ok(match result {
+                    Ok(()) => (protocol::UNLOCK, 0),
+                    Err(code) => failure(out, code),
+                })
+            }
+            _ => Ok(failure(out, ERR_MALFORMED)),
+        }
+    }
+
+    /// A `FAILURE` reply with `code`.
+    fn failure(out: &mut [u8], code: u32) -> (u32, usize) {
+        if out.len() < 4 {
+            return (FAILURE, 0);
+        }
+        out[..4].copy_from_slice(&code.to_le_bytes());
+        (FAILURE, 4)
+    }
+
+    /// What [`open_pool`] found.
+    enum Opened {
+        Service(Box<Service<Device>>),
+        /// An encrypted pool on the disk, waiting for `UNLOCK`.
+        Locked(Device),
     }
 
     /// The pool's device: one type for both, so TFS is compiled once.
@@ -253,7 +464,7 @@ mod target {
 
     /// The pool on the disk behind `block`, or `None` (with a console line saying why) when
     /// there is no disk or it may not or cannot be used.
-    fn open_disk(block: Handle) -> Option<Service<Device>> {
+    fn open_disk(block: Handle) -> Option<Opened> {
         let say = |text: &str| {
             let _ = debug_write(text);
         };
@@ -276,17 +487,22 @@ mod target {
             }
         };
         match kind {
+            DiskKind::Tfs if sealed(&mut disk) => {
+                say("tfs-server: the TFS pool on the disk is encrypted: locked until unlocked\n");
+                Some(Opened::Locked(Device::Disk(disk)))
+            }
             DiskKind::Tfs => match Service::mount(Device::Disk(disk), now) {
                 Ok(service) => {
                     say("tfs-server: mounted TFS volume 'home' from disk\n");
                     if !disk_is_test {
-                        // Every pool is unencrypted until 0.6 (docs/INSTALLER.md).
+                        // An unencrypted pool on a real disk is a test install from 0.5
+                        // (docs/INSTALLER.md); the installer only writes encrypted pools now.
                         say(
                             "tfs-server: WARNING this disk is NOT encrypted (test install): \
                              anyone with the disk can read it\n",
                         );
                     }
-                    Some(service)
+                    Some(Opened::Service(Box::new(service)))
                 }
                 Err(_) => {
                     say(
@@ -317,7 +533,7 @@ mod target {
                 match Service::create(Device::Disk(disk), seed, now) {
                     Ok(service) => {
                         say("tfs-server: TFS volume 'home' created on disk\n");
-                        Some(service)
+                        Some(Opened::Service(Box::new(service)))
                     }
                     Err(_) => {
                         say("tfs-server: WARNING formatting the disk failed\n");
@@ -335,7 +551,7 @@ mod target {
         }
     }
 
-    fn open_pool(block: Option<Handle>) -> Option<Service<Device>> {
+    fn open_pool(block: Option<Handle>) -> Option<Opened> {
         let disk = block.and_then(open_disk);
         if disk.is_some() {
             return disk;
@@ -350,6 +566,7 @@ mod target {
             clock_get().unwrap_or(0),
         )
         .ok()
+        .map(|service| Opened::Service(Box::new(service)))
     }
 
     /// The pool and volume UUIDs and the directory-hash salt, from the kernel's random
@@ -376,13 +593,6 @@ mod target {
 
     /// `DISKS`: the driver's `DESCRIBE` reply for `lsblk`.
     fn disks(block: Option<Handle>, payload: &[u8], out: &mut [u8]) -> (u32, usize) {
-        let failure = |out: &mut [u8], code: u32| {
-            if out.len() < 4 {
-                return (FAILURE, 0);
-            }
-            out[..4].copy_from_slice(&code.to_le_bytes());
-            (FAILURE, 4)
-        };
         let (Some(block), Ok(from)) = (block, <[u8; 4]>::try_from(payload)) else {
             return failure(
                 out,
@@ -408,13 +618,6 @@ mod target {
         // `ls --json`.
         let mut request = [0; MAX_MESSAGE];
         let mut reply = [0; MAX_MESSAGE];
-        let failure = |out: &mut [u8], code: u32| {
-            if out.len() < 4 {
-                return (FAILURE, 0);
-            }
-            out[..4].copy_from_slice(&code.to_le_bytes());
-            (FAILURE, 4)
-        };
         loop {
             let mut message = Message::new(&mut request)?;
             let mut token = endpoint.recv(&mut message, Deadline::Never)?;
@@ -432,9 +635,11 @@ mod target {
                         Err(code) => failure(out, code),
                     }
                 }
-                Ok(p) if !has_caps => {
-                    with_service(|service| service.handle(access, p.op, p.payload, out, now()))?
-                }
+                Ok(p) if !has_caps => with_pool(|pool| match &mut pool.service {
+                    Some(service) => service.handle(access, p.op, p.payload, out, now()),
+                    None if pool.locked.is_some() => failure(out, protocol::ERR_LOCKED),
+                    None => failure(out, protocol::ERR_INTERNAL),
+                })?,
                 _ => failure(out, ERR_MALFORMED),
             };
             let mut answer = Message::new(&mut reply)?;

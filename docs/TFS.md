@@ -203,7 +203,10 @@ no MAC yet. Argon2id default 1 GiB, 3 passes, 4 lanes (cryptsetup's LUKS2 memory
 2.1 GHz core, measured 2026-12-11); floor 64 MiB and 3 passes (RFC 9106's second recommendation)
 for small devices. Password unlock defaults to a per-slot ceiling of 1 GiB and 3 passes.
 Callers can choose different ceilings with `open_sealed_with_limits`, within the on-disk
-format bounds. A slot above either ceiling is skipped before running Argon2id. Slots for TPM + PIN, FIDO2 and ML-KEM come later; each slot has room for an
+format bounds. `Pool::has_key_area` says whether a pool is encrypted without
+handing over the device, and `Fs::try_unlock` gives the device back after a wrong secret (or any
+other key area error), so a disk behind a one-client driver can be tried again
+(`tfs-server`'s locked state, user/README.md). A slot above either ceiling is skipped before running Argon2id. Slots for TPM + PIN, FIDO2 and ML-KEM come later; each slot has room for an
 ML-KEM-1024 ciphertext.
 * **Password policy: the user chooses (John, 2026-12-11).** Like GrapheneOS, the user decides how
 strong the protection is, and the system is honest about what each choice gives. The default at

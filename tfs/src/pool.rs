@@ -488,6 +488,14 @@ impl<D: BlockDevice> Pool<D> {
         &self.dev
     }
 
+    /// Whether the pool has key slots, i.e. is encrypted and must be opened with a secret
+    /// ([`crate::tree::Tree::open_sealed`]). Reads two blocks, writes nothing. Lets a caller
+    /// decide how to mount without handing over its device first.
+    pub fn has_key_area(&mut self) -> Result<bool, crate::keys::KeysError> {
+        let g = self.label.geometry;
+        crate::keys::area_present(&mut self.dev, &g)
+    }
+
     /// Enheten utan kontroll, för läsvägar i biblioteket som själva avgör om de får laga.
     pub(crate) fn device_unchecked(&mut self) -> &mut D {
         &mut self.dev
