@@ -1125,6 +1125,10 @@ while read -r name _; do
                 echo "      -- NVMe driver serial output --"
                 grep -a '^nvme:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
+            *-nvme)
+                echo "      -- disk start and NVMe driver output --"
+                grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
             xhci-driver*|usb-keyboard-boot|usb-keyboard-shell)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(xhci-driver:|USB probe:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
