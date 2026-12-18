@@ -276,14 +276,14 @@ pub fn start_pci_driver(target: Target, address: (u16, u8, u8, u8)) -> Result<Ar
 pub(crate) fn start_pci_module(
     module: &'static Module, address: (u16, u8, u8, u8), args: &str,
 ) -> Result<Arc<Process>, StartError> {
-    start_pci_service(module, address, args, None)
+    start_pci_service(module, address, args, &[])
 }
 
-/// `start_pci_module` plus, if given, one more capability: a storage driver
-/// gets the endpoint it serves its block service on.
+/// `start_pci_module` plus up to two more capabilities: a storage driver
+/// gets the endpoints it serves its block service on (`block`, `block-ro`).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn start_pci_service(
-    module: &'static Module, address: (u16, u8, u8, u8), args: &str, extra: Option<Grant>,
+    module: &'static Module, address: (u16, u8, u8, u8), args: &str, extra: &[Grant],
 ) -> Result<Arc<Process>, StartError> {
     let (device, table, root) = crate::arch::pci::assign(address).map_err(StartError::Pci)?;
     let pci = Grant {
@@ -294,8 +294,10 @@ pub(crate) fn start_pci_service(
         flags: 0,
     };
     let result = match extra {
-        Some(extra) => start_module(module, args, &[pci, extra]),
-        None => start_module(module, args, &[pci]),
+        [] => start_module(module, args, &[pci]),
+        [a] => start_module(module, args, &[pci, a.clone()]),
+        [a, b] => start_module(module, args, &[pci, a.clone(), b.clone()]),
+        _ => Err(StartError::TooLong),
     };
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);

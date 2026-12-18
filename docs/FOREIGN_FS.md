@@ -3,10 +3,11 @@
 How Toren reads disks it did not create: the FAT, ext4 or NTFS partitions
 of another operating system on the same disk, or a USB stick. Status
 (2026-12-18): the library (`user/foreign-fs`) reads FAT12/16/32, exFAT,
-ext2/3/4 and NTFS. The server that serves it to programs, the block service's
-read-only endpoint for a foreign partition and the shell commands are the
-next steps (below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md),
-"Partition layer and foreign file systems".
+ext2/3/4 and NTFS; the disk driver serves the disk's other partitions
+read-only on a second endpoint, and the shell's `foreign` command lists them,
+reads directories and files and copies files into TFS (through `fsread`,
+below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "Partition
+layer and foreign file systems".
 
 ## Rules
 
@@ -17,12 +18,13 @@ next steps (below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md),
   same testing as TFS (crash simulation, fuzzing) and its own write
   capability. NTFS and ext4 writing come after that, if at all.
 * **Read-only by construction, not by care.** `Disk` has no write method,
-  no crate is built with a write feature, and (next step) the server gets a
-  block endpoint that refuses writes. A reader can be fooled by the bytes on
-  the disk; it cannot change them.
+  no crate is built with a write feature, and the reader's only way to the
+  disk is a block endpoint (`block-ro`) on which the driver refuses every
+  write. A reader can be fooled by the bytes on the disk; it cannot change
+  them.
 * **Never in the kernel, never in `tfs-server`.** The parsers read untrusted
-  bytes, so they run in their own process (`fsread-server`, next step) that
-  holds no TFS keys and no plaintext of Toren's own files.
+  bytes, so they run in their own process (`fsread`) that holds no TFS keys
+  and cannot open the Toren partition at all.
 * **No silent wrong data.** A file whose data ends before its size is
   `Corrupt`, not a short file. Files the crates would return as raw on-disk
   bytes are refused (`Unsupported`): NTFS-compressed, EFS-encrypted and
@@ -135,14 +137,60 @@ and are not planned yet.
   becomes unavailable, nothing else is affected. Both should be reported
   upstream with the reproducer.
 
+## Reading from Toren: `block-ro`, `fsread` and `foreign`
+
+```
+shell `foreign ...`  --spawn-->  fsread (one command, then exit)
+                                   | block-ro: OPEN(partition), READ (sectors)
+                                   v
+                     block driver (virtio-blk, AHCI): block-serve.rs + gpt.rs
+                                   ^
+                     tfs-server ---+ block: the Toren partition only (4 KiB blocks)
+```
+
+* **The driver's second endpoint.** The kernel starts each block driver with
+  `block` (the Toren partition, for `tfs-server`) and `block-ro` (never in the
+  install boot). Both raise one notification; the driver takes calls from
+  them in turn. `OPEN` on `block-ro` names a partition as `DESCRIBE` numbers
+  it (GPT slot + 1; MBR 1-4 primary, 5 on logical; 0 = a disk without a
+  table) and replies with its size in disk sectors and the sector size, so
+  partitions that start at sector 63 or end off 4 KiB are read whole. The
+  driver refuses the Toren partition (and anything overlapping it), MBR
+  extended containers, the partitions of a damaged table, every range
+  outside the partition or the window, and every write, flush, discard and
+  table change (`block-protocol.rs`). A device error fails the whole disk
+  closed, as on `block`.
+* **MBR logical partitions.** `gpt.rs` follows the EBR chain of the first
+  extended partition (at most 16 logical partitions; every EBR and partition
+  must lie inside the extended one and each link must point forward, so a
+  damaged or looping chain only ends the list).
+* **`fsread`** (user/fsread) runs one command and exits: `list`, `ls`, `cat`
+  (text up to 4 MiB, control characters replaced), `copy`. A one-shot
+  process, not a server: each command starts from a fresh address space, and
+  a panic or fault in a parser (see "Known upstream panics") ends only that
+  command. `copy` writes the file into TFS under a temporary name, reads it
+  back and compares its CRC-32 with what the foreign disk gave, and only then
+  renames it over the target in one TFS transaction.
+* **The shell.** The user shell gets `block-ro` (SEND and GRANT, to pass the
+  window) and the `fsread` image when a disk is served, and runs
+  `foreign [list] | ls <n> [path] | cat <n> <path> | copy <n> <path> <tfs path>`.
+  Paths cannot contain spaces yet (the shell has no quoting).
+* **Tests.** QEMU cases `foreign-fs` (GPT: FAT32, ext4, NTFS, exFAT and the
+  Toren partition) and `foreign-fs-mbr` (FAT16 at LBA 63, logical ext2 and
+  exFAT): listing, `cat`, `ls`, copies whose CRC-32 must match the files the
+  images were made from, refusals, and `fsread limits` (13 requests the
+  driver must refuse or serve). The disk must not change outside the Toren
+  partition. They boot with BIOS: OVMF writes its variables (`NvVars`) into
+  the first FAT file system it finds, so under UEFI the firmware, not Toren,
+  changes the FAT32 partition. Real dual-boot machines see the same.
+* **Not yet:** reading while another program has the partition open
+  (`fsread` and the shell run one command at a time; the endpoint serves one
+  partition and window, and a new `OPEN` replaces them), paths with spaces,
+  a desktop file browser.
+
 ## Next steps
 
-1. **Read-only partition endpoint** in the block service: the driver serves
-   one foreign partition on a second endpoint that refuses writes, also when
-   the partition does not start on a 4 KiB boundary (MBR partitions often
-   start at sector 63), and lists plain MBR tables (primary and logical
-   partitions).
-2. **`fsread-server`** (its own process), the kernel's boot wiring and shell
-   commands to list and copy files into TFS; QEMU tests with the images.
-3. Later: FAT and exFAT writing (above); a USB mass-storage driver, without
-   which USB sticks cannot be read at all; NVMe (0.6).
+1. Later: FAT and exFAT writing (above), with its own write capability; a
+   USB mass-storage driver, without which USB sticks cannot be read at all;
+   NVMe (0.6); a long-running reader for the desktop once several programs
+   need foreign files at once.

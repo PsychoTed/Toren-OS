@@ -112,10 +112,12 @@ impl Queue {
         Queue { calls: [const { None }; QUEUE], head: 0, len: 0, receivers: [0; QUEUE], waiting: 0, bound: None, closed: false }
     }
 
-    /// Whether a thread is blocked in `recv` on this endpoint: the server
-    /// is ready for its first call.
+    /// Whether the server is ready for its first call: a thread is blocked
+    /// in `recv` on this endpoint, or the endpoint is bound to a notification
+    /// (a server that waits on several endpoints, such as a block driver with
+    /// its read-only `block-ro` endpoint, binds them and waits there).
     pub(crate) fn has_receiver(&self) -> bool {
-        self.waiting > 0
+        self.waiting > 0 || self.bound.is_some()
     }
 
     fn push(&mut self, c: TryArc<Call>) -> Result<(), TryArc<Call>> {
