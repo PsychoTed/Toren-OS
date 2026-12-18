@@ -108,7 +108,7 @@ affinity, locked memory), which must land before audio.
 |Track|Content|Requirement before use in the kernel track|
 |-|-|-|
 |**The TFS library**|Separate crate (`no\_std` + `alloc`, with `std` mode for Linux). The format according to [TFS.md](TFS.md) with authentication tags, key generations, nonces and transactions **from the first writable version**|Fuzzing, simulated power losses, millions of random operations on Linux|
-|**tfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.6 is released. No encrypted user data without working recovery|
+|**tfs-recovery**|Standalone tool for Linux, Windows and macOS that reads a volume with the recovery key|Finished and tested before 0.6 is released. No encrypted user data without working recovery. In progress ([tfs-recovery/](../tfs-recovery/README.md)): finds the pool, unlocks it, `info` and `ls`; copying files out comes next|
 |**Crypto format and signing tools**|Key packages, manifest format, `dsign` tool ([CRYPTO.md](CRYPTO.md))|Test vectors, audited libraries|
 |**aarch64 skeleton**|`make check-arm` in every test run so the architecture layer does not rot|Runs automatically|
 |**Hypervisor prototype** ([ADR-0021](adr/0021-hypervisor-prototype.md))|Optional `hypervisor` feature (off by default) with x86_vcpu: minimal guest, host timer and FPU isolation, no leaks. Proven on Intel hardware; AMD and full XSAVE open|Runs on real hardware (CI cannot run nested VMX), code reviewed, `THIRD_PARTY_NOTICES.md` complete before merge|
