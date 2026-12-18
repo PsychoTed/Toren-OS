@@ -225,7 +225,8 @@ In small PRs, each with tests:
    tree snapshots, scripted keyboard and pointer input.
 5. **Toren backend**: the window loop on one wait call (ADR-0029 `WaitSet`), buffers, configure,
    close and resize from PROPOSAL-GUI-API, and a protocol request for the app's preferred window size
-   (the compositor today gives every window the same size).
+   (section 8). The backend shipped in PR 441 (`apps/toren-app`); it still polls, and the size
+   request follows with section 8.
 6. **The calculator** in `apps/calculator`: digits, the four operations, percent, sign, clear, keyboard
    entry, decimal arithmetic without binary floating-point surprises (0.1 + 0.2 shows 0.3). It is
    started from the Apps menu, ships `en.ftl`, `sv.ftl`, `de.ftl` and `fr.ftl`, and a QEMU case clicks its buttons, reads
@@ -235,6 +236,38 @@ In small PRs, each with tests:
 After the calculator: mine finder (canvas, right button), solitaire (drag), then notes with tabs
 (`tabs`, `text_editor`, powerbox). The terminal moves onto the toolkit's window loop when the backend
 is stable, so the old hand-written loop goes away.
+
+### 8. Window size, maximize and fullscreen
+
+Decided by John on 2026-12-18 so the rules exist before the next app: every window has its own size
+from the start, the app proposes it and the user has the last word.
+
+* **The app declares a default size** in its `App` (`fn window(&self) -> WindowSpec`): the default
+  size, and optionally a minimum and a maximum. Without one, a window opens at **600 × 400** (width ×
+  height). The toolkit sends the spec in the first request after `Connect` (protocol op 31,
+  `RequestSize`, protocol version 10).
+* **Logical pixels.** Every size in the API and on the wire is in logical pixels. The compositor
+  multiplies by the output's scale (`display.scale`, ADR-0028; 1 until that setting exists) and
+  configures the buffer in physical pixels; the toolkit lays out and draws at that scale.
+* **The compositor decides.** It clamps the request to the app's minimum and maximum and to the work
+  area (between the desktop's top and bottom rows). A request is a wish, never a command: the
+  compositor may give less, and an app that gets a smaller size than it asked for still has to draw.
+* **The user can always resize** a normal window by its edges, within the app's minimum and maximum.
+  After the user has resized a window, a later `RequestSize` from the app no longer changes it (no
+  window that jumps on its own). Remembering the user's size per app across restarts is a later
+  ADR-0028 setting.
+* **Maximize** fills the work area. It is reached from the title bar (a button and a double click),
+  with Super+Up, and Super+Down restores the previous size and place. The app is told through
+  `Configure` with `WindowState::Maximized` and cannot refuse it.
+* **Fullscreen** covers the whole output without decorations, with ADR-0024's indicator that the app
+  cannot cover. The user enters it with **F11**, an app can ask for it (op 32, `RequestState`), only
+  in answer to a user action (a key or click the app received). Leaving it: **F11 always** (the
+  compositor's key, as ADR-0024 requires), and **Esc** unless the app declares in its `WindowSpec`
+  that it uses Esc itself (games, editors); then the indicator names F11. The secure attention key
+  (ADR-0025) works in every state.
+* **Several apps at once.** Every window has its own size and its own buffers within the per-client
+  budget of ADR-0020; the kernel starts each app from the Apps menu as its own process, not one
+  launched app at a time.
 
 ## Alternatives considered
 
@@ -262,6 +295,7 @@ is stable, so the old hand-written loop goes away.
   Toren before the 0.7 release.
 - The diff and identity rules are toolkit code we own and must test well; a wrong identity loses focus
   or text being edited.
-- The compositor needs a per-window size; until then the calculator gets the shared window size.
+- The compositor needs a per-window size (section 8) before the calculator is usable; PR 441 shipped
+  it in the shared 192 × 80 window with keyboard input only.
 - `canvas` with explicit colours is the one place apps can ignore the theme; high-contrast themes rely on
   canvas apps using roles.
