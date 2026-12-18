@@ -9,14 +9,27 @@ use crate::{
 
 use libtoren::PowerAction;
 
+use crate::menu_tree::{DEFAULT, Row, Target, Tree, TreeAction};
+
 const LEFT_SUPER: u16 = 0x15b;
 const RIGHT_SUPER: u16 = 0x15c;
 const ENTER: u16 = 0x01c;
 const ESCAPE: u16 = 0x001;
-const WIDTH: u32 = 112;
-const ROW_HEIGHT: u32 = 24;
+/// Width of the left pane (groups) and the right pane (entries).
+pub const GROUPS_WIDTH: u32 = 112;
+pub const ENTRIES_WIDTH: u32 = 184;
+const WIDTH: u32 = GROUPS_WIDTH + ENTRIES_WIDTH;
+pub const ROW_HEIGHT: u32 = 24;
 const PANEL_GAP: u32 = 4;
-pub const APPS: [(&str, u32); 1] = [("Terminal", 0)];
+/// Installed apps: (label message ID, launch index). Only the terminal so
+/// far; the dock shows the same label.
+pub const APPS: [(&str, u32); 1] = [("menu-app-terminal", 0)];
+/// The app ID of each entry of [`APPS`].
+const APP_IDS: [&str; 1] = ["terminal"];
+
+fn installed(app: &str) -> bool {
+    APP_IDS.contains(&app)
+}
 
 /// The window slot that receives keyboard input. While a keyboard launch is
 /// pending, the launched terminal (slot 0) receives keys typed after the
@@ -29,10 +42,11 @@ pub fn key_target(
     focus.or((launch_pending && terminal_connected).then_some(0))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Target {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
     Button,
-    Row(usize),
+    Group(usize),
+    Entry(usize),
     Outside,
 }
 
@@ -42,7 +56,21 @@ pub enum MenuAction {
     Power(PowerAction),
 }
 
-#[derive(Default)]
+/// What one row of the open menu shows, for drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Line {
+    /// A sub-group label or the power question.
+    Heading(&'static str),
+    Entry {
+        label: &'static str,
+        selected: bool,
+        /// The app is not installed: drawn dimmed.
+        missing: bool,
+    },
+}
+
+/// The start menu (ADR-0031 section 2): the Super/click handling and the
+/// power confirmation around the pure [`Tree`].
 pub struct Menu {
     pub visible: bool,
     pub confirm: Option<PowerAction>,
@@ -51,14 +79,31 @@ pub struct Menu {
     super_alone: bool,
     captured_keys: [u64; 8],
     forwarded_keys: [u64; 8],
-    pressed: Option<Target>,
+    pressed: Option<Hit>,
+    tree: Tree,
+    /// The selected entry's app is not installed: its row says so.
+    pub notice: bool,
+}
+
+impl Default for Menu {
+    fn default() -> Self {
+        Self::new(false)
+    }
 }
 
 impl Menu {
     pub fn new(power: bool) -> Self {
         Self {
+            visible: false,
+            confirm: None,
             power,
-            ..Self::default()
+            held_super: 0,
+            super_alone: false,
+            captured_keys: [0; 8],
+            forwarded_keys: [0; 8],
+            pressed: None,
+            tree: Tree::new(DEFAULT, power),
+            notice: false,
         }
     }
 
@@ -66,10 +111,17 @@ impl Menu {
     /// desktop components (ADR-0031 section 1).
     pub const BUTTON: Rect = Rect(8, TRUST_MARGIN, 40, ROW_HEIGHT);
 
+    /// Rows of the menu: as many as the longest pane, so switching groups
+    /// never changes its size.
+    fn rows(&self) -> u32 {
+        let entries = self.tree.groups().iter().map(|g| g.rows.len()).max();
+        entries.unwrap_or(0).max(self.tree.groups().len()).max(3) as u32
+    }
+
     /// The menu opens above the button, or below a button that has no room
     /// above it (the docked one at the top), and stays inside the output.
     pub fn menu_rect(&self, button: Rect, output: Output) -> Rect {
-        let rows = ROW_HEIGHT * self.labels().len() as u32;
+        let rows = ROW_HEIGHT * self.rows();
         let x = button.0.min(output.width.saturating_sub(WIDTH));
         let bottom = button.1.saturating_sub(PANEL_GAP);
         let below = button.1.saturating_add(button.3 + PANEL_GAP);
@@ -81,43 +133,134 @@ impl Menu {
         Rect(x, bottom - height, WIDTH, height)
     }
 
+    /// Everything drawn in the open menu, to repaint on a change.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn state(&self) -> (bool, Option<PowerAction>, usize, Option<usize>, bool) {
+        (
+            self.visible,
+            self.confirm,
+            self.tree.group(),
+            self.tree.row(),
+            self.notice,
+        )
+    }
+
     /// Forget a press that a component move consumed.
     pub fn dismiss(&mut self) {
         self.close();
     }
 
-    pub fn labels(&self) -> &[&'static str] {
-        match self.confirm {
-            Some(PowerAction::PowerOff) => &["Power off?", "Cancel", "Confirm"],
-            Some(PowerAction::Restart) => &["Restart?", "Cancel", "Confirm"],
-            None if self.power => &["Power off (P)", "Restart (R)", APPS[0].0],
-            None => &[APPS[0].0],
-        }
+    /// The groups of the left pane (message IDs) and the selected one.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn groups(&self) -> (impl Iterator<Item = &'static str>, usize) {
+        (
+            self.tree.groups().iter().map(|g| g.label),
+            self.tree.group(),
+        )
+    }
+
+    /// The rows of the right pane.
+    pub fn lines(&self) -> impl Iterator<Item = Line> + '_ {
+        let confirm = self.confirm.map(|action| {
+            let question = match action {
+                PowerAction::PowerOff => "menu-power-off-question",
+                PowerAction::Restart => "menu-power-restart-question",
+            };
+            [
+                Line::Heading(question),
+                Line::Entry {
+                    label: "menu-power-cancel",
+                    selected: false,
+                    missing: false,
+                },
+                Line::Entry {
+                    label: "menu-power-confirm",
+                    selected: true,
+                    missing: false,
+                },
+            ]
+        });
+        let tree = confirm.is_none().then(|| {
+            let selected = self.tree.row();
+            self.tree
+                .rows()
+                .iter()
+                .enumerate()
+                .map(move |(i, row)| match *row {
+                    Row::Heading(id) => Line::Heading(id),
+                    Row::Entry { label, target, .. } => {
+                        let missing = target.app().is_some_and(|app| !installed(app));
+                        let selected = selected == Some(i);
+                        Line::Entry {
+                            label: if selected && self.notice {
+                                "menu-not-installed"
+                            } else {
+                                label
+                            },
+                            selected,
+                            missing,
+                        }
+                    }
+                })
+        });
+        confirm
+            .into_iter()
+            .flatten()
+            .chain(tree.into_iter().flatten())
+    }
+
+    fn open(&mut self) {
+        self.visible = true;
+        self.notice = false;
+        self.tree.open(&installed);
     }
 
     fn close(&mut self) {
         self.visible = false;
         self.confirm = None;
         self.pressed = None;
+        self.notice = false;
     }
 
-    fn choose(&mut self, row: usize, keyboard: bool) -> Option<MenuAction> {
-        if let Some(action) = self.confirm {
-            if row == 0 {
-                return None;
+    fn act(&mut self, action: Option<TreeAction>) -> Option<MenuAction> {
+        self.notice = false;
+        match action? {
+            TreeAction::Close => self.close(),
+            TreeAction::NotInstalled(_) => self.notice = true,
+            TreeAction::Open {
+                target: Target::Power(action),
+                ..
+            } => self.confirm = Some(action),
+            TreeAction::Open {
+                target: Target::App(app),
+                keyboard,
+            } => {
+                let index = APP_IDS.iter().position(|id| *id == app)?;
+                self.close();
+                return Some(MenuAction::Launch {
+                    index: APPS[index].1,
+                    keyboard,
+                });
             }
-            self.close();
-            return (row == 2).then_some(MenuAction::Power(action));
+            // Places and settings pages open apps that are not installed
+            // yet; `installed` stops them before this point.
+            TreeAction::Open { .. } => self.notice = true,
         }
-        if self.power && row < 2 {
-            self.confirm = Some([PowerAction::PowerOff, PowerAction::Restart][row]);
-            return None;
+        None
+    }
+
+    /// A choice on the power confirmation: row 1 cancels, row 2 confirms.
+    fn confirm_row(&mut self, row: usize) -> Option<MenuAction> {
+        let action = self.confirm?;
+        match row {
+            1 => self.confirm = None,
+            2 => {
+                self.close();
+                return Some(MenuAction::Power(action));
+            }
+            _ => {}
         }
-        self.close();
-        Some(MenuAction::Launch {
-            index: APPS[0].1,
-            keyboard,
-        })
+        None
     }
 
     pub fn key(&mut self, event: KeyEvent) -> (bool, Option<MenuAction>) {
@@ -136,7 +279,7 @@ impl Menu {
                     if self.visible {
                         self.close();
                     } else {
-                        self.visible = true;
+                        self.open();
                     }
                 }
             }
@@ -177,11 +320,21 @@ impl Menu {
                 self.close();
                 None
             }
-            ENTER if self.confirm.is_some() => self.choose(2, true),
-            ENTER => self.choose(self.labels().len() - 1, true),
-            0x19 if self.power && self.confirm.is_none() => self.choose(0, true), // P
-            0x13 if self.power && self.confirm.is_none() => self.choose(1, true), // R
-            _ => None,
+            ENTER if self.confirm.is_some() => self.confirm_row(2),
+            _ if self.confirm.is_some() => None,
+            // P and R: the power shortcuts, still behind the confirmation.
+            0x19 if self.power => {
+                self.confirm = Some(PowerAction::PowerOff);
+                None
+            }
+            0x13 if self.power => {
+                self.confirm = Some(PowerAction::Restart);
+                None
+            }
+            _ => {
+                let action = self.tree.key(event, &installed);
+                self.act(action)
+            }
         };
         (true, action)
     }
@@ -196,27 +349,42 @@ impl Menu {
         let point = Rect(cursor.0, cursor.1, 1, 1);
         let menu = self.menu_rect(button, output);
         let target = if button.intersect(point).is_some() {
-            Target::Button
+            Hit::Button
         } else if self.visible && menu.intersect(point).is_some() {
-            let top = menu.1;
-            Target::Row(((cursor.1 - top) / ROW_HEIGHT) as usize)
+            let row = ((cursor.1 - menu.1) / ROW_HEIGHT) as usize;
+            if cursor.0 < menu.0 + GROUPS_WIDTH {
+                Hit::Group(row)
+            } else {
+                Hit::Entry(row)
+            }
         } else {
-            Target::Outside
+            Hit::Outside
         };
         if down {
             if self.pressed.is_some() {
                 return (true, None);
             }
-            if self.visible || target == Target::Button {
+            if self.visible || target == Hit::Button {
                 self.pressed = Some(target);
                 return (true, None);
             }
         } else if let Some(pressed) = self.pressed.take() {
             if pressed == target {
                 match target {
-                    Target::Button if !self.visible => self.visible = true,
-                    Target::Button | Target::Outside => self.close(),
-                    Target::Row(index) => return (true, self.choose(index, false)),
+                    Hit::Button if !self.visible => self.open(),
+                    Hit::Button | Hit::Outside => self.close(),
+                    Hit::Group(group) => {
+                        self.confirm = None;
+                        self.notice = false;
+                        self.tree.point_group(group);
+                    }
+                    Hit::Entry(row) if self.confirm.is_some() => {
+                        return (true, self.confirm_row(row));
+                    }
+                    Hit::Entry(row) => {
+                        let action = self.tree.click_row(row, &installed);
+                        return (true, self.act(action));
+                    }
                 }
             }
             return (true, None);
@@ -229,6 +397,9 @@ impl Menu {
 mod tests {
     use super::*;
     use crate::placement::TASK;
+
+    /// Places has the most rows (six), so the menu is six rows tall.
+    const ROWS: u32 = 6;
 
     fn output(panel_y: u32) -> Output {
         // The space below a button ends at the bottom of the output.
@@ -249,7 +420,7 @@ mod tests {
         let rect = menu.menu_rect(Menu::BUTTON, output(480));
         assert_eq!(
             rect,
-            Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, 3 * ROW_HEIGHT)
+            Rect(8, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, ROWS * ROW_HEIGHT)
         );
         assert!(rect.intersect(Menu::BUTTON).is_none());
     }
@@ -290,7 +461,7 @@ mod tests {
     #[test]
     fn menu_follows_a_floating_button_and_stays_on_the_output() {
         let menu = Menu::new(true);
-        let rows = ROW_HEIGHT * 3;
+        let rows = ROW_HEIGHT * ROWS;
         // Room above: open above with the same gap as on the panel.
         let button = Rect(300, 200, TASK - 1, ROW_HEIGHT);
         assert_eq!(
@@ -317,11 +488,20 @@ mod tests {
     #[test]
     fn double_click_on_either_power_action_cannot_confirm_it() {
         let panel = 200;
-        for row in [0, 1] {
-            let mut menu = Menu::new(true);
+        let open_power = |menu: &mut Menu| {
             menu.visible = true;
             let Rect(x, y, _, _) = menu.menu_rect(bottom_button(panel), output(panel));
-            let point = Point(x + 2, y + row * ROW_HEIGHT + 2);
+            // Power is the fourth group of the left pane.
+            let group = Point(x + 2, y + 3 * ROW_HEIGHT + 2);
+            for down in [true, false] {
+                menu.pointer(group, bottom_button(panel), output(panel), down);
+            }
+            (x + GROUPS_WIDTH + 2, y + 2)
+        };
+        for row in [0, 1] {
+            let mut menu = Menu::new(true);
+            let (x, y) = open_power(&mut menu);
+            let point = Point(x, y + row * ROW_HEIGHT);
             for down in [true, false, true, false] {
                 assert_eq!(
                     menu.pointer(point, bottom_button(panel), output(panel), down),
@@ -330,20 +510,45 @@ mod tests {
             }
         }
         let mut menu = Menu::new(true);
-        menu.visible = true;
-        let Rect(x, y, _, _) = menu.menu_rect(bottom_button(panel), output(panel));
-        let restart = Point(x + 2, y + ROW_HEIGHT + 2);
-        let confirm = Point(x + 2, y + 2 * ROW_HEIGHT + 2);
+        let (x, y) = open_power(&mut menu);
+        let restart = Point(x, y + ROW_HEIGHT);
+        let confirm = Point(x, y + 2 * ROW_HEIGHT);
         menu.pointer(restart, bottom_button(panel), output(panel), true);
         assert_eq!(
             menu.pointer(restart, bottom_button(panel), output(panel), false),
             (true, None)
         );
+        assert_eq!(menu.confirm, Some(PowerAction::Restart));
         menu.pointer(confirm, bottom_button(panel), output(panel), true);
         assert_eq!(
             menu.pointer(confirm, bottom_button(panel), output(panel), false),
             (true, Some(MenuAction::Power(PowerAction::Restart)))
         );
+    }
+
+    #[test]
+    fn missing_apps_show_a_notice_and_keep_the_menu_open() {
+        let key = |scancode, pressed| KeyEvent { scancode, pressed };
+        let mut menu = Menu::new(true);
+        menu.key(key(LEFT_SUPER, true));
+        menu.key(key(LEFT_SUPER, false));
+        assert!(menu.visible);
+        // Up from Terminal selects Files, which is not installed.
+        assert_eq!(menu.key(key(0x148, true)), (true, None));
+        assert_eq!(menu.key(key(ENTER, true)), (true, None));
+        assert!(menu.visible && menu.notice);
+        let lines: Vec<Line> = menu.lines().collect();
+        assert_eq!(
+            lines[1],
+            Line::Entry {
+                label: "menu-not-installed",
+                selected: true,
+                missing: true
+            }
+        );
+        // Any other key clears the notice.
+        menu.key(key(0x150, true));
+        assert!(!menu.notice);
     }
 
     #[test]
@@ -387,7 +592,7 @@ mod tests {
     #[test]
     fn menu_leaves_a_gap_before_the_apps_button() {
         let Rect(_, top, _, height) = Menu::default().menu_rect(bottom_button(200), output(200));
-        assert_eq!(height, ROW_HEIGHT);
+        assert_eq!(height, ROWS * ROW_HEIGHT);
         assert_eq!(top + height, 196);
         assert!(
             Menu::default()
@@ -444,7 +649,9 @@ mod tests {
     fn click_requires_release_on_the_same_menu_entry() {
         let mut menu = Menu::default();
         let button = Point(TASK + 2, 201);
-        let app = Point(TASK + 2, 190);
+        // The Terminal entry: fourth row of the right pane.
+        let menu_top = 196 - ROWS * ROW_HEIGHT;
+        let app = Point(TASK + GROUPS_WIDTH + 2, menu_top + 3 * ROW_HEIGHT + 2);
         assert_eq!(
             menu.pointer(button, bottom_button(200), output(200), true),
             (true, None)

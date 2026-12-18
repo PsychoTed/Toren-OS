@@ -5,15 +5,20 @@
 //! and takes the bundled, compiled-in palette for it. Without the service
 //! it stays on Toren Night.
 //!
+//! The same reads select the desktop's language (`locale.language`), so
+//! a language change repaints like a theme change.
+//!
 //! A watcher thread holds one `watch` call open on the general `settings`
 //! endpoint and signals [`THEME_READY`] when the selected theme changes,
 //! so a change applies live with one repaint.
 
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
-use toren_settings::{Client, ClientError, Key, MAX_WATCH_NS, Palette, Status, Theme, Value};
+use toren_settings::{
+    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Status, Theme, Value,
+};
 
-use crate::connections::THEME_READY;
+use crate::{connections::THEME_READY, i18n};
 
 const STACK: u64 = 0x2302_1000;
 const STACK_BYTES: u64 = 16 * 1024;
@@ -22,6 +27,7 @@ const CALL_NS: u64 = 500_000_000;
 static SELECTED: AtomicU8 = AtomicU8::new(Theme::Night as u8);
 static NOTIFY: AtomicU32 = AtomicU32::new(0);
 static REVISION: AtomicU64 = AtomicU64::new(0);
+static LANGUAGE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 /// The palette of the selected theme.
 pub fn palette() -> &'static Palette {
@@ -58,10 +64,22 @@ pub fn start(settings: Option<Handle>, completion: Notification) {
     }
 }
 
-/// Store the selected theme; returns the service revision.
+/// Store the selected theme and language; returns the service revision.
+/// Sets `LANGUAGE_CHANGED` when the language changed, so the watcher
+/// repaints for it too.
 fn load(client: Client) -> Option<u64> {
     let now = clock_get().ok()?;
-    match client.get(Key::Theme, Deadline::At(now.saturating_add(CALL_NS))) {
+    let deadline = Deadline::At(now.saturating_add(CALL_NS));
+    if let Ok((Value::Language(language), _)) = client.get(Key::Language, deadline) {
+        let language = match language {
+            Language::English => i18n::Language::English,
+            Language::Swedish => i18n::Language::Swedish,
+        };
+        if i18n::select(language) {
+            LANGUAGE_CHANGED.store(true, Ordering::Release);
+        }
+    }
+    match client.get(Key::Theme, deadline) {
         Ok((Value::Theme(theme), revision)) => {
             SELECTED.store(theme as u8, Ordering::Release);
             Some(revision)
@@ -100,7 +118,8 @@ extern "C" fn watch_main(arg: u64) -> ! {
                     failures = 0;
                     let before = SELECTED.load(Ordering::Acquire);
                     revision = load(client).unwrap_or(next);
-                    if SELECTED.load(Ordering::Acquire) != before
+                    let language = LANGUAGE_CHANGED.swap(false, Ordering::AcqRel);
+                    if (SELECTED.load(Ordering::Acquire) != before || language)
                         && completion.signal(THEME_READY).is_err()
                     {
                         break;

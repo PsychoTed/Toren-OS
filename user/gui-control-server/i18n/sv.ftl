@@ -23,7 +23,11 @@ menu-settings-localisation-hint = Språk och tangentbordslayout
 menu-settings-appearance = Utseende
 menu-settings-appearance-hint = Tema och färger
 
-menu-power-off = Stäng av
-menu-power-restart = Starta om
+menu-power-off = Stäng av (P)
+menu-power-restart = Starta om (R)
+menu-power-off-question = Stänga av?
+menu-power-restart-question = Starta om?
+menu-power-cancel = Avbryt
+menu-power-confirm = Bekräfta
 
 menu-not-installed = Inte installerad än

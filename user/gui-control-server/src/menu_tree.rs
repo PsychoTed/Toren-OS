@@ -67,6 +67,9 @@ pub enum Row {
 }
 
 pub struct Group {
+    /// The group's ID in `[component.apps_menu]` (read once desktop.conf
+    /// can replace the tree).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub id: &'static str,
     pub label: &'static str,
     pub rows: &'static [Row],
@@ -207,11 +210,30 @@ impl Tree {
         self.row
     }
 
+    #[cfg(test)]
     pub fn pane(&self) -> Pane {
         self.pane
     }
 
-    fn rows(&self) -> &'static [Row] {
+    /// Select the first group and its first installed entry, so Enter
+    /// right after opening launches the default app (the terminal).
+    pub fn open(&mut self, installed: &dyn Fn(&str) -> bool) {
+        self.select_group(0);
+        let usable = |i: &usize| match self.rows()[*i] {
+            Row::Entry { target, .. } => target.app().is_none_or(installed),
+            Row::Heading(_) => false,
+        };
+        let row = self
+            .entries()
+            .find(usable)
+            .or_else(|| self.entries().next());
+        if row.is_some() {
+            self.row = row;
+            self.pane = Pane::Entries;
+        }
+    }
+
+    pub fn rows(&self) -> &'static [Row] {
         self.groups[self.group].rows
     }
 
@@ -484,6 +506,19 @@ mod tests {
                 keyboard: true
             })
         );
+    }
+
+    #[test]
+    fn opening_selects_the_first_installed_program() {
+        let mut tree = Tree::new(DEFAULT, true);
+        tree.key(press(END), &only_terminal);
+        tree.open(&only_terminal);
+        assert_eq!(
+            (tree.group(), tree.pane(), tree.row()),
+            (0, Pane::Entries, Some(3))
+        );
+        tree.open(&|_| true);
+        assert_eq!(tree.row(), Some(1));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 fn main() {
+    texts::build();
     #[cfg(feature = "bundled-wallpaper")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
         bundle::build();
@@ -74,5 +75,56 @@ mod bundle {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
         );
+    }
+}
+
+/// The desktop's texts (CONTRIBUTING rule 6). The compositor has no heap,
+/// so the build script reads every `i18n/*.ftl` with toren-i18n (which also
+/// checks its syntax) and compiles the messages into a static table. Only
+/// plain messages are allowed here: the desktop passes no arguments yet.
+mod texts {
+    use std::{env, fmt::Write, fs, path::Path};
+    use toren_i18n::Bundle;
+
+    /// Index order of `i18n::Language`.
+    const LANGUAGES: [&str; 4] = ["en", "sv", "de", "fr"];
+
+    pub fn build() {
+        let bundles: Vec<Bundle> = LANGUAGES
+            .iter()
+            .map(|language| {
+                let path = format!("i18n/{language}.ftl");
+                println!("cargo:rerun-if-changed={path}");
+                let source = fs::read_to_string(&path).unwrap();
+                Bundle::parse(language, &source).unwrap_or_else(|error| panic!("{path}: {error:?}"))
+            })
+            .collect();
+        let ids: Vec<&str> = bundles[0].ids().collect();
+        let mut out = String::from("/// Message IDs, sorted.\npub const IDS: &[&str] = &[\n");
+        for id in &ids {
+            writeln!(out, "    {id:?},").unwrap();
+        }
+        writeln!(
+            out,
+            "];\n/// `TEXTS[language][index in IDS]`.\npub const TEXTS: [&[&str]; {}] = [",
+            LANGUAGES.len()
+        )
+        .unwrap();
+        for bundle in &bundles {
+            out.push_str("    &[\n");
+            for id in &ids {
+                // A missing translation falls back to English;
+                // tools/check-i18n.py rejects it in CI anyway.
+                let source = if bundle.has(id) { bundle } else { &bundles[0] };
+                let mut text = String::new();
+                source.format(id, &[], &mut text);
+                assert!(!text.contains("{$"), "{id}: the desktop takes no arguments");
+                writeln!(out, "        {text:?},").unwrap();
+            }
+            out.push_str("    ],\n");
+        }
+        out.push_str("];\n");
+        let target = Path::new(&env::var_os("OUT_DIR").unwrap()).join("texts.rs");
+        fs::write(target, out).unwrap();
     }
 }
