@@ -209,7 +209,7 @@ fn start_image(
     }
     drop(startup_block(args, &names)?);
     let init = |p: &Process| {
-        let mut names = names.clone();
+        let mut names = try_clone_names(&names)?;
         for (slot, g) in names.iter_mut().zip(grants) {
             slot.1 = match g.under {
                 Some((table, h)) => table.derive_into(h, g.rights, g.flags, p.caps()),
@@ -907,4 +907,13 @@ pub fn test_ipc_demo() -> bool {
         crate::test::line(format_args!("ipc_demo objects {:?} -> {:?}", base, after));
     }
     ok
+}
+
+/// A copy of the startup names, allocated fallibly (DOS-200): `Vec::clone`
+/// would stop the kernel on a failed allocation instead of failing the start.
+pub(crate) fn try_clone_names<'a>(names: &[(&'a str, u32)]) -> Result<Vec<(&'a str, u32)>, SpawnError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(names.len()).map_err(|_| SpawnError::NoMemory)?;
+    v.extend_from_slice(names);
+    Ok(v)
 }

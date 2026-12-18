@@ -376,12 +376,6 @@ impl Shell {
             return;
         }
         out!(self, "{DIM}{regions} {}{NORMAL}\n", self.t(Msg::MemRegions));
-        out!(
-            self,
-            "{DIM}{} {:#x}{NORMAL}\n",
-            self.t(Msg::MemHhdm),
-            sum(56)
-        );
     }
 
     fn mem_json(&mut self, records: Records<'_>) {
@@ -981,11 +975,11 @@ impl Shell {
         }
         if bits & SEC_KASLR_KNOWN != 0 {
             let kaslr = bits & SEC_KASLR != 0;
-            let at = self.t(Msg::SecKernelAt);
+            // The kernel never reports where it is loaded (DOS-198).
             self.status_line(
                 Msg::SecKaslr,
                 kaslr,
-                format_args!("{} ({at} {:#x})", if kaslr { on } else { off }, r.u64(40)),
+                format_args!("{}", if kaslr { on } else { off }),
             );
         }
         self.status_line(Msg::SecGuard, true, format_args!("{on}"));
@@ -1066,7 +1060,6 @@ impl Shell {
             if bits & SEC_KASLR_KNOWN != 0 {
                 j.begin_obj()
                     .field_bool("on", bits & SEC_KASLR != 0)
-                    .field_hex("kernel_base", r.u64(40))
                     .end_obj();
             } else {
                 j.null();

@@ -893,10 +893,26 @@ impl Table {
     /// kernel hands a process a child of a capability it keeps, so it can
     /// revoke what it gave (the screen, `display`).
     pub fn derive_into(&self, h: u32, new_rights: u32, new_flags: u32, dest: &Table) -> Result<u32, CapError> {
+        self.derive_into_checked(h, new_rights, new_flags, dest, false)
+    }
+
+    /// `derive_into` for a process handing one of its own capabilities to
+    /// another process (`process_spawn` grants): the source must itself be
+    /// `TRANSFERABLE`, checked on the same lookup that derives it (DOS-196).
+    /// A check done earlier on the handle is not enough: the handle can be
+    /// closed and its slot reused by another capability in between.
+    pub fn derive_transfer_into(&self, h: u32, new_rights: u32, new_flags: u32, dest: &Table) -> Result<u32, CapError> {
+        self.derive_into_checked(h, new_rights, new_flags, dest, true)
+    }
+
+    fn derive_into_checked(&self, h: u32, new_rights: u32, new_flags: u32, dest: &Table, transfer: bool) -> Result<u32, CapError> {
         if new_rights & !rights::ALL != 0 || new_flags & !flags::ALL != 0 {
             return Err(CapError::InvalidArgument);
         }
         let (e, info, object) = self.lookup(h, 0)?;
+        if transfer && info.flags & flags::TRANSFERABLE == 0 {
+            return Err(CapError::Denied);
+        }
         if new_rights & !info.rights != 0 {
             return Err(CapError::Denied);
         }

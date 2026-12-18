@@ -375,9 +375,11 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
     record.refunded.store(false, Ordering::Release);
 
     let init = |child: &Process| {
-        let mut names = names.clone();
+        let mut names = super::try_clone_names(&names)?;
         for (slot, g) in names.iter_mut().zip(&grants) {
-            slot.1 = p.caps().derive_into(g.handle, g.rights, g.flags, child.caps()).map_err(|_| SpawnError::NoMemory)?;
+            // Checked again here, on the lookup that derives it: the handle
+            // may name another capability since `read_grants` (DOS-196).
+            slot.1 = p.caps().derive_transfer_into(g.handle, g.rights, g.flags, child.caps()).map_err(|_| SpawnError::NoMemory)?;
         }
         let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
         let arg = process::map_startup(child, &block)?;
