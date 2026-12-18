@@ -408,8 +408,23 @@ fn spawn_full(
     // Closure och stack allokeras här, med avbrott påslagna, och fallibelt
     // (DOS-033): `thread_create` ska kunna svara NO_MEMORY i stället för att
     // kärnan stannar. Misslyckas något har inget annat ändrats.
-    // Dubbel Box: `dyn FnOnce` är en fet pekare, men vi har bara ett register.
     let f: Box<dyn FnOnce() + Send> = mm::try_box(f).map_err(|_| SpawnError::NoMemory)?;
+    spawn_boxed(name, idle_for, pinned, space, process, f)
+}
+
+/// The non-generic part of `spawn_full`: one copy for every closure type
+/// (the generic part only boxes the closure). Same allocations and error
+/// paths as before; kept apart only so the code is not duplicated per caller.
+#[inline(never)]
+fn spawn_boxed(
+    name: &'static str,
+    idle_for: Option<usize>,
+    pinned: Option<usize>,
+    space: Option<alloc::sync::Arc<mm::addrspace::AddressSpace>>,
+    process: Option<(alloc::sync::Arc<crate::process::Process>, (u64, u64, u64))>,
+    f: Box<dyn FnOnce() + Send>,
+) -> Result<u64, SpawnError> {
+    // Dubbel Box: `dyn FnOnce` är en fet pekare, men vi har bara ett register.
     let arg = Box::into_raw(mm::try_box(f).map_err(|_| SpawnError::NoMemory)?);
     let stack = match mm::stack::alloc(STACK_PAGES) {
         Ok(stack) => stack,
