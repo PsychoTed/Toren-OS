@@ -215,9 +215,7 @@ All of the Discord-style projects are servers with web or Electron clients. On T
 as web apps in the browser (needs stage 2 for heavy JavaScript and WebRTC for voice) or as
 Linux clients from the app library. AGPL is fine for a separate program.
 
-**Native candidate:** a Toren Matrix client on `matrix-rust-sdk` (Apache-2.0, Rust). It is the
-only option here where our own native app can talk to a large open network with end-to-end
-encryption, and the license allows it.
+Which one Toren ships beside Discord is in [Our own open alternative](#our-own-open-alternative-beside-discord-john-2026-12-18) below.
 
 ### Discord
 
