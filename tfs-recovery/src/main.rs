@@ -96,7 +96,7 @@ fn main() -> ExitCode {
             eprintln!("tfs-recovery: {e}\nTry tfs-recovery --help.");
             ExitCode::from(2)
         }
-        Err(Failure::WrongSecret(e)) => {
+        Err(Failure::NotUnlocked(e)) => {
             eprintln!("tfs-recovery: {e}");
             ExitCode::from(3)
         }
@@ -109,7 +109,7 @@ fn main() -> ExitCode {
 
 enum Failure {
     Usage(String),
-    WrongSecret(String),
+    NotUnlocked(String),
     Other(String),
 }
 
@@ -222,7 +222,7 @@ fn open(args: &Args) -> Result<Pool, Failure> {
         }
         match tfs_recovery::open(&args.disk, Unlock::Typed(secret.trim())) {
             Ok(p) => return Ok(p),
-            Err(e @ OpenError::WrongSecret { .. }) => {
+            Err(e @ OpenError::NotUnlocked { .. }) => {
                 last = e.to_string();
                 if !args.secret_stdin {
                     eprintln!("{last}");
@@ -231,7 +231,7 @@ fn open(args: &Args) -> Result<Pool, Failure> {
             Err(e) => return Err(Failure::Other(e.to_string())),
         }
     }
-    Err(Failure::WrongSecret(last))
+    Err(Failure::NotUnlocked(last))
 }
 
 fn read_secret(from_stdin: bool) -> io::Result<Zeroizing<String>> {

@@ -57,11 +57,11 @@ pub enum OpenError {
     Disk(String),
     /// The pool is encrypted and no secret was given.
     Locked,
-    /// No key slot opened with the secret. `words` explains why 24 typed words were not a
+    /// No key slot opened with the secret. `hint` explains why 24 typed words were not a
     /// valid recovery key, when that is what it looked like.
-    WrongSecret {
+    NotUnlocked {
         /// Why the words did not parse.
-        words: Option<String>,
+        hint: Option<String>,
     },
     /// Any other TFS error.
     Fs(FsError),
@@ -72,10 +72,10 @@ impl std::fmt::Display for OpenError {
         match self {
             Self::Disk(e) => f.write_str(e),
             Self::Locked => f.write_str("the pool is encrypted"),
-            Self::WrongSecret { words: None } => {
+            Self::NotUnlocked { hint: None } => {
                 f.write_str("no key slot opened: wrong recovery key or password")
             }
-            Self::WrongSecret { words: Some(w) } => write!(
+            Self::NotUnlocked { hint: Some(w) } => write!(
                 f,
                 "no key slot opened: as a recovery key the 24 words are invalid ({w}), \
                  and no password slot opened with them either"
@@ -115,7 +115,7 @@ fn words_text(e: words::WordsError) -> String {
     }
 }
 
-fn wrong_secret(e: &FsError) -> bool {
+fn key_rejected(e: &FsError) -> bool {
     matches!(e, FsError::Tree(TreeError::Keys(KeysError::WrongSecret)))
 }
 
@@ -146,10 +146,10 @@ pub fn open(path: &Path, unlock: Unlock<'_>) -> Result<Pool, OpenError> {
         Unlock::Typed(t) => t,
     };
     let mut dev = Some(dev);
-    let mut words_error = None;
+    let mut word_hint = None;
     match words::parse_recovery_words(typed) {
         Err(words::WordsError::WrongCount { .. }) => {}
-        Err(e) => words_error = Some(words_text(e)),
+        Err(e) => word_hint = Some(words_text(e)),
         Ok(key) => {
             let key = Zeroizing::new(key);
             let d = dev.take().expect("device");
@@ -170,7 +170,7 @@ pub fn open(path: &Path, unlock: Unlock<'_>) -> Result<Pool, OpenError> {
                         refused,
                     });
                 }
-                Err(e) if wrong_secret(&e) => {}
+                Err(e) if key_rejected(&e) => {}
                 Err(e) => return Err(OpenError::Fs(e)),
             }
         }
@@ -197,7 +197,7 @@ pub fn open(path: &Path, unlock: Unlock<'_>) -> Result<Pool, OpenError> {
             unlocked_with: Some("password"),
             refused,
         }),
-        Err(e) if wrong_secret(&e) => Err(OpenError::WrongSecret { words: words_error }),
+        Err(e) if key_rejected(&e) => Err(OpenError::NotUnlocked { hint: word_hint }),
         Err(FsError::Tree(TreeError::NotEncrypted)) => {
             // An unencrypted pool needs no secret.
             open(path, Unlock::None)

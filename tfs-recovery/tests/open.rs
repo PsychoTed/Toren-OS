@@ -51,13 +51,13 @@ fn wrong_secrets_are_refused() {
     let path = write_temp("wrong", &sealed_disk());
     assert!(matches!(
         open(&path, Unlock::Typed("not the password")),
-        Err(OpenError::WrongSecret { words: None })
+        Err(OpenError::NotUnlocked { hint: None })
     ));
     // 24 known words with a bad checksum: tried as a password, then explained.
     let mut w: Vec<String> = recovery_words().split(' ').map(String::from).collect();
     w.swap(0, 1);
     match open(&path, Unlock::Typed(&w.join(" "))) {
-        Err(OpenError::WrongSecret { words: Some(why) }) => {
+        Err(OpenError::NotUnlocked { hint: Some(why) }) => {
             assert!(why.contains("checksum"), "{why}")
         }
         Err(e) => panic!("{e}"),

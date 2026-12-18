@@ -65,6 +65,7 @@ pub fn sealed_pool(blocks: u64) -> Vec<u8> {
         &mut rng,
     )
     .unwrap();
+    let mut salt_rng = rng.clone();
     let mut fs = Fs::create_sealed(
         MemDevice::new(blocks),
         pool,
@@ -79,9 +80,10 @@ pub fn sealed_pool(blocks: u64) -> Vec<u8> {
         system: true,
         ..VolumeOptions::default()
     };
-    let vol = fs
-        .create_volume_with(b"home", [3; 16], [4; 32], opts)
-        .unwrap();
+    // The name-hash salt from the seeded generator, like a real pool's from its RNG.
+    let mut salt = [0u8; 32];
+    salt_rng.fill(&mut salt).unwrap();
+    let vol = fs.create_volume_with(b"home", [3; 16], salt, opts).unwrap();
     fs.commit().unwrap();
     for (path, data) in files() {
         let mut dir = ROOT_OBJ;
