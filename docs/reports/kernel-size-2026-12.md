@@ -68,7 +68,7 @@ up: LTO also shrinks the relocation table.
 | # | Change | Saving | Risk | Effort | Notes |
 |---|---|---:|---|---|---|
 | A1 | **RELR packed relocations** (`-z pack-relative-relocs`) | **36 KiB measured** (568 → 532) | low | small | `.rela.dyn` 35,376 → `.relr.dyn` 552 bytes. KASLR unchanged. Limine supports `DT_RELR` (ChangeLog 2024-06-04; present in the pinned `v11.x` branch, `common/lib/elf.c`). Add `.relr.dyn` to `linker-x86_64.ld` (lld put it in the rodata segment only by luck). Relocation at boot gets faster, not slower. Must boot-test BIOS + UEFI in CI. |
-| A2 | **Fat LTO** (`lto = "fat"`, keep 16 codegen units) | **44 KiB measured** (568 → 524) | low-medium | small | Cross-crate inlining and dead-code removal; usually equal or faster. Thin LTO: only 12 KiB. `codegen-units = 1` alone: 24 KiB; fat + cu=1: 32 KiB (worse than fat alone). Must compare `ipc_roundtrip_us` and `irq_latency_*` in `make test` before merging; release build time goes up (a few seconds here). |
+| A2 | **Fat LTO** (`lto = "fat"`, keep 16 codegen units) | **44 KiB measured** (568 → 524) | low-medium | small | Cross-crate inlining and dead-code removal; usually equal or faster. Thin LTO: only 12 KiB. `codegen-units = 1` alone: 24 KiB; fat + cu=1: 32 KiB (worse than fat alone). **Done 2026-12-18 (PR 430):** on main 540 → 492 KiB. `tools/lto-bench.sh 20` under KVM: i7-8750H IPC same-core −12.6 % cycles, IRQ avg −1 %; AMD E2-9000e IRQ avg −5.3 %, IPC within ±2 %. Release build time goes up (a few seconds here). |
 | A1+A2 | both | **68 KiB measured** (568 → **500**) | | | Under the soft limit with no source change. |
 
 ### B. Small source changes (same behaviour)
