@@ -11,8 +11,8 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use toren_gui::app::{
-    Align, App, Element, Key, KeyEvent, Modifiers, Named, Role, Task, Text, TextSize, button,
-    column, grid, label,
+    Align, App, Element, Key, KeyEvent, Modifiers, Named, Role, Task, Text, TextSize, WindowSpec,
+    button, column, grid, label,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +211,12 @@ impl App for Calculator {
 
     fn title(&self) -> Text {
         Text::id(ids::CALCULATOR_TITLE)
+    }
+
+    /// Portrait, like a desk calculator. Esc clears, so only F11 leaves
+    /// fullscreen.
+    fn window(&self) -> WindowSpec {
+        WindowSpec::new(320, 440).min(240, 320).uses_escape()
     }
 
     fn update(&mut self, message: Msg) -> Task {

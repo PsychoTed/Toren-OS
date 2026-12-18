@@ -8,7 +8,7 @@ use super::{
 use libtoren::Error;
 use toren_gui_proto::{
     ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, PointerEvent,
-    Rejection, Title, WindowState,
+    Rejection, SizeSpec, Title, WindowState,
     control::{Request, Session},
 };
 
@@ -19,6 +19,8 @@ pub struct Client {
     close: Close,
     resize: Resize,
     keys: Keys,
+    /// The app's size wish (ADR-0033 section 8), once it sent one.
+    size_spec: Option<SizeSpec>,
 }
 
 impl Client {
@@ -30,6 +32,7 @@ impl Client {
             close: Close::default(),
             resize: Resize::new(width, height),
             keys: Keys::new(),
+            size_spec: None,
         })
     }
     pub fn key(&mut self, code: u16, pressed: bool) {
@@ -244,6 +247,7 @@ pub struct Reply<T> {
     state_only: bool,
     read_key: bool,
     select_pointer: bool,
+    size_spec: Option<SizeSpec>,
     now: u64,
 }
 
@@ -337,6 +341,7 @@ impl<T> Compositor<T> {
             state_only: false,
             read_key: false,
             select_pointer: false,
+            size_spec: None,
             now,
         };
         reply.message = match client.session.route(request) {
@@ -386,6 +391,18 @@ impl<T> Compositor<T> {
                 reply.select_pointer = true;
                 client.session.response(CompositorEvent::PointerSelected)
             }
+            Request::RequestSize(spec) => {
+                reply.size_spec = Some(spec);
+                client.session.response(CompositorEvent::SizeRequested)
+            }
+            // Maximize and fullscreen land with per-window extents; until
+            // then only the normal state is granted.
+            Request::RequestState(WindowState::Normal) => {
+                client.session.response(CompositorEvent::StateRequested)
+            }
+            Request::RequestState(_) => client
+                .session
+                .response(CompositorEvent::Rejected(Rejection::NotAllowed)),
             Request::SetTitle(title) => {
                 reply.title = Some(super::title::sanitize(title));
                 client.session.response(CompositorEvent::TitleSet)
@@ -497,6 +514,9 @@ impl<T> Compositor<T> {
         }
         if reply.select_pointer {
             client.keys.pointer = true;
+        }
+        if let Some(spec) = reply.size_spec {
+            client.size_spec = Some(spec);
         }
         client.close.delivered(reply.message.event);
         if let Some((id, memory)) = reply.registration {
@@ -1375,6 +1395,41 @@ mod tests {
         assert_eq!(
             host.call(&mut client, ClientEvent::NextEvent, None),
             CompositorEvent::Rejected(Rejection::NoEvent)
+        );
+    }
+
+    #[test]
+    fn size_wish_is_recorded_after_delivery_and_state_requests_wait_for_extents() {
+        let mut host = Harness::new();
+        let mut client = Client::new(1, 0, 192, 80).unwrap();
+        host.call(&mut client, ClientEvent::Connect, None);
+        let wish = ClientEvent::RequestSize(SizeSpec::DEFAULT);
+        let _lost = host.prepare(&client, wish, None);
+        assert_eq!(client.size_spec, None);
+        assert_eq!(
+            host.call(&mut client, wish, None),
+            CompositorEvent::SizeRequested
+        );
+        assert_eq!(client.size_spec, Some(SizeSpec::DEFAULT));
+        for _ in 0..2 {
+            host.call(&mut client, ClientEvent::NextEvent, None);
+        }
+        assert!(client.session.ready());
+        assert_eq!(
+            host.call(
+                &mut client,
+                ClientEvent::RequestState(WindowState::Normal),
+                None
+            ),
+            CompositorEvent::StateRequested
+        );
+        assert_eq!(
+            host.call(
+                &mut client,
+                ClientEvent::RequestState(WindowState::Fullscreen),
+                None
+            ),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
         );
     }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use toren_gui_proto::{
-    ClientEvent, ClientMessage, CompositorEvent, Damage, Rejection,
+    ClientEvent, ClientMessage, CompositorEvent, Damage, Rejection, SizeSpec, WindowState,
     control::{Request, Session},
 };
 
@@ -85,5 +85,54 @@ fn startup_advances_only_when_each_reply_is_delivered() {
                 height: 80
             },
         }
+    );
+}
+
+#[test]
+fn a_size_request_before_the_first_configure_sets_its_size() {
+    let mut session = Session::new(4, 192, 80).unwrap();
+    let request = |event| {
+        Some(ClientMessage {
+            generation: 4,
+            event,
+        })
+    };
+    let size = request(ClientEvent::RequestSize(SizeSpec::DEFAULT));
+    let state = request(ClientEvent::RequestState(WindowState::Maximized));
+
+    // Not before Connect.
+    assert_eq!(
+        session.route(size),
+        Request::Reply(session.response(CompositorEvent::Rejected(Rejection::Session)))
+    );
+    session.delivered(session.response(CompositorEvent::Connected));
+    assert_eq!(session.route(size), Request::RequestSize(SizeSpec::DEFAULT));
+    // A state request needs a configured window.
+    assert_eq!(
+        session.route(state),
+        Request::Reply(session.response(CompositorEvent::Rejected(Rejection::Session)))
+    );
+    session.set_size(600, 400);
+    session.set_size(0, 400);
+    let Request::Reply(configure) = session.route(request(ClientEvent::NextEvent)) else {
+        panic!("expected configure");
+    };
+    assert_eq!(
+        configure.event,
+        CompositorEvent::Configure {
+            width: 600,
+            height: 400,
+            serial: 0,
+            state: WindowState::Normal,
+        }
+    );
+    session.delivered(configure);
+    session.set_size(1, 1);
+    session.delivered(session.response(CompositorEvent::DrawNext));
+    assert!(session.ready());
+    assert_eq!(session.route(size), Request::RequestSize(SizeSpec::DEFAULT));
+    assert_eq!(
+        session.route(state),
+        Request::RequestState(WindowState::Maximized)
     );
 }
