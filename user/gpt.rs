@@ -204,7 +204,19 @@ pub const NO_PROTECTIVE_MBR: u8 = 8;
 /// The backup header is valid but not in the disk's last sector (the disk grew).
 pub const BACKUP_MOVED: u8 = 16;
 
-/// One MBR partition entry (only for listings).
+/// Logical partitions listed from an MBR extended partition (its EBR chain). A chain with more
+/// ends the listing there.
+pub const MAX_LOGICAL: usize = 16;
+/// [`Table::mbr`] slots: the four primary entries, then the logical partitions. Partition
+/// number = slot + 1, so the first logical partition is number 5, as in Linux.
+pub const MBR_SLOTS: usize = 4 + MAX_LOGICAL;
+
+/// Whether an MBR type byte marks an extended partition (a container of logical ones).
+pub fn mbr_extended(kind: u8) -> bool {
+    matches!(kind, 0x05 | 0x0f | 0x85)
+}
+
+/// One MBR partition entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MbrEntry {
     pub kind: u8,
@@ -227,8 +239,9 @@ pub struct Table {
     pub toren: Option<(u32, u64, u64)>,
     /// Toren TFS entries in all.
     pub toren_count: u32,
-    /// The four MBR entries (`Kind::Mbr` only).
-    pub mbr: [MbrEntry; 4],
+    /// The four primary MBR entries, then the logical partitions of the first extended one
+    /// (`Kind::Mbr` only; `MBR_SLOTS`). Unused slots have `kind` 0.
+    pub mbr: [MbrEntry; MBR_SLOTS],
 }
 
 impl Table {
@@ -251,7 +264,7 @@ impl Table {
                 kind: 0,
                 first: 0,
                 sectors: 0,
-            }; 4],
+            }; MBR_SLOTS],
         }
     }
 
@@ -455,10 +468,19 @@ fn header(
 
 /// Read the disk's partition table: protective MBR, primary header and array, backup header
 /// and array. `Err` only when the disk failed to read.
+#[cfg(test)]
 pub fn read(dev: &mut impl Sectors) -> Result<Table, &'static str> {
-    let mut buf = [0u8; MAX_SECTOR];
+    read_with(dev, &mut [0u8; MAX_SECTOR])
+}
+
+/// [`read`] with the caller's sector buffer: the drivers' stack (16 KiB) has no room for one
+/// more.
+pub fn read_with(
+    dev: &mut impl Sectors,
+    buf: &mut [u8; MAX_SECTOR],
+) -> Result<Table, &'static str> {
     let sectors = dev.sectors();
-    let b = sector(dev, &mut buf)?;
+    let b = sector(dev, buf)?;
     if sectors < 3 {
         return Ok(Table::new(Kind::None));
     }
@@ -475,12 +497,12 @@ pub fn read(dev: &mut impl Sectors) -> Result<Table, &'static str> {
     }
     let protective = signature && mbr.iter().any(|m| m.kind == 0xEE);
     let last = sectors - 1;
-    let primary = header(dev, &mut buf, 1)?;
+    let primary = header(dev, buf, 1)?;
     let backup_at = match &primary {
         Some(p) if p.alternate > p.last_usable && p.alternate <= last => p.alternate,
         _ => last,
     };
-    let mut backup = header(dev, &mut buf, backup_at)?;
+    let mut backup = header(dev, buf, backup_at)?;
     if backup.is_some_and(|b| b.alternate != 1) {
         backup = None;
     }
@@ -504,7 +526,7 @@ pub fn read(dev: &mut impl Sectors) -> Result<Table, &'static str> {
             b
         }
         (None, None) => {
-            let b = sector(dev, &mut buf)?;
+            let b = sector(dev, buf)?;
             let mut gpt_signature = false;
             for lba in [1, last] {
                 dev.read(lba, b)?;
@@ -515,9 +537,12 @@ pub fn read(dev: &mut impl Sectors) -> Result<Table, &'static str> {
                     "no valid GPT header with a valid entry array",
                 ))
             } else if signature {
+                // Built in place: a second copy of the entries would cost the drivers' small
+                // stacks (16 KiB) another half KiB.
                 let mut table = Table::new(Kind::Mbr);
-                table.mbr = mbr;
-                table.used = mbr.iter().filter(|m| m.kind != 0).count() as u32;
+                table.mbr[..4].copy_from_slice(&mbr);
+                logical(dev, buf, &mut table.mbr)?;
+                table.used = table.mbr.iter().filter(|m| m.kind != 0).count() as u32;
                 table
             } else {
                 Table::new(Kind::None)
@@ -536,8 +561,69 @@ pub fn read(dev: &mut impl Sectors) -> Result<Table, &'static str> {
         used: used.used,
         toren: used.toren,
         toren_count: used.toren_count,
-        mbr: [MbrEntry::default(); 4],
+        mbr: [MbrEntry::default(); MBR_SLOTS],
     })
+}
+
+/// Follow the EBR chain of the first extended partition among the primary entries and add its
+/// logical partitions to `mbr[4..]`. Every EBR and every logical partition must lie inside the
+/// extended partition, and each next EBR must come after the current one, so a damaged or
+/// looping chain ends the listing (what was found before stays). `Err` only when the disk
+/// failed to read.
+fn logical(
+    dev: &mut impl Sectors,
+    buf: &mut [u8; MAX_SECTOR],
+    mbr: &mut [MbrEntry; MBR_SLOTS],
+) -> Result<(), &'static str> {
+    let Some(ext) = mbr[..4].iter().find(|m| mbr_extended(m.kind)).copied() else {
+        return Ok(());
+    };
+    let base = ext.first;
+    let Some(end) = base
+        .checked_add(ext.sectors)
+        .filter(|&end| base > 0 && end > base && end <= dev.sectors())
+    else {
+        return Ok(());
+    };
+    let mut at = base;
+    let mut slot = 4;
+    // Each EBR holds at most one logical partition; empty links are allowed but bounded.
+    for _ in 0..MAX_LOGICAL * 4 {
+        let b = sector(dev, buf)?;
+        dev.read(at, b)?;
+        if b[510] != 0x55 || b[511] != 0xAA {
+            break;
+        }
+        let (e, next) = (&b[446..462], &b[462..478]);
+        let (kind, start, sectors) = (e[4], u64::from(u32_at(e, 8)), u64::from(u32_at(e, 12)));
+        if kind != 0 && sectors != 0 {
+            // Relative to this EBR, after it.
+            let first = at.checked_add(start).filter(|_| start != 0);
+            let Some(first) = first.filter(|&f| f.checked_add(sectors).is_some_and(|e| e <= end))
+            else {
+                break;
+            };
+            if slot == MBR_SLOTS {
+                break;
+            }
+            mbr[slot] = MbrEntry {
+                kind,
+                first,
+                sectors,
+            };
+            slot += 1;
+        }
+        // The next EBR: relative to the extended partition's start.
+        let link = u64::from(u32_at(next, 8));
+        if !mbr_extended(next[4]) || link == 0 {
+            break;
+        }
+        match base.checked_add(link) {
+            Some(n) if n > at && n < end => at = n,
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 /// One used entry, as read again for a listing.
@@ -928,6 +1014,91 @@ mod tests {
             assert_eq!(&e.name[..6], &[b'T', 0, b'o', 0, b'r', 0]);
             assert_eq!(entry(&mut img, &t, 1).unwrap(), None);
         }
+    }
+
+    /// Write MBR entry `i` (0..4) of the sector at `lba`.
+    fn mbr_entry(img: &mut Image, lba: u64, i: usize, kind: u8, first: u32, sectors: u32) {
+        let b = img.at(lba);
+        b[510..].copy_from_slice(&[0x55, 0xAA]);
+        let e = &mut b[446 + 16 * i..462 + 16 * i];
+        e[4] = kind;
+        e[8..12].copy_from_slice(&first.to_le_bytes());
+        e[12..16].copy_from_slice(&sectors.to_le_bytes());
+    }
+
+    fn logicals(t: &Table) -> Vec<(u64, u64)> {
+        t.mbr[4..]
+            .iter()
+            .filter(|m| m.kind != 0)
+            .map(|m| (m.first, m.sectors))
+            .collect()
+    }
+
+    #[test]
+    fn mbr_logical_partitions_follow_the_ebr_chain() {
+        // Primary 1 at LBA 63 (as old DOS tools lay it out), extended 2 from 2048 to 4095.
+        let mut img = Image::new(512, 4096);
+        mbr_entry(&mut img, 0, 0, 0x0c, 63, 1985);
+        mbr_entry(&mut img, 0, 1, 0x0f, 2048, 2048);
+        // EBR 1 at 2048: logical at +63, next EBR at extended + 1024.
+        mbr_entry(&mut img, 2048, 0, 0x83, 63, 900);
+        mbr_entry(&mut img, 2048, 1, 0x05, 1024, 1024);
+        // EBR 2 at 3072: logical at +1, the last.
+        mbr_entry(&mut img, 3072, 0, 0x07, 1, 1023);
+        let t = read(&mut img).unwrap();
+        assert_eq!(t.kind, Kind::Mbr);
+        assert_eq!(t.used, 4);
+        assert_eq!(t.mbr[0].first, 63);
+        assert!(mbr_extended(t.mbr[1].kind));
+        assert_eq!(logicals(&t), [(2111, 900), (3073, 1023)]);
+        assert_eq!(t.mbr[5].kind, 0x07);
+
+        // A logical partition past the extended one's end ends the listing.
+        mbr_entry(&mut img, 3072, 0, 0x07, 1, 1024);
+        assert_eq!(logicals(&read(&mut img).unwrap()), [(2111, 900)]);
+        mbr_entry(&mut img, 3072, 0, 0x07, 1, 1023);
+
+        // A link back to itself or to an earlier EBR ends it too (no loop).
+        mbr_entry(&mut img, 3072, 1, 0x05, 1024, 10);
+        let reads = img.reads;
+        assert_eq!(logicals(&read(&mut img).unwrap()).len(), 2);
+        assert!(img.reads - reads < 10);
+        mbr_entry(&mut img, 3072, 1, 0x05, 0, 0);
+        img.at(3072)[462 + 4] = 0;
+
+        // A link outside the extended partition is never read.
+        mbr_entry(&mut img, 3072, 1, 0x05, 4000, 10);
+        assert_eq!(logicals(&read(&mut img).unwrap()).len(), 2);
+
+        // An extended partition past the disk's end lists no logical partitions.
+        mbr_entry(&mut img, 0, 1, 0x0f, 2048, 4096);
+        let t = read(&mut img).unwrap();
+        assert_eq!((t.kind, t.used), (Kind::Mbr, 2));
+        assert!(logicals(&t).is_empty());
+    }
+
+    #[test]
+    fn mbr_logical_partitions_are_bounded() {
+        // A chain of 40 EBRs, each with one logical partition of 10 sectors.
+        let mut img = Image::new(512, 8192);
+        mbr_entry(&mut img, 0, 0, 0x05, 100, 8000);
+        for i in 0..40u32 {
+            let at = 100 + u64::from(i) * 100;
+            mbr_entry(&mut img, at, 0, 0x83, 1, 10);
+            mbr_entry(&mut img, at, 1, 0x05, (i + 1) * 100, 100);
+        }
+        let t = read(&mut img).unwrap();
+        assert_eq!(logicals(&t).len(), MAX_LOGICAL);
+        assert_eq!(t.used as usize, 1 + MAX_LOGICAL);
+        assert_eq!(t.mbr[4].first, 101);
+        // Empty EBRs only: the loop is bounded as well.
+        for i in 0..40u32 {
+            img.at(100 + u64::from(i) * 100)[446 + 4] = 0;
+        }
+        let reads = img.reads;
+        let t = read(&mut img).unwrap();
+        assert!(logicals(&t).is_empty());
+        assert!(img.reads - reads <= MAX_LOGICAL * 4 + 4);
     }
 
     #[test]

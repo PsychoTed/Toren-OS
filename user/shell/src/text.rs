@@ -65,6 +65,8 @@ pub enum Msg {
     HelpMkdir,
     HelpRm,
     HelpLsblk,
+    HelpForeign,
+    ForeignUnavailable,
     HelpVer,
     HelpTime,
     HelpWhoami,
@@ -157,7 +159,6 @@ pub enum Msg {
     MemSlabClasses,
     NoMemmap,
     MemRegions,
-    MemHhdm,
     MemUsable,
     MemReserved,
     MemAcpiReclaim,
@@ -188,7 +189,6 @@ pub enum Msg {
     SecSmap,
     SecUmip,
     SecKaslr,
-    SecKernelAt,
     SecGuard,
     SecZero,
     SecRandom,
@@ -297,6 +297,14 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
         Msg::HelpLsblk => (
             "List the disk and its partitions",
             "Listar disken och dess partitioner",
+        ),
+        Msg::HelpForeign => (
+            "Read the disk's other partitions (FAT, exFAT, ext4, NTFS); copy files into TFS",
+            "Läser diskens andra partitioner (FAT, exFAT, ext4, NTFS); kopierar filer till TFS",
+        ),
+        Msg::ForeignUnavailable => (
+            "No disk with other partitions to read",
+            "Ingen disk med andra partitioner att läsa",
         ),
         Msg::HelpVer => ("Show system version", "Visar systemversion"),
         Msg::HelpTime => (
@@ -507,10 +515,6 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "regions in the memory map ('mem -v' shows all)",
             "regioner i minneskartan ('mem -v' visar alla)",
         ),
-        Msg::MemHhdm => (
-            "Physical memory is mapped at",
-            "Fysiskt minne är speglat från",
-        ),
         Msg::MemUsable => ("free", "ledigt"),
         Msg::MemReserved => ("reserved", "reserverat"),
         Msg::MemAcpiReclaim => ("ACPI (reclaimable)", "ACPI (återvinningsbart)"),
@@ -574,7 +578,6 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "KASLR (kernel at a random address)",
             "KASLR (kärnan på slumpad adress)",
         ),
-        Msg::SecKernelAt => ("kernel loaded at", "kärnan laddad på"),
         Msg::SecGuard => ("Guard pages (stacks, heap)", "Skyddssidor (stackar, heap)"),
         Msg::SecZero => (
             "Zeroing (pages on alloc, heap on free)",

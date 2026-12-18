@@ -209,7 +209,7 @@ fn start_image(
     }
     drop(startup_block(args, &names)?);
     let init = |p: &Process| {
-        let mut names = names.clone();
+        let mut names = try_clone_names(&names)?;
         for (slot, g) in names.iter_mut().zip(grants) {
             slot.1 = match g.under {
                 Some((table, h)) => table.derive_into(h, g.rights, g.flags, p.caps()),
@@ -282,14 +282,14 @@ pub fn start_pci_driver(target: Target, address: (u16, u8, u8, u8)) -> Result<Ar
 pub(crate) fn start_pci_module(
     module: &'static Module, address: (u16, u8, u8, u8), args: &str,
 ) -> Result<Arc<Process>, StartError> {
-    start_pci_service(module, address, args, None)
+    start_pci_service(module, address, args, &[])
 }
 
-/// `start_pci_module` plus, if given, one more capability: a storage driver
-/// gets the endpoint it serves its block service on.
+/// `start_pci_module` plus up to two more capabilities: a storage driver
+/// gets the endpoints it serves its block service on (`block`, `block-ro`).
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn start_pci_service(
-    module: &'static Module, address: (u16, u8, u8, u8), args: &str, extra: Option<Grant>,
+    module: &'static Module, address: (u16, u8, u8, u8), args: &str, extra: &[Grant],
 ) -> Result<Arc<Process>, StartError> {
     let (device, table, root) = crate::arch::pci::assign(address).map_err(StartError::Pci)?;
     let pci = Grant {
@@ -300,8 +300,10 @@ pub(crate) fn start_pci_service(
         flags: 0,
     };
     let result = match extra {
-        Some(extra) => start_module(module, args, &[pci, extra]),
-        None => start_module(module, args, &[pci]),
+        [] => start_module(module, args, &[pci]),
+        [a] => start_module(module, args, &[pci, a.clone()]),
+        [a, b] => start_module(module, args, &[pci, a.clone(), b.clone()]),
+        _ => Err(StartError::TooLong),
     };
     if result.is_err() {
         crate::arch::pci::cancel_assignment(&device, root);
@@ -913,4 +915,13 @@ pub fn test_ipc_demo() -> bool {
         crate::test::line(format_args!("ipc_demo objects {:?} -> {:?}", base, after));
     }
     ok
+}
+
+/// A copy of the startup names, allocated fallibly (DOS-200): `Vec::clone`
+/// would stop the kernel on a failed allocation instead of failing the start.
+pub(crate) fn try_clone_names<'a>(names: &[(&'a str, u32)]) -> Result<Vec<(&'a str, u32)>, SpawnError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(names.len()).map_err(|_| SpawnError::NoMemory)?;
+    v.extend_from_slice(names);
+    Ok(v)
 }

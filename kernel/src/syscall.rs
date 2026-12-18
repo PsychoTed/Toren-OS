@@ -225,7 +225,11 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
         Some(Ok(())) => return (OK, len),
         None => {}
     }
-    crate::print!("{text}");
+    // Through the console filter (DOS-197): colours and clear only, every
+    // other escape and control character dropped, as for `console_write`.
+    // Any process may call this without a capability, so raw text must not
+    // reach the serial line's terminal or forge cursor moves on the screen.
+    crate::terminal::write(text);
     (OK, len)
 }
 

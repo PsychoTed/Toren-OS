@@ -503,8 +503,14 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| probe(device, start.args(), start.capability("block")))
-        {
+            .and_then(|device| {
+                probe(
+                    device,
+                    start.args(),
+                    start.capability("block"),
+                    start.capability("block-ro"),
+                )
+            }) {
             Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(error) => {
@@ -529,7 +535,12 @@ mod target {
     }
 
     #[inline(never)]
-    fn probe(device: Handle, args: &str, block: Option<Handle>) -> Result<Mode, &'static str> {
+    fn probe(
+        device: Handle,
+        args: &str,
+        block: Option<Handle>,
+        foreign: Option<Handle>,
+    ) -> Result<Mode, &'static str> {
         let mode = match args {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
@@ -590,9 +601,13 @@ mod target {
             return Ok(mode);
         }
         let result = start(&mut disk, &mut bars, notify, config).and_then(|()| match block {
-            Some(endpoint) => {
-                crate::serve::serve(&mut disk, endpoint, "virtio-blk", mode == Mode::Install)
-            }
+            Some(endpoint) => crate::serve::serve(
+                &mut disk,
+                endpoint,
+                foreign.map(Endpoint),
+                "virtio-blk",
+                mode == Mode::Install,
+            ),
             None => selftest(&mut disk),
         });
         if result.is_err() {

@@ -6,8 +6,11 @@
 //! ADR-0030), `tfs` (the file service, transferable), `power` (power off and
 //! restart), `system-info` (read-only system information, ABI 0.28),
 //! `launcher` (boot program images and the starts that stay in the kernel,
-//! ABI 0.29) and `image-tfs-client` (the file client's ELF). Its arguments:
-//! `lang=<code> tfs-client=<bytes> version=<v> commit=<c> arch=<a> cpu=<model>`,
+//! ABI 0.29) and `image-tfs-client` (the file client's ELF); with a served
+//! disk also `block-ro` (its other partitions, read-only, transferable) and
+//! `image-fsread` (the foreign file system reader for `foreign`). Its
+//! arguments: `lang=<code> tfs-client=<bytes> fsread=<bytes> version=<v>
+//! commit=<c> arch=<a> cpu=<model>`,
 //! and `install` on an install boot (the greeting then names `install`).
 //!
 //! File commands start `tfs-client` from that image with the command line as
@@ -142,6 +145,14 @@ mod target {
             usage: Usage::None,
             help: Msg::HelpLsblk,
             run: |s, _| s.file("lsblk", "", None),
+        },
+        Command {
+            names: &["foreign"],
+            usage: Usage::Lit(
+                "[list] | ls <n> [path] | cat <n> <path> | copy <n> <path> <tfs path>",
+            ),
+            help: Msg::HelpForeign,
+            run: Shell::foreign,
         },
         Command {
             names: &["install"],
@@ -425,6 +436,9 @@ mod target {
         settings: Option<Handle>,
         info_buf: Option<info::Buffer>,
         tfs_client: Option<(Handle, u64)>,
+        /// The disk's read-only endpoint and the `fsread` image (`foreign`).
+        foreign: Option<Handle>,
+        fsread: Option<(Handle, u64)>,
         version: Text,
         commit: Text,
         arch: Text,
@@ -461,6 +475,11 @@ mod target {
                 .and_then(|n| n.parse().ok())
                 .filter(|&n| n > 0),
         );
+        let fsread = startup.capability("image-fsread").zip(
+            arg(args, "fsread")
+                .and_then(|n| n.parse().ok())
+                .filter(|&n| n > 0),
+        );
         let mut shell = Shell {
             out: Out {
                 console,
@@ -483,6 +502,8 @@ mod target {
             settings: startup.capability("settings"),
             info_buf: info::buffer(),
             tfs_client,
+            foreign: startup.capability("block-ro"),
+            fsread,
             version: Text::new(arg(args, "version").unwrap_or("?")),
             commit: Text::new(arg(args, "commit").unwrap_or("?")),
             arch: Text::new(arg(args, "arch").unwrap_or("?")),
@@ -877,6 +898,45 @@ mod target {
             match process_spawn(spawner, image, len, KILL_ON_CLOSE, &grants, command) {
                 Ok(child) => self.wait_child(child),
                 Err(e) => out!(self, "{RED}{}: {e:?}{NORMAL}\n", self.t(Msg::FsUnavailable)),
+            }
+        }
+
+        /// `foreign`: start `fsread` with the arguments (none: `list`), the disk's read-only
+        /// endpoint and, for `copy`, the file service. It prints its own output.
+        fn foreign(&mut self, args: &str) {
+            let (Some(spawner), Some(block), Some((image, len))) =
+                (self.spawner, self.foreign, self.fsread)
+            else {
+                out!(self, "{RED}{}{NORMAL}\n", self.t(Msg::ForeignUnavailable));
+                return;
+            };
+            let block = SpawnGrant {
+                name: "block-ro",
+                handle: block,
+                rights: rights::SEND | rights::GRANT,
+                flags: 0,
+            };
+            let command = if args.trim().is_empty() { "list" } else { args };
+            self.out.flush();
+            let spawned = match self.tfs {
+                Some(tfs) => {
+                    let tfs = SpawnGrant {
+                        name: "tfs",
+                        handle: tfs,
+                        rights: rights::SEND,
+                        flags: 0,
+                    };
+                    process_spawn(spawner, image, len, KILL_ON_CLOSE, &[block, tfs], command)
+                }
+                None => process_spawn(spawner, image, len, KILL_ON_CLOSE, &[block], command),
+            };
+            match spawned {
+                Ok(child) => self.wait_child(child),
+                Err(e) => out!(
+                    self,
+                    "{RED}{}: {e:?}{NORMAL}\n",
+                    self.t(Msg::ForeignUnavailable)
+                ),
             }
         }
 

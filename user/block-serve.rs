@@ -11,6 +11,11 @@
 //! (`DESCRIBE`), never served. A partition table is written only to a blank virtual test disk
 //! (`Disk::auto_format`); a real disk gets one only from the installer.
 //!
+//! Foreign partitions (docs/FOREIGN_FS.md): when the driver also has a `block-ro` endpoint,
+//! the same loop serves it, read-only, for `fsread`: any one partition other than the Toren
+//! one, opened by number and read in disk sectors (`block-protocol.rs`). Both endpoints wake
+//! one notification; a device error on either fails the whole disk closed.
+//!
 //! Install mode (the driver's `install` argument, which the kernel gives only when booted from
 //! the "Install Toren OS" entry, docs/INSTALLER.md): nothing is served until the client erases
 //! the partition table (`ERASE`); it then writes the mode A layout's two partitions (`OPEN` with
@@ -24,7 +29,9 @@ use crate::protocol::{
 };
 use crate::target::report;
 use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
-use libtoren::{Deadline, Endpoint, Error, Handle, Message, mem_map_object, mem_unmap};
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, Message, Notification, ReplyToken, mem_map_object, mem_unmap,
+};
 
 /// What a driver's disk offers the block service.
 pub trait Disk {
@@ -62,6 +69,17 @@ pub trait Disk {
 /// The window's address. Nothing else is mapped above it in this process,
 /// so a wrongly sized object maps there harmlessly and is unmapped again.
 const WINDOW_VA: u64 = 0x3600_0000;
+/// The foreign endpoint's window, likewise.
+const FOREIGN_VA: u64 = 0x3700_0000;
+
+/// The partition the foreign endpoint serves (after its `OPEN`).
+#[derive(Clone, Copy, Default)]
+struct Foreign {
+    /// First disk sector and size in sectors.
+    first: u64,
+    sectors: u64,
+    open: bool,
+}
 
 struct State {
     /// The disk's partition table.
@@ -80,13 +98,16 @@ struct State {
     /// Install mode: the layout the installer writes, set by a successful `ERASE`.
     install: bool,
     erased: Option<Layout>,
+    foreign: Foreign,
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines.
-/// `install`: install mode (see the module documentation).
+/// `install`: install mode (see the module documentation). `foreign`: the read-only endpoint
+/// for the disk's other partitions, if the kernel gave one (never in install mode).
 pub fn serve(
     disk: &mut impl Disk,
     endpoint: Endpoint,
+    foreign: Option<Endpoint>,
     name: &str,
     install: bool,
 ) -> Result<(), &'static str> {
@@ -105,9 +126,11 @@ pub fn serve(
         failed: false,
         install,
         erased: None,
+        foreign: Foreign::default(),
     };
+    let buffers = take_buffers().ok_or("serve buffers in use")?;
     // A device error while reading the table: fail closed, but keep answering (with ERR_IO).
-    if let Err(error) = probe(disk, &mut state, name) {
+    if let Err(error) = probe(disk, &mut state, &mut buffers[0], name) {
         state.failed = true;
         state.blocks = 0;
         disk.fail();
@@ -115,7 +138,8 @@ pub fn serve(
             "{name}: FAIL {error} while reading the partition table; refusing further requests\n"
         ));
     }
-    serve_loop(disk, &mut state, endpoint, name)
+    let foreign = foreign.filter(|_| !install);
+    serve_loop(disk, &mut state, buffers, endpoint, foreign, name)
 }
 
 /// The scratch marker at the start of a virtual test disk (tests/run.sh); the same as
@@ -167,8 +191,13 @@ impl<D: Disk> gpt::Sectors for Raw<'_, D> {
 /// Read the partition table, write one first if this is a blank virtual test disk, and choose
 /// the partition to serve. `Err`: the device failed.
 #[inline(never)]
-fn probe(disk: &mut impl Disk, state: &mut State, name: &str) -> Result<(), &'static str> {
-    let mut table = gpt::read(&mut Raw(disk))?;
+fn probe(
+    disk: &mut impl Disk,
+    state: &mut State,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(), &'static str> {
+    let mut table = gpt::read_with(&mut Raw(disk), scratch)?;
     if state.install {
         state.table = table;
         report(format_args!(
@@ -197,7 +226,7 @@ fn probe(disk: &mut impl Disk, state: &mut State, name: &str) -> Result<(), &'st
                 if disk.can_flush() {
                     disk.flush()?;
                 }
-                table = gpt::read(&mut Raw(disk))?;
+                table = gpt::read_with(&mut Raw(disk), scratch)?;
             }
             None => report(format_args!(
                 "{name}: the disk is too small for a Toren partition: not serving it\n"
@@ -295,6 +324,7 @@ impl core::fmt::Display for Problems {
 
 /// The first and last `PROBE_BYTES` of the disk are zero, or sector 0 starts with the scratch
 /// marker.
+#[inline(never)] // its sector buffer must not sit in `probe`'s frame (16 KiB stack)
 fn blank(disk: &mut impl Disk) -> Result<bool, &'static str> {
     let size = disk.sector_size();
     let total = disk
@@ -318,6 +348,7 @@ fn blank(disk: &mut impl Disk) -> Result<bool, &'static str> {
 }
 
 /// Write zeros over `len` bytes from byte `at` (both 4 KiB multiples; clipped to the disk).
+#[inline(never)] // its sector buffer must not sit in `probe`'s frame (16 KiB stack)
 fn zero(disk: &mut impl Disk, at: u64, len: u64) -> Result<(), &'static str> {
     let size = disk.sector_size();
     let buf = [0u8; gpt::MAX_SECTOR];
@@ -378,22 +409,23 @@ fn take_buffers() -> Option<&'static mut [[u8; MAX_MESSAGE]; 2]> {
     (!taken).then(|| unsafe { &mut *BUFFERS.0.get() })
 }
 
-/// The request loop. The request buffer doubles as the sector buffer of `DESCRIBE` once the
-/// request is decoded.
+/// The request loop. The request buffer doubles as the sector buffer of `DESCRIBE`, `ERASE`,
+/// `TABLE` and the foreign `OPEN` once the request is decoded.
 #[inline(never)]
 fn serve_loop(
     disk: &mut impl Disk,
     state: &mut State,
+    buffers: &mut [[u8; MAX_MESSAGE]; 2],
     endpoint: Endpoint,
+    foreign: Option<Endpoint>,
     name: &str,
 ) -> Result<(), &'static str> {
-    let [request, reply] = take_buffers().ok_or("serve buffers in use")?;
+    let [request, reply] = buffers;
+    let mut sources = Sources::new(endpoint, foreign, name);
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
-        let mut token = match endpoint.recv(&mut message, Deadline::Never) {
-            Ok(token) => token,
-            Err(Error::PeerDead) => return Ok(()),
-            Err(_) => return Err("receive failed"),
+        let Some((source, mut token)) = sources.next(&mut message)? else {
+            return Ok(());
         };
         let mut window = None;
         let mut extra = false;
@@ -416,23 +448,45 @@ fn serve_loop(
         };
         let capacity = token.capacity().max(HEADER_SIZE);
         let out = &mut reply[HEADER_SIZE..capacity];
-        let result = match decoded {
-            Some((OPEN, payload, len)) if !extra => {
-                open(disk, state, window.take(), &payload[..len], out)
-            }
-            Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
-                describe(disk, state, &payload[..len], request, out, name)
-            }
-            Some((ERASE, payload, len)) if window.is_none() => {
-                erase(disk, state, &payload[..len], name)
-            }
-            Some((TABLE, payload, len)) if window.is_none() => {
-                table(disk, state, &payload[..len], name)
-            }
-            Some((op, payload, len)) if window.is_none() => {
-                request_op(disk, state, op, &payload[..len], name)
-            }
-            _ => Err(ERR_MALFORMED),
+        let result = match (source, decoded) {
+            (Source::Foreign, decoded) => match decoded {
+                Some((OPEN, payload, len)) if !extra => foreign_open(
+                    disk,
+                    state,
+                    window.take(),
+                    &payload[..len],
+                    request,
+                    out,
+                    name,
+                ),
+                Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
+                    describe(disk, state, &payload[..len], request, out, name)
+                }
+                Some((READ, payload, len)) if window.is_none() => {
+                    foreign_read(disk, state, &payload[..len], name)
+                }
+                Some((WRITE | FLUSH | DISCARD, _, _)) => Err(ERR_READ_ONLY),
+                Some((ERASE | TABLE, _, _)) => Err(ERR_DENIED),
+                _ => Err(ERR_MALFORMED),
+            },
+            (Source::Main, decoded) => match decoded {
+                Some((OPEN, payload, len)) if !extra => {
+                    open(disk, state, window.take(), &payload[..len], out)
+                }
+                Some((protocol::DESCRIBE, payload, len)) if window.is_none() => {
+                    describe(disk, state, &payload[..len], request, out, name)
+                }
+                Some((ERASE, payload, len)) if window.is_none() => {
+                    erase(disk, state, &payload[..len], request, name)
+                }
+                Some((TABLE, payload, len)) if window.is_none() => {
+                    table(disk, state, &payload[..len], request, name)
+                }
+                Some((op, payload, len)) if window.is_none() => {
+                    request_op(disk, state, op, &payload[..len], name)
+                }
+                _ => Err(ERR_MALFORMED),
+            },
         };
         if let Some(handle) = window {
             let _ = handle.close();
@@ -509,24 +563,7 @@ fn open(
         let _ = window.close();
         return Err(ERR_MALFORMED);
     }
-    // SAFETY: WINDOW_VA.. is reserved for the window; it is only accessed
-    // through raw pointers.
-    let mapped = unsafe { mem_map_object(window, WINDOW_VA, true) };
-    match mapped {
-        Ok(pages) if pages == WINDOW_PAGES => {}
-        Ok(pages) => {
-            // SAFETY: exactly what was just mapped.
-            let _ = unsafe { mem_unmap(WINDOW_VA, pages * 4096) };
-            let _ = window.close();
-            return Err(ERR_MALFORMED);
-        }
-        Err(_) => {
-            let _ = window.close();
-            return Err(ERR_MALFORMED);
-        }
-    }
-    // The mapping keeps the memory; the handle is not needed any more.
-    let _ = window.close();
+    map_window(window, WINDOW_VA)?;
     state.open = true;
     let mut flags = 0;
     if state.read_only {
@@ -542,6 +579,270 @@ fn open(
     out[8..12].copy_from_slice(&(BLOCK as u32).to_le_bytes());
     out[12..16].copy_from_slice(&flags.to_le_bytes());
     Ok(16)
+}
+
+/// Map a client's window at `va` (reserved for it, nothing mapped there now): exactly
+/// `WINDOW_PAGES`, writable. Closes the handle either way; the mapping keeps the memory.
+fn map_window(window: Handle, va: u64) -> Result<(), u32> {
+    // SAFETY: `va..` is reserved for this window and only accessed through raw pointers.
+    let mapped = unsafe { mem_map_object(window, va, true) };
+    let _ = window.close();
+    match mapped {
+        Ok(pages) if pages == WINDOW_PAGES => Ok(()),
+        Ok(pages) => {
+            // SAFETY: exactly what was just mapped.
+            let _ = unsafe { mem_unmap(va, pages * 4096) };
+            Err(ERR_MALFORMED)
+        }
+        Err(_) => Err(ERR_MALFORMED),
+    }
+}
+
+/// Which endpoint a request came through.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Main,
+    Foreign,
+}
+
+/// The endpoints the loop receives from. Without a foreign endpoint it blocks in `recv` on the
+/// main one, as before. With one, both raise bits of one notification when a call is queued or
+/// their last sender leaves; the loop takes calls from them in turn and waits on the
+/// notification when both are empty.
+struct Sources<'a> {
+    main: Endpoint,
+    foreign: Option<(Endpoint, Notification)>,
+    /// Try the foreign endpoint first next time (fairness: neither client starves the other).
+    foreign_first: bool,
+    /// Keeps the notification alive while it is bound.
+    _notify: Option<libtoren::OwnedHandle>,
+    name: &'a str,
+}
+
+const MAIN_BIT: u64 = 1;
+const FOREIGN_BIT: u64 = 2;
+
+impl<'a> Sources<'a> {
+    fn new(main: Endpoint, foreign: Option<Endpoint>, name: &'a str) -> Self {
+        let mut sources = Sources {
+            main,
+            foreign: None,
+            foreign_first: false,
+            _notify: None,
+            name,
+        };
+        let Some(foreign) = foreign else {
+            return sources;
+        };
+        let bound = Notification::create().ok().and_then(|owned| {
+            let notify = Notification(owned.handle());
+            let ok = main.bind(Some((notify, MAIN_BIT))).is_ok()
+                && foreign.bind(Some((notify, FOREIGN_BIT))).is_ok();
+            ok.then_some((notify, owned))
+        });
+        match bound {
+            Some((notify, owned)) => {
+                sources.foreign = Some((foreign, notify));
+                sources._notify = Some(owned);
+            }
+            None => {
+                let _ = main.bind(None);
+                let _ = foreign.bind(None);
+                report(format_args!(
+                    "{name}: WARNING cannot wait on two endpoints: foreign partitions are not \
+                     served\n"
+                ));
+            }
+        }
+        sources
+    }
+
+    /// The next call. `None`: the main client is gone (the driver's work is done).
+    fn next(
+        &mut self,
+        message: &mut Message<'_>,
+    ) -> Result<Option<(Source, ReplyToken)>, &'static str> {
+        loop {
+            let Some((foreign, notify)) = self.foreign else {
+                return match self.main.recv(message, Deadline::Never) {
+                    Ok(token) => Ok(Some((Source::Main, token))),
+                    Err(Error::PeerDead) => Ok(None),
+                    Err(_) => Err("receive failed"),
+                };
+            };
+            self.foreign_first = !self.foreign_first;
+            let order = if self.foreign_first {
+                [(Source::Foreign, foreign), (Source::Main, self.main)]
+            } else {
+                [(Source::Main, self.main), (Source::Foreign, foreign)]
+            };
+            for (source, endpoint) in order {
+                match endpoint.recv(message, Deadline::Now) {
+                    Ok(token) => return Ok(Some((source, token))),
+                    Err(Error::WouldBlock | Error::TimedOut) => {}
+                    Err(Error::PeerDead) if source == Source::Main => return Ok(None),
+                    Err(Error::PeerDead) => {
+                        // Nobody can reach the foreign endpoint any more: serve the main
+                        // one alone, blocking in `recv` again.
+                        let _ = foreign.bind(None);
+                        let _ = self.main.bind(None);
+                        self.foreign = None;
+                        report(format_args!(
+                            "{}: the foreign partition endpoint has no sender any more\n",
+                            self.name
+                        ));
+                        break;
+                    }
+                    Err(_) => return Err("receive failed"),
+                }
+            }
+            if self.foreign.is_some() {
+                notify.wait(Deadline::Never).map_err(|_| "wait failed")?;
+            }
+        }
+    }
+}
+
+/// `OPEN` on the foreign endpoint: map the window and serve partition `u32 number` read-only,
+/// in disk sectors. Replaces an earlier `OPEN`.
+fn foreign_open(
+    disk: &mut impl Disk,
+    state: &mut State,
+    window: Option<Handle>,
+    payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
+    out: &mut [u8],
+    name: &str,
+) -> Result<usize, u32> {
+    let window = window.ok_or(ERR_MALFORMED)?;
+    let chosen = match (u32_at(payload, 0), payload.len()) {
+        (Some(number), 4) if out.len() >= 16 => {
+            foreign_partition(disk, state, number, scratch, name)
+        }
+        _ => Err(ERR_MALFORMED),
+    };
+    let (first, sectors) = match chosen {
+        Ok(range) => range,
+        Err(e) => {
+            let _ = window.close();
+            return Err(e);
+        }
+    };
+    if state.foreign.open {
+        state.foreign.open = false;
+        // SAFETY: the window mapped by the previous foreign `OPEN`.
+        let _ = unsafe { mem_unmap(FOREIGN_VA, WINDOW_BYTES) };
+    }
+    map_window(window, FOREIGN_VA)?;
+    state.foreign = Foreign {
+        first,
+        sectors,
+        open: true,
+    };
+    out[..8].copy_from_slice(&sectors.to_le_bytes());
+    out[8..12].copy_from_slice(&(disk.sector_size() as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&FLAG_READ_ONLY.to_le_bytes());
+    Ok(16)
+}
+
+/// The first sector and size of partition `number` as `DESCRIBE` numbers it, if the foreign
+/// endpoint may serve it: never the Toren partition (nor anything overlapping it), an extended
+/// MBR container, a partition of a damaged table, or anything past the disk's end.
+fn foreign_partition(
+    disk: &mut impl Disk,
+    state: &mut State,
+    number: u32,
+    scratch: &mut [u8; MAX_MESSAGE],
+    name: &str,
+) -> Result<(u64, u64), u32> {
+    if state.install {
+        return Err(ERR_DENIED);
+    }
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    let total = disk.sectors();
+    let table = state.table;
+    let (first, sectors) = match table.kind {
+        Kind::None if number == 0 => (0, total),
+        Kind::Mbr => {
+            let index = (number as usize).checked_sub(1).ok_or(ERR_NO_VOLUME)?;
+            let m = table.mbr.get(index).copied().ok_or(ERR_NO_VOLUME)?;
+            if m.kind == 0 || gpt::mbr_extended(m.kind) || m.kind == 0xee {
+                return Err(ERR_NO_VOLUME);
+            }
+            (m.first, m.sectors)
+        }
+        Kind::Gpt => {
+            let slot = number.checked_sub(1).ok_or(ERR_NO_VOLUME)?;
+            let mut found = None;
+            let listed = gpt::entries(&mut Raw(disk), &table, 0, scratch, |e| {
+                if e.slot == slot {
+                    found = Some(*e);
+                }
+                e.slot < slot
+            });
+            device(disk, state, listed, name)?;
+            let e = found.ok_or(ERR_NO_VOLUME)?;
+            let toren = table
+                .toren
+                .is_some_and(|(_, f, l)| e.first <= l && f <= e.last);
+            if e.kind == gpt::TOREN_TFS || toren {
+                return Err(ERR_DENIED);
+            }
+            let sectors = e.last.checked_sub(e.first).and_then(|n| n.checked_add(1));
+            (e.first, sectors.ok_or(ERR_NO_VOLUME)?)
+        }
+        Kind::Damaged(_) => return Err(ERR_DENIED),
+        Kind::None => return Err(ERR_NO_VOLUME),
+    };
+    match first.checked_add(sectors) {
+        Some(end) if sectors > 0 && end <= total && (first > 0 || table.kind == Kind::None) => {
+            Ok((first, sectors))
+        }
+        _ => Err(ERR_NO_VOLUME),
+    }
+}
+
+/// `READ` on the foreign endpoint: `u64 sector`, `u32 count` (sectors), `u32 window_offset`,
+/// relative to the opened partition.
+fn foreign_read(
+    disk: &mut impl Disk,
+    state: &mut State,
+    payload: &[u8],
+    name: &str,
+) -> Result<usize, u32> {
+    let f = state.foreign;
+    if !f.open {
+        return Err(ERR_BUSY);
+    }
+    let (Some(sector), Some(count), Some(offset), 16) = (
+        u64_at(payload, 0),
+        u32_at(payload, 8),
+        u32_at(payload, 12),
+        payload.len(),
+    ) else {
+        return Err(ERR_MALFORMED);
+    };
+    let size = disk.sector_size();
+    let (count, offset) = (u64::from(count), u64::from(offset));
+    let in_window = offset
+        .checked_add(count * size)
+        .is_some_and(|end| end <= WINDOW_BYTES);
+    let in_partition = sector
+        .checked_add(count)
+        .is_some_and(|end| end <= f.sectors);
+    if count == 0 || !offset.is_multiple_of(size) || !in_window || !in_partition {
+        return Err(ERR_RANGE);
+    }
+    if state.failed {
+        return Err(ERR_IO);
+    }
+    // `in_partition` and `foreign_partition` keep this inside the partition and the disk.
+    let at = f.first.checked_add(sector).ok_or(ERR_RANGE)?;
+    // SAFETY: `in_window` keeps the range inside the mapped foreign window.
+    let done = unsafe { disk.read_raw(at, count, (FOREIGN_VA + offset) as *mut u8) };
+    device(disk, state, done, name)
 }
 
 /// `READ`, `WRITE`, `FLUSH` and `DISCARD` after `OPEN`.
@@ -743,6 +1044,7 @@ fn erase(
     disk: &mut impl Disk,
     state: &mut State,
     payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
 ) -> Result<usize, u32> {
     let (Some(sectors), 8) = (u64_at(payload, 0), payload.len()) else {
@@ -769,7 +1071,7 @@ fn erase(
     ));
     let done = gpt::erase(&mut Raw(disk)).and_then(|()| flush(disk));
     device(disk, state, done, name)?;
-    let read = gpt::read(&mut Raw(disk));
+    let read = gpt::read_with(&mut Raw(disk), scratch);
     device(disk, state, read.map(|_| ()), name)?;
     state.table = read.unwrap_or(Table::none());
     state.erased = Some(layout);
@@ -784,6 +1086,7 @@ fn table(
     disk: &mut impl Disk,
     state: &mut State,
     payload: &[u8],
+    scratch: &mut [u8; MAX_MESSAGE],
     name: &str,
 ) -> Result<usize, u32> {
     if !payload.is_empty() {
@@ -816,7 +1119,7 @@ fn table(
     ));
     let done = gpt::write_table(&mut Raw(disk), random_guid(), &entries).and_then(|()| flush(disk));
     device(disk, state, done, name)?;
-    let read = gpt::read(&mut Raw(disk));
+    let read = gpt::read_with(&mut Raw(disk), scratch);
     device(disk, state, read.map(|_| ()), name)?;
     let table = read.unwrap_or(Table::none());
     state.table = table;

@@ -446,8 +446,14 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or(Failure::Error("missing PCI capability"))
-            .and_then(|device| probe(device, start.args(), start.capability("block")))
-        {
+            .and_then(|device| {
+                probe(
+                    device,
+                    start.args(),
+                    start.capability("block"),
+                    start.capability("block-ro"),
+                )
+            }) {
             Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(Failure::NoDisk) => NO_DISK_EXIT,
@@ -487,7 +493,12 @@ mod target {
     }
 
     #[inline(never)]
-    fn probe(device: Handle, args: &str, block: Option<Handle>) -> Result<Mode, Failure> {
+    fn probe(
+        device: Handle,
+        args: &str,
+        block: Option<Handle>,
+        foreign: Option<Handle>,
+    ) -> Result<Mode, Failure> {
         let mode = match args {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
@@ -573,9 +584,13 @@ mod target {
             return Ok(mode);
         }
         let result = match block {
-            Some(endpoint) => {
-                crate::serve::serve(&mut disk, endpoint, "ahci", mode == Mode::Install)
-            }
+            Some(endpoint) => crate::serve::serve(
+                &mut disk,
+                endpoint,
+                foreign.map(Endpoint),
+                "ahci",
+                mode == Mode::Install,
+            ),
             None => selftest(&mut disk),
         };
         let stopped = disk.stop();

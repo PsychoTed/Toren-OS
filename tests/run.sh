@@ -131,6 +131,8 @@ tfs-disk-ahci            uefi max     2 tfs_disk        release
 tfs-disk-ahci-blank      uefi max     2 tfs_disk        release
 tfs-disk-gpt             uefi max     2 tfs_disk        release
 tfs-disk-gpt-backup      bios max     2 tfs_disk        release
+foreign-fs               bios max     2 foreign_fs      release
+foreign-fs-mbr           bios max     2 foreign_fs_mbr  release
 tfs-unlock               uefi max     2 tfs_unlock      release
 tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery release
 install-virtio           uefi max     2 install_virtio  release
@@ -288,6 +290,26 @@ run_case_once() {
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off)
         devices=(-drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device ide-hd,bus=ide.4,drive=tfs-disk)
+    elif [[ "$name" = foreign-fs* ]]; then
+        # Foreign file systems in the disk's other partitions (docs/FOREIGN_FS.md), from the
+        # user/foreign-fs test images. `foreign-fs`: GPT with FAT32, ext4, NTFS, exFAT and an
+        # empty Toren partition; no byte outside the Toren partition may change.
+        # `foreign-fs-mbr`: MBR only, FAT16 at LBA 63 and two logical partitions (ext2,
+        # exFAT); no Toren partition, so not one byte may change.
+        # Both boot with BIOS from the CD: OVMF writes its variables (NvVars) into the first
+        # FAT file system it finds, which would change the FAT32 partition behind Toren's back.
+        local tfs_disk="$OUT/$name-disk.raw"
+        rm -f "$tfs_disk" "$tfs_disk.outside"
+        if [[ "$name" = foreign-fs-mbr ]]; then
+            python3 -I tests/gpt_disk.py foreign-mbr "$tfs_disk" user/foreign-fs/tests/images || return 1
+        else
+            python3 -I tests/gpt_disk.py foreign "$tfs_disk" user/foreign-fs/tests/images || return 1
+        fi
+        sha256sum "$tfs_disk" > "$OUT/$name-disk.sha256"
+        devices=(-device pcie-root-port,id=virtio-port
+            -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+            -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off
+            -boot order=d)
     elif [[ "$name" = tfs-disk-gpt* ]]; then
         # The partition layer on a disk shared with others (made by sgdisk): an
         # EFI system and a Windows partition full of data, and an empty Toren
@@ -623,6 +645,40 @@ sys.exit(0 if ok else 1)
             ! grep -aqE '^  00:1f\.2 8086:2922 SATA     driver not started' "$OUT/$name.log"; then
             verdict="FAIL (hwinfo report lines missing)"
         fi
+    fi
+    if [[ "$name" = foreign-fs* && "$verdict" = OK ]]; then
+        # Each copy's CRC-32 is the one of the file the images were made from (pattern.bin:
+        # be58128e, big.bin: 91f8b90d), read back from TFS.
+        local fs fails=0
+        local all="fat32 ext4 ntfs exfat" big=/big.bin
+        [[ "$name" = foreign-fs-mbr ]] && all="fat16 ext2 exfat"
+        for fs in $all; do
+            grep -aqF "copied /Docs/sub/deep/pattern.bin (9.7 KiB, CRC-32 be58128e, read back) to /$fs.bin" "$OUT/$name.log" || fails=1
+        done
+        grep -aqF "copied /big.bin (300.0 KiB, CRC-32 91f8b90d, read back) to $big" "$OUT/$name.log" || fails=1
+        if [[ "$name" = foreign-fs ]]; then
+            if ! grep -aqF 'virtio-blk: GPT with 5 partition(s); serving partition 5 (Toren TFS' "$OUT/$name.log" ||
+                ! grep -aqE '^  1 +40\.0 MiB  Microsoft basic data +FAT "TORENTEST"[[:space:]]*$' "$OUT/$name.log" ||
+                ! grep -aqE '^  2 +8\.0 MiB  Linux filesystem +ext2/3/4 "torentest"[[:space:]]*$' "$OUT/$name.log" ||
+                ! grep -aqE '^  3 +16\.0 MiB  Microsoft basic data +NTFS "TORENTEST"' "$OUT/$name.log" ||
+                ! grep -aqE '^  4 +8\.0 MiB  Microsoft basic data +exFAT "TORENTEST"' "$OUT/$name.log" ||
+                ! grep -aqE '^  5 +54\.9 MiB  Toren TFS +Toren \(not read here\)[[:space:]]*$' "$OUT/$name.log" ||
+                ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw" 5; then
+                fails=1
+            fi
+        else
+            if ! grep -aqF 'virtio-blk: MBR partition table without GPT (4 partition(s)): listed read-only, not served' "$OUT/$name.log" ||
+                ! grep -aqE '^  1 +16\.0 MiB  FAT12/16 +FAT "TORENTEST"' "$OUT/$name.log" ||
+                ! grep -aqE '^  2 +47\.0 MiB  extended +\(holds the logical partitions\)' "$OUT/$name.log" ||
+                ! grep -aqE '^  5 +4\.0 MiB  Linux +ext2/3/4 "torentest"' "$OUT/$name.log" ||
+                ! grep -aqE '^  6 +8\.0 MiB  NTFS/exFAT +exFAT "TORENTEST"' "$OUT/$name.log" ||
+                ! sha256sum --status -c "$OUT/$name-disk.sha256"; then
+                fails=1
+            fi
+        fi
+        # `foreign ls <first> /Docs/sub` typed into the user shell.
+        grep -aqE '^d +0 B  [0-9-]{10} [0-9:]{5}  deep/' "$OUT/$name.log" || fails=1
+        [[ $fails = 0 ]] || verdict="FAIL (foreign file systems: listing, copies, the shell command or an unchanged disk)"
     fi
     if [[ ( "$name" = install-virtio || "$name" = install-ahci ) && "$verdict" = OK ]]; then
         # Installed: the table and the ESP are checked from the host, then the

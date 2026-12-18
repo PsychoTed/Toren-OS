@@ -9,6 +9,18 @@
 //!
 //! Data never travels in messages: the client creates a shared memory object (the window),
 //! passes it in `OPEN`, and requests name block ranges and window offsets.
+//!
+//! The foreign endpoint (`block-ro`, docs/FOREIGN_FS.md): a second endpoint of the same driver,
+//! for reading the disk's other partitions (FAT, exFAT, ext4, NTFS) and never writing them. Its
+//! `OPEN` takes the window and a `u32` partition number as `DESCRIBE` lists it (GPT slot + 1;
+//! MBR 1-4 primary, 5 on logical; 0 = the whole disk, only when it has no partition table) and
+//! replies with the partition's size in disk sectors and `block_size` = the disk's sector size
+//! (512 or 4096), so partitions that do not start or end on 4 KiB are read whole. `READ` then
+//! counts in sectors, with a window offset that is a multiple of the sector size. Another
+//! `OPEN` replaces the partition and the window. The Toren partition, MBR extended containers
+//! and the partitions of a damaged table are refused (`ERR_DENIED`, `ERR_NO_VOLUME`); `WRITE`,
+//! `FLUSH`, `DISCARD`, `ERASE` and `TABLE` always fail (`ERR_READ_ONLY`, `ERR_DENIED`).
+//! `DESCRIBE` works as on the main endpoint.
 
 use libtoren::wire::{DecodeError, Packet, header};
 
