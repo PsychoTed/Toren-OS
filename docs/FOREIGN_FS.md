@@ -6,7 +6,8 @@ of another operating system on the same disk, or a USB stick. Status
 ext2/3/4 and NTFS; the disk driver serves the disk's other partitions
 read-only on a second endpoint, and the shell's `foreign` command lists them,
 reads directories and files and copies files into TFS (through `fsread`,
-below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "Partition
+below). FAT12/16/32 can be written (`foreign put/mkdir/rm`, "Writing FAT"
+below); exFAT writing is next. Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "Partition
 layer and foreign file systems".
 
 ## Rules
@@ -17,11 +18,12 @@ layer and foreign file systems".
   operating systems on a dual-boot machine, decided 2026-12-18), with the
   same testing as TFS (crash simulation, fuzzing) and its own write
   capability. NTFS and ext4 writing come after that, if at all.
-* **Read-only by construction, not by care.** `Disk` has no write method,
-  no crate is built with a write feature, and the reader's only way to the
-  disk is a block endpoint (`block-ro`) on which the driver refuses every
+* **Read-only by construction, not by care.** `Disk` has no write method
+  and `Volume` takes only a `Disk`, and the reader's only way to the disk is
+  a block endpoint (`block-ro`) on which the partition server refuses every
   write. A reader can be fooled by the bytes on the disk; it cannot change
-  them.
+  them. Writing is a separate type (`WritableVolume`) over a separate trait
+  (`DiskWrite`), reached only through `block-fat`.
 * **Never in the kernel, never in `tfs-server`.** The parsers read untrusted
   bytes, so they run in their own process (`fsread`) that holds no TFS keys
   and cannot open the Toren partition at all.
@@ -64,7 +66,7 @@ a reviewed change.
 |---|---|---|---|---|
 | ext2/3/4 | [`ext4-view`](https://crates.io/crates/ext4-view) 1.0.0 (2026-09) | MIT OR Apache-2.0 | none (`forbid(unsafe_code)`) | Read-only by design; replays the journal in memory. |
 | NTFS | [`ntfs`](https://crates.io/crates/ntfs) 0.4.0 (2023-06, Colin Finck) | MIT OR Apache-2.0 | none (`forbid(unsafe_code)`) | Read-only. No release since 2023. Does not decompress or decrypt (refused, above). Its `binrw` 0.11 triggers a future-incompatibility warning on current Rust. |
-| FAT12/16/32 | [`hadris-fat`](https://crates.io/crates/hadris-fat) 2.5.0 (2026-10) | MIT | 103 in the crate, about 15 in the read path: reads of a `repr(C)` union of 32-byte plain-data directory records, all bit patterns valid | Built with `read`, `lfn`, `alloc`, `sync` only. 3.0 is in release candidates. |
+| FAT12/16/32 | [`hadris-fat`](https://crates.io/crates/hadris-fat) 2.5.0 (2026-10) | MIT | 103 in the crate, about 15 in the read path: reads of a `repr(C)` union of 32-byte plain-data directory records, all bit patterns valid | Built with `read`, `write`, `lfn`, `alloc`, `sync` (`write` since 2026-12-18, used only by `WritableVolume`; about 15 more union reads in `write.rs`). 3.0 is in release candidates. |
 
 Rejected:
 
@@ -189,12 +191,67 @@ shell `foreign ...`  --spawn-->  fsread (one command, then exit)
   partition and window, and a new `OPEN` replaces them), paths with spaces,
   a desktop file browser.
 
+## Writing FAT
+
+```
+shell `foreign put|mkdir|rm ...`  --spawn-->  fsread (block-ro, tfs, block-fat)
+                                                | block-fat: OPEN(FAT/exFAT partition), READ, WRITE, FLUSH
+                                                v
+                                   part-server (refuses ESP, Toren, NTFS, ext4, the table)
+```
+
+* **Who may write.** The kernel gives `block-fat` to the user shell only
+  (never in the install boot), and the shell passes it to `fsread` only for
+  `put`, `mkdir` and `rm`; `list`, `ls`, `cat` and `copy` run without it.
+  The typed command, which names the partition and the path, is the
+  confirmation: like the shell's TFS `rm`, there is no second prompt. The
+  partition server opens on `block-fat` only partitions whose type and boot
+  sector say FAT or exFAT, never the EFI system partition (that one only
+  the installer writes). The desktop and other apps get no write access to
+  foreign disks; the disk manager will decide that with its own confirmation.
+* **Commands.** `foreign put <n> <tfs path> <path>` writes a TFS file as a
+  new file (never over an existing name, in any case), then reads it back
+  through a fresh read-only mount and compares the CRC-32; if it differs,
+  the file is deleted again. `foreign mkdir <n> <path>`, `foreign rm <n>
+  <path>` (a file or an empty directory).
+* **The dirty mark.** Before the first change the volume is marked "not
+  cleanly unmounted" in both places other systems look: `FAT[1]`'s clean bit
+  (Windows) and the boot sector's state byte (Linux), and the mark is on the
+  disk before anything else is written. It is cleared only after everything
+  is on the disk and only if no change failed half-way. A crash, a disk
+  error or a failed change leaves it, so Windows (chkdsk) or Linux
+  (fsck.fat) offers a check that reclaims what a half-done change left
+  behind (an interrupted `put` can leave lost clusters).
+* **Refused.** A volume that is already marked (another system may still
+  have it mounted: Windows Fast Startup or hibernation keep it mounted, and
+  writing under Windows' cached view corrupts it; run chkdsk or shut Windows
+  down fully first). Names FAT allows but Windows cannot use: reserved device
+  names (`CON`, `NUL`, `COM1`, ...) with any extension, a trailing dot or
+  space. Writing exFAT, NTFS, ext4 (`Unsupported`).
+* **Block cache.** `fsread` is a one-shot process, so writes are cached only
+  for one command: whole 4 KiB blocks (file data) go straight to the disk;
+  partial blocks (directory and FAT entries) are changed in the cache and
+  written back in disk order at the end, then the disk is flushed.
+* **Tests.** `user/foreign-fs/tests/write.rs`: FAT12, FAT16 and FAT32
+  images written, read back through a fresh read-only volume and checked
+  with dosfstools' `fsck.fat -n`; the dirty mark while writing, after a
+  dropped volume (a crash) and after a failed source; a disk that stops
+  taking writes at each of the first 40 writes (never a panic; the volume is
+  either untouched or left marked); small changes sharing block writes. QEMU
+  case `foreign-fs`: `put`, `mkdir`, `rm`, refusals and a `mkdir` through
+  the shell on the FAT32 partition, then `fsck.fat -n` and mtools (an
+  independent FAT implementation) read the partition back.
+* **Limits.** Timestamps are 1980-01-01 00:00: the kernel's wall clock gives
+  only the time of day, no date (`foreign_fs::set_clock` is ready for when it
+  does). No rename or overwrite yet. Not fuzzed yet: the write path runs
+  only after the reader has opened the volume, but a damaged FAT can still
+  lead the crate's allocator astray; the dirty mark then makes the next
+  Windows or Linux mount check it.
+
 ## Next steps
 
-1. Later: FAT and exFAT writing (above), through the partition server's
-   `block-fat` endpoint (in place since 2026-12-18, docs/STORAGE_DRIVERS.md
-   "Partition layer": FAT and exFAT partitions only, never the EFI system
-   partition); a
+1. exFAT writing, own code like the exFAT reader (hadris' exFAT is a
+   preview); fuzzing the FAT write path; rename; a
    USB mass-storage driver, without which USB sticks cannot be read at all;
    NVMe (0.6); a long-running reader for the desktop once several programs
    need foreign files at once.

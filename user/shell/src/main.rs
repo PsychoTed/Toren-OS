@@ -149,7 +149,7 @@ mod target {
         Command {
             names: &["foreign"],
             usage: Usage::Lit(
-                "[list] | ls <n> [path] | cat <n> <path> | copy <n> <path> <tfs path>",
+                "[list] | ls <n> [path] | cat <n> <path> | copy <n> <path> <tfs path> | FAT: put <n> <tfs path> <path> | mkdir <n> <path> | rm <n> <path>",
             ),
             help: Msg::HelpForeign,
             run: Shell::foreign,
@@ -438,6 +438,8 @@ mod target {
         tfs_client: Option<(Handle, u64)>,
         /// The disk's read-only endpoint and the `fsread` image (`foreign`).
         foreign: Option<Handle>,
+        /// The FAT/exFAT write endpoint: passed to `fsread` only for `foreign put/mkdir/rm`.
+        foreign_write: Option<Handle>,
         fsread: Option<(Handle, u64)>,
         version: Text,
         commit: Text,
@@ -503,6 +505,7 @@ mod target {
             info_buf: info::buffer(),
             tfs_client,
             foreign: startup.capability("block-ro"),
+            foreign_write: startup.capability("block-fat"),
             fsread,
             version: Text::new(arg(args, "version").unwrap_or("?")),
             commit: Text::new(arg(args, "commit").unwrap_or("?")),
@@ -917,18 +920,37 @@ mod target {
                 flags: 0,
             };
             let command = if args.trim().is_empty() { "list" } else { args };
+            // The write endpoint goes only with a command that writes: the command, typed with
+            // its partition and path, is the confirmation (fsread refuses volumes another
+            // system may still have mounted, and never writes over an existing name).
+            let writes = matches!(
+                command.split_whitespace().next(),
+                Some("put" | "mkdir" | "rm")
+            );
+            let fat = match (writes, self.foreign_write) {
+                (true, Some(fat)) => Some(SpawnGrant {
+                    name: "block-fat",
+                    handle: fat,
+                    rights: rights::SEND | rights::GRANT,
+                    flags: 0,
+                }),
+                _ => None,
+            };
+            let tfs = self.tfs.map(|tfs| SpawnGrant {
+                name: "tfs",
+                handle: tfs,
+                rights: rights::SEND,
+                flags: 0,
+            });
             self.out.flush();
-            let spawned = match self.tfs {
-                Some(tfs) => {
-                    let tfs = SpawnGrant {
-                        name: "tfs",
-                        handle: tfs,
-                        rights: rights::SEND,
-                        flags: 0,
-                    };
-                    process_spawn(spawner, image, len, KILL_ON_CLOSE, &[block, tfs], command)
-                }
-                None => process_spawn(spawner, image, len, KILL_ON_CLOSE, &[block], command),
+            let spawn = |grants: &[SpawnGrant]| {
+                process_spawn(spawner, image, len, KILL_ON_CLOSE, grants, command)
+            };
+            let spawned = match (tfs, fat) {
+                (Some(tfs), Some(fat)) => spawn(&[block, tfs, fat]),
+                (Some(tfs), None) => spawn(&[block, tfs]),
+                (None, Some(fat)) => spawn(&[block, fat]),
+                (None, None) => spawn(&[block]),
             };
             match spawned {
                 Ok(child) => self.wait_child(child),

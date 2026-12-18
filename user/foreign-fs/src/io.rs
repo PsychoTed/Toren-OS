@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::fmt;
 
-use crate::{Disk, Error};
+use crate::{Disk, DiskWrite, Error};
 
 /// The unit the crate reads the disk in: the block protocol's block size.
 pub const BLOCK: usize = 4096;
@@ -98,6 +98,8 @@ struct Slot {
     offset: u64,
     len: usize,
     used: u64,
+    /// Written but not yet on the disk (only over a [`DiskWrite`]).
+    dirty: bool,
     data: Box<[u8]>,
 }
 
@@ -126,6 +128,16 @@ impl<D: Disk> Cursor<D> {
         (cursor, shared)
     }
 
+    /// Back to the start, for the next mount (the crates read the boot sector from where the
+    /// cursor is).
+    pub(crate) fn rewind(&mut self) {
+        self.pos = 0;
+    }
+
+    pub(crate) fn into_disk(self) -> D {
+        self.disk
+    }
+
     pub(crate) fn disk_size(&self) -> u64 {
         self.size
     }
@@ -143,22 +155,27 @@ impl<D: Disk> Cursor<D> {
             Some(index) => index,
             None => {
                 let len = usize::try_from(self.size - offset).map_or(BLOCK, |left| left.min(BLOCK));
-                let index = if self.slots.len() < CACHE_SLOTS {
-                    self.slots.push(Slot {
-                        offset: u64::MAX,
-                        len: 0,
-                        used: 0,
-                        data: vec![0; BLOCK].into_boxed_slice(),
-                    });
-                    self.slots.len() - 1
-                } else {
-                    let mut oldest = 0;
-                    for (i, slot) in self.slots.iter().enumerate() {
-                        if slot.used < self.slots[oldest].used {
-                            oldest = i;
-                        }
+                // The least recently used clean slot; a dirty one is never dropped here (only
+                // `write_at` writes it back), so with every slot dirty the cache grows by one.
+                let oldest = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| !slot.dirty)
+                    .min_by_key(|(_, slot)| slot.used)
+                    .map(|(i, _)| i);
+                let index = match oldest {
+                    Some(i) if self.slots.len() >= CACHE_SLOTS => i,
+                    _ => {
+                        self.slots.push(Slot {
+                            offset: u64::MAX,
+                            len: 0,
+                            used: 0,
+                            dirty: false,
+                            data: vec![0; BLOCK].into_boxed_slice(),
+                        });
+                        self.slots.len() - 1
                     }
-                    oldest
                 };
                 let slot = &mut self.slots[index];
                 slot.offset = u64::MAX; // invalid until the read succeeds
@@ -212,6 +229,98 @@ impl<D: Disk> Cursor<D> {
     }
 }
 
+impl<D: DiskWrite> Cursor<D> {
+    /// Write all of `buf` at `offset`. Whole blocks go to the disk at once; a partial block
+    /// (a directory entry, a FAT entry) is changed in the cache and written back by
+    /// [`Cursor::sync`] or when the cache needs room, so many small changes to one block cost
+    /// one disk write. An error if it does not fit the disk.
+    pub(crate) fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+        let end = offset.checked_add(buf.len() as u64).ok_or(IoError)?;
+        if end > self.size {
+            return Err(IoError);
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let start = at - at % BLOCK as u64;
+            let skip = (at - start) as usize;
+            let len = usize::try_from(self.size - start).map_or(BLOCK, |left| left.min(BLOCK));
+            let n = (len - skip).min(buf.len() - done);
+            let piece = &buf[done..done + n];
+            if n == len {
+                // A whole block: a cached copy (dirty or not) is superseded.
+                self.slots.retain(|slot| slot.offset != start);
+                if self.disk.write_block(start, piece).is_err() {
+                    self.shared.io_failed.set(true);
+                    return Err(IoError);
+                }
+            } else {
+                if self.slots.iter().filter(|slot| slot.dirty).count() >= CACHE_SLOTS {
+                    self.write_back_oldest()?;
+                }
+                self.block(start)?;
+                let slot = self
+                    .slots
+                    .iter_mut()
+                    .find(|slot| slot.offset == start)
+                    .ok_or(IoError)?;
+                slot.data[skip..skip + n].copy_from_slice(piece);
+                slot.dirty = true;
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write_back_oldest(&mut self) -> Result<(), IoError> {
+        let oldest = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.dirty)
+            .min_by_key(|(_, slot)| slot.used)
+            .map(|(i, _)| i);
+        match oldest {
+            Some(i) => self.write_back(i),
+            None => Ok(()),
+        }
+    }
+
+    fn write_back(&mut self, index: usize) -> Result<(), IoError> {
+        let slot = &mut self.slots[index];
+        if self
+            .disk
+            .write_block(slot.offset, &slot.data[..slot.len])
+            .is_err()
+        {
+            self.shared.io_failed.set(true);
+            return Err(IoError);
+        }
+        slot.dirty = false;
+        Ok(())
+    }
+
+    /// Every changed block written, in disk order, then the disk's own cache flushed.
+    pub(crate) fn sync(&mut self) -> Result<(), IoError> {
+        let mut dirty: Vec<usize> = (0..self.slots.len())
+            .filter(|&i| self.slots[i].dirty)
+            .collect();
+        dirty.sort_by_key(|&i| self.slots[i].offset);
+        for i in dirty {
+            self.write_back(i)?;
+        }
+        self.disk
+            .flush()
+            .inspect_err(|_| self.shared.io_failed.set(true))
+    }
+
+    fn write_stream(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        self.write_at(self.pos, buf)?;
+        self.pos += buf.len() as u64;
+        Ok(buf.len())
+    }
+}
+
 // `hadris-fat` (FAT12/16/32).
 impl<D: Disk> hadris_fat::sync::Read for Cursor<D> {
     type Error = IoError;
@@ -237,6 +346,21 @@ impl<D: Disk> hadris_fat::sync::Seek for Cursor<D> {
         };
         self.seek_to(base, delta)
             .ok_or(hadris_fat::sync::Error::from_source(IoError))
+    }
+}
+
+// Only over a `DiskWrite`: the read-only `Volume`'s cursor cannot write.
+impl<D: DiskWrite> hadris_fat::sync::Write for Cursor<D> {
+    type Error = IoError;
+
+    fn write(&mut self, buf: &[u8]) -> Result<usize, hadris_fat::sync::Error<IoError>> {
+        self.write_stream(buf)
+            .map_err(hadris_fat::sync::Error::from_source)
+    }
+
+    // Writes go through at once; stable storage is `sync`'s job, at the end of a command.
+    fn flush(&mut self) -> Result<(), hadris_fat::sync::Error<IoError>> {
+        Ok(())
     }
 }
 

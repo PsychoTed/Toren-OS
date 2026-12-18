@@ -525,9 +525,10 @@ pub fn foreign_grant() -> Option<Grant<'static>> {
 }
 
 /// A grant on the partition server's FAT/exFAT write endpoint (`block-fat`, SEND and GRANT,
-/// transferable). `None` without a served disk, and in the install boot. Only the test cases
-/// use it so far ([`foreign_run`]); who else may write foreign FAT partitions is decided with
-/// the FAT write support.
+/// transferable). `None` without a served disk, and in the install boot. Holders: the user
+/// shell, which passes it to `fsread` only for `foreign put/mkdir/rm`, and the test cases
+/// ([`foreign_run`]). The partition server opens only FAT/exFAT partitions on it, never the
+/// EFI system partition.
 pub fn fat_grant() -> Option<Grant<'static>> {
     endpoint_grant(&FAT, FAT_CAP)
 }
