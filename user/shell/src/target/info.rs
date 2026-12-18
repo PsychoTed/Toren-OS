@@ -975,7 +975,11 @@ impl Shell {
         if bits & SEC_KASLR_KNOWN != 0 {
             let kaslr = bits & SEC_KASLR != 0;
             // The kernel never reports where it is loaded (DOS-198).
-            self.status_line(Msg::SecKaslr, kaslr, format_args!("{}", if kaslr { on } else { off }));
+            self.status_line(
+                Msg::SecKaslr,
+                kaslr,
+                format_args!("{}", if kaslr { on } else { off }),
+            );
         }
         self.status_line(Msg::SecGuard, true, format_args!("{on}"));
         self.status_line(Msg::SecZero, true, format_args!("{on}"));
