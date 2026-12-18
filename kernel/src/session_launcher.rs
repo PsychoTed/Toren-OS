@@ -472,6 +472,8 @@ pub(crate) fn test() -> bool {
                         && Some(cap.object) == settings
                         && cap.rights == rights::SEND)
                     || (cap.kind == Kind::Memory && cap.origin == app.id)
+                    // Its own wake-up for the shell's output.
+                    || (window && cap.kind == Kind::Notification && cap.origin == app.id)
             })
             && has(Kind::Endpoint, Some(gui_object))
             && if window { has(Kind::ConsoleHost, None) } else { has(Kind::Endpoint, Some(tfs)) };
