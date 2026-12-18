@@ -196,6 +196,31 @@ make_iso() {
         --protective-msdos-label "$dir" -o "$dir.iso" >/dev/null 2>&1
 }
 
+# tfs-recovery on an installed disk (see the install cases). Output in
+# $OUT/<case>-recovery.log.
+tfs_recovery_check() {
+    local name=$1 disk=$2 log="$OUT/$1-recovery.log" out="$OUT/$1-recovery"
+    local before words
+    before=$(sha256sum < "$disk")
+    rm -rf "$out" && mkdir -p "$out"
+    {
+        "$TFS_RECOVERY" --secret-stdin "$disk" info <<< "test" &&
+            "$TFS_RECOVERY" --secret-stdin "$disk" cp /a.txt "$out/a.txt" <<< "test" &&
+            grep -qx 'persisted across reboot' "$out/a.txt" || return 1
+        # The grid the installer printed: 24 numbered words in four columns.
+        words=$(awk '/Your recovery key/ { n = 0; delete w; on = 1; next }
+                     on && /Write these 24 words/ { on = 0; next }
+                     on { gsub(/\033\[[0-9;]*m/, ""); for (i = 1; i < NF; i++)
+                          if ($i ~ /^[0-9]+$/ && $i >= 1 && $i <= 24) w[$i] = $(i + 1) }
+                     END { for (i = 1; i <= 24; i++) printf "%s ", w[i] }' "$OUT/$name.log")
+        [[ $(wc -w <<< "$words") = 24 ]] || { echo "no recovery key in $name.log"; return 1; }
+        "$TFS_RECOVERY" --secret-stdin "$disk" ls / <<< "$words" | grep -qE ' a\.txt$' || return 1
+        "$TFS_RECOVERY" --secret-stdin "$disk" ls / <<< "wrong"
+        [[ $? = 3 ]] || return 1
+        [[ $(sha256sum < "$disk") = "$before" ]] || { echo "the disk changed"; return 1; }
+    } > "$log" 2>&1
+}
+
 run_case_once() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
@@ -733,6 +758,13 @@ sys.exit(0 if ok else 1)
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
             verdict="FAIL (installed disk: table, ESP, or booting from it alone)"
         fi
+        # The host reads the same pool with tfs-recovery: found in the GPT
+        # (next to Windows' partitions in install-ahci), unlocked with the
+        # password the case chose and with the recovery key the installer
+        # showed, /a.txt copied out, and the disk left byte for byte as it was.
+        if [[ "$verdict" = OK ]] && ! tfs_recovery_check "$name" "$disk"; then
+            verdict="FAIL (tfs-recovery could not read the installed disk from the host)"
+        fi
     fi
     if [[ "$name" = install-cancel && "$verdict" = OK ]]; then
         if ! grep -aqF 'is not the code that `install` shows: nothing was written' "$OUT/$name.log" ||
@@ -970,6 +1002,15 @@ selected=$(echo "$CASES" | awk -v f="$FILTER" -v g="$GROUP" '
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
+# The installed-disk cases also read the encrypted pool back from the host with
+# tfs-recovery (the 0.6 recovery tool): built once here, not per case.
+TFS_RECOVERY=
+if grep -qE '^install-(virtio|ahci) ' <<< "$selected"; then
+    cargo build --quiet --locked --release --manifest-path tfs-recovery/Cargo.toml ||
+        { echo "tfs-recovery failed to build." >&2; exit 2; }
+    TFS_RECOVERY=$PWD/tfs-recovery/target/release/tfs-recovery
+fi
+
 # One case. If QEMU itself crashed on the host (SIGABRT: code 134, SIGSEGV:
 # code 139), in the case's own boot or its first one, the guest was never
 # judged: run the case once more, and say so in its verdict. The first
@@ -1005,8 +1046,8 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case
-export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
+export -f run_case_once run_case tfs_recovery_check
+export TFS_RECOVERY OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
