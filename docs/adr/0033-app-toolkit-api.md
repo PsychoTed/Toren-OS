@@ -193,6 +193,23 @@ becomes "Inställningar"), and that writing a language file be easy.
 - Apps that bring their own translation system (games usually do) can keep it, and only read the
   user's language tag from the toolkit.
 
+**Rule (John, 2026-12-18): every user-visible text goes through Fluent from the first commit.**
+
+- No text a user can see is written in code: not in apps, not in the desktop, not in system dialogs.
+  A new text is added to the program's `en.ftl` (English is the source) and `sv.ftl` in the same PR.
+- The languages shipped are **English, Swedish, German and French**. German and French are
+  machine-translated by Claude or Codex in the same PR and marked as unreviewed until a fluent speaker
+  checks them: such a file starts with the line `# status: machine-translated`, and the marker is
+  removed per file (or a reviewed message moves above a `# reviewed above this line` comment) when a
+  person has checked it.
+- The toolkit makes the rule hard to break: a widget's text is a `Text`, built from a message ID
+  (`Text::id`) or, for content that is data and never translated (a file name, a number, what the
+  user typed), explicitly with `Text::data`. There is no conversion from a string literal.
+- **CI checks it** (`tools/check-i18n.py`, added with `toren-i18n`): every program with an `en.ftl`
+  has `sv.ftl`, `de.ftl` and `fr.ftl` with exactly the same message IDs and each file parses with the
+  subset reader; and a string literal passed to `Text::data` in `apps/` or to the compositor's text
+  drawing fails the check unless the line carries `// i18n: data` with a reason.
+
 ### 7. The first vertical slice: the calculator
 
 In small PRs, each with tests:
@@ -200,7 +217,8 @@ In small PRs, each with tests:
 1. **Pointer input for clients** (protocol 9, PR 431).
 2. **This ADR**, and `toren-keymap` extracted from the terminal, with the terminal using it.
 3. **`toren-i18n`**: the Fluent subset reader, the build step that turns `en.ftl` into IDs, plural
-   rules and number separators for English and Swedish, and the `locale.language` tag. The desktop's
+   rules and number separators for the shipped languages, the `locale.language` tag, and the CI
+   check `tools/check-i18n.py`. The desktop's
    own texts move to `.ftl` files and follow a language change live.
 4. **Toolkit core**: `App`, view tree and diff, `row`/`column`/`grid`, `label`, `button`, focus and
    Tab order, theme roles, the semantic tree, Cosmic Text for labels. Tested headless: golden images,
@@ -210,7 +228,7 @@ In small PRs, each with tests:
    (the compositor today gives every window the same size).
 6. **The calculator** in `apps/calculator`: digits, the four operations, percent, sign, clear, keyboard
    entry, decimal arithmetic without binary floating-point surprises (0.1 + 0.2 shows 0.3). It is
-   started from the Apps menu, ships `en.ftl` and `sv.ftl`, and a QEMU case clicks its buttons, reads
+   started from the Apps menu, ships `en.ftl`, `sv.ftl`, `de.ftl` and `fr.ftl`, and a QEMU case clicks its buttons, reads
    the result from the screen and from the semantic tree, switches the language to Swedish and checks
    that the title and the decimal separator change without a restart.
 
