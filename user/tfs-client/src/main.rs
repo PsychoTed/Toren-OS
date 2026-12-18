@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `tfs-client`: one file command against the TFS file service, then exit. The kernel shell
-//! starts it for `ls`, `cat`, `write`, `mkdir` and `rm` with the command as its arguments and
-//! a send capability `tfs`. Output goes to the console (`debug_write`); the exit code is 0 on
+//! `tfs-client`: one file command against the TFS file service, then exit. The shell
+//! starts it for its file commands (`ls`, `cat`, `write`, `mkdir`, `rm`, ...) with the command
+//! as its arguments and a send capability `tfs`. It has no window: the terminal window runs
+//! the shell itself (`user/terminal`). Output goes to the console (`debug_write`); the exit code is 0 on
 //! success and 1 on any error. Needs no heap.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
@@ -22,14 +23,6 @@ mod blockproto;
 #[path = "../../gpt.rs"]
 #[allow(dead_code)] // only the type names are used here
 mod gpt;
-
-#[cfg(any(target_os = "none", test))]
-mod editor;
-#[cfg(target_os = "none")]
-#[path = "../../gui-control-pixels.rs"]
-mod pixels;
-#[cfg(target_os = "none")]
-mod window;
 
 #[cfg(target_os = "none")]
 mod target {
@@ -145,17 +138,6 @@ mod target {
     }
 
     fn run(start: Startup<'_>) -> u32 {
-        if let Some(gui) = start.capability("gui") {
-            return match crate::window::run(start, gui) {
-                Ok(()) => 0,
-                Err(error) => {
-                    let _ = debug_write("gui-terminal: FAIL ");
-                    let _ = debug_write(error);
-                    let _ = debug_write("\n");
-                    1
-                }
-            };
-        }
         execute(
             start.capability("tfs").map(Endpoint),
             start.args(),
@@ -165,7 +147,7 @@ mod target {
         )
     }
 
-    pub(crate) fn execute(ep: Option<Endpoint>, args: &str, sink: &mut dyn FnMut(&str)) -> u32 {
+    fn execute(ep: Option<Endpoint>, args: &str, sink: &mut dyn FnMut(&str)) -> u32 {
         let mut out = Out {
             sink,
             buf: [0; 1024],

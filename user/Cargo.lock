@@ -970,10 +970,6 @@ name = "tfs-client"
 version = "0.1.0"
 dependencies = [
  "libtoren",
- "noto-sans-mono-bitmap",
- "toren-gui",
- "toren-gui-proto",
- "toren-settings",
 ]
 
 [[package]]

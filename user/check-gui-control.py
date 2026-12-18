@@ -1166,7 +1166,7 @@ def check_guest(args, idle, monitor, input_failure):
                         return False
                     if not sent and b"toren:/>" in transcript:
                         command = b"session --desktop gui-control-server"
-                        send(command if args.test_launcher or args.test_terminal_resize else command + b" tfs-client")
+                        send(command if args.test_launcher or args.test_terminal_resize else command + b" terminal")
                         sent = True
                     launch = args.test_launcher or args.test_terminal_resize
                     ready = b"gui-launcher: ready" if launch else b"gui-terminal: ready"
