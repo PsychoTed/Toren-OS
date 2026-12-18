@@ -221,6 +221,7 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[IDENTITY](docs/IDENTITY.md), [COMPATIBILITY](docs/COMPATIBILITY.md)|Ownership, Linux/Wine/emulators|
 |[GUI](docs/GUI.md)|Desktop environment (long-term concept; what is built is in the ADRs)|
 |[API](docs/API.md)|The app-facing Rust API and what exists of it|
+|[APPS](docs/APPS.md)|Planned apps in priority order, what each needs first, the Linux app library|
 |[STORAGE\_DRIVERS](docs/STORAGE_DRIVERS.md), [INSTALLER](docs/INSTALLER.md), [FOREIGN\_FS](docs/FOREIGN_FS.md)|Disk drivers, block IPC, partitions; the installer; reading FAT, exFAT, ext4 and NTFS|
 |[BARE\_METAL](docs/BARE_METAL.md)|Bring-up notes for real hardware|
 |[HARDWARE](docs/HARDWARE.md)|Hardware compatibility list and how to report a machine|
