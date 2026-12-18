@@ -39,13 +39,24 @@ mod rect;
 mod launcher;
 
 #[cfg(any(target_os = "none", test))]
+mod menu_tree;
+
+#[cfg(any(target_os = "none", test))]
+mod i18n;
+
+#[cfg(any(target_os = "none", test))]
 mod window_switch;
 
 #[cfg(any(target_os = "none", test))]
 mod power_view;
 
+#[cfg(any(target_os = "none", test))]
+mod pointer;
+
 #[cfg(target_os = "none")]
 mod launch_worker;
+#[cfg(target_os = "none")]
+mod window_store;
 
 #[cfg(any(target_os = "none", test))]
 mod buffers;
@@ -81,21 +92,22 @@ mod target {
     use super::input::{Keyboard, Update, drain_batch};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
-    use super::pixels::{
-        BYTES, DAMAGE, Pixels, ROW, TERMINAL_BYTES, TERMINAL_HEIGHT, TERMINAL_WIDTH,
-    };
+    use super::pixels::{BYTES, DAMAGE, Pixels, ROW, TERMINAL_HEIGHT, TERMINAL_WIDTH};
     use super::placement::{Action, HEIGHT, Placement, Point, TITLE, WIDTH};
+    use super::pointer::{At, Deliveries};
     use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use super::theme::palette;
+    use super::window_store::WindowStore;
     use core::cell::Cell;
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
     use toren_gui_proto::{
-        ClientEvent, ClientMessage, CompositorEvent, Damage, Output, Rejection, Title, WindowState,
+        ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
+        SizeSpec, Title, WindowState,
     };
     use toren_settings::Component::Dock as DockId;
     /// Colours of trusted surfaces (secure attention view and its power
@@ -190,18 +202,25 @@ mod target {
             } else {
                 connections.iter().rposition(Option::is_some).unwrap_or(0) + 1
             };
-            let extent = if launcher.is_some() {
-                Point(
-                    output.width.saturating_sub(96).clamp(WIDTH, 640) / 8 * 8,
-                    output.height.saturating_sub(96).clamp(HEIGHT, 400) / 16 * 16,
-                )
-            } else {
-                Point(WIDTH, HEIGHT)
-            };
-            let mut layout = Placement::with_extent(output.width, output.height, count, extent)
-                .ok_or(Error::InvalidArgument)?;
+            let mut layout =
+                Placement::with_extent(output.width, output.height, count, Point(WIDTH, HEIGHT))
+                    .ok_or(Error::InvalidArgument)?;
             if launcher.is_some() {
-                layout.enable_resize(Point(TERMINAL_WIDTH, TERMINAL_HEIGHT));
+                // A launched app without a size wish (the terminal) opens at
+                // the ADR-0033 default size, in whole terminal cells, and
+                // keeps the range its fixed client buffer allows.
+                let Point(width, height) = layout.fit(SizeSpec::DEFAULT).extent;
+                let cells = |length: u32, min: u32, max: u32, cell: u32| {
+                    min + (length.clamp(min, max) - min) / cell * cell
+                };
+                layout.resizable_default(
+                    Point(
+                        cells(width, WIDTH, TERMINAL_WIDTH, 8),
+                        cells(height, HEIGHT, TERMINAL_HEIGHT, 16),
+                    ),
+                    Point(WIDTH, HEIGHT),
+                    Point(TERMINAL_WIDTH, TERMINAL_HEIGHT),
+                );
             }
             let mut desktop = super::desktop::Desktop::new(
                 display,
@@ -209,7 +228,11 @@ mod target {
                 launcher.is_some(),
             )?;
             desktop.load_settings(start.capability("settings-desktop"));
-            Some(Managed {
+            // SAFETY: The sole entry invocation owns the desktop state. It
+            // lives off the four-page user stack, like the compositor.
+            let slot = &raw mut MANAGED;
+            let slot = unsafe { &mut *slot };
+            Some(slot.insert(Managed {
                 layout,
                 desktop,
                 titles: [None; 8],
@@ -217,21 +240,24 @@ mod target {
                 title_after: [0; 8],
                 menu: launcher.map(|_| Menu::new(power.is_some())),
                 focus_next_launch: false,
-            })
+                pointer: super::pointer::Route::default(),
+                state_requests: [None; 8],
+                indicator_until: None,
+                swallowed: 0,
+                uses_escape: [false; 8],
+            }))
         } else {
             None
         };
+        let managed_desktop = managed.is_some();
         let mut pixels = NativePixels {
             displays: display.as_slice(),
             snapshot,
             windows,
             visible: [WindowView::Normal; 8],
             managed,
-            terminal: launcher.map(|_| {
-                let storage = &raw mut TERMINAL_STORAGE;
-                // SAFETY: the single display loop exclusively owns these two buffers.
-                unsafe { &mut *storage }
-            }),
+            store: managed_desktop.then(WindowStore::default),
+            launcher: launcher.is_some(),
         };
         // Only the managed desktop follows the theme; the legacy test
         // compositors keep Toren Night.
@@ -359,10 +385,15 @@ mod target {
         // lifetime of the process. Keep it off the four-page user stack.
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
-        if service.1.terminal.is_some() {
+        if service.1.store.is_some()
+            && let Some(managed) = service.1.managed.as_ref()
+        {
+            // Placement keeps every window within its own limits and the
+            // buffer limit; a full-screen window is the largest of them.
+            let output = managed.desktop.output();
             service.0.set_resize_limit(Damage {
-                width: TERMINAL_WIDTH,
-                height: TERMINAL_HEIGHT,
+                width: output.width,
+                height: output.height,
                 ..DAMAGE
             });
         }
@@ -406,6 +437,11 @@ mod target {
                 } else {
                     pixels.apply_pending_titles()?
                 };
+                let indicator_deadline = if trusted.get() {
+                    None
+                } else {
+                    pixels.expire_indicator()?
+                };
                 let clock_deadline = if !trusted.get()
                     && let (Some(_), Some(managed)) =
                         (pixels.displays.first(), pixels.managed.as_mut())
@@ -429,6 +465,7 @@ mod target {
                             .filter_map(|c| c.client.deadline())
                             .chain(clock_deadline)
                             .chain(title_deadline)
+                            .chain(indicator_deadline)
                             .min()
                             .map_or(Deadline::Never, Deadline::At)
                     }
@@ -451,7 +488,7 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
-                    let old_components = pixels.managed.as_ref().map(Managed::component_rects);
+                    let old_components = pixels.managed.as_deref().map(Managed::component_rects);
                     let mut shown = pixels.visible;
                     let previous = pixels.managed.as_ref().map(|managed| {
                         (
@@ -465,7 +502,7 @@ mod target {
                         .managed
                         .as_ref()
                         .and_then(|m| m.menu.as_ref())
-                        .map(|m| (m.visible, m.confirm));
+                        .map(Menu::state);
                     let mut menu_action = None;
                     let mut pointer_changed = false;
                     let on_input = |event| {
@@ -499,12 +536,73 @@ mod target {
                                     if consumed {
                                         return Ok(());
                                     }
+                                    // F11 toggles full screen; Esc leaves it unless the
+                                    // app uses Esc (ADR-0033 section 8). Their releases
+                                    // stay with the compositor too.
+                                    if let Some(bit) = state_key_bit(key.scancode) {
+                                        if !key.pressed {
+                                            if managed.swallowed & bit != 0 {
+                                                managed.swallowed &= !bit;
+                                                return Ok(());
+                                            }
+                                        } else if let Some(slot) = managed.layout.focus() {
+                                            let full = managed.layout.state(slot)
+                                                == WindowState::Fullscreen;
+                                            let state = if bit == F11_BIT && !full {
+                                                Some(WindowState::Fullscreen)
+                                            } else if full
+                                                && (bit == F11_BIT
+                                                    || slots[slot]
+                                                        .as_ref()
+                                                        .is_some_and(|c| !c.client.uses_escape()))
+                                            {
+                                                Some(WindowState::Normal)
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(state) = state {
+                                                managed.swallowed |= bit;
+                                                request_state(
+                                                    managed,
+                                                    slots,
+                                                    compositor,
+                                                    &mut window_serial,
+                                                    slot,
+                                                    state,
+                                                )?;
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
                                 }
-                                if let Some(menu) =
-                                    pixels.managed.as_mut().and_then(|m| m.menu.as_mut())
+                                if let Some(managed) = pixels.managed.as_deref_mut()
+                                    && let Some(menu) = managed.menu.as_mut()
                                 {
                                     let (handled, app) = menu.key(key);
                                     menu_action = menu_action.or(app);
+                                    // Super+Up maximizes the focused window and
+                                    // Super+Down restores it.
+                                    if handled
+                                        && key.pressed
+                                        && !menu.visible
+                                        && menu.super_held()
+                                        && matches!(key.scancode, SUPER_UP | SUPER_DOWN)
+                                        && let Some(slot) = managed.layout.focus()
+                                    {
+                                        let state = if key.scancode == SUPER_UP {
+                                            WindowState::Maximized
+                                        } else {
+                                            WindowState::Normal
+                                        };
+                                        request_state(
+                                            managed,
+                                            slots,
+                                            compositor,
+                                            &mut window_serial,
+                                            slot,
+                                            state,
+                                        )?;
+                                    }
                                     if handled {
                                         return Ok(());
                                     }
@@ -515,7 +613,7 @@ mod target {
                                         .and_then(Option::as_ref)
                                         .is_some_and(|slot| !slot.client.closed())
                                         && key.scancode != 0x43
-                                        && (pixels.terminal.is_none() || key.scancode != 0x42))
+                                        && (!pixels.launcher || key.scancode != 0x42))
                                 {
                                     window_key(
                                         slots,
@@ -536,15 +634,49 @@ mod target {
                                         // A moving Apps button takes its press from the menu.
                                         menu.dismiss();
                                     }
+                                    managed.route_pointer(slots, |r, under, grabbed| {
+                                        r.motion(under, grabbed)
+                                    });
                                     pointer_changed = true;
+                                }
+                            }
+                            Update::PointerWheel { steps } => {
+                                if let Some(managed) = pixels.managed.as_mut() {
+                                    managed.route_pointer(slots, |r, under, grabbed| {
+                                        r.wheel(steps, under, grabbed)
+                                    });
+                                }
+                            }
+                            Update::PointerOtherButton { button, pressed } => {
+                                let button = if button == 1 {
+                                    PointerButton::Right
+                                } else {
+                                    PointerButton::Middle
+                                };
+                                if let Some(managed) = pixels.managed.as_mut() {
+                                    managed.route_pointer(slots, |r, under, grabbed| {
+                                        if pressed {
+                                            r.press(button, under, grabbed)
+                                        } else {
+                                            r.release(button, under, grabbed)
+                                        }
+                                    });
                                 }
                             }
                             Update::PointerButton { pressed } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     if pressed {
                                         managed.focus_next_launch = false;
+                                    } else {
+                                        // A window holding the grab hears the
+                                        // release before anything else acts on it.
+                                        managed.route_pointer(slots, |r, under, grabbed| {
+                                            r.release(PointerButton::Left, under, grabbed)
+                                        });
                                     }
-                                    if !pressed {
+                                    // A full-screen window covers the components.
+                                    let covered = managed.layout.fullscreen_top().is_some();
+                                    if !pressed && !covered {
                                         let (consumed, entry) =
                                             managed.desktop.release(managed.layout.cursor());
                                         if consumed {
@@ -592,8 +724,13 @@ mod target {
                                     // A press on any component but the Apps button.
                                     let clock = pressed
                                         && !menu_open
+                                        && !covered
                                         && managed.desktop.press(managed.layout.cursor());
-                                    if let Some(menu) = managed.menu.as_mut().filter(|_| !clock) {
+                                    if let Some(menu) = managed
+                                        .menu
+                                        .as_mut()
+                                        .filter(|menu| !clock && (menu.visible || !covered))
+                                    {
                                         let (handled, app) = menu.pointer(
                                             managed.layout.cursor(),
                                             managed.desktop.apps_rect(),
@@ -609,6 +746,7 @@ mod target {
                                         return Ok(());
                                     }
                                     let old_focus = managed.layout.focus();
+                                    managed.layout.set_now(clock_get()?);
                                     let action = managed.layout.button(pressed);
                                     let focus = managed.layout.focus();
                                     selected = focus.unwrap_or(usize::MAX);
@@ -618,6 +756,12 @@ mod target {
                                                 connection.client.clear_keys();
                                             }
                                         }
+                                        managed.pointer.reset();
+                                    }
+                                    if pressed && action == Action::None {
+                                        managed.route_pointer(slots, |r, under, grabbed| {
+                                            r.press(PointerButton::Left, under, grabbed)
+                                        });
                                     }
                                     if let Action::Close(slot) = action
                                         && let Some(connection) = &mut slots[slot]
@@ -629,8 +773,8 @@ mod target {
                                             .client
                                             .request_close(window_serial, clock_get()?);
                                     }
-                                    if let Action::Resize(frame) = action
-                                        && let Some(connection) = &mut slots[0]
+                                    if let Action::Resize(slot, frame) = action
+                                        && let Some(connection) = &mut slots[slot]
                                         && !connection.client.prompt()
                                     {
                                         window_serial = window_serial
@@ -647,8 +791,22 @@ mod target {
                                             },
                                             WindowState::Normal,
                                         ) {
-                                            managed.layout.pending_resize(frame);
+                                            managed.layout.pending_resize(
+                                                slot,
+                                                frame,
+                                                WindowState::Normal,
+                                            );
                                         }
+                                    }
+                                    if let Action::State(slot, state) = action {
+                                        request_state(
+                                            managed,
+                                            slots,
+                                            compositor,
+                                            &mut window_serial,
+                                            slot,
+                                            state,
+                                        )?;
                                     }
                                     pointer_changed = true;
                                 }
@@ -672,7 +830,7 @@ mod target {
                     {
                         pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
                         if let Some((old, new)) = old_components
-                            .zip(pixels.managed.as_ref().map(Managed::component_rects))
+                            .zip(pixels.managed.as_deref().map(Managed::component_rects))
                             && old != new
                         {
                             for rect in old.into_iter().chain(new) {
@@ -687,7 +845,7 @@ mod target {
                         pixels.sync_dock()?;
                         if let Some(managed) = pixels.managed.as_ref()
                             && let Some(menu) = managed.menu.as_ref()
-                            && Some((menu.visible, menu.confirm)) != menu_visible
+                            && Some(menu.state()) != menu_visible
                         {
                             pixels.repaint_managed(menu.menu_rect(
                                 managed.desktop.apps_rect(),
@@ -727,7 +885,7 @@ mod target {
                     }
                     if !trusted.get() && slots[0].is_none() {
                         let connection = result.and_then(|handle| {
-                            let extent = pixels.managed.as_ref()?.layout.extent();
+                            let extent = pixels.managed.as_ref()?.layout.extent(0);
                             let connection = Connection::with_extent(handle, 0, extent).ok()?;
                             connection.endpoint.bind(Some((notification, 1))).ok()?;
                             Some(connection)
@@ -753,6 +911,22 @@ mod target {
                     let output = display.output();
                     pixels.repaint_managed(Rect(0, 0, output.width, output.height))?;
                     let _ = debug_write("gui-theme: applied\n");
+                }
+                if !trusted.get()
+                    && let Some(managed) = pixels.managed.as_deref_mut()
+                {
+                    for slot in 0..slots.len().min(8) {
+                        if let Some(state) = managed.state_requests[slot].take() {
+                            request_state(
+                                managed,
+                                slots,
+                                compositor,
+                                &mut window_serial,
+                                slot,
+                                state,
+                            )?;
+                        }
+                    }
                 }
                 if !trusted.get() {
                     let now = clock_get()?;
@@ -1070,17 +1244,90 @@ mod target {
                         #[cfg(feature = "test-trace")]
                         let _ = debug_write("gui-control-server: input key\n");
                     }
-                    Update::PointerMove { .. } | Update::PointerButton { .. } if !trusted.get() => {
+                    Update::PointerMove { .. }
+                    | Update::PointerButton { .. }
+                    | Update::PointerOtherButton { .. }
+                    | Update::PointerWheel { .. }
+                        if !trusted.get() =>
+                    {
                         on_input(update)?
                     }
                     Update::Ignored
                     | Update::KeyChanged(_)
                     | Update::PointerMove { .. }
-                    | Update::PointerButton { .. } => {}
+                    | Update::PointerButton { .. }
+                    | Update::PointerOtherButton { .. }
+                    | Update::PointerWheel { .. } => {}
                 }
                 Ok(())
             },
         )
+    }
+
+    const F11_BIT: u8 = 1;
+    const ESC_BIT: u8 = 2;
+    const SUPER_UP: u16 = 0x148;
+    const SUPER_DOWN: u16 = 0x150;
+    /// How long the full-screen indicator shows after entering full screen.
+    const INDICATOR_NS: u64 = 3_000_000_000;
+
+    /// The full-screen indicator (ADR-0024): top centre, above everything.
+    fn indicator(screen_width: u32, uses_escape: bool) -> (Rect, &'static str) {
+        let label = super::i18n::text(if uses_escape {
+            "window-fullscreen-leave-f11"
+        } else {
+            "window-fullscreen-leave"
+        });
+        let width = (label.chars().count() as u32 * 8 + 16).min(screen_width);
+        (Rect((screen_width - width) / 2, 8, width, 24), label)
+    }
+
+    fn state_key_bit(scancode: u16) -> Option<u8> {
+        match scancode {
+            0x57 => Some(F11_BIT),
+            0x01 => Some(ESC_BIT),
+            _ => None,
+        }
+    }
+
+    /// Ask the app to take a window state (ADR-0033 section 8). The window
+    /// changes when the app's frame in the new size arrives.
+    fn request_state(
+        managed: &mut Managed,
+        slots: &mut [Option<Connection>],
+        compositor: &mut Compositor<OwnedHandle>,
+        serial: &mut u64,
+        slot: usize,
+        state: WindowState,
+    ) -> Result<(), Error> {
+        let Some(frame) = managed.layout.state_frame(slot, state) else {
+            return Ok(());
+        };
+        let Some(connection) = slots.get_mut(slot).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        if connection.client.prompt() {
+            return Ok(());
+        }
+        managed.uses_escape[slot] = connection.client.uses_escape();
+        *serial = serial.checked_add(1).ok_or(Error::InvalidArgument)?;
+        let Point(width, height) = frame.extent;
+        if compositor.configure(
+            &mut connection.client,
+            *serial,
+            Damage {
+                width,
+                height,
+                ..DAMAGE
+            },
+            state,
+        ) {
+            managed.layout.pending_resize(slot, frame, state);
+            if state == WindowState::Fullscreen {
+                managed.indicator_until = Some(clock_get()?.saturating_add(INDICATOR_NS));
+            }
+        }
+        Ok(())
     }
 
     fn window_key(
@@ -1183,8 +1430,8 @@ mod target {
     static mut WINDOWS: [[u8; BYTES]; 8] = [[0; BYTES]; 8];
 
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
-    static mut TERMINAL_STORAGE: [[u8; TERMINAL_BYTES]; 2] = [[0; TERMINAL_BYTES]; 2];
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
+    static mut MANAGED: Option<Managed> = None;
 
     const TITLE_INTERVAL_NS: u64 = 250_000_000;
 
@@ -1196,9 +1443,53 @@ mod target {
         title_after: [u64; 8],
         menu: Option<Menu>,
         focus_next_launch: bool,
+        pointer: super::pointer::Route,
+        /// Window states apps asked for, applied in the next pass.
+        state_requests: [Option<WindowState>; 8],
+        /// The full-screen indicator shows until then.
+        indicator_until: Option<u64>,
+        /// F11 and Esc presses the compositor used: their releases stay too.
+        swallowed: u8,
+        /// Per window: its app handles Esc, so only F11 leaves full screen.
+        uses_escape: [bool; 8],
     }
 
     impl Managed {
+        /// Route one pointer input to the window that should hear it
+        /// (protocol version 9, see pointer.rs).
+        fn route_pointer(
+            &mut self,
+            slots: &mut [Option<Connection>],
+            route: impl FnOnce(&mut super::pointer::Route, Option<At>, Option<At>) -> Deliveries,
+        ) {
+            let focus = self.layout.focus();
+            // Focus moved since the last event (keyboard switch, minimize,
+            // close): the old window's queue was cleared, which told it.
+            if self
+                .pointer
+                .grabbed()
+                .is_some_and(|slot| Some(slot) != focus)
+            {
+                self.pointer.reset();
+            }
+            let at = |slot: usize| self.layout.relative(slot).map(|(x, y)| At { slot, x, y });
+            let menu_open = self.menu.as_ref().is_some_and(|menu| menu.visible);
+            let under = self
+                .layout
+                .content_under()
+                .filter(|_| !menu_open)
+                .and_then(at);
+            let grabbed = self.pointer.grabbed().and_then(at);
+            for (target, event) in route(&mut self.pointer, under, grabbed)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(connection) = slots.get_mut(target.slot).and_then(Option::as_mut) {
+                    connection.client.pointer(target.x, target.y, event);
+                }
+            }
+        }
+
         /// Desktop component rects whose move needs a repaint, including
         /// the Apps menu, which follows its button.
         fn component_rects(&self) -> [Rect; 6] {
@@ -1212,6 +1503,69 @@ mod target {
                 });
             let [a, b, c, d, e] = self.desktop.rects();
             [a, b, c, d, e, menu]
+        }
+
+        /// The start menu tree (ADR-0031 section 2): groups on the left,
+        /// the selected group's entries on the right. The selection is an
+        /// accent bar and bright text; missing apps are dimmed.
+        fn paint_menu(display: &Display, menu: &Menu, rect: Rect) -> Result<(), Error> {
+            use super::i18n::text;
+            use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT};
+            let Rect(x, y, w, h) = rect;
+            let colours = palette();
+            display.fill_rect(x, y, w, h, colours.surface_raised)?;
+            // A 1 px divider between the panes.
+            display.fill_rect(x + GROUPS_WIDTH - 1, y, 1, h, colours.surface)?;
+            let rows = h / ROW_HEIGHT;
+            let row_y = |row: usize| y + row as u32 * ROW_HEIGHT;
+            let mark = |left: u32, row: usize| {
+                display.fill_rect(left + 3, row_y(row) + 4, 2, 16, colours.accent)
+            };
+            let (groups, selected) = menu.groups();
+            for (row, label) in groups.enumerate().take(rows as usize) {
+                let colour = if row == selected {
+                    mark(x, row)?;
+                    colours.text_bright
+                } else {
+                    colours.text
+                };
+                display.text_in(
+                    x + 8,
+                    row_y(row) + 4,
+                    GROUPS_WIDTH - 12,
+                    text(label),
+                    colour,
+                )?;
+            }
+            let left = x + GROUPS_WIDTH;
+            for (row, line) in menu.lines().enumerate().take(rows as usize) {
+                let (label, colour) = match line {
+                    Line::Heading(label) => (label, colours.accent),
+                    Line::Entry {
+                        label,
+                        selected,
+                        missing,
+                    } => {
+                        if selected {
+                            mark(left, row)?;
+                        }
+                        let colour = match (selected, missing) {
+                            (_, true) => colours.text_dim,
+                            (true, false) => colours.text_bright,
+                            (false, false) => colours.text,
+                        };
+                        (label, colour)
+                    }
+                };
+                display.text_in(
+                    left + 8,
+                    row_y(row) + 4,
+                    ENTRIES_WIDTH - 12,
+                    text(label),
+                    colour,
+                )?;
+            }
+            Ok(())
         }
 
         fn draw_cursor(
@@ -1244,8 +1598,12 @@ mod target {
         snapshot: &'static mut [u8; BYTES],
         windows: &'static mut [[u8; BYTES]; 8],
         visible: [WindowView; 8],
-        managed: Option<Managed>,
-        terminal: Option<&'static mut [[u8; TERMINAL_BYTES]; 2]>,
+        managed: Option<&'static mut Managed>,
+        /// Per-window pixels on the managed desktop, where every window
+        /// has its own size.
+        store: Option<WindowStore>,
+        /// The desktop launches apps from its menu.
+        launcher: bool,
     }
 
     impl NativePixels<'_> {
@@ -1259,24 +1617,30 @@ mod target {
             let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
-            let Point(width, height) = managed.layout.extent();
             let current: [Option<Point>; 8] =
                 core::array::from_fn(|slot| managed.layout.origin(slot));
+            let extents: [Point; 8] = core::array::from_fn(|slot| managed.layout.extent(slot));
+            let bars: [u32; 8] = core::array::from_fn(|slot| managed.layout.title_height(slot));
             let new_cursor = managed.layout.cursor();
             let new_focus = managed.layout.focus();
             let raised = (order != managed.layout.order())
                 .then_some(new_focus)
                 .flatten();
             for (slot, (old, new)) in origins.into_iter().zip(current).enumerate() {
+                let Point(width, height) = extents[slot];
+                let bar = bars[slot];
                 if old != new {
                     for Point(x, y) in [old, new].into_iter().flatten() {
-                        self.repaint_managed(Rect(x, y, width, TITLE + height))?;
+                        self.repaint_managed(Rect(x, y, width, bar + height))?;
                     }
                 } else if let Some(Point(x, y)) = new {
                     if raised == Some(slot) {
-                        self.repaint_managed(Rect(x, y, width, TITLE + height))?;
-                    } else if focus != new_focus && [focus, new_focus].contains(&Some(slot)) {
-                        self.repaint_managed(Rect(x, y, width, TITLE))?;
+                        self.repaint_managed(Rect(x, y, width, bar + height))?;
+                    } else if bar != 0
+                        && focus != new_focus
+                        && [focus, new_focus].contains(&Some(slot))
+                    {
+                        self.repaint_managed(Rect(x, y, width, bar))?;
                     }
                 }
             }
@@ -1299,71 +1663,109 @@ mod target {
             else {
                 return Ok(());
             };
-            let Point(width, height) = managed.layout.extent();
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
                 for slot in managed.layout.order() {
+                    let Point(width, height) = managed.layout.extent(slot);
                     let title = managed.titles[slot]
                         .as_ref()
                         .map_or("Window", Title::as_str);
+                    let bar = managed.layout.title_height(slot);
                     if let Some(Point(x, y)) = managed.layout.origin(slot) {
-                        if damage.intersect(Rect(x, y, width, TITLE)).is_some() {
+                        if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                             let title_bg = if managed.layout.focus() == Some(slot) {
                                 palette().surface_raised
                             } else {
                                 palette().surface
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
-                            display.desktop_text(x + 4, y + 4, width - 36, title)?;
-                            display.desktop_text(x + width - 28, y + 4, 12, "-")?;
+                            let buttons = if managed.layout.maximizable(slot) {
+                                // Maximize: a box, or two stacked boxes to restore.
+                                let left = x + width - 28;
+                                let outline = |x: u32, y: u32, w: u32, h: u32| {
+                                    let colour = palette().text;
+                                    display.fill_rect(x, y, w, 1, colour)?;
+                                    display.fill_rect(x, y + h - 1, w, 1, colour)?;
+                                    display.fill_rect(x, y, 1, h, colour)?;
+                                    display.fill_rect(x + w - 1, y, 1, h, colour)
+                                };
+                                if managed.layout.state(slot) == WindowState::Normal {
+                                    outline(left, y + 7, 9, 9)?;
+                                } else {
+                                    outline(left + 2, y + 5, 7, 7)?;
+                                    display.fill_rect(left, y + 9, 7, 7, title_bg)?;
+                                    outline(left, y + 9, 7, 7)?;
+                                }
+                                3
+                            } else {
+                                2
+                            };
+                            display.desktop_text(x + 4, y + 4, width - 4 - buttons * 16, title)?;
+                            display.desktop_text(x + width - buttons * 16 + 4, y + 4, 12, "-")?;
                             display.desktop_text(x + width - 12, y + 4, 12, "x")?;
                         }
-                        if damage
-                            .intersect(Rect(x, y + TITLE, width, height))
-                            .is_some()
-                        {
+                        let y = y + bar;
+                        if damage.intersect(Rect(x, y, width, height)).is_some() {
                             if self.visible[slot] == WindowView::Prompt {
                                 super::display::draw_close_prompt(self.snapshot);
-                                display.fill_rect(
-                                    x,
-                                    y + TITLE,
-                                    width,
-                                    height,
-                                    palette().background,
-                                )?;
-                                display.present_at(x, y + TITLE, WIDTH, self.snapshot)?;
+                                display.fill_rect(x, y, width, height, palette().background)?;
+                                display.present_at(x, y, WIDTH, self.snapshot)?;
                             } else {
-                                let frame = if let Some(terminal) = self.terminal.as_ref() {
-                                    &terminal[1][..(width * height * 4) as usize]
-                                } else {
-                                    self.windows[slot].as_slice()
+                                let length = (width * height * 4) as usize;
+                                let frame = match self.store.as_ref() {
+                                    Some(store) => store.frame(slot),
+                                    None => Some(self.windows[slot].as_slice()),
                                 };
-                                display.present_at(x, y + TITLE, width, frame)?;
+                                match frame.filter(|frame| frame.len() >= length) {
+                                    Some(frame) => {
+                                        display.present_at(x, y, width, &frame[..length])?
+                                    }
+                                    // No frame of this size yet.
+                                    None => display.fill_rect(
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                        palette().background,
+                                    )?,
+                                }
                             }
                         }
                     }
                 }
-                // Components float above the windows.
-                managed.desktop.paint_widgets(display)?;
-                managed.desktop.paint_dock(display, |slot| {
-                    managed.titles[slot]
-                        .as_ref()
-                        .map_or("Window", Title::as_str)
-                })?;
-                if damage.intersect(managed.desktop.clock_rect()).is_some() {
-                    managed.desktop.paint_clock(display, self.snapshot)?;
+                // Components float above the windows, unless a full-screen
+                // window covers them; then only its indicator shows.
+                let covered = managed.layout.fullscreen_top();
+                if covered.is_none() {
+                    managed.desktop.paint_widgets(display)?;
+                    managed.desktop.paint_dock(display, |slot| {
+                        managed.titles[slot]
+                            .as_ref()
+                            .map_or("Window", Title::as_str)
+                    })?;
+                    if damage.intersect(managed.desktop.clock_rect()).is_some() {
+                        managed.desktop.paint_clock(display, self.snapshot)?;
+                    }
+                } else if let Some(slot) = covered
+                    && managed.indicator_until.is_some()
+                {
+                    let uses_escape = managed.uses_escape[slot];
+                    let (rect, label) = indicator(display.output().width, uses_escape);
+                    let Rect(x, y, w, h) = rect;
+                    // A trusted surface (ADR-0024): fixed colours, never the theme.
+                    display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
+                    display.text_in(x + 8, y + 4, w - 16, label, TRUSTED.text)?;
                 }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
-                    display.fill_rect(x, y, w, h, palette().surface_raised)?;
-                    display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
-                    if menu.visible {
-                        let Rect(x, y, w, h) =
-                            menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
+                    if covered.is_none() {
                         display.fill_rect(x, y, w, h, palette().surface_raised)?;
-                        for (row, label) in menu.labels().iter().enumerate() {
-                            display.desktop_text(x + 4, y + 4 + row as u32 * 24, w - 8, label)?;
-                        }
+                        display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
+                    }
+                    if menu.visible {
+                        let rect =
+                            menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
+                        Managed::paint_menu(display, menu, rect)?;
                     }
                 }
                 Managed::draw_cursor(
@@ -1378,8 +1780,11 @@ mod target {
             let Some(managed) = self.managed.as_ref() else {
                 return Ok(());
             };
-            let origin = managed.layout.origin(slot);
-            let Point(width, _) = managed.layout.extent();
+            let origin = managed
+                .layout
+                .origin(slot)
+                .filter(|_| managed.layout.title_height(slot) != 0);
+            let Point(width, _) = managed.layout.extent(slot);
             if let Some(Point(x, y)) = origin {
                 self.repaint_managed(Rect(x, y, width, TITLE))?;
             }
@@ -1405,6 +1810,26 @@ mod target {
                 Some(rect) => self.repaint_managed(rect),
                 None => Ok(()),
             }
+        }
+
+        /// Hide the full-screen indicator once its time is up; until then,
+        /// return when that is.
+        fn expire_indicator(&mut self) -> Result<Option<u64>, Error> {
+            let Some(managed) = self.managed.as_deref_mut() else {
+                return Ok(None);
+            };
+            let Some(until) = managed.indicator_until else {
+                return Ok(None);
+            };
+            if clock_get()? < until {
+                return Ok(Some(until));
+            }
+            managed.indicator_until = None;
+            let (rect, _) = indicator(managed.desktop.output().width, true);
+            let (wide, _) = indicator(managed.desktop.output().width, false);
+            self.repaint_managed(rect)?;
+            self.repaint_managed(wide)?;
+            Ok(None)
         }
 
         fn apply_pending_titles(&mut self) -> Result<Option<u64>, Error> {
@@ -1452,7 +1877,8 @@ mod target {
             }
             if let Some(managed) = self.managed.as_mut() {
                 let origin = managed.layout.origin(slot);
-                let Point(width, height) = managed.layout.extent();
+                let Point(width, height) = managed.layout.extent(slot);
+                let bar = managed.layout.title_height(slot);
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
                     if slot == 0 {
@@ -1462,13 +1888,13 @@ mod target {
                     managed.pending_titles[slot] = None;
                     managed.title_after[slot] = 0;
                     self.windows[slot].fill(0);
-                    if let Some(terminal) = self.terminal.as_mut() {
-                        terminal[1].fill(0);
+                    if let Some(store) = self.store.as_mut() {
+                        store.close(slot)?;
                     }
                 }
                 self.visible[slot] = view;
                 if let Some(Point(x, y)) = origin {
-                    self.repaint_managed(Rect(x, y, width, TITLE + height))?;
+                    self.repaint_managed(Rect(x, y, width, bar + height))?;
                 }
                 if view == WindowView::Closed {
                     self.sync_dock()?;
@@ -1512,11 +1938,12 @@ mod target {
                 managed.pending_titles[slot] = None;
                 managed.titles[slot] = Some(title);
                 managed.title_after[slot] = now.saturating_add(TITLE_INTERVAL_NS);
-                let Point(width, height) = managed.layout.extent();
+                let Point(width, height) = managed.layout.extent(slot);
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
                 if new && let Some(Point(x, y)) = managed.layout.origin(slot) {
-                    self.repaint_managed(Rect(x, y + TITLE, width, height))?;
+                    let bar = managed.layout.title_height(slot);
+                    self.repaint_managed(Rect(x, y + bar, width, height))?;
                 }
                 return self.repaint_title(slot);
             }
@@ -1524,6 +1951,25 @@ mod target {
                 display.present_title(client as usize, Some(title.as_str()), self.snapshot)?;
             }
             Ok(())
+        }
+
+        fn size_wish(&mut self, client: u64, spec: SizeSpec) -> Option<(u32, u32)> {
+            // Every window on the managed desktop chooses its size; the
+            // unmanaged test display keeps fixed slots.
+            self.store.as_ref()?;
+            let layout = &mut self.managed.as_mut()?.layout;
+            let slot = client as usize;
+            layout.set_limits(slot, layout.fit(spec));
+            let Point(width, height) = layout.extent(slot);
+            Some((width, height))
+        }
+
+        fn state_wish(&mut self, client: u64, state: WindowState) {
+            if let Some(managed) = self.managed.as_deref_mut()
+                && let Some(request) = managed.state_requests.get_mut(client as usize)
+            {
+                *request = Some(state);
+            }
         }
 
         fn validate(&self, memory: &OwnedHandle, area: Damage) -> Result<bool, Error> {
@@ -1555,8 +2001,14 @@ mod target {
             };
             let valid = if self.displays.is_empty() {
                 pixels.copy_and_check(frame, &mut self.snapshot[..length])
-            } else if let Some(terminal) = self.terminal.as_mut() {
-                pixels.copy(&mut terminal[0][..length])
+            } else if let Some(store) = self.store.as_mut() {
+                match store.staging(length) {
+                    Ok(staging) => pixels.copy(staging),
+                    Err(_) => {
+                        pixels.close()?;
+                        return Ok(CopyResult::Unavailable);
+                    }
+                }
             } else {
                 pixels.copy(&mut self.snapshot[..length])
             };
@@ -1576,10 +2028,11 @@ mod target {
             if self.visible[slot] == WindowView::Prompt {
                 return Ok(None);
             }
-            if let Some(terminal) = self.terminal.as_mut() {
-                let [staged, visible] = terminal;
-                let length = byte_length(area);
-                visible[..length].copy_from_slice(&staged[..length]);
+            if let Some(store) = self.store.as_mut() {
+                if store.present(slot, byte_length(area)).is_err() {
+                    let _ = debug_write("gui-control-server: no memory for a window frame\n");
+                    return Ok(None);
+                }
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
@@ -1587,29 +2040,33 @@ mod target {
                 if focus {
                     managed.layout.focus_window(slot);
                 }
-                // Only the launcher terminal in slot 0 can have a pending resize.
-                let old = if slot == 0 {
-                    managed.layout.commit_resize(Point(area.width, area.height))
-                } else {
-                    None
-                };
+                let before = managed.layout.state(slot);
+                let old = managed
+                    .layout
+                    .commit_resize(slot, Point(area.width, area.height));
                 let Some(Point(x, y)) = managed.layout.origin(slot) else {
                     return Ok(None);
                 };
-                if let Some(old) = old {
+                let bar = managed.layout.title_height(slot);
+                if old.is_some() && managed.layout.state(slot) != before {
+                    // Maximize, full screen or back: the components and the
+                    // indicator change with the window.
+                    let output = managed.desktop.output();
+                    self.repaint_managed(Rect(0, 0, output.width, output.height))?;
+                } else if let Some(old) = old {
                     let Point(old_x, old_y) = old.origin;
                     let Point(old_width, old_height) = old.extent;
                     let left = x.min(old_x);
                     let top = y.min(old_y);
                     let right = (x + area.width).max(old_x + old_width);
-                    let bottom = (y + TITLE + area.height).max(old_y + TITLE + old_height);
+                    let bottom = (y + bar + area.height).max(old_y + bar + old_height);
                     // Commit the new origin and pixels in one damaged region.
                     self.repaint_managed(Rect(left, top, right - left, bottom - top))?;
                 } else {
                     if new || focus {
                         self.repaint_title(slot)?;
                     }
-                    self.repaint_managed(Rect(x, y + TITLE, area.width, area.height))?;
+                    self.repaint_managed(Rect(x, y + bar, area.width, area.height))?;
                 }
                 return Ok(Some(clock_get()?));
             }

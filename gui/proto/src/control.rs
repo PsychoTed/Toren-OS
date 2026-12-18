@@ -3,7 +3,7 @@
 
 use crate::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage,
-    Rejection, Title, WindowState,
+    Rejection, SizeSpec, Title, WindowState,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,7 +21,15 @@ pub enum Request {
     Poll,
     ReadKey,
     WaitEvent,
+    SelectPointer,
     SetTitle(Title),
+    /// Record the app's size wish. Allowed before the first `Configure`, so
+    /// the caller can set the initial size with [`Session::set_size`], and
+    /// later. The caller replies `SizeRequested`.
+    RequestSize(SizeSpec),
+    /// The caller decides, then replies `StateRequested` or
+    /// `Rejected(NotAllowed)`.
+    RequestState(WindowState),
     CloseAnswer {
         serial: u64,
         decision: CloseDecision,
@@ -76,6 +84,12 @@ impl Session {
                     state: WindowState::Normal,
                 },
                 (Startup::DrawNext, ClientEvent::NextEvent) => CompositorEvent::DrawNext,
+                (Startup::Configure | Startup::Ready, ClientEvent::RequestSize(spec)) => {
+                    return Request::RequestSize(spec);
+                }
+                (Startup::Ready, ClientEvent::RequestState(state)) => {
+                    return Request::RequestState(state);
+                }
                 (Startup::Ready, ClientEvent::SetTitle(title)) => {
                     return Request::SetTitle(title);
                 }
@@ -90,6 +104,7 @@ impl Session {
                 }
                 (Startup::Ready, ClientEvent::WaitEvent) => return Request::WaitEvent,
                 (Startup::Ready, ClientEvent::ReadKey) => return Request::ReadKey,
+                (Startup::Ready, ClientEvent::SelectPointer) => return Request::SelectPointer,
                 (Startup::Ready, ClientEvent::NextEvent) => {
                     return Request::Poll;
                 }
@@ -113,6 +128,30 @@ impl Session {
             },
         };
         Request::Reply(self.response(event))
+    }
+
+    /// Change the size of the first `Configure`, in physical pixels. Has no
+    /// effect once that `Configure` was delivered. Zero sides are ignored.
+    pub fn set_size(&mut self, width: u32, height: u32) {
+        if width != 0
+            && height != 0
+            && matches!(
+                self.startup,
+                Startup::WaitingForConnect | Startup::Configure
+            )
+        {
+            self.width = width;
+            self.height = height;
+        }
+    }
+
+    /// The first `Configure` is not delivered yet, so [`Session::set_size`]
+    /// still changes it.
+    pub fn initial_size_open(&self) -> bool {
+        matches!(
+            self.startup,
+            Startup::WaitingForConnect | Startup::Configure
+        )
     }
 
     pub fn ready(&self) -> bool {

@@ -97,7 +97,7 @@ pub fn run(start: Startup<'_>, gui: Handle, host: Handle) -> Result<(), &'static
     console_host_bind(host, Some((notify, OUTPUT)))
         .map_err(|_| "cannot bind the shell's output")?;
     // Follow the selected theme; a change wakes this loop.
-    crate::theme::start(start.capability("settings"), notify);
+    crate::theme::start(start.capability("settings-read"), notify);
     let mut shell = Shell {
         host,
         wake: notify,

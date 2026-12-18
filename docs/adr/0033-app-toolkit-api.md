@@ -1,0 +1,301 @@
+# ADR-0033: The app toolkit API for 0.7: declarative views, what is stable, and the first app
+
+- **Status:** Proposal
+- **Type:** Architecture
+- **Supplements:** [ADR-0019](0019-gui-in-user-mode.md), [ADR-0020](0020-surface-contract-lifecycle-and-recovery.md), [ADR-0024](0024-window-decorations.md), [ADR-0028](0028-settings-storage-and-themes.md), [ADR-0029](0029-app-facing-rust-api.md), [ADR-0011](0011-rhai-user-mode.md)
+- **Builds on:** [PROPOSAL-GUI-API.md](../PROPOSAL-GUI-API.md) (window, close and resize flows), [research/gui-components.md](../research/gui-components.md) (measured component candidates)
+- **Date:** 2026-12-18
+
+## Context
+
+Release 0.7 "Apps" promises a stable toolkit API and the first apps ([APPS.md](../APPS.md)): the three
+games, then calculator, notes with tabs, Settings and Usage. ADR-0029 puts the toolkit at layer L3
+(`toren-gui`) and sets the versioning rules; ADR-0019 requires the toolkit to be an ordinary library in
+the app's process, CPU rendering first, theme colours as roles, message IDs, and a semantic tree from
+the start. [PROPOSAL-GUI-API.md](../PROPOSAL-GUI-API.md) already specifies the window, close and
+resize flows against the control protocol.
+
+What exists on 2026-12-18:
+
+- `gui/` (`toren-gui` 0.1, about 1,160 lines) holds the surface lifecycle, the headless backend and a
+  two-button demo. It has no widgets, no layout and a four-key input enum.
+- The terminal draws its own window: it runs its own event loop (`user/terminal/src/window.rs`) and
+  translates scancodes with its own Swedish layout (`keys.rs`). Every new app would copy that.
+- The control protocol (version 8) gave clients only scancodes. Pointer input for clients is protocol
+  version 9 (PR 431).
+- Text is a 16 px monospace bitmap font with Latin-1 only.
+- The component spike measured tiny-skia (+255 KB), Taffy (+80 KB), AccessKit core (+6 KB) and Cosmic
+  Text with Swash (+2.67 MB per binary, +0.56 ms per text-heavy 800 × 600 frame).
+
+John decided on 2026-12-18: **a declarative view model**, **Cosmic Text from the start** ("users must
+be able to create"), **the calculator as the first app**, and **Rust first, Rhai later on top of the
+same API** (not both at once).
+
+## Decision
+
+### 1. Programming model: state, messages, view
+
+An app is a value with three parts, in the style of Elm and iced:
+
+```rust
+struct Calculator { entry: Entry }
+
+enum Msg { Digit(u8), Operator(Op), Equals, Clear }
+
+impl toren_gui::App for Calculator {
+    type Message = Msg;
+
+    fn title(&self) -> Text { Text::id(msg::TITLE) }
+
+    fn update(&mut self, message: Msg) -> Task<Msg> {
+        self.entry.apply(message);
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Msg> {
+        column![
+            label(self.entry.display()).role(Role::Status),
+            grid(4, KEYS.iter().map(|k| button(k.text()).on_press(k.message()))),
+        ]
+        .padding(Space::M)
+        .into()
+    }
+}
+
+fn main() -> toren_gui::Result {
+    toren_gui::run::<Calculator>(Window::new().min_size(240, 320))
+}
+```
+
+- `view` rebuilds a tree of `Element`s from the state; the toolkit compares it with the previous tree,
+  keeps focus, scroll position and text-edit state by **widget identity** (position in the tree, or an
+  explicit `.id(..)` where items move), lays out, paints only what changed, and rebuilds the semantic
+  tree.
+- Input becomes messages through widgets (`on_press`, `on_input`, `on_toggle`) or through a
+  `subscription` (key shortcuts, timers). `update` is the only place state changes.
+- `Task` is how an app asks for work outside `update`: a timer, a file read through a capability
+  (later), closing the window. Work never blocks the event loop; it ends as a message.
+- Why this model: it fits Rust ownership (no shared mutable widget objects, no callbacks holding
+  references into the app), it gives keyboard focus and the semantic tree for free because the toolkit
+  owns the tree, it makes golden-image tests deterministic (state in, pixels and tree out), and **Rhai
+  becomes a thin layer**: a script returns the same tree description and receives the same messages, so
+  there is one API surface, not two.
+
+### 2. What is in the 0.7 API
+
+| Area | 0.7 contents |
+|---|---|
+| App and window | `App`, `run`, `Window` settings (title, minimum and preferred size, resizable), close request with "keep open" for unsaved work (the close flow of PROPOSAL-GUI-API) |
+| Widgets | `label`, `button`, `text_input` (one line), `checkbox`, `list` with `scroll`, `tabs`, `image`, `canvas` |
+| Layout | `row`, `column`, `grid`, `stack`; padding, spacing, alignment, `fill`/`shrink`/fixed lengths; sizes in logical pixels with a scale factor |
+| Input | logical keys (`Key::Character`, `Key::Named(Enter, Escape, Backspace, arrows, ...)`) with modifiers and the text they produce under the user's keyboard layout; pointer motion, press, release, wheel and leave (protocol 9); focus moves with Tab/Shift+Tab and pointer press |
+| Theme | colour **roles** only (`Role::Background`, `Surface`, `Text`, `Accent`, `Danger`, ...) from the ADR-0028 theme record, plus spacing steps and text sizes. Apps never name colour values, except inside `canvas` |
+| Text | Cosmic Text with Swash: shaping, bidirectional text, fallback, selection and editing in `text_input`. Strings come from message IDs (ADR-0006) or are passed as plain text where the content is data (a file name, a number) |
+| Language | `Text::id(..)` with arguments, resolved from the app's `.ftl` files in the user's language (section 6); `locale()` for the current language tag; number formatting per language |
+| Accessibility | every widget has a role, a name and a state (pressed, checked, selected, disabled, value). The tree is built for every frame and can be read in tests. The roles are our own enum, modelled on AccessKit's schema so a later adapter is a mapping, not a redesign |
+| Canvas | an app-drawn area for games and charts: fill and stroke rectangles, paths and text with theme roles or explicit colours, images; pointer events in canvas coordinates. tiny-skia draws it |
+
+`tabs` is in 0.7 because the notes app needs it and because tab strips need the same keyboard and
+semantic-tree rules as everything else.
+
+### 3. What stays unstable
+
+Behind `unstable-<name>` Cargo features, outside the stability promise (ADR-0029 section 2):
+
+- custom widgets (the `Widget` trait itself), animations and transitions
+- multi-line text editing (`text_editor`) until the notes app has used it
+- the transport of the semantic tree to a screen reader (GUI-043; needs a capability design)
+- clipboard, drag and drop, the powerbox file dialog (ADR-0027), notifications
+- several windows per app, popups and menus, client-side decorations (ADR-0024)
+- the Rhai binding
+- GPU rendering (the API does not change when it arrives, ADR-0019)
+
+### 4. Versioning and what "frozen" means
+
+The answer to ROADMAP's open question "how much must be frozen before outside apps are written":
+
+- `toren-gui` follows SemVer as a `0.x` crate. **Within 0.7.x nothing in section 2 breaks.** 0.8 may
+  break it, with a migration note in [API.md](../API.md) and a changelog fragment.
+- Public enums (`Key`, `Role`, events, errors) are `#[non_exhaustive]`.
+- The crate states the minimum control-protocol version it needs and checks it at connect; protocol
+  version, ABI version and crate version stay separate numbers (ADR-0029).
+- **1.0 is not promised in 0.7.** The API is frozen at 1.0 only after at least three real apps,
+  one of them written by someone outside the project, have used it without escaping into unstable
+  features.
+
+### 5. Crates, linking and fonts
+
+- `gui/` stays the toolkit crate `toren-gui`. Its core is `no_std` + `alloc` with
+  `#![forbid(unsafe_code)]` (ADR-0019 section 6). Backends are features: `headless` (tests, golden
+  images), `linux` (developing on a host) and `toren` (the control protocol over IPC). The core never
+  depends on a backend.
+- Third-party crates sit **behind our own types**: Taffy computes layout but no Taffy type appears in
+  the API; the same for tiny-skia, Cosmic Text and AccessKit. Any of them can be replaced in a minor
+  release.
+- The keyboard layout table moves out of the terminal into a small shared crate (`toren-keymap`) used by
+  the toolkit and the terminal. The layout comes from settings (ADR-0028 `boot.conf` keymap).
+- Apps are **statically linked**. Rust has no stable ABI and Toren has no dynamic linker; shared
+  libraries are revisited when there are enough apps to measure what they would save. Cosmic Text and
+  Swash therefore cost about 2.7 MB in every app binary (measured on Linux; to be measured on Toren).
+- **Font files are shared, not copied:** the font service (or, until it exists, the session) hands
+  each app a read-only memory object with the system fonts; Cosmic Text reads them in place. Until that
+  grant exists, the toolkit embeds one OFL-licensed sans font.
+- Apps live in their own workspace `apps/`, separate from system services in `user/`.
+
+### 6. Language: translation files every app and the desktop use
+
+John asked on 2026-12-18 that apps and the desktop follow the language the user picked ("Settings"
+becomes "Inställningar"), and that writing a language file be easy.
+
+- **Format: Project Fluent `.ftl` files**, one per language, next to the program:
+  `apps/calculator/i18n/en.ftl`, `apps/calculator/i18n/sv.ftl`. A translator writes one line per text:
+
+  ```ftl
+  # sv.ftl
+  title = Kalkylator
+  clear = Rensa
+  open-windows = { $count ->
+      [one] Ett fönster öppet
+     *[other] { $count } fönster öppna
+  }
+  ```
+
+  Fluent is a plain text format built for translators (variables, plural and gender choices written
+  by the translator, not the programmer), dual Apache-2.0/MIT in Rust (`fluent-bundle` 0.16.0), and
+  translation platforms read it directly (for example [Weblate](https://docs.weblate.org/en/latest/formats/fluent.html)),
+  so outside translators need no Toren tools.
+- **This is ADR-0006, not a replacement:** the Fluent key (`clear`) *is* the message ID. A build step
+  turns `en.ftl` into Rust constants, so `Text::id(msg::CLEAR)` for a key that does not exist is a
+  compile error, and no app hardcodes a visible string. The test suite reports keys missing from other
+  languages.
+- **Our own small reader in 0.7, the full library later.** `fluent-bundle` and `fluent-syntax` do not
+  build for `x86_64-unknown-none` (checked 2026-12-18: `rustc-hash` and `memchr` pull in `std`), and the
+  `std` port is not there yet. A small `no_std` crate `toren-i18n` reads the subset above: plain
+  messages, `{ $variable }`, select expressions on plural categories and on strings, comments, and
+  multi-line values. Anything outside the subset fails **at build time**, so a file never silently shows
+  the wrong text. The files stay valid Fluent, so switching to `fluent-bundle` after the `std` port
+  changes no translation.
+- **Fallback:** the user's language, then English. English is the source language and must be complete.
+- **Following the user's choice live:** the toolkit reads `locale.language` from the settings service
+  (ADR-0028) at start and listens for its change notification, the same way the compositor follows the
+  theme today. On a change it reloads the bundle and rebuilds every view; nothing in the app changes,
+  because views refer to IDs, not strings.
+- **Numbers and plurals follow the language too:** the calculator shows `0,3` in Swedish and `0.3` in
+  English. `toren-i18n` carries the plural rules and decimal and grouping separators for the languages
+  we ship, taken from CLDR data.
+- **The desktop is translated the same way:** the compositor's own texts (Apps, Settings, Restart,
+  Shut down, the close prompt) move into `.ftl` files, and the compositor switches language live like
+  the theme. The shell's existing English and Swedish table (`user/shell/src/text.rs`) moves to `.ftl`
+  files in a later PR.
+- **Adding a language must not need code:** the settings value `locale.language` becomes a language
+  tag (`en`, `sv`, `de`, ...) instead of the two-value enum it is today; a language exists for a program
+  when that program has a file for it.
+- Apps that bring their own translation system (games usually do) can keep it, and only read the
+  user's language tag from the toolkit.
+
+**Rule (John, 2026-12-18): every user-visible text goes through Fluent from the first commit.**
+
+- No text a user can see is written in code: not in apps, not in the desktop, not in system dialogs.
+  A new text is added to the program's `en.ftl` (English is the source) and `sv.ftl` in the same PR.
+- The languages shipped are **English, Swedish, German and French**. German and French are
+  machine-translated by Claude or Codex in the same PR and marked as unreviewed until a fluent speaker
+  checks them: such a file starts with the line `# status: machine-translated`, and the marker is
+  removed per file (or a reviewed message moves above a `# reviewed above this line` comment) when a
+  person has checked it.
+- The toolkit makes the rule hard to break: a widget's text is a `Text`, built from a message ID
+  (`Text::id`) or, for content that is data and never translated (a file name, a number, what the
+  user typed), explicitly with `Text::data`. There is no conversion from a string literal.
+- **CI checks it** (`tools/check-i18n.py`, added with `toren-i18n`): every program with an `en.ftl`
+  has `sv.ftl`, `de.ftl` and `fr.ftl` with exactly the same message IDs and each file parses with the
+  subset reader; and a string literal passed to `Text::data` in `apps/` or to the compositor's text
+  drawing fails the check unless the line carries `// i18n: data` with a reason.
+
+### 7. The first vertical slice: the calculator
+
+In small PRs, each with tests:
+
+1. **Pointer input for clients** (protocol 9, PR 431).
+2. **This ADR**, and `toren-keymap` extracted from the terminal, with the terminal using it.
+3. **`toren-i18n`**: the Fluent subset reader, the build step that turns `en.ftl` into IDs, plural
+   rules and number separators for the shipped languages, the `locale.language` tag, and the CI
+   check `tools/check-i18n.py`. The desktop's
+   own texts move to `.ftl` files and follow a language change live.
+4. **Toolkit core**: `App`, view tree and diff, `row`/`column`/`grid`, `label`, `button`, focus and
+   Tab order, theme roles, the semantic tree, Cosmic Text for labels. Tested headless: golden images,
+   tree snapshots, scripted keyboard and pointer input.
+5. **Toren backend**: the window loop on one wait call (ADR-0029 `WaitSet`), buffers, configure,
+   close and resize from PROPOSAL-GUI-API, and a protocol request for the app's preferred window size
+   (section 8). The backend shipped in PR 441 (`apps/toren-app`); it still polls, and the size
+   request follows with section 8.
+6. **The calculator** in `apps/calculator`: digits, the four operations, percent, sign, clear, keyboard
+   entry, decimal arithmetic without binary floating-point surprises (0.1 + 0.2 shows 0.3). It is
+   started from the Apps menu, ships `en.ftl`, `sv.ftl`, `de.ftl` and `fr.ftl`, and a QEMU case clicks its buttons, reads
+   the result from the screen and from the semantic tree, switches the language to Swedish and checks
+   that the title and the decimal separator change without a restart.
+
+After the calculator: mine finder (canvas, right button), solitaire (drag), then notes with tabs
+(`tabs`, `text_editor`, powerbox). The terminal moves onto the toolkit's window loop when the backend
+is stable, so the old hand-written loop goes away.
+
+### 8. Window size, maximize and fullscreen
+
+Decided by John on 2026-12-18 so the rules exist before the next app: every window has its own size
+from the start, the app proposes it and the user has the last word.
+
+* **The app declares a default size** in its `App` (`fn window(&self) -> WindowSpec`): the default
+  size, and optionally a minimum and a maximum. Without one, a window opens at **600 × 400** (width ×
+  height). The toolkit sends the spec in the first request after `Connect` (protocol op 31,
+  `RequestSize`, protocol version 10).
+* **Logical pixels.** Every size in the API and on the wire is in logical pixels. The compositor
+  multiplies by the output's scale (`display.scale`, ADR-0028; 1 until that setting exists) and
+  configures the buffer in physical pixels; the toolkit lays out and draws at that scale.
+* **The compositor decides.** It clamps the request to the app's minimum and maximum and to the work
+  area (between the desktop's top and bottom rows). A request is a wish, never a command: the
+  compositor may give less, and an app that gets a smaller size than it asked for still has to draw.
+* **The user can always resize** a normal window by its edges, within the app's minimum and maximum.
+  After the user has resized a window, a later `RequestSize` from the app no longer changes it (no
+  window that jumps on its own). Remembering the user's size per app across restarts is a later
+  ADR-0028 setting.
+* **Maximize** fills the work area. It is reached from the title bar (a button and a double click),
+  with Super+Up, and Super+Down restores the previous size and place. The app is told through
+  `Configure` with `WindowState::Maximized` and cannot refuse it.
+* **Fullscreen** covers the whole output without decorations, with ADR-0024's indicator that the app
+  cannot cover. The user enters it with **F11**, an app can ask for it (op 32, `RequestState`), only
+  in answer to a user action (a key or click the app received). Leaving it: **F11 always** (the
+  compositor's key, as ADR-0024 requires), and **Esc** unless the app declares in its `WindowSpec`
+  that it uses Esc itself (games, editors); then the indicator names F11. The secure attention key
+  (ADR-0025) works in every state.
+* **Several apps at once.** Every window has its own size and its own buffers within the per-client
+  budget of ADR-0020; the kernel starts each app from the Apps menu as its own process, not one
+  launched app at a time.
+
+## Alternatives considered
+
+- **Retained widget objects with callbacks (GTK/Qt style).** Familiar, but in Rust it means shared
+  mutable state (`Rc<RefCell<..>>`) or callbacks that cannot borrow the app, and a script binding has
+  to mirror a whole object graph. Rejected.
+- **Immediate mode (egui style).** The least code, but focus, stable widget identity and the semantic
+  tree have to be reconstructed every frame, and PROPOSAL-GUI-API already rejected it for that reason.
+  An immediate-mode `canvas` covers the cases where it shines (games, charts).
+- **Adopt iced or egui as-is.** Both assume `std`, a windowing crate and (for iced) a GPU renderer, and
+  their APIs would become our stability promise. We borrow iced's shape, not its code.
+- **Bitmap font first, Cosmic Text later.** Smaller apps now, but a second text path to remove later
+  and no non-Latin text in 0.7. John chose Cosmic Text from the start.
+- **Our own translation format (TOML or a Rust table like the shell's).** Simpler to read, but it
+  has no plural or gender rules a translator can write, and no translation platform reads it. Fluent
+  costs a small reader now and nothing later.
+- **gettext `.po` files.** Widely known, but plurals are one formula per file and messages are keyed by
+  the English text, which breaks ADR-0006's stable IDs when the English wording changes.
+- **Build the Rhai binding alongside.** Every change to an unfrozen API would be made twice. Rhai comes
+  after the Rust API has carried real apps.
+
+## Consequences and accepted drawbacks
+
+- About 2.7 MB of text code in every app until shared libraries exist; acceptable for 0.7, measured on
+  Toren before the 0.7 release.
+- The diff and identity rules are toolkit code we own and must test well; a wrong identity loses focus
+  or text being edited.
+- The compositor needs a per-window size (section 8) before the calculator is usable; PR 441 shipped
+  it in the shared 192 × 80 window with keyboard input only.
+- `canvas` with explicit colours is the one place apps can ignore the theme; high-contrast themes rely on
+  canvas apps using roles.

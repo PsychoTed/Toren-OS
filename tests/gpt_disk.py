@@ -10,8 +10,10 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
       fixed pseudo-random bytes, 3 Toren TFS (the rest, zero). Writes IMG.outside, the SHA-256
       of every byte outside partition 3 (both tables, the other partitions, the gaps).
       --corrupt-primary then breaks the primary header's CRC (the backup stays valid).
-  gpt_disk.py outside IMG [N]
-      Exit 0 if the bytes outside partition N (default 3) are unchanged.
+  gpt_disk.py outside IMG [N[,M]]
+      Exit 0 if the bytes outside partition N (default 3), or outside N and M, are unchanged.
+  gpt_disk.py extract IMG N OUT
+      Copy partition N's bytes to the file OUT.
   gpt_disk.py verify IMG
       Exit 0 if sgdisk finds the table Toren wrote valid, with one Toren TFS partition.
   gpt_disk.py windows IMG
@@ -25,7 +27,8 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
   gpt_disk.py foreign IMG IMAGES
       128 MiB for the foreign file system case: 1 FAT32, 2 ext4, 3 NTFS, 4 exFAT (the
       user/foreign-fs test images from IMAGES, unpacked), 5 Toren TFS over the rest (zero).
-      Writes IMG.outside like `build`, for partition 5.
+      Writes IMG.outside like `build`, for partition 5, and IMG.outside-1-4-5 for partitions 1,
+      4 and 5 (the FAT32 and exFAT partitions are written by the write checks).
   gpt_disk.py foreign-mbr IMG IMAGES
       64 MiB with an MBR and no GPT: primary 1 FAT16 at LBA 63 (not 4 KiB aligned), extended 2
       from 17 MiB with logical 5 ext2 and logical 6 exFAT (at an odd sector again), each in its
@@ -57,13 +60,22 @@ def partition(img, n):
 
 
 def outside_sha(img, n=3):
-    first, last, _ = partition(img, n)
+    """The SHA-256 of every byte outside partition `n` (an int, or a list of ints)."""
+    skip = sorted(partition(img, i)[:2] for i in (n if isinstance(n, list) else [n]))
     h = hashlib.sha256()
     with open(img, "rb") as f:
-        h.update(f.read(first * SECTOR))
-        f.seek((last + 1) * SECTOR)
+        at = 0
+        for first, last in skip:
+            f.seek(at * SECTOR)
+            h.update(f.read((first - at) * SECTOR))
+            at = last + 1
+        f.seek(at * SECTOR)
         h.update(f.read())
     return h.hexdigest()
+
+
+def outside_file(img, ns):
+    return img + ".outside" + ("" if len(ns) == 1 else "-" + "-".join(map(str, sorted(ns))))
 
 
 def build(img, corrupt):
@@ -120,6 +132,9 @@ def foreign(img, images):
             f.write(data)
     with open(img + ".outside", "w") as f:
         f.write(outside_sha(img, 5))
+    # FAT and exFAT writing change partitions 1 and 4 too.
+    with open(outside_file(img, [1, 4, 5]), "w") as f:
+        f.write(outside_sha(img, [1, 4, 5]))
 
 
 def mbr_entry(sector, i, kind, first, count):
@@ -214,9 +229,15 @@ def main():
         build(img, "--corrupt-primary" in sys.argv[3:])
         return 0
     if cmd == "outside":
-        n = int(sys.argv[3]) if len(sys.argv) > 3 else 3
-        with open(img + ".outside") as f:
-            return 0 if f.read().strip() == outside_sha(img, n) else 1
+        ns = [int(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else [3]
+        with open(outside_file(img, ns)) as f:
+            return 0 if f.read().strip() == outside_sha(img, ns if len(ns) > 1 else ns[0]) else 1
+    if cmd == "extract":
+        first, last, _ = partition(img, int(sys.argv[3]))
+        with open(img, "rb") as f, open(sys.argv[4], "wb") as out:
+            f.seek(first * SECTOR)
+            out.write(f.read((last + 1 - first) * SECTOR))
+        return 0
     if cmd == "foreign":
         foreign(img, sys.argv[3])
         return 0

@@ -363,7 +363,9 @@ mod native {
             for (index, entry) in self.entries.iter().enumerate() {
                 let left = x + index as u32 * ENTRY;
                 let (slot, name) = match entry {
-                    Entry::App { index, slot } => (slot, crate::launcher::APPS[index].0),
+                    Entry::App { index, slot } => {
+                        (slot, crate::i18n::text(crate::launcher::APPS[index].0))
+                    }
                     Entry::Window(slot) => (slot, label(slot)),
                 };
                 let running = open & (1 << slot) != 0;

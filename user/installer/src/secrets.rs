@@ -43,6 +43,16 @@ pub fn word_matches(expected: &str, typed: &str) -> bool {
         && tfs::words::index_of(typed) == tfs::words::index_of(expected)
 }
 
+/// The answer to "encrypted or not": `Some(true)` for 1 or just Enter (encrypted is the
+/// default), `Some(false)` for 2, `None` for anything else (asked again).
+pub fn encryption_choice(typed: &str) -> Option<bool> {
+    match typed.trim() {
+        "" | "1" => Some(true),
+        "2" => Some(false),
+        _ => None,
+    }
+}
+
 /// What two typings of a new password amount to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasswordCheck {
@@ -174,6 +184,16 @@ mod tests {
         }
         // Not always the same positions.
         assert_ne!(confirm_positions([0; 4]), confirm_positions([5, 9, 13, 2]));
+    }
+
+    #[test]
+    fn encryption_is_the_default_choice() {
+        assert_eq!(encryption_choice(""), Some(true));
+        assert_eq!(encryption_choice(" 1 "), Some(true));
+        assert_eq!(encryption_choice("2"), Some(false));
+        for other in ["3", "12", "no", "y", "2 2"] {
+            assert_eq!(encryption_choice(other), None, "{other}");
+        }
     }
 
     #[test]

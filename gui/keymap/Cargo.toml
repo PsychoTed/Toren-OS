@@ -1,0 +1,10 @@
+[package]
+name = "toren-keymap"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Keyboard layouts for Toren OS: set-1 scancodes to logical keys and text"
+
+[profile.release]
+overflow-checks = true

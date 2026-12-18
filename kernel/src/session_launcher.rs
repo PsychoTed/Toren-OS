@@ -13,6 +13,9 @@ use alloc::sync::{Arc, Weak};
 const CAP: &str = "session-launcher";
 /// The terminal window module: it runs the same shell as the screen.
 pub(super) const TERMINAL: &str = "terminal";
+/// Apps on the toolkit (ADR-0033): a window, the keyboard layout as their
+/// argument and read access to settings (theme, language), nothing else.
+pub(super) const TOOLKIT_APPS: [&str; 1] = ["calculator"];
 const APPS: [&str; 1] = [TERMINAL];
 const INTERVAL_NS: u64 = 250_000_000;
 const STABLE_UPTIME_NS: u64 = 60_000_000_000;
@@ -223,8 +226,20 @@ pub(super) fn start_terminal(module: &'static Module, args: &str, gui: &[Grant])
     grants.try_reserve_exact(gui.len() + 2).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
     grants.push(host);
-    grants.extend(crate::settings::client_grant());
+    // The window only follows the theme; the shell has its own `settings`.
+    grants.extend(crate::settings::read_grant());
     start_module(module, args, &grants)
+}
+
+/// Start a toolkit app with its window capabilities, the keyboard layout
+/// and settings read access ([`TOOLKIT_APPS`]).
+pub(super) fn start_app(module: &'static Module, gui: &[Grant]) -> Result<Arc<Process>, StartError> {
+    let mut grants = alloc::vec::Vec::new();
+    grants.try_reserve_exact(gui.len() + 1).map_err(|_| StartError::NoMemory)?;
+    grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
+    // Get and watch only (GUI-082): an app cannot change the theme or language.
+    grants.extend(crate::settings::read_grant());
+    start_module(module, arch::keymap().code(), &grants)
 }
 
 pub(crate) fn start_status(error: StartError) -> u64 {
@@ -420,7 +435,7 @@ pub(crate) fn test() -> bool {
         // allocated pixel memory and its own wake-up for the shell's output.
         // Beyond those it holds only the new GUI connection, its shell's
         // `console-host` and its settings, never the file service.
-        let settings = crate::settings::client_grant().map(|g| g.object.id());
+        let settings = crate::settings::read_grant().map(|g| g.object.id());
         let has = |kind: Kind, object: Option<u64>| {
             listed
                 .iter()

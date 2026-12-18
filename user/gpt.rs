@@ -203,6 +203,60 @@ pub const MISMATCH: u8 = 4;
 pub const NO_PROTECTIVE_MBR: u8 = 8;
 /// The backup header is valid but not in the disk's last sector (the disk grew).
 pub const BACKUP_MOVED: u8 = 16;
+/// A header, its entry array or the usable range is not where a standard GPT has them
+/// ([`metadata_zones`]). The block driver refuses writes to those zones outside the install
+/// boot, so such a table could not be kept consistent: it is served read-only.
+pub const NONSTANDARD: u8 = 32;
+
+/// Whether a partition's type allows the FAT/exFAT write endpoint (`block-fat`) to open it:
+/// GPT Microsoft basic data (`gpt` = its type GUID), or MBR FAT12/16/32 or 0x07 (exFAT shares
+/// it with NTFS; the boot sector decides, [`fat_boot_sector`]). Never the EFI system partition
+/// (GPT or MBR 0xEF): Windows' and other systems' boot files live there, and only the installer
+/// writes Toren's.
+pub fn fat_type(gpt: Option<&Guid>, mbr: u8) -> bool {
+    match gpt {
+        Some(kind) => *kind == MS_BASIC_DATA,
+        None => matches!(mbr, 0x01 | 0x04 | 0x06 | 0x07 | 0x0b | 0x0c | 0x0e),
+    }
+}
+
+/// Whether a partition's first sector (512 bytes or more) is a FAT12/16/32 or exFAT boot
+/// sector: the exFAT name, or a FAT BIOS parameter block that makes sense (the checks Linux's
+/// `vfat` makes, as `foreign-fs`'s probe). NTFS, BitLocker and anything else are refused.
+pub fn fat_boot_sector(b: &[u8]) -> bool {
+    if b.len() < 512 {
+        return false;
+    }
+    if &b[3..11] == b"EXFAT   " {
+        return b[510] == 0x55 && b[511] == 0xAA;
+    }
+    if &b[3..11] == b"NTFS    " || &b[3..11] == b"-FVE-FS-" {
+        return false;
+    }
+    let le16 = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let jump = (b[0] == 0xEB && b[2] == 0x90) || b[0] == 0xE9;
+    jump && b[510] == 0x55
+        && b[511] == 0xAA
+        && matches!(le16(11), 512 | 1024 | 2048 | 4096)
+        && b[13].is_power_of_two()
+        && le16(14) != 0
+        && (1..=4).contains(&b[16])
+        && (b[21] == 0xF0 || b[21] >= 0xF8)
+}
+
+/// Bytes of a standard GPT entry array (128 entries of 128 bytes).
+pub const STANDARD_ARRAY: u64 = 16384;
+
+/// The two GPT metadata zones of a disk of `sectors` sectors of `size` bytes: sectors
+/// `0..head_end` (protective MBR, primary header, a standard entry array) and
+/// `tail_start..sectors` (a standard backup entry array and the backup header). Outside the
+/// install boot (and the blank virtual test disk) the block drivers refuse every write there,
+/// so the partition server cannot change the partition table in normal use
+/// (`../disk-serve.rs` computes the same zones; docs/STORAGE_DRIVERS.md "Partition layer").
+pub fn metadata_zones(size: u64, sectors: u64) -> (u64, u64) {
+    let array = STANDARD_ARRAY.div_ceil(size.max(1));
+    (2 + array, sectors.saturating_sub(1 + array))
+}
 
 /// Logical partitions listed from an MBR extended partition (its EBR chain). A chain with more
 /// ends the listing there.
@@ -551,6 +605,22 @@ pub fn read_with(
     };
     if backup.is_some() && backup_at != last {
         status |= BACKUP_MOVED;
+    }
+    let size = dev.sector_size();
+    let (head_end, tail_start) = metadata_zones(size, sectors);
+    let zoned = |from: u64, to: u64| to <= head_end || (from >= tail_start && to <= sectors);
+    let standard = |h: &Header, at: u64| {
+        // The header's own checks already bounded these sums by the disk's size.
+        let array = (u64::from(h.slots) * u64::from(h.entry_size)).div_ceil(size);
+        zoned(at, at + 1)
+            && zoned(h.entries_lba, h.entries_lba + array)
+            && h.first_usable >= head_end
+            && h.last_usable < tail_start
+    };
+    if primary.as_ref().is_some_and(|p| !standard(p, 1))
+        || backup.as_ref().is_some_and(|b| !standard(b, backup_at))
+    {
+        status |= NONSTANDARD;
     }
     Ok(Table {
         kind: Kind::Gpt,
@@ -1223,6 +1293,80 @@ mod tests {
         let mut img = fresh(512, 64 * MIB);
         add(&mut img, 0, TOREN_TFS, 4096, 2048);
         assert!(matches!(read(&mut img).unwrap().kind, Kind::Damaged(_)));
+    }
+
+    #[test]
+    fn metadata_zones_hold_the_tables_toren_writes() {
+        // The block drivers compute the same zones (disk-protocol.rs) and refuse writes there
+        // outside the install boot.
+        assert_eq!(metadata_zones(512, 1000), (34, 967));
+        assert_eq!(metadata_zones(4096, 1000), (6, 995));
+        for size in [512, 4096] {
+            let sectors = 64 * MIB / size;
+            let (head_end, tail_start) = metadata_zones(size, sectors);
+            let (first, last) = new_partition(size, sectors).unwrap();
+            assert!(first >= head_end && last < tail_start);
+            let l = install_layout(size, sectors * 64).unwrap();
+            let (head_end, tail_start) = metadata_zones(size, sectors * 64);
+            assert!(l.esp.0 >= head_end && l.toren.1 < tail_start);
+        }
+    }
+
+    #[test]
+    fn only_fat_and_exfat_partitions_may_be_written() {
+        assert!(fat_type(Some(&MS_BASIC_DATA), 0));
+        assert!(!fat_type(Some(&EFI_SYSTEM), 0));
+        assert!(!fat_type(Some(&TOREN_TFS), 0));
+        for byte in [0x01, 0x04, 0x06, 0x07, 0x0b, 0x0c, 0x0e] {
+            assert!(fat_type(None, byte), "{byte:#x}");
+        }
+        for byte in [0x00, 0x05, 0x0f, 0x83, 0xee, 0xef] {
+            assert!(!fat_type(None, byte), "{byte:#x}");
+        }
+        // A FAT32 boot sector as mkfs.fat writes it (the fields the check reads).
+        let mut fat = [0u8; 512];
+        fat[..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        fat[3..11].copy_from_slice(b"mkfs.fat");
+        fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat[13] = 8;
+        fat[14..16].copy_from_slice(&32u16.to_le_bytes());
+        fat[16] = 2;
+        fat[21] = 0xF8;
+        fat[510..].copy_from_slice(&[0x55, 0xAA]);
+        assert!(fat_boot_sector(&fat));
+        let mut exfat = [0u8; 512];
+        exfat[..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        exfat[3..11].copy_from_slice(b"EXFAT   ");
+        exfat[510..].copy_from_slice(&[0x55, 0xAA]);
+        assert!(fat_boot_sector(&exfat));
+        let mut ntfs = fat;
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        assert!(!fat_boot_sector(&ntfs));
+        let mut bitlocker = fat;
+        bitlocker[3..11].copy_from_slice(b"-FVE-FS-");
+        assert!(!fat_boot_sector(&bitlocker));
+        let mut no_signature = fat;
+        no_signature[511] = 0;
+        assert!(!fat_boot_sector(&no_signature));
+        assert!(!fat_boot_sector(&[0u8; 512]));
+        assert!(!fat_boot_sector(&fat[..100]));
+    }
+
+    #[test]
+    fn a_table_outside_the_standard_zones_is_read_only() {
+        // The primary header claims a usable range up to the backup header: valid on its own,
+        // but partitions could then reach the zone the drivers never let the partition server
+        // write.
+        let mut img = fresh(512, 64 * MIB);
+        let last = img.sectors() - 2;
+        let h = img.at(1);
+        h[48..56].copy_from_slice(&last.to_le_bytes());
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        let t = read(&mut img).unwrap();
+        assert_ne!(t.status & NONSTANDARD, 0);
+        assert!(!t.writable());
     }
 
     #[test]

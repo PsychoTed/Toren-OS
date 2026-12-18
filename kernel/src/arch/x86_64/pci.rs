@@ -1311,6 +1311,47 @@ fn reset_ahci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) 
     })
 }
 
+/// Take an NVMe controller from the firmware: MSI-X off, controller
+/// disabled (which deletes its queues and stops its DMA), bus mastering off,
+/// no transactions pending, then disabled again in case a late command
+/// re-armed it. NVMe has no BIOS/OS handoff register.
+fn prepare_nvme(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    let slot = super::pci_nvme::BAR;
+    let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
+    if !device.bar_matches(slot, bar) {
+        return Err(ClaimError::Handoff);
+    }
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    if let Some(cap) = conventional_capability(&mut read, header, 0x11).map_err(|_| ClaimError::Handoff)?
+        && !with_pci_alias(function.config, AliasAccess::Immediate, || msix_off(cap + 2))?
+    {
+        return Err(ClaimError::Handoff);
+    }
+    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1), false)?;
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
+        .map_err(|_| ClaimError::Handoff)?
+        && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
+    {
+        return Err(ClaimError::Handoff);
+    }
+    disable_nvme(function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1), false)?;
+    if !device.bar_matches(slot, bar) {
+        return Err(ClaimError::Handoff);
+    }
+    prepare_coherent_dma(function.config)
+}
+
+/// `shutdown`: a normal shutdown notification first (retirement only).
+fn disable_nvme(
+    function: &Function, access: AliasAccess, wait: &mut dyn FnMut(), shutdown: bool,
+) -> Result<(), ClaimError> {
+    bar_registers(function, super::pci_nvme::BAR, access, XhciWrite::NoReadBack, |size, access| {
+        super::pci_nvme::disable(size, access, &mut super::monotonic_ns, wait, shutdown)
+    })
+}
+
 fn disable_bus_master(config: u64, access: AliasAccess) -> Result<(), ClaimError> {
     if read_ecam(config, 4) as u16 & COMMAND_MASTER == 0 {
         return Ok(());
@@ -1479,6 +1520,7 @@ enum DriverClass {
     Xhci,
     VirtioBlock,
     Ahci,
+    Nvme,
 }
 
 fn driver_class(function: &Function) -> Option<DriverClass> {
@@ -1488,6 +1530,8 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         Some(DriverClass::VirtioBlock)
     } else if function.class == super::pci_ahci::CLASS {
         Some(DriverClass::Ahci)
+    } else if function.class == super::pci_nvme::CLASS {
+        Some(DriverClass::Nvme)
     } else {
         None
     }
@@ -1497,7 +1541,7 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
 fn dma_page_limit(function: &Function) -> u64 {
     match driver_class(function) {
         Some(DriverClass::Xhci) => (2 * 1024 * 1024) / PAGE_SIZE,
-        Some(DriverClass::VirtioBlock | DriverClass::Ahci) => (1024 * 1024) / PAGE_SIZE,
+        Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme) => (1024 * 1024) / PAGE_SIZE,
         None => 0,
     }
 }
@@ -2321,6 +2365,15 @@ fn assign_root(
         );
         return Err(error);
     }
+    if driver_class(&function) == Some(DriverClass::Nvme)
+        && let Err(error) = prepare_nvme(&device, &function)
+    {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} NVMe assignment denied: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
+        return Err(error);
+    }
     let root = table
         .insert_root(
             Object::PciDevice(device.clone()),
@@ -2368,6 +2421,14 @@ fn wait_for_usb_port_returns(
 /// Retirement workers (`pci-drain`) that have not finished yet.
 static RETIRE_WORKERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// A retirement worker is still resetting a controller or reclaiming its DMA
+/// (DOS-201). With the ended driver's last thread gone (its synchronous part of
+/// `retire` runs in that thread, `process_gone`), false means that retirement is
+/// finished and the PCI register window is free of it.
+pub fn retirement_pending() -> bool {
+    RETIRE_WORKERS.load(core::sync::atomic::Ordering::Acquire) != 0
+}
+
 /// Before power-off or restart: retire every live driver assignment, so no
 /// device does DMA or raises interrupts any more, and wait for the
 /// retirement workers. On controllers affected by the Intel reboot erratum
@@ -2402,6 +2463,12 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
                 super::smp_poll();
                 core::hint::spin_loop();
             }).is_ok(),
+        DriverClass::Nvme => function.bars[super::pci_nvme::BAR]
+            .is_some_and(|bar| device.bar_matches(super::pci_nvme::BAR, bar))
+            && disable_nvme(function, access, &mut || {
+                super::smp_poll();
+                core::hint::spin_loop();
+            }, true).is_ok(),
     }
 }
 
@@ -2557,6 +2624,7 @@ fn reset_device_dma(
                 }).map_err(|_| ()),
                 DriverClass::VirtioBlock => reset_virtio(None, function, alias).map_err(|_| ()),
                 DriverClass::Ahci => reset_ahci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
+                DriverClass::Nvme => disable_nvme(function, alias, &mut || crate::sched::sleep_ms(1), false).map_err(|_| ()),
             }
         },
     )?;
@@ -3794,6 +3862,7 @@ pub fn test_scan() -> bool {
     });
     super::pci_xhci::test()
         && super::pci_ahci::test()
+        && super::pci_nvme::test()
         && test_xhci_register_bounds()
         && test_subpage_bar()
         && test_bar_probe()
@@ -3844,11 +3913,13 @@ pub fn first_virtio_block() -> Option<(u16, u8, u8, u8)> {
         .map(|f| (f.segment, f.bus, f.device, f.function))
 }
 
-/// AHCI controllers, in enumeration order (at most `N`).
-pub fn ahci_controllers<const N: usize>() -> ([(u16, u8, u8, u8); N], usize) {
+/// AHCI controllers (`nvme` false) or NVMe controllers, in enumeration
+/// order (at most `N`).
+pub fn disk_controllers<const N: usize>(nvme: bool) -> ([(u16, u8, u8, u8); N], usize) {
+    let class = if nvme { DriverClass::Nvme } else { DriverClass::Ahci };
     let mut found = [(0, 0, 0, 0); N];
     let mut count = 0;
-    for f in FUNCTIONS.lock().iter().filter(|f| driver_class(f) == Some(DriverClass::Ahci)).take(N) {
+    for f in FUNCTIONS.lock().iter().filter(|f| driver_class(f) == Some(class)).take(N) {
         found[count] = (f.segment, f.bus, f.device, f.function);
         count += 1;
     }
@@ -4011,6 +4082,12 @@ pub fn test_ahci_driver() -> bool {
     test_block_driver(DriverClass::Ahci, "ahci-driver", "ahci_driver")
 }
 
+/// The same for the NVMe driver on the first NVMe controller (MSI-X).
+#[cfg(feature = "selftest")]
+pub fn test_nvme_driver() -> bool {
+    test_block_driver(DriverClass::Nvme, "nvme-driver", "nvme_driver")
+}
+
 #[cfg(feature = "selftest")]
 fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
     use crate::process::ExitStatus;
@@ -4046,19 +4123,29 @@ fn test_block_driver(class: DriverClass, name: &str, label: &str) -> bool {
         };
         let retired = claimed.is_some();
         // virtio-blk bound MSI-X entry 0; retirement must have masked it
-        // again and left MSI-X off (DOS-168). AHCI uses MSI, which
-        // retirement turns off (checked through the route below).
-        let msix_off = class != DriverClass::VirtioBlock
+        // again and left MSI-X off (DOS-168); QEMU's NVMe has only MSI-X
+        // too. AHCI uses MSI, which retirement turns off (checked through
+        // the route below).
+        let msix_off = !matches!(class, DriverClass::VirtioBlock | DriverClass::Nvme)
             || claimed.as_deref().is_some_and(test_msix_retired);
-        // AHCI: the HBA reset at retirement stopped every port.
-        let halted = class != DriverClass::Ahci || {
-            let mut idle = false;
-            let _ = bar_registers(&function, super::pci_ahci::ABAR, AliasAccess::Immediate,
-                XhciWrite::ReadBack, |size, access| {
-                    idle = super::pci_ahci::test_idle(size, access);
-                    Ok::<(), ()>(())
-                });
-            idle
+        // AHCI: the HBA reset at retirement stopped every port. NVMe: the
+        // controller is disabled.
+        let halted = match class {
+            DriverClass::Ahci | DriverClass::Nvme => {
+                let mut idle = false;
+                let slot = if class == DriverClass::Ahci { super::pci_ahci::ABAR } else { super::pci_nvme::BAR };
+                let _ = bar_registers(&function, slot, AliasAccess::Immediate,
+                    XhciWrite::ReadBack, |size, access| {
+                        idle = if class == DriverClass::Ahci {
+                            super::pci_ahci::test_idle(size, access)
+                        } else {
+                            super::pci_nvme::test_idle(access)
+                        };
+                        Ok::<(), ()>(())
+                    });
+                idle
+            }
+            _ => true,
         };
         drop(claimed);
         let command = read_ecam(function.config, 4) as u16;

@@ -6,6 +6,9 @@
 //! - `block-ro`: the disk driver's read-only endpoint (`../block-protocol.rs`). It serves any
 //!   partition except Toren's own, and can never write.
 //! - `tfs` (optional): the file service, for `copy` into TFS.
+//! - `block-fat` (optional): the partition server's FAT/exFAT write endpoint, for `put`,
+//!   `mkdir` and `rm` (FAT and exFAT only) and the hidden `fatcheck` and `fatdeny` test commands.
+//!   The user shell passes it only for those commands; every other command runs without it.
 //!
 //! Its own process, never the file service's: the file system parsers read whatever a foreign
 //! disk holds, and a fault or panic in them (docs/FOREIGN_FS.md, "Known upstream panics") ends
@@ -52,7 +55,7 @@ mod target {
     use alloc::string::String;
     use core::fmt::Write;
     use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-    use foreign_fs::{EntryKind, Error as FsError, IoError, Volume};
+    use foreign_fs::{EntryKind, Error as FsError, IoError, Volume, WritableVolume};
     use libtoren::wire::{HEADER_SIZE, MAX_MESSAGE, u32_at, u64_at};
     use libtoren::{
         Deadline, Endpoint, Handle, Message, OwnedHandle, clock_get, debug_write, flags,
@@ -75,6 +78,7 @@ mod target {
 
     static BLOCK: AtomicU32 = AtomicU32::new(0);
     static TFS: AtomicU32 = AtomicU32::new(0);
+    static FAT: AtomicU32 = AtomicU32::new(0);
     static ARGS: ArgsBuf = ArgsBuf(core::cell::UnsafeCell::new([0; 512]));
     static ARGS_LEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -133,6 +137,9 @@ mod target {
         BLOCK.store(block.raw(), Ordering::Release);
         if let Some(tfs) = start.capability("tfs") {
             TFS.store(tfs.raw(), Ordering::Release);
+        }
+        if let Some(fat) = start.capability("block-fat") {
+            FAT.store(fat.raw(), Ordering::Release);
         }
         let args = start.args().as_bytes();
         if args.len() > 512 {
@@ -218,6 +225,7 @@ mod target {
                 Fail::Block(ERR_DENIED) => f.write_str("Toren's own partition is not read here"),
                 Fail::Block(ERR_NO_VOLUME) => f.write_str("no such partition (see `foreign`)"),
                 Fail::Block(blockproto::ERR_IO) => f.write_str("the disk could not be read"),
+                Fail::Block(blockproto::ERR_READ_ONLY) => f.write_str("the disk is read-only"),
                 Fail::Block(code) => write!(f, "the disk driver refused the request ({code})"),
                 Fail::Tfs(code) => write!(f, "TFS: {}", tfsproto::error_text(*code)),
                 Fail::Text(text) => f.write_str(text),
@@ -368,6 +376,42 @@ mod target {
         }
     }
 
+    impl foreign_fs::DiskWrite for Partition {
+        fn write_block(&mut self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+            let end = offset.checked_add(buf.len() as u64).ok_or(IoError)?;
+            // Whole sectors only: the library writes whole 4 KiB blocks (or the partition's
+            // last, shorter one), so this holds for every sector size up to 4 KiB.
+            if buf.len() > WINDOW_BYTES as usize
+                || end > foreign_fs::Disk::size(self)
+                || !offset.is_multiple_of(self.sector)
+                || !(buf.len() as u64).is_multiple_of(self.sector)
+            {
+                return Err(IoError);
+            }
+            let count = u32::try_from(buf.len() as u64 / self.sector).map_err(|_| IoError)?;
+            if count == 0 {
+                return Ok(());
+            }
+            // SAFETY: the window is mapped (16 pages); the server reads it only during WRITE.
+            let window = unsafe {
+                core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW_BYTES as usize)
+            };
+            window[..buf.len()].copy_from_slice(buf);
+            let mut payload = [0u8; 16];
+            payload[..8].copy_from_slice(&(offset / self.sector).to_le_bytes());
+            payload[8..12].copy_from_slice(&count.to_le_bytes());
+            block_call(self.endpoint, blockproto::WRITE, &payload, None, &mut [])
+                .map(|_| ())
+                .map_err(|_| IoError)
+        }
+
+        fn flush(&mut self) -> Result<(), IoError> {
+            block_call(self.endpoint, blockproto::FLUSH, &[], None, &mut [])
+                .map(|_| ())
+                .map_err(|_| IoError)
+        }
+    }
+
     fn execute(command: Command<'_>, out: &mut Out) -> Result<(), Fail> {
         let endpoint = Endpoint(
             Handle::from_raw(BLOCK.load(Ordering::Acquire)).map_err(|_| Fail::Text("no disk"))?,
@@ -383,11 +427,51 @@ mod target {
                 cat(&mut volume, path, out)
             }
             Command::Limits { part } => limits(endpoint, part, out),
+            Command::FatCheck { part } | Command::FatDeny { part } => {
+                let fat = Endpoint(
+                    Handle::from_raw(FAT.load(Ordering::Acquire))
+                        .map_err(|_| Fail::Text("no FAT write endpoint"))?,
+                );
+                if matches!(command, Command::FatCheck { .. }) {
+                    fat_check(fat, part, out)
+                } else {
+                    match Partition::open(fat, part) {
+                        // Refused for the partition, or for the whole disk.
+                        Err(ERR_DENIED | blockproto::ERR_READ_ONLY) => {
+                            let _ = writeln!(out, "fatdeny: partition {part}: refused");
+                            Ok(())
+                        }
+                        Err(code) => Err(Fail::Block(code)),
+                        Ok(_) => Err(Fail::Text(
+                            "the FAT endpoint opened a partition it must refuse",
+                        )),
+                    }
+                }
+            }
             Command::Copy { part, from, to } => {
                 let tfs = Handle::from_raw(TFS.load(Ordering::Acquire))
                     .map_err(|_| Fail::Text("no file service to copy into"))?;
                 let mut volume = open(endpoint, part)?;
                 copy(&mut volume, from, Endpoint(tfs), to, out)
+            }
+            Command::Put { part, from, to } => {
+                let tfs = Handle::from_raw(TFS.load(Ordering::Acquire))
+                    .map_err(|_| Fail::Text("no file service to copy from"))?;
+                put(fat_endpoint()?, part, Endpoint(tfs), from, to, out)
+            }
+            Command::Mkdir { part, path } => {
+                let mut volume = open_writable(fat_endpoint()?, part)?;
+                let result = volume.create_dir(path);
+                finish(volume, result, out)?;
+                let _ = writeln!(out, "created {}", Clean(path, false));
+                Ok(())
+            }
+            Command::Rm { part, path } => {
+                let mut volume = open_writable(fat_endpoint()?, part)?;
+                let result = volume.remove(path);
+                finish(volume, result, out)?;
+                let _ = writeln!(out, "removed {}", Clean(path, false));
+                Ok(())
             }
         }
     }
@@ -455,6 +539,205 @@ mod target {
         }
         let _ = writeln!(out, "limits: partition {part}: all 13 checks pass");
         Ok(())
+    }
+
+    /// `fatcheck`: through `block-fat`, change one sector in the middle of the partition, read
+    /// it back, restore it and flush; and the requests the endpoint must still refuse. The
+    /// partition ends as it was (tests/run.sh compares the disk image).
+    fn fat_check(endpoint: Endpoint, part: u32, out: &mut Out) -> Result<(), Fail> {
+        use blockproto::{ERASE, ERR_RANGE, FLUSH, READ, TABLE, WRITE};
+        let p = Partition::open(endpoint, part).map_err(Fail::Block)?;
+        let (n, size) = (p.sectors, p.sector as usize);
+        let io = |op: u32, sector: u64, count: u32| {
+            let mut payload = [0u8; 16];
+            payload[..8].copy_from_slice(&sector.to_le_bytes());
+            payload[8..12].copy_from_slice(&count.to_le_bytes());
+            block_call(endpoint, op, &payload, None, &mut []).map(|_| ())
+        };
+        // SAFETY: the window is mapped (16 pages) while `p` lives; the server touches it only
+        // during a request.
+        let window =
+            unsafe { core::slice::from_raw_parts_mut(WINDOW_VA as *mut u8, WINDOW_BYTES as usize) };
+        let at = n / 2;
+        io(READ, at, 1).map_err(Fail::Block)?;
+        let original: alloc::vec::Vec<u8> = window[..size].to_vec();
+        for b in &mut window[..size] {
+            *b = !*b;
+        }
+        io(WRITE, at, 1).map_err(Fail::Block)?;
+        window[..size].fill(0);
+        io(READ, at, 1).map_err(Fail::Block)?;
+        let changed = window[..size].iter().zip(&original).all(|(&w, &o)| w == !o);
+        window[..size].copy_from_slice(&original);
+        io(WRITE, at, 1).map_err(Fail::Block)?;
+        block_call(endpoint, FLUSH, &[], None, &mut []).map_err(Fail::Block)?;
+        window[..size].fill(0);
+        io(READ, at, 1).map_err(Fail::Block)?;
+        let restored = window[..size] == original[..];
+        let plain =
+            |op: u32, payload: &[u8]| block_call(endpoint, op, payload, None, &mut []).map(|_| ());
+        let cases: [(&str, Outcome, Outcome); 4] = [
+            ("write past the end", io(WRITE, n, 1), Err(ERR_RANGE)),
+            ("write across the end", io(WRITE, n - 1, 2), Err(ERR_RANGE)),
+            ("erase", plain(ERASE, &n.to_le_bytes()), Err(ERR_DENIED)),
+            ("table", plain(TABLE, &[]), Err(ERR_DENIED)),
+        ];
+        let mut failed = !changed || !restored;
+        for (what, got, want) in cases {
+            if got != want {
+                failed = true;
+                let _ = writeln!(out, "fatcheck: {what}: got {got:?}, want {want:?}");
+            }
+        }
+        if failed {
+            let _ = writeln!(out, "fatcheck: written {changed}, restored {restored}");
+            return Err(Fail::Text("the FAT endpoint did not write as it must"));
+        }
+        let _ = writeln!(
+            out,
+            "fatcheck: partition {part}: write, read back and restore pass"
+        );
+        Ok(())
+    }
+
+    /// The write endpoint, which the shell passes only with a command that writes.
+    fn fat_endpoint() -> Result<Endpoint, Fail> {
+        Handle::from_raw(FAT.load(Ordering::Acquire))
+            .map(Endpoint)
+            .map_err(|_| Fail::Text("no write access to foreign disks here"))
+    }
+
+    fn open_writable(endpoint: Endpoint, part: u32) -> Result<WritableVolume<Partition>, Fail> {
+        let partition = match Partition::open(endpoint, part) {
+            Err(ERR_DENIED) => {
+                return Err(Fail::Text(
+                    "only FAT and exFAT partitions are written (never Toren's, the EFI system partition, NTFS or ext4)",
+                ));
+            }
+            other => other.map_err(Fail::Block)?,
+        };
+        Ok(WritableVolume::open(partition)?)
+    }
+
+    /// Close a writable volume after `result`: everything on the disk, and a warning if it
+    /// stays marked for a check. Returns the disk on success.
+    fn finish<T>(
+        volume: WritableVolume<Partition>,
+        result: Result<T, FsError>,
+        out: &mut Out,
+    ) -> Result<(T, Partition), Fail> {
+        let closed = volume.close();
+        if let Ok((_, true)) | Err(_) = &closed {
+            let _ = writeln!(
+                out,
+                "foreign: a change stopped half-way: the volume stays marked for a check (chkdsk in Windows, fsck.fat in Linux)"
+            );
+        }
+        let value = result?;
+        let (disk, _) = closed?;
+        Ok((value, disk))
+    }
+
+    /// `put`: TFS file `from` written to the FAT partition as the new file `to` (never over
+    /// an existing one), then read back through a fresh read-only mount and compared
+    /// (CRC-32). If it does not read back the same, it is deleted again.
+    fn put(
+        fat: Endpoint,
+        part: u32,
+        tfs: Endpoint,
+        from: &str,
+        to: &str,
+        out: &mut Out,
+    ) -> Result<(), Fail> {
+        let size = tfs_size(tfs, from)?;
+        let mut volume = open_writable(fat, part)?;
+        let mut offset = 0u64;
+        let mut crc = !0u32;
+        let mut tfs_error = None;
+        let mut reply = [0u8; MAX_MESSAGE];
+        let result = volume.create_file(to, &mut |buf: &mut [u8]| {
+            let request = [&offset.to_le_bytes()[..], from.as_bytes()];
+            let len = match tfs_call(tfs, tfsproto::READ, &request, &mut reply) {
+                Ok(len) => len,
+                Err(e) => {
+                    tfs_error = Some(e);
+                    return Err(FsError::Source);
+                }
+            };
+            let (Some(total), Some(data)) = (u64_at(&reply[..len], 0), reply.get(8..len)) else {
+                return Err(FsError::Source);
+            };
+            // The file changed while it was copied: stop rather than write a mix.
+            if total != size || data.len() > buf.len() {
+                return Err(FsError::Source);
+            }
+            buf[..data.len()].copy_from_slice(data);
+            crc = crate::gpt::crc32_update(crc, data);
+            offset += data.len() as u64;
+            Ok(data.len())
+        });
+        let result = match result {
+            Ok(n) if n != size => Err(FsError::Source),
+            other => other,
+        };
+        if let Some(e) = tfs_error {
+            let _ = finish(volume, result, out);
+            return Err(e);
+        }
+        let (_, disk) = finish(volume, result, out)?;
+        let crc = !crc;
+        let mut check = Volume::open(disk)?;
+        let back = foreign_crc(&mut check, to, size);
+        drop(check);
+        if !matches!(back, Ok(c) if c == crc) {
+            let removed = open_writable(fat, part).and_then(|mut v| {
+                let r = v.remove(to);
+                finish(v, r, out).map(|_| ())
+            });
+            return Err(Fail::Text(if removed.is_ok() {
+                "the copy does not read back the same: deleted again"
+            } else {
+                "the copy does not read back the same, and could not be deleted"
+            }));
+        }
+        let _ = writeln!(
+            out,
+            "wrote {} ({}, CRC-32 {crc:08x}, read back) to {}",
+            Clean(from, false),
+            Size(size),
+            Clean(to, false)
+        );
+        Ok(())
+    }
+
+    /// The size of TFS file `path` (a read at offset 0 answers it).
+    fn tfs_size(tfs: Endpoint, path: &str) -> Result<u64, Fail> {
+        let mut reply = [0u8; MAX_MESSAGE];
+        let request = [&0u64.to_le_bytes()[..], path.as_bytes()];
+        let len = tfs_call(tfs, tfsproto::READ, &request, &mut reply)?;
+        u64_at(&reply[..len], 0).ok_or(Fail::Text("malformed reply from the file service"))
+    }
+
+    /// The CRC-32 of foreign file `path`, which must be `size` bytes long.
+    fn foreign_crc(volume: &mut Volume<Partition>, path: &str, size: u64) -> Result<u32, Fail> {
+        if volume.metadata(path)?.size != size {
+            return Err(Fail::Text("wrong size"));
+        }
+        let mut buf = [0u8; 4096];
+        let mut crc = !0u32;
+        let mut offset = 0u64;
+        loop {
+            let n = volume.read(path, offset, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            crc = crate::gpt::crc32_update(crc, &buf[..n]);
+            offset += n as u64;
+        }
+        if offset != size {
+            return Err(Fail::Text("wrong size"));
+        }
+        Ok(!crc)
     }
 
     fn open(endpoint: Endpoint, part: u32) -> Result<Volume<Partition>, Fail> {

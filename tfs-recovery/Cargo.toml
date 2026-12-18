@@ -1,0 +1,31 @@
+[package]
+name = "tfs-recovery"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Read-only recovery reader for TFS pools (Linux, Windows, macOS)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+tfs = { path = "../tfs" }
+# Hidden password and recovery key entry on Linux, macOS and Windows (Apache-2.0).
+rpassword = "7.5.5"
+# Wipes the parsed recovery key and the typed secret (already a dependency of tfs).
+zeroize = "1.8"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
+
+# Argon2id (64 MiB in the tests) and BLAKE3 take seconds unoptimized.
+[profile.test.package.argon2]
+opt-level = 3
+[profile.test.package.blake2]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

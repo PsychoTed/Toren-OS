@@ -30,6 +30,14 @@ pub enum Update {
     PointerButton {
         pressed: bool,
     },
+    /// Right (1) or middle (2): only ever routed to a window (protocol 9).
+    PointerOtherButton {
+        button: u16,
+        pressed: bool,
+    },
+    PointerWheel {
+        steps: i32,
+    },
     SecureAttention(SakEvent),
     Overflow,
     Resynchronized,
@@ -80,8 +88,17 @@ impl Keyboard {
                     delta: value,
                 };
             }
+            KIND_MOVE if code == 2 && value != 0 => {
+                return Update::PointerWheel { steps: value };
+            }
             KIND_BUTTON if code == 0 && matches!(value, 0 | 1) => {
                 return Update::PointerButton {
+                    pressed: value == 1,
+                };
+            }
+            KIND_BUTTON if matches!(code, 1 | 2) && matches!(value, 0 | 1) => {
+                return Update::PointerOtherButton {
+                    button: code,
                     pressed: value == 1,
                 };
             }

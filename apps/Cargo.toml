@@ -1,0 +1,13 @@
+# Apps on the toolkit (ADR-0033): their own workspace, because the toolkit
+# needs an allocator and Cargo would otherwise turn on its `app` feature
+# for every program in user/ that uses toren-gui.
+[workspace]
+members = [
+    "toren-app",
+    "calculator",
+]
+resolver = "3"
+
+[profile.release]
+overflow-checks = true
+panic = "abort"

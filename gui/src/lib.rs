@@ -2,9 +2,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "headless")]
+#[cfg(any(feature = "headless", feature = "app"))]
 extern crate alloc;
 
+#[cfg(feature = "app")]
+pub mod app;
 pub mod compositor;
 #[cfg(feature = "headless")]
 pub mod headless;

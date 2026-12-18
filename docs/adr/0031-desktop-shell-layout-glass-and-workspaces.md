@@ -223,6 +223,13 @@ and the `gui-control-server` binary size.
    minimize) came with this step; pins from `desktop.conf` are still open.
 2. **Tree menu.** Pure `menu_tree.rs` (groups, IDs, keyboard navigation) + drawing; place entries open
    Files (or a "not installed" line until Files exists). QEMU: Super, arrows, Enter launches Terminal.
+   *Part 1 (2026-12-18):* `menu_tree.rs` with the default tree (Settings holds Localisation and
+   Appearance pages of a future Settings app), keyboard model and unit tests; labels are message IDs in
+   `user/gui-control-server/i18n/`. *Part 2:* the tree replaces the flat menu (groups left, entries
+   right, accent bar marks the selection, missing apps dimmed and "Not installed yet" when chosen; Super
+   then Enter still launches Terminal; P/R stay as power shortcuts behind the confirmation). The build
+   script compiles the `.ftl` files into static tables (the compositor has no heap) and the language
+   follows `locale.language` live. The font gained the Latin-1 range (å, ä, ö, é, ü): +10.5 KiB.
 3. **Dock.** Pins from `desktop.conf`, running indicators, click focus/minimize. QEMU: pin persisted
    across reboot, click launches, second click minimizes.
 4. **Tray framework + security icon.** Slot model, status-service interface, security tier icon opening

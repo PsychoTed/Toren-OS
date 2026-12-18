@@ -1,0 +1,61 @@
+# tfs-recovery: the standalone recovery reader (tfs-recovery/). Built and tested on all three
+# host systems it supports, since it is what a user runs when Toren itself cannot.
+name: tfs-recovery
+
+on:
+  push:
+    paths:
+      - "tfs-recovery/**"
+      - "tfs/**"
+      - "user/gpt.rs"
+      - ".github/workflows/tfs-recovery.yml"
+      - "rust-toolchain.toml"
+  pull_request:
+    paths:
+      - "tfs-recovery/**"
+      - "tfs/**"
+      - "user/gpt.rs"
+      - ".github/workflows/tfs-recovery.yml"
+      - "rust-toolchain.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  tfs-recovery:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: tfs-recovery
+    steps:
+      - uses: actions/checkout@v6
+      - name: Rust (per rust-toolchain.toml)
+        run: |
+          rustup show
+          rustup component add rustfmt clippy
+      - name: Formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --locked --release
+      # A binary per system, kept as a workflow artifact (14 days) so a build can be tried
+      # without a Rust toolchain. Signed release downloads come with 0.6.
+      - name: Upload binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: tfs-recovery-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            tfs-recovery/target/release/tfs-recovery
+            tfs-recovery/target/release/tfs-recovery.exe
+          if-no-files-found: error
+          retention-days: 14

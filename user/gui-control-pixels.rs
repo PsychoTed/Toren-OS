@@ -17,10 +17,14 @@ const ADDRESS: u64 = 0x1000_0000;
 const ARENA_BYTES: u64 = 4096 * PAGE;
 #[allow(dead_code)] // Only the compositor checks adjacency with the display arena.
 pub const MAPPING_END: u64 = ADDRESS + 2 * ARENA_BYTES;
+/// The largest mapping: one arena.
+#[allow(dead_code)] // Only the compositor checks window sizes against it.
+pub const MAX_LENGTH: usize = ARENA_BYTES as usize;
 const LENGTH: u64 = (ROW * DAMAGE.height as usize) as u64;
 pub const BYTES: usize = LENGTH as usize;
 pub const TERMINAL_WIDTH: u32 = 960;
 pub const TERMINAL_HEIGHT: u32 = 640;
+#[allow(dead_code)] // The terminal sizes its frame with it; the server maps any size.
 pub const TERMINAL_BYTES: usize = TERMINAL_WIDTH as usize * TERMINAL_HEIGHT as usize * 4;
 #[allow(dead_code)] // The server validates a geometry-specific extent.
 pub const PAGES: u64 = LENGTH.div_ceil(PAGE);
@@ -62,7 +66,7 @@ impl Pixels {
         } else {
             ADDRESS
         };
-        if length == 0 || length > TERMINAL_BYTES {
+        if length == 0 || length as u64 > ARENA_BYTES {
             return Err(Error::InvalidArgument);
         }
         // SAFETY: The caller reserves the entire possible mapping range.

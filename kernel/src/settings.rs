@@ -12,7 +12,10 @@
 //! and only the managed compositor gets SEND on it ([`desktop_grant`]): the
 //! desktop layout (`desktop.conf`, ADR-0028 section 6) is written only
 //! through it, so the terminal or an app, which hold only `settings`, cannot
-//! move or restyle the desktop. A call carries no sender identity, so the
+//! move or restyle the desktop. A third endpoint, `settings-read`
+//! ([`read_grant`]), only gets and watches: apps and the terminal window
+//! follow the theme and language through it but cannot change them
+//! (GUI-082). A call carries no sender identity, so the
 //! endpoint is the authority. The compositor's grant is SEND only (no
 //! GRANT), so it cannot pass it on; a restarted compositor gets it again. A change notification needs no
 //! kernel part: a client's watch call waits as one IPC call (ADR-0017
@@ -42,6 +45,9 @@ pub const CAP: &str = "settings";
 /// The desktop-layout endpoint's name in the server's and the compositor's
 /// startup blocks.
 pub const DESKTOP_CAP: &str = "settings-desktop";
+/// The read-only endpoint's name in the server's and the apps' startup
+/// blocks.
+pub const READ_CAP: &str = "settings-read";
 /// The server's name for its file service endpoint (settings directories only).
 const FILES_CAP: &str = "files";
 /// How often a crashed server is started again before settings stay at
@@ -51,13 +57,15 @@ const MAX_RESTARTS: u32 = 3;
 /// is a few file requests).
 const STOP_WAIT_MS: u64 = 5_000;
 
-/// The server's two endpoints.
+/// The server's three endpoints.
 #[derive(Clone)]
 struct Endpoints {
-    /// `settings`: every desktop process.
+    /// `settings`: the shell and the compositor.
     general: TryArc<Endpoint>,
     /// `settings-desktop`: the managed compositor only.
     desktop: TryArc<Endpoint>,
+    /// `settings-read`: apps and the terminal window.
+    read: TryArc<Endpoint>,
 }
 
 struct Service {
@@ -67,6 +75,7 @@ struct Service {
     holder: &'static Table,
     send: u32,
     desktop_send: u32,
+    read_send: u32,
 }
 
 static SERVICE: Mutex<Option<Service>> = Mutex::new(None);
@@ -123,10 +132,12 @@ fn create() -> Result<Service, Error> {
     let endpoints = Endpoints {
         general: Endpoint::create().ok_or(Error::NoMemory)?,
         desktop: Endpoint::create().ok_or(Error::NoMemory)?,
+        read: Endpoint::create().ok_or(Error::NoMemory)?,
     };
     let holder = Table::with_owner(0).map_err(|_| Error::NoMemory)?;
     let send = holder.insert_root(Object::Endpoint(endpoints.general.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let desktop_send = holder.insert_root(Object::Endpoint(endpoints.desktop.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
+    let read_send = holder.insert_root(Object::Endpoint(endpoints.read.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let server = launch(module, &endpoints)?;
     // Wait until it receives: its console lines about the settings files
     // then come before the caller's output (the shell's prompt), never
@@ -143,14 +154,15 @@ fn create() -> Result<Service, Error> {
         .map_err(|_| Error::NoMemory)?;
     // Lives as long as the kernel: the service is never torn down.
     let holder = Box::leak(Box::new(holder));
-    Ok(Service { endpoints, holder, send, desktop_send })
+    Ok(Service { endpoints, holder, send, desktop_send, read_send })
 }
 
 fn launch(module: &'static crate::limine::Module, endpoints: &Endpoints) -> Result<Arc<Process>, Error> {
     let files = crate::fs::settings_grant(FILES_CAP).map_err(Error::Files)?;
     let serve = Grant { name: CAP, object: Object::Endpoint(endpoints.general.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     let desktop = Grant { name: DESKTOP_CAP, object: Object::Endpoint(endpoints.desktop.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    crate::programs::start_module(module, "", &[serve, desktop, files]).map_err(Error::Start)
+    let read = Grant { name: READ_CAP, object: Object::Endpoint(endpoints.read.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    crate::programs::start_module(module, "", &[serve, desktop, read, files]).map_err(Error::Start)
 }
 
 fn watch(module: &'static crate::limine::Module, endpoint: Endpoints, mut server: Arc<Process>) {
@@ -179,20 +191,33 @@ fn watch(module: &'static crate::limine::Module, endpoint: Endpoints, mut server
     }
 }
 
-/// A send-only `settings` grant for a desktop process (compositor,
-/// terminal), starting the service first if needed. `None` without the
-/// module, or (with a console line) when the service cannot start.
+/// A send-only `settings` grant for the shell and the compositor, starting
+/// the service first if needed. `None` without the module, or (with a
+/// console line) when the service cannot start.
 pub fn client_grant() -> Option<Grant<'static>> {
-    grant(false)
+    grant(Kind::General)
+}
+
+/// A send-only `settings-read` grant: get and watch only, for apps and the
+/// terminal window (GUI-082).
+pub fn read_grant() -> Option<Grant<'static>> {
+    grant(Kind::Read)
 }
 
 /// A send-only `settings-desktop` grant: for the managed compositor alone,
 /// at every start and restart. Never give it to a terminal or an app.
 pub fn desktop_grant() -> Option<Grant<'static>> {
-    grant(true)
+    grant(Kind::Desktop)
 }
 
-fn grant(desktop: bool) -> Option<Grant<'static>> {
+#[derive(Clone, Copy)]
+enum Kind {
+    General,
+    Desktop,
+    Read,
+}
+
+fn grant(kind: Kind) -> Option<Grant<'static>> {
     match start() {
         Ok(()) => {}
         Err(Error::NotInstalled | Error::ShuttingDown) => return None,
@@ -203,25 +228,25 @@ fn grant(desktop: bool) -> Option<Grant<'static>> {
     }
     let guard = SERVICE.lock();
     let service = guard.as_ref()?;
-    let (name, endpoint, send) = if desktop {
-        (DESKTOP_CAP, &service.endpoints.desktop, service.desktop_send)
-    } else {
-        (CAP, &service.endpoints.general, service.send)
+    let (name, endpoint, send) = match kind {
+        Kind::Desktop => (DESKTOP_CAP, &service.endpoints.desktop, service.desktop_send),
+        Kind::Read => (READ_CAP, &service.endpoints.read, service.read_send),
+        Kind::General => (CAP, &service.endpoints.general, service.send),
     };
     // SEND only: no GRANT, so the holder cannot pass it on.
     Some(Grant { name, object: Object::Endpoint(endpoint.clone()), rights: rights::SEND, under: Some((service.holder, send)), flags: 0 })
 }
 
-/// `test=tfs`: the two grants name different endpoints and are SEND only
-/// (so neither can be passed on). `None` without the module.
+/// `test=tfs`: the three grants name different endpoints and are SEND only
+/// (so none can be passed on). `None` without the module.
 pub fn test_grants() -> Option<bool> {
-    let (general, desktop) = (client_grant()?, desktop_grant()?);
-    let (Object::Endpoint(g), Object::Endpoint(d)) = (&general.object, &desktop.object) else {
+    let (general, desktop, read) = (client_grant()?, desktop_grant()?, read_grant()?);
+    let (Object::Endpoint(g), Object::Endpoint(d), Object::Endpoint(r)) = (&general.object, &desktop.object, &read.object) else {
         return Some(false);
     };
-    Some(general.name == CAP && desktop.name == DESKTOP_CAP
-        && general.rights == rights::SEND && desktop.rights == rights::SEND
-        && !TryArc::ptr_eq(g, d))
+    Some(general.name == CAP && desktop.name == DESKTOP_CAP && read.name == READ_CAP
+        && [general.rights, desktop.rights, read.rights] == [rights::SEND; 3]
+        && !TryArc::ptr_eq(g, d) && !TryArc::ptr_eq(g, r) && !TryArc::ptr_eq(d, r))
 }
 
 /// Before power-off or restart, and before the file service stops: no new
@@ -233,10 +258,12 @@ pub fn stop() {
     };
     crate::ipc::close(&endpoints.general);
     crate::ipc::close(&endpoints.desktop);
+    crate::ipc::close(&endpoints.read);
     // Idle = a thread waits in `recv` on each again, so the server must
-    // receive on both endpoints in blocking `recv` calls (one thread each).
+    // receive on every endpoint in blocking `recv` calls (one thread each).
     let idle = || crate::ipc::closed_and_idle(&endpoints.general)
-        && crate::ipc::closed_and_idle(&endpoints.desktop);
+        && crate::ipc::closed_and_idle(&endpoints.desktop)
+        && crate::ipc::closed_and_idle(&endpoints.read);
     let deadline = crate::sched::deadline_after_ms(STOP_WAIT_MS);
     while !GONE.load(Ordering::Acquire) && !idle() && crate::time::ticks() < deadline {
         crate::sched::sleep_ms(1);

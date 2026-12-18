@@ -6,7 +6,8 @@ of another operating system on the same disk, or a USB stick. Status
 ext2/3/4 and NTFS; the disk driver serves the disk's other partitions
 read-only on a second endpoint, and the shell's `foreign` command lists them,
 reads directories and files and copies files into TFS (through `fsread`,
-below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "Partition
+below). FAT12/16/32 and exFAT can be written (`foreign put/mkdir/rm`, "Writing FAT"
+and "Writing exFAT" below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "Partition
 layer and foreign file systems".
 
 ## Rules
@@ -17,11 +18,12 @@ layer and foreign file systems".
   operating systems on a dual-boot machine, decided 2026-12-18), with the
   same testing as TFS (crash simulation, fuzzing) and its own write
   capability. NTFS and ext4 writing come after that, if at all.
-* **Read-only by construction, not by care.** `Disk` has no write method,
-  no crate is built with a write feature, and the reader's only way to the
-  disk is a block endpoint (`block-ro`) on which the driver refuses every
+* **Read-only by construction, not by care.** `Disk` has no write method
+  and `Volume` takes only a `Disk`, and the reader's only way to the disk is
+  a block endpoint (`block-ro`) on which the partition server refuses every
   write. A reader can be fooled by the bytes on the disk; it cannot change
-  them.
+  them. Writing is a separate type (`WritableVolume`) over a separate trait
+  (`DiskWrite`), reached only through `block-fat`.
 * **Never in the kernel, never in `tfs-server`.** The parsers read untrusted
   bytes, so they run in their own process (`fsread`) that holds no TFS keys
   and cannot open the Toren partition at all.
@@ -64,7 +66,7 @@ a reviewed change.
 |---|---|---|---|---|
 | ext2/3/4 | [`ext4-view`](https://crates.io/crates/ext4-view) 1.0.0 (2026-09) | MIT OR Apache-2.0 | none (`forbid(unsafe_code)`) | Read-only by design; replays the journal in memory. |
 | NTFS | [`ntfs`](https://crates.io/crates/ntfs) 0.4.0 (2023-06, Colin Finck) | MIT OR Apache-2.0 | none (`forbid(unsafe_code)`) | Read-only. No release since 2023. Does not decompress or decrypt (refused, above). Its `binrw` 0.11 triggers a future-incompatibility warning on current Rust. |
-| FAT12/16/32 | [`hadris-fat`](https://crates.io/crates/hadris-fat) 2.5.0 (2026-10) | MIT | 103 in the crate, about 15 in the read path: reads of a `repr(C)` union of 32-byte plain-data directory records, all bit patterns valid | Built with `read`, `lfn`, `alloc`, `sync` only. 3.0 is in release candidates. |
+| FAT12/16/32 | [`hadris-fat`](https://crates.io/crates/hadris-fat) 2.5.0 (2026-10) | MIT | 103 in the crate, about 15 in the read path: reads of a `repr(C)` union of 32-byte plain-data directory records, all bit patterns valid | Built with `read`, `write`, `lfn`, `alloc`, `sync` (`write` since 2026-12-18, used only by `WritableVolume`; about 15 more union reads in `write.rs`). 3.0 is in release candidates. |
 
 Rejected:
 
@@ -143,15 +145,16 @@ and are not planned yet.
 shell `foreign ...`  --spawn-->  fsread (one command, then exit)
                                    | block-ro: OPEN(partition), READ (sectors)
                                    v
-                     block driver (virtio-blk, AHCI): block-serve.rs + gpt.rs
-                                   ^
-                     tfs-server ---+ block: the Toren partition only (4 KiB blocks)
+                     part-server: block-serve.rs + gpt.rs (no DMA grant)
+                                   ^           | disk: sectors (protocol 6)
+                     tfs-server ---+ block     v
+                       (the Toren partition)  block driver (virtio-blk, AHCI, NVMe)
 ```
 
-* **The driver's second endpoint.** The kernel starts each block driver with
-  `block` (the Toren partition, for `tfs-server`) and `block-ro` (never in the
-  install boot). Both raise one notification; the driver takes calls from
-  them in turn. `OPEN` on `block-ro` names a partition as `DESCRIBE` numbers
+* **The partition server's second endpoint.** The kernel starts the
+  partition server (`part-server`, DOS-180) with `block` (the Toren
+  partition, for `tfs-server`) and `block-ro` (never in the install boot).
+  Both raise one notification; it takes calls from them in turn. `OPEN` on `block-ro` names a partition as `DESCRIBE` numbers
   it (GPT slot + 1; MBR 1-4 primary, 5 on logical; 0 = a disk without a
   table) and replies with its size in disk sectors and the sector size, so
   partitions that start at sector 63 or end off 4 KiB are read whole. The
@@ -188,9 +191,110 @@ shell `foreign ...`  --spawn-->  fsread (one command, then exit)
   partition and window, and a new `OPEN` replaces them), paths with spaces,
   a desktop file browser.
 
+## Writing FAT
+
+```
+shell `foreign put|mkdir|rm ...`  --spawn-->  fsread (block-ro, tfs, block-fat)
+                                                | block-fat: OPEN(FAT/exFAT partition), READ, WRITE, FLUSH
+                                                v
+                                   part-server (refuses ESP, Toren, NTFS, ext4, the table)
+```
+
+* **Who may write.** The kernel gives `block-fat` to the user shell only
+  (never in the install boot), and the shell passes it to `fsread` only for
+  `put`, `mkdir` and `rm`; `list`, `ls`, `cat` and `copy` run without it.
+  The typed command, which names the partition and the path, is the
+  confirmation: like the shell's TFS `rm`, there is no second prompt. The
+  partition server opens on `block-fat` only partitions whose type and boot
+  sector say FAT or exFAT, never the EFI system partition (that one only
+  the installer writes). The desktop and other apps get no write access to
+  foreign disks; the disk manager will decide that with its own confirmation.
+* **Commands.** `foreign put <n> <tfs path> <path>` writes a TFS file as a
+  new file (never over an existing name, in any case), then reads it back
+  through a fresh read-only mount and compares the CRC-32; if it differs,
+  the file is deleted again. `foreign mkdir <n> <path>`, `foreign rm <n>
+  <path>` (a file or an empty directory).
+* **The dirty mark.** Before the first change the volume is marked "not
+  cleanly unmounted" in both places other systems look: `FAT[1]`'s clean bit
+  (Windows) and the boot sector's state byte (Linux), and the mark is on the
+  disk before anything else is written. It is cleared only after everything
+  is on the disk and only if no change failed half-way. A crash, a disk
+  error or a failed change leaves it, so Windows (chkdsk) or Linux
+  (fsck.fat) offers a check that reclaims what a half-done change left
+  behind (an interrupted `put` can leave lost clusters).
+* **Refused.** A volume that is already marked (another system may still
+  have it mounted: Windows Fast Startup or hibernation keep it mounted, and
+  writing under Windows' cached view corrupts it; run chkdsk or shut Windows
+  down fully first). Names FAT allows but Windows cannot use: reserved device
+  names (`CON`, `NUL`, `COM1`, ...) with any extension, a trailing dot or
+  space. Writing NTFS, ext4 (`Unsupported`).
+* **Block cache.** `fsread` is a one-shot process, so writes are cached only
+  for one command: whole 4 KiB blocks (file data) go straight to the disk;
+  partial blocks (directory and FAT entries) are changed in the cache and
+  written back in disk order at the end, then the disk is flushed.
+* **Tests.** `user/foreign-fs/tests/write.rs`: FAT12, FAT16 and FAT32
+  images written, read back through a fresh read-only volume and checked
+  with dosfstools' `fsck.fat -n`; the dirty mark while writing, after a
+  dropped volume (a crash) and after a failed source; a disk that stops
+  taking writes at each of the first 40 writes (never a panic; the volume is
+  either untouched or left marked); small changes sharing block writes. QEMU
+  case `foreign-fs`: `put`, `mkdir`, `rm`, refusals and a `mkdir` through
+  the shell on the FAT32 partition, then `fsck.fat -n` and mtools (an
+  independent FAT implementation) read the partition back.
+* **Limits.** Timestamps are 1980-01-01 00:00: the kernel's wall clock gives
+  only the time of day, no date (`foreign_fs::set_clock` is ready for when it
+  does). No rename or overwrite yet. Not fuzzed yet: the write path runs
+  only after the reader has opened the volume, but a damaged FAT can still
+  lead the crate's allocator astray; the dirty mark then makes the next
+  Windows or Linux mount check it.
+
+## Writing exFAT
+
+`src/exfat/write.rs`, Toren's own code next to the exFAT reader (the exFAT
+write path in `hadris-fat` is a preview). The same commands, endpoint, block
+cache and rules as FAT writing above, with these exFAT specifics:
+
+* **The dirty mark** is `VolumeDirty` in the main boot sector's
+  VolumeFlags (outside the boot region checksum, so the checksum stays
+  valid), set and on the disk before the first change, cleared after a clean
+  finish. A volume with `VolumeDirty` or `MediaFailure` set is refused.
+  `close` also updates PercentInUse.
+* **Names** are compared through the volume's own up-case table (read and
+  checksum-checked from the root directory), as Windows does, so `Ärlig.txt`
+  and `äRLIG.TXT` are the same name; new entry sets carry the NameHash
+  computed through that table. Refused: empty or over 255 UTF-16 units,
+  control characters, `" * / : < > ? \ |`, and the Windows rules above.
+* **Allocation** from the allocation bitmap, first fit from where the last
+  allocation ended. New files and directories use FAT chains (`NoFatChain`
+  clear). A directory another system made contiguous (`NoFatChain`) grows
+  into the next cluster if it is free; otherwise its implicit chain is
+  written into the FAT and the flag cleared. Directories grow one zeroed
+  cluster at a time, up to the specification's 256 MiB.
+* **Order.** `put` writes data, bitmap and FAT first and the entry set
+  last; `rm` marks the entry set unused first, then frees the clusters. A
+  crash in between loses clusters at most; the dirty mark makes Windows or
+  Linux check the volume.
+* **Timestamps** carry a valid UTC offset of +0 (Toren's clock is UTC), so
+  other systems show them in their own time zone.
+* **Refused:** volumes with two FATs (TexFAT), files with an unknown
+  critical secondary entry (`rm`).
+* **Tests.** `tests/write.rs` runs the FAT tests on the exFAT image too
+  (write, read back, dirty mark, failed source, a disk that stops taking
+  writes), plus directories that grow past one cluster (a new one, the root
+  and a contiguous one from the image, with 200-character names), case
+  folding beyond ASCII, freed entries used again, removing everything, and a
+  full volume; each result passes exfatprogs' `fsck.exfat -n`. In CI both
+  `fsck.fat` and `fsck.exfat` are required. QEMU case `foreign-fs` writes
+  partition 4 (exFAT) with `mkdir`, `put`, `rm` and a case-folded duplicate,
+  then runs `fsck.exfat -n` on the partition.
+* **Limits:** the same as FAT (no rename or overwrite, not fuzzed yet). No
+  independent exFAT reader runs in CI without root (exfat-fuse needs FUSE),
+  so file contents are checked by Toren's own read-back CRC, structures by
+  `fsck.exfat`.
+
 ## Next steps
 
-1. Later: FAT and exFAT writing (above), with its own write capability; a
+1. Fuzzing the FAT and exFAT write paths; rename; a
    USB mass-storage driver, without which USB sticks cannot be read at all;
    NVMe (0.6); a long-running reader for the desktop once several programs
    need foreign files at once.

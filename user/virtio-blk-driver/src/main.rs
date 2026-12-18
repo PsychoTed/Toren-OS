@@ -21,17 +21,12 @@ fn main() {}
 mod layout;
 
 #[cfg(target_os = "none")]
-#[path = "../../block-protocol.rs"]
+#[path = "../../disk-protocol.rs"]
 #[allow(dead_code)] // shared with the client
-mod protocol;
-
-#[cfg(any(test, target_os = "none"))]
-#[path = "../../gpt.rs"]
-#[allow(dead_code)] // the listing helpers are for tfs-client
-mod gpt;
+mod disk_protocol;
 
 #[cfg(target_os = "none")]
-#[path = "../../block-serve.rs"]
+#[path = "../../disk-serve.rs"]
 mod serve;
 
 #[cfg(target_os = "none")]
@@ -503,14 +498,8 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| {
-                probe(
-                    device,
-                    start.args(),
-                    start.capability("block"),
-                    start.capability("block-ro"),
-                )
-            }) {
+            .and_then(|device| probe(device, start.args(), start.capability("disk")))
+        {
             Ok(Mode::Selftest | Mode::Serve | Mode::Install) => 0,
             Ok(Mode::Abort) => ABORT_EXIT,
             Err(error) => {
@@ -528,19 +517,14 @@ mod target {
     enum Mode {
         Selftest,
         Abort,
+        /// Serve the disk in sectors to the partition server (`../../disk-serve.rs`).
         Serve,
-        /// `serve` for the installer: whole-disk writes after its confirmation (only from the
-        /// kernel's install boot entry).
+        /// `serve` in the kernel's install boot: the partition table may be written.
         Install,
     }
 
     #[inline(never)]
-    fn probe(
-        device: Handle,
-        args: &str,
-        block: Option<Handle>,
-        foreign: Option<Handle>,
-    ) -> Result<Mode, &'static str> {
+    fn probe(device: Handle, args: &str, block: Option<Handle>) -> Result<Mode, &'static str> {
         let mode = match args {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
@@ -549,7 +533,7 @@ mod target {
             _ => return Err("unknown mode"),
         };
         let block = match (mode, block) {
-            (Mode::Serve | Mode::Install, None) => return Err("serve without a block endpoint"),
+            (Mode::Serve | Mode::Install, None) => return Err("serve without a disk endpoint"),
             (Mode::Serve | Mode::Install, Some(block)) => Some(Endpoint(block)),
             _ => None,
         };
@@ -601,13 +585,9 @@ mod target {
             return Ok(mode);
         }
         let result = start(&mut disk, &mut bars, notify, config).and_then(|()| match block {
-            Some(endpoint) => crate::serve::serve(
-                &mut disk,
-                endpoint,
-                foreign.map(Endpoint),
-                "virtio-blk",
-                mode == Mode::Install,
-            ),
+            Some(endpoint) => {
+                crate::serve::serve(&mut disk, endpoint, "virtio-blk", mode == Mode::Install)
+            }
             None => selftest(&mut disk),
         });
         if result.is_err() {

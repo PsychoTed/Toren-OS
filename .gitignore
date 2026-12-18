@@ -8,3 +8,8 @@
 /user/target
 /user/*/target
 /gui/proto/target
+/gui/keymap/target
+/gui/i18n/target
+/tfs-recovery/target
+/apps/target
+__pycache__/

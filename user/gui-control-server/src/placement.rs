@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use toren_gui_proto::{SizeSpec, WindowState};
+
 pub const TITLE: u32 = 24;
 /// Rows above and below the work area kept free for the default row of
 /// desktop components (ADR-0031 section 1): an 8-pixel margin, a 24-pixel
@@ -10,8 +12,20 @@ pub const BOTTOM_ROW: u32 = 40;
 pub const TASK: u32 = 72;
 pub const WIDTH: u32 = 192;
 pub const HEIGHT: u32 = 80;
+/// The largest window buffer, in bytes: one pixel arena of the shared
+/// mapping window (gui-control-pixels.rs).
+pub const MAX_WINDOW_BYTES: u32 = 16 << 20;
+/// Physical pixels per logical pixel (ADR-0033 section 8). One until
+/// outputs report a scale.
+pub const SCALE: u32 = 1;
+/// The smallest window content: room for the title-bar controls.
+const FLOOR: Point = Point(64, 16);
 const SLOTS: usize = 8;
 const GRIP: u32 = 8;
+/// Two presses on a title bar within this time are a double click.
+const DOUBLE_CLICK_NS: u64 = 500_000_000;
+/// Width of one title-bar button.
+const BUTTON: u32 = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point(pub u32, pub u32);
@@ -22,8 +36,42 @@ pub struct Frame {
     pub extent: Point,
 }
 
+/// A window's content size and the range the user may resize it in, in
+/// physical pixels. Equal min and max: the window cannot be resized.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub extent: Point,
+    pub min: Point,
+    pub max: Point,
+    /// The app (or its fixed buffer) set the maximum. Without one, the
+    /// maximum only keeps resizing within the work area, and maximize and
+    /// full screen may go beyond it.
+    pub bounded: bool,
+}
+
+impl Limits {
+    pub const fn fixed(extent: Point) -> Self {
+        Self {
+            extent,
+            min: extent,
+            max: extent,
+            bounded: true,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_extent(self, extent: Point) -> Self {
+        Self { extent, ..self }
+    }
+
+    fn resizable(&self) -> bool {
+        self.min != self.max
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ResizeDrag {
+    slot: usize,
     cursor: Point,
     frame: Frame,
     horizontal: i32,
@@ -33,6 +81,7 @@ struct ResizeDrag {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
     Close,
+    Maximize,
     Minimize,
 }
 
@@ -40,22 +89,28 @@ enum Control {
 struct Window {
     origin: Point,
     minimized: bool,
+    state: WindowState,
+    /// The normal frame to return to from maximized or full screen.
+    restore: Option<Frame>,
+    /// A frame and state sent to the app and not yet committed by its frame.
+    pending: Option<(Frame, WindowState)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     None,
     Close(usize),
-    Resize(Frame),
+    Resize(usize, Frame),
+    /// The user asked for this state (title-bar button or double click).
+    State(usize, WindowState),
 }
 
 pub struct Placement {
     size: Point,
-    extent: Point,
-    initial_extent: Point,
-    resize_max: Option<Point>,
+    /// The limits of a window whose app sent no size wish.
+    default: Limits,
+    limits: [Limits; SLOTS],
     resizing: Option<ResizeDrag>,
-    pending: Option<Frame>,
     cursor: Point,
     windows: [Option<Window>; SLOTS],
     order: [usize; SLOTS],
@@ -63,6 +118,8 @@ pub struct Placement {
     drag: Option<(usize, Point)>,
     left_down: bool,
     armed: Option<(usize, Control)>,
+    now: u64,
+    title_press: Option<(usize, u64)>,
 }
 
 impl Placement {
@@ -83,13 +140,12 @@ impl Placement {
         {
             return None;
         }
+        let default = Limits::fixed(extent);
         Some(Self {
             size: Point(width, height),
-            extent,
-            initial_extent: extent,
-            resize_max: None,
+            default,
+            limits: [default; SLOTS],
             resizing: None,
-            pending: None,
             cursor: Point(0, 0),
             windows: [None; SLOTS],
             order: core::array::from_fn(|slot| slot),
@@ -97,55 +153,250 @@ impl Placement {
             drag: None,
             left_down: false,
             armed: None,
+            now: 0,
+            title_press: None,
         })
     }
 
-    pub fn extent(&self) -> Point {
-        self.extent
-    }
-
-    pub fn enable_resize(&mut self, max: Point) {
-        if max.0 >= self.extent.0
-            && max.1 >= self.extent.1
-            && self.size.0 >= self.extent.0 + 2 * GRIP
-            && self.work_bottom() >= TOP_ROW + self.extent.1 + TITLE + 2 * GRIP
+    /// Give windows without a size wish this extent, resizable between
+    /// min and max, when the output has room for it and the grips.
+    pub fn resizable_default(&mut self, extent: Point, min: Point, max: Point) {
+        if min.0 <= extent.0
+            && min.1 <= extent.1
+            && max.0 >= extent.0
+            && max.1 >= extent.1
+            && self.size.0 >= extent.0 + 2 * GRIP
+            && self.work_bottom() >= TOP_ROW + extent.1 + TITLE + 2 * GRIP
         {
-            self.resize_max = Some(max);
+            self.default = Limits {
+                extent,
+                min,
+                max,
+                bounded: true,
+            };
+            for (slot, limits) in self.limits.iter_mut().enumerate() {
+                if self.windows[slot].is_none() {
+                    *limits = self.default;
+                }
+            }
         }
     }
 
-    pub fn pending_resize(&mut self, frame: Frame) {
-        self.pending = Some(frame);
+    /// The limits for an app's size wish (ADR-0033 section 8): logical
+    /// pixels times the scale, clamped to the work area, the buffer limit
+    /// and the smallest size that keeps the title-bar controls.
+    pub fn fit(&self, spec: SizeSpec) -> Limits {
+        let physical = |width: u32, height: u32| {
+            Point(width.saturating_mul(SCALE), height.saturating_mul(SCALE))
+        };
+        let work = self.work_bottom().saturating_sub(TOP_ROW + TITLE);
+        let room_width = self.size.0.saturating_sub(2 * GRIP).max(FLOOR.0);
+        let wished = physical(spec.max.width, spec.max.height);
+        let max_width = match wished.0 {
+            0 => room_width,
+            width => width.clamp(FLOOR.0, room_width),
+        };
+        let room_height = work
+            .saturating_sub(2 * GRIP)
+            .min(MAX_WINDOW_BYTES / 4 / max_width)
+            .max(FLOOR.1);
+        let max_height = match wished.1 {
+            0 => room_height,
+            height => height.clamp(FLOOR.1, room_height),
+        };
+        let max = Point(max_width, max_height);
+        let min = physical(spec.min.width, spec.min.height);
+        let min = Point(min.0.clamp(FLOOR.0, max.0), min.1.clamp(FLOOR.1, max.1));
+        let extent = physical(spec.default.width, spec.default.height);
+        Limits {
+            extent: Point(extent.0.clamp(min.0, max.0), extent.1.clamp(min.1, max.1)),
+            min,
+            max,
+            bounded: wished != Point(0, 0),
+        }
     }
 
-    pub fn commit_resize(&mut self, extent: Point) -> Option<Frame> {
-        let next = self.pending.filter(|frame| frame.extent == extent)?;
-        let window = self.windows[0].as_mut()?;
+    /// Set the size of a window before it opens.
+    pub fn set_limits(&mut self, slot: usize, limits: Limits) {
+        if self.windows[slot].is_none() {
+            self.limits[slot] = limits;
+        } else {
+            // An open window keeps its size; only the range changes.
+            let extent = self.limits[slot].extent;
+            self.limits[slot] = Limits { extent, ..limits };
+        }
+    }
+
+    #[cfg(test)]
+    pub fn limits(&self, slot: usize) -> Limits {
+        self.limits[slot]
+    }
+
+    pub fn extent(&self, slot: usize) -> Point {
+        self.limits[slot].extent
+    }
+
+    pub fn pending_resize(&mut self, slot: usize, frame: Frame, state: WindowState) {
+        if let Some(window) = &mut self.windows[slot] {
+            window.pending = Some((frame, state));
+        }
+    }
+
+    /// A frame of `extent` arrived: apply the pending resize or state it
+    /// answers, or adopt a size the compositor sent without a drag. Returns
+    /// the old frame when the window changed and is visible.
+    pub fn commit_resize(&mut self, slot: usize, extent: Point) -> Option<Frame> {
+        let window = self.windows[slot].as_mut()?;
         let old = Frame {
             origin: window.origin,
-            extent: self.extent,
+            extent: self.limits[slot].extent,
         };
-        window.origin = next.origin;
-        self.extent = next.extent;
-        self.pending = None;
-        (!window.minimized).then_some(old)
+        let minimized = window.minimized;
+        match window.pending.filter(|(frame, _)| frame.extent == extent) {
+            Some((next, state)) => {
+                if window.state == WindowState::Normal && state != WindowState::Normal {
+                    window.restore = Some(old);
+                } else if state == WindowState::Normal {
+                    window.restore = None;
+                }
+                window.origin = next.origin;
+                window.state = state;
+                window.pending = None;
+                self.limits[slot].extent = extent;
+            }
+            None if extent != old.extent => {
+                self.limits[slot].extent = extent;
+                if window.state == WindowState::Normal {
+                    let origin = self.clamp(slot, old.origin);
+                    if let Some(window) = &mut self.windows[slot] {
+                        window.origin = origin;
+                    }
+                }
+            }
+            None => return None,
+        }
+        (!minimized).then_some(old)
+    }
+
+    pub fn state(&self, slot: usize) -> WindowState {
+        self.windows[slot].map_or(WindowState::Normal, |window| window.state)
+    }
+
+    /// The frame for `state` (ADR-0033 section 8): the work area when
+    /// maximized, the whole output in full screen, the saved frame when
+    /// normal again. None if the window cannot change now: it is missing,
+    /// minimized, waiting for a frame, already in that state, has a fixed
+    /// size, or the buffer would be too large.
+    pub fn state_frame(&self, slot: usize, state: WindowState) -> Option<Frame> {
+        let window = self.windows[slot]?;
+        if window.minimized
+            || window.pending.is_some()
+            || window.state == state
+            || !self.limits[slot].resizable()
+        {
+            return None;
+        }
+        let fits = |Point(width, height): Point| {
+            u64::from(width) * u64::from(height) * 4 <= u64::from(MAX_WINDOW_BYTES)
+        };
+        let limits = self.limits[slot];
+        let frame = match state {
+            WindowState::Normal => window.restore?,
+            // An app with a maximum gets at most that, in the corner.
+            WindowState::Maximized => Frame {
+                origin: Point(0, TOP_ROW),
+                extent: Point(
+                    self.size.0.min(if limits.bounded {
+                        limits.max.0
+                    } else {
+                        u32::MAX
+                    }),
+                    (self.work_bottom() - TOP_ROW - TITLE).min(if limits.bounded {
+                        limits.max.1
+                    } else {
+                        u32::MAX
+                    }),
+                ),
+            },
+            WindowState::Fullscreen
+                if limits.bounded && (limits.max.0 < self.size.0 || limits.max.1 < self.size.1) =>
+            {
+                return None;
+            }
+            WindowState::Fullscreen => Frame {
+                origin: Point(0, 0),
+                extent: self.size,
+            },
+            // Tiling is a later ADR-0024 layout.
+            WindowState::Tiled => return None,
+        };
+        fits(frame.extent).then_some(frame)
+    }
+
+    /// The state the focused window's maximize button or Super+Up/Down
+    /// asks for.
+    pub fn toggled(&self, slot: usize) -> WindowState {
+        match self.state(slot) {
+            WindowState::Normal => WindowState::Maximized,
+            _ => WindowState::Normal,
+        }
+    }
+
+    /// The title bar's height: none in full screen.
+    pub fn title_height(&self, slot: usize) -> u32 {
+        if self.state(slot) == WindowState::Fullscreen {
+            0
+        } else {
+            TITLE
+        }
+    }
+
+    /// The window's whole frame on screen, title bar included.
+    pub fn outer(&self, slot: usize) -> Option<(u32, u32, u32, u32)> {
+        let Point(x, y) = self.origin(slot)?;
+        let Point(width, height) = self.limits[slot].extent;
+        Some((x, y, width, self.title_height(slot) + height))
+    }
+
+    /// The window on top is in full screen: it covers the desktop
+    /// components too.
+    pub fn fullscreen_top(&self) -> Option<usize> {
+        self.order
+            .iter()
+            .rev()
+            .copied()
+            .find(|&slot| self.origin(slot).is_some())
+            .filter(|&slot| self.state(slot) == WindowState::Fullscreen)
+    }
+
+    /// Whether the window shows three title-bar buttons (minimize,
+    /// maximize, close) rather than two: only resizable windows maximize.
+    pub fn maximizable(&self, slot: usize) -> bool {
+        self.limits[slot].resizable()
+    }
+
+    /// The time of the next pointer button, for double clicks.
+    pub fn set_now(&mut self, now: u64) {
+        self.now = now;
     }
 
     pub fn open(&mut self, slot: usize) {
         if self.windows[slot].is_none() {
             let offset = 16 + slot as u32 * 24;
             self.windows[slot] = Some(Window {
-                origin: self.clamp(Point(offset, TOP_ROW + offset)),
+                origin: self.clamp(slot, Point(offset, TOP_ROW + offset)),
                 minimized: false,
+                state: WindowState::Normal,
+                restore: None,
+                pending: None,
             });
         }
     }
 
     pub fn remove(&mut self, slot: usize) {
         self.windows[slot] = None;
-        if slot == 0 && self.resize_max.is_some() {
-            self.extent = self.initial_extent;
-            self.pending = None;
+        self.limits[slot] = self.default;
+        if self.resizing.is_some_and(|drag| drag.slot == slot) {
             self.resizing = None;
         }
         if self.armed.is_some_and(|(armed, _)| armed == slot) {
@@ -158,7 +409,6 @@ impl Placement {
             self.drag = None;
         }
     }
-
     /// A dock click on a window's entry: restore and raise it, or minimize
     /// it when it is already the focused, visible window.
     pub fn toggle_window(&mut self, slot: usize) {
@@ -217,19 +467,44 @@ impl Placement {
             .map(|window| window.origin)
     }
 
+    /// The cursor relative to a window's content (below its title bar).
+    pub fn relative(&self, slot: usize) -> Option<(i32, i32)> {
+        let Point(left, top) = self.origin(slot)?;
+        let Point(x, y) = self.cursor;
+        Some((
+            i32::try_from(i64::from(x) - i64::from(left)).ok()?,
+            i32::try_from(i64::from(y) - i64::from(top) - i64::from(self.title_height(slot)))
+                .ok()?,
+        ))
+    }
+
+    /// The focused window whose content is under the cursor, unless the
+    /// compositor is moving or resizing a window.
+    pub fn content_under(&self) -> Option<usize> {
+        if self.drag.is_some() || self.resizing.is_some() {
+            return None;
+        }
+        let slot = self.hit().filter(|&slot| Some(slot) == self.focus)?;
+        let (_, y) = self.relative(slot)?;
+        (y >= 0).then_some(slot)
+    }
+
     pub fn has_window(&self, slot: usize) -> bool {
         self.windows[slot].is_some()
     }
 
-    fn clamp(&self, Point(x, y): Point) -> Point {
-        let inset = if self.resize_max.is_some() { GRIP } else { 0 };
-        Point(
-            x.clamp(inset, self.size.0 - self.extent.0 - inset),
-            y.clamp(
-                TOP_ROW + inset,
-                self.work_bottom() - self.extent.1 - TITLE - inset,
-            ),
-        )
+    fn clamp(&self, slot: usize, Point(x, y): Point) -> Point {
+        let limits = self.limits[slot];
+        let inset = if limits.resizable() { GRIP } else { 0 };
+        let Point(width, height) = limits.extent;
+        // A window too large for the room left by the grips keeps its
+        // grip margin on the top-left side.
+        let right = self.size.0.saturating_sub(width + inset).max(inset);
+        let bottom = self
+            .work_bottom()
+            .saturating_sub(height + TITLE + inset)
+            .max(TOP_ROW + inset);
+        Point(x.clamp(inset, right), y.clamp(TOP_ROW + inset, bottom))
     }
 
     pub fn motion(&mut self, axis: u16, delta: i32) {
@@ -240,10 +515,13 @@ impl Placement {
             _ => return,
         };
         if let Some((slot, Point(dx, dy))) = self.drag {
-            let origin = self.clamp(Point(
-                self.cursor.0.saturating_sub(dx),
-                self.cursor.1.saturating_sub(dy),
-            ));
+            let origin = self.clamp(
+                slot,
+                Point(
+                    self.cursor.0.saturating_sub(dx),
+                    self.cursor.1.saturating_sub(dy),
+                ),
+            );
             if let Some(window) = &mut self.windows[slot] {
                 window.origin = origin;
             }
@@ -262,7 +540,7 @@ impl Placement {
                 return if frame.extent == drag.frame.extent {
                     Action::None
                 } else {
-                    Action::Resize(frame)
+                    Action::Resize(drag.slot, frame)
                 };
             }
             let Some((slot, control)) = self.armed.take() else {
@@ -273,6 +551,7 @@ impl Placement {
             }
             return match control {
                 Control::Close => Action::Close(slot),
+                Control::Maximize => Action::State(slot, self.toggled(slot)),
                 Control::Minimize => {
                     if let Some(window) = &mut self.windows[slot] {
                         window.minimized = true;
@@ -284,7 +563,7 @@ impl Placement {
         }
         let Point(x, y) = self.cursor;
         if let Some(drag) = self.resize_handle() {
-            self.raise(0);
+            self.raise(drag.slot);
             self.resizing = Some(drag);
             return Action::None;
         }
@@ -295,56 +574,71 @@ impl Placement {
         self.raise(slot);
         if let Some(control) = self.control(slot) {
             self.armed = Some((slot, control));
-        } else if self.pending.is_none()
-            && let Some(Point(left, top)) = self.origin(slot)
-            && y < top + TITLE
+        } else if let Some(Point(left, top)) = self.origin(slot)
+            && y < top + self.title_height(slot)
         {
-            self.drag = Some((slot, Point(x - left, y - top)));
+            let double = self.title_press.take().is_some_and(|(pressed, at)| {
+                pressed == slot && self.now.saturating_sub(at) < DOUBLE_CLICK_NS
+            });
+            if double && self.maximizable(slot) {
+                return Action::State(slot, self.toggled(slot));
+            }
+            self.title_press = Some((slot, self.now));
+            if self.windows[slot].is_some_and(|window| {
+                window.pending.is_none() && window.state == WindowState::Normal
+            }) {
+                self.drag = Some((slot, Point(x - left, y - top)));
+            }
         }
         Action::None
     }
 
+    /// The grip under the cursor: within GRIP pixels outside the frame of
+    /// a resizable window, unless a window above covers that spot.
     fn resize_handle(&self) -> Option<ResizeDrag> {
-        self.resize_max?;
-        if self.pending.is_some() {
-            return None;
-        }
-        let origin = self.origin(0)?;
-        let Point(left, top) = origin;
-        let Point(width, height) = self.extent;
-        let (right, bottom) = (left + width, top + TITLE + height);
         let Point(x, y) = self.cursor;
-        if x < left - GRIP
-            || x >= right + GRIP
-            || y < top - GRIP
-            || y >= bottom + GRIP
-            || (x >= left && x < right && y >= top && y < bottom)
-        {
-            return None;
+        for slot in self.order.iter().rev().copied() {
+            let Some(origin) = self.origin(slot) else {
+                continue;
+            };
+            let Point(left, top) = origin;
+            let Point(width, height) = self.limits[slot].extent;
+            let (right, bottom) = (left + width, top + TITLE + height);
+            if x >= left && x < right && y >= top && y < bottom {
+                return None;
+            }
+            if !self.limits[slot].resizable()
+                || self.windows[slot].is_some_and(|window| {
+                    window.pending.is_some() || window.state != WindowState::Normal
+                })
+                || x + GRIP < left
+                || x >= right + GRIP
+                || y + GRIP < top
+                || y >= bottom + GRIP
+            {
+                continue;
+            }
+            let side = |at: u32, low: u32, high: u32| {
+                if at < low {
+                    -1
+                } else if at >= high {
+                    1
+                } else {
+                    0
+                }
+            };
+            return Some(ResizeDrag {
+                slot,
+                cursor: self.cursor,
+                frame: Frame {
+                    origin,
+                    extent: Point(width, height),
+                },
+                horizontal: side(x, left, right),
+                vertical: side(y, top, bottom),
+            });
         }
-        let horizontal = if x < left {
-            -1
-        } else if x >= right {
-            1
-        } else {
-            0
-        };
-        let vertical = if y < top {
-            -1
-        } else if y >= bottom {
-            1
-        } else {
-            0
-        };
-        Some(ResizeDrag {
-            cursor: self.cursor,
-            frame: Frame {
-                origin,
-                extent: self.extent,
-            },
-            horizontal,
-            vertical,
-        })
+        None
     }
 
     fn resize_frame(&self, drag: ResizeDrag) -> Frame {
@@ -379,7 +673,11 @@ impl Placement {
                 size,
             )
         }
-        let Point(max_width, max_height) = self.resize_max.unwrap();
+        let Limits {
+            min: Point(min_width, min_height),
+            max: Point(max_width, max_height),
+            ..
+        } = self.limits[drag.slot];
         let delta = |now: u32, before: u32| (now as i32).saturating_sub(before as i32);
         let Frame {
             origin: Point(x, y),
@@ -390,7 +688,7 @@ impl Placement {
             width,
             delta(self.cursor.0, drag.cursor.0),
             drag.horizontal,
-            (0, self.size.0, WIDTH, max_width),
+            (0, self.size.0, min_width, max_width),
             8,
         );
         let (top, outer_height) = axis(
@@ -401,7 +699,7 @@ impl Placement {
             (
                 TOP_ROW,
                 self.work_bottom(),
-                HEIGHT + TITLE,
+                min_height + TITLE,
                 max_height + TITLE,
             ),
             16,
@@ -420,8 +718,8 @@ impl Placement {
     fn hit(&self) -> Option<usize> {
         let Point(x, y) = self.cursor;
         self.order.iter().rev().copied().find(|&slot| {
-            self.origin(slot).is_some_and(|Point(left, top)| {
-                x >= left && x < left + self.extent.0 && y >= top && y < top + TITLE + self.extent.1
+            self.outer(slot).is_some_and(|(left, top, width, height)| {
+                x >= left && x < left + width && y >= top && y < top + height
             })
         })
     }
@@ -429,13 +727,15 @@ impl Placement {
     fn control(&self, slot: usize) -> Option<Control> {
         let Point(x, y) = self.cursor;
         let Point(left, top) = self.origin(slot)?;
-        if y >= top + TITLE || x < left + self.extent.0 - 32 {
+        let width = self.limits[slot].extent.0;
+        let buttons = if self.maximizable(slot) { 3 } else { 2 };
+        if y >= top + self.title_height(slot) || x < left + width - buttons * BUTTON {
             return None;
         }
-        Some(if x >= left + self.extent.0 - 16 {
-            Control::Close
-        } else {
-            Control::Minimize
+        Some(match (left + width - x - 1) / BUTTON {
+            0 => Control::Close,
+            1 if buttons == 3 => Control::Maximize,
+            _ => Control::Minimize,
         })
     }
 
@@ -450,6 +750,32 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_focused_content_is_under_the_pointer_and_never_mid_drag() {
+        let mut desktop = Placement::new(800, 600, 2).unwrap();
+        desktop.open(0);
+        // Over the title bar of window 0 at (16, 56): not content.
+        desktop.motion(0, 40);
+        desktop.motion(1, 60);
+        assert_eq!(desktop.relative(0), Some((24, -20)));
+        desktop.button(true);
+        assert_eq!(desktop.focus(), Some(0));
+        // Dragging the title bar: nothing is under the pointer.
+        assert_eq!(desktop.content_under(), None);
+        desktop.button(false);
+        desktop.motion(1, 30);
+        assert_eq!(desktop.content_under(), Some(0));
+        assert_eq!(desktop.relative(0), Some((24, 10)));
+        desktop.open(1);
+        desktop.motion(0, 200);
+        desktop.motion(1, 200);
+        // A click on the bare desktop drops focus: no window hears the pointer.
+        desktop.button(true);
+        desktop.button(false);
+        assert_eq!(desktop.focus(), None);
+        assert_eq!(desktop.content_under(), None);
+    }
 
     #[test]
     fn switching_cycles_open_windows_and_restores_minimized_windows() {
@@ -470,7 +796,7 @@ mod tests {
     #[test]
     fn outward_resize_stops_before_screen_edge_and_panel() {
         let mut desktop = Placement::with_extent(800, 600, 2, Point(640, 400)).unwrap();
-        desktop.enable_resize(Point(960, 640));
+        desktop.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
         desktop.open(0);
         desktop.motion(0, 657);
         desktop.motion(1, 481);
@@ -479,10 +805,13 @@ mod tests {
         desktop.motion(1, 1000);
         assert_eq!(
             desktop.button(false),
-            Action::Resize(Frame {
-                origin: Point(16, 56),
-                extent: Point(776, 464),
-            })
+            Action::Resize(
+                0,
+                Frame {
+                    origin: Point(16, 56),
+                    extent: Point(776, 464),
+                }
+            )
         );
     }
 
@@ -494,7 +823,7 @@ mod tests {
                     continue;
                 }
                 let mut desktop = Placement::with_extent(800, 600, 2, Point(640, 400)).unwrap();
-                desktop.enable_resize(Point(960, 640));
+                desktop.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
                 desktop.open(0);
                 let grip = |axis, start, end| match axis {
                     -1 => start - 6,
@@ -507,11 +836,11 @@ mod tests {
                 desktop.button(true);
                 desktop.motion(0, -horizontal * 32);
                 desktop.motion(1, -vertical * 32);
-                let Action::Resize(frame) = desktop.button(false) else {
+                let Action::Resize(0, frame) = desktop.button(false) else {
                     panic!("no resize from edge")
                 };
                 assert_eq!(desktop.origin(0), Some(Point(16, 56)));
-                assert_eq!(desktop.extent(), Point(640, 400));
+                assert_eq!(desktop.extent(0), Point(640, 400));
                 let shift = |edge| if edge < 0 { 32 } else { 0 };
                 let shrink = |edge| if edge != 0 { 32 } else { 0 };
                 assert_eq!(
@@ -522,10 +851,10 @@ mod tests {
                     frame.extent,
                     Point(640 - shrink(horizontal), 400 - shrink(vertical))
                 );
-                desktop.pending_resize(frame);
-                assert!(desktop.commit_resize(Point(640, 400)).is_none());
+                desktop.pending_resize(0, frame, WindowState::Normal);
+                assert!(desktop.commit_resize(0, Point(640, 400)).is_none());
                 assert_eq!(
-                    desktop.commit_resize(frame.extent).unwrap().origin,
+                    desktop.commit_resize(0, frame.extent).unwrap().origin,
                     Point(16, 56)
                 );
                 assert_eq!(desktop.origin(0), Some(frame.origin));
@@ -553,7 +882,7 @@ mod tests {
     #[test]
     fn resizing_the_top_edge_stops_below_the_top_bar() {
         let mut desktop = Placement::with_extent(800, 600, 2, Point(640, 400)).unwrap();
-        desktop.enable_resize(Point(960, 640));
+        desktop.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
         desktop.open(0);
         // Move the window down first so the top edge has room to grow.
         desktop.motion(0, 300);
@@ -566,7 +895,7 @@ mod tests {
         assert_eq!(desktop.resize_cursor(), Some((0, -1)));
         desktop.button(true);
         desktop.motion(1, -1000);
-        let Action::Resize(frame) = desktop.button(false) else {
+        let Action::Resize(0, frame) = desktop.button(false) else {
             panic!("no resize from the top edge")
         };
         assert!(frame.origin.1 >= TOP_ROW + GRIP, "{frame:?}");
@@ -578,7 +907,7 @@ mod tests {
     fn drag_clamps_using_the_negotiated_window_extent() {
         let extent = Point(640, 400);
         let mut desktop = Placement::with_extent(800, 600, 2, extent).unwrap();
-        assert_eq!(desktop.extent(), extent);
+        assert_eq!(desktop.extent(0), extent);
         desktop.open(0);
         desktop.motion(0, 24);
         desktop.motion(1, 64);
@@ -643,5 +972,208 @@ mod tests {
         assert!(desktop.has_window(0));
         desktop.remove(0);
         assert_eq!(desktop.focus(), None);
+    }
+
+    fn spec(default: (u32, u32), min: (u32, u32), max: (u32, u32)) -> SizeSpec {
+        use toren_gui_proto::LogicalSize;
+        let size = |(width, height)| LogicalSize { width, height };
+        SizeSpec {
+            default: size(default),
+            min: size(min),
+            max: size(max),
+            uses_escape: false,
+        }
+    }
+
+    #[test]
+    fn size_wishes_are_clamped_to_their_range_and_the_work_area() {
+        let desktop = Placement::new(800, 600, 2).unwrap();
+        // The calculator: its own size, resizable from its minimum to the work area.
+        let calculator = desktop.fit(spec((320, 440), (240, 320), (0, 0)));
+        assert_eq!(calculator.extent, Point(320, 440));
+        assert_eq!(calculator.min, Point(240, 320));
+        let work = 600 - TOP_ROW - BOTTOM_ROW - TITLE - 2 * GRIP;
+        assert_eq!(calculator.max, Point(800 - 2 * GRIP, work));
+        // Larger than the output: the work area.
+        let huge = desktop.fit(spec((4000, 4000), (1, 1), (0, 0)));
+        assert_eq!(huge.extent, huge.max);
+        // Below the floor that keeps the title-bar controls.
+        let tiny = desktop.fit(spec((1, 1), (1, 1), (2, 2)));
+        assert_eq!(tiny, Limits::fixed(FLOOR));
+        // The default is kept inside min and max.
+        let fixed = desktop.fit(spec((300, 300), (100, 100), (200, 250)));
+        assert_eq!(fixed.extent, Point(200, 250));
+        // A buffer never outgrows one pixel arena.
+        let wide = Placement::with_extent(8000, 4000, 2, Point(WIDTH, HEIGHT)).unwrap();
+        let Limits { max, .. } = wide.fit(SizeSpec::DEFAULT);
+        assert!(max.0 * max.1 * 4 <= MAX_WINDOW_BYTES);
+    }
+
+    #[test]
+    fn every_window_has_its_own_size_and_resizes_on_its_own() {
+        let mut desktop = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        desktop.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
+        let calculator = desktop.fit(spec((320, 440), (240, 320), (0, 0)));
+        desktop.set_limits(1, calculator);
+        desktop.open(0);
+        desktop.open(1);
+        assert_eq!(desktop.extent(0), Point(640, 400));
+        assert_eq!(desktop.extent(1), Point(320, 440));
+        // Window 1 at (40, 80) is on top; grab its right edge.
+        let Point(left, top) = desktop.origin(1).unwrap();
+        assert_eq!((left, top), (40, 80));
+        desktop.motion(0, (left + 320 + 4) as i32);
+        desktop.motion(1, (top + TITLE + 100) as i32);
+        assert_eq!(desktop.resize_cursor(), Some((1, 0)));
+        desktop.button(true);
+        assert_eq!(desktop.focus(), Some(1));
+        desktop.motion(0, -200);
+        let Action::Resize(1, frame) = desktop.button(false) else {
+            panic!("window 1 did not resize")
+        };
+        // Stopped at its minimum width, quantized from it.
+        assert_eq!(frame.extent, Point(240, 440));
+        desktop.pending_resize(1, frame, WindowState::Normal);
+        desktop.commit_resize(1, frame.extent).unwrap();
+        assert_eq!(desktop.extent(1), Point(240, 440));
+        assert_eq!(desktop.extent(0), Point(640, 400));
+        // Closing gives the slot back its default size.
+        desktop.remove(1);
+        assert_eq!(
+            desktop.limits(1),
+            desktop.limits(0).with_extent(Point(640, 400))
+        );
+    }
+
+    #[test]
+    fn a_grip_under_another_window_belongs_to_the_window_on_top() {
+        let mut desktop = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        desktop.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
+        desktop.open(0);
+        desktop.open(1);
+        // (660, 200) is right of window 0's edge and inside window 1.
+        desktop.motion(0, 660);
+        desktop.motion(1, 200);
+        desktop.focus_window(1);
+        assert_eq!(desktop.resize_cursor(), None);
+        desktop.focus_window(0);
+        assert_eq!(desktop.resize_cursor(), Some((1, 0)));
+    }
+
+    /// One app window without a maximum, open at (16, 56) on 1024 x 768.
+    fn one_window() -> Placement {
+        let mut desktop = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        desktop.set_limits(0, desktop.fit(spec((640, 400), (192, 80), (0, 0))));
+        desktop.open(0);
+        desktop.focus_window(0);
+        desktop
+    }
+
+    #[test]
+    fn maximize_fills_the_work_area_and_restores_the_old_frame() {
+        let mut desktop = one_window();
+        let normal = Frame {
+            origin: Point(16, 56),
+            extent: Point(640, 400),
+        };
+        assert_eq!(desktop.state_frame(0, WindowState::Normal), None);
+        let max = desktop.state_frame(0, WindowState::Maximized).unwrap();
+        assert_eq!(max.origin, Point(0, TOP_ROW));
+        assert_eq!(max.extent, Point(1024, 768 - TOP_ROW - BOTTOM_ROW - TITLE));
+        desktop.pending_resize(0, max, WindowState::Maximized);
+        // Nothing changes until the app's frame in the new size arrives.
+        assert_eq!(desktop.state(0), WindowState::Normal);
+        assert_eq!(desktop.state_frame(0, WindowState::Fullscreen), None);
+        assert_eq!(desktop.commit_resize(0, max.extent), Some(normal));
+        assert_eq!(desktop.state(0), WindowState::Maximized);
+        assert_eq!(desktop.origin(0), Some(max.origin));
+        assert_eq!(desktop.resize_cursor(), None, "no grips when maximized");
+        let back = desktop.state_frame(0, WindowState::Normal).unwrap();
+        assert_eq!(back, normal);
+        desktop.pending_resize(0, back, WindowState::Normal);
+        desktop.commit_resize(0, back.extent);
+        assert_eq!(desktop.state(0), WindowState::Normal);
+        assert_eq!(desktop.origin(0), Some(normal.origin));
+        assert_eq!(desktop.extent(0), normal.extent);
+    }
+
+    #[test]
+    fn full_screen_has_no_title_bar_and_covers_the_components() {
+        let mut desktop = one_window();
+        let full = desktop.state_frame(0, WindowState::Fullscreen).unwrap();
+        assert_eq!(
+            full,
+            Frame {
+                origin: Point(0, 0),
+                extent: Point(1024, 768)
+            }
+        );
+        assert_eq!(desktop.fullscreen_top(), None);
+        desktop.pending_resize(0, full, WindowState::Fullscreen);
+        desktop.commit_resize(0, full.extent);
+        assert_eq!(desktop.fullscreen_top(), Some(0));
+        assert_eq!(desktop.title_height(0), 0);
+        assert_eq!(desktop.outer(0), Some((0, 0, 1024, 768)));
+        // The content starts at the top edge, and the title bar cannot be dragged.
+        desktop.motion(0, 100);
+        desktop.motion(1, 5);
+        assert_eq!(desktop.relative(0), Some((100, 5)));
+        assert_eq!(desktop.content_under(), Some(0));
+        // Minimized, it covers nothing.
+        desktop.toggle_window(0);
+        assert_eq!(desktop.fullscreen_top(), None);
+        // The terminal's fixed buffer: maximize stops at its maximum and
+        // full screen is refused.
+        let mut terminal = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        terminal.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
+        terminal.open(0);
+        assert_eq!(
+            terminal
+                .state_frame(0, WindowState::Maximized)
+                .map(|f| f.extent),
+            Some(Point(960, 640))
+        );
+        assert_eq!(terminal.state_frame(0, WindowState::Fullscreen), None);
+        // An output too large for one buffer cannot go full screen.
+        let mut huge = Placement::with_extent(4096, 2160, 2, Point(640, 400)).unwrap();
+        huge.set_limits(0, huge.fit(SizeSpec::DEFAULT));
+        huge.open(0);
+        assert_eq!(huge.state_frame(0, WindowState::Fullscreen), None);
+    }
+
+    #[test]
+    fn the_maximize_button_and_a_double_click_toggle_maximize() {
+        let mut desktop = one_window();
+        // Buttons from the right: close, maximize, minimize (16 px each).
+        desktop.motion(0, 16 + 640 - 24);
+        desktop.motion(1, 60);
+        desktop.button(true);
+        assert_eq!(
+            desktop.button(false),
+            Action::State(0, WindowState::Maximized)
+        );
+        // A double click on the title text.
+        desktop.motion(0, -500);
+        desktop.set_now(1_000_000_000);
+        assert_eq!(desktop.button(true), Action::None);
+        desktop.button(false);
+        desktop.set_now(1_300_000_000);
+        assert_eq!(
+            desktop.button(true),
+            Action::State(0, WindowState::Maximized)
+        );
+        desktop.button(false);
+        // Too slow: two single clicks.
+        desktop.set_now(3_000_000_000);
+        assert_eq!(desktop.button(true), Action::None);
+        desktop.button(false);
+        desktop.set_now(3_600_000_000);
+        assert_eq!(desktop.button(true), Action::None);
+        desktop.button(false);
+        // A fixed-size window has no maximize button.
+        let mut fixed = Placement::new(800, 600, 2).unwrap();
+        fixed.open(0);
+        assert!(!fixed.maximizable(0));
+        assert_eq!(fixed.state_frame(0, WindowState::Maximized), None);
     }
 }

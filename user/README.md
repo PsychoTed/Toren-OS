@@ -102,9 +102,10 @@ never forms Rust references to the shared bytes.
 `tfs-server` owns one TFS pool with the volume `home`: on the virtio-blk disk when there is one it
 may use, otherwise on an 8 MiB RAM device (about 4 MiB for file data). Which disks it formats or
 mounts: [docs/STORAGE_DRIVERS.md](../docs/STORAGE_DRIVERS.md), "Which disk the file service uses".
-Its startup block holds the endpoint `tfs` with RECEIVE, and `block` (SEND + GRANT to the disk
-driver's block service, protocol 4 version 2 in `block-protocol.rs`, which serves only the disk's
-Toren GPT partition, `gpt.rs`) when there is a disk, and `tfs-settings` with RECEIVE; the kernel
+Its startup block holds the endpoint `tfs` with RECEIVE, and `block` (SEND + GRANT to the partition
+server `part-server`, protocol 4 version 2 in `block-protocol.rs`, which serves only the disk's
+Toren GPT partition, `gpt.rs`, and reaches the disk driver through the raw disk protocol in
+`disk-protocol.rs`) when there is a disk, and `tfs-settings` with RECEIVE; the kernel
 starts it at boot and keeps the only SEND capabilities, so the server never sees "no sender". It
 maps a 16 MiB heap at `0x2000_0000` and serves `tfs` from a second thread on a 256 KiB stack at
 `0x3000_1000` (the startup stack is too small for TFS) and `tfs-settings` from a third on a 256 KiB
@@ -194,6 +195,20 @@ modes, which write only to a disk whose sector 0 carries the test marker.
 cargo test --locked --manifest-path user/Cargo.toml -p ahci-driver
 ```
 
+## NVMe driver
+
+`nvme-driver` drives the first active namespace of an NVMe controller: admin queue, one I/O
+queue pair, MSI-X (or MSI) with polling as fallback, a PRP list for 64 KiB transfers. It is
+read-only in `serve` mode (no Write or Flush is ever sent). Without a virtio-blk disk or an AHCI
+disk the kernel starts it at boot (never in the install boot), so `fsread` can read foreign
+file systems on an NVMe disk. The
+QEMU test case `nvme-driver` runs its self-test modes, which write only to a namespace whose
+first block carries the test marker.
+
+```sh
+cargo test --locked --manifest-path user/Cargo.toml -p nvme-driver
+```
+
 ## Desktop settings service
 
 The kernel starts `settings-server` for the desktop and grants it the
@@ -227,6 +242,11 @@ entries are preserved when the service updates a known entry.
 Desktop settings are stored in `/user/settings/desktop.conf`. Only the
 managed compositor can write them, through `settings-desktop`. The general
 settings endpoint can read the layout lock and watch its revisions.
+
+Apps and the terminal window get `settings-read` instead of `settings`: it
+answers `get` and `watch` like the general endpoint but refuses every `set`,
+so an app follows the theme and language without being able to change them
+(GUI-082). The shell and the compositor keep `settings`.
 
 A floating position `x,y` is the component's centre as a fraction of the
 output, written with four decimals (`0.0200,0.9600`), so a layout survives

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! FAT12/16/32 through `hadris-fat` (read path only).
+//! FAT12/16/32 through `hadris-fat`: reading (writing is in `fat_write.rs`).
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -18,16 +18,18 @@ const MAX_DIR_ENTRIES: usize = 65_536;
 const ATTR_VOLUME_ID: u8 = 0x08;
 
 pub(crate) struct FatFs<D: Disk> {
-    volume: FatVolume<Cursor<D>>,
+    pub(crate) volume: FatVolume<Cursor<D>>,
+    /// `Some` when opened for writing (`fat_write.rs`).
+    pub(crate) writable: Option<crate::fat_write::Writable>,
 }
 
 /// A resolved path: the root has no directory entry of its own.
-enum Node {
+pub(crate) enum Node {
     Root,
     Entry(Box<FileEntry>),
 }
 
-fn map(error: FatError) -> Error {
+pub(crate) fn map(error: FatError) -> Error {
     match error {
         FatError::EntryNotFound => Error::NotFound,
         FatError::NotADirectory => Error::NotADirectory,
@@ -49,7 +51,10 @@ impl<D: Disk> FatFs<D> {
         };
         let dirty = volume.read_status_flags().map_err(map)?.dirty;
         Ok((
-            FatFs { volume },
+            FatFs {
+                volume,
+                writable: None,
+            },
             Info {
                 kind: Kind::Fat,
                 label,
@@ -58,14 +63,14 @@ impl<D: Disk> FatFs<D> {
         ))
     }
 
-    fn dir(&self, node: &Node) -> Result<FatDir<'_, Cursor<D>>, Error> {
+    pub(crate) fn dir(&self, node: &Node) -> Result<FatDir<'_, Cursor<D>>, Error> {
         match node {
             Node::Root => Ok(self.volume.root_dir()),
             Node::Entry(entry) => self.volume.open_dir_entry(entry).map_err(map),
         }
     }
 
-    fn resolve(&self, parts: &[&str]) -> Result<Node, Error> {
+    pub(crate) fn resolve(&self, parts: &[&str]) -> Result<Node, Error> {
         let mut node = Node::Root;
         for part in parts {
             let dir = self.dir(&node)?;

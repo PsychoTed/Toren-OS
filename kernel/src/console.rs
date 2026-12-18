@@ -222,6 +222,44 @@ pub struct Console {
     frozen: bool,
     /// Mirror output to the serial port (off only for self-test consoles).
     serial: bool,
+    /// The console shell's unfinished line, kept apart from log output.
+    line: ShellLine,
+}
+
+/// The line the console's program (the shell, the installer) is writing:
+/// what it wrote since its last line break, so a log line (a driver's
+/// `debug_write`, a kernel message) that arrives in the middle of it, say
+/// after the prompt, goes on a line of its own above it and the unfinished
+/// line is written again under it (a prompt is never left hidden in the
+/// log). At most [`SHELL_LINE`] bytes; a longer line only gets the line
+/// break. Wiped at each line break: an echoed recovery word must not stay.
+struct ShellLine {
+    text: [u8; SHELL_LINE],
+    len: usize,
+    /// The text fits: it can be written again.
+    whole: bool,
+    /// The current row holds this line alone, from column 0, on one row:
+    /// a log line may blank it and write it again.
+    alone: bool,
+    /// The shell wrote last (else a log writer did).
+    last: bool,
+    /// Write the line again once the log has ended its line.
+    again: bool,
+}
+
+const SHELL_LINE: usize = 256;
+
+impl ShellLine {
+    const fn new() -> Self {
+        Self { text: [0; SHELL_LINE], len: 0, whole: true, alone: true, last: false, again: false }
+    }
+
+    fn reset(&mut self) {
+        self.text.fill(0);
+        self.len = 0;
+        self.whole = true;
+        self.alone = true;
+    }
 }
 
 unsafe impl Send for Console {}
@@ -245,6 +283,7 @@ pub static CONSOLE: Mutex<Console> = Mutex::new(Console {
     view: 0,
     frozen: false,
     serial: true,
+    line: ShellLine::new(),
 });
 
 pub fn init(fb: Option<&Framebuffer>) {
@@ -647,6 +686,121 @@ impl Console {
         }
     }
 
+    /// Before the console's program writes `text`: if a log line has taken
+    /// the screen since its last write, its unfinished line comes back
+    /// first, on a line of its own.
+    pub fn shell_begin(&mut self) {
+        if self.line.again {
+            if self.cx != 0 {
+                self.put_char('\n');
+            }
+            self.write_line_again();
+        } else if !self.line.last && self.cx != 0 {
+            // It continues a line someone else began.
+            self.line.alone = false;
+        }
+        self.line.last = true;
+    }
+
+    /// After the console's program wrote `text`: keep what follows its last
+    /// line break (or clear).
+    pub fn shell_end(&mut self, text: &str) {
+        let tail = match (text.rfind('\n'), text.rfind("\x1b[2J")) {
+            (None, None) => 0,
+            (a, b) => {
+                self.line.reset();
+                a.map_or(0, |i| i + 1).max(b.map_or(0, |i| i + 4))
+            }
+        };
+        let tail = &text.as_bytes()[tail..];
+        let l = &mut self.line;
+        match l.text.get_mut(l.len..l.len + tail.len()) {
+            Some(room) if l.whole => {
+                room.copy_from_slice(tail);
+                l.len += tail.len();
+            }
+            _ => l.whole = false,
+        }
+        // On one row only while the cursor has not wrapped past it.
+        if self.cx > self.cols || (self.cx == 0 && self.line.len > 0 && self.visible_width() > 0) {
+            self.line.alone = false;
+        }
+    }
+
+    /// Before a log writer's text: its own row. Blank the shell's line when
+    /// it stands alone on this row (it is written again after the log),
+    /// else break the line.
+    pub fn log_begin(&mut self) {
+        if self.line.last && self.cx != 0 {
+            if self.line.alone && self.line.whole && self.visible_width() == self.cx {
+                self.draw_cursor(false);
+                for col in 0..self.cx {
+                    self.set_cell(col, self.cy, BLANK);
+                    self.draw(col, self.cy, BLANK);
+                }
+                self.cx = 0;
+                // The serial line is a log, not a screen: the line stays there and
+                // is not written again (see `write_line_again`).
+                self.serial_out("\r\n");
+            } else {
+                self.put_char('\n');
+            }
+            self.line.again = self.line.whole && self.line.len > 0;
+        }
+        self.line.last = false;
+    }
+
+    /// After a log writer's text: once its line has ended, the shell's
+    /// unfinished line comes back under it.
+    pub fn log_end(&mut self) {
+        if self.line.again && self.cx == 0 {
+            self.write_line_again();
+            self.line.last = true;
+        }
+    }
+
+    fn write_line_again(&mut self) {
+        self.line.again = false;
+        let mut text = [0u8; SHELL_LINE];
+        let len = self.line.len;
+        text[..len].copy_from_slice(&self.line.text[..len]);
+        self.color = Color::Normal;
+        let serial = core::mem::replace(&mut self.serial, false);
+        if let Ok(s) = core::str::from_utf8(&text[..len]) {
+            crate::terminal::emit(self, s);
+        }
+        self.serial = serial;
+        text.fill(0);
+        self.line.alone = true;
+    }
+
+    /// The columns the kept line takes (escapes take none).
+    fn visible_width(&self) -> usize {
+        let Ok(s) = core::str::from_utf8(&self.line.text[..self.line.len]) else { return usize::MAX };
+        let mut w = 0usize;
+        let mut chars = s.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\x1b' => {
+                    // `ESC [ params final`, as `terminal::emit` reads it.
+                    if chars.next() == Some('[') {
+                        for p in chars.by_ref() {
+                            if !(p.is_ascii_digit() || p == ';') {
+                                break;
+                            }
+                        }
+                    }
+                }
+                '\x08' => w = w.saturating_sub(1),
+                '\r' => w = 0,
+                '\t' => w += 4 - w % 4,
+                c if c.is_control() => {}
+                _ => w += 1,
+            }
+        }
+        if w > self.cols { usize::MAX } else { w }
+    }
+
     fn newline(&mut self) {
         self.cx = 0;
         self.cy += 1;
@@ -723,7 +877,10 @@ impl fmt::Write for Console {
 
 pub fn _print(args: fmt::Arguments) {
     use fmt::Write;
-    let _ = CONSOLE.lock().write_fmt(args);
+    let mut c = CONSOLE.lock();
+    c.log_begin();
+    let _ = c.write_fmt(args);
+    c.log_end();
 }
 
 pub fn set_color(color: Color) {
@@ -774,7 +931,7 @@ pub fn test_scrollback() -> bool {
         screen: None, boot_band: false, cols, rows, cx: 0, cy: 0, color: Color::Normal,
         grid: grid.as_mut_ptr(), cell_w: 1, cell_h: 1,
         history: alloc::vec::Vec::new(), history_cap: 0, history_max: 5, history_start: 0, history_len: 0,
-        view: 0, frozen: false, serial: false,
+        view: 0, frozen: false, serial: false, line: ShellLine::new(),
     };
     let line = |c: &Console, row: usize| -> String {
         (0..c.cols).map(|col| c.view_cell(col, row).ch()).collect::<String>().trim_end().into()
@@ -802,6 +959,40 @@ pub fn test_scrollback() -> bool {
     check("paged_to_live", c.view == 0 && view(&c) == ["L11", "L12", ""]);
     c.clear();
     check("clear", c.view == 0 && !c.frozen && c.history_len == 5);
+    drop(c);
+    drop(grid);
+
+    // A log line in the middle of the shell's line goes above it, and the
+    // shell's line comes back under it (the prompt is never left hidden).
+    let (cols, rows) = (12, 4);
+    let mut grid = alloc::vec![BLANK; cols * rows];
+    let mut c = Console {
+        screen: None, boot_band: false, cols, rows, cx: 0, cy: 0, color: Color::Normal,
+        grid: grid.as_mut_ptr(), cell_w: 1, cell_h: 1,
+        history: alloc::vec::Vec::new(), history_cap: 0, history_max: 5, history_start: 0, history_len: 0,
+        view: 0, frozen: false, serial: false, line: ShellLine::new(),
+    };
+    let rows4 = |c: &Console| [line(c, 0), line(c, 1), line(c, 2), line(c, 3)];
+    let shell = |c: &mut Console, text: &str| {
+        c.shell_begin();
+        crate::terminal::emit(c, text);
+        c.shell_end(text);
+    };
+    let log = |c: &mut Console, text: &str| {
+        c.log_begin();
+        let _ = c.write_str(text);
+        c.log_end();
+    };
+    shell(&mut c, "\x1b[92m> \x1b[0m");
+    log(&mut c, "usb\n");
+    check("log_above_prompt", rows4(&c) == ["usb", ">", "", ""] && c.cx == 2);
+    shell(&mut c, "ab");
+    log(&mut c, "disk ");
+    log(&mut c, "ok\n");
+    check("prompt_follows_log", rows4(&c) == ["usb", "disk ok", "> ab", ""] && c.cx == 4);
+    shell(&mut c, "\x08 \x08\n");
+    log(&mut c, "late\n");
+    check("finished_line_stays", rows4(&c) == ["disk ok", "> a", "late", ""] && c.line.len == 0);
     drop(c);
     drop(grid);
 

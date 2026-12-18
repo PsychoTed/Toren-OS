@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The installer's questions on the console (docs/INSTALLER.md, "Encryption"): show the
-//! recovery key, have some of its words typed back, choose the password. Each step is its own
+//! The installer's questions on the console (docs/INSTALLER.md, "Encryption"): encrypted or
+//! not, then for an encrypted disk show the recovery key, have some of its words typed back,
+//! choose the password. Each step is its own
 //! function and returns what it learned, so the order and the wording can change without
 //! touching the disk writing (`write_all`) or the cryptography (`tfs`). The rules (which words,
 //! what counts as weak) are in `secrets.rs`, where the host tests run them.
@@ -101,7 +102,53 @@ impl Console {
     }
 }
 
-/// Every question in order: the recovery key (shown until four of its words are typed back),
+/// How the new disk is set up.
+pub enum Protection {
+    /// Encrypted with these secrets (the default).
+    Encrypted(Secrets),
+    /// Not encrypted, chosen after a warning: for trying Toren out.
+    Plain,
+}
+
+/// Every question in order: encrypted or not, then (encrypted) [`ask_secrets`].
+pub fn ask_install(console: &Console, entropy: &mut dyn Entropy) -> Result<Protection, Stop> {
+    if choose_encryption(console)? {
+        Ok(Protection::Encrypted(ask_secrets(console, entropy)?))
+    } else {
+        Ok(Protection::Plain)
+    }
+}
+
+/// Encrypted (1, or just Enter) or not (2).
+fn choose_encryption(console: &Console) -> Result<bool, Stop> {
+    console.say(
+        "\n\x1b[97mHow should the disk be set up?\x1b[0m\n\
+         \x20 1  Encrypted (recommended): your files open only with your password or a recovery \
+         key of 24 words that you write on paper.\n\
+         \x20 2  Not encrypted: quicker, for trying Toren out. Anyone who gets the disk can read \
+         every file on it.\n",
+    );
+    let mut line = Line::new();
+    loop {
+        console.say("Type 1 or 2 (Enter: 1): ");
+        console.read_line(&mut line, None)?;
+        let choice = secrets::encryption_choice(line.text());
+        line.clear();
+        match choice {
+            Some(true) => return Ok(true),
+            Some(false) => {
+                console.say(
+                    "\x1b[33mThe disk will not be encrypted. To encrypt it later, install again \
+                     (that erases the disk).\x1b[0m\n",
+                );
+                return Ok(false);
+            }
+            None => console.say("\x1b[91mType 1 or 2.\x1b[0m\n"),
+        }
+    }
+}
+
+/// The questions of an encrypted install, in order: the recovery key (shown until four of its words are typed back),
 /// then the password. `entropy` must be a hardware source (the installer refuses to make keys
 /// otherwise, decision G).
 pub fn ask_secrets(console: &Console, entropy: &mut dyn Entropy) -> Result<Secrets, Stop> {

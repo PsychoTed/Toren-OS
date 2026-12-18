@@ -11,7 +11,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 10;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 8 + MAX_TITLE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +48,30 @@ pub enum Key {
     Space = 4,
 }
 
+/// A pointer button, numbered as the kernel input queue numbers them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PointerButton {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+}
+
+/// One pointer event for a window that selected pointer input. Coordinates
+/// are in surface pixels and can lie outside the surface while a button
+/// pressed inside it is held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerEvent {
+    Motion,
+    Press(PointerButton),
+    Release(PointerButton),
+    /// Wheel steps: positive away from the user. Never zero.
+    Wheel(i32),
+    /// The pointer left the surface, or the window lost pointer input.
+    /// Every button the window saw pressed counts as released.
+    Leave,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum CloseDecision {
@@ -63,6 +87,75 @@ pub enum WindowState {
     Maximized = 1,
     Fullscreen = 2,
     Tiled = 3,
+}
+
+/// The largest window side, in logical pixels, an app may name in a
+/// [`SizeSpec`].
+pub const MAX_LOGICAL_SIDE: u32 = 16_384;
+
+/// A window size in logical pixels (ADR-0033 section 8). The compositor
+/// multiplies by the output scale before it configures the buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LogicalSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The size an app asks for: a wish the compositor clamps to the app's own
+/// limits and to the work area. A `max` side of zero means no maximum on
+/// that axis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SizeSpec {
+    pub default: LogicalSize,
+    pub min: LogicalSize,
+    pub max: LogicalSize,
+    /// The app handles Esc itself, so Esc does not leave fullscreen; F11
+    /// always does.
+    pub uses_escape: bool,
+}
+
+impl SizeSpec {
+    /// The size used when an app names none: 600 x 400 (width x height).
+    pub const DEFAULT: Self = Self {
+        default: LogicalSize {
+            width: 600,
+            height: 400,
+        },
+        min: LogicalSize {
+            width: 1,
+            height: 1,
+        },
+        max: LogicalSize {
+            width: 0,
+            height: 0,
+        },
+        uses_escape: false,
+    };
+
+    /// Nonzero sides within [`MAX_LOGICAL_SIDE`], and min <= default <=
+    /// max on each axis that has a maximum.
+    pub fn valid(self) -> bool {
+        let axis = |min: u32, default: u32, max: u32| {
+            min != 0
+                && min <= default
+                && default <= MAX_LOGICAL_SIDE
+                && (max == 0 || (default <= max && max <= MAX_LOGICAL_SIDE))
+        };
+        axis(self.min.width, self.default.width, self.max.width)
+            && axis(self.min.height, self.default.height, self.max.height)
+    }
+
+    /// Clamp a size to this spec's minimum and maximum.
+    pub fn clamp(self, size: LogicalSize) -> LogicalSize {
+        let axis = |value: u32, min: u32, max: u32| {
+            let value = value.max(min);
+            if max == 0 { value } else { value.min(max) }
+        };
+        LogicalSize {
+            width: axis(size.width, self.min.width, self.max.width),
+            height: axis(size.height, self.min.height, self.max.height),
+        }
+    }
 }
 
 /// A screen in compositor desktop coordinates.
@@ -81,7 +174,12 @@ pub enum ClientEvent {
     NextEvent,
     ReadKey,
     WaitEvent,
+    SelectPointer,
     SetTitle(Title),
+    /// Op 31: the app's size wish, first after `Connect` or later.
+    RequestSize(SizeSpec),
+    /// Op 32: ask for a state; fullscreen only in answer to user input.
+    RequestState(WindowState),
     GetOutput {
         index: u32,
     },
@@ -131,6 +229,17 @@ pub enum CompositorEvent {
         code: u16,
         pressed: bool,
     },
+    PointerSelected,
+    /// Op 33: the size wish was recorded. The size itself arrives in a
+    /// `Configure`.
+    SizeRequested,
+    /// Op 34: the state request was accepted; a `Configure` follows.
+    StateRequested,
+    Pointer {
+        x: i32,
+        y: i32,
+        event: PointerEvent,
+    },
     ClientBudgetAvailable,
     BufferRegistered {
         buffer: u64,
@@ -153,6 +262,9 @@ pub enum Rejection {
     BufferBudget = 5,
     UnknownBuffer = 6,
     ResizeDeferred = 7,
+    /// The request is valid but not allowed now, such as fullscreen
+    /// without a user action.
+    NotAllowed = 8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,12 +287,27 @@ impl ClientMessage {
             ClientEvent::NextEvent => encode_words(output, 14, &[generation]),
             ClientEvent::ReadKey => encode_words(output, 25, &[generation]),
             ClientEvent::WaitEvent => encode_words(output, 27, &[generation]),
+            ClientEvent::SelectPointer => encode_words(output, 28, &[generation]),
             ClientEvent::SetTitle(title) => {
                 let text = title.as_str().as_bytes();
                 let len = header(output, PROTOCOL, VERSION, 23, 0, 8 + text.len())?;
                 output[HEADER_SIZE..HEADER_SIZE + 8].copy_from_slice(&generation.to_le_bytes());
                 output[HEADER_SIZE + 8..len].copy_from_slice(text);
                 Ok(len)
+            }
+            ClientEvent::RequestSize(spec) if spec.valid() => encode_words(
+                output,
+                31,
+                &[
+                    generation,
+                    pair(spec.default.width, spec.default.height),
+                    pair(spec.min.width, spec.min.height),
+                    pair(spec.max.width, spec.max.height),
+                    u64::from(spec.uses_escape),
+                ],
+            ),
+            ClientEvent::RequestState(state) if requestable(state) => {
+                encode_words(output, 32, &[generation, state as u64])
             }
             ClientEvent::GetOutput { index } => {
                 encode_words(output, 18, &[generation, u64::from(index)])
@@ -218,15 +345,51 @@ impl ClientMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         match packet.op {
-            1 | 14 | 25 | 27 => {
+            1 | 14 | 25 | 27 | 28 => {
                 let [generation] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     1 => ClientEvent::Connect,
                     14 => ClientEvent::NextEvent,
                     25 => ClientEvent::ReadKey,
-                    _ => ClientEvent::WaitEvent,
+                    27 => ClientEvent::WaitEvent,
+                    _ => ClientEvent::SelectPointer,
                 };
                 Ok(Self { generation, event })
+            }
+            31 => {
+                let [generation, default, min, max, flags] = decode_words(packet.payload)?;
+                let size = |word| {
+                    let (width, height) = split(word);
+                    LogicalSize { width, height }
+                };
+                let spec = SizeSpec {
+                    default: size(default),
+                    min: size(min),
+                    max: size(max),
+                    uses_escape: match flags {
+                        0 => false,
+                        1 => true,
+                        _ => return Err(DecodeError::Value),
+                    },
+                };
+                if !spec.valid() {
+                    return Err(DecodeError::Value);
+                }
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::RequestSize(spec),
+                })
+            }
+            32 => {
+                let [generation, state] = decode_words(packet.payload)?;
+                let state = window_state(state)?;
+                if !requestable(state) {
+                    return Err(DecodeError::Value);
+                }
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::RequestState(state),
+                })
             }
             18 => {
                 let [generation, index] = decode_words(packet.payload)?;
@@ -377,6 +540,17 @@ impl CompositorMessage {
             CompositorEvent::KeyInput { code, pressed } if valid_key(code, pressed) => {
                 encode_words(output, 26, &[g, u64::from(code), u64::from(pressed)])
             }
+            CompositorEvent::PointerSelected => encode_words(output, 30, &[g]),
+            CompositorEvent::SizeRequested => encode_words(output, 33, &[g]),
+            CompositorEvent::StateRequested => encode_words(output, 34, &[g]),
+            CompositorEvent::Pointer { x, y, event } => {
+                let (kind, argument) = pointer_words(x, y, event)?;
+                encode_words(
+                    output,
+                    29,
+                    &[g, pair(x as u32, y as u32), pair(kind, argument)],
+                )
+            }
             CompositorEvent::Input(key) => encode_words(output, 10, &[g, key as u64]),
             CompositorEvent::ClientBudgetAvailable => encode_words(output, 13, &[g]),
             CompositorEvent::BufferRegistered { buffer } => {
@@ -403,10 +577,13 @@ impl CompositorMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         let (generation, event) = match packet.op {
-            2 | 4 | 5 | 13 | 22 | 24 => {
+            2 | 4 | 5 | 13 | 22 | 24 | 30 | 33 | 34 => {
                 let [g] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     2 => CompositorEvent::Connected,
+                    30 => CompositorEvent::PointerSelected,
+                    33 => CompositorEvent::SizeRequested,
+                    34 => CompositorEvent::StateRequested,
                     4 => CompositorEvent::DrawNext,
                     5 => CompositorEvent::Hidden,
                     22 => CompositorEvent::SurfaceClosed,
@@ -421,13 +598,7 @@ impl CompositorMessage {
                 if width == 0 || height == 0 {
                     return Err(DecodeError::Value);
                 }
-                let state = match state {
-                    0 => WindowState::Normal,
-                    1 => WindowState::Maximized,
-                    2 => WindowState::Fullscreen,
-                    3 => WindowState::Tiled,
-                    _ => return Err(DecodeError::Value),
-                };
+                let state = window_state(state)?;
                 (
                     g,
                     CompositorEvent::Configure {
@@ -451,6 +622,32 @@ impl CompositorMessage {
                         pressed: pressed == 1,
                     },
                 )
+            }
+            29 => {
+                let [g, position, words] = decode_words(packet.payload)?;
+                let (x, y) = split(position);
+                let (x, y) = (x as i32, y as i32);
+                let (kind, argument) = split(words);
+                let button = |argument| match argument {
+                    0 => Ok(PointerButton::Left),
+                    1 => Ok(PointerButton::Right),
+                    2 => Ok(PointerButton::Middle),
+                    _ => Err(DecodeError::Value),
+                };
+                let event = match kind {
+                    1 => PointerEvent::Motion,
+                    2 => PointerEvent::Press(button(argument)?),
+                    3 => PointerEvent::Release(button(argument)?),
+                    4 => PointerEvent::Wheel(argument as i32),
+                    5 => PointerEvent::Leave,
+                    _ => return Err(DecodeError::Value),
+                };
+                // Reject what the encoder never produces, so each event has
+                // exactly one encoding.
+                if pointer_words(x, y, event)? != (kind, argument) {
+                    return Err(DecodeError::Value);
+                }
+                (g, CompositorEvent::Pointer { x, y, event })
             }
             20 => {
                 let [g, serial, reserved] = decode_words(packet.payload)?;
@@ -535,6 +732,7 @@ impl CompositorMessage {
                     5 => Rejection::BufferBudget,
                     6 => Rejection::UnknownBuffer,
                     7 => Rejection::ResizeDeferred,
+                    8 => Rejection::NotAllowed,
                     _ => return Err(DecodeError::Value),
                 };
                 (g, CompositorEvent::Rejected(reason))
@@ -580,6 +778,35 @@ fn encode_words(output: &mut [u8], op: u32, words: &[u64]) -> Result<usize, Deco
         *out = word.to_le_bytes();
     }
     Ok(len)
+}
+
+/// The kind and argument words of a pointer event. Motion and Leave carry
+/// no argument, Leave also no position, and a wheel step is never zero.
+fn pointer_words(x: i32, y: i32, event: PointerEvent) -> Result<(u32, u32), DecodeError> {
+    Ok(match event {
+        PointerEvent::Motion => (1, 0),
+        PointerEvent::Press(button) => (2, button as u32),
+        PointerEvent::Release(button) => (3, button as u32),
+        PointerEvent::Wheel(0) => return Err(DecodeError::Value),
+        PointerEvent::Wheel(steps) => (4, steps as u32),
+        PointerEvent::Leave if x == 0 && y == 0 => (5, 0),
+        PointerEvent::Leave => return Err(DecodeError::Value),
+    })
+}
+
+fn window_state(word: u64) -> Result<WindowState, DecodeError> {
+    Ok(match word {
+        0 => WindowState::Normal,
+        1 => WindowState::Maximized,
+        2 => WindowState::Fullscreen,
+        3 => WindowState::Tiled,
+        _ => return Err(DecodeError::Value),
+    })
+}
+
+/// Tiling is the compositor's layout; an app can ask only for the others.
+fn requestable(state: WindowState) -> bool {
+    state != WindowState::Tiled
 }
 
 fn valid_key(code: u16, pressed: bool) -> bool {

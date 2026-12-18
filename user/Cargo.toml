@@ -9,6 +9,8 @@ members = [
     "xhci-driver",
     "virtio-blk-driver",
     "ahci-driver",
+    "nvme-driver",
+    "part-server",
     "tfs-server",
     "tfs-client",
     "terminal",

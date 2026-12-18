@@ -6,6 +6,7 @@ their own terms, listed below.
 | Path | What | License |
 |------|------|---------|
 | `assets/wallpaper/` | Default desktop wallpaper | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| `assets/fonts/` | Noto Sans Regular, the default app font | [SIL OFL 1.1](fonts/OFL.txt) (third party, see notices) |
 | `assets/logo/` | Toren OS logo (incl. the round start button image) | All rights reserved (see below) |
 
 Copyright © 2026 John (PsychoTed).

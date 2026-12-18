@@ -75,6 +75,7 @@ xhci-driver-wrap         uefi max     2 xhci_driver_wrap selftest
 xhci-driver-empty        uefi max     2 xhci_driver     selftest
 virtio-blk-driver        uefi max     2 virtio_blk_driver selftest
 ahci-driver              uefi max     2 ahci_driver     selftest
+nvme-driver              uefi max     2 nvme_driver     selftest
 session-launcher         bios max     2 session_launcher selftest
 selftest-bios-epyc-rsb   bios EPYC,+ibpb 1 amd_rsb_fill  selftest
 selftest-uefi-qemu64     uefi qemu64  2 selftest        selftest
@@ -133,11 +134,14 @@ tfs-disk-gpt             uefi max     2 tfs_disk        release
 tfs-disk-gpt-backup      bios max     2 tfs_disk        release
 foreign-fs               bios max     2 foreign_fs      release
 foreign-fs-mbr           bios max     2 foreign_fs_mbr  release
+foreign-fs-mbr-nvme      bios max     2 foreign_fs_mbr  release
 tfs-unlock               uefi max     2 tfs_unlock      release
 tfs-unlock-recovery      uefi max     2 tfs_unlock_recovery release
 install-virtio           uefi max     2 install_virtio  release
 install-ahci             uefi max     2 install_ahci    release
+install-nvme             uefi max     2 install_ahci    release
 install-cancel           uefi max     2 install_cancel  release
+install-plain            uefi max     2 install_plain   release
 install-refused          uefi max     2 install_refused release
 poweroff-tfs             uefi max     2 poweroff        release
 reboot                   bios max     2 reboot          release
@@ -173,7 +177,7 @@ make_iso() {
         boot_diag_nosmp) cmdline="test=boot boottrace nosmp" ;;
         boot_diag_no_i8042) cmdline="test=boot boottrace" ;;
         boot_diag_nops2) cmdline="test=boot boottrace nops2" ;;
-        install_virtio|install_ahci|install_cancel) cmdline="test=$value install" ;;
+        install_virtio|install_ahci|install_cancel|install_plain) cmdline="test=$value install" ;;
     esac
     [ "$kernel" = selftest ] && root=$ISO_ROOT_SELFTEST
     [ -f "$dir.iso" ] && return
@@ -194,6 +198,31 @@ make_iso() {
         -hfsplus -apm-block-size 2048 \
         --efi-boot boot/limine/limine-uefi-cd.bin -efi-boot-part --efi-boot-image \
         --protective-msdos-label "$dir" -o "$dir.iso" >/dev/null 2>&1
+}
+
+# tfs-recovery on an installed disk (see the install cases). Output in
+# $OUT/<case>-recovery.log.
+tfs_recovery_check() {
+    local name=$1 disk=$2 log="$OUT/$1-recovery.log" out="$OUT/$1-recovery"
+    local before words
+    before=$(sha256sum < "$disk")
+    rm -rf "$out" && mkdir -p "$out"
+    {
+        "$TFS_RECOVERY" --secret-stdin "$disk" info <<< "test" &&
+            "$TFS_RECOVERY" --secret-stdin "$disk" cp /a.txt "$out/a.txt" <<< "test" &&
+            grep -qx 'persisted across reboot' "$out/a.txt" || return 1
+        # The grid the installer printed: 24 numbered words in four columns.
+        words=$(awk '/Your recovery key/ { n = 0; delete w; on = 1; next }
+                     on && /Write these 24 words/ { on = 0; next }
+                     on { gsub(/\033\[[0-9;]*m/, ""); for (i = 1; i < NF; i++)
+                          if ($i ~ /^[0-9]+$/ && $i >= 1 && $i <= 24) w[$i] = $(i + 1) }
+                     END { for (i = 1; i <= 24; i++) printf "%s ", w[i] }' "$OUT/$name.log")
+        [[ $(wc -w <<< "$words") = 24 ]] || { echo "no recovery key in $name.log"; return 1; }
+        "$TFS_RECOVERY" --secret-stdin "$disk" ls / <<< "$words" | grep -qE ' a\.txt$' || return 1
+        "$TFS_RECOVERY" --secret-stdin "$disk" ls / <<< "wrong"
+        [[ $? = 3 ]] || return 1
+        [[ $(sha256sum < "$disk") = "$before" ]] || { echo "the disk changed"; return 1; }
+    } > "$log" 2>&1
 }
 
 run_case_once() {
@@ -275,6 +304,16 @@ run_case_once() {
             -drive "if=none,id=ahci-test,format=raw,file=$scratch"
             -device ide-hd,bus=ide.5,drive=ahci-test)
     fi
+    if [[ "$name" = nvme-driver ]]; then
+        # One QEMU NVMe controller (MSI-X only) whose block 0 holds the test
+        # marker; 1 MiB of 512-byte blocks.
+        local scratch="$OUT/$name-disk.raw"
+        rm -f "$scratch"
+        truncate -s 1M "$scratch" || return 1
+        printf 'TOREN-NVME-TEST' | dd of="$scratch" conv=notrunc status=none || return 1
+        devices=(-drive "if=none,id=nvme-test,format=raw,file=$scratch"
+            -device nvme,serial=TOREN0001,drive=nvme-test)
+    fi
     local boot1_devices=()
     if [[ "$name" = tfs-disk-ahci* ]]; then
         # The file service on a SATA disk. `tfs-disk-ahci`: the first boot
@@ -295,12 +334,13 @@ run_case_once() {
         # user/foreign-fs test images. `foreign-fs`: GPT with FAT32, ext4, NTFS, exFAT and an
         # empty Toren partition; no byte outside the Toren partition may change.
         # `foreign-fs-mbr`: MBR only, FAT16 at LBA 63 and two logical partitions (ext2,
-        # exFAT); no Toren partition, so not one byte may change.
+        # exFAT); no Toren partition, so not one byte may change. `foreign-fs-mbr-nvme`: the
+        # same disk on an NVMe controller (read-only driver, started after AHCI finds no disk).
         # Both boot with BIOS from the CD: OVMF writes its variables (NvVars) into the first
         # FAT file system it finds, which would change the FAT32 partition behind Toren's back.
         local tfs_disk="$OUT/$name-disk.raw"
         rm -f "$tfs_disk" "$tfs_disk.outside"
-        if [[ "$name" = foreign-fs-mbr ]]; then
+        if [[ "$name" = foreign-fs-mbr* ]]; then
             python3 -I tests/gpt_disk.py foreign-mbr "$tfs_disk" user/foreign-fs/tests/images || return 1
         else
             python3 -I tests/gpt_disk.py foreign "$tfs_disk" user/foreign-fs/tests/images || return 1
@@ -310,6 +350,10 @@ run_case_once() {
             -drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
             -device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,disable-modern=off
             -boot order=d)
+        if [[ "$name" = foreign-fs-mbr-nvme ]]; then
+            devices=(-drive "if=none,id=tfs-disk,format=raw,file=$tfs_disk"
+                -device nvme,serial=TOREN0002,drive=tfs-disk -boot order=d)
+        fi
     elif [[ "$name" = tfs-disk-gpt* ]]; then
         # The partition layer on a disk shared with others (made by sgdisk): an
         # EFI system and a Windows partition full of data, and an empty Toren
@@ -361,20 +405,28 @@ run_case_once() {
     if [[ "$name" = install-* ]]; then
         # The installer (docs/INSTALLER.md). `install-virtio`: a blank 2 GiB
         # virtio disk. The others: a SATA disk laid out like a Windows install
-        # filling it; `install-ahci` erases it after the typed code,
+        # filling it; `install-ahci` erases it after the typed code (as does
+        # `install-nvme`, the same disk behind an NVMe controller: writes
+        # through nvme-driver in the install boot and in both later boots),
+        # `install-plain` chooses a disk that is not encrypted on a blank virtio disk,
         # `install-cancel` types a wrong code and `install-refused` runs
         # `install` in a normal boot: neither may change one byte.
         local inst_disk="$OUT/$name-disk.raw"
         rm -f "$inst_disk"
-        if [[ "$name" = install-virtio ]]; then
+        if [[ "$name" = install-virtio || "$name" = install-plain ]]; then
             truncate -s 2G "$inst_disk" || return 1
             devices=(-device pcie-root-port,id=virtio-port
                 -drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
                 -device virtio-blk-pci,bus=virtio-port,drive=inst-disk,disable-legacy=on,disable-modern=off)
         else
             python3 -I tests/gpt_disk.py windows "$inst_disk" || return 1
-            devices=(-drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
-                -device ide-hd,bus=ide.4,drive=inst-disk)
+            if [[ "$name" = install-nvme ]]; then
+                devices=(-drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
+                    -device nvme,serial=TOREN0003,drive=inst-disk)
+            else
+                devices=(-drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
+                    -device ide-hd,bus=ide.4,drive=inst-disk)
+            fi
         fi
         sha256sum "$inst_disk" > "$OUT/$name-disk.sha256"
     fi
@@ -518,6 +570,30 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (AHCI writes, interrupts, or the foreign disk)"
         fi
     fi
+    if [[ "$name" = nvme-driver && "$verdict" = OK ]]; then
+        # The writes reached the image (blocks 1..=4, the 64 KiB PRP-list run
+        # 8..=135, the last block); retirement disabled the controller and
+        # masked MSI-X.
+        if ! grep -aqF 'nvme: write, read back and flush OK' "$OUT/$name.log" ||
+            ! grep -aqF 'nvme: 64 KiB transfer through a PRP list OK' "$OUT/$name.log" ||
+            ! grep -aqF 'nvme: out-of-range requests refused' "$OUT/$name.log" ||
+            ! grep -aqF 'nvme: read-only refuses writes' "$OUT/$name.log" ||
+            ! grep -aqE 'nvme: interrupts=([1-9][0-9]*) requests=\1([^0-9]|$)' "$OUT/$name.log" ||
+            ! grep -aqE 'nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0001" .* size=1 MiB' "$OUT/$name.log" ||
+            ! grep -aqF 'msix_off=true halted=true' "$OUT/$name.log" ||
+            ! python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+def pattern(sector):
+    return bytes((((sector & 0xff) * 31) ^ i ^ 0x5a) & 0xff for i in range(512))
+last = len(data) // 512 - 1
+ok = data.startswith(b"TOREN-NVME-TEST") and all(
+    data[s * 512:(s + 1) * 512] == pattern(s) for s in [1, 2, 3, 4, last] + list(range(8, 136)))
+sys.exit(0 if ok else 1)
+' "$OUT/$name-disk.raw"; then
+            verdict="FAIL (NVMe writes, interrupts or retirement)"
+        fi
+    fi
     if [[ "$name" = reboot* ]]; then
         # `reboot` must restart through the ACPI reset register (q35: 0xCF9),
         # never fall through to the later methods. -no-reboot turns the reset
@@ -553,6 +629,8 @@ sys.exit(0 if ok else 1)
             ! grep -aqF 'tfs-server: TFS volume '"'"'home'"'"' created on disk' "$boot1" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$boot1" ||
             ! grep -aqF 'Disk: AHCI' "$OUT/$name.log" ||
+            ! grep -aqF 'ahci: partition table: locked, written only from the install boot' "$OUT/$name.log" ||
+            grep -aqF 'refused: the partition table areas' "$boot1" "$OUT/$name.log" ||
             ! grep -aqF 'tfs-server: mounted TFS volume '"'"'home'"'"' from disk' "$OUT/$name.log" ||
             grep -aqF 'formatting' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name.log"; then
@@ -651,7 +729,9 @@ sys.exit(0 if ok else 1)
         # be58128e, big.bin: 91f8b90d), read back from TFS.
         local fs fails=0
         local all="fat32 ext4 ntfs exfat" big=/big.bin
-        [[ "$name" = foreign-fs-mbr ]] && all="fat16 ext2 exfat"
+        [[ "$name" = foreign-fs-mbr* ]] && all="fat16 ext2 exfat"
+        local driver=virtio-blk
+        [[ "$name" = *-nvme ]] && driver=nvme
         for fs in $all; do
             grep -aqF "copied /Docs/sub/deep/pattern.bin (9.7 KiB, CRC-32 be58128e, read back) to /$fs.bin" "$OUT/$name.log" || fails=1
         done
@@ -663,11 +743,36 @@ sys.exit(0 if ok else 1)
                 ! grep -aqE '^  3 +16\.0 MiB  Microsoft basic data +NTFS "TORENTEST"' "$OUT/$name.log" ||
                 ! grep -aqE '^  4 +8\.0 MiB  Microsoft basic data +exFAT "TORENTEST"' "$OUT/$name.log" ||
                 ! grep -aqE '^  5 +54\.9 MiB  Toren TFS +Toren \(not read here\)[[:space:]]*$' "$OUT/$name.log" ||
-                ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw" 5; then
+                ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw" 1,4,5; then
                 fails=1
             fi
+            # FAT writing on partition 1 (FAT32): dosfstools finds it clean and consistent, and
+            # mtools reads the file Toren wrote back with the right CRC-32; the file removed
+            # again and the shell's directory are as they must be.
+            local part1="$OUT/$name-part1.raw"
+            if ! python3 -I tests/gpt_disk.py extract "$OUT/$name-disk.raw" 1 "$part1" ||
+                ! fsck.fat -n "$part1" > "$OUT/$name-fsck.log" 2>&1 ||
+                grep -aqiE 'dirty|lost|differ|wrong|reclaim' "$OUT/$name-fsck.log" ||
+                [[ "$(MTOOLS_SKIP_CHECK=1 mtype -i "$part1" ::/Toren/big.bin | python3 -Ic 'import sys,zlib; print("%08x" % zlib.crc32(sys.stdin.buffer.read()))')" != 91f8b90d ]] ||
+                MTOOLS_SKIP_CHECK=1 mdir -i "$part1" ::/Toren 2>/dev/null | grep -aqi gone ||
+                ! MTOOLS_SKIP_CHECK=1 mdir -i "$part1" ::/FromShell > /dev/null 2>&1; then
+                cat "$OUT/$name-fsck.log"
+                fails=1
+            fi
+            # exFAT writing on partition 4: exfatprogs finds it clean (Toren's own read-back
+            # checked the CRC-32 already; no independent exFAT file reader runs unprivileged).
+            local part4="$OUT/$name-part4.raw"
+            if ! python3 -I tests/gpt_disk.py extract "$OUT/$name-disk.raw" 4 "$part4" ||
+                ! fsck.exfat -n -v "$part4" > "$OUT/$name-fsck-exfat.log" 2>&1 ||
+                ! grep -aqF ': clean.' "$OUT/$name-fsck-exfat.log" ||
+                grep -aqiE 'corrupt|error|dirty' "$OUT/$name-fsck-exfat.log"; then
+                cat "$OUT/$name-fsck-exfat.log"
+                fails=1
+            fi
+            grep -aqF "wrote /big.bin (300.0 KiB, CRC-32 91f8b90d, read back) to /Toren/big.bin" "$OUT/$name.log" || fails=1
+            grep -aqF "created /FromShell" "$OUT/$name.log" || fails=1
         else
-            if ! grep -aqF 'virtio-blk: MBR partition table without GPT (4 partition(s)): listed read-only, not served' "$OUT/$name.log" ||
+            if ! grep -aqF "$driver: MBR partition table without GPT (4 partition(s)): listed read-only, not served" "$OUT/$name.log" ||
                 ! grep -aqE '^  1 +16\.0 MiB  FAT12/16 +FAT "TORENTEST"' "$OUT/$name.log" ||
                 ! grep -aqE '^  2 +47\.0 MiB  extended +\(holds the logical partitions\)' "$OUT/$name.log" ||
                 ! grep -aqE '^  5 +4\.0 MiB  Linux +ext2/3/4 "torentest"' "$OUT/$name.log" ||
@@ -676,26 +781,52 @@ sys.exit(0 if ok else 1)
                 fails=1
             fi
         fi
+        if [[ "$driver" = nvme ]] && { ! grep -aqE '^Disk: NVMe [0-9a-f:.]+ driver serves its first disk' "$OUT/$name.log" ||
+            ! grep -aqE '^Disk: AHCI [0-9a-f:.]+ has no ATA disk' "$OUT/$name.log" ||
+            ! grep -aqE '^nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0002" ' "$OUT/$name.log"; }; then
+            fails=1
+        fi
+        # The FAT/exFAT write endpoint (`block-fat`): written and restored on each disk, NVMe
+        # included (the unchanged image above proves the restore).
+        local writable="1 4" denied="2 3 5" part
+        [[ "$name" = foreign-fs-mbr* ]] && writable="1 6" denied="5"
+        for part in $writable; do
+            grep -aqF "fatcheck: partition $part: write, read back and restore pass" "$OUT/$name.log" || fails=1
+        done
+        for part in $denied; do
+            grep -aqF "fatdeny: partition $part: refused" "$OUT/$name.log" || fails=1
+        done
         # `foreign ls <first> /Docs/sub` typed into the user shell.
         grep -aqE '^d +0 B  [0-9-]{10} [0-9:]{5}  deep/' "$OUT/$name.log" || fails=1
         [[ $fails = 0 ]] || verdict="FAIL (foreign file systems: listing, copies, the shell command or an unchanged disk)"
     fi
-    if [[ ( "$name" = install-virtio || "$name" = install-ahci ) && "$verdict" = OK ]]; then
+    if [[ ( "$name" = install-virtio || "$name" = install-ahci || "$name" = install-nvme || "$name" = install-plain ) && "$verdict" = OK ]]; then
         # Installed: the table and the ESP are checked from the host, then the
         # disk boots twice on its own (no ISO, OVMF without NVRAM entries):
         # the first boot writes /a.txt into the installed pool, the second
         # reads it back. The pool is encrypted: each boot finds it locked and
-        # unlocks it with the password the install case chose. Only the ESP's limine.conf is changed for the test
+        # unlocks it with the password the install case chose (`install-plain`:
+        # not encrypted, mounted at once, no recovery key shown). Only the ESP's limine.conf is changed for the test
         # (`test=tfs_disk` on the boot line), after the ESP was checked.
         local disk="$OUT/$name-disk.raw" esp="$OUT/$name-esp.img" conf="$OUT/$name-limine.conf"
         local boots_ok=1 n
-        if ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
+        local enc_ok=1
+        if [[ "$name" = install-plain ]]; then
+            if grep -aqF 'Your recovery key' "$OUT/$name.log" ||
+                ! grep -aqF 'The disk will not be encrypted.' "$OUT/$name.log" ||
+                ! grep -aqF 'formatting the Toren partition (TFS, not encrypted)' "$OUT/$name.log"; then
+                enc_ok=0
+            fi
+        elif ! grep -aqF 'The recovery key is written down.' "$OUT/$name.log" ||
+            ! grep -aqF 'formatting the Toren partition (encrypted TFS)' "$OUT/$name.log"; then
+            enc_ok=0
+        fi
+        if [[ "$enc_ok" != 1 ]] ||
+            ! grep -aqF 'install mode: the disk is listed' "$OUT/$name.log" ||
             ! grep -aqF 'installer: done.' "$OUT/$name.log" ||
             ! grep -aqF 'installer: boot settings: language sv, keyboard se' "$OUT/$name.log" ||
-            ! grep -aqF 'Your files are encrypted.' "$OUT/$name.log" ||
-            ! grep -aqF 'The recovery key is written down.' "$OUT/$name.log" ||
+            ! grep -aqF 'After the code you choose: encrypted' "$OUT/$name.log" ||
             ! grep -aqE '^TEST: install questions pass' "$OUT/$name.log" ||
-            ! grep -aqF 'formatting the Toren partition (encrypted TFS)' "$OUT/$name.log" ||
             ! python3 -I tests/gpt_disk.py installed "$disk" ||
             ! dd if="$disk" of="$esp" bs=1M skip=1 count=256 status=none ||
             ! fsck.fat -n "$esp" >/dev/null ||
@@ -722,16 +853,41 @@ sys.exit(0 if ok else 1)
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${fwflag[@]}" >/dev/null 2>&1
             [[ $? = 33 ]] || boots_ok=0
         done
+        local opened="tfs-server: encrypted pool unlocked" locked="tfs-server: the TFS pool on the disk is encrypted: locked until unlocked"
+        if [[ "$name" = install-plain ]]; then
+            opened="tfs-server: mounted TFS volume 'home' from disk"
+            locked="$opened"
+        fi
         if [[ "$boots_ok" != 1 ]] ||
-            ! grep -aqF 'tfs-server: the TFS pool on the disk is encrypted: locked until unlocked' "$OUT/$name-disk1.log" ||
-            ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk1.log" ||
+            ! grep -aqF "$locked" "$OUT/$name-disk1.log" ||
+            ! grep -aqF "$opened" "$OUT/$name-disk1.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=write pass' "$OUT/$name-disk1.log" ||
             ! grep -aqF 'Boot settings (toren/boot.conf): lang=sv keymap=se' "$OUT/$name-disk1.log" ||
-            ! grep -aqF 'tfs-server: encrypted pool unlocked' "$OUT/$name-disk2.log" ||
+            ! grep -aqF "$opened" "$OUT/$name-disk2.log" ||
             ! grep -aqE '^TEST: tfs_disk phase=read pass' "$OUT/$name-disk2.log" ||
-            tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot' ||
+            { [[ "$name" != install-plain ]] && tail -c +$((257 * 1024 * 1024 + 1)) "$disk" | grep -aqF 'persisted across reboot'; } ||
             grep -aqF 'formatting' "$OUT/$name-disk1.log" "$OUT/$name-disk2.log"; then
             verdict="FAIL (installed disk: table, ESP, or booting from it alone)"
+        fi
+        # NVMe: the install boot and both boots from the disk use nvme-driver,
+        # each after the empty AHCI controller's driver ended (DOS-201).
+        if [[ "$name" = install-nvme && "$verdict" = OK ]]; then
+            for n in "$name" "$name-disk1" "$name-disk2"; do
+                if ! grep -aqE '^Disk: AHCI [0-9a-f:.]+ has no ATA disk' "$OUT/$n.log" ||
+                    ! grep -aqE '^Disk: NVMe [0-9a-f:.]+ driver serves its first disk' "$OUT/$n.log" ||
+                    ! grep -aqE '^nvme: disk model="QEMU NVMe Ctrl" serial="TOREN0003" ' "$OUT/$n.log" ||
+                    grep -aqF 'still being reset' "$OUT/$n.log" ||
+                    grep -aqF 'assignment denied: Busy' "$OUT/$n.log"; then
+                    verdict="FAIL (the NVMe disk was not used in $n, or its start waited on the PCI window)"
+                fi
+            done
+        fi
+        # The host reads the same pool with tfs-recovery: found in the GPT
+        # (next to Windows' partitions in install-ahci), unlocked with the
+        # password the case chose and with the recovery key the installer
+        # showed, /a.txt copied out, and the disk left byte for byte as it was.
+        if [[ "$verdict" = OK && "$name" != install-plain ]] && ! tfs_recovery_check "$name" "$disk"; then
+            verdict="FAIL (tfs-recovery could not read the installed disk from the host)"
         fi
     fi
     if [[ "$name" = install-cancel && "$verdict" = OK ]]; then
@@ -970,6 +1126,15 @@ selected=$(echo "$CASES" | awk -v f="$FILTER" -v g="$GROUP" '
 
 echo "$selected" | awk '{print $5, $6}' | sort -u | while read -r v k; do make_iso "$v" "$k"; done
 
+# The installed-disk cases also read the encrypted pool back from the host with
+# tfs-recovery (the 0.6 recovery tool): built once here, not per case.
+TFS_RECOVERY=
+if grep -qE '^install-(virtio|ahci|nvme) ' <<< "$selected"; then
+    cargo build --quiet --locked --release --manifest-path tfs-recovery/Cargo.toml ||
+        { echo "tfs-recovery failed to build." >&2; exit 2; }
+    TFS_RECOVERY=$PWD/tfs-recovery/target/release/tfs-recovery
+fi
+
 # One case. If QEMU itself crashed on the host (SIGABRT: code 134, SIGSEGV:
 # code 139), in the case's own boot or its first one, the guest was never
 # judged: run the case once more, and say so in its verdict. The first
@@ -1005,8 +1170,8 @@ run_case() {
     echo "$n|$verdict|$secs|retried: QEMU crashed, code $rc/$first_boot" > "$OUT/$name.result"
 }
 
-export -f run_case_once run_case
-export OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
+export -f run_case_once run_case tfs_recovery_check
+export TFS_RECOVERY OUT TIMEOUT OVMF KERNEL KERNEL_SELFTEST SELFTESTS VIRTUAL_GUEST
 # Keep the timer and 20-vCPU parking cases away from the parallel batch.
 # DOS-192: the parking case has aborted in QEMU's host RAM code under load.
 # Keep the vCPU count and accelerator, and propagate any repeat abort.
@@ -1031,6 +1196,14 @@ while read -r name _; do
             ahci-driver)
                 echo "      -- AHCI driver serial output --"
                 grep -a '^ahci:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            nvme-driver)
+                echo "      -- NVMe driver serial output --"
+                grep -a '^nvme:' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
+                ;;
+            *-nvme)
+                echo "      -- disk start and NVMe driver output --"
+                grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
             xhci-driver*|usb-keyboard-boot|usb-keyboard-shell)
                 echo "      -- xHCI driver serial output --"

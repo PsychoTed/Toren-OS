@@ -7,9 +7,10 @@
 //! crate gives them one interface ([`Volume`]) over one kind of storage
 //! ([`Disk`]) and adds what Toren needs around untrusted bytes:
 //!
-//! * **Read-only by construction.** [`Disk`] has no write method and no
-//!   crate is built with a write feature, so nothing here can change the
-//!   disk, whatever the bytes on it say.
+//! * **Read-only by construction.** [`Volume`] takes a [`Disk`], which has
+//!   no write method, so nothing it does can change the disk, whatever the
+//!   bytes on it say. Writing is a separate type, [`WritableVolume`], over a
+//!   [`DiskWrite`], for FAT and exFAT.
 //! * **Bounded work.** Every call has a budget of block reads
 //!   ([`WORK_LIMIT`]); a damaged volume whose cluster chain or tree loops
 //!   ends in [`Error::TooMuchWork`] instead of hanging the server.
@@ -28,6 +29,7 @@ extern crate alloc;
 mod exfat;
 mod ext;
 mod fat;
+mod fat_write;
 mod io;
 mod ntfs_fs;
 mod path;
@@ -54,6 +56,20 @@ pub trait Disk {
     fn read_block(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), IoError>;
 }
 
+/// A [`Disk`] that can also be written: only [`WritableVolume`] uses it.
+pub trait DiskWrite: Disk {
+    /// Write `buf` at `offset`, under the same rules as [`Disk::read_block`].
+    fn write_block(&mut self, offset: u64, buf: &[u8]) -> Result<(), IoError>;
+    /// Put everything written so far on stable storage.
+    fn flush(&mut self) -> Result<(), IoError>;
+}
+
+/// The clock for timestamps of what [`WritableVolume`] creates, in seconds since 1970
+/// (stored as local time, like FAT timestamps are read). Until it is set they are 1980-01-01.
+pub fn set_clock(unix_seconds: i64) {
+    fat_write::set_clock(unix_seconds);
+}
+
 /// Why a call failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -76,6 +92,21 @@ pub enum Error {
     IsADirectory,
     /// Not absolute, a `.` or `..` component, a NUL, or too long.
     BadPath,
+    /// Writing: the name already exists.
+    Exists,
+    /// Writing: a directory to delete is not empty.
+    NotEmpty,
+    /// Writing: no free space (or the FAT12/16 root directory is full).
+    Full,
+    /// Writing: a name FAT or Windows does not allow.
+    BadName,
+    /// Writing: the volume is marked as not cleanly unmounted, or as having seen I/O errors.
+    /// Another system may still have it mounted (Windows Fast Startup or hibernation).
+    Dirty,
+    /// Writing: the volume was opened read-only.
+    ReadOnly,
+    /// Writing: the data to write could not be read from where it comes from.
+    Source,
 }
 
 impl fmt::Display for Error {
@@ -91,6 +122,15 @@ impl fmt::Display for Error {
             Error::NotADirectory => f.write_str("not a directory"),
             Error::IsADirectory => f.write_str("is a directory"),
             Error::BadPath => f.write_str("bad path"),
+            Error::Exists => f.write_str("already exists"),
+            Error::NotEmpty => f.write_str("the directory is not empty"),
+            Error::Full => f.write_str("no room left on the volume"),
+            Error::BadName => f.write_str("a name FAT or Windows does not allow"),
+            Error::Dirty => f.write_str(
+                "the volume was not cleanly unmounted (or is in use by Windows: Fast Startup or hibernation); check it in Windows or Linux first",
+            ),
+            Error::ReadOnly => f.write_str("opened read-only"),
+            Error::Source => f.write_str("the data to write could not be read"),
         }
     }
 }
@@ -141,7 +181,7 @@ pub struct Volume<D: Disk + 'static> {
 }
 
 enum Inner<D: Disk + 'static> {
-    Fat(fat::FatFs<D>),
+    Fat(alloc::boxed::Box<fat::FatFs<D>>),
     ExFat(exfat::ExFatFs<D>),
     Ext(ext::ExtFs),
     Ntfs(ntfs_fs::NtfsFs<D>),
@@ -154,7 +194,8 @@ impl<D: Disk + 'static> Volume<D> {
         let (cursor, shared) = io::Cursor::new(disk);
         shared.start_call();
         let result = match kind {
-            Kind::Fat => fat::FatFs::open(cursor).map(|(fs, info)| (Inner::Fat(fs), info)),
+            Kind::Fat => fat::FatFs::open(cursor)
+                .map(|(fs, info)| (Inner::Fat(alloc::boxed::Box::new(fs)), info)),
             Kind::ExFat => exfat::ExFatFs::open(cursor).map(|(fs, info)| (Inner::ExFat(fs), info)),
             Kind::Ext => ext::ExtFs::open(cursor).map(|(fs, info)| (Inner::Ext(fs), info)),
             Kind::Ntfs => ntfs_fs::NtfsFs::open(cursor).map(|(fs, info)| (Inner::Ntfs(fs), info)),
@@ -237,6 +278,107 @@ impl<D: Disk + 'static> Volume<D> {
             Inner::Ntfs(fs) => fs.read(&parts, offset, buf),
         };
         self.shared.finish(result)
+    }
+}
+
+/// A FAT or exFAT volume opened for writing (other file systems are read-only).
+///
+/// Opening refuses a volume marked dirty and then marks it dirty on the disk;
+/// [`WritableVolume::close`] clears the mark once everything is on the disk. If the process
+/// ends without `close`, or a change failed half-way, the mark stays, so Windows or Linux
+/// offers a check of the volume at its next mount.
+pub struct WritableVolume<D: DiskWrite + 'static> {
+    fs: WInner<D>,
+    shared: io::SharedHandle,
+    info: Info,
+}
+
+enum WInner<D: DiskWrite + 'static> {
+    Fat(alloc::boxed::Box<fat::FatFs<D>>),
+    ExFat(exfat::ExFatFs<D>),
+}
+
+/// Call the same method on whichever file system a [`WritableVolume`] holds.
+macro_rules! both {
+    ($fs:expr, $f:ident($($arg:expr),*)) => {
+        match $fs {
+            WInner::Fat(fs) => fs.$f($($arg),*),
+            WInner::ExFat(fs) => fs.$f($($arg),*),
+        }
+    };
+}
+
+impl<D: DiskWrite + 'static> WritableVolume<D> {
+    pub fn open(mut disk: D) -> Result<Self, Error> {
+        let kind = probe(&mut disk)?;
+        let (cursor, shared) = io::Cursor::new(disk);
+        shared.start_call();
+        let result = match kind {
+            Kind::Fat => fat::FatFs::open_writable(cursor)
+                .map(|(fs, info)| (WInner::Fat(alloc::boxed::Box::new(fs)), info)),
+            Kind::ExFat => {
+                exfat::ExFatFs::open_writable(cursor).map(|(fs, info)| (WInner::ExFat(fs), info))
+            }
+            Kind::Ext | Kind::Ntfs => Err(Error::Unsupported("writing this file system")),
+            other => Err(Error::NotReadable(other)),
+        };
+        let (fs, info) = shared.finish(result)?;
+        Ok(WritableVolume { fs, shared, info })
+    }
+
+    pub fn info(&self) -> &Info {
+        &self.info
+    }
+
+    pub fn metadata(&mut self, path: &str) -> Result<Entry, Error> {
+        let parts = path::split(path)?;
+        self.shared.start_call();
+        let result = both!(&mut self.fs, metadata(&parts));
+        self.shared.finish(result)
+    }
+
+    /// Create file `path`, which must not exist, from what `source` puts in the buffer it is
+    /// given (returning how many bytes; 0 ends the file). Returns the file's size. A
+    /// `source` error is passed on as is.
+    pub fn create_file(
+        &mut self,
+        path: &str,
+        source: &mut dyn FnMut(&mut [u8]) -> Result<usize, Error>,
+    ) -> Result<u64, Error> {
+        let parts = path::split(path)?;
+        self.shared.start_call();
+        let shared = self.shared.clone();
+        // Each piece written is progress: a fresh budget, so the size of a file is no limit.
+        let result = both!(
+            &mut self.fs,
+            create_file(&parts, source, &|| shared.refill())
+        );
+        self.shared.finish(result)
+    }
+
+    /// Create directory `path`; its parent must exist.
+    pub fn create_dir(&mut self, path: &str) -> Result<(), Error> {
+        let parts = path::split(path)?;
+        self.shared.start_call();
+        let result = both!(&mut self.fs, create_dir(&parts));
+        self.shared.finish(result)
+    }
+
+    /// Delete a file or an empty directory.
+    pub fn remove(&mut self, path: &str) -> Result<(), Error> {
+        let parts = path::split(path)?;
+        self.shared.start_call();
+        let result = both!(&mut self.fs, remove(&parts));
+        self.shared.finish(result)
+    }
+
+    /// Write everything out and clear the dirty mark (unless a change failed half-way).
+    /// Returns the disk, for a read-back through a fresh [`Volume`], and whether the volume
+    /// stays marked dirty.
+    pub fn close(self) -> Result<(D, bool), Error> {
+        self.shared.start_call();
+        let (cursor, dirty) = self.shared.finish(both!(self.fs, close()))?;
+        Ok((cursor.into_disk(), dirty))
     }
 }
 

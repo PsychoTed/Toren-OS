@@ -5,6 +5,9 @@ on:
     paths:
       - "user/**"
       - "gui/proto/**"
+      - "gui/keymap/**"
+      - "gui/i18n/**"
+      - "tools/check-i18n.py"
       - ".github/workflows/user.yml"
       - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
@@ -12,6 +15,9 @@ on:
     paths:
       - "user/**"
       - "gui/proto/**"
+      - "gui/keymap/**"
+      - "gui/i18n/**"
+      - "tools/check-i18n.py"
       - ".github/workflows/user.yml"
       - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
@@ -30,8 +36,20 @@ jobs:
         run: |
           cargo fmt --all --manifest-path user/Cargo.toml --check
           cargo fmt --manifest-path gui/proto/Cargo.toml --check
+          cargo fmt --manifest-path gui/keymap/Cargo.toml --check
           cargo clippy --locked --manifest-path user/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path gui/proto/Cargo.toml --all-targets --all-features -- -D warnings
+          cargo clippy --locked --manifest-path gui/keymap/Cargo.toml --all-targets -- -D warnings
+          cargo fmt --manifest-path gui/i18n/Cargo.toml --check
+          cargo clippy --locked --manifest-path user/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path gui/proto/Cargo.toml --all-targets --all-features -- -D warnings
+          cargo clippy --locked --manifest-path gui/i18n/Cargo.toml --all-targets -- -D warnings
+          python3 -I tools/check-i18n.py .
+      - uses: ./.github/actions/remove-microsoft-apt-source
+      - name: Check tools for the foreign file system write tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dosfstools exfatprogs
       - name: Host tests
         env:
           PROPTEST_CASES: "2048"
@@ -40,6 +58,8 @@ jobs:
           echo "PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED"
           cargo test --locked --manifest-path user/Cargo.toml
           cargo test --locked --manifest-path gui/proto/Cargo.toml --all-features
+          cargo test --locked --manifest-path gui/keymap/Cargo.toml
+          cargo test --locked --manifest-path gui/i18n/Cargo.toml
       - name: Freestanding ELF checks
         env:
           RUSTFLAGS: "-C relocation-model=static -C link-arg=--image-base=0x400000"
@@ -47,7 +67,9 @@ jobs:
           cargo clippy --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none -- -D warnings
           cargo build --locked --manifest-path user/Cargo.toml --release --target x86_64-unknown-none
           cargo check --locked --manifest-path gui/proto/Cargo.toml --all-features --target x86_64-unknown-none
-          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker}
+          cargo check --locked --manifest-path gui/keymap/Cargo.toml --target x86_64-unknown-none
+          cargo check --locked --manifest-path gui/i18n/Cargo.toml --target x86_64-unknown-none
+          python3 user/check-elf.py user/target/x86_64-unknown-none/release/{ipc-demo,gui-control}-{client,server} user/target/x86_64-unknown-none/release/image-decoder user/target/x86_64-unknown-none/release/gui-control-client-alt user/target/x86_64-unknown-none/release/tfs-client user/target/x86_64-unknown-none/release/terminal user/target/x86_64-unknown-none/release/fsread user/target/x86_64-unknown-none/release/part-server user/target/x86_64-unknown-none/release/settings-server user/target/x86_64-unknown-none/release/shell user/target/x86_64-unknown-none/release/unlock user/target/x86_64-unknown-none/release/{hello,ticker}
       - uses: ./.github/actions/remove-microsoft-apt-source
       - name: Run GUI control IPC in Toren
         run: |

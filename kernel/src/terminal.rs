@@ -412,12 +412,29 @@ pub fn encode(key: Key) -> Option<u32> {
     })
 }
 
-/// Write `text` on the console, honouring the colour and clear sequences
-/// (module comment) and dropping every other escape or control character.
-/// The console lock is held for the whole text, so it is never split by
-/// another writer.
+/// Write a log writer's `text` (`debug_write`) on the console, honouring
+/// the colour and clear sequences (module comment) and dropping every other
+/// escape or control character. The console lock is held for the whole
+/// text, so it is never split by another writer. It goes on a line of its
+/// own, above the console program's unfinished line (`Console::log_begin`).
 pub fn write(text: &str) {
     let mut c = CONSOLE.lock();
+    c.log_begin();
+    emit(&mut c, text);
+    c.log_end();
+}
+
+/// [`write`] for the console's own program (`console_write`): its
+/// unfinished line is kept, to be written again under log lines.
+fn write_console(text: &str) {
+    let mut c = CONSOLE.lock();
+    c.shell_begin();
+    emit(&mut c, text);
+    c.shell_end(text);
+}
+
+/// The filter of [`write`] on a locked console.
+pub(crate) fn emit(c: &mut crate::console::Console, text: &str) {
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         match ch {
@@ -558,7 +575,7 @@ pub fn sys_write(handle: u64, ptr: u64, len: u64) -> (u64, u64) {
     match crate::syscall::capture(text) {
         Some(Err(())) => return (NO_MEMORY, 0),
         Some(Ok(())) => {}
-        None => write(text),
+        None => write_console(text),
     }
     (OK, len)
 }

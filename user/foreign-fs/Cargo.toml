@@ -9,8 +9,9 @@ description = "Read-only access to file systems Toren did not create (FAT, exFAT
 # Pinned exactly: each version was read for its unsafe code and no_std fit (docs/FOREIGN_FS.md).
 # Upgrades are a reviewed change, not a `cargo update`.
 [dependencies]
-# FAT12/16/32. Read path only: no `write` feature, so the volume cannot be changed.
-hadris-fat = { version = "=2.5.0", default-features = false, features = ["read", "lfn", "alloc", "sync"] }
+# FAT12/16/32. `write` + `cache` serve only `WritableVolume`, whose disk must implement
+# `DiskWrite`; `Volume` stays read-only by type (its cursor has no `Write`).
+hadris-fat = { version = "=2.5.0", default-features = false, features = ["read", "write", "cache", "lfn", "alloc", "sync"] }
 # ext2/3/4, read-only by design, forbid(unsafe_code).
 ext4-view = { version = "=1.0.0", default-features = false }
 # NTFS, read-only, forbid(unsafe_code).

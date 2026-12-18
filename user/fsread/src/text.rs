@@ -18,12 +18,27 @@ pub enum Command<'a> {
         from: &'a str,
         to: &'a str,
     },
+    /// TFS file `from` written to partition `part` (FAT or exFAT) as the new file `to`.
+    Put {
+        part: u32,
+        from: &'a str,
+        to: &'a str,
+    },
+    /// A new directory on partition `part` (FAT or exFAT).
+    Mkdir { part: u32, path: &'a str },
+    /// A file or an empty directory of partition `part` (FAT or exFAT) deleted.
+    Rm { part: u32, path: &'a str },
     /// Test cases only (not in the usage): requests the driver must refuse on partition
     /// `part` (out of range, misaligned, any write), and its last sector, which it must serve.
     Limits { part: u32 },
+    /// Test cases only: through the FAT/exFAT write endpoint (`block-fat`), write a sector of
+    /// partition `part`, read it back, restore it, and check the requests it must refuse.
+    FatCheck { part: u32 },
+    /// Test cases only: `block-fat` must refuse to open partition `part`.
+    FatDeny { part: u32 },
 }
 
-pub const USAGE: &str = "usage: foreign [list] | ls <partition> [path] | cat <partition> <path> | copy <partition> <path> <tfs path>";
+pub const USAGE: &str = "usage: foreign [list] | ls <partition> [path] | cat <partition> <path> | copy <partition> <path> <tfs path>\n       FAT and exFAT only: put <partition> <tfs path> <path> | mkdir <partition> <path> | rm <partition> <path>";
 
 /// Parse the arguments: words separated by single or repeated spaces. Paths cannot contain
 /// spaces (the shell has no quoting yet).
@@ -47,7 +62,31 @@ pub fn parse(args: &str) -> Option<Command<'_>> {
                 path: words.next()?,
             }
         }
+        "put" => {
+            let part = part()?;
+            Command::Put {
+                part,
+                from: words.next()?,
+                to: words.next()?,
+            }
+        }
+        "mkdir" => {
+            let part = part()?;
+            Command::Mkdir {
+                part,
+                path: words.next()?,
+            }
+        }
+        "rm" => {
+            let part = part()?;
+            Command::Rm {
+                part,
+                path: words.next()?,
+            }
+        }
         "limits" => Command::Limits { part: part()? },
+        "fatcheck" => Command::FatCheck { part: part()? },
+        "fatdeny" => Command::FatDeny { part: part()? },
         "copy" => {
             let part = part()?;
             Command::Copy {
@@ -168,12 +207,39 @@ mod tests {
         );
         assert_eq!(parse("limits 3"), Some(Command::Limits { part: 3 }));
         assert_eq!(parse("limits"), None);
+        assert_eq!(parse("fatcheck 1"), Some(Command::FatCheck { part: 1 }));
+        assert_eq!(parse("fatdeny 3"), Some(Command::FatDeny { part: 3 }));
+        assert_eq!(parse("fatcheck"), None);
+        assert_eq!(
+            parse("put 2 /a.txt /Docs/a.txt"),
+            Some(Command::Put {
+                part: 2,
+                from: "/a.txt",
+                to: "/Docs/a.txt"
+            })
+        );
+        assert_eq!(
+            parse("mkdir 2 /Docs"),
+            Some(Command::Mkdir {
+                part: 2,
+                path: "/Docs"
+            })
+        );
+        assert_eq!(
+            parse("rm 2 /Docs/a.txt"),
+            Some(Command::Rm {
+                part: 2,
+                path: "/Docs/a.txt"
+            })
+        );
+        assert_eq!(parse("rm 2"), None);
+        assert_eq!(parse("put 2 /a"), None);
         for bad in [
             "cat 1",
             "cat x /a",
             "copy 1 /a",
             "ls 1 /a /b",
-            "rm 1 /a",
+            "rm 1 /a /b",
             "ls -1",
         ] {
             assert_eq!(parse(bad), None, "{bad}");

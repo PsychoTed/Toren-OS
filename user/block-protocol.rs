@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The block service protocol (protocol 4, version 1), shared by the block drivers
-//! (`virtio-blk-driver`, `ahci-driver`) and their one client (`tfs-server`). It mirrors TFS's `BlockDevice`:
+//! The block service protocol (protocol 4), between the partition server (`part-server`) and
+//! its clients (`tfs-server`, `installer`, `fsread`). It mirrors TFS's `BlockDevice`:
 //! 4 KiB blocks, and a write is durable only after a successful `FLUSH`.
 //! See docs/STORAGE_DRIVERS.md, "Block service" and "Partition layer".
 //!
-//! Version 2: block numbers are relative to the one partition the driver serves (the disk's
+//! Version 2: block numbers are relative to the one partition the server serves (the disk's
 //! Toren TFS partition, `../gpt.rs`), never to the whole disk, and `DESCRIBE` lists the disk.
 //!
 //! Data never travels in messages: the client creates a shared memory object (the window),
 //! passes it in `OPEN`, and requests name block ranges and window offsets.
 //!
-//! The foreign endpoint (`block-ro`, docs/FOREIGN_FS.md): a second endpoint of the same driver,
+//! The foreign endpoint (`block-ro`, docs/FOREIGN_FS.md): a second endpoint of the same server,
 //! for reading the disk's other partitions (FAT, exFAT, ext4, NTFS) and never writing them. Its
 //! `OPEN` takes the window and a `u32` partition number as `DESCRIBE` lists it (GPT slot + 1;
 //! MBR 1-4 primary, 5 on logical; 0 = the whole disk, only when it has no partition table) and
@@ -21,6 +21,14 @@
 //! and the partitions of a damaged table are refused (`ERR_DENIED`, `ERR_NO_VOLUME`); `WRITE`,
 //! `FLUSH`, `DISCARD`, `ERASE` and `TABLE` always fail (`ERR_READ_ONLY`, `ERR_DENIED`).
 //! `DESCRIBE` works as on the main endpoint.
+//!
+//! The FAT endpoint (`block-fat`, docs/STORAGE_DRIVERS.md "Partition layer"): as `block-ro`, on
+//! one FAT or exFAT partition at a time, but `READ` and `WRITE` both work, `FLUSH` makes the
+//! writes durable, `DISCARD` is a range-checked no-op, and `OPEN` replies with `FLAG_FLUSH` (if
+//! the disk has a cache) instead of `FLAG_READ_ONLY`. `OPEN` refuses (`ERR_DENIED`) every
+//! partition that is not FAT or exFAT by type and boot sector, the EFI system partition, a
+//! partition of a table that is not intact, and anything in the table's zones; on a read-only
+//! disk it answers `ERR_READ_ONLY`. `ERASE` and `TABLE` always fail.
 
 use libtoren::wire::{DecodeError, Packet, header};
 

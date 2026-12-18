@@ -41,24 +41,40 @@ const SETTINGS_CAP: &str = "tfs-settings";
 /// nothing else (user/README.md). Only the boot module `unlock` gets a
 /// sender ([`unlock_grant`]).
 const UNLOCK_CAP: &str = "tfs-unlock";
-/// The disk driver's block service endpoint, in the driver's and the server's
-/// startup blocks.
+/// The partition server's block service endpoint (the Toren partition), in its
+/// and the file server's startup blocks.
 const BLOCK_CAP: &str = "block";
-/// The boot module that drives a virtio-blk disk.
-/// The block driver's second, read-only endpoint: the disk's other partitions (FAT, exFAT,
-/// ext4, NTFS) for `fsread` (docs/FOREIGN_FS.md). Never given in the install boot.
+/// The block driver's raw disk endpoint (user/disk-protocol.rs), in the
+/// driver's and the partition server's startup blocks. Only the partition
+/// server can send on it (DOS-180).
+const DISK_CAP: &str = "disk";
+/// The boot module between the block driver and the file system servers:
+/// it parses the partition table without a DMA grant (DOS-180,
+/// docs/STORAGE_DRIVERS.md "Partition layer").
+const PART_SERVER: &str = "part-server";
+/// The partition server's second, read-only endpoint: the disk's other partitions (FAT,
+/// exFAT, ext4, NTFS) for `fsread` (docs/FOREIGN_FS.md). Never given in the install boot.
 const FOREIGN_CAP: &str = "block-ro";
+/// The partition server's third endpoint: one FAT or exFAT partition at a time, read and
+/// write (never the EFI system partition, Toren's, NTFS or ext; docs/STORAGE_DRIVERS.md).
+/// Never given in the install boot. No program holds it yet except the test cases' `fsread`.
+const FAT_CAP: &str = "block-fat";
 /// The program that reads foreign file systems through it (user/fsread).
 pub const FSREAD: &str = "fsread";
 /// How long one `fsread` command may take (a copy into TFS commits per piece).
 const FSREAD_WAIT_MS: u64 = 120_000;
+/// The boot module that drives a virtio-blk disk.
 const DISK_DRIVER: &str = "virtio-blk-driver";
 /// The boot module that drives an AHCI (SATA) controller's first disk.
 const AHCI_DRIVER: &str = "ahci-driver";
-/// `ahci-driver` exits with this code when its controller has no ATA disk.
+/// The boot module that drives an NVMe controller's first namespace, read-only
+/// (docs/STORAGE_DRIVERS.md "NVMe driver plan").
+const NVME_DRIVER: &str = "nvme-driver";
+/// `ahci-driver` and `nvme-driver` exit with this code when their controller
+/// has no disk (no ATA disk, no active namespace).
 const AHCI_NO_DISK: u32 = 4;
-/// How long an AHCI driver may take to bring up its ports (link detection
-/// and disk spin-up) before it serves.
+/// How long an AHCI or NVMe driver may take to bring up its ports or
+/// controller (link detection, disk spin-up, `CAP.TO`) before it serves.
 const AHCI_READY_MS: u64 = 15_000;
 /// How long a file command may take.
 const CLIENT_WAIT_MS: u64 = 10_000;
@@ -73,10 +89,10 @@ const INSTALL_WAIT_MS: u64 = 60 * 60 * 1000;
 /// endpoint. In any other boot no process can write outside the Toren
 /// partition.
 static INSTALL_BOOT: AtomicBool = AtomicBool::new(false);
-/// The install-mode driver's endpoint, kept for `installer`.
+/// The install-mode partition server's endpoint, kept for `installer`.
 static INSTALL_DISK: Mutex<Option<TryArc<Endpoint>>> = Mutex::new(None);
 
-/// The serving driver's read-only endpoint and the kernel's sender on it (`foreign_grant`).
+/// The partition server's read-only endpoint and the kernel's sender on it (`foreign_grant`).
 struct ForeignDisk {
     endpoint: TryArc<Endpoint>,
     holder: &'static Table,
@@ -84,8 +100,10 @@ struct ForeignDisk {
 }
 
 static FOREIGN: Mutex<Option<ForeignDisk>> = Mutex::new(None);
+/// The partition server's FAT/exFAT write endpoint and the kernel's sender on it (`fat_grant`).
+static FAT: Mutex<Option<ForeignDisk>> = Mutex::new(None);
 
-/// A new read-only endpoint for a block driver, with the kernel's sender (SEND to call, GRANT
+/// A new read-only endpoint for the partition server, with the kernel's sender (SEND to call, GRANT
 /// to pass the window; transferable, so the user shell can hand it to `fsread`). `None` in the
 /// install boot, where the installer is the disk's only client.
 #[cfg(target_arch = "x86_64")]
@@ -101,30 +119,88 @@ fn foreign_endpoint() -> Option<(TryArc<Endpoint>, Table, u32)> {
     Some((endpoint, holder, send))
 }
 
-/// The driver given `foreign` serves the disk: keep its endpoint for `foreign_grant`.
+/// The partition server given `endpoint` serves the disk: keep it for `foreign_grant` or
+/// `fat_grant`.
 #[cfg(target_arch = "x86_64")]
-fn publish_foreign(foreign: Option<(TryArc<Endpoint>, Table, u32)>) {
-    if let Some((endpoint, holder, send)) = foreign {
+fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<Endpoint>, Table, u32)>) {
+    if let Some((endpoint, holder, send)) = endpoint {
         // Lives as long as the kernel, like the file service's holder.
         let holder = Box::leak(Box::new(holder));
-        *FOREIGN.lock() = Some(ForeignDisk { endpoint, holder, send });
+        *to.lock() = Some(ForeignDisk { endpoint, holder, send });
     }
 }
 
-/// Start block driver `driver` on `address` serving `endpoint` (`block`, RECEIVE) and, if
-/// any, `foreign`'s endpoint (`block-ro`, RECEIVE).
+/// Start block driver `driver` on `address` serving `endpoint` (`disk`, RECEIVE).
 #[cfg(target_arch = "x86_64")]
 fn start_block_driver(
     driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
-    foreign: &Option<(TryArc<Endpoint>, Table, u32)>,
 ) -> Result<Arc<Process>, StartError> {
-    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-    match foreign {
-        Some((ro, _, _)) => {
-            let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-            crate::programs::start_pci_service(driver, address, driver_mode(), &[serve, ro])
+    let serve = Grant { name: DISK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    crate::programs::start_pci_service(driver, address, driver_mode(), &[serve])
+}
+
+/// A driver that ended (no disk, a failure) gives its controller back in its
+/// last thread, and a worker may still reset it after that; both use the
+/// kernel's PCI register window, so the next controller's assignment waits
+/// until they are done (DOS-201). Not a timing guess: this waits for the
+/// retirement itself, bounded only in case the hardware hangs.
+#[cfg(target_arch = "x86_64")]
+fn wait_retired(process: &Process) {
+    let deadline = crate::sched::deadline_after_ms(RETIRE_WAIT_MS);
+    while process.threads() != 0 || crate::arch::pci::retirement_pending() {
+        if crate::time::ticks() >= deadline {
+            crate::println!("Disk: warning: the previous controller is still being reset");
+            return;
         }
-        None => crate::programs::start_pci_service(driver, address, driver_mode(), &[serve]),
+        crate::sched::sleep_ms(1);
+    }
+}
+
+/// Upper bound for `wait_retired`: an NVMe shutdown may take 10 s, and a
+/// retirement worker waits for pending PCIe transactions.
+const RETIRE_WAIT_MS: u64 = 30_000;
+
+/// Start the partition server for the driver serving `disk`: SEND and GRANT on
+/// `disk` (to pass its clients' windows on), RECEIVE on a new `block` endpoint
+/// and, outside the install boot, on new `block-ro` and `block-fat` endpoints. Returns the
+/// `block` endpoint and a holder of a sender on it, so the server never sees
+/// "no sender" before the file service exists. `disk_holder` keeps the
+/// driver's endpoint alive until the partition server holds it.
+#[cfg(target_arch = "x86_64")]
+fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option<(TryArc<Endpoint>, Table)> {
+    let Ok(server) = module(PART_SERVER) else {
+        crate::println!("Disk: {PART_SERVER} module missing, files stay in RAM");
+        return None;
+    };
+    let block = Endpoint::create()?;
+    let holder = Table::with_owner(0).ok()?;
+    holder.insert_root(Object::Endpoint(block.clone()), rights::SEND, 0).ok()?;
+    // Both or neither (the install boot).
+    let (foreign, fat) = match (foreign_endpoint(), foreign_endpoint()) {
+        (Some(ro), Some(fat)) => (Some(ro), Some(fat)),
+        _ => (None, None),
+    };
+    let to_disk = Grant { name: DISK_CAP, object: Object::Endpoint(disk.clone()), rights: rights::SEND | rights::GRANT, under: None, flags: 0 };
+    let serve = Grant { name: BLOCK_CAP, object: Object::Endpoint(block.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+    let started = match (&foreign, &fat) {
+        (Some((ro, _, _)), Some((fat, _, _))) => {
+            let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+            let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+            crate::programs::start_module(server, driver_mode(), &[to_disk, serve, ro, fat])
+        }
+        _ => crate::programs::start_module(server, driver_mode(), &[to_disk, serve]),
+    };
+    drop(disk_holder);
+    match started {
+        Ok(_) => {
+            publish_foreign(&FOREIGN, foreign);
+            publish_foreign(&FAT, fat);
+            Some((block, holder))
+        }
+        Err(e) => {
+            crate::println!("Disk: {PART_SERVER} not started: {e:?}");
+            None
+        }
     }
 }
 
@@ -221,13 +297,14 @@ fn create() -> Result<Service, Error> {
     let unlock_send = holder.insert_root(Object::Endpoint(unlock.clone()), rights::SEND, 0).map_err(|_| Error::NoMemory)?;
     let unlock_grant = Grant { name: UNLOCK_CAP, object: Object::Endpoint(unlock.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     // The disk, if any: the server gets SEND (and GRANT, to pass its data
-    // window) on the driver's endpoint. Until the server exists, `disk_holder`
-    // keeps a sender, so the driver never sees "no sender" at its first receive.
+    // window) on the partition server's endpoint. Until the server exists, the
+    // holder keeps a sender, so the partition server never sees "no sender" at
+    // its first receive.
     let mut disk = start_disk();
     if install_boot() {
-        // The installer, not the file service, is the driver's client: the
-        // service keeps its pool in RAM. The holder stays alive (leaked), so
-        // the driver never sees "no sender".
+        // The installer, not the file service, is the partition server's
+        // client: the service keeps its pool in RAM. The holder stays alive
+        // (leaked), so the partition server never sees "no sender".
         if let Some((block, holder)) = disk.take() {
             *INSTALL_DISK.lock() = Some(block);
             core::mem::forget(holder);
@@ -302,7 +379,8 @@ fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     crate::arch::pci::sata_mode_hints();
     let Some(address) = crate::arch::pci::first_virtio_block() else {
-        return start_ahci();
+        // SATA first, then NVMe; both in the install boot too.
+        return start_controllers(false).or_else(|| start_controllers(true));
     };
     let Ok(driver) = module(DISK_DRIVER) else {
         crate::println!("Disk: {DISK_DRIVER} module missing, files stay in RAM");
@@ -311,14 +389,12 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     let endpoint = Endpoint::create()?;
     let holder = Table::with_owner(0).ok()?;
     holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
-    let foreign = foreign_endpoint();
-    match start_block_driver(driver, address, &endpoint, &foreign) {
+    match start_block_driver(driver, address, &endpoint) {
         Ok(_) => {
-            publish_foreign(foreign);
             crate::arch::pci::note_driver(address, crate::arch::pci::DriverNote::Serving);
             crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver started",
                 address.0, address.1, address.2, address.3);
-            Some((endpoint, holder))
+            start_partition_server(&endpoint, holder)
         }
         Err(e) => {
             crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver not started: {e:?}",
@@ -328,29 +404,30 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     }
 }
 
-/// Start `ahci-driver` on each AHCI controller in turn until one finds an
-/// ATA disk and serves it. The driver only reads; `tfs-server` never formats
-/// a disk behind it (no `FLAG_AUTO_FORMAT`).
+/// Start `ahci-driver` (`nvme` false) or `nvme-driver` on each such
+/// controller in turn until one finds a disk and serves it. Neither formats;
+/// `tfs-server` never formats a disk behind them (no `FLAG_AUTO_FORMAT`).
 #[cfg(target_arch = "x86_64")]
-fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
-    let (controllers, count) = crate::arch::pci::ahci_controllers::<4>();
+fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
+    let (controllers, count) = crate::arch::pci::disk_controllers::<4>(nvme);
     if count == 0 {
         return None;
     }
-    let Ok(driver) = module(AHCI_DRIVER) else {
-        crate::println!("Disk: {AHCI_DRIVER} module missing, files stay in RAM");
+    let (name, kind, empty) =
+        if nvme { (NVME_DRIVER, "NVMe", "no active namespace") } else { (AHCI_DRIVER, "AHCI", "no ATA disk") };
+    let Ok(driver) = module(name) else {
+        crate::println!("Disk: {name} module missing, files stay in RAM");
         return None;
     };
     for &address in &controllers[..count] {
         let endpoint = Endpoint::create()?;
         let holder = Table::with_owner(0).ok()?;
         holder.insert_root(Object::Endpoint(endpoint.clone()), rights::SEND, 0).ok()?;
-        let foreign = foreign_endpoint();
         let (s, b, d, f) = address;
-        let process = match start_block_driver(driver, address, &endpoint, &foreign) {
+        let process = match start_block_driver(driver, address, &endpoint) {
             Ok(process) => process,
             Err(e) => {
-                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
+                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver not started: {e:?}");
                 continue;
             }
         };
@@ -373,15 +450,17 @@ fn start_ahci() -> Option<(TryArc<Endpoint>, Table)> {
         }
         match status {
             _ if serving => {
-                publish_foreign(foreign);
-                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
-                return Some((endpoint, holder));
+                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver serves its first disk");
+                return start_partition_server(&endpoint, holder);
             }
             Some(ExitStatus::Exited(AHCI_NO_DISK)) =>
-                crate::println!("Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} has no ATA disk"),
+                crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} has {empty}"),
             status => crate::println!(
-                "Disk: AHCI {s:04x}:{b:02x}:{d:02x}.{f} driver not ready: {status:?}"
+                "Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver not ready: {status:?}"
             ),
+        }
+        if status.is_some() {
+            wait_retired(&process);
         }
     }
     None
@@ -438,15 +517,28 @@ pub fn stop() {
     }
 }
 
-/// A grant on the serving block driver's read-only endpoint (`block-ro`, SEND and GRANT,
+/// A grant on the partition server's read-only endpoint (`block-ro`, SEND and GRANT,
 /// transferable), for the user shell to pass to `fsread`. Starts the file service first (it
 /// starts the disk driver). `None` without a served disk, and in the install boot.
 pub fn foreign_grant() -> Option<Grant<'static>> {
+    endpoint_grant(&FOREIGN, FOREIGN_CAP)
+}
+
+/// A grant on the partition server's FAT/exFAT write endpoint (`block-fat`, SEND and GRANT,
+/// transferable). `None` without a served disk, and in the install boot. Holders: the user
+/// shell, which passes it to `fsread` only for `foreign put/mkdir/rm`, and the test cases
+/// ([`foreign_run`]). The partition server opens only FAT/exFAT partitions on it, never the
+/// EFI system partition.
+pub fn fat_grant() -> Option<Grant<'static>> {
+    endpoint_grant(&FAT, FAT_CAP)
+}
+
+fn endpoint_grant(from: &Mutex<Option<ForeignDisk>>, name: &'static str) -> Option<Grant<'static>> {
     let _ = start();
-    let guard = FOREIGN.lock();
+    let guard = from.lock();
     let f = guard.as_ref()?;
     Some(Grant {
-        name: FOREIGN_CAP,
+        name,
         object: Object::Endpoint(f.endpoint.clone()),
         rights: rights::SEND | rights::GRANT,
         under: Some((f.holder, f.send)),
@@ -460,7 +552,11 @@ pub fn foreign_grant() -> Option<Grant<'static>> {
 pub fn foreign_run(command: &str) -> Result<ExitStatus, Error> {
     let tfs = client_grant()?;
     let foreign = foreign_grant().ok_or(Error::NotInstalled)?;
-    let process = crate::programs::start_module(module(FSREAD)?, command, &[foreign, tfs]).map_err(Error::Start)?;
+    let process = match fat_grant() {
+        Some(fat) => crate::programs::start_module(module(FSREAD)?, command, &[foreign, tfs, fat]),
+        None => crate::programs::start_module(module(FSREAD)?, command, &[foreign, tfs]),
+    }
+    .map_err(Error::Start)?;
     process.wait(FSREAD_WAIT_MS).ok_or(Error::TimedOut)
 }
 
@@ -538,7 +634,7 @@ pub fn install_code() -> [u8; 4] {
 /// code, the language and keyboard layout for the installed disk's
 /// `toren/boot.conf` (ADR-0028) and the typed text
 /// (`argon2-kib=<budget> lang=<code> keymap=<code> <code> <typed>`). It gets
-/// the install-mode driver's endpoint only in the install boot; otherwise it
+/// the install-mode partition server's endpoint only in the install boot; otherwise it
 /// says how to get there and writes nothing. `console` is lent to it for its
 /// questions (the recovery key, the password) and its binding put back when
 /// it ends; without one it erases nothing.

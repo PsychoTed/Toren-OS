@@ -27,7 +27,7 @@ synchronous endpoints, notifications, one wait for many endpoints, and `cap list
 display, input, PCI device and power capabilities
 * **User-mode drivers** on the driver ABI ([ADR-0026](docs/adr/0026-user-space-driver-abi.md)): PCI, MMIO,
 DMA and MSI/MSI-X capabilities; `xhci-driver` (USB keyboard and mouse, boot and report protocol),
-`virtio-blk-driver` and `ahci-driver` (SATA). A driver that crashes is reported, the kernel lives on
+`virtio-blk-driver`, `ahci-driver` (SATA) and `nvme-driver` (read-only for now). A driver that crashes is reported, the kernel lives on
 * **TFS on disk**: `tfs-server` mounts TFS from a GPT partition on a virtio-blk or AHCI disk
 (block IPC, [STORAGE\_DRIVERS.md](docs/STORAGE_DRIVERS.md)), or from RAM when there is no Toren disk.
 Disks without Toren TFS are only read, never formatted. Not encrypted yet (0.6)

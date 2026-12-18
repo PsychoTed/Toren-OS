@@ -87,6 +87,8 @@ enum InstallTyping {
     CodeLoose,
     /// The code with its first character changed.
     WrongCode,
+    /// The code as shown, then a disk that is not encrypted (choice 2).
+    Plain,
 }
 static INSTALL_CASE: crate::sync::Mutex<(InstallTyping, u32)> = crate::sync::Mutex::new((InstallTyping::Code, 0));
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
@@ -110,6 +112,9 @@ const CASE_VIRTIO_BLK_DRIVER: u8 = 236;
 /// The AHCI driver's test on the q35 controller (tests/run.sh).
 #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
 const CASE_AHCI_DRIVER: u8 = 234;
+/// The NVMe driver's test on a QEMU NVMe controller (tests/run.sh).
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+const CASE_NVME_DRIVER: u8 = 224;
 #[cfg(feature = "selftest")]
 const CASE_SESSION_LAUNCHER: u8 = 233;
 
@@ -170,6 +175,8 @@ pub fn set(value: &str) {
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "ahci_driver" => CASE_AHCI_DRIVER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+        "nvme_driver" => CASE_NVME_DRIVER,
+        #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "high_memory" => CASE_HIGH_MEMORY,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "sparse_memory" => CASE_SPARSE_MEMORY,
@@ -183,9 +190,10 @@ pub fn set(value: &str) {
         "user_shell" => CASE_USER_SHELL,
         "foreign_fs" => CASE_FOREIGN_FS,
         "foreign_fs_mbr" => CASE_FOREIGN_FS_MBR,
-        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" => {
+        "install_virtio" | "install_ahci" | "install_cancel" | "install_refused" | "install_plain" => {
             *INSTALL_CASE.lock() = match value {
                 "install_virtio" => (InstallTyping::Code, 0),
+                "install_plain" => (InstallTyping::Plain, 0),
                 // Case and spaces do not matter.
                 "install_ahci" => (InstallTyping::CodeLoose, 0),
                 "install_cancel" => (InstallTyping::WrongCode, 2),
@@ -378,6 +386,12 @@ pub fn run() -> ! {
     if case == CASE_AHCI_DRIVER {
         let ok = arch::pci::test_ahci_driver();
         line(format_args!("ahci_driver {}", if ok { "pass" } else { "fail" }));
+        exit(ok);
+    }
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if case == CASE_NVME_DRIVER {
+        let ok = arch::pci::test_nvme_driver();
+        line(format_args!("nvme_driver {}", if ok { "pass" } else { "fail" }));
         exit(ok);
     }
     #[cfg(feature = "selftest")]
@@ -1106,6 +1120,45 @@ fn foreign_fs_case(mbr: bool) -> bool {
     for &(part, fs) in parts {
         check(&alloc::format!("limits {fs}"), run(&alloc::format!("limits {part}")).0 == Some(0));
     }
+    // The FAT/exFAT write endpoint (`block-fat`): it writes, reads back and restores one
+    // sector of each FAT and exFAT partition (tests/run.sh then checks that the image is
+    // unchanged), and refuses ext, NTFS and Toren's partition. On a read-only disk (NVMe for
+    // now) it refuses everything; tests/run.sh checks which of the two happened.
+    let (writable, denied): (&[u32], &[u32]) =
+        if mbr { (&[1, 6], &[5]) } else { (&[1, 4], &[2, 3, 5]) };
+    for &part in writable {
+        let (code, out) = run(&alloc::format!("fatcheck {part}"));
+        check(&alloc::format!("fatcheck {part}"), code == Some(0) || out.contains("the disk is read-only"));
+    }
+    for &part in denied {
+        check(&alloc::format!("fatdeny {part}"), run(&alloc::format!("fatdeny {part}")).0 == Some(0));
+    }
+    // FAT and exFAT writing (`put`, `mkdir`, `rm`) on the GPT disk's FAT32 (1) and exFAT (4)
+    // partitions: tests/run.sh then checks them with `fsck.fat` (and mtools) and `fsck.exfat`.
+    if !mbr {
+        // (command, exit code, text the output must hold), in order. A table, not a check per
+        // line: these cases are in the release kernel.
+        const FAT: [(&str, u32, &str); 14] = [
+            ("mkdir 1 /Toren", 0, "created /Toren"),
+            ("put 1 /big.bin /Toren/big.bin", 0, "CRC-32 91f8b90d, read back"),
+            ("put 1 /big.bin /toren/BIG.BIN", 1, "already exists"),
+            ("put 1 /fat32.bin /Toren/gone.bin", 0, "read back"),
+            ("rm 1 /Toren/gone.bin", 0, "removed"),
+            ("rm 1 /Toren", 1, "not empty"),
+            ("mkdir 1 /CON", 1, "does not allow"),
+            ("mkdir 2 /x", 1, "only FAT and exFAT"),
+            ("mkdir 4 /Toren", 0, "created /Toren"),
+            ("put 4 /big.bin /Toren/big.bin", 0, "CRC-32 91f8b90d, read back"),
+            ("put 4 /big.bin /TOREN/Big.bin", 1, "already exists"),
+            ("put 4 /fat32.bin /Toren/gone.bin", 0, "read back"),
+            ("rm 4 /Toren/gone.bin", 0, "removed"),
+            ("ls 1 /Toren", 0, "big.bin"),
+        ];
+        for (cmd, want, text) in FAT {
+            let (code, out) = run(cmd);
+            check(cmd, code == Some(want) && out.contains(text));
+        }
+    }
     // Refused: Toren's own partition (GPT) or the extended container (MBR), a missing
     // partition, a missing file.
     let (code, out) = run(if mbr { "ls 2 /" } else { "ls 5 /" });
@@ -1117,6 +1170,11 @@ fn foreign_fs_case(mbr: bool) -> bool {
     // `block-ro`); tests/run.sh checks the listing it prints.
     #[cfg(target_arch = "x86_64")]
     crate::user_shell::run_lines(&[&alloc::format!("foreign ls {} /Docs/sub", parts[0].0)]);
+    // A write through the shell: it passes `block-fat` to `fsread` for `mkdir`.
+    #[cfg(target_arch = "x86_64")]
+    if !mbr {
+        crate::user_shell::run_lines(&["foreign mkdir 1 /FromShell"]);
+    }
     line(format_args!("result {}", if pass { "pass" } else { "fail" }));
     pass
 }
@@ -1177,7 +1235,7 @@ fn install_case() -> bool {
     let mut typed = alloc::string::String::new();
     for (i, &c) in code.iter().enumerate() {
         match typing {
-            InstallTyping::Code => typed.push(char::from(c)),
+            InstallTyping::Code | InstallTyping::Plain => typed.push(char::from(c)),
             InstallTyping::CodeLoose => {
                 typed.push(' ');
                 typed.push(char::from(c.to_ascii_lowercase()));
@@ -1203,7 +1261,7 @@ fn install_case() -> bool {
     };
     // `install-ahci` also types a wrong word and two different passwords
     // first, so both are asked again.
-    let mut answers = InstallAnswers::new(t.clone(), typing == InstallTyping::CodeLoose);
+    let mut answers = InstallAnswers::new(t.clone(), typing == InstallTyping::CodeLoose, typing == InstallTyping::Plain);
     let mut result = None;
     let rest = crate::syscall::capture_debug_write(|| {
         result = Some(crate::fs::install_driven(typed, Some(t.clone()), Some(&mut || answers.step())));
@@ -1231,8 +1289,13 @@ struct InstallAnswers {
     seen: alloc::string::String,
     at: usize,
     words: alloc::vec::Vec<(usize, alloc::string::String)>,
-    /// Type a wrong word and differing passwords once each first.
+    /// Type a wrong word, differing passwords and an unknown choice once each first.
     mistakes: bool,
+    /// Choose a disk that is not encrypted (no further questions).
+    plain: bool,
+    /// The encrypted-or-not question was answered (after an unknown answer, if `mistakes`).
+    chose: bool,
+    wrong_choice: bool,
     wrong_word: bool,
     mismatch: bool,
     weak: bool,
@@ -1240,13 +1303,16 @@ struct InstallAnswers {
 }
 
 impl InstallAnswers {
-    fn new(t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>, mistakes: bool) -> Self {
-        Self { t, seen: alloc::string::String::new(), at: 0, words: alloc::vec::Vec::new(), mistakes, wrong_word: false, mismatch: false, weak: false, confirmed: 0 }
+    fn new(t: crate::mm::tryarc::TryArc<crate::terminal::Terminal>, mistakes: bool, plain: bool) -> Self {
+        Self { t, seen: alloc::string::String::new(), at: 0, words: alloc::vec::Vec::new(), mistakes, plain, chose: false, wrong_choice: false, wrong_word: false, mismatch: false, weak: false, confirmed: 0 }
     }
 
     /// Every question was asked and answered (and the mistakes noticed).
     fn done(&self) -> bool {
-        self.words.len() == 24 && self.confirmed >= 4 && self.weak && (!self.mistakes || (self.wrong_word && self.mismatch))
+        if self.plain {
+            return self.chose && self.words.is_empty() && self.confirmed == 0;
+        }
+        self.chose && (!self.mistakes || self.wrong_choice) && self.words.len() == 24 && self.confirmed >= 4 && self.weak && (!self.mistakes || (self.wrong_word && self.mismatch))
     }
 
     fn step(&mut self) {
@@ -1256,12 +1322,22 @@ impl InstallAnswers {
             crate::print!("{text}");
             self.seen.push_str(&text);
         }
-        const MARKERS: [&str; 6] = ["written them down", "Word ", "Press Enter.\n", "New password: ", "Again: ", "Type weak"];
+        const MARKERS: [&str; 7] = ["(Enter: 1): ", "written them down", "Word ", "Press Enter.\n", "New password: ", "Again: ", "Type weak"];
         loop {
             let rest = &self.seen[self.at..];
             let Some((pos, marker)) = MARKERS.iter().filter_map(|m| rest.find(m).map(|p| (p, *m))).min_by_key(|(p, _)| *p) else { return };
             let after = self.at + pos + marker.len();
             match marker {
+                "(Enter: 1): " => {
+                    self.at = after;
+                    if self.mistakes && !self.wrong_choice {
+                        self.wrong_choice = true;
+                        self.type_line("3");
+                    } else {
+                        self.chose = true;
+                        self.type_line(if self.plain { "2" } else { "" });
+                    }
+                }
                 "written them down" => {
                     let upto = alloc::string::String::from(&self.seen[..self.at + pos]);
                     self.read_words(&upto);

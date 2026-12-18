@@ -7,8 +7,8 @@ use super::{
 };
 use libtoren::Error;
 use toren_gui_proto::{
-    ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, Rejection,
-    Title, WindowState,
+    ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, PointerEvent,
+    Rejection, SizeSpec, Title, WindowState,
     control::{Request, Session},
 };
 
@@ -19,6 +19,11 @@ pub struct Client {
     close: Close,
     resize: Resize,
     keys: Keys,
+    /// The app's size wish (ADR-0033 section 8), once it sent one.
+    size_spec: Option<SizeSpec>,
+    /// When the app last received a key press or pointer press: it may ask
+    /// for full screen or maximize only in answer to one.
+    input_at: Option<u64>,
 }
 
 impl Client {
@@ -30,11 +35,21 @@ impl Client {
             close: Close::default(),
             resize: Resize::new(width, height),
             keys: Keys::new(),
+            size_spec: None,
+            input_at: None,
         })
     }
     pub fn key(&mut self, code: u16, pressed: bool) {
         if self.keys.enabled && !self.closed() && code & 0x7f != 0 {
             self.keys.push(code, pressed);
+        }
+    }
+
+    /// Queue a pointer event in surface coordinates. Dropped unless the
+    /// window selected pointer input and reads input.
+    pub fn pointer(&mut self, x: i32, y: i32, event: PointerEvent) {
+        if self.keys.enabled && self.keys.pointer && !self.closed() {
+            self.keys.push_pointer(x, y, event);
         }
     }
 
@@ -92,41 +107,118 @@ impl Client {
     pub fn wait_close(&mut self) {
         self.close.wait();
     }
+
+    /// The app handles Esc itself, so Esc does not leave full screen.
+    pub fn uses_escape(&self) -> bool {
+        self.size_spec.is_some_and(|spec| spec.uses_escape)
+    }
 }
+
+/// How long after a key or pointer press an app may still ask for full
+/// screen or maximize (ADR-0033 section 8).
+pub const USER_ACTION_NS: u64 = 1_000_000_000;
 
 const KEY_CAPACITY: usize = 64;
 const KEY_RELEASE: u16 = 0x8000;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Queued {
+    /// A set-1 code, with KEY_RELEASE set for a release. A bare KEY_RELEASE
+    /// is the reset marker: every key counts as released.
+    Key(u16),
+    Pointer {
+        x: i32,
+        y: i32,
+        event: PointerEvent,
+    },
+}
+
+/// Keys and pointer events for one window, in arrival order. Both are opt-in:
+/// keys after the first ReadKey or WaitEvent, the pointer after SelectPointer.
 struct Keys {
-    events: [u16; KEY_CAPACITY],
+    events: [Queued; KEY_CAPACITY],
     head: usize,
     len: usize,
     enabled: bool,
+    pointer: bool,
+    /// The last queued pointer event left the pointer on the surface.
+    inside: bool,
 }
 
 impl Keys {
     const fn new() -> Self {
         Self {
-            events: [0; KEY_CAPACITY],
+            events: [Queued::Key(0); KEY_CAPACITY],
             head: 0,
             len: 0,
             enabled: false,
+            pointer: false,
+            inside: false,
         }
     }
 
     fn reset(&mut self) {
         self.head = 0;
         self.len = 1;
-        self.events[0] = KEY_RELEASE;
+        self.events[0] = Queued::Key(KEY_RELEASE);
+        if self.inside {
+            self.len = 2;
+            self.events[1] = Queued::Pointer {
+                x: 0,
+                y: 0,
+                event: PointerEvent::Leave,
+            };
+            self.inside = false;
+        }
+    }
+
+    /// Input is dropped while an undelivered reset marker heads the queue.
+    fn discarding(&self) -> bool {
+        self.len != 0 && self.events[self.head] == Queued::Key(KEY_RELEASE)
+    }
+
+    fn enqueue(&mut self, event: Queued) {
+        if self.len == KEY_CAPACITY {
+            self.reset();
+        } else if !self.discarding() {
+            self.events[(self.head + self.len) % KEY_CAPACITY] = event;
+            self.len += 1;
+        }
     }
 
     fn push(&mut self, code: u16, pressed: bool) {
-        if self.len == KEY_CAPACITY {
-            self.reset();
-        } else if self.events[self.head] != KEY_RELEASE || self.len == 0 {
-            self.events[(self.head + self.len) % KEY_CAPACITY] =
-                code | if pressed { 0 } else { KEY_RELEASE };
-            self.len += 1;
+        self.enqueue(Queued::Key(code | if pressed { 0 } else { KEY_RELEASE }));
+    }
+
+    fn push_pointer(&mut self, x: i32, y: i32, event: PointerEvent) {
+        if event == PointerEvent::Leave && !self.inside {
+            return;
+        }
+        let tail = (self.head + self.len + KEY_CAPACITY - 1) % KEY_CAPACITY;
+        if event == PointerEvent::Motion
+            && self.len > 1
+            && matches!(
+                self.events[tail],
+                Queued::Pointer {
+                    event: PointerEvent::Motion,
+                    ..
+                }
+            )
+        {
+            // Only the newest position of a run of motion matters. The head
+            // may already be in a prepared reply, so it is never replaced.
+            self.events[tail] = Queued::Pointer { x, y, event };
+            return;
+        }
+        let (x, y) = if event == PointerEvent::Leave {
+            (0, 0)
+        } else {
+            (x, y)
+        };
+        let discarding = self.discarding();
+        self.enqueue(Queued::Pointer { x, y, event });
+        if !discarding {
+            self.inside = event != PointerEvent::Leave;
         }
     }
 
@@ -134,10 +226,12 @@ impl Keys {
         if self.len == 0 {
             return CompositorEvent::Rejected(Rejection::NoEvent);
         }
-        let event = self.events[self.head];
-        CompositorEvent::KeyInput {
-            code: event & !KEY_RELEASE,
-            pressed: event & KEY_RELEASE == 0,
+        match self.events[self.head] {
+            Queued::Key(event) => CompositorEvent::KeyInput {
+                code: event & !KEY_RELEASE,
+                pressed: event & KEY_RELEASE == 0,
+            },
+            Queued::Pointer { x, y, event } => CompositorEvent::Pointer { x, y, event },
         }
     }
 
@@ -165,6 +259,9 @@ pub struct Reply<T> {
     resized: Option<Geometry>,
     state_only: bool,
     read_key: bool,
+    select_pointer: bool,
+    size_spec: Option<SizeSpec>,
+    state: Option<WindowState>,
     now: u64,
 }
 
@@ -182,6 +279,14 @@ pub trait PixelTransport<T> {
     fn copy_and_check(&mut self, memory: &T, frame: u64, area: Damage)
     -> Result<CopyResult, Error>;
     fn present(&mut self, client: u64, area: Damage) -> Result<Option<u64>, Error>;
+    /// The app's size wish arrived (ADR-0033 section 8). Returns the
+    /// clamped first size in physical pixels, if the transport places windows.
+    fn size_wish(&mut self, _client: u64, _spec: SizeSpec) -> Option<(u32, u32)> {
+        None
+    }
+    /// The app asked for a window state and the rules allow it; the
+    /// transport changes the window when it can.
+    fn state_wish(&mut self, _client: u64, _state: WindowState) {}
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -257,6 +362,9 @@ impl<T> Compositor<T> {
             wait: false,
             state_only: false,
             read_key: false,
+            select_pointer: false,
+            size_spec: None,
+            state: None,
             now,
         };
         reply.message = match client.session.route(request) {
@@ -264,7 +372,10 @@ impl<T> Compositor<T> {
             Request::Poll => client.session.response(client.window_event()),
             Request::WaitEvent if client.keys.enabled => {
                 let event = client.waiting_event();
-                reply.read_key = matches!(event, CompositorEvent::KeyInput { .. });
+                reply.read_key = matches!(
+                    event,
+                    CompositorEvent::KeyInput { .. } | CompositorEvent::Pointer { .. }
+                );
                 reply.wait =
                     !client.closed() && event == CompositorEvent::Rejected(Rejection::NoEvent);
                 client.session.response(event)
@@ -299,6 +410,30 @@ impl<T> Compositor<T> {
                 reply.read_key = true;
                 client.session.response(client.keys.event())
             }
+            Request::SelectPointer => {
+                reply.select_pointer = true;
+                client.session.response(CompositorEvent::PointerSelected)
+            }
+            Request::RequestSize(spec) => {
+                reply.size_spec = Some(spec);
+                client.session.response(CompositorEvent::SizeRequested)
+            }
+            // Normal is always allowed; maximize and full screen only in
+            // answer to a user action the app received. The compositor may
+            // still not change the window (a fixed size, a pending resize).
+            Request::RequestState(state)
+                if state == WindowState::Normal
+                    || (state != WindowState::Tiled
+                        && client
+                            .input_at
+                            .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS)) =>
+            {
+                reply.state = Some(state);
+                client.session.response(CompositorEvent::StateRequested)
+            }
+            Request::RequestState(_) => client
+                .session
+                .response(CompositorEvent::Rejected(Rejection::NotAllowed)),
             Request::SetTitle(title) => {
                 reply.title = Some(super::title::sanitize(title));
                 client.session.response(CompositorEvent::TitleSet)
@@ -407,6 +542,33 @@ impl<T> Compositor<T> {
         }
         if reply.read_key {
             client.keys.delivered();
+            if matches!(
+                reply.message.event,
+                CompositorEvent::KeyInput { pressed: true, .. }
+                    | CompositorEvent::Pointer {
+                        event: PointerEvent::Press(_),
+                        ..
+                    }
+            ) {
+                client.input_at = Some(reply.now);
+            }
+        }
+        if let Some(state) = reply.state {
+            transport.state_wish(client.id, state);
+        }
+        if reply.select_pointer {
+            client.keys.pointer = true;
+        }
+        if let Some(spec) = reply.size_spec {
+            client.size_spec = Some(spec);
+            if let Some((width, height)) = transport.size_wish(client.id, spec)
+                && client.session.initial_size_open()
+            {
+                // No Configure and no buffer exist yet: the first Configure
+                // and the buffer geometry both take the app's size.
+                client.session.set_size(width, height);
+                client.resize = Resize::new(width, height);
+            }
         }
         client.close.delivered(reply.message.event);
         if let Some((id, memory)) = reply.registration {
@@ -501,7 +663,7 @@ impl FollowUp {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use toren_gui_proto::ClientEvent;
+    use toren_gui_proto::{ClientEvent, PointerButton};
 
     const DAMAGE: Damage = Damage {
         x: 0,
@@ -704,6 +866,64 @@ mod tests {
         client.clear_keys();
         assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), reset);
         assert_eq!(host.call(&mut client, ClientEvent::ReadKey, None), empty);
+    }
+
+    #[test]
+    fn pointer_input_is_opt_in_ordered_with_keys_and_coalesces_motion() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 0);
+        let empty = CompositorEvent::Rejected(Rejection::NoEvent);
+        let read = ClientEvent::ReadKey;
+        host.call(&mut client, read, None);
+        // Not selected yet: dropped, so a client that cannot decode pointer
+        // events never receives one.
+        client.pointer(1, 2, PointerEvent::Press(PointerButton::Left));
+        assert_eq!(host.call(&mut client, read, None), empty);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::SelectPointer, None),
+            CompositorEvent::PointerSelected
+        );
+        let at = |x, y, event| CompositorEvent::Pointer { x, y, event };
+        client.pointer(1, 2, PointerEvent::Motion);
+        client.pointer(3, 4, PointerEvent::Motion);
+        client.pointer(5, 6, PointerEvent::Motion);
+        client.key(0x1e, true);
+        client.pointer(5, 6, PointerEvent::Press(PointerButton::Right));
+        client.pointer(-7, 6, PointerEvent::Motion);
+        client.pointer(9, 6, PointerEvent::Motion);
+        for expected in [
+            at(1, 2, PointerEvent::Motion),
+            at(5, 6, PointerEvent::Motion),
+            CompositorEvent::KeyInput {
+                code: 0x1e,
+                pressed: true,
+            },
+            at(5, 6, PointerEvent::Press(PointerButton::Right)),
+            at(9, 6, PointerEvent::Motion),
+            empty,
+        ] {
+            assert_eq!(host.call(&mut client, read, None), expected);
+        }
+        // Losing input while the pointer is on the surface ends with Leave,
+        // after the key reset marker; a second Leave is not queued.
+        client.clear_keys();
+        client.pointer(0, 0, PointerEvent::Leave);
+        for expected in [
+            CompositorEvent::KeyInput {
+                code: 0,
+                pressed: false,
+            },
+            at(0, 0, PointerEvent::Leave),
+            empty,
+        ] {
+            assert_eq!(host.call(&mut client, read, None), expected);
+        }
+        client.pointer(3, 3, PointerEvent::Wheel(-1));
+        assert!(!host.prepare(&client, ClientEvent::WaitEvent, None).wait);
+        assert_eq!(
+            host.call(&mut client, ClientEvent::WaitEvent, None),
+            at(3, 3, PointerEvent::Wheel(-1))
+        );
     }
 
     #[test]
@@ -1227,6 +1447,80 @@ mod tests {
         assert_eq!(
             host.call(&mut client, ClientEvent::NextEvent, None),
             CompositorEvent::Rejected(Rejection::NoEvent)
+        );
+    }
+
+    #[test]
+    fn size_wish_is_recorded_after_delivery_and_state_requests_wait_for_extents() {
+        let mut host = Harness::new();
+        let mut client = Client::new(1, 0, 192, 80).unwrap();
+        host.call(&mut client, ClientEvent::Connect, None);
+        let wish = ClientEvent::RequestSize(SizeSpec::DEFAULT);
+        let _lost = host.prepare(&client, wish, None);
+        assert_eq!(client.size_spec, None);
+        assert_eq!(
+            host.call(&mut client, wish, None),
+            CompositorEvent::SizeRequested
+        );
+        assert_eq!(client.size_spec, Some(SizeSpec::DEFAULT));
+        for _ in 0..2 {
+            host.call(&mut client, ClientEvent::NextEvent, None);
+        }
+        assert!(client.session.ready());
+        assert_eq!(
+            host.call(
+                &mut client,
+                ClientEvent::RequestState(WindowState::Normal),
+                None
+            ),
+            CompositorEvent::StateRequested
+        );
+        assert_eq!(
+            host.call(
+                &mut client,
+                ClientEvent::RequestState(WindowState::Fullscreen),
+                None
+            ),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
+        );
+    }
+
+    #[test]
+    fn full_screen_is_granted_only_right_after_user_input() {
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 1);
+        assert!(!client.uses_escape());
+        let ask = |host: &mut Harness, client: &Client, now| {
+            host.compositor
+                .prepare(
+                    client,
+                    Some(ClientMessage {
+                        generation: 0,
+                        event: ClientEvent::RequestState(WindowState::Fullscreen),
+                    }),
+                    None,
+                    now,
+                    &mut host.transport,
+                )
+                .unwrap()
+                .message
+                .event
+        };
+        assert_eq!(
+            ask(&mut host, &client, 0),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
+        );
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        client.key(0x57, true);
+        assert!(matches!(
+            host.call(&mut client, ClientEvent::ReadKey, None),
+            CompositorEvent::KeyInput { pressed: true, .. }
+        ));
+        // The key arrived at time 0: a second later it no longer counts.
+        assert_eq!(ask(&mut host, &client, 1), CompositorEvent::StateRequested);
+        assert_eq!(
+            ask(&mut host, &client, USER_ACTION_NS),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
         );
     }
 
