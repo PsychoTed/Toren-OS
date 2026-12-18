@@ -13,6 +13,9 @@ use alloc::sync::{Arc, Weak};
 const CAP: &str = "session-launcher";
 /// The terminal window module: it runs the same shell as the screen.
 pub(super) const TERMINAL: &str = "terminal";
+/// Apps on the toolkit (ADR-0033): a window, the keyboard layout as their
+/// argument and read access to settings (theme, language), nothing else.
+pub(super) const TOOLKIT_APPS: [&str; 1] = ["calculator"];
 const APPS: [&str; 1] = [TERMINAL];
 const INTERVAL_NS: u64 = 250_000_000;
 const STABLE_UPTIME_NS: u64 = 60_000_000_000;
@@ -225,6 +228,16 @@ pub(super) fn start_terminal(module: &'static Module, args: &str, gui: &[Grant])
     grants.push(host);
     grants.extend(crate::settings::client_grant());
     start_module(module, args, &grants)
+}
+
+/// Start a toolkit app with its window capabilities, the keyboard layout
+/// and settings read access ([`TOOLKIT_APPS`]).
+pub(super) fn start_app(module: &'static Module, gui: &[Grant]) -> Result<Arc<Process>, StartError> {
+    let mut grants = alloc::vec::Vec::new();
+    grants.try_reserve_exact(gui.len() + 1).map_err(|_| StartError::NoMemory)?;
+    grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
+    grants.extend(crate::settings::client_grant());
+    start_module(module, arch::keymap().code(), &grants)
 }
 
 pub(crate) fn start_status(error: StartError) -> u64 {

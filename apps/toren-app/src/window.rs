@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The window loop: the compositor protocol around a toolkit [`Ui`].
+//!
+//! Generalised from the terminal's hand-rolled loop
+//! (`user/terminal/src/window.rs`). The GUI protocol answers one call at a
+//! time per window and a parked `WaitEvent` cannot be woken by the
+//! settings watcher, so this loop polls like the terminal: it drains the
+//! compositor's events and input, draws, then sleeps on the window's
+//! notification (settings changes) for at most [`IDLE_MS`].
+
+extern crate alloc;
+
+use crate::pixels::{Pixels, TERMINAL_BYTES};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use libtoren::{
+    Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, flags,
+    mem_create, rights, startup::Startup,
+};
+use toren_gui::app::{App, Environment, Layout, Pointer, Ui};
+use toren_gui::{CloseDecision, Size, WindowControl};
+use toren_gui_proto::{
+    ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
+    PointerButton, PointerEvent, Rejection, toolkit::WindowEndpoint,
+};
+
+/// Longest sleep between polls of the compositor while nothing happens.
+const IDLE_MS: u64 = 16;
+/// Input events handled per pass, so a flood cannot starve drawing.
+const INPUT_PER_PASS: usize = 64;
+
+/// The UI thread's stack: Cosmic Text and the layout need far more than
+/// the 16 KiB a process starts with. Unmapped guard pages on both sides
+/// (the heap ends at 0x2100_0000, the settings watcher's stack starts at
+/// 0x2302_1000).
+const UI_STACK: u64 = 0x2200_1000;
+const UI_STACK_BYTES: u64 = 1024 * 1024;
+
+/// What the UI thread runs; set once before it starts.
+struct Main(UnsafeCell<Option<Box<dyn FnOnce() -> u32>>>);
+// SAFETY: written by the first thread before the UI thread exists, taken
+// once by the UI thread; never touched concurrently.
+unsafe impl Sync for Main {}
+static MAIN: Main = Main(UnsafeCell::new(None));
+
+/// Run `app` in a window until the user or the app closes it, then end
+/// the process. `program` names the app in the debug log; `translations`
+/// are its Fluent files (`en` is the fallback).
+pub fn run<A: App + 'static>(
+    start: Startup<'_>,
+    program: &'static str,
+    app: A,
+    translations: &'static [(&'static str, &'static str)],
+) -> u32 {
+    let fail = |why: &str| {
+        let _ = libtoren::debug_write(program);
+        let _ = libtoren::debug_write(": FAIL ");
+        let _ = libtoren::debug_write(why);
+        let _ = libtoren::debug_write("\n");
+        1
+    };
+    if crate::heap::init().is_err() {
+        return fail("no memory for the heap");
+    }
+    let Some(gui) = start.capability("gui") else {
+        return fail("missing capabilities");
+    };
+    let caps = Caps {
+        gui,
+        recovery: start.capability("gui-reconnect").map(Endpoint),
+        settings: start.capability("settings"),
+        // The kernel passes the keyboard layout as the argument, as to the
+        // terminal.
+        keyboard: Layout::from_name(start.args()).unwrap_or_default(),
+    };
+    let main = move || match window(caps, program, app, translations) {
+        Ok(()) => 0,
+        Err(why) => fail(why),
+    };
+    // SAFETY: the UI thread does not exist yet.
+    unsafe { *MAIN.0.get() = Some(Box::new(main)) };
+    // SAFETY: UI_STACK.. is reserved for the UI thread's stack, between
+    // unmapped guard pages. The trampoline follows the native entry
+    // convention.
+    let started = unsafe {
+        libtoren::mem_map(UI_STACK, UI_STACK_BYTES, crate::heap::MAP_WRITE).and_then(|_| {
+            libtoren::thread_create(
+                ui_thread_entry as *const () as u64,
+                UI_STACK + UI_STACK_BYTES,
+                0,
+            )
+        })
+    };
+    if started.is_err() {
+        return fail("no UI thread");
+    }
+    // The UI thread ends the process with its exit code.
+    libtoren::thread_exit()
+}
+
+core::arch::global_asm!(
+    ".global toren_app_ui_entry",
+    "toren_app_ui_entry:",
+    "call {main}",
+    "ud2",
+    main = sym ui_main,
+);
+
+unsafe extern "C" {
+    #[link_name = "toren_app_ui_entry"]
+    fn ui_thread_entry();
+}
+
+extern "C" fn ui_main(_: u64) -> ! {
+    // SAFETY: set before this thread started; only this thread takes it.
+    let code = unsafe { (*MAIN.0.get()).take() }.map_or(1, |main| main());
+    libtoren::exit(code)
+}
+
+/// The capabilities and settings from the process start.
+struct Caps {
+    gui: Handle,
+    recovery: Option<Endpoint>,
+    settings: Option<Handle>,
+    keyboard: Layout,
+}
+
+fn window<A: App>(
+    caps: Caps,
+    program: &'static str,
+    app: A,
+    translations: &[(&str, &str)],
+) -> Result<(), &'static str> {
+    let wake = Notification::create().map_err(|_| "no notification")?;
+    let notify = Notification(wake.handle());
+    crate::settings::start(caps.settings, notify, program);
+    let environment = Environment {
+        language: crate::settings::language(),
+        translations,
+        keyboard: caps.keyboard,
+        palette: crate::settings::palette(),
+        fonts: Vec::new(),
+    };
+    let mut ui = Ui::new(
+        app,
+        environment,
+        Size {
+            width: 1,
+            height: 1,
+        },
+    )
+    .map_err(|_| "invalid translations")?;
+    let mut state = State {
+        program,
+        notify,
+        selected: crate::settings::selected(),
+        frames: 0,
+        #[cfg(feature = "test-trace")]
+        traced: String::new(),
+    };
+    let mut gui = OwnedHandle::from_received(caps.gui);
+    let result = loop {
+        match session(Endpoint(gui.handle()), &mut ui, &mut state) {
+            Ok(()) => break Ok(()),
+            Err(Error::PeerDead) => {
+                let Some(endpoint) = caps.recovery else {
+                    break Ok(());
+                };
+                match reconnect(endpoint) {
+                    Ok(Some(new_gui)) => {
+                        gui = new_gui;
+                        // Every key and button counts as released.
+                        ui.key(0, false);
+                        ui.pointer(0, 0, Pointer::Leave);
+                    }
+                    Ok(None) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            }
+            Err(_) => break Err("window session failed"),
+        }
+    };
+    drop(wake);
+    result
+}
+
+/// What outlives one connection to the compositor.
+struct State {
+    program: &'static str,
+    notify: Notification,
+    selected: (u8, u8),
+    frames: u64,
+    #[cfg(feature = "test-trace")]
+    traced: String,
+}
+
+fn reconnect(endpoint: Endpoint) -> Result<Option<OwnedHandle>, &'static str> {
+    let mut storage = [];
+    let mut message = Message::new(&mut storage).map_err(|_| "reconnect buffer")?;
+    match endpoint.call(&mut message, Deadline::Never) {
+        Err(Error::PeerDead) => Ok(None),
+        Err(_) => Err("reconnect failed"),
+        Ok(()) => {
+            let mut caps = message.caps().map(OwnedHandle::from_received);
+            let handle = caps.next().ok_or("reconnect handle missing")?;
+            if !message.bytes().is_empty() || caps.next().is_some() {
+                return Err("invalid reconnect reply");
+            }
+            Ok(Some(handle))
+        }
+    }
+}
+
+fn session<A: App>(ep: Endpoint, ui: &mut Ui<A>, state: &mut State) -> Result<(), Error> {
+    if request(ep, ClientEvent::Connect)? != CompositorEvent::Connected {
+        return Err(Error::InvalidArgument);
+    }
+    let CompositorEvent::Configure {
+        width,
+        height,
+        serial: 0,
+        ..
+    } = request(ep, ClientEvent::NextEvent)?
+    else {
+        return Err(Error::InvalidArgument);
+    };
+    if request(ep, ClientEvent::NextEvent)? != CompositorEvent::DrawNext {
+        return Err(Error::InvalidArgument);
+    }
+    let surface = Surface::allocate(width, height, 0, false)?;
+    run_window(ep, ui, state, surface)
+}
+
+struct Surface {
+    memory: OwnedHandle,
+    pixels: Option<Pixels>,
+    damage: Damage,
+    buffer: u64,
+    configure: u64,
+    alternate: bool,
+}
+
+impl Surface {
+    fn allocate(width: u32, height: u32, configure: u64, alternate: bool) -> Result<Self, Error> {
+        let length = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Error::InvalidArgument)?;
+        if width == 0 || height == 0 || length > TERMINAL_BYTES {
+            return Err(Error::InvalidArgument);
+        }
+        let buffer = configure.checked_add(1).ok_or(Error::InvalidArgument)?;
+        let memory = mem_create((length as u64).div_ceil(4096))?;
+        // SAFETY: this thread owns both arenas, with at most one mapped
+        // buffer per arena. The candidate uses the inactive one.
+        let pixels = unsafe { Pixels::map_slot(memory.handle(), true, length, alternate) }?;
+        Ok(Self {
+            memory,
+            pixels: Some(pixels),
+            damage: Damage {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            buffer,
+            configure,
+            alternate,
+        })
+    }
+
+    fn size(&self) -> Size {
+        Size {
+            width: self.damage.width as usize,
+            height: self.damage.height as usize,
+        }
+    }
+
+    fn register(&self, ep: Endpoint) -> Result<(), Error> {
+        let readable = self
+            .memory
+            .handle()
+            .derive(rights::READ | rights::MAP, flags::TRANSFERABLE)?;
+        match exchange(
+            ep,
+            ClientEvent::RegisterBuffer {
+                buffer: self.buffer,
+            },
+            Some(readable.handle()),
+        )? {
+            CompositorEvent::BufferRegistered { buffer } if buffer == self.buffer => Ok(()),
+            CompositorEvent::Rejected(Rejection::BufferBudget) => Err(Error::WouldBlock),
+            _ => Err(Error::InvalidArgument),
+        }
+    }
+
+    /// Paint the whole window and copy it into the shared buffer.
+    fn draw<A: App>(&mut self, ui: &mut Ui<A>) -> Result<(), Error> {
+        let size = self.size();
+        ui.resize(size);
+        let mut frame = vec![[0u8; 4]; size.width * size.height];
+        ui.paint(&mut frame);
+        for pixel in &mut frame {
+            *pixel = crate::bgr0(*pixel);
+        }
+        self.pixels
+            .as_mut()
+            .ok_or(Error::InvalidArgument)?
+            .upload(frame.as_flattened())
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        if let Some(pixels) = self.pixels.take() {
+            let _ = pixels.close();
+        }
+    }
+}
+
+fn pointer(event: PointerEvent) -> Option<Pointer> {
+    match event {
+        PointerEvent::Motion => Some(Pointer::Motion),
+        PointerEvent::Press(PointerButton::Left) => Some(Pointer::Press),
+        PointerEvent::Release(PointerButton::Left) => Some(Pointer::Release),
+        PointerEvent::Leave => Some(Pointer::Leave),
+        // Other buttons and the wheel mean nothing to the toolkit yet.
+        PointerEvent::Press(_) | PointerEvent::Release(_) | PointerEvent::Wheel(_) => None,
+    }
+}
+
+/// One event from the window's input queue. False if it was not input.
+fn input<A: App>(ui: &mut Ui<A>, event: CompositorEvent) -> bool {
+    match event {
+        CompositorEvent::KeyInput { code, pressed } => ui.key(code, pressed),
+        CompositorEvent::Pointer { x, y, event } => {
+            if let Some(event) = pointer(event) {
+                ui.pointer(x, y, event);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn run_window<A: App>(
+    ep: Endpoint,
+    ui: &mut Ui<A>,
+    state: &mut State,
+    mut active: Surface,
+) -> Result<(), Error> {
+    let mut window = WindowEndpoint::new(ep, 0);
+    let mut title = String::from(ui.title());
+    window.set_title(&title).map_err(window_error)?;
+    active.register(ep)?;
+    if request(ep, ClientEvent::SelectPointer)? != CompositorEvent::PointerSelected {
+        return Err(Error::InvalidArgument);
+    }
+    // The first ReadKey turns on keyboard input for the window.
+    if request(ep, ClientEvent::ReadKey)? != CompositorEvent::Rejected(Rejection::NoEvent) {
+        return Err(Error::InvalidArgument);
+    }
+
+    let mut candidate: Option<Surface> = None;
+    let mut resizing = false;
+    let mut awaiting_frame = false;
+    let mut serial = 1u64;
+    // A new connection shows a whole new frame.
+    let mut dirty = true;
+    loop {
+        let mut busy = false;
+        let selected = crate::settings::selected();
+        if selected != state.selected {
+            state.selected = selected;
+            ui.set_palette(crate::settings::palette());
+            // The app's own files parsed at start, so this cannot fail.
+            let _ = ui.set_language(crate::settings::language());
+        }
+        if ui.title() != title {
+            title = String::from(ui.title());
+            window.set_title(&title).map_err(window_error)?;
+        }
+        // Window events (configure, close, frame credit), then input.
+        loop {
+            let event = request(ep, ClientEvent::NextEvent)?;
+            if input(ui, event) {
+                busy = true;
+                continue;
+            }
+            match event {
+                CompositorEvent::Rejected(Rejection::NoEvent) => break,
+                CompositorEvent::CloseRequested { serial } => {
+                    // ADR-0033: an app with unsaved work will be asked
+                    // first; nothing here keeps state yet.
+                    window
+                        .answer_close(serial, CloseDecision::Close)
+                        .map_err(window_error)?;
+                    return Ok(());
+                }
+                CompositorEvent::SurfaceClosed => return Ok(()),
+                CompositorEvent::Configure {
+                    width,
+                    height,
+                    serial,
+                    ..
+                } => {
+                    if candidate
+                        .as_ref()
+                        .is_none_or(|surface| surface.configure != serial)
+                    {
+                        candidate = None;
+                        match Surface::allocate(width, height, serial, !active.alternate).and_then(
+                            |surface| {
+                                surface.register(ep)?;
+                                Ok(surface)
+                            },
+                        ) {
+                            Ok(surface) => candidate = Some(surface),
+                            Err(Error::NoMemory | Error::WouldBlock) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    resizing = true;
+                    dirty = candidate.is_some();
+                }
+                CompositorEvent::Presented { .. } | CompositorEvent::Discarded { .. } => {}
+                CompositorEvent::DrawNext => awaiting_frame = false,
+                _ => return Err(Error::InvalidArgument),
+            }
+            busy = true;
+        }
+        for _ in 0..INPUT_PER_PASS {
+            match request(ep, ClientEvent::ReadKey)? {
+                CompositorEvent::Rejected(Rejection::NoEvent) => break,
+                event if input(ui, event) => busy = true,
+                _ => return Err(Error::InvalidArgument),
+            }
+        }
+        if ui.closed() {
+            // The app asked to close: leaving drops the connection, and the
+            // compositor removes the window.
+            return Ok(());
+        }
+        dirty |= ui.dirty();
+        if dirty && !awaiting_frame && (!resizing || candidate.is_some()) {
+            let target = candidate.as_mut().unwrap_or(&mut active);
+            target.draw(ui)?;
+            let submit = ClientEvent::Submit {
+                frame: serial,
+                buffer: target.buffer,
+                configure_serial: target.configure,
+                damage: target.damage,
+            };
+            let mut reply = request(ep, submit)?;
+            if reply == CompositorEvent::Rejected(Rejection::UnknownBuffer) {
+                target.register(ep)?;
+                reply = request(ep, submit)?;
+            }
+            if reply == CompositorEvent::Rejected(Rejection::ResizeDeferred) && resizing {
+                // A close prompt keeps the old frame. The compositor will
+                // resend Configure, using the same staged buffer.
+                ui.resize(active.size());
+                dirty = false;
+                continue;
+            }
+            if reply != (CompositorEvent::Released { frame: serial }) {
+                return Err(Error::InvalidArgument);
+            }
+            if let Some(mut surface) = candidate.take() {
+                surface.configure = 0;
+                active = surface;
+                resizing = false;
+            }
+            awaiting_frame = true;
+            state.frames += 1;
+            if state.frames == 1 {
+                let _ = libtoren::debug_write(state.program);
+                let _ = libtoren::debug_write(": ready\n");
+            }
+            #[cfg(feature = "test-trace")]
+            trace(ui, state);
+            serial = serial.checked_add(1).ok_or(Error::InvalidArgument)?;
+            dirty = false;
+            busy = true;
+        }
+        if !busy {
+            idle(state.notify);
+        }
+    }
+}
+
+/// The semantic tree after a frame that changed it, for the QEMU tests:
+/// `<program>: semantics [Role "name" x,y,width,height] ...`.
+#[cfg(feature = "test-trace")]
+fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
+    use core::fmt::Write;
+    let mut line = String::new();
+    for node in ui.semantics() {
+        let b = node.bounds;
+        let _ = write!(
+            line,
+            " [{:?} {:?} {},{},{},{}]",
+            node.role, node.name, b.x, b.y, b.width, b.height
+        );
+    }
+    if line != state.traced {
+        let _ = libtoren::debug_write(state.program);
+        let _ = libtoren::debug_write(": semantics");
+        let _ = libtoren::debug_write(&line);
+        let _ = libtoren::debug_write("\n");
+        state.traced = line;
+    }
+}
+
+/// Sleep until the settings change, at most [`IDLE_MS`].
+fn idle(notify: Notification) {
+    let deadline = clock_get().map_or(Deadline::Now, |now| {
+        Deadline::At(now.saturating_add(IDLE_MS * 1_000_000).min(u64::MAX - 1))
+    });
+    let _ = notify.wait(deadline);
+}
+
+fn window_error(error: toren_gui_proto::toolkit::Error) -> Error {
+    match error {
+        toren_gui_proto::toolkit::Error::Ipc(error) => error,
+        _ => Error::InvalidArgument,
+    }
+}
+
+fn request(ep: Endpoint, event: ClientEvent) -> Result<CompositorEvent, Error> {
+    exchange(ep, event, None)
+}
+
+fn exchange(
+    ep: Endpoint,
+    event: ClientEvent,
+    memory: Option<Handle>,
+) -> Result<CompositorEvent, Error> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage)?;
+    let request = ClientMessage {
+        generation: 0,
+        event,
+    };
+    match memory {
+        Some(handle) => request.write_registration(&mut message, handle),
+        None => request.write_ipc(&mut message),
+    }
+    .map_err(|_| Error::InvalidArgument)?;
+    ep.call(&mut message, Deadline::Never)?;
+    let reply = CompositorMessage::read_ipc(&message).map_err(|_| Error::InvalidArgument)?;
+    if reply.generation != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(reply.event)
+}

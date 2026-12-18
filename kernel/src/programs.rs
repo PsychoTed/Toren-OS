@@ -475,6 +475,8 @@ pub fn start_session(compositor: Target, clients: &[Target], managed: bool) -> R
         // pseudo-console; it gets its settings in `start_terminal`.
         let result = if client.name() == session_launcher::TERMINAL {
             session_launcher::start_terminal(m, crate::arch::keymap().code(), &[gui_grant, reconnect_grant])
+        } else if session_launcher::TOOLKIT_APPS.contains(&client.name()) {
+            session_launcher::start_app(m, &[gui_grant, reconnect_grant])
         } else {
             start_module(m, "", &[gui_grant, reconnect_grant])
         };
