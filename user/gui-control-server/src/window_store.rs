@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Pixel storage for windows of any size (ADR-0033 section 8). Each window
+//! gets private anonymous memory sized to its extent, mapped when it shows
+//! its first frame or changes size and unmapped when it closes, instead of
+//! fixed-size static buffers. One staging buffer, grown to the largest
+//! frame seen, holds a frame between its copy and its present.
+
+use libtoren::{Error, mem_map, mem_unmap};
+
+/// Exclusive virtual window [0x3000_0000, 0x3900_0000): eight window
+/// spans and the staging span, between the wallpaper cache and the
+/// composition arena.
+const BASE: u64 = 0x3000_0000;
+const SPAN: u64 = 16 << 20;
+const SLOTS: usize = 8;
+const STAGING: u64 = BASE + SLOTS as u64 * SPAN;
+const PAGE: u64 = 4096;
+const _: () = assert!(STAGING + SPAN <= 0x4000_0000);
+const _: () = assert!(super::placement::MAX_WINDOW_BYTES as u64 <= SPAN);
+const _: () = assert!(super::pixels::MAX_LENGTH as u64 <= SPAN);
+
+#[derive(Default)]
+pub struct WindowStore {
+    /// Mapped bytes (whole pages) per window, then for staging.
+    mapped: [u64; SLOTS + 1],
+    /// Bytes in use per window, then for staging.
+    length: [usize; SLOTS + 1],
+}
+
+impl WindowStore {
+    fn address(index: usize) -> u64 {
+        BASE + index as u64 * SPAN
+    }
+
+    /// Make room for `length` bytes, keeping the mapping when it already
+    /// has that many pages. A new mapping reads as zero.
+    fn ensure(&mut self, index: usize, length: usize) -> Result<&mut [u8], Error> {
+        let pages = (length as u64).div_ceil(PAGE) * PAGE;
+        if length == 0 || pages > SPAN {
+            return Err(Error::InvalidArgument);
+        }
+        if self.mapped[index] != pages {
+            self.release(index)?;
+            // SAFETY: The span belongs to this store alone and is unmapped.
+            unsafe { mem_map(Self::address(index), pages, 1) }?;
+            self.mapped[index] = pages;
+        }
+        self.length[index] = length;
+        // SAFETY: `length` bytes are mapped, private, and borrowed only
+        // through `&mut self`.
+        Ok(unsafe { core::slice::from_raw_parts_mut(Self::address(index) as *mut u8, length) })
+    }
+
+    fn release(&mut self, index: usize) -> Result<(), Error> {
+        if self.mapped[index] != 0 {
+            // SAFETY: No slice into the span outlives the `&mut self` borrow.
+            unsafe { mem_unmap(Self::address(index), self.mapped[index]) }?;
+            self.mapped[index] = 0;
+            self.length[index] = 0;
+        }
+        Ok(())
+    }
+
+    /// The staging buffer, for a frame of `length` bytes. It only grows,
+    /// so a stream of frames maps it once.
+    pub fn staging(&mut self, length: usize) -> Result<&mut [u8], Error> {
+        let pages = (length as u64).div_ceil(PAGE) * PAGE;
+        if pages < self.mapped[SLOTS] {
+            self.length[SLOTS] = length;
+            // SAFETY: as in `ensure`; the mapping is larger than `length`.
+            return Ok(unsafe { core::slice::from_raw_parts_mut(STAGING as *mut u8, length) });
+        }
+        self.ensure(SLOTS, length)
+    }
+
+    /// Copy the staged frame into the window's own buffer, sized to it.
+    pub fn present(&mut self, slot: usize, length: usize) -> Result<(), Error> {
+        if slot >= SLOTS || self.length[SLOTS] < length {
+            return Err(Error::InvalidArgument);
+        }
+        self.ensure(slot, length)?;
+        // SAFETY: Both spans are mapped for at least `length` bytes and are
+        // disjoint.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                STAGING as *const u8,
+                Self::address(slot) as *mut u8,
+                length,
+            );
+        }
+        Ok(())
+    }
+
+    /// The window's last presented frame, or nothing before its first one.
+    pub fn frame(&self, slot: usize) -> Option<&[u8]> {
+        let length = *self.length.get(slot)?;
+        // SAFETY: as in `ensure`, shared through `&self`.
+        (slot < SLOTS && length != 0).then(|| unsafe {
+            core::slice::from_raw_parts(Self::address(slot) as *const u8, length)
+        })
+    }
+
+    /// Free a closed window's memory.
+    pub fn close(&mut self, slot: usize) -> Result<(), Error> {
+        if slot < SLOTS {
+            self.release(slot)?;
+        }
+        Ok(())
+    }
+}
