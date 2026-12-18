@@ -9,6 +9,7 @@ menu-heading-accessories = Tillbehör
 menu-heading-system = System
 
 menu-app-files = Filer
+menu-app-calculator = Kalkylator
 menu-app-terminal = Terminal
 
 menu-place-home = Hem

@@ -240,6 +240,8 @@ mod target {
                 title_after: [0; 8],
                 menu: launcher.map(|_| Menu::new(power.is_some())),
                 focus_next_launch: false,
+                launch: None,
+                launched: None,
                 pointer: super::pointer::Route::default(),
                 state_requests: [None; 8],
                 indicator_until: None,
@@ -523,7 +525,7 @@ mod target {
                                     selected = super::launcher::key_target(
                                         new,
                                         managed.focus_next_launch,
-                                        slots.first().is_some_and(Option::is_some),
+                                        managed.launched.filter(|&slot| slots[slot].is_some()),
                                     )
                                     .unwrap_or(usize::MAX);
                                     if cycle && old != new {
@@ -855,14 +857,18 @@ mod target {
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
                         }
-                        if let (Some(worker), Some(MenuAction::Launch { index, keyboard }), true) =
-                            (worker.as_mut(), menu_action, slots[0].is_none())
+                        if let (Some(worker), Some(MenuAction::Launch { index, keyboard })) =
+                            (worker.as_mut(), menu_action)
+                            && let Some(slot) = super::launcher::launch_slot(index, |slot| {
+                                slots.get(slot).is_some_and(Option::is_none)
+                            })
                         {
                             // A pending launch already represents the same action.
                             match worker.submit(index) {
                                 Ok(()) => {
-                                    if let Some(managed) = pixels.managed.as_mut() {
+                                    if let Some(managed) = pixels.managed.as_deref_mut() {
                                         managed.focus_next_launch = keyboard;
+                                        managed.launch = Some(slot);
                                     }
                                 }
                                 Err(Error::WouldBlock) => {}
@@ -883,17 +889,31 @@ mod target {
                     if trusted.get() {
                         let _ = debug_write("gui-launcher: completion discarded in SAK\n");
                     }
-                    if !trusted.get() && slots[0].is_none() {
+                    // The slot chosen at submit; a window that opened there
+                    // meanwhile keeps it.
+                    let slot = pixels
+                        .managed
+                        .as_deref_mut()
+                        .and_then(|managed| managed.launch.take())
+                        .filter(|&slot| slots[slot].is_none());
+                    if !trusted.get()
+                        && let Some(slot) = slot
+                    {
                         let connection = result.and_then(|handle| {
-                            let extent = pixels.managed.as_ref()?.layout.extent(0);
-                            let connection = Connection::with_extent(handle, 0, extent).ok()?;
-                            connection.endpoint.bind(Some((notification, 1))).ok()?;
-                            Some(connection)
+                            let extent = pixels.managed.as_ref()?.layout.extent(slot);
+                            let connection =
+                                Connection::with_extent(handle, slot as u64, extent).ok()?;
+                            let bit = endpoint_bit(slot).ok()?;
+                            connection.endpoint.bind(Some((notification, bit))).ok()?;
+                            Some((connection, bit))
                         });
-                        if let Some(connection) = connection {
-                            pixels.visible[0] = WindowView::Normal;
-                            slots[0] = Some(connection);
-                            bits |= 1;
+                        if let Some((connection, bit)) = connection {
+                            pixels.visible[slot] = WindowView::Normal;
+                            slots[slot] = Some(connection);
+                            if let Some(managed) = pixels.managed.as_deref_mut() {
+                                managed.launched = Some(slot);
+                            }
+                            bits |= bit;
                         } else {
                             if let Some(managed) = pixels.managed.as_mut() {
                                 managed.focus_next_launch = false;
@@ -1443,6 +1463,10 @@ mod target {
         title_after: [u64; 8],
         menu: Option<Menu>,
         focus_next_launch: bool,
+        /// The slot reserved for the launch in progress.
+        launch: Option<usize>,
+        /// The slot of the last launched app, until its first frame.
+        launched: Option<usize>,
         pointer: super::pointer::Route,
         /// Window states apps asked for, applied in the next pass.
         state_requests: [Option<WindowState>; 8],
@@ -1881,8 +1905,9 @@ mod target {
                 let bar = managed.layout.title_height(slot);
                 if view == WindowView::Closed {
                     managed.layout.remove(slot);
-                    if slot == 0 {
+                    if managed.launched == Some(slot) {
                         managed.focus_next_launch = false;
+                        managed.launched = None;
                     }
                     managed.titles[slot] = None;
                     managed.pending_titles[slot] = None;
@@ -2036,7 +2061,9 @@ mod target {
                 let managed = self.managed.as_mut().ok_or(Error::InvalidArgument)?;
                 let new = !managed.layout.has_window(slot);
                 managed.layout.open(slot);
-                let focus = core::mem::take(&mut managed.focus_next_launch);
+                // The first frame of a keyboard launch takes the focus.
+                let focus = managed.launched == Some(slot)
+                    && core::mem::take(&mut managed.focus_next_launch);
                 if focus {
                     managed.layout.focus_window(slot);
                 }

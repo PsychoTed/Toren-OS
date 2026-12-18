@@ -16,7 +16,11 @@ pub(super) const TERMINAL: &str = "terminal";
 /// Apps on the toolkit (ADR-0033): a window, the keyboard layout as their
 /// argument and read access to settings (theme, language), nothing else.
 pub(super) const TOOLKIT_APPS: [&str; 1] = ["calculator"];
-const APPS: [&str; 1] = [TERMINAL];
+/// The launcher's app list; the compositor sends an index into it.
+const APPS: [&str; 2] = [TERMINAL, "calculator"];
+/// Apps from the launcher that may run at once (ADR-0033 section 8). Each
+/// gets its own window slot in the compositor, which has eight.
+const MAX_ACTIVE: usize = 4;
 const INTERVAL_NS: u64 = 250_000_000;
 const STABLE_UPTIME_NS: u64 = 60_000_000_000;
 
@@ -39,27 +43,34 @@ impl RestartBudget {
 
 #[derive(Default)]
 struct Admission {
-    active: Option<Weak<Process>>,
+    active: [Option<Weak<Process>>; MAX_ACTIVE],
     next: u64,
 }
 
 impl Admission {
+    /// The app for a request, when the interval since the last launch has
+    /// passed and fewer than [`MAX_ACTIVE`] launched apps still run.
     fn request(&mut self, data: &[u8], now: u64) -> Result<&'static str, u64> {
         let bytes = data.try_into().map_err(|_| syscall::INVALID_ARGUMENT)?;
         let index = u32::from_le_bytes(bytes) as usize;
         let app = *APPS.get(index).ok_or(syscall::INVALID_ARGUMENT)?;
-        if now < self.next
-            || self
-                .active
-                .as_ref()
-                .and_then(Weak::upgrade)
-                .is_some_and(|p| p.threads() != 0)
-        {
+        for entry in &mut self.active {
+            if !entry.as_ref().and_then(Weak::upgrade).is_some_and(|p| p.threads() != 0) {
+                *entry = None;
+            }
+        }
+        if now < self.next || self.active.iter().all(Option::is_some) {
             return Err(syscall::WOULD_BLOCK);
         }
-        self.active = None;
         self.next = now.saturating_add(INTERVAL_NS);
         Ok(app)
+    }
+
+    /// Count a started app against [`MAX_ACTIVE`].
+    fn started(&mut self, app: &Arc<Process>) {
+        if let Some(free) = self.active.iter_mut().find(|entry| entry.is_none()) {
+            *free = Some(Arc::downgrade(app));
+        }
     }
 }
 
@@ -190,11 +201,14 @@ fn launch(
         under: None,
         flags: 0,
     };
-    let args = arch::keymap().code();
-    let started = start_terminal(module, args, &[gui]);
+    let started = if app == TERMINAL {
+        start_terminal(module, arch::keymap().code(), &[gui])
+    } else {
+        start_app(module, &[gui])
+    };
     let result = match started {
         Ok(app) => {
-            admission.active = Some(Arc::downgrade(&app));
+            admission.started(&app);
             ipc::reply_with_kernel_grant(table, pending, request.token, gui_receiver)
         }
         Err(error) => Err(start_status(error)),
@@ -380,7 +394,7 @@ pub(crate) fn test() -> bool {
                     &|| false,
                 )
             };
-            let unknown = matches!(call(1), Err(syscall::INVALID_ARGUMENT));
+            let unknown = matches!(call(APPS.len() as u32), Err(syscall::INVALID_ARGUMENT));
             let malformed = matches!(
                 ipc::call(
                     &client,
@@ -396,9 +410,24 @@ pub(crate) fn test() -> bool {
             let success = call(0)
                 .ok()
                 .filter(|reply| reply.data.is_empty() && reply.count == 1);
+            // Up to MAX_ACTIVE apps run at once, one per cooldown interval.
+            let mut others = vec![];
+            for _ in 1..MAX_ACTIVE {
+                sched::sleep_ms(300);
+                if let Ok(reply) = call(0)
+                    && reply.count == 1
+                {
+                    others.push(reply.handles[0]);
+                }
+            }
             // Let the cooldown expire so the live-process cap is tested too.
             sched::sleep_ms(300);
-            let bounded = (0..32).all(|_| matches!(call(0), Err(syscall::WOULD_BLOCK)));
+            let bounded = others.len() == MAX_ACTIVE - 1
+                && (0..32).all(|_| matches!(call(0), Err(syscall::WOULD_BLOCK)));
+            // Closing a window's connection ends that terminal.
+            for gui in others {
+                let _ = client.close(gui);
+            }
             let gui = success.map_or(0, |reply| reply.handles[0]);
             if unknown && malformed && bounded {
                 result.store(gui, Ordering::Release);
@@ -429,7 +458,7 @@ pub(crate) fn test() -> bool {
         let gui = passed.load(Ordering::Acquire);
         let gui_info = caller.info(gui).ok()?;
         let gui_object = caller.object(gui, rights::RECEIVE).ok()?.id();
-        let app = admission.active?.upgrade()?;
+        let app = admission.active[0].as_ref()?.upgrade()?;
         let listed = app.caps().list().ok()?;
         // The real terminal is blocked on its first GUI call. It may have
         // allocated pixel memory and its own wake-up for the shell's output.

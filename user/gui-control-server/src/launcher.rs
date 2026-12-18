@@ -23,23 +23,34 @@ pub const ROW_HEIGHT: u32 = 24;
 const PANEL_GAP: u32 = 4;
 /// Installed apps: (label message ID, launch index). Only the terminal so
 /// far; the dock shows the same label.
-pub const APPS: [(&str, u32); 1] = [("menu-app-terminal", 0)];
-/// The app ID of each entry of [`APPS`].
-const APP_IDS: [&str; 1] = ["terminal"];
+pub const APPS: [(&str, u32); 2] = [("menu-app-terminal", 0), ("menu-app-calculator", 1)];
+/// The app ID of each entry of [`APPS`]; the index is the kernel's
+/// launcher list (`kernel/src/session_launcher.rs`).
+const APP_IDS: [&str; 2] = ["terminal", "calculator"];
 
 fn installed(app: &str) -> bool {
     APP_IDS.contains(&app)
 }
 
 /// The window slot that receives keyboard input. While a keyboard launch is
-/// pending, the launched terminal (slot 0) receives keys typed after the
-/// launch, so the first key is not lost before its first frame takes focus.
+/// pending, the launched app receives keys typed after the launch, so the
+/// first key is not lost before its first frame takes focus.
 pub fn key_target(
     focus: Option<usize>,
     launch_pending: bool,
-    terminal_connected: bool,
+    launched: Option<usize>,
 ) -> Option<usize> {
-    focus.or((launch_pending && terminal_connected).then_some(0))
+    focus.or(launched.filter(|_| launch_pending))
+}
+
+/// The window slot for a new app (several run at once, ADR-0033 section
+/// 8): the terminal pinned in the dock takes slot 0 while it is free;
+/// every other launch takes the first free slot after it.
+pub fn launch_slot(index: u32, free: impl Fn(usize) -> bool) -> Option<usize> {
+    if index == 0 && free(0) {
+        return Some(0);
+    }
+    (1..crate::dock::SLOTS).find(|&slot| free(slot))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,12 +444,17 @@ mod tests {
 
     #[test]
     fn keys_after_a_keyboard_launch_reach_the_launched_terminal() {
-        assert_eq!(key_target(None, true, true), Some(0));
-        // No terminal connected yet, or no launch pending: nothing to type into.
-        assert_eq!(key_target(None, true, false), None);
-        assert_eq!(key_target(None, false, true), None);
+        assert_eq!(key_target(None, true, Some(2)), Some(2));
+        // No app connected yet, or no launch pending: nothing to type into.
+        assert_eq!(key_target(None, true, None), None);
+        assert_eq!(key_target(None, false, Some(2)), None);
         // A focused window always wins.
-        assert_eq!(key_target(Some(3), true, true), Some(3));
+        assert_eq!(key_target(Some(3), true, Some(2)), Some(3));
+        // The pinned terminal gets slot 0; everything else the next free one.
+        assert_eq!(launch_slot(0, |_| true), Some(0));
+        assert_eq!(launch_slot(1, |_| true), Some(1));
+        assert_eq!(launch_slot(0, |slot| slot != 0 && slot != 1), Some(2));
+        assert_eq!(launch_slot(1, |_| false), None);
     }
 
     #[test]
@@ -539,7 +555,10 @@ mod tests {
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
         assert!(menu.visible);
-        // Up from Terminal selects Files, which is not installed.
+        // Up twice from Terminal, past Calculator, selects Files, which is
+        // not installed.
+        assert_eq!(menu.key(key(0x148, true)), (true, None));
+        menu.key(key(0x148, false));
         assert_eq!(menu.key(key(0x148, true)), (true, None));
         assert_eq!(menu.key(key(ENTER, true)), (true, None));
         assert!(menu.visible && menu.notice);
@@ -657,9 +676,9 @@ mod tests {
     fn click_requires_release_on_the_same_menu_entry() {
         let mut menu = Menu::default();
         let button = Point(TASK + 2, 201);
-        // The Terminal entry: fourth row of the right pane.
+        // The Terminal entry: fifth row of the right pane.
         let menu_top = 196 - ROWS * ROW_HEIGHT;
-        let app = Point(TASK + GROUPS_WIDTH + 2, menu_top + 3 * ROW_HEIGHT + 2);
+        let app = Point(TASK + GROUPS_WIDTH + 2, menu_top + 4 * ROW_HEIGHT + 2);
         assert_eq!(
             menu.pointer(button, bottom_button(200), output(200), true),
             (true, None)
