@@ -136,6 +136,10 @@ pub struct Process {
     /// Set when a user-space parent created the process (`process_spawn`,
     /// ADR-0030): told when the process has fully ended.
     child: crate::sync::Mutex<Option<crate::mm::tryarc::TryArc<crate::programs::spawn::ChildRecord>>>,
+    /// The terminal window's console this process writes its `debug_write`
+    /// text to (ABI 0.33): set before it runs, when the kernel gives it a
+    /// pseudo-console or its parent has one; dropped when it has ended.
+    tty: crate::sync::Mutex<Option<crate::mm::tryarc::TryArc<crate::terminal::Terminal>>>,
     /// Most pages the process may hold (code, stacks, `mem_map`, memory
     /// objects): [`MAX_PAGES_PER_PROCESS`] unless the kernel raised it for a
     /// program it starts ([`Process::raise_page_limit`]).
@@ -237,6 +241,20 @@ impl Process {
         *self.child.lock() = Some(record);
     }
 
+    /// The pseudo-console this process writes to, if any.
+    pub(crate) fn tty(&self) -> Option<crate::mm::tryarc::TryArc<crate::terminal::Terminal>> {
+        self.tty.lock().clone()
+    }
+
+    /// Write to `t` (before the process runs). Only a pseudo-console is
+    /// kept; the first process the kernel gives it to becomes its leader.
+    pub(crate) fn set_tty(&self, t: &crate::mm::tryarc::TryArc<crate::terminal::Terminal>) {
+        if t.is_pty() {
+            t.attach(self);
+            *self.tty.lock() = Some(t.clone());
+        }
+    }
+
     /// End the process on its parent's request (ADR-0030): its threads
     /// leave at their next syscall or user-mode interrupt, through the
     /// normal teardown. A process that already ended keeps its status.
@@ -284,6 +302,9 @@ impl Process {
                 let child = self.child.lock().take();
                 if let (Some(c), Some(s)) = (child, self.status()) {
                     c.ended(s);
+                }
+                if let Some(t) = self.tty.lock().take() {
+                    t.process_left(self);
                 }
             }
             // 0 här vore ett fel i kärnan (fler avslut än trådar): stoppa
@@ -514,7 +535,7 @@ pub fn spawn_filled(
     }
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let caps = crate::cap::Table::with_owner(id).map_err(|_| SpawnError::NoMemory)?;
-    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(MAX_PAGES_PER_PROCESS) });
+    let p = Arc::new(Process { id, name, personality, space, status: AtomicU64::new(0), threads: AtomicU32::new(1), exit_waiter: AtomicU64::new(0), caps, ipc: crate::ipc::Pending::new(), fault: crate::sync::Mutex::new(None), child: crate::sync::Mutex::new(None), tty: crate::sync::Mutex::new(None), page_limit: AtomicU64::new(MAX_PAGES_PER_PROCESS) });
     let arg = init(&p)?;
     crate::sched::spawn_user(p.clone(), cpu, name, (entry, USER_STACK_TOP, arg), start).map_err(SpawnError::Thread)?;
     Ok(p)

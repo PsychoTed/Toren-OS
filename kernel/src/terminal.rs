@@ -18,6 +18,17 @@
 //! escape and control character except `\n`, `\r`, `\t` and backspace is
 //! dropped, so a program cannot move the cursor over other output or reach
 //! the serial line's terminal with arbitrary sequences.
+//!
+//! **Pseudo-consoles (ABI 0.33).** A console can also belong to a terminal
+//! window instead of the screen ([`Terminal::create_pty`]): its output then
+//! goes into a bounded queue that the window reads, and the window types
+//! the keys. The window holds a `console-host` capability (kind 13,
+//! [`ConsoleHost`], `console_host`, 44); the shell on it holds an ordinary
+//! `console` and cannot tell the difference. Every process given that
+//! console by the kernel, and every process such a process spawns, writes
+//! its `debug_write` text there too (`Process::tty`). When the window's
+//! last `console-host` capability closes, the shell is killed; when the
+//! shell has ended, the window reads `PEER_DEAD` once the output is drained.
 
 use crate::arch::Key;
 use crate::cap::{Object, rights};
@@ -25,8 +36,11 @@ use crate::console::{CONSOLE, Color};
 use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
-use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, OK};
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::process::Process;
+use crate::syscall::{CAP_DENIED, INVALID_ARGUMENT, INVALID_HANDLE, NO_MEMORY, OK, PEER_DEAD, WOULD_BLOCK};
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Editing keys (docs/ABI.md, "Console keys"). Characters are their own
 /// scalar value, always below `KEY_BASE`.
@@ -50,6 +64,9 @@ const QUEUE_KEYS: usize = 512;
 const READ_MAX: usize = 32;
 /// Longest text one `console_write` takes, like `debug_write`.
 pub const WRITE_MAX: usize = 4096;
+/// Output bytes a pseudo-console holds for its window. A writer waits
+/// while it is full (the window reads too slowly), so nothing is lost.
+pub const OUTPUT_MAX: usize = 16 * 1024;
 
 struct Inner {
     keys: [u32; QUEUE_KEYS],
@@ -58,11 +75,55 @@ struct Inner {
     notify: Option<(TryArc<Notification>, u64)>,
 }
 
+/// The output side of a pseudo-console: a byte ring, always whole UTF-8
+/// characters between `head` and `head + len` (every write is a `str`).
+struct Output {
+    buf: Vec<u8>,
+    head: usize,
+    len: usize,
+    /// Raised when output arrives or the shell has ended.
+    notify: Option<(TryArc<Notification>, u64)>,
+}
+
+struct Pty {
+    out: Mutex<Output>,
+    /// The process the kernel started on this console (the shell): its id
+    /// is set before its first thread runs, the `Weak` right after.
+    leader_id: AtomicU64,
+    leader: Mutex<Weak<Process>>,
+    leader_gone: AtomicBool,
+    host_gone: AtomicBool,
+}
+
 /// The object behind a `console` capability: the shell's key queue.
 pub struct Terminal {
     /// For `cap list`.
     pub id: u64,
     inner: Mutex<Inner>,
+    /// `Some` for a pseudo-console (module comment).
+    pty: Option<Pty>,
+}
+
+/// The object behind a `console-host` capability (kind 13): the window's
+/// side of a pseudo-console. Dropped when its last capability closes,
+/// which kills the shell on it.
+pub struct ConsoleHost {
+    /// For `cap list`.
+    pub id: u64,
+    term: TryArc<Terminal>,
+}
+
+impl ConsoleHost {
+    /// The pseudo-console this host drives.
+    pub fn terminal(&self) -> &TryArc<Terminal> {
+        &self.term
+    }
+}
+
+impl Drop for ConsoleHost {
+    fn drop(&mut self) {
+        self.term.host_gone();
+    }
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -72,8 +133,188 @@ impl Terminal {
         TryArc::new(Terminal {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], head: 0, len: 0, notify: None }),
+            pty: None,
         })
         .ok()
+    }
+
+    /// A pseudo-console and the host capability object for its window.
+    pub fn create_pty() -> Option<(TryArc<Terminal>, TryArc<ConsoleHost>)> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(OUTPUT_MAX).ok()?;
+        buf.resize(OUTPUT_MAX, 0);
+        let term = TryArc::new(Terminal {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            inner: Mutex::new(Inner { keys: [0; QUEUE_KEYS], head: 0, len: 0, notify: None }),
+            pty: Some(Pty {
+                out: Mutex::new(Output { buf, head: 0, len: 0, notify: None }),
+                leader_id: AtomicU64::new(0),
+                leader: Mutex::new(Weak::new()),
+                leader_gone: AtomicBool::new(false),
+                host_gone: AtomicBool::new(false),
+            }),
+        })
+        .ok()?;
+        let host = TryArc::new(ConsoleHost { id: term.id, term: term.clone() }).ok()?;
+        Some((term, host))
+    }
+
+    pub fn is_pty(&self) -> bool {
+        self.pty.is_some()
+    }
+
+    /// The kernel gives this console to `p` (before `p` runs). The first
+    /// such process on a pseudo-console is its leader (the shell).
+    pub(crate) fn attach(&self, p: &Process) {
+        if let Some(pty) = &self.pty {
+            let _ = pty.leader_id.compare_exchange(0, p.id, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    /// Remember the leader so the window's hangup can kill it. If the
+    /// window is already gone, kill it now.
+    pub(crate) fn set_leader(&self, p: &Arc<Process>) {
+        let Some(pty) = &self.pty else { return };
+        if pty.leader_id.load(Ordering::Acquire) != p.id {
+            return;
+        }
+        *pty.leader.lock() = Arc::downgrade(p);
+        if pty.host_gone.load(Ordering::Acquire) {
+            p.kill();
+        }
+    }
+
+    /// Process `p`, which writes here (`Process::tty`), has fully ended.
+    pub(crate) fn process_left(&self, p: &Process) {
+        let Some(pty) = &self.pty else { return };
+        if pty.leader_id.load(Ordering::Acquire) == p.id && !pty.leader_gone.swap(true, Ordering::AcqRel) {
+            let notify = pty.out.lock().notify.clone();
+            if let Some((n, bits)) = notify {
+                n.raise(bits);
+            }
+        }
+    }
+
+    /// The window's last `console-host` capability closed: end the shell.
+    fn host_gone(&self) {
+        let Some(pty) = &self.pty else { return };
+        pty.host_gone.store(true, Ordering::Release);
+        let leader = pty.leader.lock().upgrade();
+        if let Some(p) = leader {
+            p.kill();
+        }
+        // Nobody reads the output any more: a waiting writer stops waiting.
+        if let Some((n, _)) = pty.out.lock().notify.take() {
+            n.holder_gone(rights::SEND);
+        }
+    }
+
+    /// Put `text` in the pseudo-console's output, waiting while it is full
+    /// and the window still reads. `false` for the screen's console.
+    pub(crate) fn pty_write(&self, text: &str) -> bool {
+        let Some(pty) = &self.pty else { return false };
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            if pty.host_gone.load(Ordering::Acquire) {
+                return true;
+            }
+            let raise = {
+                let mut o = pty.out.lock();
+                let room = OUTPUT_MAX - o.len;
+                // Whole characters only, so the window never reads half
+                // of one (`rest` starts on a boundary).
+                let mut n = rest.len().min(room);
+                while n < rest.len() && n > 0 && rest[n] & 0xC0 == 0x80 {
+                    n -= 1;
+                }
+                for &b in &rest[..n] {
+                    let at = (o.head + o.len) % OUTPUT_MAX;
+                    o.buf[at] = b;
+                    o.len += 1;
+                }
+                rest = &rest[n..];
+                if n > 0 { o.notify.clone() } else { None }
+            };
+            if let Some((n, bits)) = raise {
+                n.raise(bits);
+            }
+            if !rest.is_empty() {
+                // A killed writer stops waiting; it leaves at its next
+                // syscall (`process::check_killed`).
+                if crate::sched::current_process().is_some_and(|p| p.status().is_some()) {
+                    return true;
+                }
+                crate::sched::sleep_ms(1);
+            }
+        }
+        true
+    }
+
+    /// Take up to `out.len()` output bytes, whole characters only.
+    pub(crate) fn pty_read(&self, out: &mut [u8]) -> Result<usize, u64> {
+        let Some(pty) = &self.pty else { return Err(CAP_DENIED) };
+        let mut o = pty.out.lock();
+        if o.len == 0 {
+            return if pty.leader_gone.load(Ordering::Acquire) { Err(PEER_DEAD) } else { Ok(0) };
+        }
+        let mut n = o.len.min(out.len());
+        while n < o.len && n > 0 && o.buf[(o.head + n) % OUTPUT_MAX] & 0xC0 == 0x80 {
+            n -= 1;
+        }
+        for slot in out[..n].iter_mut() {
+            *slot = o.buf[o.head];
+            o.head = (o.head + 1) % OUTPUT_MAX;
+        }
+        o.len -= n;
+        Ok(n)
+    }
+
+    /// Raise `bits` in `notify` when output arrives or the shell has
+    /// ended (at once if either is so already); `None` removes it.
+    pub(crate) fn pty_bind(&self, notify: Option<(TryArc<Notification>, u64)>) -> Result<(), u64> {
+        let Some(pty) = &self.pty else { return Err(CAP_DENIED) };
+        if let Some((n, _)) = &notify {
+            n.holder_added(rights::SEND);
+        }
+        let (old, now) = {
+            let mut o = pty.out.lock();
+            (core::mem::replace(&mut o.notify, notify.clone()), o.len > 0 || pty.leader_gone.load(Ordering::Acquire))
+        };
+        if let Some((n, _)) = old {
+            n.holder_gone(rights::SEND);
+        }
+        if let (Some((n, bits)), true) = (notify, now) {
+            n.raise(bits);
+        }
+        Ok(())
+    }
+
+    /// Type keys from the window: how many fit in the queue.
+    pub(crate) fn host_push(&self, keys: &[u32]) -> Result<usize, u64> {
+        let Some(pty) = &self.pty else { return Err(CAP_DENIED) };
+        if pty.leader_gone.load(Ordering::Acquire) {
+            return Err(PEER_DEAD);
+        }
+        if !keys.iter().all(|&k| valid_key(k)) {
+            return Err(INVALID_ARGUMENT);
+        }
+        let (raise, n) = {
+            let mut q = self.inner.lock();
+            let n = keys.len().min(QUEUE_KEYS - q.len);
+            if n == 0 {
+                return Err(WOULD_BLOCK);
+            }
+            for &k in &keys[..n] {
+                let at = (q.head + q.len) % QUEUE_KEYS;
+                q.keys[at] = k;
+                q.len += 1;
+            }
+            (q.notify.clone(), n)
+        };
+        if let Some((note, bits)) = raise {
+            note.raise(bits);
+        }
+        Ok(n)
     }
 
     /// Queue one key and raise the bound notification.
@@ -142,6 +383,15 @@ impl Terminal {
     /// Put `binding` back (see [`Terminal::binding`]).
     pub fn rebind(&self, binding: Option<(TryArc<Notification>, u64)>) {
         self.bind(binding);
+    }
+}
+
+/// A key record a window may type: a Unicode scalar value (no control
+/// character) or one of the editing keys.
+fn valid_key(k: u32) -> bool {
+    match char::from_u32(k) {
+        Some(c) => !c.is_control(),
+        None => (KEY_ENTER..=KEY_RIGHT).contains(&k),
     }
 }
 
@@ -285,9 +535,10 @@ pub fn sys_bind(handle: u64, notify: u64, bits: u64) -> (u64, u64) {
 /// `console_write(handle, ptr, len)`: write UTF-8 text (at most 4096
 /// bytes) on the console. Needs `WRITE`. Value: bytes written.
 pub fn sys_write(handle: u64, ptr: u64, len: u64) -> (u64, u64) {
-    if let Err(e) = terminal(handle, rights::WRITE) {
-        return (e, 0);
-    }
+    let t = match terminal(handle, rights::WRITE) {
+        Ok(t) => t,
+        Err(e) => return (e, 0),
+    };
     if len > WRITE_MAX as u64 || (len != 0 && crate::mm::addrspace::user_range_end(ptr, len).is_none()) {
         return (INVALID_ARGUMENT, 0);
     }
@@ -301,10 +552,149 @@ pub fn sys_write(handle: u64, ptr: u64, len: u64) -> (u64, u64) {
         return (INVALID_ARGUMENT, 0);
     }
     let Ok(text) = core::str::from_utf8(&buf) else { return (INVALID_ARGUMENT, 0) };
+    if t.pty_write(text) {
+        return (OK, len);
+    }
     match crate::syscall::capture(text) {
         Some(Err(())) => return (NO_MEMORY, 0),
         Some(Ok(())) => {}
         None => write(text),
     }
     (OK, len)
+}
+
+/// The startup name of a terminal window's `console-host` capability.
+pub const HOST_CAP: &str = "console-host";
+
+/// `console_host` operations (ABI 0.33).
+pub const HOST_INPUT: u64 = 1;
+pub const HOST_OUTPUT: u64 = 2;
+pub const HOST_BIND: u64 = 3;
+
+fn host(handle: u64, need: u32) -> Result<TryArc<ConsoleHost>, u64> {
+    let p = crate::sched::current_process().ok_or(INVALID_ARGUMENT)?;
+    let h = u32::try_from(handle).map_err(|_| INVALID_HANDLE)?;
+    match p.caps().object(h, need) {
+        Ok(Object::ConsoleHost(c)) => Ok(c),
+        Ok(_) => Err(CAP_DENIED),
+        Err(e) => Err(crate::ipc::cap_code(e)),
+    }
+}
+
+/// `console_host(handle, op, a, b)` on a `console-host` capability:
+/// 1 input (`WRITE`): type `b` (1 to 32) key records from buffer `a`, u32
+/// little-endian each, as `console_read` gives them; value = keys taken
+/// (`WOULD_BLOCK` if none fit). 2 output (`READ`): move at most `b` (1 to
+/// 4096) bytes of the shell's output to buffer `a`, whole UTF-8 characters
+/// only; value = bytes, 0 if none wait. 3 bind (`READ`): raise bits `b` in
+/// notification `a` (`SEND`) when output arrives or the shell has ended,
+/// at once if so already; both 0 remove it. Input and output answer
+/// `PEER_DEAD` once the shell has ended (output only after it is drained).
+pub fn sys_host(handle: u64, op: u64, a: u64, b: u64) -> (u64, u64) {
+    let need = if op == HOST_INPUT { rights::WRITE } else { rights::READ };
+    if !matches!(op, HOST_INPUT | HOST_OUTPUT | HOST_BIND) {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let h = match host(handle, need) {
+        Ok(h) => h,
+        Err(e) => return (e, 0),
+    };
+    let t = h.terminal();
+    let Some(p) = crate::sched::current_process() else { return (INVALID_ARGUMENT, 0) };
+    match op {
+        HOST_INPUT => {
+            let Ok(n @ 1..=READ_MAX) = usize::try_from(b) else { return (INVALID_ARGUMENT, 0) };
+            let mut raw = [0u8; READ_MAX * 4];
+            if p.space().copy_from_user(a, &mut raw[..n * 4]).is_err() {
+                return (INVALID_ARGUMENT, 0);
+            }
+            let mut keys = [0u32; READ_MAX];
+            for (k, b) in keys.iter_mut().zip(raw.chunks_exact(4)) {
+                *k = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            match t.host_push(&keys[..n]) {
+                Ok(n) => (OK, n as u64),
+                Err(e) => (e, 0),
+            }
+        }
+        HOST_OUTPUT => {
+            let Ok(n @ 1..=WRITE_MAX) = usize::try_from(b) else { return (INVALID_ARGUMENT, 0) };
+            let mut buf = Vec::new();
+            if buf.try_reserve_exact(n).is_err() {
+                return (NO_MEMORY, 0);
+            }
+            buf.resize(n, 0u8);
+            // Check the whole buffer first, so no output is lost to a bad
+            // pointer.
+            if p.space().copy_to_user(a, &buf).is_err() {
+                return (INVALID_ARGUMENT, 0);
+            }
+            match t.pty_read(&mut buf) {
+                Ok(got) => match p.space().copy_to_user(a, &buf[..got]) {
+                    Ok(()) => (OK, got as u64),
+                    Err(_) => (INVALID_ARGUMENT, 0),
+                },
+                Err(e) => (e, 0),
+            }
+        }
+        _ => {
+            if (a == 0) != (b == 0) {
+                return (INVALID_ARGUMENT, 0);
+            }
+            let binding = if a == 0 {
+                None
+            } else {
+                let Ok(nh) = u32::try_from(a) else { return (INVALID_HANDLE, 0) };
+                match p.caps().object(nh, rights::SEND) {
+                    Ok(Object::Notification(n)) => Some((n, b)),
+                    Ok(_) => return (CAP_DENIED, 0),
+                    Err(e) => return (crate::ipc::cap_code(e), 0),
+                }
+            };
+            match t.pty_bind(binding) {
+                Ok(()) => (OK, 0),
+                Err(e) => (e, 0),
+            }
+        }
+    }
+}
+
+/// Pseudo-console checks without a shell, for `test=user_shell`: keys
+/// are checked and bounded, output is read in whole characters, a waiting
+/// binding is raised at once, and the window's hangup is final.
+pub fn test_pty_unit() -> bool {
+    let Some((t, host)) = Terminal::create_pty() else { return false };
+    let mut ok = t.is_pty() && !Terminal::create().is_some_and(|c| c.is_pty());
+    ok &= t.host_push(&[0x07]) == Err(INVALID_ARGUMENT) && t.host_push(&[0xD800]) == Err(INVALID_ARGUMENT);
+    ok &= t.host_push(&['a' as u32, KEY_ENTER]) == Ok(2) && t.pending() == 2;
+    let mut keys = [0u32; 4];
+    ok &= t.read(&mut keys) == 2 && keys[..2] == ['a' as u32, KEY_ENTER];
+    let full = [u32::from(b'x'); READ_MAX];
+    let mut typed = 0;
+    while let Ok(n) = t.host_push(&full) {
+        typed += n;
+    }
+    ok &= typed == QUEUE_KEYS && t.host_push(&full) == Err(WOULD_BLOCK);
+    // "a" then a two-byte character: a 2-byte read stops before it.
+    ok &= t.pty_write("a\u{e5}b");
+    let mut out = [0u8; 2];
+    ok &= t.pty_read(&mut out) == Ok(1) && out[0] == b'a';
+    ok &= t.pty_read(&mut out) == Ok(2) && &out == "\u{e5}".as_bytes();
+    ok &= t.pty_read(&mut out) == Ok(1) && t.pty_read(&mut out) == Ok(0);
+    // The screen's console has none of this.
+    let screen = Terminal::create();
+    ok &= screen.as_ref().is_some_and(|c| !c.pty_write("x") && c.pty_read(&mut out) == Err(CAP_DENIED));
+    // A binding with output waiting is raised at once.
+    if let Some(n) = Notification::create() {
+        ok &= t.pty_write("z");
+        ok &= t.pty_bind(Some((n.clone(), 4))).is_ok() && n.take_bits() & 4 != 0;
+        ok &= t.pty_bind(None).is_ok();
+    } else {
+        ok = false;
+    }
+    // Hangup: writes are dropped at once instead of waiting.
+    drop(host);
+    let big = [b'y'; OUTPUT_MAX];
+    ok &= t.pty_write(core::str::from_utf8(&big).unwrap_or("")) && t.pty_write("more");
+    ok
 }

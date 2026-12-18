@@ -382,6 +382,10 @@ fn spawn(p: &Process, spawner: u64, request: u64, request_len: u64) -> Result<u3
         let block = startup_block(args, &names).map_err(|_| SpawnError::NoMemory)?;
         let arg = process::map_startup(child, &block)?;
         child.set_child(record.clone());
+        // A child of a program in a terminal window writes there too.
+        if let Some(t) = p.tty() {
+            child.set_tty(&t);
+        }
         Ok(arg)
     };
     let fill = |k: usize, page: u64, dst: *mut u8| {

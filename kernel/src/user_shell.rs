@@ -88,6 +88,17 @@ pub fn start(terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Re
     start_module(MODULE, terminal, script)
 }
 
+/// Start a shell for a terminal window (ABI 0.33): on a new
+/// pseudo-console, with the same capabilities as the screen's shell (the
+/// same person uses both). The window gets the returned `console-host`
+/// object; closing its last capability kills this shell.
+pub fn start_on_pty() -> Result<(crate::mm::tryarc::TryArc<terminal::ConsoleHost>, Arc<crate::process::Process>), Error> {
+    let (t, host) = Terminal::create_pty().ok_or(Error::NoMemory)?;
+    let shell = start_module(MODULE, &t, false)?;
+    t.set_leader(&shell);
+    Ok((host, shell))
+}
+
 fn start_module(name: &str, terminal: &crate::mm::tryarc::TryArc<Terminal>, script: bool) -> Result<Arc<crate::process::Process>, Error> {
     let Some(Target::Module(module)) = find_any(name) else { return Err(Error::NotInstalled) };
     let spawner = crate::programs::spawn::Spawner::create(CHILDREN).ok_or(Error::NoMemory)?;
@@ -480,8 +491,11 @@ pub fn test_case() -> bool {
     line(format_args!("user_shell {} launcher cap and requests", if launch_ok { "ok" } else { "FAIL" }));
     let recovery_ok = test_recovery();
     line(format_args!("user_shell {} recovery screen", if recovery_ok { "ok" } else { "FAIL" }));
+    let pty_unit = terminal::test_pty_unit();
+    line(format_args!("user_shell {} pseudo-console", if pty_unit { "ok" } else { "FAIL" }));
+    let pty_ok = test_pty();
     let keymap = arch::keymap();
-    let mut pass = info_ok && launch_ok && recovery_ok;
+    let mut pass = info_ok && launch_ok && recovery_ok && pty_unit && pty_ok;
     let mut shell = None;
     let out = crate::syscall::capture_debug_write(|| {
         let p = match start(&t, false) {
@@ -605,6 +619,91 @@ fn test_recovery() -> bool {
     if choice != Choice::PowerOff || shown != 2 || !quick {
         line(format_args!("user_shell recovery missing shell gave {choice:?} after {shown} screens"));
         ok = false;
+    }
+    ok
+}
+
+/// A shell on a pseudo-console, as a terminal window drives it: typed keys
+/// reach it, its output and its children's come back through the host and
+/// never on the screen's console, `exit` ends it and the host then reads
+/// `PEER_DEAD`; closing the host kills a running shell.
+fn test_pty() -> bool {
+    use crate::test::line;
+    let check = |what: &str, ok: bool| {
+        line(format_args!("user_shell {} pty {what}", if ok { "ok" } else { "FAIL" }));
+        ok
+    };
+    let type_text = |host: &terminal::ConsoleHost, text: &str| {
+        for k in text.chars().map(|c| c as u32).chain([terminal::KEY_ENTER]) {
+            let deadline = crate::time::uptime_ms() + 10_000;
+            while host.terminal().host_push(&[k]) == Err(crate::syscall::WOULD_BLOCK) && crate::time::uptime_ms() < deadline {
+                crate::sched::sleep_ms(1);
+            }
+        }
+    };
+    // Read output until `want` appeared (true) or 10 s passed; `PEER_DEAD`
+    // ends the read too.
+    let read_until = |host: &terminal::ConsoleHost, out: &mut alloc::string::String, want: &str| -> Result<bool, u64> {
+        let deadline = crate::time::uptime_ms() + 10_000;
+        let mut buf = [0u8; 512];
+        while !out.contains(want) && crate::time::uptime_ms() < deadline {
+            match host.terminal().pty_read(&mut buf)? {
+                0 => crate::sched::sleep_ms(2),
+                n => out.push_str(core::str::from_utf8(&buf[..n]).unwrap_or("\u{fffd}")),
+            }
+        }
+        Ok(out.contains(want))
+    };
+    let mut ok = true;
+    let mut screen = alloc::vec::Vec::new();
+    let mut out = alloc::string::String::new();
+    let started = crate::syscall::capture_debug_write(|| {
+        let (host, shell) = match start_on_pty() {
+            Ok(s) => s,
+            Err(e) => {
+                ok = check(&alloc::format!("start {e:?}"), false);
+                return;
+            }
+        };
+        ok &= check("prompt", read_until(&host, &mut out, "toren:/> ") == Ok(true));
+        type_text(&host, "echo through the window");
+        ok &= check("echo", read_until(&host, &mut out, "\nthrough the window\n") == Ok(true));
+        // A child without captured output writes to its parent's window.
+        type_text(&host, "run hello");
+        ok &= check("child output", read_until(&host, &mut out, "Hello from user mode") == Ok(true));
+        ok &= check("same capabilities", {
+            type_text(&host, "cap list");
+            read_until(&host, &mut out, "launcher") == Ok(true)
+        });
+        type_text(&host, "exit");
+        let deadline = crate::time::uptime_ms() + 10_000;
+        let mut buf = [0u8; 512];
+        let ended = loop {
+            match host.terminal().pty_read(&mut buf) {
+                Err(crate::syscall::PEER_DEAD) => break true,
+                _ if crate::time::uptime_ms() >= deadline => break false,
+                _ => crate::sched::sleep_ms(2),
+            }
+        };
+        ok &= check("exit reads PEER_DEAD", ended && shell.wait(5_000) == Some(ExitStatus::Exited(0)));
+        ok &= check("keys after exit", host.terminal().host_push(&['x' as u32]) == Err(crate::syscall::PEER_DEAD));
+        // Hangup: the window closes while its shell runs.
+        match start_on_pty() {
+            Ok((host, shell)) => {
+                let mut prompt = alloc::string::String::new();
+                ok &= check("second prompt", read_until(&host, &mut prompt, "toren:/> ") == Ok(true));
+                drop(host);
+                ok &= check("hangup kills", shell.wait(5_000) == Some(ExitStatus::Killed));
+            }
+            Err(e) => ok = check(&alloc::format!("second start {e:?}"), false),
+        }
+        screen = crate::syscall::capture_drain();
+    });
+    screen.extend_from_slice(&started);
+    let quiet = !alloc::string::String::from_utf8_lossy(&screen).contains("through the window");
+    ok &= check("nothing on the screen", quiet);
+    if !ok {
+        line(format_args!("user_shell pty output {out:?}"));
     }
     ok
 }

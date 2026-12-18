@@ -12,6 +12,8 @@ use alloc::sync::{Arc, Weak};
 
 const CAP: &str = "session-launcher";
 const APPS: [&str; 1] = [fs::CLIENT];
+/// The terminal window module (ABI 0.33); replaces app 0 when present.
+const TERMINAL: &str = "terminal";
 const INTERVAL_NS: u64 = 250_000_000;
 const STABLE_UPTIME_NS: u64 = 60_000_000_000;
 
@@ -174,8 +176,14 @@ fn launch(
         return Err(syscall::INVALID_ARGUMENT);
     }
     let app = admission.request(&request.data, arch::monotonic_ns())?;
-    let Some(super::Target::Module(module)) = super::find_any(app) else {
-        return Err(syscall::NOT_SUPPORTED);
+    // The terminal window, when the ISO has it, runs the same shell as the
+    // screen (ABI 0.33); else the file client's own window.
+    let (app, module) = match (app == fs::CLIENT).then(|| super::find_any(TERMINAL)).flatten() {
+        Some(super::Target::Module(m)) => (TERMINAL, m),
+        None => match super::find_any(app) {
+            Some(super::Target::Module(m)) => (app, m),
+            None => return Err(syscall::NOT_SUPPORTED),
+        },
     };
     let (object, gui_receiver) = endpoint(table).map_err(|_| syscall::NO_MEMORY)?;
     let gui = Grant {
@@ -186,11 +194,15 @@ fn launch(
         flags: 0,
     };
     let args = arch::keymap().code();
-    let started = match (fs::client_grant(), crate::settings::client_grant()) {
+    let started = if app == TERMINAL {
+        start_terminal(module, args, gui)
+    } else {
+        match (fs::client_grant(), crate::settings::client_grant()) {
         (Ok(tfs), Some(settings)) => start_module(module, args, &[gui, tfs, settings]),
         (Ok(tfs), None) => start_module(module, args, &[gui, tfs]),
         (Err(_), Some(settings)) => start_module(module, args, &[gui, settings]),
         (Err(_), None) => start_module(module, args, &[gui]),
+        }
     };
     let result = match started {
         Ok(app) => {
@@ -203,6 +215,29 @@ fn launch(
     // with PEER_DEAD, even if the caller cancelled after the spawn.
     let _ = table.close(gui_receiver);
     result
+}
+
+/// Start the terminal window with a shell on its own pseudo-console: the
+/// window gets `console-host` (not transferable), the shell the same
+/// capabilities as the screen's shell (`user_shell::start_on_pty`). If
+/// the window cannot start, dropping the host kills the shell.
+fn start_terminal(module: &'static Module, args: &str, gui: Grant) -> Result<Arc<Process>, StartError> {
+    let (host, _shell) = crate::user_shell::start_on_pty().map_err(|e| match e {
+        crate::user_shell::Error::Start(e) => e,
+        crate::user_shell::Error::NotInstalled => StartError::Spawn(SpawnError::NotSupported),
+        crate::user_shell::Error::NoMemory => StartError::NoMemory,
+    })?;
+    let host = Grant {
+        name: crate::terminal::HOST_CAP,
+        object: Object::ConsoleHost(host),
+        rights: rights::READ | rights::WRITE,
+        under: None,
+        flags: 0,
+    };
+    match crate::settings::client_grant() {
+        Some(settings) => start_module(module, args, &[gui, host, settings]),
+        None => start_module(module, args, &[gui, host]),
+    }
 }
 
 pub(crate) fn start_status(error: StartError) -> u64 {

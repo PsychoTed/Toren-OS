@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 32;
+pub const ABI_MINOR: u64 = 33;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -78,6 +78,9 @@ pub const SYS_CONSOLE_WRITE: u64 = 41;
 pub const SYS_INFO: u64 = 42;
 /// The starts that stay in the kernel (ABI 0.29, `crate::launcher`).
 pub const SYS_LAUNCH: u64 = 43;
+/// A terminal window's side of a pseudo-console (ABI 0.33,
+/// `crate::terminal::sys_host`).
+pub const SYS_CONSOLE_HOST: u64 = 44;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -167,6 +170,7 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CONSOLE_WRITE => crate::terminal::sys_write(args[0], args[1], args[2]),
         SYS_INFO => crate::sysinfo::sys_call(args),
         SYS_LAUNCH => crate::launcher::sys_call(args),
+        SYS_CONSOLE_HOST => crate::terminal::sys_host(args[0], args[1], args[2], args[3]),
         _ => (NOT_SUPPORTED, 0),
     }
 }
@@ -210,6 +214,10 @@ fn debug_write(ptr: u64, len: u64) -> (u64, u64) {
     let Ok(text) = core::str::from_utf8(&buf) else { return (INVALID_ARGUMENT, 0) };
     // A parent that spawned this process with `CAPTURE_OUTPUT` reads it.
     if p.capture_output(text).is_some() {
+        return (OK, len);
+    }
+    // A process on a terminal window's console writes there (ABI 0.33).
+    if p.tty().is_some_and(|t| t.pty_write(text)) {
         return (OK, len);
     }
     match capture(text) {
