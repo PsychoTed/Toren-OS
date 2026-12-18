@@ -193,10 +193,11 @@ What our model solves and what it does not:
   the powerbox and its granted network hosts, not the user's data.
 * **Not solved:** a vulnerable library inside an app or an end-of-life runtime still gets
   exploited inside the box, and a malicious app still misuses what the user grants it.
-* **Library policy:** by default list only apps that are built from source on Flathub and use a
-  supported runtime; verified apps are marked; unverified apps and apps on end-of-life runtimes
-  need an explicit "show all" with a warning; an installed app whose runtime goes end-of-life
-  is flagged in the library.
+* **Library policy (John, 2026-12-18):** the default view lists only **verified** apps that are
+  built from source on Flathub and use a supported runtime. Unverified apps are in their own
+  **"Unverified" tab** with a short warning about what unverified means. Apps on an end-of-life
+  runtime carry a warning in either tab, and an installed app whose runtime goes end-of-life is
+  flagged in the library.
 
 **Licenses in the library:** Flathub also hosts proprietary apps (Discord, Spotify and Google
 Chrome are among its most downloaded). The library shows each app's license and offers a
