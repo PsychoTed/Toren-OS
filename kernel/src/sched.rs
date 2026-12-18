@@ -818,15 +818,25 @@ pub fn current_is_in_use() -> bool {
     })
 }
 
-/// Vänta (högst `ms` millisekunder) tills det finns exakt `threads` trådar
-/// och alla avslutade trådar är helt bortstädade, också de som en annan kärna
-/// håller på att städa. För tester som mäter minnet efteråt.
+/// Wait (at most `ms` milliseconds) until there are no more than `threads`
+/// threads and every ended thread is fully reaped, also those another core
+/// is reaping. For tests that measure memory afterwards.
+///
+/// `threads` is a count taken before the test (`list().len()`), which also
+/// holds threads that had ended but were not reaped yet. Reaping those here
+/// lowers the count below it, so "no more than" and "none left to reap" is
+/// the condition, not an exact count: with an exact count such a test waited
+/// out its whole deadline (DOS-195, `caps_smp`). A thread the test leaked is
+/// still live, so it still keeps the count above `threads`.
 pub fn wait_threads(threads: usize, ms: u64) -> bool {
     let deadline = crate::time::ticks() + ms.div_ceil(1000 / crate::time::HZ);
     loop {
         reap();
-        let n = with(|s, _| s.live().iter().flatten().count());
-        if n == threads && REAPING.load(Ordering::Acquire) == 0 {
+        let (n, dead) = with(|s, _| {
+            let live = s.live().iter().flatten();
+            (live.clone().count(), live.filter(|t| t.state == State::Dead).count())
+        });
+        if n <= threads && dead == 0 && REAPING.load(Ordering::Acquire) == 0 {
             return true;
         }
         if crate::time::ticks() >= deadline {
