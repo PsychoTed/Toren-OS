@@ -217,6 +217,27 @@ impl Placement {
             .map(|window| window.origin)
     }
 
+    /// The cursor relative to a window's content (below its title bar).
+    pub fn relative(&self, slot: usize) -> Option<(i32, i32)> {
+        let Point(left, top) = self.origin(slot)?;
+        let Point(x, y) = self.cursor;
+        Some((
+            i32::try_from(i64::from(x) - i64::from(left)).ok()?,
+            i32::try_from(i64::from(y) - i64::from(top) - i64::from(TITLE)).ok()?,
+        ))
+    }
+
+    /// The focused window whose content is under the cursor, unless the
+    /// compositor is moving or resizing a window.
+    pub fn content_under(&self) -> Option<usize> {
+        if self.drag.is_some() || self.resizing.is_some() {
+            return None;
+        }
+        let slot = self.hit().filter(|&slot| Some(slot) == self.focus)?;
+        let (_, y) = self.relative(slot)?;
+        (y >= 0).then_some(slot)
+    }
+
     pub fn has_window(&self, slot: usize) -> bool {
         self.windows[slot].is_some()
     }
@@ -450,6 +471,32 @@ impl Placement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_focused_content_is_under_the_pointer_and_never_mid_drag() {
+        let mut desktop = Placement::new(800, 600, 2).unwrap();
+        desktop.open(0);
+        // Over the title bar of window 0 at (16, 56): not content.
+        desktop.motion(0, 40);
+        desktop.motion(1, 60);
+        assert_eq!(desktop.relative(0), Some((24, -20)));
+        desktop.button(true);
+        assert_eq!(desktop.focus(), Some(0));
+        // Dragging the title bar: nothing is under the pointer.
+        assert_eq!(desktop.content_under(), None);
+        desktop.button(false);
+        desktop.motion(1, 30);
+        assert_eq!(desktop.content_under(), Some(0));
+        assert_eq!(desktop.relative(0), Some((24, 10)));
+        desktop.open(1);
+        desktop.motion(0, 200);
+        desktop.motion(1, 200);
+        // A click on the bare desktop drops focus: no window hears the pointer.
+        desktop.button(true);
+        desktop.button(false);
+        assert_eq!(desktop.focus(), None);
+        assert_eq!(desktop.content_under(), None);
+    }
 
     #[test]
     fn switching_cycles_open_windows_and_restores_minimized_windows() {

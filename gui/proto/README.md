@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 8, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 9, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -31,6 +31,9 @@ bytes carry the connection generation.
 | 25 | Client to compositor | ReadKey | Empty |
 | 26 | Compositor to client | KeyInput | set-1 code u64, pressed u64 (0 or 1) |
 | 27 | Client to compositor | WaitEvent | Empty |
+| 28 | Client to compositor | SelectPointer | Empty |
+| 29 | Compositor to client | Pointer | x/y as two i32, kind u32 (Motion 1, Press 2, Release 3, Wheel 4, Leave 5), argument u32 |
+| 30 | Compositor to client | PointerSelected | Empty |
 
 The codec validates message shape. The future compositor still owns geometry,
 validates damage against the registered buffer and associates an endpoint with
@@ -215,3 +218,24 @@ packed BGRX pixels. After opting in, WaitEvent (27) can hold a single
 reply per connection until a keyboard or window event is available. Callers
 provide a reply buffer of at least MAX_ENCODED bytes. It uses the same
 generation-only payload as ReadKey. Ordinary NextEvent remains nonblocking.
+
+Version 9 adds pointer input. A client that can decode it sends
+SelectPointer (28) once and gets PointerSelected (30). Before that, and
+for any client that never selects it, no Pointer event is queued, so older
+clients that reject unknown events keep working. Pointer (29) shares the
+input queue with KeyInput, in arrival order, and is read with ReadKey or
+WaitEvent. Its x and y are surface pixels, signed. The argument is the
+button for Press and Release (Left 0, Right 1, Middle 2), the signed number
+of steps for Wheel (positive away from the user, never zero), and zero for
+Motion and Leave. Leave also has x = y = 0. Each event has one encoding;
+anything else is rejected.
+
+Only the focused window hears the pointer, and only over its content, not
+the compositor's title bar, desktop components or open menu. A button
+pressed there grabs the pointer for that window until every button it saw
+is released, so motion and the release reach it even outside the window
+(coordinates can then be negative or past the edge). When the grab ends
+outside, or the pointer moves off the content, the window gets Leave.
+Leave means every pointer button counts as released. A focus change or
+queue overflow sends the key reset (code zero) followed by Leave if the
+pointer was inside. A run of queued Motion keeps only the newest position.

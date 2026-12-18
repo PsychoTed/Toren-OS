@@ -4,7 +4,7 @@ use libtoren::wire::DecodeError;
 use proptest::prelude::*;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Key,
-    MAX_ENCODED, Output, Rejection, WindowState,
+    MAX_ENCODED, Output, PointerButton, PointerEvent, Rejection, VERSION, WindowState,
 };
 
 #[test]
@@ -40,7 +40,7 @@ proptest! {
         width in 1u32..10_000, height in 1u32..10_000,
     ) {
         for event in [
-            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::RegisterBuffer { buffer },
+            ClientEvent::Connect, ClientEvent::NextEvent, ClientEvent::ReadKey, ClientEvent::WaitEvent, ClientEvent::SelectPointer, ClientEvent::RegisterBuffer { buffer },
             ClientEvent::GetOutput { index: x },
             ClientEvent::Submit { frame, buffer, configure_serial: 0, damage: Damage { x, y, width, height } },
             ClientEvent::Submit { frame, buffer, configure_serial: buffer, damage: Damage { x, y, width, height } },
@@ -72,6 +72,13 @@ proptest! {
             CompositorEvent::Input(Key::Tab), CompositorEvent::Input(Key::ShiftTab),
             CompositorEvent::Input(Key::Enter), CompositorEvent::Input(Key::Space),
             CompositorEvent::ClientBudgetAvailable, CompositorEvent::BufferRegistered { buffer },
+            CompositorEvent::PointerSelected,
+            CompositorEvent::Pointer { x: -(x as i32), y: y as i32, event: PointerEvent::Motion },
+            CompositorEvent::Pointer { x: x as i32, y: -(y as i32), event: PointerEvent::Press(PointerButton::Left) },
+            CompositorEvent::Pointer { x: x as i32, y: y as i32, event: PointerEvent::Release(PointerButton::Right) },
+            CompositorEvent::Pointer { x: x as i32, y: y as i32, event: PointerEvent::Press(PointerButton::Middle) },
+            CompositorEvent::Pointer { x: x as i32, y: y as i32, event: PointerEvent::Wheel(-(width as i32)) },
+            CompositorEvent::Pointer { x: 0, y: 0, event: PointerEvent::Leave },
             CompositorEvent::Rejected(Rejection::Malformed), CompositorEvent::Rejected(Rejection::Session),
             CompositorEvent::Rejected(Rejection::BufferBudget), CompositorEvent::Rejected(Rejection::UnknownBuffer),
             CompositorEvent::Rejected(Rejection::NoEvent), CompositorEvent::Rejected(Rejection::ResizeDeferred), CompositorEvent::Rejected(Rejection::PixelTransportUnavailable),
@@ -88,7 +95,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 25u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 31u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());
@@ -132,7 +139,52 @@ fn submit_requires_a_serial_for_zero_damage_and_still_rejects_padding() {
 }
 
 #[test]
-fn output_enumeration_requires_protocol_version_eight() {
+fn pointer_events_have_one_encoding() {
+    let mut bytes = [0; MAX_ENCODED];
+    for event in [PointerEvent::Wheel(0), PointerEvent::Leave] {
+        let message = CompositorMessage {
+            generation: 1,
+            event: CompositorEvent::Pointer { x: 1, y: 0, event },
+        };
+        assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
+    }
+    let message = CompositorMessage {
+        generation: 1,
+        event: CompositorEvent::Pointer {
+            x: 3,
+            y: 4,
+            event: PointerEvent::Motion,
+        },
+    };
+    let len = message.encode(&mut bytes).unwrap();
+    assert_eq!(&bytes[8..12], &29u32.to_le_bytes());
+    // Kind word (low half of the third payload word), then the argument.
+    for (offset, value) in [(32, 0), (32, 6), (36, 1)] {
+        let mut damaged = bytes;
+        damaged[offset] = value;
+        assert_eq!(
+            CompositorMessage::decode(&damaged[..len]),
+            Err(DecodeError::Value)
+        );
+    }
+    // A Press with an unknown button, and a Leave with a position.
+    let mut damaged = bytes;
+    damaged[32] = 2;
+    damaged[36] = 3;
+    assert_eq!(
+        CompositorMessage::decode(&damaged[..len]),
+        Err(DecodeError::Value)
+    );
+    let mut damaged = bytes;
+    damaged[32] = 5;
+    assert_eq!(
+        CompositorMessage::decode(&damaged[..len]),
+        Err(DecodeError::Value)
+    );
+}
+
+#[test]
+fn output_enumeration_requires_the_current_protocol_version() {
     let request = ClientMessage {
         generation: 1,
         event: ClientEvent::GetOutput { index: 0 },
@@ -146,8 +198,8 @@ fn output_enumeration_requires_protocol_version_eight() {
     };
     let mut bytes = [0; MAX_ENCODED];
     let len = request.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &8u16.to_le_bytes());
-    for old in [2u16, 3, 4, 5, 6, 7] {
+    assert_eq!(&bytes[6..8], &VERSION.to_le_bytes());
+    for old in 2..VERSION {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             ClientMessage::decode(&bytes[..len]),
@@ -155,8 +207,8 @@ fn output_enumeration_requires_protocol_version_eight() {
         );
     }
     let len = reply.encode(&mut bytes).unwrap();
-    assert_eq!(&bytes[6..8], &8u16.to_le_bytes());
-    for old in [2u16, 3, 4, 5, 6, 7] {
+    assert_eq!(&bytes[6..8], &VERSION.to_le_bytes());
+    for old in 2..VERSION {
         bytes[6..8].copy_from_slice(&old.to_le_bytes());
         assert_eq!(
             CompositorMessage::decode(&bytes[..len]),
