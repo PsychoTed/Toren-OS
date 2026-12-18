@@ -126,6 +126,10 @@ impl<D: Disk> Cursor<D> {
         (cursor, shared)
     }
 
+    pub(crate) fn disk_size(&self) -> u64 {
+        self.size
+    }
+
     /// The cached block at `offset` (a multiple of [`BLOCK`] below `size`).
     fn block(&mut self, offset: u64) -> Result<&[u8], IoError> {
         let left = self.shared.budget.get();

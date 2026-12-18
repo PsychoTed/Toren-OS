@@ -378,8 +378,8 @@ block driver (virtio-blk, AHCI, later NVMe)
   `gptman` is decided with the installer.
   New dependencies follow the dependency policy (licence, `unsafe` count,
   review of the lines Toren uses).
-* **Foreign file systems:** read-only first: FAT12/16/32, ext2/3/4 and
-  NTFS in `user/foreign-fs` (done), exFAT next; plan, crates and tests in
+* **Foreign file systems:** read-only first: FAT12/16/32, exFAT,
+  ext2/3/4 and NTFS in `user/foreign-fs` (done); plan, crates and tests in
   [FOREIGN_FS.md](FOREIGN_FS.md).
   Write support for foreign file systems comes much later and only with
   the same testing as TFS (crash simulation, fuzzing), because a bug there

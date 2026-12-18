@@ -80,7 +80,7 @@ fn no_new_panic(f: impl FnOnce()) -> Result<(), String> {
     }
 }
 
-const IMAGES: [&str; 6] = ["fat12", "fat16", "fat32", "ext2", "ext4", "ntfs"];
+const IMAGES: [&str; 7] = ["fat12", "fat16", "fat32", "exfat", "ext2", "ext4", "ntfs"];
 
 fn images() -> &'static Vec<Vec<u8>> {
     static IMAGES_DATA: OnceLock<Vec<Vec<u8>>> = OnceLock::new();

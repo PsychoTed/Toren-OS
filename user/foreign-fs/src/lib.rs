@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Read-only access to file systems that Toren did not create: FAT12/16/32,
-//! ext2/3/4 and NTFS (docs/FOREIGN_FS.md).
+//! exFAT, ext2/3/4 and NTFS (docs/FOREIGN_FS.md).
 //!
-//! The parsers come from crates (`hadris-fat`, `ext4-view`, `ntfs`); this
+//! The parsers come from crates (`hadris-fat`, `ext4-view`, `ntfs`) and,
+//! for exFAT, from this crate (`exfat.rs`); this
 //! crate gives them one interface ([`Volume`]) over one kind of storage
 //! ([`Disk`]) and adds what Toren needs around untrusted bytes:
 //!
@@ -24,6 +25,7 @@
 
 extern crate alloc;
 
+mod exfat;
 mod ext;
 mod fat;
 mod io;
@@ -140,6 +142,7 @@ pub struct Volume<D: Disk + 'static> {
 
 enum Inner<D: Disk + 'static> {
     Fat(fat::FatFs<D>),
+    ExFat(exfat::ExFatFs<D>),
     Ext(ext::ExtFs),
     Ntfs(ntfs_fs::NtfsFs<D>),
 }
@@ -152,6 +155,7 @@ impl<D: Disk + 'static> Volume<D> {
         shared.start_call();
         let result = match kind {
             Kind::Fat => fat::FatFs::open(cursor).map(|(fs, info)| (Inner::Fat(fs), info)),
+            Kind::ExFat => exfat::ExFatFs::open(cursor).map(|(fs, info)| (Inner::ExFat(fs), info)),
             Kind::Ext => ext::ExtFs::open(cursor).map(|(fs, info)| (Inner::Ext(fs), info)),
             Kind::Ntfs => ntfs_fs::NtfsFs::open(cursor).map(|(fs, info)| (Inner::Ntfs(fs), info)),
             other => Err(Error::NotReadable(other)),
@@ -198,6 +202,7 @@ impl<D: Disk + 'static> Volume<D> {
         };
         let result = match &mut self.inner {
             Inner::Fat(fs) => fs.read_dir(&parts, each),
+            Inner::ExFat(fs) => fs.read_dir(&parts, each),
             Inner::Ext(fs) => fs.read_dir(path, each),
             Inner::Ntfs(fs) => fs.read_dir(&parts, each),
         };
@@ -213,6 +218,7 @@ impl<D: Disk + 'static> Volume<D> {
         self.shared.start_call();
         let result = match &mut self.inner {
             Inner::Fat(fs) => fs.metadata(&parts),
+            Inner::ExFat(fs) => fs.metadata(&parts),
             Inner::Ext(fs) => fs.metadata(path),
             Inner::Ntfs(fs) => fs.metadata(&parts),
         };
@@ -226,6 +232,7 @@ impl<D: Disk + 'static> Volume<D> {
         self.shared.start_call();
         let result = match &mut self.inner {
             Inner::Fat(fs) => fs.read(&parts, offset, buf),
+            Inner::ExFat(fs) => fs.read(&parts, offset, buf),
             Inner::Ext(fs) => fs.read(path, offset, buf),
             Inner::Ntfs(fs) => fs.read(&parts, offset, buf),
         };

@@ -11,7 +11,6 @@ use crate::{Disk, Error};
 pub enum Kind {
     /// FAT12, FAT16 or FAT32.
     Fat,
-    /// exFAT: recognized, not read yet.
     ExFat,
     /// ext2, ext3 or ext4.
     Ext,
@@ -44,7 +43,7 @@ impl Kind {
 
     /// Whether [`crate::Volume::open`] reads this kind.
     pub fn readable(self) -> bool {
-        matches!(self, Kind::Fat | Kind::Ext | Kind::Ntfs)
+        matches!(self, Kind::Fat | Kind::ExFat | Kind::Ext | Kind::Ntfs)
     }
 }
 
@@ -204,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn only_three_kinds_are_readable() {
+    fn only_four_kinds_are_readable() {
         let all = [
             Kind::Fat,
             Kind::ExFat,
@@ -217,6 +216,6 @@ mod tests {
             Kind::Swap,
         ];
         let readable: Vec<Kind> = all.into_iter().filter(|kind| kind.readable()).collect();
-        assert_eq!(readable, [Kind::Fat, Kind::Ext, Kind::Ntfs]);
+        assert_eq!(readable, [Kind::Fat, Kind::ExFat, Kind::Ext, Kind::Ntfs]);
     }
 }

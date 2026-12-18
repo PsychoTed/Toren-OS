@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
-description = "Read-only access to file systems Toren did not create (FAT, ext2/3/4, NTFS)"
+description = "Read-only access to file systems Toren did not create (FAT, exFAT, ext2/3/4, NTFS)"
 
 # Pinned exactly: each version was read for its unsafe code and no_std fit (docs/FOREIGN_FS.md).
 # Upgrades are a reviewed change, not a `cargo update`.

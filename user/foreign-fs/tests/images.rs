@@ -100,7 +100,9 @@ fn check_common_tree(name: &str) {
     let (mut volume, _) = open(name);
     let mut root = list(&mut volume, "/");
     // Extras of single images, checked in their own tests.
-    root.retain(|entry| !["link", "packed", "lost+found"].contains(&entry.name.as_str()));
+    root.retain(|entry| {
+        !["link", "packed", "lost+found", "contiguous.bin"].contains(&entry.name.as_str())
+    });
     let names: Vec<&str> = root.iter().map(|entry| entry.name.as_str()).collect();
     assert_eq!(
         names,
@@ -200,13 +202,19 @@ fn fat32() {
 }
 
 #[test]
-fn fat_names_are_case_insensitive() {
-    let (mut volume, _) = open("fat32");
-    assert_eq!(read_all(&mut volume, "/HELLO.TXT"), b"Hello from Toren!\n");
-    assert_eq!(
-        read_all(&mut volume, "/docs/SUB/Deep/PATTERN.bin"),
-        pattern(10000, 3)
-    );
+fn fat_and_exfat_names_are_case_insensitive() {
+    for name in ["fat32", "exfat"] {
+        let (mut volume, _) = open(name);
+        assert_eq!(read_all(&mut volume, "/HELLO.TXT"), b"Hello from Toren!\n");
+        let deep = read_all(&mut volume, "/docs/SUB/Deep/PATTERN.bin");
+        assert_eq!(deep, pattern(10000, 3));
+        let path = "/DOCS/LÅNG FIL MED ÅÄÖ OCH 😀.TXT";
+        assert_eq!(
+            read_all(&mut volume, path),
+            "Räksmörgås\n".as_bytes(),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -274,6 +282,7 @@ fn probe_recognizes_every_image() {
     for (name, kind) in [
         ("fat12", Kind::Fat),
         ("fat32", Kind::Fat),
+        ("exfat", Kind::ExFat),
         ("ext2", Kind::Ext),
         ("ext4", Kind::Ext),
         ("ntfs", Kind::Ntfs),
@@ -332,7 +341,7 @@ fn work_budget_is_per_call_and_refilled_per_entry() {
     // NTFS is left out: the `ntfs` crate panics when a read fails inside one
     // of its binrw-derived structures, and an exhausted budget is a failed
     // read (docs/FOREIGN_FS.md, known upstream panics).
-    for name in ["fat32", "ext4"] {
+    for name in ["fat32", "exfat", "ext4"] {
         let (mut volume, _) = open(name);
         // Listing the 300 entries of /many needs more than 40 block reads in
         // all (about 200 on FAT32, 50 on ext4) but far fewer per entry: the
@@ -355,7 +364,7 @@ fn work_budget_is_per_call_and_refilled_per_entry() {
 #[test]
 fn disk_errors_are_io_errors() {
     // NTFS is left out for the reason given in the budget test above.
-    for name in ["fat12", "fat32", "ext2", "ext4"] {
+    for name in ["fat12", "fat32", "exfat", "ext2", "ext4"] {
         let bad_from = Rc::new(Cell::new(u64::MAX));
         let disk = ImageDisk {
             data: image(name),
@@ -377,4 +386,127 @@ fn disk_errors_are_io_errors() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn exfat() {
+    check_common_tree("exfat");
+    let (volume, _) = open("exfat");
+    assert_eq!(volume.info().kind, Kind::ExFat);
+    assert_eq!(volume.info().label, "TORENTEST");
+    assert!(!volume.info().dirty);
+}
+
+fn le32(data: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
+}
+
+/// The byte offsets of the File and Stream Extension entries of the exFAT
+/// entry set named `name` (found through its File Name entry).
+fn exfat_set(data: &[u8], name: &str) -> (usize, usize) {
+    let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let text = data.windows(utf16.len()).position(|w| w == utf16).unwrap();
+    let stream = text - 2 - 32;
+    assert_eq!(data[stream], 0xC0);
+    assert_eq!(data[stream - 32], 0x85);
+    (stream - 32, stream)
+}
+
+/// Recompute an exFAT entry set's checksum after a change.
+fn exfat_fix_checksum(data: &mut [u8], file: usize) {
+    let len = (usize::from(data[file + 1]) + 1) * 32;
+    let mut sum: u16 = 0;
+    for (i, &byte) in data[file..file + len].iter().enumerate() {
+        if i != 2 && i != 3 {
+            sum = sum.rotate_right(1).wrapping_add(u16::from(byte));
+        }
+    }
+    data[file + 2..file + 4].copy_from_slice(&sum.to_le_bytes());
+}
+
+fn exfat_open(data: Vec<u8>) -> Volume<ImageDisk> {
+    let disk = ImageDisk {
+        data,
+        reads: Rc::new(Cell::new(0)),
+        bad_from: Rc::new(Cell::new(u64::MAX)),
+    };
+    Volume::open(disk).unwrap()
+}
+
+#[test]
+fn exfat_contiguous_files_do_not_use_the_fat() {
+    let mut data = image("exfat");
+    let expected: Vec<u8> = (0..=255u8).cycle().take(16384).collect();
+    let (file, stream) = exfat_set(&data, "contiguous.bin");
+    let fat = usize::try_from(le32(&data, 80)).unwrap() << data[108];
+    let first = le32(&data, stream + 20);
+    let clusters = 16384 >> (data[108] + data[109]);
+    // Mark it NoFatChain (fuse-exfat already does for a file written in one
+    // piece, as Windows and Linux do) and fill its FAT entries with "bad
+    // cluster": the reader must not follow them.
+    data[stream + 1] |= 0x02;
+    exfat_fix_checksum(&mut data, file);
+    for i in 0..clusters {
+        let at = fat + 4 * (first + i) as usize;
+        data[at..at + 4].copy_from_slice(&0xFFFF_FFF7u32.to_le_bytes());
+    }
+    // The fragmented big.bin must go through the FAT, so both paths are tested.
+    let (_, big) = exfat_set(&data, "big.bin");
+    assert_eq!(data[big + 1] & 0x02, 0, "big.bin is not fragmented");
+    let mut volume = exfat_open(data);
+    assert_eq!(read_all(&mut volume, "/contiguous.bin"), expected);
+}
+
+#[test]
+fn exfat_data_past_the_valid_length_reads_as_zeros() {
+    let mut data = image("exfat");
+    let (file, stream) = exfat_set(&data, "contiguous.bin");
+    data[stream + 8..stream + 16].copy_from_slice(&1000u64.to_le_bytes());
+    exfat_fix_checksum(&mut data, file);
+    let mut volume = exfat_open(data);
+    let content = read_all(&mut volume, "/contiguous.bin");
+    assert_eq!(content.len(), 16384);
+    let expected: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+    assert_eq!(content[..1000], expected[..]);
+    assert!(content[1000..].iter().all(|&b| b == 0));
+    // The zeros are written, not left from the caller's buffer.
+    let mut buf = vec![0xAA; 2000];
+    assert_eq!(volume.read("/contiguous.bin", 500, &mut buf), Ok(2000));
+    assert_eq!(buf[..500], expected[500..]);
+    assert!(buf[500..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn exfat_bad_entry_set_is_an_error_not_a_short_listing() {
+    let mut data = image("exfat");
+    let (file, _) = exfat_set(&data, "pattern.bin");
+    data[file + 2] ^= 0xFF; // checksum
+    let mut volume = exfat_open(data);
+    assert_eq!(
+        volume.read_dir("/Docs/sub/deep", &mut |_| true),
+        Err(Error::Corrupt)
+    );
+    let mut data = image("exfat");
+    let (_, stream) = exfat_set(&data, "pattern.bin");
+    data[stream + 8] ^= 1; // a changed byte without a fixed checksum
+    let mut volume = exfat_open(data);
+    assert_eq!(
+        volume.read_dir("/Docs/sub/deep", &mut |_| true),
+        Err(Error::Corrupt)
+    );
+}
+
+#[test]
+fn exfat_dirty_flag_and_boot_checksum() {
+    let mut data = image("exfat");
+    data[106] |= 0x02; // VolumeDirty: outside the boot checksum
+    assert!(exfat_open(data).info().dirty);
+    let mut data = image("exfat");
+    data[100] ^= 1; // the serial number: inside the boot checksum
+    let disk = ImageDisk {
+        data,
+        reads: Rc::new(Cell::new(0)),
+        bad_from: Rc::new(Cell::new(u64::MAX)),
+    };
+    assert_eq!(Volume::open(disk).map(|_| ()), Err(Error::Corrupt));
 }

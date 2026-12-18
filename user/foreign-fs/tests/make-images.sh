@@ -3,7 +3,8 @@
 # Builds the test images in tests/images/ with each file system's own tools,
 # so the reader is checked against what Linux, mtools and ntfs-3g write,
 # not against itself. Needs root (ntfs-3g mounts through FUSE) and:
-# e2fsprogs, dosfstools, mtools, ntfs-3g, attr (setfattr), gzip, python3.
+# e2fsprogs, dosfstools, mtools, exfatprogs, exfat-fuse, ntfs-3g, attr (setfattr),
+# gzip, python3.
 # The images are committed; rerun this only to change them.
 set -eu
 export LC_ALL=C.UTF-8 # mtools writes long names in the locale's charset
@@ -83,6 +84,29 @@ gzip -9n < "$work/ext4.img" > "$out/ext4.img.gz"
 truncate -s 4M "$work/ext2.img"
 mkfs.ext2 -q -L torentest -d "$work/tree" "$work/ext2.img"
 gzip -9n < "$work/ext2.img" > "$out/ext2.img.gz"
+
+# exFAT through exfat-fuse (it needs a block device: a loop device), with
+# big.bin fragmented the same way as on FAT.
+truncate -s 8M "$work/exfat.img"
+mkfs.exfat -L TORENTEST "$work/exfat.img" >/dev/null
+loop=$(losetup -f --show "$work/exfat.img")
+mount.exfat-fuse "$loop" "$work/mnt" >/dev/null
+for f in $(ls "$work/tree"); do [ "$f" = big.bin ] || cp -r "$work/tree/$f" "$work/mnt/"; done
+for f in hole1:100000 keep1:20000 hole2:100000 keep2:20000 hole3:150000; do
+    head -c "${f#*:}" /dev/zero > "$work/mnt/${f%:*}"
+done
+free=$(df -B1 --output=avail "$work/mnt" | tail -1)
+head -c "$free" /dev/zero > "$work/mnt/rest" 2>/dev/null || true
+rm "$work/mnt/hole1" "$work/mnt/hole2" "$work/mnt/hole3"
+cp "$work/tree/big.bin" "$work/mnt/big.bin"
+rm "$work/mnt/keep1" "$work/mnt/keep2" "$work/mnt/rest"
+# One more file written alone into free space: contiguous (tests/images.rs
+# marks it NoFatChain and clears its FAT chain).
+python3 -c "import sys; sys.stdout.buffer.write(bytes(range(256)) * 64)" > "$work/mnt/contiguous.bin"
+umount "$work/mnt"
+losetup -d "$loop"
+fsck.exfat -n "$work/exfat.img" >/dev/null
+gzip -9n < "$work/exfat.img" > "$out/exfat.img.gz"
 
 # NTFS through ntfs-3g, plus one compressed file the reader must refuse.
 truncate -s 16M "$work/ntfs.img"

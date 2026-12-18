@@ -2,8 +2,8 @@
 
 How Toren reads disks it did not create: the FAT, ext4 or NTFS partitions
 of another operating system on the same disk, or a USB stick. Status
-(2026-12-18): the library (`user/foreign-fs`) reads FAT12/16/32, ext2/3/4
-and NTFS. The server that serves it to programs, the block service's
+(2026-12-18): the library (`user/foreign-fs`) reads FAT12/16/32, exFAT,
+ext2/3/4 and NTFS. The server that serves it to programs, the block service's
 read-only endpoint for a foreign partition and the shell commands are the
 next steps (below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md),
 "Partition layer and foreign file systems".
@@ -39,14 +39,14 @@ kind, the label and whether the volume was not cleanly unmounted (FAT dirty
 bit, NTFS dirty flag, or Windows hibernated or shut down with Fast Startup:
 `hiberfil.sys` starts with `hibr`, the same check as ntfs-3g); `read_dir`,
 `metadata` and `read` take absolute `/` paths without `.` or `..`.
-Directory listings hide `.` and `..`, the FAT volume label record, and
+Directory listings hide `.` and `..`, the FAT and exFAT volume label records, and
 NTFS metadata files (records below 24: `$MFT`, `$Extend` and the rest, as
 Windows does) and 8.3 alias names. FAT and NTFS look names up
-case-insensitively (as Windows does); ext4 is case-sensitive.
+case-insensitively (as Windows does), exFAT too; ext4 is case-sensitive.
 Symbolic links are listed, not followed by `metadata` or `read`.
 
 `probe` also recognizes what it cannot read, so a disk manager can name it:
-exFAT, BitLocker, LUKS, btrfs, XFS and Linux swap.
+BitLocker, LUKS, btrfs, XFS and Linux swap.
 
 All reads go through one cursor with a 32-block LRU cache (128 KiB), in
 4 KiB blocks aligned to the partition start: the block protocol's unit.
@@ -81,7 +81,22 @@ Rejected:
   irreplaceable data"; an entry set it cannot parse (a damaged one, or one
   with vendor extension entries) silently ends the directory listing, and
   file data past the valid-data length is not returned as zeros. Toren
-  will read exFAT with its own small reader instead (next step).
+  reads exFAT with its own reader instead (below).
+
+## exFAT: own reader
+
+`src/exfat.rs`, about 600 lines of safe Rust (unit tests included) after Microsoft's exFAT file
+system specification. It checks the boot sector and the boot region
+checksum, uses the active FAT (TexFAT's second FAT when the flag says so),
+follows FAT chains or reads contiguous (`NoFatChain`) allocations without
+the FAT, and checks every entry set's checksum: a damaged set is `Corrupt`,
+it never ends a listing silently. Bytes between a file's valid data length
+and its size read as zeros. Benign secondary entries (vendor extensions)
+are skipped; a file with an unknown critical secondary entry is listed but
+reading it is `Unsupported`. Names are looked up exactly, then
+case-insensitively with Rust's Unicode upper-casing instead of the volume's
+up-case table (two names differing only in case cannot coexist in one
+exFAT directory). The `VolumeDirty` flag sets `info().dirty`.
 
 No usable crate exists for btrfs, XFS or ZFS; they would need own readers
 and are not planned yet.
@@ -90,16 +105,19 @@ and are not planned yet.
 
 * `tests/images.rs` reads images made by each file system's own tools
   (`tests/make-images.sh`: `mkfs.fat` + mtools for FAT12/16/32 with a
-  fragmented file, `mkfs.ext2`/`mkfs.ext4 -d` with a symbolic link and a
+  fragmented file, `mkfs.exfat` + exfat-fuse for exFAT (fragmented file
+  too; the tests patch in `NoFatChain`, a short valid data length and
+  broken checksums), `mkfs.ext2`/`mkfs.ext4 -d` with a symbolic link and a
   hash-indexed directory, `mkntfs` + ntfs-3g with an NTFS-compressed file)
   and checks the same tree in each: names with å, ä, ö and an emoji (a
   UTF-16 surrogate pair on FAT and NTFS), 300 files in one directory, a
   300 KiB file read in odd-sized pieces, an empty file, errors. The images
-  pass `fsck.fat -n`, `e2fsck -fn` and `ntfsfix -n`.
+  pass `fsck.fat -n`, `fsck.exfat -n`, `e2fsck -fn` and `ntfsfix -n`.
 * `tests/damaged.rs` overwrites random bytes in the used blocks of each
   image and walks the whole tree: every call must return and nothing may
   panic. 48 cases per CI run (about half a second each unoptimized); a
-  local run of 18 000 cases (optimized) found no hang and two panics inside
+  local run of 18 000 cases (optimized) on the crate-backed file systems
+  and 3 000 on exFAT found no hang and two panics inside
   the crates (a third came from the budget test), listed in `KNOWN_UPSTREAM_PANICS` and tolerated by the test
   until the crates fix them:
   * `ext4-view` 1.0.0 `src/file.rs:132`: a file whose size is larger than
@@ -118,14 +136,12 @@ and are not planned yet.
 
 ## Next steps
 
-1. **exFAT reader** in `user/foreign-fs` (own code, safe Rust; USB sticks
-   and SD cards over 32 GB).
-2. **Read-only partition endpoint** in the block service: the driver serves
+1. **Read-only partition endpoint** in the block service: the driver serves
    one foreign partition on a second endpoint that refuses writes, also when
    the partition does not start on a 4 KiB boundary (MBR partitions often
    start at sector 63), and lists plain MBR tables (primary and logical
    partitions).
-3. **`fsread-server`** (its own process), the kernel's boot wiring and shell
+2. **`fsread-server`** (its own process), the kernel's boot wiring and shell
    commands to list and copy files into TFS; QEMU tests with the images.
-4. Later: FAT and exFAT writing (above); a USB mass-storage driver, without
+3. Later: FAT and exFAT writing (above); a USB mass-storage driver, without
    which USB sticks cannot be read at all; NVMe (0.6).
