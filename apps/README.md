@@ -26,15 +26,14 @@ python3 apps/check-calculator.py build/toren-x86_64.iso
 
 In Toren: `session --desktop gui-control-server calculator`. The kernel
 gives a toolkit app (`TOOLKIT_APPS` in `kernel/src/session_launcher.rs`) its
-window, the keyboard layout as argument and the `settings` endpoint.
+window, the keyboard layout as argument and the read-only `settings-read`
+endpoint.
 
 ## Known limits (next steps)
 
 - The window gets the session's shared size (192 x 80 for `session`), too
   small for the buttons: a per-window size request (protocol op 31) is next.
 - Not in the Apps menu yet; only one launched app at a time today.
-- The `settings` endpoint can also set system settings; apps should get a
-  read-only one (GUI-082, issue #440).
 - The loop polls every 16 ms while idle, like the terminal: a parked
   `WaitEvent` cannot be woken by the settings watcher.
 - `toren_settings::Language` has only en and sv; de and fr files exist but

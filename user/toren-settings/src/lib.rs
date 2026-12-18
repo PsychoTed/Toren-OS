@@ -418,6 +418,19 @@ impl fmt::Display for Value {
     }
 }
 
+/// Which endpoint a request came in on: the endpoint is the authority
+/// (a call carries no sender identity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// `settings`: get, watch and set system and user settings (the
+    /// shell, the compositor).
+    General,
+    /// `settings-desktop`: the desktop layout, the managed compositor only.
+    Desktop,
+    /// `settings-read`: get and watch only (apps, the terminal window).
+    Read,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Get(Key),
@@ -427,8 +440,10 @@ pub enum Request {
 
 impl Request {
     /// The receiving endpoint determines the authority, never the request.
-    pub fn authorize(self, desktop: bool) -> Result<Self, Error> {
+    pub fn authorize(self, authority: Authority) -> Result<Self, Error> {
+        let desktop = authority == Authority::Desktop;
         let allowed = match self {
+            Self::Set(_) if authority == Authority::Read => false,
             Self::Set(value) => (value.key().scope() == Scope::Desktop) == desktop,
             Self::Get(key) => !desktop || key.scope() == Scope::Desktop,
             Self::Watch { .. } => !desktop,
@@ -711,8 +726,9 @@ mod tests {
                 let request = Request::Set(Value::Position(component, placement));
                 let len = request.write(&mut bytes).unwrap();
                 assert_eq!(Request::decode(&bytes[..len]), Ok(request));
-                assert!(request.authorize(false).is_err());
-                assert_eq!(request.authorize(true), Ok(request));
+                assert!(request.authorize(Authority::General).is_err());
+                assert!(request.authorize(Authority::Read).is_err());
+                assert_eq!(request.authorize(Authority::Desktop), Ok(request));
             }
             for outside in [
                 Placement::Free {
@@ -791,16 +807,37 @@ mod tests {
     fn desktop_writes_require_the_scoped_endpoint() {
         let desktop = Request::Set(Value::LayoutLocked(true));
         let general = Request::Set(Value::Theme(Theme::Day));
-        assert!(desktop.authorize(false).is_err());
-        assert_eq!(desktop.authorize(true), Ok(desktop));
-        assert!(general.authorize(true).is_err());
-        assert_eq!(general.authorize(false), Ok(general));
-        assert!(Request::Get(Key::Theme).authorize(true).is_err());
+        assert!(desktop.authorize(Authority::General).is_err());
+        assert_eq!(desktop.authorize(Authority::Desktop), Ok(desktop));
+        assert!(general.authorize(Authority::Desktop).is_err());
+        assert_eq!(general.authorize(Authority::General), Ok(general));
         assert!(
-            Request::Watch { after: 0, until: 1 }
-                .authorize(true)
+            Request::Get(Key::Theme)
+                .authorize(Authority::Desktop)
                 .is_err()
         );
+        assert!(
+            Request::Watch { after: 0, until: 1 }
+                .authorize(Authority::Desktop)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_read_endpoint_never_sets() {
+        // GUI-082: apps follow the theme and language but cannot change them.
+        let watch = Request::Watch { after: 0, until: 1 };
+        for request in [Request::Get(Key::Theme), Request::Get(Key::Language), watch] {
+            assert_eq!(request.authorize(Authority::Read), Ok(request));
+        }
+        for value in [
+            Value::Theme(Theme::Day),
+            Value::Language(Language::Swedish),
+            Value::LayoutLocked(true),
+            Value::RepeatDelay(500),
+        ] {
+            assert!(Request::Set(value).authorize(Authority::Read).is_err());
+        }
     }
 
     #[test]
