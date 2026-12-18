@@ -11,7 +11,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 8 + MAX_TITLE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,6 +48,30 @@ pub enum Key {
     Space = 4,
 }
 
+/// A pointer button, numbered as the kernel input queue numbers them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PointerButton {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+}
+
+/// One pointer event for a window that selected pointer input. Coordinates
+/// are in surface pixels and can lie outside the surface while a button
+/// pressed inside it is held.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PointerEvent {
+    Motion,
+    Press(PointerButton),
+    Release(PointerButton),
+    /// Wheel steps: positive away from the user. Never zero.
+    Wheel(i32),
+    /// The pointer left the surface, or the window lost pointer input.
+    /// Every button the window saw pressed counts as released.
+    Leave,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum CloseDecision {
@@ -81,6 +105,7 @@ pub enum ClientEvent {
     NextEvent,
     ReadKey,
     WaitEvent,
+    SelectPointer,
     SetTitle(Title),
     GetOutput {
         index: u32,
@@ -131,6 +156,12 @@ pub enum CompositorEvent {
         code: u16,
         pressed: bool,
     },
+    PointerSelected,
+    Pointer {
+        x: i32,
+        y: i32,
+        event: PointerEvent,
+    },
     ClientBudgetAvailable,
     BufferRegistered {
         buffer: u64,
@@ -175,6 +206,7 @@ impl ClientMessage {
             ClientEvent::NextEvent => encode_words(output, 14, &[generation]),
             ClientEvent::ReadKey => encode_words(output, 25, &[generation]),
             ClientEvent::WaitEvent => encode_words(output, 27, &[generation]),
+            ClientEvent::SelectPointer => encode_words(output, 28, &[generation]),
             ClientEvent::SetTitle(title) => {
                 let text = title.as_str().as_bytes();
                 let len = header(output, PROTOCOL, VERSION, 23, 0, 8 + text.len())?;
@@ -218,13 +250,14 @@ impl ClientMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         match packet.op {
-            1 | 14 | 25 | 27 => {
+            1 | 14 | 25 | 27 | 28 => {
                 let [generation] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     1 => ClientEvent::Connect,
                     14 => ClientEvent::NextEvent,
                     25 => ClientEvent::ReadKey,
-                    _ => ClientEvent::WaitEvent,
+                    27 => ClientEvent::WaitEvent,
+                    _ => ClientEvent::SelectPointer,
                 };
                 Ok(Self { generation, event })
             }
@@ -377,6 +410,15 @@ impl CompositorMessage {
             CompositorEvent::KeyInput { code, pressed } if valid_key(code, pressed) => {
                 encode_words(output, 26, &[g, u64::from(code), u64::from(pressed)])
             }
+            CompositorEvent::PointerSelected => encode_words(output, 30, &[g]),
+            CompositorEvent::Pointer { x, y, event } => {
+                let (kind, argument) = pointer_words(x, y, event)?;
+                encode_words(
+                    output,
+                    29,
+                    &[g, pair(x as u32, y as u32), pair(kind, argument)],
+                )
+            }
             CompositorEvent::Input(key) => encode_words(output, 10, &[g, key as u64]),
             CompositorEvent::ClientBudgetAvailable => encode_words(output, 13, &[g]),
             CompositorEvent::BufferRegistered { buffer } => {
@@ -403,10 +445,11 @@ impl CompositorMessage {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let packet = decode_packet(bytes)?;
         let (generation, event) = match packet.op {
-            2 | 4 | 5 | 13 | 22 | 24 => {
+            2 | 4 | 5 | 13 | 22 | 24 | 30 => {
                 let [g] = decode_words(packet.payload)?;
                 let event = match packet.op {
                     2 => CompositorEvent::Connected,
+                    30 => CompositorEvent::PointerSelected,
                     4 => CompositorEvent::DrawNext,
                     5 => CompositorEvent::Hidden,
                     22 => CompositorEvent::SurfaceClosed,
@@ -451,6 +494,32 @@ impl CompositorMessage {
                         pressed: pressed == 1,
                     },
                 )
+            }
+            29 => {
+                let [g, position, words] = decode_words(packet.payload)?;
+                let (x, y) = split(position);
+                let (x, y) = (x as i32, y as i32);
+                let (kind, argument) = split(words);
+                let button = |argument| match argument {
+                    0 => Ok(PointerButton::Left),
+                    1 => Ok(PointerButton::Right),
+                    2 => Ok(PointerButton::Middle),
+                    _ => Err(DecodeError::Value),
+                };
+                let event = match kind {
+                    1 => PointerEvent::Motion,
+                    2 => PointerEvent::Press(button(argument)?),
+                    3 => PointerEvent::Release(button(argument)?),
+                    4 => PointerEvent::Wheel(argument as i32),
+                    5 => PointerEvent::Leave,
+                    _ => return Err(DecodeError::Value),
+                };
+                // Reject what the encoder never produces, so each event has
+                // exactly one encoding.
+                if pointer_words(x, y, event)? != (kind, argument) {
+                    return Err(DecodeError::Value);
+                }
+                (g, CompositorEvent::Pointer { x, y, event })
             }
             20 => {
                 let [g, serial, reserved] = decode_words(packet.payload)?;
@@ -580,6 +649,20 @@ fn encode_words(output: &mut [u8], op: u32, words: &[u64]) -> Result<usize, Deco
         *out = word.to_le_bytes();
     }
     Ok(len)
+}
+
+/// The kind and argument words of a pointer event. Motion and Leave carry
+/// no argument, Leave also no position, and a wheel step is never zero.
+fn pointer_words(x: i32, y: i32, event: PointerEvent) -> Result<(u32, u32), DecodeError> {
+    Ok(match event {
+        PointerEvent::Motion => (1, 0),
+        PointerEvent::Press(button) => (2, button as u32),
+        PointerEvent::Release(button) => (3, button as u32),
+        PointerEvent::Wheel(0) => return Err(DecodeError::Value),
+        PointerEvent::Wheel(steps) => (4, steps as u32),
+        PointerEvent::Leave if x == 0 && y == 0 => (5, 0),
+        PointerEvent::Leave => return Err(DecodeError::Value),
+    })
 }
 
 fn valid_key(code: u16, pressed: bool) -> bool {

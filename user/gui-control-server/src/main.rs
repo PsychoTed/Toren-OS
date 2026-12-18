@@ -44,6 +44,9 @@ mod window_switch;
 #[cfg(any(target_os = "none", test))]
 mod power_view;
 
+#[cfg(any(target_os = "none", test))]
+mod pointer;
+
 #[cfg(target_os = "none")]
 mod launch_worker;
 
@@ -85,6 +88,7 @@ mod target {
         BYTES, DAMAGE, Pixels, ROW, TERMINAL_BYTES, TERMINAL_HEIGHT, TERMINAL_WIDTH,
     };
     use super::placement::{Action, HEIGHT, Placement, Point, TITLE, WIDTH};
+    use super::pointer::{At, Deliveries};
     use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
     use super::sak::KeyEvent;
@@ -95,7 +99,8 @@ mod target {
         clock_get, debug_write, input_bind, input_read, rights, startup::Startup,
     };
     use toren_gui_proto::{
-        ClientEvent, ClientMessage, CompositorEvent, Damage, Output, Rejection, Title, WindowState,
+        ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
+        Title, WindowState,
     };
     use toren_settings::Component::Dock as DockId;
     /// Colours of trusted surfaces (secure attention view and its power
@@ -217,6 +222,7 @@ mod target {
                 title_after: [0; 8],
                 menu: launcher.map(|_| Menu::new(power.is_some())),
                 focus_next_launch: false,
+                pointer: super::pointer::Route::default(),
             })
         } else {
             None
@@ -536,13 +542,45 @@ mod target {
                                         // A moving Apps button takes its press from the menu.
                                         menu.dismiss();
                                     }
+                                    managed.route_pointer(slots, |r, under, grabbed| {
+                                        r.motion(under, grabbed)
+                                    });
                                     pointer_changed = true;
+                                }
+                            }
+                            Update::PointerWheel { steps } => {
+                                if let Some(managed) = pixels.managed.as_mut() {
+                                    managed.route_pointer(slots, |r, under, grabbed| {
+                                        r.wheel(steps, under, grabbed)
+                                    });
+                                }
+                            }
+                            Update::PointerOtherButton { button, pressed } => {
+                                let button = if button == 1 {
+                                    PointerButton::Right
+                                } else {
+                                    PointerButton::Middle
+                                };
+                                if let Some(managed) = pixels.managed.as_mut() {
+                                    managed.route_pointer(slots, |r, under, grabbed| {
+                                        if pressed {
+                                            r.press(button, under, grabbed)
+                                        } else {
+                                            r.release(button, under, grabbed)
+                                        }
+                                    });
                                 }
                             }
                             Update::PointerButton { pressed } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     if pressed {
                                         managed.focus_next_launch = false;
+                                    } else {
+                                        // A window holding the grab hears the
+                                        // release before anything else acts on it.
+                                        managed.route_pointer(slots, |r, under, grabbed| {
+                                            r.release(PointerButton::Left, under, grabbed)
+                                        });
                                     }
                                     if !pressed {
                                         let (consumed, entry) =
@@ -618,6 +656,12 @@ mod target {
                                                 connection.client.clear_keys();
                                             }
                                         }
+                                        managed.pointer.reset();
+                                    }
+                                    if pressed && action == Action::None {
+                                        managed.route_pointer(slots, |r, under, grabbed| {
+                                            r.press(PointerButton::Left, under, grabbed)
+                                        });
                                     }
                                     if let Action::Close(slot) = action
                                         && let Some(connection) = &mut slots[slot]
@@ -1070,13 +1114,20 @@ mod target {
                         #[cfg(feature = "test-trace")]
                         let _ = debug_write("gui-control-server: input key\n");
                     }
-                    Update::PointerMove { .. } | Update::PointerButton { .. } if !trusted.get() => {
+                    Update::PointerMove { .. }
+                    | Update::PointerButton { .. }
+                    | Update::PointerOtherButton { .. }
+                    | Update::PointerWheel { .. }
+                        if !trusted.get() =>
+                    {
                         on_input(update)?
                     }
                     Update::Ignored
                     | Update::KeyChanged(_)
                     | Update::PointerMove { .. }
-                    | Update::PointerButton { .. } => {}
+                    | Update::PointerButton { .. }
+                    | Update::PointerOtherButton { .. }
+                    | Update::PointerWheel { .. } => {}
                 }
                 Ok(())
             },
@@ -1196,9 +1247,45 @@ mod target {
         title_after: [u64; 8],
         menu: Option<Menu>,
         focus_next_launch: bool,
+        pointer: super::pointer::Route,
     }
 
     impl Managed {
+        /// Route one pointer input to the window that should hear it
+        /// (protocol version 9, see pointer.rs).
+        fn route_pointer(
+            &mut self,
+            slots: &mut [Option<Connection>],
+            route: impl FnOnce(&mut super::pointer::Route, Option<At>, Option<At>) -> Deliveries,
+        ) {
+            let focus = self.layout.focus();
+            // Focus moved since the last event (keyboard switch, minimize,
+            // close): the old window's queue was cleared, which told it.
+            if self
+                .pointer
+                .grabbed()
+                .is_some_and(|slot| Some(slot) != focus)
+            {
+                self.pointer.reset();
+            }
+            let at = |slot: usize| self.layout.relative(slot).map(|(x, y)| At { slot, x, y });
+            let menu_open = self.menu.as_ref().is_some_and(|menu| menu.visible);
+            let under = self
+                .layout
+                .content_under()
+                .filter(|_| !menu_open)
+                .and_then(at);
+            let grabbed = self.pointer.grabbed().and_then(at);
+            for (target, event) in route(&mut self.pointer, under, grabbed)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(connection) = slots.get_mut(target.slot).and_then(Option::as_mut) {
+                    connection.client.pointer(target.x, target.y, event);
+                }
+            }
+        }
+
         /// Desktop component rects whose move needs a repaint, including
         /// the Apps menu, which follows its button.
         fn component_rects(&self) -> [Rect; 6] {

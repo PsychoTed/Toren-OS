@@ -21,6 +21,7 @@ pub enum Request {
     Poll,
     ReadKey,
     WaitEvent,
+    SelectPointer,
     SetTitle(Title),
     CloseAnswer {
         serial: u64,
@@ -90,6 +91,7 @@ impl Session {
                 }
                 (Startup::Ready, ClientEvent::WaitEvent) => return Request::WaitEvent,
                 (Startup::Ready, ClientEvent::ReadKey) => return Request::ReadKey,
+                (Startup::Ready, ClientEvent::SelectPointer) => return Request::SelectPointer,
                 (Startup::Ready, ClientEvent::NextEvent) => {
                     return Request::Poll;
                 }
