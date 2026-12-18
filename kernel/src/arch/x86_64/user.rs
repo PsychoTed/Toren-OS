@@ -19,7 +19,7 @@
 //! RF och VM, och IF slås alltid på.
 
 use super::cpu::{self, Control, wrmsr};
-use super::gdt::{KERNEL_CS, USER_CS, USER_CS32, USER_DS};
+use super::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_CS32, USER_DS};
 use super::idt::Frame;
 use super::smp::{PERCPU_KERNEL_RSP, PERCPU_USER_RSP};
 use core::arch::global_asm;
@@ -79,6 +79,16 @@ global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "add rsp, 16",
+    // DOS-203: AMD CPUs do not reload SS's hidden attributes on `sysret`.
+    // If SS is the null selector here (this thread was switched to after an
+    // interrupt from ring 3, which loads a null SS), the program would run
+    // with an SS that reads 0x23 but is unusable, and the next return to it
+    // with `iretq` raised #GP(0x20) in ring 0 (seen under KVM on an AMD
+    // E2-9000e). Linux does the same (X86_BUG_SYSRET_SS_ATTRS). A segment
+    // load costs a few cycles next to the whole system call; done on every
+    // CPU so the path is the same everywhere. rcx is reloaded just below.
+    "mov ecx, {kernel_ds}",
+    "mov ss, ecx",
     "mov rcx, [rsp]",
     "mov r11, [rsp + 16]",
     // Från och med här är rsp användarens; ett NMI eller #MC hamnar på sin
@@ -117,6 +127,7 @@ global_asm!(
     kernel_rsp = const PERCPU_KERNEL_RSP,
     user_ds = const USER_DS as u64,
     user_cs = const USER_CS as u64,
+    kernel_ds = const KERNEL_DS as u64,
     user_flags = const RFLAGS_IF | 0x2,
     mark = const SYSCALL_MARK,
     handler = sym syscall_handler,
