@@ -228,7 +228,11 @@ mod target {
                 launcher.is_some(),
             )?;
             desktop.load_settings(start.capability("settings-desktop"));
-            Some(Managed {
+            // SAFETY: The sole entry invocation owns the desktop state. It
+            // lives off the four-page user stack, like the compositor.
+            let slot = &raw mut MANAGED;
+            let slot = unsafe { &mut *slot };
+            Some(slot.insert(Managed {
                 layout,
                 desktop,
                 titles: [None; 8],
@@ -237,7 +241,7 @@ mod target {
                 menu: launcher.map(|_| Menu::new(power.is_some())),
                 focus_next_launch: false,
                 pointer: super::pointer::Route::default(),
-            })
+            }))
         } else {
             None
         };
@@ -475,7 +479,7 @@ mod target {
                 {
                     // The shared wait services input before dispatching client
                     // requests, including frame submissions, in this pass.
-                    let old_components = pixels.managed.as_ref().map(Managed::component_rects);
+                    let old_components = pixels.managed.as_deref().map(Managed::component_rects);
                     let mut shown = pixels.visible;
                     let previous = pixels.managed.as_ref().map(|managed| {
                         (
@@ -734,7 +738,7 @@ mod target {
                     {
                         pixels.repaint_pointer_damage(cursor, origins, focus, order)?;
                         if let Some((old, new)) = old_components
-                            .zip(pixels.managed.as_ref().map(Managed::component_rects))
+                            .zip(pixels.managed.as_deref().map(Managed::component_rects))
                             && old != new
                         {
                             for rect in old.into_iter().chain(new) {
@@ -1253,6 +1257,7 @@ mod target {
 
     static mut COMPOSITOR: Compositor<OwnedHandle> = Compositor::new(DAMAGE);
     static mut SNAPSHOT: [u8; BYTES] = [0; BYTES];
+    static mut MANAGED: Option<Managed> = None;
 
     const TITLE_INTERVAL_NS: u64 = 250_000_000;
 
@@ -1411,7 +1416,7 @@ mod target {
         snapshot: &'static mut [u8; BYTES],
         windows: &'static mut [[u8; BYTES]; 8],
         visible: [WindowView; 8],
-        managed: Option<Managed>,
+        managed: Option<&'static mut Managed>,
         /// Per-window pixels on the managed desktop, where every window
         /// has its own size.
         store: Option<WindowStore>,
