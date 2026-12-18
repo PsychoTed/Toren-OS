@@ -236,6 +236,8 @@ pub(super) fn start_app(module: &'static Module, gui: &[Grant]) -> Result<Arc<Pr
     let mut grants = alloc::vec::Vec::new();
     grants.try_reserve_exact(gui.len() + 1).map_err(|_| StartError::NoMemory)?;
     grants.extend(gui.iter().map(|g| Grant { name: g.name, object: g.object.clone(), rights: g.rights, under: g.under, flags: g.flags }));
+    // TODO(GUI-082): a read-only settings endpoint; this one can also set
+    // system settings.
     grants.extend(crate::settings::client_grant());
     start_module(module, arch::keymap().code(), &grants)
 }

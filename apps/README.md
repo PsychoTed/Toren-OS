@@ -34,7 +34,7 @@ window, the keyboard layout as argument and the `settings` endpoint.
   small for the buttons: a per-window size request (protocol op 31) is next.
 - Not in the Apps menu yet; only one launched app at a time today.
 - The `settings` endpoint can also set system settings; apps should get a
-  read-only one (GUI-082).
+  read-only one (GUI-082, issue #440).
 - The loop polls every 16 ms while idle, like the terminal: a parked
   `WaitEvent` cannot be woken by the settings watcher.
 - `toren_settings::Language` has only en and sv; de and fr files exist but
