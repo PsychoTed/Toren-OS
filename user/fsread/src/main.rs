@@ -7,7 +7,7 @@
 //!   partition except Toren's own, and can never write.
 //! - `tfs` (optional): the file service, for `copy` into TFS.
 //! - `block-fat` (optional): the partition server's FAT/exFAT write endpoint, for `put`,
-//!   `mkdir` and `rm` (FAT only so far) and the hidden `fatcheck` and `fatdeny` test commands.
+//!   `mkdir` and `rm` (FAT and exFAT only) and the hidden `fatcheck` and `fatdeny` test commands.
 //!   The user shell passes it only for those commands; every other command runs without it.
 //!
 //! Its own process, never the file service's: the file system parsers read whatever a foreign

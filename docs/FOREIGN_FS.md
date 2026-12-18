@@ -6,8 +6,8 @@ of another operating system on the same disk, or a USB stick. Status
 ext2/3/4 and NTFS; the disk driver serves the disk's other partitions
 read-only on a second endpoint, and the shell's `foreign` command lists them,
 reads directories and files and copies files into TFS (through `fsread`,
-below). FAT12/16/32 can be written (`foreign put/mkdir/rm`, "Writing FAT"
-below); exFAT writing is next. Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "Partition
+below). FAT12/16/32 and exFAT can be written (`foreign put/mkdir/rm`, "Writing FAT"
+and "Writing exFAT" below). Where it sits: [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md), "Partition
 layer and foreign file systems".
 
 ## Rules
@@ -227,7 +227,7 @@ shell `foreign put|mkdir|rm ...`  --spawn-->  fsread (block-ro, tfs, block-fat)
   writing under Windows' cached view corrupts it; run chkdsk or shut Windows
   down fully first). Names FAT allows but Windows cannot use: reserved device
   names (`CON`, `NUL`, `COM1`, ...) with any extension, a trailing dot or
-  space. Writing exFAT, NTFS, ext4 (`Unsupported`).
+  space. Writing NTFS, ext4 (`Unsupported`).
 * **Block cache.** `fsread` is a one-shot process, so writes are cached only
   for one command: whole 4 KiB blocks (file data) go straight to the disk;
   partial blocks (directory and FAT entries) are changed in the cache and
@@ -248,10 +248,53 @@ shell `foreign put|mkdir|rm ...`  --spawn-->  fsread (block-ro, tfs, block-fat)
   lead the crate's allocator astray; the dirty mark then makes the next
   Windows or Linux mount check it.
 
+## Writing exFAT
+
+`src/exfat/write.rs`, Toren's own code next to the exFAT reader (the exFAT
+write path in `hadris-fat` is a preview). The same commands, endpoint, block
+cache and rules as FAT writing above, with these exFAT specifics:
+
+* **The dirty mark** is `VolumeDirty` in the main boot sector's
+  VolumeFlags (outside the boot region checksum, so the checksum stays
+  valid), set and on the disk before the first change, cleared after a clean
+  finish. A volume with `VolumeDirty` or `MediaFailure` set is refused.
+  `close` also updates PercentInUse.
+* **Names** are compared through the volume's own up-case table (read and
+  checksum-checked from the root directory), as Windows does, so `Ärlig.txt`
+  and `äRLIG.TXT` are the same name; new entry sets carry the NameHash
+  computed through that table. Refused: empty or over 255 UTF-16 units,
+  control characters, `" * / : < > ? \ |`, and the Windows rules above.
+* **Allocation** from the allocation bitmap, first fit from where the last
+  allocation ended. New files and directories use FAT chains (`NoFatChain`
+  clear). A directory another system made contiguous (`NoFatChain`) grows
+  into the next cluster if it is free; otherwise its implicit chain is
+  written into the FAT and the flag cleared. Directories grow one zeroed
+  cluster at a time, up to the specification's 256 MiB.
+* **Order.** `put` writes data, bitmap and FAT first and the entry set
+  last; `rm` marks the entry set unused first, then frees the clusters. A
+  crash in between loses clusters at most; the dirty mark makes Windows or
+  Linux check the volume.
+* **Timestamps** carry a valid UTC offset of +0 (Toren's clock is UTC), so
+  other systems show them in their own time zone.
+* **Refused:** volumes with two FATs (TexFAT), files with an unknown
+  critical secondary entry (`rm`).
+* **Tests.** `tests/write.rs` runs the FAT tests on the exFAT image too
+  (write, read back, dirty mark, failed source, a disk that stops taking
+  writes), plus directories that grow past one cluster (a new one, the root
+  and a contiguous one from the image, with 200-character names), case
+  folding beyond ASCII, freed entries used again, removing everything, and a
+  full volume; each result passes exfatprogs' `fsck.exfat -n`. In CI both
+  `fsck.fat` and `fsck.exfat` are required. QEMU case `foreign-fs` writes
+  partition 4 (exFAT) with `mkdir`, `put`, `rm` and a case-folded duplicate,
+  then runs `fsck.exfat -n` on the partition.
+* **Limits:** the same as FAT (no rename or overwrite, not fuzzed yet). No
+  independent exFAT reader runs in CI without root (exfat-fuse needs FUSE),
+  so file contents are checked by Toren's own read-back CRC, structures by
+  `fsck.exfat`.
+
 ## Next steps
 
-1. exFAT writing, own code like the exFAT reader (hadris' exFAT is a
-   preview); fuzzing the FAT write path; rename; a
+1. Fuzzing the FAT and exFAT write paths; rename; a
    USB mass-storage driver, without which USB sticks cannot be read at all;
    NVMe (0.6); a long-running reader for the desktop once several programs
    need foreign files at once.

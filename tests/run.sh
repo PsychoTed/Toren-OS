@@ -741,7 +741,7 @@ sys.exit(0 if ok else 1)
                 ! grep -aqE '^  3 +16\.0 MiB  Microsoft basic data +NTFS "TORENTEST"' "$OUT/$name.log" ||
                 ! grep -aqE '^  4 +8\.0 MiB  Microsoft basic data +exFAT "TORENTEST"' "$OUT/$name.log" ||
                 ! grep -aqE '^  5 +54\.9 MiB  Toren TFS +Toren \(not read here\)[[:space:]]*$' "$OUT/$name.log" ||
-                ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw" 1,5; then
+                ! python3 -I tests/gpt_disk.py outside "$OUT/$name-disk.raw" 1,4,5; then
                 fails=1
             fi
             # FAT writing on partition 1 (FAT32): dosfstools finds it clean and consistent, and
@@ -755,6 +755,16 @@ sys.exit(0 if ok else 1)
                 MTOOLS_SKIP_CHECK=1 mdir -i "$part1" ::/Toren 2>/dev/null | grep -aqi gone ||
                 ! MTOOLS_SKIP_CHECK=1 mdir -i "$part1" ::/FromShell > /dev/null 2>&1; then
                 cat "$OUT/$name-fsck.log"
+                fails=1
+            fi
+            # exFAT writing on partition 4: exfatprogs finds it clean (Toren's own read-back
+            # checked the CRC-32 already; no independent exFAT file reader runs unprivileged).
+            local part4="$OUT/$name-part4.raw"
+            if ! python3 -I tests/gpt_disk.py extract "$OUT/$name-disk.raw" 4 "$part4" ||
+                ! fsck.exfat -n -v "$part4" > "$OUT/$name-fsck-exfat.log" 2>&1 ||
+                ! grep -aqF ': clean.' "$OUT/$name-fsck-exfat.log" ||
+                grep -aqiE 'corrupt|error|dirty' "$OUT/$name-fsck-exfat.log"; then
+                cat "$OUT/$name-fsck-exfat.log"
                 fails=1
             fi
             grep -aqF "wrote /big.bin (300.0 KiB, CRC-32 91f8b90d, read back) to /Toren/big.bin" "$OUT/$name.log" || fails=1

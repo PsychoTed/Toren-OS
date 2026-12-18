@@ -27,8 +27,8 @@ Toren's own parser and writer (user/gpt.rs), so the two cross-check each other.
   gpt_disk.py foreign IMG IMAGES
       128 MiB for the foreign file system case: 1 FAT32, 2 ext4, 3 NTFS, 4 exFAT (the
       user/foreign-fs test images from IMAGES, unpacked), 5 Toren TFS over the rest (zero).
-      Writes IMG.outside like `build`, for partition 5, and IMG.outside-1-5 for partitions 1
-      and 5 (the FAT32 partition is written by the FAT write checks).
+      Writes IMG.outside like `build`, for partition 5, and IMG.outside-1-4-5 for partitions 1,
+      4 and 5 (the FAT32 and exFAT partitions are written by the write checks).
   gpt_disk.py foreign-mbr IMG IMAGES
       64 MiB with an MBR and no GPT: primary 1 FAT16 at LBA 63 (not 4 KiB aligned), extended 2
       from 17 MiB with logical 5 ext2 and logical 6 exFAT (at an odd sector again), each in its
@@ -132,9 +132,9 @@ def foreign(img, images):
             f.write(data)
     with open(img + ".outside", "w") as f:
         f.write(outside_sha(img, 5))
-    # FAT writing changes partition 1 too.
-    with open(outside_file(img, [1, 5]), "w") as f:
-        f.write(outside_sha(img, [1, 5]))
+    # FAT and exFAT writing change partitions 1 and 4 too.
+    with open(outside_file(img, [1, 4, 5]), "w") as f:
+        f.write(outside_sha(img, [1, 4, 5]))
 
 
 def mbr_entry(sector, i, kind, first, count):

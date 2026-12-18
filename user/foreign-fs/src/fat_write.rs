@@ -35,6 +35,10 @@ pub(crate) fn set_clock(unix_seconds: i64) {
     NOW.store(unix_seconds, Ordering::Relaxed);
 }
 
+pub(crate) fn now() -> i64 {
+    NOW.load(Ordering::Relaxed)
+}
+
 #[derive(Debug)]
 struct Clock;
 

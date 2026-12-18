@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Writing FAT12/16/32: what is written reads back through a fresh read-only volume, the
-//! dirty mark is set while writing and cleared by `close`, and (when `fsck.fat` is
-//! installed) the result passes dosfstools' own check.
+//! Writing FAT12/16/32 and exFAT: what is written reads back through a fresh read-only
+//! volume, the dirty mark is set while writing and cleared by `close`, and (when `fsck.fat`
+//! and `fsck.exfat` are installed) the result passes dosfstools' and exfatprogs' own checks.
 
 use std::cell::{Cell, RefCell};
 use std::io::Read as _;
@@ -97,13 +97,18 @@ fn read_all(volume: &mut Volume<ImageDisk>, path: &str) -> Vec<u8> {
     data
 }
 
-/// `fsck.fat -n` on the image, if dosfstools is installed: no complaints allowed.
+/// `fsck.fat -n` (dosfstools) or `fsck.exfat -n` (exfatprogs) on the image, if installed:
+/// no complaints allowed.
 fn fsck(name: &str, data: &[u8]) {
-    let Ok(probe) = std::process::Command::new("fsck.fat")
-        .arg("--help")
-        .output()
-    else {
-        eprintln!("fsck.fat not installed: {name} not checked by dosfstools");
+    let tool = if name.starts_with("exfat") {
+        "fsck.exfat"
+    } else {
+        "fsck.fat"
+    };
+    let Ok(probe) = std::process::Command::new(tool).arg("-V").output() else {
+        // CI installs both tools: there a missing one is a failure, not a skip.
+        assert!(std::env::var_os("CI").is_none(), "{tool} not installed");
+        eprintln!("{tool} not installed: {name} not checked");
         return;
     };
     let _ = probe;
@@ -112,16 +117,21 @@ fn fsck(name: &str, data: &[u8]) {
         std::process::id()
     ));
     std::fs::write(&path, data).unwrap();
-    let out = std::process::Command::new("fsck.fat")
-        .arg("-n")
-        .arg("-V")
-        .arg(&path)
-        .output()
-        .unwrap();
+    let mut cmd = std::process::Command::new(tool);
+    cmd.arg("-n");
+    if tool == "fsck.fat" {
+        cmd.arg("-V");
+    } else {
+        cmd.arg("-v");
+    }
+    let out = cmd.arg(&path).output().unwrap();
     let _ = std::fs::remove_file(&path);
     let text =
         String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "fsck.fat {name}:\n{text}");
+    assert!(out.status.success(), "{tool} {name}:\n{text}");
+    if tool == "fsck.exfat" {
+        assert!(text.contains(": clean."), "{tool} {name}:\n{text}");
+    }
     for bad in [
         "dirty",
         "Dirty",
@@ -129,15 +139,17 @@ fn fsck(name: &str, data: &[u8]) {
         "differ",
         "Free cluster summary wrong",
         "Reclaimed",
+        "corrupt",
+        "ERROR",
     ] {
-        assert!(!text.contains(bad), "fsck.fat {name} says {bad:?}:\n{text}");
+        assert!(!text.contains(bad), "{tool} {name} says {bad:?}:\n{text}");
     }
 }
 
 #[test]
 fn write_read_back_and_fsck() {
     foreign_fs::set_clock(1_797_575_400); // 2026-12-18 06:30
-    for name in ["fat12", "fat16", "fat32"] {
+    for name in ["fat12", "fat16", "fat32", "exfat"] {
         let d = disk(name);
         let image = d.data.clone();
         let mut volume = WritableVolume::open(d).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -168,7 +180,7 @@ fn write_read_back_and_fsck() {
             volume.create_file("/Toren/big.bin/x", &mut source(&odd, 10)),
             Err(Error::NotADirectory)
         );
-        for bad in ["/CON", "/nul.txt", "/a.", "/a ", "/a:b", "/a*b"] {
+        for bad in ["/CON", "/nul.txt", "/a.", "/a ", "/a:b", "/a*b", "/a\u{1}b"] {
             assert_eq!(
                 volume.create_file(bad, &mut source(&odd, 10)),
                 Err(Error::BadName),
@@ -208,31 +220,33 @@ fn write_read_back_and_fsck() {
 
 #[test]
 fn marked_dirty_until_close() {
-    let d = disk("fat32");
-    let data = d.data.clone();
-    let mut volume = WritableVolume::open(d).unwrap();
-    volume.create_dir("/x").unwrap();
-    // Another system sees the mark and so does Toren: a second writer is refused.
-    let copy = || ImageDisk {
-        data: Rc::new(RefCell::new(data.borrow().clone())),
-        writes_left: Rc::new(Cell::new(u64::MAX)),
-        writes: Rc::new(Cell::new(0)),
-    };
-    assert!(matches!(WritableVolume::open(copy()), Err(Error::Dirty)));
-    assert!(Volume::open(copy()).unwrap().info().dirty);
-    let (disk, dirty) = volume.close().unwrap();
-    assert!(!dirty);
-    assert!(!Volume::open(disk).unwrap().info().dirty);
-    // Ending without `close` (a crash) leaves the mark.
-    let d = copy_clean(&data);
-    let shared = d.data.clone();
-    let mut volume = WritableVolume::open(d).unwrap();
-    volume.create_dir("/y").unwrap();
-    drop(volume);
-    assert!(matches!(
-        WritableVolume::open(copy_clean(&shared)),
-        Err(Error::Dirty)
-    ));
+    for name in ["fat32", "exfat"] {
+        let d = disk(name);
+        let data = d.data.clone();
+        let mut volume = WritableVolume::open(d).unwrap();
+        volume.create_dir("/x").unwrap();
+        // Another system sees the mark and so does Toren: a second writer is refused.
+        let copy = || ImageDisk {
+            data: Rc::new(RefCell::new(data.borrow().clone())),
+            writes_left: Rc::new(Cell::new(u64::MAX)),
+            writes: Rc::new(Cell::new(0)),
+        };
+        assert!(matches!(WritableVolume::open(copy()), Err(Error::Dirty)));
+        assert!(Volume::open(copy()).unwrap().info().dirty);
+        let (disk, dirty) = volume.close().unwrap();
+        assert!(!dirty);
+        assert!(!Volume::open(disk).unwrap().info().dirty);
+        // Ending without `close` (a crash) leaves the mark.
+        let d = copy_clean(&data);
+        let shared = d.data.clone();
+        let mut volume = WritableVolume::open(d).unwrap();
+        volume.create_dir("/y").unwrap();
+        drop(volume);
+        assert!(matches!(
+            WritableVolume::open(copy_clean(&shared)),
+            Err(Error::Dirty)
+        ));
+    }
 }
 
 fn copy_clean(data: &Rc<RefCell<Vec<u8>>>) -> ImageDisk {
@@ -245,7 +259,7 @@ fn copy_clean(data: &Rc<RefCell<Vec<u8>>>) -> ImageDisk {
 
 #[test]
 fn a_failed_change_leaves_the_mark() {
-    for name in ["fat16", "fat32"] {
+    for name in ["fat16", "fat32", "exfat"] {
         // The source fails half-way: the file's clusters may be lost, so the volume must be
         // checked by Windows or Linux.
         let mut volume = WritableVolume::open(disk(name)).unwrap();
@@ -283,28 +297,30 @@ fn disk_fresh(name: &str) -> ImageDisk {
 
 #[test]
 fn disk_errors_leave_the_mark_or_refuse() {
-    // The disk stops taking writes at every point of a small session: never a panic, and
-    // whatever was reached, the volume is either untouched or still marked dirty.
-    let clean = disk("fat32").data;
-    for limit in 0..40 {
-        let d = disk("fat32");
-        d.writes_left.set(limit);
-        let left = d.writes_left.clone();
-        let result = WritableVolume::open(d).and_then(|mut v| {
-            v.create_dir("/a")?;
-            v.create_file("/a/f", &mut source(&pattern(20_000, 4), 5000))?;
-            v.close()
-        });
-        match result {
-            Ok((disk, dirty)) => {
-                assert!(!dirty);
-                assert!(Volume::open(disk).unwrap().metadata("/a/f").is_ok());
-                assert!(left.get() > 0 || limit > 0);
+    for name in ["fat32", "exfat"] {
+        // The disk stops taking writes at every point of a small session: never a panic, and
+        // whatever was reached, the volume is either untouched or still marked dirty.
+        let clean = disk(name).data;
+        for limit in 0..40 {
+            let d = disk(name);
+            d.writes_left.set(limit);
+            let left = d.writes_left.clone();
+            let result = WritableVolume::open(d).and_then(|mut v| {
+                v.create_dir("/a")?;
+                v.create_file("/a/f", &mut source(&pattern(20_000, 4), 5000))?;
+                v.close()
+            });
+            match result {
+                Ok((disk, dirty)) => {
+                    assert!(!dirty);
+                    assert!(Volume::open(disk).unwrap().metadata("/a/f").is_ok());
+                    assert!(left.get() > 0 || limit > 0);
+                }
+                Err(e) => assert!(matches!(e, Error::Io), "{name} limit {limit}: {e:?}"),
             }
-            Err(e) => assert!(matches!(e, Error::Io), "limit {limit}: {e:?}"),
         }
+        let _ = clean;
     }
-    let _ = clean;
 }
 
 #[test]
@@ -325,11 +341,86 @@ fn small_changes_share_block_writes() {
 }
 
 #[test]
+fn exfat_directories_grow_and_shrink() {
+    foreign_fs::set_clock(1_797_575_400);
+    let d = disk("exfat");
+    let image = d.data.clone();
+    let mut volume = WritableVolume::open(d).unwrap();
+    // 4 KiB clusters hold 128 entries; a set with a short name is 3. 100 files need three
+    // clusters in a new directory, in the root and in a directory the image already had
+    // (fuse-exfat makes those contiguous, NoFatChain: growing must keep it consistent).
+    let long = "L".repeat(200); // 14 name entries, a 16-entry set
+    volume.create_dir("/grow").unwrap();
+    for dir in ["/grow", "", "/Docs"] {
+        for i in 0..100 {
+            let path = format!("{dir}/file {i}.txt");
+            let data = pattern(i * 37, i);
+            volume.create_file(&path, &mut source(&data, 1000)).unwrap();
+        }
+        volume
+            .create_file(&format!("{dir}/{long}"), &mut source(b"long", 4))
+            .unwrap();
+    }
+    // Case-insensitive through the volume's up-case table, beyond ASCII too.
+    volume
+        .create_file("/Ärlig.txt", &mut source(b"x", 1))
+        .unwrap();
+    assert_eq!(
+        volume.create_file("/äRLIG.TXT", &mut source(b"y", 1)),
+        Err(Error::Exists)
+    );
+    for i in (0..100).step_by(3) {
+        volume.remove(&format!("/grow/file {i}.txt")).unwrap();
+    }
+    // Freed entries are used again.
+    volume
+        .create_file("/grow/again.txt", &mut source(b"again", 5))
+        .unwrap();
+    let (disk, dirty) = volume.close().unwrap();
+    assert!(!dirty);
+    let mut volume = Volume::open(disk).unwrap();
+    for dir in ["/grow", "", "/Docs"] {
+        for i in 0..100 {
+            let path = format!("{dir}/file {i}.txt");
+            if dir == "/grow" && i % 3 == 0 {
+                assert_eq!(volume.metadata(&path), Err(Error::NotFound), "{path}");
+            } else {
+                assert_eq!(read_all(&mut volume, &path), pattern(i * 37, i), "{path}");
+            }
+        }
+        assert_eq!(read_all(&mut volume, &format!("{dir}/{long}")), b"long");
+    }
+    assert_eq!(read_all(&mut volume, "/grow/again.txt"), b"again");
+    // Removing everything again gives the space back.
+    drop(volume);
+    let d = copy_clean(&image);
+    let shared = d.data.clone();
+    let mut volume = WritableVolume::open(d).unwrap();
+    for i in (0..100).filter(|i| i % 3 != 0) {
+        volume.remove(&format!("/grow/file {i}.txt")).unwrap();
+    }
+    volume.remove(&format!("/grow/{long}")).unwrap();
+    volume.remove("/grow/again.txt").unwrap();
+    volume.remove("/grow").unwrap();
+    assert!(!volume.close().unwrap().1);
+    fsck("exfat-grown", &image.borrow());
+    fsck("exfat-emptied", &shared.borrow());
+}
+
+#[test]
+fn exfat_is_full_and_says_so() {
+    let mut volume = WritableVolume::open(disk("exfat")).unwrap();
+    let big = pattern(16 << 20, 5);
+    assert_eq!(
+        volume.create_file("/too big.bin", &mut source(&big, 65536)),
+        Err(Error::Full)
+    );
+    // A half-done change: the volume stays marked for a check.
+    assert!(volume.close().unwrap().1);
+}
+
+#[test]
 fn other_file_systems_are_not_written() {
-    assert!(matches!(
-        WritableVolume::open(disk("exfat")),
-        Err(Error::Unsupported(_))
-    ));
     assert!(matches!(
         WritableVolume::open(disk("ext4")),
         Err(Error::Unsupported(_))
