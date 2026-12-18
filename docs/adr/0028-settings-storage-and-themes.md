@@ -106,7 +106,7 @@ A theme is a settings file in the `theme` namespace. It sets **colour roles**, n
 |---|---|---|
 | `background` | `#10141C` | Desktop background, terminal background |
 | `surface` | `#1C2430` | Panel, menus |
-| `surface_raised` | `#242E3C` | Window title bars, focused items |
+| `surface_raised` | `#304258` | Window title bars, focused items |
 | `text` | `#C8CCD4` | Normal text |
 | `text_bright` | `#FFFFFF` | Headings, cursor |
 | `text_dim` | `#6B7280` | Hints only (see consequences) |
@@ -121,9 +121,16 @@ Plus a default `wallpaper` (see section 6), `font`,
 **Bundled themes** are compiled into the settings service (read-only, updated with the OS):
 
 - **Toren Night**, the default. Values are exactly ADR-0016; that ADR still governs them.
-- **Toren Day**, light: background `#F4F5F7`, text `#1F2937`, dim `#4B5563`, accent `#0E7490`,
-  ok `#15803D`, warning `#A16207`, error `#B91C1C`. Every text role meets WCAG AA (4.5:1) on its background.
-- **High Contrast**, for accessibility: black/white with saturated accents, every role at least 7:1.
+- **Toren Day**, light: background `#F4F5F7`, surface `#FFFFFF`, surface_raised `#DBEAFE`,
+  text `#1F2937`, bright `#111827`, dim `#4B5563`, accent `#155E75`, ok `#166534`, warning `#854D0E`,
+  error `#B91C1C`. Every text role meets WCAG AA (4.5:1) on the background and on both surfaces.
+- **High Contrast**, for accessibility: background and surface `#000000`, surface_raised `#00205C`,
+  text and bright `#FFFFFF`, dim `#E0E0E0`, accent `#00E5FF`, ok `#00FF66`, warning `#FFE000`,
+  error `#FF9999`; every role at least 7:1 on the background and on both surfaces.
+
+The palettes live in `user/toren-settings/src/lib.rs`, whose unit test checks these contrast promises.
+`surface_raised` in Toren Night is the focused title bar and Apps button colour the desktop has used
+since 0.5.
 
 **User themes**: the user selects a bundled theme and overrides any role (`theme.override.accent =
 "#FF8800"`); a full custom theme can be saved under `/users/<user>/settings/themes/` and exported or

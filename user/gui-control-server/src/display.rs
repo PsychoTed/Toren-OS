@@ -297,6 +297,19 @@ impl Display {
 
     #[cfg(target_os = "none")]
     pub fn desktop_text(&self, x: u32, y: u32, width: u32, text: &str) -> Result<(), Error> {
+        self.text_in(x, y, width, text, crate::theme::palette().text)
+    }
+
+    /// Draw text in a given colour; trusted surfaces pass fixed colours.
+    #[cfg(target_os = "none")]
+    pub fn text_in(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        text: &str,
+        colour: [u8; 3],
+    ) -> Result<(), Error> {
         use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
         let right = x
             .checked_add(width)
@@ -322,11 +335,7 @@ impl Display {
                         && (cx..cx + cw).contains(&(left + dx as u32))
                         && (cy..cy + clip_height).contains(&(y + dy as u32))
                     {
-                        self.write_pixel(
-                            left + dx as u32,
-                            y + dy as u32,
-                            &self.encode_rgb([0xc8, 0xcc, 0xd4]),
-                        );
+                        self.write_pixel(left + dx as u32, y + dy as u32, &self.encode_rgb(colour));
                     }
                 }
             }

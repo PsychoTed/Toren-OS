@@ -16,6 +16,8 @@ mod display;
 mod desktop;
 #[cfg(target_os = "none")]
 mod desktop_settings;
+#[cfg(target_os = "none")]
+mod theme;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod wallpaper;
 #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
@@ -71,8 +73,8 @@ mod title;
 mod target {
     use super::compositor::{Client, Compositor, CopyResult, PixelTransport};
     use super::connections::{
-        ConnectionStatus, INPUT_READY, LAUNCH_READY, SessionError, endpoint_bit, finish_disconnect,
-        finish_reply, receive_error, serve_connections,
+        ConnectionStatus, INPUT_READY, LAUNCH_READY, SessionError, THEME_READY, endpoint_bit,
+        finish_disconnect, finish_reply, receive_error, serve_connections,
     };
     use super::display::Display;
     use super::dock::Entry;
@@ -86,6 +88,7 @@ mod target {
     use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
     use super::sak::KeyEvent;
+    use super::theme::palette;
     use core::cell::Cell;
     use libtoren::{
         Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, ReplyToken,
@@ -95,6 +98,9 @@ mod target {
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, Rejection, Title, WindowState,
     };
     use toren_settings::Component::Dock as DockId;
+    /// Colours of trusted surfaces (secure attention view and its power
+    /// controls). Themes never reach them.
+    const TRUSTED: toren_settings::Palette = toren_settings::NIGHT;
 
     libtoren::entry!(run);
 
@@ -227,7 +233,14 @@ mod target {
                 unsafe { &mut *storage }
             }),
         };
-        serve(connections, input, launcher, power, &mut pixels)
+        // Only the managed desktop follows the theme; the legacy test
+        // compositors keep Toren Night.
+        let settings = pixels
+            .managed
+            .is_some()
+            .then(|| start.capability("settings"))
+            .flatten();
+        serve(connections, input, launcher, power, settings, &mut pixels)
     }
 
     fn run_desktop(start: Startup<'_>) -> Result<(), SessionError> {
@@ -311,10 +324,13 @@ mod target {
         input: Option<Handle>,
         launcher: Option<Endpoint>,
         power: Option<Handle>,
+        settings: Option<Handle>,
         pixels: &mut NativePixels<'_>,
     ) -> Result<(), SessionError> {
         let owned_notification = Notification::create()?;
         let notification = Notification(owned_notification.handle());
+        // Before the first paint, so the desktop starts in the saved theme.
+        super::theme::start(settings, notification);
         let mut worker =
             launcher.and_then(|endpoint| match Worker::start(endpoint, notification) {
                 Ok(worker) => Some(worker),
@@ -728,6 +744,16 @@ mod target {
                         }
                     }
                 }
+                // A new theme repaints everything once. In the secure
+                // attention view the repaint on leaving it applies the theme.
+                if bits & THEME_READY != 0
+                    && !trusted.get()
+                    && let Some(display) = pixels.displays.first()
+                {
+                    let output = display.output();
+                    pixels.repaint_managed(Rect(0, 0, output.width, output.height))?;
+                    let _ = debug_write("gui-theme: applied\n");
+                }
                 if !trusted.get() {
                     let now = clock_get()?;
                     for (index, slot) in slots.iter_mut().enumerate() {
@@ -743,7 +769,7 @@ mod target {
                 Ok(if trusted.get() {
                     0
                 } else {
-                    bits & !(INPUT_READY | LAUNCH_READY)
+                    bits & !(INPUT_READY | LAUNCH_READY | THEME_READY)
                 })
             },
             |connection, (compositor, pixels)| {
@@ -925,8 +951,10 @@ mod target {
 
         fn buttons(&self, display: &Display) -> Result<(), Error> {
             for (Rect(x, y, w, h), label, _) in BUTTONS {
-                display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
-                display.desktop_text(x + 4, y + 4, w - 8, label)?;
+                // Trusted surface: fixed system colours, never the theme
+                // (ADR-0028 section 5).
+                display.fill_rect(x, y, w, h, TRUSTED.surface_raised)?;
+                display.text_in(x + 4, y + 4, w - 8, label, TRUSTED.text)?;
             }
             Ok(())
         }
@@ -948,7 +976,7 @@ mod target {
                                 8,
                                 output.width,
                                 output.height - 8,
-                                super::desktop::BACKGROUND,
+                                TRUSTED.background,
                             )?;
                             self.buttons(display)
                         },
@@ -1267,7 +1295,6 @@ mod target {
         }
 
         fn repaint_managed(&mut self, damage: Rect) -> Result<(), Error> {
-            use super::desktop::BACKGROUND;
             let (Some(display), Some(managed)) = (self.displays.first(), self.managed.as_mut())
             else {
                 return Ok(());
@@ -1282,9 +1309,9 @@ mod target {
                     if let Some(Point(x, y)) = managed.layout.origin(slot) {
                         if damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                             let title_bg = if managed.layout.focus() == Some(slot) {
-                                [0x30, 0x42, 0x58]
+                                palette().surface_raised
                             } else {
-                                [0x1c, 0x24, 0x30]
+                                palette().surface
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
                             display.desktop_text(x + 4, y + 4, width - 36, title)?;
@@ -1297,7 +1324,13 @@ mod target {
                         {
                             if self.visible[slot] == WindowView::Prompt {
                                 super::display::draw_close_prompt(self.snapshot);
-                                display.fill_rect(x, y + TITLE, width, height, BACKGROUND)?;
+                                display.fill_rect(
+                                    x,
+                                    y + TITLE,
+                                    width,
+                                    height,
+                                    palette().background,
+                                )?;
                                 display.present_at(x, y + TITLE, WIDTH, self.snapshot)?;
                             } else {
                                 let frame = if let Some(terminal) = self.terminal.as_ref() {
@@ -1322,12 +1355,12 @@ mod target {
                 }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
-                    display.fill_rect(x, y, w, h, super::desktop::ACTIVE)?;
-                    display.start_icon(x + (w - 24) / 2, y + 4, super::desktop::ACTIVE);
+                    display.fill_rect(x, y, w, h, palette().surface_raised)?;
+                    display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
                     if menu.visible {
                         let Rect(x, y, w, h) =
                             menu.menu_rect(managed.desktop.apps_rect(), managed.desktop.output());
-                        display.fill_rect(x, y, w, h, [0x30, 0x42, 0x58])?;
+                        display.fill_rect(x, y, w, h, palette().surface_raised)?;
                         for (row, label) in menu.labels().iter().enumerate() {
                             display.desktop_text(x + 4, y + 4 + row as u32 * 24, w - 8, label)?;
                         }

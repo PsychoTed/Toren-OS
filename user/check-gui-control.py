@@ -343,7 +343,7 @@ APPS_RECT = (8, 8, 40, 24)
 CLOCK_WIDTH = 4 + 12 * 7 + 8
 TRAY_WIDTH = 8 + 4 * 16 + 3 * 8 + 8
 DOCK_ENTRY = 71
-TRAY_IDLE = bytes.fromhex("5a6474")
+TRAY_IDLE = bytes.fromhex("6b7280")  # theme role text_dim (Toren Night)
 
 
 def clock_rect(width):
@@ -669,7 +669,9 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     print("Terminal resize: all eight grips, minimum size and scrollback reflow passed")
 
 
-def check_power_controls(monitor, scenario):
+def check_power_controls(monitor, scenario, theme="night"):
+    colours = THEMES[theme]
+
     def keys(*codes):
         return {"keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 30}
 
@@ -689,14 +691,14 @@ def check_power_controls(monitor, scenario):
 
     if scenario == "apps-restart":
         qmp(monitor, "send-key", keys("meta_l"))
-        wait_for_sample(lambda width, pixels: pixels[menu_sample(width, pixels):][:3] == bytes.fromhex("304258"))
+        wait_for_sample(lambda width, pixels: pixels[menu_sample(width, pixels):][:3] == colours["raised"])
         width, pixels = read_framebuffer(monitor)
         offset = menu_sample(width, pixels)
         first_row = pixels[offset:offset + 3 * width * 16]
         qmp(monitor, "send-key", keys("r"))
         wait_for_sample(lambda _, pixels: pixels[offset:offset + len(first_row)] != first_row)
         qmp(monitor, "send-key", keys("esc"))
-        wait_for_sample(lambda _, pixels: pixels[offset:offset + 3] == bytes.fromhex("10141c"))
+        wait_for_sample(lambda _, pixels: pixels[offset:offset + 3] == colours["background"])
         qmp(monitor, "send-key", keys("meta_l"))
         wait_for_sample(lambda _, pixels: pixels[offset:offset + len(first_row)] == first_row)
         qmp(monitor, "send-key", keys("r"))
@@ -875,7 +877,17 @@ def restart_from_floating_menu(monitor):
     print("Floating Apps button: menu opened above it and restarted the guest")
 
 
+# Bundled theme colours (user/toren-settings/src/lib.rs), as framebuffer RGB.
+THEMES = {
+    "night": {"background": bytes.fromhex("10141c"), "raised": bytes.fromhex("304258")},
+    "day": {"background": bytes.fromhex("f4f5f7"), "raised": bytes.fromhex("dbeafe")},
+}
+
+
 def check_settings(monitor, scenario):
+    """The selected theme reaches the compositor and the terminal, applies
+    live, persists across a reboot and falls back to Toren Night when the
+    user settings file is corrupt (ADR-0028 section 7, item 6)."""
     def type_keys(keys):
         for key in keys:
             qmp(monitor, "send-key", {
@@ -883,68 +895,63 @@ def check_settings(monitor, scenario):
             })
             time.sleep(0.08)
 
-    def sample(column, row, count):
+    def terminal_cell():
         width, pixels = read_framebuffer(monitor)
         height = len(pixels) // (3 * width)
         rows = max(80, min(400, height - 96)) // 16
-        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - row) * 16
-        x = 16 + column * 8
-        return b"".join(pixels[(line * width + x) * 3:(line * width + x + count * 8) * 3]
-                        for line in range(y, y + 16))
+        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - 1) * 16
+        x = 16 + 4 * 8
+        return {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
+                for line in range(y, y + 16) for dx in range(0, 64, 4)}
 
-    expected = "night" if scenario == "corrupt" else "day"
+    def apps_button():
+        width, pixels = read_framebuffer(monitor)
+        location = (9 * width + 9) * 3
+        return pixels[location:location + 3]
 
-    def await_sample(predicate):
-        deadline = time.monotonic() + 5
+    def await_theme(name, terminal):
+        colours = THEMES[name]
+        deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            value = predicate()
-            if value:
-                return value
-            time.sleep(0.08)
-        raise ValueError(f"terminal did not render the expected settings value ({expected})")
+            if apps_button() == colours["raised"] and (
+                    not terminal or terminal_cell() == {colours["background"]}):
+                return
+            time.sleep(0.1)
+        where = "desktop and terminal" if terminal else "desktop"
+        raise ValueError(f"{where} did not show theme {name} ({scenario}): Apps button "
+                         f"{apps_button().hex()}, terminal {sorted(c.hex() for c in terminal_cell())}")
 
+    def cursor_shown(background):
+        # The terminal's own first frame: its input cell mixes background
+        # and cursor, unlike the desktop or the window placeholder.
+        width, pixels = read_framebuffer(monitor)
+        height = len(pixels) // (3 * width)
+        rows = max(80, min(400, height - 96)) // 16
+        y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - 1) * 16
+        x = 16 + 2 * 8
+        cell = {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
+                for line in range(y, y + 16) for dx in range(8)}
+        return background in cell and len(cell) > 1
+
+    initial = "day" if scenario == "persisted" else "night"
+    await_theme(initial, terminal=False)
     inject_key(monitor, "meta_l")
     time.sleep(0.25)
     inject_key(monitor, "ret")
-    # Wait for the first frame of the keyboard-launched terminal.
-    blank = bytes.fromhex("10141c") * (8 * 16 * 2)
-    await_sample(lambda: sample(0, 1, 2) != blank)
-    blank = bytes.fromhex("10141c") * (8 * 16)
-    # As in check_terminal (GUI-079): the echo is complete only once the
-    # cursor has moved past every typed glyph. Before that the last sampled
-    # cell can hold the cursor instead of the last letter (GUI-081).
-    # The window shows a black placeholder until the terminal's first frame,
-    # so the cursor cell is the one that mixes background and cursor pixels.
-    background = bytes.fromhex("10141c")
-
-    def cursor():
-        cell = sample(2, 1, 1)
-        pixels = {cell[i:i + 3] for i in range(0, len(cell), 3)}
-        return background in pixels and len(pixels) > 1 and cell
-
-    cursor_cell = await_sample(cursor)
-    type_keys(expected)
-
-    def reference_pixels():
-        count = len(expected)
-        line = sample(2, 1, count + 1)
-        stride = 24 * (count + 1)
-        rows = range(0, len(line), stride)
-        if b"".join(line[row + count * 24:row + stride] for row in rows) != cursor_cell:
-            return None
-        return b"".join(line[row:row + count * 24] for row in rows)
-
-    reference = await_sample(reference_pixels)
-    type_keys(["backspace"] * len(expected))
+    deadline = time.monotonic() + 8
+    while not cursor_shown(THEMES[initial]["background"]):
+        if time.monotonic() > deadline:
+            raise ValueError(f"terminal did not draw its first frame in theme {initial}")
+        time.sleep(0.1)
+    await_theme(initial, terminal=True)
+    if scenario in ("save", "corrupt"):
+        # Live apply: one command, no restart of either process.
+        type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
+        await_theme("day", terminal=True)
+    print(f"Settings {scenario}: theme {initial} at start"
+          + (", day applied live" if scenario != "persisted" else ""))
     if scenario == "save":
-        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"selected", "spc", *"day", "ret"])
-    type_keys([*"settings", "spc", *"get", "spc", *"theme", "dot", *"selected", "ret"])
-    await_sample(lambda: sample(0, 2, len(expected)) == reference)
-    print(f"Settings {scenario}: theme.selected = {expected}")
-    if scenario == "corrupt":
-        type_keys([*"settings", "spc", *"set", "spc", *"theme", "dot", *"selected", "spc", *"day", "ret"])
-    if scenario == "save":
-        check_power_controls(monitor, "apps-restart")
+        check_power_controls(monitor, "apps-restart", "day")
 
 
 

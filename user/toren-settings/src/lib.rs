@@ -146,6 +146,104 @@ pub enum Theme {
     HighContrast,
 }
 
+/// The colour roles of a theme (ADR-0028 section 5), as RGB.
+///
+/// The compositor and the terminal take every themable colour from here.
+/// Trusted surfaces (secure attention view, trust border, unlock prompt)
+/// never use a palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub background: [u8; 3],
+    pub surface: [u8; 3],
+    pub surface_raised: [u8; 3],
+    pub text: [u8; 3],
+    pub text_bright: [u8; 3],
+    pub text_dim: [u8; 3],
+    pub accent: [u8; 3],
+    pub ok: [u8; 3],
+    pub warning: [u8; 3],
+    pub error: [u8; 3],
+}
+
+const fn rgb(value: u32) -> [u8; 3] {
+    [(value >> 16) as u8, (value >> 8) as u8, value as u8]
+}
+
+impl Theme {
+    pub const ALL: [Self; 3] = [Self::Night, Self::Day, Self::HighContrast];
+
+    /// The name used in settings files and shell commands.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Night => "night",
+            Self::Day => "day",
+            Self::HighContrast => "high-contrast",
+        }
+    }
+
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Day,
+            2 => Self::HighContrast,
+            _ => Self::Night,
+        }
+    }
+
+    /// The bundled, read-only palette of this theme.
+    pub const fn palette(self) -> &'static Palette {
+        match self {
+            Self::Night => &NIGHT,
+            Self::Day => &DAY,
+            Self::HighContrast => &HIGH_CONTRAST,
+        }
+    }
+}
+
+/// Toren Night, the default. Text roles are ADR-0016's console colours;
+/// `surface_raised` is the focused title bar and active dock entry that
+/// the desktop has used since 0.5.
+pub const NIGHT: Palette = Palette {
+    background: rgb(0x10141C),
+    surface: rgb(0x1C2430),
+    surface_raised: rgb(0x304258),
+    text: rgb(0xC8CCD4),
+    text_bright: rgb(0xFFFFFF),
+    text_dim: rgb(0x6B7280),
+    accent: rgb(0x56C8E8),
+    ok: rgb(0x5FD38D),
+    warning: rgb(0xF2C14E),
+    error: rgb(0xFF6B6B),
+};
+
+/// Toren Day: every text role meets WCAG AA (4.5:1) on `background`,
+/// `surface` and `surface_raised`.
+pub const DAY: Palette = Palette {
+    background: rgb(0xF4F5F7),
+    surface: rgb(0xFFFFFF),
+    surface_raised: rgb(0xDBEAFE),
+    text: rgb(0x1F2937),
+    text_bright: rgb(0x111827),
+    text_dim: rgb(0x4B5563),
+    accent: rgb(0x155E75),
+    ok: rgb(0x166534),
+    warning: rgb(0x854D0E),
+    error: rgb(0xB91C1C),
+};
+
+/// High Contrast: every text role at least 7:1 on every surface.
+pub const HIGH_CONTRAST: Palette = Palette {
+    background: rgb(0x000000),
+    surface: rgb(0x000000),
+    surface_raised: rgb(0x00205C),
+    text: rgb(0xFFFFFF),
+    text_bright: rgb(0xFFFFFF),
+    text_dim: rgb(0xE0E0E0),
+    accent: rgb(0x00E5FF),
+    ok: rgb(0x00FF66),
+    warning: rgb(0xFFE000),
+    error: rgb(0xFF9999),
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Language(Language),
@@ -535,6 +633,68 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn luminance(rgb: [u8; 3]) -> f64 {
+        let channel = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+    }
+
+    fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn bundled_themes_meet_their_contrast_promise() {
+        // Toren Night is ADR-0016, which promises contrast on the console
+        // background only, and keeps text_dim (3.8:1) for hints.
+        for (theme, minimum) in [
+            (Theme::Night, 4.5),
+            (Theme::Day, 4.5),
+            (Theme::HighContrast, 7.0),
+        ] {
+            let p = theme.palette();
+            for (role, colour) in [
+                ("text", p.text),
+                ("text_bright", p.text_bright),
+                ("text_dim", p.text_dim),
+                ("accent", p.accent),
+                ("ok", p.ok),
+                ("warning", p.warning),
+                ("error", p.error),
+            ] {
+                for (ground, back) in [
+                    ("background", p.background),
+                    ("surface", p.surface),
+                    ("surface_raised", p.surface_raised),
+                ] {
+                    let ratio = contrast(colour, back);
+                    let exempt =
+                        theme == Theme::Night && (role == "text_dim" || ground != "background");
+                    assert!(
+                        exempt || ratio >= minimum,
+                        "{} {role} on {ground}: {ratio:.2}",
+                        theme.name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn theme_names_parse_back() {
+        for theme in Theme::ALL {
+            assert_eq!(Key::Theme.parse(theme.name()), Some(Value::Theme(theme)));
+            assert_eq!(Theme::from_raw(theme as u8), theme);
+        }
+    }
 
     #[test]
     fn component_positions_have_distinct_docked_and_floating_encodings() {

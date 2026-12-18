@@ -52,16 +52,8 @@ mod native {
     use libtoren::Error;
     use toren_settings::{Component as Id, Look};
 
-    pub const BACKGROUND: [u8; 3] = [0x10, 0x14, 0x1c];
-    /// The background of every component ("pill").
-    pub const PANEL: [u8; 3] = [0x1c, 0x24, 0x30];
-    const TEXT: [u8; 3] = [0xc8, 0xcc, 0xd4];
-    /// Tray icons whose status service does not exist yet (ADR-0031 s3).
-    const TRAY_IDLE: [u8; 3] = [0x5a, 0x64, 0x74];
-    /// The focused, visible window's dock entry.
-    pub const ACTIVE: [u8; 3] = [0x30, 0x42, 0x58];
-    /// Running indicator under a dock entry.
-    const RUNNING: [u8; 3] = [0x8a, 0x9a, 0xb0];
+    // Every colour comes from the selected theme (ADR-0028 section 5).
+    use crate::theme::palette;
 
     /// Draw order, bottom to top; a press goes to the topmost.
     const ORDER: [Id; 5] = [Id::Tray, Id::Usage, Id::Clock, Id::Dock, Id::AppsButton];
@@ -144,7 +136,7 @@ mod native {
             if self.wallpaper.paint(display, self.height)? {
                 return Ok(());
             }
-            display.fill_band(0, self.height as usize, BACKGROUND)
+            display.fill_band(0, self.height as usize, palette().background)
         }
 
         pub fn load_settings(&mut self, handle: Option<libtoren::Handle>) {
@@ -341,18 +333,19 @@ mod native {
         /// Tray, usage and clock: drawn by the compositor in every mode.
         pub fn paint_widgets(&self, display: &Display) -> Result<(), Error> {
             let Rect(x, y, w, h) = self.rect(Id::Tray);
-            display.fill_rect(x, y, w, h, PANEL)?;
+            display.fill_rect(x, y, w, h, palette().surface)?;
             for (index, item) in tray::ITEMS.iter().enumerate() {
                 if let Some(Rect(ix, iy, ..)) = tray::rect(index, x, y) {
-                    display.shape_icon(ix, iy, item.shape(), TRAY_IDLE, PANEL);
+                    // Tray icons whose status service does not exist yet (ADR-0031 s3).
+                    display.shape_icon(ix, iy, item.shape(), palette().text_dim, palette().surface);
                 }
             }
             let Rect(x, y, w, h) = self.rect(Id::Usage);
-            display.fill_rect(x, y, w, h, PANEL)?;
+            display.fill_rect(x, y, w, h, palette().surface)?;
             display.desktop_text(x + 8, y + 4, w - 8, USAGE_LABEL)?;
             if self.clock_look == Look::Panel {
                 let Rect(x, y, w, h) = self.clock_rect();
-                display.fill_rect(x, y, w, h, PANEL)?;
+                display.fill_rect(x, y, w, h, palette().surface)?;
             }
             Ok(())
         }
@@ -365,7 +358,7 @@ mod native {
             label: impl Fn(usize) -> &'a str,
         ) -> Result<(), Error> {
             let Rect(x, y, w, h) = self.rect(Id::Dock);
-            display.fill_rect(x, y, w, h, PANEL)?;
+            display.fill_rect(x, y, w, h, palette().surface)?;
             let (focus, minimized, open) = self.dock_state;
             for (index, entry) in self.entries.iter().enumerate() {
                 let left = x + index as u32 * ENTRY;
@@ -375,11 +368,17 @@ mod native {
                 };
                 let running = open & (1 << slot) != 0;
                 if running && minimized & (1 << slot) == 0 && focus == Some(slot) {
-                    display.fill_rect(left, y, ENTRY - 1, h, ACTIVE)?;
+                    display.fill_rect(left, y, ENTRY - 1, h, palette().surface_raised)?;
                 }
                 display.desktop_text(left + 4, y + 4, ENTRY - 8, name)?;
                 if running {
-                    display.fill_rect(left + (ENTRY - 1 - 16) / 2, y + h - 3, 16, 2, RUNNING)?;
+                    display.fill_rect(
+                        left + (ENTRY - 1 - 16) / 2,
+                        y + h - 3,
+                        16,
+                        2,
+                        palette().text,
+                    )?;
                 }
             }
             Ok(())
@@ -402,7 +401,7 @@ mod native {
                 y as usize + 4,
                 CLOCK_WIDTH as usize,
                 text,
-                [PANEL, TEXT],
+                [palette().surface, palette().text],
                 scratch,
             )
         }
@@ -428,7 +427,7 @@ mod native {
 }
 
 #[cfg(target_os = "none")]
-pub use native::{ACTIVE, BACKGROUND, Desktop};
+pub use native::Desktop;
 
 #[cfg(test)]
 mod tests {
