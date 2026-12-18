@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::{
-    components::{Output, TRUST_MARGIN},
+    components::Output,
     placement::{Point, TASK},
     rect::Rect,
     sak::KeyEvent,
@@ -62,19 +62,18 @@ impl Menu {
         }
     }
 
-    /// The Apps button's default dock on the panel.
-    pub fn button_rect(panel_y: u32) -> Rect {
-        Rect(TASK, panel_y, TASK - 1, ROW_HEIGHT)
-    }
+    /// The Apps (start) button's default dock: the left end of the top bar
+    /// (ADR-0031 section 1).
+    pub const BUTTON: Rect = Rect(0, 0, TASK - 1, ROW_HEIGHT);
 
-    /// The menu opens above the button, or below a floating button that has
-    /// no room above it, and stays inside the output.
+    /// The menu opens above the button, or below a button that has no room
+    /// above it (the docked one in the top bar), and stays inside the output.
     pub fn menu_rect(&self, button: Rect, output: Output) -> Rect {
         let rows = ROW_HEIGHT * self.labels().len() as u32;
         let x = button.0.min(output.width.saturating_sub(WIDTH));
         let bottom = button.1.saturating_sub(PANEL_GAP);
         let below = button.1.saturating_add(button.3 + PANEL_GAP);
-        if rows.saturating_add(TRUST_MARGIN) > bottom
+        if rows.saturating_add(output.floor()) > bottom
             && output.panel_y.saturating_sub(below) >= rows
         {
             return Rect(x, below, WIDTH, rows);
@@ -235,8 +234,26 @@ mod tests {
         Output {
             width: 640,
             height: panel_y + ROW_HEIGHT,
+            top: 0,
             panel_y,
         }
+    }
+
+    /// A button floating just above the bottom panel.
+    fn bottom_button(panel_y: u32) -> Rect {
+        Rect(TASK, panel_y, TASK - 1, ROW_HEIGHT)
+    }
+
+    #[test]
+    fn the_docked_button_opens_the_menu_below_the_top_bar() {
+        let menu = Menu::new(true);
+        let output = Output {
+            top: ROW_HEIGHT,
+            ..output(456)
+        };
+        let rect = menu.menu_rect(Menu::BUTTON, output);
+        assert_eq!(rect, Rect(0, ROW_HEIGHT + PANEL_GAP, WIDTH, 3 * ROW_HEIGHT));
+        assert!(rect.intersect(Menu::BUTTON).is_none());
     }
 
     #[test]
@@ -252,7 +269,7 @@ mod tests {
     #[test]
     fn a_button_press_taken_by_a_move_does_not_swallow_the_next_click() {
         let mut menu = Menu::default();
-        let button = Menu::button_rect(200);
+        let button = bottom_button(200);
         let on_button = Point(TASK + 2, 201);
         assert_eq!(
             menu.pointer(on_button, button, output(200), true),
@@ -282,16 +299,20 @@ mod tests {
             menu.menu_rect(button, output(456)),
             Rect(300, 200 - PANEL_GAP - rows, WIDTH, rows)
         );
-        // Near the top: open below instead of under the trusted margin.
+        // Near the top: open below instead of into the top bar.
         let button = Rect(300, 8, TASK - 1, ROW_HEIGHT);
         let below = menu.menu_rect(button, output(456));
         assert_eq!(below, Rect(300, 8 + ROW_HEIGHT + PANEL_GAP, WIDTH, rows));
         assert!(below.intersect(button).is_none());
-        // A menu above may not reach into the trusted margin either.
-        let button = Rect(300, 80, TASK - 1, ROW_HEIGHT);
+        // A menu above may not reach into the top bar either.
+        let barred = Output {
+            top: ROW_HEIGHT,
+            ..output(456)
+        };
+        let button = Rect(300, 96, TASK - 1, ROW_HEIGHT);
         assert_eq!(
-            menu.menu_rect(button, output(456)).1,
-            80 + ROW_HEIGHT + PANEL_GAP
+            menu.menu_rect(button, barred).1,
+            96 + ROW_HEIGHT + PANEL_GAP
         );
         // At the right edge the menu shifts left instead of leaving the output.
         let button = Rect(640 - 71, 200, 71, ROW_HEIGHT);
@@ -304,28 +325,28 @@ mod tests {
         for row in [0, 1] {
             let mut menu = Menu::new(true);
             menu.visible = true;
-            let Rect(x, y, _, _) = menu.menu_rect(Menu::button_rect(panel), output(panel));
+            let Rect(x, y, _, _) = menu.menu_rect(bottom_button(panel), output(panel));
             let point = Point(x + 2, y + row * ROW_HEIGHT + 2);
             for down in [true, false, true, false] {
                 assert_eq!(
-                    menu.pointer(point, Menu::button_rect(panel), output(panel), down),
+                    menu.pointer(point, bottom_button(panel), output(panel), down),
                     (true, None)
                 );
             }
         }
         let mut menu = Menu::new(true);
         menu.visible = true;
-        let Rect(x, y, _, _) = menu.menu_rect(Menu::button_rect(panel), output(panel));
+        let Rect(x, y, _, _) = menu.menu_rect(bottom_button(panel), output(panel));
         let restart = Point(x + 2, y + ROW_HEIGHT + 2);
         let confirm = Point(x + 2, y + 2 * ROW_HEIGHT + 2);
-        menu.pointer(restart, Menu::button_rect(panel), output(panel), true);
+        menu.pointer(restart, bottom_button(panel), output(panel), true);
         assert_eq!(
-            menu.pointer(restart, Menu::button_rect(panel), output(panel), false),
+            menu.pointer(restart, bottom_button(panel), output(panel), false),
             (true, None)
         );
-        menu.pointer(confirm, Menu::button_rect(panel), output(panel), true);
+        menu.pointer(confirm, bottom_button(panel), output(panel), true);
         assert_eq!(
-            menu.pointer(confirm, Menu::button_rect(panel), output(panel), false),
+            menu.pointer(confirm, bottom_button(panel), output(panel), false),
             (true, Some(MenuAction::Power(PowerAction::Restart)))
         );
     }
@@ -370,14 +391,13 @@ mod tests {
 
     #[test]
     fn menu_leaves_a_gap_before_the_apps_button() {
-        let Rect(_, top, _, height) =
-            Menu::default().menu_rect(Menu::button_rect(200), output(200));
+        let Rect(_, top, _, height) = Menu::default().menu_rect(bottom_button(200), output(200));
         assert_eq!(height, ROW_HEIGHT);
         assert_eq!(top + height, 196);
         assert!(
             Menu::default()
-                .menu_rect(Menu::button_rect(200), output(200))
-                .intersect(Menu::button_rect(200))
+                .menu_rect(bottom_button(200), output(200))
+                .intersect(bottom_button(200))
                 .is_none()
         );
     }
@@ -385,11 +405,11 @@ mod tests {
     #[test]
     fn menu_rect_is_clipped_to_the_space_above_a_short_panel() {
         assert_eq!(
-            Menu::default().menu_rect(Menu::button_rect(5), output(5)),
+            Menu::default().menu_rect(bottom_button(5), output(5)),
             Rect(TASK, 0, WIDTH, 1)
         );
         assert_eq!(
-            Menu::default().menu_rect(Menu::button_rect(2), output(2)),
+            Menu::default().menu_rect(bottom_button(2), output(2)),
             Rect(TASK, 0, WIDTH, 0)
         );
     }
@@ -431,29 +451,29 @@ mod tests {
         let button = Point(TASK + 2, 201);
         let app = Point(TASK + 2, 190);
         assert_eq!(
-            menu.pointer(button, Menu::button_rect(200), output(200), true),
+            menu.pointer(button, bottom_button(200), output(200), true),
             (true, None)
         );
         assert_eq!(
-            menu.pointer(button, Menu::button_rect(200), output(200), false),
-            (true, None)
-        );
-        assert!(menu.visible);
-        assert_eq!(
-            menu.pointer(app, Menu::button_rect(200), output(200), true),
-            (true, None)
-        );
-        assert_eq!(
-            menu.pointer(Point(0, 0), Menu::button_rect(200), output(200), false),
+            menu.pointer(button, bottom_button(200), output(200), false),
             (true, None)
         );
         assert!(menu.visible);
         assert_eq!(
-            menu.pointer(app, Menu::button_rect(200), output(200), true),
+            menu.pointer(app, bottom_button(200), output(200), true),
             (true, None)
         );
         assert_eq!(
-            menu.pointer(app, Menu::button_rect(200), output(200), false),
+            menu.pointer(Point(0, 0), bottom_button(200), output(200), false),
+            (true, None)
+        );
+        assert!(menu.visible);
+        assert_eq!(
+            menu.pointer(app, bottom_button(200), output(200), true),
+            (true, None)
+        );
+        assert_eq!(
+            menu.pointer(app, bottom_button(200), output(200), false),
             (
                 true,
                 Some(MenuAction::Launch {

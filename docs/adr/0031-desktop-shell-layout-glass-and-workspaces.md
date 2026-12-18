@@ -204,6 +204,14 @@ and the `gui-control-server` binary size.
 1. **Top-edge docking + top bar.** `placement.rs` work area for top/bottom docks; move clock and logo
    button into a top bar; migrate defaults. QEMU: `layout-default` golden image; existing `apps-save`,
    `layout-seed`, `layout-clamped` stay green.
+   *Done (2026-12-18):* fixed 24 px top bar (`placement::TOP_BAR`) above the work area, logo button
+   docked at its left (`Menu::BUTTON`, the menu opens below it), clock and `tray.rs` at its right.
+   Until step 4 the four tray icons are drawn in a dim "no status" colour, which is the true state
+   (no status services yet); step 4 replaces them with live icons and hides the ones without a
+   service. Floating components clamp below the bar and dock when dropped onto it. The existing
+   QEMU pixel cases were moved to the new layout instead of a separate golden image. The 0.5 bottom
+   panel still holds the window entries until the dock (step 3); the bar's height is not yet tied
+   to `theme.panel_height`.
 2. **Tree menu.** Pure `menu_tree.rs` (groups, IDs, keyboard navigation) + drawing; place entries open
    Files (or a "not installed" line until Files exists). QEMU: Super, arrows, Enter launches Terminal.
 3. **Dock.** Pins from `desktop.conf`, running indicators, click focus/minimize. QEMU: pin persisted
