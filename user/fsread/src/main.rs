@@ -383,8 +383,8 @@ mod target {
             // last, shorter one), so this holds for every sector size up to 4 KiB.
             if buf.len() > WINDOW_BYTES as usize
                 || end > foreign_fs::Disk::size(self)
-                || offset % self.sector != 0
-                || buf.len() as u64 % self.sector != 0
+                || !offset.is_multiple_of(self.sector)
+                || !(buf.len() as u64).is_multiple_of(self.sector)
             {
                 return Err(IoError);
             }
