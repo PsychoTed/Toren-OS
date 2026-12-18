@@ -158,6 +158,50 @@ first.
 **Open question (for a later discussion with John):** whether IDE support
 is worth adding at all, and if so as a separate opt-in driver or not.
 
+## NVMe driver plan
+
+The third block driver, on the same driver ABI and block service as
+virtio-blk and AHCI. Read-only on real hardware first (ROADMAP 0.6).
+
+* **Own implementation.** The `nvme` crate (0.2.2, MIT/Apache-2.0, about
+  1,200 lines) was read line by line and is a reference only: it waits for
+  `CSTS.RDY` and for every completion in unbounded spin loops, never checks
+  `CSTS.CFS`, allocates DMA infallibly through its `Allocator` trait and
+  only polls. Redox `nvmed` (MIT) and the NVM Express Base Specification
+  2.x are the other references. Expected size: like `ahci-driver`.
+* **Kernel (driver class `Nvme`, class `01:08:02`, BAR0).** Before the
+  grant the kernel turns MSI-X off, disables the controller (`CC.EN` = 0,
+  then waits up to `CAP.TO` for `CSTS.RDY` = 0), turns bus mastering off,
+  checks that no PCIe transactions are pending and disables it again.
+  Clearing `CC.EN` deletes every I/O queue, aborts outstanding commands and
+  stops DMA. A controller that is still enabling (`CC.EN` set, `RDY`
+  clear) first gets `CAP.TO` to become ready, as FreeBSD and Linux do,
+  because some controllers hang otherwise; after `CSTS.CFS` that wait is
+  skipped. Retirement disables the controller the same way. DMA limit
+  1 MiB, as for the other block drivers. `pci_nvme.rs` is pure and
+  model-tested (selftest in `pci::test_scan`).
+* **Driver (`user/nvme-driver`, next PR).** Admin queue, Identify
+  Controller and Namespace 1 (512 or 4096-byte LBA format, no metadata),
+  one I/O queue pair, one command in flight. PRP1/PRP2 plus one PRP list
+  page for the 64 KiB block service window. Completion is MSI-X entry 0
+  (QEMU's NVMe has only MSI-X), polling if there is none. Every wait has a
+  timeout; `CSTS.CFS` or a timeout fails the disk closed, as in the block
+  service.
+* **Read-only first.** The driver reports the disk read-only to the block
+  service and sends no Write, Flush or Dataset Management command to a real
+  NVMe. Writes run only in the QEMU self-test, on a disk whose first sector
+  carries the test marker.
+* **Write policy later, per partition.** Read-only is only the driver's
+  first step. Once writes are enabled (with Flush when `VWC` is set,
+  deallocate for discard, and shutdown notification `CC.SHN` before
+  power-off), the block service decides per partition, as for AHCI: the
+  Toren TFS partition may be written, foreign partitions are only read,
+  and writing FAT/exFAT goes through a separate write capability when that
+  exists ("Partition layer and foreign file systems" below).
+* **Which disk.** With several disks the boot order stays virtio-blk, then
+  AHCI, then NVMe. When NVMe can be written, the disk with a Toren
+  partition is preferred instead.
+
 ## Block service
 
 The interface between a storage driver and `tfs-server`, in place of
