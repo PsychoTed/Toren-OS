@@ -2,7 +2,7 @@
 
 Status: **mode A implemented** (2026-12-16, see "Implemented in 0.5" at the end); mode B and the
 rest are plan. It covers the first installer step: putting an EFI
-system partition and a Toren TFS partition on a real disk (AHCI now, NVMe in 0.6) and making the
+system partition and a Toren TFS partition on a real disk (AHCI or NVMe) and making the
 disk boot Toren on its own. The target machine is the Surface Pro 2 (UEFI only, internal SSD on
 SATA/AHCI, possibly still with Windows). Rules from [STORAGE_DRIVERS.md](STORAGE_DRIVERS.md) that
 this plan keeps:
@@ -270,8 +270,8 @@ ISO for everything, no separate installer stick.
 * **Every boot from an unencrypted pool** (a 0.5 test install) prints "WARNING this disk is NOT
   encrypted (test install)". An encrypted pool is locked at boot until `unlock` opens it
   (docs/TFS.md).
-* **Tests:** `install-virtio` (blank disk) and `install-ahci` (Windows-like disk filling a SATA
-  disk): install, `sgdisk -v`, ESP checked from the host, then two boots from the disk alone with
+* **Tests:** `install-virtio` (blank disk), `install-ahci` (Windows-like disk filling a SATA
+  disk) and `install-nvme` (the same disk on NVMe): install, `sgdisk -v`, ESP checked from the host, then two boots from the disk alone with
   OVMF and no ISO (only the ESP's boot line is changed to run the test); the second must read the
   file the first wrote. Since 0.6 the test answers the questions from the installer's output
   (it reads the 24 words off the screen and types four back; `install-ahci` first types a wrong

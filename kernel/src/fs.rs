@@ -135,31 +135,30 @@ fn publish_foreign(to: &Mutex<Option<ForeignDisk>>, endpoint: Option<(TryArc<End
 fn start_block_driver(
     driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
 ) -> Result<Arc<Process>, StartError> {
-    // The previous controller's driver may have just exited: its retirement
-    // (a worker resetting that controller) holds the kernel's PCI register
-    // window for each access, and preparing this controller then reports
-    // Busy. Retry for a short while, as libtoren's PCI calls do.
-    let deadline = crate::sched::deadline_after_ms(PCI_BUSY_RETRY_MS);
-    loop {
-        match start_block_driver_once(driver, address, endpoint) {
-            Err(StartError::Pci(crate::arch::pci::ClaimError::Busy)) if crate::time::ticks() < deadline => {
-                crate::sched::sleep_ms(1)
-            }
-            result => return result,
-        }
-    }
-}
-
-/// How long a block driver start retries while the PCI window is busy.
-const PCI_BUSY_RETRY_MS: u64 = 2_000;
-
-#[cfg(target_arch = "x86_64")]
-fn start_block_driver_once(
-    driver: &'static crate::limine::Module, address: (u16, u8, u8, u8), endpoint: &TryArc<Endpoint>,
-) -> Result<Arc<Process>, StartError> {
     let serve = Grant { name: DISK_CAP, object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
     crate::programs::start_pci_service(driver, address, driver_mode(), &[serve])
 }
+
+/// A driver that ended (no disk, a failure) gives its controller back in its
+/// last thread, and a worker may still reset it after that; both use the
+/// kernel's PCI register window, so the next controller's assignment waits
+/// until they are done (DOS-201). Not a timing guess: this waits for the
+/// retirement itself, bounded only in case the hardware hangs.
+#[cfg(target_arch = "x86_64")]
+fn wait_retired(process: &Process) {
+    let deadline = crate::sched::deadline_after_ms(RETIRE_WAIT_MS);
+    while process.threads() != 0 || crate::arch::pci::retirement_pending() {
+        if crate::time::ticks() >= deadline {
+            crate::println!("Disk: warning: the previous controller is still being reset");
+            return;
+        }
+        crate::sched::sleep_ms(1);
+    }
+}
+
+/// Upper bound for `wait_retired`: an NVMe shutdown may take 10 s, and a
+/// retirement worker waits for pending PCIe transactions.
+const RETIRE_WAIT_MS: u64 = 30_000;
 
 /// Start the partition server for the driver serving `disk`: SEND and GRANT on
 /// `disk` (to pass its clients' windows on), RECEIVE on a new `block` endpoint
@@ -380,10 +379,8 @@ fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     crate::arch::pci::sata_mode_hints();
     let Some(address) = crate::arch::pci::first_virtio_block() else {
-        // SATA first, then NVMe. NVMe is read-only for now and has no
-        // install mode, so the install boot never starts it.
-        return start_controllers(false)
-            .or_else(|| if install_boot() { None } else { start_controllers(true) });
+        // SATA first, then NVMe; both in the install boot too.
+        return start_controllers(false).or_else(|| start_controllers(true));
     };
     let Ok(driver) = module(DISK_DRIVER) else {
         crate::println!("Disk: {DISK_DRIVER} module missing, files stay in RAM");
@@ -461,6 +458,9 @@ fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
             status => crate::println!(
                 "Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} driver not ready: {status:?}"
             ),
+        }
+        if status.is_some() {
+            wait_retired(&process);
         }
     }
     None
