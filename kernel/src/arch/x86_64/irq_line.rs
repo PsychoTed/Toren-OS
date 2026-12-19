@@ -164,10 +164,15 @@ fn dispatch_at(vector: u8, tick: u64) {
 }
 
 /// Binding, delivery, ack, storm and unbind on a real I/O APIC pin, without a device: the
-/// highest pin of the last I/O APIC (on QEMU's q35 GSI 23, an unused PCI INTx line).
+/// highest pin of the last I/O APIC (on QEMU's q35 GSI 23, an unused PCI INTx line; GSI 119
+/// on an Intel PCH). Interrupts stay off on this core, which every binding targets: on real
+/// hardware an unused pin can read as asserted for the polarity the test picks (the Asus
+/// GL504's GSI 119, active-low), and its real interrupt masked the pin between the test's
+/// writes and readbacks. Anything it raises is delivered after `unbind`, to an empty slot.
 #[cfg(feature = "selftest")]
 pub(super) fn test_lines() -> bool {
     use super::apic::{RTE_ACTIVE_LOW, RTE_LEVEL, RTE_MASKED, read_gsi};
+    let _irqs_off = crate::sync::IrqGuard::new();
     let Some(gsi) = super::apic::last_gsi().filter(|&gsi| usable(gsi)) else {
         crate::test::line(format_args!("irq_line no usable I/O APIC pin"));
         return false;
