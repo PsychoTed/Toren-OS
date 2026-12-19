@@ -448,8 +448,7 @@ impl Info {
 /// `take_aml_snapshot` hands them to `acpi-server`.
 static AML_SNAPSHOT: Mutex<Option<(TryArc<MemObject>, usize)>> = Mutex::new(None);
 
-/// Largest AML snapshot: real machines need well under 1 MiB (the largest dump in the
-/// linuxhw/ACPI corpus is ~600 KiB of AML).
+/// Largest AML snapshot. Real machines need well under 1 MiB.
 pub const AML_SNAPSHOT_MAX: usize = 4 << 20;
 
 /// Copy every checksum-valid AML table into one memory object. Call after `init` and
@@ -482,21 +481,99 @@ pub fn snapshot_aml() {
     for &(t, len) in &tables[..count] {
         // SAFETY: as above; the tables are read once, into the object's zeroed frames.
         let table = unsafe { core::slice::from_raw_parts(t, len) };
-        let mut rest = table;
-        while !rest.is_empty() {
-            let page = (offset / PAGE_SIZE as usize) as u64;
-            let within = offset % PAGE_SIZE as usize;
-            let n = (PAGE_SIZE as usize - within).min(rest.len());
-            // SAFETY: `page` < `pages` because `offset + n` <= `total`; the frame is the
-            // object's own, with no mapping or capability yet.
-            unsafe {
-                core::ptr::copy_nonoverlapping(rest.as_ptr(), mm::phys_to_virt(object.frame(page)).add(within), n);
-            }
-            rest = &rest[n..];
-            offset += n;
-        }
+        copy_into(&object, offset, table);
+        offset += len;
     }
     *AML_SNAPSHOT.lock() = Some((object, total));
+}
+
+/// Copy `bytes` into `object` at byte `offset`. The caller sized the object to fit.
+fn copy_into(object: &MemObject, mut offset: usize, mut bytes: &[u8]) {
+    let page_size = PAGE_SIZE as usize;
+    while !bytes.is_empty() {
+        let page = (offset / page_size) as u64;
+        let within = offset % page_size;
+        let n = (page_size - within).min(bytes.len());
+        // SAFETY: the caller sized the object so `page` exists; the frame is the object's
+        // own, with no mapping or capability yet.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), mm::phys_to_virt(object.frame(page)).add(within), n);
+        }
+        bytes = &bytes[n..];
+        offset += n;
+    }
+}
+
+/// Copies of the ACPI NVS ranges (memory-map type 3) taken at boot: firmware variables
+/// (Intel's GNVS and similar) that `_STA` and `_CRS` read through SystemMemory operation
+/// regions. Layout: a header page (`b"TNVS"`, u32 count, then per range u64 physical base
+/// and u64 length), then the ranges' bytes back to back. Held until `take_nvs_snapshot`.
+static NVS_SNAPSHOT: Mutex<Option<(TryArc<MemObject>, usize)>> = Mutex::new(None);
+
+/// Largest NVS snapshot; ranges past it are left out (the server then guesses their reads).
+pub const NVS_SNAPSHOT_MAX: usize = 4 << 20;
+/// Ranges described in the header page (16 bytes each after an 8-byte header).
+const NVS_MAX_RANGES: usize = 255;
+/// Limine memory-map type for ACPI NVS.
+const MEMMAP_ACPI_NVS: u64 = 3;
+
+/// Copy every ACPI NVS range into one memory object, read-only for `acpi-server`. NVS is
+/// never reclaimed, so the timing only decides how fresh the copy is: values firmware
+/// changes later (SMM, the embedded controller) are not seen. Reads only RAM-backed
+/// firmware storage, never device registers.
+pub fn snapshot_nvs() {
+    let mut ranges: [(u64, u64); NVS_MAX_RANGES] = [(0, 0); NVS_MAX_RANGES];
+    let mut count = 0;
+    let mut total = 0usize;
+    for entry in crate::limine::memmap().iter().filter(|e| e.kind == MEMMAP_ACPI_NVS && e.length > 0) {
+        let Ok(length) = usize::try_from(entry.length) else { continue };
+        let Some(sum) = total.checked_add(length).filter(|&n| n <= NVS_SNAPSHOT_MAX) else { continue };
+        if count == NVS_MAX_RANGES {
+            break;
+        }
+        ranges[count] = (entry.base, entry.length);
+        count += 1;
+        total = sum;
+    }
+    if count == 0 {
+        return;
+    }
+    let page_size = PAGE_SIZE as usize;
+    let bytes = page_size + total;
+    let Ok(object) = MemObject::create(bytes.div_ceil(page_size) as u64, &Arc::new(AtomicU64::new(0)), 0, bytes.div_ceil(page_size) as u64) else {
+        return;
+    };
+    let mut header = [0u8; 8 + 16 * NVS_MAX_RANGES];
+    header[..4].copy_from_slice(b"TNVS");
+    header[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+    let mut offset = page_size;
+    let mut kept = 0usize;
+    for &(base, length) in &ranges[..count] {
+        let Ok(mapped) = mm::map_phys(base, length, MapFlags::READ) else { continue };
+        // SAFETY: map_phys mapped `length` bytes of firmware RAM read-only; nothing writes
+        // NVS from the kernel, and the slice is only read during this copy.
+        let source = unsafe { core::slice::from_raw_parts(mapped as *const u8, length as usize) };
+        copy_into(&object, offset, source);
+        offset += length as usize;
+        let at = 8 + 16 * kept;
+        header[at..at + 8].copy_from_slice(&base.to_le_bytes());
+        header[at + 8..at + 16].copy_from_slice(&length.to_le_bytes());
+        kept += 1;
+    }
+    header[4..8].copy_from_slice(&(kept as u32).to_le_bytes());
+    copy_into(&object, 0, &header[..8 + 16 * kept]);
+    *NVS_SNAPSHOT.lock() = Some((object, page_size + (offset - page_size)));
+}
+
+/// Hand the NVS snapshot over (once): the object and the bytes used in it.
+pub fn take_nvs_snapshot() -> Option<(TryArc<MemObject>, usize)> {
+    NVS_SNAPSHOT.lock().take()
+}
+
+/// Put the NVS snapshot back (the self-test).
+#[cfg(feature = "selftest")]
+pub fn restore_nvs_snapshot(object: TryArc<MemObject>, len: usize) {
+    *NVS_SNAPSHOT.lock() = Some((object, len));
 }
 
 /// Hand the snapshot over (once): the object and the length of the tables in it.
