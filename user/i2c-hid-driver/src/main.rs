@@ -64,8 +64,9 @@ mod target {
     const RESET_NS: u64 = 1_000_000_000;
     /// Give up after this many failed samples in a row (the device or bus is gone).
     const MAX_ERRORS: u32 = 100;
-    /// Reports shown on the console after start, for hardware bring-up.
-    const SHOWN_REPORTS: u32 = 3;
+    /// Reports shown on the console after start, for hardware bring-up: only one that
+    /// differs from the one before, since an idle ELAN1200 repeats an empty report.
+    const SHOWN_REPORTS: u32 = 8;
 
     struct Line<const N: usize> {
         bytes: [u8; N],
@@ -321,14 +322,17 @@ mod target {
         buffer: &mut [u8],
     ) -> Result<(), &'static str> {
         let (mut empty, mut errors, mut shown, mut buttons) = (0u32, 0u32, 0u32, 0u8);
+        let mut last = [0u8; 12];
         loop {
             match device.sample(c, buffer) {
                 Ok(Input::Report(report)) => {
                     empty = 0;
                     errors = 0;
-                    if shown < SHOWN_REPORTS {
+                    let n = report.len().min(last.len());
+                    if shown < SHOWN_REPORTS && (shown == 0 || report[..n] != last[..n]) {
                         shown += 1;
-                        let n = report.len().min(12);
+                        last[..n].copy_from_slice(&report[..n]);
+                        last[n..].fill(0);
                         say(format_args!("i2c-hid: report {:02x?}\n", &report[..n]));
                     }
                     if let Some((m, wheel)) = mouse.extract(report) {
