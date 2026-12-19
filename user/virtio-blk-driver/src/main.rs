@@ -586,9 +586,12 @@ mod target {
             return Ok(mode);
         }
         let result = start(&mut disk, &mut bars, notify, config).and_then(|()| match block {
-            Some(endpoint) => {
-                crate::serve::serve(&mut disk, endpoint, "virtio-blk", crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve))
-            }
+            Some(endpoint) => crate::serve::serve(
+                &mut disk,
+                endpoint,
+                "virtio-blk",
+                crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve),
+            ),
             None => selftest(&mut disk),
         });
         if result.is_err() {

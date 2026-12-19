@@ -569,9 +569,12 @@ mod target {
             return Ok(mode);
         }
         let result = match block {
-            Some(endpoint) => {
-                crate::serve::serve(&mut disk, endpoint, "ahci", crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve))
-            }
+            Some(endpoint) => crate::serve::serve(
+                &mut disk,
+                endpoint,
+                "ahci",
+                crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve),
+            ),
             None => selftest(&mut disk),
         };
         let stopped = disk.stop();
