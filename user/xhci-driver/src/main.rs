@@ -10,6 +10,9 @@ mod descriptor;
 #[cfg(any(test, target_os = "none"))]
 mod hid;
 #[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod hub;
+#[cfg(any(test, target_os = "none"))]
 mod keys;
 #[cfg(any(test, target_os = "none"))]
 mod layout;
@@ -48,6 +51,7 @@ mod target {
     use core::fmt::{self, Write};
     use core::sync::atomic::{Ordering, fence};
     use endpoint0::Endpoint0;
+    use endpoint0::hub;
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Handle, Notification, clock_get, debug_write, yield_now};
 
@@ -94,6 +98,9 @@ mod target {
     const PORT_REGISTERS: u64 = 0x400;
     const PORT_STRIDE: u64 = 0x10;
     const DISCOVERY_NS: u64 = 750_000_000;
+    /// Boot scan of the ports behind hubs: per tier about 100 ms power
+    /// good, 100 ms debounce, reset and enumeration. Enough for a few tiers.
+    const HUB_SCAN_NS: u64 = 4_000_000_000;
     const POWER_SETTLE_NS: u64 = 20_000_000;
     const RUN: u32 = 1;
     const INTERRUPT_ENABLE: u32 = 1 << 2;
@@ -426,6 +433,9 @@ mod target {
             doorbell,
             context_size: if hccparams1 & (1 << 2) != 0 { 64 } else { 32 },
             wrap_probe: args == "ep0-wrap-probe",
+            hci_version: (regs.read(0) >> 16) as u16,
+            location: crate::hub::Location::default(),
+            speed: 0,
         };
         dma_write_pair(ERST, dma + EVENT_RING);
         dma_write(ERST + 8, EVENT_ENTRIES as u32);
@@ -829,12 +839,8 @@ mod target {
                         ));
                         continue;
                     }
-                    match endpoint.enumerate(io, rings, self, port as u64, speed) {
-                        Ok(Some(active)) => {
-                            let index = active.slot() - 1;
-                            slots[index] = Some(active);
-                        }
-                        Ok(None) => {}
+                    match endpoint.enumerate(io, rings, self, port as u64, speed, slots) {
+                        Ok(_) => {}
                         // One port must not stop the scan of the others.
                         // Controller failures surface again on the next
                         // command or event.
@@ -846,6 +852,65 @@ mod target {
             }
             debug_write("xhci-driver: root port scan complete\n")
                 .map_err(|_| "root port log failed")?;
+            self.scan_hubs(io, rings, endpoint, slots_enabled, slots)
+        }
+
+        /// Enumerate what sits behind the hubs found at boot, including
+        /// hubs behind hubs, before input or storage starts (bounded).
+        #[inline(never)]
+        fn scan_hubs(
+            &mut self,
+            io: &EventRegisters<'_>,
+            rings: &mut Rings,
+            endpoint: &Endpoint0,
+            slots_enabled: u32,
+            slots: &mut [Option<endpoint0::ActiveSlot>; endpoint0::MAX_SLOTS],
+        ) -> Result<(), &'static str> {
+            if !slots.iter().flatten().any(endpoint0::ActiveSlot::is_hub) {
+                return Ok(());
+            }
+            let end = clock_get()
+                .map_err(|_| "clock")?
+                .saturating_add(HUB_SCAN_NS);
+            loop {
+                let now = clock_get().map_err(|_| "clock")?;
+                if hub::settled(slots) {
+                    break;
+                }
+                if now >= end {
+                    report(format_args!(
+                        "xhci-driver: hub scan incomplete after {} ms\n",
+                        HUB_SCAN_NS / 1_000_000
+                    ));
+                    break;
+                }
+                let mut wake = end;
+                hub::service(
+                    io,
+                    rings,
+                    self,
+                    slots,
+                    endpoint,
+                    slots_enabled,
+                    now,
+                    &mut wake,
+                );
+                if wake <= now {
+                    continue;
+                }
+                if let Some(event) = rings.next_event(io, wake)? {
+                    match event.kind {
+                        PORT_STATUS_CHANGE => self.handle_port_event(io, event),
+                        endpoint0::TRANSFER_EVENT => rings.defer_transfer(event)?,
+                        COMMAND_COMPLETION => rings.observe_abort(io, &event),
+                        kind => report(format_args!(
+                            "xhci-driver: ignoring event type {kind} during hub scan\n"
+                        )),
+                    }
+                }
+            }
+            hub::retire_orphans(slots);
+            debug_write("xhci-driver: hub scan complete\n").map_err(|_| "hub log failed")?;
             Ok(())
         }
 
@@ -985,13 +1050,13 @@ mod target {
             ));
             match persistent
                 .endpoint
-                .enumerate(io, rings, self, port as u64, speed)
+                .enumerate(io, rings, self, port as u64, speed, slots)
             {
-                Ok(Some(mut active)) => {
-                    let index = active.slot() - 1;
-                    active.arm(io);
+                Ok(Some(index)) => {
+                    if let Some(active) = slots[index].as_mut() {
+                        active.arm(io);
+                    }
                     keyboards[index] = Keyboard::default();
-                    slots[index] = Some(active);
                 }
                 Ok(None) => {}
                 // A device that cannot be set up must not take the others
@@ -1088,6 +1153,7 @@ mod target {
                 }
 
                 let mut wake = if now < end { end } else { u64::MAX };
+                hub::retire_orphans(slots);
                 for entry in slots.iter_mut() {
                     let Some(slot) = entry.as_mut() else { continue };
                     if now >= end || !matches!(self.states[slot.port() - 1], PortState::Ready) {
@@ -1136,6 +1202,20 @@ mod target {
                         now,
                         &mut wake,
                     );
+                    if let Some(index) = hub::service(
+                        io,
+                        rings,
+                        self,
+                        slots,
+                        persistent.endpoint,
+                        persistent.slots_enabled,
+                        now,
+                        &mut wake,
+                    ) && let Some(slot) = slots[index].as_mut()
+                    {
+                        slot.arm(io);
+                        keyboards[index] = Keyboard::default();
+                    }
                     for (index, keyboard) in keyboards.iter_mut().enumerate() {
                         let live = slots[index].as_ref().is_some_and(|slot| !slot.retiring());
                         if !live && pointer.holding(index) {

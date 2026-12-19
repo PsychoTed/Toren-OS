@@ -218,6 +218,56 @@ pub fn configuration(
     Some(configuration)
 }
 
+/// The status change endpoint of a hub (class 9, USB 2.0 11.12.1): the
+/// interrupt IN endpoint of its alternate-0 interface. `None` when the
+/// configuration has no hub interface.
+pub fn hub_endpoint(bytes: &[u8], major: u8, speed: u32) -> Option<InterruptIn> {
+    if configuration_length(bytes)? != bytes.len() {
+        return None;
+    }
+    let mut hub_interface = None;
+    let mut descriptors = &bytes[CONFIG_HEADER_SIZE..];
+    while !descriptors.is_empty() {
+        let length = usize::from(*descriptors.first()?);
+        if length < 2 {
+            return None;
+        }
+        let (descriptor, next) = descriptors.split_at_checked(length)?;
+        match descriptor[1] {
+            4 => {
+                let interface = descriptor.get(..9)?;
+                hub_interface = (interface[3] == 0 && interface[5] == 9).then_some(interface[2]);
+            }
+            5 => {
+                let endpoint = descriptor.get(..7)?;
+                let address = endpoint[2];
+                if let Some(interface) = hub_interface
+                    && address & 0xf0 == 0x80
+                    && address & 0x0f != 0
+                    && endpoint[3] & 3 == 3
+                    && let Some((interval, packet)) = interrupt_parameters(
+                        major,
+                        speed,
+                        endpoint[6],
+                        u16::from_le_bytes([endpoint[4], endpoint[5]]),
+                    )
+                    && packet != 0
+                {
+                    return Some(InterruptIn {
+                        interface,
+                        address,
+                        max_packet: packet,
+                        interval,
+                    });
+                }
+            }
+            _ => {}
+        }
+        descriptors = next;
+    }
+    None
+}
+
 pub fn short_packet_length(requested: usize, residual: u32) -> Option<usize> {
     (residual != 0).then_some(())?;
     requested.checked_sub(residual as usize)
@@ -381,6 +431,38 @@ mod tests {
         bytes[9 + 9 + 6] = 0x23;
         let cfg = configuration(&bytes, 2, 1, |_, _, _, _| {}).unwrap();
         assert_eq!(cfg.reports.iter().flatten().count(), 2);
+    }
+
+    #[test]
+    fn finds_the_hub_status_change_endpoint() {
+        // QEMU usb-hub (full speed): interface 0 class 9, EP 1 IN, 1 byte, 255 ms.
+        let hub = [
+            9, 2, 25, 0, 1, 1, 0, 0xe0, 0, //
+            9, 4, 0, 0, 1, 9, 0, 0, 0, //
+            7, 5, 0x81, 3, 2, 0, 0xff,
+        ];
+        assert_eq!(
+            hub_endpoint(&hub, 2, 1),
+            Some(InterruptIn {
+                interface: 0,
+                address: 0x81,
+                max_packet: 2,
+                interval: 10,
+            })
+        );
+        // High-speed hub, bInterval 12 (2^11 microframes).
+        let mut hs = hub;
+        hs[24] = 12;
+        assert_eq!(hub_endpoint(&hs, 2, 3).map(|e| e.interval), Some(11));
+        // Not a hub (HID class 3), or the endpoint is bulk.
+        let mut hid = hub;
+        hid[14] = 3;
+        assert_eq!(hub_endpoint(&hid, 2, 1), None);
+        let mut bulk = hub;
+        bulk[21] = 2;
+        assert_eq!(hub_endpoint(&bulk, 2, 1), None);
+        // Truncated configuration.
+        assert_eq!(hub_endpoint(&hub[..20], 2, 1), None);
     }
 
     #[test]

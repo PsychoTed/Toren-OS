@@ -54,8 +54,6 @@ impl Endpoint0 {
         rings: &mut Rings,
         ports: &mut RootPorts,
         transfer: &mut Cursor,
-        port: u64,
-        speed: u32,
         value: u8,
         info: BulkOnly,
     ) -> Result<Bulk, &'static str> {
@@ -80,8 +78,7 @@ impl Endpoint0 {
         }
         let last = out_dci.max(in_dci);
         dma_write(input + 4, 1 | (1 << out_dci) | (1 << in_dci));
-        dma_write(slot_context, (last << 27) | (speed << 20));
-        dma_write(slot_context + 4, (port as u32) << 16);
+        self.write_slot_context(slot_context, last, None);
         if rings.issue(
             io,
             ports,
@@ -108,8 +105,13 @@ impl Endpoint0 {
             }
         }
         report(format_args!(
-            "xhci-driver: root port {port} USB mass storage interface={} bulk in={:#04x}/{} out={:#04x}/{}\n",
-            info.interface, info.bulk_in, info.in_packet, info.bulk_out, info.out_packet,
+            "xhci-driver: {} USB mass storage interface={} bulk in={:#04x}/{} out={:#04x}/{}\n",
+            self.location,
+            info.interface,
+            info.bulk_in,
+            info.in_packet,
+            info.bulk_out,
+            info.out_packet,
         ));
         Ok(Bulk {
             info,

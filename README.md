@@ -44,7 +44,7 @@ for programs; TFS salts and UUIDs come from it (TFS-026)
 * **Settings plumbing** ([ADR-0028](docs/adr/0028-settings-storage-and-themes.md), proposal): private
 settings directories in the file service, atomic `mv`, and a kernel start path for a settings service
 (the service itself is not written yet)
-* `make test`: 88 QEMU cases and 75 self-tests, plus GUI checks against QEMU screen dumps. The release kernel is 568 KiB (soft limit 512, hard
+* `make test`: 89 QEMU cases and 75 self-tests, plus GUI checks against QEMU screen dumps. The release kernel is 568 KiB (soft limit 512, hard
 640; the growth is explained in the changelog fragments)
 
 **New in 0.4** (details in [CHANGELOG.md](CHANGELOG.md), [docs/ABI.md](docs/ABI.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
