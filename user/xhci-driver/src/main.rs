@@ -100,7 +100,8 @@ mod target {
     const DISCOVERY_NS: u64 = 750_000_000;
     /// Boot scan of the ports behind hubs: per tier about 100 ms power
     /// good, 100 ms debounce, reset and enumeration. Enough for a few tiers.
-    const HUB_SCAN_NS: u64 = 4_000_000_000;
+    // Three address attempts per port, each may wait out a 2 s EP0 timeout.
+    const HUB_SCAN_NS: u64 = 10_000_000_000;
     const POWER_SETTLE_NS: u64 = 20_000_000;
     const RUN: u32 = 1;
     const INTERRUPT_ENABLE: u32 = 1 << 2;

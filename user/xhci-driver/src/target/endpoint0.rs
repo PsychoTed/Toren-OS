@@ -30,6 +30,8 @@ const _: () = assert!(DATA + MAX_CONFIG_SIZE as u64 <= OUTPUT && 32 * 64 <= PAGE
 const ENABLE_SLOT: u32 = 9;
 pub(super) const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
+/// Linux waits 10 ms after SET_ADDRESS before the next request.
+const SET_ADDRESS_SETTLE_NS: u64 = 10_000_000;
 const BLOCK_SET_ADDRESS: u32 = 1 << 9;
 const ADDRESS_TIMEOUT_NS: u64 = 5_000_000_000;
 const ADDRESS_ATTEMPTS: u32 = 3;
@@ -487,6 +489,14 @@ impl Endpoint0 {
                 .inspect_err(|_| address_failed = true)?;
             if force_timeout {
                 return Err("forced Address Device timeout did not fail");
+            }
+            // Let SET_ADDRESS settle before the next request, as Linux
+            // does (hub_port_init: some devices need it).
+            let settle = libtoren::clock_get()
+                .map_err(|_| "clock")?
+                .saturating_add(SET_ADDRESS_SETTLE_NS);
+            while libtoren::clock_get().map_err(|_| "clock")? < settle {
+                libtoren::yield_now().map_err(|_| "settle yield")?;
             }
             // Request a larger buffer than the fixed-length descriptor.
             // The data TRB will report a short packet before status completes.
