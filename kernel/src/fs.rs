@@ -186,9 +186,9 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
         (Some((ro, _, _)), Some((fat, _, _))) => {
             let ro = Grant { name: FOREIGN_CAP, object: Object::Endpoint(ro.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
             let fat = Grant { name: FAT_CAP, object: Object::Endpoint(fat.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
-            crate::programs::start_module(server, driver_mode(), &[to_disk, serve, ro, fat])
+            crate::programs::start_module(server, partition_mode(), &[to_disk, serve, ro, fat])
         }
-        _ => crate::programs::start_module(server, driver_mode(), &[to_disk, serve]),
+        _ => crate::programs::start_module(server, partition_mode(), &[to_disk, serve]),
     };
     drop(disk_holder);
     match started {
@@ -206,6 +206,15 @@ fn start_partition_server(disk: &TryArc<Endpoint>, disk_holder: Table) -> Option
 
 pub fn set_install_boot() {
     INSTALL_BOOT.store(true, Ordering::Relaxed);
+}
+
+/// The hardware test boot (`test=hwtest`): the disk drivers serve every disk read-only, so
+/// nothing in this boot can write to a disk (docs/HWTEST.md). Set before [`start`].
+static READ_ONLY_BOOT: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn set_read_only_boot() {
+    READ_ONLY_BOOT.store(true, Ordering::Relaxed);
 }
 
 pub fn install_boot() -> bool {
@@ -466,10 +475,23 @@ fn start_controllers(nvme: bool) -> Option<(TryArc<Endpoint>, Table)> {
     None
 }
 
-/// The block drivers' argument: `install` only in the install boot.
+/// The partition server's argument: it learns a read-only disk from the driver's `INFO`.
+#[cfg(target_arch = "x86_64")]
+fn partition_mode() -> &'static str {
+    if install_boot() { "install" } else { "serve" }
+}
+
+/// The block drivers' argument: `install` only in the install boot, `readonly` in the
+/// hardware test boot.
 #[cfg(target_arch = "x86_64")]
 fn driver_mode() -> &'static str {
-    if install_boot() { "install" } else { "serve" }
+    if install_boot() {
+        "install"
+    } else if READ_ONLY_BOOT.load(Ordering::Relaxed) {
+        "readonly"
+    } else {
+        "serve"
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]

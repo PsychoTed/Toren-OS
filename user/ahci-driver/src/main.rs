@@ -486,7 +486,8 @@ mod target {
         let mode = match args {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
-            "serve" => Mode::Serve,
+            // `readonly`: the hardware test boot; served as `serve`, with writes refused.
+            "serve" | "readonly" => Mode::Serve,
             "install" => Mode::Install,
             _ => return Err("unknown mode".into()),
         };
@@ -568,9 +569,12 @@ mod target {
             return Ok(mode);
         }
         let result = match block {
-            Some(endpoint) => {
-                crate::serve::serve(&mut disk, endpoint, "ahci", mode == Mode::Install)
-            }
+            Some(endpoint) => crate::serve::serve(
+                &mut disk,
+                endpoint,
+                "ahci",
+                crate::serve::Access::from_arg(args).unwrap_or(crate::serve::Access::Serve),
+            ),
             None => selftest(&mut disk),
         };
         let stopped = disk.stop();

@@ -3,6 +3,7 @@
 #   make          builds a bootable ISO (BIOS + UEFI) with the release kernel
 #                 (no self-tests built in, see docs/TESTING.md "Two kernels")
 #   make iso-selftest  the same with the self-tests built in (build/toren-x86_64-selftest.iso)
+#   make iso-hwtest    the hardware test ISO for real PCs (build/toren-x86_64-hwtest.iso, docs/HWTEST.md)
 #   make esp-image   the EFI system partition the installer writes (build/esp.img, FAT32, with
 #                 mtools; packed as build/esp.sparse), see docs/INSTALLER.md
 #   make run      runs in QEMU with a window (BIOS)
@@ -69,7 +70,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
@@ -142,6 +143,21 @@ iso: kernel user installer $(LIMINE_DIR)
 
 iso-selftest: kernel-selftest user installer $(LIMINE_DIR)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_selftest,$(ISO_SELFTEST))
+
+# The hardware test ISO (docs/HWTEST.md): the self-test kernel, booting straight into
+# `test=hwtest` (self-tests, stress, hardware report; disks read-only). Its limine.conf is the
+# default entry of limine.conf with `test=hwtest`, plus the same with `nousb`. Without
+# settings-server, as tests/run.sh boots the self-tests: they measure resource ownership.
+ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
+iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
+iso-hwtest: kernel-selftest user installer $(LIMINE_DIR)
+	mkdir -p build
+	awk '/^\//{ n++ } n == 0 { print; next } n == 1 && !/^\// && !/\/settings-server$$/ { body = body $$0 "\n" } \
+	    END { sub(/cmdline: lang=en keymap=us/, "cmdline: lang=en keymap=us test=hwtest", body); \
+	          printf "/Toren OS hardware test\n%s", body; usb = body; sub(/test=hwtest/, "test=hwtest nousb", usb); \
+	          printf "/Toren OS hardware test (USB off)\n%s", usb }' limine.conf > $(LIMINE_CONFIG)
+	grep -q 'test=hwtest nousb' $(LIMINE_CONFIG)
+	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_hwtest,$(ISO_HWTEST))
 
 # The internal guest test requires nested KVM.
 test-virtual-guest-extended: GUEST_CASE := virtual_guest_extended

@@ -52,6 +52,10 @@ const CASE_PARKED: u8 = 4;
 const CASE_CRASH: u8 = 5;
 /// Utanför krascherna (som räknas uppåt från `CASE_CRASH`).
 const CASE_BOOT_MAP: u8 = 255;
+/// `test=hwtest`: the hardware test ISO (docs/HWTEST.md). The self-test
+/// case, then a hardware report on the screen, then the normal shell.
+#[cfg(feature = "selftest")]
+const CASE_HWTEST: u8 = 223;
 const CASE_AP_ALLOC: u8 = 254;
 const CASE_BOOT: u8 = 253;
 #[cfg(target_arch = "x86_64")]
@@ -159,6 +163,8 @@ pub fn set(value: &str) {
         "stress" => CASE_STRESS,
         "parked" => CASE_PARKED,
         #[cfg(feature = "selftest")]
+        "hwtest" => CASE_HWTEST,
+        #[cfg(feature = "selftest")]
         "session_launcher" => CASE_SESSION_LAUNCHER,
         #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
         "amd_rsb_fill" => CASE_AMD_RSB_FILL,
@@ -244,6 +250,30 @@ pub fn set(value: &str) {
     // Which kernel this is, first of all (even cases that stop during boot
     // print it): tests/run.sh checks it against the kernel the case names.
     line(format_args!("build selftest={} tests={}", crate::selftest::BUILT_IN as u8, crate::selftest::TESTS.len()));
+}
+
+/// The hardware test boot: its lines go to the screen as well.
+pub fn hwtest() -> bool {
+    #[cfg(feature = "selftest")]
+    return CASE.load(Ordering::Relaxed) == CASE_HWTEST;
+    #[cfg(not(feature = "selftest"))]
+    false
+}
+
+/// The hardware test's lines go to the screen too, but only after the
+/// self-tests: some of them check what the console draws.
+static SCREEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The self-tests that failed in this boot, for the hardware test's summary.
+#[cfg(feature = "selftest")]
+static FAILED: crate::sync::Mutex<alloc::vec::Vec<&'static str>> = crate::sync::Mutex::new(alloc::vec::Vec::new());
+
+/// Whether the boot line allows the USB host driver (no `nousb`): the
+/// hardware test starts it after the self-tests.
+static USB_ALLOWED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_usb_allowed(on: bool) {
+    USB_ALLOWED.store(on, Ordering::Relaxed);
 }
 
 pub fn active() -> bool {
@@ -488,6 +518,9 @@ pub fn run() -> ! {
     // `sched::thread_entry`), vilket annars syns som en skillnad i
     // läckkontrollen. Låt den starta före mätningen.
     crate::sched::sleep_ms(20);
+    // Room for every failed self-test's name, before the leak check's baseline.
+    #[cfg(feature = "selftest")]
+    FAILED.lock().reserve(crate::selftest::TESTS.len());
     let before = usage();
     let (passed, total) = if CASE.load(Ordering::Relaxed) == CASE_STRESS {
         let r = crate::selftest::stress(3000);
@@ -502,7 +535,14 @@ pub fn run() -> ! {
         // Tiden per test (monoton klocka): visar vilka tester som gör ett
         // fall långsamt, t.ex. med många kärnor i CI (DOS-035).
         let mut t0 = arch::monotonic_ns();
+        if hwtest() {
+            crate::println!("Hardware test: running the self-tests (a minute or two)...");
+        }
         crate::selftest::run_all(&mut |test, ok| {
+            #[cfg(feature = "selftest")]
+            if !ok {
+                FAILED.lock().push(test.id);
+            }
             let now = arch::monotonic_ns();
             line(format_args!("selftest {} {} ms={}", test.id, if ok { "pass" } else { "fail" }, (now - t0) / 1_000_000));
             t0 = now;
@@ -514,7 +554,7 @@ pub fn run() -> ! {
     #[cfg_attr(not(feature = "selftest"), allow(unused_mut))]
     let mut ipc_ok = true;
     #[cfg(feature = "selftest")]
-    if case == CASE_SELFTEST {
+    if case == CASE_SELFTEST || case == CASE_HWTEST {
         #[cfg(target_arch = "x86_64")]
         {
             let same = crate::usertest::ipc_roundtrip_tsc(0, 0);
@@ -630,7 +670,80 @@ pub fn run() -> ! {
         ok &= parked_ok;
     }
     line(format_args!("result {} passed={} total={}", if ok { "pass" } else { "fail" }, passed, total));
+    #[cfg(feature = "selftest")]
+    if case == CASE_HWTEST {
+        hwtest_report(ok, passed, total);
+    }
     exit(ok)
+}
+
+/// The rest of the hardware test (docs/HWTEST.md), after the self-test
+/// case's checks (`checks_ok`): the stress test, the machine's SMBIOS
+/// identity, the USB and disk drivers (disks read-only), the shell's
+/// hardware commands, and a summary to photograph. Then the normal shell,
+/// to look around and scroll back (Shift+Page Up).
+#[cfg(feature = "selftest")]
+fn hwtest_report(checks_ok: bool, passed: usize, total: usize) -> ! {
+    use crate::console::Color;
+    SCREEN.store(true, Ordering::Relaxed);
+    let stress = crate::selftest::stress(3000);
+    line(format_args!(
+        "stress {} threads={} cpus={} cpus_used={} ops={}",
+        if stress.ok { "pass" } else { "fail" }, stress.threads, arch::smp::online_count(), stress.cpus_used, stress.ops
+    ));
+    let id = crate::smbios::read();
+    match &id {
+        Some(i) => line(format_args!(
+            "hwtest smbios={}.{} vendor=\"{}\" product=\"{}\" version=\"{}\" board=\"{}\" bios=\"{}\" machine={} unique={}",
+            i.version.0, i.version.1, i.vendor, i.product, i.product_version, i.board, i.bios, i.machine_id, i.unique
+        )),
+        None => line(format_args!("hwtest smbios=none")),
+    }
+    // USB keyboard and mouse as a normal boot starts them, unless `nousb`.
+    // Not before the self-tests: their leak check counts kernel objects.
+    #[cfg(target_arch = "x86_64")]
+    if USB_ALLOWED.load(Ordering::Relaxed) {
+        arch::pci::start_usb_input();
+        crate::sched::sleep_ms(3000);
+    }
+    crate::fs::set_read_only_boot();
+    if let Err(e) = crate::fs::start() {
+        line(format_args!("hwtest file service not started: {e:?}"));
+    }
+    crate::user_shell::run_lines(&["hwinfo", "lsblk", "security", "irq"]);
+    let verdict = |ok: bool| if ok { (Color::Green, "PASS") } else { (Color::Red, "FAIL") };
+    crate::println!();
+    crate::cprint!(Color::Bright, "==== Toren OS hardware test {} ({}) ====\n", crate::OS_VERSION, crate::OS_COMMIT);
+    match &id {
+        Some(i) => {
+            crate::println!("Machine   {}{}", i.machine_id, if i.unique { "" } else { " (no serial number: not unique)" });
+            crate::println!("Model     {} {} {}", i.vendor, i.product, i.product_version);
+            crate::println!("Board     {}", i.board);
+            crate::println!("BIOS      {}  (SMBIOS {}.{})", i.bios, i.version.0, i.version.1);
+        }
+        None => crate::println!("Machine   unknown (no SMBIOS)"),
+    }
+    let rows = [
+        ("Selftest ", passed == total, alloc::format!("{passed}/{total}")),
+        ("Checks   ", checks_ok, alloc::string::String::from("leaks, events, stacks, IPC")),
+        ("Stress   ", stress.ok, alloc::format!("{} threads on {} CPUs", stress.threads, stress.cpus_used)),
+    ];
+    for (name, ok, detail) in &rows {
+        let (color, word) = verdict(*ok);
+        crate::print!("{name} ");
+        crate::cprint!(color, "{word}");
+        crate::println!("  {detail}");
+    }
+    for id in FAILED.lock().iter() {
+        crate::cprint!(Color::Red, "          failed: {id}\n");
+    }
+    let all = checks_ok && passed == total && stress.ok;
+    let (color, word) = verdict(all);
+    crate::print!("Result    ");
+    crate::cprint!(color, "{word}\n");
+    line(format_args!("hwtest result {} machine={}", if all { "pass" } else { "fail" }, id.as_ref().map_or("unknown", |i| i.machine_id.as_str())));
+    crate::println!("Disks were read-only in this boot. Photograph this screen; Page Up scrolls back.");
+    crate::user_shell::run()
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -802,6 +915,11 @@ impl Write for Serial {
 
 /// En maskinläsbar rad, utan färgkoder, alltid på en egen rad.
 pub(crate) fn line(args: fmt::Arguments) {
+    if SCREEN.load(Ordering::Relaxed) {
+        // The console mirrors to the serial port.
+        crate::println!("TEST: {}", args);
+        return;
+    }
     let _ = write!(Serial, "\r\nTEST: {}\r\n", args);
 }
 
