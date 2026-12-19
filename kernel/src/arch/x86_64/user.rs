@@ -131,9 +131,15 @@ unsafe extern "C" {
 /// GS-bas (0). Anropas en gång per kärna, efter GDT:n.
 pub fn init_cpu() {
     super::smp::init_user_speculation();
-    // STAR: kärnans CS (och SS = CS + 8) för `syscall`; för `sysret` i
-    // 64-bitarsläge CS = bas + 16 och SS = bas + 8, med RPL 3.
-    let sysret_base = (USER_CS32 & !3) as u64;
+    // STAR: the kernel CS (and SS = CS + 8) for `syscall`; for `sysret` in
+    // 64-bit mode CS = base + 16 and SS = base + 8. DOS-203: the base must
+    // carry RPL 3 itself. Intel forces RPL 3 into both selectors, but AMD
+    // CPUs load SS = base + 8 as written: with RPL 0 the program ran with
+    // SS = 0x20, and the first interrupt from ring 3 that returned with
+    // `iretq` took #GP(0x20) in ring 0 (seen under KVM on an AMD E2-9000e).
+    // Linux writes __USER32_CS (RPL 3) here for the same reason.
+    let sysret_base = USER_CS32 as u64;
+    const _: () = assert!(USER_CS32 & 3 == 3);
     const _: () = assert!(USER_DS == USER_CS32 + 8 && USER_CS == USER_CS32 + 16);
     wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
     wrmsr(LSTAR, toren_syscall_entry as *const () as u64);
