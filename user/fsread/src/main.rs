@@ -79,6 +79,10 @@ mod target {
     static BLOCK: AtomicU32 = AtomicU32::new(0);
     static TFS: AtomicU32 = AtomicU32::new(0);
     static FAT: AtomicU32 = AtomicU32::new(0);
+    /// `putlog`'s text (hardware test): a read-only memory capability.
+    static LOG: AtomicU32 = AtomicU32::new(0);
+    /// Where `putlog` maps the log: above the window, below nothing else of this process.
+    const LOG_VA: u64 = 0x4000_0000;
     static ARGS: ArgsBuf = ArgsBuf(core::cell::UnsafeCell::new([0; 512]));
     static ARGS_LEN: AtomicUsize = AtomicUsize::new(0);
 
@@ -140,6 +144,9 @@ mod target {
         }
         if let Some(fat) = start.capability("block-fat") {
             FAT.store(fat.raw(), Ordering::Release);
+        }
+        if let Some(log) = start.capability("log") {
+            LOG.store(log.raw(), Ordering::Release);
         }
         let args = start.args().as_bytes();
         if args.len() > 512 {
@@ -466,6 +473,7 @@ mod target {
                 let _ = writeln!(out, "created {}", Clean(path, false));
                 Ok(())
             }
+            Command::PutLog { size, name } => put_log(fat_endpoint()?, size, name, out),
             Command::Rm { part, path } => {
                 let mut volume = open_writable(fat_endpoint()?, part)?;
                 let result = volume.remove(path);
@@ -474,6 +482,83 @@ mod target {
                 Ok(())
             }
         }
+    }
+
+    /// `putlog`: the number of the one GPT partition named `TOREN-LOGS` on the `block-fat`
+    /// endpoint's disk.
+    fn log_partition(endpoint: Endpoint) -> Result<u32, Fail> {
+        const NAME: &[u8] = b"TOREN-LOGS";
+        let mut reply = [0u8; MAX_MESSAGE];
+        let mut from = 0u32;
+        let mut found = None;
+        loop {
+            let len = block_call(endpoint, DESCRIBE, &from.to_le_bytes(), None, &mut reply)
+                .map_err(Fail::Block)?;
+            let reply = &reply[..len];
+            if len < DESCRIBE_HEADER || reply[D_TABLE] != TABLE_GPT {
+                return Err(Fail::Text("no GPT partition table on the USB disk"));
+            }
+            let count = u32_at(reply, D_COUNT).unwrap_or(0) as usize;
+            if count == 0 || DESCRIBE_HEADER + count * RECORD > len {
+                break;
+            }
+            for r in reply[DESCRIBE_HEADER..]
+                .as_chunks::<RECORD>()
+                .0
+                .iter()
+                .take(count)
+            {
+                // UTF-16LE, zero-padded: the ASCII name, then a zero unit or the end.
+                let name = &r[blockproto::R_NAME..blockproto::R_NAME + 72];
+                let matches = name
+                    .chunks(2)
+                    .take(NAME.len() + 1)
+                    .enumerate()
+                    .all(|(i, unit)| unit == [*NAME.get(i).unwrap_or(&0), 0]);
+                if matches {
+                    if found.is_some() {
+                        return Err(Fail::Text("more than one TOREN-LOGS partition"));
+                    }
+                    found = u32_at(r, R_NUMBER);
+                }
+            }
+            from = from.saturating_add(count as u32);
+        }
+        found.ok_or(Fail::Text("no TOREN-LOGS partition on the USB disk"))
+    }
+
+    fn put_log(fat: Endpoint, size: u64, name: &str, out: &mut Out) -> Result<(), Fail> {
+        let log = Handle::from_raw(LOG.load(Ordering::Acquire))
+            .map_err(|_| Fail::Text("no log to write"))?;
+        // SAFETY: LOG_VA.. is reserved for this one mapping.
+        let pages = unsafe { libtoren::mem_map_object(log, LOG_VA, false) }
+            .map_err(|_| Fail::Text("log not mappable"))?;
+        if size > pages * 4096 {
+            return Err(Fail::Text("log size beyond its memory"));
+        }
+        // SAFETY: mapped read-only above, `size` bytes checked; nothing writes it.
+        let text = unsafe { core::slice::from_raw_parts(LOG_VA as *const u8, size as usize) };
+        let part = log_partition(fat)?;
+        let mut volume = open_writable(fat, part)?;
+        let path = alloc::format!("/{name}");
+        let mut offset = 0usize;
+        let result = volume.create_file(&path, &mut |buf: &mut [u8]| {
+            let n = (text.len() - offset).min(buf.len());
+            buf[..n].copy_from_slice(&text[offset..offset + n]);
+            offset += n;
+            Ok(n)
+        });
+        let result = match result {
+            Ok(n) if n != size => Err(FsError::Source),
+            other => other,
+        };
+        finish(volume, result, out)?;
+        let _ = writeln!(
+            out,
+            "log written: partition {part} {} ({size} bytes)",
+            Clean(&path, false)
+        );
+        Ok(())
     }
 
     /// A block request's result without its reply: `OK`, or the driver's error code.

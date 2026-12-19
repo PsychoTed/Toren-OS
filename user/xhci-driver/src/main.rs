@@ -20,6 +20,19 @@ mod ports;
 #[cfg(any(test, target_os = "none"))]
 mod report;
 
+#[cfg(any(test, target_os = "none"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))] // host: only the unit tests use it
+mod bot;
+
+#[cfg(target_os = "none")]
+#[path = "../../disk-protocol.rs"]
+#[allow(dead_code)] // shared with the client
+mod disk_protocol;
+
+#[cfg(target_os = "none")]
+#[path = "../../disk-serve.rs"]
+mod serve;
+
 #[cfg(target_os = "none")]
 mod target {
     mod endpoint0;
@@ -50,6 +63,14 @@ mod target {
     const ERST: u64 = 1024;
     const SCRATCHPAD_ARRAY: u64 = PAGE;
     const SCRATCHPAD_PAGES: u64 = 2 * PAGE;
+    /// `storage` mode (`endpoint0/storage.rs`): one page of bulk rings, CBW and CSW, and the
+    /// 64 KiB data range, above the slots' DMA.
+    const STORAGE_DMA_OFFSET: u64 = 0x80_0000;
+    const STORAGE_DATA_OFFSET: u64 = 0x81_0000;
+    const _: () = assert!(
+        endpoint0::DMA_OFFSET + endpoint0::DMA_PAGES as u64 * PAGE * endpoint0::MAX_SLOTS as u64
+            <= STORAGE_DMA_OFFSET
+    );
     const TRB_SIZE: u64 = 16;
     const COMMAND_SLOTS: u64 = COMMAND_ENTRIES - 1;
     const COMMAND_RING_ALTERNATE: u64 = 1088;
@@ -157,6 +178,7 @@ mod target {
             ..endpoint0::DMA_OFFSET
                 + u64::from(endpoint0::DMA_PAGES) * PAGE * endpoint0::MAX_SLOTS as u64)
             .contains(&offset)
+            || (STORAGE_DMA_OFFSET..STORAGE_DMA_OFFSET + PAGE).contains(&offset)
     }
 
     fn dma_write(offset: u64, value: u32) {
@@ -209,7 +231,7 @@ mod target {
 
     /// One console write per message, so a line is never split by the
     /// shell's prompt or another program's output.
-    fn report(args: fmt::Arguments<'_>) {
+    pub(crate) fn report(args: fmt::Arguments<'_>) {
         struct Line {
             bytes: [u8; 256],
             len: usize,
@@ -254,8 +276,14 @@ mod target {
         match start
             .capability("pci-device")
             .ok_or("missing PCI capability")
-            .and_then(|device| probe(device, start.args(), start.capability("input-source")))
-        {
+            .and_then(|device| {
+                probe(
+                    device,
+                    start.args(),
+                    start.capability("input-source"),
+                    start.capability("disk"),
+                )
+            }) {
             Ok(()) => {
                 let _ = debug_write("xhci-driver: command completion via MSI OK\n");
                 let _ = debug_write("xhci-driver: both rings wrapped; controller halted\n");
@@ -270,7 +298,19 @@ mod target {
 
     // Keep enumeration and dispatch frames within the fixed user stack.
     #[inline(never)]
-    fn probe(device: Handle, args: &str, keyboard: Option<Handle>) -> Result<(), &'static str> {
+    fn probe(
+        device: Handle,
+        args: &str,
+        keyboard: Option<Handle>,
+        disk: Option<Handle>,
+    ) -> Result<(), &'static str> {
+        // `storage` (the hardware test, docs/HWTEST.md): serve the first USB mass-storage
+        // device over `disk` until its client is gone, then halt. No keyboard or mouse.
+        let storage = match (args, disk) {
+            ("storage", Some(disk)) => Some(disk),
+            ("storage", None) => return Err("storage mode needs the disk capability"),
+            _ => None,
+        };
         // `keyboard`: stay running after enumeration and feed boot keyboard
         // reports into the kernel's keyboard input (default boot).
         let persistent = match (args, keyboard) {
@@ -360,7 +400,22 @@ mod target {
         }
         let dma = map_dma(device, 0, 1)?;
         prepare_scratchpads(device, scratchpads)?;
+        // Before bus mastering, which DMA allocation requires to be off.
+        let (storage_dma, storage_data) = if storage.is_some() {
+            (
+                map_dma(device, STORAGE_DMA_OFFSET, 1)?,
+                map_dma(
+                    device,
+                    STORAGE_DATA_OFFSET,
+                    (endpoint0::storage::DATA_BYTES / PAGE) as u32,
+                )?,
+            )
+        } else {
+            (0, 0)
+        };
         let endpoint = Endpoint0 {
+            storage_dma,
+            storage_data,
             slot: 0,
             offset: endpoint0::DMA_OFFSET,
             dma: map_dma(
@@ -493,6 +548,19 @@ mod target {
                 slots_enabled,
                 &mut slots,
             )?;
+            if let Some(disk) = storage {
+                let Some(slot) = slots.iter_mut().flatten().find(|s| s.is_storage()) else {
+                    return Err("no USB mass-storage device");
+                };
+                let mut usb =
+                    endpoint0::storage::UsbDisk::open(&interrupts, &mut rings, &mut ports, slot)?;
+                return crate::serve::serve(
+                    &mut usb,
+                    libtoren::Endpoint(disk),
+                    "usb-storage",
+                    crate::serve::Access::Serve,
+                );
+            }
             if persistent.is_some() {
                 report(format_args!("xhci-driver: keyboard input active\n"));
             }

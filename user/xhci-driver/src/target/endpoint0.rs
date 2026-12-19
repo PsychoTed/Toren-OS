@@ -12,6 +12,8 @@ use crate::layout::{Cursor, TRANSFER_ENTRIES, TRANSFER_SLOTS};
 use crate::ports::PortState;
 use core::sync::atomic::{Ordering, fence};
 
+pub(super) mod storage;
+
 pub(super) const DMA_OFFSET: u64 = 0x40_0000;
 pub(super) const DMA_PAGES: u32 = crate::layout::SLOT_DMA_PAGES;
 pub(super) const MAX_SLOTS: usize = 4;
@@ -171,6 +173,14 @@ pub(super) struct ActiveSlot {
     report_layouts: [report::Layouts; 2],
     /// Undecoded report-protocol reports logged so far.
     unmatched_reports: u8,
+    /// `storage` mode: the device's configured bulk endpoints.
+    storage: Option<storage::Bulk>,
+}
+
+impl ActiveSlot {
+    pub(super) fn is_storage(&self) -> bool {
+        self.storage.is_some()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -181,6 +191,10 @@ pub(super) struct Endpoint0 {
     pub doorbell: u64,
     pub context_size: u64,
     pub wrap_probe: bool,
+    /// `storage` mode: the device addresses of the storage DMA page and data range
+    /// (`storage.rs`); 0 in the other modes, where mass-storage devices are not used.
+    pub storage_dma: u64,
+    pub storage_data: u64,
 }
 
 impl Endpoint0 {
@@ -346,6 +360,7 @@ impl Endpoint0 {
         let mut receivers = [None, None];
         // Report-protocol layouts per receiver (default = boot protocol).
         let mut layouts = [report::Layouts::default(); 2];
+        let mut bulk = None;
         let mut address_failed = false;
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
@@ -478,6 +493,27 @@ impl Endpoint0 {
             )?;
             if actual != total || configuration_bytes[..CONFIG_HEADER_SIZE] != header {
                 return Err("configuration descriptor length or header changed");
+            }
+            if self.storage_dma != 0 {
+                // Storage mode: only a Bulk-Only mass-storage device is used.
+                let Some(info) = crate::descriptor::mass_storage(&configuration_bytes[..actual])
+                else {
+                    report(format_args!(
+                        "xhci-driver: root port {port} not a USB mass-storage device: skipped\n"
+                    ));
+                    return Ok(());
+                };
+                bulk = Some(self.configure_bulk(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    port,
+                    speed,
+                    configuration_bytes[5],
+                    info,
+                )?);
+                return Ok(());
             }
             let config = configuration(
                 &configuration_bytes[..actual], protocol.major, speed, |interface, alternate, declared, found| {
@@ -745,8 +781,11 @@ impl Endpoint0 {
             mouse_report: None,
             report_layouts: layouts,
             unmatched_reports: 0,
+            storage: bulk,
         };
-        if result.is_ok() && active.receivers.iter().any(Option::is_some) {
+        if result.is_ok()
+            && (active.receivers.iter().any(Option::is_some) || active.storage.is_some())
+        {
             return Ok(Configured::Active(active));
         }
         // A timed-out command leaves an abort pending: give it its own

@@ -4,6 +4,7 @@
 #                 (no self-tests built in, see docs/TESTING.md "Two kernels")
 #   make iso-selftest  the same with the self-tests built in (build/toren-x86_64-selftest.iso)
 #   make iso-hwtest    the hardware test ISO for real PCs (build/toren-x86_64-hwtest.iso, docs/HWTEST.md)
+#   make img-hwtest    the hardware test USB stick image that saves its log (build/toren-x86_64-hwtest.img)
 #   make esp-image   the EFI system partition the installer writes (build/esp.img, FAT32, with
 #                 mtools; packed as build/esp.sparse), see docs/INSTALLER.md
 #   make run      runs in QEMU with a window (BIOS)
@@ -70,7 +71,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
@@ -149,6 +150,7 @@ iso-selftest: kernel-selftest user installer $(LIMINE_DIR)
 # default entry of limine.conf with `test=hwtest`, plus the same with `nousb`. Without
 # settings-server, as tests/run.sh boots the self-tests: they measure resource ownership.
 ISO_HWTEST := build/toren-$(ARCH)-hwtest.iso
+IMG_HWTEST := build/toren-$(ARCH)-hwtest.img
 iso-hwtest: LIMINE_CONFIG := build/limine-hwtest.conf
 iso-hwtest: kernel-selftest user installer $(LIMINE_DIR)
 	mkdir -p build
@@ -158,6 +160,28 @@ iso-hwtest: kernel-selftest user installer $(LIMINE_DIR)
 	          printf "/Toren OS hardware test (USB off)\n%s", usb }' limine.conf > $(LIMINE_CONFIG)
 	grep -q 'test=hwtest nousb' $(LIMINE_CONFIG)
 	$(call make_iso,$(KERNEL_SELFTEST),build/iso_root_hwtest,$(ISO_HWTEST))
+
+# The hardware test as a USB stick image (docs/HWTEST.md): GPT with a FAT32 boot partition
+# (Limine for BIOS and UEFI, the hardware test files), a FAT32 partition named TOREN-LOGS,
+# the only place the test writes its log, and a 1 MiB BIOS boot partition for Limine's BIOS stage.
+# Written to a stick whole (dd, Rufus in DD mode).
+img-hwtest: iso-hwtest
+	$(MAKE) -C $(LIMINE_DIR) limine
+	rm -f $(IMG_HWTEST) build/hwtest-boot.img build/hwtest-logs.img
+	mformat -C -i build/hwtest-boot.img -T 131072 -h 64 -s 32 -F -v TOREN-TEST ::
+	mcopy -s -i build/hwtest-boot.img build/iso_root_hwtest/boot build/iso_root_hwtest/EFI ::/
+	mdel -i build/hwtest-boot.img ::/boot/limine/limine-bios-cd.bin ::/boot/limine/limine-uefi-cd.bin
+	mformat -C -i build/hwtest-logs.img -T 131072 -h 64 -s 32 -F -v TOREN-LOGS ::
+	fsck.fat -n build/hwtest-boot.img
+	fsck.fat -n build/hwtest-logs.img
+	truncate -s 133M $(IMG_HWTEST)
+	sgdisk -o -n 1:4096:+64M -t 1:ef00 -c 1:TOREN-TEST -n 2:0:+64M -t 2:0700 -c 2:TOREN-LOGS \
+	    -n 3:2048:4095 -t 3:ef02 -c 3:BIOS-BOOT $(IMG_HWTEST)
+	dd if=build/hwtest-boot.img of=$(IMG_HWTEST) bs=1M seek=2 conv=notrunc status=none
+	dd if=build/hwtest-logs.img of=$(IMG_HWTEST) bs=1M seek=66 conv=notrunc status=none
+	rm -f build/hwtest-boot.img build/hwtest-logs.img
+	$(LIMINE_DIR)/limine bios-install $(IMG_HWTEST)
+	@echo "Done: $(IMG_HWTEST)"
 
 # The internal guest test requires nested KVM.
 test-virtual-guest-extended: GUEST_CASE := virtual_guest_extended

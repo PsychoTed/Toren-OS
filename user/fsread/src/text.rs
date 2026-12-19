@@ -36,6 +36,20 @@ pub enum Command<'a> {
     FatCheck { part: u32 },
     /// Test cases only: `block-fat` must refuse to open partition `part`.
     FatDeny { part: u32 },
+    /// The hardware test only (docs/HWTEST.md): the `log` memory capability's first `size`
+    /// bytes written as file `name` (letters, digits, `.`, `-`, `_`) to the root of the one
+    /// GPT partition named `TOREN-LOGS` (FAT or exFAT).
+    PutLog { size: u64, name: &'a str },
+}
+
+/// A log file name for `putlog`: 1 to 64 of letters, digits, `.`, `-` and `_`, not starting
+/// with a dot.
+pub fn log_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 pub const USAGE: &str = "usage: foreign [list] | ls <partition> [path] | cat <partition> <path> | copy <partition> <path> <tfs path>\n       FAT and exFAT only: put <partition> <tfs path> <path> | mkdir <partition> <path> | rm <partition> <path>";
@@ -87,6 +101,11 @@ pub fn parse(args: &str) -> Option<Command<'_>> {
         "limits" => Command::Limits { part: part()? },
         "fatcheck" => Command::FatCheck { part: part()? },
         "fatdeny" => Command::FatDeny { part: part()? },
+        "putlog" => {
+            let size = words.next()?.parse().ok()?;
+            let name = words.next().filter(|n| log_name(n))?;
+            Command::PutLog { size, name }
+        }
         "copy" => {
             let part = part()?;
             Command::Copy {
@@ -182,6 +201,16 @@ mod tests {
     fn parses_commands() {
         assert_eq!(parse(""), Some(Command::List));
         assert_eq!(parse("list"), Some(Command::List));
+        assert_eq!(
+            parse("putlog 12 asus-x-1234abcd-20261219-1410.txt"),
+            Some(Command::PutLog {
+                size: 12,
+                name: "asus-x-1234abcd-20261219-1410.txt"
+            })
+        );
+        assert_eq!(parse("putlog 12 ../a.txt"), None);
+        assert_eq!(parse("putlog 12 a/b.txt"), None);
+        assert_eq!(parse("putlog x a.txt"), None);
         assert_eq!(parse("ls 2"), Some(Command::Ls { part: 2, path: "/" }));
         assert_eq!(
             parse("ls  5 /a/b"),

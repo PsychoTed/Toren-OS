@@ -166,6 +166,14 @@ fn slug(s: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
+    // Firmware often repeats the model ("Strix GL504GV_GL504GV"): keep a part once.
+    let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    for part in out.split('-') {
+        if parts.last() != Some(&part) {
+            parts.push(part);
+        }
+    }
+    let out = parts.join("-");
     if out.is_empty() { String::from("unknown") } else { out }
 }
 
@@ -254,7 +262,8 @@ pub fn test_parse() -> bool {
     // Serial string number 4 -> 0 (offset of type 1's byte 7).
     no_serial[40 + 7] = 0;
     let other = parse((3, 4), &no_serial);
-    id.vendor == "LENOVO"
+    slug("Strix GL504GV_GL504GV") == "strix-gl504gv"
+        && id.vendor == "LENOVO"
         && id.product == "ThinkPad X230"
         && id.product_version.is_empty()
         && id.bios == "Acme 1.0 01/02"
