@@ -404,10 +404,16 @@ pub fn test_acpi_server() -> bool {
         return false;
     };
     let once = crate::acpi::take_aml_snapshot().is_none();
-    let status = start_acpi_server_with(module, tables.clone(), len).and_then(|p| p.wait(20_000));
+    // Captured: the report would otherwise land in the middle of `selftest --json` output.
+    let mut status = None;
+    let out = crate::syscall::capture_debug_write(|| {
+        status = start_acpi_server_with(module, tables.clone(), len).and_then(|p| p.wait(20_000));
+    });
     crate::acpi::restore_aml_snapshot(tables, len);
-    if status != Some(process::ExitStatus::Exited(0)) || !once {
-        crate::test::line(format_args!("acpi_server status={status:?} snapshot_taken_once={once}"));
+    let reported = out.starts_with(b"acpi-server: 1 AML tables, 0 failed to load, ");
+    if status != Some(process::ExitStatus::Exited(0)) || !once || !reported {
+        let out = core::str::from_utf8(&out).unwrap_or("(not UTF-8)").trim_end();
+        crate::test::line(format_args!("acpi_server status={status:?} snapshot_taken_once={once} output={out:?}"));
         return false;
     }
     true

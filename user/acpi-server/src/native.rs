@@ -63,8 +63,10 @@ fn say(text: &str) {
 fn run(start: Startup<'_>) -> u32 {
     match tables(&start) {
         Ok(blob) => report(blob),
-        Err(_) => {
-            say("acpi-server: no ACPI tables\n");
+        Err(error) => {
+            let _ = libtoren::debug_write(&format!(
+                "acpi-server: cannot read the ACPI tables ({error:?})\n"
+            ));
             1
         }
     }
