@@ -169,7 +169,7 @@ fn dispatch_at(vector: u8, tick: u64) {
 pub(super) fn test_lines() -> bool {
     use super::apic::{RTE_ACTIVE_LOW, RTE_LEVEL, RTE_MASKED, read_gsi};
     let Some(gsi) = super::apic::last_gsi().filter(|&gsi| usable(gsi)) else {
-        crate::println!("TEST: irq_line no usable I/O APIC pin");
+        crate::test::line(format_args!("irq_line no usable I/O APIC pin"));
         return false;
     };
     let Some(notification) = Notification::create() else { return false };
@@ -207,8 +207,12 @@ pub(super) fn test_lines() -> bool {
         dispatch_at(vector, tick + 3);
         notification.take_bits() == 1 && read_gsi(gsi).is_some_and(|e| e & (RTE_MASKED | RTE_LEVEL) == 0)
     } && unbind(b);
-    crate::println!(
-        "TEST: irq_line gsi={gsi} isa={isa} bad_mode={bad_mode} no_bits={no_bits} programmed={programmed} busy={busy} raised={raised} masked={masked} acked={acked} stranger={stranger} stormed={stormed} silent={silent} unbound={unbound} edge={edge}"
-    );
-    isa && bad_mode && no_bits && programmed && busy && raised && masked && acked && stranger && stormed && silent && unbound && edge
+    let ok = isa && bad_mode && no_bits && programmed && busy && raised && masked && acked && stranger && stormed && silent && unbound && edge;
+    // Only on failure: a line in a passing run would break `selftest --json`.
+    if !ok {
+        crate::test::line(format_args!(
+            "irq_line gsi={gsi} isa={isa} bad_mode={bad_mode} no_bits={no_bits} programmed={programmed} busy={busy} raised={raised} masked={masked} acked={acked} stranger={stranger} stormed={stormed} silent={silent} unbound={unbound} edge={edge}"
+        ));
+    }
+    ok
 }
