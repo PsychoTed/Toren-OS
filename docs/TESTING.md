@@ -275,6 +275,12 @@ only the sizes exist.
 **The security model is tested, not just features:** every invariant in
 [SECURITY_MODEL.md](SECURITY_MODEL.md) shall have at least one test that tries to break it.
 
+## Real hardware (`make iso-hwtest`)
+
+The hardware test ISO runs the self-test case, the stress test and the hardware commands on a real
+PC, with every disk read-only, and ends with a PASS/FAIL summary and a machine name: see
+[HWTEST.md](HWTEST.md).
+
 ## Fuzzing
 
 - All parsers of external data: ACPI tables, syscall arguments, IPC messages, TFS structures,

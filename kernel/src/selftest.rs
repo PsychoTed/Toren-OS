@@ -39,6 +39,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "timer", run: test_timer },
     #[cfg(target_arch = "x86_64")]
     Test { id: "acpi_power", run: crate::acpi::test_power_descriptors },
+    Test { id: "smbios_parse", run: crate::smbios::test_parse },
     Test { id: "irq_nesting", run: test_irq_nesting },
     Test { id: "frame_ownership", run: test_frame_ownership },
     Test { id: "sleep_contract", run: test_sleep },
