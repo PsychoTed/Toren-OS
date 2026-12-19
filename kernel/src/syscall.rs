@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 35;
+pub const ABI_MINOR: u64 = 36;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -81,6 +81,8 @@ pub const SYS_LAUNCH: u64 = 43;
 /// A terminal window's side of a pseudo-console (ABI 0.33,
 /// `crate::terminal::sys_host`).
 pub const SYS_CONSOLE_HOST: u64 = 44;
+/// A device's firmware-described interrupt line (ABI 0.36, x86-64).
+pub const SYS_IRQ_LINE: u64 = 45;
 
 /// Flaggor för `mem_map`.
 pub const MAP_WRITE: u64 = 1 << 0;
@@ -159,6 +161,8 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_PCI_ENABLE_BUS_MASTER => pci_enable_bus_master(args),
         #[cfg(target_arch = "x86_64")]
         SYS_PCI_IRQ_BIND => pci_irq_bind(args),
+        #[cfg(target_arch = "x86_64")]
+        SYS_IRQ_LINE => irq_line(args),
         SYS_INPUT_PUSH => input_push(args[0], args[1], args[2]),
         SYS_POINTER_PUSH => pointer_push(args),
         SYS_POWER => power(args),
@@ -975,6 +979,40 @@ fn pci_irq_bind([device, notification, bits, a, b, c]: [u64; 6]) -> (u64, u64) {
             return Err(CapError::Denied);
         };
         device.bind_irq(process.id, notification, bits)
+    })();
+    match result {
+        Ok(()) => (OK, 0),
+        Err(error) => (crate::ipc::cap_code(error), 0),
+    }
+}
+
+/// `device`, `op`, then for op 1 (bind) `notification`, `bits`, `gsi`, `mode`; op 2 (ack)
+/// and op 3 (unbind) take zeros.
+#[cfg(target_arch = "x86_64")]
+fn irq_line([device, op, notification, bits, gsi, mode]: [u64; 6]) -> (u64, u64) {
+    use crate::cap::{CapError, Object, rights};
+    let Some(process) = crate::sched::current_process() else { return (NOT_SUPPORTED, 0) };
+    let valid = match op {
+        1 => bits != 0 && u32::try_from(gsi).is_ok(),
+        2 | 3 => notification | bits | gsi | mode == 0,
+        _ => false,
+    };
+    if !valid {
+        return (INVALID_ARGUMENT, 0);
+    }
+    let result = (|| {
+        let Object::PciDevice(device) = process.caps().object(handle_arg(device)?, rights::MAP)? else {
+            return Err(CapError::Denied);
+        };
+        let bind = if op == 1 {
+            let Object::Notification(notification) = process.caps().object(handle_arg(notification)?, rights::SEND)? else {
+                return Err(CapError::Denied);
+            };
+            Some((gsi as u32, mode, notification, bits))
+        } else {
+            None
+        };
+        device.irq_line(process.id, bind, op == 2)
     })();
     match result {
         Ok(()) => (OK, 0),

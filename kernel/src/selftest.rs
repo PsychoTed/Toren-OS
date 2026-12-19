@@ -38,6 +38,8 @@ pub const TESTS: &[Test] = &[
     Test { id: "pci_mcfg", run: || crate::arch::pci::test_mcfg() && crate::arch::pci::test_scan() },
     Test { id: "timer", run: test_timer },
     #[cfg(target_arch = "x86_64")]
+    Test { id: "irq_line", run: crate::arch::pci::test_irq_line },
+    #[cfg(target_arch = "x86_64")]
     Test { id: "acpi_power", run: crate::acpi::test_power_descriptors },
     Test { id: "smbios_parse", run: crate::smbios::test_parse },
     Test { id: "irq_nesting", run: test_irq_nesting },
