@@ -646,8 +646,8 @@ fn unencrypted_pool_over_an_encrypted_one_mounts_and_leaves_no_key_area() {
 
     let dev = MemDevice::from_image(img).unwrap();
     let mut fs = Fs::create(dev, [0x61; 16], [0x62; 16], false).unwrap();
-    let mut salt = [0u8; 32];
-    TestRng::new(8).fill(&mut salt).unwrap();
+    let mut r = SimRng::new(8);
+    let salt: [u8; 32] = core::array::from_fn(|_| r.next_u64() as u8);
     let home = fs.create_volume(b"home", [4; 16], salt).unwrap();
     put(&mut fs, home, b"note", &marked(b'P'));
     fs.commit().unwrap();
