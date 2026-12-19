@@ -235,7 +235,7 @@ from 364 to 188 KiB.
 | NX on all data, heap and stack | on | `crash nx` |
 | WP: write protection applies to the kernel too | on | `crash wx` |
 | SMEP, SMAP, UMIP | on if the CPU has them (`-cpu max` in QEMU). The kernel never touches user memory directly | `security`, `crash smap`, `crash smep` |
-| User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
+| User-mode programs cannot halt the kernel | exceptions in ring 3 terminate the process (`USER_FAULT`), and so does a fault on the `iretq` back to ring 3 (DOS-204); gates in the IDT have DPL 0; no I/O bitmap | `selftest` (user_faults) |
 | KASLR for the kernel, randomized start for heap and stacks | on (RDRAND if present, otherwise TSC, which is weak) | `security` |
 | Guard pages below every stack (at least 128 KiB unmapped) and before the heap | on. Stack overflow causes double fault on a dedicated IST stack with clear message | `crash stack` |
 | First 4 KiB (and entire lower half) unmapped | on | `crash null` |

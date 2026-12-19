@@ -330,6 +330,11 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
         });
         crate::process::user_fault(f.vector, f.rip, address);
     }
+    // A fault on the `iretq` back to ring 3 belongs to that program too
+    // (DOS-204): end it with the program's own `rip`, not the kernel's.
+    if let Some(rip) = arch::user::bad_user_iret(f) {
+        crate::process::user_fault(f.vector, rip, None);
+    }
     let all_stopped = enter_panic();
     let console = take_console(all_stopped);
     let name = EXCEPTIONS.get(f.vector as usize).copied().unwrap_or("?");
