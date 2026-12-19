@@ -708,6 +708,8 @@ fn hwtest_report(checks_ok: bool, passed: usize, total: usize) -> ! {
         line(format_args!("hwtest file service not started: {e:?}"));
     }
     crate::user_shell::run_lines(&["hwinfo", "lsblk", "security", "irq"]);
+    #[cfg(target_arch = "x86_64")]
+    crate::programs::hwtest_touchpad();
     let verdict = |ok: bool| if ok { (Color::Green, "PASS") } else { (Color::Red, "FAIL") };
     crate::println!();
     crate::cprint!(Color::Bright, "==== Toren OS hardware test {} ({}) ====\n", crate::OS_VERSION, crate::OS_COMMIT);
