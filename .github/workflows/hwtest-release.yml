@@ -1,0 +1,102 @@
+# Publishes the hardware test image (docs/HWTEST.md) as a GitHub pre-release, so that anyone can
+# download it, run it on their PCs and send the log (.github/ISSUE_TEMPLATE/hardware-report.yml).
+# Run by hand (Actions > hwtest-release > Run workflow) on the commit to publish, usually main.
+# Each run makes a new pre-release tagged hwtest-<YYYYMMDD>-<short commit>; the binaries live only
+# there, never in the repository.
+name: hwtest-release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hwtest-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/remove-microsoft-apt-source
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf xorriso gdisk mtools dosfstools exfatprogs
+      - name: Rust (per rust-toolchain.toml)
+        run: rustup show
+      - name: Build the stick image and the ISO
+        run: make img-hwtest WALLPAPER_PNG= WALLPAPER_OVERLAY=
+      - name: Boot the stick image in QEMU (log saved, disk serial numbers hidden)
+        # The same check as by hand: the image from a USB stick on xHCI, an AHCI disk with a known
+        # serial number. The run must pass, save its log on the stick, and the serial number must
+        # appear neither on the serial port nor in the saved log.
+        run: |
+          set -eu
+          cp build/toren-x86_64-hwtest.img build/hwtest-check.img
+          truncate -s 16M build/hwtest-disk.img
+          timeout 900 qemu-system-x86_64 -M q35 -m 1G -smp 2 -display none -no-reboot \
+            -serial file:build/hwtest-check.log \
+            -drive if=none,id=stick,file=build/hwtest-check.img,format=raw \
+            -device qemu-xhci,id=xhci -device usb-storage,bus=xhci.0,drive=stick,bootindex=0 \
+            -drive if=none,id=disk,file=build/hwtest-disk.img,format=raw \
+            -device ide-hd,bus=ide.0,drive=disk,serial=HWTESTSECRET &
+          qemu=$!
+          for _ in $(seq 180); do
+            grep -aq 'Log saved: TOREN-LOGS' build/hwtest-check.log 2>/dev/null && break
+            sleep 5
+          done
+          kill $qemu 2>/dev/null || true
+          wait $qemu 2>/dev/null || true
+          grep -aq 'TEST: hwtest result pass' build/hwtest-check.log || { echo "::error::hardware test did not pass"; tail -50 build/hwtest-check.log; exit 1; }
+          grep -aq 'Log saved: TOREN-LOGS' build/hwtest-check.log || { echo "::error::log not saved"; exit 1; }
+          grep -aq 'serial="(hidden)"' build/hwtest-check.log || { echo "::error::no disk line with a hidden serial"; exit 1; }
+          mkdir -p build/hwtest-logs
+          mcopy -i build/hwtest-check.img@@66M -s ::/ build/hwtest-logs/
+          if grep -raq HWTESTSECRET build/hwtest-check.log build/hwtest-logs; then
+            echo "::error::the disk serial number is in the log"; exit 1
+          fi
+      - name: Package
+        id: pkg
+        run: |
+          set -eu
+          short=$(git rev-parse --short=12 HEAD)
+          tag="hwtest-$(date -u +%Y%m%d)-$(git rev-parse --short=7 HEAD)"
+          mkdir -p dist
+          gzip -9 -c build/toren-x86_64-hwtest.img > dist/toren-os-hwtest-x86_64.img.gz
+          cp build/toren-x86_64-hwtest.iso dist/toren-os-hwtest-x86_64.iso
+          (cd dist && sha256sum toren-os-hwtest-x86_64.img.gz toren-os-hwtest-x86_64.iso > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          SHORT: ${{ steps.pkg.outputs.short }}
+        run: |
+          set -eu
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::release $TAG exists already (one per commit and day)"; exit 1
+          fi
+          cat > dist/notes.md <<EOF
+          Hardware test image for real PCs, built from commit $SHORT. **Early prototype: test only.**
+
+          - \`toren-os-hwtest-x86_64.img.gz\`: the USB stick image. Unpack, or let Etcher/Rufus read
+            the .gz, and write it to a USB stick **whole** (Rufus: DD image mode). The test saves its log
+            on the stick, in the \`TOREN-LOGS\` partition.
+          - \`toren-os-hwtest-x86_64.iso\`: the same test, but it cannot save a log (photograph the screen).
+          - \`SHA256SUMS.txt\`: check the download with \`sha256sum -c SHA256SUMS.txt\`.
+
+          The test never writes to the machine's own disks: they are opened read-only. It writes only
+          its log to the stick. Disk serial numbers are hidden in the log.
+
+          How to run it and what the results mean: [docs/HWTEST.md](https://github.com/${GITHUB_REPOSITORY}/blob/$GITHUB_SHA/docs/HWTEST.md).
+          Send the log: [hardware report](https://github.com/${GITHUB_REPOSITORY}/issues/new?template=hardware-report.yml).
+          EOF
+          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+            --title "Hardware test $(date -u +%Y-%m-%d) ($SHORT)" --notes-file dist/notes.md \
+            dist/toren-os-hwtest-x86_64.img.gz dist/toren-os-hwtest-x86_64.iso dist/SHA256SUMS.txt

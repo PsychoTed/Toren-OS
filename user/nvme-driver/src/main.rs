@@ -42,7 +42,7 @@ mod target {
         self as l, Capabilities, Command, Controller, DATA, DATA_BYTES, DMA_PAGES, Namespace, PAGE,
     };
     use core::fmt::{self, Write};
-    use core::sync::atomic::{Ordering, fence};
+    use core::sync::atomic::{AtomicBool, Ordering, fence};
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, yield_now};
 
@@ -104,6 +104,18 @@ mod target {
     fn dma_read<T>(offset: u64) -> T {
         // SAFETY: as in `dma_write`.
         unsafe { dma_ptr::<T>(offset).read_volatile() }
+    }
+
+    /// `readonly` (the hardware test boot) hides the disk's serial number: its log is meant to be
+    /// shared publicly (docs/HWTEST.md).
+    static HIDE_SERIAL: AtomicBool = AtomicBool::new(false);
+
+    fn shown_serial(serial: &str) -> &str {
+        if HIDE_SERIAL.load(Ordering::Relaxed) {
+            "(hidden)"
+        } else {
+            serial
+        }
     }
 
     fn now() -> Result<u64, &'static str> {
@@ -607,7 +619,11 @@ mod target {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
             // `readonly`: the hardware test boot; served as `serve`, with writes refused.
-            "serve" | "readonly" => Mode::Serve,
+            "serve" => Mode::Serve,
+            "readonly" => {
+                HIDE_SERIAL.store(true, Ordering::Relaxed);
+                Mode::Serve
+            }
             "install" => Mode::Install,
             _ => return Err("unknown mode"),
         };
@@ -754,7 +770,7 @@ mod target {
         report(format_args!(
             "nvme: disk model=\"{}\" serial=\"{}\" namespace={namespace_id} blocks={} block={} size={} MiB cache={} max_transfer={} KiB\n",
             c.model(),
-            c.serial(),
+            shown_serial(c.serial()),
             n.blocks,
             n.block_size,
             n.blocks.saturating_mul(n.block_size) >> 20,

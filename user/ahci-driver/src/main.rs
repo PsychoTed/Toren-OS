@@ -41,7 +41,7 @@ mod target {
     use crate::layout::{self as l, Attached, DATA, DATA_BYTES, DMA_PAGES, Identity, PAGE};
     use crate::serve::Disk as _;
     use core::fmt::{self, Write};
-    use core::sync::atomic::{Ordering, fence};
+    use core::sync::atomic::{AtomicBool, Ordering, fence};
     use libtoren::startup::Startup;
     use libtoren::{Deadline, Endpoint, Handle, Notification, clock_get, debug_write, yield_now};
 
@@ -104,6 +104,18 @@ mod target {
     fn dma_write<T>(offset: u64, value: T) {
         // SAFETY: an aligned location in the mapped DMA allocation.
         unsafe { dma_ptr::<T>(offset).write_volatile(value) }
+    }
+
+    /// `readonly` (the hardware test boot) hides the disk's serial number: its log is meant to be
+    /// shared publicly (docs/HWTEST.md).
+    static HIDE_SERIAL: AtomicBool = AtomicBool::new(false);
+
+    fn shown_serial(serial: &str) -> &str {
+        if HIDE_SERIAL.load(Ordering::Relaxed) {
+            "(hidden)"
+        } else {
+            serial
+        }
     }
 
     fn now() -> Result<u64, &'static str> {
@@ -487,7 +499,11 @@ mod target {
             "selftest" => Mode::Selftest,
             "selftest-abort" => Mode::Abort,
             // `readonly`: the hardware test boot; served as `serve`, with writes refused.
-            "serve" | "readonly" => Mode::Serve,
+            "serve" => Mode::Serve,
+            "readonly" => {
+                HIDE_SERIAL.store(true, Ordering::Relaxed);
+                Mode::Serve
+            }
             "install" => Mode::Install,
             _ => return Err("unknown mode".into()),
         };
@@ -740,7 +756,7 @@ mod target {
         report(format_args!(
             "ahci: port {port}: disk model=\"{}\" serial=\"{}\" sectors={} sector={} physical={} size={} MiB\n",
             id.model(),
-            id.serial(),
+            shown_serial(id.serial()),
             id.sectors,
             id.sector_size,
             id.physical_sector_size,
