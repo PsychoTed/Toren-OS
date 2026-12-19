@@ -373,19 +373,23 @@ fn launch_display(
 /// call finds nothing. Returns the process for a caller that waits (the self-test).
 pub fn start_acpi_server() -> Option<Arc<Process>> {
     let Target::Module(module) = find_any("acpi-server")?;
-    let (tables, len) = crate::acpi::take_aml_snapshot()?;
-    start_acpi_server_with(module, tables, len)
+    let tables = crate::acpi::take_aml_snapshot()?;
+    start_acpi_server_with(module, tables, crate::acpi::take_nvs_snapshot())
 }
 
-fn start_acpi_server_with(
-    module: &'static Module, tables: crate::mm::tryarc::TryArc<crate::mm::memobj::MemObject>, len: usize,
-) -> Option<Arc<Process>> {
+type Snapshot = (crate::mm::tryarc::TryArc<crate::mm::memobj::MemObject>, usize);
+
+/// Grants: `acpi-tables` (the AML snapshot) and, when the machine has ACPI NVS, `acpi-nvs`
+/// (`acpi::snapshot_nvs`), both read-only. Arguments: the two lengths (0 = no NVS).
+fn start_acpi_server_with(module: &'static Module, tables: Snapshot, nvs: Option<Snapshot>) -> Option<Arc<Process>> {
     use crate::cap::rights;
-    let grant = Grant {
-        name: "acpi-tables", object: Object::Memory(tables),
-        rights: rights::READ | rights::MAP, under: None, flags: 0,
-    };
-    match start_module(module, &alloc::format!("{len}"), &[grant]) {
+    let read_only = |name, object| Grant { name, object: Object::Memory(object), rights: rights::READ | rights::MAP, under: None, flags: 0 };
+    let args = alloc::format!("{} {}", tables.1, nvs.as_ref().map_or(0, |n| n.1));
+    let mut grants = alloc::vec![read_only("acpi-tables", tables.0)];
+    if let Some((object, _)) = nvs {
+        grants.push(read_only("acpi-nvs", object));
+    }
+    match start_module(module, &args, &grants) {
         Ok(process) => Some(process),
         Err(e) => {
             crate::println!("acpi-server: not started ({e:?})");
@@ -394,26 +398,31 @@ fn start_acpi_server_with(
     }
 }
 
-/// `acpi-server` gets QEMU's DSDT, loads it without a failed table and exits 0, and the
-/// snapshot is handed out only once.
-/// The snapshot is put back afterwards, so the leak check sees the boot state.
+/// `acpi-server` gets QEMU's DSDT (and NVS, if the firmware has any), loads it without a
+/// failed table and exits 0, and each snapshot is handed out only once. The snapshots are
+/// put back afterwards, so the leak check sees the boot state.
 #[cfg(feature = "selftest")]
 pub fn test_acpi_server() -> bool {
-    let (Some(Target::Module(module)), Some((tables, len))) = (find_any("acpi-server"), crate::acpi::take_aml_snapshot()) else {
+    let (Some(Target::Module(module)), Some(tables)) = (find_any("acpi-server"), crate::acpi::take_aml_snapshot()) else {
         crate::test::line(format_args!("acpi_server no module or no AML snapshot"));
         return false;
     };
-    let once = crate::acpi::take_aml_snapshot().is_none();
+    let nvs = crate::acpi::take_nvs_snapshot();
+    let once = crate::acpi::take_aml_snapshot().is_none() && crate::acpi::take_nvs_snapshot().is_none();
     // Captured: the report would otherwise land in the middle of `selftest --json` output.
     let mut status = None;
     let out = crate::syscall::capture_debug_write(|| {
-        status = start_acpi_server_with(module, tables.clone(), len).and_then(|p| p.wait(20_000));
+        status = start_acpi_server_with(module, tables.clone(), nvs.clone()).and_then(|p| p.wait(20_000));
     });
-    crate::acpi::restore_aml_snapshot(tables, len);
+    crate::acpi::restore_aml_snapshot(tables.0, tables.1);
+    let had_nvs = nvs.is_some();
+    if let Some((object, len)) = nvs {
+        crate::acpi::restore_nvs_snapshot(object, len);
+    }
     let reported = out.starts_with(b"acpi-server: 1 AML tables, 0 failed to load, ");
     if status != Some(process::ExitStatus::Exited(0)) || !once || !reported {
         let out = core::str::from_utf8(&out).unwrap_or("(not UTF-8)").trim_end();
-        crate::test::line(format_args!("acpi_server status={status:?} snapshot_taken_once={once} output={out:?}"));
+        crate::test::line(format_args!("acpi_server status={status:?} nvs={had_nvs} snapshot_taken_once={once} output={out:?}"));
         return false;
     }
     true

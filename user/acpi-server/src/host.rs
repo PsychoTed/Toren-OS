@@ -85,7 +85,11 @@ pub fn main() -> i32 {
         } else {
             Policy::Absent
         };
-        let handler = NoHardware { clock, policy };
+        let handler = NoHardware {
+            clock,
+            policy,
+            nvs: &[],
+        };
         let report: Report = match catch_unwind(AssertUnwindSafe(|| scan::scan(handler, blob))) {
             Ok(report) => report,
             Err(_) => {

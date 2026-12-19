@@ -41,9 +41,13 @@ serial-bus resource descriptors, and its host callbacks for hardware access cann
    values were guessed. Refusing the reads instead is not useful: loading a table runs its top-level
    code, which on most machines reads PCI configuration, and the interpreter stops loading at the
    first refused access.
-4. **Later stages add access one space at a time, each checked by the kernel:** read-only access to
-   ACPI NVS and reserved firmware memory first (most `_STA` and `_CRS` values come from there),
-   then PCI configuration reads, then I/O ports from the FADT and from `OperationRegion`
+4. **Later stages add access one space at a time, each checked by the kernel.** Stage 2 (done):
+   `acpi::snapshot_nvs` copies every ACPI NVS range (memory-map type 3) at boot into a header page
+   plus the bytes, granted read-only as `acpi-nvs`; `acpi-server` answers SystemMemory reads that
+   fall entirely inside one range from that copy. Most `_STA` and `_CRS` values (Intel GNVS and
+   similar) live there. It is a snapshot: values firmware changes later are not seen, and
+   "reserved" memory is deliberately not included (it can hold device registers, where a read
+   has side effects). Next: PCI configuration reads, then I/O ports from the FADT and from `OperationRegion`
    declarations, then the embedded controller. Writes come last, and only for named purposes
    (shutdown, sleep, backlight). Each stage needs its own capability (ADR-0026 style) and review.
 5. **`acpi` 7.0.0-pre2 is vendored** in `user/third_party/acpi` with small patches so it builds on

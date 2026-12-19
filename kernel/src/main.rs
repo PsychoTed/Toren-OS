@@ -153,6 +153,7 @@ extern "C" fn kmain2() -> ! {
     // retained ACPI data is owned by the kernel, as is the copied Limine map.
     // The AML tables go to acpi-server later; copy them while they still exist.
     acpi::snapshot_aml();
+    acpi::snapshot_nvs();
     let acpi_reclaimed = unsafe { mm::reclaim_acpi() };
     #[cfg(feature = "selftest")]
     test::record_acpi_reclaim(acpi, acpi_reclaimed);

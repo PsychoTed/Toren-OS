@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The interpreter's view of the machine. In this first stage it has none: no
-//! SystemMemory, SystemIO or PCI configuration access that AML attempts reaches hardware.
-//! Every one is counted, writes are dropped, and reads either fail ([`Policy::Deny`]) or
-//! return what absent hardware would ([`Policy::Absent`]: zero for memory, all-ones for
-//! I/O ports and PCI configuration).
+//! The interpreter's view of the machine. No SystemMemory, SystemIO or PCI configuration
+//! access that AML attempts reaches hardware. Reads of ACPI NVS memory are answered from the
+//! kernel's boot-time copy ([`NvsRange`], ADR-0035 stage 2) and counted in [`SERVED`].
+//! Every other access is counted in [`DENIED`], writes are dropped, and reads either fail
+//! ([`Policy::Deny`]) or return what absent hardware would ([`Policy::Absent`]: zero for
+//! memory, all-ones for I/O ports and PCI configuration).
 //!
 //! `Absent` exists because loading a table runs its top-level code, and on most real
 //! machines that code reads PCI configuration or firmware memory: with `Deny` the
@@ -16,6 +17,24 @@ use acpi::aml::op_region::RegionSpace;
 use acpi::{Handle, Handler, PciAddress, RawPhysicalMapping};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+/// SystemMemory reads answered from the NVS copy.
+pub static SERVED: AtomicU64 = AtomicU64::new(0);
+
+/// One ACPI NVS range: its physical base and the kernel's boot-time copy of its bytes.
+#[derive(Clone, Copy)]
+pub struct NvsRange {
+    pub base: u64,
+    pub bytes: &'static [u8],
+}
+
+/// The copied bytes for `length` bytes at physical `address`, if one range holds them all.
+pub fn nvs(ranges: &[NvsRange], address: u64, length: usize) -> Option<&'static [u8]> {
+    ranges.iter().find_map(|r| {
+        let start = usize::try_from(address.checked_sub(r.base)?).ok()?;
+        r.bytes.get(start..start.checked_add(length)?)
+    })
+}
+
 /// Accesses that did not reach hardware so far, by space: memory, I/O, PCI configuration.
 pub static DENIED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -27,6 +46,15 @@ static NEXT_MUTEX: AtomicU32 = AtomicU32::new(1);
 pub struct NoHardware {
     pub clock: fn() -> u64,
     pub policy: Policy,
+    pub nvs: &'static [NvsRange],
+}
+
+impl NoHardware {
+    fn memory<const N: usize>(&self, address: usize) -> [u8; N] {
+        nvs(self.nvs, address as u64, N)
+            .and_then(|b| b.try_into().ok())
+            .unwrap_or([0; N])
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,18 +77,19 @@ impl Handler for NoHardware {
 
     unsafe fn unmap_physical_region<T>(&self, _region: RawPhysicalMapping<T>) {}
 
-    // Reached only when `check_native_access` allowed the access (`Policy::Absent`).
-    fn read_u8(&self, _: usize) -> u8 {
-        0
+    // Reached only when `check_native_access` allowed the access: from the NVS copy, else
+    // zero (`Policy::Absent`).
+    fn read_u8(&self, a: usize) -> u8 {
+        u8::from_le_bytes(self.memory(a))
     }
-    fn read_u16(&self, _: usize) -> u16 {
-        0
+    fn read_u16(&self, a: usize) -> u16 {
+        u16::from_le_bytes(self.memory(a))
     }
-    fn read_u32(&self, _: usize) -> u32 {
-        0
+    fn read_u32(&self, a: usize) -> u32 {
+        u32::from_le_bytes(self.memory(a))
     }
-    fn read_u64(&self, _: usize) -> u64 {
-        0
+    fn read_u64(&self, a: usize) -> u64 {
+        u64::from_le_bytes(self.memory(a))
     }
     fn write_u8(&self, _: usize, _: u8) {}
     fn write_u16(&self, _: usize, _: u16) {}
@@ -111,10 +140,15 @@ impl Handler for NoHardware {
     fn check_native_access(
         &self,
         space: RegionSpace,
-        _address: u64,
-        _length: usize,
-        _write: bool,
+        address: u64,
+        length: usize,
+        write: bool,
     ) -> Result<(), AmlError> {
+        if space == RegionSpace::SystemMemory && !write && nvs(self.nvs, address, length).is_some()
+        {
+            SERVED.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
         let slot = match space {
             RegionSpace::SystemMemory => 0,
             RegionSpace::SystemIO => 1,
@@ -125,5 +159,63 @@ impl Handler for NoHardware {
             Policy::Deny => Err(AmlError::NoHandlerForRegionAccess(space)),
             Policy::Absent => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvs_lookup_stays_inside_one_range() {
+        static A: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        static B: [u8; 4] = [9, 10, 11, 12];
+        let ranges = [
+            NvsRange {
+                base: 0x1000,
+                bytes: &A,
+            },
+            NvsRange {
+                base: 0x1008,
+                bytes: &B,
+            },
+        ];
+        assert_eq!(nvs(&ranges, 0x1004, 4), Some(&A[4..8]));
+        assert_eq!(nvs(&ranges, 0x1009, 2), Some(&B[1..3]));
+        // Straddling two ranges, before the first, past the end, address overflow.
+        assert_eq!(nvs(&ranges, 0x1006, 4), None);
+        assert_eq!(nvs(&ranges, 0xfff, 1), None);
+        assert_eq!(nvs(&ranges, 0x100b, 2), None);
+        assert_eq!(nvs(&ranges, u64::MAX, 8), None);
+        let handler = NoHardware {
+            clock: || 0,
+            policy: Policy::Deny,
+            nvs: ranges_static(),
+        };
+        assert_eq!(handler.read_u32(0x1000), 0x0403_0201);
+        assert_eq!(handler.read_u32(0x2000), 0);
+        assert!(
+            handler
+                .check_native_access(RegionSpace::SystemMemory, 0x1000, 4, false)
+                .is_ok()
+        );
+        assert!(
+            handler
+                .check_native_access(RegionSpace::SystemMemory, 0x1000, 4, true)
+                .is_err()
+        );
+        assert!(
+            handler
+                .check_native_access(RegionSpace::SystemIO, 0x1000, 1, false)
+                .is_err()
+        );
+    }
+
+    fn ranges_static() -> &'static [NvsRange] {
+        static A: [u8; 4] = [1, 2, 3, 4];
+        Box::leak(Box::new([NvsRange {
+            base: 0x1000,
+            bytes: &A,
+        }]))
     }
 }
