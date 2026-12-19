@@ -180,6 +180,7 @@ extern "C" fn kmain2() -> ! {
         arch::pci::start_usb_input();
     }
     if test::active() {
+        #[cfg(target_arch = "x86_64")]
         test::set_usb_allowed(usb_input);
         test::run()
     }
