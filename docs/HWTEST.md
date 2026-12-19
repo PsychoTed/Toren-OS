@@ -133,4 +133,6 @@ partition of a USB stick.
 
 - A kernel panic stops the run where it happens, before the log is saved: photograph the screen.
 - The log goes to the first USB stick that has a `TOREN-LOGS` partition, on the first xHCI
-  controller that has one; USB 2 sticks behind a hub, and EHCI-only machines, are not handled.
+  controller that has one. A stick behind a USB 2.0 hub (a front panel or the back USB 2.0 ports
+  of many desktop boards) works; one behind the SuperSpeed side of a USB 3 hub, and EHCI-only
+  machines, are not handled.

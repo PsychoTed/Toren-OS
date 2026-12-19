@@ -123,6 +123,7 @@ boot-diag-no-i8042       uefi max     2 boot_diag_no_i8042 release
 boot-diag-nops2          uefi max     2 boot_diag_nops2 release
 usb-keyboard-boot        uefi max     2 usb_keyboard_boot release
 usb-keyboard-shell       uefi max     2 usb_keyboard_shell release
+usb-hub-shell            uefi max     2 usb_keyboard_shell release
 release-boot-qemu64      bios qemu64  1 boot            release
 release-json-bios        bios max     4 json            release
 tfs-ram                  bios max     2 tfs             release
@@ -230,7 +231,8 @@ run_case_once() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
-    if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ]]; then
+    if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ||
+        "$name" = usb-hub-shell ]]; then
         machine=q35,i8042=off
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G
@@ -252,6 +254,16 @@ run_case_once() {
             -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
             -device usb-kbd,bus=xhci.0,port=1,id=usbkbd
             -device usb-mouse,bus=xhci.0,port=2)
+    elif [[ "$name" = usb-hub-shell ]]; then
+        # The same, behind hubs: keyboard on port 1 of a hub on QEMU USB 2
+        # port 1 (xHCI root port 5), mouse on port 2 of a second hub on that
+        # hub's port 3 (two tiers).
+        devices=(-device pcie-root-port,id=pci-test-port
+            -device nec-usb-xhci,bus=pci-test-port,id=xhci,msi=on
+            -device usb-hub,bus=xhci.0,port=1
+            -device usb-kbd,bus=xhci.0,port=1.1,id=usbkbd
+            -device usb-hub,bus=xhci.0,port=1.3
+            -device usb-mouse,bus=xhci.0,port=1.3.2)
     elif [[ "$name" = pci-ecam ]]; then
         devices=(-device pcie-root-port,id=pci-test-port -device qemu-xhci,bus=pci-test-port)
     elif [[ "$name" = pci-device-legacy ]]; then
@@ -508,7 +520,8 @@ run_case_once() {
         python3 -I tests/qmp_events.py "$OUT/$name.qmp" "$TIMEOUT" > "$OUT/$name.events" 2>&1 &
         events_pid=$!
     fi
-    if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot || "$name" = usb-keyboard-shell ]]; then
+    if [[ "$name" = xhci-driver || "$name" = usb-keyboard-boot || "$name" = usb-keyboard-shell ||
+        "$name" = usb-hub-shell ]]; then
         python3 -I tests/xhci_input.py "$OUT/$name.mon" "$OUT/$name.log" "$name" >"$OUT/$name.input" 2>&1 &
         input_pid=$!
     fi
@@ -920,6 +933,18 @@ sys.exit(0 if ok else 1)
             verdict="FAIL (USB keyboard or mouse input did not arrive)"
         fi
     fi
+    if [[ "$name" = usb-hub-shell && "$verdict" = OK ]]; then
+        if [[ "$input_rc" != 0 ]] ||
+            ! grep -aqE '^TEST: usb_keyboard_shell pass typed=torenAk+ok held=[0-9]+[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^TEST: usb_pointer pass x=[1-9][0-9]* y=[1-9][0-9]* pressed=true released=true[[:space:]]*$' "$OUT/$name.log" ||
+            ! grep -aqE '^xhci-driver: root port 5 hub ports=8 ' "$OUT/$name.log" ||
+            ! grep -aqE '^xhci-driver: hub port 5\.3 hub ports=8 ' "$OUT/$name.log" ||
+            ! grep -aqE '^xhci-driver: hub port 5\.3\.2 mouse boot protocol ' "$OUT/$name.log" ||
+            ! grep -aqF 'xhci-driver: hub port 5.1 device detached' "$OUT/$name.log" ||
+            [[ $(grep -acE '^xhci-driver: hub port 5\.1 keyboard boot protocol ' "$OUT/$name.log") -lt 2 ]]; then
+            verdict="FAIL (USB input behind hubs did not arrive)"
+        fi
+    fi
     if [[ "$name" = usb-keyboard-boot && "$verdict" = OK ]]; then
         if [[ "$input_rc" != 0 ]] ||
             ! grep -aqF 'USB probe: keyboard input confirmed' "$OUT/$name.log"; then
@@ -1213,7 +1238,7 @@ while read -r name _; do
                 echo "      -- disk start and NVMe driver output --"
                 grep -aE '^(nvme:|ahci:|Disk:|PCI|tfs-server:|fsread)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 ;;
-            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell)
+            xhci-driver*|usb-keyboard-boot|usb-keyboard-shell|usb-hub-shell)
                 echo "      -- xHCI driver serial output --"
                 grep -aE '^(xhci-driver:|USB probe:)' "$OUT/$name.log" | tail -45 | sed 's/^/      /'
                 if [ -s "$OUT/$name.input" ]; then

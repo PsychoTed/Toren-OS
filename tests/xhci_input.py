@@ -28,12 +28,19 @@ def wait_for_count(log, marker, n):
     raise TimeoutError(f"missing xHCI marker {marker!r} x{n}")
 
 
-def type_into_shell(monitor, log):
-    """Default-boot keyboard: type, hold a key, replug, type again."""
+def type_into_shell(monitor, log, hubs=False):
+    """Default-boot keyboard: type, hold a key, replug, type again.
+
+    With `hubs`, the keyboard sits on port 1 of a hub on QEMU's first USB 2
+    port (xHCI root port 5) and the mouse behind a second hub
+    (usb-hub-shell): the replug goes through the hub's status change
+    endpoint.
+    """
     armed = b"report ring armed"
     wait_for_marker(log, b"xhci-driver: keyboard input active")
-    # Keyboard and mouse rings.
-    wait_for_count(log, armed, 2)
+    # Keyboard and mouse rings, and each hub's status change ring.
+    rings = 4 if hubs else 2
+    wait_for_count(log, armed, rings)
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(3)
         connection.connect(monitor)
@@ -49,9 +56,14 @@ def type_into_shell(monitor, log):
         send(b"sendkey k 1500", 2.0)
         # Unplug, then plug a keyboard back in; the driver must find it.
         send(b"device_del usbkbd", 1.0)
-        send(b"device_add usb-kbd,bus=xhci.0,port=1,id=usbkbd2")
-        wait_for_marker(log, b"(hotplug)")
-        wait_for_count(log, armed, 3)
+        if hubs:
+            wait_for_marker(log, b"hub port 5.1 device detached")
+            send(b"device_add usb-kbd,bus=xhci.0,port=1.1,id=usbkbd2")
+            wait_for_count(log, b"xhci-driver: hub port 5.1 connected", 2)
+        else:
+            send(b"device_add usb-kbd,bus=xhci.0,port=1,id=usbkbd2")
+            wait_for_marker(log, b"(hotplug)")
+        wait_for_count(log, armed, rings + 1)
         for key in b"ok":
             send(b"sendkey " + bytes([key]) + b" 40")
         send(b"sendkey ret 40")
@@ -71,8 +83,8 @@ def type_into_shell(monitor, log):
 def main():
     monitor, log, mode = sys.argv[1:]
     log = Path(log)
-    if mode == "usb-keyboard-shell":
-        type_into_shell(monitor, log)
+    if mode in ("usb-keyboard-shell", "usb-hub-shell"):
+        type_into_shell(monitor, log, hubs=mode == "usb-hub-shell")
         return
     if mode == "usb-keyboard-boot":
         wait_for_marker(log, b"USB probe: press and release a key now")

@@ -8,10 +8,12 @@ use crate::descriptor::{
     CONFIG_HEADER_SIZE, Configuration, DEVICE_DESCRIPTOR_SIZE, InterruptIn, MAX_CONFIG_SIZE,
     configuration, configuration_length, device_ids, ep0_max_packet, short_packet_length,
 };
+use crate::hub::{Hub, Location};
 use crate::layout::{Cursor, TRANSFER_ENTRIES, TRANSFER_SLOTS};
 use crate::ports::PortState;
 use core::sync::atomic::{Ordering, fence};
 
+pub(super) mod hub;
 pub(super) mod storage;
 
 pub(super) const DMA_OFFSET: u64 = 0x40_0000;
@@ -32,10 +34,12 @@ const BLOCK_SET_ADDRESS: u32 = 1 << 9;
 const ADDRESS_TIMEOUT_NS: u64 = 5_000_000_000;
 const ADDRESS_ATTEMPTS: u32 = 3;
 
-// Returned by value like the former Option<ActiveSlot>; no allocator here.
-#[allow(clippy::large_enum_variant)]
+/// The outcome of one setup attempt. An active device is stored in its
+/// entry of the slot table, not returned: moving an `ActiveSlot` (about
+/// 1 KiB) through every caller's frame costs the 16 KiB user stack.
 pub(super) enum Configured {
-    Active(ActiveSlot),
+    /// In `slots[index]`.
+    Active(usize),
     /// Disabled again: not a device this driver uses, or it failed later.
     Skipped,
     /// Disabled again after addressing failed: worth a port reset and retry.
@@ -78,7 +82,7 @@ const HEX_DUMP_LIMIT: usize = 256;
 #[inline(never)]
 /// Logs descriptor bytes 32 per line, so a photo of the screen is enough
 /// to read a device's descriptors.
-fn hex_dump(port: u64, label: &str, bytes: &[u8]) {
+fn hex_dump(place: Location, label: &str, bytes: &[u8]) {
     let shown = &bytes[..bytes.len().min(HEX_DUMP_LIMIT)];
     for (line, chunk) in shown.chunks(32).enumerate() {
         let mut text = [0u8; 32 * 3];
@@ -90,13 +94,13 @@ fn hex_dump(port: u64, label: &str, bytes: &[u8]) {
         }
         let text = core::str::from_utf8(&text[..chunk.len() * 3]).unwrap_or("");
         report(format_args!(
-            "xhci-driver: root port {port} {label} +{:03x}: {text}\n",
+            "xhci-driver: {place} {label} +{:03x}: {text}\n",
             line * 32
         ));
     }
     if shown.len() < bytes.len() {
         report(format_args!(
-            "xhci-driver: root port {port} {label}: {} more bytes not shown\n",
+            "xhci-driver: {place} {label}: {} more bytes not shown\n",
             bytes.len() - shown.len()
         ));
     }
@@ -169,12 +173,23 @@ pub(super) struct ActiveSlot {
     keyboard_report: Option<hid::KeyboardReport>,
     /// The newest mouse report and its wheel byte (0 without one).
     mouse_report: Option<(hid::MouseReport, i8)>,
-    /// Set for a report-protocol keyboard (no boot interface).
-    report_layouts: [report::Layouts; 2],
+    /// HID report layouts, or a hub's port state.
+    function: Function,
     /// Undecoded report-protocol reports logged so far.
     unmatched_reports: u8,
     /// `storage` mode: the device's configured bulk endpoints.
     storage: Option<storage::Bulk>,
+}
+
+/// What a slot's interrupt endpoints carry. A device is a HID device or a
+/// hub, never both: sharing the space keeps `ActiveSlot`, of which the
+/// driver holds `MAX_SLOTS` on its 16 KiB stack, from growing.
+#[allow(clippy::large_enum_variant)] // both variants are about the same size
+enum Function {
+    /// Report-protocol layouts per receiver (default = boot protocol).
+    Hid([report::Layouts; 2]),
+    /// A hub: its ports. Its status change endpoint is receiver 0.
+    Hub(Hub),
 }
 
 impl ActiveSlot {
@@ -195,6 +210,11 @@ pub(super) struct Endpoint0 {
     /// (`storage.rs`); 0 in the other modes, where mass-storage devices are not used.
     pub storage_dma: u64,
     pub storage_data: u64,
+    /// HCIVERSION: hub fields go in by Configure Endpoint from 0.96 on.
+    pub hci_version: u16,
+    /// Where the device of `slot` sits, and its xHCI speed ID.
+    pub location: Location,
+    pub speed: u32,
 }
 
 impl Endpoint0 {
@@ -205,8 +225,9 @@ impl Endpoint0 {
         ports: &mut RootPorts,
         port: u64,
         mut speed: u32,
-    ) -> Result<Option<ActiveSlot>, &'static str> {
-        let protocol = ports.protocols[port as usize - 1];
+        slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+    ) -> Result<Option<usize>, &'static str> {
+        let location = Location::root(port as u8);
         // Like Linux hub_port_init: a device that fails addressing gets a
         // new slot after another port reset, a few times.
         for attempt in 0..ADDRESS_ATTEMPTS {
@@ -223,32 +244,8 @@ impl Endpoint0 {
                 };
                 speed = again;
             }
-            let Some(initial) = ep0_max_packet(protocol.major, speed, None) else {
-                report(format_args!(
-                    "xhci-driver: root port {port} skipped: unsupported EP0 speed\n"
-                ));
-                return Ok(None);
-            };
-            let slot = rings.issue(
-                io,
-                ports,
-                self.doorbell,
-                0,
-                (ENABLE_SLOT << 10) | (u32::from(protocol.slot_type) << 16),
-                None,
-            )?;
-            if slot == 0 || slot as usize > MAX_SLOTS {
-                return Err("invalid enabled slot");
-            }
-            let offset = u64::from(slot - 1) * u64::from(DMA_PAGES) * PAGE;
-            let endpoint = Self {
-                slot,
-                offset: self.offset + offset,
-                dma: self.dma + offset,
-                ..*self
-            };
-            match endpoint.configure(io, rings, ports, port, speed, initial, attempt)? {
-                Configured::Active(active) => return Ok(Some(active)),
+            match self.attempt(io, rings, ports, location, speed, attempt, slots)? {
+                Configured::Active(index) => return Ok(Some(index)),
                 Configured::Skipped => return Ok(None),
                 Configured::AddressFailed => {}
             }
@@ -257,6 +254,58 @@ impl Endpoint0 {
             "xhci-driver: root port {port} skipped: addressing failed {ADDRESS_ATTEMPTS} times\n"
         ));
         Ok(None)
+    }
+
+    /// Enable a slot for the device at `location` and set it up once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attempt(
+        &self,
+        io: &EventRegisters<'_>,
+        rings: &mut Rings,
+        ports: &mut RootPorts,
+        location: Location,
+        speed: u32,
+        attempt: u32,
+        slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+    ) -> Result<Configured, &'static str> {
+        let protocol = ports.protocols[usize::from(location.root_port) - 1];
+        // Hubs here are USB 2.0 hubs (a USB 3 hub's SuperSpeed side is skipped).
+        let major = if location.depth == 0 {
+            protocol.major
+        } else {
+            2
+        };
+        let Some(initial) = ep0_max_packet(major, speed, None) else {
+            report(format_args!(
+                "xhci-driver: {location} skipped: unsupported EP0 speed\n"
+            ));
+            return Ok(Configured::Skipped);
+        };
+        let slot = rings.issue(
+            io,
+            ports,
+            self.doorbell,
+            0,
+            (ENABLE_SLOT << 10) | (u32::from(protocol.slot_type) << 16),
+            None,
+        )?;
+        if slot == 0 || slot as usize > MAX_SLOTS {
+            return Err("invalid enabled slot");
+        }
+        let destination = &mut slots[slot as usize - 1];
+        if destination.is_some() {
+            return Err("enabled slot is still in use");
+        }
+        let offset = u64::from(slot - 1) * u64::from(DMA_PAGES) * PAGE;
+        let endpoint = Self {
+            slot,
+            offset: self.offset + offset,
+            dma: self.dma + offset,
+            location,
+            speed,
+            ..*self
+        };
+        endpoint.configure(io, rings, ports, major, initial, attempt, destination)
     }
 
     /// Address Device, with BSR (no SET_ADDRESS, slot to Default) or
@@ -268,10 +317,10 @@ impl Endpoint0 {
         io: &EventRegisters<'_>,
         rings: &mut Rings,
         ports: &mut RootPorts,
-        port: u64,
         block_set_address: bool,
         force_timeout: bool,
     ) -> Result<(), &'static str> {
+        let port = self.location.root_port;
         let control = (ADDRESS_DEVICE << 10)
             | (self.slot << 24)
             | if block_set_address {
@@ -302,9 +351,10 @@ impl Endpoint0 {
             Ok(_) => Err("address completion for wrong slot"),
             Err(error) => {
                 report(format_args!(
-                    "xhci-driver: root port {port} Address Device BSR={} failed: {error}; PORTSC={:#010x}\n",
+                    "xhci-driver: {} Address Device BSR={} failed: {error}; PORTSC={:#010x}\n",
+                    self.location,
                     u32::from(block_set_address),
-                    ports.status(io.regs, port as usize),
+                    ports.status(io.regs, usize::from(port)),
                 ));
                 Err(error)
             }
@@ -317,13 +367,15 @@ impl Endpoint0 {
         io: &EventRegisters<'_>,
         rings: &mut Rings,
         ports: &mut RootPorts,
-        port: u64,
-        speed: u32,
+        major: u8,
         initial: u32,
         attempt: u32,
+        destination: &mut Option<ActiveSlot>,
     ) -> Result<Configured, &'static str> {
         let slot = self.slot;
-        let protocol = ports.protocols[port as usize - 1];
+        let place = self.location;
+        let port = u64::from(place.root_port);
+        let speed = self.speed;
         for offset in (self.offset..self.offset + u64::from(DMA_PAGES) * PAGE).step_by(4) {
             dma_write(offset, 0);
         }
@@ -332,8 +384,8 @@ impl Endpoint0 {
         let slot_context = input + self.context_size;
         let endpoint = slot_context + self.context_size;
         dma_write(input + 4, 0b11); // Add slot and EP0.
-        dma_write(slot_context, (1 << 27) | (speed << 20)); // One context entry after the slot.
-        dma_write(slot_context + 4, (port as u32) << 16);
+        // One context entry after the slot; route string and TT for hubs.
+        self.write_slot_context(slot_context, 1, None);
         dma_write(endpoint + 4, (initial << 16) | (4 << 3) | (3 << 1)); // Control, CErr=3.
         let mut transfer = Cursor::new();
         if self.wrap_probe {
@@ -361,18 +413,20 @@ impl Endpoint0 {
         // Report-protocol layouts per receiver (default = boot protocol).
         let mut layouts = [report::Layouts::default(); 2];
         let mut bulk = None;
+        let mut hub_ports = None;
         let mut address_failed = false;
         let result = (|| {
             let status = ports.advance(io.regs, port as usize, false)?;
+            // Behind a hub the root port carries the hub's speed.
             if !matches!(ports.states[port as usize - 1], PortState::Ready)
-                || (status >> 10) & 0x0f != speed
+                || (place.depth == 0 && (status >> 10) & 0x0f != speed)
             {
                 return Err("device changed before addressing");
             }
             // Linux and Windows order: enable EP0 without SET_ADDRESS, read
             // the descriptor header at address 0, then SET_ADDRESS. Some
             // devices do not answer a SET_ADDRESS that comes first (DOS-164).
-            self.address(io, rings, ports, port, true, false)
+            self.address(io, rings, ports, true, false)
                 .inspect_err(|_| address_failed = true)?;
             let mut prefix = [0; 8];
             if self
@@ -402,8 +456,8 @@ impl Endpoint0 {
             if prefix[0] != DEVICE_DESCRIPTOR_SIZE as u8 || prefix[1] != 1 {
                 return Err("invalid device descriptor header");
             }
-            let packet = ep0_max_packet(protocol.major, speed, Some(prefix[7]))
-                .ok_or("invalid EP0 packet size")?;
+            let packet =
+                ep0_max_packet(major, speed, Some(prefix[7])).ok_or("invalid EP0 packet size")?;
             if packet != initial {
                 dma_write(input + 4, 0b10); // Evaluate EP0 only.
                 dma_write(endpoint + 4, (packet << 16) | (4 << 3) | (3 << 1));
@@ -428,8 +482,8 @@ impl Endpoint0 {
             );
             // CI fixture only (`ep0-wrap-probe` argument, QEMU port 2 holds a
             // USB stick): one forced SET_ADDRESS timeout exercises the retry.
-            let force_timeout = self.wrap_probe && port == 2 && attempt == 0;
-            self.address(io, rings, ports, port, false, force_timeout)
+            let force_timeout = self.wrap_probe && place == Location::root(2) && attempt == 0;
+            self.address(io, rings, ports, false, force_timeout)
                 .inspect_err(|_| address_failed = true)?;
             if force_timeout {
                 return Err("forced Address Device timeout did not fail");
@@ -453,7 +507,7 @@ impl Endpoint0 {
             }
             let (vid, pid) = device_ids(descriptor).ok_or("invalid device descriptor")?;
             report(format_args!(
-                "xhci-driver: root port {port} device descriptor vid={vid:04x} pid={pid:04x}\n"
+                "xhci-driver: {place} device descriptor vid={vid:04x} pid={pid:04x}\n"
             ));
             let mut header = [0; CONFIG_HEADER_SIZE];
             if self.read_descriptor(
@@ -475,11 +529,11 @@ impl Endpoint0 {
                 {
                     // Cameras and audio devices (UVC/UAC) often have several KiB.
                     report(format_args!(
-                        "xhci-driver: root port {port} configuration is {declared} bytes, over the {MAX_CONFIG_SIZE}-byte limit: device skipped\n"
+                        "xhci-driver: {place} configuration is {declared} bytes, over the {MAX_CONFIG_SIZE}-byte limit: device skipped\n"
                     ));
                     return Ok(());
                 }
-                hex_dump(port, "configuration header", &header);
+                hex_dump(place, "configuration header", &header);
                 return Err("invalid configuration descriptor header");
             };
             let mut configuration_bytes = [0; MAX_CONFIG_SIZE];
@@ -494,12 +548,40 @@ impl Endpoint0 {
             if actual != total || configuration_bytes[..CONFIG_HEADER_SIZE] != header {
                 return Err("configuration descriptor length or header changed");
             }
+            if let Some(endpoint) =
+                crate::descriptor::hub_endpoint(&configuration_bytes[..actual], major, speed)
+            {
+                let Some(found) = self.configure_hub(
+                    io,
+                    rings,
+                    ports,
+                    &mut transfer,
+                    major,
+                    configuration_bytes[5],
+                    endpoint,
+                )?
+                else {
+                    return Ok(());
+                };
+                hub_ports = Some(found);
+                receivers[0] = Some(ReceiveEndpoint {
+                    dci: u32::from(endpoint.address & 15) * 2 + 1,
+                    packet: endpoint.max_packet,
+                    cursor: Cursor::new(),
+                    pending: 0,
+                    stopped_pending: None,
+                    reports: 0,
+                    input_seen: false,
+                    repair: None,
+                });
+                return Ok(());
+            }
             if self.storage_dma != 0 {
                 // Storage mode: only a Bulk-Only mass-storage device is used.
                 let Some(info) = crate::descriptor::mass_storage(&configuration_bytes[..actual])
                 else {
                     report(format_args!(
-                        "xhci-driver: root port {port} not a USB mass-storage device: skipped\n"
+                        "xhci-driver: {place} not a USB mass-storage device: skipped\n"
                     ));
                     return Ok(());
                 };
@@ -508,32 +590,30 @@ impl Endpoint0 {
                     rings,
                     ports,
                     &mut transfer,
-                    port,
-                    speed,
                     configuration_bytes[5],
                     info,
                 )?);
                 return Ok(());
             }
             let config = configuration(
-                &configuration_bytes[..actual], protocol.major, speed, |interface, alternate, declared, found| {
+                &configuration_bytes[..actual], major, speed, |interface, alternate, declared, found| {
                     report(format_args!(
-                        "xhci-driver: root port {port} interface {interface} alternate {alternate} endpoint count mismatch: declared={declared} found={found}\n",
+                        "xhci-driver: {place} interface {interface} alternate {alternate} endpoint count mismatch: declared={declared} found={found}\n",
                     ));
                 },
             ).ok_or("malformed configuration descriptor")?;
             report(format_args!(
-                "xhci-driver: root port {port} configuration value={} bytes={actual}\n",
+                "xhci-driver: {place} configuration value={} bytes={actual}\n",
                 config.value,
             ));
             report(format_args!(
-                "xhci-driver: root port {port} boot HID keyboards={} mice={}\n",
+                "xhci-driver: {place} boot HID keyboards={} mice={}\n",
                 config.keyboards, config.mice,
             ));
             for (kind, candidate) in [("keyboard", config.keyboard), ("mouse", config.mouse)] {
                 if let Some(endpoint) = candidate {
                     report(format_args!(
-                        "xhci-driver: root port {port} boot {kind} interface={} endpoint={:#04x} max_packet={} interval={}\n",
+                        "xhci-driver: {place} boot {kind} interface={} endpoint={:#04x} max_packet={} interval={}\n",
                         endpoint.interface,
                         endpoint.address,
                         endpoint.max_packet,
@@ -557,7 +637,6 @@ impl Endpoint0 {
                     rings,
                     ports,
                     &mut transfer,
-                    port,
                     &config,
                     &mut configuration_bytes,
                     actual,
@@ -610,8 +689,7 @@ impl Endpoint0 {
                 }
             }
             dma_write(input + 4, add);
-            dma_write(slot_context, (last << 27) | (speed << 20));
-            dma_write(slot_context + 4, (port as u32) << 16);
+            self.write_slot_context(slot_context, last, None);
             if rings.issue(
                 io,
                 ports,
@@ -654,7 +732,7 @@ impl Endpoint0 {
                         )?
                         .is_some();
                     report(format_args!(
-                        "xhci-driver: root port {port} {kind} report protocol DCI={dci} mouse_reports={} SET_IDLE(0) {}\n",
+                        "xhci-driver: {place} {kind} report protocol DCI={dci} mouse_reports={} SET_IDLE(0) {}\n",
                         layouts[index].mouse.is_some(),
                         if idle {
                             "accepted"
@@ -723,10 +801,10 @@ impl Endpoint0 {
                         add &= !(1 << dci);
                         last = self.drop_interrupt(io, rings, ports, dci, add, deadline()?)?;
                         report(format_args!(
-                            "xhci-driver: root port {port} {kind} endpoint disabled DCI={dci} context_entries={last}\n"
+                            "xhci-driver: {place} {kind} endpoint disabled DCI={dci} context_entries={last}\n"
                         ));
                         report(format_args!(
-                            "xhci-driver: root port {port} {kind} interface {} skipped after protocol failure\n",
+                            "xhci-driver: {place} {kind} interface {} skipped after protocol failure\n",
                             ep.interface
                         ));
                         continue;
@@ -735,7 +813,7 @@ impl Endpoint0 {
                     Mode::Verified => "verified",
                 };
                 report(format_args!(
-                    "xhci-driver: root port {port} {kind} boot protocol {status} DCI={dci}\n"
+                    "xhci-driver: {place} {kind} boot protocol {status} DCI={dci}\n"
                 ));
                 receivers[index] = Some(ReceiveEndpoint {
                     dci,
@@ -754,7 +832,7 @@ impl Endpoint0 {
                         "stalled, continuing"
                     };
                     report(format_args!(
-                        "xhci-driver: root port {port} keyboard SET_IDLE(0) {result}\n"
+                        "xhci-driver: {place} keyboard SET_IDLE(0) {result}\n"
                     ));
                 }
             }
@@ -763,7 +841,7 @@ impl Endpoint0 {
 
         if let Err(error) = result {
             report(format_args!(
-                "xhci-driver: root port {port} enumeration failed: {error}\n"
+                "xhci-driver: {place} enumeration failed: {error}\n"
             ));
         }
 
@@ -779,14 +857,18 @@ impl Endpoint0 {
             disable_timeouts: 0,
             keyboard_report: None,
             mouse_report: None,
-            report_layouts: layouts,
+            function: match hub_ports {
+                Some(hub) => Function::Hub(hub),
+                None => Function::Hid(layouts),
+            },
             unmatched_reports: 0,
             storage: bulk,
         };
         if result.is_ok()
             && (active.receivers.iter().any(Option::is_some) || active.storage.is_some())
         {
-            return Ok(Configured::Active(active));
+            *destination = Some(active);
+            return Ok(Configured::Active(slot as usize - 1));
         }
         // A timed-out command leaves an abort pending: give it its own
         // deadline before Disable Slot, so one silent device does not stop
@@ -816,7 +898,6 @@ impl Endpoint0 {
         rings: &mut Rings,
         ports: &mut RootPorts,
         transfer: &mut Cursor,
-        port: u64,
         config: &Configuration,
         buffer: &mut [u8; MAX_CONFIG_SIZE],
         config_length: usize,
@@ -832,7 +913,8 @@ impl Endpoint0 {
         .ok_or("SET_CONFIGURATION stalled")?;
         // Diagnostics for the next unknown device; the buffer is then
         // reused for the report descriptors.
-        hex_dump(port, "configuration", &buffer[..config_length]);
+        let place = self.location;
+        hex_dump(place, "configuration", &buffer[..config_length]);
         let mut found = ReportInputs::default();
         for candidate in config.reports.iter().flatten() {
             if let (Some((k, _)), Some((m, _))) = (found.keyboard, found.mouse)
@@ -855,7 +937,7 @@ impl Endpoint0 {
             )?
             else {
                 report(format_args!(
-                    "xhci-driver: root port {port} interface {} report descriptor request stalled\n",
+                    "xhci-driver: {place} interface {} report descriptor request stalled\n",
                     ep.interface
                 ));
                 continue;
@@ -883,7 +965,7 @@ impl Endpoint0 {
                 used += 16;
             }
             report(format_args!(
-                "xhci-driver: root port {port} interface {} report collections:{}\n",
+                "xhci-driver: {place} interface {} report collections:{}\n",
                 ep.interface,
                 core::str::from_utf8(&summary[..used]).unwrap_or(""),
             ));
@@ -907,7 +989,7 @@ impl Endpoint0 {
             });
             if let Some(found_keyboard) = keyboard {
                 report(format_args!(
-                    "xhci-driver: root port {port} report keyboard interface={} endpoint={:#04x} max_packet={} report_id={:?} modifiers_bit={:?} keys_bit={} keys={} bytes={} descriptor={}/{}\n",
+                    "xhci-driver: {place} report keyboard interface={} endpoint={:#04x} max_packet={} report_id={:?} modifiers_bit={:?} keys_bit={} keys={} bytes={} descriptor={}/{}\n",
                     ep.interface,
                     ep.address,
                     ep.max_packet,
@@ -923,7 +1005,7 @@ impl Endpoint0 {
             }
             if let Some(found_mouse) = mouse {
                 report(format_args!(
-                    "xhci-driver: root port {port} report mouse interface={} endpoint={:#04x} report_id={:?} buttons={:?} x={:?} y={:?} wheel={:?} bytes={}\n",
+                    "xhci-driver: {place} report mouse interface={} endpoint={:#04x} report_id={:?} buttons={:?} x={:?} y={:?} wheel={:?} bytes={}\n",
                     ep.interface,
                     ep.address,
                     found_mouse.id,
@@ -935,26 +1017,26 @@ impl Endpoint0 {
                 ));
                 if let Some((earlier, _)) = found.mouse {
                     report(format_args!(
-                        "xhci-driver: root port {port} mouse on interface {} replaces interface {} (keyboard interface)\n",
+                        "xhci-driver: {place} mouse on interface {} replaces interface {} (keyboard interface)\n",
                         ep.interface, earlier.interface,
                     ));
                 }
                 found.mouse = Some((ep, found_mouse));
             } else if let Some(unused) = layouts.mouse {
                 report(format_args!(
-                    "xhci-driver: root port {port} interface {} mouse report_id={:?} bytes={} not used\n",
+                    "xhci-driver: {place} interface {} mouse report_id={:?} bytes={} not used\n",
                     ep.interface, unused.id, unused.bytes,
                 ));
             }
             if keyboard.is_none() && mouse.is_none() {
                 report(format_args!(
-                    "xhci-driver: root port {port} interface {} report descriptor ({actual}/{} bytes) has no usable keyboard or relative mouse input\n",
+                    "xhci-driver: {place} interface {} report descriptor ({actual}/{} bytes) has no usable keyboard or relative mouse input\n",
                     ep.interface, candidate.report_length,
                 ));
             }
             if mouse.is_none() && found.mouse.is_none() {
                 // Until a pointer is found, show the descriptors that lack one.
-                hex_dump(port, "report descriptor", bytes);
+                hex_dump(place, "report descriptor", bytes);
             }
         }
         Ok(found)
@@ -1257,8 +1339,8 @@ impl ActiveSlot {
                 self.retiring.interrupt[index] = Some(receiver.dci);
                 self.endpoint.arm_report(io, index, receiver);
                 report(format_args!(
-                    "xhci-driver: root port {} report ring armed DCI={} slot={}\n",
-                    self.port, receiver.dci, self.endpoint.slot
+                    "xhci-driver: {} report ring armed DCI={} slot={}\n",
+                    self.endpoint.location, receiver.dci, self.endpoint.slot
                 ));
             }
         }
@@ -1272,13 +1354,36 @@ impl ActiveSlot {
     }
 
     pub(super) fn has_keyboard(&self) -> bool {
-        self.receivers[0].is_some()
+        !self.is_hub() && self.receivers[0].is_some()
     }
 
     pub(super) fn keyboard_endpoint(&self, dci: u32) -> bool {
-        self.receivers[0]
-            .as_ref()
-            .is_some_and(|receiver| receiver.dci == dci)
+        !self.is_hub()
+            && self.receivers[0]
+                .as_ref()
+                .is_some_and(|receiver| receiver.dci == dci)
+    }
+
+    pub(super) fn location(&self) -> Location {
+        self.endpoint.location
+    }
+
+    pub(super) fn is_hub(&self) -> bool {
+        matches!(self.function, Function::Hub(_))
+    }
+
+    fn hub(&self) -> Option<&Hub> {
+        match &self.function {
+            Function::Hub(hub) => Some(hub),
+            Function::Hid(_) => None,
+        }
+    }
+
+    fn hub_mut(&mut self) -> Option<&mut Hub> {
+        match &mut self.function {
+            Function::Hub(hub) => Some(hub),
+            Function::Hid(_) => None,
+        }
     }
 
     pub(super) fn complete_report(
@@ -1357,7 +1462,18 @@ impl ActiveSlot {
             ));
         }
         let buffer = self.endpoint.offset + REPORT_BUFFERS + index as u64 * REPORT_BUFFER_BYTES;
-        let layouts = self.report_layouts[index];
+        if let Function::Hub(hub) = &mut self.function {
+            // Status change bitmap: which ports to read (`hub::service`).
+            let bitmap = dma_read(buffer).to_le_bytes();
+            hub.note_changes(&bitmap[..length.min(bitmap.len())]);
+            receiver.reports = receiver.reports.saturating_add(1);
+            self.endpoint.arm_report(io, index, receiver);
+            return Ok(false);
+        }
+        let Function::Hid(layouts) = &self.function else {
+            return Err("hub slot without hub state");
+        };
+        let layouts = layouts[index];
         let input = match (index, length) {
             _ if layouts.active() => {
                 let mut bytes = [0; report::MAX_REPORT_BYTES];
@@ -1380,10 +1496,14 @@ impl ActiveSlot {
                     if self.unmatched_reports < UNMATCHED_REPORT_LOG {
                         self.unmatched_reports += 1;
                         report(format_args!(
-                            "xhci-driver: root port {} DCI={} undecoded report {}/{UNMATCHED_REPORT_LOG} length={length}\n",
-                            self.port, receiver.dci, self.unmatched_reports
+                            "xhci-driver: {} DCI={} undecoded report {}/{UNMATCHED_REPORT_LOG} length={length}\n",
+                            self.endpoint.location, receiver.dci, self.unmatched_reports
                         ));
-                        hex_dump(self.port, "undecoded report", &bytes[..length.min(32)]);
+                        hex_dump(
+                            self.endpoint.location,
+                            "undecoded report",
+                            &bytes[..length.min(32)],
+                        );
                     }
                     None
                 }
@@ -1694,8 +1814,8 @@ impl ActiveSlot {
     fn report_totals(&self) {
         for receiver in self.receivers.iter().flatten() {
             report(format_args!(
-                "xhci-driver: root port {} DCI={} reports received={} input={}\n",
-                self.port, receiver.dci, receiver.reports, receiver.input_seen
+                "xhci-driver: {} DCI={} reports received={} input={}\n",
+                self.endpoint.location, receiver.dci, receiver.reports, receiver.input_seen
             ));
         }
     }

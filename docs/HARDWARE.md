@@ -37,7 +37,9 @@ only from a real run.
 4. Open an issue (or a PR against this file) with: machine model, the
    entries you tried, the photos, and what you saw working or failing
    (keyboard, mouse, GUI). USB devices behind a controller are not in
-   `hwinfo`; the boot log lists them as `xhci-driver: ...` lines.
+   `hwinfo`; the boot log lists them as `xhci-driver: ...` lines, as
+   `root port N` or, behind USB hubs, `hub port N.a.b` (root port, then
+   the hub ports).
 
 **Your disks are safe.** The normal boot entries never write to a disk
 that does not already hold a Toren TFS pool: such disks are only read
