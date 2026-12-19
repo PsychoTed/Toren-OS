@@ -225,7 +225,7 @@ impl<'a> UsbDisk<'a> {
         report(format_args!(
             "xhci-driver: USB storage \"{}\" {} MiB ({blocks} blocks of {size} B)\n",
             core::str::from_utf8(&disk.model[..disk.model_len]).unwrap_or(""),
-            blocks * u64::from(size) >> 20,
+            (blocks * u64::from(size)) >> 20,
         ));
         Ok(disk)
     }
