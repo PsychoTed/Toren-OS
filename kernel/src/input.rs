@@ -447,6 +447,10 @@ pub fn set_keytest(seconds: u64) {
     KEYTEST_UNTIL.store(until, Ordering::Relaxed);
 }
 
+/// Self-tests: `keytest` behaviour without its log lines.
+#[cfg(feature = "selftest")]
+pub static KEYTEST_QUIET: AtomicBool = AtomicBool::new(false);
+
 fn keytest_on() -> bool {
     crate::time::uptime_ms() < KEYTEST_UNTIL.load(Ordering::Relaxed)
 }
@@ -455,6 +459,11 @@ fn keytest_on() -> bool {
 /// extended), press or release, and the console key it became.
 fn log_key(source: &str, extended: bool, code: u8, key: Option<crate::arch::Key>) {
     if !keytest_on() {
+        return;
+    }
+    // The self-test must not print into `selftest --json` output.
+    #[cfg(feature = "selftest")]
+    if KEYTEST_QUIET.load(Ordering::Relaxed) {
         return;
     }
     let state = if code & 0x80 != 0 { "up  " } else { "down" };

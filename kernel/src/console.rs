@@ -1036,9 +1036,11 @@ pub fn test_scrollback() -> bool {
         check("shift_page_up_used", push_keys(&shift_page_up) && poll_console().is_none());
         check("shift_released", push_keys(&[0x1E, 0x1E | KEY_RELEASE]) && poll_console() == Some(Key::Char('a')));
         // `keytest`: keys are shown, not used to scroll, until it stops.
+        crate::input::KEYTEST_QUIET.store(true, core::sync::atomic::Ordering::Relaxed);
         crate::input::set_keytest(5);
         check("keytest_shows_page_up", push_keys(&page_up) && poll_console() == Some(Key::PageUp));
         crate::input::set_keytest(0);
+        crate::input::KEYTEST_QUIET.store(false, core::sync::atomic::Ordering::Relaxed);
         check("keytest_off", push_keys(&page_up) && poll_console().is_none());
     }
     // Never leave the real console scrolled back or frozen.
