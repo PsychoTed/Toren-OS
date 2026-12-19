@@ -405,3 +405,104 @@ mod tests {
         assert_eq!(short_packet_length(64, 0), None);
     }
 }
+
+/// A USB mass-storage interface with the Bulk-Only Transport (class 8, SCSI transparent
+/// command set 6, protocol 0x50): its bulk IN and OUT endpoints.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BulkOnly {
+    pub interface: u8,
+    pub bulk_in: u8,
+    pub in_packet: u16,
+    pub bulk_out: u8,
+    pub out_packet: u16,
+}
+
+/// The first Bulk-Only interface (alternate 0) of a configuration whose length
+/// `configuration_length` accepted, with one bulk endpoint each way. UAS
+/// (protocol 0x62) and other command sets are not used.
+pub fn mass_storage(bytes: &[u8]) -> Option<BulkOnly> {
+    if configuration_length(bytes)? != bytes.len() {
+        return None;
+    }
+    let mut interface: Option<u8> = None;
+    let (mut bulk_in, mut bulk_out) = (None, None);
+    let mut descriptors = &bytes[CONFIG_HEADER_SIZE..];
+    while !descriptors.is_empty() {
+        let length = usize::from(*descriptors.first()?);
+        if length < 2 {
+            return None;
+        }
+        let (descriptor, next) = descriptors.split_at_checked(length)?;
+        match descriptor[1] {
+            4 => {
+                if let (Some(number), Some(i), Some(o)) = (interface, bulk_in, bulk_out) {
+                    return Some(found(number, i, o));
+                }
+                let d = descriptor.get(..9)?;
+                interface = (d[3] == 0 && d[5..8] == [8, 6, 0x50]).then_some(d[2]);
+                (bulk_in, bulk_out) = (None, None);
+            }
+            5 if interface.is_some() => {
+                let e = descriptor.get(..7)?;
+                let packet = u16::from_le_bytes([e[4], e[5]]) & 0x07ff;
+                if e[3] & 3 == 2 && e[2] & 0x0f != 0 && packet != 0 {
+                    let slot = if e[2] & 0x80 != 0 {
+                        &mut bulk_in
+                    } else {
+                        &mut bulk_out
+                    };
+                    slot.get_or_insert((e[2], packet));
+                }
+            }
+            _ => {}
+        }
+        descriptors = next;
+    }
+    fn found(interface: u8, i: (u8, u16), o: (u8, u16)) -> BulkOnly {
+        BulkOnly {
+            interface,
+            bulk_in: i.0,
+            in_packet: i.1,
+            bulk_out: o.0,
+            out_packet: o.1,
+        }
+    }
+    Some(found(interface?, bulk_in?, bulk_out?))
+}
+
+#[cfg(test)]
+mod mass_storage_tests {
+    use super::*;
+
+    /// A typical USB stick: one interface 8/6/0x50, bulk IN 0x81 and OUT 0x02, 512 bytes.
+    const STICK: &[u8] = &[
+        9, 2, 32, 0, 1, 1, 0, 0x80, 50, //
+        9, 4, 0, 0, 2, 8, 6, 0x50, 0, //
+        7, 5, 0x81, 2, 0, 2, 0, //
+        7, 5, 0x02, 2, 0, 2, 0,
+    ];
+
+    #[test]
+    fn finds_bulk_only() {
+        assert_eq!(
+            mass_storage(STICK),
+            Some(BulkOnly {
+                interface: 0,
+                bulk_in: 0x81,
+                in_packet: 512,
+                bulk_out: 2,
+                out_packet: 512
+            })
+        );
+    }
+
+    #[test]
+    fn ignores_uas_and_missing_endpoints() {
+        let mut uas = STICK.to_vec();
+        uas[16] = 0x62;
+        assert_eq!(mass_storage(&uas), None);
+        let mut one = STICK[..25].to_vec();
+        one[2] = 25;
+        assert_eq!(mass_storage(&one), None);
+    }
+}

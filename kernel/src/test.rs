@@ -321,6 +321,10 @@ fn virtual_cpu_check() -> ! {
 
 /// Kör testfallet. Anropas när kärnan startat klart, i stället för skalet.
 pub fn run() -> ! {
+    #[cfg(feature = "selftest")]
+    if hwtest() {
+        capture_start();
+    }
     // KASLR-förskjutningen, för att tolka adresser i CI (tests/qemu_hang.py
     // vid tidsgräns): jämför med `nm`.
     #[cfg(target_arch = "x86_64")]
@@ -699,13 +703,6 @@ fn hwtest_report(checks_ok: bool, passed: usize, total: usize) -> ! {
         )),
         None => line(format_args!("hwtest smbios=none")),
     }
-    // USB keyboard and mouse as a normal boot starts them, unless `nousb`.
-    // Not before the self-tests: their leak check counts kernel objects.
-    #[cfg(target_arch = "x86_64")]
-    if USB_ALLOWED.load(Ordering::Relaxed) {
-        arch::pci::start_usb_input();
-        crate::sched::sleep_ms(3000);
-    }
     crate::fs::set_read_only_boot();
     if let Err(e) = crate::fs::start() {
         line(format_args!("hwtest file service not started: {e:?}"));
@@ -741,10 +738,117 @@ fn hwtest_report(checks_ok: bool, passed: usize, total: usize) -> ! {
     let (color, word) = verdict(all);
     crate::print!("Result    ");
     crate::cprint!(color, "{word}\n");
-    line(format_args!("hwtest result {} machine={}", if all { "pass" } else { "fail" }, id.as_ref().map_or("unknown", |i| i.machine_id.as_str())));
-    crate::println!("Disks were read-only in this boot. Photograph this screen; Page Up scrolls back.");
+    let machine = id.as_ref().map_or("unknown", |i| i.machine_id.as_str());
+    line(format_args!("hwtest result {} machine={machine}", if all { "pass" } else { "fail" }));
+    crate::println!("Internal disks were read-only in this boot.");
+    save_log(machine);
+    // USB keyboard and mouse as a normal boot starts them, unless `nousb`: after the log,
+    // whose USB storage driver needed the controller.
+    #[cfg(target_arch = "x86_64")]
+    if USB_ALLOWED.load(Ordering::Relaxed) {
+        arch::pci::start_usb_input();
+    }
     crate::user_shell::run()
 }
+/// The log's largest size: what the boot writes is far less.
+#[cfg(feature = "selftest")]
+const CAPTURE_BYTES: usize = 1 << 20;
+static CAPTURING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+static CAPTURE: crate::sync::Mutex<alloc::vec::Vec<u8>> =
+    crate::sync::Mutex::new(alloc::vec::Vec::new());
+
+/// The hardware test's log: every console and test line from here on. The room is taken
+/// now, before the self-tests' leak check counts the heap, and never grows.
+#[cfg(feature = "selftest")]
+fn capture_start() {
+    CAPTURE.lock().reserve_exact(CAPTURE_BYTES);
+    CAPTURING.store(true, Ordering::Release);
+}
+
+/// Console and test output (`console::serial_out`, [`line`]), kept for the hardware test's
+/// log while it runs; past its room, dropped.
+#[cfg_attr(not(feature = "selftest"), allow(unused_variables))]
+pub fn capture(bytes: &[u8]) {
+    if !CAPTURING.load(Ordering::Acquire) {
+        return;
+    }
+    #[cfg(feature = "selftest")]
+    {
+        let mut log = CAPTURE.lock();
+        let room = log.capacity() - log.len();
+        log.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+}
+
+/// The captured text without colour codes, carriage returns, backspaces and blank lines.
+#[cfg(feature = "selftest")]
+fn captured_text() -> alloc::vec::Vec<u8> {
+    let log = CAPTURE.lock();
+    let mut out = alloc::vec::Vec::with_capacity(log.len());
+    let mut bytes = log.iter().copied();
+    while let Some(b) = bytes.next() {
+        match b {
+            // CSI: ESC [ parameters, then a final byte 0x40..0x7e.
+            0x1b => {
+                if bytes.next() == Some(b'[') {
+                    for c in bytes.by_ref() {
+                        if (0x40..0x7f).contains(&c) {
+                            break;
+                        }
+                    }
+                }
+            }
+            b'\r' | 0x08 => {}
+            // Test lines come framed in line breaks (`line`): no blank lines in the log.
+            b'\n' if out.last().is_none_or(|&last| last == b'\n') => {}
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
+/// Write the log to the USB stick's TOREN-LOGS partition as `<machine>-<date>-<time>.txt`.
+#[cfg(feature = "selftest")]
+fn save_log(machine: &str) {
+    use crate::console::Color;
+    if !USB_ALLOWED.load(Ordering::Relaxed) {
+        CAPTURING.store(false, Ordering::Release);
+        crate::cprint!(
+            Color::Red,
+            "Log not saved: USB is off in this boot entry. Photograph this screen.\n"
+        );
+        return;
+    }
+    let when = arch::rtc().map_or(alloc::string::String::from("nodate"), |t| {
+        alloc::format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+            t.year,
+            t.month,
+            t.day,
+            t.hour,
+            t.minute,
+            t.second
+        )
+    });
+    let name = alloc::format!("{machine}-{when}.txt");
+    crate::println!("Saving the log to the USB stick (TOREN-LOGS\\{name})...");
+    let text = captured_text();
+    #[cfg(target_arch = "x86_64")]
+    let result = crate::fs::write_usb_log(&name, &text);
+    #[cfg(not(target_arch = "x86_64"))]
+    let result: Result<(), &str> = Err("no USB storage on this architecture");
+    CAPTURING.store(false, Ordering::Release);
+    match result {
+        Ok(()) => crate::cprint!(
+            Color::Green,
+            "Log saved: TOREN-LOGS\\{name} ({} KiB)\n",
+            text.len().div_ceil(1024)
+        ),
+        Err(e) => crate::cprint!(Color::Red, "Log not saved: {e}. Photograph this screen.\n"),
+    }
+}
+
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct Usage {
@@ -906,6 +1010,7 @@ struct Serial;
 
 impl Write for Serial {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        capture(s.as_bytes());
         for b in s.bytes() {
             arch::serial_write(b);
         }

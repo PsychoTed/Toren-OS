@@ -106,6 +106,7 @@ pub enum Access {
 
 impl Access {
     /// The driver argument's access; `None` for the other modes (`selftest`, ...).
+    #[allow(dead_code)] // xhci-driver takes no access argument
     pub fn from_arg(arg: &str) -> Option<Self> {
         match arg {
             "serve" => Some(Self::Serve),

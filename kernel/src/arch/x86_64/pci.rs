@@ -3926,6 +3926,23 @@ pub fn disk_controllers<const N: usize>(nvme: bool) -> ([(u16, u8, u8, u8); N], 
     (found, count)
 }
 
+/// The xHCI controllers, at most `N`: the hardware test looks for its USB stick on each.
+#[cfg(feature = "selftest")]
+pub fn xhci_controllers<const N: usize>() -> ([(u16, u8, u8, u8); N], usize) {
+    let mut found = [(0, 0, 0, 0); N];
+    let mut count = 0;
+    for f in FUNCTIONS
+        .lock()
+        .iter()
+        .filter(|f| f.class == XHCI_CLASS)
+        .take(N)
+    {
+        found[count] = (f.segment, f.bus, f.device, f.function);
+        count += 1;
+    }
+    (found, count)
+}
+
 /// Print a hint for each storage controller in IDE or RAID mode: Toren
 /// has no driver for those modes, but uses the same SATA controller in
 /// AHCI mode.

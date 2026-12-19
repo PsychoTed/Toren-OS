@@ -507,6 +507,7 @@ impl Console {
     }
 
     fn serial_out(&self, s: &str) {
+        crate::test::capture(s.as_bytes());
         if self.serial {
             serial_str(s);
         }
