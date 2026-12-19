@@ -318,6 +318,7 @@ mod target {
                 height: DAMAGE.height,
                 serial: 0,
                 state: toren_gui_proto::WindowState::Normal,
+                scale: 100,
             })
             || request(endpoint, ClientEvent::NextEvent)? != CompositorEvent::DrawNext
         {
@@ -416,6 +417,7 @@ mod target {
                 height: 80,
                 serial: 0,
                 state: toren_gui_proto::WindowState::Normal,
+                scale: 100,
             },
             "configure",
         )?;

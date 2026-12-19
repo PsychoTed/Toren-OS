@@ -47,6 +47,7 @@ fn startup_advances_only_when_each_reply_is_delivered() {
             height: 80,
             serial: 0,
             state: toren_gui_proto::WindowState::Normal,
+            scale: 100,
         }
     );
     assert_eq!(reply(&session, next), response);
@@ -124,6 +125,7 @@ fn a_size_request_before_the_first_configure_sets_its_size() {
             height: 400,
             serial: 0,
             state: WindowState::Normal,
+            scale: 100,
         }
     );
     session.delivered(configure);

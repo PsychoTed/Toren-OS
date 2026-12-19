@@ -148,7 +148,11 @@ pub struct Ui<A: App> {
     keyboard: Keyboard,
     palette: Palette,
     text: paint::TextEngine,
+    /// The window's buffer, in physical pixels.
     size: Size,
+    /// Output scale in percent (ADR-0033 section 8): layout, hit tests and
+    /// semantics are logical, painting is physical.
+    scale: u32,
     placed: Vec<Placed<A::Message>>,
     /// Resolved texts of `placed`, same order.
     texts: Vec<String>,
@@ -176,6 +180,7 @@ impl<A: App> Ui<A> {
             palette: environment.palette,
             text: paint::TextEngine::new(environment.fonts),
             size,
+            scale: 100,
             placed: Vec::new(),
             texts: Vec::new(),
             title: String::new(),
@@ -212,6 +217,30 @@ impl<A: App> Ui<A> {
         self.dirty
     }
 
+    /// The output scale in percent from the compositor's `Configure`
+    /// (100-400; other values are ignored).
+    pub fn set_scale(&mut self, scale: u32) {
+        if (100..=400).contains(&scale) && scale != self.scale {
+            self.scale = scale;
+            self.rebuild();
+        }
+    }
+
+    pub fn scale(&self) -> u32 {
+        self.scale
+    }
+
+    /// The window in logical pixels.
+    fn logical(&self) -> Rect {
+        let length = |physical: usize| (physical as u64 * 100 / u64::from(self.scale)) as u32;
+        Rect {
+            x: 0,
+            y: 0,
+            width: length(self.size.width),
+            height: length(self.size.height),
+        }
+    }
+
     pub fn resize(&mut self, size: Size) {
         if size != self.size {
             self.size = size;
@@ -243,12 +272,7 @@ impl<A: App> Ui<A> {
     }
 
     fn rebuild(&mut self) {
-        let area = Rect {
-            x: 0,
-            y: 0,
-            width: self.size.width as u32,
-            height: self.size.height as u32,
-        };
+        let area = self.logical();
         self.placed = layout::place(self.app.view(), area);
         self.texts = self
             .placed
@@ -343,8 +367,10 @@ impl<A: App> Ui<A> {
         }
     }
 
-    /// A pointer event at window pixel (x, y); left button only for now.
+    /// A pointer event at buffer pixel (x, y); left button only for now.
     pub fn pointer(&mut self, x: i32, y: i32, event: Pointer) {
+        let logical = |physical: i32| (i64::from(physical) * 100 / i64::from(self.scale)) as i32;
+        let (x, y) = (logical(x), logical(y));
         let hit = || {
             self.placed
                 .iter()
@@ -396,6 +422,7 @@ impl<A: App> Ui<A> {
             let focused = self.focus.as_ref() == Some(&placed.key);
             let pressed = self.armed.as_ref() == Some(&placed.key);
             paint::widget(
+                self.scale,
                 &mut canvas,
                 &mut self.text,
                 &self.palette,
@@ -415,12 +442,7 @@ impl<A: App> Ui<A> {
             name: self.title.clone(),
             focused: false,
             disabled: false,
-            bounds: Rect {
-                x: 0,
-                y: 0,
-                width: self.size.width as u32,
-                height: self.size.height as u32,
-            },
+            bounds: self.logical(),
         };
         core::iter::once(window)
             .chain(self.placed.iter().zip(&self.texts).map(|(p, text)| {

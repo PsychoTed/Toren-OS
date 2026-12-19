@@ -247,7 +247,8 @@ from the start, the app proposes it and the user has the last word.
   height). The toolkit sends the spec in the first request after `Connect` (protocol op 31,
   `RequestSize`, protocol version 10).
 * **Logical pixels.** Every size in the API and on the wire is in logical pixels. The compositor
-  multiplies by the output's scale (`display.scale`, ADR-0028; 1 until that setting exists) and
+  multiplies by the output's scale (`display.scale`, ADR-0028: `auto` or 100-200 %, sent in every
+  `Configure` since protocol 11) and
   configures the buffer in physical pixels; the toolkit lays out and draws at that scale.
 * **The compositor decides.** It clamps the request to the app's minimum and maximum and to the work
   area (between the desktop's top and bottom rows). A request is a wish, never a command: the

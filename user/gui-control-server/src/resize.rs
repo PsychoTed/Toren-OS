@@ -87,6 +87,7 @@ impl Resize {
             height: p.geometry.area.height,
             serial: p.serial,
             state: p.geometry.state,
+            scale: crate::scale::percent(),
         })
     }
 

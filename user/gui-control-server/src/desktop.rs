@@ -87,6 +87,9 @@ mod native {
             pinned: bool,
         ) -> Result<Self, Error> {
             let output = display.output();
+            // The wallpaper is decoded at the panel's physical size.
+            #[cfg(feature = "bundled-wallpaper")]
+            let physical = display.physical_output();
             let entries = Entries::new(pinned, |_| false);
             let mut desktop = Self {
                 height: output.height,
@@ -116,7 +119,7 @@ mod native {
                 #[cfg(feature = "bundled-wallpaper")]
                 if desktop
                     .wallpaper
-                    .load(handle, output.width, output.height, output.height)
+                    .load(handle, physical.width, physical.height, physical.height)
                     .is_err()
                 {
                     let _ = libtoren::debug_write(
@@ -389,7 +392,7 @@ mod native {
         pub fn paint_clock(
             &self,
             display: &Display,
-            scratch: &mut [u8; crate::pixels::BYTES],
+            _scratch: &mut [u8; crate::pixels::BYTES],
         ) -> Result<(), Error> {
             let text = core::str::from_utf8(&self.label).map_err(|_| Error::InvalidArgument)?;
             let Rect(x, y, width, _) = self.clock_rect();
@@ -404,7 +407,6 @@ mod native {
                 CLOCK_WIDTH as usize,
                 text,
                 [palette().surface, palette().text],
-                scratch,
             )
         }
 

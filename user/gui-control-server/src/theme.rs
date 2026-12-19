@@ -15,7 +15,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use libtoren::{Deadline, Endpoint, Error, Handle, Notification, clock_get};
 use toren_settings::{
-    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Status, Theme, Value,
+    Client, ClientError, Key, Language, MAX_WATCH_NS, Palette, Scale, Status, Theme, Value,
 };
 
 use crate::{connections::THEME_READY, i18n};
@@ -61,6 +61,59 @@ pub fn start(settings: Option<Handle>, completion: Notification) {
             let _ = libtoren::mem_unmap(STACK, STACK_BYTES);
             let _ = libtoren::debug_write("gui-theme: live theme changes disabled\n");
         }
+    }
+}
+
+/// The scale to lay the desktop out at (`display.scale`, ADR-0033 section
+/// 8): the saved percent, or `auto` resolved from the panel's EDID size
+/// and resolution. Read once at startup; a change applies when the
+/// desktop starts again.
+pub fn initial_scale(settings: Option<Handle>, display: &crate::display::Display) -> u16 {
+    let saved = settings.and_then(|handle| {
+        let now = clock_get().ok()?;
+        match Client(Endpoint(handle)).get(Key::DisplayScale, Deadline::At(now + CALL_NS)) {
+            Ok((Value::Scale(scale), _)) => Some(scale),
+            _ => None,
+        }
+    });
+    let output = display.physical_output();
+    let size_cm = display.size_cm();
+    let percent = saved
+        .unwrap_or(Scale::AUTO)
+        .resolve(output.width, output.height, size_cm);
+    let mut text = Line([0; 96], 0);
+    let _ = core::fmt::write(
+        &mut text,
+        format_args!(
+            "gui-control-server: scale {percent}% ({}, {}x{} px, {}x{} cm)\n",
+            if saved.is_some_and(|scale| !scale.is_auto()) {
+                "set"
+            } else {
+                "auto"
+            },
+            output.width,
+            output.height,
+            size_cm.0,
+            size_cm.1,
+        ),
+    );
+    if let Ok(line) = core::str::from_utf8(&text.0[..text.1]) {
+        let _ = libtoren::debug_write(line);
+    }
+    percent
+}
+
+/// A one-line formatting buffer; text past its end is dropped.
+struct Line([u8; 96], usize);
+
+impl core::fmt::Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = (self.1 + text.len()).min(self.0.len());
+        let take = end - self.1;
+        // Only whole ASCII lines are formatted here, so a cut is safe.
+        self.0[self.1..end].copy_from_slice(&text.as_bytes()[..take]);
+        self.1 = end;
+        Ok(())
     }
 }
 

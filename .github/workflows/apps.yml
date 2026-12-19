@@ -69,3 +69,4 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools dosfstools
           make iso APP_FEATURES=calculator/test-trace
           python3 apps/check-calculator.py build/toren-x86_64.iso
+          python3 apps/check-calculator.py build/toren-x86_64.iso --scale 125

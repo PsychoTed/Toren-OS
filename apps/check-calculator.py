@@ -153,6 +153,11 @@ def check(args, monitor):
         guest = Guest(qemu, transcript)
         try:
             guest.wait(lambda t: b"toren:/>" in t)
+            if args.scale != 100:
+                # ADR-0033 section 8: the app lays out in logical pixels, so
+                # every size below stays the same; only the buffer grows.
+                guest.send(b"settings set display.scale %d" % args.scale)
+                guest.wait(lambda t: b"display.scale = %d" % args.scale in t)
             guest.send(b"session --desktop gui-control-server calculator")
             nodes = guest.wait(tree, timeout=90)
             if nodes[0][:2] != ("Window", "Calculator") or status(nodes) != "0":
@@ -161,7 +166,7 @@ def check(args, monitor):
             if len(buttons) != 20 or "." not in buttons:
                 raise ValueError(f"unexpected buttons: {buttons}")
             # The compositor honours the calculator's size wish (ADR-0033
-            # section 8): 320 x 440 logical pixels at scale 1.
+            # section 8): 320 x 440 logical pixels at every scale.
             if nodes[0][2][2:] != (320, 440):
                 raise ValueError(f"window not opened at 320x440: {nodes[0]}")
             print("Calculator: first frame at 320x440, 20 buttons, display 0")
@@ -195,6 +200,10 @@ def check(args, monitor):
             print("Calculator: lang sv relabels the open window (Kalkylator, 1,5)")
 
             width, height = screen(monitor)
+            if args.screenshot:
+                qmp(monitor, "screendump", {"filename": os.path.abspath(args.screenshot),
+                                            "format": "png"})
+            width, height = width * 100 // args.scale, height * 100 // args.scale
 
             def size_is(size):
                 def check(t):
@@ -233,6 +242,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso")
     parser.add_argument("--qemu", default="qemu-system-x86_64")
+    parser.add_argument("--scale", type=int, default=100, choices=(100, 125, 150, 175, 200))
+    parser.add_argument("--screenshot", help="save a PNG of the Swedish window here")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="toren-calc-") as directory:
         try:

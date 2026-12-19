@@ -23,4 +23,4 @@ libtoren = { path = "../libtoren" }
 toren-settings = { path = "../toren-settings" }
 toren-gui-proto = { path = "../../gui/proto" }
 [target.'cfg(target_os = "none")'.dependencies]
-noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-latin-1-supplement"] }
+noto-sans-mono-bitmap = { version = "=0.4.0", default-features = false, features = ["regular", "size_16", "size_20", "size_24", "size_32", "unicode-basic-latin", "unicode-latin-1-supplement"] }

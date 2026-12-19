@@ -72,10 +72,10 @@ proptest! {
         for event in [
             CompositorEvent::Connected, CompositorEvent::SurfaceClosed, CompositorEvent::TitleSet, CompositorEvent::DrawNext,
             CompositorEvent::CloseRequested { serial: frame },
-            CompositorEvent::Configure { width, height, serial: 0, state: WindowState::Normal },
-            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Maximized },
-            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Fullscreen },
-            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Tiled },
+            CompositorEvent::Configure { width, height, serial: 0, state: WindowState::Normal, scale: 100 },
+            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Maximized, scale: 100 },
+            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Fullscreen, scale: 100 },
+            CompositorEvent::Configure { width, height, serial: frame, state: WindowState::Tiled, scale: 125 },
             CompositorEvent::Output { index: x, output: Some(Output { id: buffer, x: -(x as i32), y: y as i32, width, height }) },
             CompositorEvent::Output { index: x, output: None },
             CompositorEvent::Hidden, CompositorEvent::Presented { frame, monotonic_ns: time },
@@ -287,6 +287,7 @@ fn configure_rejects_unknown_state_and_padding() {
             height: 480,
             serial: 11,
             state: WindowState::Tiled,
+            scale: 100,
         },
     };
     let length = message.encode(&mut bytes).unwrap();

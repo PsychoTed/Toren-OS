@@ -98,6 +98,7 @@ pub fn event(generation: u64, message: CompositorMessage) -> Option<Event> {
             height,
             serial,
             state,
+            ..
         } => Some(Event::Configure {
             size: Size {
                 width: usize::try_from(width).ok()?,
@@ -140,6 +141,7 @@ mod tests {
                 height: 64,
                 serial: 7,
                 state: crate::WindowState::Maximized,
+                scale: 100,
             },
         };
         assert_eq!(event(8, message), None);

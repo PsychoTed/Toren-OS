@@ -165,7 +165,27 @@ impl TextEngine {
     }
 }
 
+/// A logical length or edge in physical pixels at `scale` percent.
+pub(crate) fn scaled(length: u32, scale: u32) -> u32 {
+    (u64::from(length) * u64::from(scale) / 100).min(u64::from(u32::MAX)) as u32
+}
+
+/// A logical rectangle in physical pixels: both edges are scaled, so
+/// neighbouring widgets keep meeting without gaps.
+pub(crate) fn scaled_rect(rect: Rect, scale: u32) -> Rect {
+    let (x, y) = (scaled(rect.x, scale), scaled(rect.y, scale));
+    Rect {
+        x,
+        y,
+        width: scaled(rect.x.saturating_add(rect.width), scale) - x,
+        height: scaled(rect.y.saturating_add(rect.height), scale) - y,
+    }
+}
+
+/// Paint one placed widget; `placed` is logical, the canvas physical.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn widget<M>(
+    scale: u32,
     canvas: &mut Canvas<'_>,
     text: &mut TextEngine,
     palette: &Palette,
@@ -174,13 +194,21 @@ pub(crate) fn widget<M>(
     focused: bool,
     pressed: bool,
 ) {
-    let inner = Rect {
-        x: placed.rect.x + placed.padding,
-        y: placed.rect.y,
-        width: placed.rect.width.saturating_sub(placed.padding * 2),
-        height: placed.rect.height,
-    };
-    let metrics = placed.size.metrics();
+    let inner = scaled_rect(
+        Rect {
+            x: placed.rect.x + placed.padding,
+            y: placed.rect.y,
+            width: placed.rect.width.saturating_sub(placed.padding * 2),
+            height: placed.rect.height,
+        },
+        scale,
+    );
+    let (size, line) = placed.size.metrics();
+    let factor = scale as f32 / 100.0;
+    let metrics = (size * factor, line * factor);
+    let rect = scaled_rect(placed.rect, scale);
+    // At least one physical pixel apart, more at higher scales.
+    let gap = scaled(1, scale).max(1);
     match &placed.widget {
         Widget::Label { .. } => {
             text.draw(
@@ -200,14 +228,14 @@ pub(crate) fn widget<M>(
             };
             // One pixel of the background between neighbouring buttons.
             let face_rect = Rect {
-                x: placed.rect.x + 1,
-                y: placed.rect.y + 1,
-                width: placed.rect.width.saturating_sub(2),
-                height: placed.rect.height.saturating_sub(2),
+                x: rect.x + gap,
+                y: rect.y + gap,
+                width: rect.width.saturating_sub(2 * gap),
+                height: rect.height.saturating_sub(2 * gap),
             };
             canvas.fill(face_rect, palette.color(face));
             if focused {
-                canvas.border(face_rect, 2, palette.accent);
+                canvas.border(face_rect, scaled(2, scale).max(2), palette.accent);
             }
             text.draw(
                 canvas,

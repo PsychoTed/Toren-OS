@@ -24,6 +24,7 @@ pub enum Key {
     TrayPosition = 7,
     UsagePosition = 8,
     DockPosition = 9,
+    DisplayScale = 10,
 }
 
 /// A movable desktop component (ADR-0028 section 6).
@@ -252,10 +253,82 @@ pub enum Value {
     RepeatDelay(u16),
     Position(Component, Placement),
     ClockLook(Look),
+    /// `display.scale`: percent, or `Scale::AUTO` (chosen from the screen).
+    Scale(Scale),
+}
+
+/// The desktop scale in percent (ADR-0033 section 8): `auto`, or one of
+/// [`Scale::STEPS`]. Whole percents only: the settings format has no floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scale(u16);
+
+impl Scale {
+    pub const AUTO: Self = Self(0);
+    pub const STEPS: [u16; 5] = [100, 125, 150, 175, 200];
+
+    pub const fn percent(percent: u16) -> Option<Self> {
+        match percent {
+            100 | 125 | 150 | 175 | 200 => Some(Self(percent)),
+            _ => None,
+        }
+    }
+
+    fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::AUTO),
+            raw if raw <= u32::from(u16::MAX) => Self::percent(raw as u16),
+            _ => None,
+        }
+    }
+
+    pub const fn is_auto(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The percent to draw at on a screen of `width` x `height` pixels and
+    /// `size_cm` (0 = unknown, from EDID).
+    pub fn resolve(self, width: u32, height: u32, size_cm: (u8, u8)) -> u16 {
+        if self.is_auto() {
+            auto_scale(width, height, size_cm)
+        } else {
+            self.0
+        }
+    }
+}
+
+/// The automatic scale (ADR-0033 section 8): from pixel density when EDID
+/// gives the panel size, else from the resolution alone.
+///
+/// Density steps aim at desk and laptop distance: about 96-140 dpi stays at
+/// 100 %, a 1080p 10.6-inch tablet (~208 dpi) gets 125 %, very dense panels
+/// more. A panel wider than 100 cm is a television seen from a sofa, where
+/// density says nothing: it scales by resolution like an unknown screen.
+pub fn auto_scale(width: u32, height: u32, (width_cm, height_cm): (u8, u8)) -> u16 {
+    let long = width.max(height);
+    let short = width.min(height);
+    let by_resolution = match short {
+        0..=1200 => 100,
+        1201..=1600 => 125,
+        1601..=2000 => 150,
+        _ => 200,
+    };
+    if width_cm == 0 || height_cm == 0 || width_cm > 100 {
+        return by_resolution;
+    }
+    // Dots per inch along the longer edge: pixels / (cm / 2.54).
+    let long_cm = u32::from(width_cm.max(height_cm));
+    let dpi = long * 254 / (long_cm * 100);
+    match dpi {
+        0..=150 => 100,
+        151..=230 => 125,
+        231..=270 => 150,
+        271..=310 => 175,
+        _ => 200,
+    }
 }
 
 impl Key {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Language,
         Self::Theme,
         Self::LayoutLocked,
@@ -266,6 +339,7 @@ impl Key {
         Self::TrayPosition,
         Self::UsagePosition,
         Self::DockPosition,
+        Self::DisplayScale,
     ];
 
     /// The component whose placement this key stores.
@@ -294,6 +368,7 @@ impl Key {
             Self::TrayPosition => "desktop.primary.tray.position",
             Self::UsagePosition => "desktop.primary.usage.position",
             Self::DockPosition => "desktop.primary.dock.position",
+            Self::DisplayScale => "display.scale",
         }
     }
 
@@ -332,6 +407,7 @@ impl Key {
             Self::TrayPosition => Value::Position(Component::Tray, Placement::Docked),
             Self::UsagePosition => Value::Position(Component::Usage, Placement::Docked),
             Self::DockPosition => Value::Position(Component::Dock, Placement::Docked),
+            Self::DisplayScale => Value::Scale(Scale::AUTO),
         }
     }
 
@@ -353,6 +429,7 @@ impl Key {
             (Self::ClockLook, 0) => Value::ClockLook(Look::Panel),
             (Self::ClockLook, 1) => Value::ClockLook(Look::Transparent),
             (Self::RepeatDelay, 100..=2000) => Value::RepeatDelay(raw as u16),
+            (Self::DisplayScale, raw) => Value::Scale(Scale::from_raw(raw)?),
             _ => return None,
         })
     }
@@ -366,6 +443,10 @@ impl Key {
             (Self::ClockLook, "panel") => 0,
             (Self::ClockLook, "transparent") => 1,
             (Self::RepeatDelay, number) => number.parse().ok()?,
+            (Self::DisplayScale, "auto") => 0,
+            (Self::DisplayScale, percent) if percent != "0" => {
+                u32::from(percent.trim_end_matches('%').parse::<u16>().ok()?)
+            }
             _ => return None,
         };
         self.value(raw)
@@ -381,6 +462,7 @@ impl Value {
             Self::RepeatDelay(_) => Key::RepeatDelay,
             Self::Position(component, _) => component.key(),
             Self::ClockLook(_) => Key::ClockLook,
+            Self::Scale(_) => Key::DisplayScale,
         }
     }
 
@@ -392,6 +474,7 @@ impl Value {
             Self::RepeatDelay(ms) => u32::from(ms),
             Self::Position(_, placement) => placement.raw(),
             Self::ClockLook(look) => look as u32,
+            Self::Scale(Scale(percent)) => u32::from(percent),
         }
     }
 }
@@ -414,6 +497,8 @@ impl fmt::Display for Value {
             }
             Self::ClockLook(Look::Panel) => text.write_str("panel"),
             Self::ClockLook(Look::Transparent) => text.write_str("transparent"),
+            Self::Scale(scale) if scale.is_auto() => text.write_str("auto"),
+            Self::Scale(Scale(percent)) => percent.fmt(text),
         }
     }
 }
@@ -751,6 +836,44 @@ mod tests {
         // A forged raw value past the output is rejected on decode.
         assert!(Key::ClockPosition.value((2 << 16) | 10_001).is_none());
         assert!(Key::ClockPosition.value(10_000).is_none());
+    }
+
+    #[test]
+    fn display_scale_parses_steps_and_auto_only() {
+        let key = Key::DisplayScale;
+        assert_eq!(key.parse("auto"), Some(Value::Scale(Scale::AUTO)));
+        assert_eq!(key.parse("125"), Scale::percent(125).map(Value::Scale));
+        assert_eq!(key.parse("150%"), Scale::percent(150).map(Value::Scale));
+        for bad in ["0", "90", "120", "250", "1.25", "", "-100"] {
+            assert_eq!(key.parse(bad), None, "{bad}");
+        }
+        assert_eq!(key.value(0), Some(Value::Scale(Scale::AUTO)));
+        assert_eq!(key.value(175), Scale::percent(175).map(Value::Scale));
+        assert_eq!(key.value(99), None);
+        assert_eq!(key.default_value(), Value::Scale(Scale::AUTO));
+    }
+
+    #[test]
+    fn auto_scale_follows_density_or_resolution() {
+        // Surface Pro 2: 1920x1080 on 10.6 inches (23 x 13 cm in EDID).
+        assert_eq!(auto_scale(1920, 1080, (23, 13)), 125);
+        // A 15.6-inch 1080p laptop and a 24-inch 1080p monitor.
+        assert_eq!(auto_scale(1920, 1080, (34, 19)), 100);
+        assert_eq!(auto_scale(1920, 1080, (53, 30)), 100);
+        // A 13-inch 2560x1600 laptop (~227 dpi) and a 14-inch 3K panel.
+        assert_eq!(auto_scale(2560, 1600, (29, 18)), 125);
+        assert_eq!(auto_scale(2880, 1800, (30, 19)), 150);
+        // A 65-inch 4K television: too big for density, scales by resolution.
+        assert_eq!(auto_scale(3840, 2160, (143, 80)), 200);
+        // No EDID.
+        assert_eq!(auto_scale(1024, 768, (0, 0)), 100);
+        assert_eq!(auto_scale(1920, 1080, (0, 0)), 100);
+        assert_eq!(auto_scale(2560, 1440, (0, 0)), 125);
+        assert_eq!(auto_scale(3840, 2160, (0, 0)), 200);
+        assert_eq!(
+            Scale::percent(150).unwrap().resolve(3840, 2160, (0, 0)),
+            150
+        );
     }
 
     #[test]

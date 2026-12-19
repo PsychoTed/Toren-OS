@@ -991,6 +991,33 @@ def check_settings(monitor, scenario):
 
 
 
+def check_scale(monitor, percent, screenshot=None):
+    """display.scale (ADR-0033 section 8): the desktop and the windows are
+    laid out in logical pixels and drawn larger. Opens the terminal from
+    the Apps menu and checks that its title bar scaled."""
+    scaled = lambda length: length * percent // 100
+    deadline = time.monotonic() + 30
+    raised = THEMES["night"]["raised"]
+    while True:
+        width, pixels = read_framebuffer(monitor)
+        pixel = lambda x, y: pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+        # The focused title bar spans 24 logical rows from WINDOW_TOP.
+        top, bottom = scaled(WINDOW_TOP) + 1, scaled(WINDOW_TOP + MANAGED_TITLE_HEIGHT) - 2
+        if pixel(scaled(20), top) == raised and pixel(scaled(20), bottom) == raised:
+            break
+        if time.monotonic() > deadline:
+            raise ValueError(f"no scaled title bar at {percent}%: {pixel(scaled(20), top).hex()}"
+                             f" / {pixel(scaled(20), bottom).hex()}")
+        time.sleep(0.2)
+    if screenshot:
+        qmp(monitor, "screendump", {"filename": str(Path(screenshot).resolve()),
+                                    "format": "png"})
+    # Unscaled, the bar would be 24 rows high; scaled it goes on.
+    if percent > 100 and pixel(scaled(20), scaled(WINDOW_TOP) + MANAGED_TITLE_HEIGHT + 2) != raised:
+        raise ValueError("the title bar did not grow with the scale")
+    print(f"Scale {percent}%: title bar and terminal drawn at scale")
+
+
 def check_guest(args, idle, monitor, input_failure):
     usb_devices = [
         "-device", "pcie-root-port,id=pci-test-port",
@@ -1038,6 +1065,8 @@ def check_guest(args, idle, monitor, input_failure):
         mouse_at = 0.0
         mouse_pressed = False
         mouse_release_at = None
+        scale_session = False
+        scale_launched = False
         def send(command):
             qemu.stdin.write(command + b"\r")
             qemu.stdin.flush()
@@ -1183,6 +1212,27 @@ def check_guest(args, idle, monitor, input_failure):
                         if not 0 <= shown < done:
                             raise ValueError("the launcher worker delayed Secure Attention")
                         check_secure_attention(monitor, power=True)
+                        return True
+                    continue
+                if args.test_scale:
+                    if b"gui-control-server: FAIL" in transcript or b"gui-terminal: FAIL" in transcript:
+                        return False
+                    if not sent and b"toren:/>" in transcript:
+                        send(b"settings set display.scale %d" % args.test_scale)
+                        sent = True
+                    saved = b"display.scale = %d" % args.test_scale
+                    if sent and not scale_session and saved in transcript:
+                        send(b"session --desktop gui-control-server")
+                        scale_session = True
+                    if not scale_launched and b"gui-launcher: ready" in transcript:
+                        if b"gui-control-server: scale %d%% (set" % args.test_scale not in transcript:
+                            raise ValueError("the compositor did not take the saved scale")
+                        inject_key(monitor, "meta_l")
+                        time.sleep(0.25)
+                        inject_key(monitor, "ret")
+                        scale_launched = True
+                    if scale_launched and b"gui-terminal: ready" in transcript:
+                        check_scale(monitor, args.test_scale, args.screenshot)
                         return True
                     continue
                 if args.test_window_management or args.test_launcher or args.test_terminal_resize:
@@ -1435,6 +1485,8 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
+    mode.add_argument("--test-scale", type=int, choices=(125, 150, 175, 200))
+    parser.add_argument("--screenshot", help="with --test-scale: save a PNG here")
     mode.add_argument("--test-settings", choices=(
         "save", "persisted", "corrupt", "clock-save", "clock-persisted",
         "apps-save", "apps-persisted", "layout-seed", "layout-clamped"))
@@ -1464,7 +1516,7 @@ if __name__ == "__main__":
         parser.error("--test-settings and --settings-disk must be used together")
     if args.test_settings:
         sys.exit(0 if check(args) else "settings service test failed")
-    if args.test_power_action or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
+    if args.test_power_action or args.test_scale or args.test_window_management or args.test_desktop_panel or args.test_wallpaper or args.test_wallpaper_timeout or args.test_launcher or args.test_launcher_sak or args.test_launcher_start_failure or args.test_terminal_resize:
         sys.exit(0 if check(args) else "managed desktop test failed")
     if args.test_boot_usb:
         args.test_trace = True

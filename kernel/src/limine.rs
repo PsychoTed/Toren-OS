@@ -94,8 +94,29 @@ pub struct Framebuffer {
     pub blue_mask_size: u8,
     pub blue_mask_shift: u8,
     _unused: [u8; 7],
-    _edid_size: u64,
-    _edid: *const u8,
+    edid_size: u64,
+    edid: *const u8,
+}
+
+impl Framebuffer {
+    /// The panel's physical size in whole centimetres from its EDID
+    /// (base block bytes 21 and 22), or (0, 0) when the firmware gave no
+    /// valid EDID or the display reports only an aspect ratio (a projector).
+    /// Read during early boot, while bootloader memory is still mapped.
+    pub fn edid_size_cm(&self) -> (u8, u8) {
+        const HEADER: [u8; 8] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
+        if self.edid.is_null() || self.edid_size < 128 {
+            return (0, 0);
+        }
+        // SAFETY: Limine reports `edid_size` readable bytes at `edid` (an
+        // HHDM address in bootloader-reclaimable memory, not yet reclaimed).
+        let block = unsafe { core::slice::from_raw_parts(self.edid, 128) };
+        let sum = block.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        if block[..8] != HEADER || sum != 0 || block[21] == 0 || block[22] == 0 {
+            return (0, 0);
+        }
+        (block[21], block[22])
+    }
 }
 
 #[repr(C)]

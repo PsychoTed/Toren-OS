@@ -104,6 +104,8 @@ struct Screen {
     bytes_pp: usize,
     shifts: (u8, u8, u8),
     sizes: (u8, u8, u8),
+    /// Physical width and height in centimetres from EDID, 0 if unknown.
+    size_cm: (u8, u8),
 }
 
 /// The screen as the console found it (for `display`, which hands it to a
@@ -119,6 +121,8 @@ pub struct ScreenInfo {
     /// Red, green, blue: (shift, size) in bits.
     pub shifts: (u8, u8, u8),
     pub sizes: (u8, u8, u8),
+    /// Physical width and height in centimetres from EDID, 0 if unknown.
+    pub size_cm: (u8, u8),
 }
 
 /// While a program owns the screen (`display`) the console draws nothing:
@@ -129,7 +133,7 @@ static PAUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// The screen, if there is one the console draws on.
 pub fn screen() -> Option<ScreenInfo> {
     let c = CONSOLE.lock();
-    c.screen.as_ref().map(|s| ScreenInfo { addr: s.addr, width: s.width, height: s.height, pitch: s.pitch, bpp: s.bytes_pp * 8, shifts: s.shifts, sizes: s.sizes })
+    c.screen.as_ref().map(|s| ScreenInfo { addr: s.addr, width: s.width, height: s.height, pitch: s.pitch, bpp: s.bytes_pp * 8, shifts: s.shifts, sizes: s.sizes, size_cm: s.size_cm })
 }
 
 /// Stop drawing on the screen (a program owns it now).
@@ -323,6 +327,7 @@ fn console_screen(fb: &Framebuffer, cell_w: usize, cell_h: usize) -> Option<Scre
         addr: fb.address, width, height, pitch, bytes_pp,
         shifts: (fb.red_mask_shift, fb.green_mask_shift, fb.blue_mask_shift),
         sizes: (fb.red_mask_size, fb.green_mask_size, fb.blue_mask_size),
+        size_cm: fb.edid_size_cm(),
     })
 }
 

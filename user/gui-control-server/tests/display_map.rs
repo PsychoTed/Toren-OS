@@ -11,6 +11,9 @@ mod display;
 #[path = "../src/rect.rs"]
 mod rect;
 
+#[path = "../src/scale.rs"]
+mod scale;
+
 mod pixels {
     pub const MAPPING_END: u64 = 0x1100_0000;
     pub const ROW: usize = 192 * 4;

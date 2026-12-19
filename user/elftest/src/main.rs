@@ -516,7 +516,7 @@ fn display(h: u64, input: u64) -> ! {
     }
     let (st, n) = syscall(SYS_DISPLAY_INFO, h, info.as_mut_ptr() as u64, 24);
     let (w, hgt, pitch, bpp) = (u32_at(&info, 0) as u64, u32_at(&info, 4) as u64, u32_at(&info, 8) as u64, info[12] as u64);
-    if st != 0 || n != 24 || w < 32 || hgt < 32 || bpp != 32 || pitch < w * 4 || info[19..] != [0; 5] {
+    if st != 0 || n != 24 || w < 32 || hgt < 32 || bpp != 32 || pitch < w * 4 || info[21..] != [0; 3] {
         fail(51, b"display info");
     }
     if syscall(SYS_CAP_DERIVE, h, RIGHT_READ | RIGHT_MAP, 1).0 != CAP_DENIED {
