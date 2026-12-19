@@ -27,6 +27,19 @@ const BUTTON: u32 = 16;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point(pub u32, pub u32);
 
+/// A half of the work area, for a tiled window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// A buffer of this logical size fits one pixel arena.
+fn fits(Point(width, height): Point) -> bool {
+    let (width, height) = (crate::scale::buffer(width), crate::scale::buffer(height));
+    u64::from(width) * u64::from(height) * 4 <= u64::from(MAX_WINDOW_BYTES)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Frame {
     pub origin: Point,
@@ -156,7 +169,9 @@ impl Placement {
     }
 
     /// Give windows without a size wish this extent, resizable between
-    /// min and max, when the output has room for it and the grips.
+    /// min and max, when the output has room for it and the grips. Such a
+    /// window sets no maximum of its own, so maximize, half screen and full
+    /// screen fill their whole area.
     pub fn resizable_default(&mut self, extent: Point, min: Point, max: Point) {
         if min.0 <= extent.0
             && min.1 <= extent.1
@@ -169,7 +184,7 @@ impl Placement {
                 extent,
                 min,
                 max,
-                bounded: true,
+                bounded: false,
             };
             for (slot, limits) in self.limits.iter_mut().enumerate() {
                 if self.windows[slot].is_none() {
@@ -286,18 +301,10 @@ impl Placement {
     /// minimized, waiting for a frame, already in that state, has a fixed
     /// size, or the buffer would be too large.
     pub fn state_frame(&self, slot: usize, state: WindowState) -> Option<Frame> {
-        let window = self.windows[slot]?;
-        if window.minimized
-            || window.pending.is_some()
-            || window.state == state
-            || !self.limits[slot].resizable()
-        {
+        let window = self.changeable(slot)?;
+        if window.state == state {
             return None;
         }
-        let fits = |Point(width, height): Point| {
-            let (width, height) = (crate::scale::buffer(width), crate::scale::buffer(height));
-            u64::from(width) * u64::from(height) * 4 <= u64::from(MAX_WINDOW_BYTES)
-        };
         let limits = self.limits[slot];
         let frame = match state {
             WindowState::Normal => window.restore?,
@@ -326,10 +333,70 @@ impl Placement {
                 origin: Point(0, 0),
                 extent: self.size,
             },
-            // Tiling is a later ADR-0024 layout.
+            // A tiled window has a side: see half_frame.
             WindowState::Tiled => return None,
         };
         fits(frame.extent).then_some(frame)
+    }
+
+    /// The window if its state may change now: open, not minimized, not
+    /// waiting for a frame, and resizable.
+    fn changeable(&self, slot: usize) -> Option<Window> {
+        self.windows[slot].filter(|window| {
+            !window.minimized && window.pending.is_none() && self.limits[slot].resizable()
+        })
+    }
+
+    /// The half of the work area a tiled window fills: the left one when
+    /// it starts at the left edge.
+    pub fn side(&self, slot: usize) -> Option<Side> {
+        let window = self.windows[slot]?;
+        (window.state == WindowState::Tiled).then_some(if window.origin.0 == 0 {
+            Side::Left
+        } else {
+            Side::Right
+        })
+    }
+
+    /// Super+Left or Super+Right (ADR-0033 section 8): the frame and state
+    /// for that half of the work area. A window tiled on the other half
+    /// goes back to its normal frame, as on other systems. An app with a
+    /// maximum gets at most that, against the side's edge; one whose
+    /// minimum does not fit in half stays as it is.
+    pub fn half_frame(&self, slot: usize, side: Side) -> Option<(Frame, WindowState)> {
+        let window = self.changeable(slot)?;
+        if window.state == WindowState::Tiled {
+            return match self.side(slot) {
+                Some(tiled) if tiled != side => Some((window.restore?, WindowState::Normal)),
+                _ => None,
+            };
+        }
+        let limits = self.limits[slot];
+        let cap = |length: u32, max: u32| {
+            if limits.bounded {
+                length.min(max)
+            } else {
+                length
+            }
+        };
+        let extent = Point(
+            cap(self.size.0 / 2, limits.max.0),
+            cap(self.work_bottom() - TOP_ROW - TITLE, limits.max.1),
+        );
+        if extent.0 < limits.min.0 || extent.1 < limits.min.1 || !fits(extent) {
+            return None;
+        }
+        let x = match side {
+            Side::Left => 0,
+            Side::Right => self.size.0 - extent.0,
+        };
+        Some((
+            Frame {
+                origin: Point(x, TOP_ROW),
+                extent,
+            },
+            WindowState::Tiled,
+        ))
     }
 
     /// The state the focused window's maximize button or Super+Up/Down
@@ -1121,23 +1188,92 @@ mod tests {
         // Minimized, it covers nothing.
         desktop.toggle_window(0);
         assert_eq!(desktop.fullscreen_top(), None);
-        // The terminal's fixed buffer: maximize stops at its maximum and
-        // full screen is refused.
-        let mut terminal = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
-        terminal.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(960, 640));
-        terminal.open(0);
+        // An app with a maximum: maximize stops at it and full screen is
+        // refused.
+        let mut bounded = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        bounded.set_limits(0, bounded.fit(spec((640, 400), (192, 80), (960, 640))));
+        bounded.open(0);
         assert_eq!(
-            terminal
+            bounded
                 .state_frame(0, WindowState::Maximized)
                 .map(|f| f.extent),
             Some(Point(960, 640))
         );
-        assert_eq!(terminal.state_frame(0, WindowState::Fullscreen), None);
+        assert_eq!(bounded.state_frame(0, WindowState::Fullscreen), None);
+        // A window without a size wish (the terminal) has no maximum of
+        // its own: it fills the screen.
+        let mut terminal = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        terminal.resizable_default(Point(640, 400), Point(WIDTH, HEIGHT), Point(1008, 664));
+        terminal.open(0);
+        assert_eq!(
+            terminal.state_frame(0, WindowState::Fullscreen),
+            Some(Frame {
+                origin: Point(0, 0),
+                extent: Point(1024, 768)
+            })
+        );
         // An output too large for one buffer cannot go full screen.
         let mut huge = Placement::with_extent(4096, 2160, 2, Point(640, 400)).unwrap();
         huge.set_limits(0, huge.fit(SizeSpec::DEFAULT));
         huge.open(0);
         assert_eq!(huge.state_frame(0, WindowState::Fullscreen), None);
+    }
+
+    #[test]
+    fn super_left_and_right_tile_halves_and_the_other_side_restores() {
+        let mut desktop = one_window();
+        let normal = Frame {
+            origin: Point(16, 56),
+            extent: Point(640, 400),
+        };
+        let work = 768 - TOP_ROW - BOTTOM_ROW - TITLE;
+        let (left, state) = desktop.half_frame(0, Side::Left).unwrap();
+        assert_eq!(state, WindowState::Tiled);
+        assert_eq!(
+            left,
+            Frame {
+                origin: Point(0, TOP_ROW),
+                extent: Point(512, work)
+            }
+        );
+        desktop.pending_resize(0, left, state);
+        assert_eq!(desktop.commit_resize(0, left.extent), Some(normal));
+        assert_eq!(desktop.side(0), Some(Side::Left));
+        assert_eq!(desktop.half_frame(0, Side::Left), None, "already there");
+        assert_eq!(desktop.resize_cursor(), None, "no grips when tiled");
+        // The other side restores the normal frame first.
+        let (back, state) = desktop.half_frame(0, Side::Right).unwrap();
+        assert_eq!((back, state), (normal, WindowState::Normal));
+        // Maximize and full screen from a half still return to normal.
+        let max = desktop.state_frame(0, WindowState::Maximized).unwrap();
+        desktop.pending_resize(0, max, WindowState::Maximized);
+        desktop.commit_resize(0, max.extent);
+        assert_eq!(desktop.side(0), None);
+        let (right, _) = desktop.half_frame(0, Side::Right).unwrap();
+        assert_eq!(right.origin, Point(512, TOP_ROW));
+        desktop.pending_resize(0, right, WindowState::Tiled);
+        desktop.commit_resize(0, right.extent);
+        assert_eq!(desktop.side(0), Some(Side::Right));
+        assert_eq!(desktop.state_frame(0, WindowState::Normal), Some(normal));
+        // An app with a maximum sits against the side's edge, and one
+        // whose minimum is wider than half the screen does not tile.
+        let mut bounded = Placement::with_extent(1024, 768, 2, Point(640, 400)).unwrap();
+        bounded.set_limits(0, bounded.fit(spec((320, 440), (240, 320), (320, 440))));
+        bounded.open(0);
+        assert_eq!(
+            bounded.half_frame(0, Side::Right).map(|(f, _)| f),
+            Some(Frame {
+                origin: Point(1024 - 320, TOP_ROW),
+                extent: Point(320, 440)
+            })
+        );
+        bounded.set_limits(1, bounded.fit(spec((640, 400), (600, 80), (0, 0))));
+        bounded.open(1);
+        assert_eq!(bounded.half_frame(1, Side::Left), None);
+        // A fixed-size window never tiles.
+        let mut fixed = Placement::new(1024, 768, 2).unwrap();
+        fixed.open(0);
+        assert_eq!(fixed.half_frame(0, Side::Left), None);
     }
 
     #[test]

@@ -6,8 +6,10 @@
 //! (one cell back, erased); every other escape and control character is
 //! dropped. A line wraps when a character comes after its last column.
 
-pub const MAX_COLS: usize = 120;
-pub const MAX_ROWS: usize = 40;
+/// Enough for a full-screen window on a 1920 x 1080 output at 100 % (8 x 16
+/// pixel cells); a larger window shows the background past the grid.
+pub const MAX_COLS: usize = 240;
+pub const MAX_ROWS: usize = 68;
 /// Lines kept, the visible ones included.
 pub const LINES: usize = 256;
 

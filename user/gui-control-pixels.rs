@@ -22,10 +22,6 @@ pub const MAPPING_END: u64 = ADDRESS + 2 * ARENA_BYTES;
 pub const MAX_LENGTH: usize = ARENA_BYTES as usize;
 const LENGTH: u64 = (ROW * DAMAGE.height as usize) as u64;
 pub const BYTES: usize = LENGTH as usize;
-pub const TERMINAL_WIDTH: u32 = 960;
-pub const TERMINAL_HEIGHT: u32 = 640;
-#[allow(dead_code)] // The terminal sizes its frame with it; the server maps any size.
-pub const TERMINAL_BYTES: usize = TERMINAL_WIDTH as usize * TERMINAL_HEIGHT as usize * 4;
 #[allow(dead_code)] // The server validates a geometry-specific extent.
 pub const PAGES: u64 = LENGTH.div_ceil(PAGE);
 
@@ -121,6 +117,22 @@ impl Pixels {
                     .write_volatile(byte)
             };
         }
+        Ok(())
+    }
+
+    /// Write one pixel (four bytes) at pixel `index`.
+    #[allow(dead_code)] // Only the terminal draws pixel by pixel.
+    pub fn put(&mut self, index: usize, pixel: [u8; 4]) -> Result<(), Error> {
+        if !self.writable || index >= self.length / 4 {
+            return Err(Error::InvalidArgument);
+        }
+        // SAFETY: The four bytes are in the writable, page-aligned mapping,
+        // outside Rust allocations, so the u32 is aligned. No reference to
+        // shared bytes is formed.
+        unsafe {
+            core::ptr::without_provenance_mut::<u32>(self.address as usize + index * 4)
+                .write_volatile(u32::from_ne_bytes(pixel))
+        };
         Ok(())
     }
 
