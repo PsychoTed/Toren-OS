@@ -634,3 +634,30 @@ fn try_unlock_returns_the_device_after_a_wrong_secret() {
         ))
     ));
 }
+
+/// Reinstalling unencrypted over an encrypted pool (the Surface reinstall, 2026-12-19): the
+/// new pool must not inherit the old key area, or it reads as encrypted and refuses to mount.
+#[test]
+fn unencrypted_pool_over_an_encrypted_one_mounts_and_leaves_no_key_area() {
+    let mut fs = sealed_fs(7);
+    fs.commit().unwrap();
+    let img = fs.into_device().into_image();
+    assert!(has_key_area(&img));
+
+    let dev = MemDevice::from_image(img).unwrap();
+    let mut fs = Fs::create(dev, [0x61; 16], [0x62; 16], false).unwrap();
+    let home = fs.create_volume(b"home", [4; 16], [4; 32]).unwrap();
+    put(&mut fs, home, b"note", &marked(b'P'));
+    fs.commit().unwrap();
+    let img = fs.into_device().into_image();
+    assert!(!has_key_area(&img), "old key area survived the format");
+
+    let (mut fs, _) = Fs::open(MemDevice::from_image(img).unwrap(), false).unwrap();
+    assert_eq!(get(&mut fs, home, b"note"), marked(b'P'));
+}
+
+fn has_key_area(img: &[u8]) -> bool {
+    let (mut pool, _) =
+        tfs::pool::Pool::open(MemDevice::from_image(img.to_vec()).unwrap()).unwrap();
+    pool.has_key_area().unwrap()
+}

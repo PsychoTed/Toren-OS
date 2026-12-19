@@ -189,6 +189,15 @@ impl<D: BlockDevice> Pool<D> {
         let zero_ring = [0u8; RING_SLOTS as usize * BLOCK_SIZE];
         dev.write(g.ring_a.start, &zero_ring)?;
         dev.write(g.ring_b.start, &zero_ring)?;
+        // An unencrypted pool also clears both key areas: one left by an earlier encrypted pool
+        // on the same blocks would make this pool look encrypted (`keys::area_present`) so it
+        // refuses to mount, and its wrapped keys must not outlive that pool. An encrypted pool
+        // keeps them: `Tree::create_sealed` writes its own key area before calling this.
+        if features.incompat & crate::format::INCOMPAT_ENCRYPTION == 0 {
+            let zero_keys = alloc::vec![0u8; crate::format::KEYSLOT_BLOCKS as usize * BLOCK_SIZE];
+            dev.write(g.keyslots_a.start, &zero_keys)?;
+            dev.write(g.keyslots_b.start, &zero_keys)?;
+        }
         dev.flush()?;
         dev.write(g.label_a.start, &label.encode(LabelCopy::A))?;
         dev.write(g.label_b.start, &label.encode(LabelCopy::B))?;
