@@ -63,6 +63,16 @@ pub fn clear_port_feature(feature: u16, port: u8) -> u64 {
     CLEAR_PORT_FEATURE | (u64::from(feature) << 16) | (u64::from(port) << 32)
 }
 
+/// CLEAR_TT_BUFFER (USB 2.0 11.24.2.3) for endpoint 0 of the device at
+/// `address`, one direction: bmRequestType 0x23, bRequest 8, wValue =
+/// endpoint 0 | address << 4 | control type (0) << 11 | IN << 15, wIndex 1
+/// (a single-TT hub). After a split transaction error the TT may keep the
+/// failed transaction; Linux clears both directions of a control endpoint.
+pub fn clear_tt_buffer(address: u8, inbound: bool) -> u64 {
+    let value = (u64::from(address & 0x7f) << 4) | (u64::from(inbound) << 15);
+    0x0823 | (value << 16) | (1 << 32)
+}
+
 /// The change features to clear for `change`, as CLEAR_FEATURE selectors.
 pub fn change_features(change: u16) -> impl Iterator<Item = u16> {
     (0..5)
@@ -372,6 +382,13 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_tt_buffer_request() {
+        // Address 0, IN: wValue 0x8000, wIndex 1, wLength 0.
+        assert_eq!(clear_tt_buffer(0, true), 0x0000_0001_8000_0823);
+        assert_eq!(clear_tt_buffer(5, false), 0x0000_0001_0050_0823);
+    }
 
     #[test]
     fn encodes_hub_class_requests() {

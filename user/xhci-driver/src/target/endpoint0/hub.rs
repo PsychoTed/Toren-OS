@@ -452,7 +452,14 @@ fn enumerate_child(
         Ok(Configured::Skipped) => None,
         Ok(Configured::AddressFailed) => {
             // As on root ports: reset the port and address again, three times.
+            clear_tt(io, rings, ports, slots, location);
             let hub = slots[hub_index].as_mut()?;
+            // What the hub says about the port now (connected, enabled, speed).
+            if let Ok(Some((status, change))) = hub.read_port(io, rings, ports, port) {
+                report(format_args!(
+                    "xhci-driver: {location} hub port status={status:#06x} change={change:#06x}\n"
+                ));
+            }
             let mut state = *hub.hub()?;
             state.attempts[entry] += 1;
             if state.attempts[entry] >= ADDRESS_ATTEMPTS {
@@ -487,4 +494,41 @@ fn enumerate_child(
             None
         }
     }
+}
+
+/// After a failed transfer to a full or low speed device behind a
+/// Transaction Translator, clear both directions of its EP0 in the TT, as
+/// Linux does (`usb_hub_clear_tt_buffer`): a TT that keeps the failed split
+/// transaction can fail every later one. The device is still at address 0
+/// when addressing fails at the descriptor read, which is where it fails.
+fn clear_tt(
+    io: &EventRegisters<'_>,
+    rings: &mut Rings,
+    ports: &mut RootPorts,
+    slots: &mut [Option<ActiveSlot>; MAX_SLOTS],
+    location: Location,
+) {
+    if location.tt_slot == 0 {
+        return;
+    }
+    let Some(tt_hub) = slots
+        .iter_mut()
+        .flatten()
+        .find(|slot| slot.is_hub() && slot.endpoint.slot == u32::from(location.tt_slot))
+    else {
+        return;
+    };
+    for inbound in [true, false] {
+        let request = hub::clear_tt_buffer(0, inbound);
+        if !matches!(
+            tt_hub.hub_request(io, rings, ports, request, &mut []),
+            Ok(Some(_))
+        ) {
+            report(format_args!(
+                "xhci-driver: {location} CLEAR_TT_BUFFER failed\n"
+            ));
+            return;
+        }
+    }
+    report(format_args!("xhci-driver: {location} TT buffer cleared\n"));
 }
