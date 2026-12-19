@@ -28,9 +28,11 @@ pub struct Client {
 
 impl Client {
     pub fn new(id: u64, generation: u64, width: u32, height: u32) -> Option<Self> {
+        let mut session = Session::new(generation, width, height)?;
+        session.set_scale(crate::scale::percent());
         Some(Self {
             id,
-            session: Session::new(generation, width, height)?,
+            session,
             follow_up: FollowUp::Idle,
             close: Close::default(),
             resize: Resize::new(width, height),
@@ -39,6 +41,17 @@ impl Client {
             input_at: None,
         })
     }
+    #[cfg_attr(test, allow(dead_code))]
+    /// Before the first `Configure`: take a new buffer size and the
+    /// current output scale (a client connected before the scale was read).
+    pub fn rescale(&mut self, width: u32, height: u32) {
+        if self.session.initial_size_open() {
+            self.session.set_size(width, height);
+            self.session.set_scale(crate::scale::percent());
+            self.resize = Resize::new(width, height);
+        }
+    }
+
     pub fn key(&mut self, code: u16, pressed: bool) {
         if self.keys.enabled && !self.closed() && code & 0x7f != 0 {
             self.keys.push(code, pressed);
@@ -567,6 +580,7 @@ impl<T> Compositor<T> {
                 // No Configure and no buffer exist yet: the first Configure
                 // and the buffer geometry both take the app's size.
                 client.session.set_size(width, height);
+                client.session.set_scale(crate::scale::percent());
                 client.resize = Resize::new(width, height);
             }
         }
@@ -978,6 +992,7 @@ mod tests {
                 height: 64,
                 serial: 4,
                 state: WindowState::Normal,
+                scale: 100,
             }
         );
         assert_eq!(resizing.geometry().area, DAMAGE);
@@ -1241,6 +1256,7 @@ mod tests {
             height: 64,
             serial: 5,
             state: WindowState::Normal,
+            scale: 100,
         };
         assert_eq!(
             host.call(&mut client, ClientEvent::NextEvent, None),
@@ -1604,6 +1620,7 @@ mod tests {
                     height: 80,
                     serial: 0,
                     state: toren_gui_proto::WindowState::Normal,
+                    scale: 100,
                 }
             );
             assert_eq!(

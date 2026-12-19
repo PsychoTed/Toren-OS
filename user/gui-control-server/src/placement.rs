@@ -15,9 +15,6 @@ pub const HEIGHT: u32 = 80;
 /// The largest window buffer, in bytes: one pixel arena of the shared
 /// mapping window (gui-control-pixels.rs).
 pub const MAX_WINDOW_BYTES: u32 = 16 << 20;
-/// Physical pixels per logical pixel (ADR-0033 section 8). One until
-/// outputs report a scale.
-pub const SCALE: u32 = 1;
 /// The smallest window content: room for the title-bar controls.
 const FLOOR: Point = Point(64, 16);
 const SLOTS: usize = 8;
@@ -182,13 +179,12 @@ impl Placement {
         }
     }
 
-    /// The limits for an app's size wish (ADR-0033 section 8): logical
-    /// pixels times the scale, clamped to the work area, the buffer limit
-    /// and the smallest size that keeps the title-bar controls.
+    /// The limits for an app's size wish (ADR-0033 section 8), clamped to
+    /// the work area, the buffer limit and the smallest size that keeps
+    /// the title-bar controls. The layout is in logical pixels like the
+    /// wish; only the buffer limit counts physical pixels.
     pub fn fit(&self, spec: SizeSpec) -> Limits {
-        let physical = |width: u32, height: u32| {
-            Point(width.saturating_mul(SCALE), height.saturating_mul(SCALE))
-        };
+        let physical = |width: u32, height: u32| Point(width, height);
         let work = self.work_bottom().saturating_sub(TOP_ROW + TITLE);
         let room_width = self.size.0.saturating_sub(2 * GRIP).max(FLOOR.0);
         let wished = physical(spec.max.width, spec.max.height);
@@ -198,7 +194,9 @@ impl Placement {
         };
         let room_height = work
             .saturating_sub(2 * GRIP)
-            .min(MAX_WINDOW_BYTES / 4 / max_width)
+            .min(crate::scale::logical(
+                MAX_WINDOW_BYTES / 4 / crate::scale::buffer(max_width),
+            ))
             .max(FLOOR.1);
         let max_height = match wished.1 {
             0 => room_height,
@@ -297,6 +295,7 @@ impl Placement {
             return None;
         }
         let fits = |Point(width, height): Point| {
+            let (width, height) = (crate::scale::buffer(width), crate::scale::buffer(height));
             u64::from(width) * u64::from(height) * 4 <= u64::from(MAX_WINDOW_BYTES)
         };
         let limits = self.limits[slot];

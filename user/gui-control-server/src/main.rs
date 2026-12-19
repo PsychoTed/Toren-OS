@@ -36,6 +36,9 @@ mod tray;
 mod rect;
 
 #[cfg(any(target_os = "none", test))]
+mod scale;
+
+#[cfg(any(target_os = "none", test))]
 mod launcher;
 
 #[cfg(any(target_os = "none", test))]
@@ -195,6 +198,17 @@ mod target {
         }
         let managed = if start.args() == "--managed" {
             let display = display.as_ref().ok_or(Error::InvalidArgument)?;
+            // The scale comes first: every layout below is logical.
+            super::scale::set(super::theme::initial_scale(
+                start.capability("settings"),
+                display,
+            ));
+            // The slots connected above get buffers at this scale.
+            for connection in connections.iter_mut().flatten() {
+                connection
+                    .client
+                    .rescale(super::scale::buffer(WIDTH), super::scale::buffer(HEIGHT));
+            }
             display.prepare_composition()?;
             let output = display.output();
             let count = if launcher.is_some() {
@@ -213,13 +227,23 @@ mod target {
                 let cells = |length: u32, min: u32, max: u32, cell: u32| {
                     min + (length.clamp(min, max) - min) / cell * cell
                 };
+                // Its buffer limit is physical; its cells scale with the
+                // desktop, so they stay 8 x 16 logical pixels.
+                let (most_width, most_height) = (
+                    super::scale::logical(TERMINAL_WIDTH),
+                    super::scale::logical(TERMINAL_HEIGHT),
+                );
+                let max = Point(
+                    cells(most_width, WIDTH, most_width, 8),
+                    cells(most_height, HEIGHT, most_height, 16),
+                );
                 layout.resizable_default(
                     Point(
-                        cells(width, WIDTH, TERMINAL_WIDTH, 8),
-                        cells(height, HEIGHT, TERMINAL_HEIGHT, 16),
+                        cells(width, WIDTH, max.0, 8),
+                        cells(height, HEIGHT, max.1, 16),
                     ),
                     Point(WIDTH, HEIGHT),
-                    Point(TERMINAL_WIDTH, TERMINAL_HEIGHT),
+                    max,
                 );
             }
             let mut desktop = super::desktop::Desktop::new(
@@ -329,7 +353,15 @@ mod target {
 
     impl Connection {
         fn new(handle: OwnedHandle, id: u64) -> Result<Self, Error> {
-            Self::with_extent(handle, id, Point(WIDTH, HEIGHT))
+            // Connected before the scale is known: the legacy slots are
+            // fixed physical windows.
+            let client = Client::new(id, 0, WIDTH, HEIGHT).ok_or(Error::InvalidArgument)?;
+            Ok(Self {
+                endpoint: Endpoint(handle.handle()),
+                _handle: handle,
+                client,
+                waiting: None,
+            })
         }
 
         fn with_extent(
@@ -337,6 +369,8 @@ mod target {
             id: u64,
             Point(width, height): Point,
         ) -> Result<Self, Error> {
+            // The window's buffer is physical (ADR-0033 section 8).
+            let (width, height) = (super::scale::buffer(width), super::scale::buffer(height));
             let client = Client::new(id, 0, width, height).ok_or(Error::InvalidArgument)?;
             Ok(Self {
                 endpoint: Endpoint(handle.handle()),
@@ -387,12 +421,10 @@ mod target {
         // lifetime of the process. Keep it off the four-page user stack.
         let compositor = &raw mut COMPOSITOR;
         let mut service = (unsafe { &mut *compositor }, pixels);
-        if service.1.store.is_some()
-            && let Some(managed) = service.1.managed.as_ref()
-        {
+        if service.1.store.is_some() && service.1.managed.is_some() {
             // Placement keeps every window within its own limits and the
             // buffer limit; a full-screen window is the largest of them.
-            let output = managed.desktop.output();
+            let output = service.1.displays[0].physical_output();
             service.0.set_resize_limit(Damage {
                 width: output.width,
                 height: output.height,
@@ -783,6 +815,10 @@ mod target {
                                             .checked_add(1)
                                             .ok_or(Error::InvalidArgument)?;
                                         let Point(width, height) = frame.extent;
+                                        let (width, height) = (
+                                            super::scale::buffer(width),
+                                            super::scale::buffer(height),
+                                        );
                                         if compositor.configure(
                                             &mut connection.client,
                                             window_serial,
@@ -1332,6 +1368,7 @@ mod target {
         managed.uses_escape[slot] = connection.client.uses_escape();
         *serial = serial.checked_add(1).ok_or(Error::InvalidArgument)?;
         let Point(width, height) = frame.extent;
+        let (width, height) = (super::scale::buffer(width), super::scale::buffer(height));
         if compositor.configure(
             &mut connection.client,
             *serial,
@@ -1509,7 +1546,11 @@ mod target {
                 .flatten()
             {
                 if let Some(connection) = slots.get_mut(target.slot).and_then(Option::as_mut) {
-                    connection.client.pointer(target.x, target.y, event);
+                    connection.client.pointer(
+                        super::scale::pointer(target.x),
+                        super::scale::pointer(target.y),
+                        event,
+                    );
                 }
             }
         }
@@ -1735,14 +1776,27 @@ mod target {
                                 display.fill_rect(x, y, width, height, palette().background)?;
                                 display.present_at(x, y, WIDTH, self.snapshot)?;
                             } else {
-                                let length = (width * height * 4) as usize;
+                                let (buffer_width, buffer_height) =
+                                    (super::scale::buffer(width), super::scale::buffer(height));
+                                let length = (buffer_width * buffer_height * 4) as usize;
                                 let frame = match self.store.as_ref() {
                                     Some(store) => store.frame(slot),
                                     None => Some(self.windows[slot].as_slice()),
                                 };
                                 match frame.filter(|frame| frame.len() >= length) {
                                     Some(frame) => {
-                                        display.present_at(x, y, width, &frame[..length])?
+                                        // A one-pixel seam at uneven scales
+                                        // shows the background, not old pixels.
+                                        if super::scale::percent() != 100 {
+                                            display.fill_rect(
+                                                x,
+                                                y,
+                                                width,
+                                                height,
+                                                palette().background,
+                                            )?;
+                                        }
+                                        display.present_at(x, y, buffer_width, &frame[..length])?
                                     }
                                     // No frame of this size yet.
                                     None => display.fill_rect(
@@ -1986,7 +2040,7 @@ mod target {
             let slot = client as usize;
             layout.set_limits(slot, layout.fit(spec));
             let Point(width, height) = layout.extent(slot);
-            Some((width, height))
+            Some((super::scale::buffer(width), super::scale::buffer(height)))
         }
 
         fn state_wish(&mut self, client: u64, state: WindowState) {
@@ -2068,6 +2122,12 @@ mod target {
                     managed.layout.focus_window(slot);
                 }
                 let before = managed.layout.state(slot);
+                // The layout is logical; the buffer is physical.
+                let area = Damage {
+                    width: super::scale::from_buffer(area.width),
+                    height: super::scale::from_buffer(area.height),
+                    ..area
+                };
                 let old = managed
                     .layout
                     .commit_resize(slot, Point(area.width, area.height));

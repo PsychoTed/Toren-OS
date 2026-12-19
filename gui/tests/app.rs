@@ -268,3 +268,43 @@ fn snapshot() {
     }
     std::fs::write(path, ppm).unwrap();
 }
+
+/// At 150 % the buffer is 1.5 times larger, but the layout, the semantics
+/// and the hit tests stay in logical pixels (ADR-0033 section 8).
+#[test]
+fn scale_keeps_the_logical_layout_and_paints_larger() {
+    let plain = ui("en");
+    let mut scaled = ui("en");
+    scaled.resize(Size {
+        width: SIZE.width * 3 / 2,
+        height: SIZE.height * 3 / 2,
+    });
+    scaled.set_scale(150);
+    assert_eq!(scaled.scale(), 150);
+    let bounds = |ui: &Ui<Counter>| {
+        ui.semantics()
+            .into_iter()
+            .map(|n| n.bounds)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bounds(&scaled), bounds(&plain));
+    // A click in buffer pixels lands on the logical button.
+    let add = scaled.semantics()[3].bounds;
+    let (x, y) = (
+        ((add.x + add.width / 2) * 3 / 2) as i32,
+        ((add.y + add.height / 2) * 3 / 2) as i32,
+    );
+    scaled.pointer(x, y, Pointer::Press);
+    scaled.pointer(x, y, Pointer::Release);
+    assert_eq!(scaled.app().clicks, 1);
+    // The button face is painted at its physical place.
+    let width = SIZE.width * 3 / 2;
+    let mut pixels = vec![[0u8; 4]; width * SIZE.height * 3 / 2];
+    scaled.paint(&mut pixels);
+    let night = Palette::NIGHT.surface_raised;
+    let face = pixels[((add.y + 3) * 3 / 2) as usize * width + ((add.x + 3) * 3 / 2) as usize];
+    assert_eq!(face, [night[0], night[1], night[2], 255]);
+    // Out-of-range scales are ignored.
+    scaled.set_scale(99);
+    assert_eq!(scaled.scale(), 150);
+}

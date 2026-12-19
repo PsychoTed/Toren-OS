@@ -226,6 +226,7 @@ fn session<A: App>(ep: Endpoint, ui: &mut Ui<A>, state: &mut State) -> Result<()
         width,
         height,
         serial: 0,
+        scale,
         ..
     } = request(ep, ClientEvent::NextEvent)?
     else {
@@ -234,7 +235,7 @@ fn session<A: App>(ep: Endpoint, ui: &mut Ui<A>, state: &mut State) -> Result<()
     if request(ep, ClientEvent::NextEvent)? != CompositorEvent::DrawNext {
         return Err(Error::InvalidArgument);
     }
-    let surface = Surface::allocate(width, height, 0, false)?;
+    let surface = Surface::allocate(width, height, 0, false, scale)?;
     run_window(ep, ui, state, surface)
 }
 
@@ -245,10 +246,18 @@ struct Surface {
     buffer: u64,
     configure: u64,
     alternate: bool,
+    /// The output scale in percent from the `Configure` (protocol 11).
+    scale: u16,
 }
 
 impl Surface {
-    fn allocate(width: u32, height: u32, configure: u64, alternate: bool) -> Result<Self, Error> {
+    fn allocate(
+        width: u32,
+        height: u32,
+        configure: u64,
+        alternate: bool,
+        scale: u16,
+    ) -> Result<Self, Error> {
         let length = (width as usize)
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -273,6 +282,7 @@ impl Surface {
             buffer,
             configure,
             alternate,
+            scale,
         })
     }
 
@@ -301,10 +311,16 @@ impl Surface {
         }
     }
 
+    /// Lay the window out for this buffer and its scale.
+    fn fit<A: App>(&self, ui: &mut Ui<A>) {
+        ui.set_scale(u32::from(self.scale));
+        ui.resize(self.size());
+    }
+
     /// Paint the whole window and copy it into the shared buffer.
     fn draw<A: App>(&mut self, ui: &mut Ui<A>) -> Result<(), Error> {
         let size = self.size();
-        ui.resize(size);
+        self.fit(ui);
         let mut frame = vec![[0u8; 4]; size.width * size.height];
         ui.paint(&mut frame);
         for pixel in &mut frame {
@@ -409,6 +425,7 @@ fn run_window<A: App>(
                     width,
                     height,
                     serial,
+                    scale,
                     ..
                 } => {
                     if candidate
@@ -416,12 +433,11 @@ fn run_window<A: App>(
                         .is_none_or(|surface| surface.configure != serial)
                     {
                         candidate = None;
-                        match Surface::allocate(width, height, serial, !active.alternate).and_then(
-                            |surface| {
+                        match Surface::allocate(width, height, serial, !active.alternate, scale)
+                            .and_then(|surface| {
                                 surface.register(ep)?;
                                 Ok(surface)
-                            },
-                        ) {
+                            }) {
                             Ok(surface) => candidate = Some(surface),
                             Err(Error::NoMemory | Error::WouldBlock) => {}
                             Err(error) => return Err(error),
@@ -466,7 +482,7 @@ fn run_window<A: App>(
             if reply == CompositorEvent::Rejected(Rejection::ResizeDeferred) && resizing {
                 // A close prompt keeps the old frame. The compositor will
                 // resend Configure, using the same staged buffer.
-                ui.resize(active.size());
+                active.fit(ui);
                 dirty = false;
                 continue;
             }

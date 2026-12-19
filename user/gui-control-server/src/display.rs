@@ -4,6 +4,7 @@ use core::cell::Cell;
 
 use super::pixels::{BYTES, DAMAGE, MAPPING_END, ROW};
 use super::rect::Rect;
+use super::scale;
 use libtoren::{Error, Handle, display_info, mem_map, mem_map_object, mem_unmap};
 use toren_gui_proto::Output;
 
@@ -21,7 +22,10 @@ const MAX_DISPLAY_PAGES: u64 = DISPLAY_ARENA_BYTES / PAGE_BYTES;
 const _: () = assert!(MAPPING_END <= ADDRESS as u64);
 
 pub struct Display {
+    /// The framebuffer in physical pixels.
     output: Output,
+    /// Panel size in centimetres from EDID (0 = unknown).
+    size_cm: (u8, u8),
     pitch: usize,
     bytes_per_pixel: usize,
     channels: [(u8, u8); 3],
@@ -95,6 +99,7 @@ impl Display {
             return Err(Error::InvalidArgument);
         }
         Ok(Self {
+            size_cm: (info[19], info[20]),
             output: Output {
                 id: 1,
                 x: 0,
@@ -113,26 +118,72 @@ impl Display {
         })
     }
 
+    /// The output in logical pixels (ADR-0033 section 8): every position
+    /// and size the compositor passes to a `Display` method is logical,
+    /// except the pixel rows of `present_at`, `present` and `present_title`.
     pub fn output(&self) -> Output {
+        Output {
+            width: scale::logical(self.output.width),
+            height: scale::logical(self.output.height),
+            ..self.output
+        }
+    }
+
+    /// The framebuffer in physical pixels.
+    pub fn physical_output(&self) -> Output {
         self.output
+    }
+
+    /// The panel's width and height in centimetres from EDID, 0 if unknown.
+    pub fn size_cm(&self) -> (u8, u8) {
+        self.size_cm
+    }
+
+    /// A logical rectangle in physical pixels: both edges are scaled, so
+    /// neighbouring rectangles meet without gaps or overlap.
+    /// An edge at the logical output's right or bottom maps to the
+    /// physical one, so rounding never leaves a strip undrawn.
+    fn physical(&self, Rect(x, y, width, height): Rect) -> Rect {
+        let edge = |logical: u32, logical_end: u32, physical_end: u32| {
+            if logical >= logical_end {
+                physical_end
+            } else {
+                scale::physical(logical)
+            }
+        };
+        let Output {
+            width: logical_width,
+            height: logical_height,
+            ..
+        } = self.output();
+        let left = edge(x, logical_width, self.output.width);
+        let top = edge(y, logical_height, self.output.height);
+        let right = edge(x.saturating_add(width), logical_width, self.output.width);
+        let bottom = edge(y.saturating_add(height), logical_height, self.output.height);
+        Rect(left, top, right - left, bottom - top)
+    }
+
+    /// Physical rows above the logical row `y`.
+    pub fn physical_rows(&self, y: u32) -> u32 {
+        self.physical(Rect(0, 0, 0, y)).3
     }
 
     pub fn begin_secure_attention(&self) -> Result<(), Error> {
         // Clear any previous window pixels and marker before drawing the
         // trusted controls.
-        self.fill_rect(
-            0,
-            0,
-            self.output.width,
-            self.output.height,
+        self.fill_physical(
+            Rect(0, 0, self.output.width, self.output.height),
             [0x10, 0x14, 0x1c],
-        )
+        );
+        Ok(())
     }
 
     pub fn finish_secure_attention(&self) -> Result<(), Error> {
         const MARKER: [u8; 3] = [0x56, 0xc8, 0xe8];
-        self.fill_rect(0, 1, self.output.width, 7, MARKER)?;
-        self.fill_rect(1, 0, self.output.width - 1, 1, MARKER)?;
+        // The marker stays eight physical rows at every scale: the checks
+        // that look for it read physical pixels.
+        self.fill_physical(Rect(0, 1, self.output.width, 7), MARKER);
+        self.fill_physical(Rect(1, 0, self.output.width - 1, 1), MARKER);
         // Publish the readiness pixel only after the rest of the trusted
         // screen has reached the framebuffer.
         self.write_pixel(0, 0, &self.encode_rgb(MARKER));
@@ -146,7 +197,7 @@ impl Display {
         draw: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
         debug_assert!(self.clip.get().is_none());
-        self.clip.set(Some(rect));
+        self.clip.set(Some(self.physical(rect)));
         let result = draw();
         self.clip.set(None);
         Self::flush();
@@ -181,8 +232,11 @@ impl Display {
         rect: Rect,
         draw: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let Some(Rect(x, y, width, height)) =
-            rect.intersect(Rect(0, 0, self.output.width, self.output.height))
+        let logical = self.output();
+        let Some(Rect(x, y, width, height)) = rect
+            .intersect(Rect(0, 0, logical.width, logical.height))
+            .map(|rect| self.physical(rect))
+            .filter(|rect| rect.2 != 0 && rect.3 != 0)
         else {
             return Ok(());
         };
@@ -240,7 +294,7 @@ impl Display {
 
     #[cfg(target_os = "none")]
     pub fn fill_band(&self, y: usize, height: usize, rgb: [u8; 3]) -> Result<(), Error> {
-        self.fill_rect(0, y as u32, self.output.width, height as u32, rgb)
+        self.fill_rect(0, y as u32, self.output().width, height as u32, rgb)
     }
 
     pub fn fill_rect(
@@ -251,16 +305,22 @@ impl Display {
         height: u32,
         rgb: [u8; 3],
     ) -> Result<(), Error> {
+        let output = self.output();
         let right = x
             .checked_add(width)
-            .filter(|end| *end <= self.output.width)
+            .filter(|end| *end <= output.width)
             .ok_or(Error::InvalidArgument)?;
         let bottom = y
             .checked_add(height)
-            .filter(|end| *end <= self.output.height)
+            .filter(|end| *end <= output.height)
             .ok_or(Error::InvalidArgument)?;
-        let Some(Rect(x, y, w, h)) = self.clipped(Rect(x, y, right - x, bottom - y)) else {
-            return Ok(());
+        self.fill_physical(self.physical(Rect(x, y, right - x, bottom - y)), rgb);
+        Ok(())
+    }
+
+    fn fill_physical(&self, rect: Rect, rgb: [u8; 3]) {
+        let Some(Rect(x, y, w, h)) = self.clipped(rect) else {
+            return;
         };
         let pixel = self.encode_rgb(rgb);
         for row in y..y + h {
@@ -269,7 +329,6 @@ impl Display {
             }
         }
         self.flush_if_unclipped();
-        Ok(())
     }
 
     fn write_pixel(&self, x: u32, y: u32, pixel: &[u8; 4]) {
@@ -301,6 +360,8 @@ impl Display {
     }
 
     /// Draw text in a given colour; trusted surfaces pass fixed colours.
+    /// `x`, `y` and `width` are logical; one line is 16 logical pixels high
+    /// and the glyphs come from the largest bitmap size that fits it.
     #[cfg(target_os = "none")]
     pub fn text_in(
         &self,
@@ -310,32 +371,36 @@ impl Display {
         text: &str,
         colour: [u8; 3],
     ) -> Result<(), Error> {
-        use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
-        let right = x
-            .checked_add(width)
-            .filter(|end| *end <= self.output.width)
+        let output = self.output();
+        x.checked_add(width)
+            .filter(|end| *end <= output.width)
             .ok_or(Error::InvalidArgument)?;
-        if y.checked_add(16).is_none_or(|end| end > self.output.height) {
+        if y.checked_add(16).is_none_or(|end| end > output.height) {
             return Err(Error::InvalidArgument);
         }
-        let Some(Rect(cx, cy, cw, clip_height)) = self.clipped(Rect(x, y, width, 16)) else {
+        let line = self.physical(Rect(x, y, width, 16));
+        let Some(Rect(cx, cy, cw, clip_height)) = self.clipped(line) else {
             return Ok(());
         };
-        let mut left = x;
+        let Rect(mut left, top, line_width, line_height) = line;
+        let (raster, glyph_height) = raster_for(line_height);
+        let top = top + (line_height - glyph_height) / 2;
+        let right = left + line_width;
+        let pixel = self.encode_rgb(colour);
         for ch in text.chars() {
-            let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
-                .ok_or(Error::InvalidArgument)?;
+            let Some(glyph) = glyph(ch, raster) else {
+                return Err(Error::InvalidArgument);
+            };
             if left + glyph.width() as u32 > right {
                 break;
             }
-            for (dy, row) in glyph.rows().take(16).enumerate() {
+            for (dy, row) in glyph.rows().take(glyph_height as usize).enumerate() {
                 for (dx, &alpha) in row.iter().enumerate() {
                     if alpha >= 128
                         && (cx..cx + cw).contains(&(left + dx as u32))
-                        && (cy..cy + clip_height).contains(&(y + dy as u32))
+                        && (cy..cy + clip_height).contains(&(top + dy as u32))
                     {
-                        self.write_pixel(left + dx as u32, y + dy as u32, &self.encode_rgb(colour));
+                        self.write_pixel(left + dx as u32, top + dy as u32, &pixel);
                     }
                 }
             }
@@ -346,7 +411,10 @@ impl Display {
     }
 
     #[cfg(target_os = "none")]
+    /// Copy physical pixel rows `width` pixels wide to the logical point
+    /// (`x`, `y`): window buffers and the wallpaper are drawn unscaled.
     pub fn present_at(&self, x: u32, y: u32, width: u32, frame: &[u8]) -> Result<(), Error> {
+        let (x, y) = (scale::physical(x), scale::physical(y));
         let row = width as usize * 4;
         if row == 0
             || !frame.len().is_multiple_of(row)
@@ -362,7 +430,8 @@ impl Display {
     }
 
     #[cfg(target_os = "none")]
-    /// Draw `label` on an opaque `width`-pixel strip (at most one window row).
+    /// Draw `label` on an opaque strip `width` logical pixels wide and one
+    /// line high.
     pub fn present_panel_label(
         &self,
         x: usize,
@@ -370,53 +439,13 @@ impl Display {
         width: usize,
         label: &str,
         [background, foreground]: [[u8; 3]; 2],
-        scratch: &mut [u8; BYTES],
     ) -> Result<(), Error> {
-        use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
-
-        const HEIGHT: usize = 16;
-        if width == 0
-            || width > ROW / 4
-            || x.checked_add(width)
-                .is_none_or(|right| right > self.output.width as usize)
-        {
+        let (x, y, width) = (x as u32, y as u32, width as u32);
+        if width <= 4 {
             return Err(Error::InvalidArgument);
         }
-        let row = width * 4;
-        if y.checked_add(HEIGHT)
-            .is_none_or(|end| end > self.output.height as usize)
-        {
-            return Err(Error::InvalidArgument);
-        }
-        let [red, green, blue] = background;
-        let bg = [blue, green, red, 0];
-        let pixels = &mut scratch[..HEIGHT * row];
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            *pixel = bg;
-        }
-        let mut left = 4;
-        for ch in label.chars() {
-            let glyph = get_raster(ch, FontWeight::Regular, RasterHeight::Size16)
-                .ok_or(Error::InvalidArgument)?;
-            if left + glyph.width() > width {
-                return Err(Error::InvalidArgument);
-            }
-            for (dy, scanline) in glyph.rows().take(HEIGHT).enumerate() {
-                for (dx, &alpha) in scanline.iter().enumerate() {
-                    let offset = dy * row + (left + dx) * 4;
-                    for (channel, &front) in foreground.iter().rev().enumerate() {
-                        pixels[offset + channel] = ((u16::from(bg[channel])
-                            * u16::from(255 - alpha)
-                            + u16::from(front) * u16::from(alpha)
-                            + 127)
-                            / 255) as u8;
-                    }
-                }
-            }
-            left += glyph.width();
-        }
-        self.write_rows_with_stride(x, y, row, pixels);
-        Ok(())
+        self.fill_rect(x, y, width, 16, background)?;
+        self.text_in(x + 4, y, width - 4, label, foreground)
     }
 
     /// Draw a 16x16 shape (`#` = `foreground`) on `background`, clipped like
@@ -429,16 +458,22 @@ impl Display {
         foreground: [u8; 3],
         background: [u8; 3],
     ) {
+        let area = self.physical(Rect(x, y, 16, 16));
         let Some(Rect(left, top, width, height)) = self
-            .clipped(Rect(x, y, 16, 16))
+            .clipped(area)
             .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
         else {
             return;
         };
         let (on, off) = (self.encode_rgb(foreground), self.encode_rgb(background));
+        // Nearest-neighbour: each physical pixel shows the shape pixel under it.
+        let source = |physical: u32, origin: u32, extent: u32| {
+            (((physical - origin) * 16) / extent.max(1)).min(15) as usize
+        };
         for row in top..top + height {
             for column in left..left + width {
-                let set = shape[(row - y) as usize][(column - x) as usize] == b'#';
+                let set =
+                    shape[source(row, area.1, area.3)][source(column, area.0, area.2)] == b'#';
                 self.write_pixel(column, row, if set { &on } else { &off });
             }
         }
@@ -449,15 +484,18 @@ impl Display {
         const HEIGHT: u32 = 16;
         const ICON: &[u8; (WIDTH * HEIGHT * 4) as usize] =
             include_bytes!("../../../assets/logo/panel-logo.rgba");
+        let area = self.physical(Rect(x, y, WIDTH, HEIGHT));
         let Some(Rect(left, top, width, height)) = self
-            .clipped(Rect(x, y, WIDTH, HEIGHT))
+            .clipped(area)
             .and_then(|rect| rect.intersect(Rect(0, 0, self.output.width, self.output.height)))
         else {
             return;
         };
         for row in top..top + height {
             for column in left..left + width {
-                let offset = ((row - y) * WIDTH + column - x) as usize * 4;
+                let sy = ((row - area.1) * HEIGHT / area.3.max(1)).min(HEIGHT - 1);
+                let sx = ((column - area.0) * WIDTH / area.2.max(1)).min(WIDTH - 1);
+                let offset = (sy * WIDTH + sx) as usize * 4;
                 let color = &ICON[offset..offset + 4];
                 let alpha = u16::from(color[3]);
                 let rgb = core::array::from_fn(|i| {
@@ -599,6 +637,28 @@ impl Display {
             core::arch::x86_64::_mm_sfence()
         };
     }
+}
+
+/// The bitmap size for a line `height` physical pixels high, and its height.
+#[cfg(target_os = "none")]
+fn raster_for(height: u32) -> (noto_sans_mono_bitmap::RasterHeight, u32) {
+    use noto_sans_mono_bitmap::RasterHeight;
+    match height {
+        32.. => (RasterHeight::Size32, 32),
+        24..32 => (RasterHeight::Size24, 24),
+        20..24 => (RasterHeight::Size20, 20),
+        _ => (RasterHeight::Size16, 16),
+    }
+}
+
+#[cfg(target_os = "none")]
+fn glyph(
+    ch: char,
+    raster: noto_sans_mono_bitmap::RasterHeight,
+) -> Option<noto_sans_mono_bitmap::RasterizedChar> {
+    use noto_sans_mono_bitmap::{FontWeight, get_raster};
+    get_raster(ch, FontWeight::Regular, raster)
+        .or_else(|| get_raster('?', FontWeight::Regular, raster))
 }
 
 /// The prompt pixels come from trusted compositor code, never from a client.

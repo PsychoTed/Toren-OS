@@ -54,6 +54,7 @@ pub struct Session {
     generation: u64,
     width: u32,
     height: u32,
+    scale: u16,
     startup: Startup,
 }
 
@@ -63,6 +64,7 @@ impl Session {
             generation,
             width,
             height,
+            scale: 100,
             startup: Startup::WaitingForConnect,
         })
     }
@@ -82,6 +84,7 @@ impl Session {
                     height: self.height,
                     serial: 0,
                     state: WindowState::Normal,
+                    scale: self.scale,
                 },
                 (Startup::DrawNext, ClientEvent::NextEvent) => CompositorEvent::DrawNext,
                 (Startup::Configure | Startup::Ready, ClientEvent::RequestSize(spec)) => {
@@ -142,6 +145,14 @@ impl Session {
         {
             self.width = width;
             self.height = height;
+        }
+    }
+
+    /// The output scale the first `Configure` carries (percent). Invalid
+    /// scales are ignored.
+    pub fn set_scale(&mut self, scale: u16) {
+        if crate::valid_scale(scale) {
+            self.scale = scale;
         }
     }
 

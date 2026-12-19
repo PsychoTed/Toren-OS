@@ -11,7 +11,7 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 pub const MAX_ENCODED: usize = HEADER_SIZE + 8 + MAX_TITLE_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -203,11 +203,15 @@ pub enum CompositorEvent {
     Connected,
     SurfaceClosed,
     TitleSet,
+    /// `width` x `height` are physical buffer pixels; `scale` is the
+    /// output's scale in percent (100-400, protocol 11, ADR-0033 section
+    /// 8): the app lays out in logical pixels and draws at this scale.
     Configure {
         width: u32,
         height: u32,
         serial: u64,
         state: WindowState,
+        scale: u16,
     },
     CloseRequested {
         serial: u64,
@@ -523,9 +527,17 @@ impl CompositorMessage {
                 height,
                 serial,
                 state,
-            } if width != 0 && height != 0 => {
-                encode_words(output, 3, &[g, pair(width, height), serial, state as u64])
-            }
+                scale,
+            } if width != 0 && height != 0 && valid_scale(scale) => encode_words(
+                output,
+                3,
+                &[
+                    g,
+                    pair(width, height),
+                    serial,
+                    state as u64 | u64::from(scale) << 8,
+                ],
+            ),
             CompositorEvent::CloseRequested { serial } => {
                 encode_words(output, 20, &[g, nonzero(serial)?, 0])
             }
@@ -598,7 +610,11 @@ impl CompositorMessage {
                 if width == 0 || height == 0 {
                     return Err(DecodeError::Value);
                 }
-                let state = window_state(state)?;
+                let scale = u16::try_from(state >> 8)
+                    .ok()
+                    .filter(|scale| valid_scale(*scale))
+                    .ok_or(DecodeError::Value)?;
+                let state = window_state(state & 0xff)?;
                 (
                     g,
                     CompositorEvent::Configure {
@@ -606,6 +622,7 @@ impl CompositorMessage {
                         height,
                         serial,
                         state,
+                        scale,
                     },
                 )
             }
@@ -792,6 +809,11 @@ fn pointer_words(x: i32, y: i32, event: PointerEvent) -> Result<(u32, u32), Deco
         PointerEvent::Leave if x == 0 && y == 0 => (5, 0),
         PointerEvent::Leave => return Err(DecodeError::Value),
     })
+}
+
+/// Output scales in percent a Configure may carry.
+pub const fn valid_scale(scale: u16) -> bool {
+    matches!(scale, 100..=400)
 }
 
 fn window_state(word: u64) -> Result<WindowState, DecodeError> {

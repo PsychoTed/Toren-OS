@@ -172,6 +172,7 @@ fn session(
         width,
         height,
         serial: 0,
+        scale,
         ..
     } = request(ep, ClientEvent::NextEvent)?
     else {
@@ -180,9 +181,10 @@ fn session(
     if request(ep, ClientEvent::NextEvent)? != CompositorEvent::DrawNext {
         return Err(Error::InvalidArgument);
     }
-    let surface = Surface::allocate(width, height, 0, false)?;
+    let surface = Surface::allocate(width, height, 0, false, scale)?;
     // Size the text before the shell's first output is laid out.
-    screen.resize((width / 8) as usize, (height / 16) as usize);
+    let (cols, rows) = surface.grid();
+    screen.resize(cols, rows);
     run_window(ep, shell, keys, surface, screen, frame)
 }
 
@@ -193,16 +195,40 @@ struct Surface {
     buffer: u64,
     configure: u64,
     alternate: bool,
+    /// One character cell in buffer pixels: 8 x 16 logical pixels at the
+    /// output's scale (protocol 11).
+    cell: Cell,
+}
+
+/// A character cell's width and height in buffer pixels.
+#[derive(Clone, Copy)]
+struct Cell(u32, u32);
+
+impl Cell {
+    /// 8 x 16 logical pixels at `scale` percent; the compositor sizes the
+    /// window in whole logical cells, so the buffer holds whole cells.
+    fn at(scale: u16) -> Self {
+        let scaled = |length: u32| length * u32::from(scale) / 100;
+        Self(scaled(8), scaled(16))
+    }
 }
 
 impl Surface {
-    fn allocate(width: u32, height: u32, configure: u64, alternate: bool) -> Result<Self, Error> {
-        if width < 8
-            || width as usize > MAX_COLS * 8
-            || !width.is_multiple_of(8)
-            || height < 32
-            || height as usize > MAX_ROWS * 16
-            || !height.is_multiple_of(16)
+    fn allocate(
+        width: u32,
+        height: u32,
+        configure: u64,
+        alternate: bool,
+        scale: u16,
+    ) -> Result<Self, Error> {
+        let cell = Cell::at(scale);
+        if width < cell.0
+            || width / cell.0 > MAX_COLS as u32
+            || !width.is_multiple_of(cell.0)
+            || height < 2 * cell.1
+            || height / cell.1 > MAX_ROWS as u32
+            || !height.is_multiple_of(cell.1)
+            || width as usize * height as usize * 4 > TERMINAL_BYTES
         {
             return Err(Error::InvalidArgument);
         }
@@ -224,7 +250,16 @@ impl Surface {
             buffer,
             configure,
             alternate,
+            cell,
         })
+    }
+
+    /// Columns and rows of text in this buffer.
+    fn grid(&self) -> (usize, usize) {
+        (
+            (self.damage.width / self.cell.0) as usize,
+            (self.damage.height / self.cell.1) as usize,
+        )
     }
 
     fn register(&self, ep: Endpoint) -> Result<(), Error> {
@@ -247,12 +282,12 @@ impl Surface {
 
     fn draw(&mut self, screen: &mut Screen, frame: &mut [u8]) -> Result<(), Error> {
         let Damage { width, height, .. } = self.damage;
-        let (cols, rows) = ((width / 8) as usize, (height / 16) as usize);
+        let (cols, rows) = self.grid();
         if screen.cols != cols || screen.rows != rows {
             screen.resize(cols, rows);
         }
         let frame = &mut frame[..(width * height * 4) as usize];
-        render(screen, frame);
+        render(screen, frame, self.cell);
         self.pixels
             .as_mut()
             .ok_or(Error::InvalidArgument)?
@@ -330,6 +365,7 @@ fn run_window(
                     width,
                     height,
                     serial,
+                    scale,
                     ..
                 } => {
                     if candidate
@@ -337,12 +373,11 @@ fn run_window(
                         .is_none_or(|surface| surface.configure != serial)
                     {
                         candidate = None;
-                        match Surface::allocate(width, height, serial, !active.alternate).and_then(
-                            |surface| {
+                        match Surface::allocate(width, height, serial, !active.alternate, scale)
+                            .and_then(|surface| {
                                 surface.register(ep)?;
                                 Ok(surface)
-                            },
-                        ) {
+                            }) {
                             Ok(surface) => candidate = Some(surface),
                             Err(Error::NoMemory | Error::WouldBlock) => {}
                             Err(error) => return Err(error),
@@ -386,10 +421,8 @@ fn run_window(
             if reply == CompositorEvent::Rejected(Rejection::ResizeDeferred) && resizing {
                 // A close prompt keeps the old frame. The compositor will
                 // resend Configure, using the same staged buffer.
-                screen.resize(
-                    (active.damage.width / 8) as usize,
-                    (active.damage.height / 16) as usize,
-                );
+                let (cols, rows) = active.grid();
+                screen.resize(cols, rows);
                 dirty = false;
                 continue;
             }
@@ -472,10 +505,17 @@ fn rgb(palette: &toren_settings::Palette, color: Color) -> [u8; 3] {
     }
 }
 
-fn render(screen: &Screen, frame: &mut [u8]) {
-    const CELL_W: usize = 8;
-    const CELL_H: usize = 16;
-    let width = screen.cols * CELL_W;
+fn render(screen: &Screen, frame: &mut [u8], Cell(cell_w, cell_h): Cell) {
+    let (cell_w, cell_h) = (cell_w as usize, cell_h as usize);
+    // The largest bitmap that fits the cell, centred in it.
+    let (raster, glyph_h) = match cell_h {
+        32.. => (RasterHeight::Size32, 32),
+        24..32 => (RasterHeight::Size24, 24),
+        20..24 => (RasterHeight::Size20, 20),
+        _ => (RasterHeight::Size16, 16),
+    };
+    let top = (cell_h - glyph_h.min(cell_h)) / 2;
+    let width = screen.cols * cell_w;
     let theme = crate::theme::palette();
     let [red, green, blue] = theme.background;
     for pixel in frame.as_chunks_mut::<4>().0 {
@@ -488,13 +528,19 @@ fn render(screen: &Screen, frame: &mut [u8]) {
                 continue;
             }
             let ink_rgb = rgb(theme, cell.color);
-            let glyph = get_raster(cell.ch, FontWeight::Regular, RasterHeight::Size16)
-                .or_else(|| get_raster('?', FontWeight::Regular, RasterHeight::Size16))
+            let glyph = get_raster(cell.ch, FontWeight::Regular, raster)
+                .or_else(|| get_raster('?', FontWeight::Regular, raster))
                 .expect("basic Latin includes the fallback glyph");
-            for y in 0..CELL_H {
-                for x in 0..CELL_W {
-                    let ink = u16::from(glyph.pixel(x, y).unwrap_or(0));
-                    let offset = ((row * CELL_H + y) * width + column * CELL_W + x) * 4;
+            let left = cell_w.saturating_sub(glyph.width()) / 2;
+            for y in 0..cell_h {
+                for x in 0..cell_w {
+                    let ink = u16::from(
+                        x.checked_sub(left)
+                            .zip(y.checked_sub(top))
+                            .and_then(|(x, y)| glyph.pixel(x, y))
+                            .unwrap_or(0),
+                    );
+                    let offset = ((row * cell_h + y) * width + column * cell_w + x) * 4;
                     for (dst, &bright) in frame[offset..offset + 3]
                         .iter_mut()
                         .zip(ink_rgb.iter().rev())
@@ -507,10 +553,14 @@ fn render(screen: &Screen, frame: &mut [u8]) {
         }
     }
     if let Some((column, row)) = screen.cursor() {
-        let start = (((row + 1) * CELL_H - 1) * width + column * CELL_W) * 4;
+        // A cursor line one logical pixel thick.
+        let thickness = (cell_h / 16).max(1);
         let [r, g, b] = theme.text_bright;
-        for pixel in frame[start..start + CELL_W * 4].as_chunks_mut::<4>().0 {
-            *pixel = [b, g, r, 0];
+        for line in 0..thickness {
+            let start = (((row + 1) * cell_h - 1 - line) * width + column * cell_w) * 4;
+            for pixel in frame[start..start + cell_w * 4].as_chunks_mut::<4>().0 {
+                *pixel = [b, g, r, 0];
+            }
         }
     }
 }

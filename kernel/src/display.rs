@@ -33,13 +33,17 @@ pub struct DisplayInfo {
     pub red: (u8, u8),
     pub green: (u8, u8),
     pub blue: (u8, u8),
+    /// Physical width and height in centimetres from the panel's EDID,
+    /// 0 when unknown (ABI 0.34).
+    pub size_cm: (u8, u8),
 }
 
 pub const INFO_SIZE: usize = 24;
 
 impl DisplayInfo {
     /// width u32, height u32, pitch u32, bpp u8, red shift/size,
-    /// green shift/size, blue shift/size (u8 each), 5 bytes 0.
+    /// green shift/size, blue shift/size (u8 each), width and height in
+    /// centimetres (u8 each, 0 = unknown), 3 bytes 0.
     pub fn encode(&self) -> [u8; INFO_SIZE] {
         let mut b = [0u8; INFO_SIZE];
         b[0..4].copy_from_slice(&self.width.to_le_bytes());
@@ -47,6 +51,8 @@ impl DisplayInfo {
         b[8..12].copy_from_slice(&self.pitch.to_le_bytes());
         b[12] = self.bpp;
         b[13..19].copy_from_slice(&[self.red.0, self.red.1, self.green.0, self.green.1, self.blue.0, self.blue.1]);
+        b[19] = self.size_cm.0;
+        b[20] = self.size_cm.1;
         b
     }
 }
@@ -98,6 +104,7 @@ pub fn init() {
         red: (s.shifts.0, s.sizes.0),
         green: (s.shifts.1, s.sizes.1),
         blue: (s.shifts.2, s.sizes.2),
+        size_cm: s.size_cm,
     };
     let state = alloc::boxed::Box::new(State { table, root, obj, info, input, input_root });
     STATE.store(alloc::boxed::Box::leak(state), Ordering::Release);
@@ -291,7 +298,7 @@ pub fn test_display() -> bool {
     check("covers", s.obj.pages() * PAGE_SIZE >= u64::from(i.pitch) * u64::from(i.height));
     check("encode", {
         let b = i.encode();
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == i.width && b[12] == i.bpp && b[19..] == [0; 5]
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]) == i.width && b[12] == i.bpp && b[19..21] == [i.size_cm.0, i.size_cm.1] && b[21..] == [0; 3]
     });
     {
         let Ok(t) = Table::new() else { return false };

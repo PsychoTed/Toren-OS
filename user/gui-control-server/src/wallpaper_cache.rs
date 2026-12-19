@@ -72,10 +72,12 @@ impl Cache {
     }
 
     pub fn paint(&self, display: &Display, rows: u32) -> Result<bool, Error> {
-        let output = display.output();
+        // `rows` is logical; the cached frame is physical.
+        let output = display.physical_output();
         if self.mapped == 0 || (self.width, self.height) != (output.width, output.height) {
             return Ok(false);
         }
+        let rows = display.physical_rows(rows);
         let length = self.width as usize * rows.min(self.height) as usize * 4;
         // SAFETY: A prepared cache owns the full mapped frame until dropped
         // or reconfigured; the shared borrow prevents either while blitting.
