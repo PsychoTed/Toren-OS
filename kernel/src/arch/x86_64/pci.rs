@@ -1320,7 +1320,15 @@ fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> 
     // "Handoff" (as DOS-181 did for AHCI).
     let step = |name, error| prepare_step_failed(function, "I2C", name, error);
     let slot = super::pci_lpss::BAR;
-    let bar = function.bars[slot].ok_or_else(|| step("BAR0 inventory (unassigned or unsized)", ClaimError::Handoff))?;
+    let assigned;
+    let function = match function.bars[slot] {
+        Some(_) => function,
+        None => {
+            assigned = assign_lpss_bar(device, function).map_err(|error| step("BAR0 assignment", error))?;
+            &assigned
+        }
+    };
+    let bar = function.bars[slot].ok_or_else(|| step("BAR0 inventory", ClaimError::Handoff))?;
     if !device.bar_matches(slot, bar) {
         return Err(step("BAR0 changed since boot", ClaimError::Handoff));
     }
@@ -1356,6 +1364,122 @@ fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> 
     }
     stop_lpss(true, function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))
         .map_err(|error| step("controller registers", error))
+}
+
+/// Serialises kernel BAR assignment, so two assignments never pick the same range.
+static BAR_ASSIGN: Mutex<()> = Mutex::new(());
+
+/// Give an Intel LPSS I2C controller the memory BAR0 its firmware left unassigned (base 0,
+/// memory decode off: Asus GL504GV), as Linux and Windows do from the host bridge window.
+/// The kernel has no ACPI `_CRS` (AML runs in user space), so the window is the Intel
+/// host bridge's TOLUD up to 0xfc00_0000, and the range must miss every memory map entry
+/// of any type, PCI ECAM, every inventoried BAR and ROM, every bridge window and the
+/// platform interrupt controllers. First fit from TOLUD, where firmware `_CRS` windows
+/// start. Only for this class, only with a complete inventory of every function.
+#[cold]
+#[inline(never)]
+fn assign_lpss_bar(device: &Device, function: &Function) -> Result<Function, ClaimError> {
+    const WINDOW_END: u64 = 0xfc00_0000;
+    let _serial = BAR_ASSIGN.try_lock().ok_or(ClaimError::Busy)?;
+    let reg = 0x10 + 4 * super::pci_lpss::BAR;
+    let config = function.config;
+    let low = read_ecam(config, reg as u64);
+    let wide = low & 6 == 4;
+    // Only an unassigned memory BAR below 4 GiB, with memory decode off.
+    if low & 1 != 0 || matches!(low & 6, 2 | 6) || low & !15 != 0
+        || (wide && read_ecam(config, reg as u64 + 4) != 0)
+        || read_ecam(config, 4) as u16 & COMMAND_MEMORY != 0
+    {
+        return Err(ClaimError::Handoff);
+    }
+    // Write a BAR (both dwords when 64-bit) and read it back, through one alias.
+    let probe = |value_low: u32, value_high: u32| lpss_bar_write(config, reg, wide, value_low, value_high);
+    let (mask_low, mask_high) = probe(u32::MAX, u32::MAX)?;
+    if probe(low, 0)? != (low, 0) {
+        return Err(ClaimError::Handoff);
+    }
+    let mask = u64::from(mask_high) << 32 | u64::from(mask_low & !15);
+    let width = if wide { u64::MAX } else { u64::from(u32::MAX) };
+    let size = (width ^ mask).wrapping_add(1);
+    if mask == 0 || !size.is_power_of_two() || size > 0x1_0000 {
+        return Err(ClaimError::Handoff);
+    }
+    let align = size.max(PAGE_SIZE);
+
+    let mut tolud = None;
+    for other in FUNCTIONS.lock().iter() {
+        if !other.inventory_complete || other.inventory_error.is_some() {
+            return Err(ClaimError::Handoff);
+        }
+        if other.segment == 0 && other.bus == 0 && other.device == 0 && other.function == 0
+            && other.vendor == 0x8086 && other.class >> 8 == 0x0600
+        {
+            tolud = Some(u64::from(read_ecam(other.config, 0xbc) & 0xfff0_0000));
+        }
+    }
+    let tolud = tolud.filter(|&tolud| (0x1000_0000..WINDOW_END).contains(&tolud)).ok_or(ClaimError::Handoff)?;
+    // The end of an occupied range that overlaps `start..end`: a BAR, ROM or bridge window
+    // of any function, or a memory map entry of any type.
+    let mut busy = |start: u64, end: u64| {
+        let mut found: Option<u64> = None;
+        let mut take = |base: u64, stop: u64| {
+            if base < end && start < stop {
+                found = Some(found.map_or(stop, |found| found.max(stop)));
+            }
+        };
+        for other in FUNCTIONS.lock().iter() {
+            for bar in other.bars.iter().chain(core::iter::once(&other.rom)).flatten() {
+                take(bar.base, bar.base.saturating_add(bar.size));
+            }
+            let read = |offset| read_ecam(other.config, offset);
+            if other.class >> 8 == PCI_BRIDGE && (read(0x0c) >> 16) & 0x7f == 1 {
+                let windows = [
+                    bridge_memory_window(read(0x20), 0, 0, false),
+                    bridge_memory_window(read(0x24), read(0x28), read(0x2c), true),
+                ];
+                for window in windows.into_iter().flatten() {
+                    take(window.start, window.end);
+                }
+            }
+        }
+        for entry in crate::limine::memmap().iter().filter(|entry| entry.length != 0) {
+            take(entry.base, entry.base.saturating_add(entry.length));
+        }
+        found
+    };
+    let base = super::pci_lpss::first_fit(&mut busy, tolud, size, align, WINDOW_END).ok_or(ClaimError::Handoff)?;
+    let end = base + size;
+    if ecam_overlaps(base, end) || platform_mmio_denial(base, end.next_multiple_of(PAGE_SIZE)).is_some() {
+        return Err(ClaimError::Handoff);
+    }
+    let value = base as u32 | (low & 15);
+    let written = probe(value, 0)? == (value, 0);
+    let bar = MemoryBar { base, size, prefetchable: low & 8 != 0 };
+    if !written || !device.bar_matches(super::pci_lpss::BAR, bar) {
+        let _ = probe(low, 0);
+        return Err(ClaimError::Handoff);
+    }
+    crate::println!(
+        "PCI: {:04x}:{:02x}:{:02x}.{} BAR0 was unassigned; assigned {:#x}..{:#x} (window from TOLUD {:#x})",
+        function.segment, function.bus, function.device, function.function, base, end, tolud
+    );
+    let mut functions = FUNCTIONS.lock();
+    functions[device.index].bars[super::pci_lpss::BAR] = Some(bar);
+    Ok(functions[device.index])
+}
+
+#[inline(never)]
+fn lpss_bar_write(config: u64, reg: usize, wide: bool, low: u32, high: u32) -> Result<(u32, u32), ClaimError> {
+    let dword = |offset: usize| {
+        u32::from(probe_config_halfword(offset, None)) | u32::from(probe_config_halfword(offset + 2, None)) << 16
+    };
+    with_pci_alias(config, AliasAccess::Immediate, || {
+        probe_config_dword(reg, low);
+        if wide {
+            probe_config_dword(reg + 4, high);
+        }
+        (dword(reg), if wide { dword(reg + 4) } else { 0 })
+    })
 }
 
 /// `pci_lpss::stop` through the kernel's register window: one instantiation for the grant

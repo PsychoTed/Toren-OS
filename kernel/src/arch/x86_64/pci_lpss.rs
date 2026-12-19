@@ -120,6 +120,23 @@ fn take_from_firmware(access: &mut dyn FnMut(u64, Option<u32>) -> Option<u32>) -
     Ok(())
 }
 
+/// The lowest `align`-aligned range of `size` bytes at or above `from` that ends by `end`
+/// and that `busy` accepts. `busy(start, end)` returns the end of an occupied range that
+/// overlaps `start..end`, if any. For the BAR the firmware left unassigned.
+pub(super) fn first_fit(
+    busy: &mut dyn FnMut(u64, u64) -> Option<u64>, from: u64, size: u64, align: u64, end: u64,
+) -> Option<u64> {
+    let mut base = from.checked_next_multiple_of(align)?;
+    loop {
+        let last = base.checked_add(size).filter(|&last| last <= end)?;
+        match busy(base, last) {
+            None => return Some(base),
+            // Each step moves past an occupied range, so this ends.
+            Some(stop) => base = stop.max(base + 1).checked_next_multiple_of(align)?,
+        }
+    }
+}
+
 #[cfg(feature = "selftest")]
 pub(super) fn test() -> bool {
     use core::cell::Cell;
@@ -150,6 +167,12 @@ pub(super) fn test() -> bool {
         let result = stop(true, 0x1000, &mut access, &mut || clock.get(), &mut || clock.set(clock.get() + 1_000_000));
         (result, regs.get())
     };
+    let fit = |used: &[(u64, u64)], from, end| {
+        let mut busy = |start: u64, stop: u64| {
+            used.iter().filter(|&&(a, b)| a < stop && start < b).map(|&(_, b)| b).max()
+        };
+        first_fit(&mut busy, from, 0x1000, 0x1000, end)
+    };
     let ok = FAMILIES.iter().all(|(ids, _)| ids.windows(2).all(|w| w[0] < w[1]))
         // Cannon Lake-H I2C1 (the Asus i7-8750H touchpad controller), Sunrise Point-LP I2C0.
         && i2c_clock(0x8086, 0xa369) == Some(216_000_000)
@@ -160,7 +183,14 @@ pub(super) fn test() -> bool {
         && run(LPSS_OUT_OF_RESET, DW_COMP_TYPE, 0).0 == Ok(())
         && run(LPSS_OUT_OF_RESET, 0xffff_ffff, 0).0 == Err(Error::Access)
         && run(LPSS_OUT_OF_RESET, DW_COMP_TYPE, 1000).0 == Err(Error::Timeout)
-        && stop(true, 0x100, &mut |_, _| Some(0), &mut || 0, &mut || {}) == Err(Error::Aperture);
+        && stop(true, 0x100, &mut |_, _| Some(0), &mut || 0, &mut || {}) == Err(Error::Aperture)
+        // Unsorted, nested and touching ranges; the gap at 0x7000 is the first fit.
+        && fit(&[(0x8000, 0x9000), (0x1000, 0x2000), (0x2000, 0x7000), (0x3000, 0x4000)], 0x1800, 0x10000)
+            == Some(0x7000)
+        && fit(&[(0x8000, 0x9000), (0x7000, 0x8000)], 0x7000, 0x10000) == Some(0x9000)
+        && fit(&[(0x0, 0x10000)], 0, 0x10000).is_none()
+        && fit(&[], 0x1001, 0x2000).is_none()
+        && fit(&[], 0x1001, 0x3000) == Some(0x2000);
     if !ok {
         crate::println!("TEST: pci_lpss prepare/disable model failed");
     }
