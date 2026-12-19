@@ -87,16 +87,42 @@ struct State {
     failed: bool,
     /// Writes to the GPT metadata zones are allowed (install mode, or a virtual test disk).
     table_writes: bool,
+    /// The disk is read-only, or the boot serves it as one (`Access::ReadOnly`).
+    read_only: bool,
+}
+
+/// What the kernel's boot lets the partition server do with the disk: the driver's argument.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// `serve`: a normal boot.
+    Serve,
+    /// `install`: the kernel's install boot, where the partition table may be written (see
+    /// the module documentation).
+    Install,
+    /// `readonly`: the hardware test boot (docs/HWTEST.md). The disk is served as a
+    /// read-only one: `INFO` sets `FLAG_READ_ONLY` and every `WRITE` fails.
+    ReadOnly,
+}
+
+impl Access {
+    /// The driver argument's access; `None` for the other modes (`selftest`, ...).
+    pub fn from_arg(arg: &str) -> Option<Self> {
+        match arg {
+            "serve" => Some(Self::Serve),
+            "install" => Some(Self::Install),
+            "readonly" => Some(Self::ReadOnly),
+            _ => None,
+        }
+    }
 }
 
 /// Serve until the client is gone (`Ok`) or the endpoint fails. `name` prefixes console lines
-/// and is the driver's name in `INFO`. `install`: the kernel's install boot, where the
-/// partition table may be written (see the module documentation).
+/// and is the driver's name in `INFO`.
 pub fn serve(
     disk: &mut impl Disk,
     endpoint: Endpoint,
     name: &str,
-    install: bool,
+    access: Access,
 ) -> Result<(), &'static str> {
     let sector = disk.sector_size();
     if sector == 0 || sector > 4096 || !4096u64.is_multiple_of(sector) {
@@ -106,7 +132,8 @@ pub fn serve(
     let mut state = State {
         attached: [false; SLOTS as usize],
         failed: false,
-        table_writes: install || disk.auto_format(),
+        table_writes: access == Access::Install || disk.auto_format(),
+        read_only: access == Access::ReadOnly || disk.is_read_only(),
     };
     loop {
         let mut message = Message::new(request).map_err(|_| "message buffer")?;
@@ -186,7 +213,7 @@ fn info(disk: &impl Disk, state: &State, out: &mut [u8], name: &str) -> Result<u
         return Err(ERR_MALFORMED);
     }
     let mut flags = 0;
-    if disk.is_read_only() {
+    if state.read_only {
         flags |= FLAG_READ_ONLY;
     }
     if disk.can_flush() {
@@ -274,7 +301,7 @@ fn transfer(
     if !state.attached[slot as usize] {
         return Err(ERR_BUSY);
     }
-    if op == WRITE && disk.is_read_only() {
+    if op == WRITE && state.read_only {
         return Err(ERR_READ_ONLY);
     }
     if op == WRITE

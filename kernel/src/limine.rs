@@ -323,6 +323,19 @@ pub static MODULES: Request<ModuleResponse> = Request::new([0x3e7e279702be32af, 
 pub static FIRMWARE_TYPE: Request<FirmwareTypeResponse> =
     Request::new([0x8c2f75d90bef28a8, 0x7045a4688eac00c3], 0);
 
+/// The SMBIOS entry points, for the hardware test's machine name (`smbios.rs`).
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+pub static SMBIOS: Request<SmbiosResponse> = Request::new([0x9e9046f11e095391, 0xaa4a520fefbde5ee], 0);
+
+/// Physical addresses in base revision 3; 0 when that entry point is missing.
+#[repr(C)]
+pub struct SmbiosResponse {
+    pub revision: u64,
+    pub entry_32: u64,
+    pub entry_64: u64,
+}
+
 #[repr(C)]
 pub struct FirmwareTypeResponse {
     pub revision: u64,
@@ -351,6 +364,7 @@ struct Kept {
     executable: Option<(u64, u64)>,
     modules: alloc::vec::Vec<Module>,
     firmware: Option<Firmware>,
+    smbios: Option<(u64, u64)>,
 }
 
 /// A boot module: a file Limine loaded next to the kernel. Its bytes stay
@@ -413,6 +427,7 @@ pub fn keep_and_release() -> &'static [MemmapEntry] {
             2 => Firmware::Uefi64,
             _ => Firmware::Other,
         }),
+        smbios: SMBIOS.response().map(|r| (r.entry_32, r.entry_64)),
     });
     KEPT.store(alloc::boxed::Box::leak(k), Ordering::Release);
     RECLAIMED.store(true, Ordering::Release);
@@ -444,6 +459,12 @@ pub fn executable_address() -> Option<(u64, u64)> {
 /// The firmware type, if the bootloader reported it.
 pub fn firmware() -> Option<Firmware> {
     kept()?.firmware
+}
+
+/// The SMBIOS entry points (32-bit, 64-bit), physical; 0 for a missing one.
+#[cfg_attr(not(feature = "selftest"), allow(dead_code))]
+pub fn smbios() -> Option<(u64, u64)> {
+    kept()?.smbios
 }
 
 /// The boot modules (empty before the bootloader memory is reclaimed).

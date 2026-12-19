@@ -39,6 +39,8 @@ mod programs;
 mod sched;
 mod selftest;
 mod settings;
+#[cfg(feature = "selftest")]
+mod smbios;
 mod sync;
 mod syscall;
 mod sysinfo;
@@ -178,6 +180,7 @@ extern "C" fn kmain2() -> ! {
         arch::pci::start_usb_input();
     }
     if test::active() {
+        test::set_usb_allowed(usb_input);
         test::run()
     }
     // The test cases start the file service themselves where they use it,
