@@ -56,6 +56,9 @@ mod target {
     const BAR_VA: u64 = 0x3200_0000;
     const BUFFER_VA: u64 = 0x3300_0000;
     const BUFFER_BYTES: usize = MAX_REPORT_DESCRIPTOR + MAX_INPUT;
+    /// `mem_map` takes whole pages (docs/ABI.md): 4608 bytes of buffers made the first
+    /// hardware run stop at "buffers".
+    const BUFFER_MAP: u64 = (BUFFER_BYTES as u64).next_multiple_of(4096);
     /// `acpi-server` answers after its scan, which takes a second or two on a laptop.
     const ACPI_WAIT_NS: u64 = 40_000_000_000;
     const RESET_NS: u64 = 1_000_000_000;
@@ -207,7 +210,7 @@ mod target {
         // LPSS registers).
         unsafe { libtoren::pci_map_mmio(pci, 0, 0, BAR_VA, 4096) }.map_err(|_| "BAR0 mapping")?;
         // SAFETY: a private range for the report descriptor and input buffers.
-        unsafe { libtoren::mem_map(BUFFER_VA, BUFFER_BYTES as u64, 1) }.map_err(|_| "buffers")?;
+        unsafe { libtoren::mem_map(BUFFER_VA, BUFFER_MAP, 1) }.map_err(|_| "buffers")?;
         // SAFETY: just mapped, zeroed, private, and only used through this slice.
         let buffers =
             unsafe { core::slice::from_raw_parts_mut(BUFFER_VA as *mut u8, BUFFER_BYTES) };
