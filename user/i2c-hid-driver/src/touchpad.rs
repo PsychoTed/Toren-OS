@@ -123,6 +123,36 @@ pub fn interval(empty_samples: u32) -> u64 {
     }
 }
 
+/// Drops a report identical to the one before. Without the interrupt line the driver reads
+/// blind, and the Asus GL504GV's ELAN1200 answers each read with its latest report again
+/// instead of a zero-length one, so one movement was applied forever (the pointer drifted).
+/// FreeBSD's iichid sampling mode drops duplicates the same way. A real repeat of the same
+/// motion is lost, which only slows a steady stroke slightly; the interrupt line fixes it.
+pub struct Repeats {
+    last: [u8; protocol::MAX_INPUT],
+    len: usize,
+}
+
+impl Repeats {
+    pub const fn new() -> Self {
+        Self {
+            last: [0; protocol::MAX_INPUT],
+            len: 0,
+        }
+    }
+
+    /// Whether `report` differs from the previous one; remembers it.
+    pub fn fresh(&mut self, report: &[u8]) -> bool {
+        let report = &report[..report.len().min(self.last.len())];
+        if report == &self.last[..self.len] {
+            return false;
+        }
+        self.last[..report.len()].copy_from_slice(report);
+        self.len = report.len();
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +268,16 @@ mod tests {
     fn sampling_slows_down_when_idle() {
         assert_eq!(interval(0), FAST_NS);
         assert_eq!(interval(IDLE_SAMPLES), SLOW_NS);
+    }
+
+    #[test]
+    fn repeats_are_dropped() {
+        let mut r = Repeats::new();
+        assert!(r.fresh(&[1, 0, 0xff, 0]));
+        assert!(!r.fresh(&[1, 0, 0xff, 0]));
+        assert!(r.fresh(&[1, 0, 0, 0]));
+        assert!(!r.fresh(&[1, 0, 0, 0]));
+        assert!(r.fresh(&[1, 0, 0]));
+        assert!(r.fresh(&[1, 0, 0xff, 0]));
     }
 }
