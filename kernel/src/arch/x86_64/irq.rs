@@ -60,7 +60,13 @@ global_asm!(
     "je 5f",
     "verw word ptr [rip + {verw_selector}]",
     "5: swapgs",
-    "4: iretq",
+    "4:",
+    // Global (and hidden) so `user::bad_user_iret` can recognize a fault on
+    // the return to ring 3 (DOS-204).
+    ".global toren_irq_return_iret",
+    ".hidden toren_irq_return_iret",
+    "toren_irq_return_iret:",
+    "iretq",
     ".section .data.rel.ro,\"aw\"",
     ".balign 8",
     // Global (and hidden) so Rust code in any codegen unit can link to it (DOS-189).

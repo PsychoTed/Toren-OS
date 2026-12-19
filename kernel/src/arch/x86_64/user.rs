@@ -91,11 +91,12 @@ global_asm!(
     "sysretq",
     "",
     // Första hoppet till användarläge. rdi = ingång, rsi = stack, rdx =
-    // argument (blir rdi i programmet).
+    // argument (blir rdi i programmet), rcx = SS (always USER_DS outside the
+    // DOS-204 self-test, which passes a bad one).
     ".global toren_enter_user",
     "toren_enter_user:",
     "cli",
-    "push {user_ds}",
+    "push rcx",
     "push rsi",
     "push {user_flags}",
     "push {user_cs}",
@@ -110,6 +111,10 @@ global_asm!(
     "je 6f",
     "verw word ptr [rip + {verw_selector}]",
     "6: swapgs",
+    // Global (and hidden) so `bad_user_iret` can recognize a fault here.
+    ".global toren_enter_user_iret",
+    ".hidden toren_enter_user_iret",
+    "toren_enter_user_iret:",
     "iretq",
     clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
     verw_selector = sym super::cpu::VERW_SELECTOR,
@@ -124,7 +129,9 @@ global_asm!(
 
 unsafe extern "C" {
     fn toren_syscall_entry();
-    fn toren_enter_user(entry: u64, stack: u64, arg: u64) -> !;
+    fn toren_enter_user(entry: u64, stack: u64, arg: u64, ss: u64) -> !;
+    static toren_enter_user_iret: u8;
+    static toren_irq_return_iret: u8;
 }
 
 /// Systemanropen på den här kärnan: MSR:erna för `syscall`, och användarens
@@ -201,7 +208,60 @@ fn disable_fpu() {
 /// Schemaläggaren måste ha satt trådens kärnstack (`gdt::set_kernel_stack`).
 pub unsafe fn enter(entry: u64, stack: u64, arg: u64) -> ! {
     // SAFETY: enligt kontraktet ovan.
-    unsafe { toren_enter_user(entry, stack, arg) }
+    unsafe { toren_enter_user(entry, stack, arg, USER_DS as u64) }
+}
+
+/// DOS-204 self-test: the first jump to user mode with SS = USER_DS with
+/// RPL 0, the state DOS-203 left behind. `iretq` faults in ring 0, and
+/// `bad_user_iret` must turn that into a fault of this process.
+///
+/// # Safety
+/// As `enter`.
+#[cfg(feature = "selftest")]
+pub unsafe fn enter_with_bad_ss(entry: u64, stack: u64, arg: u64) -> ! {
+    // SAFETY: as `enter`; the bad SS only makes `iretq` fault.
+    unsafe { toren_enter_user(entry, stack, arg, (USER_DS & !3) as u64) }
+}
+
+/// DOS-204 ("bad iret", Linux `fixup_bad_iret`): a #NP, #SS or #GP in ring 0
+/// on one of the `iretq` instructions that return to ring 3. The fault
+/// belongs to the program being returned to (bad segment state in its
+/// frame), not to the kernel: the caller ends that process instead of
+/// stopping the system. Returns the program's own `rip` from the frame
+/// `iretq` was loading (never the kernel's, so no kernel address leaks).
+///
+/// Only when the frame at the fault's stack pointer returns to ring 3: the
+/// same `iretq` in `irq_common` also returns to kernel code, and a fault
+/// there is a kernel bug. The exception stub has already restored the
+/// kernel GS base (it looks at the base itself, which is the user's after
+/// the `swapgs` before `iretq`).
+pub fn bad_user_iret(f: &Frame) -> Option<u64> {
+    if f.cs & 3 != 0 || !matches!(f.vector, 11..=13) {
+        return None;
+    }
+    let irets = [
+        core::ptr::addr_of!(toren_enter_user_iret) as u64,
+        core::ptr::addr_of!(toren_irq_return_iret) as u64,
+    ];
+    if !irets.contains(&f.rip) {
+        return None;
+    }
+    // The fault came in ring 0 without a stack switch, so `f.rsp` points at
+    // the five-word frame `iretq` was popping, on this thread's kernel stack.
+    // Check that it is a kernel address, aligned, and inside one page
+    // (the frame sits at the top of the stack page).
+    const FRAME: u64 = 5 * 8;
+    const KERNEL_HALF: u64 = 0xffff_8000_0000_0000;
+    if f.rsp < KERNEL_HALF || f.rsp % 8 != 0 || (f.rsp & 0xfff) > 0x1000 - FRAME {
+        return None;
+    }
+    // SAFETY: a mapped, aligned kernel stack address (checked above) that
+    // `iretq` itself was reading when it faulted.
+    let (rip, cs) = unsafe {
+        let frame = f.rsp as *const u64;
+        (frame.read_volatile(), frame.add(1).read_volatile())
+    };
+    (cs & 3 == 3).then_some(rip)
 }
 
 /// The thread's FS and GS base in user mode (ADR-0017 requirement 6), loaded

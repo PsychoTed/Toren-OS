@@ -853,7 +853,8 @@ pub fn test_user_preempt() -> bool {
 /// fortsätter: privilegierade instruktioner, I/O-portar, avbrottsvektorer
 /// (grindarna har DPL 0), kärnminne, skrivning till egen kod, körning på
 /// stacken och ogiltig instruktion. Sist ett systemanrop på användarhalvans
-/// sista byte, vars returadress inte är kanonisk (`sysret`, CVE-2012-0217).
+/// sista byte, vars returadress inte är kanonisk (`sysret`, CVE-2012-0217),
+/// and a program whose `iretq` into ring 3 faults (DOS-204).
 /// SSE och x87 ger #UD respektive #NM: inget flyttalstillstånd delas mellan
 /// program.
 #[cfg(target_arch = "x86_64")]
@@ -899,8 +900,22 @@ pub fn test_user_faults() -> bool {
         ok = false;
     }
     drop(page);
+    // A fault on the `iretq` back to ring 3 ends only that program (DOS-204):
+    // `process::start` gives this one SS with RPL 0, as DOS-203 did on AMD,
+    // so its first `iretq` raises #GP(0x20) in ring 0.
+    EXPECTED_FAULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: symbols from the global_asm above.
+    let code = unsafe { bytes(&toren_ut_exit42_start, &toren_ut_exit42_end) };
+    let got = run_wait(BAD_IRET, code, None);
+    if got != Some(ExitStatus::Faulted(13)) {
+        crate::test::line(format_args!("user_fault bad_iret got={:?}", got));
+        ok = false;
+    }
     ok & crate::sched::wait_threads(threads, 3000) & (crate::selftest::kept_frames() == kept)
 }
+
+/// The process that `process::start` sends to user mode with a bad SS.
+pub const BAD_IRET: &str = "user-bad-iret";
 
 /// Systemanrop med pekare: `debug_write` med en giltig text och med pekare
 /// till kärnminne, omappat minne, adress 0, ett intervall som flödar över,

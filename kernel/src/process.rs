@@ -577,6 +577,12 @@ pub enum ThreadError {
 /// kommentar): ingången hämtas från tråden i schemaläggaren.
 fn start() {
     let Some((entry, stack, arg)) = crate::sched::current_user_start() else { return };
+    // DOS-204 self-test: this one process enters user mode with a bad SS.
+    #[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+    if crate::sched::current_process().is_some_and(|p| p.name == crate::usertest::BAD_IRET) {
+        // SAFETY: as `enter` below.
+        unsafe { crate::arch::user::enter_with_bad_ss(entry, stack, arg) }
+    }
     // SAFETY: tråden kör i processens rymd (schemaläggaren laddade CR3),
     // ingången ligger i användarhalvan (kontrollerat i `spawn`/
     // `spawn_thread`; är den inte mappad blir det ett sidfel i ring 3 som
