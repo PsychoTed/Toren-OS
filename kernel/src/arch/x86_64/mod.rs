@@ -16,6 +16,7 @@ pub mod smp;
 pub(crate) mod pci;
 pub(crate) mod pci_dma;
 mod pci_irq;
+mod irq_line;
 mod pci_ahci;
 mod pci_lpss;
 mod pci_nvme;

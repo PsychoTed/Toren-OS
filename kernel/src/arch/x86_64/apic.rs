@@ -11,7 +11,10 @@ use crate::mm::{self, MapFlags};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static LAPIC: AtomicU64 = AtomicU64::new(0);
-static IOAPIC: AtomicU64 = AtomicU64::new(0);
+/// Mapped I/O APICs: (virtual base, first GSI, pins). The lock keeps the index/data
+/// register pair of one chip from being interleaved by two cores.
+static IOAPICS: crate::sync::Mutex<[Option<(u64, u32, u32)>; acpi::MAX_IOAPICS]> =
+    crate::sync::Mutex::new([None; acpi::MAX_IOAPICS]);
 static TIMER_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Calibrated TSC frequency in Hz (0 before calibration).
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
@@ -84,12 +87,71 @@ fn lapic_write(off: u32, v: u32) {
     unsafe { core::ptr::write_volatile((LAPIC.load(Ordering::Relaxed) + off as u64) as *mut u32, v) };
 }
 
-fn ioapic_write(reg: u32, v: u32) {
-    let base = IOAPIC.load(Ordering::Relaxed);
+fn ioapic_write(base: u64, reg: u32, v: u32) {
+    // SAFETY: `base` is an I/O APIC's register page, mapped uncached at boot for good.
     unsafe {
         core::ptr::write_volatile(base as *mut u32, reg);
         core::ptr::write_volatile((base + 0x10) as *mut u32, v);
     }
+}
+
+fn ioapic_read(base: u64, reg: u32) -> u32 {
+    // SAFETY: as in `ioapic_write`.
+    unsafe {
+        core::ptr::write_volatile(base as *mut u32, reg);
+        core::ptr::read_volatile((base + 0x10) as *const u32)
+    }
+}
+
+/// Redirection entry bits (low word).
+pub(super) const RTE_ACTIVE_LOW: u32 = 1 << 13;
+pub(super) const RTE_LEVEL: u32 = 1 << 15;
+pub(super) const RTE_MASKED: u32 = 1 << 16;
+
+/// Run `f` with the base and redirection register of `gsi`'s pin, under the lock.
+fn with_pin<T>(gsi: u32, f: impl FnOnce(u64, u32) -> T) -> Option<T> {
+    let chips = IOAPICS.lock();
+    let (base, first, _) = chips.iter().flatten().copied()
+        .find(|&(_, first, pins)| gsi >= first && gsi - first < pins)?;
+    Some(f(base, 0x10 + 2 * (gsi - first)))
+}
+
+/// Whether an I/O APIC has a pin for `gsi`.
+pub(super) fn has_gsi(gsi: u32) -> bool {
+    with_pin(gsi, |_, _| ()).is_some()
+}
+
+/// Program `gsi`'s redirection entry: `low` (vector and the `RTE_*` bits) to the core
+/// with Local APIC ID `dest`. Masked first, so a half-written entry never fires. True if
+/// the entry reads back as written.
+pub(super) fn program_gsi(gsi: u32, low: u32, dest: u32) -> bool {
+    with_pin(gsi, |base, reg| {
+        ioapic_write(base, reg, ioapic_read(base, reg) | RTE_MASKED);
+        ioapic_write(base, reg + 1, dest << 24);
+        ioapic_write(base, reg, low);
+        ioapic_read(base, reg) & 0x1_afff == low & 0x1_afff && ioapic_read(base, reg + 1) >> 24 == dest & 0xff
+    }).unwrap_or(false)
+}
+
+/// Mask or unmask `gsi`'s pin. True if the mask bit reads back as asked.
+pub(super) fn mask_gsi(gsi: u32, masked: bool) -> bool {
+    with_pin(gsi, |base, reg| {
+        let low = ioapic_read(base, reg);
+        ioapic_write(base, reg, if masked { low | RTE_MASKED } else { low & !RTE_MASKED });
+        (ioapic_read(base, reg) & RTE_MASKED != 0) == masked
+    }).unwrap_or(false)
+}
+
+/// `gsi`'s redirection entry, low word (self-tests).
+#[cfg(feature = "selftest")]
+pub(super) fn read_gsi(gsi: u32) -> Option<u32> {
+    with_pin(gsi, ioapic_read)
+}
+
+/// The highest GSI of any I/O APIC (self-tests).
+#[cfg(feature = "selftest")]
+pub(super) fn last_gsi() -> Option<u32> {
+    IOAPICS.lock().iter().flatten().map(|&(_, first, pins)| first + pins - 1).max()
 }
 
 pub fn eoi() {
@@ -198,14 +260,12 @@ fn route(info: &acpi::Info, irq: u8, vector: u8, dest: u32) {
     let (gsi, flags) = info.gsi_for_irq(irq);
     let mut low = vector as u32;
     if flags & 0b11 == 0b11 {
-        low |= 1 << 13; // aktiv låg
+        low |= RTE_ACTIVE_LOW;
     }
     if (flags >> 2) & 0b11 == 0b11 {
-        low |= 1 << 15; // nivåstyrd
+        low |= RTE_LEVEL;
     }
-    let reg = 0x10 + 2 * (gsi - info.ioapic_gsi_base);
-    ioapic_write(reg + 1, dest << 24);
-    ioapic_write(reg, low);
+    program_gsi(gsi, low, dest);
 }
 
 pub fn init(info: &acpi::Info, trace: bool) {
@@ -235,10 +295,14 @@ pub fn init(info: &acpi::Info, trace: bool) {
 
     if trace { crate::println!("Boot: LAPIC timer programming done"); }
     // Externa avbrott via I/O APIC till den här processorn.
-    if info.ioapic_addr != 0 {
-        if trace { crate::println!("Boot: I/O APIC mapping begin addr={:#x}", info.ioapic_addr); }
-        let ioapic = mm::map_phys(info.ioapic_addr, 4096, MapFlags::MMIO).expect("I/O APIC cannot be mapped uncached");
-        IOAPIC.store(ioapic as u64, Ordering::Relaxed);
+    if info.ioapic_count != 0 {
+        for (slot, &(phys, first)) in IOAPICS.lock().iter_mut().zip(&info.ioapics[..info.ioapic_count]) {
+            if trace { crate::println!("Boot: I/O APIC mapping begin addr={:#x}", phys); }
+            let base = mm::map_phys(phys, 4096, MapFlags::MMIO).expect("I/O APIC cannot be mapped uncached") as u64;
+            // IOAPICVER bits 16-23: the last redirection entry.
+            let pins = (ioapic_read(base, 1) >> 16 & 0xff) + 1;
+            *slot = Some((base, first, pins));
+        }
         let me = lapic_read(LAPIC_ID) >> 24;
         if trace { crate::println!("Boot: I/O APIC serial route begin"); }
         route(info, 4, VEC_COM1, me);
@@ -247,7 +311,7 @@ pub fn init(info: &acpi::Info, trace: bool) {
 }
 
 pub fn route_ps2(info: &acpi::Info) {
-    if IOAPIC.load(Ordering::Relaxed) != 0 {
+    if info.ioapic_count != 0 {
         let me = lapic_read(LAPIC_ID) >> 24;
         route(info, 1, VEC_KEYBOARD, me);
         route(info, 12, VEC_MOUSE, me);

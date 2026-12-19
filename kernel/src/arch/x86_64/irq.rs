@@ -30,6 +30,7 @@ global_asm!(
     stub!(32), stub!(33), stub!(34), stub!(35), stub!(36), stub!(37), stub!(38), stub!(39),
     stub!(40), stub!(41), stub!(42), stub!(43), stub!(44), stub!(45), stub!(46), stub!(47),
     stub!(64), stub!(65), stub!(66), stub!(67), stub!(68), stub!(69), stub!(70), stub!(71),
+    stub!(72), stub!(73), stub!(74), stub!(75),
     stub!(240), stub!(241), stub!(255),
     "irq_common:",
     // Från användarläge (CS på stacken har RPL 3): byt till kärnans GS-bas.
@@ -77,6 +78,7 @@ global_asm!(
     ".quad irq40, irq41, irq42, irq43, irq44, irq45, irq46, irq47",
     ".quad irq240, irq241, irq255",
     ".quad irq64, irq65, irq66, irq67, irq68, irq69, irq70, irq71",
+    ".quad irq72, irq73, irq74, irq75",
     ".section .text",
     clear_buffers = const super::smp::PERCPU_CLEAR_USER_BUFFERS,
     verw_selector = sym super::cpu::VERW_SELECTOR,
@@ -84,7 +86,7 @@ global_asm!(
 );
 
 unsafe extern "C" {
-    static irq_table: [u64; 27];
+    static irq_table: [u64; 31];
 }
 
 pub fn install() {
@@ -96,6 +98,10 @@ pub fn install() {
     idt::set_gate(VEC_SPURIOUS, unsafe { irq_table[18] }, 0);
     for vector in super::pci_irq::FIRST..=super::pci_irq::LAST {
         let index = 19 + (vector - super::pci_irq::FIRST) as usize;
+        idt::set_gate(vector, unsafe { irq_table[index] }, 0);
+    }
+    for vector in super::irq_line::FIRST..=super::irq_line::LAST {
+        let index = 27 + (vector - super::irq_line::FIRST) as usize;
         idt::set_gate(vector, unsafe { irq_table[index] }, 0);
     }
 }
@@ -151,6 +157,7 @@ pub(super) fn dispatch_acknowledged(vector: u8) {
         }
         VEC_RESCHED => count_irq(smp::IRQ_RESCHED),
         super::pci_irq::FIRST..=super::pci_irq::LAST => super::pci_irq::dispatch(vector),
+        super::irq_line::FIRST..=super::irq_line::LAST => super::irq_line::dispatch(vector),
         // Falska avbrott (från APIC eller den avstängda gamla PIC:en): ingen EOI.
         VEC_SPURIOUS | 39 | 47 => {
             count_irq(smp::IRQ_SPURIOUS);

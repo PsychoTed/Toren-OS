@@ -283,6 +283,45 @@ pub fn pci_enable_bus_master(device: Handle) -> Result<(), Error> {
     pci_call(30, [device.raw().into(), 0, 0, 0, 0, 0]).map(|_| ())
 }
 
+/// `irq_line` (ABI 0.36, syscall 45) op 1: raise `bits` in `notification` when interrupt
+/// line `gsi` fires, for a device behind the controller `device` (Intel LPSS I2C). `mode`:
+/// [`IRQ_LINE_LEVEL`], [`IRQ_LINE_ACTIVE_LOW`], as firmware (`_CRS`) describes the line.
+pub fn irq_line_bind(
+    device: Handle,
+    notification: Notification,
+    bits: u64,
+    gsi: u32,
+    mode: u64,
+) -> Result<(), Error> {
+    call(
+        45,
+        [
+            device.raw().into(),
+            1,
+            notification.0.raw().into(),
+            bits,
+            gsi.into(),
+            mode,
+        ],
+    )
+    .map(|_| ())
+}
+
+/// `irq_line` op 2: the device was serviced; a level line that fired is unmasked.
+/// `CapDenied` once the kernel shut the line off (an interrupt storm): poll instead.
+pub fn irq_line_ack(device: Handle) -> Result<(), Error> {
+    call(45, [device.raw().into(), 2, 0, 0, 0, 0]).map(|_| ())
+}
+
+/// `irq_line` op 3: mask the line and end the binding.
+pub fn irq_line_unbind(device: Handle) -> Result<(), Error> {
+    call(45, [device.raw().into(), 3, 0, 0, 0, 0]).map(|_| ())
+}
+
+/// `irq_line_bind` mode bits.
+pub const IRQ_LINE_LEVEL: u64 = 1 << 0;
+pub const IRQ_LINE_ACTIVE_LOW: u64 = 1 << 1;
+
 pub fn pci_irq_bind(device: Handle, notification: Notification, bits: u64) -> Result<(), Error> {
     pci_call(
         31,

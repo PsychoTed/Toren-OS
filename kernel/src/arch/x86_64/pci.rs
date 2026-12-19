@@ -1932,6 +1932,30 @@ impl Device {
         result
     }
 
+    /// `irq_line` (syscall 45): bind (`Some`) a firmware-described interrupt line of a
+    /// device behind this controller, or ack (`None`, `ack` true) or unbind it. Only
+    /// classes whose devices interrupt through such lines (Intel LPSS I2C) may bind.
+    pub(crate) fn irq_line(
+        &self, pid: u64, bind: Option<(u32, u64, TryArc<crate::ipc::Notification>, u64)>, ack: bool,
+    ) -> Result<(), crate::cap::CapError> {
+        use crate::cap::CapError;
+        // The function lock is held through the binding, so retirement (which clears the
+        // owner under it, then unbinds) cannot leave a line behind.
+        let functions = FUNCTIONS.lock();
+        let function = &functions[self.index];
+        if function.owner != pid || function.root.is_none() {
+            return Err(CapError::Revoked);
+        }
+        if driver_class(function) != Some(DriverClass::LpssI2c) || function.quarantine.is_some() {
+            return Err(CapError::Denied);
+        }
+        match bind {
+            Some((gsi, mode, notification, bits)) => super::irq_line::bind(self.config, gsi, mode, notification, bits),
+            None if ack => super::irq_line::ack(self.config),
+            None => super::irq_line::unbind(self.config).then_some(()).ok_or(CapError::Denied),
+        }
+    }
+
     /// Bind table entry 0 of the function's MSI-X table (DOS-168). Every
     /// other entry is masked and stays masked: the driver cannot map the
     /// table, so only the kernel chooses where the function's messages go.
@@ -2704,6 +2728,7 @@ fn retire(mut matches: impl FnMut(&Function) -> bool) -> bool {
     // Cut userspace register access first. Keep the supervisor root live
     // while stopping the controller, so the assignment cannot be reused.
     let irq_control = super::pci_irq::unbind(function.config);
+    super::irq_line::unbind(function.config);
     let _ = table.revoke(root);
     if let Some(class) = driver_class(&function) {
         let access = AliasAccess::Wait(RETIRE_ALIAS_TIMEOUT_NS);
@@ -3442,6 +3467,11 @@ pub fn snapshot(visit: &mut dyn FnMut(&FunctionInfo)) -> (usize, bool) {
         });
     }
     (functions.len(), SCAN_COMPLETE.load(core::sync::atomic::Ordering::Acquire))
+}
+
+#[cfg(feature = "selftest")]
+pub fn test_irq_line() -> bool {
+    super::irq_line::test_lines()
 }
 
 #[cfg(feature = "selftest")]

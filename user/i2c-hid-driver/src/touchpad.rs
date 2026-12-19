@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! One HID-over-I2C device on a DesignWare controller: bring-up (HID descriptor, power on,
-//! reset, report descriptor) and input reads. Without an interrupt line the driver samples
-//! the input register, as FreeBSD's `iichid` does in sampling mode: a device with nothing
-//! to say answers with length 0.
+//! reset, report descriptor) and input reads. With its interrupt line (`LineWatch`) the
+//! driver reads when the device asks; without one it samples the input register, as
+//! FreeBSD's `iichid` does in sampling mode: a device with nothing to say answers with
+//! length 0.
 
 use crate::dw::{Bus, Controller, Error};
 use crate::protocol::{self, DESCRIPTOR_BYTES, Descriptor, DescriptorError, Input};
@@ -153,6 +154,77 @@ impl Repeats {
     }
 }
 
+/// With the interrupt line, the driver still reads once after this long without an
+/// interrupt: it rescues a missed edge and shows whether the line works at all.
+#[cfg_attr(test, allow(dead_code))]
+pub const WATCHDOG_NS: u64 = 250_000_000;
+/// Interrupts in a row that find no report: the line stays asserted (wrong polarity from
+/// firmware, or a pin that is not the device's). Back to sampling.
+pub const STUCK_INTERRUPTS: u32 = 32;
+/// Watchdog reads that find a new report while no interrupt came in between: the line
+/// never fires (not routed to the I/O APIC, or the wrong pin). Back to sampling.
+pub const SILENT_READS: u32 = 3;
+
+/// What to do with one read in interrupt mode.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Step {
+    /// The report is new input: apply it.
+    pub apply: bool,
+    /// The line does not work: unbind it and sample instead, for this reason.
+    pub give_up: Option<&'static str>,
+}
+
+/// Judges whether the interrupt line from firmware really works, so a machine whose
+/// `_CRS` is wrong still gets a working touchpad (by sampling). Reports read on an
+/// interrupt are always applied, repeats included: only the sampled reads need
+/// [`Repeats`]' filter, which also loses a real repeat of the same motion.
+pub struct LineWatch {
+    empty: u32,
+    missed: u32,
+    last: Repeats,
+}
+
+impl LineWatch {
+    pub const fn new() -> Self {
+        Self {
+            empty: 0,
+            missed: 0,
+            last: Repeats::new(),
+        }
+    }
+
+    /// A read after an interrupt; `None` = nothing to read (length 0 or malformed).
+    pub fn interrupt(&mut self, report: Option<&[u8]>) -> Step {
+        self.missed = 0;
+        let Some(report) = report else {
+            self.empty += 1;
+            return Step {
+                apply: false,
+                give_up: (self.empty >= STUCK_INTERRUPTS).then_some("line stuck"),
+            };
+        };
+        self.empty = 0;
+        self.last.fresh(report);
+        Step {
+            apply: true,
+            give_up: None,
+        }
+    }
+
+    /// A read after [`WATCHDOG_NS`] without an interrupt. Some devices (the ELAN1200)
+    /// answer it with their latest report again, which is not new.
+    pub fn watchdog(&mut self, report: Option<&[u8]>) -> Step {
+        let fresh = report.is_some_and(|r| self.last.fresh(r));
+        if fresh {
+            self.missed += 1;
+        }
+        Step {
+            apply: fresh,
+            give_up: (self.missed >= SILENT_READS).then_some("line silent"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,5 +351,70 @@ mod tests {
         assert!(!r.fresh(&[1, 0, 0, 0]));
         assert!(r.fresh(&[1, 0, 0]));
         assert!(r.fresh(&[1, 0, 0xff, 0]));
+    }
+
+    #[test]
+    fn working_line_applies_every_report() {
+        let mut watch = LineWatch::new();
+        let r = [1u8, 0, 5, 0];
+        for _ in 0..3 {
+            // A real repeat of the same motion arrives on an interrupt and is kept.
+            assert_eq!(
+                watch.interrupt(Some(&r)),
+                Step {
+                    apply: true,
+                    give_up: None
+                }
+            );
+        }
+        // The ELAN repeats its last report on a blind read: not new, not a miss.
+        for _ in 0..10 {
+            assert_eq!(
+                watch.watchdog(Some(&r)),
+                Step {
+                    apply: false,
+                    give_up: None
+                }
+            );
+            assert_eq!(
+                watch.watchdog(None),
+                Step {
+                    apply: false,
+                    give_up: None
+                }
+            );
+        }
+        // A report the watchdog finds now and then is applied; an interrupt clears the count.
+        for n in 0..10u8 {
+            assert!(watch.watchdog(Some(&[1, 0, n, 1])).apply);
+            assert!(watch.interrupt(Some(&r)).give_up.is_none());
+        }
+    }
+
+    #[test]
+    fn silent_line_falls_back() {
+        let mut watch = LineWatch::new();
+        assert!(watch.watchdog(Some(&[1, 0, 1, 0])).give_up.is_none());
+        assert!(watch.watchdog(Some(&[1, 0, 2, 0])).give_up.is_none());
+        let step = watch.watchdog(Some(&[1, 0, 3, 0]));
+        assert!(step.apply);
+        assert_eq!(step.give_up, Some("line silent"));
+    }
+
+    #[test]
+    fn stuck_line_falls_back() {
+        let mut watch = LineWatch::new();
+        for _ in 1..STUCK_INTERRUPTS {
+            assert_eq!(watch.interrupt(None).give_up, None);
+        }
+        assert_eq!(watch.interrupt(None).give_up, Some("line stuck"));
+        // A report in between resets the count.
+        let mut watch = LineWatch::new();
+        for _ in 0..3 * STUCK_INTERRUPTS {
+            assert_eq!(watch.interrupt(None).give_up, None);
+            if watch.empty == STUCK_INTERRUPTS - 1 {
+                watch.interrupt(Some(&[1, 0, 0, 0]));
+            }
+        }
     }
 }
