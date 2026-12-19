@@ -61,8 +61,8 @@ mod target {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicU32, Ordering};
     use libtoren::{
-        Deadline, Endpoint, Error, Handle, Message, Notification, RandomQuality, clock_get,
-        debug_write, exit, random_fill,
+        Deadline, Endpoint, Error, Handle, Message, Notification, RandomQuality, debug_write, exit,
+        file_time_ns, random_fill,
         startup::Startup,
         wire::{HEADER_SIZE, MAX_MESSAGE},
     };
@@ -378,7 +378,7 @@ mod target {
                     let Some(device) = pool.locked.take() else {
                         return Err(protocol::ERR_NOT_LOCKED);
                     };
-                    let now = clock_get().unwrap_or(0);
+                    let now = file_time_ns();
                     let limits = unlock_limits(budget);
                     match Service::unlock(device, secret, limits, Box::new(KernelEntropy), now) {
                         Ok(service) => {
@@ -477,7 +477,7 @@ mod target {
                 return None;
             }
         };
-        let now = clock_get().unwrap_or(0);
+        let now = file_time_ns();
         let disk_is_test = disk.auto_format();
         let kind = match classify(&mut disk) {
             Ok(kind) => kind,
@@ -563,7 +563,7 @@ mod target {
         Service::create(
             Device::Ram(MemDevice::new(POOL_BLOCKS)),
             seed()?,
-            clock_get().unwrap_or(0),
+            file_time_ns(),
         )
         .ok()
         .map(|service| Opened::Service(Box::new(service)))
@@ -612,7 +612,7 @@ mod target {
     /// Answer requests on `endpoint` with the rights of `access`, one at a time, each under
     /// the pool's lock.
     fn serve(endpoint: Endpoint, access: Access, block: Option<Handle>) -> Result<(), Error> {
-        let now = || clock_get().unwrap_or(0);
+        let now = file_time_ns;
         // The pool is set up before the first request is received, so the lines above come
         // before any client's output. Silent from here on: a line could land inside a captured
         // `ls --json`.
