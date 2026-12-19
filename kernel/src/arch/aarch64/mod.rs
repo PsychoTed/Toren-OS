@@ -176,6 +176,11 @@ pub fn cpu_model(buf: &mut [u8; 48]) -> &str {
 
 pub fn set_keymap(_map: Keymap) {}
 
+/// No keypad decoding on this architecture yet.
+pub fn num_lock() -> bool {
+    false
+}
+
 pub fn keymap() -> Keymap {
     Keymap::Us
 }

@@ -478,6 +478,17 @@ pub fn keymap() -> Keymap {
     keyboard::keymap()
 }
 
+/// Whether Num Lock is on for the console's keypad (DOS-206).
+pub fn num_lock() -> bool {
+    keyboard::num_lock()
+}
+
+/// Self-tests: put Num Lock in a known state.
+#[cfg(feature = "selftest")]
+pub fn set_num_lock(on: bool) {
+    keyboard::set_num_lock(on);
+}
+
 pub fn trigger_exception() {
     unsafe { core::arch::asm!("ud2") };
 }

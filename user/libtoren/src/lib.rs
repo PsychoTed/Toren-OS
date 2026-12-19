@@ -665,6 +665,8 @@ pub mod launch {
     pub const KEYMAP: u64 = 7;
     /// ABI 0.30.
     pub const INSTALL: u64 = 8;
+    /// ABI 0.35.
+    pub const KEYTEST: u64 = 9;
     /// `SESSION` argument bit: a managed desktop session.
     pub const SESSION_MANAGED: u64 = 1;
     /// The largest request this wrapper builds (the kernel takes 4096).
@@ -780,6 +782,12 @@ pub mod launch {
         };
         let n = raw(launcher, KEYMAP, 0, strings, out)?;
         Ok((n as usize).min(out.len()))
+    }
+
+    /// Let the text console log every key it gets for `seconds` (1-120),
+    /// or stop (0): `keytest` (ABI 0.35, DOS-206).
+    pub fn keytest(launcher: Handle, seconds: u64) -> Result<(), Error> {
+        raw(launcher, KEYTEST, seconds, &[], &mut []).map(|_| ())
     }
 
     /// Run the installer with the text the user typed ("" lists the disk

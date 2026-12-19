@@ -15,7 +15,7 @@
 //! - `exit_emulator(u8)`         avsluta QEMU med testutfall (testläget)
 //! - `rtc() -> Option<DateTime>`  realtidsklockan
 //! - `cpu_model(&mut [u8; 48]) -> &str`
-//! - `set_keymap(Keymap)`, `keymap() -> Keymap`
+//! - `set_keymap(Keymap)`, `keymap() -> Keymap`, `num_lock() -> bool`
 //! - `trigger_exception()`      för kommandot `crash`
 //! - `init_late(&acpi::Info)`   avbrott och timer, efter minneshanteringen
 //! - `wait_for_interrupt()`     sov tills något händer

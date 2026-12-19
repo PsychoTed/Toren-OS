@@ -15,6 +15,7 @@
 //! - [`OP_DISPLAY`], [`OP_SESSION`]: start a program with the screen, or a
 //!   compositor with its clients;
 //! - [`OP_KEYMAP`]: read or set the console keyboard layout;
+//! - [`OP_KEYTEST`]: log the keys the console gets for a while (`keytest`);
 //! - [`OP_INSTALL`]: run the installer with this boot's confirmation code
 //!   and the text the user typed (ABI 0.30). The code itself never reaches
 //!   the caller: the installer prints it, and only a person reading the
@@ -49,6 +50,7 @@ pub const OP_DISPLAY: u64 = 5;
 pub const OP_SESSION: u64 = 6;
 pub const OP_KEYMAP: u64 = 7;
 pub const OP_INSTALL: u64 = 8;
+pub const OP_KEYTEST: u64 = 9;
 
 /// `OP_SESSION` argument bit: a managed desktop session (`--desktop`).
 pub const SESSION_MANAGED: u64 = 1;
@@ -268,6 +270,14 @@ fn operate(caller: &crate::process::Process, op: u64, raw: &[u8], out_len: usize
             out.try_reserve_exact(code.len()).map_err(|_| NO_MEMORY)?;
             out.extend_from_slice(code);
             Ok(Answer { value: code.len() as u64, out })
+        }
+        OP_KEYTEST => {
+            // Seconds to log keys (1-120), or 0 to stop (ABI 0.35, DOS-206).
+            if req.arg > 120 || !s.is_empty() {
+                return Err(INVALID_ARGUMENT);
+            }
+            crate::input::set_keytest(req.arg);
+            Ok(Answer { out: Vec::new(), value: 0 })
         }
         OP_INSTALL => {
             // The typed text, and since ABI 0.32 optionally the caller's

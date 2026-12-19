@@ -1019,6 +1019,27 @@ pub fn test_scrollback() -> bool {
         check("page_up_used", push_keys(&page_up) && poll_console().is_none());
         check("freeze_used", push_keys(&freeze) && poll_console().is_none() && view_state().1);
         check("key_returns", push_keys(&[0x1E, 0x1E | KEY_RELEASE]) && poll_console() == Some(Key::Char('a')) && view_state() == (0, false));
+        // DOS-206: the keypad follows Num Lock (key 0x45 toggles it), as on
+        // Windows and Linux; Shift+Page Up scrolls like plain Page Up.
+        let dec = |code| crate::arch::decode_key_event(false, code);
+        crate::arch::set_num_lock(false);
+        check("keypad_nav", [dec(0x49), dec(0x51), dec(0x48), dec(0x50), dec(0x4B), dec(0x4D), dec(0x47), dec(0x4C)]
+            == [Some(Key::PageUp), Some(Key::PageDown), Some(Key::Up), Some(Key::Down), Some(Key::Left), Some(Key::Right), None, None]);
+        check("keypad_page_up_used", push_keys(&[0x49, 0x49 | KEY_RELEASE]) && poll_console().is_none());
+        check("num_lock_toggle", dec(0x45).is_none() && dec(0x45 | 0x80).is_none() && crate::arch::num_lock());
+        let decimal = if crate::arch::keymap() == crate::arch::Keymap::Se { ',' } else { '.' };
+        check("keypad_digits", [dec(0x49), dec(0x52), dec(0x4C), dec(0x53)]
+            == [Some(Key::Char('9')), Some(Key::Char('0')), Some(Key::Char('5')), Some(Key::Char(decimal))]);
+        check("keypad_operators", [dec(0x37), dec(0x4A), dec(0x4E), crate::arch::decode_key_event(true, 0x35)]
+            == [Some(Key::Char('*')), Some(Key::Char('-')), Some(Key::Char('+')), Some(Key::Char('/'))]);
+        let shift_page_up = [0x2A, EXTENDED | 0x49, EXTENDED | 0x49 | KEY_RELEASE, 0x2A | KEY_RELEASE];
+        check("shift_page_up_used", push_keys(&shift_page_up) && poll_console().is_none());
+        check("shift_released", push_keys(&[0x1E, 0x1E | KEY_RELEASE]) && poll_console() == Some(Key::Char('a')));
+        // `keytest`: keys are shown, not used to scroll, until it stops.
+        crate::input::set_keytest(5);
+        check("keytest_shows_page_up", push_keys(&page_up) && poll_console() == Some(Key::PageUp));
+        crate::input::set_keytest(0);
+        check("keytest_off", push_keys(&page_up) && poll_console().is_none());
     }
     // Never leave the real console scrolled back or frozen.
     scroll_key(crate::arch::Key::Enter);

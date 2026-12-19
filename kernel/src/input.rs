@@ -18,7 +18,7 @@ use crate::cap::rights;
 use crate::ipc::Notification;
 use crate::mm::tryarc::TryArc;
 use crate::sync::Mutex;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Event kinds (stable, `docs/ABI.md`).
 pub const KIND_KEY: u8 = 1;
@@ -392,6 +392,8 @@ fn pop_pushed() -> Option<u16> {
 // Keep the raw rings single-consumer when the display changes owner on
 // another CPU while the shell is pumping input.
 static ROUTING: Mutex<()> = Mutex::new(());
+/// Whether the last PS/2 byte was `0xE0`, only for `keytest` lines.
+static PS2_EXTENDED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn activate_display(queue: &InputQueue) {
     let _routing = ROUTING.lock();
@@ -418,12 +420,49 @@ pub(crate) fn activate_display(queue: &InputQueue) {
 /// Page Up/Down and Scroll Lock/Pause never reach the caller: they move or
 /// freeze the console view (`console::scroll_key`). Any other key returns
 /// the view to the live screen first.
+///
+/// Shift+Page Up/Down scroll as in the Linux console; plain Page Up/Down
+/// scroll too while no console program can read those keys. With Num Lock
+/// off, keypad 9/3 are Page Up/Down (DOS-206).
 pub fn poll_console() -> Option<crate::arch::Key> {
     loop {
         let key = next_console_key()?;
-        if !crate::console::scroll_key(key) {
+        // `keytest` shows the key instead: nothing scrolls away from it.
+        if keytest_on() || !crate::console::scroll_key(key) {
             return Some(key);
         }
+    }
+}
+
+/// `keytest` (launcher op 9, DOS-206): until this uptime (ms), the console
+/// logs every keyboard key it routes and does not scroll.
+static KEYTEST_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Log keys for `seconds` from now (at most 120), or stop (0).
+pub fn set_keytest(seconds: u64) {
+    let until = match seconds {
+        0 => 0,
+        s => crate::time::uptime_ms().saturating_add(s.min(120) * 1000),
+    };
+    KEYTEST_UNTIL.store(until, Ordering::Relaxed);
+}
+
+fn keytest_on() -> bool {
+    crate::time::uptime_ms() < KEYTEST_UNTIL.load(Ordering::Relaxed)
+}
+
+/// One `keytest` line: where the key came from, its set-1 code (`E0` =
+/// extended), press or release, and the console key it became.
+fn log_key(source: &str, extended: bool, code: u8, key: Option<crate::arch::Key>) {
+    if !keytest_on() {
+        return;
+    }
+    let state = if code & 0x80 != 0 { "up  " } else { "down" };
+    let prefix = if extended { "E0 " } else { "   " };
+    let num = if crate::arch::num_lock() { "on" } else { "off" };
+    match key {
+        Some(key) => crate::println!("keytest: {source} {prefix}{:02X} {state} num-lock {num} -> {key:?}", code & 0x7F),
+        None => crate::println!("keytest: {source} {prefix}{:02X} {state} num-lock {num}", code & 0x7F),
     }
 }
 
@@ -436,7 +475,14 @@ fn next_console_key() -> Option<crate::arch::Key> {
             (RawInput::Key(c), Some(q)) => q.feed_key(c),
             (RawInput::Mouse(b), Some(q)) => q.feed_mouse(b),
             (RawInput::Key(c), None) => {
-                if let Some(k) = crate::arch::decode_key(c) {
+                let key = crate::arch::decode_key(c);
+                // A PS/2 prefix byte is logged with the code after it.
+                if !matches!(c, 0xE0 | 0xE1) {
+                    log_key("ps2", PS2_EXTENDED.swap(false, Ordering::Relaxed), c, key);
+                } else if c == 0xE0 {
+                    PS2_EXTENDED.store(true, Ordering::Relaxed);
+                }
+                if let Some(k) = key {
                     return Some(k);
                 }
             }
@@ -447,7 +493,10 @@ fn next_console_key() -> Option<crate::arch::Key> {
         match crate::display::input_owner() {
             Some(q) => q.feed_key_entry(entry),
             None => {
-                if let Some(k) = crate::arch::decode_key_event(entry & EXTENDED != 0, (entry & 0xFF) as u8) {
+                let (extended, code) = (entry & EXTENDED != 0, (entry & 0xFF) as u8);
+                let key = crate::arch::decode_key_event(extended, code);
+                log_key("usb", extended, code, key);
+                if let Some(k) = key {
                     return Some(k);
                 }
             }

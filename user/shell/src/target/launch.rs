@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Commands that start programs: `run`, `pair`, `driver`, `display`,
-//! `session`, `install`, and the keyboard layout (`keymap`, `locale`).
+//! `session`, `install`, the keyboard layout (`keymap`, `locale`) and
+//! `keytest`.
 //!
 //! `run` and `pair` are plain user space (ADR-0030): the kernel only hands
 //! out a private copy of a boot program (`launch` IMAGE, ABI 0.29) and the
@@ -19,6 +20,7 @@ use libtoren::{
     CAPTURE_OUTPUT, Endpoint, Error, ExitStatus, Handle, SpawnGrant, clock_get, launch, process_id,
     process_output, process_spawn, rights,
 };
+use libtoren::{Deadline, keys};
 
 macro_rules! out {
     ($s:expr, $($arg:tt)*) => {{ let _ = write!($s.out, $($arg)*); }};
@@ -26,6 +28,8 @@ macro_rules! out {
 
 /// Room for the program list (names of boot modules, zero-separated).
 const LIST: usize = 1024;
+/// How long `keytest` runs unless Ctrl+C ends it.
+const KEYTEST_SECONDS: u64 = 30;
 /// How long `run --json` waits for the program to end (as the kernel shell).
 const RUN_JSON_WAIT_NS: u64 = 10_000_000_000;
 /// The most program output `run --json` shows (what the kernel keeps).
@@ -505,6 +509,60 @@ impl Shell {
             }
             out!(self, "\n");
         }
+    }
+
+    /// `keytest` (DOS-206): the kernel logs each key the text console
+    /// routes (set-1 code, Num Lock, the console key it became; launcher
+    /// op 9), and the shell prints the record it gets for it, if any. Keys
+    /// that never show up at all do not reach the console from the
+    /// keyboard driver.
+    pub(super) fn keytest(&mut self, _: &str) {
+        let Some(launcher) = self.launcher() else {
+            return;
+        };
+        let end = match clock_get() {
+            Ok(now) => now.saturating_add(KEYTEST_SECONDS * 1_000_000_000),
+            Err(e) => return out!(self, "{RED}clock{NORMAL} {DIM}({e:?}){NORMAL}\n"),
+        };
+        if let Err(e) = launch::keytest(launcher, KEYTEST_SECONDS) {
+            let msg = self.t(Msg::NoLauncher);
+            return out!(self, "{RED}{msg}{NORMAL} {DIM}({e:?}){NORMAL}\n");
+        }
+        out!(self, "{}\n", self.t(Msg::KeytestStart));
+        self.out.flush();
+        while clock_get().is_ok_and(|now| now < end) {
+            if let Err(Error::TimedOut) = self.wake.wait(Deadline::At(end)) {
+                break;
+            }
+            let ctrl_c = self.read_keys_with(true).1;
+            while self.count > 0 {
+                let key = self.pending[self.head];
+                self.head = (self.head + 1) % self.pending.len();
+                self.count -= 1;
+                out!(self, "{DIM}{}:{NORMAL} ", self.t(Msg::KeytestKey));
+                match key {
+                    keys::ENTER => out!(self, "Enter"),
+                    keys::BACKSPACE => out!(self, "Backspace"),
+                    keys::TAB => out!(self, "Tab"),
+                    keys::CTRL_L => out!(self, "Ctrl+L"),
+                    keys::UP => out!(self, "Up"),
+                    keys::DOWN => out!(self, "Down"),
+                    keys::LEFT => out!(self, "Left"),
+                    keys::RIGHT => out!(self, "Right"),
+                    k => match char::from_u32(k) {
+                        Some(c) => out!(self, "'{c}' U+{k:04X}"),
+                        None => out!(self, "{k:#x}"),
+                    },
+                }
+                out!(self, "\n");
+            }
+            self.out.flush();
+            if ctrl_c {
+                break;
+            }
+        }
+        let _ = launch::keytest(launcher, 0);
+        out!(self, "{}\n", self.t(Msg::KeytestEnd));
     }
 
     /// `locale`: the shell's language, the keyboard layout and the time zone.

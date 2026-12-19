@@ -106,6 +106,10 @@ pub enum Msg {
     HelpSession,
     ArgSession,
     HelpKeymap,
+    HelpKeytest,
+    KeytestStart,
+    KeytestKey,
+    KeytestEnd,
     HelpTheme,
     HelpSettings,
     NoSettings,
@@ -392,6 +396,16 @@ pub fn t(lang: Lang, msg: Msg) -> &'static str {
             "[--desktop] <compositor> <klient>...",
         ),
         Msg::HelpKeymap => ("Change keyboard layout", "Byter tangentbordslayout"),
+        Msg::HelpKeytest => (
+            "Show what each key sends (30 seconds, Ctrl+C stops)",
+            "Visar vad varje tangent skickar (30 sekunder, Ctrl+C avbryter)",
+        ),
+        Msg::KeytestStart => (
+            "Press keys: each one is shown as the console sees it. Ctrl+C or 30 seconds ends the test.",
+            "Tryck på tangenter: var och en visas som konsolen ser den. Ctrl+C eller 30 sekunder avslutar testet.",
+        ),
+        Msg::KeytestKey => ("shell gets", "skalet får"),
+        Msg::KeytestEnd => ("Key test ended.", "Tangenttestet är slut."),
         Msg::HelpTheme => (
             "List or choose the desktop theme",
             "Listar eller väljer skrivbordstema",
