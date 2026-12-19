@@ -22,6 +22,14 @@ use core::str::FromStr;
 pub const HEADER: usize = 36;
 /// Hardware ids of HID-over-I2C devices (Microsoft "HID over I2C" 1.0, ACPI 6.5 5.6.6).
 pub const I2C_HID_IDS: [&str; 2] = ["PNP0C50", "ACPI0C50"];
+/// The HID-over-I2C `_DSM` (3CDFF6F7-4267-4555-AD05-B30A3D8938DE) in `ToUUID` byte order;
+/// function 1 returns the HID descriptor register (Microsoft "HID over I2C" 1.0, 7.3).
+pub const I2C_HID_DSM: [u8; 16] = [
+    0xf7, 0xf6, 0xdf, 0x3c, 0x67, 0x42, 0x55, 0x45, 0xad, 0x05, 0xb3, 0x0a, 0x3d, 0x89, 0x38, 0xde,
+];
+/// The I2C controller's timing methods (SCL high count, low count, SDA hold), as Linux and
+/// Windows read them: standard, fast, fast-plus and high speed.
+pub const TIMING_METHODS: [&str; 4] = ["SSCN", "FMCN", "FPCN", "HSCN"];
 
 /// One table from the blob: its signature, header revision and AML body.
 #[derive(Clone, Copy)]
@@ -97,6 +105,10 @@ pub struct Device {
     pub i2c: Vec<I2c>,
     /// Interrupt lines (GSIs) from Interrupt/IRQ descriptors.
     pub irqs: Vec<u32>,
+    /// The first interrupt descriptor's mode: (level-triggered, active-low).
+    pub irq_mode: Option<(bool, bool)>,
+    /// The HID descriptor register from `_DSM` function 1 (I2C HID devices only).
+    pub hid_descriptor: Option<u16>,
     /// GPIO interrupts: controller path and pins.
     pub gpio_irqs: Vec<(String, Vec<u16>)>,
     /// Methods that failed: name and error.
@@ -117,11 +129,34 @@ impl Device {
     }
 }
 
+/// Intel's names for the LPSS I2C controllers on PCI device 21 (0x15), functions 0-3:
+/// `I2C0`..`I2C3`, the same on every PCH from Sunrise Point (2015) on. Firmware often gives
+/// these controllers no `_ADR` (or one computed from hardware the interpreter cannot read),
+/// so the name is the fallback. Controllers 4 and 5 move between platforms: no fallback.
+pub fn intel_lpss_adr(path: &str) -> Option<u64> {
+    let last = path.rsplit('.').next()?;
+    match last.as_bytes() {
+        [b'I', b'2', b'C', n @ b'0'..=b'3'] => Some((0x15 << 16) | u64::from(n - b'0')),
+        _ => None,
+    }
+}
+
+/// An I2C controller that an I2C HID device names in its `_CRS`.
+pub struct Controller {
+    /// Absolute path, as [`normalize`] writes it.
+    pub path: String,
+    /// `_ADR`: PCI device in bits 16-31, function in bits 0-15.
+    pub adr: Option<u64>,
+    /// [`TIMING_METHODS`] in order: (HCNT, LCNT, SDA hold).
+    pub timings: [Option<(u16, u16, u16)>; 4],
+}
+
 pub struct Report {
     /// Per table: signature and the load error, if any.
     pub tables: Vec<([u8; 4], Option<String>)>,
     pub bad_checksums: usize,
     pub devices: Vec<Device>,
+    pub controllers: Vec<Controller>,
 }
 
 impl Report {
@@ -148,6 +183,7 @@ pub fn scan(handler: NoHardware, blob: &'static [u8]) -> Report {
         tables: Vec::new(),
         bad_checksums,
         devices: Vec::new(),
+        controllers: Vec::new(),
     };
     let order = aml
         .iter()
@@ -163,7 +199,59 @@ pub fn scan(handler: NoHardware, blob: &'static [u8]) -> Report {
     for path in device_paths(&interpreter) {
         report.devices.push(describe(&interpreter, path));
     }
+    for device in report.devices.iter().filter(|d| d.is_i2c_hid()) {
+        for bus in &device.i2c {
+            if !report.controllers.iter().any(|c| c.path == bus.controller) {
+                report
+                    .controllers
+                    .push(controller(&interpreter, &bus.controller));
+            }
+        }
+    }
     report
+}
+
+/// `path` as an absolute name string, so a controller named in a resource and the same
+/// controller from the namespace walk compare equal. Unchanged if it does not parse.
+pub fn normalize(path: &str) -> String {
+    AmlName::from_str(path).map_or_else(|_| String::from(path), |name| name.as_string())
+}
+
+fn integer(interpreter: &Interpreter<NoHardware>, path: &AmlName, method: &str) -> Option<u64> {
+    let value = interpreter
+        .evaluate_if_present(child(path, method)?, Vec::new())
+        .ok()??;
+    match *value {
+        Object::Integer(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn controller(interpreter: &Interpreter<NoHardware>, path: &str) -> Controller {
+    let mut controller = Controller {
+        path: String::from(path),
+        adr: None,
+        timings: [None; 4],
+    };
+    let Ok(name) = AmlName::from_str(path) else {
+        return controller;
+    };
+    controller.adr = integer(interpreter, &name, "_ADR");
+    for (slot, method) in controller.timings.iter_mut().zip(TIMING_METHODS) {
+        let Some(Ok(Some(value))) =
+            child(&name, method).map(|m| interpreter.evaluate_if_present(m, Vec::new()))
+        else {
+            continue;
+        };
+        if let Object::Package(items) = &*value
+            && let [h, l, d, ..] = items.as_slice()
+            && let (Object::Integer(h), Object::Integer(l), Object::Integer(d)) = (&**h, &**l, &**d)
+            && let (Ok(h), Ok(l), Ok(d)) = (u16::try_from(*h), u16::try_from(*l), u16::try_from(*d))
+        {
+            *slot = Some((h, l, d));
+        }
+    }
+    controller
 }
 
 fn device_paths(interpreter: &Interpreter<NoHardware>) -> Vec<AmlName> {
@@ -228,6 +316,26 @@ fn describe(interpreter: &Interpreter<NoHardware>, path: AmlName) -> Device {
             Err(error) => device.errors.push(("_CRS", format!("{error:?}"))),
         }
     }
+    if device.is_i2c_hid() {
+        let args = alloc::vec![
+            WrappedObject::new(Object::Buffer(I2C_HID_DSM.to_vec())),
+            WrappedObject::new(Object::Integer(1)),
+            WrappedObject::new(Object::Integer(1)),
+            WrappedObject::new(Object::Package(Vec::new())),
+        ];
+        if let Some(name) = child(&path, "_DSM") {
+            match interpreter.evaluate_if_present(name, args) {
+                Ok(Some(value)) => match *value {
+                    Object::Integer(register) => {
+                        device.hid_descriptor = u16::try_from(register).ok()
+                    }
+                    _ => device.errors.push(("_DSM", String::from("not an integer"))),
+                },
+                Ok(None) => {}
+                Err(error) => device.errors.push(("_DSM", format!("{error:?}"))),
+            }
+        }
+    }
     device
 }
 
@@ -241,7 +349,7 @@ fn collect(device: &mut Device, resources: Vec<Resource>) {
                     address,
                 } = bus.bus;
                 device.i2c.push(I2c {
-                    controller: bus.source,
+                    controller: normalize(&bus.source),
                     address,
                     speed,
                     ten_bit: matches!(
@@ -250,7 +358,18 @@ fn collect(device: &mut Device, resources: Vec<Resource>) {
                     ),
                 });
             }
-            Resource::Irq(irq) => device.irqs.extend(irq.irqs.iter().copied()),
+            Resource::Irq(irq) => {
+                if device.irq_mode.is_none() {
+                    device.irq_mode = Some((
+                        matches!(irq.trigger, acpi::aml::resource::InterruptTrigger::Level),
+                        matches!(
+                            irq.polarity,
+                            acpi::aml::resource::InterruptPolarity::ActiveLow
+                        ),
+                    ));
+                }
+                device.irqs.extend(irq.irqs.iter().copied())
+            }
             Resource::GPIO(gpio) if matches!(gpio.connection, GPIOConnection::Interrupt { .. }) => {
                 device.gpio_irqs.push((gpio.source, gpio.pins));
             }
@@ -281,6 +400,17 @@ impl fmt::Display for Device {
         for irq in &self.irqs {
             write!(f, " irq={irq}")?;
         }
+        if let Some((level, low)) = self.irq_mode {
+            write!(
+                f,
+                " ({}, active {})",
+                if level { "level" } else { "edge" },
+                if low { "low" } else { "high" }
+            )?;
+        }
+        if let Some(register) = self.hid_descriptor {
+            write!(f, " hid-desc={register:#x}")?;
+        }
         for (controller, pins) in &self.gpio_irqs {
             write!(f, " gpio-int={controller}:{pins:?}")?;
         }
@@ -294,6 +424,14 @@ impl fmt::Display for Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intel_lpss_names() {
+        assert_eq!(intel_lpss_adr("\\_SB_.PCI0.I2C1"), Some(0x0015_0001));
+        assert_eq!(intel_lpss_adr("\\_SB_.PC00.I2C0"), Some(0x0015_0000));
+        assert_eq!(intel_lpss_adr("\\_SB_.PCI0.I2C4"), None);
+        assert_eq!(intel_lpss_adr("\\_SB_.I2CD"), None);
+    }
 
     #[test]
     fn eisa_ids() {

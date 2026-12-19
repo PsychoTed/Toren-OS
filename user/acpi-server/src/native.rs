@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Toren entry: map the tables the kernel granted (`acpi-tables`, read-only, the DSDT then
 //! the SSDTs back to back) and the ACPI NVS copy (`acpi-nvs`, read-only, optional; layout in
-//! the kernel's `acpi::snapshot_nvs`). The arguments are their lengths (NVS 0 = none). Scan,
-//! print the
-//! report on the console and exit: 0 if every table loaded, 3 if some did not, 1 if the
+//! the kernel's `acpi::snapshot_nvs`). The arguments are their lengths (NVS 0 = none) and,
+//! optionally, how many drivers will ask questions on the `acpi` endpoint
+//! (`../../acpi-protocol.rs`). Scan, print the report on the console, answer those questions
+//! (for at most [`SERVE_NS`]) and exit: 0 if every table loaded, 3 if some did not, 1 if the
 //! tables could not be read at all, 2 if the interpreter panicked.
 
 use crate::handler::{DENIED, NoHardware, NvsRange, Policy, SERVED};
-use crate::scan;
+use crate::protocol;
+use crate::scan::{self, Report};
 use alloc::format;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
-use libtoren::{Error, mem_map_object, startup::Startup};
+use libtoren::{Deadline, Endpoint, Error, Message, mem_map_object, startup::Startup};
+
+/// How long the server waits for its drivers' questions after the scan.
+const SERVE_NS: u64 = 30_000_000_000;
 
 const TABLES: u64 = 0x2200_0000;
 /// The kernel caps the blob at this size too (`acpi::AML_SNAPSHOT_MAX`).
@@ -68,7 +73,18 @@ fn say(text: &str) {
 
 fn run(start: Startup<'_>) -> u32 {
     match tables(&start) {
-        Ok((blob, nvs)) => report(blob, nvs),
+        Ok((blob, nvs)) => {
+            let (status, report) = report(blob, nvs);
+            let clients = start
+                .args()
+                .split_whitespace()
+                .nth(2)
+                .and_then(|n| n.parse().ok());
+            if let (Some(clients), Some(endpoint)) = (clients, start.capability("acpi")) {
+                serve(Endpoint(endpoint), clients, &report);
+            }
+            status
+        }
         Err(error) => {
             let _ = libtoren::debug_write(&format!(
                 "acpi-server: cannot read the ACPI tables ({error:?})\n"
@@ -81,7 +97,7 @@ fn run(start: Startup<'_>) -> u32 {
 fn tables(start: &Startup<'_>) -> Result<(&'static [u8], &'static [NvsRange]), Error> {
     crate::heap::init()?;
     let mut args = start.args().split_whitespace().map(str::parse::<usize>);
-    let (Some(Ok(len)), Some(Ok(nvs_len)), None) = (args.next(), args.next(), args.next()) else {
+    let (Some(Ok(len)), Some(Ok(nvs_len))) = (args.next(), args.next()) else {
         return Err(Error::InvalidArgument);
     };
     let tables = map(start, "acpi-tables", TABLES, len, TABLES_MAX)?;
@@ -138,7 +154,7 @@ pub fn nvs_ranges(blob: &'static [u8]) -> Option<Vec<NvsRange>> {
     Some(ranges)
 }
 
-fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> u32 {
+fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
     let report = scan::scan(
         NoHardware {
             clock,
@@ -170,6 +186,22 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> u32 {
         let state = if device.present() { "" } else { "(absent) " };
         say(&format!("acpi-server: i2c-hid {state}{device}\n"));
     }
+    for controller in &report.controllers {
+        let mut line = format!("acpi-server: i2c controller {}", controller.path);
+        match (controller.adr, scan::intel_lpss_adr(&controller.path)) {
+            (Some(adr), _) => line += &format!(" pci={:02x}.{}", adr >> 16, adr & 0xffff),
+            (None, Some(adr)) => {
+                line += &format!(" pci={:02x}.{} (by name)", adr >> 16, adr & 0xffff)
+            }
+            (None, None) => line += " pci=?",
+        }
+        for (method, timing) in scan::TIMING_METHODS.iter().zip(controller.timings) {
+            if let Some((h, l, d)) = timing {
+                line += &format!(" {method}={h}/{l}/{d}");
+            }
+        }
+        say(&(line + "\n"));
+    }
     let [memory, io, pci] = DENIED.each_ref().map(|c| c.load(Ordering::Relaxed));
     say(&format!(
         "acpi-server: firmware memory reads from the NVS copy {} ({} ranges); not performed: memory {memory} io {io} pci {pci}{}\n",
@@ -181,5 +213,95 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> u32 {
             ""
         }
     ));
-    if report.load_failures() == 0 { 0 } else { 3 }
+    (if report.load_failures() == 0 { 0 } else { 3 }, report)
+}
+
+/// The answer for the controller at PCI `device.function` of the root bus.
+fn answer(report: &Report, device: u8, function: u8) -> protocol::Answer {
+    let adr = (u64::from(device) << 16) | u64::from(function);
+    let mut answer = protocol::Answer::default();
+    // `_ADR` first; Intel's controller names only where no controller has an `_ADR`.
+    let by_adr = report.controllers.iter().find(|c| c.adr == Some(adr));
+    let by_name = || {
+        report
+            .controllers
+            .iter()
+            .find(|c| c.adr.is_none() && scan::intel_lpss_adr(&c.path) == Some(adr))
+    };
+    let Some(controller) = by_adr.or_else(by_name) else {
+        return answer;
+    };
+    answer.controller_found = true;
+    for (slot, timing) in answer.timings.iter_mut().zip(controller.timings) {
+        *slot = timing.map(|(hcnt, lcnt, hold)| protocol::Timing { hcnt, lcnt, hold });
+    }
+    let on_controller = report
+        .devices
+        .iter()
+        .filter(|d| d.is_i2c_hid())
+        .filter_map(|d| Some((d, d.i2c.iter().find(|b| b.controller == controller.path)?)));
+    for (device, bus) in on_controller.take(protocol::MAX_DEVICES) {
+        let mut flags = 0;
+        if bus.ten_bit {
+            flags |= protocol::TEN_BIT;
+        }
+        if device.present() {
+            flags |= protocol::PRESENT;
+        }
+        if device.hid_descriptor.is_some() {
+            flags |= protocol::DESCRIPTOR_KNOWN;
+        }
+        if !device.irqs.is_empty() {
+            flags |= protocol::HAS_IRQ;
+        }
+        if let Some((level, low)) = device.irq_mode {
+            flags |= if level { protocol::IRQ_LEVEL } else { 0 };
+            flags |= if low { protocol::IRQ_ACTIVE_LOW } else { 0 };
+        }
+        if !device.gpio_irqs.is_empty() {
+            flags |= protocol::GPIO_IRQ;
+        }
+        let mut hid = [0; 8];
+        let name = device.hid.as_deref().unwrap_or("").as_bytes();
+        let len = name.len().min(hid.len());
+        hid[..len].copy_from_slice(&name[..len]);
+        answer.devices[answer.count] = protocol::I2cHid {
+            address: bus.address,
+            flags,
+            speed: bus.speed,
+            hid_descriptor: device.hid_descriptor.unwrap_or(0),
+            gsi: device.irqs.first().copied().unwrap_or(0),
+            hid,
+        };
+        answer.count += 1;
+    }
+    answer
+}
+
+/// Answer `clients` questions, or stop at [`SERVE_NS`] after the scan.
+fn serve(endpoint: Endpoint, clients: usize, report: &Report) {
+    let deadline = Deadline::At(clock().saturating_add(SERVE_NS));
+    for _ in 0..clients {
+        let mut request = [0u8; protocol::REQUEST_BYTES];
+        let Ok(mut message) = Message::new(&mut request) else {
+            return;
+        };
+        let mut token = match endpoint.recv(&mut message, deadline) {
+            Ok(token) => token,
+            Err(error) => {
+                say(&format!("acpi-server: stopped serving ({error:?})\n"));
+                return;
+            }
+        };
+        let mut out = [0u8; protocol::MAX_REPLY];
+        let len = protocol::decode_request(message.bytes()).map_or(0, |(device, function)| {
+            protocol::encode_reply(&answer(report, device, function), &mut out)
+        });
+        let Ok(mut reply) = Message::new(&mut out) else {
+            return;
+        };
+        if reply.set_len(len).is_err() || token.reply(reply).is_err() {
+            say("acpi-server: reply failed\n");
+        }
+    }
 }

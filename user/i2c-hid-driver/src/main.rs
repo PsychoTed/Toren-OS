@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! i2c-hid-driver: touchpads (and other HID devices) on an Intel LPSS I2C controller,
+//! issue #334. One process per controller, started by the kernel with:
+//!
+//! - `pci-device`: the controller (registers only; the kernel grants it no DMA).
+//! - `input-source`: pointer motion and buttons for the screen owner, as USB mice.
+//! - `acpi`: `acpi-server`'s endpoint (`../acpi-protocol.rs`), which says which devices
+//!   firmware puts on this controller, at which address and descriptor register.
+//!
+//! Arguments: the controller's input clock in Hz, its PCI device and function.
+//!
+//! The controller is polled (`dw.rs`) and so is the device (`touchpad.rs`), because the
+//! touchpad's interrupt line (an IO-APIC pin, often through a GPIO) has no capability yet.
+//! The touchpad stays in its default mouse mode: relative motion and buttons through its
+//! mouse collection, parsed with the USB driver's HID report parser. Precision touchpad
+//! (multi-touch) mode comes later.
+#![cfg_attr(target_os = "none", no_std)]
+#![cfg_attr(target_os = "none", no_main)]
+
+#[cfg(not(target_os = "none"))]
+fn main() {}
+
+#[cfg(any(test, target_os = "none"))]
+mod dw;
+// The USB driver's HID types and report descriptor parser, shared as source.
+#[cfg(any(test, target_os = "none"))]
+#[allow(dead_code)]
+#[path = "../../xhci-driver/src/hid.rs"]
+mod hid;
+#[cfg(any(test, target_os = "none"))]
+mod protocol;
+#[cfg(any(test, target_os = "none"))]
+#[allow(dead_code)]
+#[path = "../../xhci-driver/src/report.rs"]
+mod report;
+#[cfg(any(test, target_os = "none"))]
+mod touchpad;
+
+#[cfg(target_os = "none")]
+#[allow(dead_code)]
+#[path = "../../acpi-protocol.rs"]
+mod acpi;
+
+#[cfg(target_os = "none")]
+mod target {
+    use crate::acpi;
+    use crate::dw::{self, Bus, Controller};
+    use crate::protocol::{Input, MAX_INPUT, MAX_REPORT_DESCRIPTOR};
+    use crate::touchpad::{self, Device};
+    use core::fmt::{self, Write};
+    use libtoren::startup::Startup;
+    use libtoren::{Deadline, Endpoint, Handle, Message, Notification, clock_get, debug_write};
+
+    libtoren::entry!(run);
+
+    const BAR_VA: u64 = 0x3200_0000;
+    const BUFFER_VA: u64 = 0x3300_0000;
+    const BUFFER_BYTES: usize = MAX_REPORT_DESCRIPTOR + MAX_INPUT;
+    /// `acpi-server` answers after its scan, which takes a second or two on a laptop.
+    const ACPI_WAIT_NS: u64 = 40_000_000_000;
+    const RESET_NS: u64 = 1_000_000_000;
+    /// Give up after this many failed samples in a row (the device or bus is gone).
+    const MAX_ERRORS: u32 = 100;
+    /// Reports shown on the console after start, for hardware bring-up.
+    const SHOWN_REPORTS: u32 = 3;
+
+    struct Line<const N: usize> {
+        bytes: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> Write for Line<N> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let room = N - self.len;
+            let take = s.len().min(room);
+            self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+
+    fn say(args: fmt::Arguments<'_>) {
+        let mut line = Line::<240> {
+            bytes: [0; 240],
+            len: 0,
+        };
+        let _ = line.write_fmt(args);
+        let _ =
+            debug_write(core::str::from_utf8(&line.bytes[..line.len]).unwrap_or("i2c-hid: ?\n"));
+    }
+
+    struct Mmio {
+        timer: Notification,
+    }
+
+    impl Bus for Mmio {
+        fn read(&mut self, offset: u32) -> u32 {
+            debug_assert!(offset < 0x1000 && offset.is_multiple_of(4));
+            // SAFETY: BAR0's first page is mapped at BAR_VA for the process's life; the
+            // offset is an aligned register inside it.
+            unsafe { core::ptr::read_volatile((BAR_VA + u64::from(offset & 0xffc)) as *const u32) }
+        }
+
+        fn write(&mut self, offset: u32, value: u32) {
+            debug_assert!(offset < 0x1000 && offset.is_multiple_of(4));
+            // SAFETY: as in `read`.
+            unsafe {
+                core::ptr::write_volatile((BAR_VA + u64::from(offset & 0xffc)) as *mut u32, value)
+            }
+        }
+
+        fn now(&mut self) -> u64 {
+            clock_get().unwrap_or(0)
+        }
+
+        fn pause(&mut self) {
+            let _ = libtoren::yield_now();
+        }
+    }
+
+    impl Mmio {
+        fn sleep(&self, ns: u64) {
+            let until = clock_get().unwrap_or(0).saturating_add(ns);
+            // Nothing signals this notification: the wait ends at the deadline.
+            let _ = self.timer.wait(Deadline::At(until.max(1)));
+        }
+    }
+
+    fn run(start: Startup<'_>) -> u32 {
+        let mut args = start.args().split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(clock)), Some(Ok(device)), Some(Ok(function))) =
+            (args.next(), args.next(), args.next())
+        else {
+            say(format_args!("i2c-hid: bad arguments\n"));
+            return 1;
+        };
+        let (Some(pci), Some(input), Some(acpi)) = (
+            start.capability("pci-device"),
+            start.capability("input-source"),
+            start.capability("acpi"),
+        ) else {
+            say(format_args!("i2c-hid: missing capabilities\n"));
+            return 1;
+        };
+        let name = (device, function);
+        let Some(answer) = ask_acpi(Endpoint(acpi), device as u8, function as u8) else {
+            say(format_args!(
+                "i2c-hid: 00:{:02x}.{} no answer from acpi-server\n",
+                name.0, name.1
+            ));
+            return 1;
+        };
+        // Present devices first; a controller without any is not ours to run.
+        let Some(target) = answer
+            .devices()
+            .iter()
+            .find(|d| d.flags & acpi::PRESENT != 0)
+            .copied()
+        else {
+            if answer.count > 0 {
+                say(format_args!(
+                    "i2c-hid: 00:{:02x}.{} {} device(s) in firmware, none present\n",
+                    name.0, name.1, answer.count
+                ));
+            }
+            return 0;
+        };
+        match drive(pci, input, clock, &answer, &target, name) {
+            Ok(()) => 0,
+            Err(step) => {
+                say(format_args!(
+                    "i2c-hid: 00:{:02x}.{} stopped: {step}\n",
+                    name.0, name.1
+                ));
+                1
+            }
+        }
+    }
+
+    fn ask_acpi(endpoint: Endpoint, device: u8, function: u8) -> Option<acpi::Answer> {
+        let mut buffer = [0u8; acpi::MAX_REPLY];
+        buffer[..acpi::REQUEST_BYTES].copy_from_slice(&acpi::encode_request(device, function));
+        let mut message = Message::new(&mut buffer).ok()?;
+        message.set_len(acpi::REQUEST_BYTES).ok()?;
+        let deadline = clock_get().ok()?.saturating_add(ACPI_WAIT_NS);
+        endpoint.call(&mut message, Deadline::At(deadline)).ok()?;
+        acpi::decode_reply(message.bytes())
+    }
+
+    fn timing(answer: &acpi::Answer, index: usize) -> Option<dw::Timing> {
+        answer.timings[index].map(|t| dw::Timing {
+            hcnt: t.hcnt,
+            lcnt: t.lcnt,
+            hold: t.hold,
+        })
+    }
+
+    fn drive(
+        pci: Handle,
+        input: Handle,
+        clock: u32,
+        answer: &acpi::Answer,
+        target: &acpi::I2cHid,
+        name: (u32, u32),
+    ) -> Result<(), &'static str> {
+        // SAFETY: this process reserves BAR_VA for BAR0's first page (the DesignWare and
+        // LPSS registers).
+        unsafe { libtoren::pci_map_mmio(pci, 0, 0, BAR_VA, 4096) }.map_err(|_| "BAR0 mapping")?;
+        // SAFETY: a private range for the report descriptor and input buffers.
+        unsafe { libtoren::mem_map(BUFFER_VA, BUFFER_BYTES as u64, 1) }.map_err(|_| "buffers")?;
+        // SAFETY: just mapped, zeroed, private, and only used through this slice.
+        let buffers =
+            unsafe { core::slice::from_raw_parts_mut(BUFFER_VA as *mut u8, BUFFER_BYTES) };
+        let (report_buffer, input_buffer) = buffers.split_at_mut(MAX_REPORT_DESCRIPTOR);
+        let timer = Notification::create().map_err(|_| "notification")?;
+        let bus = Mmio {
+            timer: Notification(timer.handle()),
+        };
+        // Bus speed: what firmware asks for, at most fast mode plus.
+        let speed = target.speed.clamp(100_000, 1_000_000);
+        let mode = match speed {
+            ..=100_000 => 0,
+            100_001..=400_000 => 1,
+            _ => 2,
+        };
+        let config = dw::Config {
+            clock_hz: clock,
+            speed_hz: speed,
+            firmware: timing(answer, mode),
+            standard: timing(answer, 0),
+        };
+        let (mut c, setup) = Controller::init(bus, &config).map_err(|e| match e {
+            dw::Error::NotDesignWare(_) => "no DesignWare core",
+            _ => "controller did not stop",
+        })?;
+        let t = setup.timing.unwrap_or(dw::Timing {
+            hcnt: 0,
+            lcnt: 0,
+            hold: 0,
+        });
+        say(format_args!(
+            "i2c-hid: 00:{:02x}.{} DW {:08x} fifo {}/{} {} MHz {} kHz hcnt {} lcnt {} hold {} ({})\n",
+            name.0,
+            name.1,
+            setup.version,
+            setup.tx_depth,
+            setup.rx_depth,
+            clock / 1_000_000,
+            speed / 1000,
+            t.hcnt,
+            t.lcnt,
+            t.hold,
+            if setup.from_firmware {
+                "firmware"
+            } else {
+                "computed"
+            },
+        ));
+        let register = if target.flags & acpi::DESCRIPTOR_KNOWN != 0 {
+            target.hid_descriptor
+        } else {
+            // Nearly every touchpad uses register 1 (ELAN, Synaptics, most others).
+            1
+        };
+        let ten_bit = target.flags & acpi::TEN_BIT != 0;
+        let device = Device::open(&mut c, target.address, ten_bit, register).map_err(|e| {
+            say(format_args!(
+                "i2c-hid: {} @{:#x} desc-reg {:#x}: {:?}\n",
+                acpi::hid_text(&target.hid),
+                target.address,
+                register,
+                e
+            ));
+            "HID descriptor"
+        })?;
+        let d = device.descriptor;
+        let mut wait = |c: &mut Controller<Mmio>| c.bus.sleep(10_000_000);
+        let acked = device
+            .power_on_and_reset(&mut c, RESET_NS, &mut wait)
+            .map_err(|_| "power on and reset")?;
+        let length = device
+            .report_descriptor(&mut c, report_buffer)
+            .map_err(|_| "report descriptor")?;
+        let layouts = crate::report::layouts(&report_buffer[..length]);
+        let mouse = layouts.and_then(|l| l.mouse);
+        say(format_args!(
+            "i2c-hid: {} @{:#x} hid {:04x}:{:04x} desc {} B input {} B reset {} mouse {}\n",
+            acpi::hid_text(&target.hid),
+            target.address,
+            d.vendor,
+            d.product,
+            length,
+            d.max_input_length,
+            if acked { "ok" } else { "no answer" },
+            match mouse {
+                Some(m) => m.id.map_or(0, u32::from),
+                None => u32::MAX,
+            },
+        ));
+        if let Some(layouts) = layouts {
+            for (usage, id) in layouts.applications.iter().flatten() {
+                say(format_args!(
+                    "i2c-hid: collection {usage:08x} report {id}\n"
+                ));
+            }
+        }
+        let Some(mouse) = mouse else {
+            return Err("no mouse collection in the report descriptor");
+        };
+        sample(&mut c, &device, mouse, input, input_buffer)
+    }
+
+    fn sample(
+        c: &mut Controller<Mmio>,
+        device: &Device,
+        mouse: crate::report::MouseLayout,
+        input: Handle,
+        buffer: &mut [u8],
+    ) -> Result<(), &'static str> {
+        let (mut empty, mut errors, mut shown, mut buttons) = (0u32, 0u32, 0u32, 0u8);
+        loop {
+            match device.sample(c, buffer) {
+                Ok(Input::Report(report)) => {
+                    empty = 0;
+                    errors = 0;
+                    if shown < SHOWN_REPORTS {
+                        shown += 1;
+                        let n = report.len().min(12);
+                        say(format_args!("i2c-hid: report {:02x?}\n", &report[..n]));
+                    }
+                    if let Some((m, wheel)) = mouse.extract(report) {
+                        let changed = (m.buttons ^ buttons) & 7;
+                        buttons = m.buttons & 7;
+                        if m.x != 0 || m.y != 0 || wheel != 0 || changed != 0 {
+                            let _ = libtoren::pointer_push(
+                                input,
+                                i32::from(m.x),
+                                i32::from(m.y),
+                                i32::from(wheel),
+                                changed,
+                                buttons,
+                            );
+                        }
+                    }
+                }
+                Ok(Input::Empty | Input::Bad(_)) => empty = empty.saturating_add(1),
+                Err(_) => {
+                    errors += 1;
+                    if errors >= MAX_ERRORS {
+                        return Err("the device stopped answering");
+                    }
+                }
+            }
+            c.bus.sleep(touchpad::interval(empty));
+        }
+    }
+}

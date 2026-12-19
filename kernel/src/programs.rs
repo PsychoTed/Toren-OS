@@ -371,24 +371,57 @@ fn launch_display(
 /// Start `acpi-server` with the AML snapshot (`acpi::snapshot_aml`) granted read-only as
 /// `acpi-tables`; the argument is the tables' length. Gives the snapshot away: a second
 /// call finds nothing. Returns the process for a caller that waits (the self-test).
-pub fn start_acpi_server() -> Option<Arc<Process>> {
+///
+/// With `drivers`, also start `i2c-hid-driver` on every Intel LPSS I2C controller (issue
+/// #334): each gets its controller, an `input-source` for the pointer, and the send side of
+/// an `acpi` endpoint whose receive side `acpi-server` gets with the number of drivers, so
+/// the server answers each driver's question about its controller (`user/acpi-protocol.rs`).
+pub fn start_acpi_server(drivers: bool) -> Option<Arc<Process>> {
     let Target::Module(module) = find_any("acpi-server")?;
     let tables = crate::acpi::take_aml_snapshot()?;
-    start_acpi_server_with(module, tables, crate::acpi::take_nvs_snapshot())
+    #[cfg(target_arch = "x86_64")]
+    if drivers
+        && let Some(Target::Module(driver)) = find_any("i2c-hid-driver")
+        && let controllers = crate::arch::pci::lpss_i2c_controllers()
+        && !controllers.is_empty()
+        && let Some(endpoint) = crate::cap::Endpoint::create()
+    {
+        use crate::cap::rights;
+        let serve = Grant { name: "acpi", object: Object::Endpoint(endpoint.clone()), rights: rights::RECEIVE, under: None, flags: 0 };
+        let server = start_acpi_server_with(module, tables, crate::acpi::take_nvs_snapshot(), controllers.len(), Some(serve));
+        for (address, clock) in controllers {
+            let started = crate::input::InputSource::create().ok_or(StartError::NoMemory).and_then(|source| {
+                start_pci_service(driver, address, &alloc::format!("{clock} {} {}", address.2, address.3), &[
+                    Grant { name: "input-source", object: Object::InputSource(source), rights: rights::SEND, under: None, flags: 0 },
+                    Grant { name: "acpi", object: Object::Endpoint(endpoint.clone()), rights: rights::SEND, under: None, flags: 0 },
+                ])
+            });
+            if let Err(e) = started {
+                crate::println!("I2C: {:02x}.{} driver not started ({e:?})", address.2, address.3);
+            }
+        }
+        return server;
+    }
+    let _ = drivers;
+    start_acpi_server_with(module, tables, crate::acpi::take_nvs_snapshot(), 0, None)
 }
 
 type Snapshot = (crate::mm::tryarc::TryArc<crate::mm::memobj::MemObject>, usize);
 
 /// Grants: `acpi-tables` (the AML snapshot) and, when the machine has ACPI NVS, `acpi-nvs`
-/// (`acpi::snapshot_nvs`), both read-only. Arguments: the two lengths (0 = no NVS).
-fn start_acpi_server_with(module: &'static Module, tables: Snapshot, nvs: Option<Snapshot>) -> Option<Arc<Process>> {
+/// (`acpi::snapshot_nvs`), both read-only, and `serve` (`acpi`, the drivers' endpoint).
+/// Arguments: the two lengths (0 = no NVS), then the number of drivers on `acpi`.
+fn start_acpi_server_with(
+    module: &'static Module, tables: Snapshot, nvs: Option<Snapshot>, clients: usize, serve: Option<Grant>,
+) -> Option<Arc<Process>> {
     use crate::cap::rights;
     let read_only = |name, object| Grant { name, object: Object::Memory(object), rights: rights::READ | rights::MAP, under: None, flags: 0 };
-    let args = alloc::format!("{} {}", tables.1, nvs.as_ref().map_or(0, |n| n.1));
+    let args = alloc::format!("{} {} {clients}", tables.1, nvs.as_ref().map_or(0, |n| n.1));
     let mut grants = alloc::vec![read_only("acpi-tables", tables.0)];
     if let Some((object, _)) = nvs {
         grants.push(read_only("acpi-nvs", object));
     }
+    grants.extend(serve);
     match start_module(module, &args, &grants) {
         Ok(process) => Some(process),
         Err(e) => {
@@ -412,7 +445,7 @@ pub fn test_acpi_server() -> bool {
     // Captured: the report would otherwise land in the middle of `selftest --json` output.
     let mut status = None;
     let out = crate::syscall::capture_debug_write(|| {
-        status = start_acpi_server_with(module, tables.clone(), nvs.clone()).and_then(|p| p.wait(20_000));
+        status = start_acpi_server_with(module, tables.clone(), nvs.clone(), 0, None).and_then(|p| p.wait(20_000));
     });
     crate::acpi::restore_aml_snapshot(tables.0, tables.1);
     let had_nvs = nvs.is_some();

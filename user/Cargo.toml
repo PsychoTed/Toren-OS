@@ -23,6 +23,7 @@ members = [
     "foreign-fs",
     "fsread",
     "acpi-server",
+    "i2c-hid-driver",
 ]
 # Vendored third-party crates are path dependencies, not members: they keep their
 # upstream formatting and are not linted (THIRD_PARTY_NOTICES.md lists their patches).
