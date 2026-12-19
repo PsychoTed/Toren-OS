@@ -4,7 +4,8 @@
 //! the kernel's `acpi::snapshot_nvs`). The arguments are their lengths (NVS 0 = none) and,
 //! optionally, how many drivers will ask questions on the `acpi` endpoint
 //! (`../../acpi-protocol.rs`). Scan, print the report on the console, answer those questions
-//! (for at most [`SERVE_NS`]) and exit: 0 if every table loaded, 3 if some did not, 1 if the
+//! (for at most [`SERVE_NS`]) and exit: 0 if every table loaded (terms that failed are
+//! skipped and reported, as ACPICA does), 3 if some table did not, 1 if the
 //! tables could not be read at all, 2 if the interpreter panicked.
 
 use crate::handler::{DENIED, NoHardware, NvsRange, Policy, SERVED};
@@ -174,6 +175,19 @@ fn report(blob: &'static [u8], nvs: &'static [NvsRange]) -> (u32, Report) {
         say(&format!(
             "acpi-server: load {signature} failed: {}\n",
             error.as_deref().unwrap_or("")
+        ));
+    }
+    // At most a few: the rest only repeat the cause (a name firmware left undefined).
+    for (signature, error) in report.skipped.iter().take(4) {
+        let signature = core::str::from_utf8(signature).unwrap_or("????");
+        say(&format!(
+            "acpi-server: {signature} term skipped (the rest of the table loaded): {error}\n"
+        ));
+    }
+    if report.skipped.len() > 4 {
+        say(&format!(
+            "acpi-server: {} more terms skipped\n",
+            report.skipped.len() - 4
         ));
     }
     if report.bad_checksums > 0 {

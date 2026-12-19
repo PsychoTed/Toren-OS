@@ -54,6 +54,8 @@ struct Totals {
     panicked: usize,
     tables: usize,
     table_failures: usize,
+    skipped_terms: usize,
+    with_skipped: usize,
     bad_checksums: usize,
     clean: usize,
     with_i2c_hid: usize,
@@ -103,6 +105,8 @@ pub fn main() -> i32 {
         t.tables += report.tables.len();
         t.bad_checksums += report.bad_checksums;
         t.table_failures += report.load_failures();
+        t.skipped_terms += report.skipped.len();
+        t.with_skipped += !report.skipped.is_empty() as usize;
         if report.load_failures() == 0 {
             t.clean += 1;
         }
@@ -134,6 +138,9 @@ pub fn main() -> i32 {
                     String::from_utf8_lossy(sig),
                     error.as_deref().unwrap_or("")
                 );
+            }
+            for (sig, error) in &report.skipped {
+                println!("  {} term skipped: {error}", String::from_utf8_lossy(sig));
             }
             for device in &hid {
                 println!(
@@ -168,6 +175,10 @@ pub fn main() -> i32 {
         t.tables,
         t.table_failures,
         pct(t.table_failures, t.tables)
+    );
+    println!(
+        "terms skipped {} (in {} files; the rest of their tables loaded)",
+        t.skipped_terms, t.with_skipped
     );
     println!(
         "with I2C HID {}  address found {} ({:.1}%)  interrupt found {} ({:.1}%)",

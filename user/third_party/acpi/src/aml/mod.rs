@@ -193,6 +193,20 @@ where
         Ok(())
     }
 
+    /// Toren patch: [`Interpreter::load_table`], but a term that fails is skipped and the
+    /// load goes on with the next one, as ACPICA does since 2018 ("attempt to continue
+    /// loading table after error"). A failing `Scope`, `Device`, `If` (with its `Else`) or
+    /// other term with a package length is skipped whole; any other failing term skips the
+    /// rest of the block it is in. Returns the errors of the skipped terms; `Err` only when
+    /// the load stopped (more than [`MAX_SKIPPED_TERMS`] errors, or one at the table's start).
+    pub fn load_table_continue(&self, stream: &[u8]) -> Result<Vec<AmlError>, AmlError> {
+        let mut context = unsafe { MethodContext::new_from_table(stream) };
+        let mut context_stack = Vec::new();
+        let mut skipped = Vec::new();
+        self.run(&mut context, &mut context_stack, Some(()), &mut skipped)?;
+        Ok(skipped)
+    }
+
     /// Evaluate an object at the given path in the namespace. If the object is a method, this
     /// invokes the method with the given set of arguments.
     pub fn evaluate(&self, path: AmlName, args: Vec<WrappedObject>) -> Result<WrappedObject, AmlError> {
@@ -444,7 +458,101 @@ where
          */
         let mut context_stack: Vec<MethodContext> = Vec::new();
 
+        // Toren patch: one step of the loop is `step`, so that a table load can skip a term
+        // that fails and go on (`load_table_continue`), as ACPICA does.
+        let mut skipped = Vec::new();
+        self.run(&mut context, &mut context_stack, None, &mut skipped)
+    }
+
+    /// Run `context` to its end. With `table_terms`, a table is being loaded and a failing
+    /// term is skipped and its error kept in `skipped` (Toren patch).
+    fn run(
+        &self,
+        context: &mut MethodContext,
+        context_stack: &mut Vec<MethodContext>,
+        table_terms: Option<()>,
+        skipped: &mut Vec<AmlError>,
+    ) -> Result<WrappedObject, AmlError> {
+        let mut term: Option<TermStart> = None;
         loop {
+            if table_terms.is_some() && context_stack.is_empty() && context.in_flight.is_empty() {
+                term = Some(TermStart {
+                    depth: context.block_stack.len(),
+                    pc: context.current_block.pc,
+                    scope: context.current_scope.clone(),
+                });
+            }
+            match self.step(context, context_stack) {
+                Ok(Step::Next) => {}
+                Ok(Step::Done(result)) => return Ok(result),
+                Err(error) => match (table_terms, term.take()) {
+                    (Some(()), Some(start)) if skipped.len() < MAX_SKIPPED_TERMS => {
+                        self.skip_term(context, context_stack, start);
+                        skipped.push(error);
+                    }
+                    _ => return Err(error),
+                },
+            }
+        }
+    }
+
+    /// Toren patch: after a failed step of a table load, drop what the term started and move
+    /// past it (see [`Interpreter::load_table_continue`]).
+    fn skip_term(&self, context: &mut MethodContext, context_stack: &mut Vec<MethodContext>, start: TermStart) {
+        // Leave any method the term called; the table's own context is at the bottom.
+        if !context_stack.is_empty() {
+            let mut table = context_stack.remove(0);
+            mem::swap(context, &mut table);
+            for method in core::iter::once(table).chain(context_stack.drain(..)) {
+                let kind = method.block_stack.first().map_or(&method.current_block.kind, |b| &b.kind);
+                if let BlockKind::Method { method_scope } = kind {
+                    let _ = self.namespace.lock().remove_level(method_scope.clone());
+                }
+            }
+        }
+        context.in_flight.clear();
+        let depth = context.block_stack.len();
+        if depth < start.depth {
+            // The term's block is gone already: skip the rest of the current one.
+            context.current_block.pc = context.current_block.stream.len();
+            return;
+        }
+        if depth > start.depth {
+            context.block_stack.truncate(start.depth + 1);
+            context.current_block = context.block_stack.pop().unwrap();
+        }
+        context.current_scope = start.scope;
+        let end = context.current_block.stream.len();
+        context.current_block.pc = start.pc;
+        let next = Self::term_end(context).filter(|&e| e > start.pc && e <= end).unwrap_or(end);
+        context.current_block.pc = next;
+    }
+
+    /// The end of the term at `context`'s pc when its opcode carries a package length.
+    fn term_end(context: &mut MethodContext) -> Option<usize> {
+        const PKG_OPS: [u8; 7] = [0x10, 0x11, 0x12, 0x13, 0x14, 0xa0, 0xa2];
+        const EXT_PKG_OPS: [u8; 7] = [0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87];
+        let first = context.next().ok()?;
+        if first == 0x5b {
+            if !EXT_PKG_OPS.contains(&context.next().ok()?) {
+                return None;
+            }
+        } else if !PKG_OPS.contains(&first) {
+            return None;
+        }
+        let at = context.current_block.pc;
+        let mut end = at.checked_add(context.pkglength().ok()?)?;
+        if first == 0xa0 && context.current_block.stream.get(end) == Some(&0xa1) {
+            // `If`: its `Else` goes too.
+            context.current_block.pc = end + 1;
+            let at = context.current_block.pc;
+            end = at.checked_add(context.pkglength().ok()?)?;
+        }
+        Some(end)
+    }
+
+    fn step(&self, context: &mut MethodContext, context_stack: &mut Vec<MethodContext>) -> Result<Step, AmlError> {
+        {
             /*
              * First, see if we've gathered enough arguments to complete some in-flight operations.
              */
@@ -460,10 +568,10 @@ where
                     | Opcode::And
                     | Opcode::Or
                     | Opcode::Nor
-                    | Opcode::Xor => self.do_binary_maths(&mut context, op)?,
-                    Opcode::Divide => self.do_divide(&mut context, op)?,
+                    | Opcode::Xor => self.do_binary_maths(context, op)?,
+                    Opcode::Divide => self.do_divide(context, op)?,
                     Opcode::Not | Opcode::FindSetLeftBit | Opcode::FindSetRightBit => {
-                        self.do_unary_maths(&mut context, op)?;
+                        self.do_unary_maths(context, op)?;
                     }
                     Opcode::Increment | Opcode::Decrement => {
                         extract_args!(op => [Argument::Object(operand)]);
@@ -508,15 +616,15 @@ where
                     | Opcode::LGreaterEqual
                     | Opcode::LEqual
                     | Opcode::LGreater
-                    | Opcode::LLess => self.do_logical_op(&mut context, op)?,
-                    Opcode::ToBuffer => self.do_to_buffer(&mut context, op)?,
-                    Opcode::ToInteger => self.do_to_integer(&mut context, op)?,
-                    Opcode::ToString => self.do_to_string(&mut context, op)?,
+                    | Opcode::LLess => self.do_logical_op(context, op)?,
+                    Opcode::ToBuffer => self.do_to_buffer(context, op)?,
+                    Opcode::ToInteger => self.do_to_integer(context, op)?,
+                    Opcode::ToString => self.do_to_string(context, op)?,
                     Opcode::ToDecimalString | Opcode::ToHexString => {
-                        self.do_to_dec_hex_string(&mut context, op)?
+                        self.do_to_dec_hex_string(context, op)?
                     }
-                    Opcode::Mid => self.do_mid(&mut context, op)?,
-                    Opcode::Concat => self.do_concat(&mut context, op)?,
+                    Opcode::Mid => self.do_mid(context, op)?,
+                    Opcode::Concat => self.do_concat(context, op)?,
                     Opcode::ConcatRes => {
                         extract_args!(op => [
                             Argument::Object(source1),
@@ -632,8 +740,8 @@ where
                         info!("Ignoring Notify of {} with value {}", object, value);
                         context.retire_op(op);
                     }
-                    Opcode::FromBCD => self.do_from_bcd(&mut context, op)?,
-                    Opcode::ToBCD => self.do_to_bcd(&mut context, op)?,
+                    Opcode::FromBCD => self.do_from_bcd(context, op)?,
+                    Opcode::ToBCD => self.do_to_bcd(context, op)?,
                     Opcode::Name => {
                         extract_args!(op => [Argument::Namestring(name), Argument::Object(object)]);
                         let name = name.resolve(&context.current_scope)?;
@@ -968,7 +1076,7 @@ where
 
                             let new_context =
                                 MethodContext::new_from_method(method.clone(), args, method_scope.clone())?;
-                            let old_context = mem::replace(&mut context, new_context);
+                            let old_context = mem::replace(context, new_context);
                             context_stack.push(old_context);
                             context.retire_op(op);
                         } else if let Object::NativeMethod { ref f, .. } = **method {
@@ -983,7 +1091,7 @@ where
                         let object = object.clone().unwrap_transparent_reference();
 
                         if let Some(last) = context_stack.pop() {
-                            context = last;
+                            *context = last;
                             context.contribute_arg(Argument::Object(object.clone()));
                             context.retire_op(op);
                         } else {
@@ -991,7 +1099,7 @@ where
                              * If this is the top-most context, this is a `Return` from the actual
                              * method.
                              */
-                            return Ok(object.clone());
+                            return Ok(Step::Done(object.clone()));
                         }
                     }
                     Opcode::ObjectType => {
@@ -1000,8 +1108,8 @@ where
                         context.contribute_arg(Argument::Object(Object::Integer(object_type).wrap()));
                         context.retire_op(op);
                     }
-                    Opcode::SizeOf => self.do_size_of(&mut context, op)?,
-                    Opcode::Index => self.do_index(&mut context, op)?,
+                    Opcode::SizeOf => self.do_size_of(context, op)?,
+                    Opcode::Index => self.do_index(context, op)?,
                     Opcode::BankField => {
                         extract_args!(op => [
                             Argument::TrackedPc(start_pc),
@@ -1021,7 +1129,7 @@ where
                         };
 
                         let kind = FieldUnitKind::Bank { region, bank, bank_value };
-                        self.parse_field_list(&mut context, kind, *start_pc, *pkg_length, field_flags)?;
+                        self.parse_field_list(context, kind, *start_pc, *pkg_length, field_flags)?;
                         context.retire_op(op);
                     }
                     Opcode::While => {
@@ -1082,22 +1190,23 @@ where
                      * We've reached the end of the current block. What we should do about this
                      * depends on what type of block it was.
                      */
-                    match context.current_block.kind {
+                    // (A clone: `context` is borrowed now; Toren patch.)
+                    match context.current_block.kind.clone() {
                         BlockKind::Table => {
-                            break Ok(Object::Uninitialized.wrap());
+                            return Ok(Step::Done(Object::Uninitialized.wrap()));
                         }
                         BlockKind::Method { method_scope } => {
                             self.namespace.lock().remove_level(method_scope)?;
 
                             if let Some(prev_context) = context_stack.pop() {
-                                context = prev_context;
-                                continue;
+                                *context = prev_context;
+                                return Ok(Step::Next);
                             } else {
                                 /*
                                  * If there is no explicit `Return` op, the result is undefined. We
                                  * just return an uninitialized object.
                                  */
-                                return Ok(Object::Uninitialized.wrap());
+                                return Ok(Step::Done(Object::Uninitialized.wrap()));
                             }
                         }
                         BlockKind::Scope { old_scope } => {
@@ -1105,7 +1214,7 @@ where
                             context.current_block = context.block_stack.pop().unwrap();
                             context.current_scope = old_scope;
                             // Go round the loop again to get the next opcode for the new block
-                            continue;
+                            return Ok(Step::Next);
                         }
                         BlockKind::Package => {
                             /*
@@ -1130,7 +1239,7 @@ where
 
                             // XXX: don't remove the package's block. Refer to completion of
                             // package ops for rationale here.
-                            continue;
+                            return Ok(Step::Next);
                         }
                         BlockKind::VarPackage => {
                             assert!(!context.block_stack.is_empty());
@@ -1157,7 +1266,7 @@ where
                             }
 
                             // As above, leave the package's block.
-                            continue;
+                            return Ok(Step::Next);
                         }
                         BlockKind::IfThenBranch => {
                             context.current_block = context.block_stack.pop().unwrap();
@@ -1181,11 +1290,11 @@ where
                                 Err(other) => Err(other)?,
                             };
 
-                            continue;
+                            return Ok(Step::Next);
                         }
                         BlockKind::While { .. } => {
-                            self.continue_loop(&mut context)?;
-                            continue;
+                            self.continue_loop(context)?;
+                            return Ok(Step::Next);
                         }
                     }
                 }
@@ -1428,7 +1537,7 @@ where
 
                     let (_, region) = self.namespace.lock().search(&region_name, &context.current_scope)?.clone();
                     let kind = FieldUnitKind::Normal { region };
-                    self.parse_field_list(&mut context, kind, start_pc, pkg_length, field_flags)?;
+                    self.parse_field_list(context, kind, start_pc, pkg_length, field_flags)?;
                 }
                 Opcode::BankField => {
                     let start_pc = context.current_block.pc;
@@ -1494,7 +1603,7 @@ where
                     };
 
                     let kind = FieldUnitKind::Index { index, data };
-                    self.parse_field_list(&mut context, kind, start_pc, pkg_length, field_flags)?;
+                    self.parse_field_list(context, kind, start_pc, pkg_length, field_flags)?;
                 }
                 Opcode::Device | Opcode::ThermalZone => {
                     let start_pc = context.current_block.pc;
@@ -1805,7 +1914,7 @@ where
                     context.start(OpInFlight::new(Opcode::While, &[ResolveBehaviour::TermArg]));
                 }
                 Opcode::Continue => {
-                    self.continue_loop(&mut context)?;
+                    self.continue_loop(context)?;
                 }
                 Opcode::Break => {
                     if let BlockKind::While { .. } = &context.current_block.kind {
@@ -1831,6 +1940,7 @@ where
                 Opcode::InternalMethodCall => panic!(),
             }
         }
+        Ok(Step::Next)
     }
 
     fn parse_field_list(
@@ -2942,7 +3052,23 @@ impl Block {
     }
 }
 
-#[derive(PartialEq, Debug)]
+/// Toren patch: what one step of [`Interpreter::step`] left to do.
+enum Step {
+    Next,
+    Done(WrappedObject),
+}
+
+/// Toren patch: where the table term being run began (see [`Interpreter::skip_term`]).
+struct TermStart {
+    depth: usize,
+    pc: usize,
+    scope: AmlName,
+}
+
+/// Toren patch: the most failing terms [`Interpreter::load_table_continue`] skips in one table.
+pub const MAX_SKIPPED_TERMS: usize = 256;
+
+#[derive(Clone, PartialEq, Debug)]
 pub enum BlockKind {
     Table,
     Method {

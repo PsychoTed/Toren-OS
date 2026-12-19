@@ -154,6 +154,9 @@ pub struct Controller {
 pub struct Report {
     /// Per table: signature and the load error, if any.
     pub tables: Vec<([u8; 4], Option<String>)>,
+    /// Terms that failed and were skipped while the rest of their table loaded (as ACPICA
+    /// does): the table's signature and the error.
+    pub skipped: Vec<([u8; 4], String)>,
     pub bad_checksums: usize,
     pub devices: Vec<Device>,
     pub controllers: Vec<Controller>,
@@ -181,6 +184,7 @@ pub fn scan(handler: NoHardware, blob: &'static [u8]) -> Report {
     let interpreter: Interpreter<NoHardware> = Interpreter::new(handler, dsdt_revision, None, None);
     let mut report = Report {
         tables: Vec::new(),
+        skipped: Vec::new(),
         bad_checksums,
         devices: Vec::new(),
         controllers: Vec::new(),
@@ -190,10 +194,19 @@ pub fn scan(handler: NoHardware, blob: &'static [u8]) -> Report {
         .filter(|t| &t.signature == b"DSDT")
         .chain(aml.iter().filter(|t| &t.signature == b"SSDT"));
     for table in order {
-        let error = interpreter
-            .load_table(table.body)
-            .err()
-            .map(|e| format!("{e:?}"));
+        // A failing term is skipped and the rest of the table loads, as on Linux: firmware
+        // often names objects that only some models define.
+        let error = match interpreter.load_table_continue(table.body) {
+            Ok(skipped) => {
+                report.skipped.extend(
+                    skipped
+                        .into_iter()
+                        .map(|e| (table.signature, format!("{e:?}"))),
+                );
+                None
+            }
+            Err(e) => Some(format!("{e:?}")),
+        };
         report.tables.push((table.signature, error));
     }
     for path in device_paths(&interpreter) {
@@ -431,6 +444,49 @@ mod tests {
         assert_eq!(intel_lpss_adr("\\_SB_.PC00.I2C0"), Some(0x0015_0000));
         assert_eq!(intel_lpss_adr("\\_SB_.PCI0.I2C4"), None);
         assert_eq!(intel_lpss_adr("\\_SB_.I2CD"), None);
+    }
+
+    /// A failing term is skipped and the rest of the table loads (the vendored interpreter's
+    /// `load_table_continue`, as ACPICA does): a `Scope` of a missing name goes whole, by its
+    /// package length; a term without one ends its block; later terms are there.
+    #[test]
+    fn load_goes_on_past_failing_terms() {
+        #[rustfmt::skip]
+        let aml: &[u8] = &[
+            // Scope (\XYZ_.FOO_) {}: its parent does not exist.
+            0x10, 0x0b, b'\\', 0x2e, b'X', b'Y', b'Z', b'_', b'F', b'O', b'O', b'_',
+            // Name (\OK__, One)
+            0x08, b'\\', b'O', b'K', b'_', b'_', 0x01,
+            // Device (DEV0) { Name (AAAA, UNDF)  Name (BBBB, One) }: UNDF is not defined.
+            0x5b, 0x82, 0x14, b'D', b'E', b'V', b'0',
+            0x08, b'A', b'A', b'A', b'A', b'U', b'N', b'D', b'F',
+            0x08, b'B', b'B', b'B', b'B', 0x01,
+            // Name (\OK2_, One)
+            0x08, b'\\', b'O', b'K', b'2', b'_', 0x01,
+        ];
+        let handler = NoHardware {
+            clock: || 0,
+            policy: crate::handler::Policy::Absent,
+            nvs: &[],
+        };
+        let interpreter: Interpreter<NoHardware> = Interpreter::new(handler, 2, None, None);
+        let skipped = interpreter
+            .load_table_continue(aml)
+            .expect("the load goes on");
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert!(
+            interpreter.load_table(aml).is_err(),
+            "the strict load still stops"
+        );
+        let has = |path: &str| {
+            interpreter
+                .evaluate(AmlName::from_str(path).unwrap(), Vec::new())
+                .is_ok()
+        };
+        assert!(has("\\OK__"));
+        assert!(has("\\OK2_"));
+        assert!(has("\\DEV0"));
+        assert!(!has("\\DEV0.BBBB"));
     }
 
     #[test]
