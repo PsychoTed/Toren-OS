@@ -58,12 +58,14 @@ pub fn inject(raw: crate::arch::RawInput) {
 /// One raw byte from the keyboard or the mouse, keyboard first.
 pub fn raw_input() -> Option<crate::arch::RawInput> {
     use crate::arch::RawInput;
-    if DISABLED.load(Ordering::Relaxed) { return None; }
-    if IRQ_MODE.load(Ordering::Relaxed) {
-        QUEUE.pop().map(RawInput::Key).or_else(|| MOUSE_QUEUE.pop().map(RawInput::Mouse))
-    } else {
-        read_scancode().map(RawInput::Key)
+    // The queues hold what the interrupt handler read and, in self-tests, what `inject`
+    // put there. Those come out even without an i8042 (PS/2 disabled): machines without
+    // one failed the `display` self-test when injected keys were never read (DOS-207).
+    if let Some(raw) = QUEUE.pop().map(RawInput::Key).or_else(|| MOUSE_QUEUE.pop().map(RawInput::Mouse)) {
+        return Some(raw);
     }
+    if DISABLED.load(Ordering::Relaxed) || IRQ_MODE.load(Ordering::Relaxed) { return None; }
+    read_scancode().map(RawInput::Key)
 }
 
 /// Send `cmd` to the mouse (through the i8042) and wait for its ACK (0xFA).
