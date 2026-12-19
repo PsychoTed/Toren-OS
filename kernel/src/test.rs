@@ -576,6 +576,17 @@ pub fn run() -> ! {
                 }
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        if case == CASE_HWTEST {
+            // Information: the cost of the barrier each switch between two processes pays.
+            match arch::smp::ibpb_cost() {
+                Some((fill, ticks)) => line(format_args!(
+                    "ibpb_cost tsc={ticks} ns={} rsb_fill={fill}",
+                    ticks.saturating_mul(1_000_000) / arch::apic_tsc_per_ms().max(1)
+                )),
+                None => line(format_args!("ibpb_cost none")),
+            }
+        }
         let same = crate::usertest::ipc_roundtrip_us(0, 0);
         let cross = if arch::smp::online_count() > 1 { crate::usertest::ipc_roundtrip_us(0, 1).map(Some) } else { Some(None) };
         crate::sched::sleep_ms(20);

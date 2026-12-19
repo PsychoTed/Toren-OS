@@ -142,6 +142,25 @@ const _: () = {
     assert!(user_domain_changed(1, 2));
 };
 
+/// Hardware test: what one IBPB (with the return-buffer fill where it goes with it) costs
+/// on this CPU, in TSC ticks, averaged over 16; `None` when the policy issues none. The
+/// HP 17-ak0xx (AMD E2-9000e) took 111 us per same-CPU IPC round trip (DOS-209).
+#[cfg(feature = "selftest")]
+pub(crate) fn ibpb_cost() -> Option<(bool, u64)> {
+    crate::sync::without_interrupts(|| {
+        let local = this_cpu();
+        if !local.ibpb.load(Ordering::Relaxed) {
+            return None;
+        }
+        let fill = local.fill_rsb.load(Ordering::Relaxed);
+        let start = cpu::rdtsc();
+        for _ in 0..16 {
+            cpu::ibpb(fill);
+        }
+        Some((fill, cpu::rdtsc().wrapping_sub(start) / 16))
+    })
+}
+
 /// Called by the scheduler with interrupts off. An intervening kernel or idle
 /// thread leaves the last user domain recorded on this CPU.
 pub(crate) fn switch_user_domain(pid: u64) {
