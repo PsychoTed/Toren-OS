@@ -37,6 +37,8 @@ jobs:
         run: |
           set -eu
           cp build/toren-x86_64-hwtest.img build/hwtest-check.img
+          # Real sticks are bigger than the image (backup GPT not at the end): check that case.
+          truncate -s 1G build/hwtest-check.img
           truncate -s 16M build/hwtest-disk.img
           timeout 900 qemu-system-x86_64 -M q35 -m 1G -smp 2 -display none -no-reboot \
             -serial file:build/hwtest-check.log \

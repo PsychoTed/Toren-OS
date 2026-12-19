@@ -817,7 +817,7 @@ fn fat_writable(
     }
     let table = state.table;
     let allowed = match kind {
-        PartKind::Gpt(guid) => table.writable() && gpt::fat_type(Some(&guid), 0),
+        PartKind::Gpt(guid) => table.fat_writable() && gpt::fat_type(Some(&guid), 0),
         PartKind::Mbr(byte) => table.kind == Kind::Mbr && gpt::fat_type(None, byte),
         PartKind::Whole => false,
     };
