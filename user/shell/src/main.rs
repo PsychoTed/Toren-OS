@@ -299,6 +299,12 @@ mod target {
             run: Shell::keymap,
         },
         Command {
+            names: &["keytest"],
+            usage: Usage::None,
+            help: Msg::HelpKeytest,
+            run: Shell::keytest,
+        },
+        Command {
             names: &["locale"],
             usage: Usage::Lit("[--json]"),
             help: Msg::HelpLocale,

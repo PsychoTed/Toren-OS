@@ -1212,6 +1212,11 @@ mod target {
                         {
                             let now = clock_get().map_err(|_| "clock")?;
                             let batch = keyboards[index].report(&state, now);
+                            if let Some(usage) = keyboards[index].take_unmapped() {
+                                report(format_args!(
+                                    "xhci-driver: key usage {usage:#04x} has no console code\n"
+                                ));
+                            }
                             if !batch.is_empty() {
                                 if !backlog.add(batch.as_slice()) {
                                     report(format_args!(

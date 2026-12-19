@@ -189,6 +189,10 @@ pub struct Keyboard {
     keys: [u8; 6],
     /// The key repeating and when it repeats next.
     repeat: Option<(u16, u64)>,
+    /// Usages pressed that have no set-1 code, one bit each, so each is
+    /// reported once (DOS-206: a key that never reaches the console).
+    unmapped_seen: [u32; 8],
+    unmapped_new: Option<u8>,
 }
 
 impl Keyboard {
@@ -228,6 +232,12 @@ impl Keyboard {
                 batch.push(key);
                 // As on PS/2: the last key pressed is the one that repeats.
                 self.repeat = Some((key, now.saturating_add(REPEAT_DELAY_NS)));
+            } else {
+                let (word, bit) = (usize::from(usage / 32), 1 << (usage % 32));
+                if self.unmapped_seen[word] & bit == 0 {
+                    self.unmapped_seen[word] |= bit;
+                    self.unmapped_new = Some(usage);
+                }
             }
         }
         self.modifiers = report.modifiers;
@@ -246,6 +256,11 @@ impl Keyboard {
         );
         self.repeat = None;
         batch
+    }
+
+    /// A usage pressed for the first time that has no set-1 code, to log.
+    pub fn take_unmapped(&mut self) -> Option<u8> {
+        self.unmapped_new.take()
     }
 
     pub fn holding(&self) -> bool {
@@ -350,6 +365,30 @@ mod tests {
         assert_eq!(batch.as_slice(), &[0x1e]);
         let batch = keyboard.report(&report(0, &[]), 0);
         assert_eq!(batch.as_slice(), &[0x1e | RELEASE]);
+    }
+
+    #[test]
+    fn unmapped_usage_is_reported_once() {
+        let mut keyboard = Keyboard::default();
+        keyboard.report(&report(0, &[0x04]), 0);
+        assert_eq!(keyboard.take_unmapped(), None);
+        keyboard.report(&report(0, &[0x04, 0x66]), 0); // Power
+        assert_eq!(keyboard.take_unmapped(), Some(0x66));
+        assert_eq!(keyboard.take_unmapped(), None);
+        keyboard.report(&report(0, &[]), 0);
+        keyboard.report(&report(0, &[0x66]), 0);
+        assert_eq!(keyboard.take_unmapped(), None);
+    }
+
+    #[test]
+    fn navigation_keys_and_keypad_are_distinct() {
+        // DOS-206: Page Up/Down keep their own extended codes; keypad 9/3
+        // send the plain codes the kernel decodes by Num Lock.
+        assert_eq!(scancode(0x4b), Some(EXTENDED | 0x49)); // Page Up
+        assert_eq!(scancode(0x4e), Some(EXTENDED | 0x51)); // Page Down
+        assert_eq!(scancode(0x61), Some(0x49)); // keypad 9
+        assert_eq!(scancode(0x5b), Some(0x51)); // keypad 3
+        assert_eq!(scancode(0x53), Some(0x45)); // Num Lock
     }
 
     #[test]

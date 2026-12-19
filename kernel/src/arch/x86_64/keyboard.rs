@@ -10,6 +10,11 @@ static SHIFT: AtomicBool = AtomicBool::new(false);
 static CTRL: AtomicBool = AtomicBool::new(false);
 static ALTGR: AtomicBool = AtomicBool::new(false);
 static CAPS: AtomicBool = AtomicBool::new(false);
+/// Num Lock: on, as firmware leaves it on most PCs and as the GUI keymap
+/// starts (`gui/keymap`): the keypad types digits. Off, keypad 8/2/4/6 are
+/// the arrows and 9/3 Page Up/Down, as on Windows and Linux (DOS-206).
+/// The keyboard's LED does not follow yet.
+static NUM_LOCK: AtomicBool = AtomicBool::new(true);
 static EXTENDED: AtomicBool = AtomicBool::new(false);
 /// Bytes left of a PS/2 `0xE1` sequence (Pause: `E1 1D 45 E1 9D C5`).
 static PAUSE_BYTES: AtomicU8 = AtomicU8::new(0);
@@ -17,6 +22,11 @@ static MAP: AtomicU8 = AtomicU8::new(1); // 0 = se, 1 = us (standard tills bootr
 
 pub fn set_keymap(map: Keymap) {
     MAP.store(if map == Keymap::Se { 0 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Whether Num Lock is on (`keytest`).
+pub fn num_lock() -> bool {
+    NUM_LOCK.load(Ordering::Relaxed)
 }
 
 pub fn keymap() -> Keymap {
@@ -213,6 +223,7 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
             0x4B => Some(Key::Left),
             0x4D => Some(Key::Right),
             0x1C => Some(Key::Enter), // Enter på numeriska tangentbordet
+            0x35 => Some(Key::Char('/')), // keypad /
             0x49 => Some(Key::PageUp),
             0x51 => Some(Key::PageDown),
             // Ctrl+Pause (Break) in set 1, and Pause from a USB keyboard.
@@ -230,6 +241,14 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
         0x0F => return Some(Key::Tab),
         0x46 => return Some(Key::Freeze), // Scroll Lock
         0x39 => return Some(Key::Char(' ')),
+        0x45 => {
+            NUM_LOCK.fetch_xor(true, Ordering::Relaxed);
+            return None;
+        }
+        0x37 => return Some(Key::Char('*')), // keypad *
+        0x4A => return Some(Key::Char('-')), // keypad -
+        0x4E => return Some(Key::Char('+')), // keypad +
+        0x47..=0x53 => return keypad(code),
         _ => {}
     }
 
@@ -254,6 +273,37 @@ pub fn decode_event(extended: bool, code: u8) -> Option<Key> {
         c
     };
     Some(Key::Char(c))
+}
+
+/// Keypad 7 8 9 4 5 6 1 2 3 0 . (set-1 0x47..=0x53 without `0xE0`): digits
+/// with Num Lock on, else the navigation key printed on them (as
+/// `gui/keymap`). Home, End, Insert and Delete have no console key yet, the
+/// same as their own keys.
+fn keypad(code: u8) -> Option<Key> {
+    const DIGITS: &[u8; 13] = b"789-456+1230.";
+    let index = usize::from(code - 0x47);
+    if NUM_LOCK.load(Ordering::Relaxed) {
+        let c = match DIGITS[index] {
+            b'.' if MAP.load(Ordering::Relaxed) == 0 => ',',
+            d => char::from(d),
+        };
+        return Some(Key::Char(c));
+    }
+    match code {
+        0x48 => Some(Key::Up),
+        0x49 => Some(Key::PageUp),
+        0x4B => Some(Key::Left),
+        0x4D => Some(Key::Right),
+        0x50 => Some(Key::Down),
+        0x51 => Some(Key::PageDown),
+        _ => None,
+    }
+}
+
+/// Self-tests: put Num Lock in a known state.
+#[cfg(feature = "selftest")]
+pub fn set_num_lock(on: bool) {
+    NUM_LOCK.store(on, Ordering::Relaxed);
 }
 
 fn upper(c: char) -> char {
