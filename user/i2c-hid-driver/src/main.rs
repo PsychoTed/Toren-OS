@@ -9,9 +9,11 @@
 //!
 //! Arguments: the controller's input clock in Hz, its PCI device and function.
 //!
-//! The controller is polled (`dw.rs`) and so is the device (`touchpad.rs`), because the
-//! touchpad's interrupt line (an IO-APIC pin, often through a GPIO) has no capability yet.
-//! The touchpad stays in its default mouse mode: relative motion and buttons through its
+//! The controller is polled (`dw.rs`). The device is read when its interrupt line fires,
+//! where firmware describes that line as an I/O APIC pin (an ACPI `Interrupt` descriptor,
+//! bound with `irq_line`); otherwise, or when the line turns out not to work
+//! (`touchpad::LineWatch`), the input register is sampled. `GpioInt` lines need a GPIO
+//! driver and are sampled for now. The touchpad stays in its default mouse mode: relative motion and buttons through its
 //! mouse collection, parsed with the USB driver's HID report parser. Precision touchpad
 //! (multi-touch) mode comes later.
 #![cfg_attr(target_os = "none", no_std)]
@@ -49,7 +51,9 @@ mod target {
     use crate::touchpad::{self, Device};
     use core::fmt::{self, Write};
     use libtoren::startup::Startup;
-    use libtoren::{Deadline, Endpoint, Handle, Message, Notification, clock_get, debug_write};
+    use libtoren::{
+        Deadline, Endpoint, Handle, Message, Notification, OwnedHandle, clock_get, debug_write,
+    };
 
     libtoren::entry!(run);
 
@@ -67,6 +71,8 @@ mod target {
     /// Reports shown on the console after start, for hardware bring-up (repeats are dropped
     /// first, see `touchpad::Repeats`).
     const SHOWN_REPORTS: u32 = 8;
+    /// The bit `irq_line` raises in the line's notification.
+    const LINE_BIT: u64 = 1;
 
     struct Line<const N: usize> {
         bytes: [u8; N],
@@ -311,17 +317,176 @@ mod target {
         let Some(mouse) = mouse else {
             return Err("no mouse collection in the report descriptor");
         };
-        sample(&mut c, &device, mouse, input, input_buffer)
+        let mut pointer = Pointer {
+            mouse,
+            input,
+            buttons: 0,
+            shown: 0,
+        };
+        match line(pci, target) {
+            Ok(line) => {
+                say(format_args!(
+                    "i2c-hid: 00:{:02x}.{} interrupt line gsi {} ({}, active {})\n",
+                    name.0,
+                    name.1,
+                    target.gsi,
+                    if target.flags & acpi::IRQ_LEVEL != 0 {
+                        "level"
+                    } else {
+                        "edge"
+                    },
+                    if target.flags & acpi::IRQ_ACTIVE_LOW != 0 {
+                        "low"
+                    } else {
+                        "high"
+                    },
+                ));
+                let reason = interrupts(&mut c, &device, &mut pointer, pci, &line, input_buffer)?;
+                let _ = libtoren::irq_line_unbind(pci);
+                say(format_args!(
+                    "i2c-hid: 00:{:02x}.{} gsi {}: {reason}, sampling instead\n",
+                    name.0, name.1, target.gsi
+                ));
+            }
+            Err(Some(error)) => say(format_args!(
+                "i2c-hid: 00:{:02x}.{} gsi {} refused ({error:?}), sampling\n",
+                name.0, name.1, target.gsi
+            )),
+            Err(None) => say(format_args!(
+                "i2c-hid: 00:{:02x}.{} no I/O APIC line in firmware ({}), sampling\n",
+                name.0,
+                name.1,
+                if target.flags & acpi::GPIO_IRQ != 0 {
+                    "GpioInt"
+                } else {
+                    "none"
+                }
+            )),
+        }
+        sample(&mut c, &device, &mut pointer, input_buffer)
+    }
+
+    struct Pointer {
+        mouse: crate::report::MouseLayout,
+        input: Handle,
+        buttons: u8,
+        shown: u32,
+    }
+
+    impl Pointer {
+        fn apply(&mut self, report: &[u8]) {
+            if self.shown < SHOWN_REPORTS {
+                self.shown += 1;
+                let n = report.len().min(12);
+                say(format_args!("i2c-hid: report {:02x?}\n", &report[..n]));
+            }
+            if let Some((m, wheel)) = self.mouse.extract(report) {
+                let changed = (m.buttons ^ self.buttons) & 7;
+                self.buttons = m.buttons & 7;
+                if m.x != 0 || m.y != 0 || wheel != 0 || changed != 0 {
+                    let _ = libtoren::pointer_push(
+                        self.input,
+                        i32::from(m.x),
+                        i32::from(m.y),
+                        i32::from(wheel),
+                        changed,
+                        self.buttons,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bind the interrupt line that firmware gives the device, if it is an I/O APIC pin.
+    /// `Err(None)`: firmware gives no such line.
+    fn line(pci: Handle, target: &acpi::I2cHid) -> Result<OwnedHandle, Option<libtoren::Error>> {
+        // Like Linux, an `Interrupt` descriptor wins over a `GpioInt` one when firmware
+        // lists both (some list a GPIO for wake-up as well).
+        if target.flags & acpi::HAS_IRQ == 0 {
+            return Err(None);
+        }
+        let notification = Notification::create()?;
+        let mut mode = 0;
+        if target.flags & acpi::IRQ_LEVEL != 0 {
+            mode |= libtoren::IRQ_LINE_LEVEL;
+        }
+        if target.flags & acpi::IRQ_ACTIVE_LOW != 0 {
+            mode |= libtoren::IRQ_LINE_ACTIVE_LOW;
+        }
+        libtoren::irq_line_bind(
+            pci,
+            Notification(notification.handle()),
+            LINE_BIT,
+            target.gsi,
+            mode,
+        )?;
+        Ok(notification)
+    }
+
+    /// Read on each interrupt (and once per watchdog period) until the line proves not to
+    /// work; returns why. A level line stays masked from its interrupt until the ack.
+    fn interrupts(
+        c: &mut Controller<Mmio>,
+        device: &Device,
+        pointer: &mut Pointer,
+        pci: Handle,
+        line: &OwnedHandle,
+        buffer: &mut [u8],
+    ) -> Result<&'static str, &'static str> {
+        let mut watch = touchpad::LineWatch::new();
+        let mut errors = 0u32;
+        loop {
+            let until = clock_get()
+                .unwrap_or(0)
+                .saturating_add(touchpad::WATCHDOG_NS);
+            let fired = match Notification(line.handle()).wait(Deadline::At(until.max(1))) {
+                Ok(bits) => bits & LINE_BIT != 0,
+                Err(libtoren::Error::TimedOut) => false,
+                Err(_) => return Ok("wait failed"),
+            };
+            let report = match device.sample(c, buffer) {
+                Ok(Input::Report(report)) => {
+                    errors = 0;
+                    Some(report)
+                }
+                Ok(Input::Empty | Input::Bad(_)) => {
+                    errors = 0;
+                    None
+                }
+                Err(_) => {
+                    errors += 1;
+                    if errors >= MAX_ERRORS {
+                        return Err("the device stopped answering");
+                    }
+                    None
+                }
+            };
+            let step = if fired {
+                watch.interrupt(report)
+            } else {
+                watch.watchdog(report)
+            };
+            if step.apply
+                && let Some(report) = report
+            {
+                pointer.apply(report);
+            }
+            if let Some(reason) = step.give_up {
+                return Ok(reason);
+            }
+            if fired && libtoren::irq_line_ack(pci).is_err() {
+                return Ok("interrupt storm");
+            }
+        }
     }
 
     fn sample(
         c: &mut Controller<Mmio>,
         device: &Device,
-        mouse: crate::report::MouseLayout,
-        input: Handle,
+        pointer: &mut Pointer,
         buffer: &mut [u8],
     ) -> Result<(), &'static str> {
-        let (mut empty, mut errors, mut shown, mut buttons) = (0u32, 0u32, 0u32, 0u8);
+        let (mut empty, mut errors) = (0u32, 0u32);
         let mut repeats = touchpad::Repeats::new();
         loop {
             match device.sample(c, buffer) {
@@ -332,25 +497,7 @@ mod target {
                 Ok(Input::Report(report)) => {
                     empty = 0;
                     errors = 0;
-                    if shown < SHOWN_REPORTS {
-                        shown += 1;
-                        let n = report.len().min(12);
-                        say(format_args!("i2c-hid: report {:02x?}\n", &report[..n]));
-                    }
-                    if let Some((m, wheel)) = mouse.extract(report) {
-                        let changed = (m.buttons ^ buttons) & 7;
-                        buttons = m.buttons & 7;
-                        if m.x != 0 || m.y != 0 || wheel != 0 || changed != 0 {
-                            let _ = libtoren::pointer_push(
-                                input,
-                                i32::from(m.x),
-                                i32::from(m.y),
-                                i32::from(wheel),
-                                changed,
-                                buttons,
-                            );
-                        }
-                    }
+                    pointer.apply(report);
                 }
                 Ok(Input::Empty | Input::Bad(_)) => empty = empty.saturating_add(1),
                 Err(_) => {

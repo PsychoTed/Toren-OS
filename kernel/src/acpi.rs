@@ -17,6 +17,9 @@ use core::sync::atomic::AtomicU64;
 
 const MAX_TABLES: usize = 32;
 const MAX_OVERRIDES: usize = 16;
+/// I/O APICs remembered from the MADT. Intel PCHs have one (120 pins since Skylake); AMD
+/// machines often have two (the FCH's and a second for GSI 24 and up).
+pub const MAX_IOAPICS: usize = 4;
 /// AML tables remembered for the user-space interpreter (`acpi-server`): the DSDT plus
 /// SSDTs. Laptops ship up to ~30 SSDTs; more are dropped (and counted).
 pub const MAX_AML: usize = 48;
@@ -47,6 +50,10 @@ pub struct Info {
     pub table_count: usize,
     pub ioapic_addr: u64,
     pub ioapic_gsi_base: u32,
+    /// Every I/O APIC (physical address, first GSI), the first one also in the two
+    /// fields above; more than [`MAX_IOAPICS`] are ignored.
+    pub ioapics: [(u64, u32); MAX_IOAPICS],
+    pub ioapic_count: usize,
     pub overrides: [Override; MAX_OVERRIDES],
     pub override_count: usize,
     pub cpus: u32,
@@ -115,6 +122,8 @@ impl Info {
         table_count: 0,
         ioapic_addr: 0,
         ioapic_gsi_base: 0,
+        ioapics: [(0, 0); MAX_IOAPICS],
+        ioapic_count: 0,
         overrides: [Override { irq: 0, gsi: 0, flags: 0 }; MAX_OVERRIDES],
         override_count: 0,
         cpus: 0,
@@ -135,6 +144,11 @@ impl Info {
             .find(|o| o.irq == irq)
             .map(|o| (o.gsi, o.flags))
             .unwrap_or((irq as u32, 0))
+    }
+
+    /// Whether a MADT override sends an ISA IRQ to `gsi` (the kernel routes those).
+    pub fn gsi_is_isa(&self, gsi: u32) -> bool {
+        gsi < 16 || self.overrides[..self.override_count].iter().any(|o| o.gsi == gsi)
     }
 
     pub fn has_table(&self, sig: &[u8; 4]) -> bool {
@@ -394,9 +408,15 @@ fn parse_madt(t: *const u8, len: usize, info: &mut Info) {
                     info.cpus += 1;
                 }
             }
-            1 if elen >= 12 && info.ioapic_addr == 0 => {
-                info.ioapic_addr = read::<u32>(t, off + 4) as u64;
-                info.ioapic_gsi_base = read::<u32>(t, off + 8);
+            1 if elen >= 12 => {
+                let ioapic = (read::<u32>(t, off + 4) as u64, read::<u32>(t, off + 8));
+                if info.ioapic_addr == 0 {
+                    (info.ioapic_addr, info.ioapic_gsi_base) = ioapic;
+                }
+                if info.ioapic_count < MAX_IOAPICS {
+                    info.ioapics[info.ioapic_count] = ioapic;
+                    info.ioapic_count += 1;
+                }
             }
             2 if elen >= 10 && info.override_count < MAX_OVERRIDES => {
                 info.overrides[info.override_count] =
