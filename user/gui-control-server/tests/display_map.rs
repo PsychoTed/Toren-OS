@@ -12,7 +12,6 @@ mod display;
 mod rect;
 
 #[path = "../src/scale.rs"]
-#[allow(dead_code)]
 mod scale;
 
 mod pixels {
