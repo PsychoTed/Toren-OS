@@ -147,7 +147,12 @@ impl Namespace {
              * If the level has already been added, we don't need to add it again. The parser can try to add it
              * multiple times if the ASL contains multiple blocks that add to the same scope/device.
              */
-            level.children.entry(last_seg).or_insert_with(|| NamespaceLevel::new(kind));
+            let level = level.children.entry(last_seg).or_insert_with(|| NamespaceLevel::new(kind));
+            // Toren patch: a `Scope` that came first (names an object another table defines
+            // later, like ACPICA's `External` nodes) does not keep a `Device` from being one.
+            if level.kind == NamespaceLevelKind::Scope && kind != NamespaceLevelKind::MethodLocals {
+                level.kind = kind;
+            }
         }
 
         Ok(())

@@ -370,6 +370,12 @@ mod target {
 
     impl Write for Out {
         fn write_str(&mut self, mut s: &str) -> core::fmt::Result {
+            // A piece that fits in an empty buffer is never split: the console reads each
+            // write on its own, so a colour code cut in two showed its last letter
+            // ("Basic: no IOMMUm", DOS-208).
+            if s.len() > self.buf.len() - self.len && s.len() <= self.buf.len() {
+                self.flush();
+            }
             while !s.is_empty() {
                 if self.len == self.buf.len() {
                     self.flush();

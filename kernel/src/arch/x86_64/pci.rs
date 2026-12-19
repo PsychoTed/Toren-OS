@@ -1820,6 +1820,7 @@ impl Device {
         use crate::cap::CapError;
         use super::pci_irq::{Control, activate, reserve, unbind};
         let mut unverified = false;
+        let mut no_msi = None;
         let reserved = with_pci_alias(self.config, AliasAccess::Immediate, || {
             let mut functions = FUNCTIONS.lock();
             let function = functions[self.index];
@@ -1831,8 +1832,11 @@ impl Device {
             }
             let mut read = |reg| read_ecam(self.config, reg as u64);
             let header = (read(0x0c) >> 16) as u8;
-            let cap = conventional_capability(&mut read, header, 0x11)
-                .map_err(|_| CapError::Denied)?.ok_or(CapError::Denied)?;
+            let Some(cap) = conventional_capability(&mut read, header, 0x11).map_err(|_| CapError::Denied)? else {
+                // Said after the lock: why a driver polls (the HP 17-ak0xx AHCI).
+                no_msi = Some((function.segment, function.bus, function.device, function.function));
+                return Err(CapError::Denied);
+            };
             let (table, entries) = self.msix_table(&functions, &function).ok_or(CapError::Denied)?;
             let address = msi_address(super::apic::lapic_id()).ok_or(CapError::Denied)?;
             let control = probe_config_halfword(cap + 2, None);
@@ -1857,6 +1861,9 @@ impl Device {
             Err(error) => {
                 if unverified {
                     retire(|function| function.config == self.config && function.owner == pid);
+                }
+                if let Some((segment, bus, device, function)) = no_msi {
+                    crate::println!("PCI: {segment:04x}:{bus:02x}:{device:02x}.{function} has no MSI or MSI-X capability (legacy interrupts only)");
                 }
                 return Err(error);
             }

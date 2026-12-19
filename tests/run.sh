@@ -64,6 +64,7 @@ CASES="
 selftest-bios            bios max     4 selftest        selftest
 selftest-bios-smp1       bios max     1 selftest        selftest
 selftest-uefi            uefi max     4 selftest        selftest
+selftest-no-i8042        uefi max     4 selftest        selftest
 selftest-bios-qemu64     bios qemu64  1 selftest        selftest
 high-memory              uefi max     2 high_memory     selftest
 pci-ecam                 uefi max     1 boot            release
@@ -229,7 +230,7 @@ run_case_once() {
     local name=$1 fw=$2 cpu=$3 smp=$4 value=$5 kernel=$6 iso="$OUT/iso-$6-${5//:/-}.iso" elf=$KERNEL
     [ "$kernel" = selftest ] && elf=$KERNEL_SELFTEST
     local fwflag=() accelerator=() devices=() machine=q35 memory=512M
-    if [[ "$name" = boot-diag-no-i8042 || "$name" = usb-keyboard-shell ]]; then
+    if [[ "$name" = boot-diag-no-i8042 || "$name" = selftest-no-i8042 || "$name" = usb-keyboard-shell ]]; then
         machine=q35,i8042=off
     elif [[ "$name" = high-memory ]]; then
         machine=q35,max-ram-below-4g=2G

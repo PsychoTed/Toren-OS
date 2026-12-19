@@ -8,8 +8,8 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
 
 ## Status (`main`, 2026-12-17)
 
-- **`make test`** runs 78 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
-  1–20 cores, the self-test kernel with 71 self-tests and the release kernel, crash and fault-injection
+- **`make test`** runs 88 QEMU cases (`CASES` in `tests/run.sh`), without graphics: BIOS and UEFI,
+  1–20 cores, the self-test kernel with 75 self-tests and the release kernel, crash and fault-injection
   cases, user-mode drivers (xHCI, virtio-blk, AHCI), TFS on disk, the installer (its encrypted disk is then read back from the host with `tfs-recovery`), power off and restart.
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
   `user/check-gui-control.py` (user workflow).
