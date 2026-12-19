@@ -9,7 +9,7 @@
 
 use crate::{
     keys::{Action, Keys},
-    pixels::{Pixels, TERMINAL_BYTES},
+    pixels::{MAX_LENGTH, Pixels},
     screen::{Color, MAX_COLS, MAX_ROWS, Screen},
 };
 use libtoren::{
@@ -32,7 +32,6 @@ const OUTPUT: u64 = 1;
 const PENDING_KEYS: usize = 256;
 
 static mut SCREEN: Screen = Screen::new();
-static mut FRAME: [u8; TERMINAL_BYTES] = [0; TERMINAL_BYTES];
 
 /// The shell's side, as the window sees it.
 struct Shell {
@@ -109,16 +108,13 @@ pub fn run(start: Startup<'_>, gui: Handle, host: Handle) -> Result<(), &'static
     if start.args() == "se" {
         keys.set_swedish();
     }
-    let frame = &raw mut FRAME;
     let screen = &raw mut SCREEN;
-    // SAFETY: only this single-threaded entry uses the staging frame.
-    let frame = unsafe { &mut *frame };
     // SAFETY: only this entry owns the screen; its scrollback stays off the
     // small user stack.
     let screen = unsafe { &mut *screen };
     let mut gui = OwnedHandle::from_received(gui);
     let result = loop {
-        match session(Endpoint(gui.handle()), &mut shell, &mut keys, screen, frame) {
+        match session(Endpoint(gui.handle()), &mut shell, &mut keys, screen) {
             Ok(()) => break Ok(()),
             Err(Error::PeerDead) => {
                 let Some(endpoint) = recovery else {
@@ -163,7 +159,6 @@ fn session(
     shell: &mut Shell,
     keys: &mut Keys,
     screen: &mut Screen,
-    frame: &mut [u8; TERMINAL_BYTES],
 ) -> Result<(), Error> {
     if request(ep, ClientEvent::Connect)? != CompositorEvent::Connected {
         return Err(Error::InvalidArgument);
@@ -185,7 +180,7 @@ fn session(
     // Size the text before the shell's first output is laid out.
     let (cols, rows) = surface.grid();
     screen.resize(cols, rows);
-    run_window(ep, shell, keys, surface, screen, frame)
+    run_window(ep, shell, keys, surface, screen)
 }
 
 struct Surface {
@@ -221,14 +216,15 @@ impl Surface {
         alternate: bool,
         scale: u16,
     ) -> Result<Self, Error> {
+        // Any size up to one pixel arena: the buffer follows the window,
+        // so maximize and full screen fill the screen (ADR-0033 section
+        // 8). Pixels right of the last column and below the last row, of
+        // a size that is not whole cells or wider than the grid, show the
+        // background.
         let cell = Cell::at(scale);
         if width < cell.0
-            || width / cell.0 > MAX_COLS as u32
-            || !width.is_multiple_of(cell.0)
             || height < 2 * cell.1
-            || height / cell.1 > MAX_ROWS as u32
-            || !height.is_multiple_of(cell.1)
-            || width as usize * height as usize * 4 > TERMINAL_BYTES
+            || width as usize * height as usize * 4 > MAX_LENGTH
         {
             return Err(Error::InvalidArgument);
         }
@@ -254,11 +250,11 @@ impl Surface {
         })
     }
 
-    /// Columns and rows of text in this buffer.
+    /// Columns and rows of text in this buffer, at most the screen's.
     fn grid(&self) -> (usize, usize) {
         (
-            (self.damage.width / self.cell.0) as usize,
-            (self.damage.height / self.cell.1) as usize,
+            ((self.damage.width / self.cell.0) as usize).min(MAX_COLS),
+            ((self.damage.height / self.cell.1) as usize).min(MAX_ROWS),
         )
     }
 
@@ -280,18 +276,14 @@ impl Surface {
         }
     }
 
-    fn draw(&mut self, screen: &mut Screen, frame: &mut [u8]) -> Result<(), Error> {
+    fn draw(&mut self, screen: &mut Screen) -> Result<(), Error> {
         let Damage { width, height, .. } = self.damage;
         let (cols, rows) = self.grid();
         if screen.cols != cols || screen.rows != rows {
             screen.resize(cols, rows);
         }
-        let frame = &mut frame[..(width * height * 4) as usize];
-        render(screen, frame, self.cell);
-        self.pixels
-            .as_mut()
-            .ok_or(Error::InvalidArgument)?
-            .upload(frame)
+        let pixels = self.pixels.as_mut().ok_or(Error::InvalidArgument)?;
+        render(screen, pixels, (width, height), self.cell)
     }
 }
 
@@ -319,7 +311,6 @@ fn run_window(
     keys: &mut Keys,
     mut active: Surface,
     screen: &mut Screen,
-    frame: &mut [u8],
 ) -> Result<(), Error> {
     let mut window = WindowEndpoint::new(ep, 0);
     window.set_title("Terminal").map_err(window_error)?;
@@ -406,7 +397,7 @@ fn run_window(
         shell.flush()?;
         if dirty && !awaiting_frame && (!resizing || candidate.is_some()) {
             let target = candidate.as_mut().unwrap_or(&mut active);
-            target.draw(screen, frame)?;
+            target.draw(screen)?;
             let submit = ClientEvent::Submit {
                 frame: serial,
                 buffer: target.buffer,
@@ -505,7 +496,15 @@ fn rgb(palette: &toren_settings::Palette, color: Color) -> [u8; 3] {
     }
 }
 
-fn render(screen: &Screen, frame: &mut [u8], Cell(cell_w, cell_h): Cell) {
+/// Draw the screen straight into the shared buffer, each pixel once: the
+/// window may be as large as the output, so there is no private copy.
+fn render(
+    screen: &Screen,
+    pixels: &mut Pixels,
+    (width, height): (u32, u32),
+    Cell(cell_w, cell_h): Cell,
+) -> Result<(), Error> {
+    let (width, height) = (width as usize, height as usize);
     let (cell_w, cell_h) = (cell_w as usize, cell_h as usize);
     // The largest bitmap that fits the cell, centred in it.
     let (raster, glyph_h) = match cell_h {
@@ -515,52 +514,61 @@ fn render(screen: &Screen, frame: &mut [u8], Cell(cell_w, cell_h): Cell) {
         _ => (RasterHeight::Size16, 16),
     };
     let top = (cell_h - glyph_h.min(cell_h)) / 2;
-    let width = screen.cols * cell_w;
     let theme = crate::theme::palette();
-    let [red, green, blue] = theme.background;
-    for pixel in frame.as_chunks_mut::<4>().0 {
-        *pixel = [blue, green, red, 0];
-    }
+    let bgra = |[red, green, blue]: [u8; 3]| [blue, green, red, 0];
+    let background = bgra(theme.background);
+    let cursor = screen.cursor();
+    // The cursor: a line one logical pixel thick at the bottom of its cell.
+    let thickness = (cell_h / 16).max(1);
+    let (text_w, text_h) = (screen.cols * cell_w, screen.rows * cell_h);
     for row in 0..screen.rows {
         for column in 0..screen.cols {
             let cell = screen.cell(row, column);
-            if cell.ch == ' ' {
-                continue;
-            }
+            let glyph = (cell.ch != ' ').then(|| {
+                get_raster(cell.ch, FontWeight::Regular, raster)
+                    .or_else(|| get_raster('?', FontWeight::Regular, raster))
+                    .expect("basic Latin includes the fallback glyph")
+            });
             let ink_rgb = rgb(theme, cell.color);
-            let glyph = get_raster(cell.ch, FontWeight::Regular, raster)
-                .or_else(|| get_raster('?', FontWeight::Regular, raster))
-                .expect("basic Latin includes the fallback glyph");
-            let left = cell_w.saturating_sub(glyph.width()) / 2;
+            let left = glyph
+                .as_ref()
+                .map_or(0, |glyph| cell_w.saturating_sub(glyph.width()) / 2);
+            let under_cursor = cursor == Some((column, row));
             for y in 0..cell_h {
-                for x in 0..cell_w {
-                    let ink = u16::from(
-                        x.checked_sub(left)
-                            .zip(y.checked_sub(top))
-                            .and_then(|(x, y)| glyph.pixel(x, y))
-                            .unwrap_or(0),
-                    );
-                    let offset = ((row * cell_h + y) * width + column * cell_w + x) * 4;
-                    for (dst, &bright) in frame[offset..offset + 3]
-                        .iter_mut()
-                        .zip(ink_rgb.iter().rev())
-                    {
-                        *dst =
-                            ((u16::from(*dst) * (255 - ink) + u16::from(bright) * ink) / 255) as u8;
+                let line = (row * cell_h + y) * width + column * cell_w;
+                if under_cursor && y >= cell_h - thickness {
+                    for x in 0..cell_w {
+                        pixels.put(line + x, bgra(theme.text_bright))?;
                     }
+                    continue;
+                }
+                for x in 0..cell_w {
+                    let ink = glyph.as_ref().map_or(0, |glyph| {
+                        u16::from(
+                            x.checked_sub(left)
+                                .zip(y.checked_sub(top))
+                                .and_then(|(x, y)| glyph.pixel(x, y))
+                                .unwrap_or(0),
+                        )
+                    });
+                    let mut pixel = background;
+                    if ink != 0 {
+                        for (dst, &bright) in pixel[..3].iter_mut().zip(ink_rgb.iter().rev()) {
+                            *dst = ((u16::from(*dst) * (255 - ink) + u16::from(bright) * ink) / 255)
+                                as u8;
+                        }
+                    }
+                    pixels.put(line + x, pixel)?;
                 }
             }
         }
     }
-    if let Some((column, row)) = screen.cursor() {
-        // A cursor line one logical pixel thick.
-        let thickness = (cell_h / 16).max(1);
-        let [r, g, b] = theme.text_bright;
-        for line in 0..thickness {
-            let start = (((row + 1) * cell_h - 1 - line) * width + column * cell_w) * 4;
-            for pixel in frame[start..start + cell_w * 4].as_chunks_mut::<4>().0 {
-                *pixel = [b, g, r, 0];
-            }
+    // The margin right of the grid and below it.
+    for y in 0..height {
+        let from = if y < text_h { text_w } else { 0 };
+        for x in from..width {
+            pixels.put(y * width + x, background)?;
         }
     }
+    Ok(())
 }

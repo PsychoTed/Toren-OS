@@ -95,8 +95,8 @@ mod target {
     use super::input::{Keyboard, Update, drain_batch};
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
-    use super::pixels::{BYTES, DAMAGE, Pixels, ROW, TERMINAL_HEIGHT, TERMINAL_WIDTH};
-    use super::placement::{Action, HEIGHT, Placement, Point, TITLE, WIDTH};
+    use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
+    use super::placement::{Action, Frame, HEIGHT, Placement, Point, Side, TITLE, WIDTH};
     use super::pointer::{At, Deliveries};
     use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
@@ -221,29 +221,22 @@ mod target {
                     .ok_or(Error::InvalidArgument)?;
             if launcher.is_some() {
                 // A launched app without a size wish (the terminal) opens at
-                // the ADR-0033 default size, in whole terminal cells, and
-                // keeps the range its fixed client buffer allows.
-                let Point(width, height) = layout.fit(SizeSpec::DEFAULT).extent;
+                // the ADR-0033 default size, in whole terminal cells of 8 x
+                // 16 logical pixels, and may grow to the whole work area;
+                // maximize and full screen fill the screen. The terminal
+                // sizes its buffer to the window.
+                let limits = layout.fit(SizeSpec::DEFAULT);
                 let cells = |length: u32, min: u32, max: u32, cell: u32| {
                     min + (length.clamp(min, max) - min) / cell * cell
                 };
-                // Its buffer limit is physical; its cells scale with the
-                // desktop, so they stay 8 x 16 logical pixels.
-                let (most_width, most_height) = (
-                    super::scale::logical(TERMINAL_WIDTH),
-                    super::scale::logical(TERMINAL_HEIGHT),
-                );
-                let max = Point(
-                    cells(most_width, WIDTH, most_width, 8),
-                    cells(most_height, HEIGHT, most_height, 16),
-                );
+                let Point(width, height) = limits.extent;
                 layout.resizable_default(
                     Point(
-                        cells(width, WIDTH, max.0, 8),
-                        cells(height, HEIGHT, max.1, 16),
+                        cells(width, WIDTH, limits.max.0, 8),
+                        cells(height, HEIGHT, limits.max.1, 16),
                     ),
                     Point(WIDTH, HEIGHT),
-                    max,
+                    limits.max,
                 );
             }
             let mut desktop = super::desktop::Desktop::new(
@@ -614,28 +607,43 @@ mod target {
                                 {
                                     let (handled, app) = menu.key(key);
                                     menu_action = menu_action.or(app);
-                                    // Super+Up maximizes the focused window and
-                                    // Super+Down restores it.
+                                    // Super+Up maximizes the focused window,
+                                    // Super+Down restores it and Super+Left or
+                                    // Super+Right tiles it on that half.
                                     if handled
                                         && key.pressed
                                         && !menu.visible
                                         && menu.super_held()
-                                        && matches!(key.scancode, SUPER_UP | SUPER_DOWN)
                                         && let Some(slot) = managed.layout.focus()
                                     {
-                                        let state = if key.scancode == SUPER_UP {
-                                            WindowState::Maximized
-                                        } else {
-                                            WindowState::Normal
+                                        let target = match key.scancode {
+                                            SUPER_UP => managed
+                                                .layout
+                                                .state_frame(slot, WindowState::Maximized)
+                                                .map(|frame| (frame, WindowState::Maximized)),
+                                            SUPER_DOWN => managed
+                                                .layout
+                                                .state_frame(slot, WindowState::Normal)
+                                                .map(|frame| (frame, WindowState::Normal)),
+                                            SUPER_LEFT => {
+                                                managed.layout.half_frame(slot, Side::Left)
+                                            }
+                                            SUPER_RIGHT => {
+                                                managed.layout.half_frame(slot, Side::Right)
+                                            }
+                                            _ => None,
                                         };
-                                        request_state(
-                                            managed,
-                                            slots,
-                                            compositor,
-                                            &mut window_serial,
-                                            slot,
-                                            state,
-                                        )?;
+                                        if let Some((frame, state)) = target {
+                                            request_frame(
+                                                managed,
+                                                slots,
+                                                compositor,
+                                                &mut window_serial,
+                                                slot,
+                                                frame,
+                                                state,
+                                            )?;
+                                        }
                                     }
                                     if handled {
                                         return Ok(());
@@ -1324,6 +1332,8 @@ mod target {
     const ESC_BIT: u8 = 2;
     const SUPER_UP: u16 = 0x148;
     const SUPER_DOWN: u16 = 0x150;
+    const SUPER_LEFT: u16 = 0x14b;
+    const SUPER_RIGHT: u16 = 0x14d;
     /// How long the full-screen indicator shows after entering full screen.
     const INDICATOR_NS: u64 = 3_000_000_000;
 
@@ -1359,6 +1369,20 @@ mod target {
         let Some(frame) = managed.layout.state_frame(slot, state) else {
             return Ok(());
         };
+        request_frame(managed, slots, compositor, serial, slot, frame, state)
+    }
+
+    /// Configure the window to `frame` in `state`; the layout follows
+    /// when the app's frame in that size arrives.
+    fn request_frame(
+        managed: &mut Managed,
+        slots: &mut [Option<Connection>],
+        compositor: &mut Compositor<OwnedHandle>,
+        serial: &mut u64,
+        slot: usize,
+        frame: Frame,
+        state: WindowState,
+    ) -> Result<(), Error> {
         let Some(connection) = slots.get_mut(slot).and_then(Option::as_mut) else {
             return Ok(());
         };

@@ -454,8 +454,8 @@ def check_terminal(monitor, swedish=False, missing_fs=False):
 def launch_extent(width, height):
     """A launched terminal opens at the ADR-0033 default of 600 x 400,
     clamped to the work area minus the resize grips, in whole cells."""
-    w = max(192, min(600, width - 16, 960))
-    h = max(80, min(400, height - 40 - 40 - 24 - 16, 640))
+    w = max(192, min(600, width - 16))
+    h = max(80, min(400, height - 40 - 40 - 24 - 16))
     return 192 + (w - 192) // 8 * 8, 80 + (h - 80) // 16 * 16
 
 
@@ -702,6 +702,55 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     # moved into the scrollback, and the output is cut at the right edge.
     await_sample(lambda: cell_pixels(3, 24) == [row[:24 * 8 * 3] for row in text_pixels])
     print("Terminal resize: all eight grips, minimum size and the shell's lines passed")
+    check_terminal_states(monitor, pixels_are, type_keys, frame)
+
+
+def check_terminal_states(monitor, pixels_are, type_keys, frame):
+    """F11 puts the terminal in full screen over the whole output, and
+    Super+Left/Right tile it on a half of the work area (ADR-0033 section
+    8); the terminal's buffer follows the window."""
+    focused = bytes.fromhex("304258")
+    background = bytes.fromhex("10141c")
+    white = bytes.fromhex("ffffff")
+    width, _ = read_framebuffer(monitor)
+    x, y, w, _ = frame
+    apps = APPS_RECT[0] + 1
+
+    def chord(*keys):
+        qmp(monitor, "send-key", {
+            "keys": [{"type": "qcode", "data": key} for key in keys], "hold-time": 30,
+        })
+        time.sleep(0.1)
+
+    dock = dock_x(width) + 1
+    chord("f11")
+    # The title bar's right end and the dock are covered.
+    pixels_are([(x + w - 1, y + 6, background), (dock, -31, background)])
+    # After `clear` the prompt is on the output's top row and the start
+    # button is gone: the content starts at (0, 0).
+    type_keys([*"clear", "ret"])
+    pixels_are([(PROMPT_COL * 8, 15, white), (apps, 30, background)])
+    chord("f11")
+    pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w, y + 6, background),
+                (apps, 9, focused)])
+    print("Terminal: F11 filled the output and restored the window")
+
+    half = width // 2
+    title = TOP_ROW + 6
+    chord("meta_l", "left")
+    # The compositor shows a new state only with the app's frame in the
+    # new size, so the title bar proves the terminal followed.
+    pixels_are([(1, title, focused), (half - 1, title, focused), (half, title, background)])
+    # The other side restores the normal window; again tiles it there.
+    chord("meta_l", "right")
+    pixels_are([(x + 1, y + 6, focused), (x + w, y + 6, background), (1, title, background)])
+    chord("meta_l", "right")
+    right = width - half
+    pixels_are([(right - 1, title, background), (right + 1, title, focused),
+                (width - 2, title, focused)])
+    chord("meta_l", "down")
+    pixels_are([(x + 1, y + 6, focused), (right + 1, title, background)])
+    print("Terminal: Super+Left/Right tiled both halves and restored the window")
 
 
 def check_power_controls(monitor, scenario, theme="night"):
