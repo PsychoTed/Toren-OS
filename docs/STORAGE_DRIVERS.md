@@ -442,7 +442,11 @@ part-server: user/gpt.rs + user/block-serve.rs, no DMA grant
   writable only when the protective MBR and both GPTs are valid and agree;
   anything less (one damaged copy, copies that differ, no protective MBR,
   a backup not at the end of the disk) serves the Toren partition
-  read-only until the user repairs it (the installer, later). Nothing
+  read-only until the user repairs it (the installer, later). A backup
+  not at the end alone (an image copied to a bigger disk, such as the
+  hardware test stick) is judged against the disk size it was made for,
+  and FAT/exFAT partitions on it stay writable: those writes stay inside
+  the primary's usable range, never in the table. Nothing
   valid at all fails closed: nothing is served to `tfs-server`. A plain
   MBR disk (primary partitions and the logical ones of its first extended
   partition) is listed, and its partitions are readable only through the

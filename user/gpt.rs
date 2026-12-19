@@ -327,6 +327,15 @@ impl Table {
     pub fn writable(&self) -> bool {
         self.kind == Kind::Gpt && self.status == 0
     }
+
+    /// Whether a FAT or exFAT partition on this table may be written: as [`Table::writable`],
+    /// but a table made for a smaller disk ([`BACKUP_MOVED`] alone, e.g. the hardware test
+    /// image written to a bigger USB stick) is fine too. Such writes stay inside the partition,
+    /// which lies inside the primary's usable range, so the table itself is never touched;
+    /// Linux and Windows treat this case the same (a warning, the partitions usable).
+    pub fn fat_writable(&self) -> bool {
+        self.kind == Kind::Gpt && self.status & !BACKUP_MOVED == 0
+    }
 }
 
 /// A disk as the parser sees it.
@@ -607,8 +616,16 @@ pub fn read_with(
         status |= BACKUP_MOVED;
     }
     let size = dev.sector_size();
-    let (head_end, tail_start) = metadata_zones(size, sectors);
-    let zoned = |from: u64, to: u64| to <= head_end || (from >= tail_start && to <= sectors);
+    // A table written for a smaller disk (an image copied whole to a bigger USB stick) is
+    // judged against the disk it was made for: its backup header's sector + 1. The usable
+    // range then still ends before that backup array, so partitions never reach it.
+    let made_for = if status & BACKUP_MOVED != 0 {
+        backup_at + 1
+    } else {
+        sectors
+    };
+    let (head_end, tail_start) = metadata_zones(size, made_for);
+    let zoned = |from: u64, to: u64| to <= head_end || (from >= tail_start && to <= made_for);
     let standard = |h: &Header, at: u64| {
         // The header's own checks already bounded these sums by the disk's size.
         let array = (u64::from(h.slots) * u64::from(h.entry_size)).div_ceil(size);
@@ -1367,6 +1384,34 @@ mod tests {
         let t = read(&mut img).unwrap();
         assert_ne!(t.status & NONSTANDARD, 0);
         assert!(!t.writable());
+    }
+
+    #[test]
+    fn a_table_made_for_a_smaller_disk_allows_fat_writes_only() {
+        // The hardware test image copied whole to a bigger USB stick: the backup header sits
+        // at the image's end, not the stick's. Read-only for Toren's partition, but FAT
+        // partitions may be written (they stay inside the primary's usable range).
+        for size in [512, 4096] {
+            let mut img = fresh(size, 64 * MIB);
+            img.data.resize((128 * MIB) as usize, 0);
+            let t = read(&mut img).unwrap();
+            assert_eq!(t.status, BACKUP_MOVED, "sector {size}");
+            assert!(!t.writable());
+            assert!(t.fat_writable());
+            assert_eq!(t.used, 1);
+        }
+        // A grown table whose usable range reaches the old backup array stays read-only.
+        let mut img = fresh(512, 64 * MIB);
+        let last = img.sectors() - 2;
+        let h = img.at(1);
+        h[48..56].copy_from_slice(&last.to_le_bytes());
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        img.data.resize((128 * MIB) as usize, 0);
+        let t = read(&mut img).unwrap();
+        assert_ne!(t.status & NONSTANDARD, 0);
+        assert!(!t.fat_writable());
     }
 
     #[test]
