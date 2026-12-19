@@ -1255,10 +1255,11 @@ fn prepare_virtio(device: &Device, function: &Function) -> Result<(), ClaimError
 /// (the same steps as `prepare_xhci`). MSI-X stays off until a driver binds.
 #[cold]
 #[inline(never)]
-fn ahci_step_failed(function: &Function, step: &'static str, error: ClaimError) -> ClaimError {
+fn prepare_step_failed(function: &Function, kind: &str, step: &'static str, error: ClaimError) -> ClaimError {
+    let read = |reg: u64| read_ecam(function.config, reg);
     crate::println!(
-        "PCI: {:04x}:{:02x}:{:02x}.{} AHCI preparation failed at {}",
-        function.segment, function.bus, function.device, function.function, step
+        "PCI: {:04x}:{:02x}:{:02x}.{} {} preparation failed at {} (command/status {:#010x}, BAR0 {:#010x})",
+        function.segment, function.bus, function.device, function.function, kind, step, read(4), read(0x10)
     );
     error
 }
@@ -1266,7 +1267,7 @@ fn ahci_step_failed(function: &Function, step: &'static str, error: ClaimError) 
 fn prepare_ahci(device: &Device, function: &Function) -> Result<(), ClaimError> {
     // Name the step that refused the controller, so a real-hardware log
     // says more than "Handoff" (DOS-181).
-    let step = |name, error| ahci_step_failed(function, name, error);
+    let step = |name, error| prepare_step_failed(function, "AHCI", name, error);
     let slot = super::pci_ahci::ABAR;
     let bar = function.bars[slot].ok_or_else(|| step("ABAR inventory", ClaimError::Handoff))?;
     if !device.bar_matches(slot, bar) {
@@ -1290,7 +1291,7 @@ fn prepare_ahci(device: &Device, function: &Function) -> Result<(), ClaimError> 
             )
         })
     }).map_err(|error| step("BIOS/OS handoff", error))?;
-    disable_bus_master(function.config, AliasAccess::Immediate).map_err(|error| step("bus master off", error))?;
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
     if let Some(offset) = pcie_device_control(|reg| read_ecam(function.config, reg as u64))
         .map_err(|_| step("PCIe capability", ClaimError::Handoff))?
         && transactions_pending(read_ecam(function.config, offset as u64)) != Ok(false)
@@ -1315,14 +1316,19 @@ fn reset_ahci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) 
 /// memory decoding on (firmware often leaves both of these LPSS functions off), out of
 /// LPSS reset, a DesignWare core answering, and the controller disabled.
 fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    // Name the step that refused the controller, so a real-hardware log says more than
+    // "Handoff" (as DOS-181 did for AHCI).
+    let step = |name, error| prepare_step_failed(function, "I2C", name, error);
     let slot = super::pci_lpss::BAR;
-    let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
+    let bar = function.bars[slot].ok_or_else(|| step("BAR0 inventory (unassigned or unsized)", ClaimError::Handoff))?;
     if !device.bar_matches(slot, bar) {
-        return Err(ClaimError::Handoff);
+        return Err(step("BAR0 changed since boot", ClaimError::Handoff));
     }
     let mut read = |reg| read_ecam(function.config, reg as u64);
     let header = (read(0x0c) >> 16) as u8;
-    if let Some(pm) = conventional_capability(&mut read, header, 0x01).map_err(|_| ClaimError::Handoff)? {
+    let pm = conventional_capability(&mut read, header, 0x01)
+        .map_err(|_| step("capability list", ClaimError::Handoff))?;
+    if let Some(pm) = pm {
         let pmcsr = read(pm + 4) as u16;
         if pmcsr & 3 != 0 {
             let state = with_pci_alias(function.config, AliasAccess::Immediate, || {
@@ -1335,7 +1341,7 @@ fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> 
                     "PCI: {:04x}:{:02x}:{:02x}.{} did not come back from D{} with its BAR",
                     function.segment, function.bus, function.device, function.function, pmcsr & 3
                 );
-                return Err(ClaimError::Handoff);
+                return Err(step("power state D0", ClaimError::Handoff));
             }
         }
     }
@@ -1346,9 +1352,10 @@ fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> 
             probe_command(Some(command | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
         })?
     {
-        return Err(ClaimError::Handoff);
+        return Err(step("memory decode on", ClaimError::Handoff));
     }
     stop_lpss(true, function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))
+        .map_err(|error| step("controller registers", error))
 }
 
 /// `pci_lpss::stop` through the kernel's register window: one instantiation for the grant
