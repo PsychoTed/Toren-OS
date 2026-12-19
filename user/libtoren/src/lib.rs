@@ -191,6 +191,27 @@ pub fn wall_clock_get() -> Result<u64, Error> {
     call(34, [0; 6])
 }
 
+/// Nanoseconds since 1970-01-01 00:00 UTC (ABI 0.37, DOS-214): `wall_clock_get` kind 1. The
+/// kernel reads the RTC once and counts on from it with the monotonic clock. The RTC is taken
+/// as UTC. `WouldBlock` while no valid RTC reading exists yet; `NotSupported` without an RTC.
+/// For file times; deadlines and intervals use [`clock_get`].
+pub fn unix_time_ns() -> Result<u64, Error> {
+    call(34, [1, 0, 0, 0, 0, 0])
+}
+
+/// The time to stamp on files: [`unix_time_ns`], tried a few times while the RTC is busy, or 0
+/// (1970-01-01, "unknown") without one. Never the time since boot (DOS-214).
+pub fn file_time_ns() -> u64 {
+    for _ in 0..4 {
+        match unix_time_ns() {
+            Ok(ns) => return ns,
+            Err(Error::WouldBlock) => {}
+            Err(_) => break,
+        }
+    }
+    0
+}
+
 /// How the kernel's random generator was seeded ([`random_fill`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RandomQuality {

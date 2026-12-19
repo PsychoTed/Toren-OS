@@ -206,7 +206,7 @@ make_iso() {
 # $OUT/<case>-recovery.log.
 tfs_recovery_check() {
     local name=$1 disk=$2 log="$OUT/$1-recovery.log" out="$OUT/$1-recovery"
-    local before words
+    local before words listing
     before=$(sha256sum < "$disk")
     rm -rf "$out" && mkdir -p "$out"
     {
@@ -220,7 +220,11 @@ tfs_recovery_check() {
                           if ($i ~ /^[0-9]+$/ && $i >= 1 && $i <= 24) w[$i] = $(i + 1) }
                      END { for (i = 1; i <= 24; i++) printf "%s ", w[i] }' "$OUT/$name.log")
         [[ $(wc -w <<< "$words") = 24 ]] || { echo "no recovery key in $name.log"; return 1; }
-        "$TFS_RECOVERY" --secret-stdin "$disk" ls / <<< "$words" | grep -qE ' a\.txt$' || return 1
+        listing=$("$TFS_RECOVERY" --secret-stdin "$disk" ls / <<< "$words") || return 1
+        echo "$listing"
+        grep -qE ' a\.txt$' <<< "$listing" || return 1
+        # File times are wall-clock time from the RTC, not time since boot (DOS-214).
+        grep -q ' 1970-' <<< "$listing" && { echo "file times from 1970"; return 1; }
         "$TFS_RECOVERY" --secret-stdin "$disk" ls / <<< "wrong"
         [[ $? = 3 ]] || return 1
         [[ $(sha256sum < "$disk") = "$before" ]] || { echo "the disk changed"; return 1; }

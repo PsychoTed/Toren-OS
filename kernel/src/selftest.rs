@@ -82,6 +82,7 @@ pub const TESTS: &[Test] = &[
     Test { id: "power_cap", run: crate::power::test_power_cap },
     Test { id: "entropy", run: crate::entropy::test_entropy },
     Test { id: "argon2_budget", run: crate::fs::test_argon2_budget },
+    Test { id: "unix_time", run: crate::time::test_unix_time },
     Test { id: "caps_smp", run: crate::cap::test_caps_smp },
     Test { id: "cap_list", run: crate::cap::test_cap_list },
     Test { id: "user_caps", run: crate::usertest::test_user_caps },

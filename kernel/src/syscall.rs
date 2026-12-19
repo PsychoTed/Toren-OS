@@ -10,7 +10,7 @@
 
 /// ABI-versionen (major, minor). Major 0: inget stabilitetslöfte före 1.0.
 pub const ABI_MAJOR: u64 = 0;
-pub const ABI_MINOR: u64 = 36;
+pub const ABI_MINOR: u64 = 37;
 
 /// Felkoder (docs/ABI.md). Nummer ändras aldrig.
 pub const OK: u64 = 0;
@@ -125,10 +125,14 @@ pub fn dispatch(nr: u64, args: [u64; 6]) -> (u64, u64) {
         SYS_CLOCK_GET => (OK, crate::arch::monotonic_ns()),
         SYS_WALL_CLOCK_GET => {
             #[cfg(target_arch = "x86_64")]
-            {
-                crate::arch::rtc().map_or((WOULD_BLOCK, 0), |time| {
+            match args[0] {
+                // ABI 0.21: seconds since midnight.
+                0 => crate::arch::rtc().map_or((WOULD_BLOCK, 0), |time| {
                     (OK, u64::from(time.hour) * 3600 + u64::from(time.minute) * 60 + u64::from(time.second))
-                })
+                }),
+                // ABI 0.37 (DOS-214): nanoseconds since 1970, the RTC taken as UTC.
+                1 => crate::time::unix_ns().map_or((WOULD_BLOCK, 0), |ns| (OK, ns)),
+                _ => (INVALID_ARGUMENT, 0),
             }
             #[cfg(not(target_arch = "x86_64"))]
             (NOT_SUPPORTED, 0)

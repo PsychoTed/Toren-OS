@@ -124,7 +124,7 @@ mod target {
     use core::fmt::Write;
     use libtoren::wire::MAX_MESSAGE;
     use libtoren::{
-        Endpoint, Handle, RandomQuality, clock_get, debug_write, exit, random_fill,
+        Endpoint, Handle, RandomQuality, debug_write, exit, file_time_ns, random_fill,
         startup::Startup,
     };
     use tfs::crypto::{Entropy, EntropyError};
@@ -651,7 +651,7 @@ mod target {
         let Some(secrets) = secrets else {
             say!("installer: 3/5 formatting the Toren partition (TFS, not encrypted)\n");
             let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
-            let now = clock_get().unwrap_or(0);
+            let now = file_time_ns();
             drop(Service::create(tfs, seed()?, now).map_err(|_| "formatting TFS failed")?);
             let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
             Service::mount(tfs, now).map_err(|_| "the new TFS pool does not open")?;
@@ -659,7 +659,7 @@ mod target {
         };
         say!("installer: 3/5 formatting the Toren partition (encrypted TFS)\n");
         let tfs = BlockClient::open_with(block, &PART_TOREN.to_le_bytes())?;
-        let now = clock_get().unwrap_or(0);
+        let now = file_time_ns();
         let keys = NewKeys {
             recovery: &secrets.recovery,
             password: Some((&secrets.password, params)),
