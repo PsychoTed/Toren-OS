@@ -13,6 +13,11 @@ release added.
 
 ![Toren OS console](docs/screenshot.png)
 
+**Help test it:** a ready-made hardware test image for USB sticks is on the
+[releases page](https://github.com/PsychoTed/Toren-OS/releases?q=hwtest&expanded=true). It never
+writes to the machine's own disks, saves its log on the stick, and takes a few minutes per PC.
+How to run it and send the log: [docs/HWTEST.md](docs/HWTEST.md).
+
 ## What is included
 
 **On `main`, toward 0.5 "Usable"** (not released yet; the list of fragments in
@@ -226,6 +231,7 @@ Start with [docs/DESIGN.md](docs/DESIGN.md) (why) and [docs/ARCHITECTURE.md](doc
 |[STORAGE\_DRIVERS](docs/STORAGE_DRIVERS.md), [INSTALLER](docs/INSTALLER.md), [FOREIGN\_FS](docs/FOREIGN_FS.md)|Disk drivers, block IPC, partitions; the installer; reading FAT, exFAT, ext4 and NTFS|
 |[BARE\_METAL](docs/BARE_METAL.md)|Bring-up notes for real hardware|
 |[HARDWARE](docs/HARDWARE.md)|Hardware compatibility list and how to report a machine|
+|[HWTEST](docs/HWTEST.md)|The hardware test image: download, run, send the log|
 |[HARDWARE\_PORTABILITY](docs/HARDWARE_PORTABILITY.md)|Assumptions about hardware that the code must not bake in|
 |[TESTING](docs/TESTING.md)|Verification|
 |[adr/](docs/adr/)|Decisions with alternatives and drawbacks|

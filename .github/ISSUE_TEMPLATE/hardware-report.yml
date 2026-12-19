@@ -1,0 +1,67 @@
+name: Hardware test report
+description: Send the log from the Toren OS hardware test image (docs/HWTEST.md), pass or fail.
+title: "[Hardware]: <maker> <model>"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for running the hardware test! Every machine helps, also one where everything passes.
+
+        **Before you upload:** the log is public once posted. It holds the machine's maker, model,
+        BIOS version, CPU and PCI devices, and a machine name with a short hash. It does not hold
+        disk or system serial numbers (they are hidden or hashed). Read the file first if you want
+        to be sure, and remove anything you do not want to share.
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: Maker and model, as on the sticker or in the log's "Model" line.
+      placeholder: Lenovo ThinkPad X230
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Image
+      description: The release tag you downloaded, or the commit in the log's first line.
+      placeholder: hwtest-20261219-abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      description: The "Result" line of the summary.
+      options:
+        - PASS
+        - FAIL
+        - Stopped or crashed before the summary
+    validations:
+      required: true
+  - type: dropdown
+    id: boot
+    attributes:
+      label: Boot entry and firmware
+      options:
+        - Hardware test, UEFI
+        - Hardware test, legacy BIOS / CSM
+        - Hardware test (USB off), UEFI
+        - Hardware test (USB off), legacy BIOS / CSM
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Attach the .txt file from the stick's TOREN-LOGS partition (drag it into this box).
+        No log file (red message, ISO, crash)? Attach photos of the screen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: What you saw that the log does not say (keyboard dead, screen garbled, how the stick was connected, ...).

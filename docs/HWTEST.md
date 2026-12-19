@@ -4,10 +4,51 @@ A bootable test image for real PCs, in the spirit of memtest: boot it on as many
 possible and compare the results. It finds bugs that only show on some hardware (such as a #GP
 that only an AMD E2-9000e under KVM hit).
 
+## Testing your PC
+
+Thank you for helping. You need a USB stick of 256 MB or more; **everything on the stick is
+erased**. The machine's own disks are never written (below).
+
+1. Download `toren-os-hwtest-x86_64.img.gz` from the newest `hwtest-...` pre-release on the
+   [releases page](https://github.com/PsychoTed/Toren-OS/releases?q=hwtest&expanded=true).
+   Optionally check it: `sha256sum -c SHA256SUMS.txt` (with the file from the same release).
+2. Write it to the stick **as a whole disk image**:
+   - Windows: [Rufus](https://rufus.ie), pick the image (unpack the `.gz` first with 7-Zip), and
+     answer **"DD image"** mode when asked (not "ISO image"). Or Balena Etcher, which reads the
+     `.gz` directly.
+   - Linux/macOS: `gunzip -c toren-os-hwtest-x86_64.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync`
+     (`/dev/sdX` is the stick, not your disk: check with `lsblk`), or Etcher.
+3. Turn Secure Boot off in the firmware settings and boot from the stick (the boot menu key is
+   often F12, F11, F8 or Esc). UEFI and legacy BIOS both work.
+4. Plug the stick, keyboard and mouse into ports on the machine itself, not into a USB hub,
+   monitor or dock: hubs are not supported yet. On desktops, use the rear ports wired directly
+   to the chipset or CPU (often the blue USB 3 ones; some boards put their black USB 2 ports
+   behind an internal hub).
+5. Pick **Toren OS hardware test**. After a few minutes the summary shows `Result PASS` or
+   `FAIL`, and "Log saved: TOREN-LOGS\...". If the screen stops or shows red text before that,
+   photograph it. If it stops at USB, try **Toren OS hardware test (USB off)** (no log then).
+6. Put the stick in another computer: it shows a drive named `TOREN-LOGS` with one `.txt` file
+   per run. Send it with a
+   [hardware report](https://github.com/PsychoTed/Toren-OS/issues/new?template=hardware-report.yml)
+   (a GitHub account is needed). One stick can go through many PCs before you send the logs.
+
+The log is public once posted. It holds the machine's maker, model, BIOS version, CPU, memory
+size, PCI, USB and ACPI devices, disk models and sizes, and the machine name below. It holds no
+serial numbers of the machine or its disks; read the file before you send it if you want to be
+sure.
+
+## Building the image
+
 ```
 make img-hwtest WALLPAPER_PNG= WALLPAPER_OVERLAY=   # build/toren-x86_64-hwtest.img (USB stick)
 make iso-hwtest WALLPAPER_PNG= WALLPAPER_OVERLAY=   # build/toren-x86_64-hwtest.iso (no log file)
 ```
+
+The published images come from the `hwtest-release` workflow
+(`.github/workflows/hwtest-release.yml`), run by hand from the Actions tab: it builds both,
+boots the stick image in QEMU (the run must pass, save its log and show no disk serial number),
+and makes a pre-release tagged `hwtest-<YYYYMMDD>-<commit>` with `SHA256SUMS.txt`. The images
+are never committed to the repository.
 
 Write the image to a USB stick whole (Rufus in "DD image" mode, Balena Etcher, or `dd`) and boot
 from it (BIOS or UEFI; Secure Boot off, as for the normal ISO). The test saves its log on the
@@ -74,7 +115,8 @@ clock yet); the name carries the time.
 `<maker>-<model>-<8 hex digits>`: SMBIOS type 1 (or type 2, the board) maker and product, and
 the first 4 bytes of a BLAKE2s-256 hash of the system serial number, the system UUID and the
 board serial number. The serial numbers and the UUID are never shown or stored, so a log can be
-shared publicly. Filler text that firmware leaves in these fields ("To Be Filled By O.E.M.",
+shared publicly. For the same reason the disk drivers print `serial="(hidden)"` in this boot
+(the `readonly` argument); a normal boot and the installer show the real disk serial number. Filler text that firmware leaves in these fields ("To Be Filled By O.E.M.",
 "Default string", ...) is ignored; a machine without any serial number or UUID gets
 "(no serial number: not unique)" after its name.
 
