@@ -408,13 +408,20 @@ run_case_once() {
         # filling it; `install-ahci` erases it after the typed code (as does
         # `install-nvme`, the same disk behind an NVMe controller: writes
         # through nvme-driver in the install boot and in both later boots),
-        # `install-plain` chooses a disk that is not encrypted on a blank virtio disk,
+        # `install-plain` chooses a disk that is not encrypted on a virtio disk holding
+        # only an old encrypted install's key area,
         # `install-cancel` types a wrong code and `install-refused` runs
         # `install` in a normal boot: neither may change one byte.
         local inst_disk="$OUT/$name-disk.raw"
         rm -f "$inst_disk"
         if [[ "$name" = install-virtio || "$name" = install-plain ]]; then
             truncate -s 2G "$inst_disk" || return 1
+            if [[ "$name" = install-plain ]]; then
+                # Left over from an earlier encrypted install: the magic of TFS key area A
+                # (block 1 of the Toren partition at 257 MiB) with no partition table. The
+                # unencrypted format must clear it, or the new pool reads as encrypted.
+                printf 'TFS-KEYS' | dd of="$inst_disk" bs=1 seek=$((257 * 1024 * 1024 + 4096)) conv=notrunc status=none || return 1
+            fi
             devices=(-device pcie-root-port,id=virtio-port
                 -drive "if=none,id=inst-disk,format=raw,file=$inst_disk"
                 -device virtio-blk-pci,bus=virtio-port,drive=inst-disk,disable-legacy=on,disable-modern=off)

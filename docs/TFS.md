@@ -199,7 +199,8 @@ recovery key (always at least one slot; the last one cannot be removed), key fil
 off the disk) and passwords through Argon2id. The master key seals the key table, which holds a
 random key per generation for the pool tree and for each volume; the master key never seals a
 block. A pool with a key area counts as encrypted whatever its superblocks say, since they carry
-no MAC yet. Argon2id default 1 GiB, 3 passes, 4 lanes (cryptsetup's LUKS2 memory; about 3.3 s on one
+no MAC yet; so formatting an unencrypted pool zeroes both key areas, or a key area left by an
+earlier encrypted pool on the same blocks would lock the new one. Argon2id default 1 GiB, 3 passes, 4 lanes (cryptsetup's LUKS2 memory; about 3.3 s on one
 2.1 GHz core, measured 2026-12-11); floor 64 MiB and 3 passes (RFC 9106's second recommendation)
 for small devices. Password unlock defaults to a per-slot ceiling of 1 GiB and 3 passes.
 Callers can choose different ceilings with `open_sealed_with_limits`, within the on-disk
