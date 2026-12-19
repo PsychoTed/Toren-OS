@@ -58,6 +58,8 @@ struct Totals {
     clean: usize,
     with_i2c_hid: usize,
     with_address: usize,
+    with_descriptor: usize,
+    with_controller: usize,
     with_interrupt: usize,
 }
 
@@ -108,6 +110,12 @@ pub fn main() -> i32 {
         if !hid.is_empty() {
             t.with_i2c_hid += 1;
             t.with_address += hid.iter().any(|d| !d.i2c.is_empty()) as usize;
+            t.with_descriptor += hid.iter().any(|d| d.hid_descriptor.is_some()) as usize;
+            t.with_controller += report
+                .controllers
+                .iter()
+                .any(|c| c.adr.or_else(|| scan::intel_lpss_adr(&c.path)).is_some())
+                as usize;
             t.with_interrupt += hid
                 .iter()
                 .any(|d| !d.irqs.is_empty() || !d.gpio_irqs.is_empty())
@@ -131,6 +139,12 @@ pub fn main() -> i32 {
                 println!(
                     "  {}{device}",
                     if device.present() { "" } else { "(absent) " }
+                );
+            }
+            for c in &report.controllers {
+                println!(
+                    "  controller {} adr={:x?} timings={:?}",
+                    c.path, c.adr, c.timings
                 );
             }
         }
@@ -162,6 +176,13 @@ pub fn main() -> i32 {
         pct(t.with_address, t.with_i2c_hid),
         t.with_interrupt,
         pct(t.with_interrupt, t.with_i2c_hid)
+    );
+    println!(
+        "HID descriptor register (_DSM) {} ({:.1}%)  controller PCI address {} ({:.1}%)",
+        t.with_descriptor,
+        pct(t.with_descriptor, t.with_i2c_hid),
+        t.with_controller,
+        pct(t.with_controller, t.with_i2c_hid)
     );
     println!(
         "hardware accesses not performed: memory {}  io {}  pci {}",

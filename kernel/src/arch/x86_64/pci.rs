@@ -1311,6 +1311,55 @@ fn reset_ahci(function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) 
     })
 }
 
+/// Take an Intel LPSS I2C controller from the firmware: power state D0, bus mastering off,
+/// memory decoding on (firmware often leaves both of these LPSS functions off), out of
+/// LPSS reset, a DesignWare core answering, and the controller disabled.
+fn prepare_lpss(device: &Device, function: &Function) -> Result<(), ClaimError> {
+    let slot = super::pci_lpss::BAR;
+    let bar = function.bars[slot].ok_or(ClaimError::Handoff)?;
+    if !device.bar_matches(slot, bar) {
+        return Err(ClaimError::Handoff);
+    }
+    let mut read = |reg| read_ecam(function.config, reg as u64);
+    let header = (read(0x0c) >> 16) as u8;
+    if let Some(pm) = conventional_capability(&mut read, header, 0x01).map_err(|_| ClaimError::Handoff)? {
+        let pmcsr = read(pm + 4) as u16;
+        if pmcsr & 3 != 0 {
+            let state = with_pci_alias(function.config, AliasAccess::Immediate, || {
+                probe_config_halfword(pm + 4, Some(pmcsr & !3))
+            })?;
+            // PCI PM 1.2, 5.6.1: 10 ms from D3hot to D0 before the next access.
+            crate::sched::sleep_ms(10);
+            if state & 3 != 0 || !device.bar_matches(slot, bar) {
+                crate::println!(
+                    "PCI: {:04x}:{:02x}:{:02x}.{} did not come back from D{} with its BAR",
+                    function.segment, function.bus, function.device, function.function, pmcsr & 3
+                );
+                return Err(ClaimError::Handoff);
+            }
+        }
+    }
+    disable_bus_master(function.config, AliasAccess::Immediate)?;
+    if read_ecam(function.config, 4) as u16 & COMMAND_MEMORY == 0
+        && !with_pci_alias(function.config, AliasAccess::Immediate, || {
+            let command = probe_command(None);
+            probe_command(Some(command | COMMAND_MEMORY)) & COMMAND_MEMORY != 0
+        })?
+    {
+        return Err(ClaimError::Handoff);
+    }
+    stop_lpss(true, function, AliasAccess::Immediate, &mut || crate::sched::sleep_ms(1))
+}
+
+/// `pci_lpss::stop` through the kernel's register window: one instantiation for the grant
+/// (`take`) and for retirement.
+#[inline(never)]
+fn stop_lpss(take: bool, function: &Function, access: AliasAccess, wait: &mut dyn FnMut()) -> Result<(), ClaimError> {
+    bar_registers(function, super::pci_lpss::BAR, access, XhciWrite::NoReadBack, |size, access| {
+        super::pci_lpss::stop(take, size, access, &mut super::monotonic_ns, wait)
+    })
+}
+
 /// Take an NVMe controller from the firmware: MSI-X off, controller
 /// disabled (which deletes its queues and stops its DMA), bus mastering off,
 /// no transactions pending, then disabled again in case a late command
@@ -1521,6 +1570,8 @@ enum DriverClass {
     VirtioBlock,
     Ahci,
     Nvme,
+    /// Intel LPSS I2C (touchpads, issue #334): registers only, never DMA.
+    LpssI2c,
 }
 
 fn driver_class(function: &Function) -> Option<DriverClass> {
@@ -1532,6 +1583,8 @@ fn driver_class(function: &Function) -> Option<DriverClass> {
         Some(DriverClass::Ahci)
     } else if function.class == super::pci_nvme::CLASS {
         Some(DriverClass::Nvme)
+    } else if super::pci_lpss::i2c_clock(function.vendor, function.product).is_some() {
+        Some(DriverClass::LpssI2c)
     } else {
         None
     }
@@ -1542,7 +1595,8 @@ fn dma_page_limit(function: &Function) -> u64 {
     match driver_class(function) {
         Some(DriverClass::Xhci) => (2 * 1024 * 1024) / PAGE_SIZE,
         Some(DriverClass::VirtioBlock | DriverClass::Ahci | DriverClass::Nvme) => (1024 * 1024) / PAGE_SIZE,
-        None => 0,
+        // No DMA backing means `pci_enable_bus_master` always refuses.
+        Some(DriverClass::LpssI2c) | None => 0,
     }
 }
 
@@ -2365,6 +2419,15 @@ fn assign_root(
         );
         return Err(error);
     }
+    if driver_class(&function) == Some(DriverClass::LpssI2c)
+        && let Err(error) = prepare_lpss(&device, &function)
+    {
+        crate::println!(
+            "PCI: {:04x}:{:02x}:{:02x}.{} I2C assignment denied: {:?}",
+            function.segment, function.bus, function.device, function.function, error
+        );
+        return Err(error);
+    }
     if driver_class(&function) == Some(DriverClass::Nvme)
         && let Err(error) = prepare_nvme(&device, &function)
     {
@@ -2469,6 +2532,12 @@ fn halt_assigned(class: DriverClass, device: &Device, function: &Function, acces
                 super::smp_poll();
                 core::hint::spin_loop();
             }, true).is_ok(),
+        DriverClass::LpssI2c => function.bars[super::pci_lpss::BAR]
+            .is_some_and(|bar| device.bar_matches(super::pci_lpss::BAR, bar))
+            && stop_lpss(false, function, access, &mut || {
+                super::smp_poll();
+                core::hint::spin_loop();
+            }).is_ok(),
     }
 }
 
@@ -2625,6 +2694,7 @@ fn reset_device_dma(
                 DriverClass::VirtioBlock => reset_virtio(None, function, alias).map_err(|_| ()),
                 DriverClass::Ahci => reset_ahci(function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
                 DriverClass::Nvme => disable_nvme(function, alias, &mut || crate::sched::sleep_ms(1), false).map_err(|_| ()),
+                DriverClass::LpssI2c => stop_lpss(false, function, alias, &mut || crate::sched::sleep_ms(1)).map_err(|_| ()),
             }
         },
     )?;
@@ -3863,6 +3933,7 @@ pub fn test_scan() -> bool {
     super::pci_xhci::test()
         && super::pci_ahci::test()
         && super::pci_nvme::test()
+        && super::pci_lpss::test()
         && test_xhci_register_bounds()
         && test_subpage_bar()
         && test_bar_probe()
@@ -3940,6 +4011,15 @@ pub fn sata_mode_hints() {
             );
         }
     }
+}
+
+/// The Intel LPSS I2C controllers on segment 0, bus 0 (where they always are, and where
+/// `acpi-server` can match them to firmware by `_ADR`), with their input clock in Hz.
+pub fn lpss_i2c_controllers() -> alloc::vec::Vec<((u16, u8, u8, u8), u32)> {
+    FUNCTIONS.lock().iter()
+        .filter(|f| f.segment == 0 && f.bus == 0)
+        .filter_map(|f| Some(((f.segment, f.bus, f.device, f.function), super::pci_lpss::i2c_clock(f.vendor, f.product)?)))
+        .collect()
 }
 
 /// Default boot: one persistent USB host driver per xHCI controller, so a

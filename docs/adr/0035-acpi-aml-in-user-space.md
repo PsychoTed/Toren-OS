@@ -64,8 +64,10 @@ serial-bus resource descriptors, and its host callbacks for hardware access cann
   device and all 280 are found; the interrupt is found on 98 %, the I2C address on only 49 %,
   because the address and `_STA` usually come from NVS memory (stage 2 above). 3 dumps still panic
   the interpreter (an internal assertion); 69 % load every table without error.
-* `acpi-server` today runs once at boot, prints what it finds and exits. It becomes a service with
-  an endpoint (device list, I2C HID descriptors, later battery and power events) when the I2C-HID
-  driver needs it.
+* `acpi-server` runs once at boot, prints what it finds, answers the drivers started with it and
+  exits. Since issue #334 the kernel gives it the receive side of an `acpi` endpoint and the number
+  of I2C HID drivers (`user/acpi-protocol.rs`: per I2C controller, its timings and the HID devices
+  on it with address, speed, HID descriptor register from `_DSM`, and interrupt). Battery and power
+  events will need it to stay running.
 * Updating the vendored crate means reapplying the patches by hand. Upstreaming them (optional
   `platform` module, fallible native access) is the way to drop them.

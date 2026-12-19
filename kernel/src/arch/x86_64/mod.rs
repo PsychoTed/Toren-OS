@@ -17,6 +17,7 @@ pub(crate) mod pci;
 pub(crate) mod pci_dma;
 mod pci_irq;
 mod pci_ahci;
+mod pci_lpss;
 mod pci_nvme;
 mod pci_virtio;
 mod pci_xhci;

@@ -196,8 +196,12 @@ extern "C" fn kmain2() -> ! {
         }
         Err(e) => crate::println!("Boot: no file service ({:?})", e),
     }
-    // Firmware AML runs only in its own process; it reports and exits (ADR-0035).
-    programs::start_acpi_server();
+    // Firmware AML runs only in its own process; it reports, answers the I2C touchpad
+    // drivers started with it, and exits (ADR-0035, issue #334).
+    #[cfg(target_arch = "x86_64")]
+    programs::start_acpi_server(usb_input);
+    #[cfg(not(target_arch = "x86_64"))]
+    programs::start_acpi_server(false);
     if gui_desktop {
         start_session("gui-control-server", &[], true);
     } else if gui_demo {

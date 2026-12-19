@@ -607,6 +607,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "i2c-hid-driver"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+]
+
+[[package]]
 name = "image-decoder"
 version = "0.1.0"
 dependencies = [

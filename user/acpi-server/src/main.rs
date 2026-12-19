@@ -10,6 +10,10 @@
 extern crate alloc;
 
 mod handler;
+// Both sides of the protocol live in one file; the server uses its half.
+#[allow(dead_code)]
+#[path = "../../acpi-protocol.rs"]
+mod protocol;
 mod scan;
 
 #[cfg(not(target_os = "none"))]
