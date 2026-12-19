@@ -372,34 +372,6 @@ pub extern "C" fn exception(f: &arch::idt::Frame) -> ! {
             "exception_regs rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} r8={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}",
             f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.r8, f.r12, f.r13, f.r14, f.r15
         ));
-        // A #GP/#NP/#SS in ring 0 on an `iretq` (DOS-203): the return frame it
-        // could not use is at the faulting rsp. Only a kernel-half, aligned
-        // rsp below a page end is read (a kernel stack, mapped).
-        if matches!(f.vector, 11..=13) && f.cs & 3 == 0 && f.rsp >= 0xffff_8000_0000_0000 && f.rsp % 8 == 0
-            && (f.rsp & 0xfff) <= 0x1000 - 40
-        {
-            let at = f.rsp as *const u64;
-            // SAFETY: inside one page of the faulting kernel stack, which was
-            // in use when the fault came; read-only.
-            let frame: [u64; 5] = core::array::from_fn(|i| unsafe { at.add(i).read_volatile() });
-            let ss: u16;
-            // SAFETY: reads the SS selector only.
-            unsafe { core::arch::asm!("mov {:x}, ss", out(reg) ss, options(nomem, nostack, preserves_flags)) };
-            // This CPU's GDT entries for user data (0x20) and user code (0x28).
-            let mut gdtr = [0u8; 10];
-            // SAFETY: stores the GDTR into a local buffer.
-            unsafe { core::arch::asm!("sgdt [{}]", in(reg) gdtr.as_mut_ptr(), options(nostack, preserves_flags)) };
-            let limit = u16::from_le_bytes([gdtr[0], gdtr[1]]);
-            let base = u64::from_le_bytes(gdtr[2..10].try_into().unwrap_or([0; 8]));
-            let entry = |sel: u64| if sel + 7 <= u64::from(limit) {
-                // SAFETY: inside the loaded GDT (checked against its limit).
-                unsafe { ((base + sel) as *const u64).read_volatile() }
-            } else { 0 };
-            crate::test::line(format_args!(
-                "exception_iret_frame rip={:#x} cs={:#x} rflags={:#x} rsp={:#x} ss={:#x} current_ss={:#x} gdt_limit={:#x} gdt20={:#018x} gdt28={:#018x}",
-                frame[0], frame[1], frame[2], frame[3], frame[4], ss, limit, entry(0x20), entry(0x28)
-            ));
-        }
     }
     crate::test::on_exception(f.vector, fault.map(|(_, r)| r));
     let say = |color: Color, args: core::fmt::Arguments| {

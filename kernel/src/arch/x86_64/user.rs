@@ -19,7 +19,7 @@
 //! RF och VM, och IF slås alltid på.
 
 use super::cpu::{self, Control, wrmsr};
-use super::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_CS32, USER_DS};
+use super::gdt::{KERNEL_CS, USER_CS, USER_CS32, USER_DS};
 use super::idt::Frame;
 use super::smp::{PERCPU_KERNEL_RSP, PERCPU_USER_RSP};
 use core::arch::global_asm;
@@ -79,16 +79,6 @@ global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop r11", "pop r10", "pop r9", "pop r8",
     "pop rbp", "pop rdi", "pop rsi", "pop rdx", "pop rcx", "pop rbx", "pop rax",
     "add rsp, 16",
-    // DOS-203: AMD CPUs do not reload SS's hidden attributes on `sysret`.
-    // If SS is the null selector here (this thread was switched to after an
-    // interrupt from ring 3, which loads a null SS), the program would run
-    // with an SS that reads 0x23 but is unusable, and the next return to it
-    // with `iretq` raised #GP(0x20) in ring 0 (seen under KVM on an AMD
-    // E2-9000e). Linux does the same (X86_BUG_SYSRET_SS_ATTRS). A segment
-    // load costs a few cycles next to the whole system call; done on every
-    // CPU so the path is the same everywhere. rcx is reloaded just below.
-    "mov ecx, {kernel_ds}",
-    "mov ss, ecx",
     "mov rcx, [rsp]",
     "mov r11, [rsp + 16]",
     // Från och med här är rsp användarens; ett NMI eller #MC hamnar på sin
@@ -127,7 +117,6 @@ global_asm!(
     kernel_rsp = const PERCPU_KERNEL_RSP,
     user_ds = const USER_DS as u64,
     user_cs = const USER_CS as u64,
-    kernel_ds = const KERNEL_DS as u64,
     user_flags = const RFLAGS_IF | 0x2,
     mark = const SYSCALL_MARK,
     handler = sym syscall_handler,
@@ -142,9 +131,15 @@ unsafe extern "C" {
 /// GS-bas (0). Anropas en gång per kärna, efter GDT:n.
 pub fn init_cpu() {
     super::smp::init_user_speculation();
-    // STAR: kärnans CS (och SS = CS + 8) för `syscall`; för `sysret` i
-    // 64-bitarsläge CS = bas + 16 och SS = bas + 8, med RPL 3.
-    let sysret_base = (USER_CS32 & !3) as u64;
+    // STAR: the kernel CS (and SS = CS + 8) for `syscall`; for `sysret` in
+    // 64-bit mode CS = base + 16 and SS = base + 8. DOS-203: the base must
+    // carry RPL 3 itself. Intel forces RPL 3 into both selectors, but AMD
+    // CPUs load SS = base + 8 as written: with RPL 0 the program ran with
+    // SS = 0x20, and the first interrupt from ring 3 that returned with
+    // `iretq` took #GP(0x20) in ring 0 (seen under KVM on an AMD E2-9000e).
+    // Linux writes __USER32_CS (RPL 3) here for the same reason.
+    let sysret_base = USER_CS32 as u64;
+    const _: () = assert!(USER_CS32 & 3 == 3);
     const _: () = assert!(USER_DS == USER_CS32 + 8 && USER_CS == USER_CS32 + 16);
     wrmsr(STAR, (sysret_base << 48) | ((KERNEL_CS as u64) << 32));
     wrmsr(LSTAR, toren_syscall_entry as *const () as u64);
