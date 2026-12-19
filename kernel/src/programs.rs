@@ -474,6 +474,26 @@ pub fn test_acpi_server() -> bool {
     true
 }
 
+/// The hardware test (docs/HWTEST.md): start the I2C touchpad drivers as a normal boot does,
+/// so their bring-up lines and first reports land in the log (issue #334). Waits for
+/// `acpi-server` to answer them, then gives the tester 10 s to touch the touchpad.
+#[cfg(all(feature = "selftest", target_arch = "x86_64"))]
+pub fn hwtest_touchpad() {
+    let controllers = crate::arch::pci::lpss_i2c_controllers().len();
+    crate::test::line(format_args!("hwtest touchpad: {controllers} Intel LPSS I2C controller(s)"));
+    if controllers == 0 {
+        return;
+    }
+    let Some(server) = start_acpi_server(true) else {
+        crate::test::line(format_args!("hwtest touchpad: acpi-server not started"));
+        return;
+    };
+    let _ = server.wait(40_000);
+    crate::sched::sleep_ms(2_000);
+    crate::println!("Touch the touchpad and click it now (10 s)...");
+    crate::sched::sleep_ms(10_000);
+}
+
 /// Boot wallpaper helper. Only the decoder receives the compressed files
 /// and writable output. A compositor can receive that object only after
 /// the decoder has exited and every writer is gone.
