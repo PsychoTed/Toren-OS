@@ -90,6 +90,7 @@ jobs:
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-settings persisted --settings-disk build/settings-test.raw
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-window-management
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-launcher
+          python3 user/check-gui-control.py build/toren-x86_64.iso --test-scale 150
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-power-action apps-restart
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-power-action sak-off
           python3 user/check-gui-control.py build/toren-x86_64.iso --test-terminal-resize
