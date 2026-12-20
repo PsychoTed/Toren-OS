@@ -358,7 +358,7 @@ fn pointer(event: PointerEvent) -> Option<Pointer> {
     }
 }
 
-/// F12's set-1 scancode: a test build panics on it (`apps/check-crash.py`).
+/// F12's set-1 scancode: a test build panics on it (`apps/crash-notice.py`).
 #[cfg(feature = "test-trace")]
 const TEST_PANIC_KEY: u16 = 0x58;
 

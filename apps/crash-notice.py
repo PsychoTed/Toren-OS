@@ -16,7 +16,7 @@ release build).
    the theme's raised surface colour, text in the theme's text colour; the
    notice is gone after its six seconds.
 
-Usage: check-crash.py ISO [--qemu qemu-system-x86_64]
+Usage: crash-notice.py ISO [--qemu qemu-system-x86_64]
 """
 
 import argparse

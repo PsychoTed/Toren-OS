@@ -50,10 +50,11 @@ cargo test --manifest-path apps/Cargo.toml          # logic and toolkit, on the 
 make iso                                            # builds apps/ with the rest
 make iso APP_FEATURES=calculator/test-trace         # apps print their semantic tree
 python3 apps/check-calculator.py build/toren-x86_64.iso
-python3 apps/check-crash.py build/toren-x86_64.iso      # F12 crashes a test build: desktop notice
+python3 apps/crash-notice.py build/toren-x86_64.iso      # F12 crashes a test build: desktop notice
 python3 apps/toren_qemu.py build/toren-x86_64.iso calculator   # any app: smoke test
 python3 tools/check-apps.py                         # manifests and workspace agree
 python3 tools/check-menu-growth.py                  # compositor tests with extra apps
+python3 tools/app-ci.py list                        # what CI runs for each app
 ```
 
 ## Adding an app
@@ -88,7 +89,8 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    Ask only for what the app uses. Anything else (network, for example) is not
    available to apps yet; asking for it fails the build, and adding a grant
    kind is a kernel change, not a manifest edit.
-4. **Check:** `python3 tools/check-apps.py`, then `make iso`. The Makefile
+4. **Check:** `python3 tools/check-apps.py`, then `make iso`. CI picks the
+   app up from its manifest; to have CI open its window, see "CI" below. The Makefile
    builds every folder with an `app.conf`, copies it to `/boot/user/<id>` and
    adds its module to every boot entry; the compositor's build script reads the
    manifests and puts the app in the Apps menu (Programs, under its category;
@@ -158,6 +160,52 @@ with Toren("build/toren-x86_64.iso", scale=125) as toren:
 smoke test: it starts the app and prints its first tree. That the app is in
 the Apps menu under its category is checked by `tools/check-apps.py` and
 the compositor's tests, not by an app's own check.
+
+## CI: how an app gets tested
+
+The `apps` job (`.github/workflows/apps.yml`) names no app. It finds every
+app by its `app.conf`, so **an app is in CI as soon as it has a manifest**:
+do not edit the workflow to add one. `tools/app-ci.py` does the per-app part.
+
+**Workspace-wide checks** (every app, nothing to opt in to):
+
+| Check | Command in the job |
+| --- | --- |
+| Formatting, Clippy, host tests (`cargo test` runs your crate's unit tests and rustdoc examples) | `cargo fmt`/`clippy`/`test --manifest-path apps/Cargo.toml` |
+| Fluent IDs alike in en/sv/de/fr | `tools/check-i18n.py` |
+| Manifest is a workspace member, category valid, no app ID in kernel or compositor; after `make iso`, every desktop boot entry loads the app | `tools/check-apps.py` |
+| Every `apps/check-*.py` belongs to an app | `tools/app-ci.py list` |
+| App API docs build without warnings | `make app-docs` |
+| Freestanding build and Clippy for Toren, all features | `cargo clippy`/`build --target x86_64-unknown-none` |
+| Release ELF `apps/target/x86_64-unknown-none/release/<id>` is a valid static executable; its size is printed | `tools/app-ci.py elf` |
+| The Apps menu still fits with 1, 5 and 60 apps | `tools/check-menu-growth.py` (`user` job) |
+
+**Per-app QEMU check** (opt in by convention, two things):
+
+1. A `test-trace` feature in `apps/<id>/Cargo.toml`
+   (`test-trace = ["toren-app/test-trace"]`). CI builds **one** ISO with the
+   trace feature of every app that has one:
+   `make iso APP_FEATURES="$(python3 tools/app-ci.py features)"`
+   (today `calculator/test-trace,echo-grid/test-trace`).
+2. A script `apps/check-<id>.py` (the ID exactly as in `app.conf`). CI runs
+   `python3 apps/check-<id>.py build/toren-x86_64.iso` for every app that has
+   one, one after the other; exit status 0 passes, anything else fails the
+   job. The script gets only the ISO path, so put everything else (scales,
+   languages) inside it: `check-calculator.py` checks display scale 100 and
+   then 125 unless `--scale` picks one. Use `toren_qemu.py` (above) or the
+   calculator's check as a model. Keep it under a few minutes without KVM:
+   the job has 20 minutes for everything.
+
+An app without `check-<id>.py` is still built, linked and in every boot
+entry, but CI never opens its window. A check whose ID has no `app.conf`
+fails `app-ci.py list`. Before pushing, run what the job runs:
+
+```sh
+python3 tools/app-ci.py list                        # your app and what CI will run for it
+make iso APP_FEATURES="$(python3 tools/app-ci.py features)"
+python3 tools/app-ci.py elf                         # after make iso (release ELFs exist)
+python3 tools/app-ci.py qemu build/toren-x86_64.iso # every app's QEMU check
+```
 
 Apps are only taken from the repository, at build time: there is no folder on a
 running system to drop an app into. Apps from outside the image wait for
