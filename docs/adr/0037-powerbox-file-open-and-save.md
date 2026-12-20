@@ -258,6 +258,22 @@ granted objects and returns `PermissionDenied` elsewhere.
 4. **`powerbox`** (new user program) and **`toren-fs`** (L3 client crate). The per-app
    Permissions page (section 5) is drawn by `powerbox` too, opened from the compositor's title-bar
    menu or from Settings, so the grant list has one owner.
+
+   *Amended in step 4 (2026-12-20):* there is no kernel `window-trusted` grant. The kernel starts
+   `powerbox` with the compositor's session, with one link endpoint (`compositor`, SEND|GRANT) and
+   `tfs-powerbox`; the link is protocol 7 (`gui/proto/src/powerbox.rs`). The powerbox asks for work
+   with `Next`; the compositor answers with a `Job` (the pick, the app's instance ID and a fresh
+   window endpoint that only this dialog holds) or `AppGone` for an app that exited. A window opened
+   on such an endpoint is the trusted kind: the compositor draws its title bar in the trusted
+   colours with an accent bar the app cannot draw, centres it over the app's window, keeps it above
+   that window and gives it focus (modal parent in `placement.rs`). The powerbox grants the chosen
+   path to the app's instance and passes the badged capability back with `Chosen`; the compositor
+   delivers it as `FileChosen` and ends the pick with `PickEnded`. A save to a new name creates the
+   file (empty) before granting it. One `FileChosen` per pick for now (no multiple selection).
+   Moved to a later step (4b), so this step stays reviewable: the Permissions page, the "Always
+   allow" checkbox and persistent grants, `RecentFiles` answers, and hiding dialog windows from the
+   dock. Revocation on app exit is delivered between dialogs (`AppGone` waits while a dialog is
+   open), which can delay it by one dialog.
 5. **Toolkit**: the commands and `FileHandle`; then Notepad as the first user.
 
 ## Alternatives considered

@@ -17,7 +17,7 @@ prints its semantic tree after every frame that changed it.
 4. A second pick saves, suggesting `new.txt`: Enter creates the file (empty)
    and grants it; `ls /user` in the shell shows it.
 
-Usage: check-powerbox.py ISO [--qemu qemu-system-x86_64] [--screenshot PNG]
+Usage: apps/powerbox/check-qemu.py ISO [--qemu qemu-system-x86_64] [--screenshot PNG]
 """
 
 import argparse
@@ -30,11 +30,11 @@ from pathlib import Path
 
 # The QEMU and QMP helpers of the calculator's check.
 _spec = importlib.util.spec_from_file_location(
-    "check_calculator", Path(__file__).with_name("check-calculator.py"))
+    "check_calculator", Path(__file__).resolve().parent.parent / "check-calculator.py")
 calc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(calc)
 
-TRACE = re.compile(rb"powerbox: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+\])+)\r?\n")
+TRACE = re.compile(rb"powerbox: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+[a-z ]*\])+)\r?\n")
 
 
 def tree(transcript):
