@@ -301,3 +301,10 @@ with an attachment: `CompositorMessage::write_with_handle` and
 `read_with_attachment` carry it, `write_ipc` and `read_ipc` reject it.
 Closing the window ends its pick. The largest message, a pick request,
 sets `MAX_ENCODED`.
+
+The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
+kind and flags, `CompositorEvent::FileChosen` the serial and kind. The
+texts stay in the message buffer (`PickTexts::of`, `pick::chosen_name`),
+and `ClientMessage::encode_pick` / `CompositorMessage::encode_chosen`
+write them. The enums are copied through the compositor's call chain on
+its 16 KiB stack; inline names made them 270-400 bytes and overflowed it.

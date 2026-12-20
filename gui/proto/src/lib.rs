@@ -5,7 +5,7 @@
 pub mod control;
 pub mod pick;
 mod title;
-pub use pick::{ObjectKind, PickEnd, PickKind, PickName, PickRequest};
+pub use pick::{ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 pub use title::{MAX_TITLE_BYTES, Title};
 #[cfg(feature = "toolkit")]
 pub mod toolkit;
@@ -176,9 +176,6 @@ pub struct Output {
     pub height: u32,
 }
 
-// Inline text keeps messages `Copy` without an allocator (no_std); a
-// pick's names make some variants a few hundred bytes.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientEvent {
     Connect,
@@ -192,7 +189,8 @@ pub enum ClientEvent {
     /// Op 32: ask for a state; fullscreen only in answer to user input.
     RequestState(WindowState),
     /// Ops 35-38 (protocol 12, ADR-0037): ask for a file pick. The op is
-    /// the request's kind.
+    /// the request's kind; its texts stay in the message
+    /// ([`PickTexts::of`], [`ClientMessage::encode_pick`]).
     Pick(PickRequest),
     GetOutput {
         index: u32,
@@ -212,9 +210,6 @@ pub enum ClientEvent {
     },
 }
 
-// Inline text keeps messages `Copy` without an allocator (no_std); a
-// pick's names make some variants a few hundred bytes.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompositorEvent {
     Connected,
@@ -261,11 +256,11 @@ pub enum CompositorEvent {
         serial: u64,
     },
     /// Op 40: one chosen object. Carries exactly one capability for it in
-    /// IPC attachment slot zero (see [`CompositorMessage::write_with_handle`]).
+    /// IPC attachment slot zero, and its display name, which stays in the
+    /// message ([`pick::chosen_name`], [`CompositorMessage::write_with_handle`]).
     FileChosen {
         serial: u64,
         kind: ObjectKind,
-        name: PickName,
     },
     /// Op 41: the pick is over; no more `FileChosen` for this serial.
     PickEnded {
@@ -350,8 +345,9 @@ impl ClientMessage {
             ClientEvent::RequestState(state) if requestable(state) => {
                 encode_words(output, 32, &[generation, state as u64])
             }
-            ClientEvent::Pick(request) if request.valid() => {
-                encode_pick(output, generation, request)
+            // Without texts; `encode_pick` writes them.
+            ClientEvent::Pick(request) => {
+                pick::encode_request(output, generation, request, &PickTexts::NONE)
             }
             ClientEvent::GetOutput { index } => {
                 encode_words(output, 18, &[generation, u64::from(index)])
@@ -445,7 +441,7 @@ impl ClientMessage {
             }
             35..=38 => {
                 let kind = PickKind::from_op(packet.op).ok_or(DecodeError::Operation)?;
-                let (generation, request) = decode_pick(kind, packet.payload)?;
+                let (generation, request) = pick::decode_request(kind, packet.payload)?;
                 Ok(Self {
                     generation,
                     event: ClientEvent::Pick(request),
@@ -527,6 +523,27 @@ impl ClientMessage {
         write_ipc(message, |out| self.encode(out))
     }
 
+    /// Encode a pick request with its texts (ops 35-38).
+    pub fn encode_pick(
+        output: &mut [u8],
+        generation: u64,
+        request: PickRequest,
+        texts: &PickTexts<'_>,
+    ) -> Result<usize, DecodeError> {
+        pick::encode_request(output, generation, request, texts)
+    }
+
+    pub fn write_pick(
+        message: &mut libtoren::Message<'_>,
+        generation: u64,
+        request: PickRequest,
+        texts: &PickTexts<'_>,
+    ) -> Result<(), DecodeError> {
+        write_ipc(message, |out| {
+            Self::encode_pick(out, generation, request, texts)
+        })
+    }
+
     /// Register a buffer with one memory object in IPC attachment slot zero.
     pub fn write_registration(
         self,
@@ -605,23 +622,6 @@ impl CompositorMessage {
             CompositorEvent::StateRequested => encode_words(output, 34, &[g]),
             CompositorEvent::PickStarted { serial } => {
                 encode_words(output, 39, &[g, nonzero(serial)?])
-            }
-            CompositorEvent::FileChosen { serial, kind, name }
-                if pick::valid_name(name.as_str()) =>
-            {
-                let text = name.as_bytes();
-                let len = header(output, PROTOCOL, VERSION, 40, 0, 24 + text.len())?;
-                let words = [g, nonzero(serial)?, pair(kind as u32, text.len() as u32)];
-                for (out, word) in output[HEADER_SIZE..HEADER_SIZE + 24]
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(words)
-                {
-                    *out = word.to_le_bytes();
-                }
-                output[HEADER_SIZE + 24..len].copy_from_slice(text);
-                Ok(len)
             }
             CompositorEvent::PickEnded { serial, reason } => {
                 encode_words(output, 41, &[g, nonzero(serial)?, reason as u64])
@@ -790,32 +790,8 @@ impl CompositorMessage {
                 )
             }
             40 => {
-                let (words, text) = packet
-                    .payload
-                    .split_at_checked(24)
-                    .ok_or(DecodeError::Length)?;
-                let [g, serial, shape] = decode_words(words)?;
-                let (kind, len) = split(shape);
-                let kind = match kind {
-                    0 => ObjectKind::File,
-                    1 => ObjectKind::Folder,
-                    _ => return Err(DecodeError::Value),
-                };
-                if len as usize != text.len() {
-                    return Err(DecodeError::Length);
-                }
-                let name = PickName::from_bytes(text)?;
-                if !pick::valid_name(name.as_str()) {
-                    return Err(DecodeError::Value);
-                }
-                (
-                    g,
-                    CompositorEvent::FileChosen {
-                        serial: nonzero(serial)?,
-                        kind,
-                        name,
-                    },
-                )
+                let (g, serial, kind, _) = pick::decode_chosen(packet.payload)?;
+                (g, CompositorEvent::FileChosen { serial, kind })
             }
             41 => {
                 let [g, serial, reason] = decode_words(packet.payload)?;
@@ -888,17 +864,26 @@ impl CompositorMessage {
         write_ipc(message, |out| self.encode(out))
     }
 
-    /// `FileChosen` with the chosen object's capability in IPC attachment
-    /// slot zero.
+    /// Encode `FileChosen` with its display name (a valid name, see
+    /// [`pick::valid_name`]). `encode` refuses it without the name.
+    pub fn encode_chosen(self, output: &mut [u8], name: &str) -> Result<usize, DecodeError> {
+        match self.event {
+            CompositorEvent::FileChosen { serial, kind } => {
+                pick::encode_chosen(output, self.generation, serial, kind, name)
+            }
+            _ => Err(DecodeError::Value),
+        }
+    }
+
+    /// `FileChosen` with its name and the chosen object's capability in
+    /// IPC attachment slot zero.
     pub fn write_with_handle(
         self,
         message: &mut libtoren::Message<'_>,
+        name: &str,
         handle: libtoren::Handle,
     ) -> Result<(), DecodeError> {
-        if !matches!(self.event, CompositorEvent::FileChosen { .. }) {
-            return Err(DecodeError::Value);
-        }
-        write_ipc(message, |out| self.encode(out))?;
+        write_ipc(message, |out| self.encode_chosen(out, name))?;
         message.push_cap(handle).map_err(|_| DecodeError::Value)
     }
 
@@ -927,79 +912,6 @@ impl CompositorMessage {
         }
         Ok((event, handle))
     }
-}
-
-/// Ops 35-38: generation, flags (bit 0 read-write, bit 1 multiple), the
-/// three text lengths (name, label, filter; 16 bits each), then the texts.
-fn encode_pick(
-    output: &mut [u8],
-    generation: u64,
-    request: PickRequest,
-) -> Result<usize, DecodeError> {
-    let texts = [
-        request.name.as_bytes(),
-        request.label.as_bytes(),
-        request.filter.as_bytes(),
-    ];
-    let total: usize = texts.iter().map(|t| t.len()).sum();
-    let len = header(
-        output,
-        PROTOCOL,
-        VERSION,
-        request.kind as u32,
-        0,
-        24 + total,
-    )?;
-    let flags = u64::from(request.write) | u64::from(request.multiple) << 1;
-    let lengths = texts
-        .iter()
-        .enumerate()
-        .fold(0u64, |acc, (i, t)| acc | (t.len() as u64) << (16 * i));
-    for (out, word) in output[HEADER_SIZE..HEADER_SIZE + 24]
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip([generation, flags, lengths])
-    {
-        *out = word.to_le_bytes();
-    }
-    let mut at = HEADER_SIZE + 24;
-    for text in texts {
-        output[at..at + text.len()].copy_from_slice(text);
-        at += text.len();
-    }
-    debug_assert_eq!(at, len);
-    Ok(len)
-}
-
-fn decode_pick(kind: PickKind, payload: &[u8]) -> Result<(u64, PickRequest), DecodeError> {
-    let (words, mut text) = payload.split_at_checked(24).ok_or(DecodeError::Length)?;
-    let [generation, flags, lengths] = decode_words(words)?;
-    if flags & !0b11 != 0 || lengths >> 48 != 0 {
-        return Err(DecodeError::Value);
-    }
-    let mut take = |index: u32| {
-        let len = (lengths >> (16 * index)) as u16 as usize;
-        let (head, rest) = text.split_at_checked(len).ok_or(DecodeError::Length)?;
-        text = rest;
-        Ok::<_, DecodeError>(head)
-    };
-    let (name, label, filter) = (take(0)?, take(1)?, take(2)?);
-    if !text.is_empty() {
-        return Err(DecodeError::Length);
-    }
-    let request = PickRequest {
-        kind,
-        write: flags & 1 != 0,
-        multiple: flags & 2 != 0,
-        name: PickName::from_bytes(name)?,
-        label: pick::FilterLabel::from_bytes(label)?,
-        filter: pick::Filter::from_bytes(filter)?,
-    };
-    if !request.valid() {
-        return Err(DecodeError::Value);
-    }
-    Ok((generation, request))
 }
 
 fn ipc_bytes<'a>(message: &'a libtoren::Message<'_>) -> Result<&'a [u8], DecodeError> {

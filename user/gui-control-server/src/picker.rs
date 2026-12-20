@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn read_write_opens_and_folders_need_files_rw_but_saves_do_not() {
         let picker = connected();
-        let save = PickRequest::save_file("a.txt").unwrap();
+        let save = PickRequest::save_file();
         assert_eq!(picker.admit(1, Some(EDITOR), true, &save), Ok(1));
         for request in [
             PickRequest::open_file(true, false),

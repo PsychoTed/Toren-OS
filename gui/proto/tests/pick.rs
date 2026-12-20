@@ -5,20 +5,32 @@ use libtoren::wire::{DecodeError, HEADER_SIZE};
 use proptest::prelude::*;
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, MAX_ENCODED, ObjectKind,
-    PickEnd, PickKind, PickName, PickRequest, Rejection,
-    pick::{MAX_PICK_NAME_BYTES, valid_filter, valid_name},
+    PickEnd, PickKind, PickRequest, PickTexts, Rejection,
+    pick::{MAX_PICK_NAME_BYTES, chosen_name, valid_filter, valid_name},
 };
 
-fn roundtrip_client(request: PickRequest) -> Vec<u8> {
-    let message = ClientMessage {
-        generation: 7,
-        event: ClientEvent::Pick(request),
-    };
+fn texts<'a>(name: &'a str, label: &'a str, filter: &'a str) -> PickTexts<'a> {
+    PickTexts {
+        name,
+        label,
+        filter,
+    }
+}
+
+fn roundtrip_client(request: PickRequest, texts: &PickTexts<'_>) -> Vec<u8> {
     let mut bytes = [0; MAX_ENCODED];
-    let len = message.encode(&mut bytes).unwrap();
-    assert_eq!(ClientMessage::decode(&bytes[..len]), Ok(message));
+    let len = ClientMessage::encode_pick(&mut bytes, 7, request, texts).unwrap();
+    assert_eq!(
+        ClientMessage::decode(&bytes[..len]),
+        Ok(ClientMessage {
+            generation: 7,
+            event: ClientEvent::Pick(request),
+        })
+    );
+    assert_eq!(PickTexts::of(&bytes[..len]).as_ref(), Some(texts));
     for cut in 0..len {
         assert!(ClientMessage::decode(&bytes[..cut]).is_err(), "cut {cut}");
+        assert_eq!(PickTexts::of(&bytes[..cut]), None);
     }
     bytes[..len].to_vec()
 }
@@ -26,92 +38,109 @@ fn roundtrip_client(request: PickRequest) -> Vec<u8> {
 #[test]
 fn every_pick_kind_roundtrips_with_its_own_op() {
     let longest = "n".repeat(MAX_PICK_NAME_BYTES);
-    let requests = [
-        PickRequest::open_file(false, false),
-        PickRequest::open_file(true, true)
-            .with_filter("Text files", "txt md")
-            .unwrap(),
-        PickRequest::save_file("").unwrap(),
-        PickRequest::save_file("notes.txt")
-            .unwrap()
-            .with_filter("Textfiler", "txt")
-            .unwrap(),
-        PickRequest::save_file(&longest)
-            .unwrap()
-            .with_filter(&"l".repeat(64), "a1 b2 c3 d4 e5 f6 g7 h8")
-            .unwrap(),
-        PickRequest::open_folder(false),
-        PickRequest::open_folder(true),
-        PickRequest::recent_files(),
+    let label = "l".repeat(64);
+    let cases = [
+        (PickRequest::open_file(false, false), PickTexts::NONE),
+        (
+            PickRequest::open_file(true, true),
+            texts("", "Text files", "txt md"),
+        ),
+        (PickRequest::save_file(), PickTexts::NONE),
+        (
+            PickRequest::save_file(),
+            texts("notes.txt", "Textfiler", "txt"),
+        ),
+        (
+            PickRequest::save_file(),
+            texts(&longest, &label, "a1 b2 c3 d4 e5 f6 g7 h8"),
+        ),
+        (PickRequest::open_folder(false), PickTexts::NONE),
+        (PickRequest::open_folder(true), PickTexts::NONE),
+        (PickRequest::recent_files(), PickTexts::NONE),
     ];
-    for request in requests {
-        let bytes = roundtrip_client(request);
+    for (request, texts) in cases {
+        let bytes = roundtrip_client(request, &texts);
         assert_eq!(
             u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
             request.kind as u32
+        );
+        assert!(bytes.len() <= MAX_ENCODED);
+    }
+    // `encode` writes a pick without texts.
+    let message = ClientMessage {
+        generation: 1,
+        event: ClientEvent::Pick(PickRequest::recent_files()),
+    };
+    let mut bytes = [0; MAX_ENCODED];
+    let len = message.encode(&mut bytes).unwrap();
+    assert_eq!(ClientMessage::decode(&bytes[..len]), Ok(message));
+}
+
+#[test]
+fn combinations_the_constructors_never_build_are_rejected() {
+    let open = PickRequest::open_file(false, false);
+    let long_label = "l".repeat(65);
+    let bad = [
+        // An open names no file; a folder or recent pick takes no texts.
+        (open, texts("a.txt", "", "")),
+        (
+            PickRequest {
+                multiple: true,
+                ..PickRequest::open_folder(false)
+            },
+            PickTexts::NONE,
+        ),
+        (
+            PickRequest {
+                write: true,
+                ..PickRequest::recent_files()
+            },
+            PickTexts::NONE,
+        ),
+        (PickRequest::open_folder(false), texts("", "Text", "txt")),
+        // A save is always read-write and single.
+        (
+            PickRequest {
+                write: false,
+                ..PickRequest::save_file()
+            },
+            PickTexts::NONE,
+        ),
+        (
+            PickRequest {
+                multiple: true,
+                ..PickRequest::save_file()
+            },
+            PickTexts::NONE,
+        ),
+        // A label needs extensions and the other way round.
+        (open, texts("", "Text", "")),
+        (open, texts("", "", "txt")),
+        (open, texts("", "Te\nxt", "txt")),
+        (open, texts("", &long_label, "txt")),
+        (open, texts("", "Text", "TXT")),
+        (open, texts("", "Text", "a b c d e f g h i")),
+    ];
+    let mut bytes = [0; MAX_ENCODED];
+    for (request, texts) in bad {
+        assert!(!request.valid(&texts), "{request:?} {texts:?}");
+        assert_eq!(
+            ClientMessage::encode_pick(&mut bytes, 1, request, &texts),
+            Err(DecodeError::Value)
+        );
+    }
+    let longest = "n".repeat(MAX_PICK_NAME_BYTES + 1);
+    for name in [".", "..", "a/b", "a\0b", &longest] {
+        assert!(
+            !PickRequest::save_file().valid(&texts(name, "", "")),
+            "{name:?}"
         );
     }
 }
 
 #[test]
-fn combinations_the_constructors_never_build_are_rejected() {
-    let base = PickRequest::open_file(false, false);
-    let name = PickName::new("a.txt").unwrap();
-    let bad = [
-        // An open names no file; a folder or recent pick takes no filter.
-        PickRequest { name, ..base },
-        PickRequest {
-            kind: PickKind::OpenFolder,
-            multiple: true,
-            ..base
-        },
-        PickRequest {
-            kind: PickKind::RecentFiles,
-            write: true,
-            ..base
-        },
-        PickRequest {
-            kind: PickKind::OpenFolder,
-            ..base.with_filter("Text", "txt").unwrap()
-        },
-        // A save is always read-write and single.
-        PickRequest {
-            kind: PickKind::SaveFile,
-            ..base
-        },
-        PickRequest {
-            kind: PickKind::SaveFile,
-            write: true,
-            multiple: true,
-            ..base
-        },
-    ];
-    let mut bytes = [0; MAX_ENCODED];
-    for request in bad {
-        assert!(!request.valid(), "{request:?}");
-        let message = ClientMessage {
-            generation: 1,
-            event: ClientEvent::Pick(request),
-        };
-        assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
-    }
-    // A label needs extensions and the other way round; names stay names.
-    assert!(base.with_filter("Text", "").is_err());
-    assert!(base.with_filter("", "txt").is_err());
-    assert!(base.with_filter("Te\nxt", "txt").is_err());
-    for name in [".", "..", "a/b", "a\0b"] {
-        assert!(PickRequest::save_file(name).is_err(), "{name:?}");
-    }
-    assert!(PickRequest::save_file(&"n".repeat(MAX_PICK_NAME_BYTES + 1)).is_err());
-}
-
-#[test]
 fn decoded_flags_lengths_and_texts_are_checked() {
-    let request = PickRequest::save_file("a.txt")
-        .unwrap()
-        .with_filter("Text", "txt")
-        .unwrap();
-    let good = roundtrip_client(request);
+    let good = roundtrip_client(PickRequest::save_file(), &texts("a.txt", "Text", "txt"));
     let flags = HEADER_SIZE + 8;
     let lengths = HEADER_SIZE + 16;
     let mut bytes = good.clone();
@@ -124,12 +153,13 @@ fn decoded_flags_lengths_and_texts_are_checked() {
     bytes[lengths + 6] = 1; // a fourth length
     assert_eq!(ClientMessage::decode(&bytes), Err(DecodeError::Value));
     let mut bytes = good.clone();
-    bytes[lengths] = 4; // name "a.tx", label "tTex", filter "t" + one byte left
+    bytes[lengths] = 4; // the lengths no longer cover the texts
     assert!(ClientMessage::decode(&bytes).is_err());
     let mut bytes = good.clone();
     let text = HEADER_SIZE + 24;
     bytes[text + 1] = b'/'; // "a/txt"
     assert_eq!(ClientMessage::decode(&bytes), Err(DecodeError::Value));
+    assert_eq!(PickTexts::of(&bytes), None);
     let mut bytes = good;
     let filter = bytes.len() - 3;
     bytes[filter] = b'T'; // upper case extension
@@ -138,19 +168,8 @@ fn decoded_flags_lengths_and_texts_are_checked() {
 
 #[test]
 fn pick_events_roundtrip() {
-    let name = PickName::new(&"å".repeat(MAX_PICK_NAME_BYTES / 2)).unwrap();
     let events = [
         CompositorEvent::PickStarted { serial: 3 },
-        CompositorEvent::FileChosen {
-            serial: 3,
-            kind: ObjectKind::File,
-            name: PickName::new("notes.txt").unwrap(),
-        },
-        CompositorEvent::FileChosen {
-            serial: u64::MAX,
-            kind: ObjectKind::Folder,
-            name,
-        },
         CompositorEvent::PickEnded {
             serial: 3,
             reason: PickEnd::Done,
@@ -174,6 +193,25 @@ fn pick_events_roundtrip() {
             assert!(CompositorMessage::decode(&bytes[..cut]).is_err());
         }
     }
+    let long = "å".repeat(MAX_PICK_NAME_BYTES / 2);
+    for (serial, kind, name) in [
+        (3, ObjectKind::File, "notes.txt"),
+        (u64::MAX, ObjectKind::Folder, long.as_str()),
+    ] {
+        let message = CompositorMessage {
+            generation: 9,
+            event: CompositorEvent::FileChosen { serial, kind },
+        };
+        // The name is not part of the event: `encode` cannot write it.
+        assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
+        let len = message.encode_chosen(&mut bytes, name).unwrap();
+        assert_eq!(CompositorMessage::decode(&bytes[..len]), Ok(message));
+        assert_eq!(chosen_name(&bytes[..len]), Some(name));
+        for cut in 0..len {
+            assert!(CompositorMessage::decode(&bytes[..cut]).is_err());
+            assert_eq!(chosen_name(&bytes[..cut]), None);
+        }
+    }
 }
 
 #[test]
@@ -185,16 +223,6 @@ fn invalid_pick_events_are_rejected() {
             serial: 0,
             reason: PickEnd::Done,
         },
-        CompositorEvent::FileChosen {
-            serial: 1,
-            kind: ObjectKind::File,
-            name: PickName::new("..").unwrap(),
-        },
-        CompositorEvent::FileChosen {
-            serial: 1,
-            kind: ObjectKind::File,
-            name: PickName::EMPTY,
-        },
     ] {
         let message = CompositorMessage {
             generation: 1,
@@ -202,15 +230,29 @@ fn invalid_pick_events_are_rejected() {
         };
         assert_eq!(message.encode(&mut bytes), Err(DecodeError::Value));
     }
-    let chosen = CompositorMessage {
+    let chosen = |serial| CompositorMessage {
         generation: 1,
         event: CompositorEvent::FileChosen {
-            serial: 1,
+            serial,
             kind: ObjectKind::Folder,
-            name: PickName::new("Docs").unwrap(),
         },
     };
-    let len = chosen.encode(&mut bytes).unwrap();
+    for (serial, name) in [(1, ".."), (1, ""), (1, "a/b"), (0, "a")] {
+        assert_eq!(
+            chosen(serial).encode_chosen(&mut bytes, name),
+            Err(DecodeError::Value)
+        );
+    }
+    // Only FileChosen has a name.
+    let started = CompositorMessage {
+        generation: 1,
+        event: CompositorEvent::PickStarted { serial: 1 },
+    };
+    assert_eq!(
+        started.encode_chosen(&mut bytes, "a"),
+        Err(DecodeError::Value)
+    );
+    let len = chosen(1).encode_chosen(&mut bytes, "Docs").unwrap();
     let shape = HEADER_SIZE + 16;
     let mut bad = bytes[..len].to_vec();
     bad[shape] = 2; // unknown kind
@@ -233,15 +275,33 @@ fn invalid_pick_events_are_rejected() {
     );
 }
 
+#[test]
+fn protocol_events_stay_small() {
+    // They are copied through the compositor's call chain on a 16 KiB
+    // stack; texts stay in the message buffer.
+    assert!(
+        size_of::<ClientEvent>() <= 144,
+        "{}",
+        size_of::<ClientEvent>()
+    );
+    assert!(
+        size_of::<CompositorEvent>() <= 40,
+        "{}",
+        size_of::<CompositorEvent>()
+    );
+}
+
 proptest! {
     #[test]
     fn names_and_filters_follow_the_rules(name in ".{0,80}", filter in "[a-z0-9 A-Z.]{0,40}") {
-        let request = PickRequest::save_file(&name);
-        prop_assert_eq!(request.is_ok(), name.is_empty() || valid_name(&name));
-        let filtered = PickRequest::open_file(false, false).with_filter("Files", &filter);
-        prop_assert_eq!(filtered.is_ok(), !filter.is_empty() && valid_filter(&filter));
-        if let Ok(request) = filtered {
-            roundtrip_client(request);
+        let save = PickRequest::save_file();
+        let named = texts(&name, "", "");
+        prop_assert_eq!(save.valid(&named), name.is_empty() || valid_name(&name));
+        let filtered = texts("", "Files", &filter);
+        let open = PickRequest::open_file(false, false);
+        prop_assert_eq!(open.valid(&filtered), !filter.is_empty() && valid_filter(&filter));
+        if open.valid(&filtered) {
+            roundtrip_client(open, &filtered);
         }
     }
 
@@ -250,15 +310,33 @@ proptest! {
         let mut bytes = vec![0; HEADER_SIZE + payload.len()];
         libtoren::wire::header(&mut bytes, toren_gui_proto::PROTOCOL, toren_gui_proto::VERSION, op, 0, payload.len()).unwrap();
         bytes[HEADER_SIZE..].copy_from_slice(&payload);
-        if let Ok(message) = ClientMessage::decode(&bytes) {
-            let mut out = [0; MAX_ENCODED];
-            let len = message.encode(&mut out).unwrap();
+        let mut out = [0; MAX_ENCODED];
+        if let Ok(ClientMessage { generation, event: ClientEvent::Pick(request) }) = ClientMessage::decode(&bytes) {
+            let texts = PickTexts::of(&bytes).unwrap();
+            let len = ClientMessage::encode_pick(&mut out, generation, request, &texts).unwrap();
             prop_assert_eq!(&out[..len], &bytes[..]);
+        } else {
+            prop_assert_eq!(PickTexts::of(&bytes), None);
         }
         if let Ok(message) = CompositorMessage::decode(&bytes) {
-            let mut out = [0; MAX_ENCODED];
-            let len = message.encode(&mut out).unwrap();
+            let len = match chosen_name(&bytes) {
+                Some(name) => message.encode_chosen(&mut out, name).unwrap(),
+                None => message.encode(&mut out).unwrap(),
+            };
             prop_assert_eq!(&out[..len], &bytes[..]);
         }
+    }
+}
+
+#[test]
+fn pick_kinds_match_their_ops() {
+    for (kind, op) in [
+        (PickKind::OpenFile, 35),
+        (PickKind::SaveFile, 36),
+        (PickKind::OpenFolder, 37),
+        (PickKind::RecentFiles, 38),
+    ] {
+        assert_eq!(kind as u32, op);
+        assert_eq!(kind.shows_dialog(), op != 38);
     }
 }
