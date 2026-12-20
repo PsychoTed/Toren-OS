@@ -4,12 +4,16 @@ on:
   push:
     paths:
       - "gui/**"
+      - "user/gui-control-server/src/**"
+      - "user/toren-settings/src/**"
       - ".github/workflows/gui.yml"
       - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
   pull_request:
     paths:
       - "gui/**"
+      - "user/gui-control-server/src/**"
+      - "user/toren-settings/src/**"
       - ".github/workflows/gui.yml"
       - ".github/actions/remove-microsoft-apt-source/**"
       - "rust-toolchain.toml"
@@ -24,6 +28,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/remove-microsoft-apt-source
+      - name: Check desktop and toolkit colour roles
+        run: python3 gui/check-colours.py
       - name: Install Linux window dependencies
         run: |
           sudo apt-get update

@@ -18,6 +18,8 @@ mod desktop;
 mod desktop_settings;
 #[cfg(target_os = "none")]
 mod theme;
+#[cfg(any(target_os = "none", test))]
+mod trusted_colors;
 #[cfg(any(test, all(target_os = "none", feature = "bundled-wallpaper")))]
 mod wallpaper;
 #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
@@ -113,6 +115,7 @@ mod target {
     use super::rect::Rect;
     use super::sak::KeyEvent;
     use super::theme::palette;
+    use super::trusted_colors::{TRUSTED, decoration, slot_fill};
     use super::window_store::WindowStore;
     use core::cell::Cell;
     use libtoren::{
@@ -125,9 +128,6 @@ mod target {
     };
     use toren_settings::AutoHide as AutoHideMode;
     use toren_settings::Component::{AppsButton as AppsId, Dock as DockId};
-    /// Colours of trusted surfaces (secure attention view and its power
-    /// controls). Themes never reach them.
-    const TRUSTED: toren_settings::Palette = toren_settings::NIGHT;
 
     libtoren::entry!(run);
 
@@ -1788,7 +1788,7 @@ mod target {
             if old != current {
                 if let Some(Point(x, y)) = old {
                     display.draw_clipped(
-                        Rect(x, y, (output.width - x).min(4), (output.height - y).min(4)),
+                        Managed::cursor_bounds(display, Point(x, y), 8),
                         || {
                             display.fill_rect(
                                 0,
@@ -1802,7 +1802,7 @@ mod target {
                     )?;
                 }
                 if let Some(cursor) = current {
-                    Managed::draw_cursor(display, cursor, None)?;
+                    Managed::draw_cursor(display, cursor, None, &TRUSTED, 8)?;
                 }
             }
             Ok(())
@@ -2301,7 +2301,7 @@ mod target {
                             mark(left, row)?;
                         }
                         let colour = match (selected, missing) {
-                            (_, true) => colours.text_dim,
+                            (_, true) => colours.menu_hint(),
                             (true, false) => colours.text_bright,
                             (false, false) => colours.text,
                         };
@@ -2313,28 +2313,59 @@ mod target {
             Ok(())
         }
 
+        // Include the outline in both old and new damage. Secure attention
+        // reserves the first eight rows for its readiness marker.
+        fn cursor_bounds(display: &Display, Point(x, y): Point, top: u32) -> Rect {
+            let output = display.output();
+            let left = x.saturating_sub(1);
+            let above = y.saturating_sub(1).max(top);
+            Rect(
+                left,
+                above,
+                (x + 5).min(output.width) - left,
+                (y + 5).min(output.height) - above,
+            )
+        }
+
         fn draw_cursor(
             display: &Display,
             cursor: Point,
             resize: Option<(i32, i32)>,
+            colours: &toren_settings::Palette,
+            top: u32,
         ) -> Result<(), Error> {
             let Point(x, y) = cursor;
-            let output = display.output();
-            let width = (output.width - x).min(4);
-            let height = (output.height - y).min(4);
-            let white = [0xff; 3];
-            match resize {
-                Some((_, 0)) => display.fill_rect(x, y, width, 1, white),
-                Some((0, _)) => display.fill_rect(x, y, 1, height, white),
-                Some((horizontal, vertical)) if width == 4 && height == 4 => {
-                    for row in 0..4 {
-                        let column = if horizontal == vertical { row } else { 3 - row };
-                        display.fill_rect(x + column, y + row, 1, 1, white)?;
+            let bounds = Self::cursor_bounds(display, cursor, top);
+            // Paint all outlines first so adjacent diagonal strokes keep their cores.
+            for (pad, ink) in [(1, colours.background), (0, colours.text_bright)] {
+                let stroke = |dx: u32, dy: u32, w: u32, h: u32| {
+                    let left = x + dx;
+                    let above = y + dy;
+                    let l = left.saturating_sub(pad);
+                    let t = above.saturating_sub(pad);
+                    let rect = Rect(l, t, left + w + pad - l, above + h + pad - t);
+                    if let Some(Rect(x, y, w, h)) = bounds.intersect(rect) {
+                        display.fill_rect(x, y, w, h, ink)?;
                     }
-                    Ok(())
+                    Ok::<(), Error>(())
+                };
+                match resize {
+                    Some((_, 0)) => stroke(0, 0, 4, 1)?,
+                    Some((0, _)) => stroke(0, 0, 1, 4)?,
+                    Some((horizontal, vertical)) => {
+                        for row in 0..4 {
+                            stroke(
+                                if horizontal == vertical { row } else { 3 - row },
+                                row,
+                                1,
+                                1,
+                            )?;
+                        }
+                    }
+                    None => stroke(0, 0, 4, 4)?,
                 }
-                _ => display.fill_rect(x, y, width, height, white),
             }
+            Ok(())
         }
     }
 
@@ -2431,16 +2462,8 @@ mod target {
                     }
                 }
             }
-            {
-                let output = self.displays[0].output();
-                for Point(x, y) in [cursor, new_cursor] {
-                    self.repaint_managed(Rect(
-                        x,
-                        y,
-                        (output.width - x).min(4),
-                        (output.height - y).min(4),
-                    ))?;
-                }
+            for point in [cursor, new_cursor] {
+                self.repaint_managed(Managed::cursor_bounds(&self.displays[0], point, 0))?;
             }
             Ok(())
         }
@@ -2488,11 +2511,11 @@ mod target {
                             let focused = managed.layout.focus() == Some(slot);
                             // A trusted window (the file dialog, ADR-0037)
                             // keeps the trusted colours whatever the theme.
-                            let title_bg = match (trusted, focused) {
-                                (true, true) => TRUSTED.surface_raised,
-                                (true, false) => TRUSTED.surface,
-                                (false, true) => palette().surface_raised,
-                                (false, false) => palette().surface,
+                            let colours = decoration(trusted, palette());
+                            let title_bg = if focused {
+                                colours.surface_raised
+                            } else {
+                                colours.surface
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
                             let buttons = managed.layout.buttons(slot);
@@ -2500,7 +2523,7 @@ mod target {
                                 // Maximize: a box, or two stacked boxes to restore.
                                 let left = x + width - 28;
                                 let outline = |x: u32, y: u32, w: u32, h: u32| {
-                                    let colour = palette().text;
+                                    let colour = colours.text;
                                     display.fill_rect(x, y, w, 1, colour)?;
                                     display.fill_rect(x, y + h - 1, w, 1, colour)?;
                                     display.fill_rect(x, y, 1, h, colour)?;
@@ -2538,20 +2561,22 @@ mod target {
                                     TRUSTED.text,
                                 )?;
                             } else {
-                                display.desktop_text(
+                                display.text_in(
                                     x + 4,
                                     y + 4,
                                     width - 4 - buttons * 16,
                                     title,
+                                    colours.text,
                                 )?;
                             }
                             if buttons >= 2 {
                                 let minimize = managed.layout.minimize_index(slot);
-                                display.desktop_text(
+                                display.text_in(
                                     x + width - (minimize + 1) * 16 + 4,
                                     y + 4,
                                     12,
                                     "-",
+                                    colours.text,
                                 )?;
                             }
                             if managed.layout.has_permissions(slot) {
@@ -2559,20 +2584,20 @@ mod target {
                                 // (ADR-0037 section 5), drawn here so no app
                                 // can hide or fake it.
                                 let left = x + width - buttons * 16 + 4;
-                                let ink = palette().text;
+                                let ink = colours.text;
                                 display.fill_rect(left, y + 10, 9, 7, ink)?;
                                 display.fill_rect(left + 1, y + 5, 1, 5, ink)?;
                                 display.fill_rect(left + 7, y + 5, 1, 5, ink)?;
                                 display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
                                 display.fill_rect(left + 4, y + 12, 1, 3, title_bg)?;
                             }
-                            display.desktop_text(x + width - 12, y + 4, 12, "x")?;
+                            display.text_in(x + width - 12, y + 4, 12, "x", colours.text)?;
                         }
                         let y = y + bar;
                         if damage.intersect(Rect(x, y, width, height)).is_some() {
                             if self.visible[slot] == WindowView::Prompt {
                                 super::display::draw_close_prompt(self.snapshot);
-                                display.fill_rect(x, y, width, height, palette().background)?;
+                                display.fill_rect(x, y, width, height, TRUSTED.background)?;
                                 display.present_at(x, y, WIDTH, self.snapshot)?;
                             } else {
                                 let (buffer_width, buffer_height) =
@@ -2582,29 +2607,17 @@ mod target {
                                     Some(store) => store.frame(slot),
                                     None => Some(self.windows[slot].as_slice()),
                                 };
-                                match frame.filter(|frame| frame.len() >= length) {
-                                    Some(frame) => {
-                                        // A one-pixel seam at uneven scales
-                                        // shows the background, not old pixels.
-                                        if super::scale::percent() != 100 {
-                                            display.fill_rect(
-                                                x,
-                                                y,
-                                                width,
-                                                height,
-                                                palette().background,
-                                            )?;
-                                        }
-                                        display.present_at(x, y, buffer_width, &frame[..length])?
-                                    }
-                                    // No frame of this size yet.
-                                    None => display.fill_rect(
-                                        x,
-                                        y,
-                                        width,
-                                        height,
-                                        palette().background,
-                                    )?,
+                                let frame = frame.filter(|frame| frame.len() >= length);
+                                if let Some(fill) = slot_fill(
+                                    trusted,
+                                    palette(),
+                                    frame.is_some(),
+                                    super::scale::percent() != 100,
+                                ) {
+                                    display.fill_rect(x, y, width, height, fill)?;
+                                }
+                                if let Some(frame) = frame {
+                                    display.present_at(x, y, buffer_width, &frame[..length])?;
                                 }
                             }
                         }
@@ -2655,6 +2668,8 @@ mod target {
                     display,
                     managed.layout.cursor(),
                     managed.layout.resize_cursor(),
+                    palette(),
+                    0,
                 )
             })
         }

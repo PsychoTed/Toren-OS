@@ -18,36 +18,11 @@ pub enum Role {
     Error,
 }
 
-/// The values of every role, as RGB. The Toren backend fills it from the
-/// settings service's theme record; the same roles as `toren-settings`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Palette {
-    pub background: [u8; 3],
-    pub surface: [u8; 3],
-    pub surface_raised: [u8; 3],
-    pub text: [u8; 3],
-    pub text_bright: [u8; 3],
-    pub text_dim: [u8; 3],
-    pub accent: [u8; 3],
-    pub ok: [u8; 3],
-    pub warning: [u8; 3],
-    pub error: [u8; 3],
-}
+pub use crate::night::Palette;
 
 impl Palette {
     /// Toren Night, the default theme (ADR-0016 colours).
-    pub const NIGHT: Self = Self {
-        background: [0x10, 0x14, 0x1c],
-        surface: [0x1c, 0x24, 0x30],
-        surface_raised: [0x30, 0x42, 0x58],
-        text: [0xc8, 0xcc, 0xd4],
-        text_bright: [0xff, 0xff, 0xff],
-        text_dim: [0x6b, 0x72, 0x80],
-        accent: [0x56, 0xc8, 0xe8],
-        ok: [0x5f, 0xd3, 0x8d],
-        warning: [0xf2, 0xc1, 0x4e],
-        error: [0xff, 0x6b, 0x6b],
-    };
+    pub const NIGHT: Self = crate::night::NIGHT;
 
     pub fn color(&self, role: Role) -> [u8; 3] {
         match role {

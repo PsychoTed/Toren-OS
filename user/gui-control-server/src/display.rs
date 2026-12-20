@@ -8,6 +8,12 @@ use super::scale;
 use libtoren::{Error, Handle, display_info, mem_map, mem_map_object, mem_unmap};
 use toren_gui_proto::Output;
 
+use crate::trusted_colors::TRUSTED;
+
+fn bgrx([r, g, b]: [u8; 3]) -> [u8; 4] {
+    [b, g, r, 0]
+}
+
 const ADDRESS: usize = 0x1200_0000;
 // Exclusive anonymous staging arena, disjoint from the framebuffer,
 // wallpaper, and launcher stack. The process owns the mapping until exit.
@@ -199,13 +205,13 @@ impl Display {
         // trusted controls.
         self.fill_physical(
             Rect(0, 0, self.output.width, self.output.height),
-            [0x10, 0x14, 0x1c],
+            TRUSTED.background,
         );
         Ok(())
     }
 
     pub fn finish_secure_attention(&self) -> Result<(), Error> {
-        const MARKER: [u8; 3] = [0x56, 0xc8, 0xe8];
+        const MARKER: [u8; 3] = TRUSTED.accent;
         // The marker stays eight physical rows at every scale: the checks
         // that look for it read physical pixels.
         self.fill_physical(Rect(0, 1, self.output.width, 7), MARKER);
@@ -575,9 +581,11 @@ impl Display {
         pixels.fill(0);
         if let Some(title) = title {
             // A dedicated compositor-owned text strip, outside client pixels.
-            const BG: [u8; 4] = [0x30, 0x24, 0x1c, 0];
+            let colours = crate::theme::palette();
+            let bg = bgrx(colours.surface_raised);
+            let fg = bgrx(colours.text);
             for pixel in pixels.as_chunks_mut::<4>().0 {
-                *pixel = BG;
+                *pixel = bg;
             }
             let mut left = 4;
             for ch in title.chars() {
@@ -591,9 +599,9 @@ impl Display {
                     for (dx, &alpha) in row.iter().enumerate() {
                         let offset = dy * ROW + (left + dx) * 4;
                         for channel in 0..3 {
-                            pixels[offset + channel] = ((u16::from(BG[channel])
+                            pixels[offset + channel] = ((u16::from(bg[channel])
                                 * u16::from(255 - alpha)
-                                + 235 * u16::from(alpha)
+                                + u16::from(fg[channel]) * u16::from(alpha)
                                 + 127)
                                 / 255) as u8;
                         }
@@ -692,8 +700,8 @@ fn glyph(
 pub fn draw_close_prompt(snapshot: &mut [u8; BYTES]) {
     use noto_sans_mono_bitmap::{FontWeight, RasterHeight, get_raster};
 
-    let background = [0x1c, 0x14, 0x10, 0];
-    let foreground: [u8; 4] = [0xe8, 0xc8, 0x56, 0];
+    let background = bgrx(TRUSTED.background);
+    let foreground: [u8; 4] = bgrx(TRUSTED.accent);
     for pixel in snapshot.as_chunks_mut::<4>().0 {
         *pixel = background;
     }

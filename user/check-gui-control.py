@@ -142,7 +142,7 @@ def check_title_strip(monitor, left, visible):
     title = b"".join(pixels[(y * width + left) * 3:(y * width + left + 192) * 3]
                      for y in range(16))
     if visible:
-        if bytes.fromhex("1c2430") not in title or bytes.fromhex("ebebeb") not in title:
+        if THEMES["night"]["raised"] not in title or THEMES["night"]["text"] not in title:
             raise ValueError("compositor-owned title strip is missing")
     elif title != bytes(192 * 16 * 3):
         raise ValueError("closed window retained title pixels")
@@ -1077,12 +1077,28 @@ def restart_from_floating_menu(monitor):
 
 # Bundled theme colours (user/toren-settings/src/lib.rs), as framebuffer RGB.
 THEMES = {
-    "night": {"background": bytes.fromhex("10141c"), "raised": bytes.fromhex("304258")},
-    "day": {"background": bytes.fromhex("f4f5f7"), "raised": bytes.fromhex("dbeafe")},
+    "night": {
+        "background": bytes.fromhex("10141c"),
+        "surface": bytes.fromhex("1c2430"),
+        "raised": bytes.fromhex("304258"),
+        "text": bytes.fromhex("c8ccd4"),
+    },
+    "day": {
+        "background": bytes.fromhex("f4f5f7"),
+        "surface": bytes.fromhex("ffffff"),
+        "raised": bytes.fromhex("dbeafe"),
+        "text": bytes.fromhex("1f2937"),
+    },
+    "high-contrast": {
+        "background": bytes.fromhex("000000"),
+        "surface": bytes.fromhex("000000"),
+        "raised": bytes.fromhex("00205c"),
+        "text": bytes.fromhex("ffffff"),
+    },
 }
 
 
-def check_settings(monitor, scenario):
+def check_settings(monitor, scenario, screenshots=None):
     """The selected theme reaches the compositor and the terminal, applies
     live, persists across a reboot and falls back to Toren Night when the
     user settings file is corrupt (ADR-0028 section 7, item 6)."""
@@ -1093,8 +1109,7 @@ def check_settings(monitor, scenario):
             })
             time.sleep(0.08)
 
-    def terminal_cell():
-        width, pixels = read_framebuffer(monitor)
+    def terminal_cell(width, pixels):
         height = len(pixels) // (3 * width)
         rows = launch_extent(width, height)[1] // 16
         y = WINDOW_TOP + MANAGED_TITLE_HEIGHT + (rows - 1) * 16
@@ -1103,23 +1118,81 @@ def check_settings(monitor, scenario):
         return {pixels[(line * width + x + dx) * 3:(line * width + x + dx) * 3 + 3]
                 for line in range(y, y + 16) for dx in range(0, 64, 4)}
 
-    def title_bar():
-        # The focused terminal's title bar, drawn by the compositor in
-        # surface_raised. (Not the Apps button: a layout case may have
-        # moved it on a reused settings disk.)
-        width, pixels = read_framebuffer(monitor)
-        location = ((WINDOW_TOP + 1) * width + 20) * 3
-        return pixels[location:location + 3]
+    def title_ink(width, pixels, colour):
+        return any(pixels[i:i + 3] == colour
+                   for y in range(WINDOW_TOP + 4, WINDOW_TOP + 20)
+                   for i in range((y * width + 20) * 3, (y * width + 148) * 3, 3))
+
+    def capture(name):
+        if not screenshots:
+            return
+        folder = Path(screenshots).resolve()
+        folder.mkdir(parents=True, exist_ok=True)
+        for state in ("desktop", "menu"):
+            if state == "menu":
+                inject_key(monitor, "meta_l")
+            time.sleep(0.35)
+            qmp(monitor, "screendump", {"filename": str(folder / f"{name}-{state}.png"),
+                                        "format": "png"})
+        inject_key(monitor, "esc")
+        time.sleep(0.25)
+
+    def check_pointer(name):
+        # The raised title contrasts with the outline, unlike the desktop.
+        x, y = 160, WINDOW_TOP + 10
+        pointer_move(monitor, x, y)
+        ink = bytes.fromhex("111827" if name == "day" else "ffffff")
+        edge = THEMES[name]["background"]
+        deadline = time.monotonic() + 4
+        while True:
+            width, pixels = read_framebuffer(monitor)
+            def sample(dx, dy):
+                i = ((y + dy) * width + x + dx) * 3
+                return pixels[i:i + 3]
+            if all(sample(dx, dy) == (ink if 0 <= dx < 4 and 0 <= dy < 4 else edge)
+                   for dy in range(-1, 5) for dx in range(-1, 5)):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f"{name} pointer core or outline missing")
+            time.sleep(0.05)
+        if screenshots:
+            path = Path(screenshots).resolve() / f"{name}-pointer.png"
+            qmp(monitor, "screendump", {"filename": str(path), "format": "png"})
+        pointer_move(monitor, -x, -y)
 
     def await_theme(name):
         colours = THEMES[name]
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
-            if title_bar() == colours["raised"] and terminal_cell() == {colours["background"]}:
+            # Sample one frame so a transition cannot mix two themes.
+            width, pixels = read_framebuffer(monitor)
+            height = len(pixels) // (3 * width)
+
+            def pixel(x, y):
+                offset = (y * width + x) * 3
+                return pixels[offset:offset + 3]
+
+            title = pixel(20, WINDOW_TOP + 1)
+            cell = terminal_cell(width, pixels)
+            if (title == colours["raised"] and title_ink(width, pixels, colours["text"])
+                    and cell == {colours["background"]}):
+                if scenario == "save":  # A fresh disk with default component positions.
+                    for x, y, role in (
+                        (9, 9, "raised"),
+                        (tray_rect(width)[0] - 8 - 114, 9, "surface"),
+                        (tray_rect(width)[0], 9, "surface"),
+                        (clock_rect(width)[0], 9, "surface"),
+                        (dock_x(width) + 1, height - 31, "raised"),
+                    ):
+                        if pixel(x, y) != colours[role]:
+                            raise ValueError(f"{name} {role} at {x},{y}: {pixel(x, y).hex()}")
+                capture(name)
+                if scenario == "save":
+                    check_pointer(name)
                 return
             time.sleep(0.1)
         raise ValueError(f"desktop and terminal did not show theme {name} ({scenario}): title bar "
-                         f"{title_bar().hex()}, terminal {sorted(c.hex() for c in terminal_cell())}")
+                         f"{title.hex()}, terminal {sorted(c.hex() for c in cell)}")
 
     def cursor_shown(background):
         # The terminal's own first frame: its input cell mixes background
@@ -1141,6 +1214,9 @@ def check_settings(monitor, scenario):
             raise ValueError(f"terminal did not draw its first frame in theme {initial}")
         time.sleep(0.1)
     await_theme(initial)
+    if scenario == "save":
+        type_keys([*"theme", "spc", *"set", "spc", *"high", "minus", *"contrast", "ret"])
+        await_theme("high-contrast")
     if scenario in ("save", "corrupt"):
         # Live apply: one command, no restart of either process.
         type_keys([*"theme", "spc", *"set", "spc", *"day", "ret"])
@@ -1148,7 +1224,13 @@ def check_settings(monitor, scenario):
     print(f"Settings {scenario}: theme {initial} at start"
           + (", day applied live" if scenario != "persisted" else ""))
     if scenario == "save":
+        _, pixels = read_framebuffer(monitor)
+        if pixels[:3] != bytes.fromhex("111827"):
+            raise ValueError(f"Day pointer did not use text_bright: {pixels[:3].hex()}")
         check_power_controls(monitor, "apps-restart", "day")
+    elif scenario == "persisted":
+        # The fixed trusted view must still fill every pixel under Day.
+        check_power_controls(monitor, "sak-off", "day")
 
 
 
@@ -1325,7 +1407,7 @@ def check_guest(args, idle, monitor, input_failure):
                     if not settings_checked and b"settings-server: ready" in transcript and b"gui-launcher: ready" in transcript:
                         if args.test_settings == "corrupt" and b"invalid user settings; using defaults" not in transcript:
                             raise ValueError("corrupt settings were not reported")
-                        check_settings(monitor, args.test_settings)
+                        check_settings(monitor, args.test_settings, args.theme_screenshots)
                         if args.test_settings != "corrupt":
                             return True
                         settings_checked = True
@@ -1655,6 +1737,7 @@ if __name__ == "__main__":
     mode.add_argument("--test-window-management", action="store_true")
     mode.add_argument("--test-launcher", action="store_true")
     mode.add_argument("--test-scale", type=int, choices=(125, 150, 175, 200))
+    parser.add_argument("--theme-screenshots", help="with --test-settings save: capture desktop and menu PNGs")
     parser.add_argument("--screenshot", help="with --test-scale: save a PNG here")
     mode.add_argument("--test-settings", choices=(
         "save", "persisted", "corrupt", "clock-save", "clock-persisted",

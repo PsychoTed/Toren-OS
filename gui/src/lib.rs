@@ -10,6 +10,9 @@ pub mod app;
 pub mod compositor;
 #[cfg(feature = "headless")]
 pub mod headless;
+// Share the compiled default without linking the settings IPC client.
+#[path = "../../user/toren-settings/src/night.rs"]
+mod night;
 mod ui;
 mod window;
 

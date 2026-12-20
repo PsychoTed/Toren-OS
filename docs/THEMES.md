@@ -1,12 +1,18 @@
 # How to build your own theme
 
 **Status:** guide for the design in [ADR-0028](adr/0028-settings-storage-and-themes.md) (themes) and
-[ADR-0031](adr/0031-desktop-shell-layout-glass-and-workspaces.md) (glass, window style), both proposals.
+[ADR-0031](adr/0031-desktop-shell-layout-glass-and-workspaces.md) (glass, window style).
 Today choosing a bundled theme is implemented (`theme list | set <name> | reset` in the GUI
-terminal, live apply, kept across reboots); custom theme files, overrides and
+terminal, live apply, saved across reboots on disk); custom theme files, overrides and
 glass arrive with the steps in those ADRs. Commands (`theme export`, `theme check`) and key names here are
 the target; if the code and this guide
 ever disagree, the code's schema wins and this guide is a bug.
+
+Ordinary window titles follow the selected colours. The pointer and resize grips use
+a bright text core and a one-pixel background outline. Missing apps use a
+blend of the text and dim text roles for readable labels on raised menus. Trusted window
+decorations, secure attention and the close prompt keep their fixed colours in every theme.
+Trusted window bodies also keep a fixed background while waiting for a frame and along scaling seams.
 
 ## The short version
 

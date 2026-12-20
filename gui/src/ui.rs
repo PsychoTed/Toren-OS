@@ -73,14 +73,14 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            background: [0x10, 0x14, 0x1c],
-            normal: [0xc8, 0xcc, 0xd4],
-            bright: [0xff, 0xff, 0xff],
-            dim: [0x6b, 0x72, 0x80],
-            green: [0x5f, 0xd3, 0x8d],
-            cyan: [0x56, 0xc8, 0xe8],
-            yellow: [0xf2, 0xc1, 0x4e],
-            red: [0xff, 0x6b, 0x6b],
+            background: crate::night::NIGHT.background,
+            normal: crate::night::NIGHT.text,
+            bright: crate::night::NIGHT.text_bright,
+            dim: crate::night::NIGHT.text_dim,
+            green: crate::night::NIGHT.ok,
+            cyan: crate::night::NIGHT.accent,
+            yellow: crate::night::NIGHT.warning,
+            red: crate::night::NIGHT.error,
         }
     }
 }
