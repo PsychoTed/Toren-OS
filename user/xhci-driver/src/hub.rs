@@ -241,8 +241,17 @@ impl HubPort {
         }
     }
 
+    /// Waiting for reset or reset recovery: the port's device is (or is
+    /// about to be) at the default address 0.
+    pub fn in_reset(self) -> bool {
+        matches!(self, Self::Reset { .. } | Self::Recover(_))
+    }
+
     /// After GET_STATUS; the caller has already cleared the change bits.
-    pub fn observe(&mut self, status: u16, change: u16, now: u64) -> Step {
+    /// `may_reset` false: another port is resetting or recovering, so a
+    /// debounced port waits (only one device at address 0 at a time, as
+    /// Linux's address0 lock; DOS-213).
+    pub fn observe(&mut self, status: u16, change: u16, now: u64, may_reset: bool) -> Step {
         let had_device = matches!(self, Self::Present);
         if status & CONNECTION == 0 {
             let was = *self;
@@ -266,6 +275,10 @@ impl HubPort {
             };
         }
         match *self {
+            Self::Debounce(at) if now >= at && !may_reset => {
+                *self = Self::Debounce(now.saturating_add(RESET_POLL_NS));
+                Step::Nothing
+            }
             Self::Debounce(at) if now >= at => {
                 *self = Self::resetting(now);
                 Step::Reset
@@ -368,6 +381,13 @@ impl Hub {
             .iter()
             .filter_map(|state| state.deadline())
             .min()
+    }
+
+    /// A port is resetting or recovering from reset.
+    pub fn any_in_reset(&self) -> bool {
+        self.states[..usize::from(self.ports)]
+            .iter()
+            .any(|state| state.in_reset())
     }
 
     /// No port waits for a timer or a status read (the boot scan is done).
@@ -507,30 +527,50 @@ mod tests {
     }
 
     #[test]
+    fn one_port_resets_at_a_time() {
+        let mut port = HubPort::Debounce(0);
+        // Another port is resetting: wait one poll interval, no reset.
+        assert_eq!(port.observe(CONNECTION, 0, 5, false), Step::Nothing);
+        assert_eq!(port, HubPort::Debounce(5 + RESET_POLL_NS));
+        assert!(!port.in_reset());
+        assert_eq!(
+            port.observe(CONNECTION, 0, 5 + RESET_POLL_NS, true),
+            Step::Reset
+        );
+        assert!(port.in_reset());
+    }
+
+    #[test]
     fn port_attach_reset_and_enumerate() {
         let connected = CONNECTION;
         let mut port = HubPort::Empty;
-        assert_eq!(port.observe(0, 0, 0), Step::Nothing);
-        assert_eq!(port.observe(connected, C_CONNECTION, 0), Step::Nothing);
+        assert_eq!(port.observe(0, 0, 0, true), Step::Nothing);
+        assert_eq!(
+            port.observe(connected, C_CONNECTION, 0, true),
+            Step::Nothing
+        );
         assert_eq!(port, HubPort::Debounce(DEBOUNCE_NS));
-        assert_eq!(port.observe(connected, 0, DEBOUNCE_NS - 1), Step::Nothing);
-        assert_eq!(port.observe(connected, 0, DEBOUNCE_NS), Step::Reset);
+        assert_eq!(
+            port.observe(connected, 0, DEBOUNCE_NS - 1, true),
+            Step::Nothing
+        );
+        assert_eq!(port.observe(connected, 0, DEBOUNCE_NS, true), Step::Reset);
         // Still resetting: poll again later.
         let now = DEBOUNCE_NS + RESET_POLL_NS;
-        assert_eq!(port.observe(connected | RESET, 0, now), Step::Nothing);
+        assert_eq!(port.observe(connected | RESET, 0, now, true), Step::Nothing);
         assert_eq!(port.deadline(), Some(now + RESET_POLL_NS));
         // Reset done (C_PORT_RESET already cleared by the caller).
         let enabled = connected | ENABLE | LOW_SPEED;
-        assert_eq!(port.observe(enabled, 1 << 4, now), Step::Nothing);
+        assert_eq!(port.observe(enabled, 1 << 4, now, true), Step::Nothing);
         assert_eq!(port, HubPort::Recover(now + RESET_RECOVERY_NS));
         assert_eq!(
-            port.observe(enabled, 0, now + RESET_RECOVERY_NS),
+            port.observe(enabled, 0, now + RESET_RECOVERY_NS, true),
             Step::Enumerate(2)
         );
         assert_eq!(port, HubPort::Present);
         assert_eq!(port.deadline(), None);
         // Unplugged.
-        assert_eq!(port.observe(0, C_CONNECTION, now), Step::Detach);
+        assert_eq!(port.observe(0, C_CONNECTION, now, true), Step::Detach);
         assert_eq!(port, HubPort::Empty);
     }
 
@@ -540,37 +580,46 @@ mod tests {
         let mut now = 0;
         for _ in 0..RESET_POLLS {
             now += RESET_POLL_NS;
-            assert_eq!(port.observe(CONNECTION | RESET, 0, now), Step::Nothing);
+            assert_eq!(
+                port.observe(CONNECTION | RESET, 0, now, true),
+                Step::Nothing
+            );
         }
         // An early read (change report) neither fails nor uses a poll.
-        assert_eq!(port.observe(CONNECTION | RESET, 0, now), Step::Nothing);
+        assert_eq!(
+            port.observe(CONNECTION | RESET, 0, now, true),
+            Step::Nothing
+        );
         now += RESET_POLL_NS;
-        assert_eq!(port.observe(CONNECTION | RESET, 0, now), Step::Fail);
+        assert_eq!(port.observe(CONNECTION | RESET, 0, now, true), Step::Fail);
         assert_eq!(port, HubPort::Failed);
         // A failed port waits for a new connection, which debounces again.
-        assert_eq!(port.observe(CONNECTION, 0, 1), Step::Nothing);
-        assert_eq!(port.observe(CONNECTION, C_CONNECTION, 1), Step::Nothing);
+        assert_eq!(port.observe(CONNECTION, 0, 1, true), Step::Nothing);
+        assert_eq!(
+            port.observe(CONNECTION, C_CONNECTION, 1, true),
+            Step::Nothing
+        );
         assert!(matches!(port, HubPort::Debounce(_)));
         // Replaced device: detach the old one, debounce the new one.
         let mut port = HubPort::Present;
         assert_eq!(
-            port.observe(CONNECTION | ENABLE, C_CONNECTION, 5),
+            port.observe(CONNECTION | ENABLE, C_CONNECTION, 5, true),
             Step::Detach
         );
         assert!(matches!(port, HubPort::Debounce(_)));
         // Port disabled by the hub.
         let mut port = HubPort::Present;
-        assert_eq!(port.observe(CONNECTION, C_ENABLE, 5), Step::Detach);
+        assert_eq!(port.observe(CONNECTION, C_ENABLE, 5, true), Step::Detach);
         assert_eq!(port, HubPort::Failed);
         // Over-current.
         let mut port = HubPort::Present;
         assert_eq!(
-            port.observe(CONNECTION | ENABLE | OVER_CURRENT, 1 << 3, 5),
+            port.observe(CONNECTION | ENABLE | OVER_CURRENT, 1 << 3, 5, true),
             Step::Detach
         );
         // Recovery ends with the port disabled.
         let mut port = HubPort::Recover(0);
-        assert_eq!(port.observe(CONNECTION, 0, 0), Step::Fail);
+        assert_eq!(port.observe(CONNECTION, 0, 0, true), Step::Fail);
     }
 
     #[test]
