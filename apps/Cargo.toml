@@ -5,6 +5,7 @@
 members = [
     "toren-app",
     "calculator",
+    "echo-grid",
 ]
 resolver = "3"
 
