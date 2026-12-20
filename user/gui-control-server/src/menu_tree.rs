@@ -38,6 +38,9 @@ pub enum Target {
     Power(PowerAction),
     /// Turn `desktop.autohide` on or off; the menu stays open.
     AutoHide,
+    /// The Permissions page of the app with this ID, drawn by the
+    /// powerbox (ADR-0037 section 5).
+    Permissions(&'static str),
 }
 
 impl Target {
@@ -47,7 +50,7 @@ impl Target {
             Self::App(id) => Some(id),
             Self::Place(_) => Some(FILES),
             Self::Settings(_) => Some(SETTINGS),
-            Self::Power(_) | Self::AutoHide => None,
+            Self::Power(_) | Self::AutoHide | Self::Permissions(_) => None,
         }
     }
 }
@@ -99,6 +102,55 @@ const fn place(label: &'static str, id: &'static str) -> Row {
 /// The app that Enter launches right after the menu opens.
 const DEFAULT_APP: &str = "terminal";
 
+/// The Settings group's own entries; the App permissions rows follow.
+const FIXED_SETTINGS: [Row; 3] = [
+    Row::Entry {
+        label: "menu-settings-localisation",
+        hint: Some("menu-settings-localisation-hint"),
+        target: Target::Settings("localisation"),
+    },
+    Row::Entry {
+        label: "menu-settings-appearance",
+        hint: Some("menu-settings-appearance-hint"),
+        target: Target::Settings("appearance"),
+    },
+    // A toggle the desktop handles itself (issue #491). The menu
+    // shows AUTOHIDE_ON instead of this label while it is on.
+    Row::Entry {
+        label: AUTOHIDE_OFF,
+        hint: Some("menu-settings-autohide-hint"),
+        target: Target::AutoHide,
+    },
+];
+
+/// The heading over the App permissions rows (ADR-0037 section 5).
+pub const PERMISSIONS_HEADING: &str = "menu-heading-app-permissions";
+
+const PERMISSION_ROWS: &[Row] = crate::apps::PERMISSION_ROWS;
+const SETTINGS_LEN: usize = FIXED_SETTINGS.len()
+    + if PERMISSION_ROWS.is_empty() {
+        0
+    } else {
+        1 + PERMISSION_ROWS.len()
+    };
+
+/// The Settings group: its own entries, then a heading and one
+/// Permissions page per installed app, generated from the manifests.
+const SETTINGS_ROWS: [Row; SETTINGS_LEN] = {
+    let mut rows = [Row::Heading(PERMISSIONS_HEADING); SETTINGS_LEN];
+    let mut i = 0;
+    while i < FIXED_SETTINGS.len() {
+        rows[i] = FIXED_SETTINGS[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < PERMISSION_ROWS.len() {
+        rows[FIXED_SETTINGS.len() + 1 + j] = PERMISSION_ROWS[j];
+        j += 1;
+    }
+    rows
+};
+
 /// The default tree. `[component.apps_menu]` in `desktop.conf` will be able
 /// to replace it later (ADR-0031 section 2); the IDs stay the same.
 pub const DEFAULT: &[Group] = &[
@@ -123,25 +175,7 @@ pub const DEFAULT: &[Group] = &[
     Group {
         id: "settings",
         label: "menu-group-settings",
-        rows: &[
-            Row::Entry {
-                label: "menu-settings-localisation",
-                hint: Some("menu-settings-localisation-hint"),
-                target: Target::Settings("localisation"),
-            },
-            Row::Entry {
-                label: "menu-settings-appearance",
-                hint: Some("menu-settings-appearance-hint"),
-                target: Target::Settings("appearance"),
-            },
-            // A toggle the desktop handles itself (issue #491). The menu
-            // shows AUTOHIDE_ON instead of this label while it is on.
-            Row::Entry {
-                label: AUTOHIDE_OFF,
-                hint: Some("menu-settings-autohide-hint"),
-                target: Target::AutoHide,
-            },
-        ],
+        rows: &SETTINGS_ROWS,
     },
     Group {
         id: "power",

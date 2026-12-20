@@ -309,7 +309,7 @@ and `ClientMessage::encode_pick` / `CompositorMessage::encode_chosen`
 write them. The enums are copied through the compositor's call chain on
 its 16 KiB stack; inline names made them 270-400 bytes and overflowed it.
 
-### The powerbox link (protocol 7, ADR-0037 step 4)
+### The powerbox link (protocol 7 version 2, ADR-0037 steps 4 and 4b)
 
 The compositor's private link to the `powerbox`, the trusted file dialog
 (`gui/proto/src/powerbox.rs`); no app speaks it. The kernel gives the
@@ -318,11 +318,13 @@ compositor the receive side (`powerbox`) and the powerbox the send side
 
 | Op | Direction | Name | Payload |
 |----|-----------|------|---------|
-| 1 | Powerbox to compositor | NEXT | empty; held until there is a job or an exited app |
+| 1 | Powerbox to compositor | NEXT | empty; held until there is a job or a page |
 | 2 | Powerbox to compositor | CHOSEN | serial u64, kind u64 (File 0, Folder 1), name; one capability (the granted object) |
 | 3 | Powerbox to compositor | END | serial u64, reason u64 (as PickEnded) |
-| 10 | Compositor to powerbox | JOB | serial u64, app u64, flags u64 (bits 0-31 the pick op 35-38, bit 32 read-write, bit 33 multiple), lengths u64, then the texts as in ops 35-38; one capability: a new window endpoint (send and grant) for the dialog |
-| 11 | Compositor to powerbox | APP_GONE | app u64: an app that exited; the powerbox removes its grants |
+| 4 | Powerbox to compositor | WAIT_GONE | empty; held until an app exits (the powerbox's exit thread, so revocation never waits behind a dialog) |
+| 10 | Compositor to powerbox | JOB | serial u64, app u64, flags u64 (bits 0-31 the pick op 35-38, bit 32 read-write, bit 33 multiple), lengths u64 (bits 0-15 name, 16-31 label, 32-47 filter, 48-55 app ID, 56-63 app label), grants u64 (the app's grant bits), then the texts: name, label, filter as in ops 35-38, the manifest app ID (at most 24 bytes) and its menu label in the desktop's language (at most 64); one capability: a new window endpoint (send and grant) for the dialog, none for RECENT_FILES, which the powerbox answers without a dialog |
+| 11 | Compositor to powerbox | APP_GONE | app u64: an app that exited; the powerbox removes its grants (only as the answer to WAIT_GONE) |
+| 12 | Compositor to powerbox | PAGE | grants u64, lengths u64 (bits 0-7 app ID, 8-15 app label), then the two texts; one capability: a new trusted window endpoint for the app's Permissions page |
 | 20 | Compositor to powerbox | OK | empty |
 | 21 | Compositor to powerbox | FAILED | u64: Unknown 1 (no such open pick), Busy 2 (a FileChosen for it is already queued), Malformed 3 |
 
@@ -339,4 +341,10 @@ the powerbox sees it close and answers END Cancelled, which then gets
 FAILED Unknown. The results go to the app's window as FileChosen and
 PickEnded; while results of a pick wait unread, the window cannot start
 another (PickerBusy). One FileChosen per pick for now (`multiple` opens
-deliver the first file).
+deliver the first file); RECENT_FILES delivers up to eight.
+
+A Permissions page opens from the padlock button in an app window's title
+bar (modal over that window, like a dialog) or from Settings > App
+permissions in the Apps menu (on its own). The compositor queues at most
+four pages, one per app, and sends the next with NEXT once no dialog is
+waiting for a window; the terminal has no page.

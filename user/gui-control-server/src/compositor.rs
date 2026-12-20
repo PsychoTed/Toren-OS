@@ -53,6 +53,12 @@ impl Client {
     pub fn set_app(&mut self, app: AppIdentity) {
         self.app = Some(app);
     }
+
+    /// The launched app behind this window, if any.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn app(&self) -> Option<AppIdentity> {
+        self.app
+    }
     #[cfg_attr(test, allow(dead_code))]
     /// Before the first `Configure`: take a new buffer size and the
     /// current output scale (a client connected before the scale was read).
@@ -1781,6 +1787,8 @@ mod tests {
         client.set_app(AppIdentity {
             instance: 1,
             grants: GRANT_FILES,
+            id: "notepad",
+            label: "menu-app-notepad",
         });
         // A dialog only in answer to input; the input itself is fine.
         assert_eq!(
@@ -1827,6 +1835,8 @@ mod tests {
             c.set_app(AppIdentity {
                 instance,
                 grants: GRANT_FILES,
+                id: "notepad",
+                label: "menu-app-notepad",
             });
             host.call(c, ClientEvent::ReadKey, None);
             c.key(0x1c, true);
@@ -1844,7 +1854,7 @@ mod tests {
                 .pick_chosen(1, ObjectKind::File, "a.txt", Buffer::Valid(7)),
             Err(Failure::Busy)
         );
-        let job = host.compositor.picker().next_undispatched().unwrap();
+        let job = host.compositor.picker().next_undispatched(true).unwrap();
         assert_eq!(job.serial, 1);
         assert_eq!(
             host.compositor
@@ -1933,6 +1943,8 @@ mod tests {
         client.set_app(AppIdentity {
             instance: 5,
             grants: GRANT_FILES,
+            id: "notepad",
+            label: "menu-app-notepad",
         });
         host.call(&mut client, ClientEvent::ReadKey, None);
         client.key(0x1c, true);
@@ -1943,7 +1955,7 @@ mod tests {
             host.call(&mut client, save, None),
             CompositorEvent::PickStarted { serial: 1 }
         );
-        let job = host.compositor.picker().next_undispatched().unwrap();
+        let job = host.compositor.picker().next_undispatched(true).unwrap();
         host.compositor.picker().set_dialog(job.serial, 6);
         host.compositor
             .pick_chosen(1, ObjectKind::File, "a.txt", Buffer::Valid(7))

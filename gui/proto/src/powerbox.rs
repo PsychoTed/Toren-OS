@@ -8,16 +8,31 @@
 //!
 //! | Op | Request | Answer |
 //! |---|---|---|
-//! | 1 `NEXT` | empty | `JOB` (op 10) with one capability, or `APP_GONE` (op 11); the compositor holds the call until there is one |
+//! | 1 `NEXT` | empty | `JOB` (op 10) or `PAGE` (op 12); the compositor holds the call until there is one |
 //! | 2 `CHOSEN` | `u64 serial`, `u64 kind` ([`ObjectKind`]), name + the chosen object's capability | `OK` (op 20) or `FAILED` (op 21, `u64` [`Failure`]) |
 //! | 3 `END` | `u64 serial`, `u64 reason` ([`PickEnd`]) | `OK` or `FAILED` |
+//! | 4 `WAIT_GONE` | empty | `APP_GONE` (op 11); held until an app exits |
+//!
+//! The powerbox keeps one `NEXT` and one `WAIT_GONE` open at a time, from
+//! two threads, so an exited app's grants go at once even while a dialog
+//! or a Permissions page is open (version 2; version 1 answered `NEXT`
+//! with `APP_GONE` too, which waited behind an open dialog).
 //!
 //! `JOB`: `u64 serial`, `u64 app` (the launched app's instance, the `app`
 //! of every `GRANT` for it), `u64 flags` (bits 0-31 the pick op 35-38, bit
-//! 32 read-write, bit 33 multiple), `u64` the three text lengths (16 bits
-//! each: suggested name, filter label, extension list), then the texts; its
-//! capability is a fresh window endpoint (send and grant) for the dialog,
-//! which the compositor shows as trusted and modal for the app's window.
+//! 32 read-write, bit 33 multiple), `u64` the text lengths (16 bits each:
+//! suggested name, filter label, extension list; then 8 bits each: app ID,
+//! app label), `u64` the app's manifest grant bits, then the texts. The
+//! app ID (`app.conf`, ADR-0036) names the app across sessions, for the
+//! grants the user kept; the label is its menu name in the user's
+//! language. A pick that shows a dialog comes with one capability, a fresh
+//! window endpoint (send and grant) for it, which the compositor shows as
+//! trusted and modal for the app's window; `RecentFiles` shows nothing and
+//! comes without one.
+//! `PAGE`: `u64` the app's manifest grant bits, `u64` the two text lengths
+//! (8 bits each: app ID, app label), the texts, and a window endpoint for
+//! the app's Permissions page (ADR-0037 section 5), opened from its title
+//! bar or from the Settings menu.
 //! `APP_GONE`: `u64 app`, an app that exited: the powerbox removes its
 //! grants (`REVOKE_APP`).
 //!
@@ -30,22 +45,31 @@ use crate::pick::{self, ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 7;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 const NEXT: u32 = 1;
 const CHOSEN: u32 = 2;
 const END: u32 = 3;
+const WAIT_GONE: u32 = 4;
 const JOB: u32 = 10;
 const APP_GONE: u32 = 11;
+const PAGE: u32 = 12;
+
+/// The longest app ID (`app.conf`, ADR-0036: 1-24 of `a-z`, `0-9`, `-`).
+pub const MAX_APP_ID_BYTES: usize = 24;
+/// The longest app label the compositor sends (cut on a character boundary).
+pub const MAX_APP_LABEL_BYTES: usize = 64;
 const OK: u32 = 20;
 const FAILED: u32 = 21;
 
 /// The largest message in either direction (a `JOB` with the longest texts).
 pub const MAX_ENCODED: usize = HEADER_SIZE
-    + 32
+    + 40
     + pick::MAX_PICK_NAME_BYTES
     + pick::MAX_FILTER_LABEL_BYTES
-    + pick::MAX_FILTER_BYTES;
+    + pick::MAX_FILTER_BYTES
+    + MAX_APP_ID_BYTES
+    + MAX_APP_LABEL_BYTES;
 
 /// A request from the powerbox.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,22 +84,56 @@ pub enum Request<'a> {
         serial: u64,
         reason: PickEnd,
     },
+    WaitGone,
 }
 
-/// One pick for the powerbox to show.
+/// Which app a job or page is about: its manifest ID, its label in the
+/// user's language and the grants its manifest declares.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AppInfo<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub grants: u32,
+}
+
+impl AppInfo<'_> {
+    pub fn valid(&self) -> bool {
+        (1..=MAX_APP_ID_BYTES).contains(&self.id.len())
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && (1..=MAX_APP_LABEL_BYTES).contains(&self.label.len())
+            && !self.label.chars().any(char::is_control)
+    }
+}
+
+/// `label` cut to [`MAX_APP_LABEL_BYTES`] on a character boundary.
+pub fn app_label(label: &str) -> &str {
+    let mut end = label.len().min(MAX_APP_LABEL_BYTES);
+    while !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    &label[..end]
+}
+
+/// One pick for the powerbox to show (or, for `RecentFiles`, to answer).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Job<'a> {
     pub serial: u64,
     pub app: u64,
     pub request: PickRequest,
     pub texts: PickTexts<'a>,
+    pub info: AppInfo<'a>,
 }
 
-/// The compositor's answer to `NEXT`.
+/// The compositor's answers to `NEXT` and `WAIT_GONE`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event<'a> {
-    /// Comes with the dialog's window endpoint.
+    /// Comes with the dialog's window endpoint if the pick shows one.
     Job(Job<'a>),
+    /// An app's Permissions page; comes with its window endpoint.
+    Page(AppInfo<'a>),
     AppGone(u64),
 }
 
@@ -128,6 +186,7 @@ impl<'a> Request<'a> {
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, DecodeError> {
         match *self {
             Self::Next => header(output, PROTOCOL, VERSION, NEXT, 0, 0),
+            Self::WaitGone => header(output, PROTOCOL, VERSION, WAIT_GONE, 0, 0),
             Self::Chosen { serial, kind, name } => {
                 if serial == 0 || !pick::valid_name(name) {
                     return Err(DecodeError::Value);
@@ -153,6 +212,7 @@ impl<'a> Request<'a> {
         let p = packet.payload;
         match packet.op {
             NEXT if p.is_empty() => Ok(Self::Next),
+            WAIT_GONE if p.is_empty() => Ok(Self::WaitGone),
             CHOSEN => {
                 let [serial, kind] = words(p)?;
                 let name = core::str::from_utf8(&p[16..]).map_err(|_| DecodeError::Value)?;
@@ -175,7 +235,7 @@ impl<'a> Request<'a> {
                     reason: PickEnd::from_word(reason)?,
                 })
             }
-            NEXT | END => Err(DecodeError::Length),
+            NEXT | END | WAIT_GONE => Err(DecodeError::Length),
             _ => Err(DecodeError::Value),
         }
     }
@@ -190,25 +250,70 @@ impl<'a> Event<'a> {
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, DecodeError> {
         match *self {
             Self::Job(job) => {
-                if job.serial == 0 || !job.request.valid(&job.texts) {
+                if job.serial == 0 || !job.request.valid(&job.texts) || !job.info.valid() {
                     return Err(DecodeError::Value);
                 }
-                let parts = [job.texts.name, job.texts.label, job.texts.filter].map(str::as_bytes);
+                let parts = [
+                    job.texts.name,
+                    job.texts.label,
+                    job.texts.filter,
+                    job.info.id,
+                    job.info.label,
+                ]
+                .map(str::as_bytes);
                 let total: usize = parts.iter().map(|t| t.len()).sum();
-                let len = header(output, PROTOCOL, VERSION, JOB, 0, 32 + total)?;
+                let len = header(output, PROTOCOL, VERSION, JOB, 0, 40 + total)?;
                 let flags = job.request.kind as u64
                     | u64::from(job.request.write) << 32
                     | u64::from(job.request.multiple) << 33;
-                let lengths = parts
+                let lengths = parts[..3]
                     .iter()
                     .enumerate()
-                    .fold(0u64, |acc, (i, t)| acc | (t.len() as u64) << (16 * i));
-                put(output, HEADER_SIZE, &[job.serial, job.app, flags, lengths]);
-                let mut at = HEADER_SIZE + 32;
+                    .fold(0u64, |acc, (i, t)| acc | (t.len() as u64) << (16 * i))
+                    | (parts[3].len() as u64) << 48
+                    | (parts[4].len() as u64) << 56;
+                put(
+                    output,
+                    HEADER_SIZE,
+                    &[
+                        job.serial,
+                        job.app,
+                        flags,
+                        lengths,
+                        u64::from(job.info.grants),
+                    ],
+                );
+                let mut at = HEADER_SIZE + 40;
                 for part in parts {
                     output[at..at + part.len()].copy_from_slice(part);
                     at += part.len();
                 }
+                Ok(len)
+            }
+            Self::Page(info) => {
+                if !info.valid() {
+                    return Err(DecodeError::Value);
+                }
+                let (id, label) = (info.id.as_bytes(), info.label.as_bytes());
+                let len = header(
+                    output,
+                    PROTOCOL,
+                    VERSION,
+                    PAGE,
+                    0,
+                    16 + id.len() + label.len(),
+                )?;
+                put(
+                    output,
+                    HEADER_SIZE,
+                    &[
+                        u64::from(info.grants),
+                        id.len() as u64 | (label.len() as u64) << 8,
+                    ],
+                );
+                let at = HEADER_SIZE + 16;
+                output[at..at + id.len()].copy_from_slice(id);
+                output[at + id.len()..len].copy_from_slice(label);
                 Ok(len)
             }
             Self::AppGone(app) => {
@@ -224,25 +329,30 @@ impl<'a> Event<'a> {
         let p = packet.payload;
         match packet.op {
             JOB => {
-                let [serial, app, flags, lengths] = words(p)?;
+                let [serial, app, flags, lengths, grants] = words(p)?;
                 let kind = u32::try_from(flags & 0xffff_ffff)
                     .ok()
                     .and_then(PickKind::from_op)
                     .ok_or(DecodeError::Value)?;
-                if flags >> 34 != 0 || lengths >> 48 != 0 || serial == 0 {
+                if flags >> 34 != 0 || serial == 0 {
                     return Err(DecodeError::Value);
                 }
-                let mut text = &p[32..];
-                let mut take = |index: u32| {
-                    let len = (lengths >> (16 * index)) as u16 as usize;
+                let grants = u32::try_from(grants).map_err(|_| DecodeError::Value)?;
+                let mut text = &p[40..];
+                let mut take = |len: usize| {
                     let (head, rest) = text.split_at_checked(len).ok_or(DecodeError::Length)?;
                     text = rest;
                     core::str::from_utf8(head).map_err(|_| DecodeError::Value)
                 };
                 let texts = PickTexts {
-                    name: take(0)?,
-                    label: take(1)?,
-                    filter: take(2)?,
+                    name: take(lengths as u16 as usize)?,
+                    label: take((lengths >> 16) as u16 as usize)?,
+                    filter: take((lengths >> 32) as u16 as usize)?,
+                };
+                let info = AppInfo {
+                    id: take((lengths >> 48) as u8 as usize)?,
+                    label: take((lengths >> 56) as u8 as usize)?,
+                    grants,
                 };
                 if !text.is_empty() {
                     return Err(DecodeError::Length);
@@ -252,7 +362,7 @@ impl<'a> Event<'a> {
                     write: flags >> 32 & 1 != 0,
                     multiple: flags >> 33 & 1 != 0,
                 };
-                if !request.valid(&texts) {
+                if !request.valid(&texts) || !info.valid() {
                     return Err(DecodeError::Value);
                 }
                 Ok(Self::Job(Job {
@@ -260,7 +370,31 @@ impl<'a> Event<'a> {
                     app,
                     request,
                     texts,
+                    info,
                 }))
+            }
+            PAGE => {
+                let [grants, lengths] = words(p)?;
+                let grants = u32::try_from(grants).map_err(|_| DecodeError::Value)?;
+                if lengths >> 16 != 0 {
+                    return Err(DecodeError::Value);
+                }
+                let (id_len, label_len) = (lengths as u8 as usize, (lengths >> 8) as u8 as usize);
+                if p.len() != 16 + id_len + label_len {
+                    return Err(DecodeError::Length);
+                }
+                let text = |range: core::ops::Range<usize>| {
+                    core::str::from_utf8(&p[range]).map_err(|_| DecodeError::Value)
+                };
+                let info = AppInfo {
+                    id: text(16..16 + id_len)?,
+                    label: text(16 + id_len..p.len())?,
+                    grants,
+                };
+                if !info.valid() {
+                    return Err(DecodeError::Value);
+                }
+                Ok(Self::Page(info))
             }
             APP_GONE if p.len() == 8 => Ok(Self::AppGone(words::<1>(p)?[0])),
             APP_GONE => Err(DecodeError::Length),
@@ -268,9 +402,14 @@ impl<'a> Event<'a> {
         }
     }
 
-    /// Whether the event carries exactly one capability.
+    /// Whether the event carries exactly one capability: a window
+    /// endpoint for a dialog or a page.
     pub fn takes_capability(&self) -> bool {
-        matches!(self, Self::Job(_))
+        match self {
+            Self::Job(job) => job.request.kind.shows_dialog(),
+            Self::Page(_) => true,
+            Self::AppGone(_) => false,
+        }
     }
 }
 
@@ -309,9 +448,16 @@ mod tests {
         assert_eq!(Event::decode(&out[..len]).unwrap(), event);
     }
 
+    const NOTES: AppInfo<'static> = AppInfo {
+        id: "notepad",
+        label: "Anteckningar",
+        grants: 0b1100,
+    };
+
     #[test]
-    fn jobs_and_app_exits_round_trip() {
+    fn jobs_pages_and_app_exits_round_trip() {
         round_trip_event(Event::AppGone(7));
+        round_trip_event(Event::Page(NOTES));
         round_trip_event(Event::Job(Job {
             serial: 3,
             app: 9,
@@ -321,11 +467,21 @@ mod tests {
                 label: "Text files",
                 filter: "txt md",
             },
+            info: NOTES,
+        }));
+        round_trip_event(Event::Job(Job {
+            serial: 4,
+            app: 9,
+            request: PickRequest::recent_files(),
+            texts: PickTexts::NONE,
+            info: NOTES,
         }));
         let longest = "x".repeat(pick::MAX_PICK_NAME_BYTES);
         let label = "l".repeat(pick::MAX_FILTER_LABEL_BYTES);
         let filter = ["abcdefg"; 8].join(" ");
-        round_trip_event(Event::Job(Job {
+        let id = "a".repeat(MAX_APP_ID_BYTES);
+        let app_label = "\u{e5}".repeat(MAX_APP_LABEL_BYTES / 2);
+        let longest_job = Event::Job(Job {
             serial: u64::MAX,
             app: 1,
             request: PickRequest::save_file(),
@@ -334,7 +490,48 @@ mod tests {
                 label: &label,
                 filter: &filter,
             },
-        }));
+            info: AppInfo {
+                id: &id,
+                label: &app_label,
+                grants: u32::MAX,
+            },
+        });
+        round_trip_event(longest_job);
+        let mut out = [0; MAX_ENCODED];
+        // Every text at its longest fits (the filter here is one byte short).
+        assert_eq!(longest_job.encode(&mut out), Ok(MAX_ENCODED - 1));
+        // Only a dialog brings a window.
+        assert!(!Event::AppGone(1).takes_capability());
+        assert!(Event::Page(NOTES).takes_capability());
+    }
+
+    #[test]
+    fn app_ids_and_labels_are_checked() {
+        let mut out = [0; MAX_ENCODED];
+        for bad in [
+            AppInfo { id: "", ..NOTES },
+            AppInfo {
+                id: "Notes",
+                ..NOTES
+            },
+            AppInfo { id: "a/b", ..NOTES },
+            AppInfo {
+                id: "abcdefghijklmnopqrstuvwxy",
+                ..NOTES
+            },
+            AppInfo { label: "", ..NOTES },
+            AppInfo {
+                label: "a\nb",
+                ..NOTES
+            },
+        ] {
+            assert!(Event::Page(bad).encode(&mut out).is_err(), "{bad:?}");
+        }
+        assert_eq!(app_label("abc"), "abc");
+        let long = "\u{e5}".repeat(40);
+        assert_eq!(app_label(&long).len(), 64);
+        let odd = ["a", &long].concat();
+        assert_eq!(app_label(&odd).len(), 63);
     }
 
     #[test]
@@ -342,6 +539,7 @@ mod tests {
         let mut out = [0; MAX_ENCODED];
         for request in [
             Request::Next,
+            Request::WaitGone,
             Request::Chosen {
                 serial: 1,
                 kind: ObjectKind::Folder,
@@ -382,6 +580,7 @@ mod tests {
                 ..PickRequest::save_file()
             },
             texts: PickTexts::NONE,
+            info: NOTES,
         });
         assert!(job.encode(&mut out).is_err());
     }
@@ -398,7 +597,7 @@ mod tests {
     #[test]
     fn decoding_garbage_never_panics() {
         let mut out = [0; MAX_ENCODED];
-        let len = Event::AppGone(1).encode(&mut out).unwrap();
+        let len = Event::Page(NOTES).encode(&mut out).unwrap();
         for cut in 0..len {
             let _ = Event::decode(&out[..cut]);
             let _ = Request::decode(&out[..cut]);

@@ -4,7 +4,7 @@
 //! menu. Adding an app adds a manifest; this source does not change.
 #![forbid(unsafe_code)]
 
-use crate::menu_tree::{Row, app};
+use crate::menu_tree::{Row, Target, app};
 
 /// One app the launcher can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +33,6 @@ pub fn request(index: usize, out: &mut [u8; 28]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menu_tree::Target;
 
     #[test]
     fn the_terminal_comes_first_and_every_app_has_a_menu_row() {
@@ -50,6 +49,17 @@ mod tests {
                 "{} has no label",
                 app.id
             );
+        }
+    }
+
+    #[test]
+    fn every_app_but_the_terminal_has_a_permissions_row() {
+        assert_eq!(PERMISSION_ROWS.len(), APPS.len() - 1);
+        for app in &APPS[1..] {
+            assert!(PERMISSION_ROWS.iter().any(|row| matches!(
+                row,
+                Row::Entry { label, target: Target::Permissions(id), .. } if *id == app.id && *label == app.label
+            )));
         }
     }
 
