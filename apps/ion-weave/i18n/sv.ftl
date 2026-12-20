@@ -1,0 +1,16 @@
+ion-weave-title = Ion Weave
+status = Poäng { $s }   ·   Liv { $l }   ·   Bana { $n }   ·   Rekord { $b }
+paddle = Sköld
+ball = Klot { $x } / { $y }
+paused = Paus
+ready = Mellanslag eller klick för att skjuta
+lost = Signal förlorad   ·   N för nytt spel
+won = Alla nät rensade   ·   N för nytt spel
+hint = H  Hjälp     ·     S  Långsamt läge     ·     P  Paus
+move-help = Håll ← → eller A/D, eller flytta musen
+keys = P / Esc  Paus    ·    N  Nytt spel    ·    H  Tillbaka
+half = S  Halv fart
+wide = Bågbredd
+brake = Flödesbroms
+guide = Dubbla streck kräver två träffar. Nitar står kvar.
+timing = Tick { $count } / { $ms } ms

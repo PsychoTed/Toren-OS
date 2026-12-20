@@ -1,0 +1,16 @@
+ion-weave-title = Ion Weave
+status = Score { $s }   ·   Lives { $l }   ·   Level { $n }   ·   Best { $b }
+paddle = Paddle
+ball = Ball { $x } / { $y }
+paused = Paused
+ready = Space or click to launch
+lost = Signal lost   ·   N to retry
+won = All lattices cleared   ·   N to replay
+hint = H  Help     ·     S  Slow mode     ·     P  Pause
+move-help = Hold ← → or A/D, or move the mouse
+keys = P / Esc  Pause    ·    N  New game    ·    H  Back
+half = S  Half speed
+wide = Arc span
+brake = Flux brake
+guide = Double bars take two hits. Rivets stay.
+timing = Ticks { $count } / { $ms } ms
