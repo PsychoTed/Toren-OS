@@ -1,6 +1,6 @@
 # ADR-0039: Shared memory model: a protected system reserve, apps share the rest, compressed RAM and encrypted swap
 
-- **Status:** Proposal
+- **Status:** Proposal (questions 1-3 decided by John, 2026-12-20)
 - **Type:** Architecture
 - **Replaces:** the interim fixed per-process limits (ABI 0.42: `MAX_PAGES_PER_PROCESS`, `default_page_limit()`, the `mem_map` and `mem_create` size caps) and the "no swap to disk at all" line in [MEMORY.md](../MEMORY.md)
 - **Date:** 2026-12-20
@@ -121,21 +121,38 @@ The user half is 128 TiB on x86-64 (47 bits). Programs stop choosing addresses:
 - Page tables for a reservation are created only when pages in it are committed, and are charged to
   the process.
 
-### 5. Memory pressure, the user decides, never a silent death
+### 5. Memory pressure: the system handles it, the user is told only at the very end
 
-The kernel tracks the user pool against watermarks and reports **Normal, Warning, Critical** (the
-Fuchsia levels) plus a **stall measure** like PSI (share of time runnable threads wait for memory,
-which is what makes a system feel slow once swapping starts).
+In normal use the user **never sees a memory message** (John, 2026-12-20: "the system should
+throttle itself"). Strict commit is bookkeeping inside the kernel, not something the user meets,
+because with swap on the commit limit is far above what a desktop uses. The kernel deals with
+pressure on its own, in this order:
 
-- **Warning:** apps get a notification and should drop caches. The top bar may show a memory
-  indicator.
-- **Critical** (or stall above a threshold for some seconds): the compositor, which is trusted and
-  runs on the reserve, shows a **low-memory view** listing the apps that use most (resident +
-  compressed + swapped), with a Close button for each. The same list is reachable through the SAK
-  (ADR-0025), so the user can always reach it even if an app grabs the screen.
-- **Out of commit:** the allocating call fails with `NO_MEMORY`. An app that does not handle it
-  ends, and the existing "app stopped unexpectedly" notice (DOS-202) says so. Toren **never kills
-  an app on its own** to free memory.
+1. **Reclaim** what costs nothing: freed heap pages, caches that apps drop when told to.
+2. **Compress** cold pages of background apps first, the focused app last.
+3. **Swap** pages that stayed cold out to disk.
+4. **Throttle** an app that keeps growing faster than the system can reclaim: its own allocations
+   wait for reclaim (the way Linux `memory.high` slows a group instead of killing it), so the app
+   that causes the pressure is the one that slows down, not the compositor or the other apps.
+
+To drive this, the kernel tracks the user pool against watermarks with levels **Normal, Warning,
+Critical** (the Fuchsia levels) plus a **stall measure** like PSI (share of time runnable threads wait
+for memory). Warning is only a signal **to apps** (drop caches); it shows the user nothing.
+
+The user is told only when that is no longer enough:
+
+- **Critical** = RAM, compressed pool and swap are nearly full, or the stall measure says the system
+  has been thrashing for several seconds. The compositor, which is trusted and runs on the reserve,
+  shows a **low-memory view** listing the apps that use most (resident + compressed + swapped), with
+  a Close button for each. The same list is reachable through the SAK (ADR-0025) and a task view at
+  any time, so the user can always look even when nothing is wrong.
+- **Out of commit** (only after Critical): the allocating call fails with `NO_MEMORY`. An app that
+  does not handle it ends, and the existing "app stopped unexpectedly" notice (DOS-202) says so.
+  Toren **never kills an app on its own** to free memory.
+
+On a machine with swap this should be as rare as it is on Windows and Linux desktops today. On a
+machine without disk swap (SD card, USB stick) it comes sooner, and that is the honest price of
+protecting the medium.
 
 ### 6. Swap: compressed RAM first, then encrypted disk swap
 
@@ -156,16 +173,20 @@ which is what makes a system feel slow once swapping starts).
   loss, the old swap is unreadable noise. Cipher per [CRYPTO.md](../CRYPTO.md): AES-256-GCM with AES
   hardware, XChaCha20-Poly1305 without (the kernel already links `chacha20` for its random
   generator).
-- Swap lives on a **dedicated swap area**, not as a file in a TFS volume: a copy-on-write filesystem
-  with snapshots must never capture swap, and rewriting swap through CoW multiplies disk writes.
+- Swap lives on its **own GPT partition** made by the installer (decided, John 2026-12-20), not as a
+  file in a TFS volume: a copy-on-write filesystem with snapshots must never capture swap, and
+  rewriting swap through CoW multiplies disk writes. Being standalone, it can be secured on its own:
+  its own partition type GUID, opened only by `swap-service` (no other process gets a capability to
+  it), no filesystem on it, trimmed and treated as empty at every boot, and its content is useless
+  without the per-boot key anyway. Starting size: equal to RAM, at least 4 GiB, at most 1/8 of the
+  disk (the Windows page-file bound), adjustable in the installer.
 - **Disk wear (TFS cares).** Only pages that stayed cold through the compressed tier are written;
   they are written compressed; writes have a daily budget (like zram's `writeback_limit`); and the
   service reports its writes. Media type comes from the detection already planned for TFS (NVMe,
   ATA IDENTIFY word 217, VPD 0xB1).
-- **Default:** on for installs on SSD and HDD, **off on SD cards, eMMC and USB sticks** (they wear
-  fast and are slow). The installer shows the choice. With warnings, as John asked: when swap is in
-  heavy use, when the stall measure says the system is thrashing ("the system is slow because memory
-  is full; App X uses most"), and when the write budget is reached.
+- **Default (decided, John 2026-12-20):** on for installs on SSD and HDD, **off on SD cards, eMMC and
+  USB sticks** (they wear fast and are slow). The installer shows what it chose and why. Swap use and
+  writes show in the task view; the user is only interrupted by section 5's Critical view.
 - **Hibernation is not supported**: it would need the swap key to survive a reboot, which needs its
   own design (TPM sealing or the recovery key) and its own ADR.
 
@@ -244,22 +265,29 @@ tests, and leaves the system working.
 
 ## Open questions for John
 
-1. **Strict commit** (recommended) or allow an opt-in overcommit ratio for programs that need it?
-2. **Disk swap default**: on for SSD/HDD and off for SD/eMMC/USB (recommended), or always ask in the
-   installer?
-3. **Swap area**: a GPT swap partition made by the installer (recommended, simplest), or a fixed,
-   non-CoW, snapshot-excluded extent inside the TFS pool?
-4. **Reserve size**: start with the formula in section 1 and replace it with measured numbers after
+Decided (John, 2026-12-20):
+
+1. **Strict commit** stays as kernel bookkeeping; the user-facing path is silent in normal use
+   (reclaim, compress, swap, throttle) and the user is told only at true Critical (section 5).
+2. **Disk swap default**: on for SSD/HDD, off for SD/eMMC/USB.
+3. **Swap area**: its own GPT partition made by the installer, secured on its own (section 6).
+
+Still open:
+
+1. **Reserve size**: start with the formula in section 1 and replace it with measured numbers after
    step 1?
-5. **Compressor and AEAD in the kernel** (recommended: smaller trust surface) or both in user space
+2. **Compressor and AEAD in the kernel** (recommended: smaller trust surface) or both in user space
    (smaller kernel)?
-6. **Hibernation**: leave out (recommended) or plan a sealed swap key later?
+3. **Hibernation**: leave out (recommended) or plan a sealed swap key later?
+4. **Growing swap**: a partition cannot grow like the Windows page file. If swap fills, add a
+   second, temporary swap area later, or just show Critical (recommended for now)?
 
 ## Sources
 
 - Linux `/proc/sys/vm` documentation (min\_free\_kbytes, watermark\_scale\_factor, overcommit\_memory,
   OOM): https://docs.kernel.org/6.9/admin-guide/sysctl/vm.html
 - Linux PSI: https://docs.kernel.org/accounting/psi.html
+- Linux cgroup v2 `memory.high` (throttling instead of killing): https://docs.kernel.org/admin-guide/cgroup-v2.html
 - systemd-oomd defaults (oomd.conf): https://man7.org/linux/man-pages/man5/oomd.conf.d.5.html
 - zram (writeback, writeback\_limit, recompression): https://docs.kernel.org/_sources/admin-guide/blockdev/zram.rst.txt
 - Windows page file and commit limit: https://learn.microsoft.com/windows/client-management/introduction-page-file
