@@ -73,6 +73,8 @@ const NVME_DRIVER: &str = "nvme-driver";
 /// `ahci-driver` and `nvme-driver` exit with this code when their controller
 /// has no disk (no ATA disk, no active namespace).
 const AHCI_NO_DISK: u32 = 4;
+/// ... and with this one after `list` (the hardware test) named every disk they found.
+const DISKS_LISTED: u32 = 5;
 /// How long an AHCI or NVMe driver may take to bring up its ports or
 /// controller (link detection, disk spin-up, `CAP.TO`) before it serves.
 const AHCI_READY_MS: u64 = 15_000;
@@ -387,6 +389,9 @@ fn argon2_args(budget_kib: u64, buf: &mut [u8; 32]) -> &str {
 #[cfg(target_arch = "x86_64")]
 fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
     crate::arch::pci::sata_mode_hints();
+    if READ_ONLY_BOOT.load(Ordering::Relaxed) {
+        list_disks();
+    }
     let Some(address) = crate::arch::pci::first_virtio_block() else {
         // SATA first, then NVMe; both in the install boot too.
         return start_controllers(false).or_else(|| start_controllers(true));
@@ -409,6 +414,52 @@ fn start_disk() -> Option<(TryArc<Endpoint>, Table)> {
             crate::println!("Disk: virtio-blk {:04x}:{:02x}:{:02x}.{} driver not started: {e:?}",
                 address.0, address.1, address.2, address.3);
             None
+        }
+    }
+}
+
+/// The hardware test boot: a normal boot serves only the first disk found, so
+/// before that every AHCI and NVMe controller's driver runs once with `list`. It
+/// prints each disk's model and size (serial hidden), touches no sector and
+/// ends, so the log names all of the machine's disks (DOS-217).
+#[cfg(target_arch = "x86_64")]
+fn list_disks() {
+    use crate::arch::pci::{DriverNote, note_driver};
+    for nvme in [false, true] {
+        let (controllers, count) = crate::arch::pci::disk_controllers::<4>(nvme);
+        let (name, kind) = if nvme { (NVME_DRIVER, "NVMe") } else { (AHCI_DRIVER, "AHCI") };
+        if count == 0 {
+            continue;
+        }
+        let Ok(driver) = module(name) else {
+            crate::println!("Disk: {name} module missing");
+            continue;
+        };
+        for &address in &controllers[..count] {
+            let (s, b, d, f) = address;
+            let process = match crate::programs::start_pci_service(driver, address, "list", &[]) {
+                Ok(process) => process,
+                Err(e) => {
+                    crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} not listed: {e:?}");
+                    continue;
+                }
+            };
+            let deadline = crate::sched::deadline_after_ms(AHCI_READY_MS);
+            while process.status().is_none() && crate::time::ticks() < deadline {
+                crate::sched::sleep_ms(1);
+            }
+            match process.status() {
+                Some(ExitStatus::Exited(DISKS_LISTED)) => note_driver(address, DriverNote::Listed),
+                Some(ExitStatus::Exited(AHCI_NO_DISK)) => note_driver(address, DriverNote::NoDisk),
+                // The kernel already recorded how the driver ended.
+                Some(_) => {}
+                None => {
+                    note_driver(address, DriverNote::NotReady);
+                    crate::println!("Disk: {kind} {s:04x}:{b:02x}:{d:02x}.{f} did not finish listing its disks");
+                    continue;
+                }
+            }
+            wait_retired(&process);
         }
     }
 }

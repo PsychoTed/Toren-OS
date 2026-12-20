@@ -68,7 +68,8 @@ The self-test kernel with `test=hwtest` on the boot line (`kernel/src/test.rs`):
    event, kernel stack and IPC round-trip checks.
 2. The stress test (3 s on every CPU).
 3. The machine's identity from SMBIOS (`kernel/src/smbios.rs`).
-4. The disk drivers, as a normal boot starts them, then the shell's `hwinfo`, `lsblk`,
+4. Each AHCI and NVMe controller's driver once in `list` mode (every disk's model and size,
+   no sector read), then the disk drivers as a normal boot starts them, then the shell's `hwinfo`, `lsblk`,
    `security` and `irq`. The self-test `acpi_server` puts the AML interpreter's report
    (tables, devices, I2C HID devices) in the log; on real machines it passes with any report.
 5. A summary (below), and the log saved on the stick.
