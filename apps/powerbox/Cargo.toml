@@ -18,7 +18,7 @@ toren-gui-proto = { path = "../../gui/proto" }
 [target.'cfg(target_os = "none")'.dependencies]
 toren-app = { path = "../toren-app" }
 libtoren = { path = "../../user/libtoren" }
-toren-fs = { path = "../../user/toren-fs" }
+toren-fs = { path = "../../user/toren-fs", features = ["alloc"] }
 
 [build-dependencies]
 toren-i18n = { path = "../../gui/i18n" }

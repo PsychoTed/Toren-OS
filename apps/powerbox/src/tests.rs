@@ -11,10 +11,11 @@ use toren_gui_proto::PickRequest;
 
 const SIZE: Size = Size {
     width: 520,
-    height: 560,
+    height: 600,
 };
 
 /// A volume: `(folder path, [(name, is folder)])`.
+#[derive(Clone)]
 struct Fake(Vec<(&'static str, Vec<(&'static str, bool)>)>);
 
 impl Folders for Fake {
@@ -62,7 +63,16 @@ fn ui_in(
     filter: &str,
 ) -> Ui<Dialog<Fake>> {
     Ui::new(
-        Dialog::new(volume(), request, name, label, filter, b"/user"),
+        Dialog::new(
+            volume(),
+            request,
+            name,
+            label,
+            filter,
+            b"/user",
+            "Notes",
+            true,
+        ),
         Environment {
             language,
             translations: &crate::TRANSLATIONS,
@@ -248,6 +258,8 @@ fn an_unreadable_start_falls_back_to_the_root() {
             "",
             "",
             b"/nowhere",
+            "Notes",
+            true,
         ),
         Environment {
             language: "en",
@@ -363,6 +375,8 @@ fn the_list_fills_the_dialog_and_the_fullest_dialog_fits() {
             "Text",
             "txt",
             b"/user",
+            "Notes",
+            true,
         ),
         Environment {
             language: "en",
@@ -412,5 +426,322 @@ fn the_list_fills_the_dialog_and_the_fullest_dialog_fits() {
     for pair in boxes.windows(2) {
         let ((_, end, x0, a), (start, _, x1, b)) = (&pair[0], &pair[1]);
         assert!(x0 != x1 || end <= start, "{a:?} overlaps {b:?}");
+    }
+}
+
+#[test]
+fn the_keep_box_is_off_by_default_and_names_the_app() {
+    let mut ui = ui(PickRequest::open_file(false, false), "", "", "");
+    let keep = |ui: &Ui<Dialog<Fake>>| {
+        ui.semantics()
+            .into_iter()
+            .find(|n| n.role == SemanticRole::CheckBox)
+            .map(|n| (n.name, n.checked))
+    };
+    assert_eq!(
+        keep(&ui),
+        Some((
+            String::from("Let Notes open this file again later"),
+            Some(false)
+        ))
+    );
+    let node = ui
+        .semantics()
+        .into_iter()
+        .find(|n| n.role == SemanticRole::CheckBox)
+        .unwrap();
+    let (x, y) = (
+        (node.bounds.x + 4) as i32,
+        (node.bounds.y + node.bounds.height / 2) as i32,
+    );
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x, y, Pointer::Release(Button::Primary));
+    assert_eq!(keep(&ui).unwrap().1, Some(true));
+    tap(&mut ui, DOWN);
+    tap(&mut ui, DOWN);
+    tap(&mut ui, ENTER);
+    assert!(ui.app().keep());
+    // A folder pick offers "always allow" for the folder shown.
+    let ui = super::tests::ui(PickRequest::open_folder(true), "", "", "");
+    assert_eq!(keep(&ui).unwrap().0, "Always allow Notes in /user");
+}
+
+#[test]
+fn the_apps_private_folders_are_never_listed_or_granted() {
+    let fake = Fake(alloc::vec![(
+        "/user",
+        alloc::vec![("apps", true), ("Documents", true)]
+    )]);
+    let ui = Ui::new(
+        Dialog::new(
+            fake,
+            PickRequest::open_folder(false),
+            "",
+            "",
+            "",
+            b"/user",
+            "Notes",
+            true,
+        ),
+        Environment {
+            language: "en",
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        },
+        SIZE,
+    )
+    .unwrap();
+    let names = buttons(&ui);
+    assert!(names.iter().any(|n| n == "Documents/"), "{names:?}");
+    assert!(!names.iter().any(|n| n == "apps/"), "{names:?}");
+    // Whatever the dialog produced, the grant is refused.
+    use crate::appdata::inside_app_data;
+    for path in [&b"/user/apps"[..], b"/user/apps/notes/data", b"/user", b"/"] {
+        assert!(inside_app_data(path), "{path:?}");
+    }
+    for path in [&b"/user/Documents"[..], b"/user/apps.txt", b"/user/appsx/a"] {
+        assert!(!inside_app_data(path), "{path:?}");
+    }
+}
+
+#[test]
+fn an_app_data_path_comes_only_from_a_plain_manifest_id() {
+    use crate::appdata::app_data_path;
+    assert_eq!(
+        app_data_path("ion-weave").as_deref(),
+        Some(&b"/user/apps/ion-weave/data"[..])
+    );
+    for id in ["", "-x", "../notes", "a/b", "Notes", "a b", ".."] {
+        assert_eq!(app_data_path(id), None, "{id:?}");
+    }
+}
+
+#[test]
+fn the_powerbox_private_directory_is_never_listed() {
+    let fake = Fake(alloc::vec![
+        ("/config", alloc::vec![("powerbox", true), ("other", true)]),
+        ("/config/powerbox", alloc::vec![("grants", false)]),
+    ]);
+    let ui = Ui::new(
+        Dialog::new(
+            fake,
+            PickRequest::open_folder(false),
+            "",
+            "",
+            "",
+            b"/config",
+            "Notes",
+            true,
+        ),
+        Environment {
+            language: "en",
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        },
+        SIZE,
+    )
+    .unwrap();
+    let names = buttons(&ui);
+    assert!(names.iter().any(|n| n == "other/"), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains("powerbox")), "{names:?}");
+}
+
+mod page {
+    use super::*;
+    use crate::page::{GRANT_FILES, GRANT_FILES_RW, Grants, Page, Row};
+
+    #[derive(Default)]
+    struct FakeGrants {
+        files_off: bool,
+        write_off: bool,
+        rows: Vec<Row>,
+        added: Vec<(Vec<u8>, bool)>,
+        removed: Vec<u64>,
+    }
+
+    impl Grants for FakeGrants {
+        fn switches(&self, _: &str) -> (bool, bool) {
+            (self.files_off, self.write_off)
+        }
+        fn set_switches(&mut self, _: &str, files_off: bool, write_off: bool) {
+            self.files_off = files_off;
+            self.write_off = write_off;
+        }
+        fn rows(&self, _: &str) -> Vec<Row> {
+            self.rows.clone()
+        }
+        fn remove(&mut self, _: &str, row: &Row) {
+            self.removed.push(row.object);
+            self.rows.retain(|r| r != row);
+        }
+        fn remove_all(&mut self, _: &str) {
+            self.rows.clear();
+        }
+        fn add_folder(&mut self, _: &str, path: &[u8], write: bool) -> Result<(), ()> {
+            self.added.push((path.to_vec(), write));
+            Ok(())
+        }
+    }
+
+    fn row(object: u64, name: &str, kept: bool) -> Row {
+        Row {
+            name: name.as_bytes().to_vec(),
+            folder: object == 2,
+            write: object == 2,
+            session: (!kept).then_some(object + 100),
+            object,
+            kept,
+        }
+    }
+
+    fn page(grants: FakeGrants, declared: u32, language: &str) -> Ui<Page<FakeGrants, Fake>> {
+        Ui::new(
+            Page::new(grants, volume(), "notepad", "Notes", declared),
+            Environment {
+                language,
+                translations: &crate::TRANSLATIONS,
+                keyboard: Layout::Us,
+                palette: Palette::NIGHT,
+                fonts: Vec::new(),
+            },
+            SIZE,
+        )
+        .unwrap()
+    }
+
+    fn nodes(ui: &Ui<Page<FakeGrants, Fake>>) -> Vec<(SemanticRole, String)> {
+        ui.semantics()
+            .into_iter()
+            .map(|n| (n.role, n.name))
+            .collect()
+    }
+
+    fn press(ui: &mut Ui<Page<FakeGrants, Fake>>, name: &str) {
+        let node = ui
+            .semantics()
+            .into_iter()
+            .find(|n| n.name == name && !n.disabled)
+            .unwrap_or_else(|| panic!("no enabled {name:?} in {:?}", nodes(ui)));
+        let (x, y) = (
+            (node.bounds.x + node.bounds.width / 2) as i32,
+            (node.bounds.y + node.bounds.height / 2) as i32,
+        );
+        ui.pointer(x, y, Pointer::Press(Button::Primary));
+        ui.pointer(x, y, Pointer::Release(Button::Primary));
+    }
+
+    fn grants() -> FakeGrants {
+        FakeGrants {
+            rows: alloc::vec![row(1, "notes.txt", false), row(2, "Projekt", true)],
+            ..FakeGrants::default()
+        }
+    }
+
+    #[test]
+    fn the_page_shows_switches_grants_and_their_lifetime() {
+        let ui = page(grants(), GRANT_FILES | GRANT_FILES_RW, "en");
+        assert_eq!(ui.title(), "Permissions: Notes");
+        let all = nodes(&ui);
+        for want in [
+            (SemanticRole::CheckBox, "May ask to open and save files"),
+            (
+                SemanticRole::CheckBox,
+                "May change the files it opens, and folders",
+            ),
+            (
+                SemanticRole::Button,
+                "notes.txt (file, read only, until the app closes)",
+            ),
+            (SemanticRole::Button, "Projekt (folder, can change, always)"),
+        ] {
+            assert!(
+                all.iter().any(|(r, n)| *r == want.0 && n == want.1),
+                "{want:?} in {all:?}"
+            );
+        }
+        assert!(ui.semantics().iter().all(|n| n.checked != Some(false)));
+        // Only what the manifest declares has a switch.
+        let ui = page(grants(), GRANT_FILES, "en");
+        assert_eq!(
+            ui.semantics()
+                .iter()
+                .filter(|n| n.role == SemanticRole::CheckBox)
+                .count(),
+            1
+        );
+        let ui = page(FakeGrants::default(), 0, "sv");
+        let all = nodes(&ui);
+        assert!(
+            all.iter().any(|(_, n)| n == "Appen kan inte be om filer."),
+            "{all:?}"
+        );
+        assert!(all.iter().any(|(_, n)| n == "Inget ännu."), "{all:?}");
+    }
+
+    #[test]
+    fn switches_remove_and_remove_all_change_the_grants() {
+        let mut ui = page(grants(), GRANT_FILES | GRANT_FILES_RW, "en");
+        press(&mut ui, "May change the files it opens, and folders");
+        assert_eq!(ui.app().grants_ref().switches(""), (false, true));
+        // Remove needs a selection; the keyboard works too.
+        tap_page(&mut ui, DOWN);
+        tap_page(&mut ui, DOWN);
+        tap_page(&mut ui, DELETE);
+        assert_eq!(ui.app().grants_ref().removed, [2]);
+        press(&mut ui, "notes.txt (file, read only, until the app closes)");
+        press(&mut ui, "Remove");
+        assert_eq!(ui.app().grants_ref().removed, [2, 1]);
+        assert!(ui.semantics().iter().any(|n| n.name == "Nothing yet."));
+        // Turning files off disables "Add folder...".
+        press(&mut ui, "May ask to open and save files");
+        assert!(
+            ui.semantics()
+                .iter()
+                .any(|n| n.name == "Add folder..." && n.disabled)
+        );
+        let mut ui = page(grants(), GRANT_FILES, "en");
+        press(&mut ui, "Remove all");
+        assert!(ui.app().grants_ref().rows.is_empty());
+        tap_page(&mut ui, ESC);
+    }
+
+    #[test]
+    fn add_folder_picks_in_the_same_window_and_keeps_it() {
+        let mut ui = page(grants(), GRANT_FILES | GRANT_FILES_RW, "en");
+        press(&mut ui, "Add folder...");
+        assert_eq!(ui.title(), "Choose folder");
+        // No keep box: a folder added here is always kept.
+        assert!(
+            ui.semantics()
+                .iter()
+                .all(|n| n.role != SemanticRole::CheckBox)
+        );
+        press(&mut ui, "Documents/");
+        press(&mut ui, "Choose this folder");
+        assert_eq!(ui.title(), "Permissions: Notes");
+        assert_eq!(
+            ui.app().grants_ref().added,
+            [(b"/user/Documents".to_vec(), true)]
+        );
+        // Read only while writing is switched off; Esc in the dialog goes
+        // back to the page, not out of the window.
+        press(&mut ui, "May change the files it opens, and folders");
+        press(&mut ui, "Add folder...");
+        tap_page(&mut ui, ESC);
+        assert_eq!(ui.title(), "Permissions: Notes");
+        press(&mut ui, "Add folder...");
+        press(&mut ui, "Choose this folder");
+        assert_eq!(ui.app().grants_ref().added[1], (b"/user".to_vec(), false));
+    }
+
+    const DELETE: u16 = 0x153;
+
+    fn tap_page(ui: &mut Ui<Page<FakeGrants, Fake>>, code: u16) {
+        ui.key(code, true);
+        ui.key(code, false);
     }
 }

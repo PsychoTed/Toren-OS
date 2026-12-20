@@ -243,6 +243,65 @@ pub(crate) fn widget<M>(
         }
         // Ui::paint draws canvases with `canvas`.
         Widget::Canvas(_) => {}
+        Widget::Button {
+            checked: Some(checked),
+            ..
+        } => {
+            let (face, ink) = if placed.focusable() {
+                (Role::SurfaceRaised, Role::TextBright)
+            } else {
+                (Role::Surface, Role::TextDim)
+            };
+            let face_rect = Rect {
+                x: rect.x + gap,
+                y: rect.y + gap,
+                width: rect.width.saturating_sub(2 * gap),
+                height: rect.height.saturating_sub(2 * gap),
+            };
+            canvas.fill(face_rect, palette.color(face));
+            if focused || pressed {
+                canvas.border(face_rect, scaled(2, scale).max(2), palette.accent);
+            }
+            // The box: a line high, at the start of the text, ticked by a
+            // filled square in the accent (shape, not colour alone).
+            let side = (metrics.1 + 0.5).max(1.0) as u32;
+            let side = side.min(inner.height);
+            let mark = Rect {
+                x: inner.x,
+                y: inner.y + (inner.height.saturating_sub(side)) / 2,
+                width: side,
+                height: side,
+            };
+            canvas.fill(mark, palette.color(Role::Background));
+            canvas.border(mark, scaled(2, scale).max(1), palette.color(ink));
+            if *checked {
+                let inset = side / 4;
+                canvas.fill(
+                    Rect {
+                        x: mark.x + inset,
+                        y: mark.y + inset,
+                        width: side.saturating_sub(2 * inset),
+                        height: side.saturating_sub(2 * inset),
+                    },
+                    palette.accent,
+                );
+            }
+            let shift = side + scaled(8, scale);
+            let label = Rect {
+                x: inner.x + shift,
+                width: inner.width.saturating_sub(shift),
+                ..inner
+            };
+            text.draw(
+                canvas,
+                label,
+                content,
+                metrics,
+                placed.align,
+                palette.color(ink),
+                255,
+            );
+        }
         Widget::Button { selected, .. } => {
             let (face, ink) = match (placed.focusable(), pressed || *selected) {
                 (false, _) => (Role::Surface, Role::TextDim),

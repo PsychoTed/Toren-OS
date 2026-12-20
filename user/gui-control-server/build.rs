@@ -373,6 +373,23 @@ mod apps {
             }
         }
         out.push_str("];\n");
+        // Settings > App permissions: one Permissions page per installed
+        // app (ADR-0037 section 5); the terminal is part of the system.
+        out.push_str(
+            "/// The App permissions rows of the Settings group.\npub const PERMISSION_ROWS: &[Row] = &[\n",
+        );
+        let mut sorted: Vec<&App> = apps.iter().collect();
+        sorted.sort_by(|a, b| a.labels[0].to_lowercase().cmp(&b.labels[0].to_lowercase()));
+        for app in sorted {
+            writeln!(
+                out,
+                "    Row::Entry {{ label: {:?}, hint: None, target: Target::Permissions({:?}) }},",
+                app.label_id(),
+                app.id
+            )
+            .unwrap();
+        }
+        out.push_str("];\n");
         let target = Path::new(&env::var_os("OUT_DIR").unwrap()).join("apps.rs");
         fs::write(target, out).unwrap();
     }

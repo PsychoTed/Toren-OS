@@ -141,16 +141,20 @@ SEND, transferable, since a badged child needs its parent's SEND; its own thread
 it is an ordinary client (`tfs`'s path ops, never the settings directories) plus `GRANT` (op 10):
 rights (read, or read-write), an app number and a path give a grant row `{TFS object number, kind,
 rights, app, name}` under a new badge, and the reply carries a send capability on the same
-endpoint with that badge (protocol 3, version 2, `tfs-protocol.rs`). A badged call reaches only its
+endpoint with that badge plus the object's and its folder's numbers (protocol 3, version 3,
+`tfs-protocol.rs`). `GRANT_OBJECT` (op 13) grants by those two numbers instead of a path, so a grant
+the user kept (ADR-0037 step 4b) follows the file through renames; it refuses an object in or
+below a settings directory or `/config/powerbox`, the powerbox's own directory, which no other
+client can reach. A badged call reaches only its
 row's object: `STAT`, `READ_AT`, `LIST_AT`, `OPEN` (a relative path below a folder, no `.` or
 `..`, never into a settings directory, rights at most the folder's), `CREATE`, and
 `REPLACE_BEGIN`/`_CHUNK`/`_COMMIT`, which stage up to 1 MiB in memory (2 MiB for all saves at once)
 and rewrite the file in one TFS transaction, so the file keeps its object number and every grant to
 it. TFS never reuses object numbers, so a grant follows renames and fails with error 2 once the
-file is deleted; badges are never reused, so after `REVOKE` (one row) or `REVOKE_APP` (every row
-of an app) a capability fails with error 18 for good. At most 4,096 rows, 1,024 per app; rows live
+file is deleted; badges are never reused, so after `REVOKE` (one row, with every row opened or
+created through it) or `REVOKE_APP` (every row of an app) a capability fails with error 18 for good. At most 4,096 rows, 1,024 per app; rows live
 in memory and are gone at restart. The client side is the L3 crate `toren-fs` (`FileHandle`,
-`Grantor`). The kernel gives an unbadged sender only to the powerbox (not yet a program) and to the
+`Grantor`). The kernel gives an unbadged sender only to the powerbox (`apps/powerbox`) and to the
 test case `tfs`, whose `tfs-client powerbox-check <folder>` grants a folder and then works only
 through the badged capabilities.
 

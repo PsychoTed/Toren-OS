@@ -63,6 +63,8 @@ pub enum SemanticRole {
     /// A label whose content changes as the user works (a result line).
     Status,
     Button,
+    /// A button that turns an option on or off ([`checkbox`]).
+    CheckBox,
     Group,
     /// An app-drawn area ([`canvas`](super::canvas)); its regions follow it.
     Canvas,
@@ -95,6 +97,8 @@ pub(crate) enum Kind<M> {
         on_press: Option<M>,
         on_secondary: Option<M>,
         selected: bool,
+        /// `Some` for a [`checkbox`]: whether it is ticked.
+        checked: Option<bool>,
     },
     Canvas(Box<Canvas<M>>),
 }
@@ -278,9 +282,24 @@ pub fn button<M>(text: Text) -> Element<M> {
             on_press: None,
             on_secondary: None,
             selected: false,
+            checked: None,
         },
         Length::Shrink,
     );
     element.padding = 8;
+    element
+}
+
+/// A box the user ticks to turn an option on or off, with its label: a
+/// button drawn with a box in front of the text and announced as a check
+/// box with its state. Give it the message that flips the option with
+/// [`on_press`](Element::on_press) (a click, or Enter or Space while
+/// focused); the app keeps the state and passes it back in `checked`.
+pub fn checkbox<M>(text: Text, checked: bool) -> Element<M> {
+    let mut element = button(text);
+    if let Kind::Button { checked: c, .. } = &mut element.kind {
+        *c = Some(checked);
+    }
+    element.align = Align::Start;
     element
 }

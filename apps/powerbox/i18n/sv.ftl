@@ -22,3 +22,28 @@ error-list = Mappen kan inte öppnas.
 error-name = Skriv ett giltigt filnamn.
 more-above = { $count } till ovanför
 more-below = { $count } till nedanför
+
+keep-file = Låt { $app } öppna filen igen senare
+keep-folder = Tillåt alltid { $app } i { $folder }
+
+page-title = Behörigheter: { $app }
+page-intro = Det här får { $app } göra. Ändringar gäller direkt.
+page-files = Får be om att öppna och spara filer
+page-write = Får ändra filer den öppnar, och mappar
+page-nothing-declared = Appen kan inte be om filer.
+page-granted = Filer och mappar den får använda:
+page-none = Inget ännu.
+page-row = { $name } ({ $kind ->
+    [folder-write] mapp, kan ändra
+    [folder-read] mapp, bara läsa
+    [file-write] fil, kan ändra
+   *[file-read] fil, bara läsa
+}, { $lifetime ->
+    [kept] alltid
+   *[session] tills appen stängs
+})
+page-remove = Ta bort
+page-add-folder = Lägg till mapp...
+page-remove-all = Ta bort alla
+page-close = Stäng
+page-error-add = Mappen kunde inte läggas till.

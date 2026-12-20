@@ -367,6 +367,19 @@ type FocusHandler<M> = Box<dyn Fn(u32) -> M>;
 /// Like the rest of the view, a canvas is rebuilt from the app's state on
 /// every `view`: it is a list of shapes, not a retained surface.
 ///
+/// # Real-time drawing and its cost
+///
+/// Each frame rebuilds the view and repaints the whole window; there is no
+/// partial invalidation or retained layer, and a game does not need one
+/// yet. Ion Weave (one canvas, a few dozen shapes and texts, 480 × 440) takes
+/// about 2.4 ms per frame for `tick` plus paint in a host release build,
+/// 15 % of a 60 Hz frame (16.7 ms). Keep a frame well under that: fewer
+/// texts beat fewer rectangles, since shaping text is the expensive part.
+/// QEMU without KVM is 20-30 times slower (about 60 ms to paint the same
+/// frame), so a 60 Hz timer there yields a few frames per second; that
+/// measures the emulator, not the app. `apps/README.md` ("Measure a
+/// frame") shows how to see where a frame's time goes.
+///
 /// # Regions: the semantic tree of a drawing
 ///
 /// Pixels mean nothing to a screen reader or a keyboard. Every part of a

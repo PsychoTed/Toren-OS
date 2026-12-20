@@ -10,8 +10,9 @@
 //! kind of request is answered `Unavailable`.
 //!
 //! Besides the open picks this keeps what the powerbox must hear about
-//! (apps that exited, so their grants go) and the dialog windows the
-//! compositor must take away (their pick ended on the compositor's side).
+//! (apps that exited, so their grants go; Permissions pages to open) and
+//! the dialog windows the compositor must take away (their pick ended on
+//! the compositor's side).
 #![forbid(unsafe_code)]
 
 use toren_gui_proto::pick::{MAX_FILTER_BYTES, MAX_FILTER_LABEL_BYTES, MAX_PICK_NAME_BYTES};
@@ -76,6 +77,11 @@ pub const GRANT_FILES_RW: u32 = 1 << 3;
 /// Open picks at a time, for all windows together. A window has at most
 /// one, and the session at most eight windows.
 const JOBS: usize = 8;
+/// Permissions pages waiting for the powerbox (one per app).
+const PAGES: usize = 4;
+/// Most `FileChosen` one `RecentFiles` answer may bring (the powerbox sends
+/// the most recently used of the app's kept grants).
+pub const MAX_RECENT: u8 = 8;
 
 /// The app behind a window, recorded at launch. The instance ID names the
 /// running app to the powerbox (its grants end when the app exits); it
@@ -84,6 +90,21 @@ const JOBS: usize = 8;
 pub struct AppIdentity {
     pub instance: u64,
     pub grants: u32,
+    /// The manifest ID (ADR-0036), which names the app across sessions.
+    pub id: &'static str,
+    /// Its menu label: a message ID in the desktop's texts.
+    pub label: &'static str,
+}
+
+/// A Permissions page to open (ADR-0037 section 5): for the app with this
+/// manifest ID, over the window `parent` (from its title bar) or on its
+/// own (from the Settings menu).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Page {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub grants: u32,
+    pub parent: Option<u64>,
 }
 
 /// An admitted pick.
@@ -93,13 +114,17 @@ pub struct Job {
     /// The window (compositor client ID) the dialog is modal for.
     pub client: u64,
     pub app: u64,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub grants: u32,
     pub request: PickRequest,
     /// Handed to the powerbox already.
     pub dispatched: bool,
     /// The dialog window (compositor client ID) the powerbox shows it in.
     pub dialog: Option<u64>,
-    /// A `FileChosen` was queued for it (one per pick for now).
-    pub chosen: bool,
+    /// `FileChosen`s queued for it: one for a dialog (no multiple
+    /// selection yet), up to [`MAX_RECENT`] for `RecentFiles`.
+    pub chosen: u8,
 }
 
 /// A dialog window to take away: its pick ended before the powerbox
@@ -120,6 +145,7 @@ pub struct Picker {
     gone: [u64; GONE],
     gone_len: usize,
     closing: [Option<Closing>; JOBS],
+    pages: [Option<Page>; PAGES],
 }
 
 impl Picker {
@@ -133,6 +159,7 @@ impl Picker {
             gone: [0; GONE],
             gone_len: 0,
             closing: [None; JOBS],
+            pages: [None; PAGES],
         }
     }
 
@@ -170,19 +197,54 @@ impl Picker {
         }
     }
 
-    /// Mark that the pick's one `FileChosen` is queued. False if it was
-    /// already (several files per pick are not supported yet).
+    /// Mark that one more `FileChosen` of the pick is queued. False past
+    /// its limit: one for a dialog (several files per pick are not
+    /// supported yet), [`MAX_RECENT`] for `RecentFiles`.
     pub fn mark_chosen(&mut self, serial: u64) -> bool {
         match self
             .index(serial)
             .and_then(|index| self.jobs[index].as_mut())
         {
-            Some(job) if job.dispatched && !job.chosen => {
-                job.chosen = true;
+            Some(job) if job.dispatched => {
+                let limit = if job.request.kind == PickKind::RecentFiles {
+                    MAX_RECENT
+                } else {
+                    1
+                };
+                if job.chosen >= limit {
+                    return false;
+                }
+                job.chosen += 1;
                 true
             }
             _ => false,
         }
+    }
+
+    /// Ask the powerbox for an app's Permissions page. One per app waits at
+    /// a time (asking again changes nothing); false when all are taken or
+    /// no powerbox runs.
+    pub fn request_page(&mut self, page: Page) -> bool {
+        if !self.powerbox {
+            return false;
+        }
+        if self.pages.iter().flatten().any(|p| p.id == page.id) {
+            return true;
+        }
+        match self.pages.iter_mut().find(|p| p.is_none()) {
+            Some(free) => {
+                *free = Some(page);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The oldest Permissions page the powerbox has not seen.
+    pub fn next_page(&mut self) -> Option<Page> {
+        let page = self.pages[0].take();
+        self.pages.rotate_left(1);
+        page
     }
 
     /// The open pick a dialog window shows, if `client` is one.
@@ -250,10 +312,14 @@ impl Picker {
     ) -> Result<u64, Rejection> {
         let grants = app.map_or(0, |app| app.grants);
         let needs_rw = request.write && request.kind != PickKind::SaveFile;
-        if grants & GRANT_FILES == 0
-            || (needs_rw && grants & GRANT_FILES_RW == 0)
-            || (request.kind.shows_dialog() && !input_recent)
-        {
+        // Every launched app has its own data folder (ADR-0038 section 5):
+        // no manifest grant, but never a window the session started itself.
+        let allowed = if request.kind == PickKind::AppData {
+            app.is_some()
+        } else {
+            grants & GRANT_FILES != 0 && (!needs_rw || grants & GRANT_FILES_RW != 0)
+        };
+        if !allowed || (request.kind.shows_dialog() && !input_recent) {
             return Err(Rejection::NotAllowed);
         }
         if self.active(client).is_some() {
@@ -277,10 +343,13 @@ impl Picker {
             serial,
             client,
             app: app.instance,
+            id: app.id,
+            label: app.label,
+            grants: app.grants,
             request,
             dispatched: false,
             dialog: None,
-            chosen: false,
+            chosen: 0,
         });
         self.texts[index] = core::mem::replace(&mut self.staged, Texts::NONE);
         self.next_serial += 1;
@@ -292,13 +361,14 @@ impl Picker {
         self.jobs.iter().flatten().find(|job| job.client == client)
     }
 
-    /// The oldest pick the powerbox has not seen yet, marked as seen.
-    pub fn next_undispatched(&mut self) -> Option<Job> {
+    /// The oldest pick the powerbox has not seen yet, marked as seen. Without
+    /// a free window slot only picks that show no dialog (`RecentFiles`).
+    pub fn next_undispatched(&mut self, window_free: bool) -> Option<Job> {
         let job = self
             .jobs
             .iter_mut()
             .flatten()
-            .filter(|job| !job.dispatched)
+            .filter(|job| !job.dispatched && (window_free || !job.request.kind.shows_dialog()))
             .min_by_key(|job| job.serial)?;
         job.dispatched = true;
         Some(*job)
@@ -325,6 +395,7 @@ impl Picker {
         self.powerbox = connected;
         if !connected {
             self.gone_len = 0;
+            self.pages = [None; PAGES];
             for index in 0..JOBS {
                 if let Some(job) = self.jobs[index].take() {
                     self.ended(&job);
@@ -342,6 +413,8 @@ mod tests {
     const EDITOR: AppIdentity = AppIdentity {
         instance: 5,
         grants: 0b11 | GRANT_FILES,
+        id: "notepad",
+        label: "menu-app-notepad",
     };
     const OPEN: PickRequest = PickRequest::open_file(false, false);
 
@@ -376,6 +449,21 @@ mod tests {
             picker.admit(1, Some(EDITOR), false, &PickRequest::recent_files()),
             Ok(1)
         );
+    }
+
+    #[test]
+    fn every_launched_app_may_ask_for_its_data_folder() {
+        let picker = connected();
+        let data = PickRequest::app_data();
+        assert_eq!(
+            picker.admit(1, None, false, &data),
+            Err(Rejection::NotAllowed)
+        );
+        let no_files = AppIdentity {
+            grants: 0b11,
+            ..EDITOR
+        };
+        assert_eq!(picker.admit(1, Some(no_files), false, &data), Ok(1));
     }
 
     #[test]
@@ -447,7 +535,7 @@ mod tests {
         assert_eq!(picker.start(99, EDITOR, OPEN), None);
         picker.end(1);
         assert_eq!(picker.start(42, EDITOR, OPEN), Some(9));
-        let order: Vec<u64> = core::iter::from_fn(|| picker.next_undispatched())
+        let order: Vec<u64> = core::iter::from_fn(|| picker.next_undispatched(true))
             .map(|job| job.serial)
             .collect();
         assert_eq!(order, [2, 3, 4, 5, 6, 7, 8, 9]);
@@ -495,11 +583,12 @@ mod tests {
     fn a_pick_ending_without_its_dialog_takes_the_dialog_away() {
         let mut picker = connected();
         let serial = picker.start(1, EDITOR, OPEN).unwrap();
-        let job = picker.next_undispatched().unwrap();
+        let job = picker.next_undispatched(true).unwrap();
         picker.set_dialog(job.serial, 6);
         assert_eq!(picker.dialog_job(6).map(|job| job.client), Some(1));
         assert!(picker.mark_chosen(serial));
         assert!(!picker.mark_chosen(serial));
+        assert_eq!(picker.job(serial).map(|job| job.id), Some("notepad"));
         assert_eq!(picker.take_closing(), None);
         picker.close_window(1);
         assert_eq!(picker.take_closing(), Some(Closing { dialog: 6, serial }));
@@ -510,6 +599,57 @@ mod tests {
         assert!(!picker.mark_chosen(2));
         picker.close_window(1);
         assert_eq!(picker.take_closing(), None);
+    }
+
+    #[test]
+    fn recent_files_bring_several_files_up_to_the_limit() {
+        let mut picker = connected();
+        let serial = picker
+            .start(1, EDITOR, PickRequest::recent_files())
+            .unwrap();
+        // Not before the powerbox has it.
+        assert!(!picker.mark_chosen(serial));
+        // It needs no window slot.
+        picker.start(2, EDITOR, OPEN);
+        assert_eq!(
+            picker.next_undispatched(false).map(|j| j.serial),
+            Some(serial)
+        );
+        assert_eq!(picker.next_undispatched(false), None);
+        for _ in 0..MAX_RECENT {
+            assert!(picker.mark_chosen(serial));
+        }
+        assert!(!picker.mark_chosen(serial));
+    }
+
+    #[test]
+    fn permissions_pages_wait_one_per_app_and_go_with_the_powerbox() {
+        let page = |id| Page {
+            id,
+            label: "menu-app-x",
+            grants: GRANT_FILES,
+            parent: None,
+        };
+        let mut picker = Picker::new();
+        assert!(!picker.request_page(page("a")));
+        picker.set_powerbox(true, |_| {});
+        assert!(picker.request_page(page("a")));
+        assert!(picker.request_page(Page {
+            parent: Some(3),
+            ..page("a")
+        }));
+        for id in ["b", "c", "d"] {
+            assert!(picker.request_page(page(id)));
+        }
+        assert!(!picker.request_page(page("e")));
+        assert_eq!(
+            picker.next_page().map(|p| (p.id, p.parent)),
+            Some(("a", None))
+        );
+        assert_eq!(picker.next_page().map(|p| p.id), Some("b"));
+        assert!(picker.request_page(page("e")));
+        picker.set_powerbox(false, |_| {});
+        assert_eq!(picker.next_page(), None);
     }
 
     #[test]

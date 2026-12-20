@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! An app's Permissions page (ADR-0037 section 5): one place to see and
+//! change what the app may do. Opened from the padlock in the app window's
+//! title bar or from Settings > App permissions, drawn by the powerbox in a
+//! trusted window so no app can fake or cover it.
+//!
+//! It shows the switches for what the manifest declares (off: the app's
+//! requests answer `NotAllowed`), every grant (kept ones, and "this
+//! session" ones while the app runs) with Remove, "Add folder..." to give
+//! the app a folder ahead of time through the same dialog, and "Remove
+//! all". Every change takes effect at once through revocation.
+//!
+//! The work behind the buttons goes through [`Grants`], so the tests run
+//! the page on fakes. Keyboard: Up/Down select a grant, Delete removes it,
+//! Esc closes.
+
+use crate::dialog::{self, Dialog, Folders, Msg, Outcome, visible};
+use crate::ids;
+use crate::store::Kept;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::time::Duration;
+use toren_gui::app::{
+    Align, App, Element, Key, KeyEvent, Modifiers, MsgId, Named, Role, Task, Text, Timer,
+    WindowSpec, button, checkbox, column, every, label, row,
+};
+use toren_gui_proto::PickRequest;
+
+/// Launch grant bits from `app.conf` (docs/ABI.md, "Session launcher").
+pub const GRANT_FILES: u32 = 1 << 2;
+pub const GRANT_FILES_RW: u32 = 1 << 3;
+/// Grants shown at once; the selection scrolls over the rest.
+const ROWS: usize = 6;
+/// How often the page looks for grants that came or went meanwhile (an
+/// app that exited, a pick in another window).
+const REFRESH: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageMsg {
+    /// The "may ask for files" switch.
+    Files,
+    /// The "may change files and folders" switch.
+    Write,
+    Select(usize),
+    Move(isize),
+    Remove,
+    AddFolder,
+    RemoveAll,
+    Refresh,
+    Close,
+}
+
+/// One row of the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub name: Vec<u8>,
+    pub folder: bool,
+    pub write: bool,
+    /// `Some(badge)` for a grant of this session, else a kept one.
+    pub session: Option<u64>,
+    /// The kept grant's object (also set for a session grant made from it).
+    pub object: u64,
+    pub kept: bool,
+}
+
+/// What the page changes, and where it reads the grants from.
+pub trait Grants {
+    /// The app's switches: (files off, write off).
+    fn switches(&self, app: &str) -> (bool, bool);
+    /// Set them; turning one off also takes away what it covered.
+    fn set_switches(&mut self, app: &str, files_off: bool, write_off: bool);
+    /// The app's grants: kept ones and those of running instances.
+    fn rows(&self, app: &str) -> Vec<Row>;
+    /// Take one away (revoke it, forget it if kept).
+    fn remove(&mut self, app: &str, row: &Row);
+    fn remove_all(&mut self, app: &str);
+    /// Keep a folder for the app, picked on this page.
+    fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()>;
+}
+
+impl<T: Grants + ?Sized> Grants for &mut T {
+    fn switches(&self, app: &str) -> (bool, bool) {
+        (**self).switches(app)
+    }
+    fn set_switches(&mut self, app: &str, files_off: bool, write_off: bool) {
+        (**self).set_switches(app, files_off, write_off)
+    }
+    fn rows(&self, app: &str) -> Vec<Row> {
+        (**self).rows(app)
+    }
+    fn remove(&mut self, app: &str, row: &Row) {
+        (**self).remove(app, row)
+    }
+    fn remove_all(&mut self, app: &str) {
+        (**self).remove_all(app)
+    }
+    fn add_folder(&mut self, app: &str, path: &[u8], write: bool) -> Result<(), ()> {
+        (**self).add_folder(app, path, write)
+    }
+}
+
+pub struct Page<G, F> {
+    grants: G,
+    folders: F,
+    app: String,
+    label: String,
+    /// The manifest's grant bits.
+    declared: u32,
+    selected: Option<usize>,
+    /// "Add folder...": the folder dialog shown in the page's window.
+    dialog: Option<Dialog<F>>,
+    error: Option<MsgId>,
+}
+
+impl<G: Grants, F: Folders + Clone> Page<G, F> {
+    pub fn new(grants: G, folders: F, app: &str, label: &str, declared: u32) -> Self {
+        Self {
+            grants,
+            folders,
+            app: String::from(app),
+            label: String::from(label),
+            declared,
+            selected: None,
+            dialog: None,
+            error: None,
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        self.grants.rows(&self.app)
+    }
+
+    #[cfg(test)]
+    pub fn grants_ref(&self) -> &G {
+        &self.grants
+    }
+
+    /// Whether the app may ask for folders read-write: declared and on.
+    fn may_write(&self) -> bool {
+        let (files_off, write_off) = self.grants.switches(&self.app);
+        self.declared & GRANT_FILES_RW != 0 && !files_off && !write_off
+    }
+
+    fn page_update(&mut self, message: PageMsg) -> Task {
+        self.error = None;
+        let rows = self.rows();
+        let (files_off, write_off) = self.grants.switches(&self.app);
+        match message {
+            PageMsg::Files => self.grants.set_switches(&self.app, !files_off, write_off),
+            PageMsg::Write => self.grants.set_switches(&self.app, files_off, !write_off),
+            PageMsg::Select(index) => self.selected = Some(index),
+            PageMsg::Move(delta) => {
+                if !rows.is_empty() {
+                    let last = rows.len() as isize - 1;
+                    let at = self.selected.map_or(-1, |i| i as isize);
+                    self.selected = Some((at + delta).clamp(0, last) as usize);
+                }
+            }
+            PageMsg::Remove => {
+                if let Some(row) = self.selected.and_then(|i| rows.get(i)) {
+                    self.grants.remove(&self.app, row);
+                    let left = rows.len() - 1;
+                    self.selected = self.selected.filter(|_| left > 0).map(|i| i.min(left - 1));
+                }
+            }
+            PageMsg::RemoveAll => {
+                self.grants.remove_all(&self.app);
+                self.selected = None;
+            }
+            PageMsg::AddFolder => {
+                let request = PickRequest::open_folder(self.may_write());
+                self.dialog = Some(Dialog::new(
+                    self.folders.clone(),
+                    request,
+                    "",
+                    "",
+                    "",
+                    crate::START,
+                    &self.label,
+                    false,
+                ));
+            }
+            PageMsg::Refresh => {}
+            PageMsg::Close => return Task::Close,
+        }
+        Task::None
+    }
+
+    /// The folder dialog finished: keep what the user chose.
+    fn dialog_done(&mut self) {
+        let Some(dialog) = self.dialog.take() else {
+            return;
+        };
+        if let Some(Outcome::Folder { path }) = dialog.outcome() {
+            let write = self.may_write();
+            if self.grants.add_folder(&self.app, path, write).is_err() {
+                self.error = Some(ids::PAGE_ERROR_ADD);
+            }
+        }
+    }
+
+    fn row_text(row: &Row) -> Text {
+        let name = visible(&dialog::display(&row.name));
+        let kind = match (row.folder, row.write) {
+            (true, true) => "folder-write",
+            (true, false) => "folder-read",
+            (false, true) => "file-write",
+            (false, false) => "file-read",
+        };
+        let lifetime = if row.kept { "kept" } else { "session" };
+        Text::id(ids::PAGE_ROW)
+            .with("name", name)
+            .with("kind", String::from(kind))
+            .with("lifetime", String::from(lifetime))
+    }
+}
+
+impl<G: Grants, F: Folders + Clone> App for Page<G, F> {
+    type Message = Msg;
+
+    fn title(&self) -> Text {
+        match &self.dialog {
+            Some(dialog) => dialog.title(),
+            None => Text::id(ids::PAGE_TITLE).with("app", visible(&self.label)),
+        }
+    }
+
+    fn update(&mut self, message: Msg) -> Task {
+        if let Some(dialog) = &mut self.dialog {
+            if let Msg::Page(PageMsg::Refresh) = message {
+                return Task::None;
+            }
+            if dialog.update(message) == Task::Close {
+                self.dialog_done();
+            }
+            return Task::None;
+        }
+        match message {
+            Msg::Page(message) => self.page_update(message),
+            _ => Task::None,
+        }
+    }
+
+    fn key(&self, event: &KeyEvent) -> Option<Msg> {
+        if let Some(dialog) = &self.dialog {
+            return dialog.key(event);
+        }
+        if event.modifiers.contains(Modifiers::CONTROL) || event.modifiers.contains(Modifiers::ALT)
+        {
+            return None;
+        }
+        let page = match event.key {
+            Key::Named(Named::ArrowUp) => PageMsg::Move(-1),
+            Key::Named(Named::ArrowDown) => PageMsg::Move(1),
+            Key::Named(Named::Delete) => PageMsg::Remove,
+            Key::Named(Named::Escape) => PageMsg::Close,
+            _ => return None,
+        };
+        Some(Msg::Page(page))
+    }
+
+    fn timers(&self) -> Vec<Timer<Msg>> {
+        vec![every("refresh", REFRESH, Msg::Page(PageMsg::Refresh))]
+    }
+
+    fn view(&self) -> Element<Msg> {
+        if let Some(dialog) = &self.dialog {
+            return dialog.view();
+        }
+        let (files_off, write_off) = self.grants.switches(&self.app);
+        let mut items = vec![
+            label(Text::id(ids::PAGE_INTRO).with("app", visible(&self.label))).align(Align::Start),
+        ];
+        let page = |m| Msg::Page(m);
+        if self.declared & GRANT_FILES != 0 {
+            items.push(
+                checkbox(Text::id(ids::PAGE_FILES), !files_off)
+                    .on_press(page(PageMsg::Files))
+                    .id("files"),
+            );
+        }
+        if self.declared & GRANT_FILES_RW != 0 {
+            items.push(
+                checkbox(Text::id(ids::PAGE_WRITE), !write_off)
+                    .on_press(page(PageMsg::Write))
+                    .id("write"),
+            );
+        }
+        if self.declared & (GRANT_FILES | GRANT_FILES_RW) == 0 {
+            items.push(label(Text::id(ids::PAGE_NOTHING_DECLARED)).color(Role::TextDim));
+        }
+        items.push(label(Text::id(ids::PAGE_GRANTED)).align(Align::Start));
+        let rows = self.rows();
+        let selected = self.selected.filter(|&i| i < rows.len());
+        let mut list = Vec::new();
+        let first = selected
+            .unwrap_or(0)
+            .saturating_sub(ROWS / 2)
+            .min(rows.len().saturating_sub(ROWS));
+        if first > 0 {
+            list.push(
+                label(Text::id(ids::MORE_ABOVE).with("count", first as i64)).color(Role::TextDim),
+            );
+        }
+        for (index, row) in rows.iter().enumerate().skip(first).take(ROWS) {
+            list.push(
+                button(Self::row_text(row))
+                    .on_press(page(PageMsg::Select(index)))
+                    .align(Align::Start)
+                    .selected(selected == Some(index)),
+            );
+        }
+        let below = rows.len().saturating_sub(first + ROWS);
+        if below > 0 {
+            list.push(
+                label(Text::id(ids::MORE_BELOW).with("count", below as i64)).color(Role::TextDim),
+            );
+        }
+        if rows.is_empty() {
+            list.push(label(Text::id(ids::PAGE_NONE)).color(Role::TextDim));
+        }
+        items.push(column(list).spacing(4));
+        if let Some(error) = self.error {
+            items.push(label(Text::id(error)).color(Role::Error).status());
+        }
+        let remove = button(Text::id(ids::PAGE_REMOVE));
+        let remove = if selected.is_some() {
+            remove.on_press(page(PageMsg::Remove))
+        } else {
+            remove
+        };
+        let add = button(Text::id(ids::PAGE_ADD_FOLDER));
+        let add = if self.declared & GRANT_FILES != 0 && !files_off {
+            add.on_press(page(PageMsg::AddFolder))
+        } else {
+            add
+        };
+        let all = button(Text::id(ids::PAGE_REMOVE_ALL));
+        let all = if rows.is_empty() {
+            all
+        } else {
+            all.on_press(page(PageMsg::RemoveAll))
+        };
+        items.push(row(vec![remove, add.id("add"), all]).spacing(8));
+        items.push(
+            button(Text::id(ids::PAGE_CLOSE))
+                .on_press(page(PageMsg::Close))
+                .id("close"),
+        );
+        column(items).padding(12).spacing(4)
+    }
+
+    fn window(&self) -> WindowSpec {
+        WindowSpec::new(520, 600).min(400, 600).uses_escape()
+    }
+}
+
+/// The page's rows: session grants first (newest last), then kept grants
+/// not in use this session, most recent first.
+pub fn merge(sessions: &[crate::state::Session], kept: &[Kept]) -> Vec<Row> {
+    let mut rows: Vec<Row> = sessions
+        .iter()
+        .map(|s| Row {
+            name: s.name.clone(),
+            folder: s.folder,
+            write: s.write,
+            session: Some(s.badge),
+            object: s.object,
+            kept: kept.iter().any(|k| k.object == s.object),
+        })
+        .collect();
+    for k in kept {
+        if !sessions.iter().any(|s| s.object == k.object) {
+            rows.push(Row {
+                name: k.name.clone(),
+                folder: k.folder,
+                write: k.write,
+                session: None,
+                object: k.object,
+                kept: true,
+            });
+        }
+    }
+    rows
+}

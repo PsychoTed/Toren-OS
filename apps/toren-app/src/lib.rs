@@ -138,6 +138,8 @@
 #![cfg_attr(not(test), no_std)]
 
 #[cfg(target_os = "none")]
+pub mod data;
+#[cfg(target_os = "none")]
 mod heap;
 #[cfg(target_os = "none")]
 #[path = "../../../user/gui-control-pixels.rs"]
