@@ -204,6 +204,7 @@ impl App for Weave {
             .with("n", g.level as i64 + 1)
             .with("b", i64::from(self.best));
         let mut c = canvas(W, H)
+            .fit(Fit::Contain)
             .name(self.title())
             .background(Background)
             .on_pointer(|p| match p.event {
@@ -402,25 +403,83 @@ mod tests {
         assert_eq!(w.pending_record(), None);
     }
 
+    fn test_window() -> Ui<Weave> {
+        let env = Environment {
+            language: "en",
+            translations: &crate::TRANSLATIONS,
+            keyboard: Layout::Us,
+            palette: Palette::NIGHT,
+            fonts: Vec::new(),
+        };
+        Ui::new(
+            Weave::default(),
+            env,
+            toren_gui::Size {
+                width: 480,
+                height: 440,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn resize_preserves_aspect_and_pointer_mapping() {
+        let spec = Weave::default().window();
+        assert!(spec.min.is_none() && spec.max.is_none());
+        for scale in [100, 125, 150] {
+            let mut ui = test_window();
+            ui.set_scale(scale);
+            // Logical window, fitted board and margins. Change shape in place.
+            for (width, height, board_width, board_height) in [
+                (960, 440, 480, 440),
+                (240, 440, 240, 220),
+                (960, 880, 960, 880),
+                (480, 880, 480, 440),
+            ] {
+                ui.resize(toren_gui::Size {
+                    width: width * scale as usize / 100,
+                    height: height * scale as usize / 100,
+                });
+                let nodes = ui.semantics();
+                let bounds = |prefix: &str| {
+                    nodes
+                        .iter()
+                        .find(|node| node.name.starts_with(prefix))
+                        .unwrap()
+                        .bounds
+                };
+                let ball = bounds("Ball ");
+                let paddle = bounds("Paddle");
+                assert!(ball.width.abs_diff(ball.height) <= 1);
+                // Semantic rectangles enclose fractional edges in whole pixels.
+                let diameter = board_width / 40;
+                assert!((diameter..=diameter + 1).contains(&(ball.width as usize)));
+                let span = 84 * board_width / 480;
+                assert!((span..=span + 1).contains(&(paddle.width as usize)));
+                let left = (width - board_width) / 2;
+                let top = (height - board_height) / 2;
+                assert_eq!(paddle.y as usize, top + 405 * board_height / 440);
+                let (x, y) = ui.to_buffer(
+                    (left + board_width / 4) as i32,
+                    (top + board_height / 2) as i32,
+                );
+                ui.pointer(x, y, Pointer::Motion);
+                let pixel_center = 0.5 * W / (board_width * scale as usize / 100) as f32;
+                assert!((ui.app().game.bar - 120. - pixel_center).abs() < 0.001);
+                let (x, y) = ui.to_buffer(
+                    (left + board_width / 2) as i32,
+                    (top + board_height / 2) as i32,
+                );
+                ui.pointer(x, y, Pointer::Motion);
+                assert!((ui.app().game.bar - 240. - pixel_center).abs() < 0.001);
+            }
+        }
+    }
+
     #[test]
     fn scaled_hover_click_and_held_arrow() {
         for scale in [100, 125, 150] {
-            let env = Environment {
-                language: "en",
-                translations: &crate::TRANSLATIONS,
-                keyboard: Layout::Us,
-                palette: Palette::NIGHT,
-                fonts: Vec::new(),
-            };
-            let mut ui = Ui::new(
-                Weave::default(),
-                env,
-                toren_gui::Size {
-                    width: 480,
-                    height: 440,
-                },
-            )
-            .unwrap();
+            let mut ui = test_window();
             ui.set_scale(scale);
             ui.resize(toren_gui::Size {
                 width: 480 * scale as usize / 100,
