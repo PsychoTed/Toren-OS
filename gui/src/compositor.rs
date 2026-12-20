@@ -287,12 +287,12 @@ impl Desktop {
             for row in top..bottom {
                 let dst = row as usize * self.viewport.width + left as usize;
                 if row < content_top {
-                    let color = if self.focus == Some(id) {
-                        [0x56, 0xc8, 0xe8, 255]
+                    let [r, g, b] = if self.focus == Some(id) {
+                        crate::night::NIGHT.accent
                     } else {
-                        [0x6b, 0x72, 0x80, 255]
+                        crate::night::NIGHT.text_dim
                     };
-                    output[dst..dst + width].fill(color);
+                    output[dst..dst + width].fill([r, g, b, 255]);
                     continue;
                 }
                 let src =

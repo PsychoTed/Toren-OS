@@ -8,6 +8,9 @@ use std::cell::RefCell;
 #[path = "../src/display.rs"]
 mod display;
 
+#[path = "../src/trusted_colors.rs"]
+mod trusted_colors;
+
 #[path = "../src/rect.rs"]
 mod rect;
 

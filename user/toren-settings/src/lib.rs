@@ -158,27 +158,18 @@ pub enum Theme {
     HighContrast,
 }
 
-/// The colour roles of a theme (ADR-0028 section 5), as RGB.
-///
-/// The compositor and the terminal take every themable colour from here.
-/// Trusted surfaces (secure attention view, trust border, unlock prompt)
-/// never use a palette.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Palette {
-    pub background: [u8; 3],
-    pub surface: [u8; 3],
-    pub surface_raised: [u8; 3],
-    pub text: [u8; 3],
-    pub text_bright: [u8; 3],
-    pub text_dim: [u8; 3],
-    pub accent: [u8; 3],
-    pub ok: [u8; 3],
-    pub warning: [u8; 3],
-    pub error: [u8; 3],
-}
+mod night;
+use night::rgb;
+pub use night::{NIGHT, Palette};
 
-const fn rgb(value: u32) -> [u8; 3] {
-    [(value >> 16) as u8, (value >> 8) as u8, value as u8]
+impl Palette {
+    /// Missing entries should recede while remaining readable on raised menus.
+    /// Night's console hint colour alone falls short of AA on this surface.
+    pub fn menu_hint(&self) -> [u8; 3] {
+        core::array::from_fn(|i| {
+            ((3 * u16::from(self.text[i]) + u16::from(self.text_dim[i])) / 4) as u8
+        })
+    }
 }
 
 impl Theme {
@@ -210,22 +201,6 @@ impl Theme {
         }
     }
 }
-
-/// Toren Night, the default. Text roles are ADR-0016's console colours;
-/// `surface_raised` is the focused title bar and active dock entry that
-/// the desktop has used since 0.5.
-pub const NIGHT: Palette = Palette {
-    background: rgb(0x10141C),
-    surface: rgb(0x1C2430),
-    surface_raised: rgb(0x304258),
-    text: rgb(0xC8CCD4),
-    text_bright: rgb(0xFFFFFF),
-    text_dim: rgb(0x6B7280),
-    accent: rgb(0x56C8E8),
-    ok: rgb(0x5FD38D),
-    warning: rgb(0xF2C14E),
-    error: rgb(0xFF6B6B),
-};
 
 /// Toren Day: every text role meets WCAG AA (4.5:1) on `background`,
 /// `surface` and `surface_raised`.
@@ -785,6 +760,8 @@ mod tests {
             (Theme::HighContrast, 7.0),
         ] {
             let p = theme.palette();
+            assert!(contrast(p.menu_hint(), p.surface_raised) >= minimum);
+            assert!(contrast(p.text, p.surface_raised) >= minimum);
             for (role, colour) in [
                 ("text", p.text),
                 ("text_bright", p.text_bright),
