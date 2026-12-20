@@ -1,6 +1,6 @@
 # GUI control protocol
 
-Protocol 2, version 10, with the 16-byte little-endian IPC header. Length counts
+Protocol 2, version 12, with the 16-byte little-endian IPC header. Length counts
 bytes after the header. Flags and padding are zero. The first eight payload
 bytes carry the connection generation.
 
@@ -261,3 +261,50 @@ which is the compositor's layout) on a configured window. StateRequested
 NotAllowed (8) means the state is not allowed now, for example fullscreen
 without a user action. The current compositor records the wish and grants
 only Normal until per-window extents land.
+
+Version 11 adds the output scale to Configure (ADR-0033 section 8).
+
+Version 12 adds file picks (ADR-0037). The app never names a path; the
+trusted `powerbox` service draws the dialog and the app gets a capability
+for exactly the chosen object.
+
+| Op | Direction | Name | Fields after generation |
+| --- | --- | --- | --- |
+| 35 | Client to compositor | OpenFile | flags u64, lengths u64, then the texts |
+| 36 | Client to compositor | SaveFile | as 35 |
+| 37 | Client to compositor | OpenFolder | as 35 |
+| 38 | Client to compositor | RecentFiles | as 35 |
+| 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
+| 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
+| 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |
+
+Flags: bit 0 read-write, bit 1 multiple; other bits are zero. The lengths
+word holds three 16-bit lengths (suggested name, filter label, extension
+list) and zero in the top 16 bits; the texts follow in that order and fill
+the payload exactly. Names are 1–255 bytes of UTF-8 without `/` or NUL and
+not `.` or `..`. The extension list is 1–8 extensions of 1–16 of `a-z`,
+`0-9`, separated by single spaces, at most 64 bytes; the label is at most
+64 bytes without control characters, and the two are both empty or both
+set. Per op: OpenFile names no file; SaveFile is always read-write, never
+multiple, and the name is a suggestion or empty; OpenFolder and
+RecentFiles carry no texts and are never multiple; RecentFiles is
+read-only. Anything else is rejected.
+
+The compositor answers PickStarted, or Rejected with NotAllowed (8: the
+app's manifest has no `files` grant, or no `files-rw` for a read-write
+open or a folder, or the window had no key or button press in the last
+second; RecentFiles shows no dialog and needs no input), PickerBusy (9:
+the window has a pick open) or Unavailable (10: the file dialog service
+does not run). A started pick sends zero or more FileChosen, then one
+PickEnded, as events on the window's session. FileChosen is the only event
+with an attachment: `CompositorMessage::write_with_handle` and
+`read_with_attachment` carry it, `write_ipc` and `read_ipc` reject it.
+Closing the window ends its pick. The largest message, a pick request,
+sets `MAX_ENCODED`.
+
+The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
+kind and flags, `CompositorEvent::FileChosen` the serial and kind. The
+texts stay in the message buffer (`PickTexts::of`, `pick::chosen_name`),
+and `ClientMessage::encode_pick` / `CompositorMessage::encode_chosen`
+write them. The enums are copied through the compositor's call chain on
+its 16 KiB stack; inline names made them 270-400 bytes and overflowed it.

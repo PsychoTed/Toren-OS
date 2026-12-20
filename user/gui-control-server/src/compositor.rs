@@ -3,12 +3,13 @@
 use super::{
     buffers::Buffers,
     close::Close,
+    picker::{AppIdentity, Picker},
     resize::{Geometry, Resize},
 };
 use libtoren::Error;
 use toren_gui_proto::{
-    ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, PointerEvent,
-    Rejection, SizeSpec, Title, WindowState,
+    ClientMessage, CloseDecision, CompositorEvent, CompositorMessage, Damage, Output, PickRequest,
+    PointerEvent, Rejection, SizeSpec, Title, WindowState,
     control::{Request, Session},
 };
 
@@ -24,6 +25,9 @@ pub struct Client {
     /// When the app last received a key press or pointer press: it may ask
     /// for full screen or maximize only in answer to one.
     input_at: Option<u64>,
+    /// The launched app behind this window; none for windows the session
+    /// started itself, which may not ask for files.
+    app: Option<AppIdentity>,
 }
 
 impl Client {
@@ -39,7 +43,14 @@ impl Client {
             keys: Keys::new(),
             size_spec: None,
             input_at: None,
+            app: None,
         })
+    }
+
+    /// Record the launched app and its manifest grants (ADR-0036/0037).
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn set_app(&mut self, app: AppIdentity) {
+        self.app = Some(app);
     }
     #[cfg_attr(test, allow(dead_code))]
     /// Before the first `Configure`: take a new buffer size and the
@@ -275,6 +286,7 @@ pub struct Reply<T> {
     select_pointer: bool,
     size_spec: Option<SizeSpec>,
     state: Option<WindowState>,
+    pick: Option<PickRequest>,
     now: u64,
 }
 
@@ -313,6 +325,7 @@ pub enum CopyResult {
 pub struct Compositor<T> {
     buffers: Buffers<Registered<T>>,
     damage: Damage,
+    picker: Picker,
 }
 
 impl<T> Compositor<T> {
@@ -320,6 +333,7 @@ impl<T> Compositor<T> {
         Self {
             buffers: Buffers::new(),
             damage,
+            picker: Picker::new(),
         }
     }
 
@@ -378,6 +392,7 @@ impl<T> Compositor<T> {
             select_pointer: false,
             size_spec: None,
             state: None,
+            pick: None,
             now,
         };
         reply.message = match client.session.route(request) {
@@ -447,6 +462,21 @@ impl<T> Compositor<T> {
             Request::RequestState(_) => client
                 .session
                 .response(CompositorEvent::Rejected(Rejection::NotAllowed)),
+            // A file pick (ADR-0037): the same user-action rule, one per
+            // window, then the powerbox draws the dialog.
+            Request::Pick(request) => {
+                let recent = client
+                    .input_at
+                    .is_some_and(|at| now.saturating_sub(at) < USER_ACTION_NS);
+                let event = match self.picker.admit(client.id, client.app, recent, &request) {
+                    Ok(serial) => {
+                        reply.pick = Some(request);
+                        CompositorEvent::PickStarted { serial }
+                    }
+                    Err(reason) => CompositorEvent::Rejected(reason),
+                };
+                client.session.response(event)
+            }
             Request::SetTitle(title) => {
                 reply.title = Some(super::title::sanitize(title));
                 client.session.response(CompositorEvent::TitleSet)
@@ -569,6 +599,9 @@ impl<T> Compositor<T> {
         if let Some(state) = reply.state {
             transport.state_wish(client.id, state);
         }
+        if let (Some(request), Some(app)) = (reply.pick, client.app) {
+            self.picker.start(client.id, app, request);
+        }
         if reply.select_pointer {
             client.keys.pointer = true;
         }
@@ -625,12 +658,14 @@ impl<T> Compositor<T> {
 
     fn remove_surface(&mut self, client: &mut Client) {
         self.buffers.disconnect(client.id);
+        self.picker.close_window(client.id);
         client.follow_up = FollowUp::Idle;
         client.resize.cancel();
     }
 
     pub fn disconnect(&mut self, client: Client) {
         self.buffers.disconnect(client.id);
+        self.picker.close_window(client.id);
     }
 }
 
@@ -1538,6 +1573,57 @@ mod tests {
             ask(&mut host, &client, USER_ACTION_NS),
             CompositorEvent::Rejected(Rejection::NotAllowed)
         );
+    }
+
+    #[test]
+    fn file_picks_need_the_manifest_grant_input_and_one_per_window() {
+        use crate::picker::GRANT_FILES;
+        use toren_gui_proto::PickRequest;
+        let mut host = Harness::new();
+        let mut client = ready(&mut host, 3);
+        let open = ClientEvent::Pick(PickRequest::open_file(false, false));
+        let recent = ClientEvent::Pick(PickRequest::recent_files());
+        // A window the session started itself has no manifest: never.
+        assert_eq!(
+            host.call(&mut client, recent, None),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
+        );
+        client.set_app(AppIdentity {
+            instance: 1,
+            grants: GRANT_FILES,
+        });
+        // A dialog only in answer to input; the input itself is fine.
+        assert_eq!(
+            host.call(&mut client, open, None),
+            CompositorEvent::Rejected(Rejection::NotAllowed)
+        );
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        client.key(0x1c, true);
+        host.call(&mut client, ClientEvent::ReadKey, None);
+        // No powerbox runs yet (ADR-0037 step 4).
+        assert_eq!(
+            host.call(&mut client, open, None),
+            CompositorEvent::Rejected(Rejection::Unavailable)
+        );
+        host.compositor.picker.set_powerbox(true, |_| {});
+        // Nothing is recorded until the answer is delivered.
+        let _lost = host.prepare(&client, open, None);
+        assert!(host.compositor.picker.active(3).is_none());
+        assert_eq!(
+            host.call(&mut client, open, None),
+            CompositorEvent::PickStarted { serial: 1 }
+        );
+        let job = *host.compositor.picker.active(3).unwrap();
+        assert_eq!((job.app, job.serial), (1, 1));
+        assert_eq!(
+            host.call(&mut client, recent, None),
+            CompositorEvent::Rejected(Rejection::PickerBusy)
+        );
+        // Closing the window ends its pick.
+        client.request_close(1, 1);
+        client.request_close(2, 2);
+        host.compositor.confirm_close(&mut client);
+        assert!(host.compositor.picker.active(3).is_none());
     }
 
     #[test]

@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 pub mod control;
+pub mod pick;
 mod title;
+pub use pick::{ObjectKind, PickEnd, PickKind, PickRequest, PickTexts};
 pub use title::{MAX_TITLE_BYTES, Title};
 #[cfg(feature = "toolkit")]
 pub mod toolkit;
@@ -11,8 +13,14 @@ pub mod toolkit;
 use libtoren::wire::{DecodeError, HEADER_SIZE, Packet, header};
 
 pub const PROTOCOL: u16 = 2;
-pub const VERSION: u16 = 11;
-pub const MAX_ENCODED: usize = HEADER_SIZE + 8 + MAX_TITLE_BYTES;
+pub const VERSION: u16 = 12;
+/// The largest message in either direction: a pick request (three words,
+/// a name, a filter label and an extension list).
+pub const MAX_ENCODED: usize = HEADER_SIZE
+    + 24
+    + pick::MAX_PICK_NAME_BYTES
+    + pick::MAX_FILTER_LABEL_BYTES
+    + pick::MAX_FILTER_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Damage {
@@ -180,6 +188,10 @@ pub enum ClientEvent {
     RequestSize(SizeSpec),
     /// Op 32: ask for a state; fullscreen only in answer to user input.
     RequestState(WindowState),
+    /// Ops 35-38 (protocol 12, ADR-0037): ask for a file pick. The op is
+    /// the request's kind; its texts stay in the message
+    /// ([`PickTexts::of`], [`ClientMessage::encode_pick`]).
+    Pick(PickRequest),
     GetOutput {
         index: u32,
     },
@@ -239,6 +251,22 @@ pub enum CompositorEvent {
     SizeRequested,
     /// Op 34: the state request was accepted; a `Configure` follows.
     StateRequested,
+    /// Op 39: the pick was accepted; its results carry this serial.
+    PickStarted {
+        serial: u64,
+    },
+    /// Op 40: one chosen object. Carries exactly one capability for it in
+    /// IPC attachment slot zero, and its display name, which stays in the
+    /// message ([`pick::chosen_name`], [`CompositorMessage::write_with_handle`]).
+    FileChosen {
+        serial: u64,
+        kind: ObjectKind,
+    },
+    /// Op 41: the pick is over; no more `FileChosen` for this serial.
+    PickEnded {
+        serial: u64,
+        reason: PickEnd,
+    },
     Pointer {
         x: i32,
         y: i32,
@@ -269,6 +297,10 @@ pub enum Rejection {
     /// The request is valid but not allowed now, such as fullscreen
     /// without a user action.
     NotAllowed = 8,
+    /// This window already has a pick open (protocol 12).
+    PickerBusy = 9,
+    /// The file dialog service is not running (protocol 12).
+    Unavailable = 10,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -312,6 +344,10 @@ impl ClientMessage {
             ),
             ClientEvent::RequestState(state) if requestable(state) => {
                 encode_words(output, 32, &[generation, state as u64])
+            }
+            // Without texts; `encode_pick` writes them.
+            ClientEvent::Pick(request) => {
+                pick::encode_request(output, generation, request, &PickTexts::NONE)
             }
             ClientEvent::GetOutput { index } => {
                 encode_words(output, 18, &[generation, u64::from(index)])
@@ -403,6 +439,14 @@ impl ClientMessage {
                     event: ClientEvent::GetOutput { index },
                 })
             }
+            35..=38 => {
+                let kind = PickKind::from_op(packet.op).ok_or(DecodeError::Operation)?;
+                let (generation, request) = pick::decode_request(kind, packet.payload)?;
+                Ok(Self {
+                    generation,
+                    event: ClientEvent::Pick(request),
+                })
+            }
             16 => {
                 let [generation, buffer] = decode_words(packet.payload)?;
                 Ok(Self {
@@ -477,6 +521,27 @@ impl ClientMessage {
 
     pub fn write_ipc(self, message: &mut libtoren::Message<'_>) -> Result<(), DecodeError> {
         write_ipc(message, |out| self.encode(out))
+    }
+
+    /// Encode a pick request with its texts (ops 35-38).
+    pub fn encode_pick(
+        output: &mut [u8],
+        generation: u64,
+        request: PickRequest,
+        texts: &PickTexts<'_>,
+    ) -> Result<usize, DecodeError> {
+        pick::encode_request(output, generation, request, texts)
+    }
+
+    pub fn write_pick(
+        message: &mut libtoren::Message<'_>,
+        generation: u64,
+        request: PickRequest,
+        texts: &PickTexts<'_>,
+    ) -> Result<(), DecodeError> {
+        write_ipc(message, |out| {
+            Self::encode_pick(out, generation, request, texts)
+        })
     }
 
     /// Register a buffer with one memory object in IPC attachment slot zero.
@@ -555,6 +620,12 @@ impl CompositorMessage {
             CompositorEvent::PointerSelected => encode_words(output, 30, &[g]),
             CompositorEvent::SizeRequested => encode_words(output, 33, &[g]),
             CompositorEvent::StateRequested => encode_words(output, 34, &[g]),
+            CompositorEvent::PickStarted { serial } => {
+                encode_words(output, 39, &[g, nonzero(serial)?])
+            }
+            CompositorEvent::PickEnded { serial, reason } => {
+                encode_words(output, 41, &[g, nonzero(serial)?, reason as u64])
+            }
             CompositorEvent::Pointer { x, y, event } => {
                 let (kind, argument) = pointer_words(x, y, event)?;
                 encode_words(
@@ -709,6 +780,29 @@ impl CompositorMessage {
                 };
                 (g, CompositorEvent::Input(key))
             }
+            39 => {
+                let [g, serial] = decode_words(packet.payload)?;
+                (
+                    g,
+                    CompositorEvent::PickStarted {
+                        serial: nonzero(serial)?,
+                    },
+                )
+            }
+            40 => {
+                let (g, serial, kind, _) = pick::decode_chosen(packet.payload)?;
+                (g, CompositorEvent::FileChosen { serial, kind })
+            }
+            41 => {
+                let [g, serial, reason] = decode_words(packet.payload)?;
+                (
+                    g,
+                    CompositorEvent::PickEnded {
+                        serial: nonzero(serial)?,
+                        reason: PickEnd::from_word(reason)?,
+                    },
+                )
+            }
             17 => {
                 let [g, buffer] = decode_words(packet.payload)?;
                 (
@@ -750,6 +844,8 @@ impl CompositorMessage {
                     6 => Rejection::UnknownBuffer,
                     7 => Rejection::ResizeDeferred,
                     8 => Rejection::NotAllowed,
+                    9 => Rejection::PickerBusy,
+                    10 => Rejection::Unavailable,
                     _ => return Err(DecodeError::Value),
                 };
                 (g, CompositorEvent::Rejected(reason))
@@ -759,12 +855,62 @@ impl CompositorMessage {
         Ok(Self { generation, event })
     }
 
+    /// Every event but `FileChosen`, which needs its capability
+    /// ([`Self::write_with_handle`]).
     pub fn write_ipc(self, message: &mut libtoren::Message<'_>) -> Result<(), DecodeError> {
+        if matches!(self.event, CompositorEvent::FileChosen { .. }) {
+            return Err(DecodeError::Value);
+        }
         write_ipc(message, |out| self.encode(out))
     }
 
+    /// Encode `FileChosen` with its display name (a valid name, see
+    /// [`pick::valid_name`]). `encode` refuses it without the name.
+    pub fn encode_chosen(self, output: &mut [u8], name: &str) -> Result<usize, DecodeError> {
+        match self.event {
+            CompositorEvent::FileChosen { serial, kind } => {
+                pick::encode_chosen(output, self.generation, serial, kind, name)
+            }
+            _ => Err(DecodeError::Value),
+        }
+    }
+
+    /// `FileChosen` with its name and the chosen object's capability in
+    /// IPC attachment slot zero.
+    pub fn write_with_handle(
+        self,
+        message: &mut libtoren::Message<'_>,
+        name: &str,
+        handle: libtoren::Handle,
+    ) -> Result<(), DecodeError> {
+        write_ipc(message, |out| self.encode_chosen(out, name))?;
+        message.push_cap(handle).map_err(|_| DecodeError::Value)
+    }
+
+    /// Every event but `FileChosen`; a message with a capability is
+    /// rejected.
     pub fn read_ipc(message: &libtoren::Message<'_>) -> Result<Self, DecodeError> {
-        Self::decode(ipc_bytes(message)?)
+        let event = Self::decode(ipc_bytes(message)?)?;
+        if matches!(event.event, CompositorEvent::FileChosen { .. }) {
+            return Err(DecodeError::Value);
+        }
+        Ok(event)
+    }
+
+    /// Decode an event and require exactly one attachment on `FileChosen`
+    /// only. The receiver owns the capability from then on.
+    pub fn read_with_attachment(
+        message: &libtoren::Message<'_>,
+    ) -> Result<(Self, Option<libtoren::Handle>), DecodeError> {
+        let event = Self::decode(message.bytes())?;
+        let mut caps = message.caps();
+        let handle = caps.next();
+        if handle.is_some() != matches!(event.event, CompositorEvent::FileChosen { .. })
+            || caps.next().is_some()
+        {
+            return Err(DecodeError::Value);
+        }
+        Ok((event, handle))
     }
 }
 

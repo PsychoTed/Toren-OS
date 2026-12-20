@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! File picks (ADR-0037 section 2, protocol version 12).
+//!
+//! An app asks for a pick on its own window session; the compositor checks
+//! the app's manifest grants and the user-action rule and answers
+//! `PickStarted { serial }` or a rejection. The pick's results arrive later
+//! as events on the same session: zero or more `FileChosen`, each with one
+//! capability for the chosen object, then exactly one `PickEnded`.
+//! The app never names a path; it sees display names only.
+//!
+//! Texts (names, the filter) stay in the message buffer and are read with
+//! [`PickTexts::of`] and [`chosen_name`]: the protocol enums are copied
+//! through the compositor's call chain on a 16 KiB stack, so they carry no
+//! inline names.
+
+use libtoren::wire::{DecodeError, HEADER_SIZE, Packet};
+
+/// The longest file name a pick carries, in bytes (TFS `MAX_NAME`).
+pub const MAX_PICK_NAME_BYTES: usize = 255;
+/// The longest filter label (already translated by the app) in bytes.
+pub const MAX_FILTER_LABEL_BYTES: usize = 64;
+/// The longest extension list in bytes: up to [`MAX_EXTENSIONS`]
+/// extensions of 1-16 of `a-z`, `0-9`, separated by single spaces.
+pub const MAX_FILTER_BYTES: usize = 64;
+pub const MAX_EXTENSIONS: usize = 8;
+const MAX_EXTENSION_BYTES: usize = 16;
+
+/// A valid file or folder name: 1-255 bytes, not `.` or `..`, no `/` and
+/// no NUL (the TFS rule).
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PICK_NAME_BYTES
+        && name != "."
+        && name != ".."
+        && !name.bytes().any(|b| b == b'/' || b == 0)
+}
+
+/// A valid extension list: empty, or 1-8 extensions of 1-16 of `a-z`,
+/// `0-9`, separated by single spaces (`"txt md"`).
+pub fn valid_filter(filter: &str) -> bool {
+    filter.is_empty()
+        || (filter.len() <= MAX_FILTER_BYTES
+            && filter.split(' ').count() <= MAX_EXTENSIONS
+            && filter.split(' ').all(|ext| {
+                (1..=MAX_EXTENSION_BYTES).contains(&ext.len())
+                    && ext
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            }))
+}
+
+/// The four pick operations (ADR-0037 section 2 and 4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PickKind {
+    /// Op 35: one or more existing files.
+    OpenFile = 35,
+    /// Op 36: a file to save to; the powerbox creates it if it is new.
+    SaveFile = 36,
+    /// Op 37: a folder and everything below it.
+    OpenFolder = 37,
+    /// Op 38: the files the app has a persistent grant to; no dialog.
+    RecentFiles = 38,
+}
+
+impl PickKind {
+    pub(crate) fn from_op(op: u32) -> Option<Self> {
+        Some(match op {
+            35 => Self::OpenFile,
+            36 => Self::SaveFile,
+            37 => Self::OpenFolder,
+            38 => Self::RecentFiles,
+            _ => return None,
+        })
+    }
+
+    /// A dialog the user sees, so only in answer to a user action.
+    pub fn shows_dialog(self) -> bool {
+        self != Self::RecentFiles
+    }
+}
+
+/// What an app asks for, without its texts ([`PickTexts`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PickRequest {
+    pub kind: PickKind,
+    /// Read-write instead of read. Always set for a save.
+    pub write: bool,
+    /// More than one file (open only).
+    pub multiple: bool,
+}
+
+impl PickRequest {
+    pub const fn open_file(write: bool, multiple: bool) -> Self {
+        Self {
+            kind: PickKind::OpenFile,
+            write,
+            multiple,
+        }
+    }
+
+    pub const fn save_file() -> Self {
+        Self {
+            kind: PickKind::SaveFile,
+            write: true,
+            multiple: false,
+        }
+    }
+
+    pub const fn open_folder(write: bool) -> Self {
+        Self {
+            kind: PickKind::OpenFolder,
+            write,
+            multiple: false,
+        }
+    }
+
+    pub const fn recent_files() -> Self {
+        Self {
+            kind: PickKind::RecentFiles,
+            write: false,
+            multiple: false,
+        }
+    }
+
+    /// The combinations the protocol allows, with these texts.
+    pub fn valid(&self, texts: &PickTexts<'_>) -> bool {
+        let filter = valid_filter(texts.filter)
+            && texts.label.len() <= MAX_FILTER_LABEL_BYTES
+            && texts.label.is_empty() == texts.filter.is_empty()
+            && !texts.label.chars().any(char::is_control);
+        let no_name = texts.name.is_empty();
+        let no_filter = texts.label.is_empty() && texts.filter.is_empty();
+        match self.kind {
+            PickKind::OpenFile => no_name && filter,
+            PickKind::SaveFile => {
+                self.write && !self.multiple && (no_name || valid_name(texts.name)) && filter
+            }
+            PickKind::OpenFolder => !self.multiple && no_name && no_filter,
+            PickKind::RecentFiles => !self.write && !self.multiple && no_name && no_filter,
+        }
+    }
+}
+
+/// The texts of a pick request: a save's suggested name (else empty), and
+/// a filter label (shown by the dialog as given) with its extension list
+/// (see [`valid_filter`]), both empty without a filter.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PickTexts<'a> {
+    pub name: &'a str,
+    pub label: &'a str,
+    pub filter: &'a str,
+}
+
+impl<'a> PickTexts<'a> {
+    pub const NONE: PickTexts<'static> = PickTexts {
+        name: "",
+        label: "",
+        filter: "",
+    };
+
+    /// The texts of an encoded pick request (ops 35-38) that
+    /// `ClientMessage::decode` accepts. Not a pick request: `None`.
+    pub fn of(bytes: &'a [u8]) -> Option<Self> {
+        let packet = Packet::decode(bytes).ok()?;
+        let kind = PickKind::from_op(packet.op)?;
+        decode_request(kind, packet.payload).ok()?;
+        split_texts(packet.payload).ok().map(|(_, _, texts)| texts)
+    }
+}
+
+/// Ops 35-38 after the header: generation, flags (bit 0 read-write, bit 1
+/// multiple), the three text lengths (16 bits each), then the texts.
+pub(crate) fn encode_request(
+    output: &mut [u8],
+    generation: u64,
+    request: PickRequest,
+    texts: &PickTexts<'_>,
+) -> Result<usize, DecodeError> {
+    if !request.valid(texts) {
+        return Err(DecodeError::Value);
+    }
+    let parts = [texts.name, texts.label, texts.filter].map(str::as_bytes);
+    let total: usize = parts.iter().map(|t| t.len()).sum();
+    let len = libtoren::wire::header(
+        output,
+        crate::PROTOCOL,
+        crate::VERSION,
+        request.kind as u32,
+        0,
+        24 + total,
+    )?;
+    let flags = u64::from(request.write) | u64::from(request.multiple) << 1;
+    let lengths = parts
+        .iter()
+        .enumerate()
+        .fold(0u64, |acc, (i, t)| acc | (t.len() as u64) << (16 * i));
+    put_words(&mut output[HEADER_SIZE..], &[generation, flags, lengths]);
+    let mut at = HEADER_SIZE + 24;
+    for part in parts {
+        output[at..at + part.len()].copy_from_slice(part);
+        at += part.len();
+    }
+    Ok(len)
+}
+
+pub(crate) fn decode_request(
+    kind: PickKind,
+    payload: &[u8],
+) -> Result<(u64, PickRequest), DecodeError> {
+    let (generation, flags, texts) = split_texts(payload)?;
+    let request = PickRequest {
+        kind,
+        write: flags & 1 != 0,
+        multiple: flags & 2 != 0,
+    };
+    if !request.valid(&texts) {
+        return Err(DecodeError::Value);
+    }
+    Ok((generation, request))
+}
+
+fn split_texts(payload: &[u8]) -> Result<(u64, u64, PickTexts<'_>), DecodeError> {
+    let (words, mut text) = payload.split_at_checked(24).ok_or(DecodeError::Length)?;
+    let [generation, flags, lengths] = words_of(words)?;
+    if flags & !0b11 != 0 || lengths >> 48 != 0 {
+        return Err(DecodeError::Value);
+    }
+    let mut take = |index: u32| {
+        let len = (lengths >> (16 * index)) as u16 as usize;
+        let (head, rest) = text.split_at_checked(len).ok_or(DecodeError::Length)?;
+        text = rest;
+        core::str::from_utf8(head).map_err(|_| DecodeError::Value)
+    };
+    let texts = PickTexts {
+        name: take(0)?,
+        label: take(1)?,
+        filter: take(2)?,
+    };
+    if !text.is_empty() {
+        return Err(DecodeError::Length);
+    }
+    Ok((generation, flags, texts))
+}
+
+/// Op 40 after the header: generation, serial, kind and name length (two
+/// u32), then the name.
+pub(crate) fn encode_chosen(
+    output: &mut [u8],
+    generation: u64,
+    serial: u64,
+    kind: ObjectKind,
+    name: &str,
+) -> Result<usize, DecodeError> {
+    if serial == 0 || !valid_name(name) {
+        return Err(DecodeError::Value);
+    }
+    let len = libtoren::wire::header(
+        output,
+        crate::PROTOCOL,
+        crate::VERSION,
+        40,
+        0,
+        24 + name.len(),
+    )?;
+    let shape = kind as u64 | (name.len() as u64) << 32;
+    put_words(&mut output[HEADER_SIZE..], &[generation, serial, shape]);
+    output[HEADER_SIZE + 24..len].copy_from_slice(name.as_bytes());
+    Ok(len)
+}
+
+pub(crate) fn decode_chosen(payload: &[u8]) -> Result<(u64, u64, ObjectKind, &str), DecodeError> {
+    let (words, text) = payload.split_at_checked(24).ok_or(DecodeError::Length)?;
+    let [generation, serial, shape] = words_of(words)?;
+    let kind = match shape as u32 {
+        0 => ObjectKind::File,
+        1 => ObjectKind::Folder,
+        _ => return Err(DecodeError::Value),
+    };
+    if (shape >> 32) as usize != text.len() {
+        return Err(DecodeError::Length);
+    }
+    let name = core::str::from_utf8(text).map_err(|_| DecodeError::Value)?;
+    if serial == 0 || !valid_name(name) {
+        return Err(DecodeError::Value);
+    }
+    Ok((generation, serial, kind, name))
+}
+
+/// The display name of an encoded `FileChosen` (op 40) that
+/// `CompositorMessage::decode` accepts. Anything else: `None`.
+pub fn chosen_name(bytes: &[u8]) -> Option<&str> {
+    let packet = Packet::decode(bytes).ok()?;
+    if packet.op != 40 {
+        return None;
+    }
+    decode_chosen(packet.payload)
+        .ok()
+        .map(|(_, _, _, name)| name)
+}
+
+fn put_words(output: &mut [u8], words: &[u64]) {
+    for (out, word) in output.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *out = word.to_le_bytes();
+    }
+}
+
+fn words_of<const N: usize>(bytes: &[u8]) -> Result<[u64; N], DecodeError> {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let exact: &[[u8; 8]; N] = words.try_into().map_err(|_| DecodeError::Length)?;
+    if !rest.is_empty() {
+        return Err(DecodeError::Length);
+    }
+    Ok(exact.map(u64::from_le_bytes))
+}
+
+/// What a chosen capability refers to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum ObjectKind {
+    File = 0,
+    Folder = 1,
+}
+
+/// Why a pick ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum PickEnd {
+    /// Every chosen object was delivered (possibly none, for recent files).
+    Done = 0,
+    /// The user cancelled, or the window closed.
+    Cancelled = 1,
+    /// The user turned the permission off on the app's Permissions page.
+    NotAllowed = 2,
+    /// The powerbox failed or went away during the pick.
+    Unavailable = 3,
+}
+
+impl PickEnd {
+    pub(crate) fn from_word(word: u64) -> Result<Self, DecodeError> {
+        Ok(match word {
+            0 => Self::Done,
+            1 => Self::Cancelled,
+            2 => Self::NotAllowed,
+            3 => Self::Unavailable,
+            _ => return Err(DecodeError::Value),
+        })
+    }
+}

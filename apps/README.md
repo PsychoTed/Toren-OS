@@ -81,9 +81,9 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    | `id` | The folder, crate, binary and boot module: 1–24 of `a-z`, `0-9`, `-`. |
    | `label` | A message ID in the app's own `i18n/*.ftl`: the Apps menu and dock label. English is required. |
    | `category` | Optional. Where it shows under Programs, a freedesktop main category: `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System`, `Utility`. Left out, the app is listed under Programs itself. Anything else fails the build. |
-   | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it). |
+   | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it), `files` (may ask for the file dialog: open read-only, save; ADR-0037), `files-rw` (may also open files read-write and pick folders; needs `files`). The file grants give no file access by themselves: the app gets exactly what the user picks. |
 
-   Ask only for what the app uses. Anything else (files, network) is not
+   Ask only for what the app uses. Anything else (network, for example) is not
    available to apps yet; asking for it fails the build, and adding a grant
    kind is a kernel change, not a manifest edit.
 4. **Check:** `python3 tools/check-apps.py`, then `make iso`. The Makefile

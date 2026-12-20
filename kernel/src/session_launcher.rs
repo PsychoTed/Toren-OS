@@ -19,7 +19,13 @@ pub(super) const TERMINAL: &str = "terminal";
 /// argument. The set is closed: a new grant kind is a kernel change.
 pub(super) const GRANT_SETTINGS_READ: u32 = 1 << 0;
 pub(super) const GRANT_KEYMAP: u32 = 1 << 1;
-const GRANTS: u32 = GRANT_SETTINGS_READ | GRANT_KEYMAP;
+/// `files` and `files-rw` (ADR-0037): the app may ask the compositor for a
+/// file pick (read-write opens and folders with `files-rw`, which needs
+/// `files`). The kernel hands out no capability for them; the compositor
+/// reads them from the manifest and checks every pick itself.
+pub(super) const GRANT_FILES: u32 = 1 << 2;
+pub(super) const GRANT_FILES_RW: u32 = 1 << 3;
+const GRANTS: u32 = GRANT_SETTINGS_READ | GRANT_KEYMAP | GRANT_FILES | GRANT_FILES_RW;
 /// The longest module name a request may carry (a startup block name).
 const NAME_MAX: usize = 24;
 /// Apps from the launcher that may run at once (ADR-0033 section 8). Each
@@ -60,7 +66,10 @@ fn parse(data: &[u8]) -> Result<(&str, u32), u64> {
     let valid = (1..=NAME_MAX).contains(&name.len())
         && name.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
     let name = core::str::from_utf8(name).ok().filter(|_| valid).ok_or(syscall::INVALID_ARGUMENT)?;
-    if grants & !GRANTS != 0 || (name == TERMINAL && grants != 0) {
+    if grants & !GRANTS != 0
+        || (grants & GRANT_FILES_RW != 0 && grants & GRANT_FILES == 0)
+        || (name == TERMINAL && grants != 0)
+    {
         return Err(syscall::INVALID_ARGUMENT);
     }
     Ok((name, grants))
@@ -396,11 +405,12 @@ pub(crate) fn test() -> bool {
             && limiter.request(&terminal, INTERVAL_NS - 1) == Err(syscall::WOULD_BLOCK)
             && limiter.request(&terminal, INTERVAL_NS) == Ok((TERMINAL, 0));
         // Requests: grant bits from the closed set, a plain module name.
-        let all = GRANT_SETTINGS_READ | GRANT_KEYMAP;
+        let all = GRANTS;
         let parsed = parse(&request_bytes("some-app", all)) == Ok(("some-app", all))
             && parse(&request_bytes("app-2", 0)) == Ok(("app-2", 0))
             && [
-                request_bytes("some-app", 1 << 2),
+                request_bytes("some-app", 1 << 4),
+                request_bytes("some-app", GRANT_FILES_RW),
                 request_bytes(TERMINAL, GRANT_SETTINGS_READ),
                 request_bytes("Some-App", 0),
                 request_bytes("../some-app", 0),
