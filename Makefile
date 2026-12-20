@@ -48,7 +48,7 @@ USER_WORKSPACE_PROGRAMS := ipc-demo-server ipc-demo-client gui-control-server gu
 # The commit shown by the boot banner, `ver` and `hwinfo` (hardware reports).
 export TOREN_COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null)
 # Apps on the toolkit (ADR-0033): the apps/ workspace (apps/target).
-APP_PROGRAMS := calculator
+APP_PROGRAMS := calculator echo-grid
 APP_FEATURES ?=
 USER_TARGET := x86_64-unknown-none
 USER_CARGO_FLAGS ?=

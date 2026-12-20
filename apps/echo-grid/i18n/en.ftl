@@ -1,0 +1,22 @@
+title = Echo Grid
+small = Small
+medium = Medium
+large = Large
+reset = Restart
+charges = Charges
+time = Seconds
+ready = Probe a sector
+running = Scanning
+clear = Field clear
+hit = Charge triggered
+help = Arrows move · Enter probes · F marks
+probe = Probe
+mark = Mark
+covered = ·
+flag = !
+charge = *
+empty = –
+cursor = +
+selected-flag = !!
+selected-empty = =
+selected-count = [{ $n }]

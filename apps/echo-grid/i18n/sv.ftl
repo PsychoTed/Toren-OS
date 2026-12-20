@@ -1,0 +1,22 @@
+title = Echo Grid
+small = Liten
+medium = Mellan
+large = Stor
+reset = Börja om
+charges = Laddningar
+time = Sekunder
+ready = Välj en sektor
+running = Söker
+clear = Fältet säkrat
+hit = Laddning utlöst
+help = Flytta med pilarna · Sök med Enter · Markera med F
+probe = Sök
+mark = Markera
+covered = ·
+flag = !
+charge = *
+empty = –
+cursor = +
+selected-flag = !!
+selected-empty = =
+selected-count = [{ $n }]
