@@ -1,6 +1,6 @@
 # ADR-0038: Default filesystem layout, app install locations and volume names
 
-- **Status:** Proposal
+- **Status:** Decided (John, 2026-12-20)
 - **Type:** Architecture
 - **Supplements:** [ADR-0013](0013-filenames-per-volume.md), [ADR-0027](0027-app-sandboxing-policy.md), [ADR-0028](0028-settings-storage-and-themes.md), [ADR-0036](0036-app-manifests-and-the-apps-menu.md), [ADR-0037](0037-powerbox-file-open-and-save.md)
 - **Date:** 2026-12-20
@@ -49,9 +49,9 @@ enforced by directory permissions:
 | Path | Volume | Writable by | Snapshots | Encryption | Holds |
 |---|---|---|---|---|---|
 | `/system` | `system` | the updater only | one per update (A/B, see 3) | always (TFS rule) | the OS image: services, drivers, compositor, bundled apps' code, fonts, themes, translations |
-| `/apps` | `apps` (and every library, see 4) | the package service only | one per install/update | on | `/apps/<id>/<version>/`: installed apps' code and read-only assets |
+| `/apps` | one `app-<id>` volume per installed app, in any library (see 4) | the package service only | at most one: the previous version | on | `/apps/<id>/<version>/`: installed apps' code and read-only assets |
 | `/config` | `config` | the settings service only | on save (ADR-0028 section 4) | on | `/config/system/*.conf`, `/config/users/<user>/*.conf`, the app registry and persistent grants (ADR-0037) |
-| `/home/<user>` | `home-<user>` | that user's session | default retention (24 h / 7 d / 4 w) | on, the user's own key and lock class | the user's files (`Documents`, `Pictures`, `Music`, `Videos`, `Downloads`, `Desktop`) and per-app data (section 5) |
+| `/home/<user>` | `home-<user>`, one per user | that user's session | default retention (24 h / 7 d / 4 w) | on, the user's own key and lock class | the user's files (`Documents`, `Pictures`, `Music`, `Videos`, `Downloads`, `Desktop`) and per-app data (section 5) |
 | `/logs` | `logs` | the log service only | none | on | system and per-app logs, with its own quota so logs can never fill the disk |
 | `/temp` | `temp` | sessions, per app | none | on, **fresh key each boot** | temporary files; destroying the key at boot erases it in O(1) (crypto-erasure, TFS.md) |
 | `/vol` | none (a view) | n/a | n/a | n/a | every other mounted volume, by label (section 6) |
@@ -72,12 +72,24 @@ valid UTF-8 only; home volumes keep the home policy (case-preserving, case-insen
 `system` volume to the `config` volume, because `system` becomes a read-only, verified image. The
 tiers, the service and the rule that settings are not in the user's home volume stay as decided.
 
-### 2. User names in paths
+### 2. Users: one home volume each, multi-user from the start
 
-`/home/<user>` uses the account's short name: 1–32 of `a-z`, `0-9`, `-`, chosen at account
-creation and never changed. The display name ("John") is separate and free text. `/home` was chosen
-over `/users` or `/Users` because it is what contributors, Linux programs (ADR-0017) and `~` expect;
-the GUI never shows the path anyway, only "Home".
+Toren is single-user today, but the layout is multi-user from the first install, so adding a second
+account later is not a migration:
+
+- Every account gets its own volume `home-<user>` mounted at `/home/<user>`, with its own key and
+  key slots (its password, the recovery key), so one user's files stay encrypted while another user
+  is logged in, and removing an account is deleting one volume.
+- A session holds a capability for its own home volume only. Listing `/home` shows the caller's own
+  entry; other users' homes are neither listed nor reachable. Sharing between users goes through a
+  shared volume (`/home/shared`, created on demand, owned by the System Owner, ADR-0014) or the
+  powerbox, never through permission bits on another home.
+- Per-user settings are `/config/users/<user>/`; per-user app data is inside each home (section 5).
+- `<user>` is the account's short name: 1–32 of `a-z`, `0-9`, `-`, chosen at account creation and
+  never changed. The display name ("John") is separate and free text.
+
+`/home` was chosen over `/users` or `/Users` because it is what contributors, Linux programs
+(ADR-0017) and `~` expect; the GUI never shows the path anyway, only "Home".
 
 ### 3. The system volume is an image, updated A/B
 
@@ -90,17 +102,32 @@ every machine; nothing machine-specific is written into it.
 ### 4. Apps: `/apps/<id>/<version>/`, on any library
 
 - `<id>` is the ADR-0036 id. `<version>` is the app's version string (semver, `[0-9a-z.+-]`).
-- **Install and update** write the new version into a new directory, verify the package signature,
-  then switch the app registry's `current` entry (in `/config`) to it in one TFS transaction. A
-  running app keeps its version until it restarts. The previous version is kept for rollback
-  ("Undo update"); older versions are pruned. There are no symlinks: the registry is the pointer.
+- **Each installed app is its own TFS volume** `app-<id>` in a library pool. TFS creates and
+  deletes volumes instantly, so uninstalling is deleting one volume, an app can have a quota, and
+  an update touches nothing else. (TFS must handle hundreds of volumes per pool; to be measured.)
+- **Install** writes the files into a new `app-<id>` volume, verifies the package signature and
+  adds the app to the registry (in `/config`) in one transaction.
+- **Update** first takes a snapshot of the app's volume, then writes the new version into the live
+  volume (patching changed files in place) and switches the registry in one transaction. A running
+  app keeps the old version until it restarts. `/apps/<id>/<new version>/` is the live volume;
+  `/apps/<id>/<old version>/` is the snapshot, read-only like all app code, so "Undo update" just
+  starts it again from there.
+- **At most one previous version** (John, 2026-12-20). Because TFS is copy-on-write, the snapshot
+  costs only the blocks the update changed: a 2 GB patch to a 200 GB game keeps about 2 GB extra,
+  not 200 GB. Big full rewrites are bounded too:
+  - The previous version is dropped on the next update, and **first of everything when the pool
+    runs low on space**, before automatic snapshots of homes.
+  - Setting `apps.keep_previous`: `always`, `up-to` (default, with `apps.keep_previous_max_gib`,
+    default 10 GiB: if the update changes more than that, the old version is not kept and the
+    update dialog says so) or `never`, with a per-app override on the app's page in Settings.
+  - Settings > Storage shows how much space previous versions take, with "Remove all".
+- There are no symlinks: the registry is the pointer to the current version.
 - **Bundled apps** (calculator, terminal, Files) live in `/system/apps/<id>/` and are updated with
   the OS; the same id installed from a package takes precedence only if the owner allows it.
-- **Libraries.** Any TFS pool can hold an `apps` volume; that volume is a *library*. The installer
+- **Libraries.** Any TFS pool can hold app volumes; such a pool is a *library*. The installer
   (package service UI) asks where to install when more than one library is attached, defaulting to
   the system disk, and offers "Move to…" later, like Steam. `/apps` is a merged read-only view of
-  all attached libraries; the registry records which library holds which app by the library
-  volume's UUID.
+  all attached libraries; the registry records which library holds which app by the pool's UUID.
 - **A missing library** (USB disk unplugged) does not uninstall anything: its apps show greyed out
   as "On *Games*, not connected" and start again when it returns (Android adoptable storage
   behaves the same). Their per-user data is on the home volume and is not affected.
@@ -134,14 +161,18 @@ it in Files (hidden by default, "Show app data"). Because of that:
   for FAT/exFAT/NTFS, the filesystem's serial number plus the partition GUID or MBR position.
   Every record (registry, grants, settings, library list) uses the UUID, never the label or a path.
 - **What a label is attached to.** For a TFS pool: the pool, not its internal volumes. A non-system
-  pool holds a `files` volume (what the user browses) and optionally an `apps` volume (a library),
+  pool holds a `files` volume (what the user browses) and optionally app volumes (a library),
   shown as one disk in the GUI. For foreign filesystems: the filesystem.
 - **Shell paths:** `/vol/<label>/…` for every mounted volume outside the default tree. The
   system disk is the root itself: it carries the label "System" in the GUI (Settings > Storage, the
   disk tool) but has no `/vol` entry, so no path exists twice. `/vol/.uuid/<uuid>/` always works,
   for scripts that must survive a rename. Labels cannot start with `.`, so the two never clash.
-- **Collisions:** the second volume with the same label is mounted as `<label> 2`, then `<label> 3`
-  (macOS uses `<label> 1` \[2]; starting at 2 reads more naturally). Comparison uses the home-volume
+- **Collisions:** two disks may carry the same label, but two paths may not. Example: the user
+  has an internal disk "Games" and plugs in a friend's USB disk that is also called "Games". The
+  first stays `/vol/Games` and "Games" in the GUI; the second is shown and mounted as "Games 2"
+  (`/vol/Games 2`), a third as "Games 3". Nothing is renamed on the disks themselves, and the
+  numbering lasts only while both are connected. (macOS uses `<label> 1` \[2]; "2" reads more
+  naturally, since there are then two.) Comparison uses the home-volume
   rule (case-insensitive, NFC), so "games" and "Games" collide too. The system disk always keeps its
   own name; a stick that arrives named "System" becomes "System 2".
 - **Labels are untrusted input.** A USB stick picks its own label. Before display or use as a path:
@@ -195,30 +226,35 @@ without eject is reported, and TFS's CoW transactions keep the pool consistent.
   nothing about content. Kept internally for driver logs.
 - **FHS tree natively (`/usr`, `/etc`, `/var`).** Rejected: it mixes roles that Toren separates by
   volume and capability. The Linux personality builds an FHS view per process (ADR-0017).
+- **One `apps` volume per library with version directories.** Rejected: keeping an old version
+  would mean a full copy (TFS has no per-file clone), or a volume snapshot that pins every other
+  app's old blocks too.
 - **Apps in the user's home (`~/.local`, Flatpak `--user`).** Rejected: code the user can write is
   code any granted app can tamper with, and each user would install their own copy.
 - **Per-user app data in a separate volume.** Stronger separation from documents, but a second key,
   quota and snapshot set per user for little gain once the powerbox refuses the app-data subtree.
-  Left open (see open questions).
+  Rejected by John (2026-12-20).
 - **Labels as the only identity (no UUID).** Rejected: two sticks named "USB" would break grants.
 - **Starting collisions at `<label> 1` like macOS.** Possible; `2` reads more naturally.
 
 ## Consequences and accepted drawbacks
 
-- More volumes per pool: seven instead of one. TFS creates volumes instantly and quotas overbook,
+- More volumes per pool: six fixed ones, one per user and one per installed app, instead of one. TFS creates volumes instantly and quotas overbook,
   so the cost is metadata, not reserved space.
 - The settings move to `/config` is a second one-time migration for early installs.
 - A library on a removable disk is useless on a non-Toren machine and on a Toren machine without the
   key, like Android adopted storage. Files meant for exchange belong on a FAT/exFAT stick.
 - Encrypted labels mean a locked disk cannot say what it is; we accept that over leaking names.
 
-## Open questions for John
+## Decisions taken with this ADR (John, 2026-12-20)
 
-1. `/home` (recommended) or `/users`?
-2. App data inside the home volume (recommended) or a separate `apps-data-<user>` volume?
-3. Collision suffix ` 2` (recommended) or macOS-style ` 1`?
-4. Should a removable TFS disk get an optional *public* label (readable before unlock), off by default?
-5. Keep one previous app version (recommended) or more?
+1. `/home`, designed for several users from the start (section 2).
+2. Per-app data in the user's home volume (section 5).
+3. Collision suffix " 2", " 3" (section 6).
+4. No public (pre-unlock) label for removable TFS disks for now.
+5. At most one previous app version, kept as a copy-on-write snapshot, pruned first when space is
+   low, with a size threshold and per-app opt-out (section 4).
+6. Settings move to `/config` (changes ADR-0028 section 1, see section 1).
 
 ## Sources
 
