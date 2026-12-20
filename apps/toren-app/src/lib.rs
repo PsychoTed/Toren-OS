@@ -124,11 +124,14 @@
 //!
 //! # The heap
 //!
-//! This crate is the app's global allocator: 16 MiB of private pages,
+//! This crate is the app's global allocator: private pages, 16 MiB
 //! mapped on the first allocation and never freed before the process
 //! ends. So the app value given to [`run`] may allocate (`Vec`, `String`)
-//! when it is built, before `run` is called. Everything the toolkit, the
-//! text engine and the app allocate shares these 16 MiB.
+//! when it is built, before `run` is called. When something does not fit
+//! (a maximized window's frame is 7.6 MiB at 1920x1080), the heap grows
+//! within the kernel's per-process budget (64 MiB with the code, stacks
+//! and the window's shared buffers). Everything the toolkit, the text
+//! engine and the app allocate shares it.
 //!
 //! # Getting the app started
 //!

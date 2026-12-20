@@ -96,6 +96,8 @@ names are never changed and never reused.
 | 8 | `MEMORY_RECLAIMED` | info, warning (with 0) if a core did not leave bootloader memory in time or was parked | `reclaimed_kib` |
 | 9 | `SMP_STARTED` | info, warning if fewer cores started than existed | `cpus`, `expected` |
 | 10 | `USER_FAULT` | warning | `pid`, `vector`, `rip`, on page fault also `address`, `reason` (since 0.4) |
+| 11 | `MEMORY_REVOKED` | info | `pid`, `object`, `pages`, `reason` |
+| 12 | `WALLPAPER_UNAVAILABLE` | warning | `reason` (`no_decoder`, `base_rejected`, `overlay_rejected`, `no_memory`, `start_failed`, `timeout` with the deadline in ms as `value`, `decoder_exit` with the exit code as `value`, `decoder_fault`). Not logged when the image has no `wallpaper.png` module at all |
 
 Field keys (`u16`): 1 `version`, 2 `mem_free_kib`, 3 `boot_ms` (reserved), 4 `vector`, 5 `rip`,
 6 `address`, 7 `reason`, 8 `requested`, 9 `available`, 10 `passed`, 11 `total`, 12 `violations`,

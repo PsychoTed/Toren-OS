@@ -534,17 +534,31 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     const OUTPUT_PAGES: u64 = (8 << 20) / PAGE_SIZE;
     const DEADLINE_MS: u64 = 2000;
 
-    let Target::Module(decoder) = find_any("image-decoder")?;
-    let base = BootModuleGrant::find("wallpaper.png", "base-png", 4 << 20)?;
+    // An image built without a wallpaper (CI) has no such module: that is
+    // no fault. Every other way to the solid color is logged as
+    // `WALLPAPER_UNAVAILABLE`, so `log` in the desktop's terminal says why.
+    let present = |name: &str| crate::limine::modules().iter().any(|module| module.name == name);
+    if !present("wallpaper.png") {
+        return None;
+    }
+    let Some(Target::Module(decoder)) = find_any("image-decoder") else {
+        return wallpaper_unavailable("no_decoder", 0);
+    };
+    let Some(base) = BootModuleGrant::find("wallpaper.png", "base-png", 4 << 20) else {
+        return wallpaper_unavailable("base_rejected", 0);
+    };
     let overlay = BootModuleGrant::find("overlay.png", "overlay-png", 512 << 10);
     // An absent overlay is optional. A present but rejected module makes
     // the whole theme fall back to its solid color.
-    if overlay.is_none() && crate::limine::modules().iter().any(|module| module.name == "overlay.png") {
-        return None;
+    if overlay.is_none() && present("overlay.png") {
+        return wallpaper_unavailable("overlay_rejected", 0);
     }
     let args = alloc::format!("{} {}", base.len(), overlay.as_ref().map_or(0, BootModuleGrant::len));
     let charge = Arc::new(AtomicU64::new(0));
-    let pixels = Object::Memory(MemObject::create(OUTPUT_PAGES, &charge, 0, OUTPUT_PAGES).ok()?);
+    let Ok(pixels) = MemObject::create(OUTPUT_PAGES, &charge, 0, OUTPUT_PAGES) else {
+        return wallpaper_unavailable("no_memory", 0);
+    };
+    let pixels = Object::Memory(pixels);
     let output = Grant {
         name: "pixels", object: pixels.clone(),
         rights: rights::READ | rights::WRITE | rights::MAP, under: None, flags: 0,
@@ -552,7 +566,10 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
     let child = match overlay {
         Some(overlay) => start_module_with_boot_modules(decoder, &args, &[output], &[base, overlay]),
         None => start_module_with_boot_modules(decoder, &args, &[output], &[base]),
-    }.ok()?;
+    };
+    let Ok(child) = child else {
+        return wallpaper_unavailable("start_failed", 0);
+    };
     match child.wait(DEADLINE_MS) {
         Some(process::ExitStatus::Exited(0)) => {
             drop(child);
@@ -561,13 +578,23 @@ fn wallpaper_grant() -> Option<Grant<'static>> {
         None => {
             child.cancel_startup_helper();
             crate::println!("Wallpaper decoder timed out");
-            None
+            wallpaper_unavailable("timeout", DEADLINE_MS)
         }
         Some(status) => {
             crate::println!("Wallpaper decoder failed: {:?}", status);
-            None
+            match status {
+                process::ExitStatus::Exited(code) => wallpaper_unavailable("decoder_exit", u64::from(code)),
+                _ => wallpaper_unavailable("decoder_fault", 0),
+            }
         }
     }
+}
+
+/// Log why the desktop gets its solid color instead of the wallpaper.
+fn wallpaper_unavailable(reason: &str, value: u64) -> Option<Grant<'static>> {
+    use crate::event::{Event, EventId, Key, Severity};
+    Event::new(EventId::WallpaperUnavailable, Severity::Warning).with(Key::Reason, reason).with(Key::Value, value).emit();
+    None
 }
 
 #[path = "session_launcher.rs"]

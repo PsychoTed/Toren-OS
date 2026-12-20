@@ -63,6 +63,11 @@ ifeq ($(filter --no-default-features,$(USER_CARGO_FLAGS)),)
 USER_WORKSPACE_PROGRAMS += image-decoder
 WALLPAPER_PNG := $(shell sed -n 's/^wallpaper[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' $(WALLPAPER_THEME))
 WALLPAPER_OVERLAY := $(shell sed -n 's/^wallpaper_overlay[[:space:]]*=[[:space:]]*"\([^"]*\)"/\1/p' $(WALLPAPER_THEME))
+ifeq ($(WALLPAPER_PNG),)
+ifneq ($(origin WALLPAPER_PNG),command line)
+$(warning No wallpaper in $(WALLPAPER_THEME): the desktop gets its solid background colour)
+endif
+endif
 endif
 # Keep only module entries for wallpaper assets that are actually packaged.
 # An installed disk takes language and keyboard layout from toren/boot.conf (ADR-0028), which

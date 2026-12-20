@@ -68,6 +68,26 @@ def check(iso, root):
             vm.terminate()
 
 
+def big_screen(iso):
+    """GUI-122: on a 1920x1080 screen, F11 (and maximize) made the window's
+    frame plus the canvas buffer outgrow the app's 16 MiB heap and the game
+    stopped. The heap grows now: the full-screen frame must arrive."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from toren_qemu import Toren
+    with Toren(iso, screen=(1920, 1080)) as toren:
+        window = toren.launch("halo-deal")[0]
+        toren.key("f11")
+        try:
+            full = toren.wait(lambda nodes: (nodes[0].width, nodes[0].height) == (1920, 1080),
+                              timeout=120)[0]
+        finally:
+            if b"app stopped unexpectedly" in toren.transcript:
+                raise RuntimeError("Halo Deal stopped when it went full screen at 1920x1080")
+        print(f"Halo Deal: F11 at 1920x1080: {window.width}x{window.height} -> "
+              f"{full.width}x{full.height}")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         check(sys.argv[1], Path(directory))
+    big_screen(sys.argv[1])
