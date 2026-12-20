@@ -44,7 +44,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use libtoren::Handle;
 use toren_fs::{Access, FileError, FileHandle, Kind};
 
-/// The largest file [`write`] takes (the file service's one-transaction
+/// The largest file [`write()`] takes (the file service's one-transaction
 /// limit).
 pub const MAX_FILE: usize = toren_fs::MAX_REPLACE as usize;
 
