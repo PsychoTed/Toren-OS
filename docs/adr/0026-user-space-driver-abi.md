@@ -38,6 +38,11 @@ or through a write spanning multiple fields.
 A device grant can authorize MMIO mappings within its assigned memory
 BARs. The kernel checks the full, page-rounded interval against the BAR
 and rejects requests covering another device, RAM, or kernel memory.
+The whole BAR must also stay clear of firmware-reserved memory map
+ranges (DOS-160): any overlap with a reserved entry under 256 KiB is
+denied, and a larger entry is read as an address window, accepted only
+when it holds the whole BAR (the rule Linux 6.2 uses for
+EfiMemoryMappedIO). Each such BAR is named in the boot log.
 Mappings are uncached for control registers, with write combining for
 regions that explicitly support it. They are non-executable and preserve
 [physical W^X](0015-physical-wx.md). Revocation removes the mapping before
