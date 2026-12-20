@@ -8,6 +8,7 @@ members = [
     "echo-grid",
     "powerbox",
     "halo-deal",
+    "ion-weave",
 ]
 resolver = "3"
 
