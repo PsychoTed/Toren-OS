@@ -128,6 +128,7 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 | draw into a shared buffer, present | memory objects + protocol | exists |
 | keyboard, pointer, wheel events | delivered by the compositor in the protocol; apps never get the raw `input` capability. Toolkit apps get them as widget messages: `on_press` (primary button, Enter, Space) and `on_secondary_press` (secondary button, Menu key, Shift+F10), and keys no widget uses as `App::key` (presses and repeats) and `App::key_release` (each release whose press the app got; held keys are released for it on focus loss or input reset); the wheel has no widget yet | exists |
 | window focus and minimize | protocol 13 `SelectActivity`/`Activity`; toolkit `App::activity` (`focused`, `minimized`) | exists (toolkit apps) |
+| app's private data (high score, draft) | `toren_app::data::{read, write}` on a folder capability from the powerbox (protocol 13 pick `AppData`, ADR-0038 section 5); `App::data_ready` says when | exists (toolkit apps; one level of small files, at most `MAX_FILE`) |
 | text input / IME, clipboard, drag and drop | compositor services | missing (service) |
 | theme colours | settings service (ADR-0028); toolkit `Role` values follow the user's theme live | exists (toolkit apps; read-only `settings-read` grant) |
 | desktop notifications | notification service | missing (service) |

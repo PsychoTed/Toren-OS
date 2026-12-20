@@ -452,7 +452,7 @@ impl ClientMessage {
                     event: ClientEvent::GetOutput { index },
                 })
             }
-            35..=38 => {
+            35..=38 | 44 => {
                 let kind = PickKind::from_op(packet.op).ok_or(DecodeError::Operation)?;
                 let (generation, request) = pick::decode_request(kind, packet.payload)?;
                 Ok(Self {

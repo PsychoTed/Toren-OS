@@ -144,7 +144,7 @@ proptest! {
     }
 
     #[test]
-    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 44u32..=u32::MAX]) {
+    fn any_unknown_opcode_is_rejected(op in prop_oneof![Just(0u32), 11u32..=12, 45u32..=u32::MAX]) {
         let mut bytes = [0; MAX_ENCODED];
         let size = CompositorMessage { generation: 1, event: CompositorEvent::DrawNext }.encode(&mut bytes).unwrap();
         bytes[8..12].copy_from_slice(&op.to_le_bytes());

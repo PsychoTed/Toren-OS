@@ -476,6 +476,13 @@ mod tests {
             texts: PickTexts::NONE,
             info: NOTES,
         }));
+        round_trip_event(Event::Job(Job {
+            serial: 5,
+            app: 9,
+            request: PickRequest::app_data(),
+            texts: PickTexts::NONE,
+            info: NOTES,
+        }));
         let longest = "x".repeat(pick::MAX_PICK_NAME_BYTES);
         let label = "l".repeat(pick::MAX_FILTER_LABEL_BYTES);
         let filter = ["abcdefg"; 8].join(" ");

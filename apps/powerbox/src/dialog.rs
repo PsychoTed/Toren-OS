@@ -29,6 +29,9 @@ pub const MAX_ENTRIES: usize = 4096;
 /// The powerbox's private directory (its kept grants), never listed: the
 /// folder it is in and its name (tfs-server `access::POWERBOX_ROOT`).
 const PRIVATE: (&[u8], &[u8]) = (b"/config", b"powerbox");
+/// The apps' private folders (`service::APP_DATA`), never listed either:
+/// another app must not be given one through a pick (ADR-0038 section 5).
+const APPS: (&[u8], &[u8]) = (b"/user", b"apps");
 
 /// One entry of a folder, its name as TFS stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,8 +171,10 @@ impl<F: Folders> Dialog<F> {
         match self.folders.list(&self.folder_path()) {
             Ok(mut entries) => {
                 entries.truncate(MAX_ENTRIES);
-                if self.folder_path() == PRIVATE.0 {
-                    entries.retain(|e| e.name != PRIVATE.1);
+                for (parent, name) in [PRIVATE, APPS] {
+                    if self.folder_path() == parent {
+                        entries.retain(|e| e.name != name);
+                    }
                 }
                 let shown = |e: &Entry| e.folder || self.matches(&e.name);
                 entries.retain(shown);
@@ -274,7 +279,8 @@ impl<F: Folders> Dialog<F> {
             PickKind::OpenFolder => self.finish(Outcome::Folder {
                 path: self.folder_path(),
             }),
-            PickKind::RecentFiles => self.finish(Outcome::Cancelled),
+            // Answered without a dialog.
+            PickKind::RecentFiles | PickKind::AppData => self.finish(Outcome::Cancelled),
         }
     }
 

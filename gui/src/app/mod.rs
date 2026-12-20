@@ -321,6 +321,33 @@ pub trait App {
     fn activity(&self, _activity: Activity) -> Option<Self::Message> {
         None
     }
+
+    /// The app's private data folder became usable (`true`), or will not
+    /// be this session (`false`: no disk, a locked disk, no file service).
+    /// Called once, soon after the window opens. On Toren the folder is
+    /// `toren_app::data` (`read`/`write` small files by name); an app that
+    /// keeps a high score or a draft loads it here. Before this call the
+    /// folder is not ready yet; after `false`, keep the state in memory.
+    ///
+    /// ```
+    /// # use toren_gui::app::{App, Element, Task, Text, label};
+    /// # struct Game { best: u32 }
+    /// #[derive(Clone)]
+    /// enum Msg { Load }
+    /// # impl App for Game {
+    /// # type Message = Msg;
+    /// # fn title(&self) -> Text { Text::data("Game") } // i18n: data (example)
+    /// # fn update(&mut self, _: Msg) -> Task { Task::None }
+    /// # fn view(&self) -> Element<Msg> { label(Text::data("")) } // i18n: data (example)
+    /// fn data_ready(&self, available: bool) -> Option<Msg> {
+    ///     // In `update`, Msg::Load reads the file (first launch: none yet).
+    ///     available.then_some(Msg::Load)
+    /// }
+    /// # }
+    /// ```
+    fn data_ready(&self, _available: bool) -> Option<Self::Message> {
+        None
+    }
 }
 
 /// What a window knows about its place on the desktop
@@ -1088,6 +1115,14 @@ impl<A: App> Ui<A> {
         }
         self.activity = activity;
         if let Some(message) = self.app.activity(activity) {
+            self.send(message);
+        }
+    }
+
+    /// The backend's answer about the app's data folder ([`App::data_ready`];
+    /// tests call it to act out the first launch).
+    pub fn set_data_ready(&mut self, available: bool) {
+        if let Some(message) = self.app.data_ready(available) {
             self.send(message);
         }
     }

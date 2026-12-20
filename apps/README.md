@@ -84,7 +84,7 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    | `id` | The folder, crate, binary and boot module: 1–24 of `a-z`, `0-9`, `-`. |
    | `label` | A message ID in the app's own `i18n/*.ftl`: the Apps menu and dock label. English is required. |
    | `category` | Optional. Where it shows under Programs, a freedesktop main category: `AudioVideo`, `Development`, `Education`, `Game`, `Graphics`, `Network`, `Office`, `Science`, `Settings`, `System`, `Utility`. Left out, the app is listed under Programs itself. Anything else fails the build. |
-   | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it), `files` (may ask for the file dialog: open read-only, save; ADR-0037), `files-rw` (may also open files read-write and pick folders; needs `files`). The file grants give no file access by themselves: the app gets exactly what the user picks. |
+   | `grants` | From a closed list: `window` (required), `settings-read` (theme and language, read only), `keymap` (the keyboard layout as the app's argument; `toren_app::run` expects it), `files` (may ask for the file dialog: open read-only, save; ADR-0037), `files-rw` (may also open files read-write and pick folders; needs `files`). The file grants give no file access by themselves: the app gets exactly what the user picks. Every app also has its own data folder without a grant: see "Keep data between runs" below. |
 
    Ask only for what the app uses. Anything else (network, for example) is not
    available to apps yet; asking for it fails the build, and adding a grant
@@ -101,6 +101,34 @@ the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
    `python3 tools/check-menu-growth.py` (run in CI) adds throwaway manifests
    to prove it. A failure there is a compositor bug, not a manifest error:
    report it as a finding rather than changing the manifest.
+
+### Keep data between runs (`toren_app::data`)
+
+Every app has a private folder for small files it keeps: a high score, a
+draft, its last layout. It needs no grant in `app.conf`, the app never sees
+a path, and no other app can reach it (the file dialog hides it). The
+window asks for it when it opens; the toolkit then calls
+`App::data_ready(true)` (or `false`: no disk, a locked disk, or a window not
+started by the launcher). In `update` after that:
+
+```rust
+// First launch: Ok(None).
+let best = match toren_app::data::read("best") {
+    Ok(Some(bytes)) => parse(&bytes),
+    _ => 0,
+};
+let _ = toren_app::data::write("best", b"1200"); // whole file, one transaction
+```
+
+Names are one level (no `/`); a write replaces the file atomically and is at
+most `toren_app::data::MAX_FILE` bytes. Calls block for a round trip to the
+file service, so write when something changed, not every frame. In a
+headless test, call `ui.set_data_ready(true)` to act out the answer; the
+`toren_app::data` calls themselves exist only on Toren, so keep the file
+format in a function the test can call. On disk the folder is
+`/user/apps/<id>/data` (ADR-0038 section 5). In QEMU, open the app with
+`Toren.launch` (through the Apps menu): `start` opens a window the launcher
+did not start, which gets no folder.
 
 ### Run and test it in QEMU
 

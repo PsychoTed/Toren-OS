@@ -25,7 +25,8 @@ use toren_gui::app::{App, Button, Environment, Layout, Pointer, Ui};
 use toren_gui::{CloseDecision, Size, WindowControl};
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
-    PointerButton, PointerEvent, Rejection, toolkit::WindowEndpoint,
+    ObjectKind, PickRequest, PickTexts, PointerButton, PointerEvent, Rejection,
+    toolkit::WindowEndpoint,
 };
 
 /// Longest sleep between polls of the compositor while nothing happens.
@@ -512,6 +513,19 @@ fn run_window<A: App>(
         CompositorEvent::Activity { focused, minimized } => ui.set_activity(focused, minimized),
         _ => return Err(Error::InvalidArgument),
     }
+    // The app's data folder (GUI-115): asked once; again on a new
+    // connection if the old one never answered.
+    let mut data_serial = None;
+    if crate::data::asking() || crate::data::pending() {
+        match ask_data(ep)? {
+            CompositorEvent::PickStarted { serial } => data_serial = Some(serial),
+            // A window the session started itself, or no powerbox.
+            _ => {
+                crate::data::arrived(None);
+                ui.set_data_ready(false);
+            }
+        }
+    }
     // The first ReadKey turns on keyboard input for the window.
     if request(ep, ClientEvent::ReadKey)? != CompositorEvent::Rejected(Rejection::NoEvent) {
         return Err(Error::InvalidArgument);
@@ -552,13 +566,32 @@ fn run_window<A: App>(
         }
         // Window events (configure, close, frame credit), then input.
         loop {
-            let event = request(ep, ClientEvent::NextEvent)?;
+            let (event, handle) = request_with_handle(ep, ClientEvent::NextEvent)?;
             if input(ui, event) {
                 busy = true;
                 continue;
             }
             match event {
                 CompositorEvent::Rejected(Rejection::NoEvent) => break,
+                // The data folder (the only pick `toren-app` makes yet).
+                CompositorEvent::FileChosen { serial, kind } => {
+                    let handle = handle.ok_or(Error::InvalidArgument)?;
+                    if Some(serial) == data_serial && kind == ObjectKind::Folder {
+                        crate::data::arrived(Some(handle));
+                    } else {
+                        drop(OwnedHandle::from_received(handle));
+                    }
+                }
+                CompositorEvent::PickEnded { serial, .. } => {
+                    if Some(serial) == data_serial {
+                        data_serial = None;
+                        // Ended without a folder: none this session.
+                        if crate::data::pending() {
+                            crate::data::arrived(None);
+                        }
+                        ui.set_data_ready(!crate::data::unavailable());
+                    }
+                }
                 CompositorEvent::CloseRequested { serial } => {
                     // ADR-0033: an app with unsaved work will be asked
                     // first; nothing here keeps state yet.
@@ -762,6 +795,46 @@ fn window_error(error: toren_gui_proto::toolkit::Error) -> Error {
 
 fn request(ep: Endpoint, event: ClientEvent) -> Result<CompositorEvent, Error> {
     exchange(ep, event, None)
+}
+
+/// Ask for the app's data folder (a pick of kind `AppData`).
+fn ask_data(ep: Endpoint) -> Result<CompositorEvent, Error> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage)?;
+    ClientMessage::write_pick(&mut message, 0, PickRequest::app_data(), &PickTexts::NONE)
+        .map_err(|_| Error::InvalidArgument)?;
+    ep.call(&mut message, Deadline::Never)?;
+    let reply = CompositorMessage::read_ipc(&message).map_err(|_| Error::InvalidArgument)?;
+    if reply.generation != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(reply.event)
+}
+
+/// A request whose answer may carry a capability (`FileChosen`); the
+/// caller owns it.
+fn request_with_handle(
+    ep: Endpoint,
+    event: ClientEvent,
+) -> Result<(CompositorEvent, Option<Handle>), Error> {
+    let mut storage = [0; MAX_ENCODED];
+    let mut message = Message::new(&mut storage)?;
+    ClientMessage {
+        generation: 0,
+        event,
+    }
+    .write_ipc(&mut message)
+    .map_err(|_| Error::InvalidArgument)?;
+    ep.call(&mut message, Deadline::Never)?;
+    let (reply, handle) =
+        CompositorMessage::read_with_attachment(&message).map_err(|_| Error::InvalidArgument)?;
+    if reply.generation != 0 {
+        if let Some(handle) = handle {
+            drop(OwnedHandle::from_received(handle));
+        }
+        return Err(Error::InvalidArgument);
+    }
+    Ok((reply.event, handle))
 }
 
 fn exchange(

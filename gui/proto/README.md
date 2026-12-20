@@ -276,6 +276,7 @@ for exactly the chosen object.
 | 36 | Client to compositor | SaveFile | as 35 |
 | 37 | Client to compositor | OpenFolder | as 35 |
 | 38 | Client to compositor | RecentFiles | as 35 |
+| 44 | Client to compositor | AppData | as 35 (protocol 13) |
 | 39 | Compositor to client | PickStarted | serial u64 (nonzero) |
 | 40 | Compositor to client | FileChosen | serial u64, kind u32 (File 0, Folder 1), name length u32, then the name; one capability in IPC slot zero |
 | 41 | Compositor to client | PickEnded | serial u64, reason u64 (Done 0, Cancelled 1, NotAllowed 2, Unavailable 3) |
@@ -290,12 +291,15 @@ not `.` or `..`. The extension list is 1–8 extensions of 1–16 of `a-z`,
 set. Per op: OpenFile names no file; SaveFile is always read-write, never
 multiple, and the name is a suggestion or empty; OpenFolder and
 RecentFiles carry no texts and are never multiple; RecentFiles is
-read-only. Anything else is rejected.
+read-only; AppData carries no texts, is read-write and never multiple.
+Anything else is rejected.
 
 The compositor answers PickStarted, or Rejected with NotAllowed (8: the
 app's manifest has no `files` grant, or no `files-rw` for a read-write
 open or a folder, or the window had no key or button press in the last
-second; RecentFiles shows no dialog and needs no input), PickerBusy (9:
+second; RecentFiles shows no dialog and needs no input; AppData needs no
+grant and no input, only a window the launcher started for an app),
+PickerBusy (9:
 the window has a pick open) or Unavailable (10: the file dialog service
 does not run). A started pick sends zero or more FileChosen, then one
 PickEnded, as events on the window's session. FileChosen is the only event
@@ -303,6 +307,14 @@ with an attachment: `CompositorMessage::write_with_handle` and
 `read_with_attachment` carry it, `write_ipc` and `read_ipc` reject it.
 Closing the window ends its pick. The largest message, a pick request,
 sets `MAX_ENCODED`.
+
+AppData (op 44, GUI-115) asks for the app's own data folder: the powerbox
+makes `/user/apps/<manifest id>/data` if needed (ADR-0038 section 5 moves
+it to `/home/<user>/apps/<id>/data` with the per-user homes) and answers
+one FileChosen folder, read-write, named `data`, without a dialog. The
+grant ends with the app like any other. The file dialog never lists
+`/user/apps` and never grants it, a folder inside it or a folder that
+contains it (`/user`, `/`).
 
 The texts are not part of the decoded enums: `ClientEvent::Pick` holds the
 kind and flags, `CompositorEvent::FileChosen` the serial and kind. The

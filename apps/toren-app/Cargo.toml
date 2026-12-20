@@ -17,6 +17,7 @@ linked_list_allocator = { version = "0.10", default-features = false }
 toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
 toren-gui-proto = { path = "../../gui/proto", features = ["toolkit"] }
 toren-settings = { path = "../../user/toren-settings" }
+toren-fs = { path = "../../user/toren-fs", features = ["alloc"] }
 
 [dev-dependencies]
 toren-gui = { path = "../../gui", default-features = false, features = ["app", "bundled-font"] }
