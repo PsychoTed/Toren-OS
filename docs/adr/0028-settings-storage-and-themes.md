@@ -1,6 +1,6 @@
 # ADR-0028: Settings storage, desktop content and themes
 
-- **Status:** Decided (John, 2026-12-18)
+- **Status:** Decided (John, 2026-12-18), supplemented by [ADR-0038](0038-filesystem-layout-and-volume-names.md) (the System and User tiers move to the `config` volume)
 - **Type:** Architecture
 - **Supplements:** [ADR-0006](0006-i18n-and-events.md), [ADR-0016](0016-console-palette.md), [ADR-0019](0019-gui-in-user-mode.md), [ADR-0024](0024-window-decorations.md), [ADR-0027](0027-app-sandboxing-policy.md)
 - **Related:** issue #339 (settings, app storage and permissions)
