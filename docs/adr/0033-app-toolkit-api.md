@@ -37,7 +37,8 @@ same API** (not both at once).
 
 An app is a value with three parts, in the style of Elm and iced. As shipped in `toren_gui::app`
 (the toolkit's rustdoc has the whole app as an example that `cargo test` compiles and runs; when this
-section and the rustdoc differ, the rustdoc is right):
+section and the rustdoc differ, the rustdoc is right; `make app-docs` builds it, see
+[apps/README.md](../../apps/README.md) "Documentation"):
 
 ```rust
 use toren_gui::app::{App, Element, Task, Text, Timer, WindowSpec, button, column, grid, label};
@@ -88,8 +89,9 @@ impl App for Calculator {
   running across updates. Late ticks are delivered once, never queued; the clock is the backend's
   monotonic clock (`clock_get` in Toren). This replaces the `subscription` of the first draft
   (GUI-087).
-- `Task` is how an app asks for work outside `update`: closing the window today, a file read through
-  a capability later. Work never blocks the event loop; it ends as a message.
+- `Task` is how an app asks for work outside `update`: closing the window, moving keyboard focus
+  (`Task::Focus(id)` to the element with that `.id(..)`, `Task::Unfocus` so that every key reaches
+  `App::key`, GUI-093), a file read through a capability later. Work never blocks the event loop; it ends as a message.
 - Why this model: it fits Rust ownership (no shared mutable widget objects, no callbacks holding
   references into the app), it gives keyboard focus and the semantic tree for free because the toolkit
   owns the tree, it makes golden-image tests deterministic (state in, pixels and tree out), and **Rhai

@@ -15,6 +15,34 @@ is the source, the build script turns its IDs into Rust constants and
 checks every translation's syntax, and `tools/check-i18n.py` checks that
 `sv`, `de` and `fr` have the same IDs.
 
+## Documentation
+
+The app API is the rustdoc of two crates, built with different settings,
+so one command builds both:
+
+```sh
+make app-docs
+# toolkit: gui/target/doc/toren_gui/app/index.html
+# backend: apps/target/x86_64-unknown-none/doc/toren_app/index.html
+```
+
+That runs these two (one `cargo doc` cannot select both packages: they are
+in different workspaces):
+
+```sh
+# The toolkit: widgets, App, Ui, keys, timers. The `app` feature without
+# the headless default.
+cargo doc --manifest-path gui/Cargo.toml -p toren-gui --no-default-features --features app,bundled-font --no-deps
+# The Toren backend: `toren_app::run`, the program template, the heap.
+# It only exists for the Toren target; a host build shows almost nothing.
+cargo doc --manifest-path apps/Cargo.toml -p toren-app --target x86_64-unknown-none --no-deps
+```
+
+Start with `toren_gui::app` (a whole app as a tested example) and the
+crate page of `toren_app` (every file a new app needs: `Cargo.toml`,
+`build.rs`, `main.rs` with the entry point and the generated message IDs).
+ADR-0033 and [docs/API.md](../docs/API.md) explain the design around it.
+
 ## Build, test, run
 
 ```sh
@@ -27,7 +55,8 @@ python3 tools/check-apps.py                         # manifests and workspace ag
 
 ## Adding an app
 
-An app is registered by its manifest alone (ADR-0036): nothing in the kernel,
+`toren_app`'s crate documentation has the program template (`Cargo.toml`,
+`build.rs`, `main.rs`). An app is registered by its manifest alone (ADR-0036): nothing in the kernel,
 the compositor or `limine.conf` names it. For an app with the ID `echo-grid`:
 
 1. **Crate:** `apps/echo-grid/` with `Cargo.toml` (`name = "echo-grid"`, so the
