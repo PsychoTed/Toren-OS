@@ -358,9 +358,21 @@ fn pointer(event: PointerEvent) -> Option<Pointer> {
     }
 }
 
+/// F12's set-1 scancode: a test build panics on it (`apps/check-crash.py`).
+#[cfg(feature = "test-trace")]
+const TEST_PANIC_KEY: u16 = 0x58;
+
 /// One event from the window's input queue. False if it was not input.
 fn input<A: App>(ui: &mut Ui<A>, event: CompositorEvent) -> bool {
     match event {
+        // The crash report test (DOS-202): F12 panics, only in test builds.
+        #[cfg(feature = "test-trace")]
+        CompositorEvent::KeyInput {
+            code: TEST_PANIC_KEY,
+            pressed: true,
+        } => {
+            panic!("test-trace: deliberate panic on F12")
+        }
         CompositorEvent::KeyInput { code, pressed } => ui.key(code, pressed),
         CompositorEvent::Pointer { x, y, event } => {
             if let Some(event) = pointer(event) {

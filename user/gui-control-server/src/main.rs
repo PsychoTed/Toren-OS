@@ -2133,7 +2133,8 @@ mod target {
                 if let Some(notice) = managed.notice.as_ref() {
                     let Rect(x, y, w, h) = notice.rect;
                     display.fill_rect(x, y, w, h, palette().surface_raised)?;
-                    display.text_in(x + 12, y + 6, w - 24, notice.text(), palette().text)?;
+                    // A glyph the font lacks must not stop the compositor.
+                    let _ = display.text_in(x + 12, y + 6, w - 24, notice.text(), palette().text);
                 }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();

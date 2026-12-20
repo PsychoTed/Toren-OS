@@ -78,3 +78,4 @@ jobs:
           python3 -I tools/check-apps.py --iso-root build/iso_root .
           python3 apps/check-calculator.py build/toren-x86_64.iso
           python3 apps/check-calculator.py build/toren-x86_64.iso --scale 125
+          python3 apps/check-crash.py build/toren-x86_64.iso
