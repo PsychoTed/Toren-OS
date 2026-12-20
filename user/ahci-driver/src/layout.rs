@@ -84,13 +84,21 @@ pub fn port_base(port: u32) -> u64 {
     PORTS + PORT_SIZE * u64::from(port)
 }
 
-/// The ports to use: implemented (`PI`) and within the controller's port
-/// count and the ABAR that is mapped.
+/// The ports to use: implemented (`PI`) and within the ABAR that is mapped.
+///
+/// `CAP.NP` is how many ports the HBA has, not the highest port number: PI
+/// may be sparse beyond it (AMD 1022:7901 reports NP 4 with PI 0x33, and NP 2
+/// with PI 0x0c; DOS-216). As Linux `ahci_save_initial_config`, PI is ignored
+/// only when it names more ports than NP, and the first NP ports are used.
 pub fn ports(cap: u32, pi: u32, abar_bytes: u64) -> impl Iterator<Item = u32> {
     let count = (cap & 0x1f) + 1;
-    (0..MAX_PORTS).filter(move |&port| {
-        pi & (1 << port) != 0 && port < count && port_base(port) + PORT_SIZE <= abar_bytes
-    })
+    let map = if pi.count_ones() > count {
+        u32::MAX >> (32 - count)
+    } else {
+        pi
+    };
+    (0..MAX_PORTS)
+        .filter(move |&port| map & (1 << port) != 0 && port_base(port) + PORT_SIZE <= abar_bytes)
 }
 
 /// What a port has after link setup.
@@ -341,8 +349,12 @@ mod tests {
         // Six ports, 0, 2 and 5 implemented; the ABAR ends after port 2.
         assert_eq!(ports(5, 0b10_0101, 0x280).collect::<Vec<_>>(), [0, 2]);
         assert_eq!(ports(5, 0b10_0101, 0x1100).collect::<Vec<_>>(), [0, 2, 5]);
-        // PI bits beyond CAP.NP are ignored.
+        // A PI naming more ports than CAP.NP gives way to the first NP ports.
         assert_eq!(ports(1, 0b111, 0x1100).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(ports(1, 0b1_0101, 0x1100).collect::<Vec<_>>(), [0, 1]);
+        // A sparse PI beyond port NP is used (AMD 1022:7901 on an X570, DOS-216).
+        assert_eq!(ports(3, 0x33, 0x800).collect::<Vec<_>>(), [0, 1, 4, 5]);
+        assert_eq!(ports(1, 0x0c, 0x800).collect::<Vec<_>>(), [2, 3]);
         assert_eq!(attached(0x113, SIG_ATA), Attached::Ata);
         assert_eq!(attached(0x113, SIG_ATAPI), Attached::Atapi);
         assert_eq!(attached(0x1, SIG_ATA), Attached::Empty);
