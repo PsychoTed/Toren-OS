@@ -132,6 +132,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "halo-deal"
+version = "0.1.0"
+dependencies = [
+ "libtoren",
+ "toren-app",
+ "toren-gui",
+ "toren-i18n",
+]
+
+[[package]]
 name = "harfrust"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
