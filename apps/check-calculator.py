@@ -259,8 +259,32 @@ def main():
             except ValueError as error:
                 print(f"FAIL: {error}")
                 return 1
+    print("Calculator: Apps menu, then F11", flush=True)
+    try:
+        menu_fullscreen(args)
+    except (ValueError, TimeoutError, RuntimeError, LookupError) as error:
+        print(f"FAIL: {error}")
+        return 1
     print("OK")
     return 0
+
+
+def menu_fullscreen(args):
+    """Opened through the Apps menu, as a user does, F11 fills the output
+    (ADR-0033 section 8). GUI-121: an ISO with the compositor's full
+    `test-trace` turns F11 into an injected input fault; the CI ISO has only
+    `test-menu-trace`, so this fails if the two get mixed up again."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from toren_qemu import Toren
+    with Toren(args.iso, qemu=args.qemu) as toren:
+        window = toren.launch("calculator")[0]
+        toren.key("f11")
+        full = toren.wait(lambda nodes: (nodes[0].width, nodes[0].height)
+                          != (window.width, window.height), timeout=60)[0]
+        if b"gui-control-server: input" in toren.transcript:
+            raise ValueError("F11 reached the compositor as an input fault")
+        print(f"Calculator: F11 after a menu launch: {window.width}x{window.height} -> "
+              f"{full.width}x{full.height}", flush=True)
 
 
 if __name__ == "__main__":

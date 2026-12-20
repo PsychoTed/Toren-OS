@@ -287,7 +287,7 @@ impl Tree {
     /// The selection as a test reads it (`test-trace`): the group's id
     /// (`programs`, `settings`, `power`...), then `app:<id>` for an app entry, the entry's message ID
     /// for any other, or `-` while the left pane has focus.
-    #[cfg(any(test, feature = "test-trace"))]
+    #[cfg(any(test, feature = "test-menu-trace"))]
     pub fn selection(&self) -> (&'static str, &'static str, &'static str) {
         let group = self.groups[self.group].id;
         match self.row.map(|row| self.rows()[row]) {

@@ -84,7 +84,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso mtools dosfstools
-          make iso APP_FEATURES="$(python3 -I tools/app-ci.py features .)"
+          # The compositor's menu trace: Toren.launch walks the Apps menu by it (GUI-120).
+          make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES="$(python3 -I tools/app-ci.py features .)"
           python3 -I tools/check-apps.py --iso-root build/iso_root .
           python3 -I tools/app-ci.py qemu build/toren-x86_64.iso .
           # The desktop's crash notice (DOS-202), with the calculator's test build.

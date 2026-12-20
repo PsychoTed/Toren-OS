@@ -193,7 +193,9 @@ the compositor's tests, not by an app's own check.
 
 **Through the Apps menu**, as a user opens it: `toren.launch("echo-grid")`
 instead of `start`. Build with the compositor's trace too
-(`make iso USER_FEATURES=gui-control-server/test-trace APP_FEATURES=echo-grid/test-trace`):
+(`make iso USER_FEATURES=gui-control-server/test-menu-trace APP_FEATURES=echo-grid/test-trace`,
+as CI does; the compositor's full `test-trace` includes it, but also turns F11
+and F12 into test faults, so app checks do not use it):
 after every menu key the compositor prints `gui-menu: <group id> <entry>`,
 such as `gui-menu: programs app:echo-grid` (`app:` + the manifest id for an
 app entry, `gui-menu: closed` once it closes). `launch` opens the full
@@ -279,8 +281,11 @@ do not edit the workflow to add one. `tools/app-ci.py` does the per-app part.
 1. A `test-trace` feature in `apps/<id>/Cargo.toml`
    (`test-trace = ["toren-app/test-trace"]`). CI builds **one** ISO with the
    trace feature of every app that has one:
-   `make iso APP_FEATURES="$(python3 tools/app-ci.py features)"`
-   (today `calculator/test-trace,echo-grid/test-trace`).
+   `make iso USER_FEATURES=gui-control-server/test-menu-trace
+   APP_FEATURES="$(python3 tools/app-ci.py features)"`
+   (today `calculator/test-trace,echo-grid/test-trace`). The compositor's
+   `test-menu-trace` is there for `Toren.launch`: it only prints the
+   `gui-menu:` lines.
 2. A script `apps/check-<id>.py` (the ID exactly as in `app.conf`). CI runs
    `python3 apps/check-<id>.py build/toren-x86_64.iso` for every app that has
    one, one after the other; exit status 0 passes, anything else fails the

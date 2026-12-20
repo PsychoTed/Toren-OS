@@ -26,7 +26,7 @@ How it works, so a check can do the same by hand:
 2. Wait for the prompt `toren:/>`, then send `session --desktop
    gui-control-server <id>` (plus `\\r`): the desktop opens with the app as
    its only window, with the grants of its manifest. `Toren.launch` opens it
-   through the Apps menu instead (needs the compositor's `test-trace`, see
+   through the Apps menu instead (needs the compositor's `test-menu-trace`, see
    its docstring).
 3. The first window's content starts at logical (16, 80): 16 from the
    left, the 40-pixel top row, 16 more, and the 24-pixel title bar
@@ -227,7 +227,8 @@ class Toren:
         """Open `app` the way a user does: the full desktop, then the Apps
         menu by keyboard (Super, Home, then Down through Programs until the entry
         whose manifest id is `app`, then Enter). Needs an ISO whose
-        compositor has `test-trace` (`USER_FEATURES=gui-control-server/test-trace`):
+        compositor has `test-menu-trace` (`USER_FEATURES=gui-control-server/test-menu-trace`,
+        as the apps CI job builds it; `test-trace` includes it):
         it prints `gui-menu: <group id> app:<id>` after every menu key, so the
         walk never depends on the language, the category order or pixels.
         Its first tree."""
@@ -271,7 +272,7 @@ class Toren:
         deadline = time.monotonic() + timeout
         while self.menu_line(after) is None:
             if time.monotonic() > deadline:
-                raise TimeoutError("no gui-menu line (compositor without test-trace?)")
+                raise TimeoutError("no gui-menu line (compositor without test-menu-trace?)")
             self.pump()
 
     def focus(self):
