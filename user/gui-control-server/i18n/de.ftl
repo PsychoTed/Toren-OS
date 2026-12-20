@@ -33,6 +33,9 @@ menu-settings-localisation = Sprache und Region
 menu-settings-localisation-hint = Sprache und Tastaturbelegung
 menu-settings-appearance = Darstellung
 menu-settings-appearance-hint = Design und Farben
+menu-settings-autohide-off = Leisten weg: aus
+menu-settings-autohide-on = Leisten weg: an
+menu-settings-autohide-hint = Leisten ausblenden, solange ein Fenster maximiert ist
 
 menu-power-off = Ausschalten (P)
 menu-power-restart = Neu starten (R)

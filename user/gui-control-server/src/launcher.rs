@@ -9,7 +9,7 @@ use crate::{
 
 use libtoren::PowerAction;
 
-use crate::menu_tree::{DEFAULT, Row, Target, Tree, TreeAction};
+use crate::menu_tree::{AUTOHIDE_ON, DEFAULT, Row, Target, Tree, TreeAction};
 
 const LEFT_SUPER: u16 = 0x15b;
 const RIGHT_SUPER: u16 = 0x15c;
@@ -67,8 +67,13 @@ enum Hit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
-    Launch { index: u32, keyboard: bool },
+    Launch {
+        index: u32,
+        keyboard: bool,
+    },
     Power(PowerAction),
+    /// Turn `desktop.autohide` on or off (issue #491).
+    ToggleAutoHide,
 }
 
 /// What one row of the open menu shows, for drawing.
@@ -107,6 +112,8 @@ pub struct Menu {
     follow: bool,
     /// Rows shown at the last [`Menu::fit`]: one Page Up or Page Down.
     page: usize,
+    /// `desktop.autohide` is on: the toggle row says so.
+    pub autohide: bool,
 }
 
 impl Default for Menu {
@@ -132,6 +139,7 @@ impl Menu {
             scroll_group: 0,
             follow: true,
             page: 1,
+            autohide: false,
         }
     }
 
@@ -341,6 +349,11 @@ impl Menu {
                     Row::Entry { label, target, .. } => {
                         let missing = target.app().is_some_and(|app| !installed(app));
                         let selected = selected == Some(i);
+                        let label = if target == Target::AutoHide && self.autohide {
+                            AUTOHIDE_ON
+                        } else {
+                            label
+                        };
                         Line::Entry {
                             label: if selected && self.notice {
                                 "menu-not-installed"
@@ -384,6 +397,10 @@ impl Menu {
                 target: Target::Power(action),
                 ..
             } => self.confirm = Some(action),
+            TreeAction::Open {
+                target: Target::AutoHide,
+                ..
+            } => return Some(MenuAction::ToggleAutoHide),
             TreeAction::Open {
                 target: Target::App(app),
                 keyboard,
@@ -715,6 +732,37 @@ mod tests {
             menu.pointer(confirm, bottom_button(panel), output(panel), false),
             (true, Some(MenuAction::Power(PowerAction::Restart)))
         );
+    }
+
+    #[test]
+    fn the_autohide_toggle_keeps_the_menu_open_and_shows_its_state() {
+        let key = |scancode, pressed| KeyEvent { scancode, pressed };
+        let mut menu = Menu::new(true);
+        menu.key(key(LEFT_SUPER, true));
+        menu.key(key(LEFT_SUPER, false));
+        // Settings is the third group; the toggle is its last entry.
+        for scancode in [0x14b, 0x150, 0x150, 0x14d, 0x14f] {
+            assert_eq!(menu.key(key(scancode, true)), (true, None));
+            menu.key(key(scancode, false));
+        }
+        let shown = |menu: &Menu| {
+            menu.lines().find_map(|line| match line {
+                Line::Entry {
+                    label,
+                    selected: true,
+                    missing,
+                } => Some((label, missing)),
+                _ => None,
+            })
+        };
+        assert_eq!(shown(&menu), Some((crate::menu_tree::AUTOHIDE_OFF, false)));
+        assert_eq!(
+            menu.key(key(ENTER, true)),
+            (true, Some(MenuAction::ToggleAutoHide))
+        );
+        assert!(menu.visible);
+        menu.autohide = true;
+        assert_eq!(shown(&menu), Some((AUTOHIDE_ON, false)));
     }
 
     #[test]

@@ -501,7 +501,8 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
             if all(pixel(x, height + y if y < 0 else y) == rgb for x, y, rgb in expected):
                 return height
             time.sleep(0.05)
-        raise ValueError(f"window manager did not draw expected pixels at {expected}")
+        actual = [pixel(x, height + y if y < 0 else y).hex() for x, y, _ in expected]
+        raise ValueError(f"window manager did not draw expected pixels at {expected}; found {actual}")
 
     def move(dx, dy):
         # PS/2 reports signed byte deltas. Keep each injected movement within
@@ -731,6 +732,7 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
     await_sample(lambda: cell_pixels(3, 24) == [row[:24 * 8 * 3] for row in text_pixels])
     print("Terminal resize: all eight grips, minimum size and the shell's lines passed")
     check_terminal_states(monitor, pixels_are, type_keys, frame)
+    check_autohide(monitor, pixels_are, type_keys, move_to, frame)
 
 
 def check_terminal_states(monitor, pixels_are, type_keys, frame):
@@ -780,6 +782,62 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
     chord("meta_l", "down")
     pixels_are([(x + 1, y + 6, focused), (right + 1, title, background)])
     print("Terminal: Super+Left/Right tiled both halves and restored the window")
+
+
+def check_autohide(monitor, pixels_are, type_keys, move_to, frame):
+    """desktop.autohide = maximized (issue #491): turned on from the Apps
+    menu, a maximized terminal covers the former component rows; resting
+    the pointer on the top or bottom row brings that edge's components
+    back over the window, and they hide when the pointer leaves."""
+    focused = bytes.fromhex("304258")
+    background = bytes.fromhex("10141c")
+    panel = bytes.fromhex("1c2430")
+    # The dock's entry for the focused terminal is drawn raised.
+    width, pixels = read_framebuffer(monitor)
+    height = len(pixels) // (width * 3)
+    x, y, w, _ = frame
+    apps = APPS_RECT[0] + 1
+    clock = clock_rect(width)[0] + 1
+    dock = dock_x(width) + 1
+    middle = (width // 2, height // 2)
+
+    def toggle():
+        # Apps menu: Settings is the third group, the toggle its last entry.
+        type_keys(["meta_l", "left", "down", "down", "right", "end", "ret", "esc"])
+
+    move_to(*middle)
+    toggle()
+    # Nothing is maximized yet: the components stay.
+    pixels_are([(apps, 9, focused), (dock, -31, focused), (x + 1, y + 6, focused)])
+    qmp(monitor, "send-key", {"keys": [{"type": "qcode", "data": key} for key in ("meta_l", "up")],
+                              "hold-time": 30})
+    # The title bar is on the output's top row and the content reaches the
+    # bottom row; the Apps button, clock and dock are hidden.
+    pixels_are([(1, 6, focused), (clock, 6, focused), (clock, 30, background), (dock, -31, background)])
+    print("Auto-hide: a maximized window covers the component rows")
+    move_to(width // 2, 0)
+    pixels_are([(clock, 30, panel), (dock, -31, background)])
+    move_to(*middle)
+    pixels_are([(clock, 30, background)])
+    move_to(width // 2, height - 1)
+    pixels_are([(dock, -31, focused), (clock, 30, background)])
+    move_to(*middle)
+    pixels_are([(dock, -31, background)])
+    print("Auto-hide: resting on the top and bottom edges revealed and hid the components")
+    # Super still opens the menu, with its button shown.
+    # (The top edge's Apps button sits over the terminal's text: the clock
+    # on the same edge is sampled instead.)
+    type_keys(["meta_l"])
+    pixels_are([(clock, 30, panel)])
+    type_keys(["esc"])
+    pixels_are([(clock, 30, background)])
+    # Off again: the maximized window goes back between the rows.
+    toggle()
+    pixels_are([(1, TOP_ROW + 6, focused), (apps, 9, focused), (dock, -31, focused)])
+    qmp(monitor, "send-key", {"keys": [{"type": "qcode", "data": key} for key in ("meta_l", "down")],
+                              "hold-time": 30})
+    pixels_are([(x + 1, y + 6, focused), (1, TOP_ROW + 6, background)])
+    print("Auto-hide: Super opened the menu while hidden; turning it off refitted the window")
 
 
 def check_power_controls(monitor, scenario, theme="night"):

@@ -90,6 +90,11 @@ impl Component {
         self.size = size;
     }
 
+    /// A press on this component is in progress (a click or a move).
+    pub fn grabbed(&self) -> bool {
+        self.grab.is_some()
+    }
+
     pub fn moving(&self) -> bool {
         self.grab.is_some_and(|grab| grab.moving)
     }

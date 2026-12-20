@@ -24,6 +24,8 @@ mod wallpaper;
 mod wallpaper_cache;
 
 #[cfg(any(target_os = "none", test))]
+mod autohide;
+#[cfg(any(target_os = "none", test))]
 mod components;
 #[cfg(any(target_os = "none", test))]
 mod dock;
@@ -99,7 +101,7 @@ mod target {
     use super::launch_worker::Worker;
     use super::launcher::{Menu, MenuAction};
     use super::pixels::{BYTES, DAMAGE, Pixels, ROW};
-    use super::placement::{Action, Frame, HEIGHT, Placement, Point, Side, TITLE, WIDTH};
+    use super::placement::{Action, Frame, HEIGHT, Placement, Point, Refit, Side, TITLE, WIDTH};
     use super::pointer::{At, Deliveries};
     use super::power_view::{BUTTONS, Controls};
     use super::rect::Rect;
@@ -115,7 +117,8 @@ mod target {
         ClientEvent, ClientMessage, CompositorEvent, Damage, Output, PointerButton, Rejection,
         SizeSpec, Title, WindowState,
     };
-    use toren_settings::Component::Dock as DockId;
+    use toren_settings::AutoHide as AutoHideMode;
+    use toren_settings::Component::{AppsButton as AppsId, Dock as DockId};
     /// Colours of trusted surfaces (secure attention view and its power
     /// controls). Themes never reach them.
     const TRUSTED: toren_settings::Palette = toren_settings::NIGHT;
@@ -248,6 +251,8 @@ mod target {
                 launcher.is_some(),
             )?;
             desktop.load_settings(start.capability("settings-desktop"));
+            let autohide = desktop.autohide() == AutoHideMode::Maximized;
+            layout.set_autohide(autohide);
             // SAFETY: The sole entry invocation owns the desktop state. It
             // lives off the four-page user stack, like the compositor.
             let slot = &raw mut MANAGED;
@@ -258,7 +263,11 @@ mod target {
                 titles: [None; 8],
                 pending_titles: [None; 8],
                 title_after: [0; 8],
-                menu: launcher.map(|_| Menu::new(power.is_some())),
+                menu: launcher.map(|_| {
+                    let mut menu = Menu::new(power.is_some());
+                    menu.autohide = autohide;
+                    menu
+                }),
                 focus_next_launch: false,
                 launch: None,
                 launched: None,
@@ -267,6 +276,8 @@ mod target {
                 indicator_until: None,
                 swallowed: 0,
                 uses_escape: [false; 8],
+                refit: 0,
+                autohide_deadline: None,
             }))
         } else {
             None
@@ -496,6 +507,12 @@ mod target {
                             .chain(clock_deadline)
                             .chain(title_deadline)
                             .chain(indicator_deadline)
+                            .chain(
+                                pixels
+                                    .managed
+                                    .as_ref()
+                                    .and_then(|managed| managed.autohide_deadline),
+                            )
                             .min()
                             .map_or(Deadline::Never, Deadline::At)
                     }
@@ -675,6 +692,9 @@ mod target {
                             Update::PointerMove { axis, delta } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
                                     managed.layout.motion(axis, delta);
+                                    managed
+                                        .desktop
+                                        .autohide_pointer(managed.layout.cursor(), clock_get()?);
                                     if managed.desktop.motion(managed.layout.cursor())
                                         && let Some(menu) = managed.menu.as_mut()
                                     {
@@ -784,10 +804,12 @@ mod target {
                                         && !menu_open
                                         && !covered
                                         && managed.desktop.press(managed.layout.cursor());
+                                    // A hidden Apps button takes no click either.
+                                    let button_hidden = covered || !managed.desktop.shown(AppsId);
                                     if let Some(menu) = managed
                                         .menu
                                         .as_mut()
-                                        .filter(|menu| !clock && (menu.visible || !covered))
+                                        .filter(|menu| !clock && (menu.visible || !button_hidden))
                                     {
                                         let (handled, app) = menu.pointer(
                                             managed.layout.cursor(),
@@ -917,6 +939,22 @@ mod target {
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
                         }
+                        if menu_action == Some(MenuAction::ToggleAutoHide)
+                            && let Some(managed) = pixels.managed.as_deref_mut()
+                        {
+                            let mode = match managed.desktop.autohide() {
+                                AutoHideMode::Off => AutoHideMode::Maximized,
+                                AutoHideMode::Maximized => AutoHideMode::Off,
+                            };
+                            managed.set_autohide(mode);
+                            if let Some(menu) = managed.menu.as_ref() {
+                                let rect = menu.menu_rect(
+                                    managed.desktop.apps_rect(),
+                                    managed.desktop.output(),
+                                );
+                                pixels.repaint_managed(rect)?;
+                            }
+                        }
                         if let (Some(worker), Some(MenuAction::Launch { index, keyboard })) =
                             (worker.as_mut(), menu_action)
                             && let Some(slot) = super::launcher::launch_slot(index, |slot| {
@@ -1005,6 +1043,62 @@ mod target {
                                 slot,
                                 state,
                             )?;
+                        }
+                    }
+                }
+                // Auto-hide (issue #491): refit maximized windows after the
+                // setting changed, then hide or reveal the components.
+                if !trusted.get() {
+                    // Moved windows (one per slot), then the components.
+                    let mut damage: [Option<Rect>; 13] = [None; 13];
+                    if let Some(managed) = pixels.managed.as_deref_mut() {
+                        let count = slots.len().min(8);
+                        for (slot, moved) in damage[..count].iter_mut().enumerate() {
+                            if managed.refit & (1 << slot) == 0 {
+                                continue;
+                            }
+                            match managed.layout.refit_maximized(slot) {
+                                Refit::Later => continue,
+                                Refit::Done => {}
+                                Refit::Moved(old) => {
+                                    // The old frame and the new one.
+                                    let Rect(x, y, w, h) = Rect(
+                                        old.origin.0,
+                                        old.origin.1,
+                                        old.extent.0,
+                                        old.extent.1 + TITLE,
+                                    );
+                                    let top = managed.layout.origin(slot).map_or(y, |p| p.1.min(y));
+                                    *moved = Some(Rect(x, top, w, h + (y - top)));
+                                }
+                                Refit::Configure(frame) => request_frame(
+                                    managed,
+                                    slots,
+                                    compositor,
+                                    &mut window_serial,
+                                    slot,
+                                    frame,
+                                    WindowState::Maximized,
+                                )?,
+                            }
+                            managed.refit &= !(1 << slot);
+                        }
+                        let menu_open = managed.menu.as_ref().is_some_and(|menu| menu.visible);
+                        let maximized = managed.layout.maximized_top();
+                        let (rects, deadline) =
+                            managed
+                                .desktop
+                                .sync_autohide(maximized, menu_open, clock_get()?);
+                        managed.autohide_deadline = deadline;
+                        if let Some(rects) = rects {
+                            for (target, rect) in damage[8..].iter_mut().zip(rects) {
+                                *target = Some(rect);
+                            }
+                        }
+                    }
+                    for rect in damage.into_iter().flatten() {
+                        if rect.2 != 0 && rect.3 != 0 {
+                            pixels.repaint_managed(rect)?;
                         }
                     }
                 }
@@ -1553,9 +1647,34 @@ mod target {
         swallowed: u8,
         /// Per window: its app handles Esc, so only F11 leaves full screen.
         uses_escape: [bool; 8],
+        /// Maximized windows to bring to the maximized frame after
+        /// `desktop.autohide` changed, a bit per slot.
+        refit: u8,
+        /// A pointer resting on an edge reveals its components then.
+        autohide_deadline: Option<u64>,
     }
 
     impl Managed {
+        /// Change `desktop.autohide` (issue #491): the maximized area follows
+        /// and every maximized window is refitted to it once.
+        fn set_autohide(&mut self, mode: AutoHideMode) {
+            self.desktop.set_autohide(mode);
+            let on = mode == AutoHideMode::Maximized;
+            if let Some(menu) = self.menu.as_mut() {
+                menu.autohide = on;
+            }
+            if self.layout.set_autohide(on) {
+                self.refit = (0..8)
+                    .filter(|&slot| self.layout.state(slot) == WindowState::Maximized)
+                    .fold(0, |bits, slot| bits | 1 << slot);
+            }
+            let _ = debug_write(if on {
+                "gui-desktop: autohide maximized\n"
+            } else {
+                "gui-desktop: autohide off\n"
+            });
+        }
+
         /// Route one pointer input to the window that should hear it
         /// (protocol version 9, see pointer.rs).
         fn route_pointer(
@@ -1927,7 +2046,7 @@ mod target {
                 }
                 if let Some(menu) = managed.menu.as_ref() {
                     let Rect(x, y, w, h) = managed.desktop.apps_rect();
-                    if covered.is_none() {
+                    if covered.is_none() && managed.desktop.shown(AppsId) {
                         display.fill_rect(x, y, w, h, palette().surface_raised)?;
                         display.start_icon(x + (w - 24) / 2, y + 4, palette().surface_raised);
                     }

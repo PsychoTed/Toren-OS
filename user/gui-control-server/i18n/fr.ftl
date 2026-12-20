@@ -33,6 +33,9 @@ menu-settings-localisation = Langue et région
 menu-settings-localisation-hint = Langue et disposition du clavier
 menu-settings-appearance = Apparence
 menu-settings-appearance-hint = Thème et couleurs
+menu-settings-autohide-off = Masquer barres : non
+menu-settings-autohide-on = Masquer barres : oui
+menu-settings-autohide-hint = Masquer les barres quand une fenêtre est agrandie
 
 menu-power-off = Éteindre (P)
 menu-power-restart = Redémarrer (R)

@@ -41,6 +41,7 @@ const USAGE_WIDTH: u32 = 8 + 14 * 7 + 8;
 #[cfg(target_os = "none")]
 mod native {
     use super::{CLOCK_WIDTH, GAP, ROW, SECOND, USAGE_LABEL, USAGE_WIDTH, clock_label, next_tick};
+    use crate::autohide::{self, AutoHide, Edge};
     use crate::components::{Component, Output, Release, TRUST_MARGIN};
     use crate::desktop_settings::{Layout, Writer};
     use crate::display::Display;
@@ -50,7 +51,7 @@ mod native {
     use crate::rect::Rect;
     use crate::tray;
     use libtoren::Error;
-    use toren_settings::{Component as Id, Look};
+    use toren_settings::{AutoHide as Mode, Component as Id, Look};
 
     // Every colour comes from the selected theme (ADR-0028 section 5).
     use crate::theme::palette;
@@ -77,6 +78,10 @@ mod native {
         dock_state: (Option<usize>, u8, u8),
         dock_drawn: Rect,
         dock_press: Option<Point>,
+        autohide: AutoHide,
+        /// Edges whose components are hidden now (issue #491), a bit per
+        /// [`Edge`].
+        hidden: u8,
     }
 
     impl Desktop {
@@ -113,6 +118,8 @@ mod native {
                 dock_state: (None, 0, 0),
                 dock_drawn: Rect(0, 0, 0, 0),
                 dock_press: None,
+                autohide: AutoHide::new(Mode::Off),
+                hidden: 0,
             };
             desktop.dock_drawn = desktop.rect(Id::Dock);
             if let Some(handle) = source {
@@ -147,7 +154,9 @@ mod native {
                 let Layout {
                     placements,
                     clock_look,
+                    autohide,
                 } = Layout::load(handle);
+                self.autohide = AutoHide::new(autohide);
                 for (component, placement) in self.components.iter_mut().zip(placements) {
                     component.placement = placement;
                 }
@@ -219,6 +228,70 @@ mod native {
             }
         }
 
+        /// `desktop.autohide` (issue #491).
+        pub fn autohide(&self) -> Mode {
+            self.autohide.mode
+        }
+
+        /// Change `desktop.autohide` now and save it when the layout is
+        /// writable. A locked layout keeps the saved value: the change
+        /// lasts until the desktop starts again.
+        pub fn set_autohide(&mut self, mode: Mode) {
+            self.autohide = AutoHide::new(mode);
+            if let Some(writer) = &self.writer {
+                writer.save_autohide(mode);
+            }
+        }
+
+        fn edge(&self, id: Id) -> Edge {
+            Edge::of(self.rect(id), self.output())
+        }
+
+        /// Whether a component is drawn and takes presses: auto-hide may
+        /// hide its edge.
+        pub fn shown(&self, id: Id) -> bool {
+            self.hidden & AutoHide::mask(self.edge(id)) == 0
+        }
+
+        /// The areas of the top and bottom components, where a revealed
+        /// edge stays shown.
+        fn bands(&self) -> [Rect; 2] {
+            let rects = self.rects();
+            let rows = [crate::placement::TOP_ROW, crate::placement::BOTTOM_ROW];
+            [0, 1].map(|i| autohide::band(Edge::ALL[i], &rects, self.output(), rows[i]))
+        }
+
+        /// The pointer moved: rest on an edge row to reveal its components.
+        pub fn autohide_pointer(&mut self, cursor: Point, now: u64) {
+            let (output, bands) = (self.output(), self.bands());
+            self.autohide.pointer(cursor, output, bands, now);
+        }
+
+        /// Recompute which edges hide: `maximized` says whether the top
+        /// window is maximized, `menu_open` keeps the Apps button's edge.
+        /// Returns the rects to repaint when that changed, and when to call
+        /// again for a pending reveal.
+        pub fn sync_autohide(
+            &mut self,
+            maximized: bool,
+            menu_open: bool,
+            now: u64,
+        ) -> (Option<[Rect; 5]>, Option<u64>) {
+            self.autohide.tick(now);
+            let mut kept = 0;
+            if menu_open {
+                kept |= AutoHide::mask(self.edge(Id::AppsButton));
+            }
+            for id in ORDER {
+                if self.components[id as usize].grabbed() {
+                    kept |= AutoHide::mask(self.edge(id));
+                }
+            }
+            let hidden = self.autohide.hidden(maximized, kept);
+            let changed = core::mem::replace(&mut self.hidden, hidden) != hidden;
+            (changed.then(|| self.rects()), self.autohide.deadline())
+        }
+
         pub fn rect(&self, id: Id) -> Rect {
             self.components[id as usize].rect(self.output(), self.default_rect(id))
         }
@@ -271,7 +344,11 @@ mod native {
         /// the drag threshold.
         pub fn press(&mut self, cursor: Point) -> bool {
             let hit = |rect: Rect| rect.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_some();
-            let Some(id) = ORDER.into_iter().rev().find(|&id| hit(self.rect(id))) else {
+            let Some(id) = ORDER
+                .into_iter()
+                .rev()
+                .find(|&id| self.shown(id) && hit(self.rect(id)))
+            else {
                 return false;
             };
             if id == Id::Dock {
@@ -335,18 +412,28 @@ mod native {
 
         /// Tray, usage and clock: drawn by the compositor in every mode.
         pub fn paint_widgets(&self, display: &Display) -> Result<(), Error> {
-            let Rect(x, y, w, h) = self.rect(Id::Tray);
-            display.fill_rect(x, y, w, h, palette().surface)?;
-            for (index, item) in tray::ITEMS.iter().enumerate() {
-                if let Some(Rect(ix, iy, ..)) = tray::rect(index, x, y) {
-                    // Tray icons whose status service does not exist yet (ADR-0031 s3).
-                    display.shape_icon(ix, iy, item.shape(), palette().text_dim, palette().surface);
+            if self.shown(Id::Tray) {
+                let Rect(x, y, w, h) = self.rect(Id::Tray);
+                display.fill_rect(x, y, w, h, palette().surface)?;
+                for (index, item) in tray::ITEMS.iter().enumerate() {
+                    if let Some(Rect(ix, iy, ..)) = tray::rect(index, x, y) {
+                        // Tray icons whose status service does not exist yet (ADR-0031 s3).
+                        display.shape_icon(
+                            ix,
+                            iy,
+                            item.shape(),
+                            palette().text_dim,
+                            palette().surface,
+                        );
+                    }
                 }
             }
-            let Rect(x, y, w, h) = self.rect(Id::Usage);
-            display.fill_rect(x, y, w, h, palette().surface)?;
-            display.desktop_text(x + 8, y + 4, w - 8, USAGE_LABEL)?;
-            if self.clock_look == Look::Panel {
+            if self.shown(Id::Usage) {
+                let Rect(x, y, w, h) = self.rect(Id::Usage);
+                display.fill_rect(x, y, w, h, palette().surface)?;
+                display.desktop_text(x + 8, y + 4, w - 8, USAGE_LABEL)?;
+            }
+            if self.clock_look == Look::Panel && self.shown(Id::Clock) {
                 let Rect(x, y, w, h) = self.clock_rect();
                 display.fill_rect(x, y, w, h, palette().surface)?;
             }
@@ -360,6 +447,9 @@ mod native {
             display: &Display,
             label: impl Fn(usize) -> &'a str,
         ) -> Result<(), Error> {
+            if !self.shown(Id::Dock) {
+                return Ok(());
+            }
             let Rect(x, y, w, h) = self.rect(Id::Dock);
             display.fill_rect(x, y, w, h, palette().surface)?;
             let (focus, minimized, open) = self.dock_state;
@@ -394,6 +484,9 @@ mod native {
             display: &Display,
             _scratch: &mut [u8; crate::pixels::BYTES],
         ) -> Result<(), Error> {
+            if !self.shown(Id::Clock) {
+                return Ok(());
+            }
             let text = core::str::from_utf8(&self.label).map_err(|_| Error::InvalidArgument)?;
             let Rect(x, y, width, _) = self.clock_rect();
             if self.clock_look == Look::Transparent {
