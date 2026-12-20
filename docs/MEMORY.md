@@ -285,8 +285,9 @@ VRAM pools later, and programs will ask for properties, not for hardware.
 - **Memory encryption (AMD SME/SEV, Intel TME):** `security` displays whether the CPU supports it. SME requires that
   firmware has enabled it and a C-bit in each page table entry. TME is enabled in firmware and is then
   invisible to the OS.
-- **Compressed memory (zram-like)** instead of swap: arrives with processes and memory pressure.
-  No swap to disk at all by default (leaks data and wears out SD cards).
+- **Shared memory model, compressed memory and swap:** proposed in
+  [ADR-0039](adr/0039-shared-memory-model-and-swap.md) (system reserve for trusted parts, no fixed
+  per-app limit, compressed RAM first, then disk swap encrypted with a per-boot key, off on SD/eMMC).
 - **Per-CPU slab caches** (multiple cores exist since 0.3, see "Per core").
 - **Pointer authentication and memory tagging** (ARM PAC/MTE) do not exist in Pi 5's Cortex-A76.
 
