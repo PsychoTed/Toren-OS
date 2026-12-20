@@ -93,6 +93,11 @@ def inject_key(path, key):
     qmp(path, "send-key", {"keys": [{"type": "qcode", "data": key}]})
 
 
+# GUI-098: the compositor's 1 px border around every window (Night theme
+# surface_raised, like the focused title bar).
+WINDOW_BORDER = bytes.fromhex("304258")
+
+
 def read_framebuffer(monitor):
     filename = Path(monitor).with_name("windows.ppm")
     qmp(monitor, "screendump", {"filename": str(filename), "format": "ppm"})
@@ -211,6 +216,27 @@ def check_resized(monitor):
             if pixels[pos:pos + 3] != expected:
                 raise ValueError(f"other window changed at {x},{y}")
     print("Resize: resized frame and neighboring pixels matched")
+
+
+def check_big_wallpaper(monitor, screen):
+    """GUI-097: on a 4K or 8K screen the wallpaper must still be drawn, not
+    the solid fallback. The desktop may be scaled there, so this samples
+    rows across the whole screen instead of the panel's 100% layout."""
+    deadline = time.monotonic() + 20
+    while True:
+        width, pixels = read_framebuffer(monitor)
+        height = len(pixels) // (width * 3)
+        if (width, height) != screen:
+            raise ValueError(f"screen is {width}x{height}, expected {screen[0]}x{screen[1]}")
+        rows = [height // 4, height // 2, height * 3 // 4]
+        colours = [len({pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
+                        for x in range(0, width, 7)}) for y in rows]
+        if min(colours) >= 16:
+            break
+        if time.monotonic() > deadline:
+            raise ValueError(f"no wallpaper at {width}x{height}: {colours} colours per row")
+        time.sleep(0.5)
+    print(f"Wallpaper drawn at {width}x{height}: {colours} colours in sampled rows")
 
 
 def check_desktop_panel(monitor, wallpaper=False):
@@ -523,7 +549,7 @@ def check_window_management(monitor, launch=False, check_files=False, swedish=Fa
         # window; the background on the last row that the terminal painted
         # the full negotiated height, independently of the title width.
         body = WINDOW_TOP + MANAGED_TITLE_HEIGHT
-        pixels_are([(right - 1, top, initial_title), (right, top, background),
+        pixels_are([(right - 1, top, initial_title), (right, top, WINDOW_BORDER), (right + 1, top, background),
                     (16 + PROMPT_COL * 8, body + PROMPT_ROW * 16 + 15, bytes.fromhex("ffffff")),
                     (32, body + window_height - 1, background)])
     if resize:
@@ -628,7 +654,7 @@ def check_terminal_resize(monitor, pixels_are, move, button, width, height):
         # Before any command the cursor waits after the first prompt.
         cursor = [(x + PROMPT_COL * 8, y + MANAGED_TITLE_HEIGHT + PROMPT_ROW * 16 + 15, white)]
         pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused),
-                    (x + w, y + 6, background)] + (cursor if prompt else []))
+                    (x + w, y + 6, WINDOW_BORDER), (x + w + 1, y + 6, background)] + (cursor if prompt else []))
 
     def drag(horizontal, vertical, dx, dy, expected, prompt=True):
         nonlocal frame
@@ -733,7 +759,7 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
     type_keys([*"clear", "ret"])
     pixels_are([(PROMPT_COL * 8, 15, white), (apps, 30, background)])
     chord("f11")
-    pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w, y + 6, background),
+    pixels_are([(x + 1, y + 6, focused), (x + w - 1, y + 6, focused), (x + w, y + 6, WINDOW_BORDER), (x + w + 1, y + 6, background),
                 (apps, 9, focused)])
     print("Terminal: F11 filled the output and restored the window")
 
@@ -742,13 +768,14 @@ def check_terminal_states(monitor, pixels_are, type_keys, frame):
     chord("meta_l", "left")
     # The compositor shows a new state only with the app's frame in the
     # new size, so the title bar proves the terminal followed.
-    pixels_are([(1, title, focused), (half - 1, title, focused), (half, title, background)])
+    pixels_are([(1, title, focused), (half - 1, title, focused), (half, title, WINDOW_BORDER),
+                (half + 1, title, background)])
     # The other side restores the normal window; again tiles it there.
     chord("meta_l", "right")
-    pixels_are([(x + 1, y + 6, focused), (x + w, y + 6, background), (1, title, background)])
+    pixels_are([(x + 1, y + 6, focused), (x + w, y + 6, WINDOW_BORDER), (x + w + 1, y + 6, background), (1, title, background)])
     chord("meta_l", "right")
     right = width - half
-    pixels_are([(right - 1, title, background), (right + 1, title, focused),
+    pixels_are([(right - 2, title, background), (right - 1, title, WINDOW_BORDER), (right + 1, title, focused),
                 (width - 2, title, focused)])
     chord("meta_l", "down")
     pixels_are([(x + 1, y + 6, focused), (right + 1, title, background)])
@@ -1106,12 +1133,17 @@ def check_guest(args, idle, monitor, input_failure):
         "-drive", f"if=none,id=settings-disk,format=raw,file={args.settings_disk}",
         "-device", "virtio-blk-pci,bus=settings-port,drive=settings-disk,disable-legacy=on,disable-modern=off",
     ] if args.settings_disk else []
+    # A big screen (GUI-097): the firmware picks the EDID preferred mode.
+    screen = [
+        "-vga", "none", "-device",
+        f"VGA,xres={args.screen[0]},yres={args.screen[1]},vgamem_mb=256",
+    ] if args.screen else []
     with subprocess.Popen(
         [
-            args.qemu,
+            args.qemu, *(["-bios", args.uefi] if args.uefi else []),
             "-M", "q35,i8042=off" if args.test_boot_usb else "q35", "-cpu", "max", "-m", "512M", "-smp", "2",
             "-nic", "none", "-cdrom", args.iso, "-display", "none",
-            *usb_devices, *settings_disk, "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
+            *usb_devices, *settings_disk, *screen, "-serial", "stdio", "-monitor", "none", "-qmp", f"unix:{monitor},server,nowait", "-no-reboot",
         ],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
     ) as qemu, selectors.DefaultSelector() as selector:
@@ -1340,7 +1372,10 @@ def check_guest(args, idle, monitor, input_failure):
                     if ready in transcript:
                         if args.test_wallpaper_timeout and b"Wallpaper decoder timed out" not in transcript:
                             raise ValueError("the wallpaper decoder deadline did not fire")
-                        check_desktop_panel(monitor, wallpaper=args.test_wallpaper)
+                        if args.screen:
+                            check_big_wallpaper(monitor, args.screen)
+                        else:
+                            check_desktop_panel(monitor, wallpaper=args.test_wallpaper)
                         return True
                     continue
                 if input_failure and not exit_probe_sent and b"toren:/>" in transcript:
@@ -1584,6 +1619,9 @@ if __name__ == "__main__":
     mode.add_argument("--test-boot-fallback", action="store_true")
     parser.add_argument("--test-boot-usb", action="store_true")
     parser.add_argument("--swedish-keymap", action="store_true")
+    parser.add_argument("--screen", type=lambda text: tuple(int(n) for n in text.split("x")),
+                        help="with --test-wallpaper: screen size, e.g. 3840x2160")
+    parser.add_argument("--uefi", help="boot with this UEFI firmware (e.g. OVMF.fd)")
     args = parser.parse_args()
     if args.swedish_keymap and not args.gui_boot:
         parser.error("--swedish-keymap requires --gui-boot")

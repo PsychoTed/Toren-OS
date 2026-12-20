@@ -134,6 +134,29 @@ impl Display {
         self.output
     }
 
+    /// The physical rectangle being drawn: the clip, or the whole screen.
+    #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
+    pub fn physical_clip(&self) -> Rect {
+        self.clip
+            .get()
+            .unwrap_or(Rect(0, 0, self.output.width, self.output.height))
+    }
+
+    /// Draw one row of tightly packed BGRA at physical (`x`, `y`), clipped.
+    #[cfg(all(target_os = "none", feature = "bundled-wallpaper"))]
+    pub fn present_physical(&self, x: u32, y: u32, row: &[u8]) -> Result<(), Error> {
+        if row.is_empty()
+            || !row.len().is_multiple_of(4)
+            || x.checked_add((row.len() / 4) as u32)
+                .is_none_or(|right| right > self.output.width)
+            || y >= self.output.height
+        {
+            return Err(Error::InvalidArgument);
+        }
+        self.write_rows_with_stride(x as usize, y as usize, row.len(), row);
+        Ok(())
+    }
+
     /// The panel's width and height in centimetres from EDID, 0 if unknown.
     pub fn size_cm(&self) -> (u8, u8) {
         self.size_cm

@@ -1698,6 +1698,35 @@ mod target {
         launcher: bool,
     }
 
+    /// Width of the window border in logical pixels (GUI-098).
+    const BORDER: u32 = 1;
+
+    /// Draw a `BORDER`-wide frame around `window`, in `surface_raised` like
+    /// the focused title bar so it shows on the plain background, which the
+    /// apps' own backgrounds share. Sides that would leave the screen are
+    /// skipped.
+    fn draw_border(display: &Display, output: Output, window: Rect) -> Result<(), Error> {
+        let Rect(x, y, width, height) = window;
+        let colour = palette().surface_raised;
+        let left = x.saturating_sub(BORDER);
+        let right = (x + width + BORDER).min(output.width);
+        let top = y.saturating_sub(BORDER);
+        let bottom = (y + height + BORDER).min(output.height);
+        if y >= BORDER {
+            display.fill_rect(left, top, right - left, BORDER, colour)?;
+        }
+        if y + height + BORDER <= output.height {
+            display.fill_rect(left, y + height, right - left, BORDER, colour)?;
+        }
+        if x >= BORDER {
+            display.fill_rect(left, top, BORDER, bottom - top, colour)?;
+        }
+        if x + width + BORDER <= output.width {
+            display.fill_rect(x + width, top, BORDER, bottom - top, colour)?;
+        }
+        Ok(())
+    }
+
     impl NativePixels<'_> {
         fn repaint_pointer_damage(
             &mut self,
@@ -1755,8 +1784,18 @@ mod target {
             else {
                 return Ok(());
             };
+            // Every window rect the callers damage also covers its border,
+            // one pixel outside it (compose_clipped clips to the screen).
+            let Rect(x, y, width, height) = damage;
+            let damage = Rect(
+                x.saturating_sub(BORDER),
+                y.saturating_sub(BORDER),
+                width.saturating_add(x.min(BORDER) + BORDER),
+                height.saturating_add(y.min(BORDER) + BORDER),
+            );
             display.compose_clipped(damage, || {
                 managed.desktop.paint_background(display)?;
+                let output = display.output();
                 for slot in managed.layout.order() {
                     let Point(width, height) = managed.layout.extent(slot);
                     let title = managed.titles[slot]
@@ -1764,6 +1803,12 @@ mod target {
                         .map_or("Window", Title::as_str);
                     let bar = managed.layout.title_height(slot);
                     if let Some(Point(x, y)) = managed.layout.origin(slot) {
+                        // The compositor's border around the whole window
+                        // (ADR-0024 sections 2 and 4), outside the client's
+                        // pixels; full screen has none.
+                        if bar != 0 {
+                            draw_border(display, output, Rect(x, y, width, bar + height))?;
+                        }
                         if bar != 0 && damage.intersect(Rect(x, y, width, TITLE)).is_some() {
                             let title_bg = if managed.layout.focus() == Some(slot) {
                                 palette().surface_raised
