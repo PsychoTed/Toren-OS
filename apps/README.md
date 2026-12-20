@@ -108,8 +108,9 @@ Every app has a private folder for small files it keeps: a high score, a
 draft, its last layout. It needs no grant in `app.conf`, the app never sees
 a path, and no other app can reach it (the file dialog hides it). The
 window asks for it when it opens; the toolkit then calls
-`App::data_ready(true)` (or `false`: no disk, a locked disk, or a window not
-started by the launcher). In `update` after that:
+`App::data_ready(true)` (or `false`: a locked disk, or a window not
+started by the launcher). With no disk at all the file service keeps its
+pool in RAM: the folder works, but is empty again after a restart. In `update` after that:
 
 ```rust
 // First launch: Ok(None).
@@ -128,7 +129,8 @@ headless test, call `ui.set_data_ready(true)` to act out the answer; the
 format in a function the test can call. On disk the folder is
 `/user/apps/<id>/data` (ADR-0038 section 5). In QEMU, open the app with
 `Toren.launch` (through the Apps menu): `start` opens a window the launcher
-did not start, which gets no folder.
+did not start, which gets no folder. To check that the data survives, see "Data
+across app starts" under the QEMU harness below.
 
 ### Run and test it in QEMU
 
@@ -200,6 +202,39 @@ then Enter. It never reads pixels or translated text, so the category
 headings, their order and the language do not matter. A menu-launched
 window is placed by the desktop, not at (16, 80): use the keyboard, or
 `home()` and the tree, rather than fixed screen points.
+
+**Data across app starts** (`toren_app::data`): without a disk the pool is
+in RAM and gone when QEMU stops. Pass `disk=` and the harness attaches a raw
+image as a virtio disk; a blank image is created if the path does not exist,
+and the file service formats it (it formats only a virtio test disk on its
+own, never a real one). `toren.pool` then says what happened: `"created"` on
+the first boot, `"mounted"` on later ones; if the files went to RAM instead
+(a disk the service would not use), `Toren(...)` raises with the
+`tfs-server: WARNING` lines. Each `with` block is a fresh boot, so a fresh
+process of the app against the same disk:
+
+```python
+import os, tempfile
+from toren_qemu import Toren
+disk = os.path.join(tempfile.mkdtemp(), "data.raw")   # new each run: start blank
+with Toren("build/toren-x86_64.iso", disk=disk) as toren:
+    assert toren.pool == "created"
+    toren.launch("ion-weave")           # the data folder needs the launcher
+    ...                                 # play until a record is set
+    toren.wait_for("Status", "Best 1200")
+with Toren("build/toren-x86_64.iso", disk=disk) as toren:
+    assert toren.pool == "mounted"
+    toren.launch("ion-weave")
+    toren.wait_for("Status", "Best 1200")   # read back by the new process
+```
+
+Leaving the `with` block kills QEMU without a shutdown. That is fine: each
+`toren_app::data::write` is one committed transaction before it returns, so
+what the app wrote is on the image. The harness has no helper to close a
+window and launch the app again within one boot (the compositor prints no
+line when an app exits that a check could wait for); a reboot is the
+supported way to start a fresh process. Do not attach the same image to two
+QEMU processes at once.
 
 ### Measure a frame
 

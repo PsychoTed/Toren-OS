@@ -43,6 +43,19 @@ How it works, so a check can do the same by hand:
    can take a second or more per frame, and the trace only changes after a
    frame. Wait for the tree (`wait`, `wait_for`) with a timeout instead.
 
+A disk that outlives one run (for `toren_app::data`): with no disk the file
+service keeps its pool in RAM. `Toren(iso, disk=PATH)` adds `-device
+pcie-root-port,id=virtio-port -drive if=none,id=tfs-disk,format=raw,file=PATH
+-device virtio-blk-pci,bus=virtio-port,drive=tfs-disk,disable-legacy=on,
+disable-modern=off -boot order=d`, after creating PATH as a blank 64 MiB file
+if it does not exist. The file service formats a blank virtio disk on the
+first boot (`tfs-server: TFS volume 'home' created on disk`) and mounts it on
+the next (`tfs-server: mounted TFS volume 'home' from disk`); `toren.pool` is
+"created" or "mounted", and anything else raises. Two `with Toren(iso,
+disk=PATH)` blocks one after the other run the app twice, as two processes,
+on the same data. Use `launch`, not `start`: only a window the launcher
+started gets a data folder.
+
 A worked example (calculator; any app works the same way):
 
     from toren_qemu import Toren
@@ -76,6 +89,9 @@ import tempfile
 import time
 from collections import namedtuple
 
+# A blank disk image made by `Toren(disk=...)`: room for the pool, small to create.
+DISK_SIZE = 64 * 1024 * 1024
+
 # Where the first window's content starts, in logical pixels
 # (placement.rs: TOP_ROW 40, first window at offset 16, TITLE 24).
 CONTENT = (16, 40 + 16 + 24)
@@ -101,8 +117,13 @@ def parse(line):
 
 
 class Toren:
-    def __init__(self, iso, qemu="qemu-system-x86_64", scale=100, memory="1G"):
+    def __init__(self, iso, qemu="qemu-system-x86_64", scale=100, memory="1G", disk=None):
+        """`disk`: a path to a raw image for the file service (see "A disk
+        that outlives one run" in the module docstring), or None for a pool
+        in RAM that is gone when QEMU stops."""
         self.iso, self.qemu_binary, self.scale, self.memory = iso, qemu, scale, memory
+        self.disk = disk
+        self.pool = None
         self.transcript = bytearray()
         self.app = None
         self.cursor = None
@@ -112,16 +133,29 @@ class Toren:
     def __enter__(self):
         self.directory = tempfile.TemporaryDirectory(prefix="toren-qemu-")
         self.monitor = os.path.join(self.directory.name, "qmp")
+        devices = []
+        if self.disk is not None:
+            if not os.path.exists(self.disk):
+                # Blank: the file service formats it (a virtio test disk only).
+                with open(self.disk, "wb") as image:
+                    image.truncate(DISK_SIZE)
+            devices = ["-device", "pcie-root-port,id=virtio-port",
+                       "-drive", f"if=none,id=tfs-disk,format=raw,file={self.disk}",
+                       "-device", "virtio-blk-pci,bus=virtio-port,drive=tfs-disk,"
+                       "disable-legacy=on,disable-modern=off",
+                       "-boot", "order=d"]
         self.qemu = subprocess.Popen(
             [self.qemu_binary, "-M", "q35", "-cpu", "max", "-m", self.memory, "-smp", "2",
              "-nic", "none", "-cdrom", self.iso, "-display", "none",
              "-serial", "stdio", "-monitor", "none",
-             "-qmp", f"unix:{self.monitor},server,nowait", "-no-reboot"],
+             "-qmp", f"unix:{self.monitor},server,nowait", "-no-reboot", *devices],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.qemu.stdout, selectors.EVENT_READ)
         try:
             self.wait_serial(b"toren:/>", timeout=120)
+            if self.disk is not None:
+                self.pool = self.disk_pool()
             if self.scale != 100:
                 self.shell(f"settings set display.scale {self.scale}")
                 self.wait_serial(f"display.scale = {self.scale}".encode())
@@ -154,6 +188,24 @@ class Toren:
             if text in self.transcript:
                 return
         raise TimeoutError(f"no {text!r} on the serial port")
+
+    def disk_pool(self, timeout=60):
+        """How the file service took the disk: "created" (it was blank) or
+        "mounted" (it holds the pool of an earlier run). Raises when the
+        files went to RAM instead, with the file service's reason."""
+        answers = {b"tfs-server: TFS volume 'home' created on disk": "created",
+                   b"tfs-server: mounted TFS volume 'home' from disk": "mounted"}
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for text, answer in answers.items():
+                if text in self.transcript:
+                    return answer
+            if b"files are kept in RAM" in self.transcript:
+                break
+            self.pump()
+        warnings = [line for line in bytes(self.transcript).decode(errors="replace")
+                    .splitlines() if line.startswith("tfs-server: WARNING")]
+        raise RuntimeError(f"the pool is not on {self.disk}: {warnings or 'no tfs-server line'}")
 
     def shell(self, line):
         """A line for the shell on the serial port."""
