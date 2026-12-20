@@ -523,7 +523,10 @@ fn run_window<A: App>(
 }
 
 /// The semantic tree after a frame that changed it, for the QEMU tests:
-/// `<program>: semantics [Role "name" x,y,width,height] ...`.
+/// `<program>: semantics [Role "name" x,y,width,height flags] ...`, the
+/// name as a Rust string literal, bounds in logical pixels relative to the
+/// window's content, flags any of ` focused`, ` selected`, ` disabled`
+/// (`apps/toren_qemu.py` parses it).
 #[cfg(feature = "test-trace")]
 fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
     use core::fmt::Write;
@@ -532,14 +535,35 @@ fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
         let b = node.bounds;
         let _ = write!(
             line,
-            " [{:?} {:?} {},{},{},{}]",
+            " [{:?} {:?} {},{},{},{}",
             node.role, node.name, b.x, b.y, b.width, b.height
         );
+        for (on, flag) in [
+            (node.focused, " focused"),
+            (node.selected, " selected"),
+            (node.disabled, " disabled"),
+        ] {
+            if on {
+                line.push_str(flag);
+            }
+        }
+        line.push(']');
     }
     if line != state.traced {
         let _ = libtoren::debug_write(state.program);
         let _ = libtoren::debug_write(": semantics");
-        let _ = libtoren::debug_write(&line);
+        // The kernel takes at most 4096 bytes per write (DEBUG_WRITE_MAX)
+        // and drops a longer one whole: a board with many regions needs
+        // several writes.
+        let mut rest = line.as_str();
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(4096);
+            while !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let _ = libtoren::debug_write(&rest[..cut]);
+            rest = &rest[cut..];
+        }
         let _ = libtoren::debug_write("\n");
         state.traced = line;
     }

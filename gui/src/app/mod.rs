@@ -334,8 +334,23 @@ pub enum Pointer {
     Motion,
     Press(Button),
     Release(Button),
+    /// The pointer left the widget or the window (hovering, no button
+    /// held on a canvas).
     Leave,
+    /// A canvas's capture ended without a release: Esc was pressed, the
+    /// pointer left the window, or the input was reset while a button was
+    /// held after a press on the canvas. Only a canvas's
+    /// [`Canvas::on_pointer`] sees it: undo the drag (put the card back).
+    /// No click follows.
+    Cancel,
 }
+
+/// How far, in logical pixels on either axis, the pointer may move between
+/// a press and the release on a canvas and still make a click. Beyond it
+/// the gesture is a drag: [`CanvasPointer::dragged`] turns true and the
+/// release sends no region click (Windows' default drag rectangle is the
+/// same 4 pixels).
+pub const DRAG_DISTANCE: u32 = 4;
 
 /// Everything an app needs from its environment to start.
 pub struct Environment<'a> {
@@ -374,6 +389,15 @@ pub struct Ui<A: App> {
     region: Option<u32>,
     /// The region under the pointer when a canvas was armed.
     armed_region: Option<u32>,
+    /// Where (buffer pixels) the press that armed a canvas was, the last
+    /// pointer position, and whether it has since moved beyond
+    /// [`DRAG_DISTANCE`].
+    press_at: (i32, i32),
+    pointer_at: (i32, i32),
+    dragged: bool,
+    /// A region that took focus because the focused one vanished; the
+    /// canvas's `on_focus` is told once the current message is done.
+    refocused: Option<u32>,
     /// The canvas with `on_pointer` the pointer is over, for its `Leave`.
     hover: Option<WidgetKey>,
     timers: timer::Timers<A::Message>,
@@ -405,6 +429,10 @@ impl<A: App> Ui<A> {
             armed: None,
             region: None,
             armed_region: None,
+            press_at: (0, 0),
+            pointer_at: (0, 0),
+            dragged: false,
+            refocused: None,
             hover: None,
             timers: timer::Timers::new(),
             closed: false,
@@ -444,6 +472,7 @@ impl<A: App> Ui<A> {
         if (100..=400).contains(&scale) && scale != self.scale {
             self.scale = scale;
             self.rebuild();
+            self.refocus();
         }
     }
 
@@ -476,6 +505,7 @@ impl<A: App> Ui<A> {
         if size != self.size {
             self.size = size;
             self.rebuild();
+            self.refocus();
         }
     }
 
@@ -488,6 +518,7 @@ impl<A: App> Ui<A> {
             .collect();
         self.localizer = Localizer::select(language, &files)?;
         self.rebuild();
+        self.refocus();
         Ok(())
     }
 
@@ -503,6 +534,12 @@ impl<A: App> Ui<A> {
     }
 
     fn rebuild(&mut self) {
+        // Where the focused region was, to hand focus to the nearest one
+        // if it vanishes.
+        let focused_at = self
+            .region
+            .and_then(|id| self.focused_canvas()?.find(id))
+            .map(|r| r.area.center());
         let area = self.logical();
         self.placed = layout::place(self.app.view(), area);
         self.texts = self
@@ -524,11 +561,13 @@ impl<A: App> Ui<A> {
             self.armed = None;
             self.armed_region = None;
         }
-        // A focused region survives only in the focused canvas.
+        // A focused region survives only in the focused canvas; if it
+        // vanished, the nearest region there takes focus.
         if let Some(id) = self.region
             && self.focused_canvas().is_none_or(|c| c.find(id).is_none())
         {
-            self.region = None;
+            self.region = focused_at.and_then(|(x, y)| self.focused_canvas()?.nearest(x, y));
+            self.refocused = self.region;
         }
         if !alive(&self.hover) {
             self.hover = None;
@@ -557,10 +596,29 @@ impl<A: App> Ui<A> {
                 if exists {
                     self.set_focus(Some(key));
                     self.region = Some(region);
+                    // The app chose it: no `on_focus` for it.
+                    self.refocused = None;
                 }
             }
             Task::Unfocus => self.set_focus(None),
             Task::None => {}
+        }
+        self.refocus();
+    }
+
+    /// Tell the canvas's `on_focus` about a region that took focus because
+    /// the focused one vanished (see [`Canvas`]'s "Overlapping regions").
+    fn refocus(&mut self) {
+        if let Some(id) = self.refocused.take()
+            && self.region == Some(id)
+        {
+            let message = self
+                .focused_canvas()
+                .and_then(|c| c.on_focus.as_ref())
+                .map(|f| f(id));
+            if let Some(message) = message {
+                self.send(message);
+            }
         }
     }
 
@@ -578,6 +636,7 @@ impl<A: App> Ui<A> {
     fn set_focus(&mut self, key: Option<WidgetKey>) {
         if key != self.focus {
             self.region = None;
+            self.refocused = None;
             if self.armed.as_ref().map(|(k, _)| k) != key.as_ref() {
                 self.armed = None;
                 self.armed_region = None;
@@ -744,10 +803,17 @@ impl<A: App> Ui<A> {
     /// Menu key and Shift+F10 are its secondary click.
     pub fn key(&mut self, code: u16, pressed: bool) {
         let Some(event) = self.keyboard.key(code, pressed) else {
+            if code == 0 {
+                self.cancel_capture();
+            }
             self.armed = None;
             return;
         };
         if !event.pressed {
+            return;
+        }
+        // Esc ends a drag on a canvas (the app hears `Pointer::Cancel`).
+        if event.key == Key::Named(Named::Escape) && self.cancel_capture() {
             return;
         }
         let plain = !event.modifiers.contains(Modifiers::CONTROL)
@@ -811,6 +877,11 @@ impl<A: App> Ui<A> {
             .as_ref()
             .map(|(key, _)| key.clone())
             .filter(|key| is_canvas(self, key));
+        if captured.is_some() && event == Pointer::Leave {
+            // The pointer left the window during a drag: it is over.
+            self.cancel_capture();
+            return;
+        }
         if captured.is_none() {
             // Hovering: the canvas the pointer left hears about it.
             let over = hit.clone().filter(|key| {
@@ -854,7 +925,7 @@ impl<A: App> Ui<A> {
                     self.send(message);
                 }
             }
-            Pointer::Leave => {
+            Pointer::Leave | Pointer::Cancel => {
                 if self.armed.take().is_some() {
                     self.dirty = true;
                 }
@@ -863,9 +934,33 @@ impl<A: App> Ui<A> {
         }
     }
 
+    /// End a canvas's capture without a release: its `on_pointer` gets
+    /// [`Pointer::Cancel`] at the last position. True if there was one.
+    fn cancel_capture(&mut self) -> bool {
+        let Some((key, _)) = self
+            .armed
+            .clone()
+            .filter(|(key, _)| self.placed(key).and_then(Placed::canvas).is_some())
+        else {
+            return false;
+        };
+        let (x, y) = self.pointer_at;
+        self.canvas_pointer(&key, x, y, Pointer::Cancel);
+        true
+    }
+
     /// A pointer event for the canvas `key` at buffer pixel (x, y).
     fn canvas_pointer(&mut self, key: &WidgetKey, x: i32, y: i32, event: Pointer) {
         let scale = self.scale;
+        let capturing = self.armed.as_ref().is_some_and(|(k, _)| k == key);
+        if capturing {
+            self.pointer_at = (x, y);
+            let limit = i64::from(DRAG_DISTANCE) * i64::from(scale) / 100;
+            let far = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs() > limit;
+            if far(x, self.press_at.0) || far(y, self.press_at.1) {
+                self.dragged = true;
+            }
+        }
         let Some(placed) = self.placed(key) else {
             return;
         };
@@ -876,12 +971,22 @@ impl<A: App> Ui<A> {
         // The middle of the pixel, so that a click lands inside small regions.
         let (cx, cy) = mapping.to_canvas(x as f32 + 0.5, y as f32 + 0.5);
         let region = canvas.region_at(cx, cy).map(|r| r.id);
+        let starts = matches!(event, Pointer::Press(Button::Primary | Button::Secondary))
+            && self.armed.is_none();
         let handled = canvas.on_pointer.as_ref().and_then(|handler| {
             handler(CanvasPointer {
                 x: cx,
                 y: cy,
                 event,
                 region,
+                origin: if starts {
+                    region
+                } else if capturing {
+                    self.armed_region
+                } else {
+                    None
+                },
+                dragged: capturing && self.dragged,
             })
         });
         let mut click = None;
@@ -893,6 +998,9 @@ impl<A: App> Ui<A> {
                     self.set_focus(Some(key.clone()));
                     self.armed = Some((key.clone(), button));
                     self.armed_region = region;
+                    self.press_at = (x, y);
+                    self.pointer_at = (x, y);
+                    self.dragged = false;
                 }
             }
             Pointer::Release(button) => {
@@ -904,14 +1012,15 @@ impl<A: App> Ui<A> {
                     self.armed = None;
                     self.dirty = true;
                     let pressed = self.armed_region.take();
-                    // A click: press and release on the same region.
-                    if region.is_some() && region == pressed {
+                    // A click: press and release on the same region,
+                    // without dragging in between.
+                    if region.is_some() && region == pressed && !self.dragged {
                         click = region.map(|id| (id, button));
                     }
                 }
             }
-            Pointer::Leave => {
-                if self.armed.as_ref().is_some_and(|(k, _)| k == key) {
+            Pointer::Leave | Pointer::Cancel => {
+                if capturing {
                     self.armed = None;
                     self.armed_region = None;
                     self.dirty = true;

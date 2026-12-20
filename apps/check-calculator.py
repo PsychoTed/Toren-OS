@@ -31,8 +31,9 @@ import time
 # The managed desktop opens the first window 16 px below the 40 px top row
 # (user/check-gui-control.py), with the pointer at the top left corner.
 WINDOW_TOP = 40 + 16
-TRACE = re.compile(rb"calculator: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+\])+)\r?\n")
-NODE = re.compile(r'\[([A-Za-z]+) "([^"]*)" ([0-9]+),([0-9]+),([0-9]+),([0-9]+)\]')
+# Bounds may be followed by flags (` focused`, ` selected`, ` disabled`).
+TRACE = re.compile(rb"calculator: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+[a-z ]*\])+)\r?\n")
+NODE = re.compile(r'\[([A-Za-z]+) "([^"]*)" ([0-9]+),([0-9]+),([0-9]+),([0-9]+)[a-z ]*\]')
 
 
 def qmp(path, command, arguments=None):
