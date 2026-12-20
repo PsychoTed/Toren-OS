@@ -1,0 +1,68 @@
+"""Boot the default BIOS GUI at 1280x800 after make iso APP_FEATURES=halo-deal/test-trace."""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def check(iso, root):
+    trace = root / "serial"
+    monitor = root / "monitor"
+    args = ["qemu-system-x86_64", "-machine", "q35", "-cpu", "max", "-m", "1024",
+            "-nic", "none", "-cdrom", iso, "-display", "none", "-no-reboot",
+            "-serial", f"file:{trace}", "-monitor", f"unix:{monitor},server,nowait"]
+    if os.getenv("QEMU_DATA_DIR"):
+        args.extend(["-L", os.environ["QEMU_DATA_DIR"]])
+    with subprocess.Popen(args) as vm, socket.socket(socket.AF_UNIX) as sock:
+        try:
+            def command(text):
+                sock.sendall((text + "\n").encode())
+                time.sleep(0.32)
+
+            def wait_for(*parts):
+                end = time.monotonic() + 45
+                while time.monotonic() < end and vm.poll() is None:
+                    lines = trace.read_text(errors="replace").splitlines()
+                    if any(all(part in line for part in parts) for line in lines):
+                        return
+                    time.sleep(0.1)
+                raise RuntimeError(f"Missing {parts} in serial output")
+
+            time.sleep(1)
+            sock.connect(str(monitor))
+            # Third Limine entry is Toren OS (GUI).
+            for key in ["down", "down", "ret"]:
+                command("sendkey " + key)
+            wait_for("gui-launcher: ready")
+            time.sleep(2)
+            # Super opens Programs with Terminal selected.
+            for key in ["meta_l", "up", "up", "up", "ret"]:
+                command("sendkey " + key)
+            wait_for("halo-deal: semantics", 'Cell "9 of spades, face up"',
+                     "Tableau 6 (6)", "Tableau 7 (7)", "Moves 0")
+            time.sleep(1)
+            # Clamp to the screen origin. Keep PS/2 deltas within one packet.
+            for _ in range(13):
+                command("mouse_move -110 -100")
+            for _ in range(6):
+                command("mouse_move 100 60")
+            command("mouse_move 44 48")
+            command("mouse_button 1")
+            command("mouse_move 107 12")
+            command("mouse_button 0")
+            wait_for("Tableau 6 (5)", "Tableau 7 (8)", "Moves 1")
+            # Move the first column onto the newly exposed card in column six.
+            for key in ["1", "ret", "6", "ret"]:
+                command("sendkey " + key)
+            wait_for("Tableau 1 (0)", "Tableau 6 (6)", "Moves 2")
+            print("Halo Deal: GUI menu, regions, drag and keyboard move passed")
+        finally:
+            vm.terminate()
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check(sys.argv[1], Path(directory))
