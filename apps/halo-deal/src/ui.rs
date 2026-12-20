@@ -35,11 +35,7 @@ struct Drag {
     from: Spot,
     start: (f32, f32),
     at: (f32, f32),
-}
-impl Drag {
-    fn moved(&self) -> bool {
-        (self.at.0 - self.start.0).abs() + (self.at.1 - self.start.1).abs() > 4.
-    }
+    dragged: bool,
 }
 pub struct Table {
     game: Game,
@@ -88,29 +84,31 @@ impl Table {
         match e.event {
             Pointer::Press(Button::Primary) => {
                 self.auto = false;
-                self.drag = e.region.map(|id| Drag {
+                self.drag = e.origin.map(|id| Drag {
                     from: self.spot(id),
                     start: at,
+                    dragged: false,
                     at,
                 });
             }
             Pointer::Motion => {
                 if let Some(d) = &mut self.drag {
-                    d.at = at
+                    d.at = at;
+                    d.dragged = e.dragged;
                 }
             }
             Pointer::Release(Button::Primary) => {
-                let Some(mut d) = self.drag.take() else {
+                if self.drag.take().is_none() {
+                    return;
+                }
+                let (Some(origin), Some(id)) = (e.origin, e.region) else {
                     return;
                 };
-                d.at = at;
-                let (p, i) = d.from;
-                if d.moved() {
+                let (p, i) = self.spot(origin);
+                if e.dragged {
                     self.held = None;
-                    if let Some(id) = e.region {
-                        self.game.play(p, i, decode(id).0);
-                    }
-                } else if let Some(id) = e.region.filter(|&id| self.spot(id) == d.from) {
+                    self.game.play(p, i, decode(id).0);
+                } else if origin == id {
                     if self.held.is_some() || p == STOCK {
                         self.pick(id)
                     } else {
@@ -118,6 +116,7 @@ impl Table {
                     }
                 }
             }
+            Pointer::Cancel => self.drag = None,
             _ => (),
         }
     }
@@ -481,7 +480,7 @@ impl Table {
                     continue;
                 }
                 if let Some(d) = self.drag.as_ref().filter(|d| {
-                    d.moved() && d.from.0 == p && self.game.pick(p, d.from.1) && i >= d.from.1
+                    d.dragged && d.from.0 == p && self.game.pick(p, d.from.1) && i >= d.from.1
                 }) {
                     if i == d.from.1 {
                         floating =
@@ -504,6 +503,61 @@ impl Table {
 mod tests {
     use super::*;
     use toren_gui::Size;
+    fn test_ui() -> Ui<Table> {
+        Ui::new(
+            Table::new(20, 1),
+            Environment {
+                language: "en",
+                translations: &crate::TRANSLATIONS,
+                keyboard: Layout::Us,
+                palette: Palette::NIGHT,
+                fonts: Vec::new(),
+            },
+            Size {
+                width: 780,
+                height: 570,
+            },
+        )
+        .unwrap()
+    }
+    fn drag_ace(ui: &mut Ui<Table>) -> (i32, i32) {
+        let (x, y) = ui
+            .semantics()
+            .into_iter()
+            .filter(|n| n.role == SemanticRole::Cell)
+            .nth(4)
+            .unwrap()
+            .bounds
+            .center();
+        ui.pointer(x, y, Pointer::Press(Button::Primary));
+        ui.pointer(x + 100, y, Pointer::Motion);
+        assert!(ui.app().drag.is_some());
+        (x, y)
+    }
+    #[test]
+    fn drag_back_is_not_a_click() {
+        let mut ui = test_ui();
+        let (x, y) = drag_ace(&mut ui);
+        ui.pointer(x, y, Pointer::Motion);
+        ui.pointer(x, y, Pointer::Release(Button::Primary));
+        assert!(ui.app().game.history.is_empty());
+        ui.pointer(x, y, Pointer::Press(Button::Primary));
+        ui.pointer(x, y, Pointer::Release(Button::Primary));
+        assert_eq!(ui.app().game.board.piles[HOME].len(), 1);
+    }
+    #[test]
+    fn cancel_clears_drag() {
+        let mut ui = test_ui();
+        let (x, y) = drag_ace(&mut ui);
+        ui.pointer(x, y, Pointer::Cancel);
+        assert!(ui.app().drag.is_none());
+        drag_ace(&mut ui);
+        ui.key(1, true);
+        ui.key(1, false);
+        ui.pointer(x + 20, y, Pointer::Motion);
+        assert!(ui.app().drag.is_none());
+        assert!(ui.app().game.history.is_empty());
+    }
     #[test]
     fn scaled_drag_and_keyboard() {
         for scale in [100, 125, 150] {
