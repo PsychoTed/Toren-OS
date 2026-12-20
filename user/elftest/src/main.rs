@@ -467,11 +467,9 @@ fn pci_probe(handle: u64, wait_for_revoke: bool) -> ! {
                 _ => fail(69, b"unexpected PCI revoke status"),
             }
             // DOS-218: only a backstop for a kernel test that failed before
-            // revoking. Before it revokes, the kernel waits up to 5 s for a
-            // helper thread on another CPU (`under_alias_contention`), so a
-            // 5 s limit here could expire first on a loaded TCG host: this
-            // process then exited, and its exit, not the revocation under
-            // test, took the grant back. The kernel bounds the real wait.
+            // revoking. The kernel bounds its own wait for the helper thread
+            // (`under_alias_contention`); if this fires first, this process's
+            // exit, not the revocation under test, takes the grant back.
             if syscall(7, 0, 0, 0).1.saturating_sub(start) > REVOKE_BACKSTOP_NS {
                 fail(69, b"PCI grant was not revoked");
             }

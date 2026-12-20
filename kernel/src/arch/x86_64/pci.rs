@@ -3095,7 +3095,13 @@ fn under_alias_contention(operation: impl FnOnce() -> bool) -> bool {
     HELD.store(false, Ordering::Relaxed);
     ABORT.store(false, Ordering::Relaxed);
     ALIAS_CONTENDED.store(false, Ordering::Relaxed);
-    let cpu = (super::cpu_index() + 1) % cpus;
+    // Never the BSP (DOS-218): it alone advances the kernel tick
+    // (`time::tick`), and the helper spins with interrupts off while it
+    // holds PROBE_SLOT. On the BSP that froze every `sleep_ms` on every
+    // CPU, this thread's wait for HELD included, so neither side could
+    // move until something else contended the alias. Prefer a CPU other
+    // than the current one; with two CPUs this thread moves to the BSP.
+    let cpu = 1 + super::cpu_index() % (cpus - 1);
     if crate::sched::spawn_on(cpu, "pci-probe-holder", || {
         if !ABORT.load(Ordering::Acquire) {
             let _guard = PROBE_SLOT.lock();
