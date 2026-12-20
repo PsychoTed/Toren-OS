@@ -211,6 +211,15 @@ Apps are only taken from the repository, at build time: there is no folder on a
 running system to drop an app into. Apps from outside the image wait for
 signed packages and the owner's approval (ADR-0027, ADR-0034).
 
+## System services: `powerbox`
+
+`powerbox` lives here because it is drawn with the toolkit, but it is not an app: it has no
+`app.conf`, is not in the Apps menu, and the kernel starts it with the managed desktop (Makefile
+`APP_SERVICES`). It uses `toren_app::serve` instead of `run`: the compositor hands it one window
+endpoint per dialog, and `Host::window` runs a toolkit `App` on it. Its QEMU check is
+`apps/powerbox/check-qemu.py`, run by its own step in `apps.yml` with an ISO built with
+`USER_FEATURES=gui-control-server/test-powerbox APP_FEATURES=powerbox/test-trace`.
+
 ## Known limits (next steps)
 
 - Window sizes: an app proposes its size in logical pixels with

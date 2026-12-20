@@ -68,6 +68,7 @@ pub(crate) enum Widget<M> {
     Button {
         on_press: Option<M>,
         on_secondary: Option<M>,
+        selected: bool,
     },
     Canvas(Box<Canvas<M>>),
 }
@@ -91,6 +92,7 @@ impl<M> Placed<M> {
             Widget::Button {
                 on_press,
                 on_secondary,
+                ..
             } => on_press.is_some() || on_secondary.is_some(),
             Widget::Canvas(canvas) => canvas.interactive(),
             Widget::Label { .. } => false,
@@ -323,12 +325,14 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
             text,
             on_press,
             on_secondary,
+            selected,
         } => out.push(Placed {
             key,
             rect,
             widget: Widget::Button {
                 on_press,
                 on_secondary,
+                selected,
             },
             text,
             align: element.align,

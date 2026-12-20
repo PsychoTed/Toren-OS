@@ -49,6 +49,8 @@ menu-not-installed = Noch nicht installiert
 # Full-screen indicator (ADR-0024, ADR-0033 section 8).
 window-fullscreen-leave = Vollbild: F11 oder Esc zum Beenden
 window-fullscreen-leave-f11 = Vollbild: F11 zum Beenden
+# Marker in the title bar of a trusted system dialog (ADR-0024 section 4, ADR-0037).
+window-trusted-mark = System
 
 # Eine App ist abgestürzt (DOS-202). { $app } ist ihr Name im Menü.
 app-stopped-unexpectedly = { $app } wurde unerwartet beendet

@@ -312,15 +312,18 @@ mod native {
         /// Recompute the dock's entries from the windows. Returns the area
         /// to repaint when the dock changed.
         pub fn sync_dock(&mut self, windows: &Windows) -> Option<Rect> {
-            let entries = Entries::new(self.pinned, |slot| windows.has_window(slot));
+            // A modal dialog has no entry of its own: it belongs to its
+            // parent's (ADR-0037), and never minimizes on its own.
+            let listed = |slot| windows.has_window(slot) && !windows.is_dialog(slot);
+            let entries = Entries::new(self.pinned, listed);
             let bits = |test: &dyn Fn(usize) -> bool| {
                 (0..dock::SLOTS)
                     .filter(|&slot| test(slot))
                     .fold(0u8, |bits, slot| bits | 1 << slot)
             };
             let minimized = bits(&|slot| windows.minimized(slot));
-            let open = bits(&|slot| windows.has_window(slot));
-            let state = (windows.focus(), minimized, open);
+            let open = bits(&listed);
+            let state = (windows.dock_focus(), minimized, open);
             if entries == self.entries && state == self.dock_state {
                 return None;
             }

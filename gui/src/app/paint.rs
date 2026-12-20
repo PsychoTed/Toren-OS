@@ -243,8 +243,8 @@ pub(crate) fn widget<M>(
         }
         // Ui::paint draws canvases with `canvas`.
         Widget::Canvas(_) => {}
-        Widget::Button { .. } => {
-            let (face, ink) = match (placed.focusable(), pressed) {
+        Widget::Button { selected, .. } => {
+            let (face, ink) = match (placed.focusable(), pressed || *selected) {
                 (false, _) => (Role::Surface, Role::TextDim),
                 (true, true) => (Role::Accent, Role::Background),
                 (true, false) => (Role::SurfaceRaised, Role::TextBright),

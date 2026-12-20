@@ -6,13 +6,68 @@
 //! second of user input to that window (the `RequestState` rule) unless no
 //! dialog is shown, and only one per window. Admitted picks wait here for
 //! the `powerbox` service, which draws the dialog and mints the
-//! capabilities; it does not exist yet (ADR-0037 step 4), so until it
-//! connects every admitted kind of request is answered `Unavailable`.
+//! capabilities (ADR-0037 step 4). Until it has connected every admitted
+//! kind of request is answered `Unavailable`.
+//!
+//! Besides the open picks this keeps what the powerbox must hear about
+//! (apps that exited, so their grants go) and the dialog windows the
+//! compositor must take away (their pick ended on the compositor's side).
 #![forbid(unsafe_code)]
-// The job queue is driven by the powerbox transport (ADR-0037 step 4).
-#![cfg_attr(not(test), allow(dead_code))]
 
-use toren_gui_proto::{PickKind, PickRequest, Rejection};
+use toren_gui_proto::pick::{MAX_FILTER_BYTES, MAX_FILTER_LABEL_BYTES, MAX_PICK_NAME_BYTES};
+use toren_gui_proto::{PickKind, PickRequest, PickTexts, Rejection};
+
+/// A pick's texts (suggested name, filter label, extension list), kept
+/// with its job: they stay out of [`Job`], which is copied on the
+/// compositor's small stack.
+const TEXT_BYTES: usize = MAX_PICK_NAME_BYTES + MAX_FILTER_LABEL_BYTES + MAX_FILTER_BYTES;
+
+#[derive(Clone, Copy)]
+struct Texts {
+    bytes: [u8; TEXT_BYTES],
+    lens: [u16; 3],
+}
+
+impl Texts {
+    const NONE: Self = Self {
+        bytes: [0; TEXT_BYTES],
+        lens: [0; 3],
+    };
+
+    fn store(&mut self, texts: &PickTexts<'_>) -> bool {
+        let parts = [texts.name, texts.label, texts.filter];
+        if parts.iter().map(|t| t.len()).sum::<usize>() > TEXT_BYTES {
+            return false;
+        }
+        let mut at = 0;
+        for (len, part) in self.lens.iter_mut().zip(parts) {
+            self.bytes[at..at + part.len()].copy_from_slice(part.as_bytes());
+            *len = part.len() as u16;
+            at += part.len();
+        }
+        true
+    }
+
+    fn get(&self) -> PickTexts<'_> {
+        let mut at = 0;
+        let mut part = |len: u16| {
+            let text = &self.bytes[at..at + len as usize];
+            at += len as usize;
+            // Stored from `&str`s, whole.
+            core::str::from_utf8(text).unwrap_or("")
+        };
+        PickTexts {
+            name: part(self.lens[0]),
+            label: part(self.lens[1]),
+            filter: part(self.lens[2]),
+        }
+    }
+}
+
+/// Exited apps the powerbox has not heard about yet. When more exit
+/// before it asks, the oldest is dropped: its capabilities died with its
+/// process, only its grant rows wait for the powerbox's next cleanup.
+const GONE: usize = 16;
 
 /// Launch grant bits (docs/ABI.md, "Session launcher"), from `app.conf`.
 pub const GRANT_FILES: u32 = 1 << 2;
@@ -41,20 +96,146 @@ pub struct Job {
     pub request: PickRequest,
     /// Handed to the powerbox already.
     pub dispatched: bool,
+    /// The dialog window (compositor client ID) the powerbox shows it in.
+    pub dialog: Option<u64>,
+    /// A `FileChosen` was queued for it (one per pick for now).
+    pub chosen: bool,
+}
+
+/// A dialog window to take away: its pick ended before the powerbox
+/// closed it. The serial tells it apart from a later window in the slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Closing {
+    pub dialog: u64,
+    pub serial: u64,
 }
 
 pub struct Picker {
     jobs: [Option<Job>; JOBS],
+    texts: [Texts; JOBS],
+    /// The texts of the request being answered, until [`Self::start`].
+    staged: Texts,
     next_serial: u64,
     powerbox: bool,
+    gone: [u64; GONE],
+    gone_len: usize,
+    closing: [Option<Closing>; JOBS],
 }
 
 impl Picker {
     pub const fn new() -> Self {
         Self {
             jobs: [None; JOBS],
+            texts: [Texts::NONE; JOBS],
+            staged: Texts::NONE,
             next_serial: 1,
             powerbox: false,
+            gone: [0; GONE],
+            gone_len: 0,
+            closing: [None; JOBS],
+        }
+    }
+
+    /// Keep the texts of the pick request being answered (from the
+    /// message buffer, before the reply reuses it) for [`Self::start`].
+    pub fn stage_texts(&mut self, texts: &PickTexts<'_>) {
+        if !self.staged.store(texts) {
+            self.staged = Texts::NONE;
+        }
+    }
+
+    /// The texts of an open pick.
+    pub fn texts(&self, serial: u64) -> Option<PickTexts<'_>> {
+        let index = self.index(serial)?;
+        Some(self.texts[index].get())
+    }
+
+    fn index(&self, serial: u64) -> Option<usize> {
+        self.jobs
+            .iter()
+            .position(|job| job.is_some_and(|job| job.serial == serial))
+    }
+
+    /// An open pick by serial.
+    pub fn job(&self, serial: u64) -> Option<&Job> {
+        self.jobs[self.index(serial)?].as_ref()
+    }
+
+    /// Record the dialog window the powerbox got for a dispatched pick.
+    pub fn set_dialog(&mut self, serial: u64, dialog: u64) {
+        if let Some(index) = self.index(serial)
+            && let Some(job) = &mut self.jobs[index]
+        {
+            job.dialog = Some(dialog);
+        }
+    }
+
+    /// Mark that the pick's one `FileChosen` is queued. False if it was
+    /// already (several files per pick are not supported yet).
+    pub fn mark_chosen(&mut self, serial: u64) -> bool {
+        match self
+            .index(serial)
+            .and_then(|index| self.jobs[index].as_mut())
+        {
+            Some(job) if job.dispatched && !job.chosen => {
+                job.chosen = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The open pick a dialog window shows, if `client` is one.
+    #[cfg(test)]
+    pub fn dialog_job(&self, client: u64) -> Option<&Job> {
+        self.jobs
+            .iter()
+            .flatten()
+            .find(|job| job.dialog == Some(client))
+    }
+
+    /// An app exited: the powerbox removes its grants.
+    pub fn app_exited(&mut self, app: u64) {
+        if self.gone[..self.gone_len].contains(&app) {
+            return;
+        }
+        if self.gone_len == GONE {
+            self.gone.copy_within(1.., 0);
+            self.gone_len -= 1;
+        }
+        self.gone[self.gone_len] = app;
+        self.gone_len += 1;
+    }
+
+    /// The oldest exited app the powerbox has not heard about.
+    pub fn take_gone(&mut self) -> Option<u64> {
+        if self.gone_len == 0 {
+            return None;
+        }
+        let app = self.gone[0];
+        self.gone.copy_within(1.., 0);
+        self.gone_len -= 1;
+        Some(app)
+    }
+
+    #[cfg(test)]
+    pub fn has_gone(&self) -> bool {
+        self.gone_len != 0
+    }
+
+    /// A dialog window whose pick ended without it.
+    pub fn take_closing(&mut self) -> Option<Closing> {
+        self.closing.iter_mut().find_map(Option::take)
+    }
+
+    fn ended(&mut self, job: &Job) {
+        if let Some(dialog) = job.dialog
+            && let Some(free) = self.closing.iter_mut().find(|c| c.is_none())
+        {
+            *free = Some(Closing {
+                dialog,
+                serial: job.serial,
+            });
         }
     }
 
@@ -87,17 +268,21 @@ impl Picker {
         Ok(self.next_serial)
     }
 
-    /// Record an admitted pick after its `PickStarted` was delivered.
+    /// Record an admitted pick after its `PickStarted` was delivered,
+    /// with the texts staged by [`Self::stage_texts`].
     pub fn start(&mut self, client: u64, app: AppIdentity, request: PickRequest) -> Option<u64> {
         let serial = self.next_serial;
-        let free = self.jobs.iter_mut().find(|job| job.is_none())?;
-        *free = Some(Job {
+        let index = self.jobs.iter().position(Option::is_none)?;
+        self.jobs[index] = Some(Job {
             serial,
             client,
             app: app.instance,
             request,
             dispatched: false,
+            dialog: None,
+            chosen: false,
         });
+        self.texts[index] = core::mem::replace(&mut self.staged, Texts::NONE);
         self.next_serial += 1;
         Some(serial)
     }
@@ -119,16 +304,16 @@ impl Picker {
         Some(*job)
     }
 
-    /// The pick is over (the powerbox answered, or gave up).
+    /// The pick is over (the powerbox answered, or gave up). A dialog
+    /// window still open for it is listed for [`Self::take_closing`].
     pub fn end(&mut self, serial: u64) -> Option<Job> {
-        self.jobs
-            .iter_mut()
-            .find(|job| job.is_some_and(|job| job.serial == serial))?
-            .take()
+        let job = self.jobs[self.index(serial)?].take()?;
+        self.ended(&job);
+        Some(job)
     }
 
-    /// The window closed or its app exited: its pick ends. The powerbox
-    /// closes the dialog of a dispatched job.
+    /// The window closed or its app exited: its pick ends, and its dialog
+    /// window goes (the powerbox sees it close and cancels).
     pub fn close_window(&mut self, client: u64) -> Option<Job> {
         let serial = self.active(client)?.serial;
         self.end(serial)
@@ -139,8 +324,12 @@ impl Picker {
     pub fn set_powerbox(&mut self, connected: bool, mut ended: impl FnMut(Job)) {
         self.powerbox = connected;
         if !connected {
-            for job in self.jobs.iter_mut().filter_map(Option::take) {
-                ended(job);
+            self.gone_len = 0;
+            for index in 0..JOBS {
+                if let Some(job) = self.jobs[index].take() {
+                    self.ended(&job);
+                    ended(job);
+                }
             }
         }
     }
@@ -266,6 +455,77 @@ mod tests {
             picker.active(42).map(|job| (job.app, job.dispatched)),
             Some((5, true))
         );
+    }
+
+    #[test]
+    fn texts_stay_with_their_pick() {
+        let mut picker = connected();
+        picker.stage_texts(&PickTexts {
+            name: "a.txt",
+            label: "Text",
+            filter: "txt",
+        });
+        let serial = picker.start(1, EDITOR, PickRequest::save_file()).unwrap();
+        picker.stage_texts(&PickTexts::NONE);
+        let other = picker.start(2, EDITOR, OPEN).unwrap();
+        assert_eq!(
+            picker.texts(serial),
+            Some(PickTexts {
+                name: "a.txt",
+                label: "Text",
+                filter: "txt"
+            })
+        );
+        assert_eq!(picker.texts(other), Some(PickTexts::NONE));
+        // A longest-possible set fits.
+        let name = "n".repeat(MAX_PICK_NAME_BYTES);
+        let label = "l".repeat(MAX_FILTER_LABEL_BYTES);
+        let filter = ["abcdefg"; 8].join(" ");
+        let texts = PickTexts {
+            name: &name,
+            label: &label,
+            filter: &filter,
+        };
+        picker.stage_texts(&texts);
+        let long = picker.start(3, EDITOR, PickRequest::save_file()).unwrap();
+        assert_eq!(picker.texts(long), Some(texts));
+    }
+
+    #[test]
+    fn a_pick_ending_without_its_dialog_takes_the_dialog_away() {
+        let mut picker = connected();
+        let serial = picker.start(1, EDITOR, OPEN).unwrap();
+        let job = picker.next_undispatched().unwrap();
+        picker.set_dialog(job.serial, 6);
+        assert_eq!(picker.dialog_job(6).map(|job| job.client), Some(1));
+        assert!(picker.mark_chosen(serial));
+        assert!(!picker.mark_chosen(serial));
+        assert_eq!(picker.take_closing(), None);
+        picker.close_window(1);
+        assert_eq!(picker.take_closing(), Some(Closing { dialog: 6, serial }));
+        assert_eq!(picker.take_closing(), None);
+        assert_eq!(picker.dialog_job(6), None);
+        // An undispatched pick has no dialog yet.
+        picker.start(1, EDITOR, OPEN);
+        assert!(!picker.mark_chosen(2));
+        picker.close_window(1);
+        assert_eq!(picker.take_closing(), None);
+    }
+
+    #[test]
+    fn exited_apps_queue_for_the_powerbox_oldest_dropped_first() {
+        let mut picker = connected();
+        assert!(!picker.has_gone());
+        picker.app_exited(4);
+        picker.app_exited(4);
+        assert_eq!(picker.take_gone(), Some(4));
+        assert_eq!(picker.take_gone(), None);
+        for app in 0..GONE as u64 + 2 {
+            picker.app_exited(app);
+        }
+        assert_eq!(picker.take_gone(), Some(2));
+        picker.set_powerbox(false, |_| {});
+        assert!(!picker.has_gone());
     }
 
     #[test]

@@ -14,6 +14,9 @@ test-budget = []
 test-settings-desktop = ["test-trace"]
 test-clock-layout = []
 test-layout-seed = ["test-clock-layout"]
+# Open one file pick for a window that does not exist as soon as the
+# powerbox connects, and trace the results (apps/check-powerbox.py).
+test-powerbox = []
 
 [build-dependencies]
 toren-i18n = { path = "../../gui/i18n" }
