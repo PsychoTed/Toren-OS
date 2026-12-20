@@ -74,6 +74,10 @@ pub enum MenuAction {
     Power(PowerAction),
     /// Turn `desktop.autohide` on or off (issue #491).
     ToggleAutoHide,
+    /// Open the Permissions page of the app `APPS[index]` (ADR-0037).
+    Permissions {
+        index: u32,
+    },
 }
 
 /// What one row of the open menu shows, for drawing.
@@ -410,6 +414,16 @@ impl Menu {
                 return Some(MenuAction::Launch {
                     index: index as u32,
                     keyboard,
+                });
+            }
+            TreeAction::Open {
+                target: Target::Permissions(app),
+                ..
+            } => {
+                let index = APPS.iter().position(|a| a.id == app)?;
+                self.close();
+                return Some(MenuAction::Permissions {
+                    index: index as u32,
                 });
             }
             // Places and settings pages open apps that are not installed
@@ -791,8 +805,9 @@ mod tests {
         let mut menu = Menu::new(true);
         menu.key(key(LEFT_SUPER, true));
         menu.key(key(LEFT_SUPER, false));
-        // Settings is the third group; the toggle is its last entry.
-        for scancode in [0x14b, 0x150, 0x150, 0x14d, 0x14f] {
+        // Settings is the third group; the toggle is its third entry (the
+        // App permissions rows follow).
+        for scancode in [0x14b, 0x150, 0x150, 0x14d, 0x150, 0x150] {
             assert_eq!(menu.key(key(scancode, true)), (true, None));
             menu.key(key(scancode, false));
         }
@@ -814,6 +829,27 @@ mod tests {
         assert!(menu.visible);
         menu.autohide = true;
         assert_eq!(shown(&menu), Some((AUTOHIDE_ON, false)));
+        // Below it, past the heading: one Permissions page per app, opened
+        // by the powerbox, so the menu closes.
+        menu.key(key(ENTER, false));
+        menu.key(key(0x150, true));
+        menu.key(key(0x150, false));
+        let first = crate::apps::PERMISSION_ROWS[0];
+        let crate::menu_tree::Row::Entry {
+            label,
+            target: crate::menu_tree::Target::Permissions(id),
+            ..
+        } = first
+        else {
+            panic!("not a permissions row");
+        };
+        assert_eq!(shown(&menu), Some((label, false)));
+        let index = APPS.iter().position(|a| a.id == id).unwrap() as u32;
+        assert_eq!(
+            menu.key(key(ENTER, true)),
+            (true, Some(MenuAction::Permissions { index }))
+        );
+        assert!(!menu.visible);
     }
 
     #[test]

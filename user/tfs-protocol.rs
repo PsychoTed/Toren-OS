@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The TFS file service protocol (protocol 3, version 2), shared by `tfs-server`, `tfs-client`
+//! The TFS file service protocol (protocol 3, version 3), shared by `tfs-server`, `tfs-client`
 //! and `toren-fs`. Ops 1-9 are path based and stateless: every request names an absolute path.
 //! Ops 10-12 (`GRANT`, `REVOKE`, `REVOKE_APP`) come only through the `tfs-powerbox` endpoint
 //! without a badge; ops 20-27 only through a capability that `GRANT`, `OPEN` or `CREATE`
@@ -9,7 +9,7 @@
 use libtoren::wire::{DecodeError, Packet, header};
 
 pub const PROTOCOL: u16 = 3;
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// `u32 start` + path. Reply: `u32 total`, then entries from `start` while they fit:
 /// `u8 kind`, `u8 name_len`, `u64 size`, name.
@@ -40,18 +40,27 @@ pub const UNLOCK: u32 = 8;
 /// Argon2id memory budget in KiB (0: a password slot cannot be opened on this computer).
 pub const POOL_STATE: u32 = 9;
 /// Only unbadged on `tfs-powerbox`: `u8 rights` (`RIGHT_*`), `u64 app`, path of a file or
-/// folder. Reply: `u64 badge`, `u8 kind`, and one capability (attached): a send capability on
-/// `tfs-powerbox` carrying `badge`, for the object ops below. The settings directories are
+/// folder. Reply: `u64 badge`, `u8 kind`, `u64 object` (its TFS object number, never reused),
+/// `u64 parent` (the object number of the folder it is in; the root's is its own), the name,
+/// and one capability (attached): a send capability on `tfs-powerbox` carrying `badge`, for
+/// the object ops below. The settings directories and the powerbox's private directory are
 /// refused as for `tfs`. `app` is the powerbox's name for the app the grant is for
 /// (`REVOKE_APP`); the server only stores it.
 pub const GRANT: u32 = 10;
-/// Only unbadged on `tfs-powerbox`: `u64 badge`. Removes that grant (and nothing it opened):
-/// every later call through it fails with `ERR_REVOKED`. Reply: empty. `ERR_NOT_FOUND` if
+/// Only unbadged on `tfs-powerbox`: `u64 badge`. Removes that grant and everything opened or
+/// created through it (version 3; version 2 left those): every later call through any of them
+/// fails with `ERR_REVOKED`. Reply: empty. `ERR_NOT_FOUND` if
 /// there is no such grant.
 pub const REVOKE: u32 = 11;
 /// Only unbadged on `tfs-powerbox`: `u64 app`. Removes every grant of `app`, including the ones
 /// opened or created through them. Reply: `u32` grants removed.
 pub const REVOKE_APP: u32 = 12;
+/// Only unbadged on `tfs-powerbox`: `u8 rights`, `u64 app`, `u64 object`, `u64 parent`, as a
+/// `GRANT` reply gave them: grant that object again (a grant the user made permanent, ADR-0037
+/// section 4), wherever it was renamed to inside `parent`. Reply as `GRANT`, with the name it
+/// has now. `ERR_NOT_FOUND` once it was removed or moved to another folder; `ERR_DENIED` if
+/// `parent` lies in a protected directory.
+pub const GRANT_OBJECT: u32 = 13;
 
 /// Object op: empty. Reply: `u8 kind`, `u8 rights`, `u64 size` (0 for a folder),
 /// `u64 modified` (ns), display name (the name it was granted, opened or created under).

@@ -26,3 +26,32 @@ error-list = This folder cannot be opened.
 error-name = Type a valid file name.
 more-above = { $count } more above
 more-below = { $count } more below
+
+# The check box under a pick (ADR-0037 section 4): off by default.
+keep-file = Let { $app } open this file again later
+keep-folder = Always allow { $app } in { $folder }
+
+# An app's Permissions page (ADR-0037 section 5).
+page-title = Permissions: { $app }
+page-intro = What { $app } may do. Changes take effect at once.
+page-files = May ask to open and save files
+page-write = May change the files it opens, and folders
+page-nothing-declared = This app cannot ask for files.
+page-granted = Files and folders it may use:
+page-none = Nothing yet.
+# One granted file or folder: its name, what the app may do with it, and
+# how long.
+page-row = { $name } ({ $kind ->
+    [folder-write] folder, can change
+    [folder-read] folder, read only
+    [file-write] file, can change
+   *[file-read] file, read only
+}, { $lifetime ->
+    [kept] always
+   *[session] until the app closes
+})
+page-remove = Remove
+page-add-folder = Add folder...
+page-remove-all = Remove all
+page-close = Close
+page-error-add = The folder could not be added.

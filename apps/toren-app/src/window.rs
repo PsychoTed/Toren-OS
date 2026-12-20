@@ -580,7 +580,8 @@ fn run_window<A: App>(
 /// The semantic tree after a frame that changed it, for the QEMU tests:
 /// `<program>: semantics [Role "name" x,y,width,height flags] ...`, the
 /// name as a Rust string literal, bounds in logical pixels relative to the
-/// window's content, flags any of ` focused`, ` selected`, ` disabled`
+/// window's content, flags any of ` focused`, ` selected`, ` disabled`,
+/// ` checked`
 /// (`apps/toren_qemu.py` parses it).
 #[cfg(feature = "test-trace")]
 fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
@@ -597,6 +598,7 @@ fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
             (node.focused, " focused"),
             (node.selected, " selected"),
             (node.disabled, " disabled"),
+            (node.checked == Some(true), " checked"),
         ] {
             if on {
                 line.push_str(flag);

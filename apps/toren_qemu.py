@@ -14,7 +14,7 @@ Nothing here knows a particular app. It needs:
   one line per change; the name is a Rust string literal; bounds are
   **logical pixels relative to the window's content** (below the title bar),
   the same numbers as `SemanticNode::bounds` in a headless test; flags are
-  any of ` focused`, ` selected`, ` disabled`;
+  any of ` focused`, ` selected`, ` disabled`, ` checked`;
 - `qemu-system-x86_64` (KVM not needed) and, for BIOS boot, nothing else.
 
 How it works, so a check can do the same by hand:

@@ -69,6 +69,7 @@ pub(crate) enum Widget<M> {
         on_press: Option<M>,
         on_secondary: Option<M>,
         selected: bool,
+        checked: Option<bool>,
     },
     Canvas(Box<Canvas<M>>),
 }
@@ -326,6 +327,7 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
             on_press,
             on_secondary,
             selected,
+            checked,
         } => out.push(Placed {
             key,
             rect,
@@ -333,6 +335,7 @@ fn place_into<M>(element: Element<M>, rect: Rect, path: &mut Vec<u16>, out: &mut
                 on_press,
                 on_secondary,
                 selected,
+                checked,
             },
             text,
             align: element.align,

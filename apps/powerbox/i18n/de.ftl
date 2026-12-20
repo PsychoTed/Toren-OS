@@ -23,3 +23,28 @@ error-list = Dieser Ordner kann nicht geöffnet werden.
 error-name = Geben Sie einen gültigen Dateinamen ein.
 more-above = { $count } weitere oben
 more-below = { $count } weitere unten
+
+keep-file = { $app } diese Datei später wieder öffnen lassen
+keep-folder = { $app } in { $folder } immer erlauben
+
+page-title = Berechtigungen: { $app }
+page-intro = Was { $app } darf. Änderungen gelten sofort.
+page-files = Darf das Öffnen und Speichern von Dateien anfragen
+page-write = Darf geöffnete Dateien und Ordner ändern
+page-nothing-declared = Diese App kann keine Dateien anfragen.
+page-granted = Dateien und Ordner, die sie verwenden darf:
+page-none = Noch nichts.
+page-row = { $name } ({ $kind ->
+    [folder-write] Ordner, darf ändern
+    [folder-read] Ordner, nur lesen
+    [file-write] Datei, darf ändern
+   *[file-read] Datei, nur lesen
+}, { $lifetime ->
+    [kept] immer
+   *[session] bis die App schließt
+})
+page-remove = Entfernen
+page-add-folder = Ordner hinzufügen...
+page-remove-all = Alle entfernen
+page-close = Schließen
+page-error-add = Der Ordner konnte nicht hinzugefügt werden.

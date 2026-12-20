@@ -93,6 +93,8 @@ enum Control {
     Close,
     Maximize,
     Minimize,
+    /// The app's Permissions page (ADR-0037 section 5).
+    Permissions,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +129,8 @@ pub enum Action {
     Resize(usize, Frame),
     /// The user asked for this state (title-bar button or double click).
     State(usize, WindowState),
+    /// The user asked for the window's app's Permissions page.
+    Permissions(usize),
 }
 
 pub struct Placement {
@@ -156,6 +160,9 @@ pub struct Placement {
     /// Trusted system dialogs (ADR-0037): normal windows with only a close
     /// button and no dock entry, with or without a parent window.
     dialogs: [bool; SLOTS],
+    /// Windows of launched apps: a title-bar button opens the app's
+    /// Permissions page (drawn by the compositor, so no app can hide it).
+    permissions: [bool; SLOTS],
 }
 
 impl Placement {
@@ -194,6 +201,7 @@ impl Placement {
             autohide: false,
             modal: [None; SLOTS],
             dialogs: [false; SLOTS],
+            permissions: [false; SLOTS],
         })
     }
 
@@ -460,15 +468,31 @@ impl Placement {
     }
 
     /// The title-bar buttons from the right: close, then maximize (if
-    /// [`maximizable`](Self::maximizable)), then minimize. A modal dialog
-    /// only closes: it goes away with its parent, not to the dock.
+    /// [`maximizable`](Self::maximizable)), then minimize, then the
+    /// Permissions button for a launched app's window. A modal dialog only
+    /// closes: it goes away with its parent, not to the dock.
     pub fn buttons(&self, slot: usize) -> u32 {
         if self.dialogs[slot] {
             1
-        } else if self.maximizable(slot) {
-            3
         } else {
-            2
+            2 + u32::from(self.maximizable(slot)) + u32::from(self.permissions[slot])
+        }
+    }
+
+    /// The position of the minimize button from the right (0 is close).
+    pub fn minimize_index(&self, slot: usize) -> u32 {
+        1 + u32::from(self.maximizable(slot))
+    }
+
+    /// Whether the window has a Permissions button (the leftmost).
+    pub fn has_permissions(&self, slot: usize) -> bool {
+        self.permissions[slot] && !self.dialogs[slot]
+    }
+
+    /// Give a launched app's window its Permissions button.
+    pub fn set_permissions(&mut self, slot: usize, on: bool) {
+        if let Some(flag) = self.permissions.get_mut(slot) {
+            *flag = on;
         }
     }
 
@@ -541,6 +565,7 @@ impl Placement {
     pub fn remove(&mut self, slot: usize) {
         self.windows[slot] = None;
         self.dialogs[slot] = false;
+        self.permissions[slot] = false;
         // A closed dialog gives the focus back to its parent.
         if let Some(parent) = self.modal[slot].take()
             && self.focus == Some(slot)
@@ -778,7 +803,10 @@ impl Placement {
                 Control::Maximize => Action::State(slot, self.toggled(slot)),
                 // A window with an open dialog stays up: the dialog
                 // would float over nothing.
-                Control::Minimize if self.dialog_of(slot).is_some() => Action::None,
+                Control::Minimize | Control::Permissions if self.dialog_of(slot).is_some() => {
+                    Action::None
+                }
+                Control::Permissions => Action::Permissions(slot),
                 Control::Minimize => {
                     if let Some(window) = &mut self.windows[slot] {
                         window.minimized = true;
@@ -959,10 +987,12 @@ impl Placement {
         if y >= top + self.title_height(slot) || x < left + width - buttons * BUTTON {
             return None;
         }
-        Some(match (left + width - x - 1) / BUTTON {
+        let index = (left + width - x - 1) / BUTTON;
+        Some(match index {
             0 => Control::Close,
-            1 if buttons == 3 => Control::Maximize,
-            _ => Control::Minimize,
+            i if i == self.minimize_index(slot) => Control::Minimize,
+            i if i < self.minimize_index(slot) => Control::Maximize,
+            _ => Control::Permissions,
         })
     }
 
@@ -1040,6 +1070,39 @@ mod tests {
         assert_eq!(desktop.buttons(3), 1);
         desktop.focus_window(0);
         assert_eq!(desktop.focus(), Some(0));
+    }
+
+    #[test]
+    fn a_launched_apps_window_has_a_permissions_button_left_of_minimize() {
+        let mut desktop = Placement::new(800, 600, 3).unwrap();
+        desktop.open(0);
+        assert_eq!(desktop.buttons(0), 2);
+        desktop.set_permissions(0, true);
+        assert!(desktop.has_permissions(0));
+        assert_eq!(desktop.buttons(0), 3);
+        assert_eq!(desktop.minimize_index(0), 1);
+        let Point(left, top) = desktop.origin(0).unwrap();
+        let width = desktop.limits[0].extent.0;
+        let click = |desktop: &mut Placement, index: u32| {
+            let Point(x, y) = desktop.cursor;
+            desktop.motion(0, (left + width - index * BUTTON - 8) as i32 - x as i32);
+            desktop.motion(1, (top + 4) as i32 - y as i32);
+            desktop.button(true);
+            desktop.button(false)
+        };
+        assert_eq!(click(&mut desktop, 2), Action::Permissions(0));
+        // With a dialog open over it, the button does nothing (the page
+        // would stack on the dialog).
+        desktop.open(1);
+        desktop.set_modal(1, Some(0));
+        assert_eq!(click(&mut desktop, 2), Action::None);
+        // A dialog never has one; the flag goes with the window.
+        desktop.set_permissions(1, true);
+        assert!(!desktop.has_permissions(1));
+        assert_eq!(desktop.buttons(1), 1);
+        desktop.remove(1);
+        desktop.remove(0);
+        assert!(!desktop.has_permissions(0));
     }
 
     #[test]

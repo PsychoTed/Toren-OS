@@ -12,10 +12,16 @@ prints its semantic tree after every frame that changed it.
    `session --desktop gui-control-server` starts the managed desktop; the
    kernel starts the powerbox with it, and it connects.
 2. The dialog shows /user: the folder first (selected), then the file.
-3. Down, Enter: the powerbox grants notes.txt and the compositor receives it
-   (`pick chosen notes.txt`), then the pick ends (`pick ended done`).
+3. Tab to the "open this file again later" box, Space ticks it; Down,
+   Enter: the powerbox grants notes.txt and the compositor receives it
+   (`pick chosen notes.txt`), then the pick ends (`pick ended done`). The
+   kept grant is written to /config/powerbox/grants.
 4. A second pick saves, suggesting `new.txt`: Enter creates the file (empty)
    and grants it; `ls /user` in the shell shows it.
+5. A third pick asks for the kept files (`RecentFiles`, no dialog): the
+   powerbox grants notes.txt again by its object number.
+6. The app's Permissions page opens and lists notes.txt; while it shows,
+   the app exits and the powerbox's exit thread revokes its grants at once.
 
 Usage: apps/powerbox/check-qemu.py ISO [--qemu qemu-system-x86_64] [--screenshot PNG]
 """
@@ -35,14 +41,30 @@ calc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(calc)
 
 TRACE = re.compile(rb"powerbox: semantics((?: \[[A-Za-z]+ \"[^\"]*\" [0-9,]+[a-z ]*\])+)\r?\n")
+FLAGGED = re.compile(r'\[([A-Za-z]+) "([^"]*)" [0-9,]+([a-z ]*)\]')
+
+
+def flagged(transcript):
+    """the dialog's newest semantic tree, with each node's flags"""
+    found = TRACE.findall(transcript)
+    if not found:
+        return None
+    return [(role, name, set(flags.split()))
+            for role, name, flags in FLAGGED.findall(found[-1].decode())]
 
 
 def tree(transcript):
     """the dialog's newest semantic tree"""
-    found = TRACE.findall(transcript)
-    if not found:
-        return None
-    return [(role, name) for role, name, *_ in calc.NODE.findall(found[-1].decode())]
+    nodes = flagged(transcript)
+    return nodes and [(role, name) for role, name, _ in nodes]
+
+
+def focused(transcript):
+    """the name of the focused node, or None"""
+    for role, name, flags in flagged(transcript) or []:
+        if "focused" in flags:
+            return (role, name)
+    return None
 
 
 def check(args, monitor):
@@ -83,13 +105,33 @@ def check(args, monitor):
                                                  "format": "png"})
 
             # The new trusted dialog has the focus: the keyboard alone picks.
+            # Tab to the keep box and tick it.
+            # The test picks come from the first app in the Apps menu.
+            keep = next((n for n in nodes if n[0] == "CheckBox" and n[1].startswith("Let ")
+                         and n[1].endswith(" open this file again later")), None)
+            if keep is None:
+                raise ValueError(f"no keep box: {nodes}")
+            label = keep[1][len("Let "):-len(" open this file again later")]
+            for _ in range(12):
+                before = focused(transcript)
+                calc.key(monitor, "tab")
+                guest.wait(lambda t, before=before: focused(t) not in (None, before), timeout=30)
+                if focused(transcript) == keep:
+                    break
+            else:
+                raise ValueError(f"Tab never reached the keep box: {flagged(transcript)}")
+            calc.key(monitor, "spc")
+            guest.wait(lambda t: any((role, name) == keep and "checked" in flags
+                                     for role, name, flags in flagged(t) or []), timeout=30)
+            print("Powerbox: Tab, Space ticks \"open this file again later\"")
             for name in ("down", "ret"):
                 calc.key(monitor, name)
             guest.wait(lambda t: b"gui-control-server: pick chosen notes.txt" in t, timeout=30)
             guest.wait(lambda t: b"gui-control-server: pick ended done" in t, timeout=30)
             if b"powerbox: grant failed" in transcript:
                 raise ValueError("the powerbox could not grant the file")
-            print("Powerbox: Down, Enter grants notes.txt and ends the pick")
+            guest.wait(lambda t: b"powerbox: kept grants saved" in t, timeout=30)
+            print("Powerbox: Down, Enter grants notes.txt, keeps it and ends the pick")
 
             def save_dialog(t):
                 """the save dialog with new.txt"""
@@ -103,6 +145,20 @@ def check(args, monitor):
             guest.send(b"ls /user")
             guest.wait(lambda t: b"new.txt" in t[mark:] and b"toren:/>" in t[mark + 8:], timeout=30)
             print("Powerbox: a save under a new name creates the file and grants it")
+            chosen = b"gui-control-server: pick chosen notes.txt"
+            guest.wait(lambda t: t.count(chosen) >= 2, timeout=30)
+            guest.wait(lambda t: t.count(b"gui-control-server: pick ended done") >= 3, timeout=30)
+            print("Powerbox: recent files grants the kept notes.txt again")
+
+            def page(t):
+                """the Permissions page listing notes.txt"""
+                nodes = tree(t)
+                return nodes and nodes[0] == ("Window", f"Permissions: {label}") and any(
+                    name.startswith("notes.txt") for _, name in nodes)
+            guest.wait(page, timeout=60)
+            guest.wait(lambda t: b"powerbox: app exited, grants revoked" in t, timeout=30)
+            print("Powerbox: the Permissions page lists notes.txt; "
+                  "the app's exit revokes its grants while the page shows")
             return True
         except ValueError:
             sys.stderr.buffer.write(bytes(transcript[-4000:]))

@@ -436,6 +436,7 @@ mod target {
             Some(PowerboxLink {
                 endpoint,
                 waiting: None,
+                waiting_gone: None,
                 connected: false,
             })
         });
@@ -936,6 +937,17 @@ mod target {
                                             );
                                         }
                                     }
+                                    if let Action::Permissions(slot) = action
+                                        && let Some(app) =
+                                            slots[slot].as_ref().and_then(|c| c.client.app())
+                                    {
+                                        compositor.picker().request_page(super::picker::Page {
+                                            id: app.id,
+                                            label: app.label,
+                                            grants: app.grants,
+                                            parent: Some(slot as u64),
+                                        });
+                                    }
                                     if let Action::State(slot, state) = action {
                                         request_state(
                                             managed,
@@ -992,6 +1004,16 @@ mod target {
                         }
                         if let Some(MenuAction::Power(action)) = menu_action {
                             trusted_power.request(action);
+                        }
+                        if let Some(MenuAction::Permissions { index }) = menu_action
+                            && let Some(app) = super::apps::APPS.get(index as usize)
+                        {
+                            compositor.picker().request_page(super::picker::Page {
+                                id: app.id,
+                                label: app.label,
+                                grants: app.grants,
+                                parent: None,
+                            });
                         }
                         if menu_action == Some(MenuAction::ToggleAutoHide)
                             && let Some(managed) = pixels.managed.as_deref_mut()
@@ -1073,7 +1095,16 @@ mod target {
                                 connection.client.set_app(super::picker::AppIdentity {
                                     instance: managed.app_instances,
                                     grants: app.grants,
+                                    id: app.id,
+                                    label: app.label,
                                 });
+                                // Every launched app's window gets the
+                                // Permissions button (ADR-0037 section 5),
+                                // except the system terminal (APPS[0]),
+                                // which is part of the system, not sandboxed.
+                                managed
+                                    .layout
+                                    .set_permissions(slot, managed.launch_app != 0);
                             }
                             pixels.visible[slot] = WindowView::Normal;
                             slots[slot] = Some(connection);
@@ -1244,10 +1275,26 @@ mod target {
     /// The compositor's end of the powerbox link (ADR-0037).
     struct PowerboxLink {
         endpoint: OwnedHandle,
-        /// The powerbox's `NEXT`, held until there is a job or an exited app.
+        /// The powerbox's `NEXT`, held until there is a job or a page.
         waiting: Option<ReplyToken>,
+        /// Its `WAIT_GONE`, held until an app exits.
+        waiting_gone: Option<ReplyToken>,
         /// It has called once: picks are no longer `Unavailable`.
         connected: bool,
+    }
+
+    /// The app the `test-powerbox` picks come from: the first manifest app
+    /// (the compositor names no app, `tools/check-apps.py`), as instance 1
+    /// of a window that does not exist.
+    #[cfg(feature = "test-powerbox")]
+    fn test_powerbox_app() -> super::picker::AppIdentity {
+        let app = super::apps::APPS.get(1).unwrap_or(&super::apps::APPS[0]);
+        super::picker::AppIdentity {
+            instance: 1,
+            grants: super::picker::GRANT_FILES,
+            id: app.id,
+            label: app.label,
+        }
     }
 
     /// Answer the powerbox's calls, hand it the next job (with a new
@@ -1261,7 +1308,9 @@ mod target {
         pixels: &mut NativePixels<'_>,
         notification: Notification,
     ) -> Result<u64, Error> {
-        use toren_gui_proto::powerbox::{Event, Failure, Job, Request, encode_answer};
+        use toren_gui_proto::powerbox::{
+            AppInfo, Event, Failure, Job, Request, app_label, encode_answer,
+        };
         while let Some(closing) = compositor.picker().take_closing() {
             let slot = closing.dialog as usize;
             if let Some(connection) = slots.get_mut(slot)
@@ -1309,10 +1358,7 @@ mod target {
                 {
                     let picker = compositor.picker();
                     picker.stage_texts(&toren_gui_proto::PickTexts::NONE);
-                    let app = super::picker::AppIdentity {
-                        instance: 1,
-                        grants: super::picker::GRANT_FILES,
-                    };
+                    let app = test_powerbox_app();
                     picker.start(
                         99,
                         app,
@@ -1330,14 +1376,29 @@ mod target {
                     current.waiting = Some(token);
                     continue;
                 }
-                Ok(Request::Next) => Err(Failure::Malformed),
+                Ok(Request::WaitGone) if current.waiting_gone.is_none() => {
+                    current.waiting_gone = Some(token);
+                    continue;
+                }
+                Ok(Request::Next | Request::WaitGone) => Err(Failure::Malformed),
                 Ok(Request::Chosen { serial, kind, name }) => match handle {
                     Some(handle) => {
                         #[cfg(feature = "test-powerbox")]
                         {
-                            let _ = debug_write("gui-control-server: pick chosen ");
-                            let _ = debug_write(name);
-                            let _ = debug_write("\n");
+                            // One write, so that the line never interleaves
+                            // with the shell's output (apps/powerbox/check-qemu.py).
+                            const HEAD: &[u8] = b"gui-control-server: pick chosen ";
+                            let mut line = [0u8; HEAD.len() + 256];
+                            let mut end = name.len().min(255);
+                            while !name.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            let name = &name.as_bytes()[..end];
+                            line[..HEAD.len()].copy_from_slice(HEAD);
+                            line[HEAD.len()..HEAD.len() + name.len()].copy_from_slice(name);
+                            line[HEAD.len() + name.len()] = b'\n';
+                            let line = &line[..HEAD.len() + name.len() + 1];
+                            let _ = debug_write(core::str::from_utf8(line).unwrap_or(""));
                         }
                         compositor.pick_chosen(serial, kind, name, handle)
                     }
@@ -1356,18 +1417,29 @@ mod target {
                             }
                             _ => "gui-control-server: pick ended unavailable\n",
                         });
-                        // The first pick was an open; the second saves.
+                        // The first pick was an open (the user keeps it);
+                        // the second saves; the third asks for the kept
+                        // files; then the app's Permissions page opens and
+                        // the app exits while it shows.
+                        let picker = compositor.picker();
+                        let app = test_powerbox_app();
                         if serial == 1 {
-                            let picker = compositor.picker();
                             picker.stage_texts(&toren_gui_proto::PickTexts {
                                 name: "new.txt",
                                 ..toren_gui_proto::PickTexts::NONE
                             });
-                            let app = super::picker::AppIdentity {
-                                instance: 1,
-                                grants: super::picker::GRANT_FILES,
-                            };
                             picker.start(99, app, toren_gui_proto::PickRequest::save_file());
+                        } else if serial == 2 {
+                            picker.stage_texts(&toren_gui_proto::PickTexts::NONE);
+                            picker.start(99, app, toren_gui_proto::PickRequest::recent_files());
+                        } else if serial == 3 {
+                            picker.request_page(super::picker::Page {
+                                id: app.id,
+                                label: app.label,
+                                grants: app.grants,
+                                parent: None,
+                            });
+                            picker.app_exited(app.instance);
                         }
                     }
                     ended
@@ -1380,74 +1452,132 @@ mod target {
             reply.set_len(len)?;
             let _ = token.reply(reply);
         }
-        if current.waiting.is_none() {
-            return Ok(0);
-        }
-        let mut message = Message::new(storage)?;
-        if let Some(app) = compositor.picker().take_gone() {
+        // An exited app's grants go at once, whatever the powerbox shows.
+        if current.waiting_gone.is_some()
+            && let Some(app) = compositor.picker().take_gone()
+        {
+            let mut message = Message::new(storage)?;
             let len = Event::AppGone(app)
                 .encode(message.buffer_mut())
                 .map_err(|_| Error::InvalidArgument)?;
             message.set_len(len)?;
-            if let Some(mut token) = current.waiting.take() {
+            if let Some(mut token) = current.waiting_gone.take() {
                 let _ = token.reply(message);
             }
+        }
+        if current.waiting.is_none() {
             return Ok(0);
         }
-        // A dialog window takes a free slot, never the terminal's pinned
-        // slot 0 nor the one a launch in progress reserved.
+        // A dialog or page window takes a free slot, never the terminal's
+        // pinned slot 0 nor the one a launch in progress reserved.
         let reserved = pixels.managed.as_ref().and_then(|m| m.launch);
-        let Some(slot) = (1..slots.len())
+        let free = (1..slots.len())
             .rev()
-            .find(|&slot| slots[slot].is_none() && reserved != Some(slot))
-        else {
-            return Ok(0);
+            .find(|&slot| slots[slot].is_none() && reserved != Some(slot));
+        let picker = compositor.picker();
+        let (event_job, page) = match picker.next_undispatched(free.is_some()) {
+            Some(job) => (Some(job), None),
+            None if free.is_some() => match picker.next_page() {
+                Some(page) => (None, Some(page)),
+                None => return Ok(0),
+            },
+            None => return Ok(0),
         };
-        let Some(job) = compositor.picker().next_undispatched() else {
-            return Ok(0);
+        let mut message = Message::new(storage)?;
+        let window = match &event_job {
+            Some(job) => job.request.kind.shows_dialog(),
+            None => true,
         };
         // The compositor keeps only the receive side, so the window closes
         // when the powerbox drops its end.
-        let root = Endpoint::create()?;
-        let receiver = root.handle().derive(rights::RECEIVE, 0)?;
-        let sender = root
-            .handle()
-            .derive(rights::SEND | rights::GRANT, libtoren::flags::TRANSFERABLE)?;
-        drop(root);
-        let texts = compositor
-            .picker()
-            .texts(job.serial)
-            .unwrap_or(toren_gui_proto::PickTexts::NONE);
-        let event = Event::Job(Job {
-            serial: job.serial,
-            app: job.app,
-            request: job.request,
-            texts,
-        });
-        let len = event
-            .encode(message.buffer_mut())
-            .map_err(|_| Error::InvalidArgument)?;
+        let ends = if window {
+            let root = Endpoint::create()?;
+            let receiver = root.handle().derive(rights::RECEIVE, 0)?;
+            let sender = root
+                .handle()
+                .derive(rights::SEND | rights::GRANT, libtoren::flags::TRANSFERABLE)?;
+            Some((receiver, sender))
+        } else {
+            None
+        };
+        let len = match (&event_job, &page) {
+            (Some(job), _) => {
+                let texts = compositor
+                    .picker()
+                    .texts(job.serial)
+                    .unwrap_or(toren_gui_proto::PickTexts::NONE);
+                Event::Job(Job {
+                    serial: job.serial,
+                    app: job.app,
+                    request: job.request,
+                    texts,
+                    info: AppInfo {
+                        id: job.id,
+                        label: app_label(super::i18n::text(job.label)),
+                        grants: job.grants,
+                    },
+                })
+                .encode(message.buffer_mut())
+            }
+            (None, Some(page)) => Event::Page(AppInfo {
+                id: page.id,
+                label: app_label(super::i18n::text(page.label)),
+                grants: page.grants,
+            })
+            .encode(message.buffer_mut()),
+            (None, None) => return Ok(0),
+        };
+        let len = match len {
+            Ok(len) => len,
+            Err(_) => {
+                // An app ID or label the link cannot carry: never shown.
+                if let Some(job) = &event_job {
+                    let _ =
+                        compositor.pick_ended(job.serial, toren_gui_proto::PickEnd::Unavailable);
+                }
+                return Ok(0);
+            }
+        };
         message.set_len(len)?;
-        message.push_cap(sender.handle())?;
+        if let Some((_, sender)) = &ends {
+            message.push_cap(sender.handle())?;
+        }
         let sent = current.waiting.take().map(|mut token| token.reply(message));
-        // The send side moved with the reply.
-        core::mem::forget(sender);
+        let receiver = ends.map(|(receiver, sender)| {
+            // The send side moved with the reply.
+            core::mem::forget(sender);
+            receiver
+        });
         if sent != Some(Ok(())) {
-            // Never reached the powerbox: the pick cannot be shown.
-            let _ = compositor.pick_ended(job.serial, toren_gui_proto::PickEnd::Unavailable);
+            // Never reached the powerbox: the pick cannot be answered.
+            if let Some(job) = &event_job {
+                let _ = compositor.pick_ended(job.serial, toren_gui_proto::PickEnd::Unavailable);
+            }
             return Ok(0);
         }
+        let (Some(receiver), Some(slot)) = (receiver, free) else {
+            return Ok(0);
+        };
         let Some(managed) = pixels.managed.as_deref_mut() else {
             return Ok(0);
         };
         let mut connection =
             Connection::with_extent(receiver, slot as u64, managed.layout.extent(slot))?;
-        connection.dialog = Some(job.serial);
+        connection.dialog = event_job.map(|job| job.serial);
         let bit = endpoint_bit(slot)?;
         connection.endpoint.bind(Some((notification, bit)))?;
-        managed.layout.set_modal(slot, Some(job.client as usize));
+        // A pick's dialog is modal for its window; a page for the window
+        // whose title bar opened it, or on its own from the Settings menu.
+        let parent = match (&event_job, &page) {
+            (Some(job), _) => Some(job.client as usize),
+            (None, Some(page)) => Some(page.parent.map_or(usize::MAX, |p| p as usize)),
+            (None, None) => None,
+        };
+        managed.layout.set_modal(slot, parent);
         managed.trusted |= 1 << slot;
-        compositor.picker().set_dialog(job.serial, slot as u64);
+        if let Some(job) = &event_job {
+            compositor.picker().set_dialog(job.serial, slot as u64);
+        }
         pixels.visible[slot] = WindowView::Normal;
         slots[slot] = Some(connection);
         Ok(bit)
@@ -2352,7 +2482,7 @@ mod target {
                             };
                             display.fill_rect(x, y, width, TITLE, title_bg)?;
                             let buttons = managed.layout.buttons(slot);
-                            if buttons == 3 {
+                            if managed.layout.maximizable(slot) {
                                 // Maximize: a box, or two stacked boxes to restore.
                                 let left = x + width - 28;
                                 let outline = |x: u32, y: u32, w: u32, h: u32| {
@@ -2402,12 +2532,25 @@ mod target {
                                 )?;
                             }
                             if buttons >= 2 {
+                                let minimize = managed.layout.minimize_index(slot);
                                 display.desktop_text(
-                                    x + width - buttons * 16 + 4,
+                                    x + width - (minimize + 1) * 16 + 4,
                                     y + 4,
                                     12,
                                     "-",
                                 )?;
+                            }
+                            if managed.layout.has_permissions(slot) {
+                                // A padlock: the app's Permissions page
+                                // (ADR-0037 section 5), drawn here so no app
+                                // can hide or fake it.
+                                let left = x + width - buttons * 16 + 4;
+                                let ink = palette().text;
+                                display.fill_rect(left, y + 10, 9, 7, ink)?;
+                                display.fill_rect(left + 1, y + 5, 1, 5, ink)?;
+                                display.fill_rect(left + 7, y + 5, 1, 5, ink)?;
+                                display.fill_rect(left + 2, y + 4, 5, 1, ink)?;
+                                display.fill_rect(left + 4, y + 12, 1, 3, title_bg)?;
                             }
                             display.desktop_text(x + width - 12, y + 4, 12, "x")?;
                         }

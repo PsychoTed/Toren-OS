@@ -18,6 +18,7 @@ menu-heading-science = Wissenschaft
 menu-heading-settings = Einstellungen
 menu-heading-system = System
 menu-heading-utility = Zubehör
+menu-heading-app-permissions = App-Berechtigungen
 
 menu-app-files = Dateien
 menu-app-terminal = Terminal
