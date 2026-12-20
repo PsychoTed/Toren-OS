@@ -80,6 +80,8 @@ unsafe extern "C" {
     static __text_end: u8;
     static __rodata_start: u8;
     static __rodata_end: u8;
+    static __relro_start: u8;
+    static __relro_end: u8;
     static __data_start: u8;
     static __data_end: u8;
 }
@@ -332,6 +334,13 @@ pub fn decode(e: u64) -> MapFlags {
     MapFlags { write: e & W != 0, exec: e & NX == 0, user: e & U != 0, cache }
 }
 
+/// The kernel's relocated read-only range (`.data.rel.ro`, `.got`,
+/// `.dynamic`), page-aligned: `[start, end)` (DOS-188).
+pub fn relro_range() -> (u64, u64) {
+    // SAFETY: linker symbols; only their addresses are taken.
+    unsafe { (addr(&__relro_start), addr(&__relro_end)) }
+}
+
 /// Är sidan på adressen skrivbar/körbar? (för självtest och felmeddelanden)
 #[cfg_attr(not(feature = "selftest"), allow(dead_code))]
 pub fn page_rights(virt: u64) -> Option<(bool, bool)> {
@@ -467,11 +476,16 @@ pub fn init() {
     //    Obligatoriskt: varje fel stoppar uppstarten här (DOS-018). Sektionerna
     //    är sidjusterade i länkskriptet, så ingen sida delas och ingen
     //    överlappning är tillåten.
-    let sections: [(&str, u64, u64, MapFlags); 4] = unsafe {
+    //    `relro` (relocated pointer tables, vtables, GOT) was written by Limine
+    //    before the kernel started and is never written again: read-only, so
+    //    a kernel write primitive cannot redirect the ISR/IRQ tables or a
+    //    vtable through it (DOS-188).
+    let sections: [(&str, u64, u64, MapFlags); 5] = unsafe {
         [
             ("requests", addr(&__requests_start), addr(&__requests_end), MapFlags::RW),
             ("text", addr(&__text_start), addr(&__text_end), MapFlags::RX),
             ("rodata", addr(&__rodata_start), addr(&__rodata_end), MapFlags::READ),
+            ("relro", addr(&__relro_start), addr(&__relro_end), MapFlags::READ),
             ("data", addr(&__data_start), addr(&__data_end), MapFlags::RW),
         ]
     };

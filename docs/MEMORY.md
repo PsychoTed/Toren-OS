@@ -232,6 +232,7 @@ from 364 to 188 KiB.
 |---|---|---|
 | Virtual W^X: no mapping both writable and executable | `map()` rejects, and `audit()` walks the kernel-half tables | `selftest`, `security`, `crash wx` |
 | Physical W^X: no executable physical page writable via any alias | the kernel's image is mirrored read-only in HHDM, and `audit()` compares all writable mappings against all executable physical pages | `selftest`, `security`, `crash hhdm` |
+| Relocated pointer tables read-only (RELRO, DOS-188): `.data.rel.ro`, `.got`, `.dynamic` (ISR/IRQ tables, vtables) | Limine writes them once when it relocates the kernel; `paging::init` then maps that page-aligned range read-only | `selftest` (sections), `crash relro` |
 | NX on all data, heap and stack | on | `crash nx` |
 | WP: write protection applies to the kernel too | on | `crash wx` |
 | SMEP, SMAP, UMIP | on if the CPU has them (`-cpu max` in QEMU). The kernel never touches user memory directly | `security`, `crash smap`, `crash smep` |

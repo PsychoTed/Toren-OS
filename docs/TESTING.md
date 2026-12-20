@@ -14,7 +14,7 @@ Rule: a milestone in [ROADMAP.md](ROADMAP.md) is complete when its tests exist a
   See the next section. The graphical session is checked against QEMU framebuffer dumps by
   `user/check-gui-control.py` (user workflow).
 - `selftest` in the shell (self-test kernel only) runs the same self-tests by hand.
-- `crash wx|hhdm|nx|null|stack|ud` shows that the protections stop faults.
+- `crash wx|hhdm|relro|nx|null|stack|ud` shows that the protections stop faults.
 - The libraries are tested on the host: `tfs/` (TFS workflow), `gui/` (GUI workflow) and `user/`
   (user workflow); `cargo-deny` checks dependencies and licenses (dependencies workflow).
 - GitHub Actions runs `make test` on every push and pull request (`.github/workflows/test.yml`).
@@ -100,7 +100,8 @@ of the shipped kernel (when decided: 380 KiB with self-tests, 272 KiB without).
   were actually on.
 - `test=crash:<type>` provokes a fault. Passes only if the exception handler catches **exact** the
   expected fault (right vector or right explanation, e.g. write to read-only page for
-  `wx` and `hhdm`, guard page for `stack`). All types on BIOS, `wx` also on UEFI. The log also shows
+  `wx`, `hhdm` and `relro`, guard page for `stack`). All types on BIOS, `wx` also on UEFI; `wx` and `relro`
+  also on the release kernel. The log also shows
   the `CPU_EXCEPTION` event that the exception handler placed in the log.
 - Three cases show that the kernel itself detects programming errors and halts (`panic::bug`) instead
   of continuing with broken state: `yield_locked` (thread switch with a lock held),
