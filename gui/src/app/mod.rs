@@ -139,6 +139,15 @@ pub enum Task {
     None,
     /// Close the window (after the app saved what it had to).
     Close,
+    /// Move keyboard focus to the element with this [`Element::id`] once
+    /// the new view is built (for example back to a game board after a
+    /// click on a toolbar button). Nothing changes if no element in the
+    /// new view has that id or it cannot take focus (a label, a button
+    /// without messages).
+    Focus(&'static str),
+    /// Take keyboard focus away from every widget: from now on every key
+    /// goes to [`App::key`] until Tab or a click focuses a widget again.
+    Unfocus,
 }
 
 /// An application.
@@ -155,6 +164,21 @@ pub trait App {
     fn view(&self) -> Element<Self::Message>;
 
     /// A key no widget used (shortcuts, typing into a calculator).
+    ///
+    /// # Where a key goes
+    ///
+    /// 1. Tab and Shift+Tab (without Ctrl or Alt) always move focus.
+    /// 2. If a widget has focus and uses the key, it takes it: Enter and
+    ///    Space press a focused button, the Menu key and Shift+F10 are its
+    ///    secondary click.
+    /// 3. Every other key comes here, whether or not a widget has focus.
+    ///
+    /// A widget gets focus from Tab, Shift+Tab or a click, and keeps it
+    /// across views while its identity stays (its path in the tree, or its
+    /// [`Element::id`]). So after a click on a button, Enter presses that
+    /// button again instead of reaching this method. An app that wants
+    /// Enter or Space for itself after a click (a game's board) returns
+    /// [`Task::Focus`] or [`Task::Unfocus`] from `update`.
     fn key(&self, _event: &KeyEvent) -> Option<Self::Message> {
         None
     }
@@ -467,10 +491,28 @@ impl<A: App> Ui<A> {
     }
 
     fn send(&mut self, message: A::Message) {
-        if self.app.update(message) == Task::Close {
-            self.closed = true;
-        }
+        let task = self.app.update(message);
         self.rebuild();
+        match task {
+            Task::Close => self.closed = true,
+            Task::Focus(id) => {
+                let key = WidgetKey::Id(id);
+                if self.placed.iter().any(|p| p.key == key && p.focusable()) {
+                    self.focus = Some(key);
+                    self.armed = None;
+                }
+            }
+            Task::Unfocus => {
+                self.focus = None;
+                self.armed = None;
+            }
+            Task::None => {}
+        }
+    }
+
+    /// The identity of the widget that has keyboard focus, if any.
+    pub fn focused(&self) -> Option<&WidgetKey> {
+        self.focus.as_ref()
     }
 
     fn message_of(&self, key: &WidgetKey, button: Button) -> Option<A::Message> {

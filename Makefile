@@ -15,6 +15,8 @@
 #   make test        automated tests in QEMU (BIOS + UEFI), see docs/TESTING.md
 #   make metrics     shows resource metrics over time (tests/metrics.tsv + tests/metrics.d/)
 #   make metrics-add LABEL="PR #15"  adds the latest `make test` measurement (tests/metrics.d/pr-15.tsv)
+#   make app-docs    the app API's rustdoc: toren-gui (the toolkit) and toren-app (the Toren
+#                 backend, built for the Toren target), see apps/README.md "Documentation"
 #   make changelog-check    checks the changelog fragments (changelog.d/)
 #   make changelog-preview  shows "Unreleased" with the fragments collected
 #   make changelog-release VERSION=0.4  collects the fragments into CHANGELOG.md
@@ -71,7 +73,7 @@ ESP_IMAGE := build/esp.img
 ESP_SPARSE := build/esp.sparse
 QEMU_FLAGS := -M q35 -cpu max -m 512M -cdrom $(ISO) -no-reboot
 
-.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm test metrics metrics-add \
+.PHONY: all user installer esp-image kernel kernel-selftest iso iso-selftest iso-hwtest img-hwtest run run-selftest run-uefi run-serial check-arm app-docs test metrics metrics-add \
         changelog-check changelog-preview changelog-release test-virtual-guest test-virtual-guest-extended test-virtual-guest-restrictions clean
 
 all: iso
@@ -222,6 +224,15 @@ metrics:
 metrics-add:
 	@test -n "$(LABEL)" || { echo 'Set LABEL, e.g. make metrics-add LABEL="PR #15"'; exit 2; }
 	python3 -I tests/metrics.py add "$(LABEL)"
+
+# Two cargo runs: toren-app only builds for the Toren target, toren-gui's
+# toolkit is the `app` feature without the headless default. Selecting both
+# packages in one run is not possible (they are in different workspaces).
+app-docs:
+	cargo doc --manifest-path gui/Cargo.toml -p toren-gui --no-default-features --features app,bundled-font --no-deps
+	cargo doc --manifest-path apps/Cargo.toml -p toren-app --target $(TARGET) --no-deps
+	@echo "toolkit: gui/target/doc/toren_gui/app/index.html"
+	@echo "backend: apps/target/$(TARGET)/doc/toren_app/index.html"
 
 changelog-check:
 	tools/changelog.sh check

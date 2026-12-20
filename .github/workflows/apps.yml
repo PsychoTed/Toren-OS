@@ -54,6 +54,10 @@ jobs:
           cargo clippy --locked --manifest-path apps/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path apps/Cargo.toml
           python3 -I tools/check-i18n.py .
+      - name: App API documentation (make app-docs, GUI-084)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: make app-docs
       - name: Freestanding ELF checks
         env:
           RUSTFLAGS: "-C relocation-model=static -C link-arg=--image-base=0x400000"

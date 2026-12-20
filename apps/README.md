@@ -15,6 +15,48 @@ is the source, the build script turns its IDs into Rust constants and
 checks every translation's syntax, and `tools/check-i18n.py` checks that
 `sv`, `de` and `fr` have the same IDs.
 
+## Documentation
+
+The app API is the rustdoc of two crates, built with different settings,
+so one command builds both:
+
+```sh
+make app-docs
+# toolkit: gui/target/doc/toren_gui/app/index.html
+# backend: apps/target/x86_64-unknown-none/doc/toren_app/index.html
+```
+
+That runs these two (one `cargo doc` cannot select both packages: they are
+in different workspaces):
+
+```sh
+# The toolkit: widgets, App, Ui, keys, timers. The `app` feature without
+# the headless default.
+cargo doc --manifest-path gui/Cargo.toml -p toren-gui --no-default-features --features app,bundled-font --no-deps
+# The Toren backend: `toren_app::run`, the program template, the heap.
+# It only exists for the Toren target; a host build shows almost nothing.
+cargo doc --manifest-path apps/Cargo.toml -p toren-app --target x86_64-unknown-none --no-deps
+```
+
+Start with `toren_gui::app` (a whole app as a tested example) and the
+crate page of `toren_app` (every file a new app needs: `Cargo.toml`,
+`build.rs`, `main.rs` with the entry point and the generated message IDs).
+ADR-0033 and [docs/API.md](../docs/API.md) explain the design around it.
+
+## Adding an app
+
+`toren_app`'s crate documentation has the program template. Today an app
+also needs its name in four lists before it shows up in Toren (GUI-083 and
+GUI-094 track replacing them with a manifest):
+
+- `members` in `apps/Cargo.toml` and `APP_PROGRAMS` in the `Makefile`
+  (built and copied to `/boot/user/`), plus a `module_path` line in every
+  entry of `limine.conf` that lists `calculator`;
+- `TOOLKIT_APPS` and `APPS` in `kernel/src/session_launcher.rs` (the shell
+  and the launcher may start it, with a window);
+- `APP_IDS` in `user/gui-control-server/src/launcher.rs` and an entry in
+  `menu_tree.rs` (the Apps menu).
+
 ## Build, test, run
 
 ```sh

@@ -115,7 +115,9 @@ impl<M> Element<M> {
     }
 
     /// A stable identity for an element whose position in the tree changes
-    /// between views, so it keeps focus.
+    /// between views, so it keeps focus. It is also the name
+    /// [`Task::Focus`](super::Task::Focus) uses to move focus to it. Ids
+    /// must be unique within one view.
     pub fn id(mut self, id: &'static str) -> Self {
         self.id = Some(id);
         self
