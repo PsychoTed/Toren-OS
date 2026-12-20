@@ -98,6 +98,12 @@ impl App for Calculator {
 
 ### 2. What is in the 0.7 API
 
+This table is the **plan** for 0.7. Shipped so far (December 2026): `App` with `title`, `update`,
+`view`, `key`, `timers` and `window`; `column`, `row`, `grid`, `label`, `button` (`on_press`,
+`on_secondary_press`); theme roles; Fluent texts; the semantic tree. Everything else here (`text_input`,
+`checkbox`, `list`, `scroll`, `tabs`, `image`, `canvas`, `stack`, the wheel) is not built yet. The
+toolkit's rustdoc lists exactly what exists.
+
 | Area | 0.7 contents |
 |---|---|
 | App and window | `App`, `run`, `Window` settings (title, minimum and preferred size, resizable), close request with "keep open" for unsaved work (the close flow of PROPOSAL-GUI-API) |
