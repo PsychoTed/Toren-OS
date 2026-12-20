@@ -125,7 +125,10 @@ impl App for Weave {
         match m {
             Msg::Suspend => {
                 self.held.fill(false);
-                g.paused = true;
+                // The launcher can report an unfocused window before the first serve.
+                if g.phase == Phase::Flight {
+                    g.paused = true;
+                }
             }
             Msg::Data(available) => {
                 self.saved = None;
@@ -424,6 +427,9 @@ mod tests {
                 height: 440 * scale as usize / 100,
             });
             ui.tick(Duration::ZERO);
+            ui.set_activity(false, false);
+            ui.set_activity(true, false);
+            assert!(!ui.app().game.paused);
             let (x, y) = ui.to_buffer(160, 280);
             ui.pointer(x, y, Pointer::Motion);
             assert!((ui.app().game.bar - 160.).abs() < 1.);
