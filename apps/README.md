@@ -50,6 +50,7 @@ cargo test --manifest-path apps/Cargo.toml          # logic and toolkit, on the 
 make iso                                            # builds apps/ with the rest
 make iso APP_FEATURES=calculator/test-trace         # apps print their semantic tree
 python3 apps/check-calculator.py build/toren-x86_64.iso
+python3 apps/toren_qemu.py build/toren-x86_64.iso calculator   # any app: smoke test
 python3 tools/check-apps.py                         # manifests and workspace agree
 python3 tools/check-menu-growth.py                  # compositor tests with extra apps
 ```
@@ -110,8 +111,52 @@ gui-control-server` from the shell), open the Apps menu (the Toren button or
 Super) and choose the app under Programs. From the shell, `session --desktop
 gui-control-server echo-grid` starts it as the only client of a session, with
 the same grants. `run echo-grid` would start it without a window: apps need the
-desktop. A QEMU check like `apps/check-calculator.py` can boot the ISO, start
-the app this way and read its semantic tree from the serial log.
+desktop.
+
+### Test it in QEMU (`apps/toren_qemu.py`)
+
+Most of an app is tested on the host: `Ui` runs it headless, and the
+toolkit's rustdoc examples show how to press keys and click by the semantic
+tree. A QEMU check proves the app in a real window. `apps/toren_qemu.py` is a
+harness that knows no app; its docstring explains every step, so a check can
+also be written without it:
+
+1. Give the app a trace feature in its `Cargo.toml`:
+   `test-trace = ["toren-app/test-trace"]`. Build with
+   `make iso APP_FEATURES=echo-grid/test-trace` (several apps: separate with
+   commas). The app then prints its semantic tree on the serial port after
+   every frame that changed it:
+   `echo-grid: semantics [Window "Echo Grid" 0,0,940,520] [Cell "Row 1, column 1, covered" 35,67,58,57 focused] ...`
+   Bounds are logical pixels relative to the window's content, as in a
+   headless test; flags are `focused`, `selected`, `disabled`.
+2. Boot the ISO with the serial port on stdio and QMP for input
+   (`-M q35 -cpu max -m 1G -cdrom ISO -display none -serial stdio -qmp
+   unix:SOCKET,server,nowait`). The default boot entry reaches the shell
+   prompt `toren:/>` on the serial port; no boot menu keys are needed.
+3. Send `session --desktop gui-control-server echo-grid`. The app is the
+   only window; its content starts at logical (16, 80) on the screen. The
+   PS/2 pointer moves in logical pixels at every output scale, so push it
+   into the top left corner first and move relatively from there.
+4. Wait for the tree, never sleep: without KVM a large window can take a
+   second per frame.
+
+```python
+from toren_qemu import Toren            # run from apps/, or add it to sys.path
+with Toren("build/toren-x86_64.iso", scale=125) as toren:
+    nodes = toren.start("echo-grid")    # boots, opens the app, focuses its window
+    cells = [n for n in nodes if n.role == "Cell"]
+    toren.click(cells[10])              # or click(node, "right"), drag(a, b)
+    toren.wait(lambda nodes: any("focused" in n.flags and n.name.startswith("Row 2, column 2,")
+                                 for n in nodes))
+    toren.key("right")                  # QEMU key names: ret, esc, kp_enter, shift ...
+    toren.wait(lambda nodes: any("focused" in n.flags and n.name.startswith("Row 2, column 3,")
+                                 for n in nodes))
+```
+
+`python3 apps/toren_qemu.py build/toren-x86_64.iso echo-grid` alone is a
+smoke test: it starts the app and prints its first tree. That the app is in
+the Apps menu under its category is checked by `tools/check-apps.py` and
+the compositor's tests, not by an app's own check.
 
 Apps are only taken from the repository, at build time: there is no folder on a
 running system to drop an app into. Apps from outside the image wait for

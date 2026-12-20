@@ -314,21 +314,111 @@ fn pointer_events_arrive_in_canvas_units_and_a_press_captures() {
 }
 
 #[test]
-fn a_vanished_region_loses_focus() {
+fn a_vanished_region_passes_focus_to_the_nearest() {
     let mut ui = ui();
     let (x, y) = cell_center(5);
     click(&mut ui, x, y, Button::Primary);
     assert_eq!(ui.focused_region(), Some(5));
     tap(&mut ui, 0x1f); // S: the app drops cell 5
     assert_eq!(ui.focused(), Some(&WidgetKey::Id("board")));
-    assert_eq!(ui.focused_region(), None);
-    assert!(ui.semantics()[2].focused, "the canvas keeps focus");
-    tap(&mut ui, scancode::ARROW_DOWN);
+    // Cells 2 and 4 are both one unit away: the later added (topmost) wins,
+    // and on_focus tells the app.
+    assert_eq!(ui.focused_region(), Some(4));
+    assert_eq!(ui.app().cursor, Some(4));
+    assert!(ui.semantics()[7].focused);
+}
+
+#[test]
+fn a_drag_is_not_a_click_and_reports_its_source() {
+    let mut ui = ui();
+    let (x, y) = cell_center(4);
+    // Within DRAG_DISTANCE (4 px): still a click.
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x + 4, y - 4, Pointer::Motion);
+    ui.pointer(x + 4, y - 4, Pointer::Release(Button::Primary));
+    assert_eq!(ui.app().opened, [4]);
+    let last = *ui.app().pointer.last().unwrap();
+    assert_eq!((last.origin, last.dragged), (Some(4), false));
+
+    // Out and back onto the same region: a drag, so no click.
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    let press = *ui.app().pointer.last().unwrap();
+    assert_eq!((press.origin, press.dragged), (Some(4), false));
+    ui.pointer(x + 5, y, Pointer::Motion);
+    let moved = *ui.app().pointer.last().unwrap();
+    assert_eq!((moved.origin, moved.dragged), (Some(4), true));
+    ui.pointer(x, y, Pointer::Motion);
+    ui.pointer(x, y, Pointer::Release(Button::Primary));
+    let drop = *ui.app().pointer.last().unwrap();
+    assert_eq!(drop.event, Pointer::Release(Button::Primary));
     assert_eq!(
-        ui.focused_region(),
-        Some(0),
-        "arrows start at the first region"
+        (drop.origin, drop.region, drop.dragged),
+        (Some(4), Some(4), true)
     );
+    assert_eq!(ui.app().opened, [4], "a drag back to its start is no click");
+
+    // Outside a capture, origin is None and dragged false.
+    ui.pointer(x, y, Pointer::Motion);
+    let hover = *ui.app().pointer.last().unwrap();
+    assert_eq!((hover.origin, hover.dragged), (None, false));
+}
+
+#[test]
+fn the_distance_is_logical() {
+    let size = Size {
+        width: SIZE.width * 2,
+        height: SIZE.height * 2,
+    };
+    let mut ui = ui_with(Board::default(), "en", size);
+    ui.set_scale(200);
+    let (x, y) = ui.semantics()[7].bounds.center();
+    let (x, y) = ui.to_buffer(x, y);
+    // 8 buffer pixels at 200 % are 4 logical pixels: still a click.
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x + 8, y, Pointer::Release(Button::Primary));
+    assert_eq!(ui.app().opened, [4]);
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x + 9, y, Pointer::Release(Button::Primary));
+    assert_eq!(ui.app().opened, [4]);
+}
+
+#[test]
+fn esc_leave_and_reset_cancel_a_drag() {
+    let mut ui = ui();
+    let (x, y) = cell_center(0);
+    let events = |ui: &Ui<Board>| ui.app().pointer.iter().map(|p| p.event).collect::<Vec<_>>();
+
+    // Esc: the canvas hears Cancel at the last position; the key goes no
+    // further, and the release that follows is a plain hover release.
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x + 30, y, Pointer::Motion);
+    tap(&mut ui, scancode::ESCAPE);
+    let cancel = *ui.app().pointer.last().unwrap();
+    assert_eq!(cancel.event, Pointer::Cancel);
+    assert_eq!((cancel.origin, cancel.dragged), (Some(0), true));
+    assert!((cancel.x - 0.805).abs() < 0.01, "last position: {cancel:?}");
+    ui.pointer(x, y, Pointer::Release(Button::Primary));
+    let release = *ui.app().pointer.last().unwrap();
+    assert_eq!((release.origin, release.dragged), (None, false));
+    assert!(ui.app().opened.is_empty());
+
+    // Leaving the window during a drag cancels it; Leave itself is for
+    // hovering.
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x, y, Pointer::Leave);
+    assert_eq!(events(&ui).last(), Some(&Pointer::Cancel));
+
+    // An input reset (code 0) cancels too.
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.key(0, false);
+    assert_eq!(events(&ui).last(), Some(&Pointer::Cancel));
+    ui.pointer(x, y, Pointer::Release(Button::Primary));
+    assert!(ui.app().opened.is_empty());
+
+    // Esc without a drag still reaches the app.
+    let before = ui.app().pointer.len();
+    tap(&mut ui, scancode::ESCAPE);
+    assert_eq!(ui.app().pointer.len(), before);
 }
 
 fn pixel(pixels: &[[u8; 4]], width: usize, x: i32, y: i32) -> [u8; 3] {
