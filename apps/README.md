@@ -116,7 +116,6 @@ signed packages and the owner's approval (ADR-0027, ADR-0034).
   `App::window` (`WindowSpec`, default 600 x 400 width x height); the
   compositor clamps it and the user can resize, maximize and go fullscreen
   (ADR-0033 section 8).
-- The Apps menu does not scroll yet: a long Programs group makes it taller.
 - The loop polls every 16 ms while idle, like the terminal (a parked
   `WaitEvent` cannot be woken by the settings watcher). It wakes earlier
   for an app's timers (`App::timers`).

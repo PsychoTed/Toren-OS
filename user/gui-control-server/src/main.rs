@@ -609,6 +609,8 @@ mod target {
                                     && let Some(menu) = managed.menu.as_mut()
                                 {
                                     let (handled, app) = menu.key(key);
+                                    // Keep the selected row in view.
+                                    menu.fit(managed.desktop.apps_rect(), managed.desktop.output());
                                     menu_action = menu_action.or(app);
                                     // Super+Up maximizes the focused window,
                                     // Super+Down restores it and Super+Left or
@@ -687,6 +689,17 @@ mod target {
                             }
                             Update::PointerWheel { steps } => {
                                 if let Some(managed) = pixels.managed.as_mut() {
+                                    // An open menu scrolls; nothing under it does.
+                                    if let Some(menu) = managed.menu.as_mut()
+                                        && menu.wheel(
+                                            steps,
+                                            managed.layout.cursor(),
+                                            managed.desktop.apps_rect(),
+                                            managed.desktop.output(),
+                                        )
+                                    {
+                                        return Ok(());
+                                    }
                                     managed.route_pointer(slots, |r, under, grabbed| {
                                         r.wheel(steps, under, grabbed)
                                     });
@@ -1602,7 +1615,7 @@ mod target {
         /// accent bar and bright text; missing apps are dimmed.
         fn paint_menu(display: &Display, menu: &Menu, rect: Rect) -> Result<(), Error> {
             use super::i18n::text;
-            use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT};
+            use super::launcher::{ENTRIES_WIDTH, GROUPS_WIDTH, Line, ROW_HEIGHT, SCROLLBAR_WIDTH};
             let Rect(x, y, w, h) = rect;
             let colours = palette();
             display.fill_rect(x, y, w, h, colours.surface_raised)?;
@@ -1630,7 +1643,19 @@ mod target {
                 )?;
             }
             let left = x + GROUPS_WIDTH;
-            for (row, line) in menu.lines().enumerate().take(rows as usize) {
+            // More entries than fit: a scroll bar at the right edge shows
+            // where the view is, and the labels make room for it.
+            let thumb = menu.scroll_thumb(rect);
+            let text_width = match thumb {
+                Some(_) => ENTRIES_WIDTH - 12 - SCROLLBAR_WIDTH - 2,
+                None => ENTRIES_WIDTH - 12,
+            };
+            if let Some(Rect(tx, ty, tw, th)) = thumb {
+                display.fill_rect(tx, y, tw, h, colours.surface)?;
+                display.fill_rect(tx, ty, tw, th, colours.accent)?;
+            }
+            let first = menu.first_line(rows as usize);
+            for (row, line) in menu.lines().skip(first).enumerate().take(rows as usize) {
                 let (label, colour) = match line {
                     Line::Heading(label) => (label, colours.accent),
                     Line::Entry {
@@ -1649,13 +1674,7 @@ mod target {
                         (label, colour)
                     }
                 };
-                display.text_in(
-                    left + 8,
-                    row_y(row) + 4,
-                    ENTRIES_WIDTH - 12,
-                    text(label),
-                    colour,
-                )?;
+                display.text_in(left + 8, row_y(row) + 4, text_width, text(label), colour)?;
             }
             Ok(())
         }

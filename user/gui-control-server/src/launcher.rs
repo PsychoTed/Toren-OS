@@ -15,6 +15,14 @@ const LEFT_SUPER: u16 = 0x15b;
 const RIGHT_SUPER: u16 = 0x15c;
 const ENTER: u16 = 0x01c;
 const ESCAPE: u16 = 0x001;
+const PAGE_UP: u16 = 0x149;
+const PAGE_DOWN: u16 = 0x151;
+/// Rows one wheel step scrolls the entries.
+const WHEEL_ROWS: usize = 3;
+/// Width of the scroll bar at the right edge of the entries and its
+/// smallest thumb, in logical pixels.
+pub const SCROLLBAR_WIDTH: u32 = 4;
+const MIN_THUMB: u32 = 12;
 /// Width of the left pane (groups) and the right pane (entries).
 pub const GROUPS_WIDTH: u32 = 112;
 pub const ENTRIES_WIDTH: u32 = 184;
@@ -90,6 +98,15 @@ pub struct Menu {
     tree: Tree,
     /// The selected entry's app is not installed: its row says so.
     pub notice: bool,
+    /// The first entry row shown when the group has more rows than fit.
+    scroll: usize,
+    /// The group `scroll` belongs to: another group starts at its top.
+    scroll_group: usize,
+    /// Keep the selected row in view (keys); a wheel turn clears it, so
+    /// the view can leave the selection until the next key.
+    follow: bool,
+    /// Rows shown at the last [`Menu::fit`]: one Page Up or Page Down.
+    page: usize,
 }
 
 impl Default for Menu {
@@ -111,6 +128,19 @@ impl Menu {
             pressed: None,
             tree: Tree::new(DEFAULT, power),
             notice: false,
+            scroll: 0,
+            scroll_group: 0,
+            follow: true,
+            page: 1,
+        }
+    }
+
+    /// A menu over another tree, such as one with many apps.
+    #[cfg(test)]
+    fn with_groups(groups: &'static [crate::menu_tree::Group], power: bool) -> Self {
+        Self {
+            tree: Tree::new(groups, power),
+            ..Self::new(power)
         }
     }
 
@@ -127,28 +157,135 @@ impl Menu {
 
     /// The menu opens above the button, or below a button that has no room
     /// above it (the docked one at the top), and stays inside the output.
+    /// A menu that fits on neither side takes the larger one, cut to whole
+    /// rows; its entries then scroll ([`Menu::fit`]).
     pub fn menu_rect(&self, button: Rect, output: Output) -> Rect {
         let rows = ROW_HEIGHT * self.rows();
         let x = button.0.min(output.width.saturating_sub(WIDTH));
         let bottom = button.1.saturating_sub(PANEL_GAP);
         let below = button.1.saturating_add(button.3 + PANEL_GAP);
-        if rows.saturating_add(TRUST_MARGIN) > bottom && output.height.saturating_sub(below) >= rows
-        {
-            return Rect(x, below, WIDTH, rows);
+        let room_below = output.height.saturating_sub(below);
+        let fits_above = rows.saturating_add(TRUST_MARGIN) <= bottom;
+        if !fits_above && (room_below >= rows || room_below > bottom) {
+            return Rect(x, below, WIDTH, whole_rows(rows.min(room_below)));
         }
-        let height = rows.min(bottom);
+        let height = whole_rows(rows.min(bottom));
         Rect(x, bottom - height, WIDTH, height)
+    }
+
+    /// Entry rows the menu shows on this output.
+    fn capacity(&self, button: Rect, output: Output) -> usize {
+        (self.menu_rect(button, output).3 / ROW_HEIGHT) as usize
+    }
+
+    /// Lines of the right pane: the power question or the group's rows.
+    fn line_count(&self) -> usize {
+        if self.confirm.is_some() {
+            3
+        } else {
+            self.tree.rows().len()
+        }
+    }
+
+    /// The first line shown when `capacity` lines fit. The power question
+    /// is never scrolled.
+    pub fn first_line(&self, capacity: usize) -> usize {
+        if self.confirm.is_some() {
+            return 0;
+        }
+        self.scroll.min(self.line_count().saturating_sub(capacity))
+    }
+
+    /// Bring the scroll position in line with the output, the group and,
+    /// after a key, the selected row; the server calls it after every key.
+    pub fn fit(&mut self, button: Rect, output: Output) {
+        let capacity = self.capacity(button, output);
+        self.page = capacity.max(1);
+        if self.tree.group() != self.scroll_group {
+            self.scroll_group = self.tree.group();
+            self.scroll = 0;
+        }
+        if self.follow
+            && capacity > 0
+            && let Some(row) = self.tree.row()
+        {
+            if row >= self.scroll + capacity {
+                self.scroll = row + 1 - capacity;
+            } else if row < self.scroll {
+                // Show the headings right above the row too, so Home and
+                // Up into a category show what it is.
+                let rows = self.tree.rows();
+                let mut top = row;
+                while top > 0
+                    && row - (top - 1) < capacity
+                    && matches!(rows[top - 1], Row::Heading(_))
+                {
+                    top -= 1;
+                }
+                self.scroll = top;
+            }
+        }
+        self.scroll = self.first_line(capacity);
+    }
+
+    /// A wheel turn over the open menu scrolls its entries (positive steps
+    /// scroll up, as `libtoren::pointer_push`). Returns whether the menu
+    /// took the turn: it takes every turn while open, so nothing under it
+    /// scrolls.
+    pub fn wheel(&mut self, steps: i32, cursor: Point, button: Rect, output: Output) -> bool {
+        if !self.visible {
+            return false;
+        }
+        let menu = self.menu_rect(button, output);
+        if self.confirm.is_some() || menu.intersect(Rect(cursor.0, cursor.1, 1, 1)).is_none() {
+            return true;
+        }
+        let capacity = self.capacity(button, output);
+        let rows = (steps.unsigned_abs() as usize).saturating_mul(WHEEL_ROWS);
+        let first = self.first_line(capacity);
+        self.scroll = if steps > 0 {
+            first.saturating_sub(rows)
+        } else {
+            first.saturating_add(rows)
+        };
+        self.follow = false;
+        self.fit(button, output);
+        true
+    }
+
+    /// The scroll bar's thumb inside the menu `rect`, when the entries do
+    /// not all fit: the visible hint that there is more.
+    pub fn scroll_thumb(&self, rect: Rect) -> Option<Rect> {
+        let Rect(x, y, _, h) = rect;
+        let capacity = (h / ROW_HEIGHT) as usize;
+        let total = self.line_count();
+        if capacity == 0 || total <= capacity {
+            return None;
+        }
+        let first = self.first_line(capacity);
+        let length = ((u64::from(h) * capacity as u64 / total as u64) as u32)
+            .max(MIN_THUMB)
+            .min(h);
+        let travel = u64::from(h - length);
+        let top = (travel * first as u64 / (total - capacity) as u64) as u32;
+        Some(Rect(
+            x + WIDTH - SCROLLBAR_WIDTH - 1,
+            y + top,
+            SCROLLBAR_WIDTH,
+            length,
+        ))
     }
 
     /// Everything drawn in the open menu, to repaint on a change.
     #[cfg_attr(test, allow(dead_code))]
-    pub fn state(&self) -> (bool, Option<PowerAction>, usize, Option<usize>, bool) {
+    pub fn state(&self) -> (bool, Option<PowerAction>, usize, Option<usize>, bool, usize) {
         (
             self.visible,
             self.confirm,
             self.tree.group(),
             self.tree.row(),
             self.notice,
+            self.scroll,
         )
     }
 
@@ -225,7 +362,10 @@ impl Menu {
     fn open(&mut self) {
         self.visible = true;
         self.notice = false;
+        self.scroll = 0;
+        self.follow = true;
         self.tree.open(&installed);
+        self.scroll_group = self.tree.group();
     }
 
     fn close(&mut self) {
@@ -344,7 +484,15 @@ impl Menu {
                 self.confirm = Some(PowerAction::Restart);
                 None
             }
+            PAGE_UP | PAGE_DOWN => {
+                self.follow = true;
+                // One row stays in view, as in most lists.
+                let rows = self.page.saturating_sub(1).max(1);
+                self.tree.page(event.scancode == PAGE_DOWN, rows);
+                self.act(None)
+            }
             _ => {
+                self.follow = true;
                 let action = self.tree.key(event, &installed);
                 self.act(action)
             }
@@ -353,6 +501,18 @@ impl Menu {
     }
 
     pub fn pointer(
+        &mut self,
+        cursor: Point,
+        button: Rect,
+        output: Output,
+        down: bool,
+    ) -> (bool, Option<MenuAction>) {
+        let result = self.pointer_at(cursor, button, output, down);
+        self.fit(button, output);
+        result
+    }
+
+    fn pointer_at(
         &mut self,
         cursor: Point,
         button: Rect,
@@ -368,7 +528,7 @@ impl Menu {
             if cursor.0 < menu.0 + GROUPS_WIDTH {
                 Hit::Group(row)
             } else {
-                Hit::Entry(row)
+                Hit::Entry(row + self.first_line(self.capacity(button, output)))
             }
         } else {
             Hit::Outside
@@ -403,6 +563,16 @@ impl Menu {
             return (true, None);
         }
         (false, None)
+    }
+}
+
+/// A clipped menu height cut to whole rows, so no row is half drawn; a
+/// space smaller than one row stays as it is.
+fn whole_rows(height: u32) -> u32 {
+    if height >= ROW_HEIGHT {
+        height - height % ROW_HEIGHT
+    } else {
+        height
     }
 }
 
@@ -733,5 +903,179 @@ mod tests {
             )
         );
         assert!(!menu.visible);
+    }
+
+    /// A Programs group with `apps` generated entries under headings, as
+    /// a system with many app manifests has (ADR-0036).
+    fn many_apps(apps: usize) -> &'static [crate::menu_tree::Group] {
+        let mut rows = Vec::new();
+        for i in 0..apps {
+            if i % 10 == 0 {
+                rows.push(Row::Heading("menu-heading-utility"));
+            }
+            let id: &'static str = Box::leak(format!("test-app-{i}").into_boxed_str());
+            rows.push(crate::menu_tree::app("menu-app-test", id));
+        }
+        let rows: &'static [Row] = Box::leak(rows.into_boxed_slice());
+        let mut groups: Vec<crate::menu_tree::Group> = vec![crate::menu_tree::Group {
+            id: "programs",
+            label: "menu-group-programs",
+            rows,
+        }];
+        groups.extend(DEFAULT[1..].iter().map(|g| crate::menu_tree::Group {
+            id: g.id,
+            label: g.label,
+            rows: g.rows,
+        }));
+        Box::leak(groups.into_boxed_slice())
+    }
+
+    fn press(menu: &mut Menu, scancode: u16, button: Rect, output: Output) {
+        menu.key(KeyEvent {
+            scancode,
+            pressed: true,
+        });
+        menu.key(KeyEvent {
+            scancode,
+            pressed: false,
+        });
+        // The server fits the menu after every key.
+        menu.fit(button, output);
+    }
+
+    /// The selected row is inside the shown lines.
+    fn selection_shown(menu: &Menu, capacity: usize) -> bool {
+        let first = menu.first_line(capacity);
+        menu.tree
+            .row()
+            .is_some_and(|row| row >= first && row < first + capacity)
+    }
+
+    /// Logical output sizes from 640x480 at 100 % to 1280x720 at 300 %
+    /// (display.scale works in logical pixels, scale.rs).
+    const SCREENS: [(u32, u32); 4] = [(640, 480), (1024, 768), (427, 240), (1920, 1080)];
+
+    #[test]
+    fn many_apps_scroll_with_the_keyboard_and_keep_the_selection_in_view() {
+        let groups = many_apps(60);
+        let rows = groups[0].rows.len();
+        for (width, height) in SCREENS {
+            let output = Output { width, height };
+            for button in [
+                Menu::BUTTON,
+                Rect(TASK, height - ROW_HEIGHT, TASK - 1, ROW_HEIGHT),
+            ] {
+                let mut menu = Menu::with_groups(groups, true);
+                press(&mut menu, LEFT_SUPER, button, output);
+                assert!(menu.visible);
+                let rect = menu.menu_rect(button, output);
+                // On the output, clear of the button, whole rows only.
+                assert!(rect.1 + rect.3 <= height && rect.intersect(button).is_none());
+                assert_eq!(rect.3 % ROW_HEIGHT, 0, "{width}x{height}");
+                let capacity = (rect.3 / ROW_HEIGHT) as usize;
+                assert!(capacity >= 4 && capacity < rows, "{width}x{height}");
+                assert!(menu.scroll_thumb(rect).is_some(), "a visible scroll hint");
+                // Down through every entry: the selection never leaves the view.
+                press(&mut menu, 0x147, button, output);
+                assert_eq!(menu.first_line(capacity), 0, "Home shows the top");
+                let mut last = menu.tree.row();
+                loop {
+                    press(&mut menu, 0x150, button, output);
+                    assert!(selection_shown(&menu, capacity));
+                    if menu.tree.row() == last {
+                        break;
+                    }
+                    last = menu.tree.row();
+                }
+                assert_eq!(menu.first_line(capacity), rows - capacity, "at the bottom");
+                let thumb = menu.scroll_thumb(rect).unwrap();
+                assert_eq!(thumb.1 + thumb.3, rect.1 + rect.3, "thumb at the end");
+                // Page Up, Home, Page Down and End.
+                press(&mut menu, PAGE_UP, button, output);
+                assert!(selection_shown(&menu, capacity));
+                assert!(menu.tree.row() < last);
+                press(&mut menu, 0x147, button, output);
+                assert_eq!(menu.first_line(capacity), 0);
+                assert_eq!(menu.scroll_thumb(rect).unwrap().1, rect.1);
+                let before = menu.tree.row().unwrap();
+                press(&mut menu, PAGE_DOWN, button, output);
+                let after = menu.tree.row().unwrap();
+                assert!(after > before && after - before < capacity);
+                assert!(selection_shown(&menu, capacity));
+                press(&mut menu, 0x14f, button, output);
+                assert_eq!(menu.tree.row(), last);
+                assert!(selection_shown(&menu, capacity));
+            }
+        }
+    }
+
+    #[test]
+    fn the_wheel_scrolls_many_apps_and_clicks_hit_the_shown_row() {
+        let groups = many_apps(40);
+        let rows = groups[0].rows.len();
+        let output = Output {
+            width: 640,
+            height: 480,
+        };
+        let button = Rect(TASK, 456, TASK - 1, ROW_HEIGHT);
+        let mut menu = Menu::with_groups(groups, true);
+        assert!(!menu.wheel(-1, Point(0, 0), button, output), "closed");
+        press(&mut menu, LEFT_SUPER, button, output);
+        let rect = menu.menu_rect(button, output);
+        let capacity = (rect.3 / ROW_HEIGHT) as usize;
+        let inside = Point(rect.0 + GROUPS_WIDTH + 2, rect.1 + 2);
+        // Down (negative steps) shows later rows, up shows earlier ones.
+        assert!(menu.wheel(-1, inside, button, output));
+        assert_eq!(menu.first_line(capacity), WHEEL_ROWS);
+        assert!(menu.wheel(-100, inside, button, output));
+        assert_eq!(menu.first_line(capacity), rows - capacity);
+        assert!(menu.wheel(1, inside, button, output));
+        assert_eq!(menu.first_line(capacity), rows - capacity - WHEEL_ROWS);
+        // A turn outside the open menu changes nothing but is taken.
+        assert!(menu.wheel(-1, Point(rect.0 + WIDTH + 5, 2), button, output));
+        assert_eq!(menu.first_line(capacity), rows - capacity - WHEEL_ROWS);
+        // A click lands on the row drawn under the pointer.
+        let first = menu.first_line(capacity);
+        let target = (first..first + capacity)
+            .find(|&i| matches!(groups[0].rows[i], Row::Entry { .. }))
+            .unwrap();
+        let point = Point(inside.0, rect.1 + (target - first) as u32 * ROW_HEIGHT + 2);
+        menu.pointer(point, button, output, true);
+        menu.pointer(point, button, output, false);
+        assert_eq!(menu.tree.row(), Some(target));
+        // The view stays where the wheel left it.
+        assert_eq!(menu.first_line(capacity), first);
+        // Another group starts at its top and has no scroll bar.
+        menu.pointer(
+            Point(rect.0 + 2, rect.1 + ROW_HEIGHT + 2),
+            button,
+            output,
+            true,
+        );
+        menu.pointer(
+            Point(rect.0 + 2, rect.1 + ROW_HEIGHT + 2),
+            button,
+            output,
+            false,
+        );
+        assert_eq!(menu.tree.group(), 1);
+        assert_eq!(menu.first_line(capacity), 0);
+        assert_eq!(menu.scroll_thumb(rect), None);
+    }
+
+    #[test]
+    fn the_default_menu_scrolls_only_when_it_does_not_fit() {
+        let menu = Menu::new(true);
+        let output = output(480);
+        let rect = menu.menu_rect(Menu::BUTTON, output);
+        assert_eq!(menu.scroll_thumb(rect), None);
+        // A top button on a screen too short for the menu: below, clipped.
+        let short = Output {
+            width: 640,
+            height: 8 + ROW_HEIGHT + PANEL_GAP + 3 * ROW_HEIGHT + 5,
+        };
+        let rect = menu.menu_rect(Menu::BUTTON, short);
+        assert_eq!(rect.1, 8 + ROW_HEIGHT + PANEL_GAP);
+        assert_eq!(rect.3, 3 * ROW_HEIGHT);
     }
 }

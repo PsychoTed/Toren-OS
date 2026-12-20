@@ -288,6 +288,33 @@ impl Tree {
         }
     }
 
+    /// Page Up or Page Down: `rows` rows up or down in the entries (the
+    /// rows one screen of the menu shows), stopping on an entry; in the
+    /// groups pane the first or last group, as there is no more than a page.
+    pub fn page(&mut self, down: bool, rows: usize) {
+        match (self.pane, down) {
+            (Pane::Groups, false) => self.select_group(0),
+            (Pane::Groups, true) => self.select_group(self.groups().len() - 1),
+            (Pane::Entries, _) => {
+                let current = self.row.unwrap_or(0);
+                let rows = rows.max(1);
+                let next = if down {
+                    let far = current.saturating_add(rows);
+                    self.entries()
+                        .rfind(|&i| i > current && i <= far)
+                        .or_else(|| self.entries().find(|&i| i > current))
+                } else {
+                    let far = current.saturating_sub(rows);
+                    (self.entries().find(|&i| i < current && i >= far))
+                        .or_else(|| self.entries().rev().find(|&i| i < current))
+                };
+                if let Some(next) = next {
+                    self.row = Some(next);
+                }
+            }
+        }
+    }
+
     fn activate(
         &mut self,
         row: usize,

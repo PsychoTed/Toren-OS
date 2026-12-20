@@ -77,7 +77,7 @@ Fixed constraints from earlier decisions:
   as `place:documents`. A place entry opens the Files app at that place; **the menu never lists files**,
   because that would give the compositor a standing read grant to the user's data. "Recent documents"
   comes later through the powerbox.
-- Keyboard: arrows, Enter, Esc, Home/End. Type-to-search is a later step (command palette, `docs/GUI.md`).
+- Keyboard: arrows, Enter, Esc, Home/End, Page Up/Page Down. A group with more entries than the screen holds scrolls (mouse wheel or keys; the selected entry stays in view) and shows a scroll bar. Type-to-search is a later step (command palette, `docs/GUI.md`).
 - Content: `[component.apps_menu] groups = [...]`, each group `[menu_group.<id>] name = "...", items = [...]`.
 
 ### 3. Tray
