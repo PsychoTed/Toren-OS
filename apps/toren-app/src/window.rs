@@ -36,8 +36,8 @@ const INPUT_PER_PASS: usize = 64;
 
 /// The UI thread's stack: Cosmic Text and the layout need far more than
 /// the 16 KiB a process starts with. Unmapped guard pages on both sides
-/// (the heap ends at 0x2100_0000, the settings watcher's stack starts at
-/// 0x2302_1000).
+/// (nothing is mapped from 0x2000_0000 to it; the settings watcher's stack
+/// starts at 0x2302_1000; the heap is at 0x4000_0000).
 const UI_STACK: u64 = 0x2200_1000;
 const UI_STACK_BYTES: u64 = 1024 * 1024;
 

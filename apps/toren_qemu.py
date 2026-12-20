@@ -117,12 +117,16 @@ def parse(line):
 
 
 class Toren:
-    def __init__(self, iso, qemu="qemu-system-x86_64", scale=100, memory="1G", disk=None):
+    def __init__(self, iso, qemu="qemu-system-x86_64", scale=100, memory="1G", disk=None,
+                 screen=None):
         """`disk`: a path to a raw image for the file service (see "A disk
         that outlives one run" in the module docstring), or None for a pool
         in RAM that is gone when QEMU stops."""
         self.iso, self.qemu_binary, self.scale, self.memory = iso, qemu, scale, memory
         self.disk = disk
+        # (width, height) of the output, such as (3840, 2160); None: QEMU's
+        # default VGA, 1280x800.
+        self.screen = screen
         self.pool = None
         self.transcript = bytearray()
         self.app = None
@@ -144,6 +148,10 @@ class Toren:
                        "-device", "virtio-blk-pci,bus=virtio-port,drive=tfs-disk,"
                        "disable-legacy=on,disable-modern=off",
                        "-boot", "order=d"]
+        if self.screen is not None:
+            # The firmware picks the EDID preferred mode (as user/check-gui-control.py).
+            devices += ["-vga", "none", "-device",
+                        f"VGA,xres={self.screen[0]},yres={self.screen[1]},vgamem_mb=256"]
         self.qemu = subprocess.Popen(
             [self.qemu_binary, "-M", "q35", "-cpu", "max", "-m", self.memory, "-smp", "2",
              "-nic", "none", "-cdrom", self.iso, "-display", "none",
