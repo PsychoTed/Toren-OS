@@ -74,9 +74,19 @@ pub(crate) struct Container<M> {
 pub(crate) enum Kind<M> {
     Column(Container<M>),
     Row(Container<M>),
-    Grid { columns: u32, inner: Container<M> },
-    Label { text: Text, role: SemanticRole },
-    Button { text: Text, on_press: Option<M> },
+    Grid {
+        columns: u32,
+        inner: Container<M>,
+    },
+    Label {
+        text: Text,
+        role: SemanticRole,
+    },
+    Button {
+        text: Text,
+        on_press: Option<M>,
+        on_secondary: Option<M>,
+    },
 }
 
 /// One node of a view.
@@ -150,11 +160,26 @@ impl<M> Element<M> {
         self
     }
 
-    /// The message a button sends when pressed. A button without one is
+    /// The message a button sends when clicked with the primary pointer
+    /// button, or pressed with Enter or Space while focused. A button with
+    /// neither this nor [`on_secondary_press`](Self::on_secondary_press) is
     /// shown disabled.
     pub fn on_press(mut self, message: M) -> Self {
         if let Kind::Button { on_press, .. } = &mut self.kind {
             *on_press = Some(message);
+        }
+        self
+    }
+
+    /// The message a button sends when clicked with the secondary pointer
+    /// button (usually the right one), or when the Menu key or Shift+F10 is
+    /// pressed while it has focus. Use it for a second action on the same
+    /// thing, such as flagging a cell in a game; the keyboard way must
+    /// work too, so do not make it the only way to do something that has
+    /// no other key.
+    pub fn on_secondary_press(mut self, message: M) -> Self {
+        if let Kind::Button { on_secondary, .. } = &mut self.kind {
+            *on_secondary = Some(message);
         }
         self
     }
@@ -220,6 +245,7 @@ pub fn button<M>(text: Text) -> Element<M> {
         Kind::Button {
             text,
             on_press: None,
+            on_secondary: None,
         },
         Length::Shrink,
     );

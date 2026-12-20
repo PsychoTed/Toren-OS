@@ -6,7 +6,7 @@ use crate::calc::Calculator;
 use alloc::string::String;
 use alloc::vec::Vec;
 use toren_gui::Size;
-use toren_gui::app::{Environment, Layout, Palette, Pointer, SemanticRole, Ui};
+use toren_gui::app::{Button, Environment, Layout, Palette, Pointer, SemanticRole, Ui};
 
 const SIZE: Size = Size {
     width: 320,
@@ -46,8 +46,8 @@ fn click(ui: &mut Ui<Calculator>, name: &str) {
         (target.bounds.x + target.bounds.width / 2) as i32,
         (target.bounds.y + target.bounds.height / 2) as i32,
     );
-    ui.pointer(x, y, Pointer::Press);
-    ui.pointer(x, y, Pointer::Release);
+    ui.pointer(x, y, Pointer::Press(Button::Primary));
+    ui.pointer(x, y, Pointer::Release(Button::Primary));
 }
 
 fn tap(ui: &mut Ui<Calculator>, code: u16) {

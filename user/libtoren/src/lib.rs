@@ -182,6 +182,11 @@ pub fn debug_write(text: &str) -> Result<u64, Error> {
     call(3, [text.as_ptr() as u64, text.len() as u64, 0, 0, 0, 0])
 }
 
+/// Monotonic time in nanoseconds since boot (syscall 7): it never goes
+/// back within a boot, and `Deadline::At` takes the same clock. It has no
+/// failure today; treat an error as "no clock" (for example fall back to
+/// `Deadline::Now`) rather than panicking. Toolkit apps do not call it:
+/// their timers come from `toren_gui::app::App::timers`.
 pub fn clock_get() -> Result<u64, Error> {
     call(7, [0; 6])
 }

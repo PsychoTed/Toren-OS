@@ -99,7 +99,8 @@ File service codes: `NOT_FOUND` → `NotFound`, `EXISTS` → `AlreadyExists`, `N
 
 | Call | Backed by | Status |
 |---|---|---|
-| `Instant::now()` | `clock_get` (7) | exists |
+| `Instant::now()` | `clock_get` (7): `Result<u64, Error>`, nanoseconds since boot, monotonic | exists |
+| app timers (game clock, delayed message) | toolkit `App::timers` (`every`, `stopwatch`, `after`) on `clock_get` deadlines | exists (toolkit apps) |
 | fast `Instant::now()` without a syscall | time page / vDSO (ADR-0017 req. 4) | missing (kernel) |
 | `SystemTime::now()` (date and time, UTC) | `wall_clock_get` (34) | partial: seconds since midnight only, no date, RTC time zone unknown |
 | time zone, locale | settings service | missing (service) |
@@ -122,11 +123,11 @@ Designed in [PROPOSAL-GUI-API.md](PROPOSAL-GUI-API.md); summary of what an app t
 
 | Call | Backed by | Status |
 |---|---|---|
-| open window, title, close/configure events | GUI control protocol (`gui/proto`, protocol 2) | exists (prototype toolkit `gui/src/ui.rs`) |
+| open window, title, close/configure events | GUI control protocol (`gui/proto`) | exists: app toolkit `toren_gui::app` (ADR-0033) with the `apps/toren-app` backend |
 | draw into a shared buffer, present | memory objects + protocol | exists |
-| keyboard, pointer, wheel events | delivered by the compositor in the protocol; apps never get the raw `input` capability | exists |
+| keyboard, pointer, wheel events | delivered by the compositor in the protocol; apps never get the raw `input` capability. Toolkit apps get them as widget messages: `on_press` (primary button, Enter, Space) and `on_secondary_press` (secondary button, Menu key, Shift+F10); the wheel has no widget yet | exists |
 | text input / IME, clipboard, drag and drop | compositor services | missing (service) |
-| theme colours | settings service (ADR-0028) | missing (service) |
+| theme colours | settings service (ADR-0028); toolkit `Role` values follow the user's theme live | exists (toolkit apps; read-only `settings-read` grant) |
 | desktop notifications | notification service | missing (service) |
 
 ### Settings

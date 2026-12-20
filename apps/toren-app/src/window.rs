@@ -16,11 +16,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::time::Duration;
 use libtoren::{
     Deadline, Endpoint, Error, Handle, Message, Notification, OwnedHandle, clock_get, flags,
     mem_create, rights, startup::Startup,
 };
-use toren_gui::app::{App, Environment, Layout, Pointer, Ui};
+use toren_gui::app::{App, Button, Environment, Layout, Pointer, Ui};
 use toren_gui::{CloseDecision, Size, WindowControl};
 use toren_gui_proto::{
     ClientEvent, ClientMessage, CompositorEvent, CompositorMessage, Damage, MAX_ENCODED,
@@ -342,13 +343,18 @@ impl Drop for Surface {
 }
 
 fn pointer(event: PointerEvent) -> Option<Pointer> {
+    let button = |button| match button {
+        PointerButton::Left => Button::Primary,
+        PointerButton::Right => Button::Secondary,
+        PointerButton::Middle => Button::Middle,
+    };
     match event {
         PointerEvent::Motion => Some(Pointer::Motion),
-        PointerEvent::Press(PointerButton::Left) => Some(Pointer::Press),
-        PointerEvent::Release(PointerButton::Left) => Some(Pointer::Release),
+        PointerEvent::Press(b) => Some(Pointer::Press(button(b))),
+        PointerEvent::Release(b) => Some(Pointer::Release(button(b))),
         PointerEvent::Leave => Some(Pointer::Leave),
-        // Other buttons and the wheel mean nothing to the toolkit yet.
-        PointerEvent::Press(_) | PointerEvent::Release(_) | PointerEvent::Wheel(_) => None,
+        // The wheel means nothing to the toolkit yet (no scrolling widget).
+        PointerEvent::Wheel(_) => None,
     }
 }
 
@@ -398,6 +404,10 @@ fn run_window<A: App>(
             ui.set_palette(crate::settings::palette());
             // The app's own files parsed at start, so this cannot fail.
             let _ = ui.set_language(crate::settings::language());
+        }
+        // Timers the app runs (ADR-0033 section 1) fire before input.
+        if let Ok(now) = clock_get() {
+            ui.tick(Duration::from_nanos(now));
         }
         if ui.title() != title {
             title = String::from(ui.title());
@@ -507,7 +517,7 @@ fn run_window<A: App>(
             busy = true;
         }
         if !busy {
-            idle(state.notify);
+            idle(state.notify, ui.next_timer());
         }
     }
 }
@@ -535,10 +545,20 @@ fn trace<A: App>(ui: &Ui<A>, state: &mut State) {
     }
 }
 
-/// Sleep until the settings change, at most [`IDLE_MS`].
-fn idle(notify: Notification) {
+/// Sleep until the settings change, at most [`IDLE_MS`] and never past the
+/// app's next timer (both on the kernel's monotonic clock).
+fn idle(notify: Notification, timer: Option<Duration>) {
     let deadline = clock_get().map_or(Deadline::Now, |now| {
-        Deadline::At(now.saturating_add(IDLE_MS * 1_000_000).min(u64::MAX - 1))
+        let poll = now.saturating_add(IDLE_MS * 1_000_000);
+        let timer = timer.map_or(u64::MAX, |t| {
+            u64::try_from(t.as_nanos()).unwrap_or(u64::MAX)
+        });
+        let until = poll.min(timer);
+        if until <= now {
+            Deadline::Now
+        } else {
+            Deadline::At(until.min(u64::MAX - 1))
+        }
     });
     let _ = notify.wait(deadline);
 }
